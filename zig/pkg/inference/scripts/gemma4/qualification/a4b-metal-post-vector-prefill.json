@@ -340,5 +340,151 @@
         }
       ]
     }
+  },
+  "paired_head_late_window": {
+    "host": "Wolfspider",
+    "operation_screen": "Six rotated samples per arm on nine fixtures, including 870 prefill rows, a 166-row tail, sparse and permuted pages and an empty window. Every FP32 output word matched. The parallel arm computes the two softmax reductions together with the same per-head reduction tree.",
+    "operation_cases": {
+      "0": {
+        "kv_tokens": 870,
+        "query_position": 0,
+        "kv_position": 0,
+        "median_gpu_ms": {
+          "control": 7.1894375,
+          "serial_pair": 9.0208125,
+          "parallel_pair": 9.246146
+        }
+      },
+      "1": {
+        "kv_tokens": 2048,
+        "query_position": 1024,
+        "kv_position": 0,
+        "median_gpu_ms": {
+          "control": 2.1497915,
+          "serial_pair": 1.808854,
+          "parallel_pair": 1.7513545000000001
+        }
+      },
+      "2": {
+        "kv_tokens": 3072,
+        "query_position": 2048,
+        "kv_position": 0,
+        "median_gpu_ms": {
+          "control": 2.756521,
+          "serial_pair": 1.950104,
+          "parallel_pair": 1.999104
+        }
+      },
+      "3": {
+        "kv_tokens": 3750,
+        "query_position": 3072,
+        "kv_position": 0,
+        "median_gpu_ms": {
+          "control": 3.799125,
+          "serial_pair": 2.8049999999999997,
+          "parallel_pair": 2.7959585000000002
+        }
+      },
+      "4": {
+        "kv_tokens": 3750,
+        "query_position": 3584,
+        "kv_position": 0,
+        "median_gpu_ms": {
+          "control": 10.293354,
+          "serial_pair": 7.0007915,
+          "parallel_pair": 7.0007915
+        }
+      },
+      "5": {
+        "kv_tokens": 3750,
+        "query_position": 2309,
+        "kv_position": 0,
+        "median_gpu_ms": {
+          "control": 3.103104,
+          "serial_pair": 2.555625,
+          "parallel_pair": 2.5328749999999998
+        }
+      },
+      "6": {
+        "kv_tokens": 3750,
+        "query_position": 1023,
+        "kv_position": 0,
+        "median_gpu_ms": {
+          "control": 3.7747915,
+          "serial_pair": 2.832125,
+          "parallel_pair": 2.80925
+        }
+      },
+      "7": {
+        "kv_tokens": 3750,
+        "query_position": 0,
+        "kv_position": 0,
+        "median_gpu_ms": {
+          "control": 0.142813,
+          "serial_pair": 0.1107085,
+          "parallel_pair": 0.109125
+        }
+      },
+      "8": {
+        "kv_tokens": 3750,
+        "query_position": 4,
+        "kv_position": 100,
+        "median_gpu_ms": {
+          "control": 0.0222295,
+          "serial_pair": 0.0210835,
+          "parallel_pair": 0.0183335
+        }
+      }
+    },
+    "cli_screen": "The runtime-shader pilot used serial paired heads only for contiguous F16 KV after the query had a full 1024-token window. It ran on the Nix Zig package using one capped 3750/32 pair per prompt in opposite order. Both arms preserved every frozen output. No branch hit count was recorded.",
+    "control_sha256": "d0fb9fcb9573072c57992a5e934f43e39c36fa388b650f4695b5b3142dbf4681",
+    "candidate_sha256": "0d8ae67904894464ef5949bd8398bf1d576856b3bae6ed82674b1c77ea9c8649",
+    "pilot": [
+      [
+        {
+          "case": "separate-prefill-pairs",
+          "cap": 32,
+          "arm": "control",
+          "prefill_ms": 4256,
+          "decode_ms": 431,
+          "fresh_s": 7.02674829098396,
+          "exact_ids": 32,
+          "prompt_ids_sha256_le_i32": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355"
+        },
+        {
+          "case": "separate-prefill-pairs",
+          "cap": 32,
+          "arm": "late-pair",
+          "prefill_ms": 4254,
+          "decode_ms": 432,
+          "fresh_s": 11.320913665927947,
+          "exact_ids": 32,
+          "prompt_ids_sha256_le_i32": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355"
+        }
+      ],
+      [
+        {
+          "case": "separate-prefill-second-prompt",
+          "cap": 32,
+          "arm": "late-pair",
+          "prefill_ms": 4239,
+          "decode_ms": 433,
+          "fresh_s": 5.078723833197728,
+          "exact_ids": 32,
+          "prompt_ids_sha256_le_i32": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2"
+        },
+        {
+          "case": "separate-prefill-second-prompt",
+          "cap": 32,
+          "arm": "control",
+          "prefill_ms": 4247,
+          "decode_ms": 432,
+          "fresh_s": 4.995832209009677,
+          "exact_ids": 32,
+          "prompt_ids_sha256_le_i32": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2"
+        }
+      ]
+    ],
+    "sustained": []
   }
 }

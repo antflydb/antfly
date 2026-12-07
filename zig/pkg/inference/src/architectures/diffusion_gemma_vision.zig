@@ -163,9 +163,18 @@ fn keyPadding(cb: *const ops.ComputeBackend, a: std.mem.Allocator, sequence: usi
     return cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(bias, &.{@intCast(physical)}));
 }
 
-fn scoreProbabilities(cb: *const ops.ComputeBackend, a: std.mem.Allocator, q: CT, k: CT, sequence: usize, rows: usize, physical: usize) !CT {
+fn scoreProbabilities(cb: *const ops.ComputeBackend, a: std.mem.Allocator, q: CT, k: CT, sequence: usize, rows: usize, physical: usize, qualified_compact_shape: bool) !CT {
     if (comptime !@import("build_options").enable_cuda) return error.SourceArithmeticUnavailable;
-    if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_COMPACT_VISION_SCORES")) {
+    const env = @import("antfly_platform").env;
+    const alternative = env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_MASKED_VISION_SOFTMAX") or
+        env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_PACKED_VISION_SOFTMAX") or
+        env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_DEFER_VISION_PROBABILITY_ROUND");
+    const compact_flag = "ANTFLY_DIFFUSIONGEMMA_CUDA_COMPACT_VISION_SCORES";
+    const compact = if (qualified_compact_shape and !alternative)
+        arithmetic.residentOption(compact_flag)
+    else
+        env.getenvBool(compact_flag);
+    if (compact) {
         if (try @import("../ops/cuda/cuda_compute.zig").tryCompactAttentionProbabilities(cb, q, k, sequence, physical)) |probabilities| {
             if (@import("antfly_platform").env.getenvBool("ANTFLY_GEMMA4_VISION_PROFILE"))
                 std.log.info("compact BF16 vision scores rows={d} width={d} valid={d}", .{ rows, physical, sequence });
@@ -217,11 +226,16 @@ pub fn attend(cb: *const ops.ComputeBackend, a: std.mem.Allocator, query: CT, ke
     const v = try paddedHeads(cb, a, value, batch, sequence, extent, heads, dim);
     defer cb.free(v);
     try cb.checkExecutionControl();
+    // Both padded BF16 score shapes have full raw-media first-pass references
+    // on the admitted resident CUDA CLI. Keep other shapes opt-in.
+    const qualified_compact_shape = heads == 16 and dim == 72 and
+        ((batch == 1 and sequence == 2430 and physical == 2520) or
+            (batch == 4 and sequence == 576 and physical == 630));
     const probs = if (metal_source) probabilities: {
         const scores = try mps.attentionDot(cb, q, k, operand_shape, operand_shape, false);
         defer cb.free(scores);
         break :probabilities try mps.softmaxPaddedWidth(cb, scores, extent, operand_shape[0], operand_shape[1], if (physical_mps) physical else extent);
-    } else try scoreProbabilities(cb, a, q, k, sequence, batch * heads * extent, extent);
+    } else try scoreProbabilities(cb, a, q, k, sequence, batch * heads * extent, extent, qualified_compact_shape);
     defer cb.free(probs);
     const mixed = if (metal_source) try mps.attentionDot(cb, probs, v, .{ operand_shape[0], operand_shape[1], operand_shape[1] }, operand_shape, true) else (try cb.tryBf16SourceOperation(&.{ .batched_matmul = .{ .lhs = probs, .rhs = v, .transpose_rhs = false } })) orelse return error.SourceArithmeticUnavailable;
     defer cb.free(mixed);

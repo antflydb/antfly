@@ -8917,6 +8917,7 @@ fn linearNoBiasMaybeClippedInternal(
             .rows = rows,
             .width = in_dim,
             .columns = out_dim,
+            .cache_workspace = platform.env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_CACHE_VISION_LINEAR_WORKSPACE"),
             .input_bounds = .{ .min = spec.input_min, .max = spec.input_max },
             .epilogue = .{ .bounds = .{ .min = spec.output_min, .max = spec.output_max } },
         } })) orelse error.SourceArithmeticUnavailable;

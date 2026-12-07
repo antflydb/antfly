@@ -1,0 +1,231 @@
+{
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "worker_sha256": "b175bfb0cdf25a92a4178d08c5634515c4fae7e8869efb5c29e6b9b6d75ef414",
+  "prompt_tokens": 3750,
+  "prompt_ids_sha256_le_i32": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+  "layer_counts": {
+    "Spiderbeetle": 1,
+    "caller Mac": 10,
+    "Stinkbug": 10,
+    "Wolfspider": 9
+  },
+  "prefill_chunk_rows": 2048,
+  "method": "Serial native pair per cap with the same four workers and weights. The 512-output pair reversed the 128-output order. The upload arm set TERMITE_METAL_UPLOAD_FLOAT32_INPUTS=1 on the two resident workers. The first two stages streamed under 6144 MiB each. The local runtime used its default memory reservation. Unrelated local compilation was recorded for both arms. Stage spans include transport.",
+  "runs": [
+    {
+      "cap": 128,
+      "arm": "upload",
+      "exact_ids": 128,
+      "matching_prefix": 128,
+      "output_ids_sha256_le_i32": "b13208fe69f4e521e85d0c31172fbf610de48ea046493dedee488fcb10e1d46f",
+      "prefill_s": 26.813580667000004,
+      "decode_s": 27.285020082999992,
+      "fresh_s": 63.341865874999996,
+      "decode_stage_and_transport_s": [
+        4.916234457999948,
+        9.441033378,
+        6.641670168999994,
+        6.2860820780000495
+      ],
+      "resident_stage_and_transport_s": 12.927752247000043,
+      "worker_compute_s": [
+        null,
+        null,
+        null,
+        null
+      ],
+      "local_cpu_compiler_count_at_start": 4,
+      "local_cpu_compiler_count_at_end": 4,
+      "decode_boundary_bytes": [
+        {
+          "frames": 127,
+          "worker_to_coordinator_bytes": 1431544,
+          "coordinator_to_next_bytes": 1431544
+        },
+        {
+          "frames": 127,
+          "worker_to_coordinator_bytes": 1431544,
+          "coordinator_to_next_bytes": 1431544
+        },
+        {
+          "frames": 127,
+          "worker_to_coordinator_bytes": 1431544,
+          "coordinator_to_next_bytes": 1431544
+        },
+        {
+          "frames": 127,
+          "worker_to_coordinator_bytes": 1524,
+          "coordinator_to_next_bytes": 504
+        }
+      ]
+    },
+    {
+      "cap": 128,
+      "arm": "control",
+      "exact_ids": 128,
+      "matching_prefix": 128,
+      "output_ids_sha256_le_i32": "b13208fe69f4e521e85d0c31172fbf610de48ea046493dedee488fcb10e1d46f",
+      "prefill_s": 26.241574457999988,
+      "decode_s": 46.968981292000024,
+      "fresh_s": 81.500325417,
+      "decode_stage_and_transport_s": [
+        7.173206794000208,
+        11.173263582999908,
+        10.52348899600014,
+        18.099021918999767
+      ],
+      "resident_stage_and_transport_s": 28.622510914999907,
+      "worker_compute_s": [
+        null,
+        null,
+        null,
+        null
+      ],
+      "local_cpu_compiler_count_at_start": 4,
+      "local_cpu_compiler_count_at_end": 3,
+      "decode_boundary_bytes": [
+        {
+          "frames": 127,
+          "worker_to_coordinator_bytes": 1431544,
+          "coordinator_to_next_bytes": 1431544
+        },
+        {
+          "frames": 127,
+          "worker_to_coordinator_bytes": 1431544,
+          "coordinator_to_next_bytes": 1431544
+        },
+        {
+          "frames": 127,
+          "worker_to_coordinator_bytes": 1431544,
+          "coordinator_to_next_bytes": 1431544
+        },
+        {
+          "frames": 127,
+          "worker_to_coordinator_bytes": 1524,
+          "coordinator_to_next_bytes": 504
+        }
+      ]
+    },
+    {
+      "cap": 512,
+      "arm": "control",
+      "exact_ids": 512,
+      "matching_prefix": 512,
+      "output_ids_sha256_le_i32": "724a55b067711fca73cec9c6c1bf0c16aac475d80fc72364efe80364a6e142b9",
+      "prefill_s": 29.777402499999994,
+      "decode_s": 187.70443908299998,
+      "fresh_s": 233.74799033399998,
+      "decode_stage_and_transport_s": [
+        29.70207667199969,
+        36.85599503500052,
+        41.91849978800036,
+        79.22786758799941
+      ],
+      "resident_stage_and_transport_s": 121.14636737599977,
+      "worker_compute_s": [
+        null,
+        null,
+        null,
+        null
+      ],
+      "local_cpu_compiler_count_at_start": 3,
+      "local_cpu_compiler_count_at_end": 4,
+      "decode_boundary_bytes": [
+        {
+          "frames": 511,
+          "worker_to_coordinator_bytes": 5759992,
+          "coordinator_to_next_bytes": 5759992
+        },
+        {
+          "frames": 511,
+          "worker_to_coordinator_bytes": 5759992,
+          "coordinator_to_next_bytes": 5759992
+        },
+        {
+          "frames": 511,
+          "worker_to_coordinator_bytes": 5759992,
+          "coordinator_to_next_bytes": 5759992
+        },
+        {
+          "frames": 511,
+          "worker_to_coordinator_bytes": 6132,
+          "coordinator_to_next_bytes": 2040
+        }
+      ]
+    },
+    {
+      "cap": 512,
+      "arm": "upload",
+      "exact_ids": 512,
+      "matching_prefix": 512,
+      "output_ids_sha256_le_i32": "724a55b067711fca73cec9c6c1bf0c16aac475d80fc72364efe80364a6e142b9",
+      "prefill_s": 24.723222582999995,
+      "decode_s": 96.96264370799997,
+      "fresh_s": 136.275438,
+      "decode_stage_and_transport_s": [
+        19.383086129001697,
+        30.314571837998017,
+        24.30844839600053,
+        22.95653734499973
+      ],
+      "resident_stage_and_transport_s": 47.26498574100026,
+      "worker_compute_s": [
+        null,
+        null,
+        null,
+        null
+      ],
+      "local_cpu_compiler_count_at_start": 4,
+      "local_cpu_compiler_count_at_end": 3,
+      "decode_boundary_bytes": [
+        {
+          "frames": 511,
+          "worker_to_coordinator_bytes": 5759992,
+          "coordinator_to_next_bytes": 5759992
+        },
+        {
+          "frames": 511,
+          "worker_to_coordinator_bytes": 5759992,
+          "coordinator_to_next_bytes": 5759992
+        },
+        {
+          "frames": 511,
+          "worker_to_coordinator_bytes": 5759992,
+          "coordinator_to_next_bytes": 5759992
+        },
+        {
+          "frames": 511,
+          "worker_to_coordinator_bytes": 6132,
+          "coordinator_to_next_bytes": 2040
+        }
+      ]
+    }
+  ],
+  "historical_pinned": {
+    "receipt": "a4b-metal-four-host-3750-512-raw-greedy.json",
+    "median_s": {
+      "process_s": 320.25732104200006,
+      "prefill_s": 35.787150000000004,
+      "decode_s": 214.17774
+    },
+    "scope": "Same physical placement, all prompt/output IDs, model and F16 KV. Three earlier pairs with RPC setup timed separately."
+  },
+  "historical_single_wolfspider": {
+    "workload": "Same original 3750-position prompt, 512 generated tokens. Three paired runs on Wolfspider.",
+    "receipt": "a4b-metal-q4-prefill-schedule-trials.json, trials.wolf-separate-prefill",
+    "median_seconds": {
+      "native": {
+        "wall": 12.54414733289741,
+        "prefill": 5.955,
+        "decode": 6.151,
+        "phase_sum": 12.116
+      },
+      "llama_cpp": {
+        "wall": 9.38178279204294,
+        "prefill": 3.06534,
+        "decode": 5.22576,
+        "phase_sum": 8.28962
+      }
+    }
+  }
+}

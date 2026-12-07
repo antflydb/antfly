@@ -1,0 +1,912 @@
+{
+  "host": "Glowworm",
+  "method": "One same-binary pilot per arm on invoice and forward video, plus the pinned raw-file fork. The compact arm retained BF16 score and probability buffers. The packed arm kept the padded F32 scores, then packed the normalized probabilities. Separate compact-only oracle runs checked all first-pass words from each raw file, including reverse video. Synchronized vision-operation times are attribution only.",
+  "pilot": {
+    "invoice": {
+      "default": {
+        "arm": "default",
+        "engine": "native",
+        "rep": 0,
+        "case": "invoice",
+        "fresh_s": 11.48500193,
+        "first_commit_s": 10.648382852,
+        "output_tokens": 15,
+        "passes": 2,
+        "answer": "The invoice number is 12345.",
+        "peak_rss_bytes": 2073169920,
+        "sampled_gpu_peak_bytes": 53309915136,
+        "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+        "media_projection_s": 3.146824246,
+        "loaded_text_s": 0.934613895,
+        "matching_output_ids": 15,
+        "exact_first_pass_words": null
+      },
+      "compact": {
+        "arm": "compact",
+        "engine": "native",
+        "rep": 0,
+        "case": "invoice",
+        "fresh_s": 10.699290136,
+        "first_commit_s": 9.866446692,
+        "output_tokens": 15,
+        "passes": 2,
+        "answer": "The invoice number is 12345.",
+        "peak_rss_bytes": 2073280512,
+        "sampled_gpu_peak_bytes": 53195489280,
+        "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+        "media_projection_s": 2.241294738,
+        "loaded_text_s": 0.966212814,
+        "matching_output_ids": 15,
+        "exact_first_pass_words": null
+      },
+      "packed": {
+        "arm": "packed",
+        "engine": "native",
+        "rep": 0,
+        "case": "invoice",
+        "fresh_s": 11.062670814,
+        "first_commit_s": 10.200207156,
+        "output_tokens": 15,
+        "passes": 2,
+        "answer": "The invoice number is 12345.",
+        "peak_rss_bytes": 2073595904,
+        "sampled_gpu_peak_bytes": 53309915136,
+        "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+        "media_projection_s": 2.965382589,
+        "loaded_text_s": 0.952290357,
+        "matching_output_ids": 15,
+        "exact_first_pass_words": null
+      },
+      "fork": {
+        "arm": "fork",
+        "engine": "fork",
+        "rep": 0,
+        "case": "invoice",
+        "fresh_s": 11.357404359,
+        "first_commit_s": 10.337500231,
+        "output_tokens": 15,
+        "passes": 2,
+        "answer": "<|channel>thought\n<channel|>The invoice number is 12345.",
+        "peak_rss_bytes": 4876931072,
+        "sampled_gpu_peak_bytes": 54016196608,
+        "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+        "media_plus_generation_s": 1.683647
+      }
+    },
+    "forward": {
+      "default": {
+        "arm": "default",
+        "engine": "native",
+        "rep": 0,
+        "case": "forward",
+        "fresh_s": 11.311838496,
+        "first_commit_s": 10.488334428,
+        "output_tokens": 27,
+        "passes": 3,
+        "answer": "The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue",
+        "peak_rss_bytes": 2064506880,
+        "sampled_gpu_peak_bytes": 53166981120,
+        "input_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+        "media_projection_s": 2.115552485,
+        "loaded_text_s": 1.259181169,
+        "matching_output_ids": 27,
+        "exact_first_pass_words": null
+      },
+      "compact": {
+        "arm": "compact",
+        "engine": "native",
+        "rep": 0,
+        "case": "forward",
+        "fresh_s": 9.353194805,
+        "first_commit_s": 8.545182993,
+        "output_tokens": 27,
+        "passes": 3,
+        "answer": "The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue",
+        "peak_rss_bytes": 2064805888,
+        "sampled_gpu_peak_bytes": 53063237632,
+        "input_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+        "media_projection_s": 1.55357198,
+        "loaded_text_s": 1.257822746,
+        "matching_output_ids": 27,
+        "exact_first_pass_words": null
+      },
+      "packed": {
+        "arm": "packed",
+        "engine": "native",
+        "rep": 0,
+        "case": "forward",
+        "fresh_s": 9.546990096,
+        "first_commit_s": 8.716296134,
+        "output_tokens": 27,
+        "passes": 3,
+        "answer": "The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue",
+        "peak_rss_bytes": 2064486400,
+        "sampled_gpu_peak_bytes": 53166981120,
+        "input_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+        "media_projection_s": 1.692621712,
+        "loaded_text_s": 1.268502841,
+        "matching_output_ids": 27,
+        "exact_first_pass_words": null
+      },
+      "fork": {
+        "arm": "fork",
+        "engine": "fork",
+        "rep": 0,
+        "case": "forward",
+        "fresh_s": 10.456664616,
+        "first_commit_s": 9.473938946,
+        "output_tokens": 27,
+        "passes": 3,
+        "answer": "<|channel>thought\n<channel|>The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue",
+        "peak_rss_bytes": 4876787712,
+        "sampled_gpu_peak_bytes": 53876539392,
+        "input_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+        "media_plus_generation_s": 1.9693340000000001
+      }
+    }
+  },
+  "oracle": {
+    "invoice": {
+      "compact": {
+        "arm": "compact",
+        "engine": "native",
+        "rep": 0,
+        "case": "invoice",
+        "fresh_s": 11.805710799,
+        "first_commit_s": 10.999024877,
+        "output_tokens": 15,
+        "passes": 2,
+        "answer": "The invoice number is 12345.",
+        "peak_rss_bytes": 2342084608,
+        "sampled_gpu_peak_bytes": 53195489280,
+        "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+        "media_projection_s": 2.08308159,
+        "loaded_text_s": 1.109354677,
+        "matching_output_ids": 15,
+        "exact_first_pass_words": 67108864
+      }
+    },
+    "forward": {
+      "compact": {
+        "arm": "compact",
+        "engine": "native",
+        "rep": 0,
+        "case": "forward",
+        "fresh_s": 10.487159179,
+        "first_commit_s": 9.672000999,
+        "output_tokens": 27,
+        "passes": 3,
+        "answer": "The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue",
+        "peak_rss_bytes": 2334740480,
+        "sampled_gpu_peak_bytes": 53063237632,
+        "input_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+        "media_projection_s": 1.774032992,
+        "loaded_text_s": 1.401850519,
+        "matching_output_ids": 27,
+        "exact_first_pass_words": 67108864
+      }
+    },
+    "reverse": {
+      "compact": {
+        "arm": "compact",
+        "engine": "native",
+        "rep": 0,
+        "case": "reverse",
+        "fresh_s": 10.390532733,
+        "first_commit_s": 9.559383723,
+        "output_tokens": 27,
+        "passes": 3,
+        "answer": "The four colors in order are:\n\n1. Blue\n2. Green\n3. Yellow\n4. Red",
+        "peak_rss_bytes": 2336309248,
+        "sampled_gpu_peak_bytes": 52993245184,
+        "input_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+        "media_projection_s": 1.680289582,
+        "loaded_text_s": 1.402468001,
+        "matching_output_ids": 27,
+        "exact_first_pass_words": 67108864
+      }
+    }
+  },
+  "vision_trace": {
+    "invoice": {
+      "dispatch_shapes": [
+        "rows=40320 width=2520 valid=2430"
+      ],
+      "compact_dispatches": 27,
+      "phases": {
+        "attention_pre_norm": {
+          "layers": 27,
+          "total_ns": 7760223
+        },
+        "attn_q": {
+          "layers": 27,
+          "total_ns": 163569147
+        },
+        "attn_k": {
+          "layers": 27,
+          "total_ns": 155032732
+        },
+        "attn_v": {
+          "layers": 27,
+          "total_ns": 89924572
+        },
+        "attention": {
+          "layers": 27,
+          "total_ns": 412285925
+        },
+        "attention_post_norm_residual": {
+          "layers": 27,
+          "total_ns": 100511528
+        },
+        "ffn": {
+          "layers": 27,
+          "total_ns": 667394781
+        },
+        "ffn_post_norm_residual": {
+          "layers": 27,
+          "total_ns": 13683215
+        }
+      }
+    },
+    "forward": {
+      "dispatch_shapes": [
+        "rows=40320 width=630 valid=576"
+      ],
+      "compact_dispatches": 27,
+      "phases": {
+        "attention_pre_norm": {
+          "layers": 27,
+          "total_ns": 9660092
+        },
+        "attn_q": {
+          "layers": 27,
+          "total_ns": 169764530
+        },
+        "attn_k": {
+          "layers": 27,
+          "total_ns": 166157167
+        },
+        "attn_v": {
+          "layers": 27,
+          "total_ns": 96521910
+        },
+        "attention": {
+          "layers": 27,
+          "total_ns": 157746459
+        },
+        "attention_post_norm_residual": {
+          "layers": 27,
+          "total_ns": 100042640
+        },
+        "ffn": {
+          "layers": 27,
+          "total_ns": 655903050
+        },
+        "ffn_post_norm_residual": {
+          "layers": 27,
+          "total_ns": 13202668
+        }
+      }
+    },
+    "reverse": {
+      "dispatch_shapes": [
+        "rows=40320 width=630 valid=576"
+      ],
+      "compact_dispatches": 27,
+      "phases": {
+        "attention_pre_norm": {
+          "layers": 27,
+          "total_ns": 10879044
+        },
+        "attn_q": {
+          "layers": 27,
+          "total_ns": 155827910
+        },
+        "attn_k": {
+          "layers": 27,
+          "total_ns": 147939310
+        },
+        "attn_v": {
+          "layers": 27,
+          "total_ns": 86619357
+        },
+        "attention": {
+          "layers": 27,
+          "total_ns": 146753875
+        },
+        "attention_post_norm_residual": {
+          "layers": 27,
+          "total_ns": 93729861
+        },
+        "ffn": {
+          "layers": 27,
+          "total_ns": 603967690
+        },
+        "ffn_post_norm_residual": {
+          "layers": 27,
+          "total_ns": 12919260
+        }
+      }
+    }
+  },
+  "sha256": {
+    "antfly": "af41a18d0dfdb9e240400fdf451568d2db218564bb42c3c7a208f79d8e7053e2",
+    "generate": "bef826d15ec9769d205116c52863ca2d431ee5a6129c02bf50dcc4d049c4a481",
+    "goal-diffusion-mmproj-bf16-verified.gguf": "9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e",
+    "mmproj.gguf": "9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e"
+  },
+  "paired": {
+    "pairs": {
+      "invoice": [
+        {
+          "compact": {
+            "arm": "compact",
+            "engine": "native",
+            "rep": 0,
+            "case": "invoice",
+            "fresh_s": 10.972054458,
+            "first_commit_s": 10.170939648,
+            "output_tokens": 15,
+            "passes": 2,
+            "answer": "The invoice number is 12345.",
+            "peak_rss_bytes": 2073567232,
+            "sampled_gpu_peak_bytes": 53195489280,
+            "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+            "media_projection_s": 2.006908196,
+            "loaded_text_s": 0.948035951,
+            "matching_output_ids": 15,
+            "exact_first_pass_words": null
+          },
+          "fork": {
+            "arm": "fork",
+            "engine": "fork",
+            "rep": 0,
+            "case": "invoice",
+            "fresh_s": 10.002557908,
+            "first_commit_s": 9.056990297,
+            "output_tokens": 15,
+            "passes": 2,
+            "answer": "<|channel>thought\n<channel|>The invoice number is 12345.",
+            "peak_rss_bytes": 4877107200,
+            "sampled_gpu_peak_bytes": 54008332288,
+            "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+            "media_plus_generation_s": 1.620238
+          }
+        },
+        {
+          "compact": {
+            "arm": "compact",
+            "engine": "native",
+            "rep": 1,
+            "case": "invoice",
+            "fresh_s": 10.277044811,
+            "first_commit_s": 9.453626706,
+            "output_tokens": 15,
+            "passes": 2,
+            "answer": "The invoice number is 12345.",
+            "peak_rss_bytes": 2072358912,
+            "sampled_gpu_peak_bytes": 53195489280,
+            "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+            "media_projection_s": 2.073716453,
+            "loaded_text_s": 0.938184133,
+            "matching_output_ids": 15,
+            "exact_first_pass_words": null
+          },
+          "fork": {
+            "arm": "fork",
+            "engine": "fork",
+            "rep": 1,
+            "case": "invoice",
+            "fresh_s": 10.269410129,
+            "first_commit_s": 9.320239546,
+            "output_tokens": 15,
+            "passes": 2,
+            "answer": "<|channel>thought\n<channel|>The invoice number is 12345.",
+            "peak_rss_bytes": 4876988416,
+            "sampled_gpu_peak_bytes": 54008332288,
+            "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+            "media_plus_generation_s": 1.6301400000000001
+          }
+        },
+        {
+          "compact": {
+            "arm": "compact",
+            "engine": "native",
+            "rep": 2,
+            "case": "invoice",
+            "fresh_s": 10.262490683,
+            "first_commit_s": 9.440821895,
+            "output_tokens": 15,
+            "passes": 2,
+            "answer": "The invoice number is 12345.",
+            "peak_rss_bytes": 2071805952,
+            "sampled_gpu_peak_bytes": 53195489280,
+            "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+            "media_projection_s": 1.980297916,
+            "loaded_text_s": 0.952802974,
+            "matching_output_ids": 15,
+            "exact_first_pass_words": null
+          },
+          "fork": {
+            "arm": "fork",
+            "engine": "fork",
+            "rep": 2,
+            "case": "invoice",
+            "fresh_s": 9.876822953,
+            "first_commit_s": 8.891935762,
+            "output_tokens": 15,
+            "passes": 2,
+            "answer": "<|channel>thought\n<channel|>The invoice number is 12345.",
+            "peak_rss_bytes": 4877074432,
+            "sampled_gpu_peak_bytes": 54008332288,
+            "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+            "media_plus_generation_s": 1.674844
+          }
+        },
+        {
+          "compact": {
+            "arm": "compact",
+            "engine": "native",
+            "rep": 3,
+            "case": "invoice",
+            "fresh_s": 9.426917649,
+            "first_commit_s": 8.603137978,
+            "output_tokens": 15,
+            "passes": 2,
+            "answer": "The invoice number is 12345.",
+            "peak_rss_bytes": 2072092672,
+            "sampled_gpu_peak_bytes": 53195489280,
+            "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+            "media_projection_s": 1.917660263,
+            "loaded_text_s": 0.925651637,
+            "matching_output_ids": 15,
+            "exact_first_pass_words": null
+          },
+          "fork": {
+            "arm": "fork",
+            "engine": "fork",
+            "rep": 3,
+            "case": "invoice",
+            "fresh_s": 10.542120612,
+            "first_commit_s": 9.481037507,
+            "output_tokens": 15,
+            "passes": 2,
+            "answer": "<|channel>thought\n<channel|>The invoice number is 12345.",
+            "peak_rss_bytes": 4876951552,
+            "sampled_gpu_peak_bytes": 54008332288,
+            "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+            "media_plus_generation_s": 1.661692
+          }
+        },
+        {
+          "compact": {
+            "arm": "compact",
+            "engine": "native",
+            "rep": 4,
+            "case": "invoice",
+            "fresh_s": 10.055200516,
+            "first_commit_s": 9.21029907,
+            "output_tokens": 15,
+            "passes": 2,
+            "answer": "The invoice number is 12345.",
+            "peak_rss_bytes": 2071343104,
+            "sampled_gpu_peak_bytes": 53195489280,
+            "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+            "media_projection_s": 1.914764451,
+            "loaded_text_s": 0.932541798,
+            "matching_output_ids": 15,
+            "exact_first_pass_words": null
+          },
+          "fork": {
+            "arm": "fork",
+            "engine": "fork",
+            "rep": 4,
+            "case": "invoice",
+            "fresh_s": 9.513351615,
+            "first_commit_s": 8.480822494,
+            "output_tokens": 15,
+            "passes": 2,
+            "answer": "<|channel>thought\n<channel|>The invoice number is 12345.",
+            "peak_rss_bytes": 4876140544,
+            "sampled_gpu_peak_bytes": 54008332288,
+            "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+            "media_plus_generation_s": 1.647702
+          }
+        }
+      ],
+      "forward": [
+        {
+          "compact": {
+            "arm": "compact",
+            "engine": "native",
+            "rep": 0,
+            "case": "forward",
+            "fresh_s": 10.439078278,
+            "first_commit_s": 9.634641491,
+            "output_tokens": 27,
+            "passes": 3,
+            "answer": "The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue",
+            "peak_rss_bytes": 2064748544,
+            "sampled_gpu_peak_bytes": 53063237632,
+            "input_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+            "media_projection_s": 1.633738205,
+            "loaded_text_s": 1.27371141,
+            "matching_output_ids": 27,
+            "exact_first_pass_words": null
+          },
+          "fork": {
+            "arm": "fork",
+            "engine": "fork",
+            "rep": 0,
+            "case": "forward",
+            "fresh_s": 10.635186838,
+            "first_commit_s": 9.650133058,
+            "output_tokens": 27,
+            "passes": 3,
+            "answer": "<|channel>thought\n<channel|>The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue",
+            "peak_rss_bytes": 4876881920,
+            "sampled_gpu_peak_bytes": 53876539392,
+            "input_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+            "media_plus_generation_s": 1.9903199999999999
+          }
+        },
+        {
+          "compact": {
+            "arm": "compact",
+            "engine": "native",
+            "rep": 1,
+            "case": "forward",
+            "fresh_s": 10.07887742,
+            "first_commit_s": 9.28266541,
+            "output_tokens": 27,
+            "passes": 3,
+            "answer": "The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue",
+            "peak_rss_bytes": 2064830464,
+            "sampled_gpu_peak_bytes": 53063237632,
+            "input_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+            "media_projection_s": 1.64903736,
+            "loaded_text_s": 1.26052129,
+            "matching_output_ids": 27,
+            "exact_first_pass_words": null
+          },
+          "fork": {
+            "arm": "fork",
+            "engine": "fork",
+            "rep": 1,
+            "case": "forward",
+            "fresh_s": 10.960170272,
+            "first_commit_s": 10.011779223,
+            "output_tokens": 27,
+            "passes": 3,
+            "answer": "<|channel>thought\n<channel|>The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue",
+            "peak_rss_bytes": 4876996608,
+            "sampled_gpu_peak_bytes": 53876539392,
+            "input_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+            "media_plus_generation_s": 2.094244
+          }
+        },
+        {
+          "compact": {
+            "arm": "compact",
+            "engine": "native",
+            "rep": 2,
+            "case": "forward",
+            "fresh_s": 10.77235103,
+            "first_commit_s": 9.970406753,
+            "output_tokens": 27,
+            "passes": 3,
+            "answer": "The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue",
+            "peak_rss_bytes": 2063953920,
+            "sampled_gpu_peak_bytes": 53063237632,
+            "input_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+            "media_projection_s": 1.710851998,
+            "loaded_text_s": 1.267353464,
+            "matching_output_ids": 27,
+            "exact_first_pass_words": null
+          },
+          "fork": {
+            "arm": "fork",
+            "engine": "fork",
+            "rep": 2,
+            "case": "forward",
+            "fresh_s": 10.042220842,
+            "first_commit_s": 9.06026509,
+            "output_tokens": 27,
+            "passes": 3,
+            "answer": "<|channel>thought\n<channel|>The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue",
+            "peak_rss_bytes": 4876877824,
+            "sampled_gpu_peak_bytes": 53876539392,
+            "input_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+            "media_plus_generation_s": 1.9496369999999998
+          }
+        },
+        {
+          "compact": {
+            "arm": "compact",
+            "engine": "native",
+            "rep": 3,
+            "case": "forward",
+            "fresh_s": 10.206949058,
+            "first_commit_s": 9.372774038,
+            "output_tokens": 27,
+            "passes": 3,
+            "answer": "The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue",
+            "peak_rss_bytes": 2064433152,
+            "sampled_gpu_peak_bytes": 53063237632,
+            "input_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+            "media_projection_s": 1.692038946,
+            "loaded_text_s": 1.250946958,
+            "matching_output_ids": 27,
+            "exact_first_pass_words": null
+          },
+          "fork": {
+            "arm": "fork",
+            "engine": "fork",
+            "rep": 3,
+            "case": "forward",
+            "fresh_s": 11.576539264,
+            "first_commit_s": 10.515288215,
+            "output_tokens": 27,
+            "passes": 3,
+            "answer": "<|channel>thought\n<channel|>The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue",
+            "peak_rss_bytes": 4877082624,
+            "sampled_gpu_peak_bytes": 53876539392,
+            "input_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+            "media_plus_generation_s": 2.1539569999999997
+          }
+        },
+        {
+          "compact": {
+            "arm": "compact",
+            "engine": "native",
+            "rep": 4,
+            "case": "forward",
+            "fresh_s": 10.323643731,
+            "first_commit_s": 9.510867331,
+            "output_tokens": 27,
+            "passes": 3,
+            "answer": "The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue",
+            "peak_rss_bytes": 2063728640,
+            "sampled_gpu_peak_bytes": 53063237632,
+            "input_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+            "media_projection_s": 1.693610075,
+            "loaded_text_s": 1.253044994,
+            "matching_output_ids": 27,
+            "exact_first_pass_words": null
+          },
+          "fork": {
+            "arm": "fork",
+            "engine": "fork",
+            "rep": 4,
+            "case": "forward",
+            "fresh_s": 9.892170843,
+            "first_commit_s": 8.890101674,
+            "output_tokens": 27,
+            "passes": 3,
+            "answer": "<|channel>thought\n<channel|>The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue",
+            "peak_rss_bytes": 4876169216,
+            "sampled_gpu_peak_bytes": 53876539392,
+            "input_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+            "media_plus_generation_s": 2.003653
+          }
+        }
+      ],
+      "reverse": [
+        {
+          "compact": {
+            "arm": "compact",
+            "engine": "native",
+            "rep": 0,
+            "case": "reverse",
+            "fresh_s": 10.054193736,
+            "first_commit_s": 9.229564408,
+            "output_tokens": 27,
+            "passes": 3,
+            "answer": "The four colors in order are:\n\n1. Blue\n2. Green\n3. Yellow\n4. Red",
+            "peak_rss_bytes": 2066583552,
+            "sampled_gpu_peak_bytes": 52993245184,
+            "input_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+            "media_projection_s": 1.62301986,
+            "loaded_text_s": 1.255375585,
+            "matching_output_ids": 27,
+            "exact_first_pass_words": null
+          },
+          "fork": {
+            "arm": "fork",
+            "engine": "fork",
+            "rep": 0,
+            "case": "reverse",
+            "fresh_s": 10.574495373,
+            "first_commit_s": 9.617560159,
+            "output_tokens": 27,
+            "passes": 3,
+            "answer": "<|channel>thought\n<channel|>The four colors in order are:\n\n1. Blue\n2. Green\n3. Yellow\n4. Red",
+            "peak_rss_bytes": 4877021184,
+            "sampled_gpu_peak_bytes": 53876539392,
+            "input_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+            "media_plus_generation_s": 1.945983
+          }
+        },
+        {
+          "compact": {
+            "arm": "compact",
+            "engine": "native",
+            "rep": 1,
+            "case": "reverse",
+            "fresh_s": 10.574916568,
+            "first_commit_s": 9.758927651,
+            "output_tokens": 27,
+            "passes": 3,
+            "answer": "The four colors in order are:\n\n1. Blue\n2. Green\n3. Yellow\n4. Red",
+            "peak_rss_bytes": 2065571840,
+            "sampled_gpu_peak_bytes": 52993245184,
+            "input_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+            "media_projection_s": 1.770919991,
+            "loaded_text_s": 1.266814533,
+            "matching_output_ids": 27,
+            "exact_first_pass_words": null
+          },
+          "fork": {
+            "arm": "fork",
+            "engine": "fork",
+            "rep": 1,
+            "case": "reverse",
+            "fresh_s": 11.461123557,
+            "first_commit_s": 10.444006057,
+            "output_tokens": 27,
+            "passes": 3,
+            "answer": "<|channel>thought\n<channel|>The four colors in order are:\n\n1. Blue\n2. Green\n3. Yellow\n4. Red",
+            "peak_rss_bytes": 4876935168,
+            "sampled_gpu_peak_bytes": 53874442240,
+            "input_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+            "media_plus_generation_s": 1.976694
+          }
+        },
+        {
+          "compact": {
+            "arm": "compact",
+            "engine": "native",
+            "rep": 2,
+            "case": "reverse",
+            "fresh_s": 10.329237112,
+            "first_commit_s": 9.492025336,
+            "output_tokens": 27,
+            "passes": 3,
+            "answer": "The four colors in order are:\n\n1. Blue\n2. Green\n3. Yellow\n4. Red",
+            "peak_rss_bytes": 2065764352,
+            "sampled_gpu_peak_bytes": 52993245184,
+            "input_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+            "media_projection_s": 1.674817801,
+            "loaded_text_s": 1.25917984,
+            "matching_output_ids": 27,
+            "exact_first_pass_words": null
+          },
+          "fork": {
+            "arm": "fork",
+            "engine": "fork",
+            "rep": 2,
+            "case": "reverse",
+            "fresh_s": 10.762450817,
+            "first_commit_s": 9.728173285,
+            "output_tokens": 27,
+            "passes": 3,
+            "answer": "<|channel>thought\n<channel|>The four colors in order are:\n\n1. Blue\n2. Green\n3. Yellow\n4. Red",
+            "peak_rss_bytes": 4877180928,
+            "sampled_gpu_peak_bytes": 53876539392,
+            "input_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+            "media_plus_generation_s": 1.99132
+          }
+        },
+        {
+          "compact": {
+            "arm": "compact",
+            "engine": "native",
+            "rep": 3,
+            "case": "reverse",
+            "fresh_s": 10.530419401,
+            "first_commit_s": 9.711706739,
+            "output_tokens": 27,
+            "passes": 3,
+            "answer": "The four colors in order are:\n\n1. Blue\n2. Green\n3. Yellow\n4. Red",
+            "peak_rss_bytes": 2065620992,
+            "sampled_gpu_peak_bytes": 52993245184,
+            "input_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+            "media_projection_s": 1.707654088,
+            "loaded_text_s": 1.260632311,
+            "matching_output_ids": 27,
+            "exact_first_pass_words": null
+          },
+          "fork": {
+            "arm": "fork",
+            "engine": "fork",
+            "rep": 3,
+            "case": "reverse",
+            "fresh_s": 11.218938767,
+            "first_commit_s": 10.154523065,
+            "output_tokens": 27,
+            "passes": 3,
+            "answer": "<|channel>thought\n<channel|>The four colors in order are:\n\n1. Blue\n2. Green\n3. Yellow\n4. Red",
+            "peak_rss_bytes": 4876394496,
+            "sampled_gpu_peak_bytes": 53876539392,
+            "input_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+            "media_plus_generation_s": 1.962611
+          }
+        },
+        {
+          "compact": {
+            "arm": "compact",
+            "engine": "native",
+            "rep": 4,
+            "case": "reverse",
+            "fresh_s": 10.170548946,
+            "first_commit_s": 9.350544042,
+            "output_tokens": 27,
+            "passes": 3,
+            "answer": "The four colors in order are:\n\n1. Blue\n2. Green\n3. Yellow\n4. Red",
+            "peak_rss_bytes": 2065571840,
+            "sampled_gpu_peak_bytes": 52993245184,
+            "input_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+            "media_projection_s": 1.679877223,
+            "loaded_text_s": 1.249400461,
+            "matching_output_ids": 27,
+            "exact_first_pass_words": null
+          },
+          "fork": {
+            "arm": "fork",
+            "engine": "fork",
+            "rep": 4,
+            "case": "reverse",
+            "fresh_s": 10.536491635,
+            "first_commit_s": 9.524029252,
+            "output_tokens": 27,
+            "passes": 3,
+            "answer": "<|channel>thought\n<channel|>The four colors in order are:\n\n1. Blue\n2. Green\n3. Yellow\n4. Red",
+            "peak_rss_bytes": 4876148736,
+            "sampled_gpu_peak_bytes": 53876539392,
+            "input_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+            "media_plus_generation_s": 1.963806
+          }
+        }
+      ]
+    },
+    "medians": {
+      "invoice": {
+        "compact": {
+          "fresh_s": 10.262490683,
+          "first_commit_s": 9.440821895,
+          "media_plus_generation_s": 2.93310089
+        },
+        "fork": {
+          "fresh_s": 10.002557908,
+          "first_commit_s": 9.056990297,
+          "media_plus_generation_s": 1.647702
+        }
+      },
+      "forward": {
+        "compact": {
+          "fresh_s": 10.323643731,
+          "first_commit_s": 9.510867331,
+          "media_plus_generation_s": 2.9429859040000004
+        },
+        "fork": {
+          "fresh_s": 10.635186838,
+          "first_commit_s": 9.650133058,
+          "media_plus_generation_s": 2.003653
+        }
+      },
+      "reverse": {
+        "compact": {
+          "fresh_s": 10.329237112,
+          "first_commit_s": 9.492025336,
+          "media_plus_generation_s": 2.9339976410000004
+        },
+        "fork": {
+          "fresh_s": 10.762450817,
+          "first_commit_s": 9.728173285,
+          "media_plus_generation_s": 1.963806
+        }
+      }
+    },
+    "method": "Five alternating fresh runs per engine and per file, on the same CUDA package as the pilot. Native enabled compact scores explicitly. Native media plus generation sums projection and the loaded text request. The fork reports those phases together and begins with prepared prompt IDs."
+  }
+}

@@ -283,5 +283,57 @@
         ]
       }
     ]
+  },
+  "layer_range_mapping_pilot": {
+    "method": "One serial 3750/16 pair with the pinned Nix Zig Wolfspider package, forwarded uploads on both resident workers and unchanged memory limits. The range arm enabled ANTFLY_INFERENCE_METAL_STAGE_WEIGHT_RANGE. Both matched all frozen output IDs. The extra prefill time and lower residency allocation are reported separately.",
+    "compiler": "0.17.0",
+    "runs": [
+      {
+        "arm": "model",
+        "binary_sha256": "d0fb9fcb9573072c57992a5e934f43e39c36fa388b650f4695b5b3142dbf4681",
+        "matching_outputs": 16,
+        "output_ids_sha256_le_i32": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+        "prefill_s": 21.007218792000003,
+        "decode_s": 2.789017250000029,
+        "fresh_s": 38.009791000000064,
+        "resident_workers": [
+          {
+            "stage_mapped_bytes": null,
+            "residency_allocations": 8,
+            "residency_allocation_bytes": 14468988928,
+            "peak_rss_bytes": 4188471296
+          },
+          {
+            "stage_mapped_bytes": null,
+            "residency_allocations": 8,
+            "residency_allocation_bytes": 14468988928,
+            "peak_rss_bytes": 4128063488
+          }
+        ]
+      },
+      {
+        "arm": "range",
+        "binary_sha256": "d0fb9fcb9573072c57992a5e934f43e39c36fa388b650f4695b5b3142dbf4681",
+        "matching_outputs": 16,
+        "output_ids_sha256_le_i32": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+        "prefill_s": 24.400911000000065,
+        "decode_s": 3.1739952919999723,
+        "fresh_s": 35.4217769170001,
+        "resident_workers": [
+          {
+            "stage_mapped_bytes": 6419464192,
+            "residency_allocations": 1,
+            "residency_allocation_bytes": 6419464192,
+            "peak_rss_bytes": 4185866240
+          },
+          {
+            "stage_mapped_bytes": 6886817792,
+            "residency_allocations": 1,
+            "residency_allocation_bytes": 6886817792,
+            "peak_rss_bytes": 4125589504
+          }
+        ]
+      }
+    ]
   }
 }

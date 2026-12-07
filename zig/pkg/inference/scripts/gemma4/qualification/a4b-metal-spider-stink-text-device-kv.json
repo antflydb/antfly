@@ -359,5 +359,56 @@
         "decode_s": 1.296070083
       }
     ]
+  },
+  "automatic_nix_packaged_upload": {
+    "method": "The Wolfspider Nix Zig package ran the resident text suffix on Stinkbug with the ordinary upload selection and no upload environment switch. The Spiderbeetle prefix streamed and coordinated the request. The earlier competing pilot failed MTL admission in the command buffer. These two serialized runs reproduced all frozen output IDs.",
+    "compiler": "0.17.0",
+    "suffix_binary_sha256": "2d128b1865e9c493c6ee837f77d1d94e7e5682a40e066c99c00ac269d5a46e9b",
+    "runs": [
+      {
+        "cap": 16,
+        "matched_frozen_outputs": 16,
+        "output_ids_sha256_le_i32": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+        "prefill_s": 17.165832291999997,
+        "decode_s": 1.0289843750000003,
+        "delegated_request_s": 29.62182929200003,
+        "decode_workers": [
+          {
+            "frames": 15,
+            "input_wait_ns": 7889877000,
+            "compute_readback_ns": 261333000,
+            "write_ns": 364000
+          },
+          {
+            "frames": 15,
+            "input_wait_ns": 458874000,
+            "compute_readback_ns": 577245000,
+            "write_ns": 73000
+          }
+        ]
+      },
+      {
+        "cap": 512,
+        "matched_frozen_outputs": 512,
+        "output_ids_sha256_le_i32": "724a55b067711fca73cec9c6c1bf0c16aac475d80fc72364efe80364a6e142b9",
+        "prefill_s": 17.484190499999997,
+        "decode_s": 37.06989825,
+        "delegated_request_s": 61.95595950000006,
+        "decode_workers": [
+          {
+            "frames": 511,
+            "input_wait_ns": 36636809000,
+            "compute_readback_ns": 7478172000,
+            "write_ns": 11663000
+          },
+          {
+            "frames": 511,
+            "input_wait_ns": 16175515000,
+            "compute_readback_ns": 20932511000,
+            "write_ns": 3806000
+          }
+        ]
+      }
+    ]
   }
 }
