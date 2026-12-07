@@ -25,6 +25,7 @@ import ssl
 import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -301,3 +302,32 @@ def test_kms_directory_primaries_bind_owners_and_recover_into_fresh_keys(require
     assert calls[reopened:] == [("TrentService.Decrypt", RECOVERY)] * 2
     assert len(bindings[RECOVERY]) == 2
     assert list(stage.iterdir()) == []
+
+
+def test_packaged_directory_rewrap_uses_three_kms_requests(require_native, tmp_path, kms):
+    binary = os.environ.get("ANTFLY_BINARY")
+    if binary is None:
+        local = Path(__file__).resolve().parents[4] / "zig/zig-out/bin/antfly"
+        if not local.is_file():
+            pytest.skip("set ANTFLY_BINARY to run packaged directory rotation")
+        binary = str(local)
+    ring, calls, denied, _, _, _ = kms
+    writer, recovery = ring("writer", WRITER), ring("recovery", RECOVERY)
+    root = tmp_path / "primary"
+    options = dict(storage=af.Storage.DIRECTORY, directory_owner="rotation-fixture")
+    with af.open(root, directory_keyring=writer, **options) as db:
+        db.batch_json({"inserts": {"patient": {"version": 1}}})
+    calls.clear()
+    subprocess.run(
+        [binary, "storage", "rewrap-directory-primary", root, options["directory_owner"], writer, recovery],
+        check=True,
+        timeout=120,
+    )
+    assert calls == [
+        ("TrentService.Decrypt", WRITER),
+        ("TrentService.Encrypt", RECOVERY),
+        ("TrentService.Decrypt", RECOVERY),
+    ]
+    denied.add(WRITER)
+    with af.open(root, directory_keyring=recovery, **options) as db:
+        assert db.lookup("patient")["version"] == 1

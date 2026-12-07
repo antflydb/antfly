@@ -389,6 +389,41 @@ applied Raft index before publishing the new root. The Raft log and apply
 projection also need protection before a distributed table can promise
 confidentiality across durable copies.
 
+Six alternating trials per mode used the Python SDK and a macOS ARM64 debug
+library while other builds were running. Each fresh directory received 512
+documents in 32-row batches. Each value contained 512 seeded random bytes
+encoded as hex. The read-only phase verified the same 128 sampled keys after
+closing the writer. Reopen used the warm filesystem cache. Disk bytes count
+the files under the database after writer close.
+
+| Directory primary | Create | Write and close | Reopen | 128 point reads | Disk bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Plain | 5.13 ms | 132.34 ms | 4.42 ms | 11.98 ms | 687,922 |
+| Managed | 5.67 ms | 157.89 ms | 11.15 ms | 94.86 ms | 691,443 |
+
+These are medians. The point-read ranges were 11.62–14.96 ms and
+94.34–99.87 ms. Key resolution finishes at mount. Qualify point-read
+latency separately in a release build and at larger working-set sizes before
+using these figures for capacity planning. Run the same workload from the
+repository root with Python 3.11 or newer. Set `ANTFLY_LIBRARY` to the built
+library for the platform. [Benchmark](../scripts/bench/directory_primary_encryption.py)
+
+```sh
+PYTHONPATH=py/packages/embedded/src python3 scripts/bench/directory_primary_encryption.py \
+  --rows 512 --lookups 128 --trials 6
+```
+
+Add `--binary zig/zig-out/bin/antfly` to time a stopped rotation, compare
+SHA-256 digests of every database file and verify the sampled values using
+only the recovery keyring. An additional macOS ARM64 run timed five root
+rotations each on 32-row and 2,048-row stores with a named table. Median
+times including process startup were 147 ms and 155 ms. Each store had 59
+files. After rotating the root and named table, only their two
+`directory.key` files had changed. Both stores rejected the retired key
+and reopened with the recovery key. The signed local KMS fixture observed
+one decrypt under the old wrapping key, one encrypt under the new key and
+one decrypt to verify the new envelope.
+
 ### Directory WAL protection
 
 A directory LSM owner can pass a `WalProtection` to its open options. The
