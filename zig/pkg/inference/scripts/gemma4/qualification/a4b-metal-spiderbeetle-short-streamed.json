@@ -54,5 +54,14 @@
     "exit_code": 86,
     "budgets_mib": [6144, 4096],
     "failure": "The Metal compiler rejected mixed SIMD input attribute types in both routed expert entry points before generation. The succeeding package includes the existing matching-type fix at 00f415f199f."
+  },
+  "eager_mapped_layer_zero": {
+    "scope": "Two warm-file pairs in opposite launch orders with 4096 MiB each for streamed expert weights and KV. All four runs matched all 29 frozen prompt IDs and all 16 frozen output IDs. Setting TERMITE_METAL_ENABLE_A4B_LAYER0_DEVICE_MAPPED_MOE=1 selected 15 mapped layer-zero dispatches in each eager candidate. A separate 870/32 compiled whole-model pilot reported zero mapped dispatches with the same switch.",
+    "runs": [
+      {"pair": 0, "arm": "control", "mapped_layer_zero_calls": 0, "prefill_ms": 4206, "decode_ms": 2772, "fresh_s": 7.733692},
+      {"pair": 0, "arm": "mapped", "mapped_layer_zero_calls": 15, "prefill_ms": 1333, "decode_ms": 2718, "fresh_s": 4.607795},
+      {"pair": 1, "arm": "mapped", "mapped_layer_zero_calls": 15, "prefill_ms": 2824, "decode_ms": 2436, "fresh_s": 6.094682},
+      {"pair": 1, "arm": "control", "mapped_layer_zero_calls": 0, "prefill_ms": 2240, "decode_ms": 2450, "fresh_s": 5.067720}
+    ]
   }
 }
