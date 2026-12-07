@@ -175,5 +175,19 @@
         "decode_output_wire_bytes": 1524
       }
     ]
+  },
+  "sustained_pinned_fixed_history": {
+    "process_s": 184.70295770899997,
+    "setup_and_process_s": 187.8092775,
+    "prefill_s": 18.64564,
+    "decode_s": 56.71636,
+    "decode_steps": 511,
+    "model_load_s": 18.66103,
+    "stdout_sha256": "52ac0600ca3560b7e2ac03e3f7adbc39266efc06b9673d8e210a7a639ddf855f",
+    "scope": "One pinned RPC replay of the Antfly continuation on the same 1:29 layer and head placement. All 31 device assignments, 3750 prompt IDs and 512 replayed output IDs matched. The pinned process clock excludes RPC startup and file warming. Startup and coordinator placement differ from the Antfly request.",
+    "executable_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+    "matching_prompt_ids": 3750,
+    "replayed_output_ids": 512,
+    "output_ids_sha256_le_i32": "724a55b067711fca73cec9c6c1bf0c16aac475d80fc72364efe80364a6e142b9"
   }
 }
