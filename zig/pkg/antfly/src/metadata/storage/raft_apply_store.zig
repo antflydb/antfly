@@ -24795,7 +24795,7 @@ pub const RaftApplyStore = struct {
         try request.validate();
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
-        _ = try self.requireTopologyActivationTxn(&txn, group, topology_protocol.managed_table_birth_version);
+        const activation = try self.requireTopologyActivationTxn(&txn, group, topology_protocol.managed_table_birth_version);
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const a = arena.allocator();
@@ -24803,22 +24803,24 @@ pub const RaftApplyStore = struct {
         const incarnation = (try stagingGet(&txn, try metadataIncarnationKeyForGroup(&buf, group))) orelse return error.CatalogGenerationChanged;
         const cluster = (try decodeMetadataIncarnationRecord(incarnation)).incarnation;
         const meta = try system_catalog_storage.readMeta(a, &txn, group);
-        const location = try managedTableCatalogLocation(a, &txn, group, request.namespace_id);
+        const view: system_catalog_storage.View = .{ .alloc = a, .txn = &txn, .group_id = group, .meta = meta };
+        const location = try managedTableCatalogLocation(view, request.namespace_id);
         const key: relation_names.Key = .{ .namespace_id = request.namespace_id, .name = request.logical_name };
         var registry = try RelationRegistry(docstore.DocStore.Txn).init(a, &txn, group);
         var revision = meta.revision;
         var oid: u64 = undefined;
         var previous: ?[]const u8 = null;
+        var placement: ?managed_birth.Placement = null;
         if (try registry.getEntry(key)) |entry| {
             if (entry.active != null) return error.CatalogAlreadyExists;
             if (entry.pending) |owner| {
                 const plan_key = try managed_birth.keyForTable(&buf, group, owner.table_id);
                 const saved = (try stagingGet(&txn, plan_key)) orelse return error.CatalogAlreadyExists;
-                var checked = try managed_birth.checked(a, saved);
-                defer checked.deinit();
-                if (!(try checked.value.owner(a)).eql(owner)) return error.CatalogGenerationChanged;
-                oid = checked.value.catalog_id;
-                revision = checked.value.previous_revision;
+                const checked = try managed_birth.decode(a, saved);
+                if (!(try checked.owner(a)).eql(owner)) return error.CatalogGenerationChanged;
+                oid = checked.catalog_id;
+                revision = checked.previous_revision;
+                placement = checked.placement;
                 previous = saved;
             }
         }
@@ -24826,27 +24828,62 @@ pub const RaftApplyStore = struct {
             const reader: CatalogReader = .{ .store = self, .view = .{ .alloc = a, .txn = &txn, .group_id = group, .meta = meta } };
             oid = try system_catalog.nextRelationOid(reader, meta.next_id);
         }
-        const candidate = try managed_birth.Pending.prepare(a, request, group, cluster, location.database, location.namespace, oid, revision);
+        var candidate = try managed_birth.Pending.prepare(a, request, group, cluster, location.database, location.namespace.name, oid, revision);
+        if (previous == null and activation.version >= topology_protocol.managed_table_placement_version) {
+            placement = try self.managedTablePlacementTxn(view, location.namespace, candidate.definition.policy.table_id);
+        }
+        candidate.placement = placement;
+        if (previous == null and placement != null) try managedTableRangePlanAvailable(view, candidate);
         const encoded = try std.json.Stringify.valueAlloc(alloc, candidate, .{});
         errdefer alloc.free(encoded);
         if (previous) |saved| if (!std.mem.eql(u8, saved, encoded)) return error.CatalogAlreadyExists;
         return encoded;
     }
 
-    fn managedTableCatalogLocation(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, namespace_id: u64) !struct { database: []const u8, namespace: []const u8 } {
-        const nsp = if (namespace_id == system_catalog.default_namespace_id)
-            system_catalog.default_namespace
-        else namespace: {
-            const owned = (try system_catalog_storage.getById(a, txn, group, .namespace, namespace_id)) orelse return error.CatalogGenerationChanged;
-            break :namespace owned.value;
+    fn managedTableCatalogLocation(view: system_catalog_storage.View, namespace_id: u64) !struct { database: []const u8, namespace: system_catalog.Resource } {
+        const namespace = (try view.byId(.namespace, namespace_id)) orelse return error.CatalogGenerationChanged;
+        if (namespace.sql_temporary_owner != null) return error.InvalidSqlTemporaryNamespace;
+        const database = (try view.byId(.database, namespace.parent_id)) orelse return error.CatalogGenerationChanged;
+        return .{ .database = database.name, .namespace = namespace };
+    }
+
+    fn managedTablePlacementTxn(self: *RaftApplyStore, view: system_catalog_storage.View, namespace: system_catalog.Resource, table: u64) !managed_birth.Placement {
+        const fence = try self.loadTableTransitionFenceTxn(view.txn, view.group_id, table);
+        if (fence.active() or fence.range_membership.count != 0 or
+            (try self.indexedTableRangeIdsTxn(view.alloc, view.txn, view.group_id, table)).len != 0)
+            return error.CatalogGenerationChanged;
+        const space = try view.effectiveTablespace(namespace, 0);
+        const policy: system_catalog.PlacementPolicy = if (space) |resource| resource.placement_policy else .{};
+        try policy.validate();
+        return .{
+            .role = policy.placement_role orelse "data",
+            .replicas = policy.desired_replica_count orelse 3,
+            .ranges = policy.min_ranges orelse 1,
+            .transition_generation = fence.generation,
         };
-        const database = if (nsp.parent_id == system_catalog.default_database_id)
-            system_catalog.default_database.name
-        else database: {
-            const owned = (try system_catalog_storage.getById(a, txn, group, .database, nsp.parent_id)) orelse return error.CatalogGenerationChanged;
-            break :database owned.value.name;
-        };
-        return .{ .database = database, .namespace = nsp.name };
+    }
+
+    fn managedTableRangePlanAvailable(view: system_catalog_storage.View, pending: managed_birth.Pending) !void {
+        const table = try pending.placementTable();
+        var groups: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer groups.deinit(view.alloc);
+        try groups.ensureTotalCapacity(view.alloc, table.min_ranges);
+        for (0..table.min_ranges) |shard| {
+            const group = try @import("../../api/tables.zig").deriveInitialRangeGroupIdForGeneration(
+                table.name,
+                @intCast(shard),
+                table.min_ranges,
+                pending.placement.?.transition_generation,
+            );
+            try group_ids.requireDataGroupId(group);
+            const entry = groups.getOrPutAssumeCapacity(group);
+            if (entry.found_existing) return error.CatalogGenerationChanged;
+            var key: [256]u8 = undefined;
+            if (try stagingGet(view.txn, try rangeKeyForGroup(&key, view.group_id, group)) != null or
+                try stagingGet(view.txn, try fk_generation_publication.initialGroupKey(&key, view.group_id, group)) != null or
+                try stagingGet(view.txn, try restore_staging.identityKey(&key, view.group_id, .group, group)) != null)
+                return error.CatalogGenerationChanged;
+        }
     }
 
     pub fn managedTableReservationControl(self: *RaftApplyStore, group: u64, bytes: []const u8, observe: bool) !void {
@@ -24862,7 +24899,7 @@ pub const RaftApplyStore = struct {
     }
 
     fn reserveManagedTableTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, bytes: []const u8) !void {
-        _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.managed_table_birth_version);
+        const activation = try self.requireTopologyActivationTxn(txn, group, topology_protocol.managed_table_birth_version);
         var parsed = try managed_birth.checked(self.alloc, bytes);
         defer parsed.deinit();
         const a = parsed.arena.allocator();
@@ -24883,10 +24920,16 @@ pub const RaftApplyStore = struct {
         const reader: CatalogReader = .{ .store = self, .view = .{ .alloc = a, .txn = txn, .group_id = group, .meta = meta } };
         const oid = try system_catalog.nextRelationOid(reader, meta.next_id);
         if (pending.catalog_id != oid or pending.previous_revision != meta.revision) return error.CatalogGenerationChanged;
-        const location = try managedTableCatalogLocation(a, txn, group, pending.namespace_id);
-        if (!std.mem.eql(u8, location.namespace, pending.definition.policy.proof_binding.?.namespace) or
+        const location = try managedTableCatalogLocation(reader.view, pending.namespace_id);
+        if (!std.mem.eql(u8, location.namespace.name, pending.definition.policy.proof_binding.?.namespace) or
             !std.mem.eql(u8, location.database, pending.definition.policy.database)) return error.CatalogGenerationChanged;
         const policy = pending.definition.policy;
+        if (activation.version >= topology_protocol.managed_table_placement_version) {
+            const planned = pending.placement orelse return error.CatalogGenerationChanged;
+            if (!planned.eql(try self.managedTablePlacementTxn(reader.view, location.namespace, policy.table_id)))
+                return error.CatalogGenerationChanged;
+            try managedTableRangePlanAvailable(reader.view, pending);
+        } else if (pending.placement != null) return error.TableTopologyProtocolUpgradeRequired;
         if ((try self.getTableTxn(a, txn, group, policy.table_id)) != null or
             (try system_catalog_storage.getBindingForStorage(a, txn, group, policy.proof_binding.?.physical_name)) != null or
             (try system_catalog_storage.findIdentity(a, txn, group, .table, pending.namespace_id, policy.table)) != null or
@@ -62781,7 +62824,10 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
             const pending = stored.value;
             if (pending.group != group_id or !std.mem.eql(u8, &pending.cluster, &cluster.incarnation) or
                 !std.mem.eql(u8, row.key, try pending.key(&buf))) return error.InvalidMetadataSnapshot;
-            required_version = @max(required_version, topology_protocol.managed_table_birth_version);
+            required_version = @max(required_version, if (pending.placement != null)
+                topology_protocol.managed_table_placement_version
+            else
+                topology_protocol.managed_table_birth_version);
         }
         if (std.mem.startsWith(u8, row.key, capture_prefix))
             required_version = @max(required_version, topology_protocol.sql_publication_capture_version);
@@ -88165,7 +88211,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = cluster });
     _ = try adoptLiveRelationWriterForTest(&store, a, group);
     const activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{
-        .version = topology_protocol.managed_table_birth_version,
+        .version = topology_protocol.managed_table_placement_version,
         .incarnation = cluster,
         .member_count = 1,
         .membership_fingerprint = @splat(7),
@@ -88185,6 +88231,35 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     const pending = try managed_birth.checked(a, bytes);
     defer pending.deinit();
     const claim = try pending.value.claim(scratch);
+    const placement = pending.value.placement.?;
+    try std.testing.expect(placement.eql(.{ .transition_generation = 0 }));
+    const provisional = try pending.value.placementTable();
+    try std.testing.expectEqual(pending.value.primary_policy, provisional.storage.primary_key_policy_id.?.bytes);
+    const data_group = try @import("../../api/tables.zig").deriveInitialRangeGroupIdForGeneration(provisional.name, 0, placement.ranges, placement.transition_generation);
+    {
+        // The same deterministic group cannot collide with an initial
+        // publication that already claimed it before this pending table.
+        var writer = try store.store.beginWriteTxn();
+        errdefer writer.abort();
+        var key: [192]u8 = undefined;
+        try writer.put(try fk_generation_publication.initialGroupKey(&key, group, data_group), "reserved");
+        try writer.commit();
+        try std.testing.expectError(error.CatalogGenerationChanged, store.prepareManagedTableReservation(scratch, group, request));
+        try std.testing.expectError(error.CatalogGenerationChanged, store.managedTableReservationControl(group, bytes, false));
+    }
+    {
+        var writer = try store.store.beginWriteTxn();
+        errdefer writer.abort();
+        var key: [192]u8 = undefined;
+        try writer.delete(try fk_generation_publication.initialGroupKey(&key, group, data_group));
+        try writer.commit();
+    }
+    var forged = pending.value;
+    forged.placement.?.replicas += 2;
+    const forged_bytes = try std.json.Stringify.valueAlloc(scratch, forged, .{});
+    try std.testing.expectError(error.CatalogGenerationChanged, store.managedTableReservationControl(group, forged_bytes, false));
+    try store.applyStandaloneCommand(group, .{ .reserve_managed_table = forged_bytes });
+    try std.testing.expectEqualStrings(bytes, try store.prepareManagedTableReservation(scratch, group, request));
     const command: TransitionCommand = .{ .reserve_managed_table = bytes };
     try store.managedTableReservationControl(group, bytes, false);
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, store.managedTableReservationControl(group, bytes, true));

@@ -628,8 +628,12 @@ counter. An exact retry keeps the original ID. The live namespace registry
 records the managed name as pending, so ordinary DDL cannot claim it while
 provisioning is in progress. Reconciliation derives that claim from the
 durable request. Snapshot readers check the retained claim and cluster
-incarnation. Public server creation still needs
-replica placement reconciliation, grant-aware routing and atomic publication. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
+incarnation. Protocol 268 also retains the effective tablespace role, shard
+and replica counts, and the range generation. Raft rechecks this plan against
+the catalog and rejects collisions with existing ranges, staged restores,
+and initial foreign-key creates. The range layout is derived from the
+retained policy. Replica assignment, grant-aware routing and atomic
+publication remain open for public server creation. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
 
 Named enrollment inside a single Lite file and migration of ordinary tables into
 managed tables remain open. To support managed tables through pgwire, the server

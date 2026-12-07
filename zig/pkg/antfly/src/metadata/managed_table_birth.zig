@@ -21,6 +21,7 @@ const definitions = local.storage_lite_protected_documents.definition;
 const catalog = local.system_catalog_domain;
 const names = local.system_catalog_relation_names;
 const incarnation = local.metadata_incarnation;
+const topology = local.common_topology_records;
 const A = std.mem.Allocator;
 
 pub const max_command_bytes = 256 * 1024;
@@ -42,6 +43,29 @@ pub const Request = struct {
     }
 };
 
+/// Inputs to the ordinary deterministic range layout. Keep one compact
+/// policy in the reservation so retries need neither a scheduler read nor a
+/// duplicate copy of every range and row-key boundary.
+pub const Placement = struct {
+    role: []const u8 = "data",
+    replicas: u16 = 3,
+    ranges: u32 = 1,
+    transition_generation: u64,
+
+    pub fn validate(self: Placement) !void {
+        try (catalog.PlacementPolicy{
+            .placement_role = self.role,
+            .desired_replica_count = self.replicas,
+            .min_ranges = self.ranges,
+        }).validate();
+    }
+
+    pub fn eql(self: Placement, other: Placement) bool {
+        return self.replicas == other.replicas and self.ranges == other.ranges and
+            self.transition_generation == other.transition_generation and std.mem.eql(u8, self.role, other.role);
+    }
+};
+
 pub const Pending = struct {
     group: u64,
     cluster: incarnation.MetadataClusterIncarnation,
@@ -50,6 +74,34 @@ pub const Pending = struct {
     previous_revision: u64,
     primary_policy: [16]u8,
     definition: definitions.Definition,
+    placement: ?Placement = null,
+
+    /// Preserve protocol 267 records and the exact signed retry bytes.
+    pub fn jsonStringify(self: Pending, stream: anytype) @TypeOf(stream.*).Error!void {
+        try stream.beginObject();
+        inline for (@typeInfo(Pending).@"struct".field_names) |name| {
+            if (!std.mem.eql(u8, name, "placement") or self.placement != null) {
+                try stream.objectField(name);
+                try stream.write(@field(self, name));
+            }
+        }
+        try stream.endObject();
+    }
+
+    /// The provisional routing descriptor is used to derive the same initial
+    /// ranges as ordinary local DDL. It stays outside public table storage.
+    pub fn placementTable(self: Pending) !topology.TableRecord {
+        const placement = self.placement orelse return error.TableTopologyProtocolUpgradeRequired;
+        const binding = self.definition.policy.proof_binding orelse return error.InvalidProtectedFieldPolicy;
+        return .{
+            .table_id = self.definition.policy.table_id,
+            .name = binding.physical_name,
+            .placement_role = placement.role,
+            .desired_replica_count = placement.replicas,
+            .min_ranges = placement.ranges,
+            .storage = .{ .primary_key_policy_id = .{ .bytes = self.primary_policy } },
+        };
+    }
 
     /// Both the planner and Raft apply use these canonical storage names and
     /// typed grants. All allocated slices belong to the caller's arena.
@@ -82,6 +134,7 @@ pub const Pending = struct {
         if (!std.mem.eql(u8, physical, binding.physical_name) or policy.table_id != (if (derived == 0) @as(u64, 1) else derived))
             return error.InvalidProtectedFieldPolicy;
         _ = try self.definition.validate(a);
+        if (self.placement) |placement| try placement.validate();
     }
 
     /// Each physical enrollment must use the exact policy and primary
