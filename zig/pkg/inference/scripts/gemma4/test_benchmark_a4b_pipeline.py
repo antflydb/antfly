@@ -42,6 +42,53 @@ class PipelineTest(unittest.TestCase):
             expected = [hashlib.sha256(data).hexdigest() for data in contents]
             self.assertEqual(digests, expected)
 
+    def test_overlapped_startup_reaps_verified_worker_on_suffix_mismatch(self):
+        async def run(directory):
+            args = SimpleNamespace(
+                worker=[
+                    ("local", "worker", "first", "15"),
+                    ("local", "worker", "last", "30"),
+                ],
+                out_dir=directory,
+                image=["invoice", "different"],
+                sha256="model",
+                overlap_verified_startup=True,
+                prompt="invoice",
+                tokens=1,
+                budget_mb=14500,
+                prefill_chunk_size=None,
+            )
+            started = asyncio.Event()
+            children = []
+            spawn = asyncio.create_subprocess_exec
+
+            async def launch(*cmd, **kwargs):
+                proc = await spawn("/bin/cat", **kwargs)
+                children.append(proc)
+                started.set()
+                return proc
+
+            async def verify(host, paths, known_hosts):
+                if paths[0] == "last":
+                    await started.wait()
+                return ["model", paths[1]]
+
+            with (
+                patch("a4b_pipeline.file_digests", side_effect=verify),
+                patch(
+                    "a4b_pipeline.asyncio.create_subprocess_exec", side_effect=launch
+                ),
+                self.assertRaisesRegex(ValueError, "media bytes differ"),
+            ):
+                await asyncio.wait_for(benchmark(args), timeout=5)
+            self.assertEqual(len(children), 1)
+            self.assertIsNotNone(children[0].returncode)
+            self.assertEqual(await children[0].stdout.read(), b"")
+            self.assertFalse((directory / "stage-1.log").exists())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(run(Path(tmp)))
+
     def test_public_generation_applies_profile_to_the_correct_workers(self):
         import a4b_pipeline as pipeline
 
@@ -256,7 +303,12 @@ w.flush()
                 (
                     "shared-video",
                     9,
-                    ["--video", str(model), "--share-media-prompt"],
+                    [
+                        "--video",
+                        str(model),
+                        "--share-media-prompt",
+                        "--overlap-verified-startup",
+                    ],
                     [0, 1, 2],
                     "stop",
                     "猫",
@@ -337,6 +389,10 @@ w.flush()
                             for frame in worker:
                                 self.assertGreater(frame["round_trip_ns"], 0)
                                 self.assertEqual(frame["compute_readback_ns"], 3)
+                    self.assertEqual(
+                        result["overlap_verified_startup"],
+                        "--overlap-verified-startup" in extra,
+                    )
                     self.assertEqual(len(result["shard_verify_seconds"]), 3)
                     for elapsed in result["shard_verify_seconds"]:
                         self.assertGreater(elapsed, 0)

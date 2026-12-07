@@ -358,6 +358,7 @@ async def benchmark(args):
     known_hosts = getattr(args, "worker_known_hosts", None)
     text_mode = getattr(args, "generate_text", False)
     workers = []
+    checks = []
     logs = []
     started = time.monotonic()
     try:
@@ -374,26 +375,31 @@ async def benchmark(args):
         # The requests overlap, so the longest interval locates a slow worker.
         verify_by_stage = [0.0] * len(paths)
 
+        verified_at = [0.0] * len(paths)
+        overlap_startup = getattr(args, "overlap_verified_startup", False)
+
         async def verify_stage(index, worker, files):
             before = time.monotonic()
             result = await file_digests(worker[0], files, known_hosts)
             verify_by_stage[index] = time.monotonic() - before
+            if result[0] != args.sha256:
+                raise ValueError("checkpoint verification failed")
+            if index and media and result[1] != (await checks[0])[1]:
+                raise ValueError("media bytes differ across workers")
+            verified_at[index] = time.monotonic()
             return result
 
-        digests = await asyncio.gather(
-            *(
-                verify_stage(idx, worker, files)
-                for idx, (worker, files) in enumerate(zip(args.worker, paths))
-            )
-        )
-        if any(result[0] != args.sha256 for result in digests):
-            raise ValueError("checkpoint verification failed")
-        media_digest = digests[0][1] if media else None
-        if media and any(result[1] != media_digest for result in digests):
-            raise ValueError("media bytes differ across workers")
-        verified = time.monotonic()
+        for index, (worker, files) in enumerate(zip(args.worker, paths)):
+            checks.append(asyncio.create_task(verify_stage(index, worker, files)))
+        if not overlap_startup:
+            await asyncio.gather(*checks)
+        first = await checks[0]
+        media_digest = first[1] if media else None
         begin = 0
         for idx, (host, binary, model, end) in enumerate(args.worker):
+            # Launch each verified stage while later workers finish hashing. All
+            # stage contracts must still match before any worker receives RUN.
+            await checks[idx]
             # Resident preparation can pin the entire expert pool on Metal.
             # Clear both switches on a streamed worker, including inherited ones.
             resident_flags = [
@@ -475,6 +481,7 @@ async def benchmark(args):
             )
             workers.append(proc)
             begin = int(end)
+        verified = max(verified_at)
         if share_media_prompt:
             prefix_header = await workers[0].stdout.readexactly(64)
             if prefix_header[:4] != b"AFS1":
@@ -638,6 +645,7 @@ async def benchmark(args):
             "coalesce_decode": getattr(args, "coalesce_decode", False),
             "compress_prefill": compress_prefill,
             "token_ids": generated,
+            "overlap_verified_startup": overlap_startup,
             "verify_seconds": verified - started,
             "startup_seconds": ready - verified,
             "prefill_seconds": first_token - ready,
@@ -649,6 +657,9 @@ async def benchmark(args):
             else 0.0,
         }
     finally:
+        for check in checks:
+            check.cancel()
+        await asyncio.gather(*checks, return_exceptions=True)
         for proc in workers:
             if proc.returncode is None:
                 proc.stdin.close()
@@ -726,6 +737,11 @@ def delegate(args):
 
 
 def add_media_stage_options(parser):
+    parser.add_argument(
+        "--overlap-verified-startup",
+        action="store_true",
+        help="Start each verified worker while later stages finish hashing their files",
+    )
     parser.add_argument(
         "--reuse-decode-readback",
         action="store_true",
@@ -1070,6 +1086,7 @@ def public_generate(argv):
         "ignore_eos",
         "disable_thinking",
         "trace_shard_boundaries",
+        "overlap_verified_startup",
         "reuse_decode_readback",
         "compress_prefill",
         "coalesce_decode",
