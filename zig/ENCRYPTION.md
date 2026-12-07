@@ -600,8 +600,11 @@ The v2 live upload authenticates both enrolled store roots and challenges the
 recipient to decrypt a nonce with the group’s transfer key. The signed grant
 binds the encrypted manifest generation, the stable voter set and current
 leader term. The receiver rechecks the grant at upload start and commit.
-A macOS ARM64 loopback test used the real Raft HTTP listener with a test
-enrollment source and two file-backed Raft apply stores. An older peer, an
+A macOS ARM64 loopback test used the real Raft HTTP listener, the linked
+metadata owner and two file-backed Raft apply stores. Registering a physical
+store root alone failed. Both roots signed enrollment requests that went
+through metadata preflight and apply. The reopened metadata store supplied
+the enrollment checks for the transfer. An older peer, an
 incorrect transfer key, a replaced root, revocation before commit and unsigned
 or forged requests all failed before installation. The matching receiver
 installed the encrypted projection once. A cold reopen recovered the committed
@@ -617,7 +620,7 @@ into the bounded artifact store with a 64 KiB buffer. The reader verifies the
 ciphertext digest and rechecks enrollment before installation. A two-listener
 macOS ARM64 test rejected a wrong key and a revocation before install, retried
 the retained artifact and cold-opened the recovered row under the follower key.
-The test supplied enrollment and the WAL handle. A fresh recipient can
+The test supplied placement, Raft status and the donor WAL handle. A fresh recipient can
 authenticate the catalog-pinned donor term before it has a local protocol
 marker. This requires an empty encrypted consensus WAL, an empty projection,
 matching voter assignments and a countersignature from the current enrolled

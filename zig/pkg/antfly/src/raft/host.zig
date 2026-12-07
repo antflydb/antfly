@@ -3277,7 +3277,11 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
         try std.testing.expectError(error.InvalidPrimaryKeyPolicyBinding, placement.requiresManagedSnapshot(&cut, 31));
     }
     const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+    const MetadataOwner = @import("../storage/metadata_raft_apply_client.zig").RaftApplyStore;
+    const enrollment = @import("../metadata/store_root_enrollment.zig");
+    const metadata_group = @import("antfly_local_sources").common_group_ids.main_metadata_group_id;
     const TestAuthority = struct {
+        metadata: *MetadataOwner,
         roots: [2]signing.State,
         keys: []const u8,
         wrong_keys: []const u8,
@@ -3289,6 +3293,22 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
         mode: std.atomic.Value(enum(u8) { normal, wrong_key, replaced, revoke_commit, dirty_receiver, old_donor, new_leader_term, changed_assignment }) = .init(.normal),
         recipient_reads: std.atomic.Value(u32) = .init(0),
         installs: std.atomic.Value(u32) = .init(0),
+
+        fn voterIdentity(self: *@This(), index: usize) enrollment.Identity {
+            const root = self.roots[index];
+            return .{ .metadata_incarnation = "0123456789abcdef0123456789abcdef".*, .node_id = index + 1, .store_id = 10 * (index + 1), .root_incarnation = root.root_incarnation, .public_key = root.public_key };
+        }
+        fn enroll(self: *@This(), index: usize) !void {
+            const allocator = std.testing.allocator;
+            const identity = self.voterIdentity(index);
+            const signed = try enrollment.Request.sign(identity, self.roots[index].seed);
+            const admitted = try self.metadata.storeRootControlJson(allocator, metadata_group, .{ .preflight_enrollment = signed });
+            defer allocator.free(admitted);
+            try identity.requireEnrolled(allocator, admitted);
+            const encoded = try std.json.Stringify.valueAlloc(allocator, signed, .{});
+            defer allocator.free(encoded);
+            try self.metadata.applyStandaloneCommand(metadata_group, .{ .apply_store_root_enrollment = encoded });
+        }
 
         fn managed(_: *anyopaque, group: u64) !bool {
             return group == 31;
@@ -3304,7 +3324,14 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
                 if (mode == .replaced) recipient.root_incarnation += 1;
             }
             const fresh = t.bootstrap_read and role == .recipient;
-            const inc = "0123456789abcdef0123456789abcdef".*;
+            const source_identity = self.voterIdentity(0);
+            var target_identity = self.voterIdentity(1);
+            target_identity.root_incarnation = recipient.root_incarnation;
+            for ([_]enrollment.Identity{ source_identity, target_identity }) |identity| {
+                const confirmed = try self.metadata.storeRootControlJson(alloc, metadata_group, .{ .enrollment_status = identity });
+                defer alloc.free(confirmed);
+                try identity.requireEnrolled(alloc, confirmed);
+            }
             var voters = [_]u64{ 1, 2 };
             var status: raft_engine.core.Status = .{
                 .id = if (role == .source) 1 else 2,
@@ -3316,8 +3343,8 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
             if (role == .source and mode == .new_leader_term) status.hard.current_term += 1;
             if (fresh and mode == .dirty_receiver) status.last_index = 1;
             return .{
-                .source = .{ .metadata_incarnation = inc, .node_id = 1, .store_id = 10, .root_incarnation = self.roots[0].root_incarnation, .public_key = self.roots[0].public_key },
-                .recipient = .{ .metadata_incarnation = inc, .node_id = 2, .store_id = 20, .root_incarnation = recipient.root_incarnation, .public_key = recipient.public_key },
+                .source = source_identity,
+                .recipient = target_identity,
                 .membership = try peer.localMembership(t, role, .{ &voters, if (mode == .changed_assignment) &.{ 3, 1 } else &.{ 2, 1 } }, status, if (fresh) 0 else if (mode == .old_donor and role == .source) 78 else 79, fresh),
                 .root = if (role == .source) self.roots[0] else recipient,
                 .keyring = .{ .scope = @splat(19), .keyring_path = try alloc.dupe(u8, if (mode == .wrong_key and role == .recipient) self.wrong_keys else self.keys) },
@@ -3350,8 +3377,19 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
     defer a.free(dir2);
     try tmp.dir.createDir(io, "source", .default_dir);
     try tmp.dir.createDir(io, "recipient", .default_dir);
-    var authority = TestAuthority{ .roots = .{ try signing.loadOrCreate(a, io, dir1), try signing.loadOrCreate(a, io, dir2) }, .keys = keys, .wrong_keys = other };
+    const metadata_root = try std.fs.path.join(a, &.{ path, "metadata" });
+    defer a.free(metadata_root);
+    var metadata_owner = try MetadataOwner.init(a, .{ .root_dir = metadata_root });
+    var metadata_open = true;
+    defer if (metadata_open) metadata_owner.deinit();
+    var authority = TestAuthority{ .metadata = &metadata_owner, .roots = .{ try signing.loadOrCreate(a, io, dir1), try signing.loadOrCreate(a, io, dir2) }, .keys = keys, .wrong_keys = other };
     defer for (&authority.roots) |*root| std.crypto.secureZero(u8, &root.seed);
+    try metadata_owner.applyStandaloneCommand(metadata_group, .{ .initialize_metadata_incarnation = authority.voterIdentity(0).metadata_incarnation });
+    for (0..2) |n| {
+        const identity = authority.voterIdentity(n);
+        try metadata_owner.applyStandaloneCommand(metadata_group, .{ .register_store = .{ .store_id = identity.store_id, .node_id = identity.node_id, .role = "data", .live = true, .reporter_incarnation = 1, .replica_root_incarnation = identity.root_incarnation, .replica_root_public_key = identity.public_key } });
+    }
+    try authority.enroll(0);
     const configured: peer.Authority = .{ .ptr = &authority, .requires_protection = TestAuthority.managed, .resolve = TestAuthority.resolve };
     const local = @import("antfly_local_sources");
     var keyring = local.common_secret_keyring.Keyring{ .alloc = a, .io = io, .path = keys };
@@ -3385,6 +3423,15 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
         const request: raft_engine.runtime.snapshot_transport_iface.SnapshotSendRequest = .{ .group_id = 31, .from = 1, .to = 2, .term = 3, .snapshot = .{ .metadata = .{ .index = 7, .term = 2, .conf_state = .{ .voters = @constCast(&[_]u64{ 1, 2 }) } }, .data = ciphertext }, .locator = .{ .snapshot_id = "managed-probe-test", .uri = uri, .format = .chunked_manifest_v2 } };
         const sender = host.transport_stack.snapshot_transport;
         if (!upgraded) {
+            // Registration alone grants no snapshot access. Commit the operator's
+            // signed enrollment, then re-open the durable metadata owner.
+            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, sender.publishSnapshotAndWait(request));
+            try std.testing.expectEqual(@as(u32, 0), authority.installs.load(.acquire));
+            try authority.enroll(1);
+            metadata_owner.deinit();
+            metadata_open = false;
+            metadata_owner = try MetadataOwner.init(a, .{ .root_dir = metadata_root });
+            metadata_open = true;
             try std.testing.expectError(error.SnapshotTransferProtocolUpgradeRequired, sender.publishSnapshotAndWait(request));
             try std.testing.expectEqual(@as(u32, 0), authority.installs.load(.acquire));
             continue;
