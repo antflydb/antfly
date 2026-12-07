@@ -275,11 +275,13 @@ pub fn decrypt(alloc: Allocator, requested: Kind, ciphertext: []const u8, passwo
     const packet = try Packet.read(alloc, &input, 18, max_bytes);
     defer packet.deinit(alloc);
     if (input.len != 0 or packet.bytes.len < 1 + 18 + 22 or packet.bytes[0] != 1) return error.InvalidPgpMessage;
-    const plain = try alloc.dupe(u8, packet.bytes[1..]);
-    defer {
+    // Partial packets already own a contiguous private copy. Its deinit
+    // clears the decrypted bytes on both success and authentication failure.
+    const plain = if (packet.owned) |owned| owned[1..] else try alloc.dupe(u8, packet.bytes[1..]);
+    defer if (packet.owned == null) {
         std.crypto.secureZero(u8, plain);
         alloc.free(plain);
-    }
+    };
     try crypt(true, algorithm, plain, password, session.bytes[4..12], session.bytes[12], work);
     const end = plain.len - 20;
     var digest: [20]u8 = undefined;
@@ -377,8 +379,11 @@ test "pgcrypto accepts partial packet lengths and requires a terminal fragment" 
     const encoded_len = 192 + ((last.len - 192) >> 8);
     try partial.writer.writeAll(&.{ @intCast(encoded_len), @truncate(last.len - 192) });
     try partial.writer.writeAll(last);
-    const recovered = try decrypt(alloc, .binary, partial.written(), "partial", 1500, &work);
-    defer alloc.free(recovered);
+    // One contiguous authenticated packet and the result fit at once.
+    var scratch: [2 * source.len + 128]u8 = undefined;
+    var bounded = std.heap.FixedBufferAllocator.init(&scratch);
+    const recovered = try decrypt(bounded.allocator(), .binary, partial.written(), "partial", 1500, &work);
+    defer bounded.allocator().free(recovered);
     try std.testing.expectEqualSlices(u8, &source, recovered);
 }
 
