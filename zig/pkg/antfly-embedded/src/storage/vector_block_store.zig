@@ -33,6 +33,7 @@ const generation_publication = @import("generation_publication.zig");
 const vectorindex = @import("antfly_vectorindex");
 const vector_block = vectorindex.vector_block;
 const vector_wal = vectorindex.vector_block_wal;
+const protected_wal = @import("protected_vector_wal.zig");
 const vector_manifest = vectorindex.vector_block_manifest;
 const wal_view = @import("vector_wal_view.zig");
 const resource_manager_mod = @import("resource_manager.zig");
@@ -340,8 +341,11 @@ const RecoveredWal = struct {
     bytes: []u8,
     replay: vector_wal.Replay,
 
+    protected: bool,
+
     pub fn deinit(self: *RecoveredWal) void {
         self.replay.deinit();
+        if (self.protected) std.crypto.secureZero(u8, self.bytes);
         self.alloc.free(self.bytes);
         self.* = undefined;
     }
@@ -351,6 +355,7 @@ pub const Store = struct {
     alloc: Allocator,
     storage: lsm_backend.Storage,
     root_dir: []u8,
+    directory_owner: ?*const lsm_backend.WalProtection = null,
     manifest: ?vector_manifest.Manifest = null,
     manifest_segments: []vector_manifest.Segment = &.{},
     manifest_coverages: []vector_manifest.Coverage = &.{},
@@ -434,7 +439,11 @@ pub const Store = struct {
     }
 
     pub fn open(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8) !Store {
-        var opened = try openInternal(alloc, storage, root_dir, false, null);
+        return openWriter(alloc, storage, root_dir, null);
+    }
+
+    pub fn openWriter(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8, directory_owner: ?*const lsm_backend.WalProtection) !Store {
+        var opened = try openInternalWithState(alloc, storage, root_dir, false, null, null, null, false, &.{}, directory_owner);
         defer for (opened.blocks) |*block| block.deinit(alloc);
         alloc.free(opened.blocks);
         opened.blocks = &.{};
@@ -445,19 +454,19 @@ pub const Store = struct {
         alloc.free(opened.shard_offsets);
         opened.shard_offsets = &.{};
         opened.wal.deinit();
-        alloc.free(opened.wal_bytes);
+        opened.store.freeWalBytes(opened.wal_bytes);
         opened.wal_bytes = &.{};
         opened.wal_order.deinit(alloc);
         return opened.store;
     }
 
     pub fn openWithBlocks(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8) !Opened {
-        return try openInternal(alloc, storage, root_dir, true, null);
+        return openReaders(alloc, storage, root_dir, null, false, null);
     }
 
     /// Reader opens never create missing authority or repair a writer's tail.
     pub fn openReadOnlyWithBlocks(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8) !Opened {
-        return openInternalWithState(alloc, storage, root_dir, true, null, null, null, true, &.{});
+        return openReaders(alloc, storage, root_dir, null, true, null);
     }
 
     /// Opens the latest CURRENT/WAL while sharing unchanged immutable mmap
@@ -470,7 +479,11 @@ pub const Store = struct {
         root_dir: []const u8,
         previous: *const Opened,
     ) !Opened {
-        return try openInternal(alloc, storage, root_dir, true, previous);
+        return openReaders(alloc, storage, root_dir, previous.store.directory_owner, false, previous);
+    }
+
+    pub fn openReaders(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8, directory_owner: ?*const lsm_backend.WalProtection, read_only: bool, previous: ?*const Opened) !Opened {
+        return openInternalWithState(alloc, storage, root_dir, true, previous, null, null, read_only, &.{}, directory_owner);
     }
 
     pub fn deinit(self: *Store) void {
@@ -603,9 +616,9 @@ pub const Store = struct {
         manifest.wal_committed_bytes = self.wal_committed_bytes;
         // Preserve the base source floor, especially for an omitted physical
         // base. The sealed WAL itself proves the newer applied watermark.
-        const encoded = try manifest.encodeAlloc(self.alloc);
+        const encoded = try self.encodeManifest(self.alloc, manifest);
         defer self.alloc.free(encoded);
-        if (try self.storage.fileSize(active_path) != self.wal_committed_bytes - sealed_bytes)
+        if (try self.activeWalWireBytes(active_path, self.wal_committed_bytes - sealed_bytes) != try self.storage.fileSize(active_path))
             return error.InvalidVectorBlockPublicationBoundary;
         try self.storage.syncFileContentsAbsolute(active_path);
         try atomicReplace(self.alloc, self.storage, next_path, &.{});
@@ -755,7 +768,7 @@ pub const Store = struct {
         var next = manifest;
         next.coverages = owned;
         try next.validate();
-        const encoded = try next.encodeAlloc(self.alloc);
+        const encoded = try self.encodeManifest(self.alloc, next);
         defer self.alloc.free(encoded);
         const current_path = try self.currentPathAlloc();
         defer self.alloc.free(current_path);
@@ -777,7 +790,11 @@ pub const Store = struct {
         const path = try self.walPathAlloc(self.wal_generation);
         defer self.alloc.free(path);
         var may_have_appended: bool = undefined;
-        self.storage.appendFileAbsoluteChecked(self.alloc, path, bytes, options.sync, &may_have_appended) catch |err| {
+        const written = if (self.directory_owner) |scope|
+            protected_wal.append(self.alloc, self.storage, path, scope, self.wal_generation, self.wal_committed_bytes - try self.manifest.?.sealed_wals.bytes(), bytes, options.sync, &may_have_appended)
+        else
+            self.storage.appendFileAbsoluteChecked(self.alloc, path, bytes, options.sync, &may_have_appended);
+        written catch |err| {
             self.poisoned = may_have_appended;
             return err;
         };
@@ -1078,7 +1095,7 @@ pub const Store = struct {
                     std.meta.eql(old.store.walPrefixBoundary(), self.boundary)) self.wal_reuse else null
             else
                 null;
-            return openInternalWithState(alloc, self.next.storage, self.next.root_dir, true, previous, &self.next, reuse_after, false, validated);
+            return openInternalWithState(alloc, self.next.storage, self.next.root_dir, true, previous, &self.next, reuse_after, false, validated, self.next.directory_owner);
         }
         /// Only immutable names known obsolete at preparation time are
         /// reclaimed here. A directory sweep would race another staged build.
@@ -1359,14 +1376,14 @@ pub const Store = struct {
                 .bounded_float16,
         };
         try next_manifest.validate();
-        const encoded = try next_manifest.encodeAlloc(self.alloc);
+        const encoded = try self.encodeManifest(self.alloc, next_manifest);
         errdefer self.alloc.free(encoded);
         const next_wal_path = try self.walPathAlloc(next_wal_generation);
         defer self.alloc.free(next_wal_path);
         // Allocate post-publication cleanup state before the CURRENT commit
         // point so no allocator failure can make a committed generation look
         // retryable to the caller.
-        if (retained_wals == null) try atomicReplace(self.alloc, self.storage, next_wal_path, next_wal_bytes);
+        if (retained_wals == null) try self.replaceWal(next_wal_path, next_wal_generation, next_wal_bytes);
         const current_path = try self.currentPathAlloc();
         errdefer self.alloc.free(current_path);
         const owned_root = try self.alloc.dupe(u8, self.root_dir);
@@ -1394,6 +1411,7 @@ pub const Store = struct {
             .next = .{
                 .alloc = self.alloc,
                 .storage = self.storage,
+                .directory_owner = self.directory_owner,
                 .root_dir = owned_root,
                 .manifest = next_manifest,
                 .manifest_segments = next_segments,
@@ -1817,6 +1835,26 @@ pub const Store = struct {
         return try std.fs.path.join(self.alloc, &.{ self.root_dir, current_name });
     }
 
+    pub fn encodeManifest(self: *const Store, alloc: Allocator, manifest: vector_manifest.Manifest) ![]u8 {
+        const raw = try manifest.encodeAlloc(alloc);
+        const scope = self.directory_owner orelse return raw;
+        defer alloc.free(raw);
+        return protected_wal.sealManifest(alloc, scope, raw);
+    }
+
+    pub fn activeWalWireBytes(self: *const Store, path: []const u8, logical: u64) !u64 {
+        const scope = self.directory_owner orelse return logical;
+        const n = std.math.cast(usize, logical) orelse return error.VectorWalTooLarge;
+        const receipt = try protected_wal.read(self.alloc, scope, path, self.wal_generation, .{ .prefix = n }, false);
+        defer self.alloc.free(receipt.bytes);
+        return receipt.wire_bytes;
+    }
+
+    fn replaceWal(self: *const Store, path: []const u8, generation: u64, bytes: []const u8) !void {
+        if (self.directory_owner) |scope| return protected_wal.replace(self.alloc, self.storage, path, scope, generation, bytes);
+        return atomicReplace(self.alloc, self.storage, path, bytes);
+    }
+
     fn walPathAlloc(self: *const Store, generation: u64) ![]u8 {
         return try checkpointWalPathAlloc(self.alloc, self.root_dir, generation);
     }
@@ -1825,13 +1863,18 @@ pub const Store = struct {
         return try checkpointBlockPathAlloc(self.alloc, self.root_dir, generation, shard_id);
     }
 
+    fn freeWalBytes(self: *const Store, bytes: []u8) void {
+        if (self.directory_owner != null) std.crypto.secureZero(u8, bytes);
+        self.alloc.free(bytes);
+    }
+
     fn recoverWal(self: *const Store) !RecoveredWal {
         const bytes = try self.readWalBytes(false);
-        errdefer self.alloc.free(bytes);
+        errdefer self.freeWalBytes(bytes);
         var replay = try vector_wal.Replay.parse(self.alloc, bytes);
         errdefer replay.deinit();
         if (replay.committed_bytes != bytes.len) return error.InvalidVectorBlockPublicationBoundary;
-        return .{ .alloc = self.alloc, .bytes = bytes, .replay = replay };
+        return .{ .alloc = self.alloc, .bytes = bytes, .replay = replay, .protected = self.directory_owner != null };
     }
 
     /// Recovery assembles immutable committed extents plus the active file.
@@ -1844,7 +1887,14 @@ pub const Store = struct {
         if (sealed_bytes > self.wal_committed_bytes or self.wal_committed_bytes > max_wal_bytes) return error.VectorWalTooLarge;
         const active_path = try self.walPathAlloc(self.wal_generation);
         defer self.alloc.free(active_path);
-        const active = if (recover_active)
+        const active = if (self.directory_owner) |scope| blk: {
+            const mode: protected_wal.ReadMode = if (recover_active) .{ .recover = max_wal_bytes - @as(usize, @intCast(sealed_bytes)) } else .{ .prefix = @intCast(self.wal_committed_bytes - sealed_bytes) };
+            const result = protected_wal.read(self.alloc, scope, active_path, self.wal_generation, mode, true) catch |err| switch (err) {
+                error.FileNotFound => if (self.wal_committed_bytes == sealed_bytes) break :blk try self.alloc.alloc(u8, 0) else return err,
+                else => return err,
+            };
+            break :blk result.bytes;
+        } else if (recover_active)
             self.storage.readFileAlloc(self.alloc, active_path, max_wal_bytes - @as(usize, @intCast(sealed_bytes)) + 1) catch |err| switch (err) {
                 error.FileNotFound => if (self.wal_committed_bytes == sealed_bytes) try self.alloc.alloc(u8, 0) else return error.MissingVectorWal,
                 else => return err,
@@ -1852,16 +1902,20 @@ pub const Store = struct {
         else
             try self.storage.readFileRangeAlloc(self.alloc, active_path, 0, @intCast(self.wal_committed_bytes - sealed_bytes));
         if (extents.count == 0) return active;
-        defer self.alloc.free(active);
+        defer self.freeWalBytes(active);
         const bytes = try self.alloc.alloc(u8, try std.math.add(usize, @intCast(sealed_bytes), active.len));
-        errdefer self.alloc.free(bytes);
+        errdefer self.freeWalBytes(bytes);
         var pos: usize = 0;
         for (extents.slice()) |extent| {
             const path = try self.walPathAlloc(extent.generation);
             defer self.alloc.free(path);
-            if (try self.storage.fileSize(path) != extent.committed_bytes) return error.InvalidVectorWalExtent;
-            const chunk = try self.storage.readFileRangeAlloc(self.alloc, path, 0, @intCast(extent.committed_bytes));
-            defer self.alloc.free(chunk);
+            const chunk = if (self.directory_owner) |scope|
+                (try protected_wal.read(self.alloc, scope, path, extent.generation, .{ .exact = @intCast(extent.committed_bytes) }, true)).bytes
+            else blk: {
+                if (try self.storage.fileSize(path) != extent.committed_bytes) return error.InvalidVectorWalExtent;
+                break :blk try self.storage.readFileRangeAlloc(self.alloc, path, 0, @intCast(extent.committed_bytes));
+            };
+            defer self.freeWalBytes(chunk);
             var replay = try vector_wal.Replay.parse(self.alloc, chunk);
             defer replay.deinit();
             if (replay.committed_bytes != extent.committed_bytes or
@@ -2470,6 +2524,7 @@ pub const Opened = struct {
 
     pub fn deinit(self: *Opened) void {
         const alloc = self.store.alloc;
+        self.store.freeWalBytes(self.wal_bytes);
         self.store.deinit();
         if (self.shared_catalog) |catalog| catalog.release() else {
             for (self.blocks) |*block| block.deinit(alloc);
@@ -2479,7 +2534,6 @@ pub const Opened = struct {
             alloc.free(self.shard_offsets);
         }
         self.wal.deinit();
-        alloc.free(self.wal_bytes);
         self.wal_order.deinit(alloc);
         if (self.wal_tree) |tree| tree.release();
         self.* = undefined;
@@ -4689,16 +4743,6 @@ fn baseSegmentCount(manifest: vector_manifest.Manifest) usize {
     return if (manifest.hasPhysicalBase()) @intCast(manifest.shard_count) else 0;
 }
 
-fn openInternal(
-    alloc: Allocator,
-    storage: lsm_backend.Storage,
-    root_dir: []const u8,
-    retain_blocks: bool,
-    previous: ?*const Opened,
-) !Opened {
-    return openInternalWithState(alloc, storage, root_dir, retain_blocks, previous, null, null, false, &.{});
-}
-
 fn openInternalWithState(
     alloc: Allocator,
     storage: lsm_backend.Storage,
@@ -4709,31 +4753,47 @@ fn openInternalWithState(
     reuse_wal: ?Store.WalReuse,
     read_only: bool,
     validated: []const ValidatedBlock,
+    directory_owner: ?*const lsm_backend.WalProtection,
 ) !Opened {
+    if (directory_owner != null and !storage.supportsHostPathGenerationPublication()) return error.UnsupportedVectorBlockStorage;
     var store: Store = if (prepared) |state| try state.clone(alloc) else blk: {
         const owned_root = try alloc.dupe(u8, root_dir);
         errdefer alloc.free(owned_root);
         if (!read_only) try storage.createDirPath(owned_root);
-        break :blk .{ .alloc = alloc, .storage = storage, .root_dir = owned_root };
+        break :blk .{ .alloc = alloc, .storage = storage, .root_dir = owned_root, .directory_owner = directory_owner };
     };
     errdefer store.deinit();
 
     if (prepared == null) {
         const current_path = try store.currentPathAlloc();
         defer alloc.free(current_path);
-        const current = storage.readFileAlloc(alloc, current_path, max_manifest_bytes) catch |err| switch (err) {
+        var fresh = false;
+        const current = storage.readFileAlloc(alloc, current_path, max_manifest_bytes + if (directory_owner != null) protected_wal.manifest_overhead else @as(usize, 0)) catch |err| switch (err) {
             error.FileNotFound => blk: {
                 if (read_only) return error.MissingVectorBlockManifest;
                 const wal_path = try store.walPathAlloc(1);
                 defer alloc.free(wal_path);
+                // A concurrent initial build can already have staged blocks or
+                // empty WAL generations before the first CURRENT publication.
+                // Preserve any existing transaction log at the initial path.
+                if (directory_owner != null) {
+                    const initial = storage.fileSize(wal_path) catch |size_err| switch (size_err) {
+                        error.FileNotFound => 0,
+                        else => return size_err,
+                    };
+                    if (initial != 0) return error.MissingVectorBlockManifest;
+                }
                 try atomicReplace(alloc, storage, wal_path, &.{});
+                fresh = true;
                 break :blk try alloc.alloc(u8, 0);
             },
             else => return err,
         };
-        defer alloc.free(current);
+        defer store.freeWalBytes(current);
+        if (directory_owner != null and !fresh and current.len == 0) return error.InvalidVectorBlockManifest;
         if (current.len != 0) {
-            var decoded = try vector_manifest.decodeAlloc(alloc, current);
+            const manifest = if (directory_owner) |scope| try protected_wal.openManifest(scope, current) else current;
+            var decoded = try vector_manifest.decodeAlloc(alloc, manifest);
             store.manifest_segments = decoded.owned_segments;
             decoded.owned_segments = &.{};
             store.manifest_coverages = decoded.owned_coverages;
@@ -4823,7 +4883,7 @@ fn openInternalWithState(
     const wal_path = try store.walPathAlloc(store.wal_generation);
     defer alloc.free(wal_path);
     var wal_bytes = try store.readWalBytes(true);
-    errdefer alloc.free(wal_bytes);
+    errdefer store.freeWalBytes(wal_bytes);
     var wal = try vector_wal.Replay.parse(alloc, wal_bytes);
     var wal_owned = true;
     errdefer if (wal_owned) wal.deinit();
@@ -4844,6 +4904,7 @@ fn openInternalWithState(
     }
     if (wal_bytes.len != wal.committed_bytes) {
         const len = wal.committed_bytes;
+        if (store.directory_owner != null) std.crypto.secureZero(u8, wal_bytes[len..]);
         if (alloc.resize(wal_bytes, len)) {
             wal_bytes = if (len == 0) &.{} else wal_bytes[0..len];
             wal.valid_bytes = len;
@@ -4851,12 +4912,12 @@ fn openInternalWithState(
             wal.deinit();
             wal_owned = false;
             const committed = try alloc.dupe(u8, wal_bytes[0..len]);
-            alloc.free(wal_bytes);
+            store.freeWalBytes(wal_bytes);
             wal_bytes = committed;
             wal = try vector_wal.Replay.parse(alloc, wal_bytes);
             wal_owned = true;
         }
-        if (!read_only) try atomicReplace(alloc, storage, wal_path, wal_bytes[sealed_bytes..]);
+        if (!read_only) try store.replaceWal(wal_path, store.wal_generation, wal_bytes[sealed_bytes..]);
     } else if (prepared == null and !read_only and wal.committed_bytes > sealed_bytes) {
         // A complete frame may still be in the page cache after failed sync.
         // Establish durability before a writable owner can reuse that payload.
@@ -7392,4 +7453,89 @@ test "storage.vector_block_store offline recovery requires the original artifact
     try std.testing.expectError(error.BlockAlreadyHealthy, recovery.recover(no_heap.allocator(), io, output, dir, dir, input));
     try tmp.dir.writeFile(io, .{ .sub_path = "damaged.afvb", .data = "" });
     try std.testing.expectError(error.CorruptedVectorBlock, recovery.recover(a, io, input, dir, dir, output));
+}
+
+test "enrolled vector WAL protects sealed and active vectors and restores an exact ciphertext prefix" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "live", .default_dir);
+    try tmp.dir.createDir(io, "cut", .default_dir);
+    const root = try tmp.dir.realPathFileAlloc(io, "live", a);
+    defer a.free(root);
+    const cut = try tmp.dir.realPathFileAlloc(io, "cut", a);
+    defer a.free(cut);
+    var native = try lsm_backend.NativeStorage.init(a, .threaded);
+    defer native.deinit();
+    const storage = native.storage();
+    var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(83), @splat(71));
+    defer parent.deinit();
+    var other = lsm_backend.WalProtection.initForDirectory(io, &@splat(82), @splat(71));
+    defer other.deinit();
+    const marker = "private-vector-patient-unique";
+    const values = try a.alloc(f32, 20_000);
+    defer a.free(values);
+    for (values, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i + 1)) * 0.731;
+    {
+        var writer = try Store.openWriter(a, storage, root, &parent);
+        defer writer.deinit();
+        try writer.publishEmptyBase(1, 0, .{ .shard_count = 1 });
+        try writer.appendBatch(0, &.{.{ .kind = .upsert, .key = marker, .source_sequence = 1, .revision = 1, .vector = values }}, 1, .{});
+        const logical = writer.wal_committed_bytes;
+        const path = try writer.walPathAlloc(writer.wal_generation);
+        defer a.free(path);
+        const wire = try writer.activeWalWireBytes(path, logical);
+        try std.testing.expect(wire > logical);
+        try writer.appendBatch(1, &.{.{ .kind = .upsert, .key = "later-patient", .source_sequence = 2, .revision = 1, .vector = &.{7} }}, 2, .{});
+        try std.testing.expect(try storage.fileSize(path) > wire);
+        try std.testing.expectEqual(wire, try writer.activeWalWireBytes(path, logical));
+        const captured = try storage.readFileRangeAlloc(a, path, 0, @intCast(wire));
+        defer a.free(captured);
+        try std.testing.expect(std.mem.indexOf(u8, captured, marker) == null);
+        try std.testing.expect(std.mem.indexOf(u8, captured, std.mem.sliceAsBytes(values[0..8])) == null);
+        var receipt = writer.manifest.?;
+        receipt.wal_committed_bytes = logical;
+        const current = try writer.encodeManifest(a, receipt);
+        defer a.free(current);
+        try tmp.dir.writeFile(io, .{ .sub_path = "cut/CURRENT", .data = current });
+        const cut_wal = try checkpointWalPathAlloc(a, cut, writer.wal_generation);
+        defer a.free(cut_wal);
+        try storage.writeFileAbsolute(cut_wal, captured);
+        for (receipt.segments) |segment| {
+            const from = try checkpointBlockPathAlloc(a, root, segment.generation, segment.shard_id);
+            defer a.free(from);
+            const to = try checkpointBlockPathAlloc(a, cut, segment.generation, segment.shard_id);
+            defer a.free(to);
+            try std.Io.Dir.hardLink(.cwd(), from, .cwd(), to, io, .{});
+        }
+        try std.testing.expect(try writer.sealWal());
+        try writer.appendCoverage(2, 3, .{});
+        const active = try writer.walPathAlloc(writer.wal_generation);
+        defer a.free(active);
+        try storage.appendFileAbsolute(a, active, "AFV", false);
+    }
+    try std.testing.expectError(error.AuthenticationFailed, Store.openReaders(a, storage, cut, &other, true, null));
+    {
+        var snap = try Store.openReaders(a, storage, cut, &parent, true, null);
+        defer snap.deinit();
+        try std.testing.expectEqual(@as(u64, 1), snap.store.covered_source_sequence);
+        try std.testing.expectEqualSlices(f32, values, (try snap.get(marker, 1, 1)).vector.vectorView().?);
+    }
+    {
+        var live = try Store.openReaders(a, storage, root, &parent, false, null);
+        defer live.deinit();
+        try std.testing.expectEqual(@as(u64, 3), live.store.covered_source_sequence);
+        try std.testing.expectEqualSlices(f32, &.{7}, (try live.get("later-patient", 3, 1)).vector.vectorView().?);
+        const extent = live.store.manifest.?.sealed_wals.slice()[0];
+        const path = try live.store.walPathAlloc(extent.generation);
+        defer a.free(path);
+        var file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
+        defer file.close(io);
+        var byte: [1]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 1), try file.readPositionalAll(io, &byte, 79));
+        byte[0] ^= 1;
+        try file.writePositionalAll(io, &byte, 79);
+    }
+    try std.testing.expectError(error.AuthenticationFailed, Store.openReaders(a, storage, root, &parent, true, null));
 }

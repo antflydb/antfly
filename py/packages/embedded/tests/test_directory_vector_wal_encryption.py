@@ -1,0 +1,92 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import base64
+import json
+import secrets
+import struct
+
+import pytest
+from test_file_encryption import write_ring
+
+import antfly_embedded as af
+
+
+@pytest.mark.parametrize("protected", [False, True], ids=["ordinary-control", "enrolled-directory"])
+def test_exact_vector_wal_and_manifest_recover_across_directory_owners(require_native, tmp_path, protected):
+    marker = "vector-patient-" + secrets.token_hex(24)
+    recovery_marker = "recovery-" + secrets.token_hex(24)
+    archive = tmp_path / "snapshot.afe"
+    archive_key = write_ring(tmp_path / "archive.json")
+
+    def mount(name):
+        opts = {"storage": af.Storage.DIRECTORY}
+        if protected:
+            opts.update(directory_owner=name, directory_keyring=write_ring(tmp_path / f"{name}.json"))
+        return opts
+
+    def vector(i):
+        return base64.b64encode(struct.pack("<8f", *(i * (j + 1) + 0.317 for j in range(8)))).decode("ascii")
+
+    def add(table, key, i):
+        data = {"title": "measurement", "_embeddings": {"profiles": vector(i)}}
+        table.batch([af.WriteIntent(key=key, value=json.dumps(data).encode())], timestamp=i)
+        table.run_until_idle()
+
+    def search(table, key, i):
+        result = table.search({"embeddings": {"profiles": vector(i)}, "indexes": ["profiles"], "limit": 1})
+        assert result["responses"][0]["hits"]["hits"][0]["_id"] == key
+
+    def inspect(directory, key, i):
+        roots = [p for p in directory.rglob("vector-blocks") if (p / "CURRENT").is_file()]
+        assert len(roots) == 1
+        root = roots[0]
+        assert (root / "CURRENT").read_bytes().startswith(b"AFVM") is protected
+        logs = [p.read_bytes() for p in root.glob("*.afvw") if p.stat().st_size]
+        assert logs
+        assert all(b.startswith(b"AFVE") for b in logs) is protected
+        assert any(key.encode() in b for b in logs) is (not protected)
+        assert any(base64.b64decode(vector(i)) in b for b in logs) is (not protected)
+
+    source, target = tmp_path / "src", tmp_path / "dst"
+    src, dst = mount("source"), mount("recovery")
+    with af.open(source, **src) as db:
+        db.create_table("reports", {})
+        with db.open_table("reports") as table:
+            table.add_index(
+                {
+                    "name": "profiles",
+                    "kind": "dense_vector",
+                    "config_json": json.dumps(
+                        {"field": "embedding", "dims": 8, "metric": "l2_squared", "algorithm": "hbc", "external": True}
+                    ),
+                }
+            )
+            add(table, "seed", 1)
+            add(table, marker, 2)
+            search(table, marker, 2)
+            inspect(source, marker, 2)
+        db.backup_to_file(archive, keyring=archive_key)
+    with af.open(source, **src) as db, db.open_table("reports") as table:
+        search(table, marker, 2)
+    with af.open(target, **dst) as db:
+        db.import_encrypted_file(archive, keyring=archive_key)
+    if protected:
+        (tmp_path / "source.json").unlink()
+    with af.open(target, **dst) as db, db.open_table("reports") as table:
+        search(table, marker, 2)
+        add(table, recovery_marker, 3)
+        search(table, recovery_marker, 3)
+        inspect(target, recovery_marker, 3)

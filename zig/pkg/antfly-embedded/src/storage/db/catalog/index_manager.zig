@@ -4658,7 +4658,7 @@ pub const IndexManager = struct {
             if (dense_entry == entry or !denseIndexUsesVectorBlocks(dense_entry)) continue;
             if (dense_entry.index.stats().active_count != 0) return false;
         }
-        var writer = try vector_block_store_mod.Store.open(self.alloc, storage, root);
+        var writer = try vector_block_store_mod.Store.openWriter(self.alloc, storage, root, self.vectorWalOwner());
         defer writer.deinit();
         if (writer.manifest == null) {
             const artifact_scopes = try self.vectorBlockArtifactScopesAlloc();
@@ -4671,7 +4671,7 @@ pub const IndexManager = struct {
             if (writer.covered_source_sequence != snapshot_sequence) return false;
             _ = try writer.declareArtifactScopes(scope_hashes);
         }
-        var opened = try vector_block_store_mod.Store.openWithBlocks(self.alloc, storage, root);
+        var opened = try vector_block_store_mod.Store.openReaders(self.alloc, storage, root, self.vectorWalOwner(), false, null);
         var opened_owned = true;
         errdefer if (opened_owned) opened.deinit();
         if (!openedVectorBlockGenerationExactAtSequence(&opened, snapshot_sequence)) return false;
@@ -5425,9 +5425,9 @@ pub const IndexManager = struct {
             if (names.len == 0) return;
         }
         var opened = if (read_only)
-            try vector_block_store_mod.Store.openReadOnlyWithBlocks(self.alloc, self.vector_block_storage.?, root)
+            try vector_block_store_mod.Store.openReaders(self.alloc, self.vector_block_storage.?, root, self.vectorWalOwner(), true, null)
         else
-            try vector_block_store_mod.Store.openWithBlocks(self.alloc, self.vector_block_storage.?, root);
+            try vector_block_store_mod.Store.openReaders(self.alloc, self.vector_block_storage.?, root, self.vectorWalOwner(), false, null);
         var opened_owned = true;
         errdefer if (opened_owned) opened.deinit();
         if (!read_only) {
@@ -5646,7 +5646,7 @@ pub const IndexManager = struct {
         defer if (budgeted_alloc) |*budget| budget.deinit();
         const build_alloc = if (budgeted_alloc) |*budget| budget.allocator() else self.alloc;
         try self.sealVectorBlockWal();
-        var store = vector_block_store_mod.Store.open(build_alloc, storage, root) catch |err| {
+        var store = vector_block_store_mod.Store.openWriter(build_alloc, storage, root, self.vectorWalOwner()) catch |err| {
             if (err == error.OutOfMemory and budgeted_alloc != null and budgeted_alloc.?.denied())
                 return error.ResourceBudgetExceeded;
             return err;
@@ -5706,7 +5706,7 @@ pub const IndexManager = struct {
 
         self.lockAtomicWithBackoff(&self.vector_block_build_mu);
         build_mu_locked = true;
-        var publisher = vector_block_store_mod.Store.open(build_alloc, storage, root) catch |err| {
+        var publisher = vector_block_store_mod.Store.openWriter(build_alloc, storage, root, self.vectorWalOwner()) catch |err| {
             if (err == error.OutOfMemory and budgeted_alloc != null and budgeted_alloc.?.denied())
                 return error.ResourceBudgetExceeded;
             return err;
@@ -7690,6 +7690,11 @@ pub const IndexManager = struct {
         // a v2 index rebuilds that authority from this empty root, through
         // the compatibility store, like any repair candidate.
         try self.reopenDenseIndexStorage(entry, path, .fresh);
+    }
+
+    fn vectorWalOwner(self: *const IndexManager) ?*const lsm_backend_mod.WalProtection {
+        const owner = self.directory_text_owner orelse return null;
+        return if (owner.index_format.includes(.vector_wal)) owner else null;
     }
 
     fn sparseDirectoryOptions(self: *IndexManager, name: []const u8) @FieldType(sparse_mod.SparseIndexOptions, "directory_index") {
@@ -10065,7 +10070,7 @@ pub const IndexManager = struct {
                         // receipts/replay certify the newer backup target.
                         const current_bytes = try self.retainNativeBackupAllocation(
                             &native_owned,
-                            try manifest.encodeAlloc(self.alloc),
+                            try store.encodeManifest(self.alloc, manifest),
                         );
                         try native_specs.append(self.alloc, .{
                             .relative_path = "indexes/vector-blocks/CURRENT",
@@ -10124,7 +10129,7 @@ pub const IndexManager = struct {
                             .source = .{ .committed_prefix = .{
                                 .storage = store.storage,
                                 .path = wal_source,
-                                .bytes = store.wal_committed_bytes - try manifest.sealed_wals.bytes(),
+                                .bytes = try store.activeWalWireBytes(wal_source, store.wal_committed_bytes - try manifest.sealed_wals.bytes()),
                             } },
                         });
                     }

@@ -71,6 +71,7 @@ pub const Protection = struct {
     }
 
     pub fn runMarker(self: *const Protection) [64]u8 {
+        if (self.index_format == .vector_wal) return self.directoryMarker("antfly/directory/required-mode/v7", "managed-primary-text-sparse-leann-and-vector-wal");
         if (self.index_format == .leann) return self.directoryMarker("antfly/directory/required-mode/v6", "managed-primary-text-sparse-and-leann");
         if (self.index_format == .sparse) return self.directoryMarker("antfly/directory/required-mode/v5", "managed-primary-text-and-sparse-indexes");
         if (self.index_format == .text) return self.directoryMarker("antfly/directory/required-mode/v4", "managed-primary-and-text-indexes");
@@ -160,9 +161,11 @@ pub fn seal(protection: *const Protection, position: Position, magic: u32, seque
 
 pub const Frame = struct { sequence: u64, payload: []u8, size: usize };
 
-/// Returns null only for a compatible prefix or an authenticated incomplete
-/// body. A complete record is decrypted in place before its consumer runs.
-pub fn open(protection: *const Protection, position: Position, bytes: []u8) !?Frame {
+pub const Header = struct { len: usize, sequence: u64 };
+
+/// Validate the encoded length and position before allocating or determining
+/// whether an incomplete final record is a recoverable write interruption.
+pub fn openHeader(protection: *const Protection, position: Position, bytes: []const u8) !?Header {
     if (bytes.len == 5 and bytes[4] != version) return error.UnsupportedLsmWalVersion;
     if (bytes.len < 6) return null;
     if (std.mem.readInt(u16, bytes[4..6], .little) != version) return error.UnsupportedLsmWalVersion;
@@ -170,19 +173,27 @@ pub fn open(protection: *const Protection, position: Position, bytes: []u8) !?Fr
     if (bytes.len < 8) return null;
     if (std.mem.readInt(u16, bytes[6..8], .little) != header_len) return error.UnsupportedLsmWalHeader;
     if (bytes.len < header_len) return null;
-    var nonce = bytes[8..32].*;
+    const nonce = bytes[8..32].*;
     if (nonce[0] & 1 != 0) return error.AuthenticationFailed;
     const aad = associated(protection, position, bytes[0..8]);
     var metadata: [12]u8 = undefined;
     try Aead.decrypt(&metadata, bytes[32..44], bytes[44..60].*, &aad, nonce, protection.key);
-    const len: usize = std.mem.readInt(u32, metadata[0..4], .little);
+    return .{ .len = std.mem.readInt(u32, metadata[0..4], .little), .sequence = std.mem.readInt(u64, metadata[4..12], .little) };
+}
+
+/// Returns null only for a compatible prefix or an authenticated incomplete
+/// body. A complete record is decrypted in place before its consumer runs.
+pub fn open(protection: *const Protection, position: Position, bytes: []u8) !?Frame {
+    const header = (try openHeader(protection, position, bytes)) orelse return null;
+    const len = header.len;
     const size = try std.math.add(usize, overhead, len);
     if (bytes.len < size) return null;
     const data = bytes[header_len..][0..len];
+    var nonce = bytes[8..32].*;
     nonce[0] |= 1;
     Aead.decrypt(data, data, bytes[size - Aead.tag_length ..][0..Aead.tag_length].*, bytes[0..header_len], nonce, protection.key) catch |err| {
         std.crypto.secureZero(u8, data);
         return err;
     };
-    return .{ .payload = data, .sequence = std.mem.readInt(u64, metadata[4..12], .little), .size = size };
+    return .{ .payload = data, .sequence = header.sequence, .size = size };
 }
