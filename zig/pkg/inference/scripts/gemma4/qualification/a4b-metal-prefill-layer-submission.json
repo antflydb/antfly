@@ -227,5 +227,156 @@
     "staged_rms_weights": 90,
     "staged_router_weights": 30,
     "staged_zero_bias_buffers": 8
+  },
+  "shared_slot_pilots": {
+    "package_sha256": "3578b25bef019b45c7eeaa2c1837c348c76c880c807c23dd5d161e77b8e4b0d0",
+    "traces": [
+      {
+        "arm": "control",
+        "receipt": {
+          "host": "Stinkbug",
+          "package_sha256": "3578b25bef019b45c7eeaa2c1837c348c76c880c807c23dd5d161e77b8e4b0d0",
+          "prompt_tokens": 870,
+          "output_tokens": 1,
+          "runs": [
+            {
+              "arm": "isolated",
+              "prefill_ms": 1155,
+              "token_ids": [
+                236798
+              ]
+            }
+          ]
+        },
+        "frame_count": 30,
+        "hidden_copies": 31,
+        "staging_count": 128,
+        "total_command_gpu_ms": 948.553,
+        "between_commands_ms": 197.547,
+        "longest_between_commands_ms": 80.635
+      },
+      {
+        "arm": "shared",
+        "receipt": {
+          "host": "Stinkbug",
+          "package_sha256": "3578b25bef019b45c7eeaa2c1837c348c76c880c807c23dd5d161e77b8e4b0d0",
+          "prompt_tokens": 870,
+          "output_tokens": 1,
+          "runs": [
+            {
+              "arm": "isolated",
+              "prefill_ms": 1137,
+              "token_ids": [
+                236798
+              ]
+            }
+          ]
+        },
+        "frame_count": 30,
+        "hidden_copies": 31,
+        "staging_count": 8,
+        "total_command_gpu_ms": 948.433,
+        "between_commands_ms": 179.564,
+        "longest_between_commands_ms": 80.798
+      },
+      {
+        "arm": "pair-shared",
+        "receipt": {
+          "host": "Stinkbug",
+          "package_sha256": "3578b25bef019b45c7eeaa2c1837c348c76c880c807c23dd5d161e77b8e4b0d0",
+          "prompt_tokens": 870,
+          "output_tokens": 1,
+          "runs": [
+            {
+              "arm": "isolated",
+              "prefill_ms": 1093,
+              "token_ids": [
+                236798
+              ]
+            }
+          ]
+        },
+        "frame_count": 15,
+        "hidden_copies": 0,
+        "staging_count": 8,
+        "total_command_gpu_ms": 948.874,
+        "between_commands_ms": 134.571,
+        "longest_between_commands_ms": 81.592
+      }
+    ],
+    "runs": {
+      "resident-pilot": {
+        "host": "Stinkbug",
+        "package_sha256": "3578b25bef019b45c7eeaa2c1837c348c76c880c807c23dd5d161e77b8e4b0d0",
+        "prompt_tokens": 870,
+        "output_tokens": 32,
+        "runs": [
+          {
+            "arm": "control",
+            "matched_prefix": 32,
+            "decode_ms": 454,
+            "prefill_ms": 1154,
+            "output_ids_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+          },
+          {
+            "arm": "shared",
+            "matched_prefix": 32,
+            "decode_ms": 455,
+            "prefill_ms": 1141,
+            "output_ids_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+          },
+          {
+            "arm": "pair-shared",
+            "matched_prefix": 32,
+            "decode_ms": 457,
+            "prefill_ms": 1088,
+            "output_ids_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+          }
+        ]
+      },
+      "wolf-long-pilot": {
+        "host": "Wolfspider",
+        "package_sha256": "3578b25bef019b45c7eeaa2c1837c348c76c880c807c23dd5d161e77b8e4b0d0",
+        "prompt_tokens": 3750,
+        "output_tokens": 32,
+        "runs": [
+          {
+            "arm": "control",
+            "matched_prefix": 32,
+            "decode_ms": 445,
+            "prefill_ms": 4070,
+            "output_ids_sha256_le_i32": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c"
+          },
+          {
+            "arm": "pair-shared",
+            "matched_prefix": 32,
+            "decode_ms": 444,
+            "prefill_ms": 3948,
+            "output_ids_sha256_le_i32": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c"
+          }
+        ]
+      },
+      "pair-query-cap32": {
+        "host": "Stinkbug",
+        "package_sha256": "3578b25bef019b45c7eeaa2c1837c348c76c880c807c23dd5d161e77b8e4b0d0",
+        "candidate_sha256": "bfc0dc454beae313b781c023dfcd47804163be139bd96e2251475f8771b57e33",
+        "prompt_tokens": 870,
+        "output_tokens": 32,
+        "runs": [
+          {
+            "arm": "control",
+            "matched_prefix": 32,
+            "prefill_ms": 1152,
+            "output_ids_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+          },
+          {
+            "arm": "pair-fp32",
+            "matched_prefix": 32,
+            "prefill_ms": 989,
+            "output_ids_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+          }
+        ]
+      }
+    }
   }
 }
