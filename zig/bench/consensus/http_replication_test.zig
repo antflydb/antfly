@@ -456,10 +456,6 @@ test "QuePaxa HTTP host drains one mounted peer while other groups stay availabl
             defer response.deinit(a);
             return response.status;
         }
-
-        fn remove(router: *fixture.Router, peer: *Self) !void {
-            return router.unmount(peer);
-        }
     };
     var first_desc = Fake.Descriptor{ .config = .{ .group = group_id } };
     var other_desc = Fake.Descriptor{ .config = .{ .group = group_id + 1 } };
@@ -467,10 +463,9 @@ test "QuePaxa HTTP host drains one mounted peer while other groups stay availabl
     var second = Fake{ .log = &other_desc };
     var router = fixture.Router{ .alloc = a, .io = std.testing.io };
     defer router.deinit();
-    try router.mount(&first);
-    try router.mount(&second);
-    var impostor = Fake{ .log = &first_desc };
-    try std.testing.expectError(error.PeerNotMounted, router.unmount(&impostor));
+    const first_mount = try router.mount(&first);
+    const second_mount = try router.mount(&second);
+    defer second_mount.unmount() catch unreachable;
 
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
@@ -511,7 +506,7 @@ test "QuePaxa HTTP host drains one mounted peer while other groups stay availabl
         _ = active.await(io) catch {};
     }
     try first.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
-    var retiring = try io.concurrent(Fake.remove, .{ &router, &first });
+    var retiring = try io.concurrent(fixture.Router.Registration.unmount, .{first_mount});
     defer {
         first.release.set(io);
         retiring.await(io) catch {};
@@ -524,14 +519,16 @@ test "QuePaxa HTTP host drains one mounted peer while other groups stay availabl
         try io.sleep(.fromMilliseconds(1), .awake);
     }
     try std.testing.expectError(error.PeerAlreadyMounted, router.mount(&first));
-    try std.testing.expectError(error.PeerRetiring, router.unmount(&first));
+    try std.testing.expectError(error.PeerRetiring, first_mount.unmount());
     try std.testing.expectEqual(@as(u16, 204), try Fake.status(host.request_executor, .{ .uri = uri, .method = .POST, .body = other_frame }));
     try std.testing.expectEqual(@as(u16, 200), try Fake.status(host.request_executor, .{ .uri = health, .method = .GET }));
     first.release.set(io);
     try std.testing.expectEqual(@as(u16, 204), try active.await(io));
     try retiring.await(io);
     try std.testing.expectEqual(@as(u16, 404), try Fake.status(call, req));
-    try router.mount(&first);
+    const replacement = try router.mount(&first);
+    defer replacement.unmount() catch unreachable;
+    try std.testing.expectError(error.PeerNotMounted, first_mount.unmount());
     try std.testing.expectEqual(@as(u16, 204), try Fake.status(call, req));
     try std.testing.expectEqual(@as(u16, 400), try Fake.status(call, .{ .method = .POST, .uri = req.uri, .body = frame[0..35] }));
     try std.testing.expectEqual(@as(u16, 405), try Fake.status(call, .{ .method = .GET, .uri = req.uri }));

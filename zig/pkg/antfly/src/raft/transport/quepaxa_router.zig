@@ -24,6 +24,7 @@ pub fn Router(comptime wire: type) type {
         const Self = @This();
         const Entry = struct {
             endpoint: http.RequestExecutor,
+            generation: u64,
             serial: std.Io.Mutex = .init,
             active: usize = 0,
             retiring: bool = false,
@@ -32,6 +33,7 @@ pub fn Router(comptime wire: type) type {
         alloc: std.mem.Allocator,
         io: std.Io,
         mutex: std.Io.Mutex = .init,
+        last_generation: u64 = 0,
         entries: std.AutoHashMapUnmanaged(wire.Route, *Entry) = .empty,
 
         /// Stop the listener and finish lifecycle operations before deinit.
@@ -50,32 +52,43 @@ pub fn Router(comptime wire: type) type {
             return .{ .node = cfg.node, .group = cfg.group, .epoch = cfg.epoch };
         }
 
+        /// Valid for the lifetime of the router. Capturing the route and its
+        /// mount generation avoids dereferencing a retired or reused peer.
+        pub const Registration = struct {
+            router: *Self,
+            route_id: wire.Route,
+            generation: u64,
+
+            /// Stop inbound admission and drain the calls admitted by this mount.
+            /// Local application callers and background workers drain separately.
+            pub fn unmount(reg: Registration) !void {
+                const router = reg.router;
+                router.mutex.lockUncancelable(router.io);
+                defer router.mutex.unlock(router.io);
+                const entry = router.entries.get(reg.route_id) orelse return error.PeerNotMounted;
+                if (entry.generation != reg.generation) return error.PeerNotMounted;
+                if (entry.retiring) return error.PeerRetiring;
+                entry.retiring = true;
+                while (entry.active != 0) entry.drained.waitUncancelable(router.io, &router.mutex);
+                std.debug.assert(router.entries.remove(reg.route_id));
+                router.alloc.destroy(entry);
+            }
+        };
+
         /// Keep the peer, its configuration identity and its WAL live until
-        /// unmount returns or until the listener and router are shut down.
-        pub fn mount(self: *Self, peer: anytype) !void {
+        /// the registration drains or the listener and router shut down.
+        pub fn mount(self: *Self, peer: anytype) !Registration {
             try self.mutex.lock(self.io);
             defer self.mutex.unlock(self.io);
             const id = key(peer);
             if (self.entries.contains(id)) return error.PeerAlreadyMounted;
+            const generation = try std.math.add(u64, self.last_generation, 1);
             const entry = try self.alloc.create(Entry);
             errdefer self.alloc.destroy(entry);
-            entry.* = .{ .endpoint = peer.executor() };
+            entry.* = .{ .endpoint = peer.executor(), .generation = generation };
             try self.entries.put(self.alloc, id, entry);
-        }
-
-        /// Drains inbound requests. Local client and apply workers have a
-        /// separate lifetime and must also stop before closing the peer WAL.
-        pub fn unmount(self: *Self, peer: anytype) !void {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
-            const id = key(peer);
-            const entry = self.entries.get(id) orelse return error.PeerNotMounted;
-            if (entry.endpoint.ptr != peer.executor().ptr) return error.PeerNotMounted;
-            if (entry.retiring) return error.PeerRetiring;
-            entry.retiring = true;
-            while (entry.active != 0) entry.drained.waitUncancelable(self.io, &self.mutex);
-            std.debug.assert(self.entries.remove(id));
-            self.alloc.destroy(entry);
+            self.last_generation = generation;
+            return .{ .router = self, .route_id = id, .generation = generation };
         }
 
         pub fn executor(self: *Self) http.RequestExecutor {

@@ -76,7 +76,7 @@ fn missingFence(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: t
 
 /// Local application dispatch for one storage node in one metadata incarnation.
 /// Keep the application mount, its peer and its sink alive until unmount returns.
-/// Peer RPCs and background replication have their own shutdown lifetimes.
+/// mountReplica also drains inbound peer RPCs. Join background workers separately.
 pub const TableHost = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -104,6 +104,11 @@ pub const TableHost = struct {
 
         /// Stop admitting new calls, then join any call that borrowed the mount.
         pub fn unmount(reg: Registration) !void {
+            const entry = try reg.beginRetirement();
+            reg.finishRetirement(entry);
+        }
+
+        fn beginRetirement(reg: Registration) !*Entry {
             const host = reg.host;
             host.mutex.lockUncancelable(host.io);
             defer host.mutex.unlock(host.io);
@@ -113,13 +118,62 @@ pub const TableHost = struct {
             if (entry.retiring) return error.TableMountRetiring;
             entry.retiring = true;
             while (entry.active != 0) entry.drained.waitUncancelable(host.io, &host.mutex);
-            // The map can grow while this group drains.
-            host.groups.getPtr(reg.group).?.entry = null;
+            return entry;
+        }
+
+        fn finishRetirement(reg: Registration, entry: *Entry) void {
+            const host = reg.host;
+            host.mutex.lockUncancelable(host.io);
+            defer host.mutex.unlock(host.io);
+            // Siblings may grow the map while either route drains.
+            const slot = host.groups.getPtr(reg.group).?;
+            std.debug.assert(slot.generation == reg.generation and slot.entry == entry and entry.retiring);
+            slot.entry = null;
             host.alloc.destroy(entry);
         }
     };
 
     pub fn mount(self: *TableHost, table: anytype) !Registration {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.mountLocked(table);
+    }
+
+    pub fn ReplicaRegistration(comptime Router: type) type {
+        return struct {
+            application: Registration,
+            peer: Router.Registration,
+
+            /// Finish local callers while the peer can still serve quorum
+            /// traffic, then drain inbound peer calls before returning.
+            pub fn unmount(reg: @This()) !void {
+                const entry = try reg.application.beginRetirement();
+                defer reg.application.finishRetirement(entry);
+                try reg.peer.unmount();
+            }
+        };
+    }
+
+    /// Publish the application and peer routes for the same validated replica.
+    /// The router never calls a peer while holding its own registry mutex.
+    pub fn mountReplica(self: *TableHost, router: anytype, table: anytype) !ReplicaRegistration(@TypeOf(router.*)) {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        const group = table.peer.log.config.group;
+        const prior = self.groups.get(group);
+        const application = try self.mountLocked(table);
+        // Local calls cannot acquire this entry before both mounts succeed.
+        // Restore the prior identity, including an as-yet unused group ID.
+        const peer = router.mount(table.peer) catch |err| {
+            const slot = self.groups.getPtr(group).?;
+            self.alloc.destroy(slot.entry.?);
+            if (prior) |old| slot.* = old else _ = self.groups.remove(group);
+            return err;
+        };
+        return .{ .application = application, .peer = peer };
+    }
+
+    fn mountLocked(self: *TableHost, table: anytype) !Registration {
         const cfg = table.peer.log.config;
         const binding = table.binding;
         const application = try binding.applicationId();
@@ -127,8 +181,6 @@ pub const TableHost = struct {
         if (cfg.node != self.node or binding.metadata_group != self.metadata_group or
             !std.meta.eql(binding.metadata_incarnation, self.metadata_incarnation)) return error.WrongTableHost;
 
-        try self.mutex.lock(self.io);
-        defer self.mutex.unlock(self.io);
         const entry = try self.alloc.create(Entry);
         errdefer self.alloc.destroy(entry);
         const slot = try self.groups.getOrPut(self.alloc, cfg.group);

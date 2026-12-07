@@ -169,6 +169,30 @@ test "QuePaxa routed rows survive a linked owner restart" {
     const sm = app.raft.state_machine;
     const Log = qp.ReplicaLog(1, Wal);
     const Peer = app.raft.transport.QuePaxaPeer(Log);
+    const Router = app.raft.transport.QuePaxaRouter(qp.wire);
+    const Probe = struct {
+        fn run(router: *Router, req: app.raft.transport.HttpRequest) !void {
+            var response = try router.executor().execute(std.testing.allocator, req);
+            defer response.deinit(std.testing.allocator);
+            try std.testing.expectEqual(@as(u16, 200), response.status);
+        }
+
+        fn waitForAdmission(reg: Router.Registration, retiring: bool) !void {
+            const router = reg.router;
+            const start = std.Io.Clock.now(.awake, router.io);
+            while (true) {
+                {
+                    router.mutex.lockUncancelable(router.io);
+                    defer router.mutex.unlock(router.io);
+                    const entry = router.entries.get(reg.route_id) orelse return error.PeerNotMounted;
+                    if (entry.generation != reg.generation) return error.PeerNotMounted;
+                    if (entry.active > 0 and entry.retiring == retiring) return;
+                }
+                if (start.durationTo(std.Io.Clock.now(.awake, router.io)).toMilliseconds() >= 5000) return error.PeerAdmissionTimeout;
+                try router.io.sleep(.fromMilliseconds(1), .awake);
+            }
+        }
+    };
     const a = std.testing.allocator;
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
@@ -319,9 +343,25 @@ test "QuePaxa routed rows survive a linked owner restart" {
 
         var table_host = mounted.TableHost{ .alloc = a, .io = std.testing.io, .node = cfg.node, .metadata_group = binding.metadata_group, .metadata_incarnation = binding.metadata_incarnation };
         defer table_host.deinit();
-        var first_registration: ?mounted.TableHost.Registration = try table_host.mount(&mount);
+        var peer_routes = Router{ .alloc = a, .io = std.testing.io };
+        defer peer_routes.deinit();
+        const probe = try Log.PeerProtocol.encode(a, &cfg.peerKey(peer.config.key), 1024, .{
+            .from = cfg.node,
+            .to = cfg.node,
+            .slot = try log.slot(1),
+            .message = .lookup,
+        });
+        defer a.free(probe);
+        const peer_request = app.raft.transport.http_common.HttpRequest{ .method = .POST, .uri = app.raft.transport.Routes.quepaxa_peer, .body = probe };
+        const collision = try peer_routes.mount(&peer);
+        try std.testing.expectError(error.PeerAlreadyMounted, table_host.mountReplica(&peer_routes, &mount));
+        try std.testing.expectError(error.ReadUnavailable, table_host.readSafetyBarrier().waitReadSafe(cfg.group, "incomplete-mount"));
+        try std.testing.expect(!table_host.groups.contains(cfg.group));
+        try collision.unmount();
+        const Registration = mounted.TableHost.ReplicaRegistration(Router);
+        var first_registration: ?Registration = try table_host.mountReplica(&peer_routes, &mount);
         defer if (first_registration) |reg| reg.unmount() catch unreachable;
-        const second_registration = try table_host.mount(&second_mount);
+        const second_registration = try table_host.mountReplica(&peer_routes, &second_mount);
         defer second_registration.unmount() catch unreachable;
         var recipient = app.public_api.ProvisionedTableWriteSource.initWithBackendRuntime(root, catalog, null);
         defer recipient.deinit();
@@ -382,7 +422,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
             }
             try fixture.entered.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
             const old = first_registration.?;
-            var retiring = try io.concurrent(mounted.TableHost.Registration.unmount, .{old});
+            var retiring = try io.concurrent(Registration.unmount, .{old});
             first_registration = null;
             defer {
                 fixture.release.set(io);
@@ -426,8 +466,33 @@ test "QuePaxa routed rows survive a linked owner restart" {
             try std.testing.expectEqual(@as(u16, 201), sibling.status);
             try std.testing.expectEqual(@as(u64, 2), try second_sink.appliedIndex(second_cfg.group));
             try std.testing.expectEqual(@as(u64, 2), log.committed);
-            fixture.release.set(io);
-            try reading.await(io);
+            // Hold a signed peer request inside this mount after its local
+            // read completes. The group stays reserved throughout both drains.
+            {
+                peer.mutex.lockUncancelable(io);
+                var inbound = io.concurrent(Probe.run, .{ &peer_routes, peer_request }) catch |err| {
+                    peer.mutex.unlock(io);
+                    return err;
+                };
+                var held = true;
+                defer if (held) {
+                    peer.mutex.unlock(io);
+                    inbound.await(io) catch {};
+                };
+                try Probe.waitForAdmission(old.peer, false);
+                fixture.release.set(io);
+                try reading.await(io);
+                try Probe.waitForAdmission(old.peer, true);
+                try std.testing.expectError(error.TableMountRetiring, old.unmount());
+                try std.testing.expectError(error.TableAlreadyMounted, table_host.mountReplica(&peer_routes, &mount));
+                var draining = try peer_routes.executor().execute(a, peer_request);
+                defer draining.deinit(a);
+                try std.testing.expectEqual(@as(u16, 503), draining.status);
+                try barrier.waitReadSafe(second_cfg.group, "during-peer-drain");
+                peer.mutex.unlock(io);
+                held = false;
+                try inbound.await(io);
+            }
             try retiring.await(io);
             // A recycled group number with a valid manifest for a different
             // table cannot take over delayed group-only reads.
@@ -446,8 +511,16 @@ test "QuePaxa routed rows survive a linked owner restart" {
                 var other_mount = mounted.Mount(Peer, sm.QuePaxaCheckpointedApply){ .binding = other_binding, .peer = &other_peer, .sink = &sink, .apply = &apply };
                 try std.testing.expectError(error.WrongTableApplication, table_host.mount(&other_mount));
             }
-            first_registration = try table_host.mount(&mount);
+            {
+                var offline = try peer_routes.executor().execute(a, peer_request);
+                defer offline.deinit(a);
+                try std.testing.expectEqual(@as(u16, 404), offline.status);
+            }
+            first_registration = try table_host.mountReplica(&peer_routes, &mount);
             try std.testing.expectError(error.TableNotMounted, old.unmount());
+            var online = try peer_routes.executor().execute(a, peer_request);
+            defer online.deinit(a);
+            try std.testing.expectEqual(@as(u16, 200), online.status);
 
             var pending = try execute(a, &api, .{ .method = .POST, .uri = "/tables/docs/batch", .content_type = "application/json", .body = "{\"inserts\":{\"pending\":{\"count\":11}},\"sync_level\":\"propose\"}" });
             defer pending.deinit(a);

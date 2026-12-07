@@ -543,9 +543,11 @@ pub fn main(init: std.process.Init) !void {
         .transport = http.executor(),
         .config = .{ .key = @splat(71), .peer_resolver = view.peerResolver(), .max_frame_bytes = 1 << 20, .request_timeout_ms = peer_timeout_ms },
     };
-    var router = transport.QuePaxaRouter(qp.wire){ .alloc = a, .io = init.io };
+    const Router = transport.QuePaxaRouter(qp.wire);
+    var router = Router{ .alloc = a, .io = init.io };
     defer router.deinit();
-    try router.mount(&peer);
+    const peer_route = if (table_mode) null else try router.mount(&peer);
+    defer if (peer_route) |reg| reg.unmount() catch unreachable;
     const service_key = init.environ_map.get("ANTFLY_TEST_RECOVERY_KEY") orelse return error.MissingServiceKey;
     var recipient: antfly.public_api.ProvisionedTableWriteSource = undefined;
     var ingress = ParticipantIngress{ .peer_routes = router.executor(), .peer = &peer, .sink = &sink, .table = if (documents_enabled) documents.table else null, .source = if (documents_enabled) &recipient else null, .service_key = service_key };
@@ -553,14 +555,14 @@ pub fn main(init: std.process.Init) !void {
     const TableHost = antfly.data.quepaxa_table.TableHost;
     var table_host = TableHost{ .alloc = a, .io = init.io, .node = cfg.node, .metadata_group = table_binding.metadata_group, .metadata_incarnation = table_binding.metadata_incarnation };
     defer table_host.deinit();
-    var registration: ?TableHost.Registration = null;
+    var registration: ?TableHost.ReplicaRegistration(Router) = null;
     defer if (registration) |reg| reg.unmount() catch unreachable;
     var mounted: antfly.data.quepaxa_table.Mount(Peer, Sink) = undefined;
     if (documents_enabled) {
         recipient = .initWithBackendRuntime(root, documents.delegate.write_source.catalog, documents.delegate.write_source.backend_runtime);
         if (table_mode) {
             mounted = .{ .peer = &peer, .sink = &sink, .binding = table_binding, .apply = &documents.delegate };
-            registration = try table_host.mount(&mounted);
+            registration = try table_host.mountReplica(&router, &mounted);
             _ = recipient.withRaftBatcher(table_host.batcher());
             table_reads = .init(root, recipient.catalog, table_host.readSafetyBarrier());
             table_reads.resident_db = documents.delegate.write_source.residentDbSource();

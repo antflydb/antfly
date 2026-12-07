@@ -25,7 +25,7 @@ pub const Cluster = struct {
     routers: [3]Router = undefined,
     shared_host: ?*Cluster = null,
     host_indices: [3]usize = .{ 0, 1, 2 },
-    mounted: [3]bool = @splat(false),
+    mounts: [3]?Router.Registration = @splat(null),
     servers: [3]transport.HttpServer = undefined,
     listeners: [3]transport.StdHttpListener = undefined,
     endpoints: [3][]u8 = undefined,
@@ -71,8 +71,7 @@ pub const Cluster = struct {
             if (shared_host) |host| {
                 self.host_indices[i] = std.mem.indexOfScalar(u64, &host.configs[0].members, voters[i]) orelse return error.UnknownHost;
             }
-            try self.router(i).mount(&self.peers[i]);
-            self.mounted[i] = true;
+            self.mounts[i] = try self.router(i).mount(&self.peers[i]);
             if (shared_host) |host| {
                 self.endpoints[i] = try a.dupe(u8, host.endpoints[self.host_indices[i]]);
                 self.started += 1;
@@ -124,20 +123,20 @@ pub const Cluster = struct {
     pub fn stop(self: *Cluster, i: usize) void {
         if (self.listening[i]) self.listeners[i].deinit();
         self.listening[i] = false;
-        self.router(i).unmount(&self.peers[i]) catch unreachable;
-        self.mounted[i] = false;
+        self.mounts[i].?.unmount() catch unreachable;
+        self.mounts[i] = null;
     }
 
     pub fn recover(self: *Cluster, i: usize) !void {
-        std.debug.assert(!self.listening[i] and !self.mounted[i]);
+        std.debug.assert(!self.listening[i] and self.mounts[i] == null);
         self.close(i);
         try self.open(i, true, null);
     }
 
     pub fn deinit(self: *Cluster) void {
         for (0..self.started) |i| if (self.listening[i]) self.stop(i);
-        for (self.mounted, 0..) |mounted, i| {
-            if (mounted) self.router(i).unmount(&self.peers[i]) catch unreachable;
+        for (self.mounts, 0..) |mounted, i| {
+            if (mounted) |reg| reg.unmount() catch unreachable;
             self.routers[i].deinit();
         }
         for (0..self.started) |i| a.free(self.endpoints[i]);
