@@ -357,7 +357,7 @@ async def benchmark(args):
         memory_limits[index][name] = budget
     known_hosts = getattr(args, "worker_known_hosts", None)
     text_mode = getattr(args, "generate_text", False)
-    workers = []
+    launched = {}
     checks = []
     logs = []
     started = time.monotonic()
@@ -378,28 +378,35 @@ async def benchmark(args):
         verified_at = [0.0] * len(paths)
         overlap_startup = getattr(args, "overlap_verified_startup", False)
 
+        media_digest = None
+
         async def verify_stage(index, worker, files):
+            nonlocal media_digest
             before = time.monotonic()
             result = await file_digests(worker[0], files, known_hosts)
             verify_by_stage[index] = time.monotonic() - before
             if result[0] != args.sha256:
                 raise ValueError("checkpoint verification failed")
-            if index and media and result[1] != (await checks[0])[1]:
-                raise ValueError("media bytes differ across workers")
+            if media:
+                if index == 0:
+                    media_digest = result[1]
+                else:
+                    await checks[0]
+                    if result[1] != media_digest:
+                        raise ValueError("media bytes differ across workers")
             verified_at[index] = time.monotonic()
-            return result
+            return index
 
         for index, (worker, files) in enumerate(zip(args.worker, paths)):
             checks.append(asyncio.create_task(verify_stage(index, worker, files)))
         if not overlap_startup:
             await asyncio.gather(*checks)
-        first = await checks[0]
-        media_digest = first[1] if media else None
-        begin = 0
-        for idx, (host, binary, model, end) in enumerate(args.worker):
-            # Launch each verified stage while later workers finish hashing. All
-            # stage contracts must still match before any worker receives RUN.
-            await checks[idx]
+        # A verified suffix can start loading while an earlier stage hashes.
+        # The RUN barrier below still validates every header in layer order.
+        for check in asyncio.as_completed(checks) if overlap_startup else checks:
+            idx = await check
+            host, binary, model, end = args.worker[idx]
+            begin = int(args.worker[idx - 1][3]) if idx else 0
             # Resident preparation can pin the entire expert pool on Metal.
             # Clear both switches on a streamed worker, including inherited ones.
             resident_flags = [
@@ -479,8 +486,8 @@ async def benchmark(args):
                 stdout=asyncio.subprocess.PIPE,
                 stderr=log,
             )
-            workers.append(proc)
-            begin = int(end)
+            launched[idx] = proc
+        workers = [launched[idx] for idx in range(len(paths))]
         verified = max(verified_at)
         if share_media_prompt:
             prefix_header = await workers[0].stdout.readexactly(64)
@@ -660,14 +667,14 @@ async def benchmark(args):
         for check in checks:
             check.cancel()
         await asyncio.gather(*checks, return_exceptions=True)
-        for proc in workers:
+        for proc in launched.values():
             if proc.returncode is None:
                 proc.stdin.close()
                 try:
                     proc.terminate()
                 except ProcessLookupError:
                     pass
-        for proc in workers:
+        for proc in launched.values():
             try:
                 await asyncio.wait_for(proc.wait(), timeout=5)
             except asyncio.TimeoutError:

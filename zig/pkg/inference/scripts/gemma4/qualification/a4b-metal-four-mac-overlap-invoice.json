@@ -102,5 +102,71 @@
       "reserve_bytes": 9663676416,
       "capacity_bytes": 3092376453
     }
-  ]
+  ],
+  "reduced_budget_pilot": {
+    "streamed_local_budget_mib": 3072,
+    "local_expert_slots": 16,
+    "control": {
+      "verify_seconds": 15.433233374998963,
+      "startup_seconds": 10.28399933399487,
+      "shard_verify_seconds": [
+        7.075479791994439,
+        15.429340333001164,
+        5.747511333000148,
+        5.612486167003226
+      ],
+      "prefill_seconds": 10.598605125000176,
+      "decode_seconds": 3.601425583001401,
+      "verify_through_worker_exit_seconds": 40.202218041995366,
+      "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "media_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+      "prompt_sha256_le_i32": "29bd4beab5b8f50989e94a435a871123dc9ec0ea159888da9ca2df16f75f8315",
+      "token_ids": [
+        818,
+        43189,
+        1548,
+        563,
+        236743,
+        236770,
+        236778,
+        236800,
+        236812,
+        236810,
+        236761
+      ],
+      "text": "The invoice number is 12345.",
+      "overlap_verified_startup": false
+    },
+    "overlap": {
+      "verify_seconds": 9.673006791999796,
+      "startup_seconds": 6.385016666994488,
+      "shard_verify_seconds": [
+        6.914431249999325,
+        9.670067541999742,
+        5.956630833999952,
+        5.738041958997201
+      ],
+      "prefill_seconds": 13.22975658300129,
+      "decode_seconds": 6.206316583004082,
+      "verify_through_worker_exit_seconds": 35.633698416997504,
+      "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "media_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+      "prompt_sha256_le_i32": "29bd4beab5b8f50989e94a435a871123dc9ec0ea159888da9ca2df16f75f8315",
+      "token_ids": [
+        818,
+        43189,
+        1548,
+        563,
+        236743,
+        236770,
+        236778,
+        236800,
+        236812,
+        236810,
+        236761
+      ],
+      "text": "The invoice number is 12345.",
+      "overlap_verified_startup": true
+    }
+  }
 }

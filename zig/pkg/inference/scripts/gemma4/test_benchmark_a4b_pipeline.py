@@ -47,10 +47,11 @@ class PipelineTest(unittest.TestCase):
             args = SimpleNamespace(
                 worker=[
                     ("local", "worker", "first", "15"),
+                    ("local", "worker", "middle", "22"),
                     ("local", "worker", "last", "30"),
                 ],
                 out_dir=directory,
-                image=["invoice", "different"],
+                image=["invoice", "different", "invoice"],
                 sha256="model",
                 overlap_verified_startup=True,
                 prompt="invoice",
@@ -58,19 +59,20 @@ class PipelineTest(unittest.TestCase):
                 budget_mb=14500,
                 prefill_chunk_size=None,
             )
-            started = asyncio.Event()
+            suffix_started = asyncio.Event()
             children = []
             spawn = asyncio.create_subprocess_exec
 
             async def launch(*cmd, **kwargs):
                 proc = await spawn("/bin/cat", **kwargs)
                 children.append(proc)
-                started.set()
+                if "22:30" in cmd:
+                    suffix_started.set()
                 return proc
 
             async def verify(host, paths, known_hosts):
-                if paths[0] == "last":
-                    await started.wait()
+                if paths[0] == "middle":
+                    await suffix_started.wait()
                 return ["model", paths[1]]
 
             with (
@@ -81,9 +83,10 @@ class PipelineTest(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "media bytes differ"),
             ):
                 await asyncio.wait_for(benchmark(args), timeout=5)
-            self.assertEqual(len(children), 1)
-            self.assertIsNotNone(children[0].returncode)
-            self.assertEqual(await children[0].stdout.read(), b"")
+            self.assertEqual(len(children), 2)
+            for child in children:
+                self.assertIsNotNone(child.returncode)
+                self.assertEqual(await child.stdout.read(), b"")
             self.assertFalse((directory / "stage-1.log").exists())
 
         with tempfile.TemporaryDirectory() as tmp:
