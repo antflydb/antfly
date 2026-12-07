@@ -18,6 +18,7 @@ const openapi = @import("antfly_internal_openapi");
 
 pub const base = "/internal/v1";
 pub const managed_point_read = base ++ "/managed/point-read-v1";
+pub const managed_point_write = base ++ "/managed/point-write-v1";
 pub const standby = base ++ "/standby";
 pub const standby_replication = standby ++ "/replication";
 pub const standby_replication_identify = standby_replication ++ "/identify";

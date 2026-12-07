@@ -22,8 +22,10 @@ const header_len = magic.len + 32 + 8 + 1 + 2;
 const mutation_header_len = 2 + 4 + 4;
 const deleted = std.math.maxInt(u32);
 const max_rows = 1024;
-const max_document = 256 * 1024;
-const max_private_value = 64 * 1024;
+pub const max_document = 256 * 1024;
+pub const max_private_value = 64 * 1024;
+pub const projection_prefix = "\x00managed-row-digest:";
+pub const projection_bytes = projection_prefix.len + 32;
 pub const max_bytes = 16 * 1024 * 1024;
 
 pub const Kind = enum(u8) { document = 1, relational = 2 };

@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Authenticated internal data-node transport for a managed point read.
+//! Authenticated internal data-node transport for managed point operations.
 const std = @import("std");
 const local = @import("antfly_local_sources");
 const birth = @import("../metadata/managed_table_birth.zig");
@@ -21,6 +21,10 @@ const Context = local.api_operation.RequestContext;
 const Binding = local.common_config.primary_key_policy.SnapshotBinding;
 const maximum_token_bytes = local.storage_lite_protected_documents.principal_authority.maximum_token_bytes;
 
+const row_log = @import("../data/managed_row_log.zig");
+
+pub const write_path = @import("../internal/routes.zig").managed_point_write;
+pub const max_write_request_bytes = 2 * 1024 * 1024;
 pub const read_path = @import("../internal/routes.zig").managed_point_read;
 pub const max_request_bytes = 32 * 1024;
 pub const max_response_bytes = 512 * 1024;
@@ -33,12 +37,7 @@ pub const Request = struct {
     decrypt: bool = false,
 
     fn validate(self: Request) !void {
-        try self.lookup.target.validate();
-        if (self.grant.len == 0 or self.grant.len > maximum_token_bytes) return error.Forbidden;
-        self.expected.validate() catch return error.InvalidCatalogMutation;
-        if (!local.common_group_ids.isDataGroupId(self.expected.group_id)) return error.InvalidCatalogMutation;
-        var key: [birth.PointRouteRequest.max_key_bytes]u8 = undefined;
-        _ = try self.lookup.key(&key);
+        try validateBinding(self.lookup, self.expected, self.grant);
     }
 };
 
@@ -59,6 +58,74 @@ pub fn execute(port: ?Port, a: std.mem.Allocator, body: []const u8, context: Con
     try context.ensureActive();
     const read = port orelse return error.ReadUnavailable;
     return read.read_fn(read.ptr, a, request.value, context);
+}
+
+pub const WriteRequest = struct {
+    lookup: birth.PointRouteRequest,
+    expected: Binding,
+    grant: []u8,
+    /// A null value deletes the exact row key.
+    row: ?struct {
+        json: []u8,
+        private_base64: []u8 = &.{},
+    },
+};
+
+pub const WriteReceipt = struct { term: u64, index: u64 };
+
+pub const WritePort = struct {
+    ptr: *anyopaque,
+    write_fn: *const fn (*anyopaque, std.mem.Allocator, WriteRequest, row_log.Row, Context) anyerror!WriteReceipt,
+};
+
+fn validateBinding(lookup: birth.PointRouteRequest, expected: Binding, grant: []const u8) !void {
+    try lookup.target.validate();
+    if (grant.len == 0 or grant.len > maximum_token_bytes) return error.Forbidden;
+    expected.validate() catch return error.InvalidCatalogMutation;
+    if (!local.common_group_ids.isDataGroupId(expected.group_id)) return error.InvalidCatalogMutation;
+    var key: [birth.PointRouteRequest.max_key_bytes]u8 = undefined;
+    _ = try lookup.key(&key);
+}
+
+pub fn executeWrite(port: ?WritePort, a: std.mem.Allocator, body: []const u8, context: Context) !WriteReceipt {
+    if (body.len == 0 or body.len > max_write_request_bytes) return error.InvalidCatalogMutation;
+    var request = std.json.parseFromSlice(WriteRequest, a, body, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidCatalogMutation,
+    };
+    defer request.deinit();
+    const input = request.value;
+    defer {
+        std.crypto.secureZero(u8, input.grant);
+        if (input.row) |put| {
+            std.crypto.secureZero(u8, put.json);
+            std.crypto.secureZero(u8, put.private_base64);
+        }
+    }
+    try validateBinding(input.lookup, input.expected, input.grant);
+    const write = port orelse return error.ReadUnavailable;
+    var key_buf: [birth.PointRouteRequest.max_key_bytes]u8 = undefined;
+    var row: row_log.Row = .{ .key = try input.lookup.key(&key_buf), .json = null };
+    var private: ?[]u8 = null;
+    defer if (private) |owned| {
+        std.crypto.secureZero(u8, owned);
+        a.free(owned);
+    };
+    if (input.row) |put| {
+        if (put.json.len == 0 or put.json.len > row_log.max_document) return error.InvalidCatalogMutation;
+        const decoder = std.base64.standard.Decoder;
+        const size = decoder.calcSizeForSlice(put.private_base64) catch return error.InvalidCatalogMutation;
+        if (size > row_log.max_private_value) return error.InvalidCatalogMutation;
+        row.json = put.json;
+        if (size != 0) {
+            const decoded = try a.alloc(u8, size);
+            private = decoded;
+            decoder.decode(decoded, put.private_base64) catch return error.InvalidCatalogMutation;
+            row.private = decoded;
+        } else if (put.private_base64.len != 0) return error.InvalidCatalogMutation;
+    }
+    try context.ensureActive();
+    return write.write_fn(write.ptr, a, input, row, context);
 }
 
 const magic = "AFMREAD1";

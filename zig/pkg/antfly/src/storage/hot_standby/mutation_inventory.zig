@@ -130,7 +130,7 @@ pub const entries = [_]Entry{
     .{ .surface = .protocol_action, .disposition = .reject, .path_pattern = "/mcp/v1/... | /a2a | /agents/v1/extensions/...", .methods = post_delete, .reason = "protocol tool calls are payload-dispatched and cannot prove every invoked mutation enters RemoteApply" },
     .{ .surface = .restore_job, .disposition = .reject, .path_pattern = "/restore/jobs/{id}", .methods = &.{.DELETE}, .reason = "restore workflow cancellation mutates primary-local durable job state" },
     .{ .surface = .research_job, .disposition = .reject, .path_pattern = "/agents/research/jobs[/{id}/{advance|cancel}]", .methods = post, .reason = "research job checkpoints mutate primary-local durable job state" },
-    .{ .surface = .internal_mutation, .disposition = .reject, .path_pattern = "/internal/v1/{groups|tables}/...", .methods = post_put_delete, .reason = "standalone public ingress must not bypass the HA mirror through internal mutation routes" },
+    .{ .surface = .internal_mutation, .disposition = .reject, .path_pattern = "/internal/v1/{groups|tables}/... | /internal/v1/managed/point-write-v1", .methods = post_put_delete, .reason = "standalone public ingress must not bypass the HA mirror through internal mutation routes" },
     .{ .surface = .unclassified_non_get, .disposition = .reject, .path_pattern = "*", .methods = post_put_delete, .reason = "new non-GET routes fail closed until their HA durability disposition is inventoried" },
     .{ .surface = .default_admin_seed, .disposition = .reject, .path_pattern = "background:startup/default-admin", .methods = &.{}, .reason = "hot-standby startup requires auth restored from the portable seed and never creates primary-local credentials" },
     .{ .surface = .extension_package_sync, .disposition = .reject, .path_pattern = "background:startup/extension-package-sync", .methods = &.{}, .reason = "filesystem package discovery cannot mutate the standalone catalog while continuous HA is active" },
@@ -274,7 +274,8 @@ pub fn classify(method: http_common.Method, path: []const u8) ?Classification {
         std.mem.startsWith(u8, path, routes.Routes.agents_v1_extensions_prefix))
         return rejected(.protocol_action);
     if (std.mem.startsWith(u8, path, routes.Routes.internal_groups_prefix) or
-        std.mem.startsWith(u8, path, routes.Routes.internal_tables_prefix))
+        std.mem.startsWith(u8, path, routes.Routes.internal_tables_prefix) or
+        std.mem.eql(u8, path, @import("../../internal/routes.zig").managed_point_write))
         return rejected(.internal_mutation);
     return rejected(.unclassified_non_get);
 }

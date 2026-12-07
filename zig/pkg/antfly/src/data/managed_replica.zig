@@ -826,6 +826,22 @@ pub const Replica = struct {
         try command.requireOwner(scope.cohort_digest, scope.kind);
     }
 
+    pub fn verifyCommittedRow(self: *Replica, a: std.mem.Allocator, term: u64, index: u64, digest: [32]u8) !void {
+        const group = self.placement.record.group_id;
+        var expected: [row_log.projection_bytes]u8 = undefined;
+        @memcpy(expected[0..row_log.projection_prefix.len], row_log.projection_prefix);
+        expected[row_log.projection_prefix.len..].* = digest;
+        if (linked) {
+            var committed = try self.projection.committedNormalEntry(group, term, index, expected.len);
+            defer committed.deinit();
+            if (!std.mem.eql(u8, &expected, committed.bytes())) return error.InvalidManagedApplyIdentity;
+        } else {
+            const committed = try self.projection.committedNormalEntry(a, group, term, index, expected.len);
+            defer a.free(committed);
+            if (!std.mem.eql(u8, &expected, committed)) return error.InvalidManagedApplyIdentity;
+        }
+    }
+
     pub fn validateRecoveredEntry(ptr: *anyopaque, entry: raft.Entry) !void {
         const self: *Replica = @ptrCast(@alignCast(ptr));
         try self.requireEntry(entry);
@@ -885,8 +901,8 @@ pub const Replica = struct {
         const projected = try a.alloc(raft.Entry, entries.len);
         defer a.free(projected);
         const Digest = std.crypto.hash.Blake3;
-        const projection_prefix = "\x00managed-row-digest:";
-        const redacted = try a.alloc([projection_prefix.len + Digest.digest_length]u8, native);
+        const projection_prefix = row_log.projection_prefix;
+        const redacted = try a.alloc([row_log.projection_bytes]u8, native);
         defer a.free(redacted);
         var next: usize = 0;
         for (entries, projected) |entry, *projection| {

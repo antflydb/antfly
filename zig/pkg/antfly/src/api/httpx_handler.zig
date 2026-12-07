@@ -2003,6 +2003,10 @@ pub const AntflyApiHandler = struct {
             try server.postWithBodyLimit(point_read.read_path, point_read.max_request_bytes, httpx.Handler.bind(self, internalManagedPointRead))
         else
             try server.post(point_read.read_path, httpx.Handler.bind(self, internalManagedPointRead));
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(point_read.write_path, point_read.max_write_request_bytes, httpx.Handler.bind(self, internalManagedPointWrite))
+        else
+            try server.post(point_read.write_path, httpx.Handler.bind(self, internalManagedPointWrite));
         if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit")) {
             try server.postWithBodyLimit(table_prefix ++ routes.history_control_suffix, @import("history_control_operations.zig").wire.max_bytes, httpx.Handler.bind(self, internalHistoryControl));
         } else try server.post(table_prefix ++ routes.history_control_suffix, httpx.Handler.bind(self, internalHistoryControl));
@@ -4843,6 +4847,14 @@ pub const AntflyApiHandler = struct {
     }
 
     fn internalManagedPointRead(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        return self.internalManagedPoint(ctx, false);
+    }
+
+    fn internalManagedPointWrite(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        return self.internalManagedPoint(ctx, true);
+    }
+
+    fn internalManagedPoint(self: *AntflyApiHandler, ctx: *httpx.Context, comptime write: bool) !httpx.Response {
         const operations = @import("managed_point_operations.zig");
         const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
         var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
@@ -4851,18 +4863,23 @@ pub const AntflyApiHandler = struct {
         @import("../request_deadline.zig").tighten(ctx, 1000);
         try ctx.setHeader("Cache-Control", "no-store");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "managed point request required");
-        if (body.len > operations.max_request_bytes) return textResponse(ctx, 413, "managed point request exceeds byte limit");
-        const response = operations.execute(self.api_server.cfg.managed_point_read, ctx.allocator, body, operationContext(ctx, null)) catch |err| {
-            const status: u16 = switch (err) {
-                error.Forbidden, error.RowPolicyAuthenticationRequired, error.RowPolicyDenied => 403,
-                error.InvalidCatalogMutation, error.InvalidCatalogName => 400,
-                error.NotLeader, error.UnknownGroup, error.ReadUnavailable, error.ManagedPrimaryKeyPolicyUnavailable => 503,
-                error.CatalogGenerationChanged, error.InvalidManagedApplyIdentity, error.ManagedRowOutsideRange, error.RowPolicyCatalogChanged => 409,
-                error.Canceled, error.Cancelled, error.DeadlineExceeded => 504,
-                else => return err,
+        const limit = if (write) operations.max_write_request_bytes else operations.max_request_bytes;
+        if (body.len > limit) return textResponse(ctx, 413, "managed point request exceeds byte limit");
+        const context = operationContext(ctx, null);
+        if (write) {
+            const wire = metadata_http_routes.Routes;
+            try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_unknown);
+            const receipt = operations.executeWrite(self.api_server.cfg.managed_point_write, ctx.allocator, body, context) catch |err| {
+                if (err != error.ManagedWriteOutcomeUnknown)
+                    try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_not_proposed);
+                return managedPointFailure(ctx, err);
             };
-            return textResponse(ctx, status, @errorName(err));
-        };
+            var response = try ctx.json(receipt);
+            errdefer response.deinit();
+            try response.headers.set(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_committed);
+            return response;
+        }
+        const response = operations.execute(self.api_server.cfg.managed_point_read, ctx.allocator, body, context) catch |err| return managedPointFailure(ctx, err);
         const encoded = response orelse return textResponse(ctx, 404, "row not found");
         errdefer {
             std.crypto.secureZero(u8, encoded);
@@ -4871,6 +4888,18 @@ pub const AntflyApiHandler = struct {
         try ctx.setHeader("Content-Type", "application/octet-stream");
         _ = ctx.response.bodyOwned(ctx.allocator, encoded);
         return ctx.response.build();
+    }
+
+    fn managedPointFailure(ctx: *httpx.Context, err: anyerror) !httpx.Response {
+        const status: u16 = switch (err) {
+            error.Forbidden, error.RowPolicyAuthenticationRequired, error.RowPolicyDenied => 403,
+            error.InvalidCatalogMutation, error.InvalidCatalogName, error.InvalidManagedRowCommand, error.InvalidProtectedRow => 400,
+            error.NotLeader, error.UnknownGroup, error.ReadUnavailable, error.ManagedPrimaryKeyPolicyUnavailable => 503,
+            error.CatalogGenerationChanged, error.InvalidManagedApplyIdentity, error.ManagedRowOutsideRange, error.RowPolicyCatalogChanged => 409,
+            error.Canceled, error.Cancelled, error.DeadlineExceeded, error.ManagedWriteOutcomeUnknown => 504,
+            else => return err,
+        };
+        return textResponse(ctx, status, @errorName(err));
     }
 
     fn internalHistoryPage(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
@@ -28484,6 +28513,7 @@ test "managed point read requires a service credential and forwards the scoped g
     const operations = @import("managed_point_operations.zig");
     const Fixture = struct {
         calls: usize = 0,
+        writes: usize = 0,
         fn read(raw: *anyopaque, alloc: std.mem.Allocator, input: operations.Request, context: operation_contract.RequestContext) !?[]u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls += 1;
@@ -28496,6 +28526,18 @@ test "managed point read requires a service credential and forwards the scoped g
             const row: operations.Row = .{ .json = "{}", .private_value = if (input.decrypt) "\x00\xff" else null };
             return try row.encode(alloc);
         }
+        fn write(raw: *anyopaque, _: std.mem.Allocator, input: operations.WriteRequest, row: @import("../data/managed_row_log.zig").Row, _: operation_contract.RequestContext) !operations.WriteReceipt {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.writes += 1;
+            try std.testing.expectEqualStrings("\xff", row.key);
+            if (std.mem.eql(u8, input.grant, "unknown")) return error.ManagedWriteOutcomeUnknown;
+            if (!std.mem.eql(u8, input.grant, "writer")) return error.Forbidden;
+            if (row.json) |json| {
+                try std.testing.expectEqualStrings("{}", json);
+                try std.testing.expectEqualStrings("\x00\xff", row.private);
+            } else try std.testing.expect(row.private.len == 0);
+            return .{ .term = 3, .index = 21 };
+        }
     };
     var fixture: Fixture = .{};
     const secret = "0123456789abcdef0123456789abcdef";
@@ -28504,6 +28546,7 @@ test "managed point read requires a service credential and forwards the scoped g
         .internal_service_issuer = "managed-point-test",
         .internal_service_accept_legacy_unauthenticated = true,
         .managed_point_read = .{ .ptr = &fixture, .read_fn = Fixture.read },
+        .managed_point_write = .{ .ptr = &fixture, .write_fn = Fixture.write },
     }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
     defer api.deinit();
     var handler: AntflyApiHandler = .{ .api_server = &api };
@@ -28541,4 +28584,40 @@ test "managed point read requires a service credential and forwards the scoped g
         }
     }
     try std.testing.expectEqual(@as(usize, 3), fixture.calls);
+
+    const wire = metadata_http_routes.Routes;
+    try std.testing.expectEqual(.reject, AntflyApiHandler.classifyHotStandbyMutation(.POST, operations.write_path).?.disposition);
+    var write_input: operations.WriteRequest = .{ .lookup = .{ .target = .{ .table = "records" }, .key_hex = "ff" }, .expected = input.expected, .grant = @constCast("writer"), .row = .{ .json = @constCast("{}"), .private_base64 = @constCast("AP8=") } };
+    for ([_]u16{ 401, 403, 504, 200, 200, 400 }, 0..) |status, i| {
+        write_input.grant = @constCast(switch (i) {
+            1 => "reader",
+            2 => "unknown",
+            else => "writer",
+        });
+        if (i == 4) write_input.row = null;
+        if (i == 5) write_input.row = .{ .json = @constCast("{}"), .private_base64 = @constCast("===") };
+        const body = try std.json.Stringify.valueAlloc(a, write_input, .{});
+        defer a.free(body);
+        var request = try httpx.Request.init(a, .POST, "http://localhost" ++ operations.write_path);
+        defer request.deinit();
+        request.body = body;
+        if (i != 0) try request.headers.set(internal_service_auth.header_name, token);
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try handler.internalManagedPointWrite(&ctx);
+        defer response.deinit();
+        try std.testing.expectEqual(status, response.status.code);
+        switch (status) {
+            200 => {
+                const receipt = try std.json.parseFromSlice(operations.WriteReceipt, a, response.body.?, .{});
+                defer receipt.deinit();
+                try std.testing.expectEqual(@as(u64, 21), receipt.value.index);
+                try std.testing.expectEqualStrings(wire.raft_mutation_outcome_committed, response.headers.get(wire.raft_mutation_outcome_header).?);
+            },
+            403, 400 => try std.testing.expectEqualStrings(wire.raft_mutation_outcome_not_proposed, response.headers.get(wire.raft_mutation_outcome_header).?),
+            504 => try std.testing.expectEqualStrings(wire.raft_mutation_outcome_unknown, response.headers.get(wire.raft_mutation_outcome_header).?),
+            else => {},
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 4), fixture.writes);
 }

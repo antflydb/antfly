@@ -5128,13 +5128,63 @@ pub const ManagedRaftRanges = struct {
         }
     }
 
+    const PendingWrite = struct {
+        group: u64,
+        term: u64,
+        index: u64,
+        serial: u64,
+        digest: [32]u8,
+    };
+
+    fn beginPointWrite(self: *ManagedRaftRanges, route: PointRoute, token: []const u8, row: @import("managed_row_log.zig").Row) !PendingWrite {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        const group = route.range.group_id;
+        const mount = self.mounts.get(group) orelse return error.UnknownGroup;
+        try requirePointMount(mount, route);
+        const status = mount.host.raft.host.raftStatus(group) orelse return error.UnknownGroup;
+        var index: ?u64 = null;
+        var digest: [32]u8 = undefined;
+        self.proposeMountedRows(mount, token, &.{row}, &index, &digest) catch |err| {
+            if (index == null) return err;
+            // Local append already assigned a position. Replication can
+            // still succeed even if the proposing call returned an error.
+        };
+        return .{ .group = group, .term = status.hard.current_term, .index = index orelse return error.ReadUnavailable, .serial = mount.registration.serial, .digest = digest };
+    }
+
+    fn pollPointWrite(self: *ManagedRaftRanges, pending: PendingWrite) !bool {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        const mount = self.mounts.get(pending.group) orelse return error.ManagedWriteOutcomeUnknown;
+        if (mount.registration.serial != pending.serial) return error.ManagedWriteOutcomeUnknown;
+        if (mount.host.replica.wal.completedAppliedIndex() < pending.index) return false;
+        try mount.host.replica.verifyCommittedRow(self.alloc, pending.term, pending.index, pending.digest);
+        return true;
+    }
+
+    pub fn writePointRow(self: *ManagedRaftRanges, route: PointRoute, token: []const u8, row: @import("managed_row_log.zig").Row, context: antfly.public_api.operation.RequestContext) !@import("../api/managed_point_operations.zig").WriteReceipt {
+        const now = std.Io.Clock.awake.now(self.io).nanoseconds;
+        const timeout = @min(try context.remainingTimeoutMs() orelse 1000, 1000);
+        const deadline = now + @as(i96, timeout) * std.time.ns_per_ms;
+        try context.ensureActive();
+        const pending = try self.beginPointWrite(route, token, row);
+        while (std.Io.Clock.awake.now(self.io).nanoseconds < deadline) {
+            context.ensureActive() catch return error.ManagedWriteOutcomeUnknown;
+            if (self.pollPointWrite(pending) catch return error.ManagedWriteOutcomeUnknown)
+                return .{ .term = pending.term, .index = pending.index };
+            self.io.sleep(.fromMilliseconds(2), .awake) catch return error.ManagedWriteOutcomeUnknown;
+        }
+        return error.ManagedWriteOutcomeUnknown;
+    }
+
     pub fn proposePointRows(self: *ManagedRaftRanges, route: PointRoute, token: []const u8, rows: []const @import("managed_row_log.zig").Row, accepted_index: *?u64) !void {
         accepted_index.* = null;
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         const mount = self.mounts.get(route.range.group_id) orelse return error.UnknownGroup;
         try requirePointMount(mount, route);
-        try self.proposeMountedRows(mount, token, rows, accepted_index);
+        try self.proposeMountedRows(mount, token, rows, accepted_index, null);
     }
 
     /// Local Raft ingress for an already resolved managed range. The grant
@@ -5145,10 +5195,10 @@ pub const ManagedRaftRanges = struct {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         const mount = self.mounts.get(group) orelse return error.UnknownGroup;
-        try self.proposeMountedRows(mount, token, rows, accepted_index);
+        try self.proposeMountedRows(mount, token, rows, accepted_index, null);
     }
 
-    fn proposeMountedRows(self: *ManagedRaftRanges, mount: *ManagedCohortMount, token: []const u8, rows: []const @import("managed_row_log.zig").Row, accepted_index: *?u64) !void {
+    fn proposeMountedRows(self: *ManagedRaftRanges, mount: *ManagedCohortMount, token: []const u8, rows: []const @import("managed_row_log.zig").Row, accepted_index: *?u64, command_digest: ?*[32]u8) !void {
         const group = mount.plan.group.group_id;
         if (!mount.host.raft.host.isLocalLeader(group)) return error.NotLeader;
         const owner = mount.physical_file orelse return error.ManagedPrimaryKeyPolicyUnavailable;
@@ -5164,6 +5214,7 @@ pub const ManagedRaftRanges = struct {
         try owner.authorizeRows(token, bytes);
         var digest: [32]u8 = undefined;
         std.crypto.hash.Blake3.hash(bytes, &digest, .{});
+        if (command_digest) |out| out.* = digest;
         std.debug.assert(replica.admitted_row_digest == null);
         replica.admitted_row_digest = digest;
         defer replica.admitted_row_digest = null;
@@ -9620,16 +9671,9 @@ pub const DataServer = struct {
     }
 
     pub fn readManagedPoint(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, request: @import("../api/managed_point_operations.zig").Request, context: antfly.public_api.operation.RequestContext) !?[]u8 {
-        const PointRoute = @import("../metadata/managed_table_birth.zig").PointRoute;
-        var lookup_context = context;
-        lookup_context.setting_admin = true;
-        const bytes = try source.systemCatalog(a, lookup_context, .{ .managed_table_point_route = request.lookup });
-        defer a.free(bytes);
-        if (bytes.len > PointRoute.max_encoded_bytes) return error.InvalidCatalogRecord;
-        var parsed = try std.json.parseFromSlice(?PointRoute, a, bytes, .{});
-        defer parsed.deinit();
-        const route = parsed.value orelse return error.CatalogGenerationChanged;
-        if (!std.meta.eql(route.range, request.expected)) return error.CatalogGenerationChanged;
+        var selected = try resolveManagedPoint(source, a, request.lookup, request.expected, context);
+        defer selected.deinit();
+        const route = selected.value.?;
         var key_buf: [@import("../metadata/managed_table_birth.zig").PointRouteRequest.max_key_bytes]u8 = undefined;
         const key = try request.lookup.key(&key_buf);
         try context.ensureActive();
@@ -9644,6 +9688,35 @@ pub const DataServer = struct {
             .private_value = if (row.private_value) |private| private.bytes else null,
         };
         return try reply.encode(a);
+    }
+
+    fn managedPointWriteOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../api/managed_point_operations.zig").WriteRequest, row: @import("managed_row_log.zig").Row, context: antfly.public_api.operation.RequestContext) !@import("../api/managed_point_operations.zig").WriteReceipt {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
+        return writeManagedPoint(ranges, self.status_source, a, request, row, context);
+    }
+
+    pub fn writeManagedPoint(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, request: @import("../api/managed_point_operations.zig").WriteRequest, row: @import("managed_row_log.zig").Row, context: antfly.public_api.operation.RequestContext) !@import("../api/managed_point_operations.zig").WriteReceipt {
+        var key_buf: [point_catalog.PointRouteRequest.max_key_bytes]u8 = undefined;
+        if (!std.mem.eql(u8, row.key, try request.lookup.key(&key_buf))) return error.InvalidCatalogMutation;
+        var selected = try resolveManagedPoint(source, a, request.lookup, request.expected, context);
+        defer selected.deinit();
+        return ranges.writePointRow(selected.value.?, request.grant, row, context);
+    }
+
+    const point_catalog = @import("../metadata/managed_table_birth.zig");
+
+    fn resolveManagedPoint(source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, lookup: point_catalog.PointRouteRequest, expected: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotBinding, context: antfly.public_api.operation.RequestContext) !std.json.Parsed(?point_catalog.PointRoute) {
+        var lookup_context = context;
+        lookup_context.setting_admin = true;
+        const bytes = try source.systemCatalog(a, lookup_context, .{ .managed_table_point_route = lookup });
+        defer a.free(bytes);
+        if (bytes.len > point_catalog.PointRoute.max_encoded_bytes) return error.InvalidCatalogRecord;
+        var parsed = try std.json.parseFromSlice(?point_catalog.PointRoute, a, bytes, .{ .allocate = .alloc_always });
+        errdefer parsed.deinit();
+        const route = parsed.value orelse return error.CatalogGenerationChanged;
+        if (!std.meta.eql(route.range, expected)) return error.CatalogGenerationChanged;
+        return parsed;
     }
 
     fn mountManagedRange(ptr: *anyopaque, ticket: @import("../metadata/managed_table_file.zig").BootstrapTicket, request: @import("../metadata/managed_table_file.zig").TicketRequest, _: []const u64, context: antfly.public_api.operation.RequestContext) !@import("managed_replica.zig").ManagedFilePreparation {
@@ -9994,6 +10067,7 @@ pub const DataServer = struct {
         api_server_cfg.native_merge_cut = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = mergeHistoryCutLocalOperation } else null;
         api_server_cfg.native_history_page = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = historyPageOperation } else null;
         api_server_cfg.managed_point_read = if (self.data_raft != null) .{ .ptr = self, .read_fn = managedPointReadOperation } else null;
+        api_server_cfg.managed_point_write = if (self.data_raft != null) .{ .ptr = self, .write_fn = managedPointWriteOperation } else null;
         api_server_cfg.native_history_grant = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = historyGrantOperation } else null;
         api_server_cfg.native_history_resolution = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = historyResolutionOperation } else null;
         api_server_cfg.native_history_decision = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = historyDecisionOperation } else null;

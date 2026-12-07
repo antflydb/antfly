@@ -90448,6 +90448,38 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         try std.testing.expectEqualStrings(private_value, (try point_ops.Row.decode(decrypted)).private_value.?);
     }
 
+    const write_key = std.fmt.bytesToHex("transport-row", .lower);
+    var write_input: point_ops.WriteRequest = .{ .lookup = .{ .target = point.target, .key_hex = &write_key }, .expected = point_route.range, .grant = author, .row = null };
+    const write_row: row_log.Row = .{ .key = "transport-row", .json = "{\"visits\":9}", .private = private_value };
+    const earlier_deadline = @import("antfly_platform").time.monotonicNs() + 150 * std.time.ns_per_ms;
+    try std.testing.expectError(error.ManagedWriteOutcomeUnknown, mounted_ranges[0].writePointRow(point_route, author, write_row, .{ .deadline_ns = earlier_deadline }));
+    {
+        var progress = try io.concurrent(RaftProgress.run, .{ &tap, &mounted_ranges });
+        defer progress.cancel(io);
+        write_input.expected = left.range;
+        try std.testing.expectError(error.CatalogGenerationChanged, DataRuntime.DataServer.writeManagedPoint(&mounted_ranges[0], source, a, write_input, write_row, .{}));
+        write_input.expected = point_route.range;
+        var mismatched_row = write_row;
+        mismatched_row.key = "same-shard";
+        try std.testing.expectError(error.InvalidCatalogMutation, DataRuntime.DataServer.writeManagedPoint(&mounted_ranges[0], source, a, write_input, mismatched_row, .{}));
+        write_input.grant = grant;
+        try std.testing.expectError(error.Forbidden, DataRuntime.DataServer.writeManagedPoint(&mounted_ranges[0], source, a, write_input, write_row, .{}));
+        write_input.grant = author;
+        const written = try DataRuntime.DataServer.writeManagedPoint(&mounted_ranges[0], source, a, write_input, write_row, .{});
+        try std.testing.expect(written.term != 0 and written.index > routed_index.?);
+        var verify_request: point_ops.Request = .{ .lookup = write_input.lookup, .expected = point_route.range, .grant = grant, .minimum_index = written.index, .decrypt = true };
+        const verified_row = (try DataRuntime.DataServer.readManagedPoint(&mounted_ranges[0], source, a, verify_request, .{})).?;
+        defer {
+            std.crypto.secureZero(u8, verified_row);
+            a.free(verified_row);
+        }
+        try std.testing.expectEqualStrings(private_value, (try point_ops.Row.decode(verified_row)).private_value.?);
+        const removed = try DataRuntime.DataServer.writeManagedPoint(&mounted_ranges[0], source, a, write_input, .{ .key = write_row.key, .json = null }, .{});
+        try std.testing.expect(removed.index > written.index);
+        verify_request.minimum_index = removed.index;
+        try std.testing.expect((try DataRuntime.DataServer.readManagedPoint(&mounted_ranges[0], source, a, verify_request, .{})) == null);
+    }
+
     // The committed installation survives reporter loss and can be verified
     // from the durable signed file receipts during cold metadata recovery.
     last_registration.runtime_statuses = last_reports[0..1];
