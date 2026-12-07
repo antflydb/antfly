@@ -60,7 +60,12 @@ pub const StorageBackend = enum {
 };
 
 const directory_keys = @import("../common/directory_key_mount.zig");
-pub const DirectoryKeyringOptions = directory_keys.Options;
+pub const DirectoryKeyringOptions = struct {
+    owner: []const u8,
+    keyring_path: []const u8,
+    /// A persisted placement must authenticate its original WAL under the writer lease.
+    create_if_missing: bool = true,
+};
 
 pub const WalOptions = struct {
     /// Node-local credentials for the physical WAL. The handle copies these at open.
@@ -421,7 +426,8 @@ pub const WAL = struct {
         const mount = if (opts.directory_keyring) |keys| blk: {
             if (opts.resolvedBackend() != .lsm or opts.no_sync or opts.lsm_options.directory_key != null or
                 opts.lsm_options.wal_protection != null) return error.UnsupportedKernelWalOptions;
-            const owned = try directory_keys.Mount.init(std.heap.page_allocator, keys);
+            const owned = try directory_keys.Mount.init(std.heap.page_allocator, .{ .owner = keys.owner, .keyring_path = keys.keyring_path });
+            physical.lsm_options.backend.create_if_missing = physical.lsm_options.backend.create_if_missing and keys.create_if_missing;
             physical.lsm_options.directory_key = owned.root();
             break :blk owned;
         } else null;
@@ -1236,7 +1242,7 @@ fn openStoreOwner(alloc: Allocator, path: [*:0]const u8, opts: WalOptions) !Stor
                     },
                 );
             }
-            if (opts.storage == null and !opts.read_only) {
+            if (opts.storage == null and !opts.read_only and opts.lsm_options.backend.create_if_missing) {
                 var io_impl = std.Io.Threaded.init(alloc, .{});
                 defer io_impl.deinit();
                 try fs_paths.createDirPathPortable(io_impl.io(), path_owned);

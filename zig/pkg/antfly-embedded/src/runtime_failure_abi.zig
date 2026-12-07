@@ -1100,6 +1100,9 @@ pub const Status = enum(u32) {
     lsm_directory_key_required = 1146,
     corrupt_input = 1147,
     unavailable = 1148,
+    invalid_managed_apply_identity = 1149,
+    lsm_directory_key_missing = 1150,
+    managed_apply_snapshot_protection_required = 1151,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.

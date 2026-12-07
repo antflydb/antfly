@@ -40,6 +40,7 @@ pub const StorageBackend = enum { lsm, lsm_memory };
 pub const DirectoryKeyringOptions = struct {
     owner: []const u8,
     keyring_path: []const u8,
+    create_if_missing: bool = true,
 };
 
 /// The opaque owner accepts logical WAL policy, not native backend handles.
@@ -70,13 +71,17 @@ pub const WAL = struct {
     pub fn open(path: [*:0]const u8, opts: anytype) !WAL {
         try validateOptions(opts);
         const directory_keyring: ?DirectoryKeyringOptions = if (@hasField(@TypeOf(opts), "directory_keyring") and opts.directory_keyring != null)
-            .{ .owner = opts.directory_keyring.?.owner, .keyring_path = opts.directory_keyring.?.keyring_path }
+            .{
+                .owner = opts.directory_keyring.?.owner,
+                .keyring_path = opts.directory_keyring.?.keyring_path,
+                .create_if_missing = if (@hasField(@TypeOf(opts.directory_keyring.?), "create_if_missing")) opts.directory_keyring.?.create_if_missing else true,
+            }
         else
             null;
         var result = abi.WalOpenResult{};
         try statusToError(abi.antfly_storage_wal_open(&.{
             .path = .fromSlice(std.mem.span(path)),
-            .has_directory_keyring = @intFromBool(directory_keyring != null),
+            .has_directory_keyring = if (directory_keyring) |keys| if (keys.create_if_missing) 1 else 2 else 0,
             .directory_owner = if (directory_keyring) |keys| .fromSlice(keys.owner) else .{},
             .keyring_path = if (directory_keyring) |keys| .fromSlice(keys.keyring_path) else .{},
             .artificial_sync_delay_ns = opts.artificial_sync_delay_ns,

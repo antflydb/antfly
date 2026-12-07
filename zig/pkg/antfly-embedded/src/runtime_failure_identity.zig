@@ -1139,6 +1139,9 @@ const mappings = [_]Mapping{
     .{ .status = .lsm_directory_key_required, .err = error.LsmDirectoryKeyRequired },
     .{ .status = .corrupt_input, .err = error.CorruptInput },
     .{ .status = .unavailable, .err = error.Unavailable },
+    .{ .status = .invalid_managed_apply_identity, .err = error.InvalidManagedApplyIdentity },
+    .{ .status = .lsm_directory_key_missing, .err = error.LsmDirectoryKeyMissing },
+    .{ .status = .managed_apply_snapshot_protection_required, .err = error.ManagedApplySnapshotProtectionRequired },
 };
 
 pub fn statusFromError(err: anyerror) abi.Status {

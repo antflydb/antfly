@@ -34,7 +34,7 @@ pub fn open(
     out_result.* = .{};
     if (request.version != abi.abi_version) return .invalid_abi;
     if (!validBool(request.no_sync) or !validBool(request.read_only) or
-        !validBool(request.model_commit_backend_completions) or !validBool(request.has_directory_keyring) or
+        !validBool(request.model_commit_backend_completions) or request.has_directory_keyring > 2 or
         request.path.ptr == null or request.path.len == 0 or request.path.len > std.math.maxInt(usize))
         return .invalid_argument;
 
@@ -42,7 +42,7 @@ pub fn open(
         if (request.directory_owner.ptr == null or request.directory_owner.len == 0 or
             request.keyring_path.ptr == null or request.keyring_path.len == 0 or
             request.directory_owner.len > std.math.maxInt(usize) or request.keyring_path.len > std.math.maxInt(usize)) return .invalid_argument;
-        break :blk .{ .owner = request.directory_owner.slice(), .keyring_path = request.keyring_path.slice() };
+        break :blk .{ .owner = request.directory_owner.slice(), .keyring_path = request.keyring_path.slice(), .create_if_missing = request.has_directory_keyring == 1 };
     } else blk: {
         if (request.directory_owner.len != 0 or request.keyring_path.len != 0) return .invalid_argument;
         break :blk null;

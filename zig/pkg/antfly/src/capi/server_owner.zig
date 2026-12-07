@@ -3791,8 +3791,24 @@ pub fn dataApplyStoreOpen(
     request: *const kernel_owner_abi.DataApplyOpenRequest,
     out_store: *?*anyopaque,
 ) callconv(.c) kernel_owner_abi.Status {
+    return openDataApplyStore(request, null, out_store);
+}
+
+pub fn dataApplyStoreOpenManaged(
+    request: *const kernel_owner_abi.ManagedDataApplyOpenRequest,
+    out_store: *?*anyopaque,
+) callconv(.c) kernel_owner_abi.Status {
+    return openDataApplyStore(&request.base, request, out_store);
+}
+
+fn openDataApplyStore(
+    request: *const kernel_owner_abi.DataApplyOpenRequest,
+    managed: ?*const kernel_owner_abi.ManagedDataApplyOpenRequest,
+    out_store: *?*anyopaque,
+) kernel_owner_abi.Status {
     out_store.* = null;
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    if (managed) |keys| if (keys.require_existing > 1) return .invalid_argument;
     if (request.native_source_delegate > 1) return .invalid_argument;
     const root_dir = request.root_dir.slice();
     if (root_dir.len == 0) return .invalid_argument;
@@ -3801,7 +3817,8 @@ pub fn dataApplyStoreOpen(
     if (context) |value| value.acquire();
     var context_borrowed = context != null;
     defer if (context_borrowed) context.?.release();
-    var store = data_raft_apply.RaftApplyStore.init(alloc, .{
+    const cfg: data_raft_apply.RaftApplyStoreConfig = .{
+        .create_if_missing = if (managed) |keys| keys.require_existing == 0 else true,
         .root_dir = root_dir,
         .no_sync = request.no_sync != 0,
         .read_only = request.read_only != 0,
@@ -3809,9 +3826,15 @@ pub fn dataApplyStoreOpen(
         .resource_manager = if (context) |value| &value.resources.resource_manager else null,
         .backend_runtime = if (context) |value| value.backend_runtime.ptr() else null,
         .io = if (context) |value| value.backend_runtime.ptr().filesystemIo() else null,
-    }) catch |err| return storageOwnerStatusFromError(err);
-    errdefer store.deinit();
+    };
     const handle = alloc.create(DataApplyStoreHandle) catch return .out_of_memory;
+    const store = (if (managed) |keys|
+        data_raft_apply.RaftApplyStore.initManagedKeyring(alloc, cfg, keys.group_id, keys.node_scope, keys.keyring_path.slice())
+    else
+        data_raft_apply.RaftApplyStore.init(alloc, cfg)) catch |err| {
+        alloc.destroy(handle);
+        return storageOwnerStatusFromError(err);
+    };
     handle.* = .{
         .alloc = alloc,
         .store = store,

@@ -100,6 +100,7 @@ pub const ManagedApplyKeys = struct {
 };
 
 pub const RaftApplyStoreConfig = struct {
+    create_if_missing: bool = true,
     root_dir: []const u8,
     managed_keys: ?ManagedApplyKeys = null,
     /// Trusted host construction only: a native document delegate must apply
@@ -127,6 +128,9 @@ pub const RaftApplyStore = struct {
     groups_root: []u8,
     managed_keys: ?ManagedApplyKeys,
     root_key_owner: ?[]const u8,
+    controlled_group: ?u64 = null,
+    create_if_missing: bool = true,
+    keyring_mount: ?*@import("antfly_local_sources").common_directory_key_mount.Mount = null,
     no_sync: bool,
     native_source_delegate: bool,
     read_only: bool,
@@ -163,6 +167,7 @@ pub const RaftApplyStore = struct {
         last_access: u64,
 
         fn open(parent: *RaftApplyStore, group_id: u64, path: []const u8, read_only: bool) !*GroupStore {
+            try parent.requireGroup(group_id);
             const alloc = parent.alloc;
             const last_access = parent.nextGroupStoreAccess();
             var owner_reservation = if (parent.resource_manager) |manager|
@@ -185,7 +190,7 @@ pub const RaftApplyStore = struct {
                 .backend = .{
                     .durability = if (parent.no_sync) .none else .full,
                     .read_only = read_only,
-                    .create_if_missing = !read_only,
+                    .create_if_missing = !read_only and parent.create_if_missing,
                 },
                 // Full durability syncs the WAL before acknowledgement. SST
                 // publication is byte-bounded maintenance, not one flush per
@@ -241,7 +246,31 @@ pub const RaftApplyStore = struct {
         return self.owned_io_impl.?.io();
     }
 
+    /// Open the process-local projection owner for one catalog-admitted group.
+    /// Verify its sentinel and group directory before exposing a writable store.
+    pub fn initManagedKeyring(alloc: std.mem.Allocator, cfg: RaftApplyStoreConfig, group_id: u64, node_scope: [16]u8, keyring_path: []const u8) !RaftApplyStore {
+        if (group_id == 0 or std.mem.allEqual(u8, &node_scope, 0) or cfg.managed_keys != null) return error.InvalidManagedApplyIdentity;
+        const Mount = @import("antfly_local_sources").common_directory_key_mount.Mount;
+        const mount = try Mount.init(alloc, .{ .owner = &std.fmt.bytesToHex(node_scope, .lower), .keyring_path = keyring_path });
+        var next = cfg;
+        next.managed_keys = .{ .io = mount.keyring.io, .node_scope = node_scope, .provider = mount.keyring.provider() };
+        var store = initScoped(alloc, next, group_id) catch |err| {
+            mount.deinit();
+            return err;
+        };
+        errdefer store.deinit();
+        store.keyring_mount = mount;
+        _ = (try store.groupStoreLocked(store.batchShard(group_id), group_id, !cfg.read_only)) orelse return error.FileNotFound;
+        // Following cache eviction this group must authenticate its original directory.
+        store.create_if_missing = false;
+        return store;
+    }
+
     pub fn init(alloc: std.mem.Allocator, cfg: RaftApplyStoreConfig) !RaftApplyStore {
+        return initScoped(alloc, cfg, null);
+    }
+
+    fn initScoped(alloc: std.mem.Allocator, cfg: RaftApplyStoreConfig, controlled_group: ?u64) !RaftApplyStore {
         var owned_io_impl: ?std.Io.Threaded = if (cfg.io == null)
             threaded_io_limits.initService(alloc)
         else
@@ -252,13 +281,13 @@ pub const RaftApplyStore = struct {
         const root_dir = try alloc.dupe(u8, cfg.root_dir);
         errdefer alloc.free(root_dir);
 
-        if (!cfg.read_only) try fs_paths.createDirPathPortable(io, root_dir);
+        if (!cfg.read_only and cfg.create_if_missing) try fs_paths.createDirPathPortable(io, root_dir);
         const path = try std.fmt.allocPrint(alloc, "{s}/data-apply-store", .{root_dir});
         errdefer alloc.free(path);
-        if (!cfg.read_only) try fs_paths.createDirPathPortable(io, path);
+        if (!cfg.read_only and cfg.create_if_missing) try fs_paths.createDirPathPortable(io, path);
         const groups_root = try std.fmt.allocPrint(alloc, "{s}/data-apply-groups", .{root_dir});
         errdefer alloc.free(groups_root);
-        if (!cfg.read_only) try fs_paths.createDirPathPortable(io, groups_root);
+        if (!cfg.read_only and cfg.create_if_missing) try fs_paths.createDirPathPortable(io, groups_root);
 
         const managed = if (cfg.managed_keys) |keys| try keys.directory(alloc, null) else null;
         errdefer if (managed) |key| alloc.free(key.owner);
@@ -266,7 +295,7 @@ pub const RaftApplyStore = struct {
         // particular, a missing sentinel envelope does not enroll a new key
         // over historical plaintext groups or an incompletely restored root.
         const create_root = create: {
-            if (cfg.read_only) break :create false;
+            if (cfg.read_only or !cfg.create_if_missing) break :create false;
             if (managed == null) break :create true;
             const groups = try std.Io.Dir.cwd().openDir(io, groups_root, .{ .iterate = true });
             defer groups.close(io);
@@ -287,8 +316,15 @@ pub const RaftApplyStore = struct {
         if (!cfg.read_only) {
             const spool_dir = try std.fmt.allocPrint(alloc, "{s}/snapshot-spool", .{root_dir});
             defer alloc.free(spool_dir);
-            try std.Io.Dir.cwd().deleteTree(io, spool_dir);
+            if (controlled_group == null) try std.Io.Dir.cwd().deleteTree(io, spool_dir);
             try fs_paths.createDirPathPortable(io, spool_dir);
+            if (controlled_group != null) {
+                // The controlled boot cannot classify a predecessor's retained transfer.
+                const dir = try std.Io.Dir.cwd().openDir(io, spool_dir, .{ .iterate = true });
+                defer dir.close(io);
+                var files = dir.iterate();
+                if (try files.next(io) != null) return error.ManagedApplySnapshotProtectionRequired;
+            }
         }
 
         return .{
@@ -299,6 +335,8 @@ pub const RaftApplyStore = struct {
             .path = path,
             .groups_root = groups_root,
             .managed_keys = cfg.managed_keys,
+            .controlled_group = controlled_group,
+            .create_if_missing = cfg.create_if_missing,
             .root_key_owner = if (managed) |key| key.owner else null,
             .no_sync = cfg.no_sync,
             .native_source_delegate = cfg.native_source_delegate,
@@ -506,6 +544,7 @@ pub const RaftApplyStore = struct {
             shard.mutex.unlock(io);
         }
         self.backend.close();
+        if (self.keyring_mount) |mount| mount.deinit();
         if (self.root_key_owner) |owner| self.alloc.free(owner);
         self.alloc.free(self.groups_root);
         self.alloc.free(self.path);
@@ -514,7 +553,12 @@ pub const RaftApplyStore = struct {
         self.* = undefined;
     }
 
+    fn requireGroup(self: *RaftApplyStore, group_id: u64) !void {
+        if (self.controlled_group) |id| if (id != group_id) return error.InvalidManagedApplyIdentity;
+    }
+
     fn groupPathAlloc(self: *RaftApplyStore, group_id: u64) ![]u8 {
+        try self.requireGroup(group_id);
         return try std.fmt.allocPrint(self.alloc, "{s}/group-{d}", .{ self.groups_root, group_id });
     }
 

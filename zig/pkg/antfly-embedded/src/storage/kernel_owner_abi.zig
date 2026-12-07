@@ -120,6 +120,8 @@ pub const WalOpenRequest = extern struct {
     no_sync: u8 = 0,
     read_only: u8 = 0,
     model_commit_backend_completions: u8 = 0,
+    /// 0 plain, 1 managed enrollment or reopen, 2 managed existing only.
+    /// Previous owners reject values greater than one before opening a WAL.
     has_directory_keyring: u8 = 0,
     _reserved0: [4]u8 = @splat(0),
     directory_owner: BorrowedBytes = .{},
@@ -428,6 +430,16 @@ pub const DataApplyOpenRequest = extern struct {
     _reserved0: u8 = 0,
     context: ?*anyopaque = null,
     root_dir: BorrowedBytes = .{},
+};
+
+/// Local, single-group admission. A distinct entry point prevents an older
+/// storage owner from ignoring the credentials and opening plaintext.
+pub const ManagedDataApplyOpenRequest = extern struct {
+    base: DataApplyOpenRequest,
+    require_existing: u8 = 0,
+    group_id: u64,
+    node_scope: [16]u8,
+    keyring_path: BorrowedBytes,
 };
 
 /// Process-owned metadata-Raft apply/projection store. Projection requests are
@@ -2322,6 +2334,11 @@ pub extern fn antfly_metadata_reconcile_replica_root(
 
 pub extern fn antfly_data_apply_store_open(
     request: *const DataApplyOpenRequest,
+    out_store: *?*anyopaque,
+) callconv(.c) Status;
+
+pub extern fn antfly_data_apply_store_open_managed(
+    request: *const ManagedDataApplyOpenRequest,
     out_store: *?*anyopaque,
 ) callconv(.c) Status;
 

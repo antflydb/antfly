@@ -35,6 +35,7 @@ test {
     _ = indexes;
     _ = table_writes;
     _ = private_provisioning;
+    _ = @import("data/managed_replica.zig");
 }
 
 /// Implementation source choices for this compilation root.

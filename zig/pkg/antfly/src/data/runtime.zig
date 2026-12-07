@@ -4788,6 +4788,20 @@ pub const NativeOwnerReportPort = struct {
 };
 
 pub const DataServerConfig = struct {
+    /// Controlled storage bootstrap using a full trusted snapshot and an
+    /// independently pinned catalog authority. Does not start peer services.
+    pub fn openControlledReplica(self: DataServerConfig, a: std.mem.Allocator, io: std.Io, authority: @import("managed_replica.zig").Authority, catalog: *const antfly.metadata_api.AdminSnapshot, group: u64) !@import("managed_replica.zig").Replica {
+        if (!self.enable_data_raft or self.data_raft_state_backend != .wal) return error.InvalidPrimaryKeyPolicyBinding;
+        const registration = self.store_registration orelse return error.StoreRegistrationRequired;
+        return @import("managed_replica.zig").Replica.open(a, io, .{
+            .node_id = registration.node_id,
+            .store_id = registration.store_id,
+            .replica_root_dir = self.replica_root_dir,
+            .registry = self.primary_key_registry,
+            .storage_context = self.storage_kernel_context_handle,
+        }, authority, catalog, group);
+    }
+
     bind_host: []const u8 = "127.0.0.1",
     bind_port: u16 = 0,
     raft_bind_host: []const u8 = "127.0.0.1",

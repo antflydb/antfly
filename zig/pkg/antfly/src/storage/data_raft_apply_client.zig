@@ -22,6 +22,7 @@ pub const projection_wire = @import("data_raft_projection_wire.zig");
 
 pub const RaftApplyStoreConfig = struct {
     root_dir: []const u8,
+    create_if_missing: bool = true,
     no_sync: bool = false,
     read_only: bool = false,
     native_source_delegate: bool = false,
@@ -44,14 +45,31 @@ pub const RaftApplyStore = struct {
     native_source_delegate: bool = false,
     handle: ?*anyopaque,
 
-    pub fn init(_: std.mem.Allocator, cfg: RaftApplyStoreConfig) !RaftApplyStore {
-        var handle: ?*anyopaque = null;
-        try statusToError(abi.antfly_data_apply_store_open(&.{
+    fn openRequest(cfg: RaftApplyStoreConfig) abi.DataApplyOpenRequest {
+        return .{
             .no_sync = @intFromBool(cfg.no_sync),
             .read_only = @intFromBool(cfg.read_only),
             .native_source_delegate = @intFromBool(cfg.native_source_delegate),
             .context = cfg.context,
             .root_dir = .fromSlice(cfg.root_dir),
+        };
+    }
+
+    pub fn init(_: std.mem.Allocator, cfg: RaftApplyStoreConfig) !RaftApplyStore {
+        if (!cfg.create_if_missing) return error.InvalidArgument;
+        var handle: ?*anyopaque = null;
+        try statusToError(abi.antfly_data_apply_store_open(&openRequest(cfg), &handle));
+        return .{ .handle = handle orelse return error.StorageKernelFailure, .native_source_delegate = cfg.native_source_delegate };
+    }
+
+    pub fn initManagedKeyring(_: std.mem.Allocator, cfg: RaftApplyStoreConfig, group_id: u64, node_scope: [16]u8, keyring_path: []const u8) !RaftApplyStore {
+        var handle: ?*anyopaque = null;
+        try statusToError(abi.antfly_data_apply_store_open_managed(&.{
+            .base = openRequest(cfg),
+            .require_existing = @intFromBool(!cfg.create_if_missing),
+            .group_id = group_id,
+            .node_scope = node_scope,
+            .keyring_path = .fromSlice(keyring_path),
         }, &handle));
         return .{ .handle = handle orelse return error.StorageKernelFailure, .native_source_delegate = cfg.native_source_delegate };
     }

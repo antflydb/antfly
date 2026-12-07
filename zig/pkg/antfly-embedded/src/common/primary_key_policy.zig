@@ -21,14 +21,17 @@ const keyrings = @import("secret_keyring.zig");
 
 pub const PolicyId = table_storage.PrimaryKeyPolicyId;
 
+pub const Namespace = struct { table_id: u64, shard_id: u64, range_id: u64 };
+
 pub const Binding = struct {
     metadata_incarnation: incarnation.MetadataClusterIncarnation,
     /// Verified root_identity.State.incarnation of the physical replica root.
     replica_root_incarnation: u128,
     group_id: u64,
     role: union(enum) {
-        table_primary: struct { table_id: u64, shard_id: u64, range_id: u64 },
-        consensus_wal: struct { raft_node_id: u64 },
+        table_primary: Namespace,
+        consensus_wal: struct { raft_node_id: u64, namespace: ?Namespace = null },
+        data_apply: struct { raft_node_id: u64, namespace: Namespace },
     },
 
     pub fn owner(self: Binding, policy: PolicyId) ![64]u8 {
@@ -48,13 +51,28 @@ pub const Binding = struct {
                 addInt(&hash, scope.shard_id);
                 addInt(&hash, scope.range_id);
             },
+            .data_apply => |scope| {
+                if (scope.raft_node_id == 0) return error.InvalidPrimaryKeyPolicyBinding;
+                hash.update("data-apply");
+                addInt(&hash, scope.raft_node_id);
+                try addReplicaNamespace(&hash, scope.namespace);
+            },
             .consensus_wal => |scope| {
                 if (scope.raft_node_id == 0) return error.InvalidPrimaryKeyPolicyBinding;
                 hash.update("consensus-wal");
                 addInt(&hash, scope.raft_node_id);
+                if (scope.namespace) |ns| try addReplicaNamespace(&hash, ns);
             },
         }
         return std.fmt.bytesToHex(hash.finalResult(), .lower);
+    }
+
+    fn addReplicaNamespace(hash: *std.crypto.hash.sha2.Sha256, ns: Namespace) !void {
+        if (ns.table_id == 0 or ns.shard_id == 0 or ns.range_id == 0) return error.InvalidPrimaryKeyPolicyBinding;
+        hash.update("physical-namespace/v1");
+        addInt(hash, ns.table_id);
+        addInt(hash, ns.shard_id);
+        addInt(hash, ns.range_id);
     }
 
     fn addInt(hash: *std.crypto.hash.sha2.Sha256, value: anytype) void {
@@ -115,6 +133,13 @@ test "managed primary key policy bindings distinguish roles and trusted physical
     wal.role = .{ .consensus_wal = .{ .raft_node_id = 12 } };
     const wal_owner = try wal.owner(policy);
     try std.testing.expectEqualStrings("1e1714095ffa885fac060ce276a8f9a860d04617e4029d5ef118421732d24287", &wal_owner);
+    var apply = scope;
+    apply.role = .{ .data_apply = .{ .raft_node_id = 12, .namespace = scope.role.table_primary } };
+    try std.testing.expectEqualStrings("84b7009c2dad6201063a12b68613c7d77141dab7d68ac0638b282207186ae9f4", &(try apply.owner(policy)));
+    apply.role.data_apply.raft_node_id = 0;
+    try std.testing.expectError(error.InvalidPrimaryKeyPolicyBinding, apply.owner(policy));
+    wal.role.consensus_wal.namespace = scope.role.table_primary;
+    try std.testing.expectEqualStrings("75742a773a9b8054bd4ac9a8afc05bb5cc954b19e940f788b8d40172b873f24b", &(try wal.owner(policy)));
     wal.role.consensus_wal.raft_node_id = 5;
     try std.testing.expect(!std.meta.eql(wal_owner, try wal.owner(policy)));
     wal.role.consensus_wal.raft_node_id = 0;
