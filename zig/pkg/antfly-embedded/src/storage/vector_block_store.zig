@@ -450,7 +450,9 @@ pub const Store = struct {
     alloc: Allocator,
     storage: lsm_backend.Storage,
     root_dir: []u8,
-    directory_owner: ?*const lsm_backend.WalProtection = null,
+    // Each writer or reader generation owns its key copy. Snapshot clones can
+    // outlive the source payload service that issued them.
+    directory_owner: ?lsm_backend.WalProtection = null,
     manifest: ?vector_manifest.Manifest = null,
     manifest_segments: []vector_manifest.Segment = &.{},
     manifest_coverages: []vector_manifest.Coverage = &.{},
@@ -485,8 +487,12 @@ pub const Store = struct {
         }
     };
 
+    pub fn directoryScope(self: *const Store) ?*const lsm_backend.WalProtection {
+        return if (self.directory_owner) |*scope| scope else null;
+    }
+
     fn blockOwner(self: *const Store) ?*const lsm_backend.WalProtection {
-        const owner = self.directory_owner orelse return null;
+        const owner = self.directoryScope() orelse return null;
         return if (owner.index_format.includes(.vector_blocks)) owner else null;
     }
 
@@ -579,7 +585,7 @@ pub const Store = struct {
         root_dir: []const u8,
         previous: *const Opened,
     ) !Opened {
-        return openReaders(alloc, storage, root_dir, previous.store.directory_owner, false, previous);
+        return openReaders(alloc, storage, root_dir, previous.store.directoryScope(), false, previous);
     }
 
     pub fn openReaders(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8, directory_owner: ?*const lsm_backend.WalProtection, read_only: bool, previous: ?*const Opened) !Opened {
@@ -587,6 +593,7 @@ pub const Store = struct {
     }
 
     pub fn deinit(self: *Store) void {
+        if (self.directory_owner) |*scope| scope.deinit();
         if (self.shared_manifest) |shared| shared.release() else {
             if (self.manifest_segments.len != 0) self.alloc.free(self.manifest_segments);
             if (self.manifest_coverages.len != 0) self.alloc.free(self.manifest_coverages);
@@ -890,7 +897,7 @@ pub const Store = struct {
         const path = try self.walPathAlloc(self.wal_generation);
         defer self.alloc.free(path);
         var may_have_appended: bool = undefined;
-        const written = if (self.directory_owner) |scope|
+        const written = if (self.directory_owner) |*scope|
             protected_wal.append(self.alloc, self.storage, path, scope, self.wal_generation, self.wal_committed_bytes - try self.manifest.?.sealed_wals.bytes(), bytes, options.sync, &may_have_appended)
         else
             self.storage.appendFileAbsoluteChecked(self.alloc, path, bytes, options.sync, &may_have_appended);
@@ -1197,7 +1204,7 @@ pub const Store = struct {
                     std.meta.eql(old.store.walPrefixBoundary(), self.boundary)) self.wal_reuse else null
             else
                 null;
-            return openInternalWithState(alloc, self.next.storage, self.next.root_dir, true, previous, &self.next, reuse_after, false, validated, self.next.directory_owner);
+            return openInternalWithState(alloc, self.next.storage, self.next.root_dir, true, previous, &self.next, reuse_after, false, validated, self.next.directoryScope());
         }
         /// Only immutable names known obsolete at preparation time are
         /// reclaimed here. A directory sweep would race another staged build.
@@ -1908,21 +1915,25 @@ pub const Store = struct {
 
     pub fn encodeManifest(self: *const Store, alloc: Allocator, manifest: vector_manifest.Manifest) ![]u8 {
         const raw = try manifest.encodeAlloc(alloc);
-        const scope = self.directory_owner orelse return raw;
+        const scope = self.directoryScope() orelse return raw;
         defer alloc.free(raw);
         return protected_wal.sealManifest(alloc, scope, raw);
     }
 
     pub fn activeWalWireBytes(self: *const Store, path: []const u8, logical: u64) !u64 {
-        const scope = self.directory_owner orelse return logical;
+        return self.walWireBytes(path, self.wal_generation, logical, false);
+    }
+
+    pub fn walWireBytes(self: *const Store, path: []const u8, generation: u64, logical: u64, sealed: bool) !u64 {
+        const scope = self.directoryScope() orelse return logical;
         const n = std.math.cast(usize, logical) orelse return error.VectorWalTooLarge;
-        const receipt = try protected_wal.read(self.alloc, scope, path, self.wal_generation, .{ .prefix = n }, false);
+        const receipt = try protected_wal.read(self.alloc, scope, path, generation, if (sealed) .{ .exact = n } else .{ .prefix = n }, false);
         defer self.alloc.free(receipt.bytes);
         return receipt.wire_bytes;
     }
 
     fn replaceWal(self: *const Store, path: []const u8, generation: u64, bytes: []const u8) !void {
-        if (self.directory_owner) |scope| return protected_wal.replace(self.alloc, self.storage, path, scope, generation, bytes);
+        if (self.directory_owner) |*scope| return protected_wal.replace(self.alloc, self.storage, path, scope, generation, bytes);
         return atomicReplace(self.alloc, self.storage, path, bytes);
     }
 
@@ -1958,7 +1969,7 @@ pub const Store = struct {
         if (sealed_bytes > self.wal_committed_bytes or self.wal_committed_bytes > max_wal_bytes) return error.VectorWalTooLarge;
         const active_path = try self.walPathAlloc(self.wal_generation);
         defer self.alloc.free(active_path);
-        const active = if (self.directory_owner) |scope| blk: {
+        const active = if (self.directory_owner) |*scope| blk: {
             const mode: protected_wal.ReadMode = if (recover_active) .{ .recover = max_wal_bytes - @as(usize, @intCast(sealed_bytes)) } else .{ .prefix = @intCast(self.wal_committed_bytes - sealed_bytes) };
             const result = protected_wal.read(self.alloc, scope, active_path, self.wal_generation, mode, true) catch |err| switch (err) {
                 error.FileNotFound => if (self.wal_committed_bytes == sealed_bytes) break :blk try self.alloc.alloc(u8, 0) else return err,
@@ -1980,7 +1991,7 @@ pub const Store = struct {
         for (extents.slice()) |extent| {
             const path = try self.walPathAlloc(extent.generation);
             defer self.alloc.free(path);
-            const chunk = if (self.directory_owner) |scope|
+            const chunk = if (self.directory_owner) |*scope|
                 (try protected_wal.read(self.alloc, scope, path, extent.generation, .{ .exact = @intCast(extent.committed_bytes) }, true)).bytes
             else blk: {
                 if (try self.storage.fileSize(path) != extent.committed_bytes) return error.InvalidVectorWalExtent;
@@ -3370,7 +3381,17 @@ pub const Opened = struct {
             .tombstone => |value| .{ .tombstone = value },
             .vector => |located| value: {
                 if (located == .block) {
-                    const needed = try located.block.location.scratchBytes();
+                    const block = located.block;
+                    const owner = block.owner orelse self;
+                    const reader = try owner.readerForLocated(block.reader_index, block.reader_generation, block.reader_shard_id);
+                    // Small protected blocks already retain their authenticated
+                    // bytes for the full generation lease.
+                    if (!reader.range_backed) {
+                        const v = try reader.borrowPayload(block.location.vector_offset, block.location.vector_len);
+                        const residual = if (block.location.residual_len != 0) try reader.borrowPayload(block.location.residual_offset, block.location.residual_len) else &.{};
+                        break :value .{ .vector = try block.location.valueFromPayload(v, residual) };
+                    }
+                    const needed = try block.location.scratchBytes();
                     if (needed > buffer.capacity) std.crypto.secureZero(u8, buffer.allocatedSlice());
                     try buffer.resize(alloc, needed);
                 }
@@ -4807,7 +4828,7 @@ fn openInternalWithState(
         const owned_root = try alloc.dupe(u8, root_dir);
         errdefer alloc.free(owned_root);
         if (!read_only) try storage.createDirPath(owned_root);
-        break :blk .{ .alloc = alloc, .storage = storage, .root_dir = owned_root, .directory_owner = directory_owner };
+        break :blk .{ .alloc = alloc, .storage = storage, .root_dir = owned_root, .directory_owner = if (directory_owner) |scope| scope.* else null };
     };
     errdefer store.deinit();
 

@@ -5767,6 +5767,7 @@ pub const DB = struct {
         const source = try self.alloc.create(vector_payload_store_mod.Store);
         errdefer self.alloc.destroy(source);
         var source_policy = vector_payload_store_mod.Store.OpenPolicy.fromEnvironment();
+        source_policy.directory_parent = self.core.index_manager.directory_text_owner;
         source_policy.inventory_read_only = self.open_mode != .query_readonly;
         source.* = try vector_payload_store_mod.Store.openManagedWithPolicy(self.alloc, self.core.index_manager.resource_manager, storage, root, openModeRequiresReadOnlyBackends(self.open_mode), source_policy);
         errdefer source.deinit();
@@ -27185,7 +27186,9 @@ pub const DB = struct {
             const vector_current = try std.fs.path.join(self.alloc, &.{ vector_root, "CURRENT" });
             defer self.alloc.free(vector_current);
             if (try snapshotPathExists(io, vector_current)) {
-                vector_source = try vector_payload_store_mod.Store.open(self.alloc, vector_storage.storage(), vector_root, true);
+                var source_policy = vector_payload_store_mod.Store.OpenPolicy.fromEnvironment();
+                source_policy.directory_parent = self.core.index_manager.directory_text_owner;
+                vector_source = try vector_payload_store_mod.Store.openManagedWithPolicy(self.alloc, null, vector_storage.storage(), vector_root, true, source_policy);
                 store.configurePayloadPolicy(vector_source.?.interface(), false, null);
             }
             try portable_backup.exportPortableToWriterWithOptions(self.alloc, &store, writer, export_options);
@@ -168948,6 +168951,72 @@ test "analyzed contributions workload survives reordered sparse updates and comp
         try std.testing.expectEqual(expected_hits, matches.hits.len);
     };
     if (benchmark) std.debug.print("DOCUMENT_CONTRIBUTIONS fast={d} code={d} entropy={d} reference={d} rows={d} payload={d} sparse={d} changing={d} rounds={d} elapsed_ns={d} sync_ns={d} initial_compaction_ns={d} compaction_ns={d} wal_syncs={d} wal_bytes={d} cache_hits={d} reused_tokens={d}\n", .{ @intFromBool(builtin.mode == .fast), @intFromBool(corpus != null), @intFromBool(entropy), @intFromBool(reference), count, length, @intFromBool(sparse), @intFromBool(changing), rounds, elapsed_ns, sync_ns, initial_compaction_ns, compaction_ns, stats_after.wal_sync_records - stats_before.wal_sync_records, stats_after.wal_append_bytes - stats_before.wal_append_bytes, if (!reference and held_cache != null) held_cache.?.hits.load(.monotonic) - hits_before else 0, if (!reference and held_cache != null) held_cache.?.tokens_reused.load(.monotonic) - tokens_before else 0 });
+}
+
+test "enrolled source vector database exports the protected pinned payload after live replacement" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(base);
+    const root = try std.fs.path.join(a, &.{ base, "table" });
+    defer a.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys.json", .data =
+        \\{"active":"writer","keys":[{"id":"writer","key":"1122334455667788990011223344556677889900112233445566778899001122"}]}
+    });
+    const key_path = try tmp.dir.realPathFileAlloc(io, "keys.json", a);
+    defer a.free(key_path);
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = key_path };
+    var options: OpenOptions = .{
+        .identity_namespace = .{ .table_id = 7, .shard_id = 1 },
+        .table_storage = .{ .dense_embeddings = .vector_store },
+        .start_optional_runtimes = false,
+        .start_index_workers = false,
+    };
+    options.primary_backend.lsm.directory_key = .{ .io = io, .owner = "profiles", .provider = ring.provider(), .index_format = .source_vectors };
+    const key = try expectedDocumentEmbeddingArtifactKeyAlloc(a, "doc", "model");
+    defer a.free(key);
+    const original = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(a, 17, &.{ 0.159, 0.265, 0.358 });
+    defer a.free(original);
+    const changed = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(a, 21, &.{ 0.789, 0.321, 0.745 });
+    defer a.free(changed);
+    {
+        var source = try DB.open(a, root, options);
+        defer source.close();
+        try source.core.store.put(key, original);
+        try source.sync(true);
+    }
+    var source = try DB.open(a, root, options);
+    defer source.close();
+    const before = try source.core.store.get(a, key);
+    defer a.free(before);
+    const before_vector = try enrichment_artifact_codec.decodeDenseEmbeddingAlloc(a, before);
+    defer a.free(before_vector);
+    try std.testing.expectEqualSlices(f32, &.{ 0.159, 0.265, 0.358 }, before_vector);
+    const source_owner = source.local_execution.source_vectors.load(.acquire).?;
+    try std.testing.expect(source_owner.opened.store.directoryScope() != null);
+    const identity = try source.relationalTopologyIdentity();
+    const fence: @import("relational/integrity/topology.zig").Fence = .{ .role = .backup_snapshot, .transition_id = 701, .attempt = 1, .peer_group_id = 1, .owner_group_id = 1, .admission_epoch = identity.next_epoch, .namespace = identity.namespace, .catalog_digest = identity.catalog_digest };
+    try source.applyRelationalTopologyControl(.{ .fence = fence, .action = .begin }, null);
+    const handle = try source.sealBackupCohort("payload-cut", fence, .none);
+    try source.applyRelationalTopologyControl(.{ .fence = fence, .action = .release }, null);
+    try source.core.store.put(key, changed);
+    var output = std.Io.Writer.Allocating.init(a);
+    defer output.deinit();
+    try source.exportBackupCohortPortable(handle, &output.writer, .{}, .none);
+    const recipient = try std.fs.path.join(a, &.{ base, "recipient" });
+    defer a.free(recipient);
+    options.primary_backend.lsm.directory_key.?.owner = "recipient";
+    options.table_storage = .{};
+    var restored = try DB.open(a, recipient, options);
+    defer restored.close();
+    _ = try portable_backup.importPortableWithOptions(a, restored.core.store, output.written(), .{ .unpublished_staging = true, .cohort = .{ .seal = handle, .namespace = identity.namespace } });
+    const got = try restored.core.store.get(a, key);
+    defer a.free(got);
+    const restored_vector = try enrichment_artifact_codec.decodeDenseEmbeddingAlloc(a, got);
+    defer a.free(restored_vector);
+    try std.testing.expectEqualSlices(f32, before_vector, restored_vector);
 }
 
 test "source vector sealed backup retains exact payloads across writes and portable native restore" {

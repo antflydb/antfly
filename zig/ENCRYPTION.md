@@ -748,9 +748,24 @@ Fresh directory HBC and LEANN compatibility LSM stores derive a separate
 key for each logical index. This protects their WAL, sorted runs and
 manifest journals, including compatibility projections rebuilt during
 logical restore and the files left by native HBC promotion. Lake partition
-spools require separate storage protection. The separately provisioned
-`source-vectors` payload owner also needs volume encryption. Existing directory
-owners retain their enrolled index format until logical migration. [Vector storage](pkg/antfly-embedded/src/storage/vector_block_store.zig) · [SDK recovery test](../py/packages/embedded/tests/test_directory_vector_wal_encryption.py)
+spools require separate storage protection. Existing directory owners retain
+their enrolled index format until logical migration.
+
+When a freshly enrolled directory table uses `dense_embeddings: vector_store`,
+its `source-vectors` store derives a table-specific key distinct from the ANN
+index. It protects vector blocks, active and sealed WALs, the published
+manifest, and the optional `SOURCE_DIRECTORY`, `SOURCE_CHECKPOINT` and
+`GC_DEADLINE` maintenance files. Query cuts retain the encrypted blocks and
+sealed WALs and charge active ciphertext bytes to the copy budget. The
+portable backup reader resolves payload references against the pinned source
+store. Earlier directory formats retain their original source-vector files.
+
+On arm64 macOS, 128 source embeddings of 512 float32 dimensions took a
+median 71.5 ms to write and checkpoint with the earlier format and 125 ms with
+the protected format. Reopening took 1.35 ms and 11.3 ms respectively. A
+subsequent read and verification averaged 26 µs and 72 µs per artifact.
+These figures use three interleaved runs per format in one debug process
+with warm filesystem caches. [Vector storage](pkg/antfly-embedded/src/storage/vector_block_store.zig) · [SDK recovery test](../py/packages/embedded/tests/test_directory_vector_wal_encryption.py)
 
 With 480 rows of 512 dimensions, three interleaved arm64 macOS processes
 per version measured the previous exact-vector format and then encrypted HBC
