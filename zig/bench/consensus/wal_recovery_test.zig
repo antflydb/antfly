@@ -55,7 +55,7 @@ test "QuePaxa acknowledged votes survive loss of all unsynced device state" {
     for ([_]bool{ false, true }) |no_sync| {
         var device = sim.ModeledDevice.init(a);
         defer device.deinit();
-        const path = "/quepaxa-durable-vote";
+        const path = "/quepaxa/replicas/node-1001/votes";
         const opts: @import("wal").WalOptions = .{
             .backend = .lsm,
             .storage = device.storage(),
@@ -106,6 +106,29 @@ test "QuePaxa acknowledged votes survive loss of all unsynced device state" {
     }
 }
 
+test "QuePaxa WAL retries a failed directory barrier on an asynchronous handle" {
+    const a = std.testing.allocator;
+    var device = @import("wal").storage_sim.ModeledDevice.init(a);
+    defer device.deinit();
+    const path = "regions/west/shard-7/replica";
+    const opts: @import("wal").WalOptions = .{ .backend = .lsm, .no_sync = true, .storage = device.storage() };
+    {
+        var wal = try WAL.open(path, opts);
+        defer wal.abandonAfterCrash();
+        const lsn = try wal.append("payload");
+        device.injectSyncFailure();
+        try std.testing.expectError(error.InjectedSyncFault, wal.sync(true));
+        try wal.sync(true);
+        try std.testing.expectEqual(@as(u64, 1), lsn);
+        try device.device().crash();
+    }
+    var reopened = try WAL.open(path, opts);
+    defer reopened.close();
+    const entry = (try reopened.readAt(a, 1)) orelse return error.MissingAcknowledgedEntry;
+    defer a.free(entry.data);
+    try std.testing.expectEqualStrings("payload", entry.data);
+}
+
 fn ReplicaFiles(comptime n: usize) type {
     return struct {
         const Self = @This();
@@ -114,6 +137,7 @@ fn ReplicaFiles(comptime n: usize) type {
         tmp: std.testing.TmpDir,
         members: [n]u64 = undefined,
         wals: [n]WAL = undefined,
+        devices: [n]?*@import("wal").storage_sim.ModeledDevice = @splat(null),
         logs: [n]?Log = @splat(null),
 
         fn init() Self {
@@ -124,7 +148,11 @@ fn ReplicaFiles(comptime n: usize) type {
         fn open(self: *Self, i: usize, fresh: bool) !void {
             const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/replica-{d}", .{ self.tmp.sub_path, i }, 0);
             defer a.free(path);
-            self.wals[i] = try WAL.open(path.ptr, .{ .backend = .lsm, .no_sync = false });
+            self.wals[i] = try WAL.open(path.ptr, .{
+                .backend = .lsm,
+                .no_sync = false,
+                .storage = if (self.devices[i]) |device| device.storage() else null,
+            });
             errdefer self.wals[i].abandonAfterCrash();
             const cfg: Log.Config = .{ .node = self.members[i], .group = 10, .epoch = 1, .members = self.members };
             self.logs[i] = if (fresh) try Log.create(a, &self.wals[i], cfg) else try Log.recover(a, &self.wals[i], cfg);
@@ -247,6 +275,77 @@ test "QuePaxa ordered command bytes survive lost announcements and minority loss
                     else => unreachable,
                 }
             }
+        }
+    }
+}
+
+test "QuePaxa recovers an exhausted proposer at payload vote and decision writes" {
+    const Cluster = ReplicaFiles(3);
+    const Log = Cluster.Log;
+    const Fault = enum { payload, vote, decision };
+    const a = std.testing.allocator;
+    for ([_]Fault{ .payload, .vote, .decision }) |fault| {
+        var device = @import("wal").storage_sim.ModeledDevice.init(a);
+        defer device.deinit();
+        var cluster = Cluster.init();
+        defer cluster.deinit();
+        cluster.devices[0] = &device;
+        for (0..3) |i| try cluster.open(i, true);
+        var rng = std.Random.DefaultPrng.init(57);
+        const leader = &cluster.logs[0].?;
+        const first = Log.digest(1, "acknowledged");
+        try leader.retain(first, 1, "acknowledged");
+        try std.testing.expectEqual(first, try cluster.decide(0, 1, first, rng.random()));
+        for (1..3) |i| try cluster.logs[i].?.catchUp(cluster.members[0], try leader.slot(1), first, 1, "acknowledged");
+
+        const command = "uncertain";
+        const value = Log.digest(2, command);
+        const second = try leader.slot(2);
+        if (fault == .payload) {
+            device.setCapacityBytes(device.usedBytes());
+            try std.testing.expectError(error.InjectedDeviceFull, leader.retain(value, 2, command));
+        } else {
+            try leader.retain(value, 2, command);
+            var p = try leader.propose(2, value);
+            const vote = try p.request(0, rng.random());
+            if (fault == .vote) {
+                device.setCapacityBytes(device.usedBytes());
+                try std.testing.expectError(error.InjectedDeviceFull, leader.record(vote));
+            } else {
+                const local = try leader.record(vote);
+                try std.testing.expectEqual(.wait, try leader.receive(&p, cluster.members[0], local));
+                const other = &cluster.logs[1].?;
+                try other.retain(value, 2, command);
+                const remote = try other.record(try p.request(1, rng.random()));
+                device.setCapacityBytes(device.usedBytes());
+                // A majority has recorded the value before the proposer can
+                // persist or announce its decision.
+                try std.testing.expectError(error.InjectedDeviceFull, leader.receive(&p, cluster.members[1], remote));
+            }
+        }
+        try std.testing.expect(device.deviceFullFaultsConsumed() > 0);
+        try std.testing.expectError(error.RecoveryRequired, leader.decision(second));
+        try device.device().crash();
+        for (0..3) |i| cluster.crash(i);
+        for (1..3) |i| try cluster.open(i, false);
+        const backup = &cluster.logs[1].?;
+        try std.testing.expectEqual(@as(?u64, 1), try backup.receipt(1, first));
+        const alternate = Log.digest(3, "competing");
+        const candidate = if (fault == .decision) alternate else value;
+        if (fault == .decision) try backup.retain(alternate, 3, "competing") else try backup.retain(value, 2, command);
+        try std.testing.expectEqual(value, try cluster.decide(1, 2, candidate, rng.random()));
+        try cluster.logs[2].?.catchUp(cluster.members[1], second, value, 2, command);
+
+        device.setCapacityBytes(null);
+        try cluster.open(0, false);
+        try leader.catchUp(cluster.members[1], second, value, 2, command);
+        cluster.crash(0);
+        try cluster.open(0, false);
+        for (&cluster.logs) |*replica| {
+            try std.testing.expectEqual(@as(?u64, 1), try replica.*.?.receipt(1, first));
+            try std.testing.expectEqual(@as(?u64, 2), try replica.*.?.receipt(2, value));
+            try std.testing.expectEqual(null, try replica.*.?.receipt(3, alternate));
+            try std.testing.expectEqual(try backup.prefixHash(2), try replica.*.?.prefixHash(2));
         }
     }
 }
