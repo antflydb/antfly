@@ -269,6 +269,14 @@ MEMORY_LIMITS = (
 
 
 def add_memory_limits(parser):
+    parser.add_argument(
+        "--stage-memory-limit",
+        action="append",
+        nargs=3,
+        default=[],
+        metavar=("INDEX", "POOL", "MIB"),
+        help="Override host, backend, combined, kv or scratch memory for one worker",
+    )
     for name in MEMORY_LIMITS:
         parser.add_argument("--" + name.replace("_", "-"), type=int, metavar="MIB")
 
@@ -323,6 +331,30 @@ async def benchmark(args):
                 "streamed stage needs a unique zero-based index and positive MiB budget"
             )
         streamed[index] = budget
+    memory_limits = [
+        {
+            name: getattr(args, name)
+            for name in MEMORY_LIMITS
+            if getattr(args, name, None) is not None
+        }
+        for _ in args.worker
+    ]
+    overrides = set()
+    for stage, pool, value in getattr(args, "stage_memory_limit", []):
+        index, budget = int(stage), int(value)
+        name = pool + "_budget_mb"
+        if (
+            not 0 <= index < len(memory_limits)
+            or name not in MEMORY_LIMITS
+            or budget <= 0
+        ):
+            raise ValueError(
+                "stage memory limit needs a valid worker, memory pool and positive MiB"
+            )
+        if (index, name) in overrides:
+            raise ValueError("duplicate stage memory limit")
+        overrides.add((index, name))
+        memory_limits[index][name] = budget
     known_hosts = getattr(args, "worker_known_hosts", None)
     text_mode = getattr(args, "generate_text", False)
     workers = []
@@ -417,10 +449,8 @@ async def benchmark(args):
                 command.append(
                     "--a4b-media-device-kv" if media else "--a4b-text-device-kv"
                 )
-            for name in MEMORY_LIMITS:
-                limit = getattr(args, name, None)
-                if limit is not None:
-                    command.extend(["--" + name.replace("_", "-"), str(limit)])
+            for name, limit in memory_limits[idx].items():
+                command.extend(["--" + name.replace("_", "-"), str(limit)])
             if args.prefill_chunk_size is not None:
                 command.extend(["--prefill-chunk-size", str(args.prefill_chunk_size)])
             log = (args.out_dir / f"stage-{idx}.log").open("xb")
@@ -569,6 +599,7 @@ async def benchmark(args):
             **response,
             "workers": args.worker,
             "model_sha256": args.sha256,
+            "stage_memory_limits_mib": memory_limits,
             "stage_residency": [
                 {
                     "mode": "streamed" if i in streamed else "resident",
@@ -1010,6 +1041,8 @@ def public_generate(argv):
         )
     for index in opts.a4b_device_kv_stage or []:
         run.extend(["--a4b-device-kv-stage", str(index)])
+    for stage, pool, budget in opts.stage_memory_limit:
+        run.extend(["--stage-memory-limit", stage, pool, budget])
     for index, budget in opts.streamed_stage:
         run.extend(["--streamed-stage", str(index), str(budget)])
     for key in (

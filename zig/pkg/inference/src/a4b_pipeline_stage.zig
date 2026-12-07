@@ -39,6 +39,32 @@ test "device KV stays scoped to the qualified visual suffix" {
     try std.testing.expect(!usesDeviceKv(.{ 29, 30 }, true, true, 30, true));
 }
 
+pub const ForwardedPrompt = struct {
+    count: u32,
+    digest: [32]u8,
+
+    pub fn read(r: *std.Io.Reader, limit: usize) !ForwardedPrompt {
+        if (!std.mem.eql(u8, try r.take(4), "PFX1")) return error.InvalidArguments;
+        const count = try r.takeInt(u32, .little);
+        if (count == 0 or count > limit) return error.PromptTooLong;
+        var digest: [32]u8 = undefined;
+        try r.readSliceAll(&digest);
+        return .{ .count = count, .digest = digest };
+    }
+};
+
+test "forwarded media descriptor is bounded before KV admission" {
+    const encoded = "PFX1" ++ "\x03\x00\x00\x00" ++ "0123456789abcdef0123456789abcdef";
+    var valid = std.Io.Reader.fixed(encoded);
+    const prompt = try ForwardedPrompt.read(&valid, 3);
+    try std.testing.expectEqual(3, prompt.count);
+    try std.testing.expectEqualSlices(u8, "0123456789abcdef0123456789abcdef", &prompt.digest);
+    var oversized = std.Io.Reader.fixed(encoded);
+    try std.testing.expectError(error.PromptTooLong, ForwardedPrompt.read(&oversized, 2));
+    var truncated = std.Io.Reader.fixed(encoded[0..39]);
+    try std.testing.expectError(error.EndOfStream, ForwardedPrompt.read(&truncated, 3));
+}
+
 pub fn run(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -47,7 +73,7 @@ pub fn run(
     layers: [2]u16,
     prompt: []const i32,
     prepared_embeddings: ?ops.CT,
-    forwarded_prompt_limit: ?usize,
+    forwarded_prompt: ?ForwardedPrompt,
     tokens: usize,
     prefill_chunk: usize,
     state: *generation.NativeDecodeState,
@@ -58,19 +84,18 @@ pub fn run(
         cfg.ple_hidden_size != 0 or cfg.num_kv_shared_layers != 0 or layers[0] >= layers[1] or
         layers[1] > cfg.num_hidden_layers or tokens == 0) return error.UnsupportedShape;
     var in_buf: [8192]u8 = undefined;
-    var out_buf: [8192]u8 = undefined;
+    // A complete A4B decode frame fits in one aligned writer buffer.
+    var out_buf: [8 + 2816 * @sizeOf(f32)]u8 align(@alignOf(f32)) = undefined;
     var input = std.Io.File.stdin().readerStreaming(io, &in_buf);
     var output = std.Io.File.stdout().writerStreaming(io, &out_buf);
     const r = &input.interface;
     const w = &output.interface;
     const first = layers[0] == 0;
     var digest: [32]u8 = undefined;
-    const prompt_len: usize = if (forwarded_prompt_limit) |limit| received: {
-        if (first or prompt.len != 0 or !std.mem.eql(u8, try r.take(4), "PFX1")) return error.InvalidArguments;
-        const count = try r.takeInt(u32, .little);
-        if (count == 0 or count > limit) return error.PromptTooLong;
-        try r.readSliceAll(&digest);
-        break :received count;
+    const prompt_len: usize = if (forwarded_prompt) |descriptor| received: {
+        if (first or prompt.len != 0) return error.InvalidArguments;
+        digest = descriptor.digest;
+        break :received descriptor.count;
     } else local: {
         if (prompt.len == 0) return error.UnsupportedShape;
         std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(prompt), &digest, .{});
@@ -105,11 +130,7 @@ pub fn run(
 
     const clock = @import("antfly_platform").time.monotonicNs;
     const trace_boundaries = @import("antfly_platform").env.getenvBool("ANTFLY_A4B_TRACE_BOUNDARIES");
-    // Keep one receiver-owned row for single-token inter-stage transfers.
-    // The host wire bytes outlive the tensor download through the writer flush.
     const direct_readback = !last and @import("antfly_platform").env.getenvBool("ANTFLY_A4B_REUSE_DECODE_READBACK");
-    const decode_row = if (direct_readback) try allocator.alloc(f32, cfg.hidden_size) else null;
-    defer if (decode_row) |row| allocator.free(row);
     var generated: usize = 0;
     var consumed: usize = 0;
     var previous: i64 = 0;
@@ -154,14 +175,26 @@ pub fn run(
             std.log.info("a4b_boundary seq={d} rows={d} prefill={d} input_wait_ns={d} compute_readback_ns={d} write_ns={d}", .{ seq, rows, @intFromBool(prefill), input_ready_ns - begin_ns, output_ready_ns - input_ready_ns, clock() - output_ready_ns });
         };
         if (!last) {
-            const reused = !prefill and decode_row != null and try cb.readFloat32Into(result, decode_row.?);
-            const output_rows = if (reused) decode_row.? else try cb.toFloat32(result, allocator);
-            defer if (!reused) allocator.free(output_rows);
-            if (trace_boundaries) output_ready_ns = clock();
-            if (output_rows.len != rows * cfg.hidden_size) return error.InvalidShape;
-            if (prefill and rows > 1 and scratch != null) {
-                try scratch.?.write(w, std.mem.sliceAsBytes(output_rows));
-            } else try w.writeAll(std.mem.sliceAsBytes(output_rows));
+            // The header occupies eight bytes in the freshly flushed writer.
+            // Download directly after it so the relay receives one framed row.
+            const direct = if (!prefill and direct_readback and w.end == 8 and cfg.hidden_size == 2816) blk: {
+                const bytes = w.unusedCapacitySlice();
+                const values = std.mem.bytesAsSlice(f32, @as([]align(@alignOf(f32)) u8, @alignCast(bytes)));
+                if (!try cb.readFloat32Into(result, values)) break :blk false;
+                w.advance(bytes.len);
+                break :blk true;
+            } else false;
+            if (direct) {
+                if (trace_boundaries) output_ready_ns = clock();
+            } else {
+                const output_rows = try cb.toFloat32(result, allocator);
+                defer allocator.free(output_rows);
+                if (trace_boundaries) output_ready_ns = clock();
+                if (output_rows.len != rows * cfg.hidden_size) return error.InvalidShape;
+                if (prefill and rows > 1 and scratch != null) {
+                    try scratch.?.write(w, std.mem.sliceAsBytes(output_rows));
+                } else try w.writeAll(std.mem.sliceAsBytes(output_rows));
+            }
         } else if (consumed == prompt_len) {
             const normalized = try gpt.applyFinalNorm(cb, allocator, cfg, result);
             defer if (normalized != result) cb.free(normalized);

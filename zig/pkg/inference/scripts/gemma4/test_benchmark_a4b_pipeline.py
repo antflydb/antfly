@@ -136,12 +136,14 @@ r, w = sys.stdin.buffer, sys.stdout.buffer
 args = sys.argv
 lo, hi = map(int, args[args.index('--a4b-pipeline-stage') + 1].split(':'))
 limit = int(args[args.index('--max-tokens') + 1])
-for flag, value in [('--backend-budget-mb','20480'),('--combined-budget-mb','40960'),('--host-budget-mb','8192'),('--scratch-budget-mb','512')]:
+for flag, value in [('--combined-budget-mb','40960'),('--host-budget-mb','8192'),('--scratch-budget-mb','512')]:
     assert args[args.index(flag) + 1] == value
 if '--a4b-text-device-kv' in args:
     assert lo == 1 and hi == 15 and '--video' not in args and '--image' not in args
 if '--a4b-media-device-kv' in args:
     assert lo == 1 and hi == 15 and '--video' in args
+expected = '16000' if lo == 1 and '--a4b-text-device-kv' in args and 'streamed' in args else '20480'
+assert args.count('--backend-budget-mb') == 1 and args[args.index('--backend-budget-mb') + 1] == expected
 raw = '--raw-prompt' in args
 assert args[1] == 'generate' and '--disable-thinking' in args
 if '--image' in args or '--video' in args:
@@ -234,7 +236,17 @@ w.flush()
                 (
                     "streamed-stage-kv",
                     9,
-                    ["--streamed-stage", "1", "6144", "--a4b-device-kv-stage", "1"],
+                    [
+                        "--streamed-stage",
+                        "1",
+                        "6144",
+                        "--a4b-device-kv-stage",
+                        "1",
+                        "--stage-memory-limit",
+                        "1",
+                        "backend",
+                        "16000",
+                    ],
                     [0, 1, 2],
                     "stop",
                     "猫",

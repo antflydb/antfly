@@ -356,7 +356,9 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     } else opts.draft_model;
     const started_at = std.Io.Timestamp.now(io, .awake);
 
-    const loaded_video = if (opts.video_path) |path| try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(256 * 1024 * 1024)) else null;
+    const local_video_path = if (opts.stage_forwarded_prompt) null else opts.video_path;
+    const local_image_count = if (opts.stage_forwarded_prompt) 0 else opts.image_count;
+    const loaded_video = if (local_video_path) |path| try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(256 * 1024 * 1024)) else null;
     defer if (loaded_video) |bytes| allocator.free(bytes);
     var loaded_images = std.ArrayListUnmanaged([]u8).empty;
     defer {
@@ -375,7 +377,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     var content_parts = std.ArrayListUnmanaged(generation.Message.ContentPart).empty;
     defer content_parts.deinit(allocator);
 
-    for (0..opts.image_count) |idx| {
+    for (0..local_image_count) |idx| {
         const image_bytes = try std.Io.Dir.cwd().readFileAlloc(io, opts.image_paths[idx], allocator, .limited(std.math.maxInt(usize)));
         try loaded_images.append(allocator, image_bytes);
         try message_images.append(allocator, image_bytes);
@@ -387,7 +389,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         try message_audio.append(allocator, audio_bytes);
         try content_parts.append(allocator, .{ .audio = idx });
     }
-    if ((opts.image_count > 0 or opts.audio_count > 0) and opts.prompt.len > 0) {
+    if ((local_image_count > 0 or opts.audio_count > 0) and opts.prompt.len > 0) {
         try content_parts.append(allocator, .{ .text = opts.prompt });
     }
 
@@ -584,7 +586,16 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     );
     const encoded_prompt_at = std.Io.Timestamp.now(io, .awake);
     defer prompt_encoded.deinit();
-    const prompt_tokens = try generation.estimateNativeGenerationPromptTokenCount(
+    // A suffix consumes projected activations. Admit the actual prefix length
+    // without inspecting the media again or reserving a vision workspace.
+    const pipeline_stage = @import("a4b_pipeline_stage.zig");
+    const forwarded_prompt = if (opts.stage_forwarded_prompt) descriptor: {
+        // The coordinator waits for AFS1 before sending the run mode.
+        var buffer: [40]u8 = undefined;
+        var input = std.Io.File.stdin().readerStreaming(io, &buffer);
+        break :descriptor try pipeline_stage.ForwardedPrompt.read(&input.interface, prompt_token_limit);
+    } else null;
+    const prompt_tokens = if (forwarded_prompt) |descriptor| descriptor.count else try generation.estimateNativeGenerationPromptTokenCount(
         countPromptTokens(prompt_encoded.attention_mask),
         prompt_media_admission.token_allowance,
         gpt_config,
@@ -1039,7 +1050,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     if (opts.pipeline_stage) |range| {
         if (kv_dtype != .f16 or graph_mode or opts.a4b_residency_mode == .auto) return error.InvalidArguments;
         if (!stage_media) return @import("a4b_pipeline_stage.zig").run(allocator, io, &cb, gpt_config, range, prompt_encoded.ids[0..prompt_tokens], null, null, @intCast(opts.max_tokens), config.prefill_chunk_size, &decode_state, tokenizer);
-        if (opts.stage_forwarded_prompt) return @import("a4b_pipeline_stage.zig").run(allocator, io, &cb, gpt_config, range, &.{}, null, prompt_tokens, @intCast(opts.max_tokens), config.prefill_chunk_size, &decode_state, tokenizer);
+        if (forwarded_prompt != null) return pipeline_stage.run(allocator, io, &cb, gpt_config, range, &.{}, null, forwarded_prompt, @intCast(opts.max_tokens), config.prefill_chunk_size, &decode_state, tokenizer);
     }
     var draft_kv_manager: ?runtime.kv.manager.KvManager = null;
     defer if (draft_kv_manager) |*manager| manager.deinit();
