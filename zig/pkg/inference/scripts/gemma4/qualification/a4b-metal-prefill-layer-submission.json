@@ -58,6 +58,18 @@
       {"name": "Routed GELU and multiply", "encoders": 60, "gpu_ms": 16.741}
     ]
   },
+  "stinkbug_concurrent_scheduling_screen": {
+    "package_sha256": "3578b25bef019b45c7eeaa2c1837c348c76c880c807c23dd5d161e77b8e4b0d0",
+    "prompt_tokens": 870,
+    "output_tokens": 32,
+    "scope": "One warm-file fresh process per arm. Paired layers, shared prefill weights, four-row Q4, four-value attention, and ordered resident RMS were enabled in all arms. Runtime logs confirmed each requested concurrent scheduling policy.",
+    "output_ids_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+    "runs": [
+      {"arm": "control", "prefill_ms": 1091, "total_ms": 1717, "matched_prefix": 32},
+      {"arm": "range_hazards", "flag": "TERMITE_METAL_ENABLE_A4B_CONCURRENT_HAZARD=1", "prefill_ms": 1090, "total_ms": 1709, "matched_prefix": 32},
+      {"arm": "dag", "flag": "TERMITE_METAL_ENABLE_A4B_DAG_SCHEDULER=1", "prefill_ms": 1090, "total_ms": 1718, "matched_prefix": 32}
+    ]
+  },
   "screens": {
     "resident-pilot": {
       "host": "Stinkbug",
