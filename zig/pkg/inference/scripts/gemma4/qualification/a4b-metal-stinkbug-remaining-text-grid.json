@@ -1,0 +1,274 @@
+{
+  "scope": "Warm-file fresh processes on Stinkbug using the Wolfspider-built Antfly package and pinned instrumented completion runner. For each of four workloads, one Antfly run was paired with pinned replay of all frozen Antfly output IDs and with pinned natural generation. Both used Q4_0 GGUF, identical raw prompt IDs, F16 KV, greedy settings, ignored EOS and the same cap. An opposite-order replay pair at 870/16 followed an unusually slow pinned launch. Each timed run monitored other inference and compiler processes.",
+  "pinned_revision": "217ccb20a8",
+  "compiler": "Nix Zig 0.17.0 (d06d3fa9b871a8a9ef154cfd0076abaf81c00806)",
+  "prompt_ids_sha256_le_i32": {
+    "870": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+    "3750": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355"
+  },
+  "startup_observation": "The first 870/16 replay took 7.166 s fresh and wrote context setup at about 6.074 s. The natural run wrote setup at about 0.687 s and the opposite-order replay took 1.690 s fresh. The slow run remains in the receipt.",
+  "workloads": [
+    {
+      "host": "Stinkbug",
+      "prompt_tokens": 870,
+      "output_tokens": 16,
+      "binary_and_fixture_sha256": {
+        "antfly": "d0fb9fcb9573072c57992a5e934f43e39c36fa388b650f4695b5b3142dbf4681",
+        "llama-completion-replay": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+        "gemma-4-26B_q4_0-it.gguf": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+        "chat-long.txt": "8e9a8c74c14a5f3a5ba2684207b5c1324058c3b6683b184ba2ea61aa47525052"
+      },
+      "flags": {
+        "ANTFLY_INFERENCE_JSON_TOKEN_IDS": "1",
+        "ANTFLY_INFERENCE_METAL_RESIDENT_ORDERED_PREFILL_NORM": "1",
+        "ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS": "1",
+        "ANTFLY_INFERENCE_METAL_SHARED_PREFILL_SLOTS": "1",
+        "ANTFLY_INFERENCE_METAL_DEVICE_PREFILL_ROUTES": "1",
+        "ANTFLY_INFERENCE_METAL_PREFILL_FOUR_VALUES": "1",
+        "ANTFLY_INFERENCE_METAL_Q4_PAIR_FOUR_ROWS": "1",
+        "ANTFLY_INFERENCE_METAL_Q4_PAIR_TWO_ROWS": "1",
+        "ANTFLY_INFERENCE_METAL_Q4_PAIR_2D_GROUP": "1"
+      },
+      "runs": [
+        {
+          "arm": "native",
+          "prefill_ms": 1086.0,
+          "decode_ms": 250.0,
+          "fresh_s": 1.6274645830271766,
+          "reported_offload": null,
+          "frozen_prefix": 16,
+          "frozen_positions": 16,
+          "output_ids_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f"
+        },
+        {
+          "arm": "pinned-fixed",
+          "prefill_ms": 697.49,
+          "decode_ms": 163.25,
+          "fresh_s": 7.165617750026286,
+          "reported_offload": "31/31",
+          "frozen_prefix": 16,
+          "frozen_positions": 16,
+          "output_ids_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f"
+        },
+        {
+          "arm": "pinned-natural",
+          "prefill_ms": 676.68,
+          "decode_ms": 155.16,
+          "fresh_s": 1.7853937500622123,
+          "reported_offload": "31/31",
+          "frozen_prefix": 16,
+          "frozen_positions": 16,
+          "output_ids_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f"
+        }
+      ]
+    },
+    {
+      "host": "Stinkbug",
+      "prompt_tokens": 870,
+      "output_tokens": 128,
+      "binary_and_fixture_sha256": {
+        "antfly": "d0fb9fcb9573072c57992a5e934f43e39c36fa388b650f4695b5b3142dbf4681",
+        "llama-completion-replay": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+        "gemma-4-26B_q4_0-it.gguf": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+        "chat-long.txt": "8e9a8c74c14a5f3a5ba2684207b5c1324058c3b6683b184ba2ea61aa47525052"
+      },
+      "flags": {
+        "ANTFLY_INFERENCE_JSON_TOKEN_IDS": "1",
+        "ANTFLY_INFERENCE_METAL_RESIDENT_ORDERED_PREFILL_NORM": "1",
+        "ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS": "1",
+        "ANTFLY_INFERENCE_METAL_SHARED_PREFILL_SLOTS": "1",
+        "ANTFLY_INFERENCE_METAL_DEVICE_PREFILL_ROUTES": "1",
+        "ANTFLY_INFERENCE_METAL_PREFILL_FOUR_VALUES": "1",
+        "ANTFLY_INFERENCE_METAL_Q4_PAIR_FOUR_ROWS": "1",
+        "ANTFLY_INFERENCE_METAL_Q4_PAIR_TWO_ROWS": "1",
+        "ANTFLY_INFERENCE_METAL_Q4_PAIR_2D_GROUP": "1"
+      },
+      "runs": [
+        {
+          "arm": "pinned-fixed",
+          "prefill_ms": 673.91,
+          "decode_ms": 1314.64,
+          "fresh_s": 2.8589504590490833,
+          "reported_offload": "31/31",
+          "frozen_prefix": 128,
+          "frozen_positions": 128,
+          "output_ids_sha256": "315165ec9dd5ab6c7c413fbb0566dbd6a7476200d26c4713d64a017b24aa1f66"
+        },
+        {
+          "arm": "native",
+          "prefill_ms": 1083.0,
+          "decode_ms": 1697.0,
+          "fresh_s": 3.1120884160045534,
+          "reported_offload": null,
+          "frozen_prefix": 128,
+          "frozen_positions": 128,
+          "output_ids_sha256": "315165ec9dd5ab6c7c413fbb0566dbd6a7476200d26c4713d64a017b24aa1f66"
+        },
+        {
+          "arm": "pinned-natural",
+          "prefill_ms": 675.87,
+          "decode_ms": 1305.67,
+          "fresh_s": 2.916064999997616,
+          "reported_offload": "31/31",
+          "frozen_prefix": 16,
+          "frozen_positions": 17,
+          "output_ids_sha256": "333b8ac42abfcffa02a3a272f585c895c213748a75440c73dc151fd106cc375e"
+        }
+      ]
+    },
+    {
+      "host": "Stinkbug",
+      "prompt_tokens": 3750,
+      "output_tokens": 16,
+      "binary_and_fixture_sha256": {
+        "antfly": "d0fb9fcb9573072c57992a5e934f43e39c36fa388b650f4695b5b3142dbf4681",
+        "llama-completion-replay": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+        "gemma-4-26B_q4_0-it.gguf": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+        "p2-chat-4k.txt": "22ae7bf63236240fc180213e0fe51ae5e0c68801afc6a55c1e1b13c01daac83e"
+      },
+      "flags": {
+        "ANTFLY_INFERENCE_JSON_TOKEN_IDS": "1",
+        "TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH": "1",
+        "TERMITE_METAL_ENABLE_A4B_PREPARED_DECODE": "1",
+        "ANTFLY_INFERENCE_METAL_A4B_PREFILL_RMS_ORDERED": "1",
+        "ANTFLY_INFERENCE_METAL_SEPARATE_PREFILL_ENCODERS": "1",
+        "ANTFLY_INFERENCE_METAL_DEVICE_PREFILL_ROUTES": "1",
+        "ANTFLY_INFERENCE_METAL_PREFILL_FOUR_VALUES": "1",
+        "ANTFLY_INFERENCE_METAL_Q4_PAIR_FOUR_ROWS": "1",
+        "ANTFLY_INFERENCE_METAL_Q4_PAIR_TWO_ROWS": "1",
+        "ANTFLY_INFERENCE_METAL_Q4_PAIR_2D_GROUP": "1"
+      },
+      "runs": [
+        {
+          "arm": "native",
+          "prefill_ms": 4455.0,
+          "decode_ms": 232.0,
+          "fresh_s": 4.982421583030373,
+          "reported_offload": null,
+          "frozen_prefix": 16,
+          "frozen_positions": 16,
+          "output_ids_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab"
+        },
+        {
+          "arm": "pinned-fixed",
+          "prefill_ms": 2940.53,
+          "decode_ms": 184.81,
+          "fresh_s": 3.9767877500271425,
+          "reported_offload": "31/31",
+          "frozen_prefix": 16,
+          "frozen_positions": 16,
+          "output_ids_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab"
+        },
+        {
+          "arm": "pinned-natural",
+          "prefill_ms": 2940.04,
+          "decode_ms": 163.29,
+          "fresh_s": 3.9818113340297714,
+          "reported_offload": "31/31",
+          "frozen_prefix": 16,
+          "frozen_positions": 16,
+          "output_ids_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab"
+        }
+      ]
+    },
+    {
+      "host": "Stinkbug",
+      "prompt_tokens": 3750,
+      "output_tokens": 128,
+      "binary_and_fixture_sha256": {
+        "antfly": "d0fb9fcb9573072c57992a5e934f43e39c36fa388b650f4695b5b3142dbf4681",
+        "llama-completion-replay": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+        "gemma-4-26B_q4_0-it.gguf": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+        "p2-chat-4k.txt": "22ae7bf63236240fc180213e0fe51ae5e0c68801afc6a55c1e1b13c01daac83e"
+      },
+      "flags": {
+        "ANTFLY_INFERENCE_JSON_TOKEN_IDS": "1",
+        "TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH": "1",
+        "TERMITE_METAL_ENABLE_A4B_PREPARED_DECODE": "1",
+        "ANTFLY_INFERENCE_METAL_A4B_PREFILL_RMS_ORDERED": "1",
+        "ANTFLY_INFERENCE_METAL_SEPARATE_PREFILL_ENCODERS": "1",
+        "ANTFLY_INFERENCE_METAL_DEVICE_PREFILL_ROUTES": "1",
+        "ANTFLY_INFERENCE_METAL_PREFILL_FOUR_VALUES": "1",
+        "ANTFLY_INFERENCE_METAL_Q4_PAIR_FOUR_ROWS": "1",
+        "ANTFLY_INFERENCE_METAL_Q4_PAIR_TWO_ROWS": "1",
+        "ANTFLY_INFERENCE_METAL_Q4_PAIR_2D_GROUP": "1"
+      },
+      "runs": [
+        {
+          "arm": "pinned-fixed",
+          "prefill_ms": 2942.91,
+          "decode_ms": 1370.74,
+          "fresh_s": 5.198324083001353,
+          "reported_offload": "31/31",
+          "frozen_prefix": 128,
+          "frozen_positions": 128,
+          "output_ids_sha256": "7b3e5ed48c60ff032790f3d55a8419fae60229782abf695dc0a3c2305e141569"
+        },
+        {
+          "arm": "native",
+          "prefill_ms": 4460.0,
+          "decode_ms": 1675.0,
+          "fresh_s": 6.4160166250076145,
+          "reported_offload": null,
+          "frozen_prefix": 128,
+          "frozen_positions": 128,
+          "output_ids_sha256": "7b3e5ed48c60ff032790f3d55a8419fae60229782abf695dc0a3c2305e141569"
+        },
+        {
+          "arm": "pinned-natural",
+          "prefill_ms": 2940.32,
+          "decode_ms": 1376.99,
+          "fresh_s": 5.2431951250182465,
+          "reported_offload": "31/31",
+          "frozen_prefix": 17,
+          "frozen_positions": 91,
+          "output_ids_sha256": "b13208fe69f4e521e85d0c31172fbf610de48ea046493dedee488fcb10e1d46f"
+        }
+      ]
+    },
+    {
+      "host": "Stinkbug",
+      "prompt_tokens": 870,
+      "output_tokens": 16,
+      "binary_and_fixture_sha256": {
+        "antfly": "d0fb9fcb9573072c57992a5e934f43e39c36fa388b650f4695b5b3142dbf4681",
+        "llama-completion-replay": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+        "gemma-4-26B_q4_0-it.gguf": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+        "chat-long.txt": "8e9a8c74c14a5f3a5ba2684207b5c1324058c3b6683b184ba2ea61aa47525052"
+      },
+      "flags": {
+        "ANTFLY_INFERENCE_JSON_TOKEN_IDS": "1",
+        "ANTFLY_INFERENCE_METAL_RESIDENT_ORDERED_PREFILL_NORM": "1",
+        "ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS": "1",
+        "ANTFLY_INFERENCE_METAL_SHARED_PREFILL_SLOTS": "1",
+        "ANTFLY_INFERENCE_METAL_DEVICE_PREFILL_ROUTES": "1",
+        "ANTFLY_INFERENCE_METAL_PREFILL_FOUR_VALUES": "1",
+        "ANTFLY_INFERENCE_METAL_Q4_PAIR_FOUR_ROWS": "1",
+        "ANTFLY_INFERENCE_METAL_Q4_PAIR_TWO_ROWS": "1",
+        "ANTFLY_INFERENCE_METAL_Q4_PAIR_2D_GROUP": "1"
+      },
+      "runs": [
+        {
+          "arm": "pinned-fixed",
+          "prefill_ms": 674.24,
+          "decode_ms": 155.75,
+          "fresh_s": 1.6899175830185413,
+          "reported_offload": "31/31",
+          "frozen_prefix": 16,
+          "frozen_positions": 16,
+          "output_ids_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f"
+        },
+        {
+          "arm": "native",
+          "prefill_ms": 1083.0,
+          "decode_ms": 250.0,
+          "fresh_s": 1.6149319579126313,
+          "reported_offload": null,
+          "frozen_prefix": 16,
+          "frozen_positions": 16,
+          "output_ids_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f"
+        }
+      ]
+    }
+  ]
+}
