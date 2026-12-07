@@ -162,8 +162,12 @@ text normalizer on both reference and hypothesis. RTF is compute time
   window. Parakeet runs warm after its first clip. Whisper's RTF is therefore
   an upper bound, but its WER is not affected.
 - Natively, F16 is slightly faster than f32 because it streams half the
-  weight bytes. Q4_0 matches f32 on CTC and is about 14% slower on TDT;
-  Q4_0 rows are decoded on every call rather than prepacked. Q4_0 CTC moved
+  weight bytes. Q4_0 matches f32 on CTC and is 2-6% slower on TDT in
+  alternating runs (the table's 47.5 s Q4_0 TDT run landed in a slower
+  phase: its attention core and depthwise conv, which don't read Q4_0
+  weights, slowed by the same 12-15%). Q4_0 rows are decoded per call into
+  column panels instead of prepacked. Prepacking them as f32 or F16 would
+  cost the 2.4 or 1.2 GB that Q4_0 exists to avoid. Q4_0 CTC moved
   from 2.91% to 3.08% WER (two words): its linears now use f32 activations
   over decoded Q4_0 rows instead of the previous quantized-activation kernel.
   The WebAssembly rows were measured before these native changes. In wasm the
