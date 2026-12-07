@@ -49444,6 +49444,11 @@ static size_t termite_metal_join_short_expert_runs(
     return end;
 }
 
+static bool antfly_metal_join_short_expert_runs(const termite_metal_decode_runtime *runtime) {
+    const char *override = getenv("ANTFLY_INFERENCE_METAL_JOIN_SHORT_EXPERT_RUNS");
+    return override == NULL ? runtime->grouped_flash_prefill : termite_metal_env_flag_enabled(override);
+}
+
 static id<MTLBuffer> antfly_metal_q4_grouped_directory(
     termite_metal_decode_runtime *runtime, const uint32_t *ids, size_t rows,
     size_t experts, size_t in_dim, size_t out_dim, size_t input_offset, size_t *tile_count
@@ -49613,7 +49618,7 @@ int termite_metal_decode_runtime_apply_quantized_linear_id_slot_device(
                 weight_buffer, runtime->quant_linear_weight_offsets[slot], expert_bytes, row_offset * row_stride,
                 output_buffer, output_offset) != 0) return -15;
             const bool join_short_runs = directory != nil &&
-                termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_JOIN_SHORT_EXPERT_RUNS"));
+                antfly_metal_join_short_expert_runs(runtime);
             size_t run_start = 0;
             while (run_start < rows) {
                 const uint32_t expert = expert_ids[run_start];
@@ -49813,7 +49818,7 @@ int termite_metal_decode_runtime_apply_quantized_linear_pair_id_slots_device(
                     output_b_buffer, output_b_offset) != 0) return -15;
             }
             const bool join_short_runs = directory != nil &&
-                termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_JOIN_SHORT_EXPERT_RUNS"));
+                antfly_metal_join_short_expert_runs(runtime);
             size_t run_start = 0;
             while (run_start < rows) {
                 const uint32_t expert = expert_ids[run_start];

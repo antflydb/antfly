@@ -1168,7 +1168,7 @@ pub const DecoderAttentionWeights = struct {
         defer cb.free(scaled);
         const tables = if (self.pass_rotary) |cache| try cache.get(cb, self, rows, offset) else try self.makeRotaryTables(cb, rows, offset);
         defer if (self.pass_rotary == null) tables.deinit(cb);
-        if (@import("build_options").enable_cuda and arithmetic.cudaActive(cb) and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_FUSED_ROTARY_PRODUCTS")) {
+        if (@import("build_options").enable_cuda and arithmetic.cudaActive(cb) and arithmetic.residentOption("ANTFLY_DIFFUSIONGEMMA_CUDA_FUSED_ROTARY_PRODUCTS")) {
             if (try @import("../ops/cuda/cuda_compute.zig").rotaryTableProducts(cb, scaled, tables.cos, tables.sin, rows, heads, self.dim)) |out| return out;
         }
         const half = self.dim / 2;

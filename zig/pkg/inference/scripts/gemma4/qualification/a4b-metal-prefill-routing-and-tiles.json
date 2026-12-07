@@ -971,5 +971,173 @@
       "wall_s": 9.60668404190801,
       "exact": true
     }
-  ]
+  ],
+  "stinkbug_short_expert_runs": {
+    "method": "Same Wolfspider-built candidate executable as the joined Wolfspider trials. Three rotations of control, joined and pinned on each prompt. Each arm compared against its own frozen output.",
+    "binary_sha256": "ab77562ddced92cecbce326842c472c6a16cc13229ca01b5ac57959d0659d5e5",
+    "runs": [
+      {
+        "case": "second-prompt-frozen",
+        "arm": "control",
+        "rep": 0,
+        "wall_s": 12.299950999964494,
+        "prefill_ms": 5271.0,
+        "decode_ms": 6731.0,
+        "matches_frozen": true
+      },
+      {
+        "case": "second-prompt-frozen",
+        "arm": "joined",
+        "rep": 0,
+        "wall_s": 12.417221874988172,
+        "prefill_ms": 5249.0,
+        "decode_ms": 6759.0,
+        "matches_frozen": true
+      },
+      {
+        "case": "second-prompt-frozen",
+        "arm": "pinned",
+        "rep": 0,
+        "wall_s": 9.505380250047892,
+        "prefill_ms": 2937.8,
+        "decode_ms": 5475.84,
+        "matches_frozen": true
+      },
+      {
+        "case": "second-prompt-frozen",
+        "arm": "control",
+        "rep": 1,
+        "wall_s": 12.346586749947164,
+        "prefill_ms": 5276.0,
+        "decode_ms": 6765.0,
+        "matches_frozen": true
+      },
+      {
+        "case": "second-prompt-frozen",
+        "arm": "joined",
+        "rep": 1,
+        "wall_s": 12.376476709032431,
+        "prefill_ms": 5259.0,
+        "decode_ms": 6754.0,
+        "matches_frozen": true
+      },
+      {
+        "case": "second-prompt-frozen",
+        "arm": "pinned",
+        "rep": 1,
+        "wall_s": 9.355849125015084,
+        "prefill_ms": 2942.75,
+        "decode_ms": 5476.2,
+        "matches_frozen": true
+      },
+      {
+        "case": "second-prompt-frozen",
+        "arm": "control",
+        "rep": 2,
+        "wall_s": 12.490994666004553,
+        "prefill_ms": 5272.0,
+        "decode_ms": 6763.0,
+        "matches_frozen": true
+      },
+      {
+        "case": "second-prompt-frozen",
+        "arm": "joined",
+        "rep": 2,
+        "wall_s": 12.290945290995296,
+        "prefill_ms": 5256.0,
+        "decode_ms": 6763.0,
+        "matches_frozen": true
+      },
+      {
+        "case": "second-prompt-frozen",
+        "arm": "pinned",
+        "rep": 2,
+        "wall_s": 9.418311916990206,
+        "prefill_ms": 2940.48,
+        "decode_ms": 5465.92,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "control",
+        "rep": 0,
+        "wall_s": 14.6301923749852,
+        "prefill_ms": 5291.0,
+        "decode_ms": 6736.0,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "joined",
+        "rep": 0,
+        "wall_s": 12.371610082976986,
+        "prefill_ms": 5261.0,
+        "decode_ms": 6741.0,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "pinned",
+        "rep": 0,
+        "wall_s": 12.895871249958873,
+        "prefill_ms": 2975.3,
+        "decode_ms": 5471.21,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "control",
+        "rep": 1,
+        "wall_s": 12.406108374998439,
+        "prefill_ms": 5288.0,
+        "decode_ms": 6739.0,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "joined",
+        "rep": 1,
+        "wall_s": 12.334843666991219,
+        "prefill_ms": 5265.0,
+        "decode_ms": 6740.0,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "pinned",
+        "rep": 1,
+        "wall_s": 9.433124667033553,
+        "prefill_ms": 2948.42,
+        "decode_ms": 5463.98,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "control",
+        "rep": 2,
+        "wall_s": 12.353062667010818,
+        "prefill_ms": 5285.0,
+        "decode_ms": 6754.0,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "joined",
+        "rep": 2,
+        "wall_s": 12.316944250022061,
+        "prefill_ms": 5260.0,
+        "decode_ms": 6751.0,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "pinned",
+        "rep": 2,
+        "wall_s": 9.462814041995443,
+        "prefill_ms": 2947.03,
+        "decode_ms": 5466.1,
+        "matches_frozen": true
+      }
+    ]
+  }
 }

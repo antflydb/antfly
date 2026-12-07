@@ -701,5 +701,38 @@
       },
       "trial": 4
     }
-  ]
+  ],
+  "packaged_default_oracle": {
+    "case": "long",
+    "arm": "default",
+    "fusion": false,
+    "kv": false,
+    "fresh": 27.451427046,
+    "peak_rss": 1074737152,
+    "storage_read_bytes": 11806285824,
+    "launch_ns": 1989661995472274,
+    "exit_ns": 1989689446899320,
+    "loaded": 11.332803274,
+    "first": 21.184221893,
+    "correct": true,
+    "passes": 29,
+    "fingerprints_checked": 29,
+    "matched_ids": 512,
+    "output_tokens": 512,
+    "peak_cuda": 52280797424,
+    "blocks": 2,
+    "exact_first_pass_words": 67108864,
+    "sampled_gpu_peak_bytes": 52560773120,
+    "pre_run_memavailable_kb": 123791464,
+    "pre_run_memory_pressure": "some avg10=0.17 avg60=0.17 avg300=0.04 total=4010965162\nfull avg10=0.17 avg60=0.17 avg300=0.04 total=4005155052\n",
+    "outside": 16.118623772,
+    "final_proc_sample": {
+      "ns": 1989689331946032,
+      "rchar": 50603709239,
+      "storage": 11806281728,
+      "peak_rss": 1074737152,
+      "gpu_bytes": 0,
+      "other_gpu_pids": []
+    }
+  }
 }
