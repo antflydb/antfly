@@ -871,6 +871,8 @@ def _request_name_for_model_path(root: Path, model_path: Path) -> str | None:
                 return f"{repo}:{variant}"
         except (OSError, AttributeError, ValueError, KeyError, TypeError):
             return None
+    if not parts:
+        return None
     if len(parts) == 3:
         if parts[0] in TASK_NAME_BY_DIR:
             parts.pop(0)

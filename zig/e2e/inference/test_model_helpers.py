@@ -238,6 +238,7 @@ def test_feature_discovery_returns_the_variant_that_supplied_the_config(
 ):
     monkeypatch.setenv("ANTFLY_INFERENCE_MODELS_DIR", str(tmp_path))
     monkeypatch.delenv("ANTFLY_INFERENCE_TOOL_MODEL", raising=False)
+    assert models._request_name_for_model_path(tmp_path, tmp_path) is None
     model = tmp_path / "acme" / "model" / "gguf%3AQ4"
     model.mkdir(parents=True)
     (model / "genai_config.json").write_text(

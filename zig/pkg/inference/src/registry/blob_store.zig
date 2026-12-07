@@ -231,7 +231,13 @@ pub fn adopt(
         },
         else => return,
     }
-    if (try bestEffortClone(allocator, io, blob, path, .{ .materialize = .{ .digest = sha256_hex, .max_bytes = std.math.maxInt(u64) } })) return;
+    // The staged artifact has already been verified. A larger cache entry
+    // cannot be its clone and need not be read before repair.
+    const verified = cwd.statFile(io, path, .{}) catch |err| switch (err) {
+        error.Canceled => return err,
+        else => return,
+    };
+    if (try bestEffortClone(allocator, io, blob, path, .{ .materialize = .{ .digest = sha256_hex, .max_bytes = verified.size } })) return;
     // Missing or damaged store entry. Publish a complete clone of the
     // verified staging artifact under its digest.
     _ = try bestEffortClone(allocator, io, path, blob, .repair);
@@ -391,7 +397,7 @@ test "blob store reuse clones a verified blob and rejects a damaged one" {
     const blob = try blobPathAlloc(a, store, &digest);
     defer a.free(blob);
     try std.Io.Dir.cwd().deleteFile(io, blob);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = blob, .data = "corrupted" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = blob, .data = "oversized corrupted payload" });
     const other = try std.fs.path.join(a, &.{ root, "other/tokenizer.json" });
     defer a.free(other);
     try std.testing.expect(!try reuse(a, io, store, &digest, other, 1024));
