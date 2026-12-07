@@ -164,7 +164,10 @@ pub fn planRgba(a: std.mem.Allocator, rgba: []const u8, w: usize, h: usize, cont
                     // allowing one level of integer raster rounding.
                     const vertical: u16 = rgba[((box.top + rows.first_gap) * w + x) * 4];
                     const horizontal: u16 = rgba[(y * w + box.left + cols.first_gap) * 4];
-                    if (@as(u16, p[0]) + 1 < vertical * horizontal / 255) return null;
+                    // White gaps are allowed. A nonwhite crossing brighter
+                    // than either rule cannot result from overprinting them.
+                    if (p[0] != 255 and (p[0] > @max(vertical, horizontal) or
+                        @as(u16, p[0]) + 1 < vertical * horizontal / 255)) return null;
                     continue;
                 }
                 const ref = if (rx == rule) (box.top + rows.first_gap) * w + x else y * w + box.left + cols.first_gap;

@@ -142,6 +142,7 @@ fn compressRgba(writer: *std.Io.Writer, view: ImageU8, cancellation: Cancellatio
         const row_data = view.data[offset..][0..row_bytes];
         var chunk_offset: usize = 0;
         while (chunk_offset < row_data.len) {
+            try @import("image_work_control").check();
             try cancellation.check();
             const chunk_end = chunk_offset + @min(row_data.len - chunk_offset, cancellation_work_bytes);
             const chunk = row_data[chunk_offset..chunk_end];
@@ -1512,4 +1513,16 @@ test "PNG borrowed crop encoding rolls back allocation failures" {
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+}
+
+test "PNG crop compression observes the active image work scope" {
+    const work = @import("image_work_control");
+    const Stop = struct {
+        fn check(_: ?*const anyopaque) !void {
+            return error.RequestExpired;
+        }
+    };
+    const scope = work.Scope.enter(.{ .check_fn = Stop.check });
+    defer scope.deinit();
+    try std.testing.expectError(error.RequestExpired, encodeRgba(std.testing.allocator, 1, 1, &.{ 0, 0, 0, 255 }));
 }
