@@ -750,6 +750,95 @@ pub const Table = opaque {
         return std.mem.eql(u8, try State.fileWrappingId(generation.envelope), target_id);
     }
 
+    pub const RekeyProgress = struct { rows_copied: u64, complete: bool };
+    const rekey_checkpoint = "\x00antfly/protected-field/rekey-progress/v1";
+    // The checkpoint is stored only in the encrypted successor. Its cursor
+    // is the exact binary row identity, including embedded zero bytes.
+    const progress_header = 16 + 16 + 8 + 1;
+
+    /// Copy a bounded page from the fenced source into an independently
+    /// enrolled successor. A crash can leave a prefix copied before its
+    /// checkpoint. Authenticate such rows and preserve their write versions.
+    pub fn copyFieldRekeyPage(self: *Table, destination: *Table, operator_secret: []const u8, limit: u32) !RekeyProgress {
+        const source = self.state();
+        const target = destination.state();
+        try requireOperator(source.config.signing_secret, operator_secret);
+        try requireOperator(target.config.signing_secret, operator_secret);
+        const source_id = source.config.enrolled_file_id.?;
+        const target_id = target.config.enrolled_file_id.?;
+        if (limit == 0 or limit > 256 or std.mem.eql(u8, &source_id, &target_id) or
+            !std.mem.eql(u8, &source.file_keys.binding, &target.file_keys.binding)) return error.InvalidProtectedFieldPolicy;
+        if (!db.openModeCanWrite(target.connection.open_mode)) return error.ReadOnly;
+
+        const store = target.connection.backend.native_docstore.?;
+        const retained = try store.getCatalogRecordAlloc(source.alloc, rekey_checkpoint);
+        defer if (retained) |bytes| source.alloc.free(bytes);
+        var rows: u64 = 0;
+        var after: []const u8 = "";
+        if (retained) |bytes| {
+            if (bytes.len < progress_header or bytes.len > progress_header + 1024 or
+                !std.mem.eql(u8, bytes[0..16], &source_id) or !std.mem.eql(u8, bytes[16..32], &target_id) or bytes[40] > 1) return error.CorruptInput;
+            rows = std.mem.readInt(u64, bytes[32..40], .little);
+            after = bytes[progress_header..];
+            if ((rows == 0) != (after.len == 0)) return error.CorruptInput;
+            if (bytes[40] == 1) return .{ .rows_copied = rows, .complete = true };
+        }
+        var page = try source.connection.db.scan(source.alloc, after, "", .{ .resume_from_key = after.len != 0, .limit = limit });
+        defer page.deinit(source.alloc);
+        for (page.hashes) |entry| {
+            try checkRow(entry.id);
+            try copyRekeyRow(source, target, entry.id);
+            after = entry.id;
+        }
+        rows = try std.math.add(u64, rows, page.hashes.len);
+        const complete = page.hashes.len < limit;
+        var next: [progress_header + 1024]u8 = undefined;
+        next[0..16].* = source_id;
+        next[16..32].* = target_id;
+        std.mem.writeInt(u64, next[32..40], rows, .little);
+        next[40] = @intFromBool(complete);
+        @memcpy(next[progress_header..][0..after.len], after);
+        try store.putCatalogRecord(rekey_checkpoint, next[0 .. progress_header + after.len]);
+        try target.connection.db.sync(true);
+        return .{ .rows_copied = rows, .complete = complete };
+    }
+
+    fn copyRekeyRow(source: *State, target: *State, row: []const u8) !void {
+        const a = source.alloc;
+        const options: @import("../db/types.zig").LookupOptions = .{ .include_all_fields = true, .include_primary_digest = true };
+        var saved = (try source.connection.db.lookup(a, row, options)) orelse return error.SourceFileChanged;
+        defer saved.deinit(a);
+        const version = saved.version orelse return error.CorruptInput;
+        if (version == 0) return error.InvalidTimestamp;
+        var parsed = try parseDocument(a, saved.json, 2 * max_document, source.config.policy.nested());
+        defer parsed.deinit();
+        const field = (locateField(&parsed.value, source.config.policy.field) orelse return error.CorruptInput).value;
+        if (field.* != .string) return error.CorruptInput;
+        var private = try source.unseal(a, row, field.string);
+        defer private.deinit(a);
+        if (try target.connection.db.lookup(a, row, options)) |existing| {
+            var prior = existing;
+            defer prior.deinit(a);
+            if (prior.version != version) return error.InvalidProtectedFieldPolicy;
+            var other = try parseDocument(a, prior.json, 2 * max_document, target.config.policy.nested());
+            defer other.deinit();
+            const copy = (locateField(&other.value, target.config.policy.field) orelse return error.CorruptInput).value;
+            if (copy.* != .string) return error.CorruptInput;
+            var verified = try target.unseal(a, row, copy.string);
+            defer verified.deinit(a);
+            field.* = copy.*;
+            if (!std.mem.eql(u8, verified.bytes, private.bytes) or
+                !@import("../../api/json_helpers.zig").jsonValuesEqual(parsed.value, other.value)) return error.InvalidProtectedFieldPolicy;
+            return;
+        }
+        const sealed = try target.seal(a, row, private.bytes);
+        defer a.free(sealed);
+        field.* = .{ .string = sealed };
+        const encoded = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+        defer a.free(encoded);
+        try target.connection.db.batch(.{ .writes = &.{.{ .key = row, .value = encoded }}, .timestamp_ns = version, .sync_level = .write });
+    }
+
     /// Read both enrolled key envelopes and prove current control of their
     /// providers before publishing this physical identity in the catalog.
     pub fn confirmEnrollment(self: *Table, operator_secret: []const u8) ![16]u8 {
@@ -1083,6 +1172,10 @@ pub const ColumnTable = opaque {
 
     pub fn rewrapFieldKey(self: *ColumnTable, operator_secret: []const u8, target_id: []const u8) !bool {
         return self.table().rewrapFieldKey(operator_secret, target_id);
+    }
+
+    pub fn copyFieldRekeyPage(self: *ColumnTable, destination: *ColumnTable, operator_secret: []const u8, limit: u32) !Table.RekeyProgress {
+        return self.table().copyFieldRekeyPage(destination.table(), operator_secret, limit);
     }
 
     pub fn keyDependenciesJson(self: *ColumnTable, a: A, operator_secret: []const u8) ![]u8 {
@@ -1433,6 +1526,36 @@ test "protected Lite documents encrypt the actual document field and enforce sco
         const pair: []const Table.Mutation = &.{ .{ .key = "two", .document = patient }, .{ .key = "three", .document = patient } };
         try std.testing.expectError(error.Forbidden, table.batch(read, pair));
         try table.batch(put, pair);
+        {
+            const next_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "field-rekey.aflite" });
+            const newer = try Table.create(a, io, next_path, cfg);
+            {
+                defer newer.close();
+                try std.testing.expectError(error.Forbidden, table.copyFieldRekeyPage(newer, read, 1));
+                try std.testing.expectError(error.InvalidProtectedFieldPolicy, table.copyFieldRekeyPage(table, signing, 1));
+                // The row commit survived but the progress record did not.
+                try Table.copyRekeyRow(table.state(), newer.state(), "one");
+                const page = try table.copyFieldRekeyPage(newer, signing, 1);
+                try std.testing.expectEqual(@as(u64, 1), page.rows_copied);
+                try std.testing.expect(!page.complete);
+            }
+            const resumed = try Table.open(a, io, next_path, cfg, false);
+            defer resumed.close();
+            const final = try table.copyFieldRekeyPage(resumed, signing, 8);
+            try std.testing.expect(final.complete);
+            try std.testing.expectEqual(@as(u64, 3), final.rows_copied);
+            try std.testing.expectEqual(final, try table.copyFieldRekeyPage(resumed, signing, 2));
+            var original_version: u64 = 0;
+            var copied_version: u64 = 0;
+            var original = (try table.getVersioned(a, decrypt, "one", true, &original_version)).?;
+            defer original.deinit(a);
+            var recovered = (try resumed.getVersioned(a, decrypt, "one", true, &copied_version)).?;
+            defer recovered.deinit(a);
+            try std.testing.expectEqual(original_version, copied_version);
+            try std.testing.expectEqualSlices(u8, original.bytes, recovered.bytes);
+            try std.testing.expect(!std.mem.eql(u8, try table.state().secret(), try resumed.state().secret()));
+        }
+
         const raw_two = (try table.state().connection.db.get(scratch, "two")).?;
         const raw_three = (try table.state().connection.db.get(scratch, "three")).?;
         try std.testing.expect(!std.mem.eql(u8, raw_two, raw_three));
@@ -1644,6 +1767,17 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
         try std.testing.expect(underlying.usesRelationalStorage());
         try std.testing.expect(underlying.indexGeneration(@import("../../common/full_text_index_defaults.zig").default_full_text_index_name) == null);
         try t.put(author, "one", pubrow, marker);
+        {
+            const next_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "rekey-column.aflite" });
+            const newer = try ColumnTable.create(a, io, next_path, cfg, schema);
+            defer newer.close();
+            const progress = try t.copyFieldRekeyPage(newer, cfg.signing_secret, 4);
+            try std.testing.expect(progress.complete and progress.rows_copied == 1);
+            var recovered = (try newer.get(a, doctor, "one", true)).?;
+            defer recovered.deinit(a);
+            try std.testing.expectEqualSlices(u8, marker, recovered.private_value.?.bytes);
+        }
+
         for ([_][]const u8{ "\x01private", "splitstate:one", "splitdelta:one", "\x00catalog" }) |reserved|
             try std.testing.expectError(error.InvalidProtectedDocumentKey, t.delete(author, reserved));
         try std.testing.expectError(error.InvalidProtectedRow, t.put(author, "one", "{\"visits\":\"3\"}", marker));
