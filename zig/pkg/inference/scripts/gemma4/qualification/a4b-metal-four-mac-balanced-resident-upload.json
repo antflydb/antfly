@@ -227,5 +227,69 @@
         "phase_sum": 8.28962
       }
     }
+  },
+  "paired_fixed_history": {
+    "method": "One pair with pinned first, then the resident-upload native path. Same prompt, Q4_0 GGUF, F16 KV and physical placement. Pinned replayed the exact native history. Both reported 511 decode steps. Native time includes worker verification and setup. Pinned process time begins after RPC setup and file warm-up, with setup plus process also recorded.",
+    "pinned_binary_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+    "pinned_base_revision": "b1b770d90",
+    "pairs": [
+      {
+        "pinned": {
+          "process_s": 377.21800608399997,
+          "setup_and_process_s": 382.380761667,
+          "prefill_s": 34.743430000000004,
+          "decode_s": 211.7324,
+          "decode_steps": 511,
+          "model_load_s": 34.79172,
+          "stdout_sha256": "52ac0600ca3560b7e2ac03e3f7adbc39266efc06b9673d8e210a7a639ddf855f"
+        },
+        "placement": {
+          "0": "RPC0",
+          "1": "MTL0",
+          "2": "MTL0",
+          "3": "MTL0",
+          "4": "MTL0",
+          "5": "MTL0",
+          "6": "MTL0",
+          "7": "MTL0",
+          "8": "MTL0",
+          "9": "MTL0",
+          "10": "MTL0",
+          "11": "RPC1",
+          "12": "RPC1",
+          "13": "RPC1",
+          "14": "RPC1",
+          "15": "RPC1",
+          "16": "RPC1",
+          "17": "RPC1",
+          "18": "RPC1",
+          "19": "RPC1",
+          "20": "RPC1",
+          "21": "RPC2",
+          "22": "RPC2",
+          "23": "RPC2",
+          "24": "RPC2",
+          "25": "RPC2",
+          "26": "RPC2",
+          "27": "RPC2",
+          "28": "RPC2",
+          "29": "RPC2",
+          "30": "RPC2"
+        },
+        "native": {
+          "prefill_seconds": 24.18124224999997,
+          "decode_seconds": 123.50039112499996,
+          "verify_through_worker_exit_seconds": 156.25940924999998,
+          "decode_stage_and_transport_seconds": [
+            22.958888458999866,
+            35.83582408500064,
+            25.385451782999837,
+            39.320226797999624
+          ]
+        },
+        "prompt_ids_sha256_le_i32": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_ids_sha256_le_i32": "724a55b067711fca73cec9c6c1bf0c16aac475d80fc72364efe80364a6e142b9"
+      }
+    ]
   }
 }

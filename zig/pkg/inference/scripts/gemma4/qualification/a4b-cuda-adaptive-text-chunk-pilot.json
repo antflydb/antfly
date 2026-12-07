@@ -1,0 +1,146 @@
+{
+  "host": "Glowworm",
+  "native_binary_sha256": "c042e87279c1d429d23f87e7509b9acccf3099b7613273ad5e63b7c19e18177e",
+  "pinned_binary_sha256": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa",
+  "method": "One fresh pair per cell on the same Gemma 4 Q4_0 model and F16 KV. The qualified text profile requested adaptive prompt chunk sizes with ANTFLY_INFERENCE_CUDA_TEXT_PREFILL_CHUNKS=1 and kept existing loader and kernel flags. The control selected 512 or 1024 prompt rows explicitly. All native outputs matched the explicit-chunk controls. Pinned sampled naturally with EOG eligible. All prompt IDs matched.",
+  "pairs": [
+    {
+      "prompt_tokens": 29,
+      "output_tokens": 16,
+      "prompt_ids_sha256_le_i32": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "shared_output_prefix": 16,
+      "shared_output_positions": 16,
+      "explicit_native_chunk_rows": 512,
+      "explicit_native_prefill_ms": 116,
+      "native": {
+        "process_s": 2.735658,
+        "load_ms": 2013.0,
+        "prefill_ms": 120.0,
+        "decode_ms": 209.0,
+        "output_ids_sha256_le_i32": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8"
+      },
+      "pinned": {
+        "process_s": 3.297258,
+        "load_ms": 1557.1,
+        "prefill_ms": 251.12,
+        "decode_ms": 203.35,
+        "output_ids_sha256_le_i32": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8"
+      }
+    },
+    {
+      "prompt_tokens": 29,
+      "output_tokens": 64,
+      "prompt_ids_sha256_le_i32": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "shared_output_prefix": 39,
+      "shared_output_positions": 39,
+      "explicit_native_chunk_rows": 512,
+      "explicit_native_prefill_ms": 118,
+      "native": {
+        "process_s": 3.185002,
+        "load_ms": 1873.0,
+        "prefill_ms": 118.0,
+        "decode_ms": 802.0,
+        "output_ids_sha256_le_i32": "ce3a5f756450cd210e83e60bc8b02c35d482cf13589743a46cdbc17fa01f4541"
+      },
+      "pinned": {
+        "process_s": 3.699949,
+        "load_ms": 1598.23,
+        "prefill_ms": 189.02,
+        "decode_ms": 795.29,
+        "output_ids_sha256_le_i32": "b7b4ba53cb6bf0c3e269ee46d85d4f688f36805547af27e7a05b6df5693f910a"
+      }
+    },
+    {
+      "prompt_tokens": 870,
+      "output_tokens": 16,
+      "prompt_ids_sha256_le_i32": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "shared_output_prefix": 16,
+      "shared_output_positions": 16,
+      "explicit_native_chunk_rows": 512,
+      "explicit_native_prefill_ms": 343,
+      "native": {
+        "process_s": 3.252265,
+        "load_ms": 2281.0,
+        "prefill_ms": 328.0,
+        "decode_ms": 211.0,
+        "output_ids_sha256_le_i32": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f"
+      },
+      "pinned": {
+        "process_s": 3.60665,
+        "load_ms": 1809.71,
+        "prefill_ms": 403.23,
+        "decode_ms": 209.07,
+        "output_ids_sha256_le_i32": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f"
+      }
+    },
+    {
+      "prompt_tokens": 870,
+      "output_tokens": 64,
+      "prompt_ids_sha256_le_i32": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "shared_output_prefix": 64,
+      "shared_output_positions": 64,
+      "explicit_native_chunk_rows": 512,
+      "explicit_native_prefill_ms": 327,
+      "native": {
+        "process_s": 3.921724,
+        "load_ms": 2314.0,
+        "prefill_ms": 327.0,
+        "decode_ms": 842.0,
+        "output_ids_sha256_le_i32": "1ccb49acf331a8e074ed5b7f4a19d66061e2b16a44207bf32639a143b90dba27"
+      },
+      "pinned": {
+        "process_s": 4.327452,
+        "load_ms": 1808.2,
+        "prefill_ms": 419.12,
+        "decode_ms": 855.63,
+        "output_ids_sha256_le_i32": "1ccb49acf331a8e074ed5b7f4a19d66061e2b16a44207bf32639a143b90dba27"
+      }
+    },
+    {
+      "prompt_tokens": 3750,
+      "output_tokens": 16,
+      "prompt_ids_sha256_le_i32": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "shared_output_prefix": 16,
+      "shared_output_positions": 16,
+      "explicit_native_chunk_rows": 1024,
+      "explicit_native_prefill_ms": 1095,
+      "native": {
+        "process_s": 4.352961,
+        "load_ms": 2588.0,
+        "prefill_ms": 1077.0,
+        "decode_ms": 219.0,
+        "output_ids_sha256_le_i32": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab"
+      },
+      "pinned": {
+        "process_s": 4.447439,
+        "load_ms": 1839.67,
+        "prefill_ms": 1189.89,
+        "decode_ms": 220.76,
+        "output_ids_sha256_le_i32": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab"
+      }
+    },
+    {
+      "prompt_tokens": 3750,
+      "output_tokens": 64,
+      "prompt_ids_sha256_le_i32": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "shared_output_prefix": 17,
+      "shared_output_positions": 17,
+      "explicit_native_chunk_rows": 1024,
+      "explicit_native_prefill_ms": 1079,
+      "native": {
+        "process_s": 4.927907,
+        "load_ms": 2503.0,
+        "prefill_ms": 1078.0,
+        "decode_ms": 881.0,
+        "output_ids_sha256_le_i32": "986023a1e731100b918bb47b2fece39a3bbf24175aff27d0783a80055a6f6c82"
+      },
+      "pinned": {
+        "process_s": 5.229083,
+        "load_ms": 1834.44,
+        "prefill_ms": 1210.65,
+        "decode_ms": 905.58,
+        "output_ids_sha256_le_i32": "fe0ef45a04e37f394b7959a39af1b845d3f67f19db729fc3563ac22168edfa74"
+      }
+    }
+  ]
+}
