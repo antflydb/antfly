@@ -167,6 +167,8 @@ The [handoff model](../../specs/tla/QuePaxaRaftHandoff.tla) explores an in-fligh
 
 The hosted WAL client requests a synced append through the storage-owner ABI. A synchronous backend can acknowledge the native commit directly. An asynchronous backend must complete the native sync before returning the assigned log position. The device test crashes immediately after that receipt and reopens the WAL in both configurations. It also injects a failed sync and checks that the owner clears the output receipt. Replacing synced append with ordinary append in a negative control lost the acknowledged entry in the asynchronous configuration. [Storage-owner power-loss test](../../pkg/antfly/src/storage/kernel_wal_owner.zig)
 
+The storage-client compatibility check linked the provider and client from opposite sides of the synced-append change (`a24309d026` and `fce3f2656c`). With asynchronous durability enabled, the previous provider rejected the candidate client's synced append and its last log position stayed at zero. Both combinations then accepted a positioned append at 7 and an ordinary append at 8. This checks the private storage ABI independently of rolling whole metadata executables. [Append request layout](../../pkg/antfly-embedded/src/storage/kernel_owner_abi.zig)
+
 | Deliverable | Evidence required to advance |
 | --- | --- |
 | Recoverable ordered log | Three and five replicas on independent WALs. Acknowledged batches and payloads survive a minority failure and an unclean restart. VOPR checks identical applied prefixes, validity, request deduplication and eventual catch-up after healing. |
