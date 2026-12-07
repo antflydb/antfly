@@ -37,11 +37,11 @@ const indexed_projection = @import("std").mem.cutPrefix(u8, @embedFile("metal/in
 pub const source_0 = @import("../../native_program.zig").join(&.{ scalar_source, @import("../../native_program.zig").metal(indexed_projection) });
 
 pub const source_1 =
-    \\           TERMITE_MSL_ABI_QUANT_EXPERT_SIMD(termite_q4_0_linear_id_a4b_gate_up) "\n"
-    \\           "    termite_q4_0_a4b_projection_impl<88u, 1408u, false>(input, weight, output, expert_ids, p, lane, sgitg, tg);\n"
+    \\           TERMITE_MSL_ABI_QUANT_EXPERT_SIMD_GROUPS(termite_q4_0_linear_id_a4b_gate_up) "\n"
+    \\           "    termite_q4_0_a4b_projection_impl<88u, 1408u, false>(input, weight, output, expert_ids, p, lane, sgitg, tg, groups);\n"
     \\           "}\n"
-    \\           TERMITE_MSL_ABI_QUANT_EXPERT_SIMD(termite_q4_0_linear_id_a4b_down) "\n"
-    \\           "    termite_q4_0_a4b_projection_impl<22u, 2816u, true>(input, weight, output, expert_ids, p, lane, sgitg, tg);\n"
+    \\           TERMITE_MSL_ABI_QUANT_EXPERT_SIMD_GROUPS(termite_q4_0_linear_id_a4b_down) "\n"
+    \\           "    termite_q4_0_a4b_projection_impl<22u, 2816u, true>(input, weight, output, expert_ids, p, lane, sgitg, tg, groups);\n"
     \\           "}\n"
     \\
 ;

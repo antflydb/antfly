@@ -1,0 +1,394 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Screen prefill and decode independently, then qualify a resident M4 Max CLI."""
+
+import argparse
+import hashlib
+import itertools
+import json
+import os
+from pathlib import Path
+import re
+import statistics
+import struct
+import subprocess
+import time
+
+from gemma4_metal_long_output import parse_llama_timing
+from profile_metal_gemma4_a4b import parse_log
+
+
+PREFILL = {
+    "attention": "TERMITE_METAL_ENABLE_A4B_FLASH_PREFILL_HD256",
+    "rms": "ANTFLY_INFERENCE_METAL_RESIDENT_ORDERED_PREFILL_NORM",
+}
+DECODE = {
+    "gate": "ANTFLY_INFERENCE_METAL_ROUTED_GATE_FOUR_SIMDGROUPS",
+    "down": "ANTFLY_INFERENCE_METAL_ROUTED_DOWN_FOUR_SIMDGROUPS",
+}
+PHASES = ("prefill_s", "decode_s", "fresh_s")
+
+
+def median_times(runs):
+    return {k: statistics.median(r[k] for r in runs) for k in PHASES}
+
+
+def configurations(switches):
+    return [
+        arm
+        for n in range(len(switches) + 1)
+        for arm in itertools.combinations(switches, n)
+    ]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in (
+        "antfly",
+        "llama",
+        "llama-replay",
+        "llama-profile",
+        "model",
+        "prompt",
+        "frozen",
+        "prompt-reference",
+        "observer",
+        "out",
+    ):
+        parser.add_argument("--" + name, type=Path, required=True)
+    args = parser.parse_args()
+    dest = args.out.resolve()
+    dest.mkdir(parents=True, exist_ok=False)
+    prompt = args.prompt.read_text()
+    expected = json.loads(args.frozen.read_text())["token_ids"]
+    inputs = json.loads(args.prompt_reference.read_text())["prompt_token_ids"]
+    if len(expected) != 512 or len(inputs) != 870:
+        raise ValueError(
+            "the resident workload requires 870 prompt and 512 frozen output IDs"
+        )
+    fixed = dest / "history.i32"
+    fixed.write_bytes(struct.pack("<512i", *expected))
+    native = [
+        str(args.antfly.resolve()),
+        "inference",
+        "generate",
+        str(args.model),
+        prompt,
+        "--backend",
+        "metal",
+        "--mode",
+        "eager",
+        "--raw-prompt",
+        "--ignore-eos",
+        "--temperature",
+        "0",
+        "--max-tokens",
+        "512",
+        "--a4b-residency-mode",
+        "resident",
+        "--a4b-memory-budget-mb",
+        "14500",
+        "--kv-budget-mb",
+        "5120",
+        "--backend-budget-mb",
+        "20480",
+        "--combined-budget-mb",
+        "40960",
+        "--cache-dtype",
+        "f16",
+        "--print-token-ids",
+        "--print-prompt-token-ids",
+        "--print-timing",
+    ]
+    llama = [
+        "-m",
+        str(args.model),
+        "-p",
+        prompt,
+        "-n",
+        "512",
+        "--temp",
+        "0",
+        "--ignore-eos",
+        "--no-conversation",
+        "-ngl",
+        "999",
+        "-c",
+        "4096",
+        "-b",
+        "512",
+        "-ub",
+        "512",
+        "-fa",
+        "on",
+        "-ctk",
+        "f16",
+        "-ctv",
+        "f16",
+        "--seed",
+        "1",
+        "--perf",
+        "--no-display-prompt",
+        "--no-warmup",
+    ]
+    clean = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("TERMITE_", "ANTFLY_", "A4B_", "DYLD_INSERT_LIBRARIES"))
+    }
+    manifest = {}
+    for field in (
+        "antfly",
+        "llama",
+        "llama_replay",
+        "llama_profile",
+        "model",
+        "prompt",
+        "frozen",
+        "prompt_reference",
+        "observer",
+    ):
+        path = getattr(args, field)
+        with path.open("rb") as f:
+            h = hashlib.sha256()
+            for block in iter(lambda: f.read(8 << 20), b""):
+                h.update(block)
+        manifest[field] = {"path": str(path.resolve()), "sha256": h.hexdigest()}
+    (dest / "inputs.json").write_text(json.dumps(manifest, indent=2))
+    switches = PREFILL | DECODE
+
+    def run(label, engine, arm=(), profile=False, verify_dispatch=False):
+        folder = dest / label
+        folder.mkdir()
+        env = clean.copy()
+        if engine == "native":
+            env.update({switches[key]: "1" for key in arm})
+            env["ANTFLY_INFERENCE_JSON_TOKEN_IDS"] = "1"
+            cmd = [*native, "--json-timing", str(folder / "timing.json")]
+        else:
+            binary = args.llama_replay if engine == "fixed" else args.llama
+            if profile:
+                binary = args.llama_profile
+            cmd = [str(binary.resolve()), *llama]
+            if engine == "fixed":
+                env.update(
+                    ANTFLY_QUALIFICATION_FIXED_RAW_GREEDY="1",
+                    ANTFLY_QUALIFICATION_REPLAY_IDS=str(fixed),
+                )
+        if profile or verify_dispatch:
+            env.update(
+                DYLD_INSERT_LIBRARIES=str(args.observer.resolve()),
+                A4B_METAL_TRACE_PATH=str(folder / "buffers.json"),
+            )
+            if engine == "native" and profile:
+                env.update(
+                    TERMITE_METAL_TRACE_DISPATCH_PROFILE="1",
+                    TERMITE_METAL_STAGE_TIMING="1",
+                    TERMITE_METAL_STAGE_TIMING_A4B_DETAIL="1",
+                    TERMITE_METAL_STAGE_TIMING_ROOFLINE="1",
+                    TERMITE_METAL_STAGE_TIMING_A4B_LAYER="15",
+                    TERMITE_METAL_STAGE_TIMING_DECODE_START="8",
+                    TERMITE_METAL_STAGE_TIMING_DECODE_STRIDE="64",
+                    TERMITE_METAL_STAGE_TIMING_DECODE_MAX="8",
+                    TERMITE_METAL_STAGE_TIMING_LOG_FRAMES="1",
+                    TERMITE_METAL_TRACE_DECODER_RUNTIME_DECODE="1",
+                    TERMITE_GEN_STAGE_DEBUG="1",
+                )
+        with args.model.open("rb") as f:
+            while f.read(8 << 20):
+                pass
+        with (
+            (folder / "stdout").open("wb") as out,
+            (folder / "stderr").open("wb") as err,
+        ):
+            start = time.monotonic()
+            subprocess.run(
+                cmd, env=env, stdout=out, stderr=err, timeout=600, check=True
+            )
+            elapsed = time.monotonic() - start
+        log = (folder / "stderr").read_text()
+        if engine == "native":
+            data = json.loads((folder / "timing.json").read_text())
+            got = data["token_ids"]
+            observed_inputs = list(
+                map(
+                    int,
+                    re.findall(
+                        r"\d+", re.search(r"(?m)^prompt_token_ids: (.+)$", log)[1]
+                    ),
+                )
+            )
+            t = data["timing_ms"]
+            pre, dec = t["prefill_inner"] / 1000, t["decode_inner"] / 1000
+        else:
+            t = parse_llama_timing(log, folder / "stderr")
+            if (t.prompt_tokens, t.eval_runs) != (870, 511):
+                raise ValueError(f"{label}: wrong workload")
+            pre, dec = t.prompt_ms / 1000, t.eval_ms / 1000
+            got = observed_inputs = None
+            if engine == "fixed":
+                got = list(map(int, re.findall(r"qualification_output_id (\d+)", log)))
+                observed_inputs = list(
+                    map(
+                        int,
+                        re.search(r"(?m)^qualification_prompt_ids: ([\d ]+)$", log)[
+                            1
+                        ].split(),
+                    )
+                )
+        if observed_inputs is not None and observed_inputs != inputs:
+            raise ValueError(f"{label}: prompt IDs changed")
+        if engine == "fixed" and got != expected:
+            raise ValueError(f"{label}: fixed-token replay failed")
+        row = dict(
+            engine=engine,
+            switches=arm,
+            correct=got == expected if got is not None else None,
+            prefill_s=pre,
+            decode_s=dec,
+            fresh_s=elapsed,
+            outside_phases_s=elapsed - pre - dec,
+        )
+        (folder / "receipt.json").write_text(json.dumps(row, indent=2))
+        return row
+
+    # Prove the public binary reached each requested launch geometry.
+    for arm in ((), tuple(switches)):
+        label = "dispatch-candidates" if arm else "dispatch-default"
+        run(label, "native", arm, verify_dispatch=True)
+        buffers = json.loads((dest / label / "buffers.json").read_text())["buffers"]
+        dispatches = [
+            d for b in buffers for e in b["encoders"] for d in e["dispatches"]
+        ]
+        for suffix, key in (("gate_up", "gate"), ("down", "down")):
+            widths = {
+                d[4]
+                for d in dispatches
+                if d[0] == "termite_q4_0_linear_id_a4b_" + suffix
+            }
+            if widths != {128 if key in arm else 64}:
+                raise ValueError(
+                    f"{label}: unexpected {key} threadgroup widths {widths}"
+                )
+        observed_rms = any(
+            d[:3] == ["termite_apply_rms_norm_rows", 32, 870] for d in dispatches
+        )
+        observed_flash = any(
+            d[0] == "antfly_paged_attention_prefill_flash_generated_msl_v1"
+            for d in dispatches
+        )
+        if observed_rms != ("rms" in arm) or observed_flash != ("attention" in arm):
+            raise ValueError(f"{label}: expected prefill dispatches were not observed")
+
+    # Alternate the order on the second pass so a lone warm run cannot select a policy.
+    arms = list(dict.fromkeys(configurations(PREFILL) + configurations(DECODE)))
+    screens = {arm: [] for arm in arms}
+    for rep, order in enumerate((arms, arms[::-1])):
+        for arm in order:
+            screens[arm].append(
+                run(f"screen-{rep}-{'-'.join(arm) or 'default'}", "native", arm)
+            )
+    if not all(r["correct"] for r in screens[()]):
+        raise ValueError("default package failed frozen-output qualification")
+
+    def winner(group, phase):
+        eligible = [
+            arm
+            for arm in configurations(group)
+            if all(r["correct"] for r in screens[arm])
+        ]
+        return min(eligible, key=lambda arm: median_times(screens[arm])[phase])
+
+    selected = winner(PREFILL, "prefill_s") + winner(DECODE, "decode_s")
+    if selected and not run("combined-correctness", "native", selected)["correct"]:
+        selected = min(
+            (a for a in arms if all(r["correct"] for r in screens[a])),
+            key=lambda arm: median_times(screens[arm])["fresh_s"],
+        )
+    pairs = {"native": [], "pinned": []}
+    for rep in range(5):
+        for engine in ("native", "pinned") if rep % 2 == 0 else ("pinned", "native"):
+            r = run(
+                f"pair-{rep}-{engine}", engine, selected if engine == "native" else ()
+            )
+            if engine == "native" and not r["correct"]:
+                raise ValueError(
+                    "selected configuration diverged on an alternating pair"
+                )
+            pairs[engine].append(r)
+    med = {k: median_times(v) for k, v in pairs.items()}
+    result = dict(
+        selected=selected,
+        medians=med,
+        median_wins={k: med["native"][k] < med["pinned"][k] for k in PHASES},
+        pair_wins={
+            k: sum(a[k] < b[k] for a, b in zip(pairs["native"], pairs["pinned"]))
+            for k in PHASES
+        },
+    )
+    (dest / "comparison.json").write_text(json.dumps(result, indent=2))
+    for rep in range(3):
+        for engine in ("native", "fixed") if rep % 2 == 0 else ("fixed", "native"):
+            row = run(
+                f"replay-{rep}-{engine}", engine, selected if engine == "native" else ()
+            )
+            if not row["correct"]:
+                raise ValueError("native and replay histories differ")
+    for engine in ("native", "fixed"):
+        row = run(
+            f"profile-{engine}",
+            engine,
+            selected if engine == "native" else (),
+            profile=True,
+        )
+        if (
+            not row["correct"]
+            or not (dest / f"profile-{engine}" / "buffers.json").is_file()
+        ):
+            raise ValueError(
+                f"{engine}: missing fixed-history trace or incorrect output"
+            )
+    native_profile = parse_log(dest / "profile-native/stderr", 15, True)
+    native_samples = native_profile["samples"]
+    pinned_samples = {"gate-up": [], "down": []}
+    for buf in json.loads((dest / "profile-fixed/buffers.json").read_text())["buffers"]:
+        # Separate gate and up tensors, if present, share the same decode step.
+        step = {}
+        for encoder in buf["encoders"]:
+            label = encoder.get("projection")
+            if label in ("a4b-profile-gate-up", "a4b-profile-down"):
+                role = label.removeprefix("a4b-profile-")
+                if "end_tick" not in encoder or not encoder["dispatches"]:
+                    raise ValueError(f"missing GPU measurement for {label}")
+                step[role] = (
+                    step.get(role, 0) + encoder["end_tick"] - encoder["start_tick"]
+                )
+        for role, duration in step.items():
+            pinned_samples[role].append(duration)
+    profile = {}
+    for role, key in (("gate-up", "moe_gate_up"), ("down", "moe_down")):
+        if not pinned_samples[role]:
+            raise ValueError(f"pinned layer 15 trace has no {role} samples")
+        profile[role] = {
+            "native_sample_ns": [sample[key] for sample in native_samples],
+            "pinned_buffer_ns": pinned_samples[role],
+        }
+    (dest / "layer-15-projections.json").write_text(json.dumps(profile, indent=2))
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    main()
