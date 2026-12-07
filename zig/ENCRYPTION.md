@@ -142,6 +142,15 @@ MiB/s), compared with 5.3/3.4 ms for plaintext scratch. The measurements
 cover the private run file and the OS page cache. Production-scale indexing
 and merge throughput still need qualification.
 
+Sparse score reduction and compaction also use authenticated temporary runs.
+For encrypted Lite, root and named indexes use the directory containing the
+mounted Lite file. An encrypted directory primary uses its local index root
+for sorting, posting pages, term directories and per-document verification
+records, including when its envelope predates full-text enrollment. Lite
+persists the resulting sparse index inside its encrypted file. Persistent
+sparse sidecars in directory mode still require volume encryption.
+[Sparse compaction](pkg/antfly-embedded/src/sparse/sparse.zig)
+
 A reader can finish replaying an old journal after another process has folded
 those pages into the database. Lite remembers the highest physical checkpoint
 it has observed for the open file and discards page images from records at or

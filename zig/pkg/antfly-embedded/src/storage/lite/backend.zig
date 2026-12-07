@@ -2172,3 +2172,91 @@ test "encrypted full text scratch uses protected runs for root and named Lite bu
         }
     }
 }
+
+test "encrypted sparse scratch compacts and cold reopens directory and named Lite indexes" {
+    if (comptime @import("builtin").os.tag == .freestanding) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys", .data =
+        \\{"active":"s","keys":[{"id":"s","key":"abababababababababababababababababababababababababababababababab"}]}
+    });
+    const key_path = try tmp.dir.realPathFileAlloc(io, "keys", a);
+    defer a.free(key_path);
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = key_path };
+    var directory = try @import("../../common/test_directory.zig").TestDirectory.init("protected-sparse-scratch");
+    defer directory.cleanup();
+    var historical = try @import("../../common/test_directory.zig").TestDirectory.init("historical-sparse-scratch");
+    defer historical.cleanup();
+    const path = try std.fs.path.join(a, &.{ std.fs.path.dirname(key_path).?, "sparse.aflite" });
+    defer a.free(path);
+    for ([_]bool{ false, true }) |reopened| {
+        for ([_]bool{ false, true }) |text_enrolled| {
+            var opts = db_mod.OpenOptions{ .start_index_workers = false, .start_optional_runtimes = false };
+            opts.primary_backend = .{ .lsm = @import("../db/config.zig").primary_lsm_options_default };
+            opts.primary_backend.lsm.directory_key = .{ .io = io, .provider = ring.provider(), .owner = "sparse-owner", .protect_text_indexes = text_enrolled };
+            var db = try db_mod.DB.open(a, if (text_enrolled) directory.path() else historical.path(), opts);
+            defer db.close();
+            try std.testing.expectEqual(text_enrolled, db.core.index_manager.directory_text_owner != null);
+            try exerciseSparseScratch(&db, io, reopened, null);
+        }
+        var handle = if (reopened) try Handle.open(a, path, .{ .file_key_provider = ring.provider(), .io = io }) else try Handle.createWithOptions(a, path, .{ .file_key_provider = ring.provider(), .io = io, .reclamation = .{ .enabled = false } });
+        defer handle.deinit();
+        for ([_]?[]const u8{ null, "tables/patients" }) |namespace| {
+            var opts = db_mod.OpenOptions{ .start_index_workers = false, .start_optional_runtimes = false };
+            if (namespace) |name| try handle.configureDbOpenOptionsForNamespace(&opts, name) else try handle.configureDbOpenOptions(&opts);
+            var db = try db_mod.DB.open(a, path, opts);
+            defer db.close();
+            try exerciseSparseScratch(&db, io, reopened, std.fs.path.dirname(path).?);
+        }
+    }
+}
+
+fn exerciseSparseScratch(db: *db_mod.DB, io: std.Io, reopened: bool, lite_directory: ?[]const u8) !void {
+    const a = std.testing.allocator;
+    const sparse = @import("../../sparse/sparse.zig");
+    const manager = db.core.index_manager;
+    const score = manager.sparseScratchOptions(io, "/unused-sparse-fallback").?;
+    try std.testing.expect(score.encrypted_runs);
+    try std.testing.expectEqualStrings(lite_directory orelse manager.base_path, score.directory);
+    if (!reopened) {
+        var ids: [32][32]u8 = undefined;
+        var writes: [32]@import("../db/types.zig").BatchWrite = undefined;
+        for (&ids, &writes, 0..) |*buf, *write, i| {
+            write.* = .{ .key = try std.fmt.bufPrint(buf, "sensitive-sparse-{d:0>3}", .{i}), .value = "{}" };
+        }
+        try db.batch(.{ .writes = &writes });
+        try db.addIndex(.{ .name = "terms", .kind = .sparse_vector, .config_json = "{\"field\":\"weights\"}" });
+    }
+    const index = &manager.sparseIndex("terms").?.index;
+    if (!reopened) {
+        // Each independent bulk batch creates an immutable source for the real
+        // scheduler. Thirty-two sources reach its ordinary compaction threshold.
+        for (0..32) |i| {
+            var key: [32]u8 = undefined;
+            const id = try std.fmt.bufPrint(&key, "sensitive-sparse-{d:0>3}", .{i});
+            try index.batchWithOptions(&.{.{ .doc_id = id, .vec = .{ .indices = &.{1}, .values = &.{@floatFromInt(i + 1)} } }}, &.{}, .{ .prefer_bulk_build = true, .assume_new_doc_ids = true });
+        }
+        var task = (try manager.beginSparseCompactionTask()) orelse return error.TestExpectedEqual;
+        defer task.deinit(a);
+        try std.testing.expect(task.task.scratch.?.encrypted_runs);
+        var result = try @TypeOf(manager.*).executeSparseCompactionTask(a, &task);
+        defer result.deinit(a);
+        try std.testing.expect(result.pages.?.cipher != null);
+        try std.testing.expect(result.directory_run.?.cipher != null);
+        try std.testing.expect(result.proofs.?.run.cipher != null);
+        try std.testing.expect(result.map_sort.?.run.cipher != null);
+        try std.testing.expect(try manager.finishSparseCompactionTask(&task, &result));
+    }
+    const query = sparse.SparseVector{ .indices = &.{1}, .values = &.{1} };
+    const hits = try index.searchConstrained(a, &query, 3, .{ .max_score_docs = 1, .score_spill = score });
+    defer sparse.SparseIndex.freeResults(a, hits);
+    try std.testing.expectEqual(@as(usize, 3), hits.len);
+    try std.testing.expectEqualStrings("sensitive-sparse-031", hits[0].doc_id);
+    try std.testing.expectEqual(@as(f32, 32), hits[0].score);
+    var public = try db.search(a, .{ .index_name = "terms", .query = .{ .sparse_knn = .{ .indices = query.indices, .values = query.values, .k = 3 } }, .limit = 3 });
+    defer public.deinit();
+    try std.testing.expectEqual(@as(usize, 3), public.hits.len);
+    try std.testing.expectEqualStrings(hits[0].doc_id, public.hits[0].id);
+}

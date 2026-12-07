@@ -314,6 +314,7 @@ pub const DenseNativeMigrationPolicySource = @import("runtime_callbacks.zig").De
 pub const IndexBackendOptions = struct {
     /// Borrowed from this database's mounted primary and rebound on every open.
     directory_text_owner: ?*const lsm_backend_mod.WalProtection = null,
+    directory_primary_encrypted: bool = false,
     text_main_backend: persistent_mod.MainBackend = .lsm,
     /// Required when `text_main_backend == .native_catalog` (Lite only). See
     /// `storage/native_catalog_backend.zig:Sink`.

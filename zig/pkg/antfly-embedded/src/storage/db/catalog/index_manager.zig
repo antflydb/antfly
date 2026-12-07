@@ -1496,6 +1496,7 @@ pub const IndexManager = struct {
     native_catalog_scratch_dir: ?[]u8 = null,
     native_catalog_scratch_encrypted: bool = false,
     directory_text_owner: ?*const lsm_backend_mod.WalProtection = null,
+    directory_primary_encrypted: bool = false,
     /// #1216 (creation side): borrowed, set only by `addWithOptions`
     /// (never by anything reopen uses) for the duration of its one call
     /// into `openConfiguredIndexWithAuthorization`, and cleared
@@ -3741,6 +3742,7 @@ pub const IndexManager = struct {
             .native_catalog_scratch_dir = native_catalog_scratch_dir,
             .native_catalog_scratch_encrypted = opts.native_catalog_scratch_encrypted,
             .directory_text_owner = opts.directory_text_owner,
+            .directory_primary_encrypted = opts.directory_primary_encrypted,
             .byte_range = .{ .start = "", .end = "" },
             .relaxed_split_durability = false,
             .leann_replication = opts.leann_replication,
@@ -22875,9 +22877,26 @@ pub const IndexManager = struct {
         return completed;
     }
 
+    /// Scratch for sparse score reduction and maintenance. Lite namespaces
+    /// share their database file's real parent. Enrolled directories retain
+    /// their runs on the primary volume with a disposable per-run key.
+    pub fn sparseScratchOptions(self: *IndexManager, runtime: ?std.Io, fallback: []const u8) ?@import("../../../spill_sort.zig").Options {
+        const io = runtime orelse return null;
+        const encrypted = self.native_catalog_scratch_encrypted or self.directory_primary_encrypted;
+        const directory = if (self.sparse_backend == .native_catalog)
+            self.native_catalog_scratch_dir orelse return null
+        else if (self.effectiveSparseStorage()) |storage|
+            storage.privateScratchDirectory(if (encrypted) self.base_path else fallback) orelse return null
+        else if (encrypted)
+            self.base_path
+        else
+            fallback;
+        return .{ .io = io, .directory = directory, .encrypted_runs = encrypted, .resource_manager = self.resource_manager };
+    }
+
     pub fn beginSparseCompactionTask(self: *IndexManager) !?SparseCompactionTask {
         for (self.sparse_indexes.items) |*entry| {
-            var task = (try entry.index.beginSegmentCompactionTask(self.alloc, .{ .scratch = if (self.io) |io| .{ .io = io, .directory = self.base_path, .resource_manager = self.resource_manager } else null, .background_publication = true })) orelse continue;
+            var task = (try entry.index.beginSegmentCompactionTask(self.alloc, .{ .scratch = self.sparseScratchOptions(self.io, self.base_path), .background_publication = true })) orelse continue;
             errdefer task.deinit(self.alloc);
             return .{
                 .index_name = try self.alloc.dupe(u8, entry.config.name),

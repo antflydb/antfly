@@ -23,7 +23,7 @@ pub const Entry = struct { doc_num: u32, epoch: u64, live: bool };
 pub const Proofs = struct {
     run: *Run,
     pub fn init(a: A, options: spill.Options) !Proofs {
-        return .{ .run = try Run.createWithResources(a, options.io, options.directory, options.resource_manager) };
+        return .{ .run = try options.openRun(a) };
     }
     pub fn deinit(self: *Proofs) void {
         self.run.deinit();

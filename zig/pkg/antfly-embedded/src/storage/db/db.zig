@@ -4494,10 +4494,12 @@ pub const DB = struct {
             var opened_primary = try openPrimaryStore(alloc, path, core_opts);
             // Child and shadow owners must take the key of their own mounted
             // primary. Input options can have originated on another table.
-            resolved_config.index_backends.directory_text_owner = switch (opened_primary.owner) {
-                .lsm => |mounted| if (mounted.handle.backend.owned_directory_protection) |scope| if (scope.protect_text_indexes) scope else null else null,
+            const directory_protection = switch (opened_primary.owner) {
+                .lsm => |mounted| mounted.handle.backend.owned_directory_protection,
                 else => null,
             };
+            resolved_config.index_backends.directory_primary_encrypted = directory_protection != null;
+            resolved_config.index_backends.directory_text_owner = if (directory_protection) |scope| if (scope.protect_text_indexes) scope else null else null;
             var opened_primary_owned = true;
             errdefer if (opened_primary_owned) {
                 var failed_primary = opened_primary;
@@ -58458,7 +58460,7 @@ pub const DB = struct {
         if (bench_profile) prove_ns = platform_time.monotonicNs() - prove_start_ns;
         const inner_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
         const result = try db_query_search.searchSparse(alloc, algebraic_filter.req, sparse, .{
-            .score_spill = if (self.backend_runtime.filesystemIo()) |io| .{ .io = io, .directory = "/tmp", .resource_manager = self.core.index_manager.resource_manager } else null,
+            .score_spill = self.core.index_manager.sparseScratchOptions(self.backend_runtime.filesystemIo(), "/tmp"),
             .filter_candidate_presence = true,
             .ctx = self,
             .text_index_entry = textIndexEntryCallback,

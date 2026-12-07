@@ -10606,3 +10606,32 @@ test "sparse index refreshes another writer's commits from the tip" {
     try std.testing.expectEqual(@as(usize, 0), hits.len);
     try std.testing.expectEqual(@as(u64, 0), reader.doc_count);
 }
+
+test "encrypted sparse scratch scores spill to authenticated file blocks" {
+    if (comptime @import("builtin").os.tag == .freestanding) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(directory);
+    var scores = ScoreAccumulator{ .alloc = a, .options = .{ .io = io, .directory = directory, .encrypted_runs = true, .chunk_records = 512 }, .limit = 1 };
+    defer scores.deinit();
+    for (0..10000) |i| {
+        try scores.add(@intCast(i), 0.125);
+        try scores.add(@intCast(i), 0.25);
+    }
+    try scores.finish();
+    const run = scores.sort.?.run;
+    try std.testing.expect(run.cipher != null);
+    const wire_bytes = (try run.file.stat(io)).size;
+    const spool = @import("../storage/lite/artifact_spool.zig");
+    try std.testing.expect(wire_bytes >= spool.wireLength(spool.block_size));
+    try std.testing.expectEqual(spool.wireLength(run.persisted - run.persisted % spool.block_size), wire_bytes);
+    for (0..10000) |i| {
+        const scored = (try scores.next(null)).?;
+        try std.testing.expectEqual(@as(u32, @intCast(i)), scored.doc_num);
+        try std.testing.expectEqual(@as(f32, 0.375), scored.score);
+    }
+    try std.testing.expect((try scores.next(null)) == null);
+}
