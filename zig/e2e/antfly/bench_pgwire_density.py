@@ -478,10 +478,13 @@ def principal_clients(server, stack, user, count):
 
 
 def measure_two_tenants(server, args):
-    """A holds all slots and fills the queue before B starts offering queries."""
+    """A fills every slot and queues up to its limit before B offers work."""
+    _wait_for_pool(server, transaction_queue_capacity=args.active)
+    capacity = pool_metrics(server)
+    waiter_limit = capacity.get("transaction_principal_queue_capacity", args.active)
     with ExitStack() as stack:
         tenant_a = principal_clients(
-            server, stack, "density_a", args.slots + args.active
+            server, stack, "density_a", args.slots + waiter_limit
         )
         owners, waiters = tenant_a[: args.slots], tenant_a[args.slots :]
         (tenant_b,) = principal_clients(server, stack, "density_b", 1)
@@ -543,11 +546,14 @@ def measure_two_tenants(server, args):
                     "rejection_rate": contended["refused"] / contended["offered"],
                 }
 
+            full = len(waiters) == args.active
             return {
                 "baseline": baseline,
                 "a_slots": len(owners),
-                "full_queue": trial(len(waiters)),
-                "one_place_free": trial(len(waiters) - 1),
+                "full_queue" if full else "principal_limit": trial(len(waiters)),
+                "one_place_free" if full else "one_below_principal_limit": trial(
+                    len(waiters) - 1
+                ),
             }
 
 
@@ -782,7 +788,7 @@ def main():
     parser.add_argument(
         "--two-tenant",
         action="store_true",
-        help="measure an independent principal while another fills every slot and waiter",
+        help="measure an independent principal while another fills all slots and queues up to its limit",
     )
     parser.add_argument("--recovery-seconds", type=float, default=1)
     parser.add_argument(

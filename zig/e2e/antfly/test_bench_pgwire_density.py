@@ -119,3 +119,84 @@ def test_completion_requires_overlapping_queries(monkeypatch, keep_query_in_flig
     assert result["commit_overlapping_queries"] == 1
     assert result["peer_rollback_overlapping_queries"] == 1
     assert result["arrivals"]["completed"] == result["arrivals"]["refused"] == 1
+
+
+def test_admission_matrix_runs_all_policies_in_each_scenario(monkeypatch, capsys):
+    import json
+    import sys
+
+    pytest.importorskip("psycopg")
+    import bench_pgwire_turnover as turnover
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["turnover", "--binary", "antfly", "--admission-experiment", "--rounds", "2"],
+    )
+    monkeypatch.setattr(
+        turnover,
+        "trial",
+        lambda _, policy, workload, hold, depth: dict(
+            policy=policy, workload=workload, hold_ms=hold, waiter_capacity=depth
+        ),
+    )
+    turnover.main()
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert len(rows) == 36
+    for round_number in (1, 2):
+        for workload in ("single", "mixed", "overload"):
+            for hold in (2, 40):
+                assert [
+                    r["policy"]
+                    for r in rows
+                    if (r["round"], r["workload"], r["hold_ms"])
+                    == (round_number, workload, hold)
+                ] == (
+                    ["fifo", "admission", "counted"]
+                    if round_number == 1
+                    else ["admission", "counted", "fifo"]
+                )
+
+
+def test_headroom_matrix_compares_identical_workloads_at_both_queue_depths(
+    monkeypatch, capsys
+):
+    import json
+    import sys
+
+    pytest.importorskip("psycopg")
+    import bench_pgwire_turnover as turnover
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "turnover",
+            "--binary",
+            "antfly",
+            "--headroom-experiment",
+            "--hold",
+            "long",
+            "--rounds",
+            "1",
+        ],
+    )
+
+    def trial(args, policy, workload, hold, depth):
+        assert args.clients == 40
+        assert args.control_a_interval_ms == 1900
+        return {"trial": (policy, workload, hold, depth)}
+
+    monkeypatch.setattr(turnover, "trial", trial)
+    turnover.main()
+    rows = [
+        tuple(json.loads(line)["trial"])
+        for line in capsys.readouterr().out.splitlines()
+    ]
+    assert len(rows) == 18
+    assert set(rows) == {
+        (policy, workload, 40, depth)
+        for policy in ("fifo", "admission", "headroom")
+        for workload in ("single", "mixed", "overload")
+        for depth in (8, 32)
+    }

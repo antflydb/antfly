@@ -1898,7 +1898,7 @@ pub const Adapter = struct {
         const credential = if (std.mem.eql(u8, username, trusted_principal_username)) blk: {
             break :blk try Credential.authenticateTrusted(alloc, self.server, manager, password);
         } else try Credential.authenticate(alloc, manager orelse return error.Unauthorized, username, password);
-        return .{ .context = credential, .release = Credential.release, .renewable = credential.trusted_server != null };
+        return .{ .principal = credential.principal, .context = credential, .release = Credential.release, .renewable = credential.trusted_server != null };
     }
 
     fn describe(raw: *anyopaque, alloc: std.mem.Allocator, identity: wire.Identity, request: wire.Request) !wire.Description {
