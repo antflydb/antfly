@@ -19,5 +19,12 @@
     {"arm": "antfly", "prefill_chunk_rows": 128, "prefill_ms": 60265, "decode_ms": 3524, "fresh_s": 64.662937},
     {"arm": "antfly", "prefill_chunk_rows": 512, "prefill_ms": 48052, "decode_ms": 3200, "fresh_s": 52.130952},
     {"arm": "pinned", "prefill_ms": 80876.15, "decode_ms": 3622.11, "fresh_s": 121.425982}
-  ]
+  ],
+  "chunk_screen": {
+    "scope": "A separate warm-file pair on the same package and memory budgets. Both arms matched all 3750 prompt IDs and all 16 frozen output IDs. The 512-row setting retained the faster prefill and start-to-exit time.",
+    "runs": [
+      {"arm": "antfly", "prefill_chunk_rows": 896, "prefill_ms": 50128, "decode_ms": 2994, "fresh_s": 54.226411},
+      {"arm": "antfly", "prefill_chunk_rows": 512, "prefill_ms": 47934, "decode_ms": 3812, "fresh_s": 52.551131}
+    ]
+  }
 }
