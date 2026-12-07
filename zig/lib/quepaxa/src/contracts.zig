@@ -541,6 +541,87 @@ test "a restarted preferred proposer preserves its fast decision across differen
     }
 }
 
+test "a cold backup preserves an unannounced slow decision across a later round" {
+    const Core = qp.Slot(u64, 3);
+    const Replica = qp.WalStore(u64, 3, TestWal);
+    const Schedule = struct {
+        // Disjoint backups draw different, non-fast priorities at step four.
+        // The lower-priority value is first at the intersection recorder.
+        byte: u8,
+
+        fn fill(self: *@This(), buffer: []u8) void {
+            @memset(buffer, self.byte);
+        }
+
+        fn send(p: *Core.Proposer, voter: usize, replicas: *[3]Replica, random: std.Random) !Core.Action {
+            const req = try p.request(voter, random);
+            return p.receive(voter, try Core.Recorder.record(id, req, &replicas[voter]));
+        }
+
+        fn quorum(p: *Core.Proposer, first: usize, second: usize, replicas: *[3]Replica, random: std.Random) !Core.Action {
+            try std.testing.expectEqual(.wait, try send(p, first, replicas, random));
+            return send(p, second, replicas, random);
+        }
+    };
+    const a = std.testing.allocator;
+    var high_draw = Schedule{ .byte = 0xcc };
+    var low_draw = Schedule{ .byte = 0x11 };
+    const higher = std.Random.init(&high_draw, Schedule.fill);
+    const lower = std.Random.init(&low_draw, Schedule.fill);
+
+    for (0..3) |shared| {
+        for ([_]bool{ false, true }) |low_reply_last| {
+            const left = (shared + 1) % 3;
+            const right = (shared + 2) % 3;
+            var wals: [3]TestWal = @splat(.{ .allocator = a });
+            defer for (&wals) |*wal| wal.deinit();
+            var chosen: u64 = undefined;
+            for (0..2) |pass| {
+                var replicas: [3]Replica = undefined;
+                var opened: usize = 0;
+                defer for (replicas[0..opened]) |*replica| replica.deinit();
+                for (&replicas, &wals, 1..) |*replica, *wal, node| {
+                    replica.* = try Replica.open(a, wal, node);
+                    opened += 1;
+                }
+                if (pass == 0) {
+                    var winner = try Core.Proposer.init(id, 1, 42, &replicas[1]);
+                    var other = try Core.Proposer.init(id, 2, 43, &replicas[2]);
+                    try std.testing.expectEqual(.broadcast, try Schedule.quorum(&other, shared, right, &replicas, lower));
+                    try std.testing.expectEqual(.broadcast, try Schedule.quorum(&winner, left, shared, &replicas, higher));
+                    try std.testing.expectEqual(42, winner.proposal.value);
+                    try std.testing.expectEqual(43, other.proposal.value);
+                    try std.testing.expectEqual(.broadcast, try Schedule.quorum(&winner, left, shared, &replicas, higher));
+                    try std.testing.expectEqual(.broadcast, try Schedule.quorum(&other, shared, right, &replicas, lower));
+                    try std.testing.expectEqual(6, winner.step);
+                    chosen = (try Schedule.quorum(&winner, left, shared, &replicas, higher)).decide;
+                    try std.testing.expectEqual(42, chosen);
+                    try std.testing.expectEqual(.wait, try Schedule.send(&other, right, &replicas, lower));
+                    // Both proposers halt. Only recorder WALs survive.
+                    continue;
+                }
+
+                var recovery = try Core.Proposer.init(id, 2, 44, &replicas[2]);
+                const first = if (low_reply_last) shared else right;
+                const last = if (low_reply_last) right else shared;
+                try std.testing.expectEqual(.broadcast, try Schedule.quorum(&recovery, first, last, &replicas, lower));
+                try std.testing.expectEqual(6, recovery.step);
+                if (low_reply_last) {
+                    try std.testing.expectEqual(43, recovery.proposal.value);
+                    // Quorum intersection prevents that value from deciding
+                    // at six. Step seven carries the winner into round two.
+                    for (6..10) |step| {
+                        try std.testing.expectEqual(step, recovery.step);
+                        try std.testing.expectEqual(.broadcast, try Schedule.quorum(&recovery, first, last, &replicas, lower));
+                    }
+                    try std.testing.expectEqual(10, recovery.step);
+                }
+                try std.testing.expectEqual(chosen, (try Schedule.quorum(&recovery, first, last, &replicas, lower)).decide);
+            }
+        }
+    }
+}
+
 test "historical receipt hashes survive a gap spanning multiple hash anchors and cold reopen" {
     const a = std.testing.allocator;
     const Log = qp.ReplicaLog(1, TestWal);
