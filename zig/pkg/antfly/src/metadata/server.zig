@@ -672,6 +672,15 @@ pub const MetadataServer = struct {
         self.svc.stop();
     }
 
+    pub fn drainSqlConnections(self: *MetadataServer, deadline: runtime_lifecycle.ShutdownDeadline) void {
+        const api = self.owned_public_http_server orelse return;
+        if (api.pgwireStats() == null) return;
+        if (self.owned_admin_listener) |listener| listener.stopWithDeadline(deadline);
+        api.drainSqlConnections(deadline) catch |err| {
+            std.log.warn("metadata SQL shutdown incomplete err={s}", .{@errorName(err)});
+        };
+    }
+
     pub fn adminListenerFailure(self: *const MetadataServer) ?anyerror {
         return if (self.owned_admin_listener) |listener| listener.listener_task.runtimeFailure() else null;
     }

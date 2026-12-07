@@ -208,6 +208,11 @@ pub const Session = struct {
     limits: Limits = .{},
     pool: ?*Pool = null,
     slot: Pool.Slot = .{},
+    stream: ?std.Io.net.Stream = null,
+    // Only the protocol task writes frames. The shutdown owner wakes a read
+    // only if it wins the race at an idle ReadyForQuery boundary.
+    drain_flags: std.atomic.Value(u8) = .init(0),
+    idle_boundary: bool = false,
     hooks: ?CancelHooks = null,
     identity: ?backend.Identity = null,
     replication_mode: replication_commands.StartupMode = .normal,
@@ -268,6 +273,9 @@ pub const Session = struct {
     completion_safe: bool = true,
     completion: @import("completion.zig").Completion = .{},
     completion_destination: ?*@import("completion.zig").Completion = null,
+
+    const reading_idle: u8 = 1;
+    const drain_requested: u8 = 2;
 
     fn addCompletion(self: *Session, transaction: ?[]const u8, ddl: ?[]const u8) void {
         self.completion.add(self.alloc, transaction, ddl);
@@ -360,9 +368,29 @@ pub const Session = struct {
         if (self.timer) |timer| if (timer.finished.isSet()) return error.Canceled;
     }
 
+    pub fn requestDrain(self: *Session) void {
+        if (self.drain_flags.fetchOr(drain_requested, .acq_rel) & reading_idle != 0) {
+            if (self.stream) |stream| stream.shutdown(self.io, .recv) catch {};
+        }
+    }
+
+    fn shutdownResponse(self: *Session) !void {
+        try self.message('E', "SFATAL\x00C57P01\x00Mserver shutting down; reconnect\x00\x00");
+        try self.writer.flush();
+    }
+
+    fn nextFrontendTag(self: *Session) !u8 {
+        if (self.stream == null or !self.idle_boundary) return self.readTag();
+        if (self.drain_flags.fetchOr(reading_idle, .acq_rel) & drain_requested != 0) return error.AdminShutdown;
+        const result = self.readTag();
+        if (self.drain_flags.fetchAnd(~reading_idle, .acq_rel) & drain_requested != 0) return error.AdminShutdown;
+        return result;
+    }
+
     pub fn run(self: *Session) !void {
         self.armDeadline(self.limits.startup_timeout_ms, .startup);
         const started = self.startup() catch |err| {
+            if (err == error.AdminShutdown) return self.shutdownResponse();
             if (err == error.Canceled) return err;
             if (self.diagnostic.code != null) try self.sendDiagnostic('E', self.diagnostic, null) else try self.sendError(sqlstate(err), sqlMessage(err));
             try self.writer.flush();
@@ -371,7 +399,8 @@ pub const Session = struct {
         if (!started) return;
         self.armDeadline(self.limits.idle_timeout_ms, .idle);
         while (true) {
-            const tag = self.readTag() catch |err| switch (err) {
+            const tag = self.nextFrontendTag() catch |err| switch (err) {
+                error.AdminShutdown => return self.shutdownResponse(),
                 error.EndOfStream => return,
                 else => return err,
             };
@@ -410,6 +439,7 @@ pub const Session = struct {
                 return error.ProtocolViolation;
             }
             if (self.skip_until_sync and tag != 'S') continue;
+            if (tag != 'H') self.idle_boundary = false;
             self.startStatementDeadline();
             self.diagnostic.clearNotices();
             self.diagnostic = .{ .notice_allocator = self.alloc };
@@ -418,6 +448,7 @@ pub const Session = struct {
             const status_before_frame = self.status;
             const dispatched = if (received != null) self.dispatch(tag, payload) else error.OutOfMemory;
             dispatched catch |failure| {
+                if (failure == error.AdminShutdown) return self.shutdownResponse();
                 self.cleanupCredit(true);
                 if (self.replication_failed) return failure;
                 if (self.replication_copy_active) {
@@ -3190,6 +3221,7 @@ pub const Session = struct {
 
     fn ready(self: *Session) !void {
         try self.message('Z', &.{@backingInt(self.status)});
+        self.idle_boundary = self.status == .idle;
         // Simple queries (including errors), Sync, and Sync consumed by COPY
         // end an implicit transaction. Flush and PortalSuspended do not.
         if (self.status == .idle) self.finishIdleCycle();

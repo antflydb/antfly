@@ -50,6 +50,7 @@ def test_open_loop_counts_offers_independently_of_replies():
     assert result["dropped"] == 3
     assert result["client_queue"]["count"] == result["start_to_reply"]["count"] == 2
     assert result["offer_to_completion"]["count"] == 1
+    assert result["first_success_ms"] is not None
 
 
 @pytest.mark.parametrize("keep_query_in_flight", [False, True])

@@ -134,14 +134,33 @@ pub const Server = struct {
         };
     }
 
+    /// Called by the lifecycle owner while native execution is still available.
+    /// The regular deinit path joins any owners left when the deadline expires.
+    pub fn drain(self: *Server, grace_ms: u64) void {
+        const state = self.state orelse return;
+        const io = state.config.io;
+        const deadline = std.Io.Clock.Timestamp.now(io, .awake).addDuration(.{ .clock = .awake, .raw = .fromMilliseconds(@intCast(grace_ms)) });
+        state.stopAccept();
+        state.mutex.lockUncancelable(io);
+        state.pool.beginDrain(io);
+        var sessions = state.sessions.valueIterator();
+        while (sessions.next()) |session| session.*.requestDrain();
+        state.draining = true;
+        // The cleanup reserve lives through receipt delivery. A half-finished
+        // login has no reserve and cannot delay a planned shutdown.
+        const has_sessions = state.reserved_control != 0;
+        state.mutex.unlock(io);
+        if (has_sessions) state.empty.waitTimeout(io, .{ .deadline = deadline }) catch {};
+    }
+
     pub fn deinit(self: *Server) void {
         const state = self.state orelse return;
         self.state = null;
         // Structured cancellation joins accept, the timer and every connection
         // before freeing callbacks, sockets or registry entries. No detached
         // thread, timed leak, or shared-state use-after-free during shutdown.
+        state.stopAccept();
         state.tasks.cancel(state.config.io);
-        state.listener.deinit(state.config.io);
         std.debug.assert(state.active.load(.acquire) == 0);
         std.debug.assert(state.cancel_probes.load(.acquire) == 0);
         std.debug.assert(state.sessions.count() == 0);
@@ -168,9 +187,20 @@ const State = struct {
     idle_cleanup: std.Io.Semaphore,
     deadlines: deadlines.Queue = .{},
     tasks: std.Io.Group = .init,
+    accept: std.Io.Group = .init,
+    accepting: bool = true,
+    draining: bool = false,
+    empty: std.Io.Event = .unset,
     active: std.atomic.Value(u32) = .init(0),
     mutex: std.Io.Mutex = .init,
     sessions: std.AutoHashMapUnmanaged(i32, *protocol.Session) = .empty,
+
+    fn stopAccept(self: *State) void {
+        if (!self.accepting) return;
+        self.accept.cancel(self.config.io);
+        self.listener.deinit(self.config.io);
+        self.accepting = false;
+    }
 
     fn acceptLoop(self: *State) void {
         const io = self.config.io;
@@ -215,6 +245,7 @@ const State = struct {
         const self: *State = @ptrCast(@alignCast(raw));
         try self.mutex.lock(self.config.io);
         defer self.mutex.unlock(self.config.io);
+        if (self.draining) return error.AdminShutdown;
         if (self.sessions.count() >= self.config.max_connections) return error.TooManyConnections;
         // Every admitted client must be able to make progress on cleanup,
         // even when a large configured connection limit is sparsely occupied.
@@ -310,7 +341,7 @@ pub fn start(alloc: std.mem.Allocator, config: Config) !Server {
     errdefer self.listener.deinit(config.io);
     try self.tasks.concurrent(config.io, deadlines.Queue.run, .{ &self.deadlines, config.io });
     errdefer self.tasks.cancel(config.io);
-    try self.tasks.concurrent(config.io, State.acceptLoop, .{self});
+    try self.accept.concurrent(config.io, State.acceptLoop, .{self});
     return .{ .state = self };
 }
 
@@ -367,6 +398,7 @@ fn serveConnection(state: *State, stream: std.Io.net.Stream) void {
         std.debug.assert(budget.used == 0 and budget.control_used == 0);
         state.reserved_control -= budget.control_limit;
         state.memory.release(budget.control_limit);
+        if (state.draining and state.reserved_control == 0) state.empty.set(io);
     };
     var retained = Budget{ .child = budget.allocator(), .limit = state.retained.limit, .shared = &state.retained };
     var read_buffer: [io_buffer_bytes]u8 = undefined;
@@ -380,6 +412,7 @@ fn serveConnection(state: *State, stream: std.Io.net.Stream) void {
     } else null else null;
     var timer = deadlines.Timer{ .queue = &state.deadlines };
     var session = protocol.Session{
+        .stream = stream,
         .timer = &timer,
         .retained_allocator = retained.allocator(),
         .connection_budget = &budget,

@@ -345,6 +345,19 @@ Execute must preserve that shape, apply authorization on every resolution, and
 return its real transaction status. It must not infer that a canceled client
 request means an already committed mutation was rolled back.
 
+During a planned stop, the pgwire listener closes to new connections. Idle
+sessions and queued transactions receive a fatal `57P01` and can reconnect.
+Admitted transactions can commit or roll back within the remaining process
+shutdown deadline. An extended-query cycle can finish through Sync. Trusted
+gateways continue reading the completion witness after the fatal error. When
+the deadline expires, the server cancels and joins outstanding owners. A
+missing witness or an interrupted COMMIT still requires reconciliation.
+
+The density harness accepts `--two-tenant` to compare one authenticated
+principal's fixed-rate queries with another principal occupying all transaction
+slots. It reports time to first success, successful offer-to-completion latency,
+and refusals with a full waiter queue and with one waiter place left free.
+
 Native results can retain an owner release hook, which runs before the portal
 arena is reclaimed. This avoids a second full row copy while charging the native
 arena to the connection budget. The adapter joins native work before returning
