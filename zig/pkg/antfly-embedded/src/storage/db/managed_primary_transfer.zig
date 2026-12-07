@@ -120,21 +120,14 @@ fn copyRuns(a: Allocator, io: std.Io, source: Dir, target: Dir, parsed: *const m
     }
 }
 
-/// The destination parent must exist. Publication refuses an existing
-/// destination and uses the normal recoverable generation transition. The
-/// owner-supplied key providers must outlive this synchronous operation.
-pub fn republish(a: Allocator, io: std.Io, source_root: []const u8, source_key: keys.Managed, destination_root: []const u8, destination_key: keys.Managed, cancellation: Cancellation) !void {
+/// Populate an empty private directory. Its enclosing generation owner must
+/// discard it on failure and seal both the current and frozen cuts together.
+pub fn writeUnpublished(a: Allocator, io: std.Io, source: Dir, source_key: keys.Managed, output: Dir, destination_key: keys.Managed, cancellation: Cancellation) !void {
     try cancellation.check();
     if (std.mem.eql(u8, source_key.owner, destination_key.owner)) return error.LsmSplitRequiresDistinctStore;
-    const source = try Dir.cwd().openDir(io, source_root, .{ .iterate = true, .follow_symlinks = false });
-    defer source.close(io);
+    var entries = output.iterate();
+    if (try entries.next(io) != null) return error.InvalidNativeCheckpointDestination;
     try checkSourceLayout(io, source);
-    const source_path = try source.realPathFileAlloc(io, ".", a);
-    defer a.free(source_path);
-    const dest_parent = try Dir.cwd().realPathFileAlloc(io, std.fs.path.dirname(destination_root) orelse ".", a);
-    defer a.free(dest_parent);
-    if (std.mem.eql(u8, source_path, dest_parent) or (std.mem.startsWith(u8, dest_parent, source_path) and dest_parent.len > source_path.len and std.fs.path.isSep(dest_parent[source_path.len]))) return error.InvalidNativeCheckpointDestination;
-
     const envelope = try readControl(a, io, source, keys.basename, keys.max_envelope_bytes);
     defer a.free(envelope);
     var current = try keys.open(a, source_key, envelope);
@@ -148,11 +141,6 @@ pub fn republish(a: Allocator, io: std.Io, source_root: []const u8, source_key: 
         parsed.deinit(a);
     }
     if (parsed.obsolete_paths.len != 0 or parsed.next_run_id == 0) return error.InvalidNativeCheckpoint;
-
-    var transition = try generation.beginProcessExclusiveWithIo(destination_root, io);
-    defer transition.deinit();
-    try transition.reconcilePublished();
-    if (Dir.cwd().statFile(io, destination_root, .{ .follow_symlinks = false })) |_| return error.PathAlreadyExists else |err| if (err != error.FileNotFound) return err;
 
     var next = try keys.Material.create(destination_key.io);
     defer next.deinit();
@@ -168,15 +156,36 @@ pub fn republish(a: Allocator, io: std.Io, source_root: []const u8, source_key: 
     const sealed = try checkpoint.seal(a, &fresh, parsed.raw);
     defer a.free(sealed);
 
+    try copyRuns(a, io, source, output, &parsed, &old.runs.?, &fresh.runs.?, cancellation);
+    try output.writeFile(io, .{ .sub_path = keys.basename, .data = wrapped });
+    try output.writeFile(io, .{ .sub_path = "manifest.bin", .data = sealed });
+    try cancellation.check();
+}
+
+/// The destination parent must exist. Publication refuses an existing
+/// destination and uses the normal recoverable generation transition. The
+/// owner-supplied key providers must outlive this synchronous operation.
+pub fn republish(a: Allocator, io: std.Io, source_root: []const u8, source_key: keys.Managed, destination_root: []const u8, destination_key: keys.Managed, cancellation: Cancellation) !void {
+    try cancellation.check();
+    const source = try Dir.cwd().openDir(io, source_root, .{ .iterate = true, .follow_symlinks = false });
+    defer source.close(io);
+    const source_path = try source.realPathFileAlloc(io, ".", a);
+    defer a.free(source_path);
+    const dest_parent = try Dir.cwd().realPathFileAlloc(io, std.fs.path.dirname(destination_root) orelse ".", a);
+    defer a.free(dest_parent);
+    if (std.mem.eql(u8, source_path, dest_parent) or (std.mem.startsWith(u8, dest_parent, source_path) and dest_parent.len > source_path.len and std.fs.path.isSep(dest_parent[source_path.len]))) return error.InvalidNativeCheckpointDestination;
+
+    var transition = try generation.beginProcessExclusiveWithIo(destination_root, io);
+    defer transition.deinit();
+    try transition.reconcilePublished();
+    if (Dir.cwd().statFile(io, destination_root, .{ .follow_symlinks = false })) |_| return error.PathAlreadyExists else |err| if (err != error.FileNotFound) return err;
+
     var stage = try transition.beginStaging();
     defer stage.deinit();
     {
-        const output = try Dir.cwd().openDir(io, stage.path(), .{});
+        const output = try Dir.cwd().openDir(io, stage.path(), .{ .iterate = true });
         defer output.close(io);
-        try copyRuns(a, io, source, output, &parsed, &old.runs.?, &fresh.runs.?, cancellation);
-        try output.writeFile(io, .{ .sub_path = keys.basename, .data = wrapped });
-        try output.writeFile(io, .{ .sub_path = "manifest.bin", .data = sealed });
+        try writeUnpublished(a, io, source, source_key, output, destination_key, cancellation);
     }
-    try cancellation.check();
     if (try stage.publishNew() != .durable) return error.DurabilityOutcomeUnknown;
 }

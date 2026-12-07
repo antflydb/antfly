@@ -69,6 +69,7 @@ pub const ProjectionArtifactState = enum {
     repair_required,
 };
 
+pub const writeUnpublishedManagedPrimary = @import("managed_primary_transfer.zig").writeUnpublished;
 pub const republishManagedPrimary = @import("managed_primary_transfer.zig").republish;
 
 pub const Origin = @import("native_backup_origin.zig").Origin;

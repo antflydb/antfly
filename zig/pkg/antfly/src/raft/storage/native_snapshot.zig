@@ -347,7 +347,7 @@ pub fn extract(alloc: std.mem.Allocator, io: std.Io, raw: []const u8, root: []co
     return extractWithKeys(alloc, io, raw, root, expected, null, cancellation);
 }
 
-pub const ManagedCutKeys = struct { primary: lsm.DirectoryKey, frozen: ?lsm.DirectoryKey = null };
+pub const ManagedCutKeys = wire.ManagedCutKeys;
 
 /// Stage the source ciphertext for read-only use by a replica transfer owner.
 /// The current cut is staged in primary-lsm beside any frozen archive, so
@@ -742,6 +742,14 @@ test "relational index system native Raft snapshot preserves exact typed primary
 }
 
 test "relational index system native Raft snapshot transfers the frozen archive under the staged primary" {
+    try exerciseFrozenTransfer(false);
+}
+
+test "relational index system native Raft snapshot verifies and publishes a managed follower with its independent frozen history" {
+    try exerciseFrozenTransfer(true);
+}
+
+fn exerciseFrozenTransfer(managed: bool) !void {
     const local = @import("antfly_local_sources");
     const DB = local.storage_db_mod.DB;
     const a = std.testing.allocator;
@@ -755,12 +763,36 @@ test "relational index system native Raft snapshot transfers the frozen archive 
     const primary_path = try std.fs.path.join(scratch, &.{ root, "source" });
     const target_path = try std.fs.path.join(scratch, &.{ root, "staged" });
     const ns: local.storage_db_doc_identity.Namespace = .{ .table_id = 21, .shard_id = 22, .range_id = 23 };
-    const opts: local.storage_db_mod.OpenOptions = .{
+    var opts: local.storage_db_mod.OpenOptions = .{
         .identity_namespace = ns,
         .primary_backend = .{ .lsm = .{} },
         .start_index_workers = false,
         .start_optional_runtimes = false,
     };
+    const fixture = struct {
+        fn keyring(dir: std.Io.Dir, file: []const u8, digit: u8, arena: std.mem.Allocator) !local.common_secret_keyring.Keyring {
+            const path = try dir.realPathFileAlloc(std.testing.io, ".", arena);
+            var key: [64]u8 = @splat(digit);
+            const bytes = try std.fmt.allocPrint(arena, "{{\"active\":\"a\",\"keys\":[{{\"id\":\"a\",\"key\":\"{s}\"}}]}}", .{&key});
+            defer std.crypto.secureZero(u8, &key);
+            try dir.writeFile(std.testing.io, .{ .sub_path = file, .data = bytes });
+            return .{ .alloc = std.testing.allocator, .io = std.testing.io, .path = try std.fs.path.join(arena, &.{ path, file }) };
+        }
+    };
+    var source_ring: local.common_secret_keyring.Keyring = undefined;
+    var target_ring: local.common_secret_keyring.Keyring = undefined;
+    var transfer: @import("native_snapshot_receiver.zig").Managed = undefined;
+    if (managed) {
+        source_ring = try fixture.keyring(temp.dir, "source-ring", 'a', scratch);
+        target_ring = try fixture.keyring(temp.dir, "target-ring", 'b', scratch);
+        transfer = .{
+            .source = .{ .primary = .{ .provider = source_ring.provider(), .owner = "source-current", .io = io }, .frozen = .{ .provider = source_ring.provider(), .owner = "source-frozen", .io = io } },
+            .destination = .{ .primary = .{ .provider = target_ring.provider(), .owner = "recipient-current", .io = io }, .frozen = .{ .provider = target_ring.provider(), .owner = "recipient-frozen", .io = io } },
+            .activated_protocol = protocol.native_managed_snapshot_protocol_version,
+        };
+        opts.primary_backend.lsm.directory_key = transfer.source.primary;
+        opts.frozen_directory_key = transfer.source.frozen;
+    }
     const population = local.storage_db_relational_population_contract;
     const stage = local.storage_db_restore_staging_contract;
     const adapter = @import("../../storage/server_db_adapter.zig");
@@ -799,7 +831,9 @@ test "relational index system native Raft snapshot transfers the frozen archive 
     const binding = try frozen.Binding.fromProgress(historical);
     const archive_path = try frozen.importPathAlloc(scratch, primary_path, binding.scope);
     {
-        var archive = try DB.open(a, archive_path, opts);
+        var archive_options = opts;
+        if (managed) archive_options.primary_backend.lsm.directory_key = transfer.source.frozen;
+        var archive = try DB.open(a, archive_path, archive_options);
         defer archive.close();
         try archive.core.store.put(stage.key, try historical.encode(scratch));
         try archive.core.store.put("snapshot-transfer-fixture", "historical");
@@ -825,28 +859,94 @@ test "relational index system native Raft snapshot transfers the frozen archive 
     try source.core.store.put("snapshot-transfer-fixture", "current");
     var capture = try adapter.captureSnapshot(&source, 22, 10);
     defer capture.deinit();
+    if (managed) capture.activated_protocol = transfer.activated_protocol;
 
     var output: std.Io.Writer.Allocating = .init(a);
     defer output.deinit();
     const receipt = try capture.writeWithReceipt(&output.writer, .none);
     try std.testing.expectEqual(try capture.encodedSize(), output.written().len);
     try std.testing.expectEqualDeep(receipt.identity, try identity(output.written()));
-    try std.testing.expectEqualStrings(frozen_magic, output.written()[0..8]);
-    try extract(a, io, output.written(), target_path, receipt.identity, .none);
-    var restored = try DB.open(a, target_path, .{ .open_mode = .query_readonly, .primary_only_readonly = true, .identity_namespace = ns });
-    defer restored.close();
-    try adapter.verifySnapshot(&restored, receipt.identity);
-    var unpaired = receipt.identity;
-    unpaired.frozen_base = null;
-    try std.testing.expectError(error.InvalidSnapshot, adapter.verifySnapshot(&restored, unpaired));
-    var retained = try restored.openPublishedFrozenImage(binding, .none);
-    defer retained.close();
-    const current = try restored.core.store.get(a, "snapshot-transfer-fixture");
-    defer a.free(current);
-    try std.testing.expectEqualStrings("current", current);
-    const value = try retained.core.store.get(a, "snapshot-transfer-fixture");
-    defer a.free(value);
-    try std.testing.expectEqualStrings("historical", value);
+    var read_opts: local.storage_db_mod.OpenOptions = .{ .open_mode = .query_readonly, .primary_only_readonly = true, .identity_namespace = ns };
+    if (managed) {
+        const receiver = @import("native_snapshot_receiver.zig");
+        var preparation = try receiver.beginPreparation(a, io, target_path, transfer);
+        defer preparation.deinit();
+        const range = source.getRange();
+        const expected: receiver.Receipt = .{ .namespace = receipt.identity.namespace, .group_id = 22, .applied_index = 10, .range_start = range.start, .range_end = range.end, .root_generation = 3 };
+        var invalid = expected;
+        invalid.range_start = "unrelated-range";
+        {
+            var rejected = try preparation.beginStaging();
+            defer rejected.deinit();
+            try std.testing.expectError(error.InvalidSnapshot, receiver.prepare(a, io, output.written(), invalid, &preparation, &rejected, transfer, .none));
+        }
+        {
+            var rejected = try preparation.beginStaging();
+            defer rejected.deinit();
+            var wrong = transfer;
+            wrong.source.frozen.?.provider = target_ring.provider();
+            try std.testing.expectError(error.CorruptInput, receiver.prepare(a, io, output.written(), expected, &preparation, &rejected, wrong, .none));
+        }
+        var staged = try preparation.beginStaging();
+        defer staged.deinit();
+        invalid = expected;
+        invalid.applied_index += 1;
+        try std.testing.expectError(error.InvalidSnapshot, receiver.prepare(a, io, output.written(), invalid, &preparation, &staged, transfer, .none));
+        invalid = expected;
+        invalid.namespace[0] ^= 1;
+        try std.testing.expectError(error.InvalidSnapshot, receiver.prepare(a, io, output.written(), invalid, &preparation, &staged, transfer, .none));
+        try std.testing.expectError(error.UnsupportedSnapshotFormat, receiver.prepare(a, io, output.written(), expected, &preparation, &staged, null, .none));
+        {
+            var verified = try receiver.prepare(a, io, output.written(), expected, &preparation, &staged, transfer, .none);
+            defer verified.close();
+            const origin = (try loadInstalledOrigin(a, io, staged.path(), expected.group_id, expected.namespace, verified.root_incarnation)).?;
+            try std.testing.expectEqual(expected.applied_index, origin.through_index);
+        }
+        try staged.seal();
+        var exclusive = try preparation.promote();
+        defer exclusive.deinit();
+        try std.testing.expectEqual(.durable, try staged.publish());
+        read_opts.primary_backend.lsm.directory_key = transfer.destination.primary;
+        read_opts.frozen_directory_key = transfer.destination.frozen;
+    } else {
+        try std.testing.expectEqualStrings(frozen_magic, output.written()[0..8]);
+        try extract(a, io, output.written(), target_path, receipt.identity, .none);
+    }
+    {
+        var restored = try DB.open(a, target_path, read_opts);
+        defer restored.close();
+        try adapter.verifySnapshot(&restored, receipt.identity);
+        var unpaired = receipt.identity;
+        unpaired.frozen_base = null;
+        try std.testing.expectError(error.InvalidSnapshot, adapter.verifySnapshot(&restored, unpaired));
+        var retained = try restored.openPublishedFrozenImage(binding, .none);
+        defer retained.close();
+        const current = try restored.core.store.get(a, "snapshot-transfer-fixture");
+        defer a.free(current);
+        try std.testing.expectEqualStrings("current", current);
+        const value = try retained.core.store.get(a, "snapshot-transfer-fixture");
+        defer a.free(value);
+        try std.testing.expectEqualStrings("historical", value);
+    }
+    if (managed) {
+        try std.testing.expectError(error.LsmDirectoryKeyRequired, @import("native_snapshot_receiver.zig").beginPreparation(a, io, target_path, null));
+        var old = read_opts;
+        old.primary_backend.lsm.directory_key.?.provider = source_ring.provider();
+        try std.testing.expectError(error.CorruptInput, DB.open(a, target_path, old));
+        var follower_opts = opts;
+        follower_opts.primary_backend.lsm.directory_key = transfer.destination.primary;
+        follower_opts.frozen_directory_key = transfer.destination.frozen;
+        var follower = try DB.open(a, target_path, follower_opts);
+        defer follower.close();
+        try adapter.applyOrdered(&follower, .{ .timestamp_ns = 2, .writes = &.{.{ .key = "after", .value = "{}" }} }, .{ .term = 2, .index = 11 });
+        try std.testing.expectEqual(@as(u64, 11), (try follower.orderedApplyReceipt()).?.index);
+        var history = try follower.openPublishedFrozenImage(binding, .none);
+        defer history.close();
+        const added = (try follower.get(a, "after")) orelse return error.TestExpectedEqual;
+        defer a.free(added);
+        try std.testing.expectEqualStrings("{}", added);
+        try std.testing.expect((try history.get(a, "after")) == null);
+    }
 
     var bad = receipt.identity;
     bad.frozen_base.?.content[0] ^= 1;

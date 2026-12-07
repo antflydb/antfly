@@ -782,6 +782,8 @@ pub const OpenOptions = struct {
     map_size: usize = 256 * 1024 * 1024,
     no_sync: bool = false,
     primary_backend: PrimaryBackend = .{ .lsm = db_config.primary_lsm_options_default },
+    /// Borrowed credentials for this primary's independently sealed frozen archive.
+    frozen_directory_key: ?lsm_backend_mod.DirectoryKey = null,
     primary_runtime_store: ?*backend_erased_mod.Store = null,
     storage: ?lsm_backend_mod.Storage = null,
     lsm_cache: ?*lsm_backend_mod.Cache = null,
@@ -3362,6 +3364,7 @@ pub const DB = struct {
     generation_read_lease: ?generation_lifecycle.ReadLease,
     open_mode: OpenOptions.OpenMode,
     primary_backend: PrimaryBackend,
+    frozen_directory_key: ?lsm_backend_mod.DirectoryKey = null,
     primary_lsm_storage: ?lsm_backend_mod.Storage,
     physical_root_mode: OpenOptions.PhysicalRootMode,
     sql_persistence: ?@import("../../common/relation_persistence.zig").Descriptor = null,
@@ -4669,6 +4672,7 @@ pub const DB = struct {
                 .generation_read_lease = generation_read_lease,
                 .open_mode = opts.open_mode,
                 .primary_backend = stored_primary_backend,
+                .frozen_directory_key = opts.frozen_directory_key,
                 .primary_lsm_storage = resolved_config.primary_lsm_storage,
                 .physical_root_mode = opts.physical_root_mode,
                 .lite_query_snapshot = opts.lite_query_snapshot,
@@ -27708,7 +27712,11 @@ pub const DB = struct {
     }
 
     fn openFrozenDatabase(self: *DB, path: []const u8, binding: @import("relational/rows/frozen_image.zig").Binding, reader: @import("native_query_cut_contract.zig").ReadLease, cancellation: types.CancellationToken) !DB {
-        var readonly = try DB.open(self.alloc, path, .{ .open_mode = .query_readonly, .backend_runtime = self.backend_runtime, .identity_namespace = binding.namespace, .prefer_existing_identity_namespace = true });
+        var opts: OpenOptions = .{ .open_mode = .query_readonly, .backend_runtime = self.backend_runtime, .identity_namespace = binding.namespace, .prefer_existing_identity_namespace = true };
+        if (self.primary_backend == .lsm and self.primary_backend.lsm.directory_key != null) {
+            opts.primary_backend.lsm.directory_key = self.frozen_directory_key orelse return error.LsmDirectoryKeyRequired;
+        }
+        var readonly = try DB.open(self.alloc, path, opts);
         if (self.owned_backend_runtime) |owned| readonly.owned_backend_runtime = owned.retain();
         errdefer readonly.close();
         try readonly.requireFrozenImageSource(binding);
@@ -29375,9 +29383,20 @@ pub const DB = struct {
         receipt: ?OrderedApplyReceipt,
         root_generation: u64,
     ) !void {
-        if (comptime storage_engine.enabled) return storage_engine.call("repairVerifiedPrimarySnapshot", .{ alloc, staged, namespace, receipt, root_generation });
+        return repairVerifiedPrimarySnapshotWithKeys(alloc, staged, namespace, receipt, root_generation, null);
+    }
+
+    pub fn repairVerifiedPrimarySnapshotWithKeys(
+        alloc: Allocator,
+        staged: *const generation_lifecycle.StagedGeneration,
+        namespace: [24]u8,
+        receipt: ?OrderedApplyReceipt,
+        root_generation: u64,
+        keys: ?@import("native_raft_snapshot_contract.zig").ManagedCutKeys,
+    ) !void {
+        if (comptime storage_engine.enabled) return storage_engine.call("repairVerifiedPrimarySnapshotWithKeys", .{ alloc, staged, namespace, receipt, root_generation, keys });
         try staged.validatePath(staged.path());
-        const options: OpenOptions = .{
+        var options: OpenOptions = .{
             .staged_generation = staged,
             .open_mode = .writer_no_replay,
             .start_optional_runtimes = false,
@@ -29389,6 +29408,10 @@ pub const DB = struct {
                 .range_id = std.mem.readInt(u64, namespace[16..24], .big),
             },
         };
+        if (keys) |managed| {
+            options.primary_backend.lsm.directory_key = managed.primary;
+            options.frozen_directory_key = managed.frozen;
+        }
         try finishSnapshotRuntimeRepair(alloc, staged.path(), options);
         // Prove a fresh owner can use the files, not merely the rebuilding
         // owner's transient in-memory structures.

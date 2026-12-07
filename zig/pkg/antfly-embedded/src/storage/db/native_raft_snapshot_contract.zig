@@ -21,6 +21,11 @@ pub const Origin = @import("native_backup_origin.zig").Origin;
 pub const InstalledOrigin = @import("native_backup_origin.zig").Installation;
 pub const header_size = 80;
 
+pub const ManagedCutKeys = struct {
+    primary: @import("../../common/directory_key.zig").Managed,
+    frozen: ?@import("../../common/directory_key.zig").Managed = null,
+};
+
 pub const Identity = struct {
     group_id: u64,
     namespace: [24]u8,

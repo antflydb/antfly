@@ -1200,6 +1200,10 @@ fn repairVerifiedPrimarySnapshot(alloc: std.mem.Allocator, staged: *const @impor
     return .{ .value = DB.repairVerifiedPrimarySnapshot(alloc, staged, namespace, receipt, root_generation) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
+fn repairVerifiedPrimarySnapshotWithKeys(alloc: std.mem.Allocator, staged: *const @import("db/generation_lifecycle.zig").StagedGeneration, namespace: [24]u8, receipt: ?db.OrderedApplyReceipt, root_generation: u64, keys: ?@import("db/native_raft_snapshot_contract.zig").ManagedCutKeys) engine.Outcome(void) {
+    return .{ .value = DB.repairVerifiedPrimarySnapshotWithKeys(alloc, staged, namespace, receipt, root_generation, keys) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
 fn restoreSnapshotToStagedGeneration(staged_generation: *const @import("db/generation_lifecycle.zig").StagedGeneration, alloc: std.mem.Allocator, snapshot_root: []const u8, path: []const u8, opts: db.OpenOptions) engine.Outcome(void) {
     return .{ .value = DB.restoreSnapshotToStagedGeneration(staged_generation, alloc, snapshot_root, path, opts) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }

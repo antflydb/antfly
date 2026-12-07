@@ -917,6 +917,17 @@ pub const GroupStateSnapshotStream = struct {
         return .{ .encoded = self.encoded, .pos = self.entries_pos };
     }
 
+    pub fn batchProtocolVersion(self: GroupStateSnapshotStream, group_id: u64) !u16 {
+        var it = self.controls();
+        while (try it.next()) |entry| {
+            if (groupControlKind(group_id, entry.key)) |kind| if (kind == .raft_batch_protocol) {
+                if (entry.value.len != 2) return error.InvalidGroupStateSnapshot;
+                return std.mem.readInt(u16, entry.value[0..2], .little);
+            };
+        }
+        return 0;
+    }
+
     pub fn controls(self: GroupStateSnapshotStream) Iterator {
         return .{ .encoded = self.encoded, .pos = self.controls_pos };
     }
@@ -989,13 +1000,7 @@ pub fn validateGroupStateSnapshotStream(alloc: std.mem.Allocator, group_id: u64,
         snapshot.last_entry_key,
         snapshot.controls(),
     );
-    var controls = snapshot.controls();
-    var native_required = false;
-    while (try controls.next()) |entry| {
-        if (groupControlKind(group_id, entry.key)) |kind| if (kind == .raft_batch_protocol) {
-            native_required = std.mem.readInt(u16, entry.value[0..2], .little) >= data_raft_protocol.batch_native_snapshot_protocol_version;
-        };
-    }
+    const native_required = try snapshot.batchProtocolVersion(group_id) >= data_raft_protocol.batch_native_snapshot_protocol_version;
     if (native_required != (snapshot.native_primary != null)) return error.InvalidGroupStateSnapshot;
 }
 

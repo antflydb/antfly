@@ -8112,7 +8112,19 @@ pub fn storageOwnerRestoreRepair(
     return .ok;
 }
 
+const snapshot_receiver = @import("../raft/storage/native_snapshot_receiver.zig");
+
 pub fn prepareStorageSnapshot(request: *const kernel_owner_abi.SnapshotPrepareRequest) !*StorageSnapshot {
+    return prepareStorageSnapshotWithContext(request, null);
+}
+
+/// For a trusted storage host with both source unwrap and recipient wrap
+/// authority. The public ABI does not derive this context from the request.
+pub fn prepareManagedStorageSnapshot(request: *const kernel_owner_abi.SnapshotPrepareRequest, managed: snapshot_receiver.Managed) !*StorageSnapshot {
+    return prepareStorageSnapshotWithContext(request, managed);
+}
+
+fn prepareStorageSnapshotWithContext(request: *const kernel_owner_abi.SnapshotPrepareRequest, managed: ?snapshot_receiver.Managed) !*StorageSnapshot {
     const alloc = std.heap.c_allocator;
     const path = request.path.slice();
     const table_name = request.table_name.slice();
@@ -8120,9 +8132,14 @@ pub fn prepareStorageSnapshot(request: *const kernel_owner_abi.SnapshotPrepareRe
 
     const state = try shard_state_store.GroupStateSnapshotStream.init(request.encoded_snapshot.slice());
     try shard_state_store.validateGroupStateSnapshotStream(alloc, request.group_id, state);
-    if (state.native_primary) |native| return try prepareNativeStorageSnapshot(request, native);
+    if (managed) |trusted| {
+        const required = @import("../common/data_raft_protocol.zig").native_managed_snapshot_protocol_version;
+        if (trusted.activated_protocol < required or try state.batchProtocolVersion(request.group_id) < required or state.native_primary == null)
+            return error.UnsupportedSnapshotFormat;
+    }
+    if (state.native_primary != null) return prepareNativeStorageSnapshotWithContext(request, state, managed);
 
-    var preparation = try db_mod.generation_lifecycle.beginProcessPreparationWithRuntime(path, null);
+    var preparation = try snapshot_receiver.beginPreparation(alloc, std.Options.debug_io, path, managed);
     var preparation_owned = true;
     errdefer if (preparation_owned) preparation.deinit();
     var staged = try preparation.beginStaging();
@@ -8205,47 +8222,39 @@ pub fn prepareStorageSnapshot(request: *const kernel_owner_abi.SnapshotPrepareRe
 }
 
 pub fn prepareNativeStorageSnapshot(request: *const kernel_owner_abi.SnapshotPrepareRequest, native: []const u8) !*StorageSnapshot {
+    const state = try shard_state_store.GroupStateSnapshotStream.init(request.encoded_snapshot.slice());
+    if (!std.mem.eql(u8, native, state.native_primary orelse return error.InvalidSnapshot)) return error.InvalidSnapshot;
+    try shard_state_store.validateGroupStateSnapshotStream(std.heap.c_allocator, request.group_id, state);
+    return prepareNativeStorageSnapshotWithContext(request, state, null);
+}
+
+fn prepareNativeStorageSnapshotWithContext(request: *const kernel_owner_abi.SnapshotPrepareRequest, state: shard_state_store.GroupStateSnapshotStream, managed: ?snapshot_receiver.Managed) !*StorageSnapshot {
     const alloc = std.heap.c_allocator;
-    const snapshot_mod = antfly.capi_dependencies.storage_db_native_raft_snapshot;
-    const expected = try snapshot_mod.identity(native);
-    if (expected.group_id != request.group_id or request.projection_store == null or request.expected_applied_index == 0 or expected.through_index != request.expected_applied_index) return error.InvalidSnapshot;
+    const projection = asDataApplyStore(request.projection_store) orelse return error.InvalidSnapshot;
     var namespace: [24]u8 = undefined;
     antfly.capi_dependencies.storage_db_doc_identity.encodeNamespace(&namespace, .{
         .table_id = request.identity_table_id,
         .shard_id = request.identity_shard_id,
         .range_id = request.identity_range_id,
     });
-    if (!std.mem.eql(u8, &namespace, &expected.namespace)) return error.InvalidSnapshot;
-    var preparation = try db_mod.generation_lifecycle.beginProcessPreparationWithRuntime(request.path.slice(), null);
+    var preparation = try snapshot_receiver.beginPreparation(alloc, std.Options.debug_io, request.path.slice(), managed);
     var preparation_owned = true;
     errdefer if (preparation_owned) preparation.deinit();
     var staged = try preparation.beginStaging();
     var staged_owned = true;
     errdefer if (staged_owned) staged.deinit();
     const io = std.Options.debug_io;
-    try snapshot_mod.extract(alloc, io, native, staged.path(), expected, .none);
     {
-        var primary = try db_mod.DB.open(alloc, staged.path(), .{ .open_mode = .query_readonly, .primary_only_readonly = true, .start_index_workers = false, .start_optional_runtimes = false });
-        defer primary.close();
-        try @import("../storage/server_db_adapter.zig").verifySnapshot(&primary, expected);
-    }
-    try db_mod.DB.repairVerifiedPrimarySnapshot(alloc, &staged, expected.namespace, if (expected.native_index == 0 and expected.native_term == 0) null else .{ .term = expected.native_term, .index = expected.native_index }, request.lsm_root_generation);
-    // Read-only verification preserves source intents and retention records.
-    {
-        var db = try db_mod.DB.open(alloc, staged.path(), .{
-            .open_mode = .query_readonly,
-            .primary_only_readonly = true,
-            .start_index_workers = false,
-            .start_optional_runtimes = false,
-        });
+        var db = try snapshot_receiver.prepare(alloc, io, state.native_primary.?, .{
+            .group_id = request.group_id,
+            .namespace = namespace,
+            .applied_index = request.expected_applied_index,
+            .range_start = state.byte_range.start,
+            .range_end = state.byte_range.end,
+            .root_generation = request.lsm_root_generation,
+        }, &preparation, &staged, managed, .none);
         defer db.close();
-        try @import("../storage/server_db_adapter.zig").verifySnapshot(&db, expected);
-        try snapshot_mod.persistInstalledOrigin(alloc, io, staged.path(), expected, native[native.len - 32 ..][0..32].*, db.root_incarnation);
-        const raw_state = try shard_state_store.GroupStateSnapshotStream.init(request.encoded_snapshot.slice());
-        const native_range = db.getRange();
-        if (!std.mem.eql(u8, native_range.start, raw_state.byte_range.start) or !std.mem.eql(u8, native_range.end, raw_state.byte_range.end)) return error.InvalidSnapshot;
-        const projection = asDataApplyStore(request.projection_store) orelse return error.InvalidArgument;
-        try projection.store.installSnapshotWithNativeSource(alloc, request.group_id, expected.through_index, request.encoded_snapshot.slice(), db.core.store);
+        try projection.store.installSnapshotWithNativeSource(alloc, request.group_id, request.expected_applied_index, request.encoded_snapshot.slice(), db.core.store);
     }
     // Both authority and derived readiness have been verified before sealing.
     try staged.seal();
