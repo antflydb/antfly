@@ -6474,6 +6474,9 @@ pub const ProvisionedKernelOwnerSource = struct {
         fn attestSnapshotParentMode(self: *@This(), alloc: std.mem.Allocator, request: snapshot_retention.Request, expected: SchemaAttestation.RaftScope, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, mode: SnapshotCaptureMode, observer: ?snapshot_retention.CaptureObserver) !SnapshotParent {
             try self.context.ensureActive();
             if (!self.lease.active) return error.SchemaValidationRuntimeRecoveryRequired;
+            // Managed application witnesses require authorized AFSE decoding
+            // and verification against the plaintext projection's coordinates.
+            if (request.managed != null) return error.UnsupportedSnapshotFormat;
             try request.validate();
             try expected.requireBinding(self.binding);
             if (request.group_id != self.binding.fence.owner_group_id) return error.SchemaValidationJobChanged;

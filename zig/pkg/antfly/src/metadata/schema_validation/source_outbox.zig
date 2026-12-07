@@ -32,6 +32,7 @@ const http = @import("../../raft/transport/http_common.zig");
 const A = std.mem.Allocator;
 const Digest = [32]u8;
 const magic = "ASPO\x01\x00\x00\x00";
+const managed_magic = "ASPO\x02\x00\x00\x00";
 const max_bytes = 128 * 1024;
 const directory_name = ".schema-validation-source-outbox";
 const pending_directory = "pending";
@@ -48,6 +49,41 @@ pub const Intent = struct {
     image: retention.Request,
     snapshot: @import("../../raft/storage/snapshot_metadata.zig").Metadata,
 
+    /// Each signed obligation owns a distinct retained link even when several
+    /// jobs pin the same Raft cut. An issuer cannot alias another job's link.
+    pub fn withManagedPolicy(self: Intent, policy_id: [16]u8) !Intent {
+        var result = self;
+        result.image.managed = .{ .policy_id = policy_id, .metadata_group_id = self.lookup.group, .namespace = self.namespace(), .enrollment = self.scope.identity };
+        result.image.reference = try result.managedReference();
+        try result.validate();
+        return result;
+    }
+
+    fn managedReference(self: Intent) !Digest {
+        const keys = self.image.managed orelse return error.InvalidSnapshotRetention;
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly/schema-validation/managed-retained-reference/v1");
+        hash.update(&try keys.enrollment.digest());
+        hash.update(&keys.policy_id);
+        hash.update(&keys.namespace);
+        hash.update(&self.scope.binding_digest);
+        hash.update(&self.lookup.id);
+        hash.update(&self.lookup.plan_digest);
+        var ids: [18]u8 = undefined;
+        std.mem.writeInt(u64, ids[0..8], self.lookup.group, .little);
+        std.mem.writeInt(u64, ids[8..16], self.lookup.table, .little);
+        std.mem.writeInt(u16, ids[16..18], self.ordinal, .little);
+        hash.update(&ids);
+        var scope: [40]u8 = undefined;
+        std.mem.writeInt(u64, scope[0..8], self.scope.replica_id, .little);
+        std.mem.writeInt(u64, scope[8..16], self.scope.root_generation, .little);
+        std.mem.writeInt(u128, scope[16..32], self.scope.physical_root_incarnation, .little);
+        std.mem.writeInt(u64, scope[32..40], self.root_epoch, .little);
+        hash.update(&scope);
+        hash.update(&(self.image.metadata_digest orelse return error.InvalidSnapshotRetention));
+        return hash.finalResult();
+    }
+
     pub fn eql(self: @This(), other: @This()) bool {
         // The validated digest in image owns metadata equality, not the
         // temporary allocation addresses of its membership slices.
@@ -63,6 +99,10 @@ pub const Intent = struct {
         try self.binding.validate();
         try self.scope.requireBinding(self.binding);
         try self.image.validate();
+        if (self.image.managed) |keys| {
+            if (keys.metadata_group_id != self.lookup.group or !std.meta.eql(keys.enrollment, self.scope.identity) or !std.mem.eql(u8, &keys.namespace, &self.namespace())) return error.InvalidPrimaryKeyPolicyBinding;
+            if (!std.mem.eql(u8, &self.image.reference, &try self.managedReference())) return error.InvalidSnapshotRetention;
+        }
         const metadata_digest = try @import("../../raft/storage/snapshot_metadata.zig").digest(self.image.group_id, self.snapshot);
         if (self.snapshot.index != self.image.index or self.snapshot.term != self.image.term or
             !std.mem.eql(u8, &(self.image.metadata_digest orelse return error.InvalidSnapshotRetention), &metadata_digest)) return error.InvalidSnapshotRetention;
@@ -105,6 +145,11 @@ pub const Record = struct {
 
     fn validate(self: @This(), alloc: A) !void {
         try self.intent.validate();
+        // Version two admits ciphertext custody and its exact retirement.
+        // Grant-producing phases require a format that joins the sealed
+        // application witness to the decrypted native projection.
+        if (self.intent.image.managed != null and (self.image != null or self.admission != null or
+            (self.phase != .reserved and self.phase != .retiring and self.phase != .retired))) return error.UnsupportedSnapshotFormat;
         if (self.serial == 0 or self.signing_root == 0 or self.signing_root != self.intent.scope.identity.root_incarnation)
             return error.SchemaValidationRuntimeRecoveryRequired;
         if (self.image) |image| try image.require(self.intent);
@@ -254,11 +299,12 @@ pub const Store = struct {
         try checkpoints.requireRoot(&self.guard, errors);
     }
     fn decode(self: *@This(), bytes: []const u8) !std.json.Parsed(Record) {
-        if (bytes.len < 76 or bytes.len > max_bytes or !std.mem.eql(u8, bytes[0..8], magic) or
+        if (bytes.len < 76 or bytes.len > max_bytes or (!std.mem.eql(u8, bytes[0..8], magic) and !std.mem.eql(u8, bytes[0..8], managed_magic)) or
             @as(u64, std.mem.readInt(u32, bytes[8..12], .little)) + 76 != bytes.len) return error.InvalidGenerationPublication;
         signing.verify(self.guard.root.public_key, &message(bytes[0 .. bytes.len - 64]), bytes[bytes.len - 64 ..][0..64].*) catch return error.InvalidGenerationPublication;
         var parsed = std.json.parseFromSlice(Record, self.guard.alloc, bytes[12 .. bytes.len - 64], .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .max_value_len = max_bytes }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidGenerationPublication;
         errdefer parsed.deinit();
+        if ((parsed.value.intent.image.managed != null) != std.mem.eql(u8, bytes[0..8], managed_magic)) return error.InvalidGenerationPublication;
         try parsed.value.validate(self.guard.alloc);
         if (parsed.value.signing_root != self.guard.root.root_incarnation or !std.mem.eql(u8, &parsed.value.intent.namespace(), &self.namespace))
             return error.SchemaValidationRuntimeRecoveryRequired;
@@ -318,7 +364,7 @@ pub const Store = struct {
         if (json.len > max_bytes - 76) return error.InvalidGenerationPublication;
         const bytes = try self.guard.alloc.alloc(u8, json.len + 76);
         defer self.guard.alloc.free(bytes);
-        @memcpy(bytes[0..8], magic);
+        @memcpy(bytes[0..8], if (value.intent.image.managed != null) managed_magic else magic);
         std.mem.writeInt(u32, bytes[8..12], @intCast(json.len), .little);
         @memcpy(bytes[12..][0..json.len], json);
         @memcpy(bytes[bytes.len - 64 ..], &try self.guard.root.sign(&message(bytes[0 .. bytes.len - 64])));
@@ -347,6 +393,10 @@ pub const Store = struct {
     }
     /// Persist BEFORE retaining any image or invoking the source certifier.
     pub fn reserve(self: *@This(), intent: Intent) !void {
+        if (intent.image.managed != null) return error.InvalidPrimaryKeyPolicyBinding;
+        return self.reserveVerified(intent);
+    }
+    fn reserveVerified(self: *@This(), intent: Intent) !void {
         try self.ensureActive();
         try intent.validate();
         if (!std.mem.eql(u8, &intent.namespace(), &self.namespace)) return error.SchemaValidationJobChanged;
@@ -381,6 +431,7 @@ pub const Store = struct {
 
     pub fn capture(self: *@This(), retained: retention.RetainedSnapshot) !void {
         var value = try self.next();
+        if (value.intent.image.managed != null) return error.UnsupportedSnapshotFormat;
         if ((value.phase != .reserved and value.phase != .captured) or retained.identity.index != value.intent.image.index or retained.identity.term != value.intent.image.term or
             !std.mem.eql(u8, &retained.reference, &value.intent.image.reference) or retained.application_manifest.len > 64 * 1024) return error.SchemaValidationJobChanged;
         var parsed = try std.json.parseFromSlice(wire.MaterializationWitness, self.guard.alloc, retained.application_manifest, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .max_value_len = 64 * 1024 });
@@ -529,6 +580,97 @@ pub const Location = struct {
         return @min(maximum_ms, try self.context.remainingTimeoutMs() orelse maximum_ms);
     }
 };
+
+/// Recheck the exact canonical signed record before local key use. A locator,
+/// reference, or ciphertext cannot authorize acquiring or retiring a link.
+pub const ManagedAction = enum { pin, reopen, release };
+
+pub fn requireManagedRequest(location: Location, request: retention.Request, action: ManagedAction, expected: ?retention.CapturedPayload) !void {
+    const binding = request.managed orelse return error.InvalidPrimaryKeyPolicyBinding;
+    if (!std.mem.eql(u8, &location.namespace, &binding.namespace) or location.root_incarnation != binding.enrollment.root_incarnation) return error.InvalidPrimaryKeyPolicyBinding;
+    var store = try location.openStore();
+    defer store.deinit();
+    const current = store.record() orelse return error.SchemaValidationJobRequired;
+    if (!std.meta.eql(request, current.intent.image) or !std.mem.eql(u8, &binding.enrollment.public_key, &store.guard.root.public_key)) return error.SchemaValidationRuntimeRecoveryRequired;
+    switch (action) {
+        .pin => if (current.phase != .reserved) return error.SchemaValidationNotReady,
+        .reopen => if (current.phase == .retiring or current.phase == .retired) return error.SchemaValidationNotReady,
+        .release => {
+            if (current.phase != .retiring) return error.SchemaValidationNotReady;
+            const saved: ?retention.CapturedPayload = if (current.image) |value| .{ .digest = value.payload_digest, .payload_len = value.payload_len } else null;
+            if (!std.meta.eql(saved, expected)) return error.SchemaValidationRuntimeRecoveryRequired;
+        },
+    }
+}
+
+/// Serializes file publication against retirement across processes. The
+/// namespace checkpoint guard stays available while copying and syncing data.
+/// Fixed lock slots bound on-disk growth across historical obligations.
+pub const ManagedKeys = struct {
+    allocator: A,
+    io: std.Io,
+    lock: ?std.Io.File,
+    resolved: local.common_config.primary_key_policy.Resolved,
+
+    pub fn deinit(self: *@This()) void {
+        self.resolved.deinit(self.allocator);
+        if (self.lock) |file| file.close(self.io);
+    }
+    pub fn keyring(self: *const @This()) @import("../../raft/storage/snapshot_payload_store.zig").Keyring {
+        return .{ .owner = &self.resolved.owner, .keyring_path = self.resolved.keyring_path };
+    }
+};
+
+pub fn resolveManagedKeys(location: Location, request: retention.Request, actual: retention.Enrollment, registry: local.common_config.primary_key_policy.Registry, action: ?ManagedAction, expected: ?retention.CapturedPayload) !ManagedKeys {
+    try location.context.ensureActive();
+    const binding = request.managed orelse return error.InvalidPrimaryKeyPolicyBinding;
+    if (!std.meta.eql(binding.enrollment, actual) or !std.mem.eql(u8, &location.namespace, &binding.namespace) or
+        location.root_incarnation != actual.root_incarnation) return error.InvalidPrimaryKeyPolicyBinding;
+    const io = location.io;
+    var lock: ?std.Io.File = null;
+    errdefer if (lock) |file| file.close(io);
+    if (action) |purpose| {
+        // The signed reservation has already created the outbox directory.
+        const path = try std.fs.path.join(location.alloc, &.{ location.root_dir, directory_name });
+        defer location.alloc.free(path);
+        const dir = try std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
+        defer dir.close(io);
+        const name = "retention-" ++ std.fmt.bytesToHex(request.reference[0..1].*, .lower) ++ ".lock";
+        const perms: std.Io.File.Permissions = if (comptime @import("builtin").os.tag == .windows) .default_file else @fromBackingInt(0o600);
+        const created = dir.createFile(io, name, .{ .exclusive = true, .permissions = perms }) catch |err| switch (err) {
+            error.PathAlreadyExists => null,
+            else => return err,
+        };
+        if (created) |file| file.close(io);
+        lock = dir.openFile(io, name, .{ .allow_directory = false, .follow_symlinks = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+            error.WouldBlock => return error.StorageBusy,
+            else => return err,
+        };
+        try requireManagedRequest(location, request, purpose, expected);
+    }
+    return .{ .allocator = location.alloc, .io = io, .lock = lock, .resolved = try binding.resolve(location.alloc, io, registry, actual, request.group_id) };
+}
+
+/// Reserve and pin an encrypted consensus artifact for a node-owned
+/// obligation. A crash at either boundary leaves an exact, signed ticket which
+/// the established metadata retirement lane can discharge after group removal.
+pub fn retainManagedReservation(location: Location, source: retention.Source, intent: Intent) !retention.RetainedSnapshot {
+    try location.context.ensureActive();
+    try intent.validate();
+    const binding = intent.image.managed orelse return error.InvalidPrimaryKeyPolicyBinding;
+    if (!std.mem.eql(u8, &location.namespace, &intent.namespace()) or location.root_incarnation != binding.enrollment.root_incarnation)
+        return error.SchemaValidationRuntimeRecoveryRequired;
+    const verify = source.verify_managed orelse return error.ManagedPrimaryKeyPolicyUnavailable;
+    try verify(source.ptr, location.alloc, intent.image, location.context);
+    {
+        var store = try location.openStore();
+        defer store.deinit();
+        if (!std.mem.eql(u8, &store.guard.root.public_key, &binding.enrollment.public_key)) return error.InvalidPrimaryKeyPolicyBinding;
+        try store.reserveVerified(intent);
+        if (store.record().?.phase != .reserved) return error.SchemaValidationNotReady;
+    }
+    return source.retainPublished(location.alloc, intent.image, location.context);
+}
 
 /// Grant preparation is pure local cryptography. Save the exact source command
 /// and body-bound grant before permitting submission; never refresh a prepared
@@ -715,6 +857,7 @@ pub fn advanceParentAdmission(location: Location, client: anytype, base_uri: []c
 pub fn captureParent(comptime Session: type, session: *Session, alloc: A, io: std.Io, root_dir: []const u8, intent: Intent, root: signing.State, context: local.api_operation.RequestContext) !Session.SnapshotParent {
     try context.ensureActive();
     try intent.validate();
+    if (intent.image.managed != null) return error.UnsupportedSnapshotFormat;
     if (root.root_incarnation != intent.scope.identity.root_incarnation or
         !std.mem.eql(u8, &root.public_key, &intent.scope.identity.public_key)) return error.SchemaValidationRuntimeRecoveryRequired;
     var captured: ?retention.CapturedPayload = null;
@@ -1521,4 +1664,143 @@ test "schema validation source outbox enum cohort retains secondary namespace ac
     forged = saved;
     forged.lookup.plan_digest[0] ^= 1;
     try std.testing.expectError(error.SchemaValidationJobChanged, forged.validate());
+}
+
+test "schema validation source outbox authenticates detached encrypted retention after replica removal" {
+    const payloads = @import("../../raft/storage/snapshot_payload_store.zig");
+    const policy = local.common_config.primary_key_policy;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const fixture = try TestFixture.init(a, root);
+    const policy_id = try policy.PolicyId.parse("1234567890abcdef1234567890abcdef");
+    const intent = try fixture.intent.withManagedPolicy(policy_id.bytes);
+    const unsupported: Record = .{ .signing_root = fixture.root.root_incarnation, .serial = 1, .intent = intent, .phase = .captured, .image = fixture.image };
+    try std.testing.expectError(error.UnsupportedSnapshotFormat, unsupported.validate(a));
+    var alias = intent;
+    alias.ordinal += 1;
+    try std.testing.expectError(error.InvalidSnapshotRetention, alias.validate());
+    const location: Location = .{ .alloc = a, .io = io, .root_dir = root, .root_incarnation = fixture.root.root_incarnation, .namespace = intent.namespace() };
+    const enrolled = try std.json.Stringify.valueAlloc(a, intent.scope.identity, .{});
+    defer a.free(enrolled);
+    try intent.image.managed.?.requireEnrolled(a, intent.scope.identity, enrolled);
+    var foreign_enrollment = intent.scope.identity;
+    foreign_enrollment.store_id += 1;
+    const foreign_json = try std.json.Stringify.valueAlloc(a, foreign_enrollment, .{});
+    defer a.free(foreign_json);
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, intent.image.managed.?.requireEnrolled(a, intent.scope.identity, foreign_json));
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, intent.image.managed.?.requireEnrolled(a, intent.scope.identity, "null"));
+    const registry: policy.Registry = .{ .directory = root };
+    const filename = "1234567890abcdef1234567890abcdef.json";
+    try tmp.dir.writeFile(io, .{ .sub_path = filename, .data =
+        \\{"active":"key","keys":[{"id":"key","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const group = try std.fs.path.join(a, &.{ root, "replica" });
+    defer a.free(group);
+    const node = try std.fs.path.join(a, &.{ root, "node-retained" });
+    defer a.free(node);
+    var live = try intent.image.managed.?.resolve(a, io, registry, intent.scope.identity, intent.image.group_id);
+    defer live.deinit(a);
+    const bytes = "ciphertext-only-local-consensus-snapshot";
+    const physical = intent.binding.fence.namespace;
+    const expected_owner = try (policy.Binding{
+        .metadata_incarnation = intent.scope.identity.metadata_incarnation,
+        .replica_root_incarnation = fixture.root.root_incarnation,
+        .group_id = intent.image.group_id,
+        .role = .{ .consensus_wal = .{ .raft_node_id = intent.scope.identity.node_id, .namespace = .{ .table_id = physical.table_id, .shard_id = physical.shard_id, .range_id = physical.range_id } } },
+    }).owner(policy_id);
+    try std.testing.expectEqualDeep(expected_owner, live.owner);
+    const live_keys: payloads.Keyring = .{ .owner = &live.owner, .keyring_path = live.keyring_path };
+    const receipt = try payloads.writeBytes(a, io, group, intent.image.index, intent.image.term, bytes, live_keys);
+    const Operator = struct {
+        location: Location,
+        actual: retention.Enrollment,
+        registry: policy.Registry,
+        live: ?payloads.Keyring,
+        group: []const u8,
+        node: []const u8,
+        receipt: payloads.PayloadReceipt,
+        lost_unlink_result: bool = true,
+
+        fn verify(ptr: *anyopaque, _: A, request: retention.Request, _: local.api_operation.RequestContext) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            var keys = try resolveManagedKeys(self.location, request, self.actual, self.registry, null, null);
+            defer keys.deinit();
+            try retention.ManagedBinding.requireLive(&keys.resolved, self.live);
+        }
+        fn pin(ptr: *anyopaque, alloc: A, request: retention.Request, _: local.api_operation.RequestContext) !payloads.RetainedSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            var keys = try resolveManagedKeys(self.location, request, self.actual, self.registry, .pin, null);
+            defer keys.deinit();
+            try retention.ManagedBinding.requireLive(&keys.resolved, self.live);
+            var target = try payloads.RetentionTarget.init(alloc, self.location.io, self.node, request.reference);
+            defer target.deinit();
+            try target.pinWithKeyring(self.group, self.receipt, .copy, keys.keyring());
+            return target.finish(alloc);
+        }
+        fn reopen(ptr: *anyopaque, alloc: A, request: retention.Request, _: local.api_operation.RequestContext) !payloads.RetainedReader {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            var keys = try resolveManagedKeys(self.location, request, self.actual, self.registry, .reopen, null);
+            defer keys.deinit();
+            return payloads.openRetainedWithKeyring(alloc, self.location.io, self.node, request.reference, .{ .index = request.index, .term = request.term }, keys.keyring());
+        }
+        fn release(ptr: *anyopaque, alloc: A, request: retention.Request, expected: ?retention.CapturedPayload, _: local.api_operation.RequestContext) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            var keys = try resolveManagedKeys(self.location, request, self.actual, self.registry, .release, expected);
+            defer keys.deinit();
+            try payloads.releaseReferenceWithKeyring(alloc, self.location.io, self.node, request.reference, .{ .index = request.index, .term = request.term }, expected, keys.keyring());
+            if (self.lost_unlink_result) {
+                self.lost_unlink_result = false;
+                return error.WriteFailed;
+            }
+        }
+    };
+    var operator: Operator = .{ .location = location, .actual = intent.scope.identity, .registry = registry, .live = live_keys, .group = group, .node = node, .receipt = receipt };
+    const source: retention.Source = .{ .ptr = &operator, .retain = Operator.pin, .verify_managed = Operator.verify, .reopen = Operator.reopen, .release = Operator.release };
+    {
+        var store = try location.openStore();
+        defer store.deinit();
+        try std.testing.expectError(error.InvalidPrimaryKeyPolicyBinding, store.reserve(intent));
+    }
+    operator.live = .{ .owner = "wrong-live-owner", .keyring_path = live.keyring_path };
+    try std.testing.expectError(error.InvalidPrimaryKeyPolicyBinding, retainManagedReservation(location, source, intent));
+    operator.live = live_keys;
+    var retained = try retainManagedReservation(location, source, intent);
+    defer retained.deinit(a);
+    operator.live = null;
+    try std.Io.Dir.cwd().deleteTree(io, group);
+    try std.testing.expectError(error.SchemaValidationNotReady, source.releaseRetained(a, intent.image, null, .{}));
+    var foreign = intent.image;
+    foreign.managed.?.policy_id[0] ^= 1;
+    try std.testing.expectError(error.SchemaValidationRuntimeRecoveryRequired, source.recoverRetained(a, foreign, .{}));
+    operator.actual.store_id += 1;
+    try std.testing.expectError(error.InvalidPrimaryKeyPolicyBinding, source.recoverRetained(a, intent.image, .{}));
+    operator.actual = intent.scope.identity;
+    {
+        var holding = try resolveManagedKeys(location, intent.image, operator.actual, registry, .reopen, null);
+        defer holding.deinit();
+        try std.testing.expectError(error.StorageBusy, resolveManagedKeys(location, intent.image, operator.actual, registry, .pin, null));
+    }
+    var recovered = try source.recoverRetained(a, intent.image, .{});
+    defer recovered.deinit(a);
+    try std.testing.expectEqualDeep(retained, recovered);
+    {
+        var store = try location.openStore();
+        defer store.deinit();
+        try std.testing.expectEqualDeep(intent.image, store.record().?.intent.image);
+        try std.testing.expectError(error.UnsupportedSnapshotFormat, store.capture(recovered));
+        try store.beginRetirement(null, null);
+    }
+    try std.testing.expectError(error.SchemaValidationNotReady, source.recoverRetained(a, intent.image, .{}));
+    operator.registry = .{};
+    try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, finishSourceRetirementWithRetention(location, source));
+    operator.registry = registry;
+    try std.testing.expectError(error.WriteFailed, finishSourceRetirementWithRetention(location, source));
+    try finishSourceRetirementWithRetention(location, source);
+    var store = try location.openStore();
+    defer store.deinit();
+    try std.testing.expectEqual(Phase.retired, store.record().?.phase);
 }

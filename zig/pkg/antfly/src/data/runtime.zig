@@ -6975,7 +6975,7 @@ pub const DataServer = struct {
         // replicated authority, even for an empty index.
         if (owner_source.online_source_authority == .raft)
             _ = owner_source.withArtifactPublications(.{ .ptr = self, .enqueue_fn = enqueueArtifactPublication, .enqueue_tracked_fn = enqueueTrackedArtifactPublication, .applied_fn = artifactPublicationApplied });
-        owner_source.schema_snapshot_retention = .{ .ptr = self, .retain = retainSchemaSnapshot, .reopen = reopenSchemaSnapshot, .release = releaseSchemaSnapshot };
+        owner_source.schema_snapshot_retention = .{ .ptr = self, .retain = retainSchemaSnapshot, .verify_managed = verifyManagedSchemaSnapshot, .reopen = reopenSchemaSnapshot, .release = releaseSchemaSnapshot };
         _ = owner_source.withSecretStore(self.api_server_cfg.secret_store);
         if (comptime linked_storage) {
             if (self.storageKernelContextHandle()) |handle|
@@ -8014,7 +8014,11 @@ pub const DataServer = struct {
             return false;
         };
         const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(self.alloc, io, owner_source.replica_root_dir);
-        const location: outbox.Location = .{ .alloc = self.alloc, .io = io, .root_dir = owner_source.replica_root_dir, .root_incarnation = root.root_incarnation, .namespace = namespace, .context = context };
+        // This node-owned maintenance job may check the original store-root
+        // enrollment with the metadata administrator's exact read grant.
+        var retirement_context = context;
+        retirement_context.setting_admin = true;
+        const location: outbox.Location = .{ .alloc = self.alloc, .io = io, .root_dir = owner_source.replica_root_dir, .root_incarnation = root.root_incarnation, .namespace = namespace, .context = retirement_context };
         const Reader = struct {
             fn read(raw: *anyopaque, alloc: std.mem.Allocator, request_context: antfly.public_api.operation.RequestContext, expected: @import("../metadata/schema_validation/receipt.zig").Request) !std.json.Parsed(@import("../metadata/schema_validation/receipt.zig").Observation) {
                 const server: *DataServer = @ptrCast(@alignCast(raw));
@@ -13302,6 +13306,57 @@ pub const DataServer = struct {
         return std.fmt.allocPrint(alloc, "{s}/.schema-validation-retained/group-{d}", .{ self.write_source.replica_root_dir, group });
     }
 
+    const Retention = @import("../raft/storage/snapshot_retention_source.zig");
+    const SourceOutbox = @import("../metadata/schema_validation/source_outbox.zig");
+
+    fn resolveSchemaSnapshotKeys(self: *DataServer, a: std.mem.Allocator, io: std.Io, request: Retention.Request, action: ?SourceOutbox.ManagedAction, expected: ?Retention.CapturedPayload, context: antfly.public_api.operation.RequestContext) !?SourceOutbox.ManagedKeys {
+        const binding = request.managed orelse return null;
+        try context.ensureActive();
+        const registration = self.store_registration orelse return error.StoreRegistrationRequired;
+        if (!std.mem.eql(u8, registration.role, "data")) return error.InvalidPrimaryKeyPolicyBinding;
+        const catalog = try self.schemaRecoveryIdentity();
+        if (catalog.metadata_group_id != binding.metadata_group_id) return error.InvalidPrimaryKeyPolicyBinding;
+        var root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+        defer std.crypto.secureZero(u8, &root.seed);
+        const actual: Retention.Enrollment = .{
+            .metadata_incarnation = catalog.metadata_incarnation,
+            .node_id = registration.node_id,
+            .store_id = registration.store_id,
+            .root_incarnation = root.root_incarnation,
+            .public_key = root.public_key,
+        };
+        if (!std.meta.eql(binding.enrollment, actual)) return error.InvalidPrimaryKeyPolicyBinding;
+        if (!context.setting_admin) return error.Forbidden;
+        const confirmation = try self.status_source.systemCatalog(a, context, .{ .store_root_enrollment_status = actual });
+        defer a.free(confirmation);
+        try binding.requireEnrolled(a, actual, confirmation);
+        return try SourceOutbox.resolveManagedKeys(.{
+            .alloc = a,
+            .io = io,
+            .root_dir = self.write_source.replica_root_dir,
+            .root_incarnation = root.root_incarnation,
+            .namespace = binding.namespace,
+            .context = context,
+        }, request, actual, self.primary_key_registry, action, expected);
+    }
+
+    fn verifyManagedSchemaSnapshot(ptr: *anyopaque, a: std.mem.Allocator, request: Retention.Request, context: antfly.public_api.operation.RequestContext) !void {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        try request.validate();
+        var lane = try (self.backend_runtime orelse return error.BackendRuntimeUnavailable).acquireControlLane();
+        defer lane.release();
+        var keys = (try self.resolveSchemaSnapshotKeys(a, lane.io(), request, null, null, context)) orelse return error.InvalidPrimaryKeyPolicyBinding;
+        defer keys.deinit();
+        if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
+        defer self.data_raft_mutex.unlock();
+        const raft = self.data_raft orelse return error.NotLeader;
+        if (!raft.host.http_host.host.isLocalLeader(request.group_id)) return error.NotLeader;
+        const provider = raft.host.owned_wal_replica_provider orelse return error.NativeSnapshotRequired;
+        const state = provider.stateForGroup(request.group_id) orelse return error.UnknownGroup;
+        try Retention.ManagedBinding.requireLive(&keys.resolved, state.snapshot_keyring);
+        try state.requireSnapshotMetadata(request.group_id, .{ .index = request.index, .term = request.term }, request.metadata_digest);
+    }
+
     fn retainSchemaSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator, request: @import("../raft/storage/snapshot_retention_source.zig").Request, context: antfly.public_api.operation.RequestContext) !@import("../raft/storage/snapshot_retention_source.zig").RetainedSnapshot {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const payloads = @import("../raft/storage/snapshot_payload_store.zig");
@@ -13310,6 +13365,8 @@ pub const DataServer = struct {
         var lane = try (self.backend_runtime orelse return error.BackendRuntimeUnavailable).acquireControlLane();
         defer lane.release();
         const io = lane.io();
+        var resolved = try self.resolveSchemaSnapshotKeys(alloc, io, request, .pin, null, context);
+        defer if (resolved) |*key| key.deinit();
         const directory = try self.schemaSnapshotDirectory(alloc, request.group_id);
         defer alloc.free(directory);
         try fs_paths.createDirPathPortable(io, directory);
@@ -13327,12 +13384,13 @@ pub const DataServer = struct {
             const identity: payloads.SnapshotIdentity = .{ .index = request.index, .term = request.term };
             if (raft.host.owned_wal_replica_provider) |provider| {
                 const state = provider.stateForGroup(request.group_id) orelse return error.UnknownGroup;
-                // Node-owned obligations must remain readable after the group retires.
-                // Managed capture requires a node-owned retired-replica key resolver.
-                if (state.snapshot_keyring != null) return error.UnsupportedSnapshotFormat;
+                if (resolved) |*key| {
+                    try Retention.ManagedBinding.requireLive(&key.resolved, state.snapshot_keyring);
+                } else if (state.snapshot_keyring != null) return error.InvalidPrimaryKeyPolicyBinding;
                 try state.requireSnapshotMetadata(request.group_id, identity, request.metadata_digest);
-                try target.pin(state.layout.snapshot_dir, try state.publishedSnapshotReceipt(identity), .automatic);
+                try target.pinWithKeyring(state.layout.snapshot_dir, try state.publishedSnapshotReceipt(identity), .automatic, state.snapshot_keyring);
             } else if (raft.host.owned_file_replica_provider) |provider| {
+                if (resolved != null) return error.InvalidPrimaryKeyPolicyBinding;
                 const state = provider.stateForGroup(request.group_id) orelse return error.UnknownGroup;
                 try state.requireSnapshotMetadata(request.group_id, identity, request.metadata_digest);
                 try target.pin(state.layout.snapshot_dir, try state.publishedSnapshotReceipt(identity), .automatic);
@@ -13371,7 +13429,10 @@ pub const DataServer = struct {
         const identity: payloads.SnapshotIdentity = .{ .index = request.index, .term = request.term };
         const directory = try self.schemaSnapshotDirectory(alloc, request.group_id);
         defer alloc.free(directory);
-        var reader = try payloads.openRetained(alloc, lifetime.lane.io(), directory, request.reference, identity);
+        var resolved = try self.resolveSchemaSnapshotKeys(alloc, lifetime.lane.io(), request, .reopen, null, context);
+        defer if (resolved) |*key| key.deinit();
+        const keys: ?payloads.Keyring = if (resolved) |*key| key.keyring() else null;
+        var reader = try payloads.openRetainedWithKeyring(alloc, lifetime.lane.io(), directory, request.reference, identity, keys);
         errdefer reader.deinit();
         // A reserved producer may have crashed between linking and syncing.
         // Complete that local durability barrier before capture can be signed.
@@ -13394,7 +13455,11 @@ pub const DataServer = struct {
         // The outbox has already committed retirement permission. Neither a
         // live leader nor the removed replica's IO executor is required to
         // complete this exact local unlink/durability obligation.
-        @import("../raft/storage/snapshot_payload_store.zig").releaseReference(alloc, lane.io(), directory, request.reference, .{ .index = request.index, .term = request.term }, expected) catch |err| switch (err) {
+        const payloads = @import("../raft/storage/snapshot_payload_store.zig");
+        var resolved = try self.resolveSchemaSnapshotKeys(alloc, lane.io(), request, .release, expected, context);
+        defer if (resolved) |*key| key.deinit();
+        const keys: ?payloads.Keyring = if (resolved) |*key| key.keyring() else null;
+        payloads.releaseReferenceWithKeyring(alloc, lane.io(), directory, request.reference, .{ .index = request.index, .term = request.term }, expected, keys) catch |err| switch (err) {
             error.FileNotFound => {
                 // An unsubmitted reservation may never have pinned anything.
                 // Complete the parent barrier rather than creating directories
@@ -32567,6 +32632,73 @@ const activation_admission_tests = if (@import("builtin").is_test and implementa
         }
         inline for (.{ error.RowPolicyAuthorityUnavailable, error.RowPolicyReadersActive, error.OutOfMemory, error.Corrupted }) |reason|
             try std.testing.expectEqual(@as(?Failure, null), Failure.fromError(reason));
+    }
+
+    test "data runtime detached managed retention refuses missing node registration after group removal" {
+        const a = std.testing.allocator;
+        var runtime = try backend_runtime_mod.BackendRuntime.init(a, .{ .backend = .manual, .borrowed_io = .{ .general = std.testing.io } });
+        defer runtime.deinit();
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+        defer a.free(root);
+        const signer = try @import("antfly_local_sources").storage_db_root_signing_identity.loadOrCreate(a, std.testing.io, root);
+        const request: DataServer.Retention.Request = .{
+            .group_id = 19,
+            .index = 8,
+            .term = 2,
+            .reference = @splat(7),
+            .metadata_digest = @splat(9),
+            .managed = .{ .policy_id = @splat(1), .metadata_group_id = 1, .namespace = @splat(3), .enrollment = .{
+                .metadata_incarnation = "0123456789abcdef0123456789abcdef".*,
+                .node_id = 3,
+                .store_id = 2,
+                .root_incarnation = signer.root_incarnation,
+                .public_key = signer.public_key,
+            } },
+        };
+        var server: DataServer = undefined;
+        server.write_source.replica_root_dir = root;
+        server.backend_runtime = &runtime;
+        server.data_raft = null;
+        server.store_registration = null;
+        try std.testing.expectError(error.StoreRegistrationRequired, DataServer.verifyManagedSchemaSnapshot(&server, a, request, .{}));
+        try std.testing.expectError(error.StoreRegistrationRequired, DataServer.retainSchemaSnapshot(&server, a, request, .{}));
+        try std.testing.expectError(error.StoreRegistrationRequired, DataServer.reopenSchemaSnapshot(&server, a, request, .{}));
+        try std.testing.expectError(error.StoreRegistrationRequired, DataServer.releaseSchemaSnapshot(&server, a, request, null, .{}));
+
+        const Catalog = struct {
+            accept: bool = false,
+            reads: usize = 0,
+            fn status(_: *anyopaque) !antfly.metadata_api.MetadataStatus {
+                return error.TestUnexpectedResult;
+            }
+            fn read(ptr: *anyopaque, alloc: std.mem.Allocator, context: antfly.public_api.operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+                const self: *@This() = @ptrCast(@alignCast(ptr));
+                try std.testing.expect(context.setting_admin);
+                if (input != .store_root_enrollment_status) return error.TestUnexpectedResult;
+                self.reads += 1;
+                var answer = input.store_root_enrollment_status;
+                if (!self.accept) answer.store_id += 1;
+                return std.json.Stringify.valueAlloc(alloc, answer, .{});
+            }
+        };
+        var catalog: Catalog = .{};
+        var remote: RemoteMetadataSource = undefined;
+        remote.cache_mutex = .unlocked;
+        remote.metadata_group_id = 1;
+        remote.metadata_incarnation = request.managed.?.enrollment.metadata_incarnation;
+        server.remote_metadata = &remote;
+        server.status_source = .{ .ptr = &catalog, .vtable = &.{ .status = Catalog.status, .system_catalog = Catalog.read } };
+        server.primary_key_registry = .{};
+        server.store_registration = .{ .node_id = 3, .store_id = 2 };
+        try std.testing.expectError(error.Forbidden, DataServer.reopenSchemaSnapshot(&server, a, request, .{}));
+        try std.testing.expectEqual(@as(usize, 0), catalog.reads);
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, DataServer.reopenSchemaSnapshot(&server, a, request, .{ .setting_admin = true }));
+        catalog.accept = true;
+        // An enrolled root alone cannot invent a missing signed obligation.
+        try std.testing.expectError(error.FileNotFound, DataServer.reopenSchemaSnapshot(&server, a, request, .{ .setting_admin = true }));
+        try std.testing.expectEqual(@as(usize, 2), catalog.reads);
     }
 
     test "ordinary unpublished placement does not require a private initial FK owner snapshot" {
