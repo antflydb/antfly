@@ -368,6 +368,8 @@ fn transferFrames(alloc: Allocator, header: *const Header, input: *std.Io.Reader
 /// passes. Pin the complete stream once, then authenticate each cache refill
 /// against that pass. Group short frames by wire size to bound index growth.
 pub const IndexedFile = struct {
+    pub const CachePolicy = enum { sparse, retain_small_body };
+    const resident_limit = 2 * 1024 * 1024;
     const Sha256 = std.crypto.hash.sha2.Sha256;
     const Group = struct {
         wire: u64,
@@ -390,6 +392,7 @@ pub const IndexedFile = struct {
     frame_buffer: []u8,
     cache: []u8 = &.{},
     cached_group: ?usize = null,
+    resident: ?record.SecretBytes = null,
 
     pub fn init(alloc: Allocator, io: std.Io, file: std.Io.File, provider: record.KeyProvider, max_wire: u64, max_plain: u64) !IndexedFile {
         if (!try file.tryLock(io, .shared)) return error.WriterLocked;
@@ -401,6 +404,12 @@ pub const IndexedFile = struct {
 
     /// The caller keeps the shared descriptor lock through deinit.
     pub fn initUnderSharedLock(alloc: Allocator, io: std.Io, file: std.Io.File, provider: record.KeyProvider, max_wire: u64, max_plain: u64, cancellation: @import("antfly_cancellation").CancellationToken) !IndexedFile {
+        return initWithCachePolicy(alloc, io, file, provider, max_wire, max_plain, cancellation, .sparse);
+    }
+
+    /// The caller holds the shared lock until deinit. Offline inspection can
+    /// retain the authenticated body when its remaining wire size fits the cap.
+    pub fn initWithCachePolicy(alloc: Allocator, io: std.Io, file: std.Io.File, provider: record.KeyProvider, max_wire: u64, max_plain: u64, cancellation: @import("antfly_cancellation").CancellationToken, policy: CachePolicy) !IndexedFile {
         try cancellation.check();
         const stat = try file.stat(io);
         if (stat.kind != .file) return error.InvalidBackupRequest;
@@ -424,8 +433,12 @@ pub const IndexedFile = struct {
             std.crypto.secureZero(u8, self.frame_buffer);
             alloc.free(self.frame_buffer);
             self.groups.deinit(alloc);
+            if (self.resident) |*body| body.deinit(alloc);
         }
         var cursor: FrameCursor = .{ .remaining = max_plain - manifest.bytes.len };
+        const remaining_wire = std.math.sub(u64, stat.size, reader.logicalPos()) catch return error.SourceFileChanged;
+        if (policy == .retain_small_body and remaining_wire <= resident_limit)
+            self.resident = .{ .bytes = try alloc.alloc(u8, @intCast(@min(remaining_wire, cursor.remaining))) };
         var body_hash = Sha256.init(.{});
         var max_group: usize = 0;
         while (!cursor.ended) {
@@ -435,14 +448,18 @@ pub const IndexedFile = struct {
             var len: u32 = 0;
             var group_hash = Sha256.init(.{});
             while (try cursor.next(&self.header, &reader.interface, self.frame_buffer, .verify)) |frame| {
+                if (self.resident) |body| {
+                    const at: usize = @intCast(self.size + len);
+                    if (frame.len > body.bytes.len - at) return error.SourceFileChanged;
+                    @memcpy(body.bytes[at..][0..frame.len], frame);
+                } else group_hash.update(frame);
                 len += @intCast(frame.len);
                 body_hash.update(frame);
-                group_hash.update(frame);
                 if (reader.logicalPos() > stat.size) return error.SourceFileChanged;
                 if (reader.logicalPos() - start >= chunk_bytes) break;
             }
             if (len != 0) {
-                try self.groups.append(alloc, .{
+                if (self.resident == null) try self.groups.append(alloc, .{
                     .wire = start,
                     .ordinal = ordinal,
                     .logical = self.size,
@@ -456,7 +473,13 @@ pub const IndexedFile = struct {
         if (reader.logicalPos() != stat.size) return error.SourceFileChanged;
         try self.checkUnchanged();
         self.sha256 = body_hash.finalResult();
-        self.cache = try alloc.alloc(u8, max_group);
+        if (self.resident == null) {
+            self.cache = try alloc.alloc(u8, max_group);
+        } else {
+            std.crypto.secureZero(u8, self.frame_buffer);
+            alloc.free(self.frame_buffer);
+            self.frame_buffer = &.{};
+        }
         return self;
     }
 
@@ -464,6 +487,7 @@ pub const IndexedFile = struct {
         if (self.owns_lock) self.file.unlock(self.io);
         self.header.key.deinit(self.alloc);
         self.manifest.deinit(self.alloc);
+        if (self.resident) |*body| body.deinit(self.alloc);
         for ([_][]u8{ self.frame_buffer, self.cache }) |bytes| {
             std.crypto.secureZero(u8, bytes);
             self.alloc.free(bytes);
@@ -501,6 +525,11 @@ pub const IndexedFile = struct {
     pub fn readAt(self: *IndexedFile, out: []u8, offset: u64) !usize {
         const n: usize = @intCast(@min(out.len, self.size -| offset));
         if (n == 0) return 0;
+        if (self.resident) |body| {
+            try self.checkUnchanged();
+            @memcpy(out[0..n], body.bytes[@intCast(offset)..][0..n]);
+            return n;
+        }
         const groups = self.groups.items;
         var low: usize = 0;
         var high = groups.len;
@@ -520,3 +549,52 @@ pub const IndexedFile = struct {
         return n;
     }
 };
+
+test "inspection retains small authenticated frames and leaves larger bodies sparse" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "key", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const path = try tmp.dir.realPathFileAlloc(io, "key", a);
+    defer a.free(path);
+    var keys: @import("../common/secret_keyring.zig").Keyring = .{ .alloc = a, .io = io, .path = path };
+
+    for ([_]usize{ chunk_bytes + 16, IndexedFile.resident_limit + 1 }) |len| {
+        const payload = try a.alloc(u8, len);
+        defer a.free(payload);
+        for (payload, 0..) |*byte, i| byte.* = @truncate(i);
+        const file = try tmp.dir.createFile(io, "input", .{ .read = true });
+        defer file.close(io);
+        var input: std.Io.Reader = .fixed(payload);
+        var buf: [8192]u8 = undefined;
+        var writer = file.writer(io, &buf);
+        try seal(a, io, keys.provider(), "", &input, &writer.interface);
+        try writer.end();
+        try std.testing.expect(try file.tryLock(io, .shared));
+        defer file.unlock(io);
+        const wire_size = (try file.stat(io)).size;
+        var view = try IndexedFile.initWithCachePolicy(a, io, file, keys.provider(), wire_size, len, .none, .retain_small_body);
+        defer view.deinit();
+        const small = len < IndexedFile.resident_limit;
+        try std.testing.expectEqual(small, view.resident != null);
+        try std.testing.expectEqual(small, view.groups.items.len == 0);
+        var out: [32]u8 = undefined;
+        try std.testing.expectEqual(out.len, try view.readAt(&out, chunk_bytes - 16));
+        try std.testing.expectEqualSlices(u8, payload[chunk_bytes - 16 ..][0..out.len], &out);
+        if (small) {
+            var last: [1]u8 = undefined;
+            try std.testing.expectEqual(1, try file.readPositionalAll(io, &last, wire_size - 1));
+            try file.writePositionalAll(io, &.{last[0] ^ 1}, wire_size - 1);
+            try std.testing.expectError(error.InvalidEncryptedBackup, IndexedFile.initWithCachePolicy(a, io, file, keys.provider(), wire_size, len, .none, .retain_small_body));
+            try file.writePositionalAll(io, &last, wire_size - 1);
+            try file.writePositionalAll(io, "!", wire_size);
+            try std.testing.expectError(error.SourceFileChanged, view.readAt(&out, 0));
+            try std.testing.expectError(error.InvalidEncryptedBackup, IndexedFile.initWithCachePolicy(a, io, file, keys.provider(), wire_size + 1, len, .none, .retain_small_body));
+            try file.setLength(io, wire_size - 1);
+            try std.testing.expectError(error.EndOfStream, IndexedFile.initWithCachePolicy(a, io, file, keys.provider(), wire_size, len, .none, .retain_small_body));
+        }
+    }
+}

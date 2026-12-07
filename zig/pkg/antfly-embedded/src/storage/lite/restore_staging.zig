@@ -164,7 +164,7 @@ fn inspectInput(allocator: Allocator, input_path: []const u8, options: preflight
     if (n == magic.len and std.mem.eql(u8, &magic, encryption.magic)) {
         const path = options.archive_keyring orelse return error.BackupKeyRequired;
         var keys: @import("../../common/secret_keyring.zig").Keyring = .{ .alloc = allocator, .io = io, .path = path };
-        var opened = encryption.IndexedFile.initUnderSharedLock(allocator, io, source, keys.provider(), options.max_input_bytes, options.max_expanded_bytes, options.cancellation) catch |err| {
+        var opened = encryption.IndexedFile.initWithCachePolicy(allocator, io, source, keys.provider(), options.max_input_bytes, options.max_expanded_bytes, options.cancellation, .retain_small_body) catch |err| {
             report.failure_code = switch (err) {
                 error.Unavailable => "backup_key_unavailable",
                 error.CorruptInput, error.EndOfStream => "encrypted_input_invalid",
