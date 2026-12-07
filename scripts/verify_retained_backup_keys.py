@@ -72,7 +72,7 @@ def file_generation(info):
 def verify(copy, args):
     fmt = copy["format"]
     source_path = args.inventory.parent / copy["path"]
-    command = [args.antfly, "--no-agent"]
+    command = [args.antfly]
     if fmt == "directory_key":
         if args.directory_keyring is None:
             return {"status": "unverified", "reason": "missing_recovery_configuration"}
@@ -91,7 +91,13 @@ def verify(copy, args):
         if keyring is None or (physical and args.staging_dir is None):
             return {"status": "unverified", "reason": "missing_recovery_configuration"}
         command.extend(
-            ("backup", "inspect" if physical else "verify", "--input", source_path)
+            (
+                "--no-agent",
+                "backup",
+                "inspect" if physical else "verify",
+                "--input",
+                source_path,
+            )
         )
         if physical:
             command.extend(

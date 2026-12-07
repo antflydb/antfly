@@ -330,6 +330,13 @@ and 0.389 s afterward across 15 alternating pairs after warmup. Both optimized
 builds inspected the same retained ciphertext with the same limits. These
 entry-point timings exclude CLI initialization.
 
+Five alternating trials with the rebuilt Debug CLI measured the full inspection
+command, including initialization. Median elapsed time on the 128-document
+fixture was 1.098 s with staging and 0.953 s with the bounded metadata reader.
+On the 512-document fixture it was 8.336 s and 6.428 s respectively. The two
+commands reported identical inventories for each archive. Peak RSS on the
+larger fixture was 104.7 MiB with staging and 105.0 MiB with direct reads.
+
 To compare inspection of a retained portable archive on two CLI builds, run
 the command below on the host that holds the recovery keyring. The earlier
 CLI receives a private scratch directory on the selected volume. The current
