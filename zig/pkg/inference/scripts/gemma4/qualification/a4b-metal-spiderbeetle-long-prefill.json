@@ -10,7 +10,11 @@
   "prompt_file_sha256": "22ae7bf63236240fc180213e0fe51ae5e0c68801afc6a55c1e1b13c01daac83e",
   "native_prompt_ids_sha256_le_i32": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
   "native_output_ids_sha256_le_i32": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
-  "scope": "One warm-file fresh process per arm, in table order. Both native arms used compiled whole-model streamed Metal, a 4096 MiB expert budget and a 4096 MiB KV budget. Pinned used automatic fitting, batch and microbatch 512, and context 4352. All arms used a raw prompt, greedy sampling and F16 KV. Both native runs reproduced the first 16 IDs of the earlier 128-chunk 512-output run. The independent pinned token trace is pending.",
+  "pinned_trace_binary_sha256": "0ebc084bb487459692d507e9aa245826fa4fa0f1cbd7031f92c665b7dba3305f",
+  "pinned_prompt_ids_sha256_le_i32": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+  "pinned_output_ids_sha256_le_i32": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+  "pinned_stdout_sha256": "c16bada386eaa0ec5f12402258a69324b7a3d25a2666bd782bf6997bdf0a9316",
+  "scope": "One warm-file fresh process per timed arm, in table order. Both native arms used compiled whole-model streamed Metal, a 4096 MiB expert budget and a 4096 MiB KV budget. Pinned used automatic fitting, batch and microbatch 512, and context 4352. All arms used a raw prompt, greedy sampling and F16 KV. Both native runs reproduced the first 16 IDs of the earlier 128-chunk 512-output run. A separate pinned trace matched the timed pinned stdout and reproduced all 3750 native prompt IDs and all 16 native output IDs.",
   "runs": [
     {"arm": "antfly", "prefill_chunk_rows": 128, "prefill_ms": 60265, "decode_ms": 3524, "fresh_s": 64.662937},
     {"arm": "antfly", "prefill_chunk_rows": 512, "prefill_ms": 48052, "decode_ms": 3200, "fresh_s": 52.130952},
