@@ -4787,19 +4787,64 @@ pub const NativeOwnerReportPort = struct {
     }
 };
 
+/// Dedicated storage-only node using the standard Raft scheduler, WAL provider
+/// and apply owner. Dependencies borrow the stable address until host shutdown.
+pub const ControlledRaftHost = struct {
+    alloc: std.mem.Allocator,
+    replica: @import("managed_replica.zig").Replica,
+    fallback: raft_engine.core.MemoryStorage,
+    factory: DataDescriptorFactory,
+    raft: antfly.raft.ManagedHost,
+
+    pub fn deinit(self: *ControlledRaftHost) void {
+        self.raft.deinit();
+        self.factory.deinit();
+        self.fallback.deinit();
+        self.replica.deinit();
+        self.alloc.destroy(self);
+    }
+};
+
 pub const DataServerConfig = struct {
+    /// Bootstrap the ordinary local Raft execution path without installing an
+    /// HTTP listener, user-table delegate, or backup restore handler.
+    pub fn openControlledRaftHost(self: DataServerConfig, a: std.mem.Allocator, io: std.Io, authority: @import("managed_replica.zig").Authority, catalog: *const antfly.metadata_api.AdminSnapshot, group: u64) !*ControlledRaftHost {
+        const node = try self.controlledReplicaNode();
+        const placement = try @import("managed_replica.zig").StoragePlacement.fromCatalog(authority, catalog, group, node.node_id, node.store_id);
+        try placement.requireStorageOnly();
+        const result = try a.create(ControlledRaftHost);
+        errdefer a.destroy(result);
+        result.alloc = a;
+        result.replica = try @import("managed_replica.zig").Replica.openPlacement(a, io, node, placement);
+        errdefer result.replica.deinit();
+        result.fallback = raft_engine.core.MemoryStorage.init(a);
+        errdefer result.fallback.deinit();
+        result.factory = DataDescriptorFactory.init(a, &result.fallback);
+        errdefer result.factory.deinit();
+        result.factory.retirement_root = self.replica_root_dir;
+        result.factory.retirement_io = io;
+        result.raft = try antfly.raft.ManagedHost.initControlled(a, io, dataRaftRuntimeConfig(), self.replica_root_dir, result.factory.iface(), &result.replica);
+        errdefer result.raft.deinit();
+        _ = try result.raft.host.ensureReplica(result.replica.placement.record);
+        return result;
+    }
+
     /// Controlled storage bootstrap using a full trusted snapshot and an
     /// independently pinned catalog authority. Does not start peer services.
     pub fn openControlledReplica(self: DataServerConfig, a: std.mem.Allocator, io: std.Io, authority: @import("managed_replica.zig").Authority, catalog: *const antfly.metadata_api.AdminSnapshot, group: u64) !@import("managed_replica.zig").Replica {
+        return @import("managed_replica.zig").Replica.open(a, io, try self.controlledReplicaNode(), authority, catalog, group);
+    }
+
+    fn controlledReplicaNode(self: DataServerConfig) !@import("managed_replica.zig").Node {
         if (!self.enable_data_raft or self.data_raft_state_backend != .wal) return error.InvalidPrimaryKeyPolicyBinding;
         const registration = self.store_registration orelse return error.StoreRegistrationRequired;
-        return @import("managed_replica.zig").Replica.open(a, io, .{
+        return .{
             .node_id = registration.node_id,
             .store_id = registration.store_id,
             .replica_root_dir = self.replica_root_dir,
             .registry = self.primary_key_registry,
             .storage_context = self.storage_kernel_context_handle,
-        }, authority, catalog, group);
+        };
     }
 
     bind_host: []const u8 = "127.0.0.1",

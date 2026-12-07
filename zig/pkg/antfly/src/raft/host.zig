@@ -411,6 +411,8 @@ pub const Host = struct {
     deps: HostDeps,
     metrics: HostMetrics = .{},
     runtime_host: raft_engine.runtime.MultiRaft,
+    /// The dedicated managed-storage host has no peer or membership authority.
+    storage_only: bool = false,
     bootstrap_statuses: std.AutoHashMapUnmanaged(u64, OwnedBootstrapStatus) = .empty,
     admission_conflicts: std.AutoHashMapUnmanaged(u64, raft_engine.runtime.group.ReplicaAdmissionConflict) = .empty,
     inbound_mutex: std.Io.Mutex = .init,
@@ -1127,10 +1129,12 @@ pub const Host = struct {
     }
 
     pub fn step(self: *Host, group_id: u64, msg: raft_engine.core.Message) !void {
+        if (self.storage_only) return error.ManagedPrimaryKeyPolicyUnavailable;
         try self.runtime_host.step(group_id, msg);
     }
 
     pub fn enqueueInboundBatch(self: *Host, batch: raft_engine.runtime.transport_iface.PeerBatch) !void {
+        if (self.storage_only) return error.ManagedPrimaryKeyPolicyUnavailable;
         var pending = std.ArrayListUnmanaged(PendingInboundMessage).empty;
         defer pending.deinit(self.alloc);
         errdefer {
@@ -1269,12 +1273,14 @@ pub const Host = struct {
     }
 
     pub fn transferLeader(self: *Host, group_id: u64, transferee: u64) !void {
+        if (self.storage_only) return error.ManagedPrimaryKeyPolicyUnavailable;
         self.runtime_host.transferLeader(group_id, transferee) catch |err| return mapGroupActivityError(err);
     }
 
     pub fn handleSnapshotUpload(self: *Host, upload: transport.http_server.SnapshotUpload) !void {
         var owned = upload;
         errdefer owned.snapshot.deinit(self.alloc);
+        if (self.storage_only) return error.ManagedPrimaryKeyPolicyUnavailable;
         const snapshot_bytes = owned.snapshot.data.len;
         var admission_reserved = owned.admission_reserved;
         if (!admission_reserved) {
@@ -1318,6 +1324,7 @@ pub const Host = struct {
     }
 
     pub fn admitSnapshotUpload(self: *Host, admission: transport.http_server.SnapshotUploadAdmission) !void {
+        if (self.storage_only) return error.ManagedPrimaryKeyPolicyUnavailable;
         const data_len = std.math.cast(usize, admission.data_len) orelse return error.SnapshotTooLarge;
         try self.runtime_host.admitInboundSnapshot(admission.group_id, admission.to, data_len);
     }
@@ -1337,11 +1344,13 @@ pub const Host = struct {
     }
 
     pub fn proposeConfChange(self: *Host, group_id: u64, conf_change: raft_engine.core.ConfChange) !void {
+        if (self.storage_only) return error.ManagedPrimaryKeyPolicyUnavailable;
         self.runtime_host.proposeConfChange(group_id, conf_change) catch |err| return mapGroupActivityError(err);
         self.notifyProgress();
     }
 
     pub fn proposeConfChangeV2(self: *Host, group_id: u64, conf_change: raft_engine.core.ConfChangeV2) !void {
+        if (self.storage_only) return error.ManagedPrimaryKeyPolicyUnavailable;
         self.runtime_host.proposeConfChangeV2(group_id, conf_change) catch |err| return mapGroupActivityError(err);
         self.notifyProgress();
     }

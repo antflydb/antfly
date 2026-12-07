@@ -21,7 +21,23 @@ const state_machine = @import("../state_machine/mod.zig");
 const storage_mod = @import("mod.zig");
 const wal_replica_state = @import("wal_replica_state.zig");
 
+/// The enclosing host owns this already authenticated WAL for the entire
+/// provider lifetime. Placement ordinals are checked for this admission;
+/// they do not participate in the cryptographic owner of the stable node.
+pub const ControlledWal = struct {
+    record: catalog.ReplicaRecord,
+    state: *wal_replica_state.WalReplicaState,
+    validate_recovered_entry: *const fn (raft_engine.core.Entry) anyerror!void,
+
+    fn admits(self: ControlledWal, r: catalog.ReplicaRecord) bool {
+        return r.group_id == self.record.group_id and r.local_node_id == self.record.local_node_id and r.replica_id == self.record.replica_id and
+            r.metadata_version == self.record.metadata_version and r.bootstrap_mode == self.record.bootstrap_mode and
+            r.bootstrap_mode != .fetch_snapshot and r.snapshot_bootstrap == null and r.backup_restore_bootstrap == null and r.initial_fk_root_generation == 0;
+    }
+};
+
 pub const WalReplicaProviderConfig = struct {
+    controlled: ?ControlledWal = null,
     root_dir: []const u8,
     state: wal_replica_state.WalReplicaStateConfig = .{},
     flush_on_deinit: bool = true,
@@ -45,6 +61,7 @@ pub const WalReplicaProvider = struct {
     cfg: WalReplicaProviderConfig,
     root_dir: []u8,
     base_factory: host.ReplicaDescriptorFactory,
+    controlled_retired: bool = false,
     states: std.AutoHashMapUnmanaged(u64, *wal_replica_state.WalReplicaState) = .empty,
 
     pub fn init(
@@ -64,8 +81,10 @@ pub const WalReplicaProvider = struct {
         var it = self.states.valueIterator();
         while (it.next()) |state| {
             if (self.cfg.flush_on_deinit) state.*.flushForShutdown() catch {};
-            state.*.deinit();
-            self.alloc.destroy(state.*);
+            if (self.cfg.controlled == null) {
+                state.*.deinit();
+                self.alloc.destroy(state.*);
+            }
         }
         self.states.deinit(self.alloc);
         self.alloc.free(self.root_dir);
@@ -151,6 +170,27 @@ pub const WalReplicaProvider = struct {
         }
         var desc = try self.base_factory.buildDescriptor(effective_record);
         errdefer self.base_factory.freeDescriptor(self.alloc, &desc);
+        if (self.cfg.controlled) |controlled| {
+            const voters = desc.initial_voters orelse desc.group.raft_config.peers;
+            const peers = desc.group.raft_config.peers;
+            if (desc.group.group_id != controlled.record.group_id or desc.group.local_node_id != controlled.record.local_node_id or
+                voters.len != 1 or voters[0] != controlled.record.local_node_id or peers.len != 1 or peers[0] != controlled.record.local_node_id)
+                return error.InvalidPrimaryKeyPolicyBinding;
+            const conf = state.store.conf_state;
+            if ((conf.voters.len != 0 and (conf.voters.len != 1 or conf.voters[0] != controlled.record.local_node_id)) or
+                conf.learners.len > 0 or conf.voters_outgoing.len > 0 or conf.learners_next.len > 0 or conf.auto_leave or state.store.snapshot_state.metadata.index != 0)
+                return error.InvalidPrimaryKeyPolicyBinding;
+            // The recovered suffix may contain commands this storage-only
+            // placement has no authority to apply.
+            const applied = state.completedAppliedIndex();
+            var tail = state.store.entries_state.items.len;
+            while (tail > 0) {
+                tail -= 1;
+                const entry = state.store.entries_state.items[tail];
+                if (entry.index <= applied) break;
+                try controlled.validate_recovered_entry(entry);
+            }
+        }
         try state.seedConfStateIfEmpty(desc.initial_voters orelse desc.group.raft_config.peers);
         desc.group.storage = state.storage();
         desc.group.raft_config.applied = state.completedAppliedIndex();
@@ -160,6 +200,7 @@ pub const WalReplicaProvider = struct {
 
     fn acceptsRecord(ptr: *anyopaque, record: catalog.ReplicaRecord) bool {
         const self: *WalReplicaProvider = @ptrCast(@alignCast(ptr));
+        if (self.cfg.controlled) |controlled| if (self.controlled_retired or !controlled.admits(record)) return false;
         return self.base_factory.acceptsRecord(record);
     }
 
@@ -240,11 +281,20 @@ pub const WalReplicaProvider = struct {
             std.log.err("raft WAL replica retirement flush failed group_id={d} error={s}", .{ group_id, @errorName(err) });
         };
         const removed = self.states.fetchRemove(group_id) orelse unreachable;
-        removed.value.deinit();
-        self.alloc.destroy(removed.value);
+        if (self.cfg.controlled != null) {
+            self.controlled_retired = true;
+        } else {
+            removed.value.deinit();
+            self.alloc.destroy(removed.value);
+        }
     }
 
     fn ensureState(self: *WalReplicaProvider, record: catalog.ReplicaRecord) !*wal_replica_state.WalReplicaState {
+        if (self.cfg.controlled) |controlled| {
+            if (self.controlled_retired or !controlled.admits(record)) return error.InvalidPrimaryKeyPolicyBinding;
+            if (!self.states.contains(record.group_id)) try self.states.put(self.alloc, record.group_id, controlled.state);
+            return controlled.state;
+        }
         if (self.states.get(record.group_id)) |state| return state;
 
         var layout = try storage_mod.ReplicaPathLayout.initForLocalNode(self.alloc, self.root_dir, record.group_id, record.local_node_id);

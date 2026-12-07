@@ -23,11 +23,12 @@ const storage = @import("../raft/storage/mod.zig");
 const linked = @import("storage_source_options").control_only;
 const apply = if (linked) @import("../storage/data_raft_apply_client.zig") else @import("storage/raft_apply_store.zig");
 const policy = local.common_config.primary_key_policy;
+const raft = @import("raft_engine").core;
+const state_machine = @import("../raft/state_machine/mod.zig");
 
-pub const Authority = struct {
-    metadata_group_id: u64,
-    metadata_incarnation: metadata.MetadataClusterIncarnation,
-};
+const placement_mod = @import("../metadata/managed_primary_placement.zig");
+pub const StoragePlacement = placement_mod.StoragePlacement;
+pub const Authority = placement_mod.Authority;
 
 pub const Node = struct {
     node_id: u64,
@@ -37,73 +38,45 @@ pub const Node = struct {
     storage_context: ?*anyopaque = null,
 };
 
+/// Storage-only proposals can update the legacy key/value projection. Native
+/// document, relational, and topology commands need separate durable owners.
+pub fn requireProjectionEntry(entry: raft.Entry) !void {
+    if (entry.entry_type == .normal) {
+        if (entry.data.len == 0) return;
+        if (std.mem.startsWith(u8, entry.data, "del:") and entry.data.len > 4) return;
+        if (std.mem.startsWith(u8, entry.data, "put:")) {
+            if (std.mem.indexOfScalar(u8, entry.data[4..], '=')) |key_len| if (key_len != 0) return;
+        }
+    }
+    return error.ManagedPrimaryKeyPolicyUnavailable;
+}
+
 pub const Replica = struct {
-    group_id: u64,
+    placement: StoragePlacement,
     wal: storage.WalReplicaState,
     projection: apply.RaftApplyStore,
 
     pub fn open(a: std.mem.Allocator, io: std.Io, node: Node, authority: Authority, catalog: *const metadata.AdminSnapshot, group: u64) !Replica {
-        if (!local.common_group_ids.isDataGroupId(group) or group == authority.metadata_group_id or authority.metadata_group_id == 0 or
-            node.node_id == 0 or node.store_id == 0 or catalog.peer_view or catalog.planning_view or
-            catalog.status.metadata_group_id != authority.metadata_group_id or catalog.status.metadata_epoch == 0 or
-            !local.metadata_incarnation.isValid(authority.metadata_incarnation) or catalog.status.metadata_incarnation == null or
-            !std.mem.eql(u8, &authority.metadata_incarnation, &catalog.status.metadata_incarnation.?))
-            return error.InvalidPrimaryKeyPolicyBinding;
-        var bootstrap: ?storage.ReplicaBootstrapMode = null;
-        for (catalog.placement_intents) |intent| {
-            const r = intent.record;
-            if (r.group_id != group) {
-                // This apply root has one policy and a single writer lease.
-                if (r.local_node_id == node.node_id or intent.store_id == node.store_id) return error.InvalidPrimaryKeyPolicyBinding;
-                continue;
-            }
-            if (bootstrap != null or r.replica_id == 0 or r.local_node_id != node.node_id or intent.store_id != node.store_id or
-                r.snapshot_bootstrap != null or r.backup_restore_bootstrap != null or r.bootstrap_mode == .fetch_snapshot or
-                r.initial_fk_root_generation != 0 or intent.learner_node_ids.len != 0 or intent.peer_node_ids.len != 1 or
-                intent.peer_node_ids[0] != node.node_id or intent.relocation_generation != 0 or
-                intent.serving_state == .retiring or intent.serving_state == .draining)
-                return error.InvalidPrimaryKeyPolicyBinding;
-            bootstrap = r.bootstrap_mode;
-        }
-        const mode = bootstrap orelse return error.InvalidPrimaryKeyPolicyBinding;
-        var registered: ?u128 = null;
-        for (catalog.stores) |store| {
-            if (store.store_id != node.store_id and store.node_id != node.node_id) continue;
-            if (registered != null or store.store_id != node.store_id or store.node_id != node.node_id or
-                store.replica_root_incarnation == 0 or !store.live or store.drain_requested or !std.mem.eql(u8, store.role, "data"))
-                return error.InvalidPrimaryKeyPolicyBinding;
-            registered = store.replica_root_incarnation;
-        }
-        var physical_namespace: ?policy.Namespace = null;
-        for (catalog.ranges) |r| {
-            if (r.group_id != group) continue;
-            if (physical_namespace != null or r.table_id == 0 or r.range_id == 0 or r.doc_identity_shard_id == 0 or
-                r.doc_identity_range_id == 0 or r.restore_backup_id.len != 0 or r.restore_location.len != 0 or
-                r.restore_snapshot_path.len != 0) return error.InvalidPrimaryKeyPolicyBinding;
-            physical_namespace = .{ .table_id = r.table_id, .shard_id = r.doc_identity_shard_id, .range_id = r.doc_identity_range_id };
-        }
-        const ns = physical_namespace orelse return error.InvalidPrimaryKeyPolicyBinding;
-        var selected: ?policy.PolicyId = null;
-        for (catalog.tables) |t| {
-            if (t.table_id != ns.table_id) continue;
-            if (selected != null or t.desired_replica_count != 1 or t.storage.engine != .local or
-                t.storage.dense_embeddings != .primary_lsm or t.storage_migration != null or
-                t.routing_storage_binding != null or t.restore_backup_id.len != 0 or t.restore_location.len != 0) return error.InvalidPrimaryKeyPolicyBinding;
-            selected = t.storage.primary_key_policy_id orelse return error.ManagedPrimaryKeyPolicyUnavailable;
-        }
-        const policy_id = selected orelse return error.ManagedPrimaryKeyPolicyUnavailable;
-        const expected_root = registered orelse return error.InvalidPrimaryKeyPolicyBinding;
+        const placement = try StoragePlacement.fromCatalog(authority, catalog, group, node.node_id, node.store_id);
+        return openPlacement(a, io, node, placement);
+    }
+
+    pub fn openPlacement(a: std.mem.Allocator, io: std.Io, node: Node, placement: StoragePlacement) !Replica {
+        const policy_id = placement.policy_id;
+        const record = placement.record;
+        const group = record.group_id;
+        if (record.local_node_id != node.node_id or placement.store_id != node.store_id) return error.InvalidPrimaryKeyPolicyBinding;
         const root = try local.storage_db_root_identity.load(a, io, node.replica_root_dir);
-        if (root.incarnation != expected_root) return error.InvalidPrimaryKeyPolicyBinding;
+        if (root.incarnation != placement.root_incarnation) return error.InvalidPrimaryKeyPolicyBinding;
         var binding: policy.Binding = .{
-            .metadata_incarnation = authority.metadata_incarnation,
+            .metadata_incarnation = placement.authority.metadata_incarnation,
             .replica_root_incarnation = root.incarnation,
             .group_id = group,
-            .role = .{ .consensus_wal = .{ .raft_node_id = node.node_id, .namespace = ns } },
+            .role = .{ .consensus_wal = .{ .raft_node_id = node.node_id, .namespace = placement.namespace } },
         };
         var keys = try node.registry.resolve(a, io, policy_id, binding);
         defer keys.deinit(a);
-        binding.role = .{ .data_apply = .{ .raft_node_id = node.node_id, .namespace = ns } };
+        binding.role = .{ .data_apply = .{ .raft_node_id = node.node_id, .namespace = placement.namespace } };
         const apply_owner = try binding.owner(policy_id);
         var scope: [16]u8 = undefined;
         _ = try std.fmt.hexToBytes(&scope, apply_owner[0..32]);
@@ -116,7 +89,7 @@ pub const Replica = struct {
         const sentinel_exists = try hasEnvelope(a, io, node.replica_root_dir, "data-apply-store");
         const projection_exists = try hasEnvelope(a, io, node.replica_root_dir, group_dir);
         const wal_exists = try hasEnvelope(a, io, layout.log_dir, "state-wal");
-        if (sentinel_exists != projection_exists or sentinel_exists != wal_exists or (mode == .persisted and !wal_exists))
+        if (sentinel_exists != projection_exists or sentinel_exists != wal_exists or (record.bootstrap_mode == .persisted and !wal_exists))
             return error.InvalidReplicaState;
         // The apply sentinel authenticates the policy for this entire physical
         // node before a previously unseen group can enroll a new WAL.
@@ -129,7 +102,40 @@ pub const Replica = struct {
         const wal = try storage.WalReplicaState.init(a, layout, .{
             .wal = .{ .backend = .lsm, .directory_keyring = .{ .owner = &keys.owner, .keyring_path = keys.keyring_path, .create_if_missing = !wal_exists } },
         });
-        return .{ .group_id = group, .wal = wal, .projection = projection };
+        return .{ .placement = placement, .wal = wal, .projection = projection };
+    }
+
+    pub fn proposalAdmission(self: *Replica) raft.ProposalAdmission {
+        return .{ .ptr = self, .check = checkProposals };
+    }
+
+    fn checkProposals(ptr: *anyopaque, ctx: raft.ProposalAdmission.Context) !void {
+        const self: *Replica = @ptrCast(@alignCast(ptr));
+        if (ctx.group_id != self.placement.record.group_id) return error.InvalidManagedApplyIdentity;
+        for (ctx.proposed_entries) |entry| try requireProjectionEntry(entry);
+    }
+
+    /// This placement owns the live projection only. Peer and retained
+    /// snapshots require separate admission and cannot use the general builder.
+    pub fn projectionBuilder(self: *Replica) state_machine.SnapshotBuilder {
+        return .{ .ptr = self, .vtable = &.{ .build_snapshot = denySnapshotExport, .install_snapshot = denySnapshotInstall, .apply_batch = applyBatch } };
+    }
+
+    fn denySnapshotExport(_: *anyopaque, _: std.mem.Allocator, _: u64) ![]u8 {
+        return error.ManagedApplySnapshotProtectionRequired;
+    }
+
+    fn denySnapshotInstall(_: *anyopaque, _: std.mem.Allocator, _: u64, _: u64, _: []const u8) !void {
+        return error.ManagedApplySnapshotProtectionRequired;
+    }
+
+    fn applyBatch(ptr: *anyopaque, batch: state_machine.ApplyBatch) !void {
+        const self: *Replica = @ptrCast(@alignCast(ptr));
+        if (batch.group_id != self.placement.record.group_id) return error.InvalidManagedApplyIdentity;
+        if (linked)
+            try self.projection.applyBatch(batch.group_id, batch.commit_index, batch.entries_bytes)
+        else
+            try self.projection.snapshotBuilder().applyBatch(batch);
     }
 
     fn hasEnvelope(a: std.mem.Allocator, io: std.Io, root: []const u8, directory: []const u8) !bool {
@@ -278,9 +284,75 @@ test "controlled data replica requires catalog and physical authority for both d
     defer a.free(retained);
     try std.testing.expectEqualStrings("pending-transfer", retained);
     try tmp.dir.rename(spool_entry, tmp.dir, "preserved-transfer", io);
-    var reopened = try config.openControlledReplica(a, io, authority, &cut, 31);
-    defer reopened.deinit();
-    try std.testing.expectEqual(@as(u64, 1), try reopened.wal.storage().lastIndex());
-    try std.testing.expectEqual(@as(u64, 1), reopened.wal.completedAppliedIndex());
-    try std.testing.expectEqual(@as(u64, 1), (try reopened.projection.latestBatch(31)).?.commit_index);
+    {
+        var reopened = try config.openControlledReplica(a, io, authority, &cut, 31);
+        defer reopened.deinit();
+        try std.testing.expectEqual(@as(u64, 1), try reopened.wal.storage().lastIndex());
+        try std.testing.expectEqual(@as(u64, 1), reopened.wal.completedAppliedIndex());
+        try std.testing.expectEqual(@as(u64, 1), (try reopened.projection.latestBatch(31)).?.commit_index);
+    }
+    try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, config.openControlledRaftHost(a, io, authority, &cut, 31));
+    intents[0].serving_state = .planned;
+    const committed_marker = "put:hosted=controlled-committed-private-marker";
+    var accepted: u64 = 0;
+    {
+        const hosted = try config.openControlledRaftHost(a, io, authority, &cut, 31);
+        defer hosted.deinit();
+        const h = hosted.raft.host;
+        try std.testing.expect(h.hasReplica(31));
+        try std.testing.expectError(error.ReplicaAdmissionRejected, h.ensureReplica(.{ .group_id = 32, .local_node_id = 4, .replica_id = 2 }));
+        try std.testing.expectError(error.ReplicaAdmissionRejected, h.ensureReplica(.{ .group_id = 31, .local_node_id = 3, .replica_id = 2 }));
+        try std.testing.expectError(error.ReplicaAdmissionRejected, h.ensureReplica(.{ .group_id = 31, .local_node_id = 4, .replica_id = 2, .bootstrap_mode = .fetch_snapshot }));
+        try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, h.proposeConfChange(31, .{ .change_type = .add_node, .node_id = 8 }));
+        try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, h.proposeConfChangeV2(31, .{}));
+        try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, h.enqueueInboundBatch(.{ .peer_id = 8, .groups = &.{} }));
+        try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, hosted.raft.replacePlacementIntents(&intents));
+        try std.testing.expectError(error.ManagedApplySnapshotProtectionRequired, hosted.replica.projectionBuilder().installSnapshot(a, 31, 1, "untrusted"));
+        try h.campaignGroup(31);
+        for (0..16) |_| _ = try hosted.raft.runRound(1, 4);
+        const before = try hosted.replica.wal.storage().lastIndex();
+        try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, h.propose(31, "split_prepare:unsupported"));
+        try std.testing.expectEqual(before, try hosted.replica.wal.storage().lastIndex());
+        var index: ?u64 = null;
+        try h.proposeWithReceipt(31, committed_marker, &index);
+        accepted = index orelse return error.TestUnexpectedResult;
+        for (0..16) |_| _ = try hosted.raft.runRound(1, 4);
+        try std.testing.expectEqual(accepted, hosted.replica.wal.completedAppliedIndex());
+        try std.testing.expectEqual(accepted, (try hosted.replica.projection.latestBatch(31)).?.commit_index);
+    }
+    // Simulate a crash after durable Ready but before applying its entries.
+    {
+        var interrupted = try config.openControlledReplica(a, io, authority, &cut, 31);
+        defer interrupted.deinit();
+        var hard = interrupted.wal.store.hard_state;
+        hard.commit_index = accepted + 1;
+        try interrupted.wal.groupStorage().persistReady(31, .{ .hard_state = hard, .entries = &.{.{
+            .term = hard.current_term,
+            .index = hard.commit_index,
+            .data = @constCast("put:replay=private-interrupted-projection-marker"),
+        }} });
+        try std.testing.expectEqual(accepted, interrupted.wal.completedAppliedIndex());
+    }
+    var after = try tmp.dir.walk(a);
+    defer after.deinit();
+    while (try after.next(io)) |f| {
+        if (f.kind != .file or std.mem.eql(u8, f.basename, filename)) continue;
+        const bytes = try tmp.dir.readFileAlloc(io, f.path, a, .limited(8 << 20));
+        defer a.free(bytes);
+        try std.testing.expect(std.mem.indexOf(u8, bytes, committed_marker) == null);
+        try std.testing.expect(std.mem.indexOf(u8, bytes, "private-interrupted-projection-marker") == null);
+    }
+    {
+        const hosted = try config.openControlledRaftHost(a, io, authority, &cut, 31);
+        defer hosted.deinit();
+        try std.testing.expectEqual(accepted, hosted.replica.wal.completedAppliedIndex());
+        try std.testing.expectEqual(accepted, (try hosted.replica.projection.latestBatch(31)).?.commit_index);
+        for (0..16) |_| _ = try hosted.raft.runRound(1, 4);
+        try std.testing.expectEqual(accepted + 1, hosted.replica.wal.completedAppliedIndex());
+        try std.testing.expectEqual(accepted + 1, (try hosted.replica.projection.latestBatch(31)).?.commit_index);
+        // An authenticated WAL can belong to a cluster with membership the
+        // controlled node cannot currently serve. Never reset that membership.
+        try hosted.replica.wal.setConfState(.{ .voters = @constCast(&[_]u64{ 4, 8 }) });
+    }
+    try std.testing.expectError(error.InvalidPrimaryKeyPolicyBinding, config.openControlledRaftHost(a, io, authority, &cut, 31));
 }

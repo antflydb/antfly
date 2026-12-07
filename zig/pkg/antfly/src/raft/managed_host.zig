@@ -82,6 +82,11 @@ pub const ManagedSyncResult = struct {
     runtime: raft_engine.runtime.multi_raft.HostRound,
 };
 
+fn controlledMembershipChangeAllowed(_: *anyopaque, _: u64, _: []const u64, _: []const u64) bool {
+    // Dedicated storage-only placements cannot authorize a Raft reconfiguration.
+    return false;
+}
+
 fn metadataMembershipChangePermit(store: *metadata_storage.RaftApplyStore) reconciler.MembershipChangePermit {
     return .{
         .ptr = store,
@@ -146,12 +151,28 @@ pub const ManagedHost = struct {
     reconciler_loop: reconciler.Reconciler,
 
     pub fn init(alloc: std.mem.Allocator, cfg: ManagedHostConfig, deps: ManagedHostDeps) !ManagedHost {
+        return initStorage(false, alloc, cfg, deps, null);
+    }
+
+    pub fn initControlled(alloc: std.mem.Allocator, io: std.Io, runtime: raft_engine.runtime.RuntimeConfig, root: []const u8, factory: host_mod.ReplicaDescriptorFactory, replica: *@import("../data/managed_replica.zig").Replica) !ManagedHost {
+        try replica.placement.requireStorageOnly();
+        return initStorage(true, alloc, .{ .host = .{
+            .metadata_group_id = replica.placement.authority.metadata_group_id,
+            .local_node_id = replica.placement.record.local_node_id,
+            .runtime = runtime,
+            .replica_root_dir = root,
+            .replica_state_backend = .wal,
+        } }, .{ .host = .{ .io = io, .descriptor_factory = factory, .data_proposal_admission = replica.proposalAdmission() } }, replica);
+    }
+
+    fn initStorage(comptime storage_only: bool, alloc: std.mem.Allocator, cfg: ManagedHostConfig, deps: ManagedHostDeps, controlled: ?*@import("../data/managed_replica.zig").Replica) !ManagedHost {
         const view = try alloc.create(metadata_view.MetadataView);
         errdefer alloc.destroy(view);
         view.* = metadata_view.MetadataView.init(alloc);
         errdefer view.deinit();
 
         var prepared_deps = try prepareHostDeps(
+            storage_only,
             alloc,
             cfg.host,
             cfg.wal_replica_state,
@@ -165,6 +186,7 @@ pub const ManagedHost = struct {
             deps.read_state_observer,
             deps.data_apply_storage_context,
             deps.native_snapshot_delegate,
+            controlled,
         );
         errdefer prepared_deps.deinit(alloc);
 
@@ -173,6 +195,7 @@ pub const ManagedHost = struct {
         var host_deps = prepared_deps.host;
         host_deps.peer_resolver = view.peerResolver();
         host.* = host_mod.Host.init(alloc, cfg.host, host_deps);
+        host.storage_only = storage_only;
         errdefer host.deinit();
         if (host_deps.replica_catalog != null) _ = try host.restoreReplicasFromCatalog(alloc);
 
@@ -200,7 +223,9 @@ pub const ManagedHost = struct {
                 .alloc = alloc,
                 .host = host,
                 .provider = view.placementProvider(),
-                .membership_change_permit = if (prepared_deps.owned_metadata_store) |store|
+                .membership_change_permit = if (storage_only)
+                    .{ .ptr = controlled.?, .vtable = &.{ .allows = controlledMembershipChangeAllowed } }
+                else if (prepared_deps.owned_metadata_store) |store|
                     metadataMembershipChangePermit(store)
                 else
                     null,
@@ -252,6 +277,7 @@ pub const ManagedHost = struct {
     }
 
     pub fn apply(self: *ManagedHost, update: metadata_view.MetadataUpdate) !void {
+        if (self.host.storage_only) return error.ManagedPrimaryKeyPolicyUnavailable;
         try self.view.apply(update);
         try self.applyRuntimeUpdate(update);
     }
@@ -320,6 +346,7 @@ pub const ManagedHost = struct {
     }
 
     pub fn replacePlacementIntents(self: *ManagedHost, intents: []const reconciler.PlacementIntent) !void {
+        if (self.host.storage_only) return error.ManagedPrimaryKeyPolicyUnavailable;
         try self.view.replaceReplicaIntents(intents);
     }
 
@@ -479,6 +506,7 @@ pub const ManagedHttpHost = struct {
         errdefer view.deinit();
 
         var prepared_deps = try prepareHostDeps(
+            false,
             alloc,
             cfg.http.host,
             cfg.wal_replica_state,
@@ -492,6 +520,7 @@ pub const ManagedHttpHost = struct {
             deps.read_state_observer,
             deps.data_apply_storage_context,
             deps.native_snapshot_delegate,
+            null,
         );
         errdefer prepared_deps.deinit(alloc);
 
@@ -1042,6 +1071,7 @@ const ReplicaBackupRestoreBootstrapper = struct {
 };
 
 fn prepareHostDeps(
+    comptime storage_only: bool,
     alloc: std.mem.Allocator,
     cfg: host_mod.HostConfig,
     wal_replica_state_cfg: storage.WalReplicaStateConfig,
@@ -1055,8 +1085,10 @@ fn prepareHostDeps(
     read_state_observer: ?state_machine.ReadStateObserver,
     data_apply_storage_context: ?*anyopaque,
     native_snapshot_delegate: ?@import("native_snapshot_delegate.zig").Delegate,
+    controlled: ?*@import("../data/managed_replica.zig").Replica,
 ) !PreparedHostDeps {
     var prepared = PreparedHostDeps{ .host = base };
+    errdefer prepared.deinit(alloc);
     var effective_metadata_builder = metadata_snapshot_builder;
     var effective_data_builder = data_snapshot_builder;
     var applied_sink: ?state_machine.AppliedIndexSink = null;
@@ -1072,7 +1104,7 @@ fn prepareHostDeps(
     }
 
     if (cfg.replica_root_dir) |replica_root_dir| {
-        if (prepared.host.backup_restore_bootstrapper == null) {
+        if (!storage_only and prepared.host.backup_restore_bootstrapper == null) {
             const bootstrapper = try alloc.create(ReplicaBackupRestoreBootstrapper);
             errdefer alloc.destroy(bootstrapper);
             bootstrapper.* = try ReplicaBackupRestoreBootstrapper.init(
@@ -1083,7 +1115,7 @@ fn prepareHostDeps(
             prepared.owned_backup_restore_bootstrapper = bootstrapper;
             prepared.host.backup_restore_bootstrapper = bootstrapper.iface();
         }
-        if (effective_metadata_builder == null) {
+        if (!storage_only and effective_metadata_builder == null) {
             const owned_store = try alloc.create(metadata_storage.RaftApplyStore);
             errdefer alloc.destroy(owned_store);
             owned_store.* = if (comptime linked_storage)
@@ -1100,7 +1132,9 @@ fn prepareHostDeps(
             prepared.owned_metadata_store = owned_store;
             effective_metadata_builder = owned_store.snapshotBuilder();
         }
-        if (effective_data_builder == null) {
+        if (storage_only) {
+            effective_data_builder = controlled.?.projectionBuilder();
+        } else if (effective_data_builder == null) {
             const owned_store = try alloc.create(DataApplyStore);
             errdefer alloc.destroy(owned_store);
             owned_store.* = if (comptime linked_storage)
@@ -1144,6 +1178,11 @@ fn prepareHostDeps(
                 errdefer alloc.destroy(owned_provider);
                 owned_provider.* = try storage.WalReplicaProvider.init(alloc, .{
                     .root_dir = replica_root_dir,
+                    .controlled = if (controlled) |replica| .{
+                        .record = replica.placement.record,
+                        .state = &replica.wal,
+                        .validate_recovered_entry = @import("../data/managed_replica.zig").requireProjectionEntry,
+                    } else null,
                     .state = wal_replica_state_cfg,
                     .flush_on_deinit = wal_flush_on_deinit,
                 }, base_factory);
