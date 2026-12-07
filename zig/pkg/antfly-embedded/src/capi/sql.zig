@@ -126,6 +126,7 @@ pub fn Adapter(comptime native: type) type {
             switch (request) {
                 .create_table => |create| {
                     if (create.name.database != null or (create.name.namespace != null and !std.mem.eql(u8, create.name.namespace.?, "public")) or create.tablespace != null) return error.UnsupportedSqlExecution;
+                    if (create.managed_enrollment) return createEnrolledTable(handle, allocators.result, create);
                     @import("tables.zig").create(handle, create.name.table, create.schema_json, create.if_not_exists) catch |err| switch (err) {
                         error.SqlDdlPending => return .{ .mutation_outcome = .committed_pending },
                         else => return err,
@@ -142,6 +143,31 @@ pub fn Adapter(comptime native: type) type {
                 else => return error.UnsupportedSqlExecution,
             }
             return .{};
+        }
+
+        fn createEnrolledTable(handle: *@import("handles.zig").Handle, a: std.mem.Allocator, create: catalog.CreateTableDefinition) !catalog.DdlOutcome {
+            const tables = @import("tables.zig");
+            const authority = handle.protected_authority orelse return error.Forbidden;
+            try tables.loadCatalog(handle);
+            const id = handle.embedded_next_table_id;
+            // Allocate the complete client receipt before submitting CREATE.
+            var receipt = try catalog.DdlReceipt.initPending(a, authority.options.database, "public", create.name.table, id, 0);
+            errdefer {
+                a.free(receipt.database);
+                a.free(receipt.namespace);
+                a.free(receipt.table);
+                a.free(receipt.table_id);
+            }
+            const hex = try a.alloc(u8, 32);
+            errdefer a.free(hex);
+            try tables.create(handle, create.name.table, create.schema_json, create.if_not_exists);
+            const record = handle.protected_records.get(id) orelse return error.SqlMutationOutcomeUnknown;
+            const pinned = record.value.enrolled_file_id orelse return error.SqlMutationOutcomeUnknown;
+            @memcpy(hex, &std.fmt.bytesToHex(pinned, .lower));
+            receipt.enrolled_file_id = hex;
+            receipt.schema_version = if (record.value.relational_schema != null) 1 else 0;
+            receipt.state = .ready;
+            return .{ .receipt = receipt };
         }
 
         fn ownsIndex(db: *DB, alloc: std.mem.Allocator, name: []const u8) !bool {

@@ -87,7 +87,15 @@ def test_named_protected_tables_with_signed_grants(require_native, tmp_path, rel
             assert "reports" not in db.list_tables()
         db.configure_protected_tables(options, signing_secret=secret)
         if sql_ddl:
-            db.sql(statement)
+            result = db.sql(statement)
+            assert result["command_tag"] == "CREATE TABLE"
+            receipt = result["ddl_receipt"]
+            assert (receipt["state"], receipt["database"], receipt["namespace"], receipt["table"]) == (
+                "ready",
+                "main",
+                "public",
+                "reports",
+            )
             with pytest.raises(SQLStateError) as ambiguous:
                 db.sql(statement.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS", 1))
             assert ambiguous.value.sqlstate == "0A000"
@@ -95,7 +103,12 @@ def test_named_protected_tables_with_signed_grants(require_native, tmp_path, rel
             db.create_table("reports", schema)
         assert "reports" in db.list_tables()
         table = db.protected_table("reports")
-        policy = table.policy()["policy"]
+        enrollment = table.policy()
+        policy = enrollment["policy"]
+        if sql_ddl:
+            assert int(receipt["table_id"]) == policy["table_id"]
+            assert receipt["enrolled_file_id"] == bytes(enrollment["enrolled_file_id"]).hex()
+            assert receipt["schema_version"] == (1 if relational else 0)
         author = _proof(secret, policy, roles[1:2], "write", relational=relational)
         read = _proof(secret, policy, roles[:1], "read", relational=relational)
         decrypt = _proof(secret, policy, [roles[0], roles[2]], "read", relational=relational)

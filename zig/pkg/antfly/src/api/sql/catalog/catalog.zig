@@ -23,13 +23,7 @@ const tables = @import("../../tables.zig");
 const restore_jobs = @import("../../restore_jobs.zig");
 
 pub fn newReceipt(alloc: std.mem.Allocator, target: domain.Target, table_id: u64, version: u32) !catalog.DdlReceipt {
-    const database = try alloc.dupe(u8, target.database);
-    errdefer alloc.free(database);
-    const namespace = try alloc.dupe(u8, target.namespace);
-    errdefer alloc.free(namespace);
-    const table = try alloc.dupe(u8, target.table);
-    errdefer alloc.free(table);
-    return .{ .database = database, .namespace = namespace, .table = table, .table_id = try std.fmt.allocPrint(alloc, "{d}", .{table_id}), .schema_version = version, .state = .pending };
+    return catalog.DdlReceipt.initPending(alloc, target.database, target.namespace, target.table, table_id, version);
 }
 
 pub const RelationAdmission = struct { table: domain.ResolvedTable, guard: domain.RelationMutationGuard };

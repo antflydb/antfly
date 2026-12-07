@@ -15023,6 +15023,8 @@ pub const SQLDDLReceipt = struct {
     fk_generation_publication_id: ?[]const u8 = null,
     index_publication_token: ?antfly_indexes_openapi.IndexPublicationToken = null,
     schema_validation_token: ?SchemaValidationToken = null,
+    /// Authenticated physical Lite file ID recorded when a managed table becomes ready. Stable snapshots and wrapping-key rotation preserve this ID.
+    enrolled_file_id: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -15038,6 +15040,7 @@ pub const SQLDDLReceipt = struct {
         .{ "fk_generation_publication_id", "fk_generation_publication_id", true },
         .{ "index_publication_token", "index_publication_token", false },
         .{ "schema_validation_token", "schema_validation_token", true },
+        .{ "enrolled_file_id", "enrolled_file_id", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -15087,6 +15090,10 @@ pub const SQLDDLReceipt = struct {
         }
         if (self.schema_validation_token) |value| {
             try jw.objectField("schema_validation_token");
+            try jw.write(value);
+        }
+        if (self.enrolled_file_id) |value| {
+            try jw.objectField("enrolled_file_id");
             try jw.write(value);
         }
         try jw.endObject();

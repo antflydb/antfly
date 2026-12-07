@@ -1717,6 +1717,7 @@ pub const CreateTableDefinition = struct {
     creation_object_comments: []const @import("../system_catalog/object_annotations.zig").Copy = &.{},
     creation_revision: ?u64 = null,
     existing: bool = false,
+    managed_enrollment: bool = false,
     schema_json: []const u8,
     if_not_exists: bool,
     tablespace: ?[]const u8 = null,
@@ -1759,6 +1760,33 @@ pub const DdlReceipt = struct {
     fk_generation_publication_id: ?[]const u8 = null,
     index_publication_token: ?[]const u8 = null,
     schema_validation_token: ?[]const u8 = null,
+    enrolled_file_id: ?[]const u8 = null,
+
+    pub fn initPending(alloc: std.mem.Allocator, database_name: []const u8, namespace_name: []const u8, table_name: []const u8, table_id: u64, version: u32) !DdlReceipt {
+        const database = try alloc.dupe(u8, database_name);
+        errdefer alloc.free(database);
+        const namespace = try alloc.dupe(u8, namespace_name);
+        errdefer alloc.free(namespace);
+        const table = try alloc.dupe(u8, table_name);
+        errdefer alloc.free(table);
+        return .{ .database = database, .namespace = namespace, .table = table, .table_id = try std.fmt.allocPrint(alloc, "{d}", .{table_id}), .schema_version = version, .state = .pending };
+    }
+
+    pub fn jsonStringify(self: DdlReceipt, writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(DdlReceipt).@"struct".field_names) |field| {
+            const value = @field(self, field);
+            const omit = if (@typeInfo(@TypeOf(value)) == .optional)
+                value == null and (!writer.options.emit_null_optional_fields or comptime std.mem.eql(u8, field, "enrolled_file_id"))
+            else
+                false;
+            if (!omit) {
+                try writer.objectField(field);
+                try writer.write(value);
+            }
+        }
+        try writer.endObject();
+    }
 };
 
 /// Native catalog operations have no physical table/schema receipt. Identity

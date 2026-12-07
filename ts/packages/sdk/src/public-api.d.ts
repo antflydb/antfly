@@ -8347,6 +8347,8 @@ export interface components {
             fk_generation_publication_id?: string;
             index_publication_token?: components["schemas"]["IndexPublicationToken"];
             schema_validation_token?: components["schemas"]["SchemaValidationToken"];
+            /** @description Authenticated physical Lite file ID recorded when a managed table becomes ready. Stable snapshots and wrapping-key rotation preserve this ID. */
+            enrolled_file_id?: string;
         };
         /** @description Opaque immutable validation-only schema job identity. Retain it across timeouts or lost replies and observe its exact status without replaying DDL. It grants no authorization. */
         SchemaValidationToken: string;

@@ -533,8 +533,13 @@ Use the SQL catalog’s immutable role IDs for the three relational grants. The 
 
 On a fresh named CREATE the storage owner reopens both key envelopes and
 returns the authenticated 128-bit Lite file ID. The catalog records this ID
-with the verified policy before acknowledging creation. A later open checks
-it before unwrapping the file key. A separately initialized file with the same
+with the verified policy before acknowledging creation. The SQL CREATE result
+also returns the 32-character lowercase hexadecimal ID in
+`ddl_receipt.enrolled_file_id` alongside the database, namespace, table and
+catalog table ID. If a backend acknowledges CREATE without the required
+receipt, SQL returns `40003`. Reopen the catalog and inspect the table’s policy
+before deciding whether creation must be retried. A later open checks the ID
+before unwrapping the file key. A separately initialized file with the same
 table, policy, issuer and wrapping keys has a different ID and is refused.
 A stable copy or wrapping-key rotation retains the original ID. Older
 catalogs and archives continue to open under their recorded policy. Restoring

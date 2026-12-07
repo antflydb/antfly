@@ -26954,6 +26954,11 @@ components:
           $ref: '#/components/schemas/IndexPublicationToken'
         schema_validation_token:
           $ref: '#/components/schemas/SchemaValidationToken'
+        enrolled_file_id:
+          type: string
+          pattern: ^[0-9a-f]{32}$
+          description: Authenticated physical Lite file ID recorded when a managed table becomes ready.
+            Stable snapshots and wrapping-key rotation preserve this ID.
     SchemaValidationToken:
       type: string
       minLength: 182
