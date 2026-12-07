@@ -274,3 +274,25 @@ python3 bench/consensus/hosted_agent_recovery.py zig-out/bin/antfly-metadata --p
 ```
 
 The rolling test starts three previous-build processes and upgrades them one at a time on their original disks. It temporarily stops the third voter so that the previous writer must commit with the candidate follower, then the candidate writer must commit with the previous follower. After the last upgrade, the candidate cancels a job and the controller kills all three processes. The previous executable reopens the two non-writers, transfers ownership and accepts another job. The test checks every acknowledged job and the exact terminal cancellation on the cold majority. The returning candidate reads those rows and refuses both mutations under its stale nomination.
+
+### Native synced append
+
+Four ReleaseSafe pairs at each concurrency interleaved the previous executable from the Raft comparison with the native synced-append candidate. The workload and host were the same. Each row reports medians across four trials. [Per-cluster results and binary digests](results/hosted-agents-synced-append-macos-arm64.jsonl)
+
+| Clients | QuePaxa build | Jobs/s | Create p99 | Read p99 | Cancel p99 | First cold create |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | Previous | 24.8 | 32.3 ms | 1.0 ms | 31.3 ms | 1,134 ms |
+| 1 | Synced append | 81.3 | 14.8 ms | 0.9 ms | 12.6 ms | 1,110 ms |
+| 4 | Previous | 25.6 | 194.0 ms | 129.9 ms | 181.2 ms | 1,140 ms |
+| 4 | Synced append | 87.1 | 52.2 ms | 40.9 ms | 55.9 ms | 1,110 ms |
+
+The candidate improved throughput by 3.20–3.82× across the eight matched pairs. All 16 clusters recovered all acknowledged rows and cancellations, for 2,128 rows verified. The mixed-version rolling exercise passed with the same two executables. The older cold majority recovered all seven acknowledged jobs, including the exact cancellation written by the newer build.
+
+A fresh Raft comparison used the synced-append executable for both engines. The same 16-cluster workload verified another 2,128 rows on cold majorities. Raft sustained higher median throughput at both concurrency levels. The QuePaxa trials used a preassigned successor, and their first cold job admission took about 1.1 s. [Matched Raft and candidate measurements](results/hosted-agents-synced-append-vs-raft-macos-arm64.jsonl)
+
+| Clients | Agent backend | Jobs/s | Create p99 | Read p99 | Cancel p99 | First cold create |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | Raft | 84.1 | 16.2 ms | 2.0 ms | 15.0 ms | 4,137 ms |
+| 1 | QuePaxa | 77.5 | 15.4 ms | 1.1 ms | 13.9 ms | 1,107 ms |
+| 4 | Raft | 94.0 | 53.2 ms | 59.2 ms | 43.1 ms | 4,126 ms |
+| 4 | QuePaxa | 83.2 | 57.6 ms | 51.7 ms | 55.7 ms | 1,114 ms |
