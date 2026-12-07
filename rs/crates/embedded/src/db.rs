@@ -214,7 +214,7 @@ impl Database {
 
     // -- Open / create ---------------------------------------------------
 
-    /// Opens an existing Antfly Lite database using explicit options.
+    /// Opens a Lite file or directory database using explicit options.
     pub fn open(path: impl AsRef<Path>, options: &OpenOptions) -> Result<Database> {
         Self::open_with(path.as_ref(), options, false)
     }
@@ -329,7 +329,26 @@ impl Database {
         }
 
         let mut handle: *mut antfly_db = std::ptr::null_mut();
-        let code = if let Some(keyring) = &options.file_keyring {
+        let code = if let Some(directory) = &options.directory_keyring {
+            if create
+                || options.storage != crate::Storage::Directory
+                || options.file_keyring.is_some()
+            {
+                return Err(Error::InvalidArgument);
+            }
+            let ring = path_to_cstring(&directory.path)?;
+            let owner = std::ffi::CString::new(directory.owner.as_bytes())
+                .map_err(|_| Error::InvalidArgument)?;
+            unsafe {
+                sys::antfly_db_open_with_keyring(
+                    c_path.as_ptr(),
+                    owner.as_ptr(),
+                    ring.as_ptr(),
+                    &c_opts,
+                    &mut handle,
+                )
+            }
+        } else if let Some(keyring) = &options.file_keyring {
             let ring = path_to_cstring(keyring)?;
             let open = if create {
                 sys::antfly_lite_create_with_keyring

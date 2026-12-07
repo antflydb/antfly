@@ -1,0 +1,149 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Enrollment runs under the directory writer lease. Only the authenticated
+//! envelope and derived scope survive open. Steady-state reads and writes
+//! never need the provider.
+const std = @import("std");
+const envelope = @import("../../common/directory_key.zig");
+const record = @import("../../common/secret_record.zig");
+const Protection = @import("wal_cipher.zig").Protection;
+const Storage = @import("storage_io.zig").Storage;
+const Allocator = std.mem.Allocator;
+
+fn isPrivateTemp(name: []const u8) bool {
+    const prefix = envelope.basename ++ ".tmp-";
+    if (!std.mem.startsWith(u8, name, prefix) or name.len == prefix.len) return false;
+    for (name[prefix.len..]) |c| if (!std.ascii.isDigit(c)) return false;
+    return true;
+}
+
+fn requireFreshRoot(storage: Storage, a: Allocator, root: []const u8) !void {
+    const files = try storage.listFileNamesAlloc(a, root);
+    defer Storage.freeFileNames(a, files);
+    for (files) |name| {
+        if (!std.mem.eql(u8, name, "writer.lock") and !std.mem.eql(u8, name, "wal.lock") and !isPrivateTemp(name))
+            return error.LsmDirectoryKeyMissing;
+    }
+    const dirs = try storage.listDirectoryNamesAlloc(a, root);
+    defer Storage.freeFileNames(a, dirs);
+    if (dirs.len != 0) return error.LsmDirectoryKeyMissing;
+}
+
+fn publish(storage: Storage, a: Allocator, path: []const u8, bytes: []const u8) !void {
+    var writer = try storage.beginAtomicWrite(a, path);
+    writer.appendSlice(bytes) catch |err| {
+        writer.abort();
+        return err;
+    };
+    try writer.finish();
+}
+
+fn verified(alloc: Allocator, managed: envelope.Managed, encoded: []const u8, expected: *const Protection) !void {
+    var check = try envelope.open(alloc, managed, encoded);
+    defer check.deinit();
+    var scope = Protection.initForDirectory(managed.io, &check.key, check.store_id);
+    defer scope.deinit();
+    scope.managed = true;
+    if (!std.crypto.timing_safe.eql([64]u8, scope.runMarker(), expected.runMarker())) return error.AuthenticationFailed;
+}
+
+pub fn mount(backend: anytype) !void {
+    const a = backend.allocator;
+    const storage = backend.storage.?;
+    const root = backend.root_dir.?;
+    const path = try std.fs.path.join(a, &.{ root, envelope.basename });
+    defer a.free(path);
+    const managed = backend.options.directory_key orelse {
+        if (backend.options.wal_protection) |direct| if (direct.managed) return error.LsmDirectoryKeyRequired;
+        if (storage.fileSize(path)) |_| return error.LsmDirectoryKeyRequired else |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        }
+    };
+    if (backend.options.wal_protection != null) return error.LsmProtectionModeMismatch;
+    if (!storage.vtable.direct_immutable_mapping or storage.vtable.map_fresh_immutable_artifact == null)
+        return error.MappedArtifactUnsupported;
+
+    const existing: ?[]u8 = storage.readFileAlloc(a, path, envelope.max_envelope_bytes + 1) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    errdefer if (existing) |bytes| a.free(bytes);
+    var material = if (existing) |encoded| try envelope.open(a, managed, encoded) else blk: {
+        if (backend.options.backend.read_only or !backend.options.backend.create_if_missing) return error.LsmDirectoryKeyMissing;
+        std.debug.assert(backend.root_writer_registered);
+        try requireFreshRoot(storage, a, root);
+        break :blk try envelope.Material.create(managed.io);
+    };
+    defer material.deinit();
+
+    const scope = try a.create(Protection);
+    errdefer a.destroy(scope);
+    scope.* = .initForDirectory(managed.io, &material.key, material.store_id);
+    scope.managed = true;
+    errdefer scope.deinit();
+
+    const encoded = existing orelse blk: {
+        const bytes = try material.wrap(a, managed.io, managed);
+        errdefer a.free(bytes);
+        try verified(a, managed, bytes, scope);
+        try publish(storage, a, path, bytes);
+        break :blk bytes;
+    };
+    backend.owned_directory_protection = scope;
+    backend.options.wal_protection = scope;
+    backend.directory_key_envelope = encoded;
+    backend.current_directory_key = managed;
+}
+
+/// Called with the directory writer lease. A stopped store authenticates the
+/// current envelope against the on-disk marker with one provider unwrap.
+pub fn replaceEnvelope(a: Allocator, storage: Storage, root: []const u8, managed: envelope.Managed, next: envelope.Managed, mounted: ?[]const u8, marker: [64]u8) ![]u8 {
+    const path = try std.fs.path.join(a, &.{ root, envelope.basename });
+    defer a.free(path);
+    const disk = try storage.readFileAlloc(a, path, envelope.max_envelope_bytes + 1);
+    defer a.free(disk);
+    if (mounted) |old| if (!std.mem.eql(u8, old, disk)) return error.LsmDirectoryKeyChanged;
+    var material = try envelope.open(a, managed, disk);
+    defer material.deinit();
+    var scope = Protection.initForDirectory(managed.io, &material.key, material.store_id);
+    defer scope.deinit();
+    scope.managed = true;
+    if (!std.crypto.timing_safe.eql([64]u8, marker, scope.runMarker())) return error.AuthenticationFailed;
+    const encoded = try material.wrap(a, managed.io, next);
+    errdefer a.free(encoded);
+    try verified(a, next, encoded, &scope);
+    try publish(storage, a, path, encoded);
+    return encoded;
+}
+
+pub fn rewrap(backend: anytype, provider: ?record.KeyProvider) !void {
+    const a = backend.allocator;
+    const managed = backend.current_directory_key.?;
+    const old = backend.directory_key_envelope.?;
+    var next = managed;
+    if (provider) |new| next.provider = new;
+    const encoded = try replaceEnvelope(a, backend.storage.?, backend.root_dir.?, managed, next, old, backend.owned_directory_protection.?.runMarker());
+    // Checkpoint capture needs the lock only while the published envelope
+    // pointer changes. Provider I/O and durable writes run off the hot lock.
+    const runtime = @import("runtime.zig");
+    const Backend = @TypeOf(backend.*);
+    const locked = runtime.lockBackend(Backend, backend);
+    defer runtime.unlockBackend(Backend, backend, locked);
+    a.free(old);
+    backend.directory_key_envelope = encoded;
+    backend.current_directory_key = next;
+}

@@ -42,6 +42,9 @@ const cache_mod = @import("lsm_backend/cache.zig");
 const wal_mod = @import("lsm_backend/wal.zig");
 const run_reads = @import("lsm_backend/run_reads.zig");
 pub const WalProtection = wal_mod.Protection;
+const directory_key = @import("../common/directory_key.zig");
+pub const DirectoryKey = directory_key.Managed;
+const managed_directory = @import("lsm_backend/managed_directory.zig");
 const wal_trace = @import("write_amplification_trace.zig");
 const internal_keys = @import("internal_keys.zig");
 const resource_manager_mod = @import("resource_manager.zig");
@@ -489,6 +492,9 @@ pub const Options = struct {
     /// Borrowed for this backend's lifetime. Each directory store requires
     /// its own stable WAL scope, including when multiple stores share a DEK.
     wal_protection: ?*const wal_mod.Protection = null,
+    /// Provider, entropy source and trusted owner name borrowed for this mount.
+    /// The backend resolves the wrapped directory DEK once when it opens.
+    directory_key: ?DirectoryKey = null,
     wal_sync_on_commit: bool = false,
     wal_segment_bytes: u64 = 64 * 1024 * 1024,
     wal_soft_limit_segments: u64 = 0,
@@ -1635,6 +1641,11 @@ pub const Backend = struct {
 
     allocator: Allocator,
     protected_run_reads: ?*run_reads.View = null,
+    owned_directory_protection: ?*WalProtection = null,
+    directory_key_envelope: ?[]u8 = null,
+    current_directory_key: ?DirectoryKey = null,
+    directory_key_rotation_mu: std.atomic.Mutex = .unlocked,
+    read_only_standalone: bool = false,
     /// Opt-in gate shared by every graph-store view of this backend. Durable
     /// roots already enforce a single open writer across processes/handles.
     serialized_write_mutex: std.atomic.Mutex = .unlocked,
@@ -1989,6 +2000,38 @@ pub const Backend = struct {
         return try recovery_mod.open(Backend, allocator, root_dir, normalized_options.backend, normalized_options);
     }
 
+    /// Rotate one live directory's wrapping key while the writer is stopped.
+    /// Acquire the ordinary writer lease and authenticate the live mode marker.
+    /// Opening the WAL or manifest here would make rotation cost grow with the database.
+    pub fn rewrapClosedDirectoryKey(allocator: Allocator, root: []const u8, current: DirectoryKey, replacement: @import("../common/secret_record.zig").KeyProvider) !void {
+        var native = try NativeStorage.init(allocator, .threaded);
+        defer native.deinit();
+        const storage = native.storage();
+        const marker_path = try std.fs.path.join(allocator, &.{ root, "wal.protection" });
+        defer allocator.free(marker_path);
+        // A sealed backup has an inventory digest. Refuse it before even
+        // creating a lock file in the immutable capture.
+        if (try storage.fileSize(marker_path) != 64) return error.LsmProtectionModeMismatch;
+        var lease = Backend.init(allocator, .{
+            .storage = storage,
+            .backend = .{ .create_if_missing = false },
+            .directory_key = current,
+        });
+        lease.root_dir = try allocator.dupe(u8, root);
+        defer allocator.free(lease.root_dir.?);
+        try lease.acquireRootLockState(false);
+        defer lease.releaseRootLockState();
+        try lease.acquireRootWriterLock();
+        defer lease.releaseRootWriterLock();
+        if (try storage.fileSize(marker_path) != 64) return error.LsmProtectionModeMismatch;
+        var marker: [64]u8 = undefined;
+        try storage.readFileRangeInto(allocator, marker_path, 0, &marker);
+        var next = current;
+        next.provider = replacement;
+        const encoded = try managed_directory.replaceEnvelope(allocator, storage, root, current, next, null, marker);
+        allocator.free(encoded);
+    }
+
     pub fn openInto(self: *Backend, allocator: Allocator, root_dir: []const u8, options: Options) !void {
         const normalized_options = normalizeOptionsForDurability(options);
         try recovery_mod.openInto(Backend, self, allocator, root_dir, normalized_options.backend, normalized_options);
@@ -2025,7 +2068,7 @@ pub const Backend = struct {
         if (self.root_dir == null or self.root_lock_state != null) return;
 
         const root_dir = self.root_dir.?;
-        if (create_if_missing) try self.storage.?.createDirPath(root_dir);
+        if (create_if_missing and (!self.options.backend.read_only or self.options.directory_key == null)) try self.storage.?.createDirPath(root_dir);
         const identity = try self.storage.?.rootIdentityAlloc(self.allocator, root_dir);
         defer self.allocator.free(identity);
         self.root_lock_state = try retainRootLockState(identity);
@@ -2082,7 +2125,8 @@ pub const Backend = struct {
     }
 
     pub fn admitWalProtection(self: *Backend) !void {
-        if (self.options.wal_protection != null and !self.options.wal_enabled) return error.LsmWalDisabled;
+        if ((self.options.wal_protection != null or self.options.directory_key != null) and !self.options.wal_enabled) return error.LsmWalDisabled;
+        try managed_directory.mount(self);
         if (self.options.wal_protection) |scope| if (scope.runs) |*runs| {
             const physical = self.storage.?;
             if (!physical.vtable.direct_immutable_mapping or physical.vtable.map_fresh_immutable_artifact == null)
@@ -2098,12 +2142,51 @@ pub const Backend = struct {
             self.root_generation = std.mem.readInt(u64, digest[0..8], .little);
         };
         const mode: wal_mod.OpenMode = if (self.options.backend.read_only) .read else if (self.options.backend.create_if_missing) .create else .write_existing;
-        _ = try wal_mod.admitForOpen(self.storage.?, self.allocator, self.root_dir.?, self.options.wal_protection, mode);
+        const admitted = try wal_mod.admitForOpen(self.storage.?, self.allocator, self.root_dir.?, self.options.wal_protection, mode);
+        self.read_only_standalone = mode == .read and admitted == .standalone;
+    }
+
+    /// Verify a replacement envelope with its recipient before atomically
+    /// publishing it. The mount and existing checkpoints retain their DEK.
+    /// On an ambiguous publication error reopen with the old and new KEKs available.
+    pub fn rewrapDirectoryKey(self: *Backend, new_provider: ?@import("../common/secret_record.zig").KeyProvider) !void {
+        if (self.options.backend.read_only) return error.ReadOnly;
+        if (self.owned_directory_protection == null) return error.LsmDirectoryKeyRequired;
+        {
+            const locked = runtime_mod.lockBackend(Backend, self);
+            defer runtime_mod.unlockBackend(Backend, self, locked);
+            if (self.closing.load(.acquire)) return error.BackendClosing;
+            self.retainReaderKind(.other);
+        }
+        defer {
+            const locked = runtime_mod.lockBackend(Backend, self);
+            self.releaseReaderKind(.other);
+            runtime_mod.unlockBackend(Backend, self, locked);
+        }
+        if (!self.directory_key_rotation_mu.tryLock()) return error.LsmDirectoryKeyRotationInProgress;
+        defer self.directory_key_rotation_mu.unlock();
+        try managed_directory.rewrap(self, new_provider);
+    }
+
+    /// Borrowed config for a separate read mount. Keep every provider alive
+    /// until all snapshots using its envelopes have released their readers.
+    pub fn directoryKeyForRead(self: *Backend) ?DirectoryKey {
+        const locked = runtime_mod.lockBackend(Backend, self);
+        defer runtime_mod.unlockBackend(Backend, self, locked);
+        return self.current_directory_key;
+    }
+
+    pub fn releaseDirectoryKey(self: *Backend) void {
+        if (self.directory_key_envelope) |bytes| self.allocator.free(bytes);
+        if (self.owned_directory_protection) |scope| {
+            scope.deinit();
+            self.allocator.destroy(scope);
+        }
     }
 
     pub fn prepareWalOperationLockFile(self: *Backend) !void {
         if (comptime builtin.os.tag != .freestanding) {
-            if (!self.options.wal_enabled or self.root_dir == null or !self.storage.?.supportsNativePathLocks()) return;
+            if (self.read_only_standalone or !self.options.wal_enabled or self.root_dir == null or !self.storage.?.supportsNativePathLocks()) return;
             if (self.wal_operation_lock_file != null) return;
 
             const lock_path = try walOperationLockPathAlloc(self.allocator, self.root_dir.?);
@@ -2111,10 +2194,14 @@ pub const Backend = struct {
             self.wal_operation_lock_file = storage_io.openNativePathLockFileWithPool(
                 self.allocator,
                 lock_path,
-                .{ .create_if_missing = true },
+                .{ .create_if_missing = !self.options.backend.read_only or self.options.directory_key == null },
                 self.options.native_storage_pool,
             ) catch |err| switch (err) {
-                error.FileNotFound => if (self.options.backend.read_only) return else return err,
+                error.FileNotFound => {
+                    if (self.options.backend.read_only and self.options.directory_key != null) return error.LsmWalLockMissing;
+                    if (self.options.backend.read_only) return;
+                    return err;
+                },
                 else => return err,
             };
         }
@@ -2299,6 +2386,7 @@ pub const Backend = struct {
         run_ids: []u64,
         run_paths: [][]u8,
         run_sizes: []u64,
+        directory_key_envelope: ?[]u8,
 
         pub fn artifactVersion(self: *const NativeCheckpoint) u32 {
             return @import("lsm_backend/wal_checkpoint.zig").version(self.manifest_bytes);
@@ -2308,6 +2396,7 @@ pub const Backend = struct {
         /// The caller owns this pin exclusively until it is handed to a
         /// transport. No run bytes or live source files are changed.
         pub fn rebindRestoredWal(self: *NativeCheckpoint, source: *const WalProtection, destination: *const WalProtection) !void {
+            if (self.directory_key_envelope != null) return error.LsmRunRekeyRequired;
             const checkpoint = @import("lsm_backend/wal_checkpoint.zig");
             const plain = try checkpoint.open(self.allocator, source, self.manifest_bytes);
             defer self.allocator.free(plain);
@@ -2321,14 +2410,35 @@ pub const Backend = struct {
             self.manifest_bytes = replacement;
         }
 
+        pub fn controlFileCount(self: *const NativeCheckpoint) usize {
+            return 1 + @as(usize, @intFromBool(self.directory_key_envelope != null));
+        }
+
+        pub const ControlFile = struct { name: []const u8, bytes: []const u8 };
+
+        pub fn controlFile(self: *const NativeCheckpoint, index: usize) ControlFile {
+            std.debug.assert(index < self.controlFileCount());
+            if (index == 0) return .{ .name = "manifest.bin", .bytes = self.manifest_bytes };
+            return .{ .name = @import("../common/directory_key.zig").basename, .bytes = self.directory_key_envelope.? };
+        }
+
+        fn writeControlFiles(self: *const NativeCheckpoint, io: std.Io, root: []const u8, sink: ?native_artifact_sink.Sink) !u64 {
+            var total: u64 = 0;
+            for (0..self.controlFileCount()) |index| {
+                const control = self.controlFile(index);
+                const path = try std.fs.path.join(self.allocator, &.{ root, control.name });
+                defer self.allocator.free(path);
+                total += try writeCheckpointBytes(io, path, control.bytes, sink);
+            }
+            return total;
+        }
+
         /// Persist the retained generation using immutable file links. Unlike
         /// process-local run refs, this tree survives owner restart and GC.
         pub fn seal(self: *const NativeCheckpoint, io: std.Io, destination_root: []const u8, cancellation: CancellationToken) !u64 {
             if (!self.storage.supportsHostPathGenerationPublication()) return error.NativeBackupStorageBackendUnsupported;
             try fs_paths.createDirPathPortable(io, destination_root);
-            const manifest = try std.fmt.allocPrint(self.allocator, "{s}/manifest.bin", .{destination_root});
-            defer self.allocator.free(manifest);
-            var total = try writeCheckpointBytes(io, manifest, self.manifest_bytes, null);
+            var total = try self.writeControlFiles(io, destination_root, null);
             const runs = try std.fmt.allocPrint(self.allocator, "{s}/runs", .{destination_root});
             defer self.allocator.free(runs);
             try fs_paths.createDirPathPortable(io, runs);
@@ -2355,6 +2465,7 @@ pub const Backend = struct {
             }
             self.allocator.free(self.run_paths);
             self.allocator.free(self.run_ids);
+            if (self.directory_key_envelope) |envelope| self.allocator.free(envelope);
             self.allocator.free(self.run_sizes);
             self.allocator.free(self.manifest_bytes);
             self.* = undefined;
@@ -2378,9 +2489,7 @@ pub const Backend = struct {
         ) !u64 {
             try cancellation.check();
             try fs_paths.createDirPathPortable(io, destination_root);
-            const manifest_path = try std.fmt.allocPrint(self.allocator, "{s}/manifest.bin", .{destination_root});
-            defer self.allocator.free(manifest_path);
-            var total = try writeCheckpointBytes(io, manifest_path, self.manifest_bytes, sink);
+            var total = try self.writeControlFiles(io, destination_root, sink);
             for (self.run_paths, self.run_ids) |source, run_id| {
                 try cancellation.check();
                 const destination = try std.fmt.allocPrint(self.allocator, "{s}/runs/{d}.tbl", .{ destination_root, run_id });
@@ -2468,6 +2577,7 @@ pub const Backend = struct {
             .allocator = self.allocator,
             .storage = storage,
             .manifest_bytes = manifest_bytes,
+            .directory_key_envelope = if (self.directory_key_envelope) |envelope| try self.allocator.dupe(u8, envelope) else null,
             .run_ids = run_ids,
             .run_paths = run_paths,
             .run_sizes = run_sizes,
@@ -4714,12 +4824,24 @@ pub const Backend = struct {
         }
     }
 
+    pub fn validateSplitKeyOptions(self: *const Backend, direct: ?*const WalProtection, managed: ?DirectoryKey) !void {
+        if (managed) |child| {
+            if (direct != null) return error.LsmProtectionModeMismatch;
+            if (self.options.directory_key) |parent| {
+                if (std.mem.eql(u8, parent.owner, child.owner)) return error.LsmSplitRequiresDistinctStore;
+            }
+        } else {
+            if (self.options.directory_key != null) return error.LsmDirectoryKeyRequired;
+            try self.validateSplitProtection(direct);
+        }
+    }
+
     pub fn prepareSplitRightToDir(self: *Backend, split_key: []const u8, dest_dir: []const u8, options: Options) !bool {
         if (self.root_dir == null) return false;
         if (self.options.backend.read_only) return error.ReadOnly;
 
         if (options.backend.read_only) return error.ReadOnly;
-        try self.validateSplitProtection(options.wal_protection);
+        try self.validateSplitKeyOptions(options.wal_protection, options.directory_key);
         const locked = runtime_mod.lockBackend(Backend, self);
         defer runtime_mod.unlockBackend(Backend, self, locked);
 
@@ -4732,6 +4854,7 @@ pub const Backend = struct {
         // disk. Release this private handle without another publication until
         // recovery has established which generation won.
         defer if (dest.manifest_recovery_required) dest.abandonAfterCrash() else dest.close();
+        try self.validateSplitProtection(dest.options.wal_protection);
         const dest_locked = runtime_mod.lockBackend(Backend, &dest);
         defer runtime_mod.unlockBackend(Backend, &dest, dest_locked);
 
@@ -9489,6 +9612,7 @@ pub const BackendHandle = struct {
     }
 
     pub fn initWithConfig(allocator: Allocator, options: Options, config: BackendHandleConfig) !BackendHandle {
+        if (options.directory_key != null) return error.LsmDirectoryStorageRequired;
         const backend = try allocator.create(Backend);
         errdefer allocator.destroy(backend);
 
@@ -11782,6 +11906,141 @@ fn implementationTests() type {
             var read = try cold.beginRead();
             defer read.abort();
             try std.testing.expectEqualStrings(marker, try read.get(.{}, "protected-doc"));
+        }
+
+        test "managed directory key enrollment reopens after crash and rotates only the envelope" {
+            const a = std.testing.allocator;
+            const io = std.testing.io;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const Keyring = @import("../common/secret_keyring.zig").Keyring;
+            try tmp.dir.writeFile(io, .{ .sub_path = "a.json", .data =
+                \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+            });
+            try tmp.dir.writeFile(io, .{ .sub_path = "b.json", .data =
+                \\{"active":"b","keys":[{"id":"b","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+            });
+            const pa = try tmp.dir.realPathFileAlloc(io, "a.json", a);
+            defer a.free(pa);
+            const pb = try tmp.dir.realPathFileAlloc(io, "b.json", a);
+            defer a.free(pb);
+            var old = Keyring{ .alloc = a, .io = io, .path = pa };
+            var new = Keyring{ .alloc = a, .io = io, .path = pb };
+            try tmp.dir.createDirPath(io, "primary");
+            const root = try tmp.dir.realPathFileAlloc(io, "primary", a);
+            defer a.free(root);
+            const opts: Options = .{ .directory_key = .{ .io = io, .provider = old.provider(), .owner = "table-784" } };
+            var id: [16]u8 = undefined;
+            var before: []u8 = undefined;
+            {
+                var db = try Backend.open(a, root, opts);
+                defer db.abandonAfterCrash();
+                id = db.options.wal_protection.?.scope_id;
+                before = try a.dupe(u8, db.directory_key_envelope.?);
+                errdefer a.free(before);
+                try db.ingestSortedTableEntries(&.{.{ .key = "first", .value = "row in an encrypted run" }});
+                var txn = try db.beginWrite();
+                defer txn.abort();
+                try txn.put(.{}, "second", "row in an encrypted journal");
+                try txn.commit();
+            }
+            defer a.free(before);
+            try std.testing.expectError(error.LsmDirectoryKeyRequired, Backend.open(a, root, .{}));
+            var wrong = opts;
+            wrong.directory_key.?.owner = "table-other";
+            try std.testing.expectError(error.CorruptInput, Backend.open(a, root, wrong));
+            {
+                var db = try Backend.open(a, root, opts);
+                defer db.abandonAfterCrash();
+                const run = db.runs.at(0).path.?;
+                const raw = try db.storage.?.readFileAlloc(a, run, 1024 * 1024);
+                defer a.free(raw);
+                try std.testing.expect(std.mem.indexOf(u8, raw, "row in an encrypted run") == null);
+                try std.testing.expectError(error.LsmRootWriterAlreadyOpen, Backend.rewrapClosedDirectoryKey(a, root, opts.directory_key.?, new.provider()));
+                try db.rewrapDirectoryKey(new.provider());
+                try std.testing.expectEqualSlices(u8, &id, &db.options.wal_protection.?.scope_id);
+                try std.testing.expect(!std.mem.eql(u8, before, db.directory_key_envelope.?));
+                const after = try db.storage.?.readFileAlloc(a, run, 1024 * 1024);
+                defer a.free(after);
+                try std.testing.expectEqualSlices(u8, raw, after);
+            }
+            try std.testing.expectError(error.Unavailable, Backend.open(a, root, opts));
+            var ro = opts;
+            ro.directory_key.?.provider = new.provider();
+            ro.backend = .{ .create_if_missing = false, .read_only = true };
+            {
+                var db = try Backend.open(a, root, ro);
+                defer db.close();
+                try std.testing.expectError(error.ReadOnly, db.rewrapDirectoryKey(null));
+                try std.testing.expectEqualSlices(u8, &id, &db.options.wal_protection.?.scope_id);
+                var txn = try db.beginRead();
+                defer txn.abort();
+                try std.testing.expectEqualStrings("row in an encrypted run", try txn.get(.{}, "first"));
+                try std.testing.expectEqualStrings("row in an encrypted journal", try txn.get(.{}, "second"));
+            }
+            const current = try tmp.dir.readFileAlloc(io, "primary/wal/index", a, .limited(1024));
+            defer a.free(current);
+            try Backend.rewrapClosedDirectoryKey(a, root, ro.directory_key.?, old.provider());
+            const after = try tmp.dir.readFileAlloc(io, "primary/wal/index", a, .limited(1024));
+            defer a.free(after);
+            try std.testing.expectEqualSlices(u8, current, after);
+            try std.testing.expectError(error.Unavailable, Backend.open(a, root, ro));
+            {
+                var db = try Backend.open(a, root, opts);
+                defer db.close();
+                var txn = try db.beginRead();
+                defer txn.abort();
+                try std.testing.expectEqualStrings("row in an encrypted journal", try txn.get(.{}, "second"));
+            }
+            try tmp.dir.deleteFile(io, "primary/directory.key");
+            try std.testing.expectError(error.LsmDirectoryKeyMissing, Backend.open(a, root, opts));
+            try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "primary/directory.key", .{}));
+        }
+
+        test "managed directory key fences partial enrollment plaintext and read only roots" {
+            const a = std.testing.allocator;
+            const io = std.testing.io;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data =
+                \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+            });
+            const path = try tmp.dir.realPathFileAlloc(io, "ring", a);
+            defer a.free(path);
+            var ring = @import("../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = path };
+            try tmp.dir.createDirPath(io, "target");
+            const root = try tmp.dir.realPathFileAlloc(io, "target", a);
+            defer a.free(root);
+            const opts: Options = .{ .directory_key = .{ .io = io, .provider = ring.provider(), .owner = "opaque-owner" } };
+            var ro_opts = opts;
+            ro_opts.backend = .{ .read_only = true, .create_if_missing = false };
+            try std.testing.expectError(error.LsmDirectoryKeyMissing, Backend.open(a, root, ro_opts));
+            try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "target/wal.lock", .{}));
+            try tmp.dir.writeFile(io, .{ .sub_path = "target/manifest.bin", .data = "old" });
+            try std.testing.expectError(error.LsmDirectoryKeyMissing, Backend.open(a, root, opts));
+            try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "target/directory.key", .{}));
+            try tmp.dir.deleteFile(io, "target/manifest.bin");
+            var material = try directory_key.Material.create(io);
+            defer material.deinit();
+            const encoded = try material.wrap(a, io, opts.directory_key.?);
+            defer a.free(encoded);
+            try tmp.dir.writeFile(io, .{ .sub_path = "target/directory.key", .data = encoded });
+            try std.testing.expectError(error.LsmDirectoryKeyRequired, Backend.open(a, root, .{}));
+            try std.testing.expectError(error.LsmWalProtectionMissing, Backend.open(a, root, ro_opts));
+            var mixed = opts;
+            var direct = WalProtection.initForDirectory(io, &material.key, material.store_id);
+            defer direct.deinit();
+            mixed.wal_protection = &direct;
+            try std.testing.expectError(error.LsmProtectionModeMismatch, Backend.open(a, root, mixed));
+            {
+                var db = try Backend.open(a, root, opts);
+                defer db.close();
+                try std.testing.expectEqualSlices(u8, &material.store_id, &db.options.wal_protection.?.scope_id);
+                try std.testing.expectError(error.LsmSplitRequiresDistinctStore, db.validateSplitKeyOptions(null, opts.directory_key));
+                try std.testing.expectError(error.LsmDirectoryKeyRequired, db.validateSplitKeyOptions(&direct, null));
+            }
+            try tmp.dir.deleteFile(io, "target/directory.key");
+            try std.testing.expectError(error.AuthenticationFailed, Backend.open(a, root, .{ .wal_protection = &direct }));
         }
 
         test "protected live manifest recovers an interrupted encrypted edit before the next append" {

@@ -262,3 +262,42 @@ def test_kms_file_and_archive_recovery(require_native, tmp_path, kms, monkeypatc
         assert db.check()["valid"]
         for i in range(24):
             assert db.lookup(str(i)) == {"value": marker}
+
+
+def test_kms_directory_primaries_bind_owners_and_recover_into_fresh_keys(require_native, tmp_path, kms):
+    ring, calls, denied, _, bindings, _ = kms
+    writer = ring("directory", WRITER)
+    archive_key = ring("archive", BACKUP)
+    recovery = ring("restored", RECOVERY)
+    source, destination, archive = (tmp_path / name for name in ("source", "destination", "backup.afe"))
+    stage = tmp_path / "stage"
+    stage.mkdir(mode=0o700)
+    options = dict(storage=af.Storage.DIRECTORY, directory_owner="source-id", directory_keyring=writer)
+    with af.open(source, **options) as db:
+        db.create_table("patients", {})
+        with db.open_table("patients") as table:
+            mounted = len(calls)
+            denied.add(WRITER)
+            for value in range(8):
+                table.batch_json({"inserts": {str(value): {"ordinal": value}}})
+                assert table.lookup(str(value))["ordinal"] == value
+            assert len(calls) == mounted
+            db.backup_to_file(archive, keyring=archive_key)
+    root_context = json.dumps(
+        ["antfly-wrapping-key-v1", "antfly/directory-primary-key/v1", "source-id", 1, WRITER],
+        separators=(",", ":"),
+    ).encode()
+    assert hashlib.sha256(root_context).hexdigest() in bindings[WRITER]
+    assert len(bindings[WRITER]) == 2
+    with pytest.raises(af.errors.AntflyError):
+        af.open(source, **options)
+    opts = dict(storage=af.Storage.DIRECTORY, directory_owner="destination-id", directory_keyring=recovery)
+    with af.open(destination, **opts) as restored:
+        restored.import_encrypted_file(archive, keyring=archive_key, staging_dir=stage)
+    reopened = len(calls)
+    with af.open(destination, **opts) as restored, restored.open_table("patients") as table:
+        for value in range(8):
+            assert table.lookup(str(value))["ordinal"] == value
+    assert calls[reopened:] == [("TrentService.Decrypt", RECOVERY)] * 2
+    assert len(bindings[RECOVERY]) == 2
+    assert list(stage.iterdir()) == []

@@ -196,6 +196,9 @@ export interface NativeLibrary {
   liteOpenWithKeyring?: KoffiFunc<
     (path: string, fileKeyring: string, options: object, outHandle: unknown[]) => number
   >;
+  dbOpenWithKeyring?: KoffiFunc<
+    (path: string, owner: string, keyring: string, options: object, outHandle: unknown[]) => number
+  >;
   dbOpenWithOptions: KoffiFunc<(path: string, options: object, outHandle: unknown[]) => number>;
   dbCreateWithOptions: KoffiFunc<(path: string, options: object, outHandle: unknown[]) => number>;
   liteOpenHosted: KoffiFunc<(path: string, outHandle: unknown[]) => number>;
@@ -508,6 +511,18 @@ function buildNative(): NativeLibrary {
   const handle = koffi.load(resolved.path);
 
   const f = handle.func.bind(handle);
+  let dbOpenWithKeyring: NativeLibrary["dbOpenWithKeyring"];
+  try {
+    dbOpenWithKeyring = f("antfly_db_open_with_keyring", "uint32_t", [
+      "str",
+      "str",
+      "str",
+      PAntflyOpenOptions,
+      PAntflyDbOut,
+    ]);
+  } catch {
+    dbOpenWithKeyring = undefined;
+  }
   let liteOpenWithKeyring: NativeLibrary["liteOpenWithKeyring"];
   let liteCreateWithKeyring: NativeLibrary["liteCreateWithKeyring"];
   try {
@@ -585,6 +600,7 @@ function buildNative(): NativeLibrary {
     errorCodeDescription: f("antfly_error_code_description", "str", ["uint32_t"]),
     openOptionsInit: f("antfly_open_options_init", "uint32_t", [PAntflyOpenOptionsOut]),
 
+    dbOpenWithKeyring,
     dbOpenWithOptions: f("antfly_db_open_with_options", "uint32_t", [
       "str",
       PAntflyOpenOptions,

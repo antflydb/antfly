@@ -225,3 +225,47 @@ def test_encrypted_multitable_archive_recovers_under_independent_keys(require_na
                 assert "billing" not in reader.list_tables()
             assert reader.check()["valid"]
         assert marker[:64].encode() not in dest.read_bytes()
+
+
+def test_directory_keys_recover_root_and_table_primaries(require_native, tmp_path):
+    root = tmp_path / "directory"
+    ring = write_ring(tmp_path / "directory.json")
+    wrong = write_ring(tmp_path / "wrong.json")
+    owner = "fixture-cluster-831"
+    options = dict(storage=af.Storage.DIRECTORY, directory_owner=owner, directory_keyring=ring)
+    marker = secrets.token_hex(32)
+    with af.open(root, **options) as db:
+        db.batch_json({"inserts": {"root": {"note": marker}}})
+        db.create_table("notes", {})
+        with db.open_table("notes") as table:
+            table.batch_json({"inserts": {"entry": {"note": marker}}})
+        db.sql("CREATE TABLE vitals (id BIGINT PRIMARY KEY, note TEXT)")
+        db.sql(f"INSERT INTO vitals (_id,id,note) VALUES ('one',1,'{marker}')")
+        offline = ring.with_suffix(".offline")
+        ring.rename(offline)
+        try:
+            with db.open_table("notes") as table:
+                assert table.lookup("entry")["note"] == marker
+                table.batch_json({"inserts": {"later": {"note": marker}}})
+            assert db.sql("SELECT note FROM vitals")["rows"] == [[marker]]
+        finally:
+            offline.rename(ring)
+
+    envelopes = list(root.rglob("directory.key"))
+    assert len(envelopes) >= 2
+    assert len({file.read_bytes() for file in envelopes}) == len(envelopes)
+    for envelope in envelopes:
+        for run in (envelope.parent / "runs").glob("*.tbl"):
+            assert marker.encode() not in run.read_bytes()
+    for credentials in (
+        {},
+        {"directory_keyring": wrong, "directory_owner": owner},
+        {"directory_keyring": ring, "directory_owner": "different-owner"},
+    ):
+        with pytest.raises(af.errors.AntflyError):
+            af.open(root, storage=af.Storage.DIRECTORY, **credentials)
+    with af.open(root, **options) as db:
+        assert db.lookup("root")["note"] == marker
+        with db.open_table("notes") as table:
+            assert table.lookup("entry")["note"] == marker
+        assert db.sql("SELECT note FROM vitals")["rows"] == [[marker]]

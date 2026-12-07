@@ -14,9 +14,9 @@ The choice depends on who may read the data. Volume encryption protects an offli
 | Writable Lite | The native Zig connection and the Lite CLI accept a wrapping provider at create and open. It wraps a fresh file key and authenticates pages at their physical locations. Synchronous commits encrypt redo groups in the writer's assembly buffer. Recovery authenticates the durable journal boundary and its records before serving or appending. Compaction encrypts the new generation during the copy. Inspection authenticates checkpoint candidates and can select a valid predecessor. Each page reserves 40 bytes for a nonce and tag. The writer batches entropy and I/O in runs of up to 64 KiB. [Native storage](pkg/antfly-embedded/src/storage/lite/native.zig) · [Page codec](pkg/antfly-embedded/src/storage/lite/file_cipher.zig) | Extend the indexed-writer trials to longer runs on production filesystems, and qualify mixed-version writers. |
 | Embedded clients | C, Go, Rust, Python and Node clients can create and reopen an encrypted Lite file with a keyring. Each new handle authenticates the file, including a handle that shares a process with a mounted writer. A Python integration test hands writes between two live processes and reads document and SQL records from a physical snapshot in a fresh process. Clients can stream full or table-scoped database archives to an independent keyring and import them into an empty database. The Python recovery test checks named documents and SQL rows after removing the source file and writer key. [Client API](CAPI.md#encrypted-lite-connections) · [Recovery test](../py/packages/embedded/tests/test_file_encryption.py) | Qualify released language packages on each supported platform. |
 | Lite snapshots, restores and indexes | Snapshot readers, integrity checks and index artifact readers authenticate their file with the mounted key. A portable import into a mounted encrypted database creates its temporary database under the destination key before writing restored data. Index builders encrypt spill files in 64 KiB blocks under a disposable key. Readers access encrypted index pages by range. A cold snapshot or restored database requires recovery credentials. [Restore](pkg/antfly-embedded/src/storage/lite/portable_restore.zig) · [Index storage](pkg/antfly-embedded/src/storage/lite/index_storage.zig) | Measure large index builds and queries, including memory for text build and merge paths that ordinarily use filesystem scratch. Qualify temporary storage across other engines and backup entry points. |
-| Transparent tables | Encrypted Lite files cover all resident document and relational tables together. Deployment encryption covers directory and distributed storage. An embedded native directory store can encrypt primary WAL records, changefeed frames, immutable runs, and live manifest checkpoints and edits. This covers primary key bounds and namespaces during flush, ingest, compaction and split. Its native checkpoint carries the required protection mode. | Provision table keys through the catalog and cover Raft, history, secondary indexes, artifacts and scratch across engines. |
+| Transparent tables | Encrypted Lite files cover all resident document and relational tables together. Deployment encryption covers directory and distributed storage. An embedded native directory store can encrypt primary WAL records, changefeed frames, immutable runs, and live manifest checkpoints and edits. This covers primary key bounds and namespaces during flush, ingest, compaction and split. Embedded directory handles can enroll independent keys for the root and catalog tables. Native checkpoints preserve the wrapped key. | Provision keys through the distributed catalog and cover Raft, history, secondary indexes, artifacts and scratch across engines. |
 | Values and derivatives | Antfly and PostgreSQL 18.7 decrypt each other's text and binary values through pgwire. A relational `bytea` column retains the ciphertext across a restart. The test checks the stopped node's files for the caller's passphrase and plaintext marker. [Interoperability test](e2e/antfly/test_pgcrypto.py) | Implement managed field keys, per-role decrypt grants and authorization of derived data across serving and export paths. |
-| Key lifecycle | Lite files and encrypted backups support independent offline or AWS KMS wrapping keys. The Lite CLI can rotate a physical database copy to a new wrapping key or rewrite it under a fresh file ID and data key. The native tests unwrap both keys and read large documents, catalog values and index artifacts across checkpoint and redo storage modes. S3 can use a provider-held key for object storage. | Qualify recovery under live AWS IAM policies. Implement online wrapping-key rotation, resumable migrations, reader capability gates and fleet-wide reconciliation of retained copies before key retirement. |
+| Key lifecycle | Lite files and encrypted backups support independent offline or AWS KMS wrapping keys. A stopped directory primary can rewrap its key in place. The Lite CLI can rotate a physical database copy to a new wrapping key or rewrite it under a fresh file ID and data key. The native tests unwrap both keys and read large documents, catalog values and index artifacts across checkpoint and redo storage modes. S3 can use a provider-held key for object storage. | Qualify recovery under live AWS IAM policies. Implement online wrapping-key rotation, resumable migrations, reader capability gates and fleet-wide reconciliation of retained copies before key retirement. |
 
 A local macOS arm64 debug run used 512 documents with 32 KiB of seeded random
 data per document, encoded as base64 in JSON. Four alternating trials per
@@ -323,6 +323,71 @@ Use a reviewed authenticated-encryption implementation with a data-encryption ke
 Authenticate the identity and position of encrypted records or archive chunks so that moving ciphertext between scopes, reordering chunks or truncating an archive is detected. Design nonce allocation to survive crashes, replica promotion and restoration of older snapshots. An earlier valid snapshot can still authenticate under the same file key. Detecting rollback requires a trusted checkpoint retained independently of the file. Rotating a wrapping key can rewrap existing data keys. Replacing a compromised data key requires rewriting the affected ciphertext. Retain historical key versions needed by surviving backups and test their recovery before retiring a key.
 
 For upgrades, gate new formats on reader support across replicas, backup tools and restore targets. Record migration progress durably, support interrupted rewrites, and report coverage until preexisting runs, indexes and snapshots have been accounted for. Track retained plaintext backups separately. A missing key or unreadable format must fail closed before publishing a restored table or falling back to plaintext writes. Offline inspection should distinguish an encrypted input needing a key from a corrupt archive and report only metadata safe to disclose. [Backup inspection contract](../docs/reference/backup-preflight.md)
+
+### Managed directory primaries
+
+An embedded directory database can enroll a fresh primary under a wrapping
+provider. Supply a stable, nonsecret owner ID from trusted configuration on
+every open. The root uses that ID directly. Each named table uses a digest
+of the root owner and its persistent numeric catalog ID. Each physical primary
+gets a new random 256-bit data key and 128-bit store ID. The owner and wrapping
+key reference are visible in `directory.key`. Its authenticated ciphertext
+contains the store ID and data key. The mounted database holds the derived
+keys for WAL, runs and manifests and can serve ordinary reads and writes
+without contacting the provider. [Embedded open API](CAPI.md#encrypted-directory-primaries)
+
+```python
+import antfly_embedded as af
+
+with af.open("patients", storage=af.Storage.DIRECTORY,
+             directory_owner="cluster-83", directory_keyring="/keys/current.json") as db:
+    db.create_table("visits", {})
+```
+
+The Python SDK test uses a signed local AWS KMS endpoint to check the root
+and named table use different encryption contexts. It denies the writer key
+after mount, serves writes and reads, and exports a portable backup under an
+independent archive key. A separate directory owner imports and reopens all
+rows using a recovery keyring. Cold reopen makes one decrypt request for the
+root and one for the named table. Production AWS account and IAM qualification
+remain open. [KMS recovery test](../py/packages/embedded/tests/test_kms_encryption.py)
+
+A native same-owner checkpoint retains the wrapped key present when the
+checkpoint was pinned. The version 5 primary inventory requires both the
+sealed manifest and the key envelope. A physical restore needs the wrapping
+key for that capture and its original trusted owner. Use a logical export and
+import to give an independent database a fresh encryption identity. A split
+caller supplies the new child's provider and distinct owner through
+`DB.SplitOptions.destination_directory_key`.
+
+To change the wrapping key for one live primary, stop its writer and run the
+following command with that primary's physical directory and owner ID. Keep
+both providers available until a new writer has reopened successfully. The
+command takes the same writer lock as the engine and authenticates the live
+mode marker before atomically replacing the envelope. Rotation leaves the
+data key and every retained backup's key requirements intact.
+
+```sh
+antfly storage rewrap-directory-primary patients cluster-83 /keys/current.json /keys/next.json
+```
+
+Named table primaries have separate envelopes. Retain access to their current
+key versions when rotating the root, and include them and every retained
+checkpoint in retirement planning. A mounted native writer can also call
+`Backend.rewrapDirectoryKey` directly. Enrollment of an existing plaintext
+primary requires migration. Continue to use encrypted volumes for secondary
+indexes, generated files and every deployment that writes plaintext logs,
+Raft records or scratch.
+
+Lake checkpoint publishers carry the wrapped key with the manifest and runs.
+The current NRSP1–3 Raft snapshot formats cannot represent this envelope and
+reject a managed capture before sending bytes. Server table selection still
+needs a replicated policy reference, node-local wrapping credentials and a
+snapshot format gated on follower support. Followers need an independently
+writable store identity and a verified transfer of rows, intents and the
+applied Raft index before publishing the new root. The Raft log and apply
+projection also need protection before a distributed table can promise
+confidentiality across durable copies.
 
 ### Directory WAL protection
 

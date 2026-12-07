@@ -26,6 +26,7 @@ pub const Table = struct {
     name: []u8,
     id: u64,
     namespace: []u8,
+    directory_key_owner: [64]u8 = undefined,
     db: h.db_mod.DB,
     owned_query_embedder: @FieldType(h.db_mod.DB, "resolution_embedder") = null,
 };
@@ -56,8 +57,9 @@ fn openTable(handle: *h.Handle, name: []const u8, id: u64) !*Table {
     // Any C API caller's thread can open a table; its stack is not ours.
     // Opens are rare (tables stay open), so each gets its own thread rather
     // than queueing behind the owner's runtime opens.
-    const opened = try @import("lite_connection.zig").callOnOpenStack(null, h.db_mod.DB.open, .{ alloc, path, options });
-    table.* = .{ .name = owned_name, .id = id, .namespace = namespace, .db = opened };
+    table.* = .{ .name = owned_name, .id = id, .namespace = namespace, .db = undefined };
+    if (handle.directory_keys) |keys| options.primary_backend.lsm.directory_key = keys.table(id, &table.directory_key_owner);
+    table.db = try @import("lite_connection.zig").callOnOpenStack(null, h.db_mod.DB.open, .{ alloc, path, options });
     table.db.local_execution.row_policy_table_name = table.name;
     errdefer {
         table.db.close();

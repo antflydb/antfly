@@ -250,7 +250,7 @@ pub fn validate(alloc: std.mem.Allocator, bytes: []const u8) !void {
 
 /// Populates all namespaces before the caller publishes the enclosing file or
 /// directory generation. The supplied root and backend remain caller-owned.
-pub fn populate(alloc: std.mem.Allocator, root: *h.db_mod.DB, backend: ?*h.lite_backend.Handle, path: []const u8, archive: *const Archive) !void {
+pub fn populate(alloc: std.mem.Allocator, root: *h.db_mod.DB, backend: ?*h.lite_backend.Handle, path: []const u8, archive: *const Archive, directory_keys: ?*@import("directory_keys.zig").Mount) !void {
     for (archive.images, 0..) |image, ordinal| {
         const identity: @TypeOf(root.core.identity_namespace) = .{ .table_id = image.id, .shard_id = image.shard_id, .range_id = image.range_id };
         var reader = Reader{ .bytes = image.entries };
@@ -264,6 +264,8 @@ pub fn populate(alloc: std.mem.Allocator, root: *h.db_mod.DB, backend: ?*h.lite_
         const child_path = if (backend != null) try alloc.dupe(u8, path) else try std.fs.path.join(alloc, &.{ path, namespace });
         defer alloc.free(child_path);
         var opts = h.db_mod.OpenOptions{ .identity_namespace = identity, .prefer_existing_identity_namespace = false, .backend_runtime = root.backend_runtime };
+        var owner: [64]u8 = undefined;
+        if (directory_keys) |keys| opts.primary_backend.lsm.directory_key = keys.table(image.id, &owner);
         if (backend) |selected| try selected.configureDbOpenOptionsForNamespace(&opts, namespace);
         var db = try h.db_mod.DB.open(alloc, child_path, opts);
         defer db.close();
@@ -287,7 +289,7 @@ pub fn populate(alloc: std.mem.Allocator, root: *h.db_mod.DB, backend: ?*h.lite_
 pub fn importLite(handle: *h.Handle, archive: *const Archive) !void {
     const Populate = struct {
         fn run(backup: *const Archive, alloc: std.mem.Allocator, prepared: *lite_restore.LiteDb) !void {
-            try populate(alloc, &prepared.db, &prepared.backend, prepared.db.core.path, backup);
+            try populate(alloc, &prepared.db, &prepared.backend, prepared.db.core.path, backup, null);
         }
     };
     const backend = if (handle.owned_lite_backend) |*selected| selected else return error.InvalidArgument;

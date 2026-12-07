@@ -299,9 +299,13 @@ pub const Extent = struct {
 };
 pub fn checkpointExtents(out: A, checkpoint: *const local.storage_lsm_backend.Backend.NativeCheckpoint, prefix: []const u8) ![]Extent {
     if (checkpoint.run_paths.len != checkpoint.run_ids.len or checkpoint.run_sizes.len != checkpoint.run_ids.len) return error.InvalidNativeLakeFiles;
-    const result = try out.alloc(Extent, checkpoint.run_ids.len + 1);
-    result[0] = .{ .path = try std.fmt.allocPrint(out, "{s}manifest.bin", .{prefix}), .bytes = checkpoint.manifest_bytes.len, .data = checkpoint.manifest_bytes };
-    for (checkpoint.run_paths, checkpoint.run_ids, checkpoint.run_sizes, result[1..]) |physical, id, size, *extent| {
+    const controls = checkpoint.controlFileCount();
+    const result = try out.alloc(Extent, checkpoint.run_ids.len + controls);
+    for (result[0..controls], 0..) |*extent, i| {
+        const control = checkpoint.controlFile(i);
+        extent.* = .{ .path = try std.fmt.allocPrint(out, "{s}{s}", .{ prefix, control.name }), .bytes = control.bytes.len, .data = control.bytes };
+    }
+    for (checkpoint.run_paths, checkpoint.run_ids, checkpoint.run_sizes, result[controls..]) |physical, id, size, *extent| {
         extent.* = .{ .path = try std.fmt.allocPrint(out, "{s}runs/{d}.tbl", .{ prefix, id }), .physical = physical, .bytes = size };
     }
     sortExtents(result);
@@ -380,10 +384,14 @@ pub fn publishExtentDelta(a: A, out: A, source: Storage, before: []const Extent,
 pub fn publishCheckpoint(a: A, out: A, checkpoint: *const local.storage_lsm_backend.Backend.NativeCheckpoint, store: *stores.ArtifactStore, cancellation: Cancellation, output_budget: anytype, reuse: ?Reuse) !Root {
     const budget = OutputBudget.from(output_budget);
     const scope = store.upload_scope orelse return error.InvalidArtifactUploadScope;
-    if (checkpoint.run_paths.len != checkpoint.run_ids.len or checkpoint.run_paths.len >= 8192) return error.InvalidNativeLakeFiles;
-    const files = try out.alloc(File, checkpoint.run_paths.len + 1);
-    files[0] = try publishBytes(out, "manifest.bin", checkpoint.manifest_bytes, store, cancellation, budget, reuse);
-    for (checkpoint.run_paths, checkpoint.run_ids, files[1..]) |physical, id, *file| {
+    const controls = checkpoint.controlFileCount();
+    if (checkpoint.run_paths.len != checkpoint.run_ids.len or checkpoint.run_paths.len > 8192 - controls) return error.InvalidNativeLakeFiles;
+    const files = try out.alloc(File, checkpoint.run_paths.len + controls);
+    for (files[0..controls], 0..) |*file, i| {
+        const control = checkpoint.controlFile(i);
+        file.* = try publishBytes(out, control.name, control.bytes, store, cancellation, budget, reuse);
+    }
+    for (checkpoint.run_paths, checkpoint.run_ids, files[controls..]) |physical, id, *file| {
         const relative = try std.fmt.allocPrint(out, "runs/{d}.tbl", .{id});
         const size = try checkpoint.storage.fileSize(physical);
         file.* = try publishPrefix(a, out, checkpoint.storage, physical, relative, size, store, cancellation, budget, reuse);
@@ -401,23 +409,26 @@ pub fn publishCheckpoint(a: A, out: A, checkpoint: *const local.storage_lsm_back
 /// One batch owns at most 32 file descriptors; neither file count nor chunk
 /// count requires an inline generation root. The prefix is part of each key.
 pub fn publishCheckpointPaged(a: A, checkpoint: *const local.storage_lsm_backend.Backend.NativeCheckpoint, prior: Root, prefix: []const u8, store: *stores.ArtifactStore, token: Cancellation, output_budget: anytype, reuse: ?Reuse) !Root {
-    if (checkpoint.run_paths.len != checkpoint.run_ids.len or checkpoint.run_paths.len >= std.math.maxInt(u32)) return error.InvalidNativeLakeFiles;
+    const controls = checkpoint.controlFileCount();
+    if (checkpoint.run_paths.len != checkpoint.run_ids.len or checkpoint.run_paths.len > std.math.maxInt(u32) - controls) return error.InvalidNativeLakeFiles;
     var result = prior;
     const budget = OutputBudget.from(output_budget);
     var first: usize = 0;
-    while (first < checkpoint.run_paths.len + 1) {
+    while (first < checkpoint.run_paths.len + controls) {
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const out = arena.allocator();
-        const end = @min(first + 32, checkpoint.run_paths.len + 1);
+        const end = @min(first + 32, checkpoint.run_paths.len + controls);
         const changes = try out.alloc(native_directory.FileChange, end - first);
         for (changes, first..) |*change, ordinal| {
             try token.check();
-            var file = if (ordinal == 0)
-                try publishBytes(out, try std.fmt.allocPrint(out, "{s}manifest.bin", .{prefix}), checkpoint.manifest_bytes, store, token, budget, reuse)
-            else source: {
-                const physical = checkpoint.run_paths[ordinal - 1];
-                const name = try std.fmt.allocPrint(out, "{s}runs/{d}.tbl", .{ prefix, checkpoint.run_ids[ordinal - 1] });
+            var file = if (ordinal < controls) control: {
+                const item = checkpoint.controlFile(ordinal);
+                const name = try std.fmt.allocPrint(out, "{s}{s}", .{ prefix, item.name });
+                break :control try publishBytes(out, name, item.bytes, store, token, budget, reuse);
+            } else source: {
+                const physical = checkpoint.run_paths[ordinal - controls];
+                const name = try std.fmt.allocPrint(out, "{s}runs/{d}.tbl", .{ prefix, checkpoint.run_ids[ordinal - controls] });
                 break :source try publishPrefix(a, out, checkpoint.storage, physical, name, try checkpoint.storage.fileSize(physical), store, token, budget, reuse);
             };
             file = try native_directory.pageFile(a, out, store, prior.domain, file, token, budget.work);
@@ -774,6 +785,45 @@ pub fn materialize(a: A, io: std.Io, root: Root, store: stores.ArtifactStore, ta
             try output.writePositionalAll(io, bytes, offset);
             offset += bytes.len;
         }
+    }
+}
+
+test "external lake managed directory checkpoint retains the wrapped key in inline and paged roots" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const out = arena.allocator();
+    var directory = try local.common_test_directory.TestDirectory.init("managed-lake-cut");
+    defer directory.cleanup();
+    var fs = try @import("../serverless/artifacts/fs_store.zig").FsStore.init(a, directory.path());
+    defer fs.deinit();
+    var store = fs.artifactStore();
+    store.upload_scope = .{ .domain = @splat(7), .attempt = @splat(3) };
+    const key_path = try std.fs.path.join(out, &.{ directory.path(), "ring.json" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = key_path, .data =
+        \\{"active":"test","keys":[{"id":"test","key":"abababababababababababababababababababababababababababababababab"}]}
+    });
+    var ring = local.common_secret_keyring.Keyring{ .alloc = a, .io = io, .path = key_path };
+    const path = try std.fs.path.join(out, &.{ directory.path(), "index" });
+    var backend = try local.storage_lsm_backend.Backend.open(a, path, .{ .directory_key = .{ .provider = ring.provider(), .io = io, .owner = "index/17" } });
+    defer backend.close();
+    var checkpoint = try backend.pinNativeCheckpoint();
+    defer checkpoint.deinit();
+    const envelope = checkpoint.directory_key_envelope.?;
+    const extents = try checkpointExtents(out, &checkpoint, "");
+    try std.testing.expectEqualStrings("directory.key", extents[0].path);
+    try std.testing.expectEqualSlices(u8, envelope, extents[0].data.?);
+    try std.testing.expectEqualStrings("manifest.bin", extents[1].path);
+    var budget: u64 = 8 * 1024 * 1024;
+    const inline_root = try publishCheckpoint(a, out, &checkpoint, &store, .none, &budget, null);
+    const paged_root = try publishCheckpointPaged(a, &checkpoint, .{ .version = 2, .domain = inline_root.domain }, "", &store, .none, &budget, null);
+    for ([_]Root{ inline_root, paged_root }) |root| {
+        var reader = Reader{ .root = root, .prefix = "/lake", .store = store, .context = .{}, .scratch = a };
+        defer reader.deinit();
+        const remote = try reader.storage().readFileAlloc(a, "/lake/directory.key", envelope.len);
+        defer a.free(remote);
+        try std.testing.expectEqualSlices(u8, envelope, remote);
     }
 }
 

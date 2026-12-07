@@ -124,11 +124,11 @@ pub fn openInto(comptime BackendType: type, backend: *BackendType, allocator: Al
     if (@hasDecl(BackendType, "acquireRootWriterLock")) {
         try backend.acquireRootWriterLock();
     }
-    if (@hasDecl(BackendType, "prepareWalOperationLockFile")) {
-        try backend.prepareWalOperationLockFile();
-    }
-
+    if (!options.read_only and @hasDecl(BackendType, "prepareWalOperationLockFile")) try backend.prepareWalOperationLockFile();
     if (@hasDecl(BackendType, "admitWalProtection")) try backend.admitWalProtection();
+    // Sealed read-only cuts have no mutable WAL and must retain their exact
+    // captured inventory. Admission distinguishes them from live journals.
+    if (options.read_only and @hasDecl(BackendType, "prepareWalOperationLockFile")) try backend.prepareWalOperationLockFile();
     cleanupRecoveredRunFiles(BackendType, backend, "before_manifest", true);
 
     const loaded_manifest = blk: {
@@ -423,6 +423,7 @@ fn cleanup(comptime BackendType: type, backend: *BackendType, finalize_deferred:
         backend.releaseRootLockState();
     }
     if (@hasField(BackendType, "protected_run_reads")) if (backend.protected_run_reads) |view| backend.allocator.destroy(view);
+    if (@hasDecl(BackendType, "releaseDirectoryKey")) backend.releaseDirectoryKey();
     if (@hasField(BackendType, "storage_owner") and
         (!@hasField(BackendType, "native_storage_owner_transferred") or !backend.native_storage_owner_transferred))
     {

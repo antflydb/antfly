@@ -89,6 +89,7 @@ pub const Capture = struct {
         try self.identity.validate();
         if ((self.archive != null) != (self.identity.frozen_base != null)) return error.InvalidSnapshot;
         const count = try checkpointCount(&self.primary);
+        const frozen_count = if (self.archive) |*archive| try checkpointCount(&archive.primary) else 0;
         var header: [header_size]u8 = @splat(0);
         @memcpy(header[0..8], if (self.archive != null) frozen_magic else if (self.identity.origin != null) "NRSP2\x00\x00\x00" else "NRSP1\x00\x00\x00");
         std.mem.writeInt(u64, header[8..16], self.identity.group_id, .little);
@@ -121,7 +122,7 @@ pub const Capture = struct {
         try writeCheckpoint(self.alloc, self.io, &self.primary, writer, &overall, cancellation);
         if (self.archive) |*archive| {
             var archive_count: [8]u8 = undefined;
-            std.mem.writeInt(u64, &archive_count, try checkpointCount(&archive.primary), .little);
+            std.mem.writeInt(u64, &archive_count, frozen_count, .little);
             try emit(writer, &overall, &archive_count);
             try writeCheckpoint(self.alloc, self.io, &archive.primary, writer, &overall, cancellation);
         }
@@ -135,7 +136,12 @@ pub const Capture = struct {
 
 fn checkpointCount(primary: *const core.PinnedStoreSnapshot) !u64 {
     return switch (primary.*) {
-        .lsm => |checkpoint| if (checkpoint.run_ids.len < max_files) checkpoint.run_ids.len + 1 else error.SnapshotTooLarge,
+        .lsm => |*checkpoint| blk: {
+            // NRSP1–3 reserve ID zero for the manifest and all other IDs for runs.
+            if (checkpoint.controlFileCount() != 1) return error.UnsupportedSnapshotFormat;
+            if (checkpoint.run_ids.len >= max_files) return error.SnapshotTooLarge;
+            break :blk checkpoint.run_ids.len + 1;
+        },
         .logical => error.UnsupportedSnapshotFormat,
     };
 }
@@ -378,6 +384,38 @@ fn extractCheckpoint(alloc: std.mem.Allocator, io: std.Io, raw: []const u8, star
     try fs.syncDirPortable(io, runs);
     try fs.syncDirPortable(io, root);
     return offset;
+}
+
+test "relational index system native Raft snapshot refuses a managed directory checkpoint before writing to the peer" {
+    const local = @import("antfly_local_sources");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "wrap.json", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const key_path = try tmp.dir.realPathFileAlloc(io, "wrap.json", a);
+    defer a.free(key_path);
+    const root = try std.fs.path.join(a, &.{ std.fs.path.dirname(key_path).?, "primary" });
+    defer a.free(root);
+    var ring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = key_path };
+    var backend = try local.storage_lsm_backend.Backend.open(a, root, .{
+        .directory_key = .{ .io = io, .provider = ring.provider(), .owner = "test-group-22" },
+    });
+    defer backend.close();
+    var capture: Capture = .{
+        .alloc = a,
+        .io = io,
+        .identity = .{ .group_id = 22, .namespace = @splat(0), .through_index = 10, .native_index = 10, .native_term = 2 },
+        .primary = .{ .lsm = try backend.pinNativeCheckpoint() },
+    };
+    defer capture.deinit();
+    var output: std.Io.Writer.Allocating = .init(a);
+    defer output.deinit();
+    try std.testing.expectError(error.UnsupportedSnapshotFormat, capture.encodedSize());
+    try std.testing.expectError(error.UnsupportedSnapshotFormat, capture.write(&output.writer, .none));
+    try std.testing.expectEqual(@as(usize, 0), output.written().len);
 }
 
 test "relational index system native Raft snapshot preserves exact typed primary and later writes are excluded" {

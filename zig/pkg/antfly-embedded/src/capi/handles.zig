@@ -101,6 +101,7 @@ pub const Handle = struct {
     maintenance_admission_mutex: std.Io.Mutex = .init,
     embedded_path: ?[]u8 = null,
     embedded_open_options: db_mod.OpenOptions = .{},
+    directory_keys: ?*@import("directory_keys.zig").Mount = null,
     embedded_tables: std.StringHashMapUnmanaged(*@import("tables.zig").Table) = .empty,
     embedding_cache_mutex: std.atomic.Mutex = .unlocked,
     embedding_cache_commit_mutex: std.atomic.Mutex = .unlocked,
@@ -370,6 +371,7 @@ pub fn closeHandle(handle: *Handle) void {
         handle.alloc.free(secret);
     }
     if (handle.row_policy_authority_issuer) |issuer| handle.alloc.free(issuer);
+    if (handle.directory_keys) |keys| keys.deinit();
     if (handle.embedded_path) |path| handle.alloc.free(path);
     handle.alloc.destroy(handle);
     if (storage_owner_context) |context| if (server_context_release) |release| release(context);

@@ -3084,11 +3084,12 @@ fn applyReadOnlyToIndexBackends(index_backends: *db_config.IndexBackendOptions) 
     makeLsmOptionsReadOnly(&index_backends.graph_reverse_lsm_options);
 }
 
-fn splitDestinationStorePlan(self: *DB, protection: ?*const lsm_backend_mod.WalProtection) SplitDestinationStorePlan {
+fn splitDestinationStorePlan(self: *DB, options: DB.SplitOptions) SplitDestinationStorePlan {
     return switch (self.primary_backend) {
         .lsm => |opts| blk: {
             var child_opts = db_config.splitLsmOptions(.{ .lsm = opts }, self.primary_lsm_storage, opts.cache).?;
-            child_opts.wal_protection = protection;
+            child_opts.wal_protection = options.destination_protection;
+            child_opts.directory_key = options.destination_directory_key;
             break :blk .{ .lsm = child_opts };
         },
         .mem, .lsm_memory => .unsupported,
@@ -3116,6 +3117,10 @@ fn installIndexLsmReadRuntime(index_backends: anytype, runtime: *background_runt
 
 fn openPrimaryStore(alloc: Allocator, path: []const u8, opts: db_config.CoreOpenOptions) !db_core.OpenedPrimaryStore {
     if (opts.primary_runtime_store) |runtime_store| {
+        switch (opts.primary_backend) {
+            .lsm, .lsm_memory => |lsm| if (lsm.directory_key != null or lsm.wal_protection != null) return error.Unsupported,
+            .mem => {},
+        }
         return .{
             .store = try docstore_mod.DocStore.openRuntime(alloc, runtime_store),
         };
@@ -26863,6 +26868,8 @@ pub const DB = struct {
         /// The independently writable right child's primary store scope.
         /// Borrowed for this operation, including preparation and reopen.
         destination_protection: ?*const lsm_backend_mod.WalProtection = null,
+        /// Stable identity and wrapping provider for an independently managed child.
+        destination_directory_key: ?lsm_backend_mod.DirectoryKey = null,
     };
 
     pub fn split(
@@ -26888,9 +26895,10 @@ pub const DB = struct {
         if (comptime storage_engine.enabled) return storage_engine.call("splitWithOptions", .{ self, curr_range, split_key, dest_dir1, dest_dir2, options });
         if (self.local_execution.source_vectors.load(.acquire) != null) return error.VectorStoreLifecycleUnsupported;
         if (self.core.primary_store_owner.lsmBackend()) |primary| {
-            try primary.validateSplitProtection(options.destination_protection);
+            try primary.validateSplitKeyOptions(options.destination_protection, options.destination_directory_key);
         }
-        if (options.destination_protection != null and self.primary_backend != .lsm) return error.Unsupported;
+        if ((options.destination_protection != null or options.destination_directory_key != null) and
+            (self.primary_backend != .lsm or self.core.primary_store_owner.lsmBackend() == null)) return error.Unsupported;
         var replication_mutation = self.acquireReplicationMutationShared();
         defer if (replication_mutation) |*lease| lease.release();
         try self.enforceReplicationWriteGate();
@@ -26920,7 +26928,16 @@ pub const DB = struct {
             .end = curr_range.end,
         };
 
-        if (options.destination_protection) |key| {
+        if (options.destination_directory_key != null) {
+            // Acquire the child's writer lease and authenticate its envelope before
+            // the parent records split intent. A retry reuses the enrolled key.
+            const plan = splitDestinationStorePlan(self, options);
+            var child_opts = plan.lsm;
+            child_opts.background_executor = null;
+            var child = try lsm_backend_mod.Backend.open(self.alloc, dest_dir2, child_opts);
+            defer child.close();
+            try self.core.primary_store_owner.lsmBackend().?.validateSplitProtection(child.options.wal_protection);
+        } else if (options.destination_protection) |key| {
             // A retry may find an enrolled child. Authenticate its current
             // key before recording a durable split transition on the parent.
             const primary = self.core.primary_store_owner.lsmBackend() orelse return error.Unsupported;
@@ -26931,7 +26948,7 @@ pub const DB = struct {
             try self.core.prepareSplit(split_key);
         }
 
-        try prepareSplitDestination(self, range2, dest_dir2, options.destination_protection);
+        try prepareSplitDestination(self, range2, dest_dir2, options);
         if (options.prepare_only) return;
 
         try finalizeSplitLocked(self, .{
@@ -27127,12 +27144,7 @@ pub const DB = struct {
         if (std.mem.eql(u8, opened.parsed.value.primary.artifact_format, "antfly-lsm-checkpoint")) {
             const primary = try std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ root, db_core.primary_lsm_checkpoint_directory_name });
             defer self.alloc.free(primary);
-            const primary_owner = if (opened.parsed.value.primary.artifact_version >= 2) self.core.primary_store_owner.lsmBackend() else null;
-            var backend = try @import("../lsm_backend.zig").Backend.open(self.alloc, primary, .{
-                .backend = .{ .read_only = true },
-                .read_runtime = @import("../lsm_backend/storage_io.zig").ReadRuntime.init(io),
-                .wal_protection = if (primary_owner) |owner| owner.options.wal_protection else null,
-            });
+            var backend = try self.core.primary_store_owner.openSealedPrimary(self.alloc, io, primary, opened.parsed.value.primary.artifact_version);
             defer backend.close();
             var store = try docstore_mod.DocStore.openRuntime(self.alloc, try backend.runtimeStore(self.alloc, .{ .name = "docs" }));
             defer store.close();
@@ -29104,17 +29116,19 @@ pub const DB = struct {
             false;
         if (physical_primary) {
             if (opts.primary_backend != .lsm) return error.UnsupportedBackupFormat;
-            const protected = native_manifest.?.primary.artifact_version >= 2;
-            if (protected and opts.primary_backend.lsm.wal_protection == null) return error.LsmWalKeyRequired;
+            const version = native_manifest.?.primary.artifact_version;
+            const checkpoint = @import("../lsm_backend/wal_checkpoint.zig");
+            if (version == checkpoint.managed_directory_version) {
+                if (opts.primary_backend.lsm.directory_key == null) return error.LsmDirectoryKeyRequired;
+            } else if (version >= 2 and opts.primary_backend.lsm.wal_protection == null) return error.LsmWalKeyRequired;
             const manifest_path = try std.fs.path.join(alloc, &.{ path, "manifest.bin" });
             defer alloc.free(manifest_path);
             const io = shared_io orelse return error.BackendRuntimeIoUnavailable;
             const file = try std.Io.Dir.cwd().openFile(io, manifest_path, .{});
             defer file.close(io);
-            const magic = @import("../lsm_backend/wal_checkpoint.zig").magic;
-            var prefix: [magic.len]u8 = undefined;
+            var prefix: [checkpoint.magic.len]u8 = undefined;
             const count = try file.readPositionalAll(io, &prefix, 0);
-            if (count != prefix.len or native_manifest.?.primary.artifact_version != @import("../lsm_backend/wal_checkpoint.zig").version(&prefix))
+            if (count != prefix.len or version != checkpoint.version(&prefix))
                 return error.InvalidNativeBackupManifest;
         }
 
@@ -29486,9 +29500,10 @@ pub const DB = struct {
         if (native_generation) |*manifest| {
             if (std.mem.eql(u8, manifest.value().primary.artifact_format, "antfly-lsm-checkpoint")) {
                 // The decoder owns fresh local storage and still needs the
-                // caller's WAL scope to authenticate a protected native cut.
+                // caller's credentials to authenticate a protected native cut.
                 source_opts.primary_backend = .{ .lsm = .{
                     .wal_protection = if (opts.primary_backend == .lsm) opts.primary_backend.lsm.wal_protection else null,
+                    .directory_key = if (opts.primary_backend == .lsm) opts.primary_backend.lsm.directory_key else null,
                 } };
             }
         }
@@ -72776,8 +72791,8 @@ const OpenedSplitDestinationStore = struct {
     }
 };
 
-fn openSplitDestinationStore(self: *DB, dest_dir: []const u8, protection: ?*const lsm_backend_mod.WalProtection) !OpenedSplitDestinationStore {
-    return switch (splitDestinationStorePlan(self, protection)) {
+fn openSplitDestinationStore(self: *DB, dest_dir: []const u8, options: DB.SplitOptions) !OpenedSplitDestinationStore {
+    return switch (splitDestinationStorePlan(self, options)) {
         .lsm => |split_opts| blk: {
             var dest_opts = split_opts;
             dest_opts.background_executor = null;
@@ -72799,8 +72814,8 @@ fn openSplitDestinationStore(self: *DB, dest_dir: []const u8, protection: ?*cons
     };
 }
 
-fn tryPreparePrimarySplitFast(self: *DB, split_lower: []const u8, dest_dir: []const u8, protection: ?*const lsm_backend_mod.WalProtection) !bool {
-    const owner_fast = try self.core.primary_store_owner.prepareSplitRightToDir(split_lower, dest_dir, protection);
+fn tryPreparePrimarySplitFast(self: *DB, split_lower: []const u8, dest_dir: []const u8, options: DB.SplitOptions) !bool {
+    const owner_fast = try self.core.primary_store_owner.prepareSplitRightToDir(split_lower, dest_dir, options.destination_protection, options.destination_directory_key);
     if (owner_fast) return true;
 
     return try self.core.splitRightStoreToDir(split_lower, dest_dir);
@@ -73350,15 +73365,15 @@ fn finalizePrimarySplitPreservingMetadata(
     try self.core.store.delete(graph_edge_ttl_due_rebuild_marker);
 }
 
-fn prepareSplitDestination(self: *DB, byte_range: types.ByteRange, dest_dir: []const u8, protection: ?*const lsm_backend_mod.WalProtection) !void {
+fn prepareSplitDestination(self: *DB, byte_range: types.ByteRange, dest_dir: []const u8, options: DB.SplitOptions) !void {
     try ensureDirPath(dest_dir);
     const split_lower = try documentRangeLowerAlloc(self.alloc, byte_range.start);
     defer self.alloc.free(split_lower);
 
     try merge_state_mod.protectForSplit(self.alloc, self.core.store);
-    const page_split_built = try tryPreparePrimarySplitFast(self, split_lower, dest_dir, protection);
+    const page_split_built = try tryPreparePrimarySplitFast(self, split_lower, dest_dir, options);
 
-    var opened_dest_store = try openSplitDestinationStore(self, dest_dir, protection);
+    var opened_dest_store = try openSplitDestinationStore(self, dest_dir, options);
     defer opened_dest_store.close(self.alloc);
     const dest_store = &opened_dest_store.store;
     if (page_split_built) try dest_store.rebuildGraphDirectories();
@@ -101596,6 +101611,135 @@ test "db directory encryption splits primary data under an independent child key
         try std.testing.expectEqualStrings(if (right) "{\"side\":\"right\"}" else "{\"side\":\"left\"}", row);
         try std.testing.expect((try db.get(a, if (right) "doc:a" else "doc:z")) == null);
     }
+}
+
+test "db managed directory key splits with a durable independent child identity" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var keys = std.testing.tmpDir(.{});
+    defer keys.cleanup();
+    try keys.dir.writeFile(io, .{ .sub_path = "keys.json", .data =
+        \\{"active":"k","keys":[{"id":"k","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const keyring_path = try keys.dir.realPathFileAlloc(io, "keys.json", a);
+    defer a.free(keyring_path);
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = keyring_path };
+    const parent_key: lsm_backend_mod.DirectoryKey = .{ .io = io, .provider = ring.provider(), .owner = "test-parent" };
+    const child_key: lsm_backend_mod.DirectoryKey = .{ .io = io, .provider = ring.provider(), .owner = "test-child" };
+    var source = try TestDirectory.init("parent");
+    defer source.cleanup();
+    var destination = try TestDirectory.init("child");
+    defer destination.cleanup();
+    var options: OpenOptions = .{ .start_optional_runtimes = false, .start_index_workers = false, .primary_backend = .{ .lsm = db_config.primary_lsm_options_default } };
+    options.primary_backend.lsm.directory_key = parent_key;
+    {
+        var parent = try DB.open(a, source.path(), options);
+        defer parent.close();
+        try parent.batch(.{ .writes = &.{
+            .{ .key = "doc:a", .value = "{\"side\":\"left\"}" },
+            .{ .key = "doc:z", .value = "{\"side\":\"right\"}" },
+        } });
+        const range = parent.getRange();
+        try std.testing.expectError(error.LsmSplitRequiresDistinctStore, parent.splitWithOptions(range, "doc:m", "", destination.path(), .{ .destination_directory_key = parent_key }));
+        try std.testing.expect((try parent.getSplitState(a)) == null);
+        try parent.splitWithOptions(range, "doc:m", "", destination.path(), .{ .destination_directory_key = child_key });
+    }
+    try std.testing.expectError(error.CorruptInput, DB.open(a, destination.path(), options));
+    for ([_]bool{ false, true }) |right| {
+        options.primary_backend.lsm.directory_key = if (right) child_key else parent_key;
+        var db = try DB.open(a, if (right) destination.path() else source.path(), options);
+        defer db.close();
+        const row = (try db.get(a, if (right) "doc:z" else "doc:a")) orelse return error.TestUnexpectedResult;
+        defer a.free(row);
+        try std.testing.expectEqualStrings(if (right) "{\"side\":\"right\"}" else "{\"side\":\"left\"}", row);
+        try std.testing.expect((try db.get(a, if (right) "doc:a" else "doc:z")) == null);
+    }
+}
+
+test "db managed directory native checkpoint recovers with its captured wrapping key" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var source = try TestDirectory.init("source");
+    defer source.cleanup();
+    var target = try TestDirectory.init("target");
+    defer target.cleanup();
+    var keys = try TestDirectory.init("keyring.json");
+    defer keys.cleanup();
+
+    const old_key = "{\"id\":\"old\",\"key\":\"" ++ "0101010101010101010101010101010101010101010101010101010101010101" ++ "\"}";
+    const new_key = "{\"id\":\"new\",\"key\":\"" ++ "0202020202020202020202020202020202020202020202020202020202020202" ++ "\"}";
+    const old_only = "{\"active\":\"old\",\"keys\":[" ++ old_key ++ "]}";
+    const rotated = "{\"active\":\"new\",\"keys\":[" ++ old_key ++ "," ++ new_key ++ "]}";
+    const new_only = "{\"active\":\"new\",\"keys\":[" ++ new_key ++ "]}";
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = keys.path(), .data = old_only });
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = keys.path() };
+    var primary = db_config.primary_lsm_options_default;
+    primary.directory_key = .{ .io = io, .provider = ring.provider(), .owner = "test/table/15/shard/3" };
+    const options = OpenOptions{ .primary_backend = .{ .lsm = primary }, .start_optional_runtimes = false, .start_index_workers = false };
+    const snapshot = try std.fmt.allocPrint(a, "{s}.snapshots/managed", .{source.path()});
+    defer a.free(snapshot);
+    const sealed_path = try std.fs.path.join(a, &.{ snapshot, "primary-lsm" });
+    defer a.free(sealed_path);
+    const key_path = try std.fs.path.join(a, &.{ sealed_path, @import("../../common/directory_key.zig").basename });
+    defer a.free(key_path);
+    const managed_version = @import("../lsm_backend/wal_checkpoint.zig").managed_directory_version;
+    {
+        var db = try DB.open(a, source.path(), options);
+        defer db.close();
+        try db.batch(.{ .writes = &.{.{ .key = "invoice", .value = "{\"private\":1729}" }} });
+        _ = try db.snapshotNative("managed");
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = keys.path(), .data = rotated });
+        try db.core.primary_store_owner.lsmBackend().?.rewrapDirectoryKey(null);
+        const captured = try native_backup.readFileAlloc(a, io, key_path, @import("../../common/directory_key.zig").max_envelope_bytes);
+        defer a.free(captured);
+        try std.testing.expect(!std.mem.eql(u8, captured, db.core.primary_store_owner.lsmBackend().?.directory_key_envelope.?));
+        {
+            var sealed = try db.core.primary_store_owner.openSealedPrimary(a, io, sealed_path, managed_version);
+            defer sealed.close();
+        }
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = keys.path(), .data = new_only });
+        try std.testing.expectError(error.Unavailable, db.core.primary_store_owner.openSealedPrimary(a, io, sealed_path, managed_version));
+    }
+    // The backup's wrapped DEK and a recovery operator's keyring suffice.
+    try std.Io.Dir.cwd().deleteTree(io, source.path());
+    const identity: RestoreIdentity = .{ .backup_id = "managed", .location = "local", .artifact_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", .snapshot_path = "managed", .group_id = 73 };
+    const Authority = enum { retired_key, no_provider, wrong_owner, recovery };
+    for ([_]Authority{ .retired_key, .no_provider, .wrong_owner, .recovery }) |authority| {
+        var restore_options = options;
+        const expected_error: ?anyerror = switch (authority) {
+            .retired_key => error.Unavailable,
+            .no_provider => blk: {
+                restore_options.primary_backend.lsm.directory_key = null;
+                break :blk error.LsmDirectoryKeyRequired;
+            },
+            .wrong_owner => blk: {
+                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = keys.path(), .data = old_only });
+                restore_options.primary_backend.lsm.directory_key.?.owner = "test/table/16/shard/3";
+                break :blk error.CorruptInput;
+            },
+            .recovery => null,
+        };
+        var transition = try generation_lifecycle.beginProcessExclusive(target.path());
+        defer transition.deinit();
+        var stage = try transition.beginStaging();
+        defer stage.deinit();
+        const result = DB.restoreSnapshotToDeferredRuntimeRepairWithIo(&stage, a, io, snapshot, stage.path(), restore_options, identity);
+        if (expected_error) |err| {
+            try std.testing.expectError(err, result);
+        } else {
+            try result;
+            _ = try stage.publish();
+        }
+    }
+    {
+        var recovered = try DB.open(a, target.path(), options);
+        defer recovered.close();
+        const row = (try recovered.get(a, "invoice")) orelse return error.TestUnexpectedResult;
+        defer a.free(row);
+        try std.testing.expectEqualStrings("{\"private\":1729}", row);
+    }
+    try std.Io.Dir.cwd().deleteFile(io, key_path);
+    try std.testing.expectError(error.NativeBackupArtifactMissing, native_backup.validateAndMaterialize(a, io, snapshot, source.path()));
 }
 
 test "db directory primary WAL protects document and relational values across reopen" {
@@ -158467,7 +158611,7 @@ fn expectPhysicalSplitRetirements(options: OpenOptions) !void {
     try db.batch(.{ .graph_deletes = &.{.{ .index_name = "facts", .source = "z", .target = "a", .edge_type = "R" }}, .sync_level = .full_index });
     try db.runUntilIdle();
     try std.testing.expect(try db.core.store.hasGraphRetirements());
-    try prepareSplitDestination(&db, .{ .start = "m", .end = "" }, std.mem.span(destination.path().ptr), null);
+    try prepareSplitDestination(&db, .{ .start = "m", .end = "" }, std.mem.span(destination.path().ptr), .{});
     var child = try DB.open(alloc, std.mem.span(destination.path().ptr), options);
     defer child.close();
     const artifact = try internal_keys.graphEdgeArtifactKeyAlloc(alloc, "z", "facts", "R", "a");

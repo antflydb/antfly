@@ -331,6 +331,12 @@ antfly_error_code antfly_db_open_with_options(
     const antfly_open_options *options,
     antfly_db **out_db
 );
+/* Encrypt the root and named table directory primaries. A writer enrolls a
+ * fresh directory. Every reopen requires the same stable opaque owner and
+ * a keyring containing the pinned wrapping key. The caller owns the strings
+ * for the duration of this call. NULL options select a directory writer.
+ * Explicit options must select synchronous directory storage. */
+antfly_error_code antfly_db_open_with_keyring(const char *path, const char *owner, const char *keyring, const antfly_open_options *options, antfly_db **out_db);
 antfly_error_code antfly_db_create_with_options(
     const char *path,
     const antfly_open_options *options,

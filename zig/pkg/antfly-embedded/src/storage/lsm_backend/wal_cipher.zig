@@ -27,6 +27,7 @@ pub const Lane = enum(u8) { main, changefeed };
 /// The caller owns the unwrapped data key for the lifetime of the WAL owner.
 /// scope_id identifies one physical store incarnation across reopen and copy.
 pub const Protection = struct {
+    managed: bool = false,
     runs: ?@import("run_cipher.zig").Protection = null,
     io: std.Io,
     scope_id: [16]u8,
@@ -56,6 +57,7 @@ pub const Protection = struct {
     }
 
     pub fn runMarker(self: *const Protection) [64]u8 {
+        if (self.managed) return self.directoryMarker("antfly/directory/required-mode/v3", "managed-wal-runs-and-manifests");
         return self.directoryMarker("antfly/directory/required-mode/v2", "wal-runs-and-manifests");
     }
 

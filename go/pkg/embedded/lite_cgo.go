@@ -87,6 +87,13 @@ const (
 	InferenceModeDisabledDeferred         = C.ANTFLY_INFERENCE_MODE_DISABLED_DEFERRED
 )
 
+// DirectoryKeyring identifies a managed directory primary and the external
+// keyring that wraps its data key. Preserve Owner when moving the database.
+type DirectoryKeyring struct {
+	Owner string
+	Path  string
+}
+
 // OpenOptions configures OpenWithOptions and CreateWithOptions.
 //
 // BusyTimeout, like sqlite3_busy_timeout, retries Lite admission while another
@@ -107,6 +114,9 @@ const (
 type OpenOptions struct {
 	// FileKeyring supplies the wrapping keys for an encrypted Lite database.
 	FileKeyring string
+	// DirectoryKeyring encrypts the root and named table primaries in StorageDirectory.
+	// OpenWithOptions enrolls a fresh directory. Existing stores require their original owner.
+	DirectoryKeyring *DirectoryKeyring
 	// ModelsDir selects models used by database enrichments. Empty uses default.
 	ModelsDir string
 	// InferenceConnectionsJSON is an operator-owned map of managed inference connections.
@@ -413,7 +423,7 @@ func CreateHosted(path string) (*DB, error) {
 	return newDB(unsafe.Pointer(handle)), nil
 }
 
-// OpenWithOptions opens an Antfly Lite database using explicit C ABI options.
+// OpenWithOptions opens a Lite file or directory database using explicit C ABI options.
 func OpenWithOptions(path string, opts OpenOptions) (*DB, error) {
 	return openWithOptions(path, opts, false)
 }
@@ -491,7 +501,19 @@ func openWithOptions(path string, opts OpenOptions, create bool) (*DB, error) {
 
 	var handle *C.antfly_db
 	var code C.antfly_error_code
-	if opts.FileKeyring != "" {
+	if directory := opts.DirectoryKeyring; directory != nil {
+		if create || opts.Storage != StorageDirectory || opts.FileKeyring != "" {
+			return nil, fmt.Errorf("%w: DirectoryKeyring requires a directory open without FileKeyring", InvalidArgument)
+		}
+		if strings.IndexByte(directory.Owner, 0) >= 0 || strings.IndexByte(directory.Path, 0) >= 0 || strings.IndexByte(path, 0) >= 0 {
+			return nil, fmt.Errorf("%w: directory owner and paths must be NUL-free", InvalidArgument)
+		}
+		owner := C.CString(directory.Owner)
+		defer C.free(unsafe.Pointer(owner))
+		ring := C.CString(directory.Path)
+		defer C.free(unsafe.Pointer(ring))
+		code = C.antfly_db_open_with_keyring(cPath, owner, ring, &cOpts, &handle)
+	} else if opts.FileKeyring != "" {
 		if strings.IndexByte(opts.FileKeyring, 0) >= 0 || strings.IndexByte(path, 0) >= 0 {
 			return nil, fmt.Errorf("invalid encrypted Lite database or keyring path")
 		}

@@ -217,6 +217,8 @@ class OpenOptions:
     process_memory_budget_mb: int = 0
     busy_timeout: float | int | timedelta | None = None
     file_keyring: str | os.PathLike[str] | None = None
+    directory_keyring: str | os.PathLike[str] | None = None
+    directory_owner: str | None = None
 
 
 def _new_database(handle: _ctypes.c_void_p) -> Database:
@@ -329,7 +331,20 @@ def _open_with_options(path: str | os.PathLike[str], opts: OpenOptions, create: 
 
     c_path = _ffi.path_to_bytes(path)
     handle = _ctypes.c_void_p()
-    if opts.file_keyring is None:
+    if opts.directory_keyring is not None or opts.directory_owner is not None:
+        if create or opts.storage != Storage.DIRECTORY or opts.file_keyring is not None:
+            raise errors.InvalidArgumentError(message="directory keys require a directory open")
+        if not opts.directory_keyring or not opts.directory_owner:
+            raise errors.InvalidArgumentError(message="directory_keyring and directory_owner are both required")
+        ring = _ffi.path_to_bytes(opts.directory_keyring)
+        owner = opts.directory_owner.encode("utf-8")
+        if any(not value or b"\0" in value for value in (c_path, owner, ring)):
+            raise errors.InvalidArgumentError(message="invalid directory path, owner or keyring path")
+        fn = getattr(lib, "antfly_db_open_with_keyring", None)
+        if fn is None:
+            raise errors.UnsupportedError(message="loaded libantfly lacks managed directory key support")
+        code = fn(c_path, owner, ring, _ctypes.byref(c_opts), _ctypes.byref(handle))
+    elif opts.file_keyring is None:
         fn = lib.antfly_db_create_with_options if create else lib.antfly_db_open_with_options
         code = fn(c_path, _ctypes.byref(c_opts), _ctypes.byref(handle))
     else:
@@ -399,6 +414,8 @@ def open(
     profile: Profile = Profile.NATIVE,
     no_sync: bool = False,
     file_keyring: str | os.PathLike[str] | None = None,
+    directory_keyring: str | os.PathLike[str] | None = None,
+    directory_owner: str | None = None,
     busy_timeout: float | int | timedelta | None = None,
     local_runtime: bool = False,
     remote_provider: bool = False,
@@ -414,13 +431,16 @@ def open(
 ) -> Database:
     """Open an existing Antfly database: a .aflite file (storage=Storage.LITE,
     the default) or a directory (storage=Storage.DIRECTORY, created
-    automatically if the path is missing)."""
+    automatically if the path is missing). For managed directory primaries,
+    pass a wrapping keyring and a stable directory_owner on every open."""
     opts = OpenOptions(
         storage=storage,
         mode=mode,
         profile=profile,
         no_sync=no_sync,
         file_keyring=file_keyring,
+        directory_keyring=directory_keyring,
+        directory_owner=directory_owner,
         busy_timeout=busy_timeout,
         remote_provider_configured=remote_provider,
         local_runtime_configured=local_runtime,

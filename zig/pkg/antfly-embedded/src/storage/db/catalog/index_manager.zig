@@ -10182,8 +10182,11 @@ pub const IndexManager = struct {
             defer self.alloc.free(relative_root);
             switch (artifact.checkpoint) {
                 .lsm => |*checkpoint| {
-                    const manifest_path = try self.retainNativeBackupAllocation(&native_owned, try std.fs.path.join(self.alloc, &.{ relative_root, "manifest.bin" }));
-                    try native_specs.append(self.alloc, .{ .relative_path = manifest_path, .source = .{ .bytes = checkpoint.manifest_bytes } });
+                    for (0..checkpoint.controlFileCount()) |index| {
+                        const control = checkpoint.controlFile(index);
+                        const path = try self.retainNativeBackupAllocation(&native_owned, try std.fs.path.join(self.alloc, &.{ relative_root, control.name }));
+                        try native_specs.append(self.alloc, .{ .relative_path = path, .source = .{ .bytes = control.bytes } });
+                    }
                     for (checkpoint.run_paths, checkpoint.run_ids) |source, run_id| {
                         const relative = try self.retainNativeBackupAllocation(&native_owned, try std.fmt.allocPrint(self.alloc, "{s}/runs/{d}.tbl", .{ relative_root, run_id }));
                         try native_specs.append(self.alloc, .{ .relative_path = relative, .source = .{ .immutable_file = source } });

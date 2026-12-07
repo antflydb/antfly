@@ -27,6 +27,7 @@ pub const cache = @import("cache.zig");
 pub const wal = @import("wal.zig");
 pub const Options = impl.Options;
 pub const WalProtection = impl.WalProtection;
+pub const DirectoryKey = impl.DirectoryKey;
 pub const Backend = impl.Backend;
 pub const BackendHandle = impl.BackendHandle;
 pub const BackgroundExecutor = background.Executor;

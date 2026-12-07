@@ -34,6 +34,27 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         printUsage();
         return;
     }
+    if (std.mem.eql(u8, kind, "rewrap-directory-primary")) {
+        const path = iterator.next() orelse return error.InvalidArguments;
+        const owner = iterator.next() orelse return error.InvalidArguments;
+        const current_path = iterator.next() orelse return error.InvalidArguments;
+        const replacement_path = iterator.next() orelse return error.InvalidArguments;
+        if (iterator.next() != null or path.len == 0 or owner.len == 0 or current_path.len == 0 or replacement_path.len == 0)
+            return error.InvalidArguments;
+        const local = @import("antfly_local_sources");
+        const Keyring = local.common_secret_keyring.Keyring;
+        var current: Keyring = .{ .alloc = init.gpa, .io = init.io, .path = current_path };
+        var replacement: Keyring = .{ .alloc = init.gpa, .io = init.io, .path = replacement_path };
+        const absolute = try std.Io.Dir.cwd().realPathFileAlloc(init.io, path, init.gpa);
+        defer init.gpa.free(absolute);
+        try local.storage_lsm_backend.Backend.rewrapClosedDirectoryKey(init.gpa, absolute, .{
+            .io = init.io,
+            .provider = current.provider(),
+            .owner = owner,
+        }, replacement.provider());
+        std.debug.print("Rewrapped the directory primary key. Retained backups keep their original wrapping keys.\n", .{});
+        return;
+    }
     if (std.mem.eql(u8, kind, "recover-vector-block")) {
         const damaged = iterator.next() orelse return error.InvalidArguments;
         const references = iterator.next() orelse return error.InvalidArguments;
@@ -191,6 +212,7 @@ fn printProgress(_: ?*anyopaque, raw: []const u8) !void {
 }
 
 fn printUsage() void {
+    std.debug.print("Usage: antfly storage rewrap-directory-primary <stopped-primary-directory> <owner-id> <current-keyring> <new-keyring>\n", .{});
     std.debug.print("Usage: antfly storage recover-vector-block <damaged.afvb> <vector-blocks-dir> <source-vectors-dir> <new-output-file>\n", .{});
     std.debug.print("Usage: antfly storage provision-pgwire-spool <absolute-directory>\n", .{});
     std.debug.print(

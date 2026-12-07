@@ -26,6 +26,8 @@ const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const native_artifact_sink = @import("../native_artifact_sink.zig");
 const lsm_backend = @import("../lsm_backend/mod.zig");
+const wal_checkpoint = @import("../lsm_backend/wal_checkpoint.zig");
+const directory_key = @import("../../common/directory_key.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -842,13 +844,15 @@ fn writeManifestFromArtifacts(
             .projection_name = artifact.projection_name,
         };
     }
-    const encoded = try std.json.Stringify.valueAlloc(alloc, Manifest{
+    const manifest = Manifest{
         .format_version = format_version,
         .capture_target_sequence = capture_target_sequence,
         .artifacts = manifest_artifacts,
         .projections = projections,
         .primary = primary,
-    }, .{});
+    };
+    try validatePrimaryInventory(&manifest);
+    const encoded = try std.json.Stringify.valueAlloc(alloc, manifest, .{});
     defer alloc.free(encoded);
     try ensureActive(cancellation);
     if (encoded.len > max_manifest_bytes) return error.NativeBackupManifestTooLarge;
@@ -1121,7 +1125,7 @@ fn validatePrimary(primary: Primary) !void {
     const supported = (std.mem.eql(u8, primary.artifact_format, "antfly-kv-stream") and
         primary.artifact_version == 2) or
         (std.mem.eql(u8, primary.artifact_format, "antfly-lsm-checkpoint") and
-            (primary.artifact_version >= 1 and primary.artifact_version <= 4));
+            (primary.artifact_version >= 1 and primary.artifact_version <= wal_checkpoint.managed_directory_version));
     if (!supported or primary.source_backend.len == 0 or
         (std.mem.eql(u8, primary.artifact_format, "antfly-lsm-checkpoint") and
             !std.mem.eql(u8, primary.source_backend, "lsm")))
@@ -1134,6 +1138,9 @@ fn validatePrimaryInventory(manifest: *const Manifest) !void {
     const physical = std.mem.eql(u8, manifest.primary.artifact_format, "antfly-lsm-checkpoint");
     const has_store = manifestContainsArtifact(manifest, "store.bin");
     const has_lsm_manifest = manifestContainsArtifact(manifest, primary_lsm_directory_name ++ "/manifest.bin");
+    const key_path = primary_lsm_directory_name ++ "/" ++ directory_key.basename;
+    const managed = physical and manifest.primary.artifact_version == wal_checkpoint.managed_directory_version;
+    if (manifestContainsArtifact(manifest, key_path) != managed) return error.InvalidNativeBackupManifest;
     if (physical) {
         if (has_store or !has_lsm_manifest) return error.InvalidNativeBackupManifest;
     } else if (!has_store or has_lsm_manifest) {
@@ -1142,9 +1149,31 @@ fn validatePrimaryInventory(manifest: *const Manifest) !void {
 
     for (manifest.artifacts) |artifact| {
         if (!std.mem.startsWith(u8, artifact.path, primary_lsm_directory_name ++ "/")) continue;
+        if (std.mem.eql(u8, artifact.path, key_path)) {
+            if (artifact.size_bytes == 0 or artifact.size_bytes > directory_key.max_envelope_bytes) return error.InvalidNativeBackupManifest;
+            continue;
+        }
         if (!physical or !validLsmCheckpointArtifactPath(artifact.path))
             return error.InvalidNativeBackupManifest;
     }
+}
+
+test "managed directory native checkpoint inventory binds the bounded wrapped key to version five" {
+    var files = [_]Artifact{
+        .{ .path = "primary-lsm/" ++ directory_key.basename, .role = .primary, .size_bytes = 256, .sha256 = "", .projection_name = "" },
+        .{ .path = "primary-lsm/manifest.bin", .role = .primary, .size_bytes = 128, .sha256 = "", .projection_name = "" },
+    };
+    var manifest = Manifest{ .format_version = format_version, .capture_target_sequence = 0, .artifacts = &files, .projections = &.{}, .primary = .{ .source_backend = "lsm", .artifact_format = "antfly-lsm-checkpoint", .artifact_version = wal_checkpoint.managed_directory_version } };
+    try validatePrimaryInventory(&manifest);
+    files[0].size_bytes = directory_key.max_envelope_bytes + 1;
+    try std.testing.expectError(error.InvalidNativeBackupManifest, validatePrimaryInventory(&manifest));
+    files[0].size_bytes = 256;
+    manifest.artifacts = files[1..];
+    try std.testing.expectError(error.InvalidNativeBackupManifest, validatePrimaryInventory(&manifest));
+    manifest.primary.artifact_version = 4;
+    try validatePrimaryInventory(&manifest);
+    manifest.artifacts = &files;
+    try std.testing.expectError(error.InvalidNativeBackupManifest, validatePrimaryInventory(&manifest));
 }
 
 fn validLsmCheckpointArtifactPath(path: []const u8) bool {

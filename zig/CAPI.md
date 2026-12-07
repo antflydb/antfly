@@ -77,6 +77,41 @@ for `ANTFLY_STORAGE_KIND_LITE` only. Directory storage should use
 open-or-create behavior until the directory backend exposes an exclusive create
 primitive.
 
+### Encrypted directory primaries
+
+Call `antfly_db_open_with_keyring(path, owner, keyring, options, out_db)` to
+enroll a fresh directory or reopen one. Pass a stable, unique, nonsecret
+owner identifier and the path to a local or AWS KMS keyring. A NULL options
+pointer selects a synchronous directory writer. Read-only and status opens
+require an enrolled directory and the same owner. The handle copies both
+strings and keeps its key provider available for lazy table opens.
+
+Each named table gets a fresh primary data key bound to its numeric catalog ID
+and the root owner. Coverage includes document and relational primary records,
+the primary WAL, runs and manifests. Use encrypted volumes for secondary
+indexes, artifacts, temporary files and other storage outside that primary.
+
+An operator rotating one named primary uses its path
+`embedded/tables/<id>` beneath the database and its derived owner. Compute
+that owner as lowercase hexadecimal SHA-256 over the UTF-8 bytes of
+`antfly/embedded/directory-table-owner/v1`, a zero byte, the root owner's
+UTF-8 bytes, and the catalog table ID as eight little-endian bytes.
+
+To restore a logical AFB or encrypted AFE, open an empty target with its own
+owner and keyring, then import through that handle. The staged database
+encrypts the root and named table primaries before publication. A path-only
+restore cannot replace an enrolled primary. [Keyrings and backup storage](ENCRYPTION.md)
+
+For native SDK opens, select directory storage and pass the following options.
+A writer opening a new directory enrolls the root and its named table primaries.
+
+| SDK | Directory credentials |
+| --- | --- |
+| Go | `OpenOptions{Storage: StorageDirectory, DirectoryKeyring: &DirectoryKeyring{Owner: owner, Path: keyring}}` |
+| Rust | `OpenOptions::new().directory_keyring(owner, keyring)` |
+| Python | `af.open(path, storage=af.Storage.DIRECTORY, directory_owner=owner, directory_keyring=keyring)` |
+| TypeScript | `openWithOptions(path, { storage: Storage.Directory, directoryOwner: owner, directoryKeyring: keyring })` |
+
 ### Encrypted Lite connections
 
 Call `antfly_lite_create_with_keyring` to create an encrypted database or

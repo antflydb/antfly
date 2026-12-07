@@ -3501,6 +3501,7 @@ pub const LiteResolvedOpenOptions = struct {
     // The provider is borrowed for initial admission only. Runtime generations
     // authenticate their own descriptors using the owner's mounted file key.
     file_key_provider: ?lite_backend.native.FileKeyProvider = null,
+    directory_keys: ?@import("directory_keys.zig").Options = null,
     mounted_file_key: ?*const lite_backend.native.FileKey = null,
     redo_recovery_base: ?lite_backend.native.RedoRecoveryCursor = null,
     storage_kind: StorageKind = .lite,
@@ -3975,7 +3976,13 @@ pub fn openDirectoryHandle(
     const out = out_handle orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": output pointer must not be null");
     out.* = null;
     if (create) return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": directory storage must be opened; this entry point cannot create it");
-    const handle = openDirectoryHandleAlloc(path, resolved) catch |err| return capi.mapError(err);
+    const handle = openDirectoryHandleAlloc(path, resolved) catch |err| {
+        if (resolved.directory_keys != null) switch (err) {
+            error.CorruptInput, error.Unavailable, error.AuthenticationFailed => return capi.mapErrorContext(error.InvalidDirectoryCredentials, "could not authenticate the directory owner and keyring"),
+            else => {},
+        };
+        return capi.mapError(err);
+    };
     out.* = publishHandle(handle) catch |err| return capi.mapError(err);
     return .ok;
 }
@@ -3985,6 +3992,12 @@ pub fn openDirectoryHandleAlloc(path: []const u8, resolved: LiteResolvedOpenOpti
     errdefer @import("io_lifetime.zig").release();
     const alloc = std.heap.c_allocator;
     var options = dbOpenOptionsFromResolved(resolved, false);
+    var handle_owns_db = false;
+    const keys = if (resolved.directory_keys) |args| try @import("directory_keys.zig").Mount.init(alloc, args) else null;
+    errdefer if (!handle_owns_db) {
+        if (keys) |mount| mount.deinit();
+    };
+    if (keys) |mount| options.primary_backend.lsm.directory_key = mount.root();
     options.identity_namespace = .{ .table_id = 1, .shard_id = 1, .range_id = 1 };
     options.prefer_existing_identity_namespace = true;
     // Restore providers before any generated replay can start. Resolution and
@@ -3993,7 +4006,6 @@ pub fn openDirectoryHandleAlloc(path: []const u8, resolved: LiteResolvedOpenOpti
     // On a sized stack, like every other runtime open: Debug frames on this
     // path take megabytes, and the caller's thread is not ours.
     var db = try @import("lite_connection.zig").callOnOpenStack(null, db_mod.DB.open, .{ alloc, path, options });
-    var handle_owns_db = false;
     errdefer if (!handle_owns_db) db.close();
     const handle = alloc.create(Handle) catch return error.OutOfMemory;
     errdefer if (!handle_owns_db) alloc.destroy(handle);
@@ -4005,6 +4017,7 @@ pub fn openDirectoryHandleAlloc(path: []const u8, resolved: LiteResolvedOpenOpti
         .open_mode = resolved.open_mode,
         .embedded_path = try alloc.dupe(u8, path),
         .embedded_open_options = options,
+        .directory_keys = keys,
         .lite_generated_enrichment_replay = resolved.generated_enrichment_replay,
     };
     handle_owns_db = true;
@@ -4038,7 +4051,7 @@ pub fn openGenericHandle(
     var backoff_ms: i64 = 1;
     while (true) {
         const remaining_ns = deadline_ns - std.Io.Timestamp.now(io, .awake).toNanoseconds();
-        if (remaining_ns <= 0) return capi.recordError(.busy, @src().fn_name ++ ": timed out waiting for the Lite writer lock");
+        if (remaining_ns <= 0) return capi.recordError(.busy, @src().fn_name ++ ": timed out waiting for the database writer lock");
         const sleep_ns = @min(@as(i96, backoff_ms) * std.time.ns_per_ms, remaining_ns);
         io.sleep(.fromNanoseconds(sleep_ns), .awake) catch |err| return capi.mapErrorContext(err, @src().fn_name);
         const code = openGenericHandleOnce(path, resolved, create, out_handle);
@@ -4073,6 +4086,110 @@ pub fn antfly_db_open_with_options(path: ?[*:0]const u8, options: ?*const capi.O
     const path_slice = cStringSpan(path) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": path pointer must not be null");
     const resolved = resolveOpenOptions(options) catch |err| return capi.mapError(err);
     return openGenericHandle(path_slice, resolved, false, out);
+}
+
+pub fn antfly_db_open_with_keyring(path: ?[*:0]const u8, owner: ?[*:0]const u8, keyring: ?[*:0]const u8, options: ?*const capi.OpenOptions, out_handle: ?*?*anyopaque) callconv(.c) capi.ErrorCode {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_open_with_keyring), .{ .name = "antfly_db_open_with_keyring" }), .{ path, owner, keyring, options, out_handle });
+    capi.clearLastError();
+    const out = out_handle orelse return capi.mapError(error.InvalidArgument);
+    out.* = null;
+    const db_path = cStringSpan(path) orelse return capi.mapError(error.InvalidArgument);
+    const owner_id = cStringSpan(owner) orelse return capi.mapError(error.InvalidArgument);
+    const ring_path = cStringSpan(keyring) orelse return capi.mapError(error.InvalidArgument);
+    @import("../common/secret_contract.zig").validateName(owner_id) catch |err| return capi.mapError(err);
+    var resolved = resolveOpenOptions(options) catch |err| return capi.mapError(err);
+    if (resolved.storage_kind != .directory or resolved.no_sync or db_path.len == 0 or ring_path.len == 0) return capi.mapError(error.InvalidArgument);
+    resolved.directory_keys = .{ .keyring_path = ring_path, .owner = owner_id };
+    return openGenericHandle(db_path, resolved, false, out);
+}
+
+test "capi directory keyring admits the root and named tables and keeps imported primaries encrypted" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const parent = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(parent);
+    const source = try std.fmt.allocPrintSentinel(a, "{s}/source", .{parent}, 0);
+    defer a.free(source);
+    const dest = try std.fmt.allocPrintSentinel(a, "{s}/dest", .{parent}, 0);
+    defer a.free(dest);
+    const key_path = try std.fmt.allocPrintSentinel(a, "{s}/ring.json", .{parent}, 0);
+    defer a.free(key_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "ring.json", .data =
+        \\{"active":"test","keys":[{"id":"test","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    var src: ?*anyopaque = null;
+    defer antfly_db_close(src);
+    const readonly = capi.OpenOptions{ .storage_kind = capi.storage_kind_directory, .open_mode = capi.open_mode_readonly };
+    const invalid_options = capi.OpenOptions{ .storage_kind = capi.storage_kind_lite };
+    try std.testing.expectEqual(capi.ErrorCode.invalid_argument, antfly_db_open_with_keyring(source, "source-owner", key_path, &invalid_options, &src));
+    const unsynced = capi.OpenOptions{ .storage_kind = capi.storage_kind_directory, .flags = capi.open_flag_no_sync };
+    try std.testing.expectEqual(capi.ErrorCode.invalid_argument, antfly_db_open_with_keyring(source, "source-owner", key_path, &unsynced, &src));
+    try std.testing.expect(antfly_db_open_with_keyring(source, "source-owner", key_path, &readonly, &src) != .ok);
+    var owner = "source-owner".*;
+    {
+        const caller_key_path = try a.dupeZ(u8, key_path);
+        defer a.free(caller_key_path);
+        try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_open_with_keyring(source, &owner, caller_key_path, null, &src));
+        @memset(caller_key_path, 'z');
+        @memset(&owner, 'z');
+    }
+    var second_writer: ?*anyopaque = null;
+    try std.testing.expectEqual(capi.ErrorCode.busy, antfly_db_open_with_keyring(source, "source-owner", key_path, null, &second_writer));
+    try std.testing.expect(second_writer == null);
+    const tables = @import("tables.zig");
+    try std.testing.expectEqual(capi.ErrorCode.ok, tables.antfly_db_create_table_json(src, .fromSlice("authors"), .fromSlice("{}")));
+    var named: ?*anyopaque = null;
+    try std.testing.expectEqual(capi.ErrorCode.ok, tables.antfly_db_open_table(src, .fromSlice("authors"), &named));
+    const writes = [_]capi.WriteIntent{.{ .key = .fromSlice("author"), .value = .fromSlice("{\"name\":\"Alice\"}") }};
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_batch(named, &writes, 1, null, 0, 1, 0));
+    antfly_db_close(named);
+    var backup: capi.Buffer = .{};
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_backup(src, &backup));
+    defer antfly_buffer_free(&backup);
+    antfly_db_close(src);
+    src = null;
+    try std.testing.expectEqual(capi.ErrorCode.invalid_argument, antfly_db_open_with_options(source, &readonly, &src));
+    try std.testing.expectEqual(capi.ErrorCode.invalid_argument, antfly_db_open_with_keyring(source, "different-owner", key_path, &readonly, &src));
+    try std.testing.expect(src == null);
+    const status = capi.OpenOptions{ .storage_kind = capi.storage_kind_directory, .open_mode = capi.open_mode_status_only };
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_open_with_keyring(source, "source-owner", key_path, &status, &src));
+    antfly_db_close(src);
+    src = null;
+
+    var dst: ?*anyopaque = null;
+    defer antfly_db_close(dst);
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_open_with_keyring(dest, "recipient-owner", key_path, null, &dst));
+    const archive = capi.Slice{ .ptr = backup.ptr, .len = backup.len };
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_import_backup(dst, archive));
+    antfly_db_close(dst);
+    dst = null;
+    var report: capi.Buffer = .{};
+    try std.testing.expectEqual(capi.ErrorCode.invalid_argument, antfly_restore_backup_json(dest, null, archive, true, &report));
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_open_with_keyring(dest, "recipient-owner", key_path, &readonly, &dst));
+    try std.testing.expectEqual(capi.ErrorCode.ok, tables.antfly_db_open_table(dst, .fromSlice("authors"), &named));
+    var value: capi.Buffer = .{};
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_lookup_json(named, .fromSlice("author"), &value));
+    defer antfly_buffer_free(&value);
+    try std.testing.expect(std.mem.indexOf(u8, value.ptr.?[0..value.len], "Alice") != null);
+    antfly_db_close(named);
+
+    const record = @import("../common/secret_record.zig");
+    for ([_][]const u8{ "source", "dest" }, [_][]const u8{ "source-owner", "recipient-owner" }) |dir, root_owner| {
+        const root_key = try std.fs.path.join(a, &.{ dir, "directory.key" });
+        defer a.free(root_key);
+        const named_key = try std.fs.path.join(a, &.{ dir, "embedded/tables/2/directory.key" });
+        defer a.free(named_key);
+        const limit = @import("../common/directory_key.zig").max_envelope_bytes;
+        const root_envelope = try tmp.dir.readFileAlloc(io, root_key, a, .limited(limit));
+        defer a.free(root_envelope);
+        const table_envelope = try tmp.dir.readFileAlloc(io, named_key, a, .limited(limit));
+        defer a.free(table_envelope);
+        try std.testing.expectEqualStrings(root_owner, (try record.decode(root_envelope)).identity.key);
+        try std.testing.expect(!std.mem.eql(u8, root_owner, (try record.decode(table_envelope)).identity.key));
+    }
 }
 
 pub fn antfly_db_create_with_options(path: ?[*:0]const u8, options: ?*const capi.OpenOptions, out_handle: ?*?*anyopaque) callconv(.c) capi.ErrorCode {
@@ -4424,7 +4541,7 @@ fn importDatabaseImage(handle: *Handle, backup: capi.Slice) capi.ErrorCode {
         // whichever generation the durable publication selected.
         handle.db.close();
         handle.db_live = false;
-        const restored = restoreDatabaseArchiveToDirectory(handle.alloc, io_impl.io(), path, &archive, true);
+        const restored = restoreDatabaseArchiveToDirectory(handle.alloc, io_impl.io(), path, &archive, true, handle.directory_keys);
         var opts = handle.embedded_open_options;
         opts.backend_runtime = null;
         opts.identity_namespace = .{ .table_id = 1, .shard_id = 1, .range_id = 1 };
@@ -4729,7 +4846,7 @@ pub fn restorePortableBackupToDirectory(
     replace: bool,
 ) !void {
     if (backup.len == 0) return error.InvalidArgument;
-    try restoreDatabaseArchiveToDirectory(alloc, io, dest_path, backup, replace);
+    try restoreDatabaseArchiveToDirectory(alloc, io, dest_path, backup, replace, null);
 }
 
 fn restoreDatabaseArchiveToDirectory(
@@ -4738,6 +4855,7 @@ fn restoreDatabaseArchiveToDirectory(
     dest_path: []const u8,
     source: anytype,
     replace: bool,
+    directory_keys: ?*@import("directory_keys.zig").Mount,
 ) !void {
     const live_path = std.mem.trimEnd(u8, dest_path, "/");
     if (live_path.len == 0) return error.InvalidArgument;
@@ -4747,6 +4865,7 @@ fn restoreDatabaseArchiveToDirectory(
     // the destination exists.
     try transition.reconcilePublished();
     if (capiPathExists(io, live_path) and !replace) return error.PathAlreadyExists;
+    if (replace) try @import("directory_keys.zig").verifyReplacement(alloc, io, live_path, directory_keys);
 
     // A mounted import validates before closing the target. A path restore
     // validates here after checking admission. Both borrow one catalog.
@@ -4757,9 +4876,11 @@ fn restoreDatabaseArchiveToDirectory(
     var staged = try transition.beginStaging();
     defer staged.deinit();
     {
-        var db = try db_mod.DB.open(alloc, staged.path(), .{ .staged_generation = &staged, .identity_namespace = archive.rootIdentity() });
+        var options = db_mod.OpenOptions{ .staged_generation = &staged, .identity_namespace = archive.rootIdentity() };
+        if (directory_keys) |keys| options.primary_backend.lsm.directory_key = keys.root();
+        var db = try db_mod.DB.open(alloc, staged.path(), options);
         defer db.close();
-        try @import("database_backup.zig").populate(alloc, &db, null, staged.path(), archive);
+        try @import("database_backup.zig").populate(alloc, &db, null, staged.path(), archive, directory_keys);
     }
     switch (try staged.publish()) {
         .durable => {},
@@ -4850,7 +4971,7 @@ pub fn restorePortableSourceToLiteFile(
         var db = try db_mod.DB.open(alloc, tmp_path, opts);
         defer db.close();
         if (comptime @TypeOf(populate) == @TypeOf(null)) {
-            try @import("database_backup.zig").populate(alloc, &db, &backend, db.core.path, &archive);
+            try @import("database_backup.zig").populate(alloc, &db, &backend, db.core.path, &archive, null);
         } else {
             try populate(context, alloc, &db, &backend, io);
         }
@@ -12150,6 +12271,7 @@ comptime {
         "antfly_error_code_description",
         "antfly_open_options_init",
         "antfly_db_open_with_options",
+        "antfly_db_open_with_keyring",
         "antfly_db_create_with_options",
         "antfly_lite_open_with_keyring",
         "antfly_lite_create_with_keyring",

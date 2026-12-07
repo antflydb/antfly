@@ -471,6 +471,13 @@ unsafe extern "C" {
         options: *const antfly_open_options,
         out_db: *mut *mut antfly_db,
     ) -> antfly_error_code;
+    pub fn antfly_db_open_with_keyring(
+        path: *const c_char,
+        owner: *const c_char,
+        keyring: *const c_char,
+        options: *const antfly_open_options,
+        out_db: *mut *mut antfly_db,
+    ) -> antfly_error_code;
     pub fn antfly_db_create_with_options(
         path: *const c_char,
         options: *const antfly_open_options,

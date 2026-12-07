@@ -273,13 +273,14 @@ pub const PrimaryStoreOwner = union(enum) {
         self.* = .none;
     }
 
-    pub fn prepareSplitRightToDir(self: *PrimaryStoreOwner, split_key: []const u8, dest_dir: []const u8, protection: ?*const lsm_backend_mod.WalProtection) !bool {
+    pub fn prepareSplitRightToDir(self: *PrimaryStoreOwner, split_key: []const u8, dest_dir: []const u8, protection: ?*const lsm_backend_mod.WalProtection, managed: ?lsm_backend_mod.DirectoryKey) !bool {
         return switch (self.*) {
             .none, .mem => false,
             .lsm => |owner| blk: {
                 if (owner.split_options) |split_opts| {
                     var child_opts = split_opts;
                     child_opts.wal_protection = protection;
+                    child_opts.directory_key = managed;
                     _ = try owner.handle.backend.prepareSplitRightToDir(split_key, dest_dir, child_opts);
                     break :blk true;
                 }
@@ -373,6 +374,23 @@ pub const PrimaryStoreOwner = union(enum) {
             .none, .mem => null,
             .lsm => |owner| owner.handle.backend,
         };
+    }
+
+    /// Reopen an immutable native cut with the credentials its format requires.
+    /// Managed cuts retain the wrapped DEK that was current when the cut was pinned.
+    pub fn openSealedPrimary(self: *PrimaryStoreOwner, alloc: Allocator, io: std.Io, path: []const u8, artifact_version: u32) !lsm_backend_mod.Backend {
+        var opts = lsm_backend_mod.Options{
+            .backend = .{ .read_only = true, .create_if_missing = false },
+            .read_runtime = lsm_backend_mod.storage_io.ReadRuntime.init(io),
+        };
+        if (artifact_version == @import("../lsm_backend/wal_checkpoint.zig").managed_directory_version) {
+            const owner = self.lsmBackend() orelse return error.LsmDirectoryKeyRequired;
+            opts.directory_key = owner.directoryKeyForRead() orelse return error.LsmDirectoryKeyRequired;
+        } else if (artifact_version >= 2) {
+            const owner = self.lsmBackend() orelse return error.LsmWalKeyRequired;
+            opts.wal_protection = owner.options.wal_protection orelse return error.LsmWalKeyRequired;
+        }
+        return lsm_backend_mod.Backend.open(alloc, path, opts);
     }
 
     pub fn runLsmMaintenanceStep(self: *PrimaryStoreOwner) !bool {

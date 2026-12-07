@@ -23,8 +23,11 @@ const Aead = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
 pub const magic = "AFWLCK01";
 pub const legacy_directory_magic = "AFDRCK01";
 pub const directory_magic = "AFDMCK01";
+pub const managed_directory_magic = "AFDMCK02";
+pub const managed_directory_version: u32 = 5;
 
 pub fn version(prefix: []const u8) u32 {
+    if (std.mem.startsWith(u8, prefix, managed_directory_magic)) return managed_directory_version;
     if (std.mem.startsWith(u8, prefix, directory_magic)) return 4;
     if (std.mem.startsWith(u8, prefix, legacy_directory_magic)) return 3;
     if (std.mem.startsWith(u8, prefix, magic)) return 2;
@@ -32,10 +35,12 @@ pub fn version(prefix: []const u8) u32 {
 }
 
 fn writeMagic(scope: *const Protection) []const u8 {
+    if (scope.managed) return managed_directory_magic;
     return if (scope.runs != null) directory_magic else magic;
 }
 fn accepts(scope: *const Protection, prefix: []const u8) bool {
     const v = version(prefix);
+    if (scope.managed) return v == managed_directory_version;
     return if (scope.runs != null) v == 3 or v == 4 else v == 2;
 }
 

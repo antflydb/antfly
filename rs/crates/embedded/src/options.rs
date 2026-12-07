@@ -105,6 +105,14 @@ pub struct TtlCleanupOptions {
     pub grace_period_ns: u64,
 }
 
+/// Stable owner and external keyring for a managed directory primary.
+/// Preserve the owner when moving the database to a new path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryKeyring {
+    pub owner: String,
+    pub path: std::path::PathBuf,
+}
+
 /// Configures [`crate::Database::open`] and [`crate::Database::create`].
 ///
 /// `busy_timeout`, like `sqlite3_busy_timeout`, retries Lite admission while
@@ -127,6 +135,8 @@ pub struct OpenOptions {
     pub storage: Storage,
     /// Wrapping-key file for an encrypted Lite database.
     pub file_keyring: Option<std::path::PathBuf>,
+    /// Encrypts the root and named table directory primaries.
+    pub directory_keyring: Option<DirectoryKeyring>,
     pub mode: OpenMode,
     pub profile: Profile,
     pub no_sync: bool,
@@ -155,6 +165,20 @@ impl OpenOptions {
 
     pub fn file_keyring(mut self, path: impl AsRef<std::path::Path>) -> Self {
         self.file_keyring = Some(path.as_ref().to_path_buf());
+        self
+    }
+
+    /// Selects directory storage and the credentials for enrollment or reopen.
+    pub fn directory_keyring(
+        mut self,
+        owner: impl Into<String>,
+        path: impl Into<std::path::PathBuf>,
+    ) -> Self {
+        self.storage = Storage::Directory;
+        self.directory_keyring = Some(DirectoryKeyring {
+            owner: owner.into(),
+            path: path.into(),
+        });
         self
     }
 

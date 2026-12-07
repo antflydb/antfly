@@ -258,6 +258,11 @@ _FUNCTIONS: list[tuple[str, list[object], object]] = [
     ("antfly_threading_mode", [], ctypes.c_uint32),
     ("antfly_lite_create_with_keyring", [ctypes.c_char_p, ctypes.c_char_p, _OPTS_P, ctypes.POINTER(_VOID_P)], _ERR),
     ("antfly_lite_open_with_keyring", [ctypes.c_char_p, ctypes.c_char_p, _OPTS_P, ctypes.POINTER(_VOID_P)], _ERR),
+    (
+        "antfly_db_open_with_keyring",
+        [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, _OPTS_P, ctypes.POINTER(_VOID_P)],
+        _ERR,
+    ),
     ("antfly_db_open_with_options", [ctypes.c_char_p, _OPTS_P, ctypes.POINTER(_VOID_P)], _ERR),
     ("antfly_db_create_with_options", [ctypes.c_char_p, _OPTS_P, ctypes.POINTER(_VOID_P)], _ERR),
     ("antfly_lite_open_hosted", [ctypes.c_char_p, ctypes.POINTER(_VOID_P)], _ERR),
@@ -437,6 +442,7 @@ _OPTIONAL_FUNCTIONS = frozenset(
     {
         "antfly_db_backup_encrypted_file",
         "antfly_db_import_encrypted_file",
+        "antfly_db_open_with_keyring",
         "antfly_lite_create_with_keyring",
         "antfly_lite_open_with_keyring",
         "antfly_db_graph_catalog_json",

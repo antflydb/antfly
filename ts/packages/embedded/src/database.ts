@@ -56,6 +56,7 @@ import {
   type ReplayGeneratedEnrichmentsResult,
   type StableSnapshotReport,
   type Status,
+  Storage,
   type TxnStatus,
   type VacuumReport,
   type WriteIntent,
@@ -961,7 +962,32 @@ async function openOrCreate(path: string, opts: OpenOptions, create: boolean): P
   const options = buildOpenOptionsStruct(native, opts);
   const outHandle: unknown[] = [null];
   let code: number;
-  if (opts.fileKeyring === undefined) {
+  if (opts.directoryKeyring !== undefined || opts.directoryOwner !== undefined) {
+    if (create || opts.storage !== Storage.Directory || opts.fileKeyring !== undefined) {
+      throw new InvalidArgumentError("Directory keys require a directory open");
+    }
+    const { directoryKeyring, directoryOwner } = opts;
+    if (
+      !directoryOwner ||
+      !directoryKeyring ||
+      !path ||
+      [path, directoryOwner, directoryKeyring].some((value) => value.includes("\0"))
+    ) {
+      throw new InvalidArgumentError(
+        "A valid database path, directoryOwner and directoryKeyring are required"
+      );
+    }
+    if (!native.dbOpenWithKeyring)
+      throw new UnsupportedError("Loaded libantfly lacks managed directory key support");
+    code = await callAsync(
+      native.dbOpenWithKeyring,
+      path,
+      directoryOwner,
+      directoryKeyring,
+      options,
+      outHandle
+    );
+  } else if (opts.fileKeyring === undefined) {
     const fn = create ? native.dbCreateWithOptions : native.dbOpenWithOptions;
     code = await callAsync(fn, path, options, outHandle);
   } else {

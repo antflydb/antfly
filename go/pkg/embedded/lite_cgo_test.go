@@ -2942,3 +2942,59 @@ func TestEncryptedLiteSQLConnection(t *testing.T) {
 	}
 
 }
+
+func TestManagedDirectoryKeyring(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "store")
+	ring := filepath.Join(dir, "keyring.json")
+	keys := fmt.Sprintf(`{"active":"a","keys":[{"id":"a","key":"%s"}]}`, strings.Repeat("ab", 32))
+	if err := os.WriteFile(ring, []byte(keys), 0600); err != nil {
+		t.Fatal(err)
+	}
+	options := OpenOptions{Storage: StorageDirectory, DirectoryKeyring: &DirectoryKeyring{Owner: "store-17", Path: ring}}
+	db, err := OpenWithOptions(path, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.CreateTableJSON("orders", []byte(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	table, err := db.OpenTable("orders")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer table.Close()
+	if err := table.Batch([]WriteIntent{{Key: "order-1", Value: []byte(`{"note":"packed"}`)}}, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := table.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []OpenOptions{
+		{Storage: StorageDirectory},
+		{Storage: StorageDirectory, DirectoryKeyring: &DirectoryKeyring{Owner: "different-owner", Path: ring}},
+		{Storage: StorageDirectory, DirectoryKeyring: options.DirectoryKeyring, FileKeyring: ring},
+	} {
+		if unexpected, err := OpenWithOptions(path, invalid); err == nil {
+			unexpected.Close()
+			t.Fatal("opened managed directory with invalid credentials")
+		}
+	}
+	reader, err := OpenWithOptions(path, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	orders, err := reader.OpenTable("orders")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer orders.Close()
+	if row, err := orders.LookupJSON("order-1"); err != nil || !strings.Contains(string(row), "packed") {
+		t.Fatalf("reopened named table row %q: %v", row, err)
+	}
+}
