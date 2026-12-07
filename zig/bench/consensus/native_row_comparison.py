@@ -43,7 +43,14 @@ def measure(node, batches, rows_per_batch):
     }
 
 
-def trial(binary, protocol, root, count, rows_per_batch):
+def wal_pair_count(node):
+    response = node.request("wal-pairs")
+    if not response.isdecimal():
+        raise RuntimeError(f"paired WAL counter unavailable: {response}")
+    return int(response)
+
+
+def trial(binary, protocol, root, count, rows_per_batch, require_paired_wal):
     nodes = [Replica(binary, root, i) for i in range(3)]
     values = {
         f"doc-{i:06d}": {
@@ -77,8 +84,13 @@ def trial(binary, protocol, root, count, rows_per_batch):
             expect(raft_leader(nodes, (0, 1, 2)), 0)
         write(nodes[0], {"inserts": {"a-warmup": {"count": 0}}})
         write(nodes[0], {"inserts": {"a-warmup": {"count": 1}}})
+        pairs_before = wal_pair_count(nodes[0]) if require_paired_wal else None
         inserts_result = measure(nodes[0], inserts, rows_per_batch)
         updates_result = measure(nodes[0], updates, rows_per_batch)
+        timed_wal_pairs = None
+        if pairs_before is not None:
+            timed_wal_pairs = wal_pair_count(nodes[0]) - pairs_before
+            expect(timed_wal_pairs, 2 * count)
 
         # Cold verification excludes the acknowledging process and its files.
         for node in nodes:
@@ -110,6 +122,11 @@ def trial(binary, protocol, root, count, rows_per_batch):
             "batches_per_operation": count,
             "rows_per_batch": rows_per_batch,
             "verified_rows": len(values),
+            **(
+                {"timed_wal_pairs": timed_wal_pairs}
+                if timed_wal_pairs is not None
+                else {}
+            ),
             "inserts": inserts_result,
             "updates": updates_result,
         }
@@ -124,12 +141,14 @@ def main():
     parser.add_argument("--previous", type=Path)
     parser.add_argument("--raft", type=Path)
     parser.add_argument("--pairs", type=int, default=4)
+    parser.add_argument("--require-paired-wal", action="store_true")
     parser.add_argument("--batches", type=int, default=96)
     parser.add_argument("--rows-per-batch", type=int, nargs="+", default=[1, 8])
     args = parser.parse_args()
     if min(args.pairs, args.batches, *args.rows_per_batch) < 1:
         parser.error("all workload sizes must be positive")
-    executables = [(args.binary.resolve(), "quepaxa")]
+    candidate = args.binary.resolve()
+    executables = [(candidate, "quepaxa")]
     if args.previous:
         executables.insert(0, (args.previous.resolve(), "quepaxa"))
     if args.raft:
@@ -151,7 +170,12 @@ def main():
                     prefix="antfly-native-row-"
                 ) as directory:
                     result = trial(
-                        binary, protocol, Path(directory), args.batches, size
+                        binary,
+                        protocol,
+                        Path(directory),
+                        args.batches,
+                        size,
+                        args.require_paired_wal and binary == candidate,
                     )
                 print(
                     json.dumps(

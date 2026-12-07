@@ -114,6 +114,18 @@ const CrashWal = struct {
     }
     pub fn appendSynced(self: *CrashWal, data: []const u8) !u64 {
         const lsn = try self.inner.appendSynced(data);
+        try self.afterSynced(data);
+        return lsn;
+    }
+
+    pub fn appendSyncedPair(self: *CrashWal, first: []const u8, second: []const u8) !u64 {
+        const lsn = try self.inner.appendSyncedPair(first, second);
+        try self.afterSynced(first);
+        try self.afterSynced(second);
+        return lsn;
+    }
+
+    fn afterSynced(self: *CrashWal, data: []const u8) !void {
         if (std.mem.startsWith(u8, data, "QPB1")) {
             if (self.fault.routed_input.swap(null, .acq_rel)) |input| {
                 try std.Io.File.stdout().writeStreamingAll(self.fault.io, "cut routed payload\n");
@@ -131,7 +143,6 @@ const CrashWal = struct {
         if (cut == .decision and self.fault.armed.cmpxchgStrong(.lose_decision_reply, .none, .acq_rel, .acquire) == null)
             return error.InjectedDecisionFailure;
         try self.fault.visit(cut);
-        return lsn;
     }
     pub fn sync(self: *CrashWal, force: bool) !void {
         try self.inner.sync(force);
@@ -667,7 +678,11 @@ pub fn main(init: std.process.Init) !void {
     try out.flush();
     while (try input.interface.takeDelimiter('\n')) |line| {
         try follower.check();
-        control.command(line, &input.interface, out) catch |err| try out.print("error {s}\n", .{@errorName(err)});
+        if (std.mem.eql(u8, line, "wal-pairs")) {
+            try out.print("{d}\n", .{wal.inner.statsSnapshot().append_batch_calls});
+        } else {
+            control.command(line, &input.interface, out) catch |err| try out.print("error {s}\n", .{@errorName(err)});
+        }
         try out.flush();
     }
 }
