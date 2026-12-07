@@ -297,7 +297,10 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             try self.checkReady();
             const location = self.payloads.get(value) orelse return error.MissingPayload;
             const row = (self.store.wal.readAt(a, location.lsn) catch |err| {
-                if (err != error.OutOfMemory) self.store.poisoned = true;
+                switch (@as(anyerror, err)) {
+                    error.Canceled, error.OutOfMemory => {},
+                    else => self.store.poisoned = true,
+                }
                 return err;
             }) orelse {
                 self.store.poisoned = true;

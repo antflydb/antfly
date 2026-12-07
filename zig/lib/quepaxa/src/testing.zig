@@ -19,6 +19,8 @@ const std = @import("std");
 pub const MemoryWal = struct {
     allocator: std.mem.Allocator,
     rows: std.ArrayList([]u8) = .empty,
+    reads: usize = 0,
+    cancel_read: bool = false,
     fail_sync: bool = false,
     hole: ?u64 = null,
 
@@ -26,6 +28,8 @@ pub const MemoryWal = struct {
         return self.rows.items.len;
     }
     pub fn readAt(self: *MemoryWal, a: std.mem.Allocator, lsn: u64) !?struct { lsn: u64, data: []u8 } {
+        self.reads += 1;
+        if (self.cancel_read) return error.Canceled;
         if (self.hole == lsn) return null;
         return .{ .lsn = lsn, .data = try a.dupe(u8, self.rows.items[lsn - 1]) };
     }

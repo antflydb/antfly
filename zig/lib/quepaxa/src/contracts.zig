@@ -263,6 +263,14 @@ test "ordered log poisons ambiguous decisions and verifies payloads on read and 
     var log = try Log.recover(a, &wal, cfg);
     defer log.deinit();
     try std.testing.expectEqual(@as(?u64, 1), try log.receipt(128, Log.digest(128, "example")));
+    // An interrupted read has no uncertain write to recover. A subsequent
+    // reader can still use the same replica and verify its durable payload.
+    wal.cancel_read = true;
+    try std.testing.expectError(error.Canceled, log.next(a, 0));
+    wal.cancel_read = false;
+    const entry = (try log.next(a, 0)).?;
+    defer entry.content.deinit(a);
+    try std.testing.expectEqualStrings("example", entry.content.bytes());
     const frame = wal.rows.items[1];
     frame[frame.len - 1] ^= 1;
     try std.testing.expectError(error.PayloadDigestMismatch, log.next(a, 0));

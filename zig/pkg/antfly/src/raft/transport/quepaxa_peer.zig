@@ -245,8 +245,8 @@ pub fn Peer(comptime Log: type) type {
             if (self.config.max_frame_bytes < @max(Wire.vote_frame_size, Wire.record_with_content_overhead) or bytes.len > self.config.max_frame_bytes - Wire.record_with_content_overhead)
                 return error.FrameTooLarge;
             const value = if (control) Log.sealDigest(bytes) else Log.digest(request_id, bytes);
-            try self.mutex.lock(self.io);
-            defer self.mutex.unlock(self.io);
+            const protection = try self.lockForMutation();
+            defer self.unlockAfterMutation(protection);
             if (control) if (self.log.sealed) |cut| {
                 if ((try self.log.decision(try self.log.slot(cut))).? != value) return error.WrongSuccessor;
                 return .{ .committed = cut };
@@ -268,16 +268,27 @@ pub fn Peer(comptime Log: type) type {
         /// concurrently by the host. Slow-path messages carry only the vote
         /// unless the recorder explicitly asks for missing content.
         pub fn vote(self: *Self, voter: usize, req: Log.Request) !Log.Reply {
-            var owned: ?Log.Content = null;
-            defer if (owned) |c| c.deinit(self.alloc);
-            if (req.step == 4) owned = self.localContent(req.proposal.value) catch |err| switch (err) {
+            const content = try self.initialContent(req.step, req.proposal.value);
+            defer if (content) |c| c.deinit(self.alloc);
+            return self.voteWithContent(voter, req, content);
+        }
+
+        fn initialContent(self: *Self, step: u64, value: u256) !?Log.Content {
+            if (step != 4) return null;
+            return self.localContent(value) catch |err| switch (err) {
                 error.MissingPayload => null,
                 else => return err,
             };
+        }
+
+        fn voteWithContent(self: *Self, voter: usize, req: Log.Request, initial: ?Log.Content) !Log.Reply {
+            var fetched: ?Log.Content = null;
+            defer if (fetched) |c| c.deinit(self.alloc);
             var remaining = self.config.max_prefix_entries_per_vote;
             while (true) {
                 const value = req.proposal.value;
-                var got = try self.call(voter, req.slot, .{ .record = .{ .req = req, .content = if (owned) |c| .{ .value = value, .request = c.request, .bytes = c.bytes() } else null } });
+                const content = initial orelse fetched;
+                var got = try self.call(voter, req.slot, .{ .record = .{ .req = req, .content = if (content) |c| .{ .value = value, .request = c.request, .bytes = c.bytes() } else null } });
                 defer got.response.deinit(self.alloc);
                 if (got.message == .vote) return got.message.vote;
                 if (got.message == .prefix_needed) {
@@ -286,8 +297,8 @@ pub fn Peer(comptime Log: type) type {
                     try self.announce(voter, got.message.prefix_needed);
                     continue;
                 }
-                if (owned != null) return error.UnexpectedPeerMessage;
-                owned = self.localContent(value) catch |err| switch (err) {
+                if (content != null) return error.UnexpectedPeerMessage;
+                fetched = self.localContent(value) catch |err| switch (err) {
                     error.MissingPayload => blk: {
                         try self.ensureContent(req.slot, value);
                         break :blk try self.localContent(value);
@@ -313,8 +324,8 @@ pub fn Peer(comptime Log: type) type {
         }
 
         const VoteResult = struct { voter: usize, reply: anyerror!Log.Reply };
-        fn remoteVote(self: *Self, voter: usize, req: Log.Request) VoteResult {
-            return .{ .voter = voter, .reply = self.vote(voter, req) };
+        fn remoteVote(self: *Self, voter: usize, req: Log.Request, content: ?Log.Content) VoteResult {
+            return .{ .voter = voter, .reply = self.voteWithContent(voter, req, content) };
         }
 
         /// Dispatch remote votes concurrently. All replies are correlated
@@ -322,16 +333,22 @@ pub fn Peer(comptime Log: type) type {
         /// when a quorum advances the step. Keep local WAL I/O on the caller.
         pub fn round(self: *Self, p: *Log.Proposal, random: std.Random) !Log.Action {
             const Event = union(enum) { vote: VoteResult };
+            // All first-step requests carry the same value, including when
+            // their recorder priorities differ. Join every RPC before freeing
+            // the shared, verified WAL frame.
+            const content = try self.initialContent(p.step, p.proposal.value);
+            defer if (content) |c| c.deinit(self.alloc);
             var buffer: [n]Event = undefined;
             var sel = std.Io.Select(Event).init(self.io, &buffer);
             defer sel.cancelDiscard();
             for (0..n) |peer| {
                 if (peer == self.log.local) continue;
                 const req = try p.request(peer, random);
-                try sel.concurrent(.vote, remoteVote, .{ self, peer, req });
+                try sel.concurrent(.vote, remoteVote, .{ self, peer, req, content });
             }
             const local = self.log.local;
-            const local_reply = try self.vote(local, try p.request(local, random));
+            // The local recorder already has custody of the verified frame.
+            const local_reply = try self.voteWithContent(local, try p.request(local, random), null);
             const action = try self.accept(p, local, local_reply);
             if (action != .wait) return action;
             for (1..n) |_| {
@@ -493,8 +510,8 @@ pub fn Peer(comptime Log: type) type {
             defer got.response.deinit(self.alloc);
             if (got.message == .undecided) return false;
             const c = got.message.learned;
-            try self.mutex.lock(self.io);
-            defer self.mutex.unlock(self.io);
+            const protection = try self.lockForMutation();
+            defer self.unlockAfterMutation(protection);
             try self.log.catchUp(self.log.config.members[from], slot, c.value, c.request, c.bytes);
             return true;
         }
@@ -529,8 +546,8 @@ pub fn Peer(comptime Log: type) type {
                 defer got.response.deinit(self.alloc);
                 if (got.message == .undecided) return .idle;
                 const c = got.message.learned;
-                try self.mutex.lock(self.io);
-                defer self.mutex.unlock(self.io);
+                const protection = try self.lockForMutation();
+                defer self.unlockAfterMutation(protection);
                 try self.log.catchUp(self.log.config.members[voter], slot, c.value, c.request, c.bytes);
                 remaining -= 1;
             }
@@ -671,8 +688,8 @@ pub fn Peer(comptime Log: type) type {
         }
 
         pub fn applyOne(self: *Self, sink: anytype) !bool {
-            try self.mutex.lock(self.io);
-            defer self.mutex.unlock(self.io);
+            const protection = try self.lockForMutation();
+            defer self.unlockAfterMutation(protection);
             return self.log.applyOne(self.alloc, sink);
         }
     };

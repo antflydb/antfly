@@ -31,6 +31,89 @@ fn expectRejected(http: *transport.StdHttpExecutor, endpoint: []const u8, key: [
     try std.testing.expectEqual(status, reply.status);
 }
 
+test "QuePaxa HTTP first round reads the proposer payload once for all voters" {
+    const qp = @import("quepaxa");
+    const MeasuredLog = qp.ReplicaLog(3, qp.testing.MemoryWal);
+    var cluster: Cluster = undefined;
+    try cluster.init(group_id);
+    defer cluster.deinit();
+    cluster.stop(0);
+    var wal = qp.testing.MemoryWal{ .allocator = a };
+    defer wal.deinit();
+    var log = try MeasuredLog.create(a, &wal, .{ .group = group_id, .epoch = 1, .members = members, .node = members[0] });
+    defer log.deinit();
+    var peer: transport.QuePaxaPeer(MeasuredLog) = .{
+        .alloc = a,
+        .io = std.testing.io,
+        .log = &log,
+        .transport = cluster.http.executor(),
+        .config = .{
+            .key = cluster.peers[1].config.key,
+            .endpoints = cluster.peers[1].config.endpoints,
+            .max_frame_bytes = cluster.peers[1].config.max_frame_bytes,
+            .request_timeout_ms = 2000,
+        },
+    };
+    const bytes: [4096]u8 = @splat(0xa7);
+    var rng = std.Random.DefaultPrng.init(17);
+    try std.testing.expectEqual(1, try peer.submit(7, &bytes, rng.random(), 8));
+    try std.testing.expectEqual(1, wal.reads);
+    // The next majority can recover the bytes after the original proposer leaves.
+    try std.testing.expectEqual(2, try cluster.peers[1].submit(8, "a different proposal", rng.random(), 32));
+    const recovered = try cluster.logs[1].fetch(a, Log.digest(7, &bytes));
+    defer recovered.deinit(a);
+    try std.testing.expectEqualSlices(u8, &bytes, recovered.bytes());
+}
+
+test "QuePaxa HTTP cancellation finishes the current local application before the next slot" {
+    var cluster: Cluster = undefined;
+    try cluster.init(group_id);
+    defer cluster.deinit();
+    var rng = std.Random.DefaultPrng.init(42);
+    const peer = &cluster.peers[0];
+    _ = try peer.submit(1, "one", rng.random(), 8);
+    _ = try peer.submit(2, "two", rng.random(), 8);
+    const Sink = struct {
+        entered: std.Io.Event = .unset,
+        effects: u64 = 0,
+        cursor: u64 = 0,
+
+        pub fn appliedIndex(self: *@This(), group: u64) !u64 {
+            try std.testing.expectEqual(group_id, group);
+            return self.cursor;
+        }
+
+        pub fn applyEntry(self: *@This(), entry: Log.Entry) !void {
+            const io = std.testing.io;
+            self.effects += 1;
+            if (self.cursor == 0) {
+                // Deliver a real cancellation precisely between the application
+                // effect and its checkpoint, then restore the caller's policy.
+                const prior = io.swapCancelProtection(.unblocked);
+                var gate: std.Io.Event = .unset;
+                self.entered.set(io);
+                gate.wait(io) catch io.recancel();
+                _ = io.swapCancelProtection(prior);
+                try io.checkCancel();
+            }
+            self.cursor = entry.slot.index;
+        }
+
+        fn run(self: *@This(), voter: *Group) !void {
+            defer self.entered.set(std.testing.io);
+            while (try voter.applyOne(self)) {}
+        }
+    };
+    var sink: Sink = .{};
+    var task = try std.testing.io.concurrent(Sink.run, .{ &sink, peer });
+    sink.entered.waitUncancelable(std.testing.io);
+    try std.testing.expectError(error.Canceled, task.cancel(std.testing.io));
+    try std.testing.expectEqual(1, sink.cursor);
+    try std.testing.expect(try peer.applyOne(&sink));
+    try std.testing.expectEqual(2, sink.cursor);
+    try std.testing.expectEqual(2, sink.effects);
+}
+
 test "QuePaxa HTTP transports quorum writes and recovers a shard through Antfly apply" {
     var cluster: Cluster = undefined;
     try cluster.init(group_id);
