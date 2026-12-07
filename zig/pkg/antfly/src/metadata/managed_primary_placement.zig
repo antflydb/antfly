@@ -72,11 +72,7 @@ pub const StoragePlacement = struct {
         var desired: ?reconciler.PlacementIntent = null;
         for (catalog.placement_intents) |intent| {
             const r = intent.record;
-            if (r.group_id != group) {
-                // This apply root has one policy and a single writer lease.
-                if (r.local_node_id == node_id or intent.store_id == store_id) return error.InvalidPrimaryKeyPolicyBinding;
-                continue;
-            }
+            if (r.group_id != group) continue;
             if (desired != null or r.replica_id == 0 or r.local_node_id != node_id or intent.store_id != store_id or
                 r.snapshot_bootstrap != null or r.backup_restore_bootstrap != null or r.bootstrap_mode == .fetch_snapshot or
                 r.initial_fk_root_generation != 0 or intent.learner_node_ids.len != 0 or intent.peer_node_ids.len != 1 or

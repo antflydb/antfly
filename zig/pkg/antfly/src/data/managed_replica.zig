@@ -353,19 +353,29 @@ pub const Replica = struct {
         defer layout.deinit(a);
         const group_dir = try std.fmt.allocPrint(a, "data-apply-groups/group-{d}", .{group});
         defer a.free(group_dir);
-        // A persisted placement cannot replace either half with an empty store.
-        // A partial enrollment also needs recovery before admitting Raft writes.
-        const sentinel_exists = try hasEnvelope(a, io, node.replica_root_dir, "data-apply-store");
-        const projection_exists = try hasEnvelope(a, io, node.replica_root_dir, group_dir);
+        const scoped_root = try std.fs.path.join(a, &.{ layout.root_dir, "managed-apply" });
+        defer a.free(scoped_root);
+        const legacy = try hasPath(io, node.replica_root_dir, group_dir, .directory);
+        const scoped = try hasPath(io, layout.root_dir, "managed-apply", .directory);
+        if (legacy and scoped) return error.InvalidReplicaState;
+        const apply_root = if (legacy) node.replica_root_dir else scoped_root;
+
+        // A previous installation must retain all three envelopes. New
+        // groups are isolated from the node-wide store and its spool even on
+        // nodes that already host ordinary projections or a legacy owner.
+        const sentinel = try hasEnvelope(a, io, apply_root, "data-apply-store");
+        const projection_exists = try hasEnvelope(a, io, apply_root, group_dir);
         const wal_exists = try hasEnvelope(a, io, layout.log_dir, "state-wal");
-        if (sentinel_exists != projection_exists or sentinel_exists != wal_exists or (record.bootstrap_mode == .persisted and !wal_exists))
+        if (sentinel != projection_exists or sentinel != wal_exists or
+            (!sentinel and (legacy or scoped or record.bootstrap_mode == .persisted or
+                try hasPath(io, layout.root_dir, "raft-log", .directory) or
+                try hasPath(io, layout.root_dir, "snapshots", .directory))))
             return error.InvalidReplicaState;
-        // The apply sentinel authenticates the policy for this entire physical
-        // node before a previously unseen group can enroll a new WAL.
+
         const cfg: apply.RaftApplyStoreConfig = if (linked)
-            .{ .root_dir = node.replica_root_dir, .create_if_missing = !sentinel_exists, .context = node.storage_context }
+            .{ .root_dir = apply_root, .create_if_missing = !sentinel, .context = node.storage_context }
         else
-            .{ .root_dir = node.replica_root_dir, .create_if_missing = !sentinel_exists, .io = io };
+            .{ .root_dir = apply_root, .create_if_missing = !sentinel, .io = io };
         var projection = if (node.snapshot_registry.directory != null) blk: {
             var transfer = try node.snapshot_registry.resolve(a, io, policy_id, .{ .metadata_incarnation = placement.authority.metadata_incarnation, .metadata_group_id = placement.authority.metadata_group_id, .group_id = group, .namespace = placement.namespace });
             defer transfer.deinit(a);
@@ -411,15 +421,21 @@ pub const Replica = struct {
             try self.projection.snapshotBuilder().applyBatch(batch);
     }
 
-    fn hasEnvelope(a: std.mem.Allocator, io: std.Io, root: []const u8, directory: []const u8) !bool {
-        const path = try std.fs.path.join(a, &.{ root, directory, "directory.key" });
-        defer a.free(path);
-        const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
+    fn hasPath(io: std.Io, root: []const u8, leaf: []const u8, kind: std.Io.File.Kind) !bool {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = std.fmt.bufPrint(&buf, "{s}/{s}", .{ root, leaf }) catch return error.NameTooLong;
+        const stat = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => return false,
             else => return err,
         };
-        if (stat.kind != .file) return error.InvalidReplicaState;
+        if (stat.kind != kind) return error.InvalidReplicaState;
         return true;
+    }
+
+    fn hasEnvelope(a: std.mem.Allocator, io: std.Io, root: []const u8, directory: []const u8) !bool {
+        const path = try std.fs.path.join(a, &.{ root, directory });
+        defer a.free(path);
+        return hasPath(io, path, "directory.key", .file);
     }
 
     pub fn deinit(self: *Replica) void {
@@ -567,15 +583,18 @@ test "controlled data replica requires catalog and physical authority for both d
     const apply_owner = try binding.owner(id);
     var node_scope: [16]u8 = undefined;
     _ = try std.fmt.hexToBytes(&node_scope, apply_owner[0..32]);
-    const group_dir = "data-apply-groups/group-31";
+    const apply_root = "group-31/node-4/managed-apply";
+    const group_dir = apply_root ++ "/data-apply-groups/group-31";
     try tmp.dir.rename(group_dir, tmp.dir, "preserved-projection", io);
     try tmp.dir.createDirPath(io, group_dir);
-    const existing: apply.RaftApplyStoreConfig = if (linked) .{ .root_dir = root, .create_if_missing = false } else .{ .root_dir = root, .io = io, .create_if_missing = false };
+    const apply_abs = try tmp.dir.realPathFileAlloc(io, apply_root, a);
+    defer a.free(apply_abs);
+    const existing: apply.RaftApplyStoreConfig = if (linked) .{ .root_dir = apply_abs, .create_if_missing = false } else .{ .root_dir = apply_abs, .io = io, .create_if_missing = false };
     try std.testing.expectError(error.LsmDirectoryKeyMissing, apply.RaftApplyStore.initManagedKeyring(a, existing, 31, node_scope, resolved.keyring_path));
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, group_dir ++ "/directory.key", .{}));
     try tmp.dir.rename(group_dir, tmp.dir, "rejected-projection", io);
     try tmp.dir.rename("preserved-projection", tmp.dir, group_dir, io);
-    const spool_entry = "snapshot-spool/unclassified";
+    const spool_entry = apply_root ++ "/snapshot-spool/unclassified";
     try tmp.dir.writeFile(io, .{ .sub_path = spool_entry, .data = "pending-transfer" });
     try std.testing.expectError(error.ManagedApplySnapshotProtectionRequired, config.openControlledReplica(a, io, authority, &cut, 31));
     const retained = try tmp.dir.readFileAlloc(io, spool_entry, a, .limited(64));
@@ -653,4 +672,113 @@ test "controlled data replica requires catalog and physical authority for both d
         try hosted.replica.wal.setConfState(.{ .voters = @constCast(&[_]u64{ 4, 8 }) });
     }
     try std.testing.expectError(error.InvalidPrimaryKeyPolicyBinding, config.openControlledRaftHost(a, io, authority, &cut, 31));
+
+    // Restore the prior node-wide layout. Its original encrypted stores
+    // remain readable in place and dual layouts fail closed.
+    for ([_][]const u8{ "data-apply-store", "data-apply-groups", "snapshot-spool" }) |leaf| {
+        const from = try std.fs.path.join(a, &.{ apply_root, leaf });
+        defer a.free(from);
+        try tmp.dir.rename(from, tmp.dir, leaf, io);
+    }
+    try std.testing.expectError(error.InvalidReplicaState, config.openControlledReplica(a, io, authority, &cut, 31));
+    try tmp.dir.deleteDir(io, apply_root);
+    var legacy = try config.openControlledReplica(a, io, authority, &cut, 31);
+    defer legacy.deinit();
+    try std.testing.expectEqual(accepted + 1, legacy.wal.completedAppliedIndex());
+    try std.testing.expectEqual(accepted + 1, (try legacy.projection.latestBatch(31)).?.commit_index);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, apply_root, .{}));
+}
+
+test "controlled data replica isolates two encrypted groups beside an ordinary projection" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const physical = try local.storage_db_root_identity.loadOrCreate(a, io, root);
+    const node: Node = .{ .node_id = 4, .store_id = 19, .replica_root_dir = root, .registry = .{ .directory = root } };
+    const authority: Authority = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('a') };
+    const first_id = try policy.PolicyId.parse("00112233445566778899aabbccddeeff");
+    const second_id = try policy.PolicyId.parse("ffeeddccbbaa99887766554433221100");
+    try tmp.dir.writeFile(io, .{ .sub_path = "00112233445566778899aabbccddeeff.json", .data =
+        \\{"active":"first","keys":[{"id":"first","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ffeeddccbbaa99887766554433221100.json", .data =
+        \\{"active":"second","keys":[{"id":"second","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    const tm = @import("../metadata/table_manager.zig");
+    var tables = [_]tm.TableRecord{
+        .{ .name = "accounts", .table_id = 7, .storage = .{ .primary_key_policy_id = first_id }, .desired_replica_count = 1 },
+        .{ .name = "orders", .table_id = 8, .storage = .{ .primary_key_policy_id = second_id }, .desired_replica_count = 1 },
+        .{ .name = "public", .table_id = 9, .desired_replica_count = 1 },
+    };
+    var ranges = [_]tm.RangeRecord{
+        .{ .group_id = 31, .range_id = 9, .table_id = 7, .start_key = "", .doc_identity_shard_id = 31, .doc_identity_range_id = 9 },
+        .{ .group_id = 32, .range_id = 10, .table_id = 8, .start_key = "", .doc_identity_shard_id = 32, .doc_identity_range_id = 10 },
+        .{ .group_id = 33, .range_id = 11, .table_id = 9, .start_key = "", .doc_identity_shard_id = 33, .doc_identity_range_id = 11 },
+    };
+    var stores = [_]tm.StoreRecord{.{ .store_id = 19, .node_id = 4, .replica_root_incarnation = physical.incarnation }};
+    var intents = [_]@import("../raft/reconciler.zig").PlacementIntent{
+        .{ .record = .{ .group_id = 31, .replica_id = 1, .local_node_id = 4, .bootstrap_mode = .empty }, .store_id = 19, .peer_node_ids = &.{4} },
+        .{ .record = .{ .group_id = 32, .replica_id = 1, .local_node_id = 4, .bootstrap_mode = .empty }, .store_id = 19, .peer_node_ids = &.{4} },
+        .{ .record = .{ .group_id = 33, .replica_id = 1, .local_node_id = 4, .bootstrap_mode = .empty }, .store_id = 19, .peer_node_ids = &.{4} },
+    };
+    const cut: metadata.AdminSnapshot = .{
+        .status = .{ .metadata_group_id = 1, .metadata_incarnation = authority.metadata_incarnation, .metadata_epoch = 3, .metrics = .{} },
+        .tables = &tables,
+        .ranges = &ranges,
+        .stores = &stores,
+        .placement_intents = &intents,
+        .split_transitions = &.{},
+        .merge_transitions = &.{},
+    };
+    const marker = "put:shared-node=per-group-projection";
+    const entries = [_]raft.Entry{.{ .term = 2, .index = 1, .entry_type = .normal, .data = @constCast(marker) }};
+    const encoded = try state_machine.encodeCommittedEntries(a, &entries);
+    defer a.free(encoded);
+    {
+        const cfg: apply.RaftApplyStoreConfig = if (linked) .{ .root_dir = root } else .{ .root_dir = root, .io = io };
+        var plain = try apply.RaftApplyStore.init(a, cfg);
+        defer plain.deinit();
+        if (linked)
+            try plain.applyBatch(33, 1, encoded)
+        else
+            try plain.snapshotBuilder().applyBatch(.{ .group_id = 33, .commit_index = 1, .entries_bytes = encoded });
+
+        var first = try Replica.open(a, io, node, authority, &cut, 31);
+        defer first.deinit();
+        var second = try Replica.open(a, io, node, authority, &cut, 32);
+        defer second.deinit();
+        for ([_]*Replica{ &first, &second }) |replica| {
+            const group = replica.placement.record.group_id;
+            try replica.wal.groupStorage().persistReady(group, .{
+                .hard_state = .{ .current_term = 2, .voted_for = 4, .commit_index = 1 },
+                .entries = &entries,
+            });
+            try replica.projectionBuilder().applyBatch(.{ .group_id = group, .commit_index = 1, .entries_bytes = encoded });
+            try replica.wal.setAppliedIndex(1);
+        }
+        try std.testing.expectEqual(@as(u64, 1), (try plain.latestBatch(33)).?.commit_index);
+        try std.testing.expectError(error.InvalidManagedApplyIdentity, first.projectionBuilder().applyBatch(.{ .group_id = 32, .commit_index = 1, .entries_bytes = encoded }));
+        try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, Replica.open(a, io, node, authority, &cut, 33));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "data-apply-store/directory.key", .{}));
+    }
+    const first_path = "group-31/node-4/managed-apply/data-apply-store/directory.key";
+    const second_path = "group-32/node-4/managed-apply/data-apply-store/directory.key";
+    const first_key = try tmp.dir.readFileAlloc(io, first_path, a, .limited(8192));
+    defer a.free(first_key);
+    const second_key = try tmp.dir.readFileAlloc(io, second_path, a, .limited(8192));
+    defer a.free(second_key);
+    try tmp.dir.rename(second_path, tmp.dir, "retained-second-key", io);
+    try std.testing.expectError(error.InvalidReplicaState, Replica.open(a, io, node, authority, &cut, 32));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, second_path, .{}));
+    try tmp.dir.writeFile(io, .{ .sub_path = second_path, .data = first_key });
+    try std.testing.expectError(error.CorruptInput, Replica.open(a, io, node, authority, &cut, 32));
+    try tmp.dir.writeFile(io, .{ .sub_path = second_path, .data = second_key });
+    intents[1].record.bootstrap_mode = .persisted;
+    var reopened = try Replica.open(a, io, node, authority, &cut, 32);
+    defer reopened.deinit();
+    try std.testing.expectEqual(@as(u64, 1), reopened.wal.completedAppliedIndex());
+    try std.testing.expectEqual(@as(u64, 1), (try reopened.projection.latestBatch(32)).?.commit_index);
 }

@@ -1020,8 +1020,13 @@ payload in memory. Derived stores it rebuilds have separate storage policies.
 [Receiver](pkg/antfly/src/raft/storage/native_snapshot_receiver.zig)
 
 The native data Raft apply store can also mount under trusted local keys.
-It derives separate owners for the store sentinel and each group. A logical
-snapshot install stages a fresh encrypted candidate. A group can continue
+It derives separate owners for the store sentinel and each group. New
+controlled replicas keep their sentinel, projection, and snapshot spool in
+the local range directory. A storage node can host managed ranges with
+different keys alongside its ordinary apply store. An existing controlled
+replica can still open its original node-wide layout when all three
+envelopes are present. A logical snapshot install stages a fresh encrypted
+candidate. A group can continue
 serving after its keyring goes offline and needs the keyring on cold reopen.
 The basic managed apply regression passed on macOS and Linux ARM64, and all
 31 macOS apply-store cases passed. [Raft apply store](pkg/antfly/src/data/storage/raft_apply_store.zig)
