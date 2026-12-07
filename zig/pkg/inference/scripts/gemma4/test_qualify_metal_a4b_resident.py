@@ -54,6 +54,18 @@ class ResidentQualificationTest(unittest.TestCase):
                 args.extend(["--" + arg, str(path)])
             args.extend(["--out", str(out)])
 
+            counters = {
+                "roofline": {
+                    "operations": [
+                        {"layer": layer, "op": op, "metadata": {"raw_ticks": ticks}}
+                        for layer, op, ticks in [
+                            (0, "moe_down", 900),
+                            (15, "moe_gate_up", 22),
+                            (15, "moe_down", 33),
+                        ]
+                    ]
+                }
+            }
             pinned_decode_ms = 700
 
             def execute(command, *, env, stderr, **kwargs):
@@ -111,29 +123,30 @@ class ResidentQualificationTest(unittest.TestCase):
                         )
                     encoders = [dict(dispatches=dispatch)]
                 else:
+                    cap = int(command[command.index("-n") + 1])
                     log = (
                         "common_perf_print: sampling time = 1 ms\n"
                         "common_perf_print: prompt eval time = 600 ms / 870 tokens\n"
-                        f"common_perf_print: eval time = {pinned_decode_ms} ms / 511 runs\n"
+                        f"common_perf_print: eval time = {pinned_decode_ms} ms / {cap - 1} runs\n"
                         "common_perf_print: total time = 1301 ms / 1381 tokens\n"
                     )
                     if engine != "llama":
                         assert Path(
                             env["ANTFLY_QUALIFICATION_REPLAY_IDS"]
-                        ).read_bytes() == struct.pack("<512i", *output_ids)
+                        ).read_bytes() == struct.pack(f"<{cap}i", *output_ids[:cap])
                         log += (
                             "qualification_prompt_ids: "
                             + " ".join(map(str, prompt_ids))
                             + "\n"
                         )
                         log += "".join(
-                            f"qualification_output_id {i}\n" for i in output_ids
+                            f"qualification_output_id {i}\n" for i in output_ids[:cap]
                         )
                     encoders = [
                         dict(
                             projection="a4b-profile-" + role,
-                            start_tick=0,
-                            end_tick=100,
+                            start_tick=1,
+                            end_tick=101,
                             dispatches=[["id"]],
                         )
                         for role in ("gate-up", "down")
@@ -141,7 +154,12 @@ class ResidentQualificationTest(unittest.TestCase):
                 stderr.write(log.encode())
                 if "A4B_METAL_TRACE_PATH" in env:
                     Path(env["A4B_METAL_TRACE_PATH"]).write_text(
-                        json.dumps({"buffers": [{"encoders": encoders}]})
+                        json.dumps(
+                            {
+                                "buffers": [{"encoders": encoders}],
+                                "calibration": [1, 2, 201, 102, 1, 1],
+                            }
+                        )
                     )
 
             with (
@@ -150,7 +168,7 @@ class ResidentQualificationTest(unittest.TestCase):
                 patch.object(
                     qualification,
                     "parse_log",
-                    return_value={"samples": [{"moe_gate_up": 22, "moe_down": 33}]},
+                    return_value=counters,
                 ),
                 patch("builtins.print"),
             ):
@@ -170,6 +188,30 @@ class ResidentQualificationTest(unittest.TestCase):
             self.assertEqual(len(list(out.glob("replay-*/receipt.json"))), 6)
             self.assertFalse(list(out.glob("screen-*-attention")))
             self.assertTrue((out / "layer-15-projections.json").is_file())
+            traces = root / "pilot-traces"
+            with (
+                patch.object(sys, "argv", [*args[:-1], str(traces), "--profile-only"]),
+                patch.object(
+                    qualification.subprocess, "run", side_effect=execute
+                ) as runs,
+                patch.object(
+                    qualification,
+                    "parse_log",
+                    return_value=counters,
+                ),
+            ):
+                qualification.main()
+            self.assertEqual(runs.call_count, 2)
+            self.assertTrue((traces / "layer-15-projections.json").is_file())
+            samples = json.loads((traces / "layer-15-projections.json").read_text())
+            self.assertEqual(samples["gate-up"]["pinned_buffer_ns"], [200])
+            self.assertEqual(samples["down"]["native_sample_ns"], [66])
+            for engine in ("native", "fixed"):
+                trace = json.loads(
+                    (traces / f"profile-{engine}/receipt.json").read_text()
+                )
+                self.assertEqual(trace["output_tokens"], 16)
+                self.assertTrue(trace["correct"])
             screened = root / "screen-only"
             with (
                 patch.object(

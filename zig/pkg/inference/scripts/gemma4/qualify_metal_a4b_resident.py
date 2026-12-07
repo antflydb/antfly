@@ -71,6 +71,60 @@ def configurations(switches):
     ]
 
 
+def ns_per_gpu_tick(trace):
+    cpu_start, gpu_start, cpu_end, gpu_end, _, _ = trace["calibration"]
+    if cpu_end <= cpu_start or gpu_end <= gpu_start:
+        raise ValueError("invalid Metal timestamp calibration")
+    return (cpu_end - cpu_start) / (gpu_end - gpu_start)
+
+
+def projection_samples(dest):
+    native = parse_log(dest / "profile-native/stderr", 15, True, require_roofline=True)
+    native_trace = json.loads((dest / "profile-native/buffers.json").read_text())
+    native_scale = ns_per_gpu_tick(native_trace)
+    pinned_samples = {"gate-up": [], "down": []}
+    trace = json.loads((dest / "profile-fixed/buffers.json").read_text())
+    ns_per_tick = ns_per_gpu_tick(trace)
+    for buf in trace["buffers"]:
+        # Separate gate and up tensors, if present, share the same decode step.
+        step = {}
+        for encoder in buf["encoders"]:
+            label = encoder.get("projection")
+            if label in ("a4b-profile-gate-up", "a4b-profile-down"):
+                role = label.removeprefix("a4b-profile-")
+                if not (
+                    encoder["dispatches"]
+                    and 0
+                    < encoder.get("start_tick", 0)
+                    < encoder.get("end_tick", 0)
+                    < 2**64 - 1
+                ):
+                    raise ValueError(f"missing GPU measurement for {label}")
+                step[role] = (
+                    step.get(role, 0) + encoder["end_tick"] - encoder["start_tick"]
+                )
+        for role, duration in step.items():
+            pinned_samples[role].append(round(duration * ns_per_tick))
+    profile = {}
+    for role, key in (("gate-up", "moe_gate_up"), ("down", "moe_down")):
+        if not pinned_samples[role]:
+            raise ValueError(f"pinned layer 15 trace has no {role} samples")
+        # The legacy detail record aggregates the entire frame. Compare only
+        # the isolated layer-15 encoder counters to the labeled pinned encoders.
+        samples = [
+            round(int(op["metadata"]["raw_ticks"]) * native_scale)
+            for op in native["roofline"]["operations"]
+            if op["layer"] == 15 and op["op"] == key
+        ]
+        if not samples or min(samples) <= 0:
+            raise ValueError(f"missing native layer 15 counters for {role}")
+        profile[role] = {
+            "native_sample_ns": samples,
+            "pinned_buffer_ns": pinned_samples[role],
+        }
+    return profile
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in (
@@ -92,6 +146,11 @@ def main():
         default=15,
         help="Minimum phase improvement over the same-package control for full qualification",
     )
+    parser.add_argument(
+        "--profile-only",
+        action="store_true",
+        help="Trace the default native and fixed-history pinned paths over 16 output tokens",
+    )
     args = parser.parse_args()
     if not 0 <= args.min_screen_gain_percent <= 100:
         parser.error("--min-screen-gain-percent must be between 0 and 100")
@@ -105,7 +164,8 @@ def main():
             "the resident workload requires 870 prompt and 512 frozen output IDs"
         )
     fixed = dest / "history.i32"
-    fixed.write_bytes(struct.pack("<512i", *expected))
+    history = expected[:16] if args.profile_only else expected
+    fixed.write_bytes(struct.pack(f"<{len(history)}i", *history))
     native = [
         str(args.antfly.resolve()),
         "inference",
@@ -211,6 +271,7 @@ def main():
             if profile:
                 binary = args.llama_profile
             cmd = [str(binary.resolve()), *llama]
+            cmd[cmd.index("-n") + 1] = str(output_tokens)
             if engine == "fixed":
                 env.update(
                     ANTFLY_QUALIFICATION_FIXED_RAW_GREEDY="1",
@@ -263,7 +324,7 @@ def main():
             pre, dec = t["prefill_inner"] / 1000, t["decode_inner"] / 1000
         else:
             t = parse_llama_timing(log, folder / "stderr")
-            if (t.prompt_tokens, t.eval_runs) != (870, 511):
+            if (t.prompt_tokens, t.eval_runs) != (870, output_tokens - 1):
                 raise ValueError(f"{label}: wrong workload")
             pre, dec = t.prompt_ms / 1000, t.eval_ms / 1000
             got = observed_inputs = None
@@ -279,7 +340,7 @@ def main():
                 )
         if observed_inputs is not None and observed_inputs != inputs:
             raise ValueError(f"{label}: prompt IDs changed")
-        if engine == "fixed" and got != expected:
+        if engine == "fixed" and got != expected[:output_tokens]:
             raise ValueError(f"{label}: fixed-token replay failed")
         row = dict(
             engine=engine,
@@ -293,6 +354,29 @@ def main():
         )
         (folder / "receipt.json").write_text(json.dumps(row, indent=2))
         return row
+
+    def trace_projections(selected, output_tokens):
+        for engine in ("native", "fixed"):
+            row = run(
+                f"profile-{engine}",
+                engine,
+                selected if engine == "native" else (),
+                profile=True,
+                output_tokens=output_tokens,
+            )
+            if (
+                not row["correct"]
+                or not (dest / f"profile-{engine}" / "buffers.json").is_file()
+            ):
+                raise ValueError(
+                    f"{engine}: missing fixed-history trace or incorrect output"
+                )
+        profile = projection_samples(dest)
+        (dest / "layer-15-projections.json").write_text(json.dumps(profile, indent=2))
+
+    if args.profile_only:
+        trace_projections((), len(history))
+        return
 
     # Prove the public binary reached each requested launch geometry.
     def inspect_dispatch(label, arm):
@@ -453,46 +537,7 @@ def main():
             replay[engine].append(row)
     result["fixed_history"] = paired_gaps(replay["native"], replay["fixed"])
     (dest / "comparison.json").write_text(json.dumps(result, indent=2))
-    for engine in ("native", "fixed"):
-        row = run(
-            f"profile-{engine}",
-            engine,
-            selected if engine == "native" else (),
-            profile=True,
-        )
-        if (
-            not row["correct"]
-            or not (dest / f"profile-{engine}" / "buffers.json").is_file()
-        ):
-            raise ValueError(
-                f"{engine}: missing fixed-history trace or incorrect output"
-            )
-    native_profile = parse_log(dest / "profile-native/stderr", 15, True)
-    native_samples = native_profile["samples"]
-    pinned_samples = {"gate-up": [], "down": []}
-    for buf in json.loads((dest / "profile-fixed/buffers.json").read_text())["buffers"]:
-        # Separate gate and up tensors, if present, share the same decode step.
-        step = {}
-        for encoder in buf["encoders"]:
-            label = encoder.get("projection")
-            if label in ("a4b-profile-gate-up", "a4b-profile-down"):
-                role = label.removeprefix("a4b-profile-")
-                if "end_tick" not in encoder or not encoder["dispatches"]:
-                    raise ValueError(f"missing GPU measurement for {label}")
-                step[role] = (
-                    step.get(role, 0) + encoder["end_tick"] - encoder["start_tick"]
-                )
-        for role, duration in step.items():
-            pinned_samples[role].append(duration)
-    profile = {}
-    for role, key in (("gate-up", "moe_gate_up"), ("down", "moe_down")):
-        if not pinned_samples[role]:
-            raise ValueError(f"pinned layer 15 trace has no {role} samples")
-        profile[role] = {
-            "native_sample_ns": [sample[key] for sample in native_samples],
-            "pinned_buffer_ns": pinned_samples[role],
-        }
-    (dest / "layer-15-projections.json").write_text(json.dumps(profile, indent=2))
+    trace_projections(selected, 512)
     print(json.dumps(result, indent=2))
 
 
