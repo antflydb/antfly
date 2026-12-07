@@ -60,5 +60,99 @@
       "frozen_positions": 475,
       "output_ids_sha256": "724a55b067711fca73cec9c6c1bf0c16aac475d80fc72364efe80364a6e142b9"
     }
-  ]
+  ],
+  "native_decode_profile": {
+    "scope": "One instrumented launch of the same Antfly package and configuration. Eight decode frames sampled at indices 32 through 480 with a stride of 64. Every sampled GPU nanosecond was assigned to an operation by the encoder-counter accounting. Sampling affects the absolute frame times.",
+    "stderr_sha256": "2ffcc8a017ca79d55ebeba9c69b08211fd4e4c62de6efb391a8daf32686ff1a7",
+    "timing_json_sha256": "26f916712396e11da8f8f11c67ba3f0600ee55abe815cb07b976584ef5c2b04d",
+    "frozen_output_positions": 512,
+    "sampled_frames_gpu_ns": {
+      "32": 15520083,
+      "96": 16356125,
+      "160": 16516375,
+      "224": 16479291,
+      "288": 16476208,
+      "352": 15281791,
+      "416": 16508000,
+      "480": 16392125
+    },
+    "source_decode_ms": 6717,
+    "flags": {
+      "TERMITE_METAL_STAGE_TIMING": "1",
+      "TERMITE_METAL_STAGE_TIMING_ROOFLINE": "1",
+      "TERMITE_METAL_STAGE_TIMING_PREFILL_MAX": "0",
+      "TERMITE_METAL_STAGE_TIMING_DECODE_START": "32",
+      "TERMITE_METAL_STAGE_TIMING_DECODE_STRIDE": "64",
+      "TERMITE_METAL_STAGE_TIMING_DECODE_MAX": "8",
+      "TERMITE_METAL_STAGE_TIMING_LOG_FRAMES": "1"
+    },
+    "largest_operations": {
+      "paged_attention": {
+        "total_gpu_ns": 20919615,
+        "mean_per_sample_gpu_ns": 2614952,
+        "by_layer_kind_total_gpu_ns": {
+          "local": 13998353,
+          "global": 6921262
+        },
+        "pipelines": [
+          "termite_paged_attention_kv_decode_gqa_split_stage+termite_paged_attention_kv_decode_gqa_split_reduce"
+        ]
+      },
+      "tail_lm_head": {
+        "total_gpu_ns": 15691425,
+        "mean_per_sample_gpu_ns": 1961428,
+        "by_layer_kind_total_gpu_ns": {
+          "model": 15691425
+        },
+        "pipelines": [
+          "termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1"
+        ]
+      },
+      "moe_gate_up": {
+        "total_gpu_ns": 15506894,
+        "mean_per_sample_gpu_ns": 1938362,
+        "by_layer_kind_total_gpu_ns": {
+          "local": 12889061,
+          "global": 2617833
+        },
+        "pipelines": [
+          "termite_q4_0_linear_id_a4b_gate_up"
+        ]
+      },
+      "shared_ffn": {
+        "total_gpu_ns": 12610436,
+        "mean_per_sample_gpu_ns": 1576304,
+        "by_layer_kind_total_gpu_ns": {
+          "local": 10480927,
+          "global": 2129509
+        },
+        "pipelines": [
+          "termite_q4_0_pair_activation_1x_reduce_nr4_nsg2+termite_q4_0_linear_1x_reduce_nr4_nsg4"
+        ]
+      },
+      "moe_down": {
+        "total_gpu_ns": 8375864,
+        "mean_per_sample_gpu_ns": 1046983,
+        "by_layer_kind_total_gpu_ns": {
+          "local": 6982051,
+          "global": 1393813
+        },
+        "pipelines": [
+          "termite_q4_0_linear_id_a4b_down"
+        ]
+      },
+      "router_linear": {
+        "total_gpu_ns": 8149194,
+        "mean_per_sample_gpu_ns": 1018649,
+        "by_layer_kind_total_gpu_ns": {
+          "local": 6787315,
+          "global": 1361879
+        },
+        "pipelines": [
+          "termite_apply_linear_1x_reduce"
+        ]
+      }
+    },
+    "other_operations_total_gpu_ns": 48276570
+  }
 }
