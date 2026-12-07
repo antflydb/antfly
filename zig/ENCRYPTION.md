@@ -448,6 +448,12 @@ data key and every retained backup's key requirements intact.
 antfly storage rewrap-directory-primary patients cluster-83 /keys/current.json /keys/next.json
 ```
 
+If the command is interrupted, run it again with the same directory, owner and
+recipient. When the verified envelope already uses the replacement keyring's
+active key, the retry authenticates the live mode marker and syncs its directory.
+This takes one unwrap by the replacement provider and preserves the envelope
+bytes. If publication did not complete, the source key is still required.
+
 Named table primaries have separate envelopes. Retain access to their current
 key versions when rotating the root, and include them and every retained
 checkpoint in retirement planning. A mounted native writer can also call

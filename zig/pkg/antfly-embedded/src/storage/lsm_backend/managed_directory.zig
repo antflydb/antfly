@@ -51,13 +51,13 @@ fn publish(storage: Storage, a: Allocator, path: []const u8, bytes: []const u8) 
     try writer.finish();
 }
 
-fn verified(alloc: Allocator, managed: envelope.Managed, encoded: []const u8, expected: *const Protection) !void {
+fn verified(alloc: Allocator, managed: envelope.Managed, encoded: []const u8, marker: [64]u8) !void {
     var check = try envelope.open(alloc, managed, encoded);
     defer check.deinit();
     var scope = Protection.initForDirectory(managed.io, &check.key, check.store_id);
     defer scope.deinit();
     scope.managed = true;
-    if (!std.crypto.timing_safe.eql([64]u8, scope.runMarker(), expected.runMarker())) return error.AuthenticationFailed;
+    if (!std.crypto.timing_safe.eql([64]u8, scope.runMarker(), marker)) return error.AuthenticationFailed;
 }
 
 pub fn mount(backend: anytype) !void {
@@ -99,7 +99,7 @@ pub fn mount(backend: anytype) !void {
     const encoded = existing orelse blk: {
         const bytes = try material.wrap(a, managed.io, managed);
         errdefer a.free(bytes);
-        try verified(a, managed, bytes, scope);
+        try verified(a, managed, bytes, scope.runMarker());
         try publish(storage, a, path, bytes);
         break :blk bytes;
     };
@@ -111,12 +111,28 @@ pub fn mount(backend: anytype) !void {
 
 /// Called with the directory writer lease. A stopped store authenticates the
 /// current envelope against the on-disk marker with one provider unwrap.
-pub fn replaceEnvelope(a: Allocator, storage: Storage, root: []const u8, managed: envelope.Managed, next: envelope.Managed, mounted: ?[]const u8, marker: [64]u8) ![]u8 {
+pub fn replaceEnvelope(a: Allocator, storage: Storage, root: []const u8, managed: envelope.Managed, next: envelope.Managed, mounted: ?[]const u8, marker: [64]u8, active_id: ?[]const u8) ![]u8 {
     const path = try std.fs.path.join(a, &.{ root, envelope.basename });
     defer a.free(path);
     const disk = try storage.readFileAlloc(a, path, envelope.max_envelope_bytes + 1);
     defer a.free(disk);
     if (mounted) |old| if (!std.mem.eql(u8, old, disk)) return error.LsmDirectoryKeyChanged;
+    if (active_id) |id| {
+        if (std.mem.eql(u8, (try record.decode(disk)).key_id, id)) {
+            // A prior writer may have renamed the verified envelope and died
+            // before fsync or acknowledgement. The recipient and live mode
+            // marker must both authenticate before confirming that result.
+            if (verified(a, next, disk, marker)) {
+                try storage.syncParentAbsolute(path);
+                return a.dupe(u8, disk);
+            } else |err| switch (err) {
+                // Replacement keyrings can reuse an ID with new key bytes.
+                // In that case the source must still authenticate normally.
+                error.CorruptInput, error.Unavailable => {},
+                else => return err,
+            }
+        }
+    }
     var material = try envelope.open(a, managed, disk);
     defer material.deinit();
     var scope = Protection.initForDirectory(managed.io, &material.key, material.store_id);
@@ -125,7 +141,9 @@ pub fn replaceEnvelope(a: Allocator, storage: Storage, root: []const u8, managed
     if (!std.crypto.timing_safe.eql([64]u8, marker, scope.runMarker())) return error.AuthenticationFailed;
     const encoded = try material.wrap(a, managed.io, next);
     errdefer a.free(encoded);
-    try verified(a, next, encoded, &scope);
+    if (active_id) |id| if (!std.mem.eql(u8, (try record.decode(encoded)).key_id, id))
+        return error.LsmDirectoryKeyChanged;
+    try verified(a, next, encoded, marker);
     try publish(storage, a, path, encoded);
     return encoded;
 }
@@ -136,7 +154,7 @@ pub fn rewrap(backend: anytype, provider: ?record.KeyProvider) !void {
     const old = backend.directory_key_envelope.?;
     var next = managed;
     if (provider) |new| next.provider = new;
-    const encoded = try replaceEnvelope(a, backend.storage.?, backend.root_dir.?, managed, next, old, backend.owned_directory_protection.?.runMarker());
+    const encoded = try replaceEnvelope(a, backend.storage.?, backend.root_dir.?, managed, next, old, backend.owned_directory_protection.?.runMarker(), null);
     // Checkpoint capture needs the lock only while the published envelope
     // pointer changes. Provider I/O and durable writes run off the hot lock.
     const runtime = @import("runtime.zig");

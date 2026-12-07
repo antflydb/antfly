@@ -37,6 +37,12 @@ pub const Keyring = struct {
         loaded.deinit(self.alloc);
     }
 
+    pub fn activeIdAlloc(self: *Keyring, alloc: std.mem.Allocator) ![]u8 {
+        var loaded = try self.load(null);
+        defer loaded.deinit(self.alloc);
+        return alloc.dupe(u8, loaded.entry.id);
+    }
+
     pub fn provider(self: *Keyring) record.KeyProvider {
         return .{ .ptr = self, .vtable = &.{ .wrap = wrap, .unwrap = unwrap } };
     }

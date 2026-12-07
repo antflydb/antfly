@@ -47,12 +47,14 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         var replacement: Keyring = .{ .alloc = init.gpa, .io = init.io, .path = replacement_path };
         const absolute = try std.Io.Dir.cwd().realPathFileAlloc(init.io, path, init.gpa);
         defer init.gpa.free(absolute);
-        try local.storage_lsm_backend.Backend.rewrapClosedDirectoryKey(init.gpa, absolute, .{
+        const recipient_id = try replacement.activeIdAlloc(init.gpa);
+        defer init.gpa.free(recipient_id);
+        try local.storage_lsm_backend.Backend.rewrapClosedDirectoryKeyTo(init.gpa, absolute, .{
             .io = init.io,
             .provider = current.provider(),
             .owner = owner,
-        }, replacement.provider());
-        std.debug.print("Rewrapped the directory primary key. Retained backups keep their original wrapping keys.\n", .{});
+        }, replacement.provider(), recipient_id);
+        std.debug.print("Verified the directory primary wrapping key. Retained backups keep their original wrapping keys.\n", .{});
         return;
     }
     if (std.mem.eql(u8, kind, "recover-vector-block")) {

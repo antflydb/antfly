@@ -2005,6 +2005,12 @@ pub const Backend = struct {
     /// Acquire the ordinary writer lease and authenticate the live mode marker.
     /// Opening the WAL or manifest here would make rotation cost grow with the database.
     pub fn rewrapClosedDirectoryKey(allocator: Allocator, root: []const u8, current: DirectoryKey, replacement: @import("../common/secret_record.zig").KeyProvider) !void {
+        try rewrapClosedDirectoryKeyTo(allocator, root, current, replacement, null);
+    }
+
+    /// A keyring caller pins its intended active recipient before taking the
+    /// lease. A repeated request can confirm a previous atomic publication.
+    pub fn rewrapClosedDirectoryKeyTo(allocator: Allocator, root: []const u8, current: DirectoryKey, replacement: @import("../common/secret_record.zig").KeyProvider, active_id: ?[]const u8) !void {
         var native = try NativeStorage.init(allocator, .threaded);
         defer native.deinit();
         const storage = native.storage();
@@ -2029,7 +2035,7 @@ pub const Backend = struct {
         try storage.readFileRangeInto(allocator, marker_path, 0, &marker);
         var next = current;
         next.provider = replacement;
-        const encoded = try managed_directory.replaceEnvelope(allocator, storage, root, current, next, null, marker);
+        const encoded = try managed_directory.replaceEnvelope(allocator, storage, root, current, next, null, marker, active_id);
         allocator.free(encoded);
     }
 
@@ -11991,6 +11997,58 @@ fn implementationTests() type {
                 var db = try Backend.open(a, root, opts);
                 defer db.close();
                 var txn = try db.beginRead();
+                defer txn.abort();
+                try std.testing.expectEqualStrings("row in an encrypted journal", try txn.get(.{}, "second"));
+            }
+            // Exercise the atomic rename followed by a failed parent fsync,
+            // then discard the mounted owner as a crashed writer would.
+            {
+                var db = try Backend.open(a, root, opts);
+                defer db.abandonAfterCrash();
+                var fault = db.storage.?;
+                var vtable = fault.vtable.*;
+                vtable.begin_atomic_write = null;
+                vtable.sync_parent_absolute = struct {
+                    fn fail(_: *anyopaque, _: []const u8) !void {
+                        return error.InputOutput;
+                    }
+                }.fail;
+                fault.vtable = &vtable;
+                try std.testing.expectError(error.InputOutput, managed_directory.replaceEnvelope(a, fault, root, opts.directory_key.?, ro.directory_key.?, db.directory_key_envelope.?, db.owned_directory_protection.?.runMarker(), "b"));
+            }
+            try tmp.dir.deleteFile(io, "a.json");
+            const published = try tmp.dir.readFileAlloc(io, "primary/directory.key", a, .limited(4096));
+            defer a.free(published);
+            const marker = try tmp.dir.readFileAlloc(io, "primary/wal.protection", a, .limited(65));
+            defer a.free(marker);
+            var damaged_marker = marker[0..64].*;
+            damaged_marker[63] ^= 1;
+            try tmp.dir.writeFile(io, .{ .sub_path = "primary/wal.protection", .data = &damaged_marker });
+            try std.testing.expectError(error.AuthenticationFailed, Backend.rewrapClosedDirectoryKeyTo(a, root, opts.directory_key.?, new.provider(), "b"));
+            try tmp.dir.writeFile(io, .{ .sub_path = "primary/wal.protection", .data = marker });
+            try Backend.rewrapClosedDirectoryKeyTo(a, root, opts.directory_key.?, new.provider(), "b");
+            const confirmed = try tmp.dir.readFileAlloc(io, "primary/directory.key", a, .limited(4096));
+            defer a.free(confirmed);
+            try std.testing.expectEqualSlices(u8, published, confirmed);
+            {
+                var cold = try Backend.open(a, root, ro);
+                defer cold.close();
+                var txn = try cold.beginRead();
+                defer txn.abort();
+                try std.testing.expectEqualStrings("row in an encrypted run", try txn.get(.{}, "first"));
+                try std.testing.expectEqualStrings("row in an encrypted journal", try txn.get(.{}, "second"));
+            }
+            // Reusing a recipient label with different local key material
+            // requires a real rewrap even though both envelopes advertise b.
+            try tmp.dir.writeFile(io, .{ .sub_path = "a.json", .data =
+                \\{"active":"b","keys":[{"id":"b","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+            });
+            try Backend.rewrapClosedDirectoryKeyTo(a, root, ro.directory_key.?, old.provider(), "b");
+            try std.testing.expectError(error.CorruptInput, Backend.open(a, root, ro));
+            {
+                var remounted = try Backend.open(a, root, opts);
+                defer remounted.close();
+                var txn = try remounted.beginRead();
                 defer txn.abort();
                 try std.testing.expectEqualStrings("row in an encrypted journal", try txn.get(.{}, "second"));
             }

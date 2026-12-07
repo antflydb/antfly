@@ -322,17 +322,43 @@ def test_packaged_directory_rewrap_uses_three_kms_requests(require_native, tmp_p
     options = dict(storage=af.Storage.DIRECTORY, directory_owner="rotation-fixture")
     with af.open(root, directory_keyring=writer, **options) as db:
         db.batch_json({"inserts": {"patient": {"version": 1}}})
+    envelope = root / "directory.key"
+    original = envelope.read_bytes()
+    command = [binary, "storage", "rewrap-directory-primary", root, options["directory_owner"], writer, recovery]
+    # An old decrypt entry in the replacement keyring must not count as having
+    # rotated to its active recipient.
+    config = json.loads(recovery.read_text())
+    config["keys"].extend(json.loads(writer.read_text())["keys"])
+    recovery.write_text(json.dumps(config))
+    denied.add(RECOVERY)
+    assert subprocess.run(command, capture_output=True, timeout=120).returncode != 0
+    assert envelope.read_bytes() == original
+    with af.open(root, directory_keyring=writer, **options) as db:
+        assert db.lookup("patient")["version"] == 1
+    denied.remove(RECOVERY)
     calls.clear()
-    subprocess.run(
-        [binary, "storage", "rewrap-directory-primary", root, options["directory_owner"], writer, recovery],
-        check=True,
-        timeout=120,
-    )
+    subprocess.run(command, check=True, timeout=120)
     assert calls == [
         ("TrentService.Decrypt", WRITER),
         ("TrentService.Encrypt", RECOVERY),
         ("TrentService.Decrypt", RECOVERY),
     ]
+    published = envelope.read_bytes()
+    assert published != original
+    writer.unlink()
     denied.add(WRITER)
+    calls.clear()
+    subprocess.run(command, check=True, timeout=120)
+    assert calls == [("TrentService.Decrypt", RECOVERY)]
+    assert envelope.read_bytes() == published
+    wrong_owner = [*command[:4], "different-owner", *command[5:]]
+    assert subprocess.run(wrong_owner, capture_output=True, timeout=120).returncode != 0
+    assert envelope.read_bytes() == published
     with af.open(root, directory_keyring=recovery, **options) as db:
         assert db.lookup("patient")["version"] == 1
+        calls.clear()
+        assert subprocess.run(command, capture_output=True, timeout=120).returncode != 0
+        assert calls == []
+        db.batch_json({"inserts": {"patient": {"version": 2}}})
+    with af.open(root, directory_keyring=recovery, **options) as db:
+        assert db.lookup("patient")["version"] == 2
