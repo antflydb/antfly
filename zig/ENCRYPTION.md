@@ -669,8 +669,11 @@ WAL before publishing the local directory. The optional managed Raft HTTP
 routes use enrolled store-root signatures to open a peer channel and
 authenticate each batch. The signatures bind the receiver, cohort, group,
 channel and exact message bytes. A receiver tracks the sequence for each
-active channel and issues a fresh channel after restart. Reopen checks the
-durable voter set against the ticket. The default server still needs
+active channel and issues a fresh channel after restart. The managed link
+can send through the bounded Raft HTTP worker pool. It serializes each
+peer's channel, coalesces context-free heartbeats, and lets other peers
+make progress while one delivery is stalled. Reopen checks the durable
+voter set against the ticket. The default server still needs
 automatic startup, transport and operator configuration, grant-aware
 routing and atomic publication for public server creation. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
 

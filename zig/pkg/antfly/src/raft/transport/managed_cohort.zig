@@ -18,6 +18,7 @@ const std = @import("std");
 const raft = @import("raft_engine");
 const local = @import("antfly_local_sources");
 const http = @import("http_common.zig");
+const sender_driver = @import("http_driver.zig");
 const Identity = @import("../../metadata/store_root_enrollment.zig").Identity;
 const wire = @import("../../metadata/managed_table_file.zig");
 const signing = local.storage_db_root_signing_identity;
@@ -60,10 +61,12 @@ pub const Link = struct {
     local_node: u64,
     commitment: [32]u8,
     peers: []Peer,
+    voter_ids: []u64,
     executor: http.RequestExecutor,
     receiver: Receiver,
     max_bytes: usize,
     recv_mutex: std.Io.Mutex = .init,
+    driver: ?*sender_driver.HttpFrameDriver = null,
 
     pub fn init(a: std.mem.Allocator, io: std.Io, root: []const u8, ticket: wire.BootstrapTicket, request: wire.TicketRequest, destinations: []const Endpoint, executor: http.RequestExecutor, receiver: Receiver, max_bytes: usize) !Link {
         if (max_bytes <= envelope_size) return error.InvalidArgument;
@@ -73,11 +76,13 @@ pub const Link = struct {
         defer std.crypto.secureZero(u8, &signer.seed);
         const own = request.identity;
         if (own.root_incarnation != signer.root_incarnation or !std.mem.eql(u8, &own.public_key, &signer.public_key)) return error.Forbidden;
+        const voter_ids = try parsed.value.voterIds(a);
+        errdefer a.free(voter_ids);
         const peers = try a.alloc(Peer, parsed.value.replicas.len);
         errdefer a.free(peers);
         for (parsed.value.replicas, peers) |replica, *peer| peer.* = .{ .identity = replica.identity, .endpoint = null };
         for (destinations) |destination| {
-            const index = findPeer(peers, destination.node_id) orelse return error.Forbidden;
+            const index = findPeer(voter_ids, destination.node_id) orelse return error.Forbidden;
             if (destination.node_id == own.node_id or peers[index].endpoint != null or destination.base_uri.len == 0) return error.InvalidArgument;
             peers[index].endpoint = destination.base_uri;
         }
@@ -90,22 +95,48 @@ pub const Link = struct {
             .local_node = own.node_id,
             .commitment = ticket.file.entry.plan.cohort_digest.?,
             .peers = peers,
+            .voter_ids = voter_ids,
             .executor = executor,
             .receiver = receiver,
             .max_bytes = max_bytes,
         };
     }
 
+    /// Start bounded delivery after installing the link at its stable address.
+    /// The Raft owner stops submitting work before deinitializing the link.
+    pub fn startAsyncDelivery(self: *Link, config: sender_driver.HttpDriverConfig) !void {
+        if (self.driver != null) return error.AsyncSenderAlreadyStarted;
+        if (config.async_send_worker_count == 0) return error.InvalidArgument;
+        if (config.async_send_worker_count > 1 and !config.isolated_worker_executors and
+            !self.executor.supportsConcurrentRequests()) return error.ConcurrentExecutorRequired;
+        var cfg = config;
+        cfg.max_batch_bytes = @min(cfg.max_batch_bytes, self.max_bytes - envelope_size);
+        cfg.batch_delivery = .{ .ptr = self, .send = deliver, .discard_failed_frames = true };
+        const driver = try self.alloc.create(sender_driver.HttpFrameDriver);
+        errdefer self.alloc.destroy(driver);
+        try driver.initAsyncInPlace(self.alloc, cfg, self.executor, self.io);
+        self.driver = driver;
+    }
+
+    pub fn beginDeliveryShutdown(self: *Link) void {
+        if (self.driver) |driver| driver.beginShutdown();
+    }
+
     pub fn deinit(self: *Link) void {
+        if (self.driver) |driver| {
+            driver.deinit();
+            self.alloc.destroy(driver);
+        }
         self.alloc.free(self.peers);
+        self.alloc.free(self.voter_ids);
         std.crypto.secureZero(u8, &self.signer.seed);
         self.* = undefined;
     }
 
-    fn findPeer(peers: []const Peer, node: u64) ?usize {
-        return std.sort.binarySearch(Peer, peers, node, struct {
-            fn compare(target: u64, candidate: Peer) std.math.Order {
-                return std.math.order(target, candidate.identity.node_id);
+    fn findPeer(voter_ids: []const u64, node: u64) ?usize {
+        return std.sort.binarySearch(u64, voter_ids, node, struct {
+            fn compare(target: u64, candidate: u64) std.math.Order {
+                return std.math.order(target, candidate);
             }
         }.compare);
     }
@@ -134,7 +165,7 @@ pub const Link = struct {
         const from = std.mem.readInt(u64, bytes[8..16], .big);
         if (std.mem.readInt(u64, bytes[0..8], .big) != self.group or
             std.mem.readInt(u64, bytes[16..24], .big) != self.local_node or from == self.local_node) return error.Forbidden;
-        return &self.peers[findPeer(self.peers, from) orelse return error.Forbidden];
+        return &self.peers[findPeer(self.voter_ids, from) orelse return error.Forbidden];
     }
 
     fn acceptOpen(self: *Link, bytes: []const u8) ![96]u8 {
@@ -211,26 +242,26 @@ pub const Link = struct {
         return .{ .status = status, .content_type = content_type, .body = try a.dupe(u8, body) };
     }
 
-    fn sendRequest(self: *Link, base: []const u8, path: []const u8, body: []const u8, max_response: usize) !http.HttpResponse {
+    fn sendRequest(self: *Link, executor: http.RequestExecutor, timeout_ms: u32, base: []const u8, path: []const u8, body: []const u8, max_response: usize) !http.HttpResponse {
         const uri = try std.fmt.allocPrint(self.alloc, "{s}{s}", .{ std.mem.trimEnd(u8, base, "/"), path });
         defer self.alloc.free(uri);
-        return self.executor.execute(self.alloc, .{
+        return executor.execute(self.alloc, .{
             .method = .POST,
             .uri = uri,
             .content_type = media_type,
             .body = body,
-            .timeout_ms = 1_000,
+            .timeout_ms = timeout_ms,
             .max_response_bytes = max_response,
         });
     }
 
-    fn establish(self: *Link, peer: *Peer) !void {
+    fn establish(self: *Link, peer: *Peer, executor: http.RequestExecutor, timeout_ms: u32) !void {
         var attempt: Token = undefined;
         try self.io.randomSecure(&attempt);
         const header = self.prefix(peer.identity.node_id, attempt);
         const signature = try self.signer.sign(&self.transcript("antfly/raft/cohort/open/v1", &header, ""));
         const proof = header ++ signature;
-        var received = try self.sendRequest(peer.endpoint.?, open_path, &proof, 96);
+        var received = try self.sendRequest(executor, timeout_ms, peer.endpoint.?, open_path, &proof, 96);
         defer received.deinit(self.alloc);
         if (received.status != 200 or received.body.len != 96) return error.CohortChannelUnavailable;
         const channel = received.body[0..32];
@@ -239,24 +270,50 @@ pub const Link = struct {
     }
 
     fn sendBatch(self: *Link, batch: raft.runtime.transport_iface.PeerBatch) !void {
-        const selected = findPeer(self.peers, batch.peer_id) orelse return error.Forbidden;
-        const peer = &self.peers[selected];
+        const peer = &self.peers[findPeer(self.voter_ids, batch.peer_id) orelse return error.Forbidden];
         const base = peer.endpoint orelse return error.MissingPeerEndpoint;
         if (batch.groups.len != 1 or batch.groups[0].group_id != self.group or batch.groups[0].messages.len == 0) return error.InvalidArgument;
         const codec = raft.runtime.BinaryCodec.codec();
         const frame = try codec.encodePeerBatch(self.alloc, batch);
         defer codec.freeFrame(self.alloc, frame);
         if (frame.bytes.len > self.max_bytes - envelope_size) return error.RequestTooLarge;
-        const body = try self.alloc.alloc(u8, envelope_size + frame.bytes.len);
+        if (self.driver) |driver| {
+            const heartbeat = for (batch.groups[0].messages) |msg| {
+                if (msg.msg_type != .heartbeat or msg.context.len != 0) break false;
+            } else true;
+            return driver.frameDriver().sendFrame(.{
+                .source_id = self.local_node,
+                .peer_id = batch.peer_id,
+                .endpoint = .{ .protocol = .http1, .address = base },
+                .frame = frame,
+                .group_ids = &.{self.group},
+                .replaceable_heartbeat = heartbeat,
+            });
+        }
+        return deliver(self, .{
+            .source_id = self.local_node,
+            .peer_id = batch.peer_id,
+            .base_uri = base,
+            .body = frame.bytes,
+            .content_type = frame.media_type,
+        }, self.executor, 1_000);
+    }
+
+    fn deliver(ptr: *anyopaque, batch: sender_driver.SendBatch, executor: http.RequestExecutor, timeout_ms: u32) anyerror!void {
+        const self: *Link = @ptrCast(@alignCast(ptr));
+        const peer = &self.peers[findPeer(self.voter_ids, batch.peer_id) orelse return error.Forbidden];
+        const base = peer.endpoint orelse return error.MissingPeerEndpoint;
+        if (!std.mem.eql(u8, base, batch.base_uri) or batch.source_id != self.local_node) return error.Forbidden;
+        const body = try self.alloc.alloc(u8, envelope_size + batch.body.len);
         defer self.alloc.free(body);
-        @memcpy(body[envelope_size..], frame.bytes);
+        @memcpy(body[envelope_size..], batch.body);
         for (0..2) |_| {
-            if (peer.outbound.channel == null or peer.outbound.sequence == std.math.maxInt(u64)) try self.establish(peer);
+            if (peer.outbound.channel == null or peer.outbound.sequence == std.math.maxInt(u64)) try self.establish(peer, executor, timeout_ms);
             peer.outbound.sequence += 1;
             body[0..open_prefix_size].* = self.prefix(peer.identity.node_id, peer.outbound.channel.?);
             std.mem.writeInt(u64, body[open_prefix_size..][0..8], peer.outbound.sequence, .big);
-            body[batch_prefix_size..envelope_size].* = try self.signer.sign(&self.transcript("antfly/raft/cohort/batch/v1", body[0..batch_prefix_size], frame.bytes));
-            var received = try self.sendRequest(base, batch_path, body, 128);
+            body[batch_prefix_size..envelope_size].* = try self.signer.sign(&self.transcript("antfly/raft/cohort/batch/v1", body[0..batch_prefix_size], batch.body));
+            var received = try self.sendRequest(executor, timeout_ms, base, batch_path, body, 128);
             defer received.deinit(self.alloc);
             if (received.status == 202) return;
             if (received.status != 409 or !std.mem.eql(u8, received.body, "stale channel")) return error.CohortChannelRejected;
@@ -286,7 +343,8 @@ pub const Link = struct {
         }
     }
 
-    /// The Raft owner serializes outbound calls. HTTP receivers may run concurrently.
+    /// The Raft owner serializes submissions. The delivery driver serializes
+    /// each peer's channel and may send to independent peers concurrently.
     pub fn transport(self: *Link) raft.runtime.transport_iface.Transport {
         return .{ .ptr = self, .vtable = &.{ .send_messages = sendMessages, .send_peer_batches = sendPeerBatches } };
     }

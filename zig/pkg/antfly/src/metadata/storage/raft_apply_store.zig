@@ -89317,23 +89317,48 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     const Tap = struct {
         allocator: std.mem.Allocator,
         base: common_http.RequestExecutor,
+        io: std.Io,
         capture_uri: []const u8 = "",
+        slow_uri: []const u8 = "",
+        slow_started: std.atomic.Value(bool) = .init(false),
+        release_slow: std.Io.Event = .unset,
+        mutex: std.Io.Mutex = .init,
         batch: ?[]u8 = null,
 
         fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: common_http.HttpRequest) anyerror!common_http.HttpResponse {
             const tap: *@This() = @ptrCast(@alignCast(ptr));
+            if (std.mem.eql(u8, req.uri, tap.slow_uri) and !tap.slow_started.swap(true, .acq_rel)) {
+                try tap.release_slow.waitTimeout(tap.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+            }
             var response = try tap.base.execute(alloc, req);
             errdefer response.deinit(alloc);
             if (response.status == 202 and std.mem.eql(u8, req.uri, tap.capture_uri)) {
                 const captured_body = try tap.allocator.dupe(u8, req.body);
+                tap.mutex.lockUncancelable(tap.io);
+                defer tap.mutex.unlock(tap.io);
                 if (tap.batch) |old| tap.allocator.free(old);
                 tap.batch = captured_body;
             }
             return response;
         }
 
+        fn capture(tap: *@This(), alloc: std.mem.Allocator) ![]u8 {
+            tap.mutex.lockUncancelable(tap.io);
+            defer tap.mutex.unlock(tap.io);
+            return alloc.dupe(u8, tap.batch orelse return error.TestUnexpectedResult);
+        }
+
+        fn supportsConcurrency(_: *const anyopaque) bool {
+            return true;
+        }
+
+        fn tick(tap: *@This(), hosted: [3]?*DataRuntime.ControlledRaftHost) !void {
+            for (hosted) |candidate| _ = try candidate.?.raft.runRound(1, 8);
+            try tap.io.sleep(.fromMilliseconds(2), .awake);
+        }
+
         fn executor(tap: *@This()) common_http.RequestExecutor {
-            return .{ .ptr = tap, .vtable = &.{ .execute = execute } };
+            return .{ .ptr = tap, .vtable = &.{ .execute = execute, .supports_concurrent_requests = supportsConcurrency } };
         }
 
         fn rejectOrdinary(_: *anyopaque, _: raft_engine.runtime.transport_iface.PeerBatch) anyerror!void {
@@ -89342,7 +89367,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     };
     var http_executor = @import("../../raft/transport/std_http_executor.zig").StdHttpExecutor.init(a, .{});
     defer http_executor.deinit();
-    var tap: Tap = .{ .allocator = a, .base = http_executor.executor() };
+    var tap: Tap = .{ .allocator = a, .base = http_executor.executor(), .io = io };
     defer if (tap.batch) |body| a.free(body);
     var hosts: [3]?*DataRuntime.ControlledRaftHost = @splat(null);
     var links: [3]?cohort_transport.Link = @splat(null);
@@ -89350,6 +89375,8 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     var applications: [3]raft_http.HttpServer = undefined;
     var endpoints: [3]cohort_transport.Endpoint = undefined;
     defer {
+        tap.release_slow.set(io);
+        for (&links) |*entry| if (entry.*) |*link| link.beginDeliveryShutdown();
         for (&listeners) |*entry| if (entry.*) |*listener| listener.deinit();
         for (hosts) |entry| if (entry) |host| host.deinit();
         for (&links) |*entry| if (entry.*) |*link| link.deinit();
@@ -89361,6 +89388,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         endpoint.* = .{ .node_id = member, .base_uri = try bound.*.?.baseUri(scratch) };
     }
     tap.capture_uri = try std.fmt.allocPrint(scratch, "{s}{s}", .{ endpoints[2].base_uri, cohort_transport.batch_path });
+    tap.slow_uri = try std.fmt.allocPrint(scratch, "{s}{s}", .{ endpoints[1].base_uri, cohort_transport.batch_path });
     var peer_routes: [3][2]cohort_transport.Endpoint = undefined;
     var cfgs: [3]DataRuntime.DataServerConfig = undefined;
     var requests: [3]managed_file.TicketRequest = undefined;
@@ -89403,6 +89431,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         owner.* = try cfg.openManagedCohortHost(a, io, boot_ticket.*, boot_request.*, link.*.?.transport());
         link.*.?.receiver = owner.*.?.cohortReceiver();
         applications[i].cfg.managed_cohort_link = &link.*.?;
+        try link.*.?.startAsyncDelivery(.{ .async_send_worker_count = 2 });
         try std.testing.expectEqualSlices(u64, &voter_ids, owner.*.?.replica.wal.store.conf_state.voters);
     }
     const first_host = hosts[0].?;
@@ -89418,17 +89447,27 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, first_host.stepFromCohort(second_group, follower, forbidden));
     try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, first_host.raft.host.step(second_group, heartbeat));
     try first_host.raft.host.campaignGroup(second_group);
-    for (0..12) |_| for (hosts) |host| {
-        _ = try host.?.raft.runRound(1, 8);
-    };
+    for (0..240) |_| {
+        if (first_host.raft.host.isLocalLeader(second_group) and tap.slow_started.load(.acquire)) break;
+        try tap.tick(hosts);
+    }
+    try std.testing.expect(tap.slow_started.load(.acquire));
     try std.testing.expect(first_host.raft.host.isLocalLeader(second_group));
     const replicated = "put:cohort=encrypted-replicated-projection";
     var accepted: ?u64 = null;
     try first_host.raft.host.proposeWithReceipt(second_group, replicated, &accepted);
     const committed = accepted orelse return error.TestUnexpectedResult;
-    for (0..12) |_| for (hosts) |host| {
-        _ = try host.?.raft.runRound(1, 8);
-    };
+    for (0..240) |_| {
+        if (hosts[2].?.replica.wal.completedAppliedIndex() >= committed) break;
+        try tap.tick(hosts);
+    }
+    try std.testing.expectEqual(committed, hosts[2].?.replica.wal.completedAppliedIndex());
+    try std.testing.expect(hosts[1].?.replica.wal.completedAppliedIndex() < committed);
+    tap.release_slow.set(io);
+    for (0..240) |_| {
+        if (hosts[1].?.replica.wal.completedAppliedIndex() >= committed) break;
+        try tap.tick(hosts);
+    }
     for (hosts) |host| {
         try std.testing.expectEqual(committed, host.?.replica.wal.completedAppliedIndex());
         try std.testing.expectEqual(committed, (try host.?.replica.projection.latestBatch(second_group)).?.commit_index);
@@ -89438,7 +89477,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         try std.testing.expectEqualStrings("cohort", values.entries[0].key);
         try std.testing.expectEqualStrings("encrypted-replicated-projection", values.entries[0].value);
     }
-    const captured = try scratch.dupe(u8, tap.batch orelse return error.TestUnexpectedResult);
+    const captured = try tap.capture(scratch);
     const altered = try scratch.dupe(u8, captured);
     altered[altered.len - 1] ^= 1;
     for ([_][]const u8{ captured, altered }) |body| {
@@ -89448,6 +89487,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     }
     // Retire the listener before replacing the Link. A stale authenticated
     // frame from the old process must fail against the new channel.
+    links[2].?.beginDeliveryShutdown();
     listeners[2].?.stop();
     hosts[2].?.deinit();
     hosts[2] = null;
@@ -89457,6 +89497,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     hosts[2] = try cfgs[2].openManagedCohortHost(a, io, tickets[2], requests[2], links[2].?.transport());
     links[2].?.receiver = hosts[2].?.cohortReceiver();
     applications[2].cfg.managed_cohort_link = &links[2].?;
+    try links[2].?.startAsyncDelivery(.{ .async_send_worker_count = 2 });
     const old_port = (try std.Io.net.IpAddress.parseLiteral(endpoints[2].base_uri["http://".len..])).getPort();
     listeners[2].?.cfg.bind_port = old_port;
     try listeners[2].?.start();
@@ -89468,9 +89509,10 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     try std.testing.expectEqual(committed, (try hosts[2].?.replica.projection.latestBatch(second_group)).?.commit_index);
     var after_restart: ?u64 = null;
     try first_host.raft.host.proposeWithReceipt(second_group, "put:cohort=restarted-channel", &after_restart);
-    for (0..12) |_| for (hosts) |host| {
-        _ = try host.?.raft.runRound(1, 8);
-    };
+    for (0..240) |_| {
+        if (hosts[2].?.replica.wal.completedAppliedIndex() >= after_restart.?) break;
+        try tap.tick(hosts);
+    }
     try std.testing.expectEqual(after_restart.?, hosts[2].?.replica.wal.completedAppliedIndex());
 }
 
