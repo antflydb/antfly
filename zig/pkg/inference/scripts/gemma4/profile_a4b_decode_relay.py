@@ -183,8 +183,13 @@ def main():
                     text=True,
                     timeout=opts.timeout + 10,
                 )
-                if proc.returncode:
-                    raise RuntimeError(proc.stderr[-2000:])
+                if proc.returncode or not proc.stdout.strip():
+                    # Some SSH wrappers discard the remote exit status. Keep the
+                    # first diagnostic, which identifies the unreachable worker.
+                    raise RuntimeError(
+                        proc.stderr.strip()[:2000]
+                        or f"relay returned no result (exit {proc.returncode})"
+                    )
                 trial.update(json.loads(proc.stdout))
             except (
                 OSError,
