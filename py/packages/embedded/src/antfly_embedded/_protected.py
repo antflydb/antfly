@@ -29,7 +29,10 @@ if TYPE_CHECKING:
 
 
 def protected_call(
-    root: Database, operation: str, *inputs: bytes | int | bool | ctypes.Array | None, outputs: int = 0
+    root: Database,
+    operation: str,
+    *inputs: bytes | int | bool | ctypes.Array | ctypes.c_uint64 | None,
+    outputs: int = 0,
 ) -> list[bytes | None]:
     function = getattr(root._lib, "antfly_db_" + operation, None)
     wipe = getattr(root._lib, "antfly_buffer_free_zero", None)
@@ -46,6 +49,8 @@ def protected_call(
                 if owner is not None:
                     owners.append(owner)
                 args.append(view)
+            elif isinstance(value, ctypes.c_uint64):
+                args.append(ctypes.byref(value))
             else:
                 args.append(value)
         buffers = [_ffi.AntflyBuffer() for _ in range(outputs)]
@@ -112,6 +117,42 @@ class ProtectedTable:
             for owner in owners or ():
                 if owner is not None:
                     ctypes.memset(owner, 0, ctypes.sizeof(owner))
+
+    def patch(
+        self, proof: str | bytes, key: str | bytes, operations: JSONInput, *, expected_version: int | None = None
+    ) -> None:
+        """Apply a sequence of scalar transforms to an existing managed document."""
+        expected = None
+        if expected_version is not None:
+            if type(expected_version) is not int or not 0 <= expected_version < 2**64:
+                raise ValueError("expected_version must fit in an unsigned 64-bit integer")
+            expected = ctypes.c_uint64(expected_version)
+        protected_call(
+            self._root,
+            "protected_document_patch",
+            self._name,
+            encode_text(proof),
+            encode_text(key),
+            encode_json_input(operations),
+            expected,
+        )
+
+    def get_versioned(
+        self, proof: str | bytes, key: str | bytes, *, decrypt: bool = False, raw: bool = False
+    ) -> tuple[Any, int]:
+        """Return a managed document and its native version from one snapshot."""
+        version = ctypes.c_uint64()
+        (value,) = protected_call(
+            self._root,
+            "protected_document_get_versioned",
+            self._name,
+            encode_text(proof),
+            encode_text(key),
+            decrypt,
+            version,
+            outputs=1,
+        )
+        return decode_json_response(value, raw), version.value
 
     def get(
         self, proof: str | bytes, key: str | bytes, *, decrypt: bool = False, raw: bool = False

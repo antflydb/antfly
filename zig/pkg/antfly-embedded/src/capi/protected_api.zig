@@ -109,6 +109,37 @@ fn documentBatch(root: *h.Handle, name: []const u8, proof: []const u8, intents: 
     try table.document.batch(proof, mutations);
 }
 
+pub fn antfly_db_protected_document_patch(ptr: ?*anyopaque, name: Slice, token: Slice, key: Slice, operations: Slice, expected: ?*const u64) callconv(.c) Code {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_document_patch), .{ .name = "antfly_db_protected_document_patch" }), .{ ptr, name, token, key, operations, expected });
+    for ([_]Slice{ name, token, key, operations }) |arg| if (arg.ptr == null) return h.capi.mapError(error.InvalidArgument);
+    return call(ptr, true, .{ name.bytes(), token.bytes(), key.bytes(), operations.bytes(), if (expected) |v| @as(?u64, v.*) else null }, documentPatch);
+}
+
+fn documentPatch(root: *h.Handle, name: []const u8, proof: []const u8, row: []const u8, operations: []const u8, expected: ?u64) !void {
+    const owner = try catalog.getProtected(root, name);
+    if (owner != .document) return error.InvalidArgument;
+    try owner.document.patch(proof, row, operations, expected);
+}
+
+pub fn antfly_db_protected_document_get_versioned(ptr: ?*anyopaque, name: Slice, token: Slice, key: Slice, decrypt: bool, version_ptr: ?*u64, out_ptr: ?*Buffer) callconv(.c) Code {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_document_get_versioned), .{ .name = "antfly_db_protected_document_get_versioned" }), .{ ptr, name, token, key, decrypt, version_ptr, out_ptr });
+    if (version_ptr) |v| v.* = 0;
+    if (out_ptr) |buf| buf.* = .{};
+    const version = version_ptr orelse return h.capi.mapError(error.InvalidArgument);
+    const out = out_ptr orelse return h.capi.mapError(error.InvalidArgument);
+    for ([_]Slice{ name, token, key }) |arg| if (arg.ptr == null) return h.capi.mapError(error.InvalidArgument);
+    return call(ptr, false, .{ name.bytes(), token.bytes(), key.bytes(), decrypt, version, out }, getVersioned);
+}
+
+fn getVersioned(root: *h.Handle, name: []const u8, proof: []const u8, row: []const u8, decrypt: bool, version: *u64, out: *Buffer) !void {
+    const owner = try catalog.getProtected(root, name);
+    if (owner != .document) return error.InvalidArgument;
+    const doc = (try owner.document.getVersioned(std.heap.c_allocator, proof, row, decrypt, version)) orelse return error.NotFound;
+    out.* = .{ .ptr = doc.bytes.ptr, .len = doc.bytes.len };
+}
+
 pub fn antfly_db_protected_get(ptr: ?*anyopaque, name: Slice, token: Slice, key: Slice, decrypt: bool, out_ptr: ?*Buffer, bytes_ptr: ?*Buffer) callconv(.c) Code {
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_get), .{ .name = "antfly_db_protected_get" }), .{ ptr, name, token, key, decrypt, out_ptr, bytes_ptr });
@@ -180,7 +211,7 @@ fn rewrap(root: *h.Handle, name: []const u8, secret: []const u8, request: []cons
 }
 
 comptime {
-    @import("exports.zig").publish(@This(), &.{ "antfly_db_set_protected_table_authority", "antfly_db_set_protected_table_revisions", "antfly_db_protected_table_policy", "antfly_db_protected_put", "antfly_db_protected_document_batch", "antfly_db_protected_get", "antfly_db_protected_delete", "antfly_db_protected_select_json", "antfly_db_protected_rewrap_key" });
+    @import("exports.zig").publish(@This(), &.{ "antfly_db_set_protected_table_authority", "antfly_db_set_protected_table_revisions", "antfly_db_protected_table_policy", "antfly_db_protected_put", "antfly_db_protected_document_batch", "antfly_db_protected_document_patch", "antfly_db_protected_document_get_versioned", "antfly_db_protected_get", "antfly_db_protected_delete", "antfly_db_protected_select_json", "antfly_db_protected_rewrap_key" });
 }
 
 test "capi named protected table enrollment guards ordinary access and database backups across reopen" {

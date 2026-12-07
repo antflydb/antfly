@@ -386,7 +386,28 @@ var full = (try patients.get(allocator, clinician_proof, "patient-1", true)).?;
 defer full.deinit(allocator); // includes notes
 ```
 
-This mode accepts whole-document point writes, reads, deletes and atomic write batches. Documents may contain up to 256 top-level scalar fields and 256 KiB of input. Field names start with an ASCII letter and contain letters, digits or underscores. The protected field holds a string of up to 64 KiB. The owner creates no full-text index. Ordinary SQL, query, index, enrichment, patch, bulk import and logical backup entry points cannot open the file with a conventional Lite keyring, including the underlying file keyring used at enrollment.
+This mode accepts whole-document point writes, reads, deletes, atomic write batches and scalar document transforms. Documents may contain up to 256 top-level scalar fields and 256 KiB of input. Field names start with an ASCII letter and contain letters, digits or underscores. The protected field holds a string of up to 64 KiB. The owner creates no full-text index. Ordinary SQL, query, index, enrichment, patch, bulk import and logical backup entry points cannot open the file with a conventional Lite keyring, including the underlying file keyring used at enrollment.
+
+A managed document writer can patch a row without a decrypt grant. Pass
+native transform operations to `ProtectedTable.patch`. Public scalar fields
+accept `$set`, `$unset` and the numeric operators `$inc`, `$min` and `$max`.
+The private field accepts a string `$set`. The owner seals that value before
+preparing the mutation. A public-only patch keeps the existing ciphertext
+and works when the field provider is offline. Each path names one top-level
+field, optionally prefixed by `$.`. A patch leaves a missing key absent.
+A nonzero expected version conflicts with a missing key.
+
+Use `get_versioned` to read the document and its native version under the same
+read proof. An optimistic write supplies that version. The native transaction
+also checks the content digest before committing the complete postimage. A
+stale version or rejected operation leaves the previous row intact.
+
+```python
+public, version = reports.get_versioned(read_proof, "visit-1")
+reports.patch(write_proof, "visit-1", [
+    {"op": "$inc", "path": "visits", "value": 1},
+], expected_version=version)
+```
 
 A signed writer can use `Table.batch` to insert, replace, and delete documents
 in one commit. In Python, for example, `table.batch(proof, [("p2", document),

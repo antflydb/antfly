@@ -722,6 +722,11 @@ antfly_error_code antfly_db_protected_put(antfly_db *db, antfly_slice table_name
 /* Atomically insert/replace and delete distinct keys in a protected document table.
  * A write carries document JSON including the enrolled field. Deletes have empty values. */
 antfly_error_code antfly_db_protected_document_batch(antfly_db *db, antfly_slice table_name, antfly_slice proof, const antfly_write_intent *writes, size_t write_count);
+/* Apply scalar native document transform operations to this existing key.
+ * A null expected_version omits the caller's version precondition. */
+antfly_error_code antfly_db_protected_document_patch(antfly_db *db, antfly_slice table_name, antfly_slice proof, antfly_slice row_key, antfly_slice operations_json, const uint64_t *expected_version);
+/* Read a protected document and its version from the same snapshot. */
+antfly_error_code antfly_db_protected_document_get_versioned(antfly_db *db, antfly_slice table_name, antfly_slice proof, antfly_slice row_key, bool decrypt, uint64_t *out_version, antfly_buffer *out_json);
 antfly_error_code antfly_db_protected_get(antfly_db *db, antfly_slice table_name, antfly_slice proof, antfly_slice row_key, bool decrypt, antfly_buffer *out_json, antfly_buffer *out_private_bytes);
 antfly_error_code antfly_db_protected_delete(antfly_db *db, antfly_slice table_name, antfly_slice proof, antfly_slice row_key);
 antfly_error_code antfly_db_protected_select_json(antfly_db *db, antfly_slice table_name, antfly_slice proof, antfly_slice sql, antfly_slice parameters_json, antfly_buffer *out_result);

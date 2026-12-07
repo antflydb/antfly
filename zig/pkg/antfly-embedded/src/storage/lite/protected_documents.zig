@@ -646,12 +646,121 @@ pub const Table = opaque {
         try s.connection.db.batch(.{ .writes = writes, .deletes = deletes, .sync_level = .write });
     }
 
+    /// Accept the scalar subset of the public document transform operations.
+    /// The native mutation sees ciphertext for a private replacement, and
+    /// unchanged private fields never require the field wrapping provider.
+    pub fn patch(self: *Table, token: []const u8, row: []const u8, json: []const u8, expected_version: ?u64) !void {
+        const s = self.state();
+        const grant = try s.admit(token, .write, false);
+        if (!db.openModeCanWrite(s.connection.open_mode)) return error.ReadOnly;
+        try checkRow(row);
+        if (json.len > max_document) return error.ProtectedFieldTooLarge;
+        // JSON decoding can retain escaped private strings even on failure.
+        // Keep its complete parse region bounded and wipe it on every exit.
+        const storage = try s.alloc.alloc(u8, 8192 + 8 * json.len);
+        defer {
+            std.crypto.secureZero(u8, storage);
+            s.alloc.free(storage);
+        }
+        var fixed = std.heap.FixedBufferAllocator.init(storage);
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, fixed.allocator(), json, .{ .duplicate_field_behavior = .@"error", .max_value_len = max_document }) catch |err| switch (err) {
+            error.OutOfMemory => return error.ProtectedFieldTooLarge,
+            else => return error.InvalidArgument,
+        };
+        if (parsed != .array or parsed.array.items.len == 0 or parsed.array.items.len > 256) return error.InvalidArgument;
+        const mutation = @import("../db/mutation_values.zig");
+        var scratch = std.heap.ArenaAllocator.init(s.alloc);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const ops = try a.alloc(mutation.TransformOp, parsed.array.items.len);
+        for (parsed.array.items, ops) |item, *operation| {
+            if (item != .object) return error.InvalidArgument;
+            const op = item.object.get("op") orelse return error.InvalidArgument;
+            const path = item.object.get("path") orelse return error.InvalidArgument;
+            if (op != .string or path != .string) return error.InvalidArgument;
+            const field = if (std.mem.startsWith(u8, path.string, "$.")) path.string[2..] else path.string;
+            if (!validField(field)) return error.UnsupportedProtectedDocument;
+            const verb = for ([_]mutation.TransformOpType{ .set, .unset, .inc, .min, .max }) |v| {
+                if (std.mem.eql(u8, op.string, mutation.transformOpText(v))) break v;
+            } else return error.UnsupportedProtectedDocument;
+            const private = std.mem.eql(u8, field, s.config.policy.field);
+            if (private and verb != .set) return error.UnsupportedProtectedDocument;
+            const value = item.object.get("value");
+            if (item.object.count() != @as(usize, if (verb == .unset) 2 else 3) or (value == null) != (verb == .unset)) return error.InvalidArgument;
+            if (value) |v| {
+                if (v == .array or v == .object or (private and v != .string)) return error.UnsupportedProtectedDocument;
+                if (verb != .set and v != .integer and v != .float) return error.InvalidArgument;
+                if (private and v.string.len > max_string) return error.ProtectedFieldTooLarge;
+            }
+            operation.* = .{ .op = verb, .path = field };
+        }
+        var encoded = false;
+        // Preflight the postimage against the managed size/field limits. The
+        // native version and content digest fence tie it to this exact read.
+        for (0..8) |_| {
+            try grant.check(s);
+            var previous = (try s.connection.db.lookup(s.alloc, row, .{ .include_all_fields = true, .include_primary_digest = true })) orelse {
+                if (expected_version) |v| if (v != 0) return error.VersionConflict;
+                return;
+            };
+            defer previous.deinit(s.alloc);
+            const version = previous.version orelse return error.CorruptInput;
+            if (expected_version) |expected| if (version != expected) return error.VersionConflict;
+            if (!encoded) {
+                for (ops, parsed.array.items) |*operation, item| {
+                    const value = item.object.get("value") orelse continue;
+                    operation.value_json = if (std.mem.eql(u8, operation.path, s.config.policy.field))
+                        try std.json.Stringify.valueAlloc(a, try s.seal(a, row, value.string), .{})
+                    else
+                        try std.json.Stringify.valueAlloc(a, value, .{});
+                }
+                encoded = true;
+            }
+            const candidate = (try @import("../db/transform.zig").resolveDocumentTransform(s.alloc, previous.json, .{ .key = row, .operations = ops })).?;
+            defer s.alloc.free(candidate);
+            var checked = try parseDocument(s.alloc, candidate, 2 * max_document);
+            defer checked.deinit();
+            const private = checked.value.object.get(s.config.policy.field) orelse return error.ProtectedFieldRequired;
+            if (private != .string or !std.mem.startsWith(u8, private.string, envelope_prefix)) return error.CorruptInput;
+            const sealed = try std.base64.standard.Decoder.calcSizeForSlice(private.string[envelope_prefix.len..]);
+            if (sealed < field_overhead or sealed - field_overhead > max_string) return error.CorruptInput;
+            if (candidate.len - private.string.len + (sealed - field_overhead) > max_document) return error.ProtectedFieldTooLarge;
+            try grant.check(s);
+            s.connection.db.batch(.{
+                .writes = &.{.{ .key = row, .value = candidate }},
+                .predicates = &.{.{ .key = row, .expected_version = version, .expected_content_digest = previous.expected_content_digest orelse return error.CorruptInput }},
+                .sync_level = .write,
+            }) catch |err| {
+                if (err == error.VersionConflict and expected_version == null) continue;
+                return err;
+            };
+            return;
+        }
+        return error.VersionConflict;
+    }
+
     pub fn get(self: *Table, a: A, token: []const u8, row: []const u8, decrypt: bool) !?record.SecretBytes {
         const s = self.state();
         try s.authorized(token, .read, decrypt);
         try checkRow(row);
         const stored = (try s.connection.db.get(a, row)) orelse return null;
         defer a.free(stored);
+        return try revealDocument(s, a, token, row, decrypt, stored);
+    }
+
+    pub fn getVersioned(self: *Table, a: A, token: []const u8, row: []const u8, decrypt: bool, version: *u64) !?record.SecretBytes {
+        const s = self.state();
+        try s.authorized(token, .read, decrypt);
+        try checkRow(row);
+        var saved = (try s.connection.db.lookup(a, row, .{ .include_all_fields = true, .include_primary_digest = true })) orelse return null;
+        defer saved.deinit(a);
+        const observed = saved.version orelse return error.CorruptInput;
+        const output = try revealDocument(s, a, token, row, decrypt, saved.json);
+        version.* = observed;
+        return output;
+    }
+
+    fn revealDocument(s: *State, a: A, token: []const u8, row: []const u8, decrypt: bool, stored: []const u8) !record.SecretBytes {
         var parsed = try parseDocument(a, stored, 2 * max_document);
         defer parsed.deinit();
         const value = parsed.value.object.getPtr(s.config.policy.field) orelse return error.CorruptInput;
@@ -897,6 +1006,28 @@ test "protected Lite documents encrypt the actual document field and enforce sco
         var fourth = (try table.get(a, decrypt, "four", true)).?;
         defer fourth.deinit(a);
         try std.testing.expectEqualStrings(patient, fourth.bytes);
+        var before_version: u64 = undefined;
+        var before = (try table.getVersioned(a, read, "four", false, &before_version)).?;
+        defer before.deinit(a);
+        const pre = try std.json.parseFromSliceLeaky(std.json.Value, scratch, (try table.state().connection.db.get(scratch, "four")).?, .{});
+        const mutation = "[{\"op\":\"$set\",\"path\":\"$.visits\",\"value\":2},{\"op\":\"$inc\",\"path\":\"visits\",\"value\":1}]";
+        try table.patch(put, "four", mutation, before_version);
+        const post = try std.json.parseFromSliceLeaky(std.json.Value, scratch, (try table.state().connection.db.get(scratch, "four")).?, .{});
+        try std.testing.expectEqualStrings(pre.object.get("notes").?.string, post.object.get("notes").?.string);
+        try std.testing.expectEqual(@as(i64, 3), post.object.get("visits").?.integer);
+        try std.testing.expectError(error.VersionConflict, table.patch(put, "four", mutation, before_version));
+        try std.testing.expectError(error.Forbidden, table.patch(read, "four", mutation, null));
+        try std.testing.expectError(error.UnsupportedProtectedDocument, table.patch(put, "four", "[{\"op\":\"$unset\",\"path\":\"notes\"}]", null));
+        try table.patch(put, "absent", mutation, null);
+        try std.testing.expect((try table.get(a, read, "absent", false)) == null);
+        try table.patch(put, "four", "[{\"op\":\"$set\",\"path\":\"notes\",\"value\":\"replacement\"}]", null);
+        var after_version: u64 = undefined;
+        var after = (try table.getVersioned(a, decrypt, "four", true, &after_version)).?;
+        defer after.deinit(a);
+        try std.testing.expect(before_version != after_version);
+        try std.testing.expect(std.mem.indexOf(u8, after.bytes, "replacement") != null);
+        const stored_patch = (try table.state().connection.db.get(scratch, "four")).?;
+        try std.testing.expect(std.mem.indexOf(u8, stored_patch, "replacement") == null);
         const raw = (try table.state().connection.db.get(scratch, "one")).?;
         try std.testing.expect(std.mem.indexOf(u8, raw, marker) == null);
         try table.put(put, "one", patient);
