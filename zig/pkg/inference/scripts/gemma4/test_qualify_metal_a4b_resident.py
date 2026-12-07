@@ -1,0 +1,159 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Check selection when a fast candidate diverges and another never dispatches."""
+
+import json
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import qualify_metal_a4b_resident as qualification
+
+
+class ResidentQualificationTest(unittest.TestCase):
+    def test_screens_correct_dispatched_arms_before_pairing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "results"
+            prompt_ids = list(range(870))
+            output_ids = list(range(512))
+            args = ["qualify"]
+            for arg in (
+                "antfly",
+                "llama",
+                "llama-replay",
+                "llama-profile",
+                "model",
+                "prompt",
+                "frozen",
+                "prompt-reference",
+                "observer",
+            ):
+                path = root / arg
+                path.write_text(
+                    json.dumps(
+                        {"prompt_token_ids": prompt_ids, "token_ids": output_ids}
+                    )
+                )
+                args.extend(["--" + arg, str(path)])
+            args.extend(["--out", str(out)])
+
+            def execute(command, *, env, stderr, **kwargs):
+                engine = Path(command[0]).name
+                if engine == "antfly":
+                    active = {
+                        k
+                        for k, v in (
+                            qualification.PREFILL | qualification.DECODE
+                        ).items()
+                        if env.get(v) == "1"
+                    }
+                    # Attention declines, RMS runs with wrong IDs, gate alone wins decode.
+                    gate = "gate" in active
+                    down = "down" in active
+                    rms = "rms" in active
+                    ids = output_ids[:-1] + [999] if rms else output_ids
+                    timing = dict(
+                        prefill_inner=100 if rms else 500,
+                        decode_inner=300 if gate and not down else 600,
+                    )
+                    Path(command[command.index("--json-timing") + 1]).write_text(
+                        json.dumps(dict(token_ids=ids, timing_ms=timing))
+                    )
+                    log = "prompt_token_ids: " + " ".join(map(str, prompt_ids)) + "\n"
+                    dispatch = [
+                        [
+                            "termite_q4_0_linear_id_a4b_gate_up",
+                            176,
+                            8,
+                            1,
+                            128 if gate else 64,
+                            1,
+                            1,
+                        ],
+                        [
+                            "termite_q4_0_linear_id_a4b_down",
+                            352,
+                            8,
+                            1,
+                            128 if down else 64,
+                            1,
+                            1,
+                        ],
+                    ]
+                    if rms:
+                        dispatch.append(
+                            ["termite_apply_rms_norm_rows", 32, 870, 1, 32, 1, 1]
+                        )
+                    encoders = [dict(dispatches=dispatch)]
+                else:
+                    log = (
+                        "common_perf_print: sampling time = 1 ms\n"
+                        "common_perf_print: prompt eval time = 600 ms / 870 tokens\n"
+                        "common_perf_print: eval time = 700 ms / 511 runs\n"
+                        "common_perf_print: total time = 1301 ms / 1381 tokens\n"
+                    )
+                    if engine != "llama":
+                        assert Path(
+                            env["ANTFLY_QUALIFICATION_REPLAY_IDS"]
+                        ).read_bytes() == struct.pack("<512i", *output_ids)
+                        log += (
+                            "qualification_prompt_ids: "
+                            + " ".join(map(str, prompt_ids))
+                            + "\n"
+                        )
+                        log += "".join(
+                            f"qualification_output_id {i}\n" for i in output_ids
+                        )
+                    encoders = [
+                        dict(
+                            projection="a4b-profile-" + role,
+                            start_tick=0,
+                            end_tick=100,
+                            dispatches=[["id"]],
+                        )
+                        for role in ("gate-up", "down")
+                    ]
+                stderr.write(log.encode())
+                if "A4B_METAL_TRACE_PATH" in env:
+                    Path(env["A4B_METAL_TRACE_PATH"]).write_text(
+                        json.dumps({"buffers": [{"encoders": encoders}]})
+                    )
+
+            with (
+                patch.object(sys, "argv", args),
+                patch.object(qualification.subprocess, "run", side_effect=execute),
+                patch.object(
+                    qualification,
+                    "parse_log",
+                    return_value={"samples": [{"moe_gate_up": 22, "moe_down": 33}]},
+                ),
+                patch("builtins.print"),
+            ):
+                qualification.main()
+            result = json.loads((out / "comparison.json").read_text())
+            self.assertEqual(result["selected"], ["gate"])
+            self.assertEqual(len(list(out.glob("pair-*/receipt.json"))), 10)
+            self.assertEqual(len(list(out.glob("replay-*/receipt.json"))), 6)
+            self.assertFalse(list(out.glob("screen-*-attention")))
+            self.assertTrue((out / "layer-15-projections.json").is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

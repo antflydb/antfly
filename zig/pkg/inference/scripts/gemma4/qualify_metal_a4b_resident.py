@@ -266,6 +266,7 @@ def main():
         return row
 
     # Prove the public binary reached each requested launch geometry.
+    observed = {}
     for arm in ((), tuple(switches)):
         label = "dispatch-candidates" if arm else "dispatch-default"
         run(label, "native", arm, verify_dispatch=True)
@@ -273,16 +274,18 @@ def main():
         dispatches = [
             d for b in buffers for e in b["encoders"] for d in e["dispatches"]
         ]
+        schedules = {}
         for suffix, key in (("gate_up", "gate"), ("down", "down")):
             widths = {
                 d[4]
                 for d in dispatches
                 if d[0] == "termite_q4_0_linear_id_a4b_" + suffix
             }
-            if widths != {128 if key in arm else 64}:
+            if widths not in ({64}, {128}):
                 raise ValueError(
-                    f"{label}: unexpected {key} threadgroup widths {widths}"
+                    f"{label}: ambiguous {key} threadgroup widths {widths}"
                 )
+            schedules[key] = widths == {128}
         observed_rms = any(
             d[:3] == ["termite_apply_rms_norm_rows", 32, 870] for d in dispatches
         )
@@ -290,11 +293,21 @@ def main():
             d[0] == "antfly_paged_attention_prefill_flash_generated_msl_v1"
             for d in dispatches
         )
-        if observed_rms != ("rms" in arm) or observed_flash != ("attention" in arm):
-            raise ValueError(f"{label}: expected prefill dispatches were not observed")
-
-    # Alternate the order on the second pass so a lone warm run cannot select a policy.
-    arms = list(dict.fromkeys(configurations(PREFILL) + configurations(DECODE)))
+        schedules.update(rms=observed_rms, attention=observed_flash)
+        observed[label] = schedules
+    (dest / "dispatch.json").write_text(json.dumps(observed, indent=2))
+    changed = {
+        key
+        for key in switches
+        if observed["dispatch-candidates"][key]
+        and not observed["dispatch-default"][key]
+    }
+    # A runtime can decline a schedule. Keep measuring every available candidate.
+    arms = [
+        arm
+        for arm in dict.fromkeys(configurations(PREFILL) + configurations(DECODE))
+        if set(arm) <= changed
+    ]
     screens = {arm: [] for arm in arms}
     for rep, order in enumerate((arms, arms[::-1])):
         for arm in order:
@@ -308,7 +321,7 @@ def main():
         eligible = [
             arm
             for arm in configurations(group)
-            if all(r["correct"] for r in screens[arm])
+            if arm in screens and all(r["correct"] for r in screens[arm])
         ]
         return min(eligible, key=lambda arm: median_times(screens[arm])[phase])
 
