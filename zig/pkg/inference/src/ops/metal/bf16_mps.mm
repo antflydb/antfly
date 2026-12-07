@@ -268,7 +268,7 @@ extern "C" int antfly_reference_device_softmax(void *input, void *output,
 
 template<bool PackedWeight = false>
 static int reference_vector(id<MTLBuffer> a, id<MTLBuffer> b, id<MTLBuffer> c,
-                            size_t k, size_t n) {
+                            size_t k, size_t n, size_t weightOffset = 0) {
   @autoreleasepool {
     @try {
       id<MTLDevice> dev = a.device;
@@ -340,7 +340,7 @@ kernel void bf16_gemv_simd32_vec8(device const float *x [[buffer(0)]],
       unsigned int dims[2] = {(unsigned)k, (unsigned)n};
       [e setComputePipelineState:pso];
       [e setBuffer:a offset:0 atIndex:0];
-      [e setBuffer:b offset:0 atIndex:1];
+      [e setBuffer:b offset:weightOffset atIndex:1];
       [e setBuffer:c offset:0 atIndex:2];
       [e setBytes:dims length:sizeof(dims) atIndex:3];
       [e dispatchThreadgroups:MTLSizeMake((n + 3) / 4, 1, 1)
@@ -507,33 +507,41 @@ static int readBf16Weight(id<MTLBuffer> b, int fd, uint64_t offset, size_t bytes
   return 0;
 }
 
-// Borrow exactly the expert's pages for the duration of a synchronous graph
-// call. A GGUF tensor can start between pages; the NDArray carries that offset.
+// Keep a GGUF slice mapped until its synchronous GPU consumer finishes.
+// Bind the expert at its byte offset within the first mapped page.
+static id<MTLBuffer> mappedBf16Buffer(id<MTLDevice> device, int fd, uint64_t offset,
+                                      size_t bytes, size_t *offsetInBuffer) {
+  struct stat st;
+  if (offset % sizeof(uint16_t) || fstat(fd, &st) || !S_ISREG(st.st_mode) ||
+      st.st_size < 0 || offset > (uint64_t)st.st_size ||
+      bytes > (uint64_t)st.st_size - offset)
+    return nil;
+  const size_t page = (size_t)getpagesize();
+  size_t prefix = offset % page;
+  if (bytes > SIZE_MAX - prefix - (page - 1)) return nil;
+  size_t length = ((bytes + prefix + page - 1) / page) * page;
+  if (length > device.maxBufferLength) return nil;
+  void *pages = mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE,
+                     fd, (off_t)(offset - prefix));
+  if (pages == MAP_FAILED) return nil;
+  id<MTLBuffer> buffer = [device newBufferWithBytesNoCopy:pages length:length
+      options:MTLResourceStorageModeShared deallocator:^(void *ptr, NSUInteger size) {
+        munmap(ptr, size);
+      }];
+  if (!buffer) {
+    munmap(pages, length);
+    return nil;
+  }
+  *offsetInBuffer = prefix;
+  return buffer;
+}
+
 static MPSGraphTensorData *mappedBf16Weight(id<MTLDevice> device, int fd,
                                             uint64_t offset, size_t n, size_t k) {
   if (@available(macOS 15.0, *)) {
-    size_t bytes = n * k * sizeof(uint16_t);
-    struct stat st;
-    if (offset % sizeof(uint16_t) || fstat(fd, &st) || !S_ISREG(st.st_mode) ||
-        st.st_size < 0 || offset > (uint64_t)st.st_size ||
-        bytes > (uint64_t)st.st_size - offset)
-      return nil;
-    const size_t page = (size_t)getpagesize();
-    size_t prefix = offset % page;
-    if (bytes > SIZE_MAX - prefix - (page - 1)) return nil;
-    size_t length = ((bytes + prefix + page - 1) / page) * page;
-    if (length > device.maxBufferLength) return nil;
-    void *pages = mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE,
-                       fd, (off_t)(offset - prefix));
-    if (pages == MAP_FAILED) return nil;
-    id<MTLBuffer> buffer = [device newBufferWithBytesNoCopy:pages length:length
-        options:MTLResourceStorageModeShared deallocator:^(void *ptr, NSUInteger size) {
-          munmap(ptr, size);
-        }];
-    if (!buffer) {
-      munmap(pages, length);
-      return nil;
-    }
+    size_t prefix = 0;
+    id<MTLBuffer> buffer = mappedBf16Buffer(device, fd, offset, n * k * sizeof(uint16_t), &prefix);
+    if (!buffer) return nil;
     auto desc = [MPSNDArrayDescriptor descriptorWithDataType:MPSDataTypeBFloat16
                                                        shape:@[ @(n), @(k) ]];
     @try {
@@ -560,6 +568,12 @@ static int deviceBf16Matrix(void *input, void *weight, void *output, size_t m,
       if (m == 1) {
         if (fd < 0)
           return reference_vector(x, w, y, k, n);
+        const char *mapVector = std::getenv("ANTFLY_DIFFUSIONGEMMA_METAL_MAP_EXPERT_VECTOR");
+        if (mapVector && std::strcmp(mapVector, "1") == 0 && offset % 4 == 0) {
+          size_t prefix = 0;
+          auto mapped = mappedBf16Buffer(x.device, fd, offset, n * k * sizeof(uint16_t), &prefix);
+          if (mapped) return reference_vector<true>(x, mapped, y, k, n, prefix);
+        }
         auto packed = [x.device newBufferWithLength:n * k * sizeof(uint16_t)
                                             options:MTLResourceStorageModeShared];
         if (!packed) return 3;
