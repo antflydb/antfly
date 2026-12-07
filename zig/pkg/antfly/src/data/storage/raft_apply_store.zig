@@ -856,7 +856,7 @@ pub const RaftApplyStore = struct {
             break :blk try Log.create(alloc, wal, config);
         } else try Log.recover(alloc, wal, config);
         errdefer log.deinit();
-        try self.installSnapshotInternal(alloc, plan.group, plan.index, snapshot, null, origin);
+        try self.installSnapshotInternal(alloc, plan.group, plan.index, snapshot, null, origin, &.{});
         const mounted = try self.latestBatch(plan.group) orelse return error.MissingHandoffOrigin;
         if (mounted.commit_index > log.committed) return error.AppliedIndexAheadOfLog;
         return log;
@@ -869,7 +869,7 @@ pub const RaftApplyStore = struct {
         commit_index: u64,
         encoded: []const u8,
     ) !void {
-        return self.installSnapshotInternal(alloc, group_id, commit_index, encoded, null, null);
+        return self.installSnapshotInternal(alloc, group_id, commit_index, encoded, null, null, &.{});
     }
 
     pub fn installSnapshotWithNativeSource(
@@ -880,8 +880,72 @@ pub const RaftApplyStore = struct {
         encoded: []const u8,
         native_source: *docstore.DocStore,
     ) !void {
-        return self.installSnapshotInternal(alloc, group_id, commit_index, encoded, native_source, null);
+        return self.installSnapshotInternal(alloc, group_id, commit_index, encoded, native_source, null, &.{});
     }
+
+    const consensus_handoff = raft_storage_mod.quepaxa_handoff;
+    const return_receipt_prefix = "\x00\x00__metadata__:raft_return_receipt_v1:";
+    const ReturnReceiptKey = [return_receipt_prefix.len + 16]u8;
+    const return_receipt_header_len = 8 + 32;
+
+    fn returnReceiptKey(request: u128) ReturnReceiptKey {
+        var key: ReturnReceiptKey = undefined;
+        key[0..return_receipt_prefix.len].* = return_receipt_prefix.*;
+        std.mem.writeInt(u128, key[return_receipt_prefix.len..], request, .big);
+        return key;
+    }
+
+    /// Install the authenticated raw image and original receipts as one
+    /// unpublished generation. Raft startup separately guards this import.
+    pub fn stageRaftReturn(
+        self: *RaftApplyStore,
+        alloc: std.mem.Allocator,
+        plan: consensus_handoff.ReturnPlan,
+        authorization: consensus_handoff.Authorization,
+        seals: []const consensus_handoff.Receipt,
+        snapshot: []const u8,
+        receipts: []const consensus_handoff.ReplayReceipt,
+    ) ![32]u8 {
+        if (self.native_source_delegate or self.no_sync or plan.source_application != handoff_application)
+            return error.WrongHandoffApplication;
+        try plan.verify(authorization, seals, snapshot, receipts);
+        try self.installSnapshotInternal(alloc, plan.target_group, plan.cut, snapshot, null, authorization.plan_digest, receipts);
+        const staged = try self.latestBatch(plan.target_group) orelse return error.MissingHandoffOrigin;
+        if (staged.commit_index != plan.cut) return error.ConflictingHandoff;
+        return authorization.plan_digest;
+    }
+
+    /// Return an owned replay result for the original command. The returned
+    /// record must be released with the same allocator.
+    pub fn raftReturnReceipt(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, request: u128, value: u256) !?ReturnReceipt {
+        const io = self.runtimeIo();
+        const shard = self.batchShard(group_id);
+        shard.mutex.lockUncancelable(io);
+        defer shard.mutex.unlock(io);
+        try self.waitForGenerationPreparationLocked(shard, group_id);
+        const owner = (try self.readableGroupStoreLocked(shard, group_id)) orelse return null;
+        const bytes = owner.store.get(alloc, &returnReceiptKey(request)) catch |err| switch (err) {
+            error.NotFound => return null,
+            else => return err,
+        };
+        errdefer alloc.free(bytes);
+        if (bytes.len < return_receipt_header_len) return error.ConflictingHandoff;
+        if (std.mem.readInt(u256, bytes[8..40], .big) != value) return error.RequestConflict;
+        return .{ .index = std.mem.readInt(u64, bytes[0..8], .little), .encoded = bytes };
+    }
+
+    pub const ReturnReceipt = struct {
+        index: u64,
+        encoded: []u8,
+
+        pub fn outcome(self: ReturnReceipt) []const u8 {
+            return self.encoded[return_receipt_header_len..];
+        }
+
+        pub fn deinit(self: ReturnReceipt, alloc: std.mem.Allocator) void {
+            alloc.free(self.encoded);
+        }
+    };
 
     fn installSnapshotInternal(
         self: *RaftApplyStore,
@@ -891,6 +955,7 @@ pub const RaftApplyStore = struct {
         encoded: []const u8,
         native_source: ?*docstore.DocStore,
         handoff_hash: ?[32]u8,
+        receipts: []const consensus_handoff.ReplayReceipt,
     ) !void {
         const snapshot = try shard_state_store.GroupStateSnapshotStream.init(encoded);
         if ((snapshot.native_primary != null) != (native_source != null)) return error.NativeSnapshotRequired;
@@ -944,6 +1009,17 @@ pub const RaftApplyStore = struct {
                 try shard_state_store.installNativeSnapshotStreamIntoEmptyStore(&candidate.store, alloc, group_id, snapshot, source, metadata_writes);
             } else {
                 try shard_state_store.installSnapshotStreamIntoEmptyStore(&candidate.store, alloc, group_id, snapshot, metadata_writes);
+            }
+            if (receipts.len != 0) {
+                for (receipts) |receipt| {
+                    const record = try alloc.alloc(u8, try std.math.add(usize, return_receipt_header_len, receipt.outcome.len));
+                    defer alloc.free(record);
+                    std.mem.writeInt(u64, record[0..8], receipt.index, .little);
+                    std.mem.writeInt(u256, record[8..40], receipt.value, .big);
+                    @memcpy(record[return_receipt_header_len..], receipt.outcome);
+                    try candidate.store.put(&returnReceiptKey(receipt.request), record);
+                }
+                try candidate.store.sync(true);
             }
         }
         try staged.seal();

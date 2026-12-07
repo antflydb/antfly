@@ -65,3 +65,90 @@ test "Raft handoff refuses an uncommitted durable suffix" {
     try std.testing.expectEqual(2, try reopened.storage().lastIndex());
     try std.testing.expectEqual(1, reopened.completedAppliedIndex());
 }
+
+test "Raft return stages the raw image and replay receipts behind a durable startup guard" {
+    const antfly = @import("antfly");
+    const qp = @import("quepaxa");
+    const State = antfly.raft.storage.WalReplicaState;
+    const Log = qp.ReplicaLog(1, qp.testing.MemoryWal);
+    const Store = antfly.data.ApplyStore;
+    const a = std.testing.allocator;
+    const group = 41;
+    const source_id = "11111111111111111111111111111111".*;
+    const destination_id = "22222222222222222222222222222222".*;
+    const value = Log.digest(7, "increment");
+    const receipts = [_]handoff.ReplayReceipt{.{ .index = 1, .request = 7, .value = value, .outcome = "ok" }};
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/return", .{dir.sub_path});
+    defer a.free(root);
+    const projection = try std.fmt.allocPrint(a, "{s}/projection", .{root});
+    defer a.free(projection);
+    const snapshot = try antfly.data.storage.shard_state_store.encodeGroupStateSnapshot(
+        a,
+        .{ .start = "", .end = "" },
+        &.{.{ .key = "counter", .value = "1" }},
+        &.{},
+    );
+    defer a.free(snapshot);
+    var wal: qp.testing.MemoryWal = .{ .allocator = a };
+    defer wal.deinit();
+    var log = try Log.create(a, &wal, .{ .node = 1, .group = group, .epoch = 1, .members = .{1}, .application = Store.handoff_application, .incarnation = source_id, .ordered_membership = true });
+    defer log.deinit();
+    try log.retain(value, 7, "increment");
+    try log.learnFrom(1, try log.slot(1), value);
+    var image_hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(snapshot, &image_hash, .{});
+    const plan: handoff.ReturnPlan = .{
+        .migration = 61,
+        .source_group = group,
+        .source_epoch = 1,
+        .source_application = Store.handoff_application,
+        .source_incarnation = source_id,
+        .cut = 2,
+        .prefix_hash = try log.prefixHash(1),
+        .target_group = group,
+        .target_incarnation = destination_id,
+        .source_voters = &.{1},
+        .target_voters = &.{2},
+        .snapshot_sha256 = image_hash,
+        .receipts_sha256 = try handoff.replayReceiptHash(&receipts, 2),
+    };
+    const auth: handoff.Authorization = .{ .plan_digest = try plan.digest(), .verification_root = @splat(51) };
+    const terminal = try (Log.RaftReturn{ .cut = 2, .plan_digest = auth.plan_digest }).encode(2);
+    try log.retain(Log.sealDigest(&terminal), 0, &terminal);
+    try log.learnFrom(1, try log.slot(2), Log.sealDigest(&terminal));
+    const seals = [_]handoff.Receipt{try plan.attest(a, &log, 2, try log.prefixHash(2), snapshot, &receipts, handoff.voterKey(auth.verification_root, group, 1))};
+
+    const Interrupted = struct {
+        pub fn stageRaftReturn(_: @This(), _: std.mem.Allocator, _: handoff.ReturnPlan, _: handoff.Authorization, _: []const handoff.Receipt, _: []const u8, _: []const handoff.ReplayReceipt) ![32]u8 {
+            return error.InterruptedInstall;
+        }
+    };
+    var layout = try antfly.raft.storage.ReplicaPathLayout.initForLocalNode(a, root, group, 2);
+    defer layout.deinit(a);
+    try std.testing.expectError(error.InterruptedInstall, State.stageRaftReturn(a, root, 2, plan, auth, &seals, snapshot, &receipts, Interrupted{}));
+    try std.testing.expectError(error.RaftReplicaSealed, State.init(a, layout, .{}));
+    for (0..2) |_| {
+        var store = try Store.init(a, .{ .root_dir = projection });
+        defer store.deinit();
+        try State.stageRaftReturn(a, root, 2, plan, auth, &seals, snapshot, &receipts, &store);
+        try std.testing.expectEqual(@as(u64, 2), (try store.latestBatch(group)).?.commit_index);
+        const rows = try store.groupState(a, group);
+        defer {
+            for (rows) |row| {
+                a.free(row.key);
+                a.free(row.value);
+            }
+            a.free(rows);
+        }
+        try std.testing.expectEqual(@as(usize, 1), rows.len);
+        try std.testing.expectEqualStrings("counter", rows[0].key);
+        try std.testing.expectEqualStrings("1", rows[0].value);
+        const receipt = (try store.raftReturnReceipt(a, group, 7, value)).?;
+        defer receipt.deinit(a);
+        try std.testing.expectEqualStrings("ok", receipt.outcome());
+        try std.testing.expectError(error.RequestConflict, store.raftReturnReceipt(a, group, 7, Log.digest(7, "different")));
+        try std.testing.expectError(error.RaftReplicaSealed, State.init(a, layout, .{}));
+    }
+}

@@ -139,6 +139,78 @@ pub const WalReplicaState = struct {
         return self;
     }
 
+    // Old readers interpret any ARQ1 record as a permanent source seal.
+    // Keeping that prefix also prevents them from skipping the guard when
+    // they find the newer Raft checkpoint later in the WAL.
+    const return_guard_magic = handoff.Receipt.magic ++ "QRR1";
+    const ReturnGuard = [return_guard_magic.len + 32]u8;
+
+    /// Prepare fresh Raft storage and its application image behind an
+    /// admission guard. The application stages its image and replay records
+    /// atomically, and accepts retries only for the same plan and cut.
+    /// Ordinary Raft open still rejects this root.
+    pub fn stageRaftReturn(
+        alloc: std.mem.Allocator,
+        base_dir: []const u8,
+        node: u64,
+        plan: handoff.ReturnPlan,
+        authorization: handoff.Authorization,
+        seals: []const handoff.Receipt,
+        snapshot: []const u8,
+        receipts: []const handoff.ReplayReceipt,
+        application: anytype,
+    ) !void {
+        try plan.verify(authorization, seals, snapshot, receipts);
+        if (std.mem.indexOfScalar(u64, plan.target_voters, node) == null) return error.UnknownTargetVoter;
+        const guard: ReturnGuard = return_guard_magic.* ++ authorization.plan_digest;
+        var layout = try storage_mod.ReplicaPathLayout.initForLocalNode(alloc, base_dir, plan.target_group, node);
+        defer layout.deinit(alloc);
+        var self = try openOwner(alloc, layout, .{});
+        defer self.deinit();
+        const last_lsn = self.wal.lastLsn();
+        if (last_lsn == 0) {
+            if (try self.wal.append(&guard) != 1) return error.InvalidReplicaState;
+        } else {
+            const first = try self.wal.readAt(alloc, 1) orelse return error.ConflictingHandoff;
+            defer alloc.free(first.data);
+            if (!std.mem.eql(u8, first.data, &guard)) return error.ConflictingHandoff;
+        }
+        try self.wal.sync(true);
+
+        // The guard itself is durable before any application changes. A
+        // failed application stage can resume with the same authorization.
+        const verified = try application.stageRaftReturn(alloc, plan, authorization, seals, snapshot, receipts);
+        if (!std.mem.eql(u8, &verified, &authorization.plan_digest)) return error.ConflictingHandoff;
+
+        const conf: raft_engine.core.ConfState = .{ .voters = @constCast(plan.target_voters) };
+        const bootstrap_term = 1;
+        if (last_lsn > 1) {
+            try self.recoverStateWithReturnGuard(&guard);
+            if (self.completed_applied_index != plan.cut or self.durable_last_index != plan.cut or
+                self.durable_hard_state.current_term != bootstrap_term or
+                self.durable_hard_state.commit_index != plan.cut or
+                self.durable_snapshot.index != plan.cut or self.durable_snapshot.term != bootstrap_term or
+                !std.mem.eql(u64, self.store.snapshot_state.metadata.conf_state.voters, plan.target_voters))
+                return error.ConflictingHandoff;
+            const snapshot_receipt = try self.publishedSnapshotReceipt(self.durable_snapshot);
+            if (!snapshot_receipt.matchesInline(snapshot)) return error.ConflictingHandoff;
+            return;
+        }
+        const raft_snapshot: raft_engine.core.types.Snapshot = .{
+            .metadata = .{ .index = plan.cut, .term = bootstrap_term, .conf_state = conf },
+            .data = @constCast(snapshot),
+        };
+        try self.publishSnapshotPayload(raft_snapshot);
+        try self.store.applySnapshot(metadataOnlySnapshot(raft_snapshot));
+        self.store.setHardState(.{ .commit_index = plan.cut, .current_term = bootstrap_term });
+        self.applied_index = plan.cut;
+        self.completed_applied_index = plan.cut;
+        // Preserve the admission guard at LSN 1. Normal checkpoint
+        // compaction would discard it.
+        try self.persist(.ready);
+        try self.wal.sync(true);
+    }
+
     pub const PreparedHandoff = struct {
         owner: WalReplicaState,
         record: handoff.Receipt,
@@ -239,7 +311,11 @@ pub const WalReplicaState = struct {
     }
 
     fn recoverState(self: *WalReplicaState) !void {
-        try self.load();
+        return self.recoverStateWithReturnGuard(null);
+    }
+
+    fn recoverStateWithReturnGuard(self: *WalReplicaState, guard: ?*const ReturnGuard) !void {
+        try self.load(guard);
         try self.store.validate();
         try self.validateDurableSnapshotPayload();
         self.durable_snapshot = snapshotIdentity(self.store.snapshot_state.metadata);
@@ -739,7 +815,7 @@ pub const WalReplicaState = struct {
         }
     }
 
-    fn load(self: *WalReplicaState) !void {
+    fn load(self: *WalReplicaState, guard: ?*const ReturnGuard) !void {
         const entries = try self.wal.iterateFrom(self.alloc, 1);
         defer {
             for (entries) |entry| self.alloc.free(@constCast(entry.data));
@@ -749,7 +825,13 @@ pub const WalReplicaState = struct {
 
         var replay_from: usize = 0;
         for (entries, 0..) |entry, i| {
-            if (std.mem.startsWith(u8, entry.data, handoff.Receipt.magic)) return error.RaftReplicaSealed;
+            if (std.mem.startsWith(u8, entry.data, handoff.Receipt.magic)) {
+                if (i == 0 and guard != null and std.mem.eql(u8, entry.data, guard.?)) {
+                    replay_from = 1;
+                    continue;
+                }
+                return error.RaftReplicaSealed;
+            }
             const record_magic = peekRecordMagic(entry.data) catch continue;
             if (record_magic == magic) replay_from = i;
         }

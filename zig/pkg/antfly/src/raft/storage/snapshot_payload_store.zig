@@ -40,6 +40,14 @@ pub const PayloadReceipt = struct {
     digest: [32]u8,
     manifest_len: u64,
     manifest_digest: [32]u8,
+
+    pub fn matchesInline(self: PayloadReceipt, data: []const u8) bool {
+        if (self.payload_len != data.len or self.manifest_len != 0) return false;
+        var hash = Sha256.init(.{});
+        updateDigestIdentity(&hash, self.identity.index, self.identity.term, self.payload_len);
+        hash.update(data);
+        return std.mem.eql(u8, &hash.finalResult(), &self.digest);
+    }
 };
 
 /// Expected immutable body from an authenticated durable capture record.

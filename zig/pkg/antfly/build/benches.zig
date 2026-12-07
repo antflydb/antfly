@@ -386,7 +386,10 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         .optimize = optimize,
     });
     source_tests.addImport("antfly", antfly_mod);
-    handoff_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = source_tests })).step);
+    source_tests.addImport("quepaxa", quepaxa_mod);
+    const source_storage_tests = b.addRunArtifact(b.addTest(.{ .root_module = source_tests }));
+    handoff_step.dependOn(&source_storage_tests.step);
+    b.step("quepaxa-raft-handoff-storage-test", "Verify cold handoff storage fences and staging").dependOn(&source_storage_tests.step);
 
     const durable_comparison = b.addSystemCommand(&.{"python3"});
     durable_comparison.addFileArg(b.path("bench/consensus/durable_comparison.py"));
