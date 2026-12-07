@@ -118,28 +118,41 @@ Export the list of surviving versions from your retention catalog, including
 off-site copies and replicas. Stage those versions read-only. Supply a version
 1 JSON inventory with a nonempty `copies` array. Each entry contains a unique
 `ref` identifying the immutable version, its local `path` (relative to the
-inventory or absolute), `format` (`aflite` or `afe`), and the lowercase
+inventory or absolute), `format` (`aflite`, `afe` or `directory_key`), and the lowercase
 ciphertext `sha256` recorded when the copy entered retention. Keep the catalog
-and its digests independently of the files being checked.
+and its digests independently of the files being checked. For a retained
+`directory.key`, also supply the directory's enrolled `owner` from the
+catalog. Record each independently wrapped directory, including shard owners.
+
+A single directory envelope can be checked directly with
+`antfly storage verify-directory-key <directory.key> <owner-id> <keyring>`.
+The JSON report includes the authenticated store ID, wrapping key ID, index
+format and digest of the exact envelope bytes.
 
 ```sh
 python3 scripts/verify_retained_backup_keys.py retention.json \
   --retiring-key old-key --file-keyring /run/keys/db.json \
-  --archive-keyring /run/keys/archive.json --staging-dir /secure/work
+  --archive-keyring /run/keys/archive.json --directory-keyring /run/keys/directory.json \
+  --staging-dir /secure/work
 ```
 
 Run the check under the recovery identity while historical keys are still
 available. Set `--max-input-bytes`, `--max-expanded-bytes` or `--timeout` for
 copies that exceed the default limits. It invokes the native verifier or inspector once per listed copy
 and binds the report to the SHA-256 of the inventory. Exit 0 means every
-listed digest matched and every copy opened under a different wrapping key.
+listed digest matched and each listed envelope authenticated under a different wrapping key.
 Exit 1 means at least one verified copy still needs the named key. Exit 2
 means the inventory is invalid or at least one copy could not be verified.
 The per-copy results preserve known dependencies even when another copy
 fails. The comparison uses the exact key ID. For offline keys, maintain a
-distinct ID for each wrapping key and account for aliases in older keyrings. An unlisted version, a running database, a volume snapshot, or an
-object-store encryption key needs its own lifecycle evidence. The check
-performs no key-management operations.
+distinct ID for each wrapping key and account for aliases in older keyrings.
+
+An AFE entry checks the archive wrapper, an AFLite entry checks the file
+wrapper, and a directory entry checks the store key envelope. Values inside
+an archive or database can have their own field keys. Before retirement,
+account for those keys, unlisted versions, running databases, volume
+snapshots and object-store encryption separately. A recovery drill should
+exercise access to the protected data inside the restored database.
 
 ## Report version 1
 

@@ -367,10 +367,13 @@ antfly lite --file-keyring recovery-db-keys.json restore patients.afe --out reco
 
 To inspect the closed database, run `antfly backup inspect --input patients.aflite --file-keyring db-keys.json --staging-dir /encrypted/recovery`. A complete inspection records the authenticated file ID and wrapping key ID under `source.file_protection`, alongside the digest of the exact physical copy. Retain this report with the backup version. Without the file keyring, inspection reports `file_key_required` and leaves the inventory incomplete.
 
-For each retained physical and portable copy, compare its authenticated
-wrapping key and ciphertext digest against the immutable retention catalog
-before removing a key. The inventory check returns a nonzero exit status
-when the key is still needed or any listed version cannot be verified.
+Before removing a wrapping key, check each retained Lite file, portable
+archive and directory key envelope against its immutable catalog digest.
+For `directory.key`, supply the enrolled directory owner and its recovery
+keyring. The inventory check returns a nonzero exit status when a listed
+envelope needs the key or verification is incomplete. Account separately
+for managed-field keys inside a restored backup and for volume or
+object-store snapshot keys.
 [Retention inventory and command](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
 
 

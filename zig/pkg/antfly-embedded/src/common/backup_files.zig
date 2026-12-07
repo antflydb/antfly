@@ -50,6 +50,24 @@ pub fn verify(alloc: Allocator, io: std.Io, path: []const u8, keyring: []const u
     return .{ .archive = archive, .size_bytes = stat.size, .sha256 = std.fmt.bytesToHex(hash.finalResult(), .lower) };
 }
 
+pub fn verifyDirectoryKey(alloc: Allocator, io: std.Io, path: []const u8, owner: []const u8, keyring_path: []const u8) ![]u8 {
+    const directory = @import("directory_key.zig");
+    const file = try Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    const initial = try file.stat(io);
+    if (initial.kind != .file or initial.size > directory.max_envelope_bytes) return error.InvalidDirectoryKeyEnvelope;
+    const bytes = try alloc.alloc(u8, @intCast(initial.size));
+    defer alloc.free(bytes);
+    if (try file.readPositionalAll(io, bytes, 0) != bytes.len) return error.SourceFileChanged;
+    var keys: Keyring = .{ .alloc = alloc, .io = io, .path = keyring_path };
+    const json = try directory.verifyRetainedEnvelopeJson(alloc, .{ .io = io, .provider = keys.provider(), .owner = owner }, bytes);
+    errdefer alloc.free(json);
+    // Rotation replaces a directory envelope by rename. The authenticated
+    // generation must still occupy the path from the retention inventory.
+    if (!@import("../api/backups.zig").localArtifactStatsEqual(initial, try Dir.cwd().statFile(io, path, .{}))) return error.SourceFileChanged;
+    return json;
+}
+
 fn randomName(alloc: Allocator, io: std.Io, base: []const u8, label: []const u8) ![]u8 {
     var random: [16]u8 = undefined;
     try io.randomSecure(&random);

@@ -49,10 +49,14 @@ def inventory(raw):
             for k in ("ref", "format", "path", "sha256")
         ):
             raise ValueError(f"invalid copy at index {i}")
-        if copy["format"] not in ("aflite", "afe") or not re.fullmatch(
+        if copy["format"] not in ("aflite", "afe", "directory_key") or not re.fullmatch(
             "[0-9a-f]{64}", copy["sha256"]
         ):
             raise ValueError(f"invalid format or SHA-256 at index {i}")
+        if copy["format"] == "directory_key" and (
+            not isinstance(copy.get("owner"), str) or not copy["owner"].strip()
+        ):
+            raise ValueError(f"directory envelope requires an owner at index {i}")
         if copy["ref"] in seen:
             raise ValueError(f"duplicate retention reference at index {i}")
         seen.add(copy["ref"])
@@ -60,26 +64,39 @@ def inventory(raw):
 
 
 def verify(copy, args):
-    physical = copy["format"] == "aflite"
-    keyring = args.file_keyring if physical else args.archive_keyring
-    if keyring is None or (physical and args.staging_dir is None):
-        return {"status": "unverified", "reason": "missing_recovery_configuration"}
-    command = [
-        args.antfly,
-        "--no-agent",
-        "backup",
-        "inspect" if physical else "verify",
-        "--input",
-        str(args.inventory.parent / copy["path"]),
-    ]
-    if physical:
-        command.extend(("--file-keyring", keyring, "--staging-dir", args.staging_dir))
+    fmt = copy["format"]
+    source_path = str(args.inventory.parent / copy["path"])
+    command = [args.antfly, "--no-agent"]
+    if fmt == "directory_key":
+        if args.directory_keyring is None:
+            return {"status": "unverified", "reason": "missing_recovery_configuration"}
+        command.extend(
+            (
+                "storage",
+                "verify-directory-key",
+                source_path,
+                copy["owner"],
+                args.directory_keyring,
+            )
+        )
     else:
-        command.extend(("--keyring", keyring))
-    if args.max_input_bytes is not None:
-        command.extend(("--max-input-bytes", str(args.max_input_bytes)))
-    if args.max_expanded_bytes is not None:
-        command.extend(("--max-expanded-bytes", str(args.max_expanded_bytes)))
+        physical = fmt == "aflite"
+        keyring = args.file_keyring if physical else args.archive_keyring
+        if keyring is None or (physical and args.staging_dir is None):
+            return {"status": "unverified", "reason": "missing_recovery_configuration"}
+        command.extend(
+            ("backup", "inspect" if physical else "verify", "--input", source_path)
+        )
+        if physical:
+            command.extend(
+                ("--file-keyring", keyring, "--staging-dir", args.staging_dir)
+            )
+        else:
+            command.extend(("--keyring", keyring))
+        if args.max_input_bytes is not None:
+            command.extend(("--max-input-bytes", str(args.max_input_bytes)))
+        if args.max_expanded_bytes is not None:
+            command.extend(("--max-expanded-bytes", str(args.max_expanded_bytes)))
     try:
         run = subprocess.run(
             command,
@@ -90,7 +107,17 @@ def verify(copy, args):
             check=True,
         )
         report = json.loads(run.stdout)
-        if physical:
+        if fmt == "directory_key":
+            if report["format"] != fmt:
+                return {"status": "unverified", "reason": "unexpected_format"}
+            if (
+                args.max_input_bytes is not None
+                and report["size_bytes"] > args.max_input_bytes
+            ):
+                return {"status": "unverified", "reason": "input_limit_exceeded"}
+            source = report
+            object_id, key = source["store_id"], source["wrapping_key_id"]
+        elif fmt == "aflite":
             if (
                 report["completeness"]["scan_complete"] is not True
                 or report["source"]["format"] != "lite"
@@ -131,6 +158,9 @@ def main(argv=None):
         "--retiring-key", required=True, help="exact wrapping key ID or KMS key ARN"
     )
     parser.add_argument("--archive-keyring", help="authorized AFE recovery keyring")
+    parser.add_argument(
+        "--directory-keyring", help="authorized directory envelope recovery keyring"
+    )
     parser.add_argument("--file-keyring", help="authorized Lite recovery keyring")
     parser.add_argument(
         "--staging-dir", help="protected scratch for physical database inspection"

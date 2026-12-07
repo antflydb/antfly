@@ -98,6 +98,24 @@ pub fn open(alloc: std.mem.Allocator, managed: Managed, encoded: []const u8) !Ma
     return .{ .index_format = format, .store_id = payload.bytes[0..16].*, .key = payload.bytes[16..][0..32].* };
 }
 
+/// Describe the exact retained envelope after authenticating its material
+/// against the owner from the independent retention catalog.
+pub fn verifyRetainedEnvelopeJson(alloc: std.mem.Allocator, managed: Managed, encoded: []const u8) ![]u8 {
+    var material = try open(alloc, managed, encoded);
+    defer material.deinit();
+    const view = try record.decode(encoded);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(encoded, &digest, .{});
+    return std.json.Stringify.valueAlloc(alloc, .{
+        .format = "directory_key",
+        .size_bytes = encoded.len,
+        .sha256 = std.fmt.bytesToHex(digest, .lower)[0..],
+        .store_id = std.fmt.bytesToHex(material.store_id, .lower)[0..],
+        .wrapping_key_id = view.key_id,
+        .index_format = @tagName(material.index_format),
+    }, .{});
+}
+
 test "managed directory key binds the owner and preserves store identity across key retirement" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -130,10 +148,28 @@ test "managed directory key binds the owner and preserves store identity across 
     try std.testing.expectError(error.Unavailable, open(alloc, new, envelope));
     // Substitution is rejected before contacting even an unavailable provider.
     try std.testing.expectError(error.CorruptInput, open(alloc, .{ .io = io, .provider = ring_b.provider(), .owner = "owner-2" }, envelope));
+    try tmp.dir.writeFile(io, .{ .sub_path = basename, .data = envelope });
+    const retained = try tmp.dir.realPathFileAlloc(io, basename, alloc);
+    defer alloc.free(retained);
+    const files = @import("backup_files.zig");
+    const report_bytes = try files.verifyDirectoryKey(alloc, io, retained, old.owner, path_a);
+    defer alloc.free(report_bytes);
+    var report = try std.json.parseFromSlice(std.json.Value, alloc, report_bytes, .{});
+    defer report.deinit();
+    try std.testing.expectEqualStrings("a", report.value.object.get("wrapping_key_id").?.string);
+    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(material.store_id, .lower), report.value.object.get("store_id").?.string);
+    try std.testing.expect(std.mem.indexOf(u8, report_bytes, &std.fmt.bytesToHex(material.key, .lower)) == null);
+    var expected_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(envelope, &expected_digest, .{});
+    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(expected_digest, .lower), report.value.object.get("sha256").?.string);
+    try std.testing.expectError(error.Unavailable, files.verifyDirectoryKey(alloc, io, retained, old.owner, path_b));
+    try std.testing.expectError(error.CorruptInput, files.verifyDirectoryKey(alloc, io, retained, "owner-2", path_a));
     const tampered = try alloc.dupe(u8, envelope);
     defer alloc.free(tampered);
     tampered[tampered.len - 1] ^= 1;
     try std.testing.expectError(error.CorruptInput, open(alloc, old, tampered));
+    try tmp.dir.writeFile(io, .{ .sub_path = basename, .data = tampered });
+    try std.testing.expectError(error.CorruptInput, files.verifyDirectoryKey(alloc, io, retained, old.owner, path_a));
     var current = try open(alloc, old, envelope);
     defer current.deinit();
     try std.testing.expect(current.index_format == .primary);
