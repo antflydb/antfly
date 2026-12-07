@@ -54,6 +54,7 @@ const overhead = header_len + Aead.tag_length;
 const header_domain = "antfly/directory-wal/standalone-checkpoint-header/v1";
 
 fn checkpointKey(scope: *const Protection) [32]u8 {
+    if (scope.protect_sparse_indexes) return scope.controlTag("antfly/directory/standalone-checkpoint-key/text-and-sparse-indexes/v1", &scope.runs.?.key);
     if (scope.protect_text_indexes) return scope.controlTag("antfly/directory/standalone-checkpoint-key/text-indexes/v1", &scope.runs.?.key);
     if (scope.runs) |*runs| return scope.controlTag("antfly/directory/standalone-checkpoint-key/v1", &runs.key);
     return scope.controlTag("antfly/directory-wal/standalone-checkpoint-key/v1", "");

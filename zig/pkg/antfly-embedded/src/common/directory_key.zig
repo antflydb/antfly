@@ -14,7 +14,7 @@
 // limitations under the License.
 
 //! The AFSE v1 ciphertext contains the 16-byte store ID followed by the
-//! 32-byte directory data key. New text-index owners append a format byte.
+//! 32-byte directory data key. Indexed owners append a format byte.
 //! The authenticated owner survives path moves.
 //! A wrapping-key change only requires replacing this small file.
 const std = @import("std");
@@ -35,6 +35,7 @@ pub const Managed = struct {
     owner: []const u8,
     /// Creation policy. Existing roots take the authenticated on-disk version.
     protect_text_indexes: bool = false,
+    protect_sparse_indexes: bool = false,
 
     fn identity(self: Managed) record.Identity {
         return .{ .scope = scope, .key = self.owner, .revision = 1 };
@@ -45,6 +46,7 @@ pub const Material = struct {
     key: record.DataKey,
     store_id: [16]u8,
     protect_text_indexes: bool = false,
+    protect_sparse_indexes: bool = false,
 
     pub fn create(io: std.Io) !Material {
         var material: Material = .{ .key = undefined, .store_id = undefined };
@@ -63,7 +65,8 @@ pub const Material = struct {
         defer std.crypto.secureZero(u8, &payload);
         @memcpy(payload[0..16], &self.store_id);
         @memcpy(payload[16..payload_bytes], &self.key);
-        payload[payload_bytes] = 1;
+        if (self.protect_sparse_indexes and !self.protect_text_indexes) return error.InvalidArgument;
+        payload[payload_bytes] = if (self.protect_sparse_indexes) 2 else 1;
         return record.seal(alloc, io, managed.provider, managed.identity(), payload[0 .. payload_bytes + @as(usize, @intFromBool(self.protect_text_indexes))]);
     }
 };
@@ -75,8 +78,12 @@ pub fn open(alloc: std.mem.Allocator, managed: Managed, encoded: []const u8) !Ma
     var payload = try record.open(alloc, managed.provider, managed.identity(), encoded);
     defer payload.deinit(alloc);
     const has_text = payload.bytes.len > payload_bytes;
-    if (has_text and payload.bytes[payload_bytes] != 1) return error.CorruptInput;
-    return .{ .protect_text_indexes = has_text, .store_id = payload.bytes[0..16].*, .key = payload.bytes[16..][0..32].* };
+    const has_sparse = if (has_text) switch (payload.bytes[payload_bytes]) {
+        1 => false,
+        2 => true,
+        else => return error.CorruptInput,
+    } else false;
+    return .{ .protect_text_indexes = has_text, .protect_sparse_indexes = has_sparse, .store_id = payload.bytes[0..16].*, .key = payload.bytes[16..][0..32].* };
 }
 
 test "managed directory key binds the owner and preserves store identity across key retirement" {
@@ -132,6 +139,18 @@ test "managed directory key binds the owner and preserves store identity across 
     var enrolled = try open(alloc, new, with_text);
     defer enrolled.deinit();
     try std.testing.expect(enrolled.protect_text_indexes);
+    try std.testing.expect(!enrolled.protect_sparse_indexes);
+    requested.protect_sparse_indexes = true;
+    var historical = try open(alloc, requested, with_text);
+    defer historical.deinit();
+    try std.testing.expect(!historical.protect_sparse_indexes);
+
+    second.protect_sparse_indexes = true;
+    const indexed = try second.wrap(alloc, io, new);
+    defer alloc.free(indexed);
+    var full = try open(alloc, new, indexed);
+    defer full.deinit();
+    try std.testing.expect(full.protect_text_indexes and full.protect_sparse_indexes);
     const rotated = try current.wrap(alloc, io, new);
     defer alloc.free(rotated);
     var restored = try open(alloc, new, rotated);

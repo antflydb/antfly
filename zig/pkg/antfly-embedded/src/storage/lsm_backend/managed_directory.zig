@@ -87,6 +87,7 @@ pub fn mount(backend: anytype) !void {
         try requireFreshRoot(storage, a, root);
         var created = try envelope.Material.create(managed.io);
         created.protect_text_indexes = managed.protect_text_indexes;
+        created.protect_sparse_indexes = managed.protect_sparse_indexes;
         break :blk created;
     };
     defer material.deinit();

@@ -253,12 +253,6 @@ const TextScopes = struct {
     main: lsm_backend.WalProtection,
     wal: lsm_backend.WalProtection,
 
-    fn derive(parent: *const lsm_backend.WalProtection, name: []const u8, comptime domain: []const u8) lsm_backend.WalProtection {
-        var key = parent.controlTag(domain, name);
-        defer std.crypto.secureZero(u8, &key);
-        return .initForDirectory(parent.io, &key, parent.scope_id);
-    }
-
     fn destroy(self: *TextScopes, alloc: Allocator) void {
         self.main.deinit();
         self.wal.deinit();
@@ -1681,7 +1675,7 @@ pub const PersistentIndex = struct {
                 opts.main_lsm_options.directory_key != null or opts.wal_lsm_options.directory_key != null)
                 return error.InvalidProtectedSegmentConfiguration;
             const owned = try alloc.create(TextScopes);
-            owned.* = .{ .main = TextScopes.derive(owner.parent, owner.index_name, "antfly/directory/text-main/v1"), .wal = TextScopes.derive(owner.parent, owner.index_name, "antfly/directory/text-wal/v1") };
+            owned.* = .{ .main = owner.parent.deriveIndex(owner.index_name, "antfly/directory/text-main/v1"), .wal = owner.parent.deriveIndex(owner.index_name, "antfly/directory/text-wal/v1") };
             opts.main_lsm_options.wal_protection = &owned.main;
             opts.wal_lsm_options.wal_protection = &owned.wal;
             break :blk owned;

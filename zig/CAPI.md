@@ -90,9 +90,11 @@ Each named table gets a fresh primary data key bound to its numeric catalog ID
 and the root owner. Coverage includes document and relational primary records,
 the primary WAL, runs and manifests. Fresh keyring directories also derive
 independent keys for each full-text index's catalog, WAL and immutable
-segments. A directory enrolled by a primary-only build keeps its original
+segments, and a separate key for each sparse index's WAL, manifests and sorted runs.
+A directory enrolled by a primary-only build keeps its original
 format on reopen and rewrap. Its full-text segments can contain the original
-indexed values. Import an encrypted logical backup into a fresh enrolled
+indexed values. Older primary-only and full-text-only owners can expose row IDs
+and weights in persistent sparse indexes. Import an encrypted logical backup into a fresh enrolled
 directory to migrate. Keep encrypted volumes for other indexes, artifacts,
 history and temporary files. [Directory coverage and migration](ENCRYPTION.md#managed-directory-primaries)
 

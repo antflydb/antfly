@@ -29,6 +29,7 @@ pub const Lane = enum(u8) { main, changefeed };
 pub const Protection = struct {
     managed: bool = false,
     protect_text_indexes: bool = false,
+    protect_sparse_indexes: bool = false,
     runs: ?@import("run_cipher.zig").Protection = null,
     io: std.Io,
     scope_id: [16]u8,
@@ -61,10 +62,18 @@ pub const Protection = struct {
         var scope = initForDirectory(io, &material.key, material.store_id);
         scope.managed = true;
         scope.protect_text_indexes = material.protect_text_indexes;
+        scope.protect_sparse_indexes = material.protect_sparse_indexes;
         return scope;
     }
 
+    pub fn deriveIndex(self: *const Protection, name: []const u8, comptime purpose: []const u8) Protection {
+        var key = self.controlTag(purpose, name);
+        defer std.crypto.secureZero(u8, &key);
+        return .initForDirectory(self.io, &key, self.scope_id);
+    }
+
     pub fn runMarker(self: *const Protection) [64]u8 {
+        if (self.protect_sparse_indexes) return self.directoryMarker("antfly/directory/required-mode/v5", "managed-primary-text-and-sparse-indexes");
         if (self.protect_text_indexes) return self.directoryMarker("antfly/directory/required-mode/v4", "managed-primary-and-text-indexes");
         if (self.managed) return self.directoryMarker("antfly/directory/required-mode/v3", "managed-wal-runs-and-manifests");
         return self.directoryMarker("antfly/directory/required-mode/v2", "wal-runs-and-manifests");

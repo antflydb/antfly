@@ -144,6 +144,7 @@ pub fn writeUnpublished(a: Allocator, io: std.Io, source: Dir, source_key: keys.
     var next = try keys.Material.create(destination_key.io);
     defer next.deinit();
     next.protect_text_indexes = destination_key.protect_text_indexes;
+    next.protect_sparse_indexes = destination_key.protect_sparse_indexes;
     if (std.crypto.timing_safe.eql([32]u8, next.key, current.key) or std.mem.eql(u8, &next.store_id, &current.store_id)) return error.InvalidNativeCheckpointDestination;
     const wrapped = try next.wrap(a, destination_key.io, destination_key);
     defer a.free(wrapped);

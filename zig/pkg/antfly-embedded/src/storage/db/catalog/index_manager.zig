@@ -7692,6 +7692,11 @@ pub const IndexManager = struct {
         try self.reopenDenseIndexStorage(entry, path, .fresh);
     }
 
+    fn sparseDirectoryOptions(self: *IndexManager, name: []const u8) @FieldType(sparse_mod.SparseIndexOptions, "directory_index") {
+        const owner = self.directory_text_owner orelse return null;
+        return if (owner.protect_sparse_indexes) .{ .parent = owner, .index_name = name } else null;
+    }
+
     pub fn resetSparseIndexForArtifactRebuild(self: *IndexManager, index_name: []const u8) !void {
         const entry = self.sparseIndex(index_name) orelse return error.IndexNotFound;
         const path = try self.activeIndexPath(index_name);
@@ -7705,6 +7710,7 @@ pub const IndexManager = struct {
         const zpath = try self.alloc.dupeSentinel(u8, path, 0);
         defer self.alloc.free(zpath);
         entry.index = try sparse_mod.SparseIndex.open(self.alloc, zpath, .{
+            .directory_index = self.sparseDirectoryOptions(index_name),
             .no_sync = self.relaxed_split_durability,
             .no_meta_sync = self.relaxed_split_durability,
             .backend = self.sparse_backend,
@@ -26009,6 +26015,7 @@ pub const IndexManager = struct {
                 defer self.alloc.free(zpath);
 
                 var index = try sparse_mod.SparseIndex.open(self.alloc, zpath, .{
+                    .directory_index = self.sparseDirectoryOptions(cfg.name),
                     .no_sync = self.relaxed_split_durability,
                     .no_meta_sync = self.relaxed_split_durability,
                     .backend = self.sparse_backend,

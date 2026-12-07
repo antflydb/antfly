@@ -22,6 +22,7 @@ pub const Options = struct {
     owner: []const u8,
     keyring_path: []const u8,
     protect_text_indexes: bool = false,
+    protect_sparse_indexes: bool = false,
 };
 
 pub const Mount = struct {
@@ -29,6 +30,7 @@ pub const Mount = struct {
     keyring: Keyring,
     owner: []u8,
     protect_text_indexes: bool,
+    protect_sparse_indexes: bool,
 
     pub fn init(alloc: std.mem.Allocator, options: Options) !*Mount {
         try @import("secret_contract.zig").validateName(options.owner);
@@ -36,6 +38,7 @@ pub const Mount = struct {
         const self = try alloc.create(Mount);
         errdefer alloc.destroy(self);
         self.protect_text_indexes = options.protect_text_indexes;
+        self.protect_sparse_indexes = options.protect_sparse_indexes;
         self.owner = try alloc.dupe(u8, options.owner);
         errdefer alloc.free(self.owner);
         const path = try alloc.dupe(u8, options.keyring_path);
@@ -53,7 +56,7 @@ pub const Mount = struct {
     }
 
     pub fn root(self: *Mount) envelope.Managed {
-        return .{ .io = self.keyring.io, .provider = self.keyring.provider(), .owner = self.owner, .protect_text_indexes = self.protect_text_indexes };
+        return .{ .io = self.keyring.io, .provider = self.keyring.provider(), .owner = self.owner, .protect_text_indexes = self.protect_text_indexes, .protect_sparse_indexes = self.protect_sparse_indexes };
     }
 
     /// The catalog supplies a stable numeric ID. Renames keep that identity.

@@ -14,7 +14,7 @@ The choice depends on who may read the data. Volume encryption protects an offli
 | Writable Lite | The native Zig connection and the Lite CLI accept a wrapping provider at create and open. It wraps a fresh file key and authenticates pages at their physical locations. Synchronous commits encrypt redo groups in the writer's assembly buffer. Recovery authenticates the durable journal boundary and its records before serving or appending. Compaction encrypts the new generation during the copy. Inspection authenticates checkpoint candidates and can select a valid predecessor. Each page reserves 40 bytes for a nonce and tag. The writer batches entropy and I/O in runs of up to 64 KiB. [Native storage](pkg/antfly-embedded/src/storage/lite/native.zig) · [Page codec](pkg/antfly-embedded/src/storage/lite/file_cipher.zig) | Qualify longer runs on production filesystems and rolling upgrades between released builds. |
 | Embedded clients | C, Go, Rust, Python and Node clients can create and reopen an encrypted Lite file with a keyring. Each new handle authenticates the file, including a handle that shares a process with a mounted writer. A Python integration test hands writes between two live processes and reads document and SQL records from a physical snapshot in a fresh process. Clients can stream full or table-scoped database archives to an independent keyring and import them into an empty database. The Python recovery test checks named documents and SQL rows after removing the source file and writer key. [Client API](CAPI.md#encrypted-lite-connections) · [Recovery test](../py/packages/embedded/tests/test_file_encryption.py) | Qualify released language packages on each supported platform. |
 | Lite snapshots, restores and indexes | Snapshot readers, integrity checks and index artifact readers authenticate their file with the mounted key. A portable import into a mounted encrypted database creates its temporary database under the destination key before writing restored data. Index builders encrypt spill files in 64 KiB blocks under a disposable key. Readers access encrypted index pages by range. A cold snapshot or restored database requires recovery credentials. [Restore](pkg/antfly-embedded/src/storage/lite/portable_restore.zig) · [Index storage](pkg/antfly-embedded/src/storage/lite/index_storage.zig) | Measure large index builds and queries, including memory for text build and merge paths that ordinarily use filesystem scratch. Qualify temporary storage across other engines and backup entry points. |
-| Transparent tables | A Lite file key covers resident document and relational tables. Directory primaries protect the WAL, changefeed, runs and live manifests through flush, ingest, compaction and split. Fresh embedded directory keyring owners also encrypt their full-text WAL, catalog and immutable segment files. Earlier directory enrollments can expose indexed values in full-text segments. Root and named owners can have independent keys. Explicitly enrolled Raft peers have recovered encrypted consensus logs, apply state and transferred checkpoints. Three HTTP voters recovered a committed row after one voter was offline. [Managed directory primaries](#managed-directory-primaries) | Admit ordinary distributed table creation only after every eligible replica can resolve the policy. Qualify replacement voters, membership changes and all history, secondary index, artifact and temporary storage paths. |
+| Transparent tables | A Lite file key covers resident document and relational tables. Directory primaries protect the WAL, changefeed, runs and live manifests through flush, ingest, compaction and split. Fresh embedded directory keyring owners also encrypt their full-text WAL, catalog and immutable segments, and their sparse WAL, manifests and sorted runs. Earlier directory enrollments can expose indexed values or row IDs in secondary files. Root and named owners can have independent keys. Explicitly enrolled Raft peers have recovered encrypted consensus logs, apply state and transferred checkpoints. Three HTTP voters recovered a committed row after one voter was offline. [Managed directory primaries](#managed-directory-primaries) | Admit ordinary distributed table creation only after every eligible replica can resolve the policy. Qualify replacement voters, membership changes and all history, secondary index, artifact and temporary storage paths. |
 | Values and derivatives | PostgreSQL 18.7 and Antfly exchange encrypted text and binary values. Pgwire tests recovered ciphertext from a relational `bytea` column after restart. Embedded protected owners support one document string field or one binary relational column. Signed grants authorize reads, writes and decryption. Named tables support atomic document batches and read-only SQL over public relational columns and equality indexes. Whole or selected encrypted directory archives recover both kinds of managed table. [Named enrollments and recovery](#named-managed-tables-in-an-embedded-directory) · [Pgcrypto interoperability](e2e/antfly/test_pgcrypto.py) | Extend grant-aware operations to nested fields, pgwire, distributed owners and explicit grants for derivatives such as search matches, snippets and embeddings. |
 | Key lifecycle | Lite files and archives accept independent offline or AWS KMS wrapping keys. A stopped directory primary supports in-place rewrap. The Lite CLI can rewrap a copy or rewrite its pages under a fresh file ID and data key. Named protected tables can rewrap their field key in one metadata write or switch their file wrapping key by publishing a verified successor generation. Retained archives preserve the historical envelopes they need for recovery. [Named table rotation](#rotating-a-named-tables-wrapping-keys) | Qualify live IAM recovery and fleet-wide rotation. Implement resumable managed-field data-key migrations and reconcile retained copies before retiring a key. |
 
@@ -147,8 +147,10 @@ For encrypted Lite, root and named indexes use the directory containing the
 mounted Lite file. An encrypted directory primary uses its local index root
 for sorting, posting pages, term directories and per-document verification
 records, including when its envelope predates full-text enrollment. Lite
-persists the resulting sparse index inside its encrypted file. Persistent
-sparse sidecars in directory mode still require volume encryption.
+persists the resulting sparse index inside its encrypted file. Fresh embedded
+directory enrollments persist it under an independent index key. Earlier
+primary-only and full-text-only directory enrollments still require volume
+encryption for persistent sparse files.
 [Sparse compaction](pkg/antfly-embedded/src/sparse/sparse.zig)
 
 A reader can finish replaying an old journal after another process has folded
@@ -599,7 +601,7 @@ with af.open("patients", storage=af.Storage.DIRECTORY,
 ```
 
 For a fresh directory opened through the embedded keyring API, the wrapped
-key records the full-text format at creation. Each named index derives separate
+key records which index formats are enrolled at creation. Each full-text index derives separate
 catalog and WAL keys using the table's mounted key and the logical index name.
 Immutable segment files use authenticated 4 KiB pages bound to the segment ID.
 A query reads the pages it needs. Builders that patch offsets stage their output
@@ -609,8 +611,15 @@ Relational secondary keys, uniqueness records and included column values share t
 encrypted primary store. A full-text search over the same relational table
 uses its own protected index. [Segment storage](pkg/antfly-embedded/src/storage/protected_text_segment.zig) · [Physical SDK regression](../py/packages/embedded/tests/test_file_encryption.py)
 
-**Existing primary-only directories retain their original format.** Their
-`indexes/full_text_index_v0/segments/*.seg` files can contain full document
+Sparse indexes derive a key bound to the parent table key, the sparse index
+format and the logical index name. Their WAL, sorted runs, live manifests and
+checkpoints protect posting lists, document mappings, scores and compaction
+records. Restore an encrypted logical archive into a fresh owner to rebuild
+the index under new keys. [Sparse storage](pkg/antfly-embedded/src/sparse/sparse.zig) · [Cold restore regression](../py/packages/embedded/tests/test_directory_sparse_encryption.py)
+
+**Existing primary-only and full-text-only directories retain their original
+format.** Both can expose row IDs in sparse runs and manifests. In primary-only
+directories, `indexes/full_text_index_v0/segments/*.seg` files can also contain full document
 or relational field values. Reopening the database or rotating its wrapping
 key preserves those files. To migrate, export an encrypted logical backup,
 import into a fresh keyring directory, verify queries after cold reopen,
