@@ -29,9 +29,23 @@ pub const Protection = struct {
     relational_schema: ?[]const u8 = null,
     file_rotation: ?FileRotation = null,
 
+    /// The authenticated Lite file created for this catalog entry. Existing
+    /// catalogs and archives predate the physical enrollment receipt.
+    enrolled_file_id: ?[16]u8 = null,
+
     pub fn jsonStringify(self: Protection, writer: anytype) !void {
-        if (self.file_rotation) |rotation| return writer.write(.{ .issuer = self.issuer, .policy = self.policy, .relational_schema = self.relational_schema, .file_rotation = rotation });
-        return writer.write(.{ .issuer = self.issuer, .policy = self.policy, .relational_schema = self.relational_schema });
+        try writer.beginObject();
+        inline for (.{ "issuer", "policy", "relational_schema" }) |field| {
+            try writer.objectField(field);
+            try writer.write(@field(self, field));
+        }
+        inline for (.{ "file_rotation", "enrolled_file_id" }) |field| {
+            if (@field(self, field)) |value| {
+                try writer.objectField(field);
+                try writer.write(value);
+            }
+        }
+        try writer.endObject();
     }
 
     pub fn clone(self: Protection, a: A) !std.json.Parsed(Protection) {

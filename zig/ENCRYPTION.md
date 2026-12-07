@@ -531,6 +531,16 @@ WITH (
 
 Use the SQL catalog’s immutable role IDs for the three relational grants. The private column must be `BYTEA`. Public columns can be `TEXT`, `BIGINT`, or `BOOLEAN`, and all columns must be `NOT NULL`. For documents, use an empty column list, `protected_document`, and the document role names. Both forms publish the same protected catalog entry as `create_table`. Subsequent reads and writes use the proof-bearing table API. This DDL accepts fresh permanent tables without constraints, defaults, or generated columns. Standalone and clustered SQL owners reject the declaration.
 
+On a fresh named CREATE the storage owner reopens both key envelopes and
+returns the authenticated 128-bit Lite file ID. The catalog records this ID
+with the verified policy before acknowledging creation. A later open checks
+it before unwrapping the file key. A separately initialized file with the same
+table, policy, issuer and wrapping keys has a different ID and is refused.
+A stable copy or wrapping-key rotation retains the original ID. Older
+catalogs and archives continue to open under their recorded policy. Restoring
+an older managed archive records its verified file ID in the new catalog.
+[Protected storage owner](pkg/antfly-embedded/src/storage/lite/protected_documents.zig)
+
 A configured directory root can export all tables or select named tables with
 `db.backup_to_file(path, keyring=archive_keyring, tables=...)`. An archive that
 includes a managed table records its stable identity, schema, issuer and policy

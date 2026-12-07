@@ -326,7 +326,7 @@ pub const StreamArchive = struct {
     authenticated: bool = false,
     has_managed: bool = false,
     authority: ?*protected.Mount = null,
-    managed_records: []const catalog_mod.Record = &.{},
+    managed_records: []catalog_mod.Record = &.{},
     input: *std.Io.Reader.Limited,
     arena: std.heap.ArenaAllocator,
     images: []Image = &.{},
@@ -587,19 +587,21 @@ fn stageManaged(archive: *StreamArchive, alloc: std.mem.Allocator, io: std.Io, p
 fn verifyManagedChildren(archive: *StreamArchive, alloc: std.mem.Allocator, io: std.Io, path: []const u8) !void {
     const authority = archive.authority orelse return error.Forbidden;
     const values = @import("../storage/lite/protected_documents.zig");
-    for (archive.managed_records) |record| {
+    for (archive.managed_records) |*record| {
         const desc = record.protection.?;
         const config = try authority.config(desc);
-        const child = try protected.pathAlloc(alloc, path, record);
+        const child = try protected.pathAlloc(alloc, path, record.*);
         defer alloc.free(child);
         const owner: protected.Owner = if (desc.relational_schema) |schema|
             .{ .relational = try values.ColumnTable.open(alloc, io, child, config, schema, true) }
         else
             .{ .document = try values.Table.open(alloc, io, child, config, true) };
         defer owner.close();
-        switch (owner) {
-            inline else => |table| try table.verifyArchiveAccess(authority.secret),
-        }
+        // Earlier archives did not carry an enrollment receipt. Capture the
+        // exact authenticated child before the new catalog is published.
+        record.protection.?.enrolled_file_id = switch (owner) {
+            inline else => |table| try table.verifiedArchiveFileId(authority.secret),
+        };
     }
 }
 

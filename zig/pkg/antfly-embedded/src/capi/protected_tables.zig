@@ -71,7 +71,7 @@ pub const Mount = struct {
 
     pub fn config(self: *Mount, desc: catalog.Protection) !values.Config {
         if (!std.mem.eql(u8, desc.issuer, self.options.issuer) or !std.mem.eql(u8, desc.policy.database, self.options.database)) return error.Forbidden;
-        return .{ .policy = desc.policy, .issuer = desc.issuer, .signing_secret = self.secret, .auth_revision = &self.revision, .sql_catalog_epoch = &self.epoch, .file_keys = self.disk.provider(), .file_wrapping_key_id = if (desc.file_rotation) |v| v.wrapping_key_id else null, .field_keys = if (self.field) |*k| k.provider() else null };
+        return .{ .policy = desc.policy, .issuer = desc.issuer, .signing_secret = self.secret, .auth_revision = &self.revision, .sql_catalog_epoch = &self.epoch, .file_keys = self.disk.provider(), .enrolled_file_id = desc.enrolled_file_id, .file_wrapping_key_id = if (desc.file_rotation) |v| v.wrapping_key_id else null, .field_keys = if (self.field) |*k| k.provider() else null };
     }
 };
 

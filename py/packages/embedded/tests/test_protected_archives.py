@@ -53,7 +53,8 @@ def test_flat_archive_upgrade_and_nested_reader_downgrade(require_native, tmp_pa
         table.put(write, "one", {"patient": {"notes": "nested private"}})
     archive_key = write_ring(tmp_path / "archive.keys")
     # Each interpreter must load its own native image. The old reader gets a
-    # valid proof and both correct providers so the policy is the only barrier.
+    # valid proof and both correct providers. Unsupported policy or catalog
+    # receipt formats must fail before the older reader can serve a row.
     legacy = """
 import json, sys
 from pathlib import Path
@@ -62,14 +63,14 @@ from test_protected_tables import _proof
 
 options, secret, grants, read = json.load(sys.stdin)
 secret = bytes.fromhex(secret)
-with af.open("nested", storage=af.Storage.DIRECTORY) as db:
-    db.configure_protected_tables(options, signing_secret=secret)
-    try:
+try:
+    with af.open("nested", storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
         db.protected_table("reports").get(read, "one")
-    except af.errors.AntflyError:
-        pass
-    else:
-        raise AssertionError("old owner served a row with an unsupported nested policy")
+except af.errors.AntflyError:
+    pass
+else:
+    raise AssertionError("old owner served a row with an unsupported protected policy")
 grants["field"] = "notes"
 with af.open("flat", storage=af.Storage.DIRECTORY) as db:
     db.configure_protected_tables(options, signing_secret=secret)
@@ -100,7 +101,9 @@ with af.open("flat", storage=af.Storage.DIRECTORY) as db:
     with af.open(tmp_path / "restored", storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
         table = db.protected_table("reports")
-        proof = _proof(secret, table.policy()["policy"], ["reader", "doctor"], "read", relational=False)
+        restored_descriptor = table.policy()
+        assert len(bytes(restored_descriptor["enrolled_file_id"])) == 16
+        proof = _proof(secret, restored_descriptor["policy"], ["reader", "doctor"], "read", relational=False)
         assert table.get(proof, "old") == ({"title": "public"}, None)
         assert table.get(proof, "old", decrypt=True) == ({"title": "public", "notes": "old secret"}, None)
 
@@ -176,6 +179,9 @@ def test_managed_named_archive_requires_all_credentials_before_publication(requi
         # The selected child's authoritative path has changed. Its predecessor
         # remains on the source disk and must never be chosen for capture.
         reports = db.protected_table("reports")
+        receipt = policies["reports"]["enrolled_file_id"]
+        assert len(bytes(receipt)) == 16
+        assert policies["vitals"]["enrolled_file_id"] != receipt
         for scope in ("field", "file"):
             keyring = Path(options[scope + "_keyring"])
             ring = json.loads(keyring.read_bytes())
@@ -185,6 +191,7 @@ def test_managed_named_archive_requires_all_credentials_before_publication(requi
             assert reports.rewrap_key(scope, "current", operator_secret=secret)
         policies["reports"] = reports.policy()
         assert policies["reports"]["file_rotation"]["wrapping_key_id"] == "current"
+        assert policies["reports"]["enrolled_file_id"] == receipt
         with pytest.raises(af.errors.AntflyError):
             db.backup()
         with pytest.raises(af.errors.AntflyError):
