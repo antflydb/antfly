@@ -9169,6 +9169,9 @@ test "DiffusionGemma vision admission checks the GGUF backbone width" {
         .gguf_projector_path = try std.fs.path.join(a, &.{ root, "mmproj.gguf" }),
     };
     defer man.deinit();
+    for ([_]backends.BackendType{ .native, .wasm, .pjrt }) |backend| {
+        try std.testing.expect(backend_compatibility.artifactCandidateForBackend(man, backend) == null);
+    }
     for ([_]u32{ 4, 8, 0 }) |width| {
         try writeTinyGgufForModelManagerTest(tmp.dir, a, "model.gguf", &.{
             .{ .key = "general.architecture", .value = .{ .string = "diffusion-gemma" } },
@@ -9176,7 +9179,7 @@ test "DiffusionGemma vision admission checks the GGUF backbone width" {
         }, .{ .known = .F32 });
         for ([_]backends.BackendType{ .metal, .cuda }) |backend| {
             const summary = (try compatibilitySummaryForBackend(a, root, &man, backend)).?;
-            try std.testing.expectEqual(width != 4, summary.level == .incompatible);
+            try std.testing.expectEqual(if (width == 4) model_compatibility.Level.compatible else .incompatible, summary.level);
             if (width == 8) try std.testing.expectEqual(model_compatibility.Code.missing_required_tensor, summary.code);
             if (width == 0) try std.testing.expectEqual(model_compatibility.Code.artifact_unreadable, summary.code);
         }
