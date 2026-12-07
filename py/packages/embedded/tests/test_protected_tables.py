@@ -152,6 +152,98 @@ def test_named_protected_tables_with_signed_grants(require_native, tmp_path, rel
             table.put(renewed, "after-revision", {**public, "notes": value})
 
 
+def test_named_nested_document_rejects_aliases_and_parent_overwrites(require_native, tmp_path):
+    from test_file_encryption import write_ring
+
+    path = tmp_path / "main"
+    secret = secrets.token_bytes(32)
+    options = {
+        "database": "main",
+        "issuer": "hospital",
+        "auth_revision": 7,
+        "catalog_epoch": 4,
+        "file_keyring": str(write_ring(tmp_path / "row.keys")),
+        "field_keyring": str(write_ring(tmp_path / "field.keys")),
+    }
+    grants = {"field": "patient.notes", "read_role": "reader", "write_role": "writer", "decrypt_role": "doctor"}
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        for invalid_path in ("patient.", "$.patient.notes", "patient..notes", "node." * 16 + "notes"):
+            with pytest.raises(af.errors.AntflyError):
+                db.create_table(
+                    "invalid",
+                    {"storage_mode": "protected_document", "managed_encryption": {**grants, "field": invalid_path}},
+                )
+            assert "invalid" not in db.list_tables()
+        db.create_table("reports", {"storage_mode": "protected_document", "managed_encryption": grants})
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        write = _proof(secret, policy, ["writer"], "write", relational=False)
+        read = _proof(secret, policy, ["reader"], "read", relational=False)
+        decrypt = _proof(secret, policy, ["reader", "doctor"], "read", relational=False)
+        document = {"patient": {"notes": "original", "visits": 2}, "public": {"notes": "public"}}
+        table.batch(write, [("one", document), ("two", document)])
+        public, version = table.get_versioned(read, "one")
+        assert public == {"patient": {"visits": 2}, "public": {"notes": "public"}}
+        deep = {}
+        for _ in range(16):
+            deep = {"node": deep}
+        for invalid in (
+            {"patient.notes": "alias"},
+            {"patient": {"notes": "original", "notes.alias": "bogus"}},
+            {"patient": [{"notes": "original"}]},
+            {"patient": {"visits": 2}},
+            {**document, "other": deep},
+            {**document, "other": {f"f{i}": i for i in range(256)}},
+        ):
+            with pytest.raises(af.errors.AntflyError):
+                table.batch(write, [af.WriteIntent("two", delete=True), ("one", invalid)])
+        assert table.get(decrypt, "two", decrypt=True) == (document, None)
+        for op, field, value in (
+            ("$set", "$.patient", {"notes": "alias"}),
+            ("$unset", "patient", None),
+            ("$set", "patient.notes.leaf", "alias"),
+            ("$inc", "patient.notes", 1),
+            ("$set", "patient..notes", "alias"),
+            ("$set", "patient['notes']", "alias"),
+            ("$set", "$.$.patient.notes", "alias"),
+            ("$set", "public", {"patient.notes": "alias"}),
+        ):
+            change = {"op": op, "path": field}
+            if op != "$unset":
+                change["value"] = value
+            with pytest.raises(af.errors.AntflyError):
+                table.patch(write, "one", [change], expected_version=version)
+        assert table.get_versioned(read, "one") == (public, version)
+        table.patch(
+            write, "one", [{"op": "$set", "path": "$.patient.notes", "value": "replacement"}], expected_version=version
+        )
+
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables({k: v for k, v in options.items() if k != "field_keyring"}, signing_secret=secret)
+        table = db.protected_table("reports")
+        table.patch(
+            write,
+            "one",
+            [
+                {"op": "$inc", "path": "patient.visits", "value": 1},
+                {"op": "$set", "path": "public", "value": {"notes": "updated"}},
+            ],
+        )
+        assert table.get(read, "one") == ({"patient": {"visits": 3}, "public": {"notes": "updated"}}, None)
+        with pytest.raises(af.errors.AntflyError):
+            table.patch(write, "one", [{"op": "$set", "path": "patient.notes", "value": "denied"}])
+        with pytest.raises(af.errors.AntflyError):
+            table.get(decrypt, "one", decrypt=True)
+
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        assert db.protected_table("reports").get(decrypt, "one", decrypt=True) == (
+            {"patient": {"visits": 3, "notes": "replacement"}, "public": {"notes": "updated"}},
+            None,
+        )
+
+
 def test_named_protected_key_rotation_retries_from_durable_credentials(require_native, tmp_path):
     path = tmp_path / "main"
     secret = secrets.token_bytes(32)

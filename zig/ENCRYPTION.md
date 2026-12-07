@@ -412,15 +412,14 @@ var full = (try patients.get(allocator, clinician_proof, "patient-1", true)).?;
 defer full.deinit(allocator); // includes notes
 ```
 
-This mode accepts whole-document point writes, reads, deletes, atomic write batches and scalar document transforms. Documents may contain up to 256 top-level scalar fields and 256 KiB of input. Field names start with an ASCII letter and contain letters, digits or underscores. The protected field holds a string of up to 64 KiB. The owner creates no full-text index. Ordinary SQL, query, index, enrichment, patch, bulk import and logical backup entry points cannot open the file with a conventional Lite keyring, including the underlying file keyring used at enrollment.
+This mode accepts whole-document point writes, reads, deletes, atomic write batches and scalar document transforms. A top-level field policy retains its original flat document shape. A dotted policy such as `patient.clinical.notes` selects a required leaf within nested objects. An ordinary reader sees the rest of the object, including siblings. Each key starts with an ASCII letter and contains only ASCII letters, digits or underscores. The owner accepts up to 16 path components, 256 object members in total and 256 KiB of input. Arrays and literal dots in keys are outside this shape. The protected field holds a string of up to 64 KiB. The owner creates no full-text index. Ordinary SQL, query, index, enrichment, patch, bulk import and logical backup entry points cannot open the file with a conventional Lite keyring, including the underlying file keyring used at enrollment.
 
 A managed document writer can patch a row without a decrypt grant. Pass
 native transform operations to `ProtectedTable.patch`. Public scalar fields
 accept `$set`, `$unset` and the numeric operators `$inc`, `$min` and `$max`.
 The private field accepts a string `$set`. The owner seals that value before
 preparing the mutation. A public-only patch keeps the existing ciphertext
-and works when the field provider is offline. Each path names one top-level
-field, optionally prefixed by `$.`. A patch leaves a missing key absent.
+and works when the field provider is offline. Patch paths accept an optional `$.` prefix. With nested enrollment, a writer may update public sibling objects or replace the private leaf. Replacing or removing an ancestor or writing through the private leaf fails before the native mutation. Duplicate object keys and ambiguous path syntax are rejected. A patch leaves a missing key absent.
 A nonzero expected version conflicts with a missing key.
 
 Use `get_versioned` to read the document and its native version under the same
@@ -444,7 +443,7 @@ rejects the batch. Each call accepts up to 1,024 distinct keys and 16 MiB of
 combined key and input document bytes. Named C callers use
 `antfly_db_protected_document_batch`.
 
-For recovery, close the writer, take a physical copy of the complete Lite file, and keep the trusted policy, issuer configuration and both wrapping keys recoverable. Open the copy through `Table.open`. A host with only the authorized file provider can serve public fields. It needs the independent field provider to decrypt private values. The authorized owner caches the unwrapped field key for the lifetime of the handle and checks the principal revision on each operation. Existing named tables, relational columns, nested paths, logical export, online policy changes and key retirement remain outside this mode.
+For recovery, close the writer, take a physical copy of the complete Lite file, and keep the trusted policy, issuer configuration and both wrapping keys recoverable. Open the copy through `Table.open`. A host with only the authorized file provider can serve public fields. It needs the independent field provider to decrypt private values. The authorized owner caches the unwrapped field key for the lifetime of the handle and checks the principal revision on each operation. Earlier owners that support only flat fields reject a dotted policy when mounting its table. Existing flat field policies and key envelopes retain their format. Use the named directory API below for role-protected relational columns and managed archive recovery. Online policy changes and field data-key retirement remain open.
 
 #### Protected relational point operations in embedded Zig
 

@@ -15,8 +15,11 @@
 
 import hashlib
 import json
+import os
 import secrets
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -26,7 +29,84 @@ from test_protected_tables import _proof
 import antfly_embedded as af
 
 
-def test_managed_named_archive_requires_all_credentials_before_publication(require_native, tmp_path):
+def test_flat_archive_upgrade_and_nested_reader_downgrade(require_native, tmp_path):
+    baseline = os.environ.get("ANTFLY_BASELINE_LIBRARY")
+    if not baseline:
+        pytest.skip("Set ANTFLY_BASELINE_LIBRARY to a release with flat managed document archives")
+    options = {
+        "database": "main",
+        "issuer": "hospital",
+        "auth_revision": 7,
+        "catalog_epoch": 4,
+        "file_keyring": str(write_ring(tmp_path / "file.keys")),
+        "field_keyring": str(write_ring(tmp_path / "field.keys")),
+    }
+    secret = secrets.token_bytes(32)
+    grants = {"field": "patient.notes", "read_role": "reader", "write_role": "writer", "decrypt_role": "doctor"}
+    with af.open(tmp_path / "nested", storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        db.create_table("reports", {"storage_mode": "protected_document", "managed_encryption": grants})
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        write = _proof(secret, policy, ["writer"], "write", relational=False)
+        read = _proof(secret, policy, ["reader"], "read", relational=False)
+        table.put(write, "one", {"patient": {"notes": "nested private"}})
+    archive_key = write_ring(tmp_path / "archive.keys")
+    # Each interpreter must load its own native image. The old reader gets a
+    # valid proof and both correct providers so the policy is the only barrier.
+    legacy = """
+import json, sys
+from pathlib import Path
+import antfly_embedded as af
+from test_protected_tables import _proof
+
+options, secret, grants, read = json.load(sys.stdin)
+secret = bytes.fromhex(secret)
+with af.open("nested", storage=af.Storage.DIRECTORY) as db:
+    db.configure_protected_tables(options, signing_secret=secret)
+    try:
+        db.protected_table("reports").get(read, "one")
+    except af.errors.AntflyError:
+        pass
+    else:
+        raise AssertionError("old owner served a row with an unsupported nested policy")
+grants["field"] = "notes"
+with af.open("flat", storage=af.Storage.DIRECTORY) as db:
+    db.configure_protected_tables(options, signing_secret=secret)
+    db.create_table("reports", {"storage_mode": "protected_document", "managed_encryption": grants})
+    table = db.protected_table("reports")
+    token = _proof(secret, table.policy()["policy"], ["writer"], "write", relational=False)
+    table.put(token, "old", {"title": "public", "notes": "old secret"})
+    db.backup_to_file("flat.afe", keyring=Path("archive.keys"))
+"""
+    python_paths = [str(Path(__file__).resolve().parent), str(Path(af.__file__).resolve().parents[1])]
+    subprocess.run(
+        [sys.executable, "-c", legacy],
+        input=json.dumps([options, secret.hex(), grants, read.decode()]),
+        text=True,
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "ANTFLY_LIBRARY": str(Path(baseline).resolve()),
+            "PYTHONPATH": os.pathsep.join(python_paths),
+        },
+        check=True,
+        timeout=90,
+    )
+    shutil.rmtree(tmp_path / "flat")
+    with af.open(tmp_path / "restored", storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        db.import_encrypted_file(tmp_path / "flat.afe", keyring=archive_key)
+    with af.open(tmp_path / "restored", storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        proof = _proof(secret, table.policy()["policy"], ["reader", "doctor"], "read", relational=False)
+        assert table.get(proof, "old") == ({"title": "public"}, None)
+        assert table.get(proof, "old", decrypt=True) == ({"title": "public", "notes": "old secret"}, None)
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["flat-field", "nested-field"])
+def test_managed_named_archive_requires_all_credentials_before_publication(require_native, tmp_path, nested):
     secret = secrets.token_bytes(32)
     options = {
         "database": "main",
@@ -46,6 +126,11 @@ def test_managed_named_archive_requires_all_credentials_before_publication(requi
     scratch.write_bytes(b"no plaintext scratch")
     roles = ["1" * 32, "2" * 32, "3" * 32]
     marker = secrets.token_hex(8192)
+    document = {"visits": 3, "private_value": marker}
+    public_document = {"visits": 3}
+    if nested:
+        document = {"visits": 3, "patient": {"notes": {"private_value": marker, "department": "A"}}}
+        public_document = {"visits": 3, "patient": {"notes": {"department": "A"}}}
     policies = {}
 
     with af.open(source, storage=af.Storage.DIRECTORY) as db:
@@ -59,7 +144,7 @@ def test_managed_named_archive_requires_all_credentials_before_publication(requi
             schema = {
                 "storage_mode": "protected_relational" if relational else "protected_document",
                 "managed_encryption": {
-                    "field": "private_value",
+                    "field": "patient.notes.private_value" if nested and not relational else "private_value",
                     "read_role": grants[0],
                     "write_role": grants[1],
                     "decrypt_role": grants[2],
@@ -87,7 +172,7 @@ def test_managed_named_archive_requires_all_credentials_before_publication(requi
             if relational:
                 table.put(token, "one", {"visits": 3}, private_bytes=marker.encode() + b"\x00\xff")
             else:
-                table.put(token, "one", {"visits": 3, "private_value": marker})
+                table.put(token, "one", document)
         # The selected child's authoritative path has changed. Its predecessor
         # remains on the source disk and must never be chosen for capture.
         reports = db.protected_table("reports")
@@ -197,7 +282,7 @@ def test_managed_named_archive_requires_all_credentials_before_publication(requi
                 policy = policies[name]["policy"]
                 read = _proof(secret, policy, grants[:1], "read", relational=relational)
                 decrypt = _proof(secret, policy, [grants[0], grants[2]], "read", relational=relational)
-                assert table.get(read, "one") == ({"visits": 3}, None)
+                assert table.get(read, "one") == ({"visits": 3} if relational else public_document, None)
                 with pytest.raises(af.errors.AntflyError):
                     table.get(read, "one", decrypt=True)
                 if relational:
@@ -206,7 +291,7 @@ def test_managed_named_archive_requires_all_credentials_before_publication(requi
                     with pytest.raises(af.errors.AntflyError):
                         table.select(read, "SELECT private_value FROM vitals")
                 else:
-                    assert table.get(decrypt, "one", decrypt=True) == ({"visits": 3, "private_value": marker}, None)
+                    assert table.get(decrypt, "one", decrypt=True) == (document, None)
             if "ordinary" in expected:
                 with target.open_table("ordinary") as child:
                     assert child.lookup("one") == {"public": True}

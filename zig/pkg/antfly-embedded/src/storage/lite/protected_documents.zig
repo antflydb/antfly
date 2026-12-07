@@ -47,13 +47,17 @@ pub const Policy = struct {
     write_role: []const u8,
     decrypt_role: []const u8,
 
-    fn validate(p: Policy) !void {
+    fn validate(p: Policy, relational: bool) !void {
         if (std.mem.allEqual(u8, &p.id, 0) or p.table_id == 0 or p.generation == 0 or p.catalog_epoch == 0) return error.InvalidProtectedFieldPolicy;
         inline for (.{ p.database, p.table, p.field, p.read_role, p.write_role, p.decrypt_role }) |name| {
             if (name.len == 0 or name.len > roles.maximum_name_bytes) return error.InvalidProtectedFieldPolicy;
             try contract.validateName(name);
         }
-        if (std.ascii.eqlIgnoreCase(p.read_role, p.decrypt_role) or std.ascii.eqlIgnoreCase(p.decrypt_role, "PUBLIC") or !validField(p.field)) return error.InvalidProtectedFieldPolicy;
+        if (std.ascii.eqlIgnoreCase(p.read_role, p.decrypt_role) or std.ascii.eqlIgnoreCase(p.decrypt_role, "PUBLIC") or !validPath(p.field, !relational)) return error.InvalidProtectedFieldPolicy;
+    }
+
+    fn nested(p: Policy) bool {
+        return std.mem.indexOfScalar(u8, p.field, '.') != null;
     }
 
     /// Use this scope when the authenticated user manager signs a statement.
@@ -165,7 +169,7 @@ const State = struct {
     schema_bytes: ?[]const u8 = null,
 
     fn allocate(a: A, io: std.Io, cfg: Config, schema: ?[]const u8) !*State {
-        try cfg.policy.validate();
+        try cfg.policy.validate(schema != null);
         if (cfg.signing_secret.len < 32 or cfg.issuer.len == 0 or cfg.auth_revision.load(.acquire) == 0) return error.InvalidProtectedFieldPolicy;
         const state = try a.create(State);
         errdefer a.destroy(state);
@@ -382,6 +386,38 @@ fn validField(name: []const u8) bool {
     return true;
 }
 
+const max_path_depth = 16;
+
+fn validPath(path: []const u8, nested: bool) bool {
+    if (!nested) return validField(path);
+    if (path.len > roles.maximum_name_bytes) return false;
+    var parts = std.mem.splitScalar(u8, path, '.');
+    var depth: usize = 0;
+    while (parts.next()) |part| {
+        depth += 1;
+        if (depth > max_path_depth or !validField(part)) return false;
+    }
+    return true;
+}
+
+fn ancestorPath(parent: []const u8, child: []const u8) bool {
+    return child.len > parent.len and child[parent.len] == '.' and std.mem.startsWith(u8, child, parent);
+}
+
+const LocatedField = struct { parent: *std.json.ObjectMap, leaf: []const u8, value: *std.json.Value };
+
+fn locateField(root: *std.json.Value, path: []const u8) ?LocatedField {
+    var current = root;
+    var parts = std.mem.splitScalar(u8, path, '.');
+    while (parts.next()) |part| {
+        if (current.* != .object) return null;
+        const next = current.object.getPtr(part) orelse return null;
+        if (parts.peek() == null) return .{ .parent = &current.object, .leaf = part, .value = next };
+        current = next;
+    }
+    return null;
+}
+
 fn checkRow(row: []const u8) !void {
     if (row.len == 0 or row.len > 1024 or row[0] == 0 or
         @import("../internal_keys.zig").isInternalUserKey(row) or
@@ -389,16 +425,24 @@ fn checkRow(row: []const u8) !void {
         @import("../db/group_source_identity.zig").isAnchor(row)) return error.InvalidProtectedDocumentKey;
 }
 
-fn parseDocument(a: A, json: []const u8, limit: usize) !std.json.Parsed(std.json.Value) {
+fn checkDocumentObject(value: std.json.Value, nested: bool, depth: usize, remaining: *usize) !void {
+    if (value != .object or depth > max_path_depth or value.object.count() > remaining.*) return error.UnsupportedProtectedDocument;
+    remaining.* -= value.object.count();
+    for (value.object.keys(), value.object.values()) |name, child| {
+        if (!validField(name) or child == .array) return error.UnsupportedProtectedDocument;
+        if (child == .object) {
+            if (!nested) return error.UnsupportedProtectedDocument;
+            try checkDocumentObject(child, nested, depth + 1, remaining);
+        }
+    }
+}
+
+fn parseDocument(a: A, json: []const u8, limit: usize, nested: bool) !std.json.Parsed(std.json.Value) {
     if (json.len > limit) return error.ProtectedFieldTooLarge;
     var parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{ .allocate = .alloc_always, .max_value_len = limit, .duplicate_field_behavior = .@"error" });
     errdefer parsed.deinit();
-    if (parsed.value != .object or parsed.value.object.count() > 256) return error.UnsupportedProtectedDocument;
-    for (parsed.value.object.keys()) |name| if (!validField(name)) return error.UnsupportedProtectedDocument;
-    for (parsed.value.object.values()) |value| switch (value) {
-        .object, .array => return error.UnsupportedProtectedDocument,
-        else => {},
-    };
+    var remaining: usize = 256;
+    try checkDocumentObject(parsed.value, nested, 1, &remaining);
     return parsed;
 }
 
@@ -577,9 +621,9 @@ pub const Table = opaque {
 
     fn encodeDocument(s: *State, row: []const u8, json: []const u8) ![]u8 {
         try checkRow(row);
-        var parsed = try parseDocument(s.alloc, json, max_document);
+        var parsed = try parseDocument(s.alloc, json, max_document, s.config.policy.nested());
         defer parsed.deinit();
-        const value = parsed.value.object.getPtr(s.config.policy.field) orelse return error.ProtectedFieldRequired;
+        const value = (locateField(&parsed.value, s.config.policy.field) orelse return error.ProtectedFieldRequired).value;
         if (value.* != .string) return error.UnsupportedProtectedDocument;
         const input = value.string;
         defer std.crypto.secureZero(u8, @constCast(input));
@@ -679,7 +723,7 @@ pub const Table = opaque {
             const path = item.object.get("path") orelse return error.InvalidArgument;
             if (op != .string or path != .string) return error.InvalidArgument;
             const field = if (std.mem.startsWith(u8, path.string, "$.")) path.string[2..] else path.string;
-            if (!validField(field)) return error.UnsupportedProtectedDocument;
+            if (!validPath(field, s.config.policy.nested()) or ancestorPath(field, s.config.policy.field) or ancestorPath(s.config.policy.field, field)) return error.UnsupportedProtectedDocument;
             const verb = for ([_]mutation.TransformOpType{ .set, .unset, .inc, .min, .max }) |v| {
                 if (std.mem.eql(u8, op.string, mutation.transformOpText(v))) break v;
             } else return error.UnsupportedProtectedDocument;
@@ -688,7 +732,12 @@ pub const Table = opaque {
             const value = item.object.get("value");
             if (item.object.count() != @as(usize, if (verb == .unset) 2 else 3) or (value == null) != (verb == .unset)) return error.InvalidArgument;
             if (value) |v| {
-                if (v == .array or v == .object or (private and v != .string)) return error.UnsupportedProtectedDocument;
+                if (v == .array or (private and v != .string)) return error.UnsupportedProtectedDocument;
+                if (v == .object) {
+                    if (verb != .set or !s.config.policy.nested()) return error.UnsupportedProtectedDocument;
+                    var remaining: usize = 256;
+                    try checkDocumentObject(v, true, 1, &remaining);
+                }
                 if (verb != .set and v != .integer and v != .float) return error.InvalidArgument;
                 if (private and v.string.len > max_string) return error.ProtectedFieldTooLarge;
             }
@@ -718,9 +767,9 @@ pub const Table = opaque {
             }
             const candidate = (try @import("../db/transform.zig").resolveDocumentTransform(s.alloc, previous.json, .{ .key = row, .operations = ops })).?;
             defer s.alloc.free(candidate);
-            var checked = try parseDocument(s.alloc, candidate, 2 * max_document);
+            var checked = try parseDocument(s.alloc, candidate, 2 * max_document, s.config.policy.nested());
             defer checked.deinit();
-            const private = checked.value.object.get(s.config.policy.field) orelse return error.ProtectedFieldRequired;
+            const private = (locateField(&checked.value, s.config.policy.field) orelse return error.ProtectedFieldRequired).value.*;
             if (private != .string or !std.mem.startsWith(u8, private.string, envelope_prefix)) return error.CorruptInput;
             const sealed = try std.base64.standard.Decoder.calcSizeForSlice(private.string[envelope_prefix.len..]);
             if (sealed < field_overhead or sealed - field_overhead > max_string) return error.CorruptInput;
@@ -761,16 +810,17 @@ pub const Table = opaque {
     }
 
     fn revealDocument(s: *State, a: A, token: []const u8, row: []const u8, decrypt: bool, stored: []const u8) !record.SecretBytes {
-        var parsed = try parseDocument(a, stored, 2 * max_document);
+        var parsed = try parseDocument(a, stored, 2 * max_document, s.config.policy.nested());
         defer parsed.deinit();
-        const value = parsed.value.object.getPtr(s.config.policy.field) orelse return error.CorruptInput;
+        const located = locateField(&parsed.value, s.config.policy.field) orelse return error.CorruptInput;
+        const value = located.value;
         if (value.* != .string or !std.mem.startsWith(u8, value.string, envelope_prefix)) return error.CorruptInput;
         var revealed: ?record.SecretBytes = null;
         defer if (revealed) |*secret| secret.deinit(a);
         if (decrypt) {
             revealed = try s.unseal(a, row, value.string);
             value.* = .{ .string = revealed.?.bytes };
-        } else _ = parsed.value.object.orderedRemove(s.config.policy.field);
+        } else _ = located.parent.orderedRemove(located.leaf);
         var output: record.SecretBytes = .{ .bytes = try std.json.Stringify.valueAlloc(a, parsed.value, .{}) };
         errdefer output.deinit(a);
         try s.authorized(token, .read, decrypt);
@@ -830,7 +880,7 @@ pub const ColumnTable = opaque {
         try s.authorized(token, .write, false);
         if (!db.openModeCanWrite(s.connection.open_mode)) return error.ReadOnly;
         try checkRow(row);
-        var parsed = try parseDocument(s.alloc, public_json, max_document);
+        var parsed = try parseDocument(s.alloc, public_json, max_document, false);
         defer parsed.deinit();
         const name = s.config.policy.field;
         try s.column_schema.?.checkPublic(parsed.value, name);
@@ -860,7 +910,7 @@ pub const ColumnTable = opaque {
         try checkRow(row);
         const stored = (try s.connection.db.get(a, row)) orelse return null;
         defer a.free(stored);
-        var parsed = try parseDocument(a, stored, 2 * max_document);
+        var parsed = try parseDocument(a, stored, 2 * max_document, false);
         defer parsed.deinit();
         const name = s.config.policy.field;
         const removed = parsed.value.object.fetchOrderedRemove(name) orelse return error.CorruptInput;
@@ -989,6 +1039,49 @@ test "protected Lite documents encrypt the actual document field and enforce sco
         const put = try issue(scratch, policy, .write, &.{"writer"}, now);
         const read = try issue(scratch, policy, .read, &.{"reader"}, now);
         const decrypt = try issue(scratch, policy, .read, &.{ "reader", "clinician" }, now);
+        {
+            var nested_cfg = cfg;
+            nested_cfg.policy.field = "patient.clinical.notes";
+            nested_cfg.policy.table_id += 1;
+            nested_cfg.policy.table = "records";
+            const file = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(disk.path).?, "records.aflite" });
+            const records = try Table.create(a, io, file, nested_cfg);
+            defer records.close();
+            const author = try issue(scratch, nested_cfg.policy, .write, &.{"writer"}, now);
+            const reader = try issue(scratch, nested_cfg.policy, .read, &.{"reader"}, now);
+            const doctor = try issue(scratch, nested_cfg.policy, .read, &.{ "reader", "clinician" }, now);
+            const input =
+                \\{"patient":{"clinical":{"notes":"nested-secret","visits":2}},"public":{"notes":"public"}}
+            ;
+            try records.put(author, "key", input);
+            const stored = (try records.state().connection.db.get(a, "key")).?;
+            defer a.free(stored);
+            try std.testing.expect(std.mem.indexOf(u8, stored, "nested-secret") == null);
+            try std.testing.expect(std.mem.indexOf(u8, stored, envelope_prefix) != null);
+            var redacted = (try records.get(a, reader, "key", false)).?;
+            defer redacted.deinit(a);
+            try std.testing.expectEqualStrings(
+                \\{"patient":{"clinical":{"visits":2}},"public":{"notes":"public"}}
+            , redacted.bytes);
+            try records.patch(author, "key",
+                \\[{"op":"$inc","path":"patient.clinical.visits","value":1},{"op":"$set","path":"$.patient.clinical.notes","value":"replacement"}]
+            , null);
+            inline for (.{
+                \\[{"op":"$unset","path":"$.patient"}]
+                ,
+                \\[{"op":"$set","path":"patient.clinical","value":{"notes":"clear"}}]
+                ,
+                \\[{"op":"$set","path":"patient.clinical.notes.value","value":"clear"}]
+                ,
+                \\[{"op":"$set","path":"patient..clinical.notes","value":"clear"}]
+                ,
+            }) |invalid| try std.testing.expectError(error.UnsupportedProtectedDocument, records.patch(author, "key", invalid, null));
+            var recovered = (try records.get(a, doctor, "key", true)).?;
+            defer recovered.deinit(a);
+            try std.testing.expectEqualStrings(
+                \\{"patient":{"clinical":{"notes":"replacement","visits":3}},"public":{"notes":"public"}}
+            , recovered.bytes);
+        }
         try table.put(put, "one", patient);
         const pair: []const Table.Mutation = &.{ .{ .key = "two", .document = patient }, .{ .key = "three", .document = patient } };
         try std.testing.expectError(error.Forbidden, table.batch(read, pair));
