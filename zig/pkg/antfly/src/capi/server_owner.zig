@@ -3111,6 +3111,10 @@ pub fn metadataApplyStoreProjection(
                     handle.store.managedTableReservationControl(group_id, input.bytes, input.observe) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, true);
                 },
+                .managed_range_authority => |input| {
+                    const value = handle.store.managedRangeAuthorityJson(a, group_id, input) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, value);
+                },
                 .managed_table_file => |input| {
                     const value = handle.store.managedTableFileControlJson(a, group_id, input) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
@@ -10547,4 +10551,36 @@ test "managed table reservation crosses the storage owner JSON projection" {
     try std.testing.expectEqual(.ok, metadataApplyStoreProjection(handle, &.{ .kind = .system_catalog, .group_id = group, .key = .fromSlice(observe) }, &status));
     defer std.heap.c_allocator.free(@constCast(status.slice()));
     try std.testing.expectEqualStrings("true", status.slice());
+
+    try store.updateStandaloneCatalog(group, try store.standaloneRevision(), .{ .auxiliary_json = "{}" });
+    var coordinator: @import("../metadata/standalone_relation_reconciliation.zig").Coordinator = .{};
+    for (0..40) |tick| {
+        if (try coordinator.step(store, a, group, cluster, 1, tick, .startup) == .published) break;
+    } else return error.TestUnexpectedResult;
+    var next = request.prepare_managed_table_reservation;
+    next.logical_name = "accounts";
+    const admitted = try store.prepareManagedTableReservation(a, group, next);
+    defer a.free(admitted);
+    const plan = try birth.checked(a, admitted);
+    defer plan.deinit();
+    try store.applyStandaloneCommand(group, .{ .reserve_managed_table = admitted });
+    const physical = try plan.value.placementTable();
+    const range_group = try @import("../api/tables.zig").deriveInitialRangeGroupIdForGeneration(
+        physical.name,
+        0,
+        physical.min_ranges,
+        plan.value.placement.?.transition_generation,
+    );
+    const projection = try std.json.Stringify.valueAlloc(a, contract.CatalogProjectionRequest{ .managed_range_authority = range_group }, .{});
+    defer a.free(projection);
+    var scoped: kernel_owner_abi.OwnedBytes = .{};
+    try std.testing.expectEqual(.ok, metadataApplyStoreProjection(handle, &.{ .kind = .system_catalog, .group_id = group, .key = .fromSlice(projection) }, &scoped));
+    defer std.heap.c_allocator.free(@constCast(scoped.slice()));
+    const encoded_authority = try std.json.parseFromSlice(?[]const u8, a, scoped.slice(), .{});
+    defer encoded_authority.deinit();
+    const authority = try std.json.parseFromSlice(birth.RangeAuthority, a, encoded_authority.value.?, .{});
+    defer authority.deinit();
+    try std.testing.expectEqual(range_group, authority.value.binding().group_id);
+    try std.testing.expectEqual(plan.value.primary_policy, authority.value.pending.primary_policy);
+    try std.testing.expectEqualStrings(next.logical_name, authority.value.pending.definition.policy.table);
 }

@@ -24925,6 +24925,46 @@ pub const RaftApplyStore = struct {
         return groups;
     }
 
+    /// One indexed lookup, one pending owner decode, and one range derivation.
+    /// Ordinary routing sees no table or range until managed publication.
+    pub fn managedRangeAuthorityJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, data_group: u64) !?[]u8 {
+        try group_ids.requireDataGroupId(data_group);
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const authority = (try self.managedRangeAuthorityTxn(arena.allocator(), &txn, group, data_group)) orelse return null;
+        return try std.json.Stringify.valueAlloc(alloc, authority, .{});
+    }
+
+    fn managedRangeAuthorityTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, data_group: u64) !?managed_birth.RangeAuthority {
+        var key: [256]u8 = undefined;
+        const witness = (try stagingGet(txn, try managed_birth.rangeKey(&key, group, data_group))) orelse return null;
+        const selected = try managed_birth.RangeReservation.decode(witness);
+        const activation = try requireTopologyActivationWithAllocatorTxn(a, txn, group, topology_protocol.managed_table_range_reservation_version);
+        if (!try relationWriterEnabledTxn(txn, group)) return error.InvalidCatalogRecord;
+        const raw = (try stagingGet(txn, try managed_birth.keyForTable(&key, group, selected.table_id))) orelse return error.InvalidCatalogRecord;
+        const pending = try managed_birth.decode(a, raw);
+        if (!pending.reserve_ranges or pending.definition.policy.table_id != selected.table_id or pending.group != group or
+            !std.mem.eql(u8, &pending.cluster, &activation.incarnation)) return error.InvalidCatalogRecord;
+        const claim = try pending.claim(a);
+        var registry = try RelationRegistry(docstore.DocStore.Txn).init(a, txn, group);
+        const name = (try registry.getEntry(claim.key)) orelse return error.InvalidCatalogRecord;
+        if (!name.eql(try claim.entry())) return error.InvalidCatalogRecord;
+        const table = try pending.placementTable();
+        const fence = try self.loadTableTransitionFenceTxn(txn, group, table.table_id);
+        if (fence.active() or fence.range_membership.count != 0 or fence.generation != pending.placement.?.transition_generation or
+            try stagingGet(txn, try tableKeyForGroup(&key, group, table.table_id)) != null or
+            try stagingGet(txn, try rangeKeyForGroup(&key, group, data_group)) != null or
+            try stagingGet(txn, try fk_generation_publication.initialGroupKey(&key, group, data_group)) != null or
+            try stagingGet(txn, try restore_staging.identityKey(&key, group, .group, data_group)) != null)
+            return error.InvalidCatalogRecord;
+        if (selected.shard >= table.min_ranges) return error.InvalidCatalogRecord;
+        const range = try @import("../../api/tables.zig").deriveInitialRangeForShard(a, table, fence.generation, selected.shard);
+        if (range.group_id != data_group) return error.InvalidCatalogRecord;
+        return .{ .pending = pending, .range = range, .ordinal = selected.shard };
+    }
+
     fn verifyManagedRangeClaims(reader: anytype, pending: managed_birth.Pending) !usize {
         if (!pending.reserve_ranges) return 0;
         const table = try pending.placementTable();
@@ -88431,6 +88471,12 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     defer a.free(stored_claim);
     const expected_claim = (managed_birth.RangeReservation{ .table_id = provisional.table_id, .shard = 0 }).encode();
     try std.testing.expectEqualSlices(u8, &expected_claim, stored_claim);
+    const authority_json = (try store.managedRangeAuthorityJson(scratch, group, data_group)).?;
+    const authority = try std.json.parseFromSliceLeaky(managed_birth.RangeAuthority, scratch, authority_json, .{});
+    try std.testing.expectEqual(provisional.table_id, authority.binding().namespace.table_id);
+    try std.testing.expectEqual(data_group, authority.binding().namespace.range_id);
+    try std.testing.expectEqualStrings("", authority.range.start_key);
+    try std.testing.expect(authority.range.end_key == null);
 
     const other_table: metadata.TableRecord = .{ .table_id = 8, .name = "other" };
     const conflicting = [_]metadata.RangeRecord{.{ .group_id = data_group, .table_id = other_table.table_id, .range_id = data_group, .start_key = "" }};

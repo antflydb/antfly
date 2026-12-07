@@ -1388,6 +1388,10 @@ pub const RaftApplyStore = struct {
         if (!ok) return error.MetadataMutationOutcomeUnknown;
     }
 
+    pub fn managedRangeAuthorityJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, data_group: u64) !?[]u8 {
+        return self.catalogProjection(?[]u8, alloc, group, .{ .managed_range_authority = data_group });
+    }
+
     pub fn managedTableFileControlJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, request: @import("../metadata/managed_table_file.zig").Control) ![]u8 {
         return self.catalogProjection([]u8, alloc, group_id, .{ .managed_table_file = request });
     }

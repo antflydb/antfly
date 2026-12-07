@@ -1644,54 +1644,31 @@ pub fn deriveInitialRangesForGeneration(
     if (table.min_ranges == 0) return error.InvalidCreateTableRequest;
     if (table.min_ranges > max_table_initial_ranges)
         return error.CreateTableShardCountOutOfRange;
-    if (table.min_ranges <= 1) {
-        const initial_range = deriveInitialRangeForGeneration(table, transition_generation);
-        const out = try alloc.alloc(metadata_table_manager.RangeRecord, 1);
-        out[0] = .{
-            .group_id = initial_range.group_id,
-            .range_id = initial_range.range_id,
-            .table_id = table.table_id,
-            .start_key = try alloc.dupe(u8, ""),
-            .end_key = null,
-        };
-        return out;
-    }
-
-    const shard_count = table.min_ranges;
-    const out = try alloc.alloc(metadata_table_manager.RangeRecord, shard_count);
-
-    var i: u32 = 0;
+    const out = try alloc.alloc(metadata_table_manager.RangeRecord, table.min_ranges);
+    var initialized: u32 = 0;
     errdefer {
-        var cleanup_index: u32 = 0;
-        while (cleanup_index < i) : (cleanup_index += 1) {
-            metadata_table_manager.freeRange(alloc, out[cleanup_index]);
-        }
+        for (out[0..initialized]) |range| metadata_table_manager.freeRange(alloc, range);
         alloc.free(out);
     }
-    while (i < shard_count) : (i += 1) {
-        const start_key = if (i == 0)
-            try alloc.dupe(u8, "")
-        else
-            try deriveShardBoundaryKey(alloc, i, shard_count);
-        errdefer alloc.free(start_key);
-
-        const end_key = if (i + 1 == shard_count)
-            null
-        else
-            try deriveShardBoundaryKey(alloc, i + 1, shard_count);
-        errdefer if (end_key) |value| alloc.free(value);
-
-        const group_id = deriveShardGroupIdForGeneration(table.name, i, transition_generation);
-        out[i] = .{
-            .group_id = group_id,
-            .range_id = group_id,
-            .table_id = table.table_id,
-            .start_key = start_key,
-            .end_key = end_key,
-        };
+    while (initialized < table.min_ranges) : (initialized += 1) {
+        out[initialized] = try deriveInitialRangeForShard(alloc, table, transition_generation, initialized);
     }
-
     return out;
+}
+
+/// Derive one owned shard directly from the same layout used for full creates.
+pub fn deriveInitialRangeForShard(
+    alloc: std.mem.Allocator,
+    table: metadata_table_manager.TableRecord,
+    transition_generation: u64,
+    shard: u32,
+) !metadata_table_manager.RangeRecord {
+    if (table.storage.engine == .object) return error.ObjectTablePlacementUnsupported;
+    const group = try deriveInitialRangeGroupIdForGeneration(table.name, shard, table.min_ranges, transition_generation);
+    const start = if (shard == 0) try alloc.dupe(u8, "") else try deriveShardBoundaryKey(alloc, shard, table.min_ranges);
+    errdefer alloc.free(start);
+    const end = if (shard + 1 == table.min_ranges) null else try deriveShardBoundaryKey(alloc, shard + 1, table.min_ranges);
+    return .{ .group_id = group, .range_id = group, .table_id = table.table_id, .start_key = start, .end_key = end };
 }
 
 /// Returns the physical Raft group for one initial table range incarnation.

@@ -635,6 +635,9 @@ and initial foreign-key creates. Protocol 269 owns each derived data group
 through a compact reverse record tied to the pending table and shard ordinal.
 Ordinary topology changes, restores, and replica intents cannot take those
 groups. Snapshot recovery checks for missing and orphaned range claims.
+The storage owner can look up one pending range by data-group ID. It checks
+the metadata incarnation, hidden name and range generation in one read,
+then supplies the provisioner with that shard's bounds and encryption policy.
 Replica assignment, grant-aware routing and atomic publication remain open
 for public server creation. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
 

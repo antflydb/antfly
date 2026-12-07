@@ -22,6 +22,7 @@ const catalog = local.system_catalog_domain;
 const names = local.system_catalog_relation_names;
 const incarnation = local.metadata_incarnation;
 const topology = local.common_topology_records;
+const keys = local.common_config.primary_key_policy;
 const A = std.mem.Allocator;
 
 pub const max_command_bytes = 256 * 1024;
@@ -207,6 +208,26 @@ fn get(txn: anytype, key: []const u8) !?[]const u8 {
     };
 }
 
+/// A private provisioning view of one range and its authoritative owner.
+pub const RangeAuthority = struct {
+    pending: Pending,
+    range: topology.RangeRecord,
+    ordinal: u32,
+
+    pub fn binding(self: RangeAuthority) keys.SnapshotBinding {
+        return .{
+            .metadata_incarnation = self.pending.cluster,
+            .metadata_group_id = self.pending.group,
+            .group_id = self.range.group_id,
+            .namespace = .{
+                .table_id = self.range.table_id,
+                .shard_id = self.range.group_id,
+                .range_id = self.range.range_id,
+            },
+        };
+    }
+};
+
 /// Reverse lookup from the data group to its immutable pending table and
 /// shard ordinal. The ordinal is enough to reproduce and verify the range.
 pub const RangeReservation = struct {
@@ -220,6 +241,13 @@ pub const RangeReservation = struct {
         std.mem.writeInt(u64, bytes[0..8], self.table_id, .big);
         std.mem.writeInt(u32, bytes[8..12], self.shard, .big);
         return bytes;
+    }
+
+    pub fn decode(bytes: []const u8) !RangeReservation {
+        if (bytes.len != encoded_len) return error.InvalidCatalogRecord;
+        const table_id = std.mem.readInt(u64, bytes[0..8], .big);
+        if (table_id == 0) return error.InvalidCatalogRecord;
+        return .{ .table_id = table_id, .shard = std.mem.readInt(u32, bytes[8..12], .big) };
     }
 };
 
