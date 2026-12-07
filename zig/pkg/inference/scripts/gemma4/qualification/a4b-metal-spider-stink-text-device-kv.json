@@ -344,5 +344,20 @@
         "suffix_compute_readback_s": 0.699702
       }
     ]
+  },
+  "suffix_upload_prefill_read_ahead_screen": {
+    "scope": "One capped 3750/16 pair using the suffix upload and the same 2048-row chunks. Both arms matched all frozen IDs. Read-ahead saves less than 2 percent of prefill in this pair. The decode figures show the run-to-run variation of an unchanged decode configuration.",
+    "runs": [
+      {
+        "read_ahead": true,
+        "prefill_s": 17.225616792,
+        "decode_s": 0.9656845420000018
+      },
+      {
+        "read_ahead": false,
+        "prefill_s": 17.526483792,
+        "decode_s": 1.296070083
+      }
+    ]
   }
 }
