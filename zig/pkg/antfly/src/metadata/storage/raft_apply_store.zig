@@ -16778,11 +16778,23 @@ fn verifyRestorePublicationForTest(transaction_bound: bool) !void {
         var proof_buf: [256]u8 = undefined;
         const proof_key = try restoreJobKeyForGroup(&proof_buf, group_id, logical);
         try txn.put(proof_key, proof);
-        try RaftApplyStore.requireSqlPreparedCatalogOwnerAcksTxn(a, &txn, group_id, next);
+        try std.testing.expectError(error.CatalogPublicationProofPending, RaftApplyStore.requireSqlPreparedCatalogOwnerAcksTxn(a, &txn, group_id, next));
         try store.applyTransitionCommandRawTxn(&txn, group_id, .{ .remove_restore_job = .{ .key = logical } });
         try std.testing.expectEqualStrings(proof, try txn.get(proof_key));
-        // The synthetic job row is only a focused acknowledgement witness.
         try txn.delete(proof_key);
+
+        // Model the durable progress after each range owner acknowledges
+        // publication. The job row has an independent lifetime.
+        var progress = (try RaftApplyStore.PreparedTransactions.observeCatalog(a, &txn, group_id, next.identity)).progress;
+        const progress_key = try restore_staging.progressKey(&key_buf, group_id, plan.id);
+        try std.testing.expectEqual(@as(u32, 0), progress.published_owners);
+        for (targets) |_| {
+            try std.testing.expectError(error.CatalogPublicationProofPending, RaftApplyStore.requireSqlPreparedCatalogOwnerAcksTxn(a, &txn, group_id, next));
+            progress.published_owners += 1;
+            progress.revision += 1;
+            try txn.put(progress_key, try std.json.Stringify.valueAlloc(a, progress, .{}));
+        }
+        try RaftApplyStore.requireSqlPreparedCatalogOwnerAcksTxn(a, &txn, group_id, next);
     } else {
         try applyRestoreStagingForTest(&store, &txn, group_id, .{ .id = plan.id, .action = .publish, .expected_revision = 2 });
         try applyRestoreStagingForTest(&store, &txn, group_id, .{ .id = plan.id, .action = .publish, .expected_revision = 2 });
