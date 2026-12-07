@@ -189,5 +189,50 @@
     "matching_prompt_ids": 3750,
     "replayed_output_ids": 512,
     "output_ids_sha256_le_i32": "724a55b067711fca73cec9c6c1bf0c16aac475d80fc72364efe80364a6e142b9"
+  },
+  "suffix_decode_screen": {
+    "scope": "One 64-output run for the decode-only CPU sample and a separate 16-output screen. All runs use the same worker and placement as the sustained native run. Device suffix KV was enabled in every run. Each arm matched the frozen native continuation at its requested cap.",
+    "sample_duration_s": 3,
+    "sample_interval_ms": 1,
+    "sample_sha256": "2799da53f2b13d9e322f0341975b4c70127d0b9552755af03af67490f8cf6fd6",
+    "main_thread_samples": 2289,
+    "waiting_for_host_buffer_attention_completion_samples": 1074,
+    "host_buffer_attention_wrapper_samples": 1141,
+    "note": "A command-buffer completion wait can include preceding GPU work.",
+    "capped_runs": [
+      {
+        "arm": "profile",
+        "prefill_s": 17.815737749999997,
+        "decode_s": 1.838149584,
+        "suffix_compute_readback_s": 1.384949,
+        "verify_through_worker_exit_s": 27.523220167
+      },
+      {
+        "arm": "frame",
+        "prefill_s": 17.810364583,
+        "decode_s": 2.1401452499999998,
+        "suffix_compute_readback_s": 1.437497,
+        "verify_through_worker_exit_s": 27.520144584
+      },
+      {
+        "arm": "control",
+        "prefill_s": 17.448403874999997,
+        "decode_s": 2.1253652920000015,
+        "suffix_compute_readback_s": 1.456186,
+        "verify_through_worker_exit_s": 27.012534041
+      },
+      {
+        "arm": "upload",
+        "prefill_s": 16.629014249999997,
+        "decode_s": 1.4104293339999998,
+        "suffix_compute_readback_s": 0.801532,
+        "verify_through_worker_exit_s": 25.808388
+      }
+    ],
+    "sampled_gpu_command_frames": {
+      "count": 16,
+      "median_gpu_ns": 358291.5,
+      "scope": "Individual submitted command frames sampled by Metal counters. A command frame covers a portion of a decoder step."
+    }
   }
 }
