@@ -1,0 +1,86 @@
+{
+  "host": "Glowworm",
+  "local_fork_checkout": "3b14f21c34e273e9e246cd4caf3d9fd514cea564",
+  "checkout_subject": "Import exact local 3ee86b871d source snapshot for CUDA validation",
+  "driver_sha256": "bef826d15ec9769d205116c52863ca2d431ee5a6129c02bf50dcc4d049c4a481",
+  "method": "Raw file decoded and projected by mtmd inside the decoder process. The caller supplies expanded text token IDs. Reuse the loaded text model to assemble lexical and vision rows; exactly one 256-position block, seed 17.",
+  "projector": [
+    {
+      "case": "invoice",
+      "frames": 1,
+      "tokens_per_frame_budget": 268,
+      "actual_shape": [
+        270,
+        2816
+      ],
+      "reference_shape": [
+        270,
+        2816
+      ],
+      "relative_l2": 0.09266595542430878
+    },
+    {
+      "case": "forward",
+      "frames": 4,
+      "tokens_per_frame_budget": 63,
+      "actual_shape": [
+        256,
+        2816
+      ],
+      "reference_shape": [
+        256,
+        2816
+      ],
+      "relative_l2": 0.11347580701112747
+    },
+    {
+      "case": "reverse",
+      "frames": 4,
+      "tokens_per_frame_budget": 63,
+      "actual_shape": [
+        256,
+        2816
+      ],
+      "reference_shape": [
+        256,
+        2816
+      ],
+      "relative_l2": 0.11347581446170807
+    }
+  ],
+  "generation": [
+    {
+      "case": "invoice",
+      "answer": "<|channel>thought\n<channel|>The invoice number is 12345.",
+      "prompt_tokens": 287,
+      "output_tokens": 15,
+      "refinement_passes": 2,
+      "blocks": 1,
+      "fresh_s": 10.026855073170736
+    },
+    {
+      "case": "forward",
+      "answer": "<|channel>thought\n<channel|>The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue",
+      "prompt_tokens": 307,
+      "output_tokens": 27,
+      "refinement_passes": 3,
+      "blocks": 1,
+      "fresh_s": 10.790337482932955
+    },
+    {
+      "case": "reverse",
+      "answer": "<|channel>thought\n<channel|>The four colors in order are:\n\n1. Blue\n2. Green\n3. Yellow\n4. Red",
+      "prompt_tokens": 307,
+      "output_tokens": 27,
+      "refinement_passes": 3,
+      "blocks": 1,
+      "fresh_s": 10.331994157051668
+    }
+  ],
+  "timing_scope": "Single correctness observation. Matched raw-media timings are separate.",
+  "built_sources_sha256": {
+    "diffusiongemma-fork-raw-projector.cpp": "8cdcd27b3e8d9941792e9ca5df8311e13147f4b6092f271ee13a836da3ecd967",
+    "diffusiongemma-fork-raw-prompt.cpp": "9b49d49735cd7ca1e87494702642b25e7ddd266527bad6447bb3de93b0e4e4bb"
+  },
+  "qualification_source_note": "The raw-prompt source in the built executable had one additional blank line after its license header."
+}

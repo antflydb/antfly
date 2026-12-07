@@ -1,0 +1,29 @@
+--- a/examples/diffusion/diffusion.cpp
++++ b/examples/diffusion/diffusion.cpp
+@@ -15,6 +15,9 @@
+ #include <thread>
+ #include <utility>
+ #include <vector>
++
++std::vector<float> diffusion_raw_prompt(llama_model *, const llama_token *, size_t, const char *,
++                                        const char *, const char *, int);
+ 
+ static float calculate_confidence(const llama_token_data_array & cur_p,
+                                   diffusion_algorithm            algorithm,
+@@ -459,7 +462,15 @@
+     // FP32 rows for exactly this expanded prompt, including its text tokens.
+     std::vector<float> prompt_rows;
+     const int32_t width = llama_model_n_embd_inp(model);
+-    if (const char * path = std::getenv("DG_PREFILL_ROWS_F32")) {
++    if (const char * media = std::getenv("DG_RAW_MEDIA")) {
++        const char * budget = std::getenv("DG_MEDIA_TOKENS_PER_FRAME");
++        if (!params.kv_cache || !budget || std::getenv("DG_PREFILL_ROWS_F32")) {
++            LOG_ERR("%s: raw media requires KV prefill and a frame token budget\n", __func__);
++            return;
++        }
++        prompt_rows = diffusion_raw_prompt(model, input_tokens, n_input, std::getenv("DG_MMPROJ"),
++                                           media, std::getenv("DG_PLACEHOLDER"), std::stoi(budget));
++    } else if (const char * path = std::getenv("DG_PREFILL_ROWS_F32")) {
+         std::ifstream file(path, std::ios::binary | std::ios::ate);
+         const size_t elements = size_t(n_input) * size_t(width);
+         if (!params.kv_cache || !file || file.tellg() != std::streamoff(elements * sizeof(float))) {
