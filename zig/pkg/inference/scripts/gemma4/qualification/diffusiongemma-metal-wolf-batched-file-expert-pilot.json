@@ -1,0 +1,47 @@
+{
+  "host": "Wolfspider (M4 Max)",
+  "binary_sha256": "d0fb9fcb9573072c57992a5e934f43e39c36fa388b650f4695b5b3142dbf4681",
+  "model": "google/diffusiongemma-26B-A4B-it BF16, file-backed expert weights on external SSD",
+  "prompt": "What is the capital of France? Give just the city name.",
+  "prompt_tokens": 22,
+  "output_ids": [
+    100,
+    45518,
+    107,
+    101,
+    50429
+  ],
+  "refinement_passes": 2,
+  "committed_blocks": 1,
+  "scope": "One fresh public CLI process per arm using the built-in reference path with bound results, resident softmax, shared expert widen, and compact expert matrix and vector reads. Each process was sampled for competing builds and inference at 0.5 s intervals. The candidate jointly enables ANTFLY_DIFFUSIONGEMMA_METAL_GROUP_EXPERT_ACTIVATION and ANTFLY_DIFFUSIONGEMMA_METAL_BATCH_EXPERT_PROJECTIONS.",
+  "runs": [
+    {
+      "arm": "control",
+      "fresh_process_s": 149.090232,
+      "frozen_ids_match": true,
+      "load_and_prompt_s": 31.298696,
+      "prompt_prefill_s": 40.13345,
+      "refinement_s": 77.240424,
+      "request_s": 117.374237,
+      "first_commit_s": 148.672586,
+      "peak_metal_owned_tensor_bytes": 10213191920,
+      "peak_process_rss_bytes": 8464138240,
+      "grouping_markers": 0,
+      "file_projection_batches": 0
+    },
+    {
+      "arm": "grouped_and_batched",
+      "fresh_process_s": 138.254068,
+      "frozen_ids_match": true,
+      "load_and_prompt_s": 33.437552,
+      "prompt_prefill_s": 34.532479,
+      "refinement_s": 69.921329,
+      "request_s": 104.453883,
+      "first_commit_s": 137.891369,
+      "peak_metal_owned_tensor_bytes": 10213191920,
+      "peak_process_rss_bytes": 8489975808,
+      "grouping_markers": 90,
+      "file_projection_batches": 2798
+    }
+  ]
+}
