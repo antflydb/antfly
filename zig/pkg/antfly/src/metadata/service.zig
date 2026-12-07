@@ -4567,11 +4567,11 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
         .apply_managed_table_file => |bytes| {
             const parsed = std.json.parseFromSlice(@import("managed_table_file.zig").Command, a, bytes, .{}) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => return metadata_topology_protocol.managed_cohort_file_version,
+                else => return metadata_topology_protocol.managed_file_provision_ticket_version,
             };
             defer parsed.deinit();
             return if (parsed.value.plan().cohort_digest != null)
-                metadata_topology_protocol.managed_cohort_file_version
+                metadata_topology_protocol.managed_file_provision_ticket_version
             else
                 metadata_topology_protocol.managed_table_file_version;
         },
@@ -5059,7 +5059,7 @@ pub fn mutateManagedTableFile(service: anytype, a: std.mem.Allocator, context: a
     // Only the administrator opening a reservation can advance the voter
     // floor. A store acknowledgment must find that activation already durable.
     if (command == .reserve) try ensureDurableDecoderActivation(service, context, if (command.plan().cohort_digest != null)
-        metadata_topology_protocol.managed_cohort_file_version
+        metadata_topology_protocol.managed_file_provision_ticket_version
     else
         metadata_topology_protocol.managed_table_file_version);
     try service.ensureLinearizableReadWithContext(context);

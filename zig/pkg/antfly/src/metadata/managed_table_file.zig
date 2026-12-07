@@ -22,6 +22,7 @@ const keys = local.common_config.primary_key_policy;
 const storage = local.storage_lite_protected_documents;
 const roots = @import("store_root_attestation.zig");
 const enrollment = @import("store_root_enrollment.zig");
+const birth = @import("managed_table_birth.zig");
 
 const RootProof = roots.ProofFor("antfly/managed-table/store-install/v1", "antfly/managed-table/accepted-install/v1");
 
@@ -117,7 +118,70 @@ pub const Plan = struct {
     }
 
     pub fn key(self: Plan, buffer: []u8) ![]const u8 {
-        return std.fmt.bufPrint(buffer, "metadata:{x:0>16}:managed-table-file:{x:0>16}:{x:0>16}:{x:0>16}", .{ self.group.metadata_group_id, self.group.namespace.table_id, self.group.group_id, self.identity.store_id });
+        return keyFor(buffer, self.group.metadata_group_id, self.group.namespace.table_id, self.group.group_id, self.identity.store_id);
+    }
+};
+
+pub fn keyFor(buffer: []u8, group: u64, table: u64, range: u64, store: u64) ![]const u8 {
+    return std.fmt.bufPrint(buffer, "metadata:{x:0>16}:managed-table-file:{x:0>16}:{x:0>16}:{x:0>16}", .{ group, table, range, store });
+}
+
+/// Store possession authorizes a read of the exact enrolled root's ticket.
+/// Replays are read-only and still have to match the current reporter.
+pub const TicketRequest = struct {
+    identity: enrollment.Identity,
+    metadata_group: u64,
+    range_group: u64,
+    reporter: u64,
+    signature: [64]u8 = @splat(0),
+
+    fn digest(self: TicketRequest) ![32]u8 {
+        if (self.metadata_group == 0 or self.reporter == 0 or
+            !local.common_group_ids.isDataGroupId(self.range_group)) return error.StoreRootEnrollmentChanged;
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly/managed-table/provision-ticket/v1");
+        hash.update(&try self.identity.digest());
+        var ids: [24]u8 = undefined;
+        std.mem.writeInt(u64, ids[0..8], self.metadata_group, .big);
+        std.mem.writeInt(u64, ids[8..16], self.range_group, .big);
+        std.mem.writeInt(u64, ids[16..24], self.reporter, .big);
+        hash.update(&ids);
+        var result: [32]u8 = undefined;
+        hash.final(&result);
+        return result;
+    }
+
+    pub fn sign(self: TicketRequest, root: local.storage_db_root_signing_identity.State) !TicketRequest {
+        if (root.root_incarnation != self.identity.root_incarnation or !std.mem.eql(u8, &root.public_key, &self.identity.public_key))
+            return error.StoreRootEnrollmentChanged;
+        var request = self;
+        request.signature = try root.sign(&try self.digest());
+        return request;
+    }
+
+    pub fn verify(self: TicketRequest) !void {
+        local.storage_db_root_signing_identity.verify(self.identity.public_key, &try self.digest(), self.signature) catch return error.Forbidden;
+    }
+};
+
+pub const Ticket = struct {
+    authority: birth.RangeAuthority,
+    entry: Entry,
+    reporter: u64,
+
+    pub fn validate(self: Ticket, a: std.mem.Allocator) !void {
+        const plan = self.entry.plan;
+        try self.authority.pending.validate(a);
+        try plan.validate();
+        if (self.reporter == 0 or plan.cohort_digest == null or !self.authority.pending.reserve_ranges or
+            !std.meta.eql(plan.group, self.authority.binding())) return error.StoreRootEnrollmentChanged;
+        try self.authority.pending.requireReplicaPolicy(a, plan.group.metadata_group_id, plan.group.metadata_incarnation, plan.group.namespace.table_id, plan.primary_policy, plan.policy_id, plan.policy_digest);
+        if (self.entry.installed) |ack| {
+            if (!std.meta.eql(ack.root.identity, plan.identity) or ack.root.authority != .raft or
+                ack.root.authority.raft != plan.replica_id or ack.root.native_pin != null) return error.StoreRootEnrollmentChanged;
+            try plan.expected.confirm(plan.expected.owner_binding, ack.file);
+            try ack.root.verify(ack.file.installedDigest());
+        }
     }
 };
 

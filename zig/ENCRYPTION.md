@@ -645,8 +645,12 @@ enrollment, placement role and replica count before recording the cohort.
 Protocol 271 binds each file reservation to the committed cohort and its
 assigned replica slot. Metadata can record a root-signed installation
 receipt for a hidden range once the same store reports its runtime generation.
-Automatic replica startup, grant-aware routing and atomic publication
-remain open for public server creation. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
+Protocol 272 lets the assigned store request a provisioning ticket signed by
+its enrolled root. The store validates its local keyrings and opens the exact
+reserved Lite file before signing a receipt. A fresh reporter on the same
+root can resume the reservation. An acknowledged file that disappears
+requires recovery. Automatic Raft startup, grant-aware routing and atomic
+publication remain open for public server creation. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
 
 Named enrollment inside a single Lite file and migration of ordinary tables into
 managed tables remain open. To support managed tables through pgwire, the server

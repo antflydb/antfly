@@ -3820,6 +3820,11 @@ const LocalStandaloneMetadata = struct {
                 store.managedReplicaCohortControl(group, bytes, true) catch return error.MetadataMutationOutcomeUnknown;
                 return bytes;
             },
+            .managed_file_provision_ticket => |request| {
+                try context.ensureActive();
+                const store = self.lifecycle_store orelse return error.UnsupportedOperation;
+                return store.managedFileProvisionTicketJson(alloc, group_ids.main_metadata_group_id, request);
+            },
             .managed_table_file => |command| {
                 if (command == .reserve and !context.setting_admin) return error.Forbidden;
                 const store = self.lifecycle_store orelse return error.UnsupportedOperation;

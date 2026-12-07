@@ -418,7 +418,9 @@ pub const managed_table_range_reservation_version: u16 = 269;
 pub const managed_replica_cohort_version: u16 = 270;
 /// File receipts can authorize the committed pending replica cohort.
 pub const managed_cohort_file_version: u16 = 271;
-pub const current_version: u16 = managed_cohort_file_version;
+/// Enrolled stores can resume an exact file reservation under a fresh reporter.
+pub const managed_file_provision_ticket_version: u16 = 272;
+pub const current_version: u16 = managed_file_provision_ticket_version;
 pub const pg_publication_version: u16 = @import("pg_publication.zig").protocol_version;
 pub const changefeed_control_version: u16 = @import("changefeed_control.zig").protocol_version;
 pub const source_control_version: u16 = @import("source_control.zig").protocol_version;

@@ -573,6 +573,7 @@ pub const CatalogProjectionRequest = union(enum) {
     prepare_managed_table_reservation: @import("../managed_table_birth.zig").Request,
     managed_table_reservation_control: struct { bytes: []const u8, observe: bool },
     managed_range_authority: u64,
+    managed_file_provision_ticket: @import("../managed_table_file.zig").TicketRequest,
     managed_replica_cohort_control: struct { bytes: []const u8, observe: bool },
     fk_initial_parent_decision: @import("../fk_generation_publication.zig").DecisionRequest,
     // Additive owned JSON projections; no storage handles cross this boundary.
