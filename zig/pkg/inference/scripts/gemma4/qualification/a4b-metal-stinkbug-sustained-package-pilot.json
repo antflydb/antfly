@@ -154,5 +154,46 @@
       }
     },
     "other_operations_total_gpu_ns": 48276570
+  },
+  "sliding_window_clamp_control": {
+    "scope": "One instrumented 3,750/512 launch per arm using the same package and native flags. The second run set TERMITE_METAL_DISABLE_SWA_SCAN_CLAMP=1. Both sampled all 30 attention layers in each of eight decode frames from indices 32 through 480. The operation log reports the logical context length in both arms. In the default arm the paged-attention runtime clips the physical page table to the window before dispatch.",
+    "runs": [
+      {
+        "arm": "clamp",
+        "prefill_ms": 4455.0,
+        "decode_ms": 6717.0,
+        "fresh_s": 11.447456500027329,
+        "frozen_positions": 512,
+        "output_ids_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+        "stderr_sha256": "0cb957ede657cc27b8dc9f625314b8237e4f87d107d1b6fd8e3c6c6d08082e9e",
+        "swa_scan_clamp_disabled": false,
+        "mean_sampled_attention_ns": {
+          "local": 1773845,
+          "global": 875884
+        },
+        "reported_logical_kv_token_range": [
+          3783,
+          4231
+        ]
+      },
+      {
+        "arm": "unclamped",
+        "prefill_ms": 4458.0,
+        "decode_ms": 8088.0,
+        "fresh_s": 12.95405433292035,
+        "frozen_positions": 512,
+        "output_ids_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+        "stderr_sha256": "38d6ba50a2053d2f660b00d1bac422e71c3f5f78bb708785b0a54bfa49e1ab5d",
+        "swa_scan_clamp_disabled": true,
+        "mean_sampled_attention_ns": {
+          "local": 4799098,
+          "global": 844754
+        },
+        "reported_logical_kv_token_range": [
+          3783,
+          4231
+        ]
+      }
+    ]
   }
 }
