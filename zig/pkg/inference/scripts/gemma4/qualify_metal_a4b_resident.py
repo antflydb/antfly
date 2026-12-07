@@ -460,9 +460,14 @@ def main():
         ]
         if not contenders:
             continue
+        # HD256 attention previously diverged at token 17. Exercise that prefix
+        # during the confirmation we already run for a fast prefill candidate.
+        confirmation_cap = 32 if phase == "prefill_s" else cap
         for arm in [*reversed(contenders), ()]:
             label = f"screen-{phase}-1-{'-'.join(arm) or 'default'}"
-            screens[arm].append(run(label, "native", arm, output_tokens=cap))
+            screens[arm].append(
+                run(label, "native", arm, output_tokens=confirmation_cap)
+            )
         if not all(r["correct"] for r in screens[()]):
             raise ValueError("control failed the frozen prefix")
         control = median_times(screens[()])[phase]

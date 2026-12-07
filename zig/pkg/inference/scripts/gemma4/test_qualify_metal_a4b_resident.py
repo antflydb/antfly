@@ -66,6 +66,7 @@ class ResidentQualificationTest(unittest.TestCase):
                     ]
                 }
             }
+            late_prefill_mismatch = False
             pinned_decode_ms = 700
 
             def execute(command, *, env, stderr, **kwargs):
@@ -83,8 +84,10 @@ class ResidentQualificationTest(unittest.TestCase):
                     down = "down" in active
                     rms = "rms" in active
                     ids = output_ids[: int(command[command.index("--max-tokens") + 1])]
-                    if rms:
+                    if rms and not late_prefill_mismatch:
                         ids[-1] = 999
+                    if rms and late_prefill_mismatch and len(ids) > 16:
+                        ids[16] = 999
                     timing = dict(
                         prefill_inner=100 if rms else 500,
                         decode_inner=300 if gate and not down else 600,
@@ -239,6 +242,28 @@ class ResidentQualificationTest(unittest.TestCase):
                 },
                 {1, 64},
             )
+
+            late_prefill_mismatch = True
+            late = root / "late-prefill-mismatch"
+            with (
+                patch.object(
+                    sys,
+                    "argv",
+                    [*args[:-1], str(late), "--min-screen-gain-percent", "60"],
+                ),
+                patch.object(qualification.subprocess, "run", side_effect=execute),
+                patch("builtins.print"),
+            ):
+                qualification.main()
+            result = json.loads((late / "comparison.json").read_text())
+            self.assertEqual(result["status"], "below_screen_threshold")
+            failed = json.loads(
+                (late / "screen-prefill_s-1-rms/receipt.json").read_text()
+            )
+            self.assertEqual(failed["output_tokens"], 32)
+            self.assertFalse(failed["correct"])
+            self.assertFalse(list(late.glob("pair-*")))
+            late_prefill_mismatch = False
 
             pilot = root / "behind-pinned"
             pinned_decode_ms = 250
