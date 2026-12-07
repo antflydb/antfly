@@ -9709,7 +9709,9 @@ pub const DataServer = struct {
     fn resolveManagedPoint(source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, lookup: point_catalog.PointRouteRequest, expected: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotBinding, context: antfly.public_api.operation.RequestContext) !std.json.Parsed(?point_catalog.PointRoute) {
         var lookup_context = context;
         lookup_context.setting_admin = true;
-        const bytes = try source.systemCatalog(a, lookup_context, .{ .managed_table_point_route = lookup });
+        var local_lookup = lookup;
+        local_lookup.include_data_urls = false;
+        const bytes = try source.systemCatalog(a, lookup_context, .{ .managed_table_point_route = local_lookup });
         defer a.free(bytes);
         if (bytes.len > point_catalog.PointRoute.max_encoded_bytes) return error.InvalidCatalogRecord;
         var parsed = try std.json.parseFromSlice(?point_catalog.PointRoute, a, bytes, .{ .allocate = .alloc_always });

@@ -25129,11 +25129,12 @@ pub const RaftApplyStore = struct {
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        const route = (try self.managedTablePointRouteTxn(a, &txn, group, request.target, row_key)) orelse return null;
+        const route = (try self.managedTablePointRouteTxn(a, &txn, group, request, row_key)) orelse return null;
         return try std.json.Stringify.valueAlloc(alloc, route, .{});
     }
 
-    fn managedTablePointRouteTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, target: system_catalog.Target, row_key: []const u8) !?managed_birth.PointRoute {
+    fn managedTablePointRouteTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, request: managed_birth.PointRouteRequest, row_key: []const u8) !?managed_birth.PointRoute {
+        const target = request.target;
         const view: system_catalog_storage.View = .{ .alloc = a, .txn = txn, .group_id = group, .meta = try system_catalog_storage.readMeta(a, txn, group) };
         const database = (try view.lookup(.database, 0, target.database)) orelse return null;
         const namespace = (try view.lookup(.namespace, database.id, target.namespace)) orelse return null;
@@ -25178,6 +25179,13 @@ pub const RaftApplyStore = struct {
             return error.InvalidCatalogRecord;
         const replicas = try a.alloc(store_root_enrollment.Identity, cohort.replicas.len);
         for (replicas, cohort.replicas) |*out, member| out.* = member.identity;
+        const urls: []const ?[]const u8 = if (request.include_data_urls) endpoints: {
+            const resolved = try a.alloc(?[]const u8, replicas.len);
+            for (replicas, resolved) |identity, *url| {
+                url.* = try self.managedDataUrlTxn(a, txn, group, identity);
+            }
+            break :endpoints resolved;
+        } else &.{};
         return .{
             .publication = publication,
             .range = authority.binding(),
@@ -25186,7 +25194,18 @@ pub const RaftApplyStore = struct {
             .policy_digest = policy_digest,
             .scope = scope,
             .replicas = replicas,
+            .data_urls = urls,
         };
+    }
+
+    fn managedDataUrlTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, identity: store_root_enrollment.Identity) !?[]const u8 {
+        const store = self.requireManagedFileStoreTxn(txn, group, identity) catch |err| switch (err) {
+            error.StoreRootEnrollmentChanged => return null,
+            else => return err,
+        };
+        defer metadata_table_manager.freeStore(self.alloc, store);
+        if (store.api_url.len == 0 or store.api_url.len > managed_birth.PointRoute.max_data_url_bytes) return null;
+        return try a.dupe(u8, store.api_url);
     }
 
     pub fn managedTableSealControl(self: *RaftApplyStore, group: u64, ready: managed_birth.Ready, observe: bool) !void {
@@ -90294,6 +90313,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         registration.replica_root_incarnation = member.identity.root_incarnation;
         registration.replica_root_public_key = member.identity.public_key;
         registration.reporter_incarnation = member.reporter_incarnation;
+        registration.api_url = try std.fmt.allocPrint(scratch, "https://store-{d}.example.test", .{member.identity.store_id});
         registration.runtime_statuses = &reports;
         try store.applyStandaloneCommand(group, .{ .register_store = registration });
 
@@ -90369,6 +90389,15 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     try std.testing.expectEqualStrings(second_table.name, point_route.scope.managed_table.?.physical_name);
     try std.testing.expectEqual(@as(usize, 3), point_route.replicas.len);
     for (point_route.replicas, second_replicas) |identity, expected| try std.testing.expectEqualDeep(expected.identity, identity);
+    try std.testing.expectEqual(@as(usize, 0), point_route.data_urls.len);
+    try std.testing.expect(std.mem.indexOf(u8, point_json, "data_urls") == null);
+    var public_point = point;
+    public_point.include_data_urls = true;
+    const endpoint_json = (try store.managedTablePointRouteJson(scratch, group, public_point)).?;
+    const endpoints_route = try std.json.parseFromSliceLeaky(managed_birth.PointRoute, scratch, endpoint_json, .{});
+    for (endpoints_route.data_urls, second_replicas) |url, member| {
+        try std.testing.expectEqualStrings(try std.fmt.allocPrint(scratch, "https://store-{d}.example.test", .{member.identity.store_id}), url.?);
+    }
 
     var edge_point = point;
     edge_point.key_hex = "37";

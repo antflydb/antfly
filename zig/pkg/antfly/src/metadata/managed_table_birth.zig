@@ -48,8 +48,22 @@ pub const Request = struct {
 pub const PointRouteRequest = struct {
     target: catalog.Target,
     key_hex: []const u8,
+    include_data_urls: bool = false,
 
     pub const max_key_bytes = 1024;
+
+    pub fn jsonStringify(self: PointRouteRequest, writer: anytype) !void {
+        try writer.beginObject();
+        try writer.objectField("target");
+        try writer.write(self.target);
+        try writer.objectField("key_hex");
+        try writer.write(self.key_hex);
+        if (self.include_data_urls) {
+            try writer.objectField("include_data_urls");
+            try writer.write(true);
+        }
+        try writer.endObject();
+    }
 
     pub fn key(self: PointRouteRequest, storage: *[max_key_bytes]u8) ![]const u8 {
         if (self.key_hex.len == 0 or self.key_hex.len > 2 * storage.len or self.key_hex.len % 2 != 0)
@@ -70,8 +84,23 @@ pub const PointRoute = struct {
     policy_digest: [32]u8,
     scope: local.storage_lite_protected_documents.principal_authority.Scope,
     replicas: []const enrollment.Identity,
+    /// Parallel to the enrolled voter order when the coordinator asks for
+    /// the data directory. Null means this enrolled root cannot be reached.
+    data_urls: []const ?[]const u8 = &.{},
 
+    pub const max_data_url_bytes = 512;
     pub const max_encoded_bytes = 256 * 1024;
+
+    pub fn jsonStringify(self: PointRoute, writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(PointRoute).@"struct".field_names) |field| {
+            if (!std.mem.eql(u8, field, "data_urls") or self.data_urls.len != 0) {
+                try writer.objectField(field);
+                try writer.write(@field(self, field));
+            }
+        }
+        try writer.endObject();
+    }
 };
 
 pub const ReadyRequest = struct {

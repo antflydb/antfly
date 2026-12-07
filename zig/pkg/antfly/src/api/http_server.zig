@@ -10101,6 +10101,28 @@ pub const ApiHttpServer = struct {
         );
     }
 
+    pub fn managedPointClient(self: *const ApiHttpServer) !@import("managed_point_client.zig").Client {
+        return .{
+            .executor = self.cfg.session_executor orelse return error.HttpExecutorUnavailable,
+            .secret = self.cfg.internal_service_secret orelse return error.SettingAuthorityUnavailable,
+            .issuer = self.cfg.internal_service_issuer orelse return error.SettingAuthorityUnavailable,
+        };
+    }
+
+    /// Look up immutable row-grant scope and current destinations as one cut.
+    /// Only native callers can mint the body-bound settings grant for it.
+    pub fn resolveManagedPointRoute(self: *ApiHttpServer, a: std.mem.Allocator, lookup: @import("../metadata/managed_table_birth.zig").PointRouteRequest, input: api_operation.RequestContext) !std.json.Parsed(?@import("../metadata/managed_table_birth.zig").PointRoute) {
+        const route = @import("../metadata/managed_table_birth.zig").PointRoute;
+        var context = input;
+        context.setting_admin = true;
+        var request = lookup;
+        request.include_data_urls = true;
+        const bytes = try self.source.systemCatalog(a, context, .{ .managed_table_point_route = request });
+        defer a.free(bytes);
+        if (bytes.len > route.max_encoded_bytes) return error.InvalidCatalogRecord;
+        return std.json.parseFromSlice(?route, a, bytes, .{ .allocate = .alloc_always });
+    }
+
     pub fn authenticateInternalServiceRequest(self: *ApiHttpServer, token: []const u8) !AuthenticatedIdentity {
         const secret = self.cfg.internal_service_secret orelse return error.Unauthorized;
         if (self.cfg.trusted_principal_secret) |trusted_secret| {

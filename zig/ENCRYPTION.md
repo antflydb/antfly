@@ -744,9 +744,12 @@ private column bytes when the grant authorizes decryption. A companion
 internal point-write route uses a write grant for a put or delete. It
 acknowledges the Raft term and index only after the applied cursor and
 durable command digest confirm that exact write. A timeout after
-local append reports an unknown outcome. The SQL name stays reserved
-pending public catalog publication and routing. Live authority updates
-remain open. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
+local append reports an unknown outcome. The coordinator can request
+the active data endpoints for the exact enrolled roots in the same
+catalog lookup. It retries a write on another voter only when the
+transport proves it was never sent or the peer confirms it was never
+proposed. The SQL name stays reserved pending public catalog publication
+and routing. Live authority updates remain open. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
 
 Named enrollment inside a single Lite file and migration of ordinary tables into
 managed tables remain open. To support managed tables through pgwire, the server
