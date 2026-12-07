@@ -3823,6 +3823,26 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     const run_raft_runtime_tests = addFilteredTestRunArtifact(b, raft_runtime_tests);
 
+    const managed_raft_recovery_mod = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly/src/managed_raft_recovery_test_root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_imports.configure(b, managed_raft_recovery_mod, true);
+    managed_raft_recovery_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
+    const managed_raft_recovery_tests = b.addTest(.{
+        .root_module = managed_raft_recovery_mod,
+        .filters = &.{
+            "http host negotiates managed snapshots with enrolled peer roots",
+            "managed bootstrap placement checks the local storage owner",
+            "three voter encrypted Raft quorum",
+            "managed replica WAL authenticates consensus entries",
+        },
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    const run_managed_raft_recovery_tests = @import("../../../build_support/antfly/test_support.zig").addRequiredTestRunArtifact(b, managed_raft_recovery_tests, 15 * 60 * 1000);
+    b.step("antfly-managed-raft-recovery-test", "Verify encrypted Raft quorum, enrollment, bootstrap and cold recovery").dependOn(&run_managed_raft_recovery_tests.step);
+
     const raft_restore_tests = b.addTest(.{
         .root_module = raft_restore_test_mod,
         .filters = &.{
@@ -7119,6 +7139,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     raft_test_step.dependOn(&run_raft_read_gate_tests.step);
     raft_test_step.dependOn(&run_raft_runtime_tests.step);
     raft_test_step.dependOn(&run_raft_restore_tests.step);
+    raft_test_step.dependOn(&run_managed_raft_recovery_tests.step);
     raft_test_step.dependOn(&run_raft_library_tests.step);
     raft_test_step.dependOn(&run_raft_ready_continuation_tests.step);
     raft_test_step.dependOn(&run_raft_storage_tests.step);
@@ -7286,6 +7307,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     unit_test_step.dependOn(&run_raft_snapshot_maintenance_vopr_tests.step);
     unit_test_step.dependOn(&run_raft_runtime_tests.step);
     unit_test_step.dependOn(&run_raft_restore_tests.step);
+    unit_test_step.dependOn(&run_managed_raft_recovery_tests.step);
     // The standalone Raft library owns the ready-continuation selection.
     // Preserve its focused target without repeating it in the aggregate.
 
@@ -10183,7 +10205,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         // onward) shares one clone of antfly_test_mod, full_cluster_vopr_consumer_mod;
         // registering any one of its compiles here links the storage-kernel,
         // enrichment-compute, and inference provider archives onto that whole family.
-        .linked_consumer_tests = std.mem.concat(b.allocator, *std.Build.Step.Compile, &.{ api_tests_addTests_result.linked_consumer_tests, data_tests_addTests_result.linked_consumer_tests, &.{ lite_cmd_tests, provisioned_query_visibility_tests.consumer.executable, graph_metric_remote_wire_tests.consumer.executable, lib_standalone_runtime_tests, native_schema_submission_tests.executable, standalone_restore_tests, system_catalog_standalone_tests, vopr_cli, vopr_runtime_regression_tests } }) catch @panic("OOM"),
+        .linked_consumer_tests = std.mem.concat(b.allocator, *std.Build.Step.Compile, &.{ api_tests_addTests_result.linked_consumer_tests, data_tests_addTests_result.linked_consumer_tests, &.{ managed_raft_recovery_tests, lite_cmd_tests, provisioned_query_visibility_tests.consumer.executable, graph_metric_remote_wire_tests.consumer.executable, lib_standalone_runtime_tests, native_schema_submission_tests.executable, standalone_restore_tests, system_catalog_standalone_tests, vopr_cli, vopr_runtime_regression_tests } }) catch @panic("OOM"),
     };
 }
 

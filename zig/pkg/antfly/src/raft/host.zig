@@ -3290,7 +3290,7 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
         published_metadata: raft_engine.core.types.SnapshotMetadata = .{},
         published_receipt: consensus.PayloadReceipt = undefined,
         opens: std.atomic.Value(u32) = .init(0),
-        mode: std.atomic.Value(enum(u8) { normal, wrong_key, replaced, revoke_commit, dirty_receiver, old_donor, new_leader_term, changed_assignment }) = .init(.normal),
+        mode: std.atomic.Value(enum(u8) { normal, wrong_key, replaced, revoke_commit, dirty_receiver, old_donor, new_leader_term, expanded_configuration }) = .init(.normal),
         recipient_reads: std.atomic.Value(u32) = .init(0),
         installs: std.atomic.Value(u32) = .init(0),
 
@@ -3308,6 +3308,41 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
             const encoded = try std.json.Stringify.valueAlloc(allocator, signed, .{});
             defer allocator.free(encoded);
             try self.metadata.applyStandaloneCommand(metadata_group, .{ .apply_store_root_enrollment = encoded });
+        }
+
+        fn reopenMetadata(self: *@This(), root_dir: []const u8, open: *bool) !void {
+            self.metadata.deinit();
+            open.* = false;
+            self.metadata.* = try MetadataOwner.init(std.testing.allocator, .{ .root_dir = root_dir });
+            open.* = true;
+        }
+
+        fn place(self: *@This(), index: usize, voters: []const u64, pin: ?catalog.SnapshotBootstrapRecord) !void {
+            const allocator = std.testing.allocator;
+            const identity = self.voterIdentity(index);
+            const current = try self.metadata.listLocalPlacementIntents(allocator, metadata_group, identity.node_id);
+            defer self.metadata.freePlacementIntents(allocator, current);
+            const revision: ?u64 = if (current.len == 0) null else current[0].record.metadata_version;
+            try self.metadata.applyStandaloneCommand(metadata_group, .{ .upsert_replica_intent = .{
+                .expected_metadata_version = revision,
+                .expected_version_fence = revision orelse 0,
+                .expected_target_drain_requested = false,
+                .replacement = .{ .record = .{
+                    .group_id = 31,
+                    .local_node_id = identity.node_id,
+                    .replica_id = identity.node_id,
+                    .metadata_version = revision orelse 0,
+                    .bootstrap_mode = if (pin == null) .persisted else .fetch_snapshot,
+                    .snapshot_bootstrap = pin,
+                }, .store_id = identity.store_id, .peer_node_ids = voters },
+            } });
+            const saved = try self.metadata.listLocalPlacementIntents(allocator, metadata_group, identity.node_id);
+            defer self.metadata.freePlacementIntents(allocator, saved);
+            try std.testing.expectEqual(@as(usize, 1), saved.len);
+            try std.testing.expectEqual((revision orelse 0) + 1, saved[0].record.metadata_version);
+            var persisted_pin = saved[0].record.snapshot_bootstrap;
+            if (persisted_pin) |*locator| locator.format = locator.effectiveFormat();
+            try std.testing.expectEqualDeep(pin, persisted_pin);
         }
 
         fn managed(_: *anyopaque, group: u64) !bool {
@@ -3332,25 +3367,38 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
                 defer alloc.free(confirmed);
                 try identity.requireEnrolled(alloc, confirmed);
             }
-            var voters = [_]u64{ 1, 2 };
+            const intents = try self.metadata.listPlacementIntents(alloc, metadata_group);
+            defer self.metadata.freePlacementIntents(alloc, intents);
+            const source_voters = try peer.catalogVoters(intents, t, source_identity);
+            const destination_voters = try peer.catalogVoters(intents, t, target_identity);
+            var voters = [_]u64{ 1, 2, 3 };
+            const current_voters: []u64 = if (mode == .expanded_configuration) voters[0..] else voters[0..2];
             var status: raft_engine.core.Status = .{
                 .id = if (role == .source) 1 else 2,
                 .group_id = 31,
                 .soft = if (fresh) .{} else .{ .leader_id = 1, .role = if (role == .source) .leader else .follower },
                 .hard = if (fresh) .{} else .{ .current_term = 3, .commit_index = 2 },
-                .conf_state = if (fresh) .{} else .{ .voters = &voters },
+                .conf_state = if (fresh) .{} else .{ .voters = current_voters },
             };
             if (role == .source and mode == .new_leader_term) status.hard.current_term += 1;
             if (fresh and mode == .dirty_receiver) status.last_index = 1;
             return .{
                 .source = source_identity,
                 .recipient = target_identity,
-                .membership = try peer.localMembership(t, role, .{ &voters, if (mode == .changed_assignment) &.{ 3, 1 } else &.{ 2, 1 } }, status, if (fresh) 0 else if (mode == .old_donor and role == .source) 78 else 79, fresh),
+                .membership = try peer.localMembership(t, role, .{ source_voters, destination_voters }, status, if (fresh) 0 else if (mode == .old_donor and role == .source) 78 else 79, fresh),
                 .root = if (role == .source) self.roots[0] else recipient,
                 .keyring = .{ .scope = @splat(19), .keyring_path = try alloc.dupe(u8, if (mode == .wrong_key and role == .recipient) self.wrong_keys else self.keys) },
                 .io = std.testing.io,
             };
         }
+        fn checkpointGeneration(self: *@This()) !snapshot_transfer.Generation {
+            const allocator = std.testing.allocator;
+            var pinned = try consensus.PublishedCheckpoint.pin(allocator, std.testing.io, self.published_dir, .{ .owner = "donor-wal", .keyring_path = self.keys }, self.published_metadata, self.published_receipt);
+            defer pinned.deinit(allocator);
+            var scratch: [16 * 1024]u8 = undefined;
+            return (try peer.describeCheckpoint(allocator, &pinned, 31, 1, @import("transport/http_snapshot.zig").default_max_snapshot_bytes, &scratch, .{})).id;
+        }
+
         fn openCheckpoint(raw: *anyopaque, alloc: std.mem.Allocator, t: peer.Transfer) !consensus.PublishedCheckpoint {
             const self: *@This() = @ptrCast(@alignCast(raw));
             if (t.group != 31 or t.from != 1 or t.to != 2 or !t.bootstrap_read) return error.InvalidSnapshot;
@@ -3387,8 +3435,11 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
     try metadata_owner.applyStandaloneCommand(metadata_group, .{ .initialize_metadata_incarnation = authority.voterIdentity(0).metadata_incarnation });
     for (0..2) |n| {
         const identity = authority.voterIdentity(n);
+        try metadata_owner.applyStandaloneCommand(metadata_group, .{ .register_node = .{ .node_id = identity.node_id, .role = "data", .lifecycle = @import("../metadata/table_manager.zig").node_lifecycle_active } });
         try metadata_owner.applyStandaloneCommand(metadata_group, .{ .register_store = .{ .store_id = identity.store_id, .node_id = identity.node_id, .role = "data", .live = true, .reporter_incarnation = 1, .replica_root_incarnation = identity.root_incarnation, .replica_root_public_key = identity.public_key } });
     }
+    try authority.place(0, &.{ 1, 2 }, null);
+    try authority.place(1, &.{ 2, 1 }, null);
     try authority.enroll(0);
     const configured: peer.Authority = .{ .ptr = &authority, .requires_protection = TestAuthority.managed, .resolve = TestAuthority.resolve };
     const local = @import("antfly_local_sources");
@@ -3428,10 +3479,7 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
             try std.testing.expectError(error.MetadataMutationOutcomeUnknown, sender.publishSnapshotAndWait(request));
             try std.testing.expectEqual(@as(u32, 0), authority.installs.load(.acquire));
             try authority.enroll(1);
-            metadata_owner.deinit();
-            metadata_open = false;
-            metadata_owner = try MetadataOwner.init(a, .{ .root_dir = metadata_root });
-            metadata_open = true;
+            try authority.reopenMetadata(metadata_root, &metadata_open);
             try std.testing.expectError(error.SnapshotTransferProtocolUpgradeRequired, sender.publishSnapshotAndWait(request));
             try std.testing.expectEqual(@as(u32, 0), authority.installs.load(.acquire));
             continue;
@@ -3476,6 +3524,12 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
         var legacy = request;
         legacy.locator.?.format = .legacy_envelope_v1;
         try std.testing.expectError(error.SnapshotTransferProtocolUpgradeRequired, sender.publishSnapshotAndWait(legacy));
+        var old_config = request;
+        old_config.snapshot.metadata.conf_state.voters = @constCast(&[_]u64{ 1, 3 });
+        try std.testing.expectError(error.ManagedSnapshotPeerRejected, sender.publishSnapshotAndWait(old_config));
+        var old_term = request;
+        old_term.term = 2;
+        try std.testing.expectError(error.ManagedSnapshotPeerRejected, sender.publishSnapshotAndWait(old_term));
         try sender.publishSnapshotAndWait(request);
         try std.testing.expectEqual(@as(u32, 1), authority.installs.load(.acquire));
     }
@@ -3507,9 +3561,7 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
     authority.published_dir = try std.fs.path.join(arena.allocator(), &.{ dir1, "consensus" });
     authority.published_metadata = meta;
     authority.published_receipt = try consensus.writeBytes(a, io, authority.published_dir, meta.index, meta.term, ciphertext, .{ .owner = "donor-wal", .keyring_path = keys });
-    const bootstrap_manifest = try snapshot_transfer.encode(a, .{ .group_id = 31, .from = 0, .to = 1, .request_term = 0, .metadata = meta, .data_len = ciphertext.len, .digest = snapshot_transfer.digest(ciphertext) });
-    defer a.free(bootstrap_manifest);
-    const id = peer.artifactId(try snapshot_transfer.generationFromEncodedManifest(bootstrap_manifest));
+    const id = peer.artifactId(try authority.checkpointGeneration());
     const base = try donor.baseUri(a);
     defer a.free(base);
     const fetch_path = try transport.routes.Routes.snapshotFetchPathV2(a, &id);
@@ -3517,6 +3569,7 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
     const uri = try transport.routes.Routes.join(a, base, fetch_path);
     defer a.free(uri);
     const fetch: raft_engine.runtime.snapshot_transport_iface.SnapshotFetchRequest = .{ .group_id = 31, .from = 1, .term = 3, .locator = .{ .snapshot_id = &id, .uri = uri, .format = .chunked_manifest_v2 } };
+    const destination_pin: catalog.SnapshotBootstrapRecord = .{ .from_node_id = fetch.from, .term = fetch.term, .snapshot_id = &id, .uri = uri, .format = .chunked_manifest_v2 };
     const target: raft_engine.runtime.snapshot_transport_iface.SnapshotReceiver = .{ .ptr = &authority, .vtable = &.{ .receive_snapshot = TestAuthority.receive } };
     var anonymous = try recipient.request_executor.execute(a, .{ .method = .GET, .uri = uri, .headers = &.{ .{ .name = "x-antfly-raft-snapshot-protocol", .value = "2" }, .{ .name = "x-antfly-raft-snapshot-operation", .value = "manifest" } } });
     defer anonymous.deinit(a);
@@ -3526,12 +3579,37 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
     var legacy_fetch = fetch;
     legacy_fetch.locator.format = .legacy_envelope_v1;
     try std.testing.expectError(error.SnapshotTransferProtocolUpgradeRequired, downloader.fetchSnapshot(legacy_fetch, target));
-    inline for (.{ .dirty_receiver, .changed_assignment, .new_leader_term, .old_donor }) |mode| {
+    try std.testing.expectError(error.InvalidPrimaryKeyPolicyBinding, downloader.fetchSnapshot(fetch, target));
+    try authority.place(1, &.{ 2, 3 }, destination_pin);
+    try std.testing.expectError(error.ManagedSnapshotPeerRejected, downloader.fetchSnapshot(fetch, target));
+    try authority.place(1, &.{ 2, 1 }, destination_pin);
+    try authority.reopenMetadata(metadata_root, &metadata_open);
+    inline for (.{ .dirty_receiver, .new_leader_term, .old_donor }) |mode| {
         authority.mode.store(mode, .release);
         try std.testing.expectError(error.ManagedSnapshotPeerRejected, downloader.fetchSnapshot(fetch, target));
         try std.testing.expectEqual(@as(u32, 0), authority.opens.load(.acquire));
     }
     authority.mode.store(.normal, .release);
+    // Even a real, correctly pinned image can have an obsolete voter set.
+    // The donor must refuse it before issuing a serve grant.
+    var stale_meta = meta;
+    stale_meta.conf_state = .{ .voters = @constCast(&[_]u64{ 1, 3 }) };
+    authority.published_metadata = stale_meta;
+    const stale_id = peer.artifactId(try authority.checkpointGeneration());
+    const stale_fetch_path = try transport.routes.Routes.snapshotFetchPathV2(a, &stale_id);
+    defer a.free(stale_fetch_path);
+    const stale_uri = try transport.routes.Routes.join(a, base, stale_fetch_path);
+    defer a.free(stale_uri);
+    var stale_fetch = fetch;
+    stale_fetch.locator = .{ .snapshot_id = &stale_id, .uri = stale_uri, .format = .chunked_manifest_v2 };
+    var stale_pin = destination_pin;
+    stale_pin.snapshot_id = &stale_id;
+    stale_pin.uri = stale_uri;
+    try authority.place(1, &.{ 1, 2 }, stale_pin);
+    try std.testing.expectError(error.ManagedSnapshotPeerRejected, downloader.fetchSnapshot(stale_fetch, target));
+    try std.testing.expectEqual(@as(u32, 1), authority.opens.load(.acquire));
+    authority.published_metadata = meta;
+    try authority.place(1, &.{ 1, 2 }, destination_pin);
     var wrong_term = fetch;
     wrong_term.term = 4;
     try std.testing.expectError(error.ManagedSnapshotPeerRejected, downloader.fetchSnapshot(wrong_term, target));
@@ -3540,7 +3618,7 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
     authority.mode.store(.revoke_commit, .release);
     authority.recipient_reads.store(0, .release);
     try std.testing.expectError(error.StoreRootEnrollmentChanged, downloader.fetchSnapshot(fetch, target));
-    try std.testing.expectEqual(@as(u32, 1), authority.opens.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), authority.opens.load(.acquire));
     var denied_manifest = try recipient.request_executor.execute(a, .{ .method = .GET, .uri = uri, .headers = &.{ .{ .name = "x-antfly-raft-snapshot-protocol", .value = "2" }, .{ .name = "x-antfly-raft-snapshot-operation", .value = "manifest" } } });
     defer denied_manifest.deinit(a);
     try std.testing.expectEqual(@as(u16, 403), denied_manifest.status);
@@ -3552,7 +3630,18 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
     try std.testing.expectEqual(@as(u32, 1), authority.installs.load(.acquire));
     try downloader.fetchSnapshot(fetch, target);
     try std.testing.expectEqual(@as(u32, 2), authority.installs.load(.acquire));
-    try std.testing.expectEqual(@as(u32, 1), authority.opens.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), authority.opens.load(.acquire));
+    try authority.place(0, &.{ 1, 2, 3 }, null);
+    try authority.place(1, &.{ 1, 2, 3 }, destination_pin);
+    authority.mode.store(.expanded_configuration, .release);
+    try std.testing.expectError(error.ManagedSnapshotPeerRejected, downloader.fetchSnapshot(fetch, target));
+    try std.testing.expectEqual(@as(u32, 2), authority.opens.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), authority.installs.load(.acquire));
+    try authority.place(1, &.{ 1, 2, 3 }, null);
+    try authority.reopenMetadata(metadata_root, &metadata_open);
+    try std.testing.expectError(error.InvalidPrimaryKeyPolicyBinding, downloader.fetchSnapshot(fetch, target));
+    try std.testing.expectEqual(@as(u32, 2), authority.opens.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), authority.installs.load(.acquire));
     var recovered = try apply.RaftApplyStore.init(a, authority.destination);
     defer recovered.deinit();
     const pulled = try recovered.groupState(arena.allocator(), 31);

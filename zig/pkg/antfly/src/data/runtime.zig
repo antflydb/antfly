@@ -13559,21 +13559,7 @@ pub const DataServer = struct {
             }
             if (!found) return error.StoreRootEnrollmentChanged;
             try peer.validate();
-            var assigned: ?[]const u64 = null;
-            for (catalog.placement_intents) |intent| {
-                const record = intent.record;
-                if (record.group_id != transfer.group or record.local_node_id != id) continue;
-                if (transfer.bootstrap_read and id == transfer.to) {
-                    const bootstrap = record.snapshot_bootstrap orelse return error.InvalidPrimaryKeyPolicyBinding;
-                    if (record.bootstrap_mode != .fetch_snapshot or bootstrap.from_node_id != transfer.from or bootstrap.term != transfer.bootstrap_term or bootstrap.effectiveFormat() != .chunked_manifest_v2 or
-                        !std.mem.eql(u8, bootstrap.snapshot_id, &ManagedPeer.artifactId(transfer.generation))) return error.InvalidPrimaryKeyPolicyBinding;
-                } else if (record.bootstrap_mode == .fetch_snapshot or record.snapshot_bootstrap != null) return error.InvalidPrimaryKeyPolicyBinding;
-                if (assigned != null or intent.store_id != peer.store_id or record.replica_id == 0 or record.backup_restore_bootstrap != null or
-                    intent.learner_node_ids.len != 0 or intent.relocation_generation != 0 or intent.serving_state == .retiring or intent.serving_state == .draining)
-                    return error.InvalidPrimaryKeyPolicyBinding;
-                assigned = intent.peer_node_ids;
-            }
-            voters.* = assigned orelse return error.InvalidPrimaryKeyPolicyBinding;
+            voters.* = try ManagedPeer.catalogVoters(catalog.placement_intents, transfer, peer.*);
             const enrollment_status = try self.status_source.systemCatalog(a, context, .{ .store_root_enrollment_status = peer.* });
             defer a.free(enrollment_status);
             try peer.requireEnrolled(a, enrollment_status);

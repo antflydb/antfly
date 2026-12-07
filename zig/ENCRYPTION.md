@@ -774,9 +774,17 @@ into the bounded artifact store with a 64 KiB buffer. The reader verifies the
 ciphertext digest and rechecks enrollment before installation. A two-listener
 macOS ARM64 test rejected a wrong key and a revocation before install, retried
 the retained artifact and cold-opened the recovered row under the follower key.
-The test supplied placement, Raft status and the donor WAL handle. A fresh recipient can
-authenticate the catalog-pinned donor term before it has a local protocol
-marker. This requires an empty encrypted consensus WAL, an empty projection,
+The donor derived the locator generation by streaming its authenticated
+checkpoint. The test wrote both voter assignments and the recipient's locator
+through the metadata owner's placement compare-and-set and reopened the owner
+before downloading. It supplied the live Raft status and donor WAL handle.
+Live uploads and bootstrap downloads compare the checkpoint's voter set with
+the signed grant. A checkpoint from an earlier membership cannot seed the
+recovering voter. Clearing the durable locator also revokes the retained
+artifact for that voter after a metadata restart.
+
+A fresh recipient can authenticate the pinned donor term before it has a
+local protocol marker. This requires an empty encrypted consensus WAL, an empty projection,
 matching voter assignments and a countersignature from the current enrolled
 leader with a durable v79 marker. The listener checks the table policy even
 before the managed WAL opens. Loopback qualification rejected an old donor,
@@ -792,8 +800,10 @@ data projection. Two voters committed a row while the third was offline.
 The returning voter caught up from the replicated log. Cold opens recovered
 the row and the durable commit and applied positions on all three voters.
 A scan of their consensus and projection files found no plaintext row marker.
-The test supplied replica placement and keyrings. Catalog provisioning of
-new voters, protocol activation and full-cluster recovery remain pending.
+The test supplied replica placement and keyrings. The recovery suite runs
+with `zig build antfly-managed-raft-recovery-test` from `zig/`. Automatic
+donor selection, adding a new voting ID, per-group apply-store provisioning,
+protocol activation and full-cluster recovery remain pending.
 [Peer negotiation](pkg/antfly/src/raft/transport/managed_snapshot_peer.zig)
 [Managed apply snapshots](pkg/antfly/src/data/storage/managed_apply_snapshot.zig)
 

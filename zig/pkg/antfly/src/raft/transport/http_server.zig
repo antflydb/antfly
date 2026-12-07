@@ -201,39 +201,23 @@ pub const HttpServer = struct {
             const encoded = try snapshot_transfer.encode(self.alloc, manifest);
             defer self.alloc.free(encoded);
             if (manifest.group_id != transfer.group or manifest.from != 0 or manifest.to != transfer.from or !std.mem.eql(u8, &transfer.generation, &try snapshot_transfer.generationFromEncodedManifest(encoded))) return error.ManagedSnapshotPeerRejected;
+            try authority.requireDonorCheckpoint(self.alloc, transfer, manifest.metadata);
             return;
         } else |err| if (err != error.FileNotFound) return err;
 
         const open = authority.open_checkpoint orelse return error.ManagedSnapshotPeerRejected;
         var source = try open(authority.ptr, self.alloc, transfer);
         defer source.deinit(self.alloc);
-        const size = source.receipt.payload_len;
-        if (size == 0 or size > self.cfg.max_managed_checkpoint_bytes) return error.SnapshotTooLarge;
+        try authority.requireDonorCheckpoint(self.alloc, transfer, source.metadata);
         const chunk_size = @min(store.maxChunkBytes(self.cfg.max_request_bytes), 64 * 1024);
         if (chunk_size < snapshot_transfer.min_chunk_bytes) return error.InvalidSnapshotChunkSize;
         const buf = try self.alloc.alloc(u8, chunk_size);
         defer self.alloc.free(buf);
 
-        // The durable receipt authenticates the native envelope, while v2 hashes
-        // its portable payload alone. Calculate both without buffering the image.
-        var digest = std.crypto.hash.sha2.Sha256.init(.{});
-        {
-            const reader = try source.reader(self.alloc, .{});
-            defer reader.deinit();
-            var pos: u64 = 0;
-            while (pos < size) {
-                const part = buf[0..@min(size - pos, buf.len)];
-                reader.interface.readSliceAll(part) catch |err| return reader.failure orelse err;
-                if (pos == 0 and !managed_peer.protected(part)) return error.ManagedSnapshotPeerRejected;
-                digest.update(part);
-                pos += part.len;
-            }
-            try reader.finish();
-        }
-        const manifest: snapshot_transfer.Manifest = .{ .group_id = transfer.group, .from = 0, .to = transfer.from, .request_term = 0, .metadata = source.metadata, .data_len = size, .digest = digest.finalResult() };
-        const encoded = try snapshot_transfer.encode(self.alloc, manifest);
-        defer self.alloc.free(encoded);
-        const generation = try snapshot_transfer.generationFromEncodedManifest(encoded);
+        const published = try managed_peer.describeCheckpoint(self.alloc, &source, transfer.group, transfer.from, self.cfg.max_managed_checkpoint_bytes, buf, .{});
+        const manifest = published.manifest;
+        const generation = published.id;
+        const size = manifest.data_len;
         if (!std.mem.eql(u8, &transfer.generation, &generation)) return error.ManagedSnapshotPeerRejected;
         try store.vtable.begin_chunked_snapshot.?(store.ptr, manifest, &id);
         errdefer store.vtable.abort_chunked_snapshot.?(store.ptr, &id, generation) catch {};
@@ -247,7 +231,7 @@ pub const HttpServer = struct {
             offset += part.len;
         }
         try reader.finish();
-        try authority.requireLocal(self.alloc, transfer, .source);
+        try authority.requireDonorCheckpoint(self.alloc, transfer, source.metadata);
         if (try store.vtable.commit_chunked_snapshot.?(store.ptr, self.alloc, &id, generation, false)) |unexpected| {
             var owned = unexpected;
             owned.deinit(self.alloc);
@@ -653,7 +637,7 @@ pub const HttpServer = struct {
         if (grant) |signature| {
             if (self.commitHandlerForManifest(manifest) == null) return error.ManagedSnapshotPeerRejected;
             const authority = self.cfg.managed_peer_authority orelse return error.ManagedSnapshotPeerRejected;
-            authority.admit(self.alloc, .{ .group = manifest.group_id, .from = manifest.from, .to = manifest.to, .generation = id }, signature) catch |err| switch (err) {
+            authority.verifyGrantAndCheckpoint(self.alloc, .{ .group = manifest.group_id, .from = manifest.from, .to = manifest.to, .generation = id }, signature, .recipient, .{ .metadata = manifest.metadata, .leader_term = manifest.request_term }) catch |err| switch (err) {
                 error.OutOfMemory, error.ReadUnavailable, error.MetadataUnavailable => return err,
                 else => return error.ManagedSnapshotPeerRejected,
             };

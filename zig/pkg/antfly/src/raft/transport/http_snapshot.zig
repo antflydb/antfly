@@ -1348,7 +1348,7 @@ pub const HttpSnapshotTransport = struct {
             defer self.alloc.free(base);
             const probe_uri = try routes.Routes.join(self.alloc, base, managed_peer.path);
             defer self.alloc.free(probe_uri);
-            const signature = try authority.negotiate(self.alloc, self.executor, probe_uri, .{ .group = req.group_id, .from = req.from, .to = req.to, .generation = generation }, try self.requestTimeoutUntil(deadline_ns), cancellation);
+            const signature = try authority.negotiate(self.alloc, self.executor, probe_uri, .{ .group = req.group_id, .from = req.from, .to = req.to, .generation = generation }, .{ .metadata = req.snapshot.metadata, .leader_term = req.term }, try self.requestTimeoutUntil(deadline_ns), cancellation);
             grant = std.fmt.bytesToHex(signature, .lower);
         }
         var begin_headers: [8]common.RequestHeader = undefined;
@@ -1750,6 +1750,7 @@ pub const HttpSnapshotTransport = struct {
                 return error.SnapshotTransferIdentityMismatch,
             .live_install => return error.SnapshotTransferIdentityMismatch,
         }
+        if (grant) |*g| try self.cfg.managed_peer_authority.?.verifyGrantAndCheckpoint(self.alloc, g.transfer, g.value[managed_peer.ReadGrant.proof_offset..], .recipient, .{ .metadata = manifest.metadata, .leader_term = req.term });
         if (manifest.data_len > self.cfg.max_snapshot_bytes) return error.SnapshotTooLarge;
         const data_len = std.math.cast(usize, manifest.data_len) orelse return error.SnapshotTooLarge;
         var admission_owned = try receiver.admitSnapshot(req, data_len);
@@ -1768,7 +1769,7 @@ pub const HttpSnapshotTransport = struct {
         var snapshot_owned = true;
         defer if (snapshot_owned) snapshot.deinit(self.alloc);
         if (managed_peer.protected(snapshot.data) != (grant != null)) return error.ManagedSnapshotPeerRejected;
-        if (grant) |*g| try self.cfg.managed_peer_authority.?.verifyGrant(self.alloc, g.transfer, g.value[managed_peer.ReadGrant.proof_offset..], .recipient);
+        if (grant) |*g| try self.cfg.managed_peer_authority.?.verifyGrantAndCheckpoint(self.alloc, g.transfer, g.value[managed_peer.ReadGrant.proof_offset..], .recipient, .{ .metadata = manifest.metadata, .leader_term = req.term });
         const metadata = manifest.metadata;
         manifest.metadata = .{};
         snapshot.metadata = metadata;

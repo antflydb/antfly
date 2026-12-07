@@ -24,6 +24,7 @@ const protocol = @import("../../common/data_raft_protocol.zig");
 const record = local.common_secret_record;
 const signing = local.storage_db_root_signing_identity;
 const A = std.mem.Allocator;
+const SnapshotMetadata = @import("raft_engine").core.types.SnapshotMetadata;
 pub const path = "/raft/v2/snapshot-managed-capability";
 pub const grant_header = "x-antfly-raft-managed-snapshot-grant";
 pub const read_grant_header = "x-antfly-raft-managed-snapshot-reader";
@@ -71,10 +72,43 @@ pub fn artifactGeneration(id: []const u8) !generation.Generation {
     return generation.decodeGeneration(id[artifact_prefix.len..]) catch error.ManagedSnapshotPeerRejected;
 }
 
+pub const PublishedManifest = struct {
+    /// Snapshot membership arrays borrow the open checkpoint's metadata.
+    manifest: generation.Manifest,
+    id: generation.Generation,
+};
+
+/// Derive the metadata locator generation from the authenticated WAL inode.
+/// The portable payload is already encrypted with the group transfer key.
+pub fn describeCheckpoint(a: A, checkpoint: *const @import("../storage/snapshot_payload_store.zig").PublishedCheckpoint, group: u64, donor: u64, max_bytes: u64, scratch: []u8, context: local.api_operation.RequestContext) !PublishedManifest {
+    if (!local.common_group_ids.isDataGroupId(group) or donor == 0) return error.ManagedSnapshotPeerRejected;
+    const size = checkpoint.receipt.payload_len;
+    if (size == 0 or size > max_bytes) return error.SnapshotTooLarge;
+    if (scratch.len < local.storage_encrypted_backup.magic.len) return error.InvalidSnapshotChunkSize;
+    try context.ensureActive();
+    const reader = try checkpoint.reader(a, context);
+    defer reader.deinit();
+    var payload_hash = std.crypto.hash.sha2.Sha256.init(.{});
+    var pos: u64 = 0;
+    while (pos < size) {
+        const part = scratch[0..@min(size - pos, scratch.len)];
+        reader.interface.readSliceAll(part) catch |err| return reader.failure orelse err;
+        if (pos == 0 and !protected(part)) return error.ManagedSnapshotPeerRejected;
+        payload_hash.update(part);
+        pos += part.len;
+    }
+    try reader.finish();
+    const manifest: generation.Manifest = .{ .group_id = group, .from = 0, .to = donor, .request_term = 0, .metadata = checkpoint.metadata, .data_len = size, .digest = payload_hash.finalResult() };
+    const encoded = try generation.encode(a, manifest);
+    defer a.free(encoded);
+    return .{ .manifest = manifest, .id = try generation.generationFromEncodedManifest(encoded) };
+}
+
 pub const limit = 4096;
 const Signature = [64]u8;
 
 pub const Role = enum { source, recipient };
+pub const CheckpointCut = struct { metadata: SnapshotMetadata, leader_term: u64 };
 
 pub const Transfer = struct {
     group: u64,
@@ -127,6 +161,14 @@ pub const Access = struct {
         std.crypto.secureZero(u8, &self.root.seed);
         self.keyring.deinit(a);
     }
+    fn requireCheckpoint(self: *const Access, cut: CheckpointCut) !void {
+        const metadata = cut.metadata;
+        const conf = metadata.conf_state;
+        if (metadata.index == 0 or metadata.term == 0 or metadata.term > cut.leader_term or
+            conf.auto_leave or conf.voters_outgoing.len != 0 or conf.learners.len != 0 or conf.learners_next.len != 0 or
+            !std.mem.eql(u8, &self.membership, &try membershipDigest(conf.voters, cut.leader_term))) return error.ManagedSnapshotPeerRejected;
+    }
+
     fn identity(self: *const Access, t: Transfer, role: Role) ![32]u8 {
         try t.validate();
         const signer = if (role == .source) self.source else self.recipient;
@@ -164,13 +206,14 @@ pub const Authority = struct {
     requires_protection: *const fn (*anyopaque, u64) anyerror!bool,
     resolve: *const fn (*anyopaque, A, Transfer, Role) anyerror!Access,
 
-    pub fn requireLocal(self: Authority, a: A, t: Transfer, role: Role) !void {
-        var access = try self.resolve(self.ptr, a, t, role);
+    pub const Answer = struct { body: []u8, read: ?Transfer = null };
+    pub fn requireDonorCheckpoint(self: Authority, a: A, t: Transfer, metadata: SnapshotMetadata) !void {
+        var access = try self.resolve(self.ptr, a, t, .source);
         defer access.deinit(a);
-        _ = try access.identity(t, role);
+        _ = try access.identity(t, .source);
+        try access.requireCheckpoint(.{ .metadata = metadata, .leader_term = t.bootstrap_term });
     }
 
-    pub const Answer = struct { body: []u8, read: ?Transfer = null };
     pub fn respond(self: Authority, a: A, bytes: []const u8) !Answer {
         if (bytes.len > limit) return error.RequestTooLarge;
         var offer = try std.json.parseFromSlice(Offer, a, bytes, .{ .ignore_unknown_fields = false, .max_value_len = limit });
@@ -196,22 +239,23 @@ pub const Authority = struct {
         return .{ .body = try a.dupe(u8, &accepted) };
     }
 
-    pub fn negotiate(self: Authority, a: A, executor: http.RequestExecutor, uri: []const u8, t: Transfer, timeout_ms: u32, cancellation: *const http.RequestCancellation) !Signature {
+    pub fn negotiate(self: Authority, a: A, executor: http.RequestExecutor, uri: []const u8, t: Transfer, cut: CheckpointCut, timeout_ms: u32, cancellation: *const http.RequestCancellation) !Signature {
         if (t.bootstrap_read) return error.ManagedSnapshotPeerRejected;
-        return (try self.negotiateProof(a, executor, uri, t, timeout_ms, cancellation)).signature;
+        return (try self.negotiateProof(a, executor, uri, t, cut, timeout_ms, cancellation)).signature;
     }
 
     const Proof = struct { signature: Signature, receipt: ?Signature };
     pub fn negotiateRead(self: Authority, a: A, executor: http.RequestExecutor, uri: []const u8, t: Transfer, timeout_ms: u32, cancellation: *const http.RequestCancellation) !ReadGrant {
         if (!t.bootstrap_read) return error.ManagedSnapshotPeerRejected;
-        const proof = try self.negotiateProof(a, executor, uri, t, timeout_ms, cancellation);
+        const proof = try self.negotiateProof(a, executor, uri, t, null, timeout_ms, cancellation);
         return ReadGrant.init(t, proof.signature, proof.receipt.?);
     }
-    fn negotiateProof(self: Authority, a: A, executor: http.RequestExecutor, uri: []const u8, t: Transfer, timeout_ms: u32, cancellation: *const http.RequestCancellation) !Proof {
+    fn negotiateProof(self: Authority, a: A, executor: http.RequestExecutor, uri: []const u8, t: Transfer, cut: ?CheckpointCut, timeout_ms: u32, cancellation: *const http.RequestCancellation) !Proof {
         try t.validate();
         var access = try self.resolve(self.ptr, a, t, t.initiator());
         defer access.deinit(a);
         const scope = try access.identity(t, t.initiator());
+        if (cut) |checkpoint| try access.requireCheckpoint(checkpoint);
         var challenge: [32]u8 = undefined;
         defer std.crypto.secureZero(u8, &challenge);
         try access.io.randomSecure(&challenge);
@@ -244,6 +288,10 @@ pub const Authority = struct {
 
     /// Verify on the reader again immediately before delivering the recovered cut.
     pub fn verifyGrant(self: Authority, a: A, t: Transfer, encoded: []const u8, local_role: Role) !void {
+        return self.verifyGrantAndCheckpoint(a, t, encoded, local_role, null);
+    }
+
+    pub fn verifyGrantAndCheckpoint(self: Authority, a: A, t: Transfer, encoded: []const u8, local_role: Role, cut: ?CheckpointCut) !void {
         const expected: usize = if (t.bootstrap_read) 256 else 128;
         if (encoded.len != expected) return error.ManagedSnapshotPeerRejected;
         var sig: Signature = undefined;
@@ -251,6 +299,7 @@ pub const Authority = struct {
         var access = try self.resolve(self.ptr, a, t, local_role);
         defer access.deinit(a);
         const scope = try access.identity(t, local_role);
+        if (cut) |checkpoint| try access.requireCheckpoint(checkpoint);
         try verify(if (t.bootstrap_read) access.recipient.public_key else access.source.public_key, "publish", scope, "", sig);
         if (t.bootstrap_read) {
             _ = std.fmt.hexToBytes(&sig, encoded[128..]) catch return error.ManagedSnapshotPeerRejected;
@@ -300,6 +349,30 @@ pub fn membershipDigest(voters: []const u64, leader_term: u64) ![32]u8 {
         previous = voter;
     }
     return h.finalResult();
+}
+
+/// Borrow the stable assignment for this enrolled root from a single metadata
+/// cut. For a bootstrap recipient, the desired record must pin this donor and
+/// this exact encrypted checkpoint before either root can sign a grant.
+pub fn catalogVoters(intents: []const @import("../reconciler.zig").PlacementIntent, t: Transfer, identity: enrollment.Identity) ![]const u64 {
+    var assigned: ?[]const u64 = null;
+    if (identity.node_id != t.from and identity.node_id != t.to) return error.InvalidPrimaryKeyPolicyBinding;
+    for (intents) |intent| {
+        const rec = intent.record;
+        if (rec.group_id != t.group or rec.local_node_id != identity.node_id) continue;
+        if (assigned != null or intent.store_id != identity.store_id or rec.replica_id == 0 or rec.initial_fk_root_generation != 0 or rec.backup_restore_bootstrap != null or
+            intent.learner_node_ids.len != 0 or intent.relocation_generation != 0 or intent.relocation_source_node_id != 0 or intent.relocation_source_store_id != 0 or
+            intent.relocation_applied_sequence != 0 or intent.relocation_target_sequence != 0 or intent.relocation_doc_count_watermark != 0 or intent.relocation_disk_bytes_watermark != 0 or
+            intent.serving_state == .retiring or intent.serving_state == .draining) return error.InvalidPrimaryKeyPolicyBinding;
+        if (t.bootstrap_read and identity.node_id == t.to) {
+            const locator = rec.snapshot_bootstrap orelse return error.InvalidPrimaryKeyPolicyBinding;
+            if (locator.from_node_id != t.from or locator.term != t.bootstrap_term or
+                !std.mem.eql(u8, locator.snapshot_id, &artifactId(t.generation))) return error.InvalidPrimaryKeyPolicyBinding;
+            try requireBootstrapStorage(rec, true);
+        } else if (rec.bootstrap_mode == .fetch_snapshot or rec.snapshot_bootstrap != null) return error.InvalidPrimaryKeyPolicyBinding;
+        assigned = intent.peer_node_ids;
+    }
+    return assigned orelse error.InvalidPrimaryKeyPolicyBinding;
 }
 
 /// A new voter has no replicated decoder floor. Its catalog-pinned bootstrap
