@@ -4,6 +4,28 @@
     "direct": "ANTFLY_INFERENCE_METAL_PREFILL_DIRECT_HIDDEN=1",
     "pair": "ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS=1"
   },
+  "stinkbug_layer0_prewarm": {
+    "package_sha256": "3578b25bef019b45c7eeaa2c1837c348c76c880c807c23dd5d161e77b8e4b0d0",
+    "prompt_tokens": 870,
+    "output_tokens": 32,
+    "scope": "One warm-file fresh process per arm. Both arms enabled shared prefill weights, paired layers, four-row paired Q4, four-value attention, and ordered resident RMS.",
+    "flags": ["TERMITE_METAL_ENABLE_A4B_LAYER0_DEVICE_MAPPED_MOE=1", "TERMITE_METAL_ENABLE_A4B_LAYER0_DEVICE_MAPPED_PREWARM=1"],
+    "prewarm_logical_bytes": 713687040,
+    "prewarm_page_touches": 43563,
+    "output_ids_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+    "runs": [
+      {"arm": "pair", "load_ms": 170, "prefill_ms": 1089, "decode_ms": 452, "total_ms": 1713, "matched_prefix": 32},
+      {"arm": "pair_with_prewarm", "load_ms": 180, "prefill_ms": 1086, "decode_ms": 461, "total_ms": 1729, "matched_prefix": 32}
+    ],
+    "cpu_sample": {
+      "scope": "Separate paired run with a one-token cap and a one-second CPU sampling window. Samples cover startup and part of prefill.",
+      "prefill_ms": 1090,
+      "first_token": 236798,
+      "main_thread_samples": 674,
+      "metal_frame_wait_samples": 541,
+      "observed_setup": "The sample captured router weight copies, a packed expert Metal residency request, and output-buffer allocation. The sample did not attribute the full first-frame GPU idle interval."
+    }
+  },
   "screens": {
     "resident-pilot": {
       "host": "Stinkbug",
