@@ -499,8 +499,20 @@ term and reference, digest of the encrypted payload and manifest, and the
 native checkpoint footer before installing. A macOS ARM64 test published a
 real NRSP4 checkpoint, retained it, reopened the encrypted file and verified
 it under an independent recipient configuration. The current receive interface
-holds the decoded payload in memory up to its 1 GiB limit. Live peer negotiation
-and metadata authorization for serving the snapshot remain gated.
+holds the decoded payload in memory up to its 1 GiB limit.
+
+The v2 live upload authenticates both enrolled store roots and challenges the
+recipient to decrypt a nonce with the group’s transfer key. The signed grant
+binds the encrypted manifest generation, the stable voter set and current
+leader term. The receiver rechecks the grant at upload start and commit.
+A macOS ARM64 loopback test used the real Raft HTTP listener with a test
+enrollment source and a test install callback. An older peer, an incorrect
+transfer key, a replaced root,
+revocation before commit and unsigned or forged requests all failed before
+installation. The matching receiver delivered the ciphertext to the callback once.
+Production resolves enrollment and placement through metadata. Full cluster
+qualification, protocol activation and managed bootstrap downloads are pending.
+[Peer negotiation](pkg/antfly/src/raft/transport/managed_snapshot_peer.zig)
 [Managed apply snapshots](pkg/antfly/src/data/storage/managed_apply_snapshot.zig)
 
 The catalog retains a nonsecret 128-bit `storage.primary_key_policy_id`
@@ -538,9 +550,9 @@ signed source grant through an in-process transport to a file-backed metadata
 ledger. After a lost reply, a fresh handle verified the committed grant.
 Both owners then acknowledged cancellation, and the worker retired the pinned
 ciphertext with the Raft group offline. The test passed with physical and
-separately compiled storage owners. Live peer negotiation, public managed-table
-creation and ordinary distributed admission remain gated. Production groups
-still advertise protocol 78.
+separately compiled storage owners. Public managed-table creation and ordinary
+distributed admission remain gated. Production groups advertise protocol 78.
+The enrolled live snapshot protocol requires an activated group at protocol 79.
 [Source outbox](pkg/antfly/src/metadata/schema_validation/source_outbox.zig)
 
 A dedicated local voter can run the Raft scheduler with a managed consensus WAL

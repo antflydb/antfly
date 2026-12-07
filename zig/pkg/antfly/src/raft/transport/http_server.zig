@@ -21,8 +21,10 @@ const common = @import("http_common.zig");
 const http_snapshot = @import("http_snapshot.zig");
 const routes = @import("routes.zig");
 const snapshot_transfer = @import("snapshot_transfer.zig");
+const managed_peer = @import("managed_snapshot_peer.zig");
 
 pub const HttpServerConfig = struct {
+    managed_peer_authority: ?managed_peer.Authority = null,
     max_request_bytes: usize = common_http.default_max_request_bytes,
 };
 
@@ -184,6 +186,16 @@ pub const HttpServer = struct {
     }
 
     pub fn handle(self: *HttpServer, req: common.HttpRequest) !common.HttpResponse {
+        if (req.method == .POST and std.mem.eql(u8, req.uri, managed_peer.path)) {
+            const authority = self.cfg.managed_peer_authority orelse return self.textResponse(404, "managed snapshot negotiation unavailable");
+            if (req.body.len > managed_peer.limit) return self.textResponse(413, "request too large");
+            const body = authority.respond(self.alloc, req.body) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return self.textResponse(403, "managed snapshot negotiation rejected"),
+            };
+            errdefer self.alloc.free(body);
+            return .{ .status = 200, .content_type = try self.alloc.dupe(u8, "application/octet-stream"), .body = body };
+        }
         if (routes.Routes.matchSnapshotUploadV2(req.uri) != null or
             routes.Routes.matchSnapshotFetchV2(req.uri) != null)
         {
@@ -241,7 +253,13 @@ pub const HttpServer = struct {
             });
             defer self.codec.freeDecoded(self.alloc, decoded);
             switch (decoded) {
-                .raft_peer_batch => |batch| try self.batch_handler.handlePeerBatch(batch),
+                .raft_peer_batch => |batch| {
+                    for (batch.groups) |group| for (group.messages) |msg| {
+                        if (msg.msg_type == .snapshot and (try self.managedGroup(group.group_id) or
+                            (if (msg.snapshot) |image| managed_peer.protected(image.data) else false))) return error.ManagedSnapshotPeerRejected;
+                    };
+                    try self.batch_handler.handlePeerBatch(batch);
+                },
                 else => return error.UnsupportedFrame,
             }
             return .{
@@ -263,6 +281,7 @@ pub const HttpServer = struct {
                     if (header_state == .complete) {
                         var live_upload = (try parseSnapshotUpload(self.alloc, req)) orelse unreachable;
                         errdefer live_upload.snapshot.deinit(self.alloc);
+                        if (try self.managedGroup(live_upload.group_id) or managed_peer.protected(live_upload.snapshot.data)) return error.ManagedSnapshotPeerRejected;
                         const upload = live_upload;
                         live_upload.snapshot = .{};
                         try handler.handleSnapshotUpload(upload);
@@ -342,6 +361,7 @@ pub const HttpServer = struct {
                     &generation,
                     &body_generation,
                 )) return error.SnapshotGenerationMismatch;
+                try self.requireManagedGrant(manifest, generation, req.header(managed_peer.grant_header));
                 try store.vtable.begin_chunked_snapshot.?(store.ptr, manifest, snapshot_id);
                 return try self.textResponse(201, "snapshot upload initialized");
             }
@@ -371,6 +391,8 @@ pub const HttpServer = struct {
                 // artifact must remain committed for a later bootstrap fetch;
                 // only a live delivery is materialized into the local host.
                 const handler = self.commitHandlerForManifest(manifest);
+                const managed_grant = req.header(managed_peer.grant_header);
+                try self.requireManagedGrant(manifest, generation, managed_grant);
                 const admission: SnapshotUploadAdmission = .{
                     .group_id = manifest.group_id,
                     .to = manifest.to,
@@ -390,6 +412,11 @@ pub const HttpServer = struct {
                 );
                 errdefer if (snapshot) |*owned| owned.deinit(self.alloc);
                 if (handler) |live_handler| {
+                    const materialized = snapshot orelse return error.SnapshotMaterializationMissing;
+                    if (managed_peer.protected(materialized.data) != (managed_grant != null)) {
+                        try store.vtable.release_chunked_snapshot.?(store.ptr, snapshot_id, generation);
+                        return error.ManagedSnapshotPeerRejected;
+                    }
                     const upload: SnapshotUpload = .{
                         .group_id = manifest.group_id,
                         .from = manifest.from,
@@ -436,6 +463,7 @@ pub const HttpServer = struct {
                     else => return err,
                 };
                 defer manifest.deinit(self.alloc);
+                if (try self.managedGroup(manifest.group_id)) return error.ManagedSnapshotPeerRejected;
                 const body = try snapshot_transfer.encode(self.alloc, manifest);
                 errdefer self.alloc.free(body);
                 const generation = try snapshot_transfer.generationFromEncodedManifest(body);
@@ -463,6 +491,14 @@ pub const HttpServer = struct {
                 const max_len = std.math.cast(usize, requested_len) orelse return error.InvalidSnapshotChunkLength;
                 if (max_len == 0 or max_len > snapshot_transfer.max_chunk_bytes)
                     return error.InvalidSnapshotChunkLength;
+                if (self.cfg.managed_peer_authority != null) {
+                    var manifest = store.vtable.get_snapshot_manifest.?(store.ptr, self.alloc, snapshot_id) catch |err| switch (err) {
+                        error.FileNotFound => return try self.textResponse(404, "snapshot artifact not found"),
+                        else => return err,
+                    };
+                    defer manifest.deinit(self.alloc);
+                    if (try self.managedGroup(manifest.group_id)) return error.ManagedSnapshotPeerRejected;
+                }
                 const body = store.vtable.get_snapshot_chunk.?(store.ptr, self.alloc, snapshot_id, generation, offset, max_len) catch |err| switch (err) {
                     error.FileNotFound => return try self.textResponse(404, "snapshot artifact not found"),
                     else => return err,
@@ -495,6 +531,23 @@ pub const HttpServer = struct {
             .content_type = content_type,
             .body = try self.alloc.dupe(u8, body),
         };
+    }
+
+    fn managedGroup(self: *HttpServer, group: u64) !bool {
+        const authority = self.cfg.managed_peer_authority orelse return false;
+        return authority.requires_protection(authority.ptr, group);
+    }
+
+    fn requireManagedGrant(self: *HttpServer, manifest: snapshot_transfer.Manifest, id: snapshot_transfer.Generation, grant: ?[]const u8) !void {
+        if (try self.managedGroup(manifest.group_id) != (grant != null)) return error.ManagedSnapshotPeerRejected;
+        if (grant) |signature| {
+            if (self.commitHandlerForManifest(manifest) == null) return error.ManagedSnapshotPeerRejected;
+            const authority = self.cfg.managed_peer_authority orelse return error.ManagedSnapshotPeerRejected;
+            authority.admit(self.alloc, .{ .group = manifest.group_id, .from = manifest.from, .to = manifest.to, .generation = id }, signature) catch |err| switch (err) {
+                error.OutOfMemory, error.ReadUnavailable, error.MetadataUnavailable => return err,
+                else => return error.ManagedSnapshotPeerRejected,
+            };
+        }
     }
 
     fn commitHandlerForManifest(
@@ -534,6 +587,8 @@ pub const HttpServer = struct {
             error.SnapshotAdmissionBackpressure => try self.textResponse(503, "snapshot admission temporarily unavailable"),
             error.SnapshotArtifactTooLarge => try self.textResponse(413, "snapshot artifact exceeds configured capacity"),
             error.SnapshotArtifactPressure => try self.textResponse(429, "snapshot artifact capacity temporarily unavailable; retry later"),
+            error.ManagedSnapshotPeerRejected => try self.textResponse(403, "managed snapshot authorization rejected"),
+            error.ReadUnavailable, error.MetadataUnavailable => try self.textResponse(503, "snapshot authority temporarily unavailable"),
             error.SnapshotGenerationMismatch => try self.textResponse(409, "snapshot artifact generation changed"),
             error.RequestTooLarge, error.SnapshotTooLarge => try self.textResponse(413, "snapshot request too large"),
             else => return err,

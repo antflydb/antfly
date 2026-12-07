@@ -3228,6 +3228,144 @@ test "http host starts listener and serves health route" {
     try std.testing.expectEqualStrings("ok", resp.body);
 }
 
+test "http host negotiates managed snapshots with enrolled peer roots before live upload" {
+    const peer = @import("transport/managed_snapshot_peer.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    const keys = try std.fs.path.join(a, &.{ path, "transfer.json" });
+    defer a.free(keys);
+    const other = try std.fs.path.join(a, &.{ path, "other.json" });
+    defer a.free(other);
+    try tmp.dir.writeFile(io, .{ .sub_path = "transfer.json", .data =
+        \\{"active":"key","keys":[{"id":"key","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "other.json", .data =
+        \\{"active":"key","keys":[{"id":"key","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+    const TestAuthority = struct {
+        roots: [2]signing.State,
+        keys: []const u8,
+        wrong_keys: []const u8,
+        mode: std.atomic.Value(enum(u8) { normal, wrong_key, replaced, revoke_commit }) = .init(.normal),
+        recipient_reads: std.atomic.Value(u32) = .init(0),
+        installs: std.atomic.Value(u32) = .init(0),
+
+        fn managed(_: *anyopaque, group: u64) !bool {
+            return group == 31;
+        }
+        fn resolve(raw: *anyopaque, alloc: std.mem.Allocator, t: peer.Transfer, role: peer.Role) !peer.Access {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (t.group != 31 or t.from != 1 or t.to != 2) return error.ManagedSnapshotPeerRejected;
+            const mode = self.mode.load(.acquire);
+            var recipient = self.roots[1];
+            if (role == .recipient) {
+                const reads = self.recipient_reads.fetchAdd(1, .acq_rel);
+                if (mode == .revoke_commit and reads >= 2) return error.StoreRootEnrollmentChanged;
+                if (mode == .replaced) recipient.root_incarnation += 1;
+            }
+            const inc = "0123456789abcdef0123456789abcdef".*;
+            return .{
+                .source = .{ .metadata_incarnation = inc, .node_id = 1, .store_id = 10, .root_incarnation = self.roots[0].root_incarnation, .public_key = self.roots[0].public_key },
+                .recipient = .{ .metadata_incarnation = inc, .node_id = 2, .store_id = 20, .root_incarnation = recipient.root_incarnation, .public_key = recipient.public_key },
+                .membership = try peer.membershipDigest(&.{ 2, 1 }, 3),
+                .root = if (role == .source) self.roots[0] else recipient,
+                .keyring = .{ .scope = @splat(19), .keyring_path = try alloc.dupe(u8, if (mode == .wrong_key and role == .recipient) self.wrong_keys else self.keys) },
+                .io = std.testing.io,
+            };
+        }
+        fn install(raw: *anyopaque, input: transport.http_server.SnapshotUpload) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            var owned = input.snapshot;
+            defer owned.deinit(std.testing.allocator);
+            if (!peer.protected(owned.data) or owned.metadata.index != 7 or input.group_id != 31) return error.InvalidSnapshotRetention;
+            _ = self.installs.fetchAdd(1, .release);
+        }
+    };
+    const dir1 = try std.fs.path.join(a, &.{ path, "source" });
+    defer a.free(dir1);
+    const dir2 = try std.fs.path.join(a, &.{ path, "recipient" });
+    defer a.free(dir2);
+    try tmp.dir.createDir(io, "source", .default_dir);
+    try tmp.dir.createDir(io, "recipient", .default_dir);
+    var authority = TestAuthority{ .roots = .{ try signing.loadOrCreate(a, io, dir1), try signing.loadOrCreate(a, io, dir2) }, .keys = keys, .wrong_keys = other };
+    defer for (&authority.roots) |*root| std.crypto.secureZero(u8, &root.seed);
+    const configured: peer.Authority = .{ .ptr = &authority, .requires_protection = TestAuthority.managed, .resolve = TestAuthority.resolve };
+    const local = @import("antfly_local_sources");
+    var keyring = local.common_secret_keyring.Keyring{ .alloc = a, .io = io, .path = keys };
+    const transfer = @import("../data/storage/managed_apply_snapshot.zig").Authority{ .scope = @splat(19), .provider = keyring.provider() };
+    var ciphertext: std.Io.Writer.Allocating = .init(a);
+    defer ciphertext.deinit();
+    var protected = try transfer.start(a, io, 31, 7, &ciphertext.writer);
+    defer protected.stream.deinit(a);
+    try protected.stream.interface.writeAll("managed transfer test");
+    try protected.stream.finish();
+    for ([_]bool{ false, true }) |upgraded| {
+        var host = try HttpHost.init(a, .{ .host = .{ .local_node_id = 2 }, .transport = .{ .driver = .{ .async_send_worker_count = 0 }, .snapshot = .{ .root_dir = path, .managed_peer_authority = configured, .async_send_worker_count = 1 } } }, .{});
+        defer host.deinit();
+        host.server.snapshot_upload_handler = .{ .ptr = &authority, .vtable = &.{ .handle_snapshot_upload = TestAuthority.install } };
+        if (upgraded) host.server.cfg.managed_peer_authority = configured;
+        try host.start();
+        const base = try host.baseUri(a);
+        defer a.free(base);
+        const uri = try transport.routes.Routes.join(a, base, "/raft/v2/snapshot/upload/managed-probe-test");
+        defer a.free(uri);
+        const request: raft_engine.runtime.snapshot_transport_iface.SnapshotSendRequest = .{ .group_id = 31, .from = 1, .to = 2, .term = 3, .snapshot = .{ .metadata = .{ .index = 7, .term = 2, .conf_state = .{ .voters = @constCast(&[_]u64{ 1, 2 }) } }, .data = ciphertext.written() }, .locator = .{ .snapshot_id = "managed-probe-test", .uri = uri, .format = .chunked_manifest_v2 } };
+        const sender = host.transport_stack.snapshot_transport;
+        if (!upgraded) {
+            try std.testing.expectError(error.SnapshotTransferProtocolUpgradeRequired, sender.publishSnapshotAndWait(request));
+            try std.testing.expectEqual(@as(u32, 0), authority.installs.load(.acquire));
+            continue;
+        }
+        const manifest = try snapshot_transfer.encode(a, .{ .group_id = request.group_id, .from = request.from, .to = request.to, .request_term = request.term, .metadata = request.snapshot.metadata, .data_len = request.snapshot.data.len, .digest = snapshot_transfer.digest(request.snapshot.data) });
+        defer a.free(manifest);
+        const generation = snapshot_transfer.encodeGeneration(try snapshot_transfer.generationFromEncodedManifest(manifest));
+        const forged: [128]u8 = @splat('0');
+        const headers = [_]transport.RequestHeader{
+            .{ .name = "x-antfly-raft-group-id", .value = "31" },
+            .{ .name = "x-antfly-raft-from-node-id", .value = "1" },
+            .{ .name = "x-antfly-raft-to-node-id", .value = "2" },
+            .{ .name = "x-antfly-raft-term", .value = "3" },
+            .{ .name = "x-antfly-raft-snapshot-protocol", .value = "2" },
+            .{ .name = "x-antfly-raft-snapshot-operation", .value = "begin" },
+            .{ .name = "x-antfly-raft-snapshot-generation", .value = &generation },
+            .{ .name = peer.grant_header, .value = &forged },
+        };
+        for ([_]usize{ 7, 8 }) |count| {
+            var denied = try host.request_executor.execute(a, .{ .method = .POST, .uri = uri, .headers = headers[0..count], .body = manifest });
+            defer denied.deinit(a);
+            try std.testing.expectEqual(@as(u16, 403), denied.status);
+        }
+        const legacy_uri = try transport.routes.Routes.join(a, base, "/raft/v1/snapshot/upload/managed-probe-test");
+        defer a.free(legacy_uri);
+        const legacy_body = try transport.HttpSnapshotTransport.encodeSnapshotEnvelope(a, request.snapshot);
+        defer a.free(legacy_body);
+        var denied_legacy = try host.request_executor.execute(a, .{ .method = .POST, .uri = legacy_uri, .headers = headers[0..4], .body = legacy_body });
+        defer denied_legacy.deinit(a);
+        try std.testing.expectEqual(@as(u16, 403), denied_legacy.status);
+        try std.testing.expectEqual(@as(u32, 0), authority.installs.load(.acquire));
+        inline for (.{ .wrong_key, .replaced, .revoke_commit }) |mode| {
+            authority.mode.store(mode, .release);
+            authority.recipient_reads.store(0, .release);
+            try std.testing.expectError(error.ManagedSnapshotPeerRejected, sender.publishSnapshotAndWait(request));
+            try std.testing.expectEqual(@as(u32, 0), authority.installs.load(.acquire));
+        }
+        authority.mode.store(.normal, .release);
+        var clear = request;
+        clear.snapshot.data = @constCast("clear managed group image");
+        try std.testing.expectError(error.ManagedSnapshotPeerRejected, sender.publishSnapshotAndWait(clear));
+        var legacy = request;
+        legacy.locator.?.format = .legacy_envelope_v1;
+        try std.testing.expectError(error.SnapshotTransferProtocolUpgradeRequired, sender.publishSnapshotAndWait(legacy));
+        try sender.publishSnapshotAndWait(request);
+        try std.testing.expectEqual(@as(u32, 1), authority.installs.load(.acquire));
+    }
+}
+
 test "http host reserves service workers through its runtime and rolls back overcommit" {
     for (0..5) |capacity| {
         var runtime = try backend_runtime_mod.BackendRuntimeHandle.init(std.testing.allocator, .{ .lane_limits = .{ .worker_capacity = @intCast(capacity) } });

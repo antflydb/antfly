@@ -62,11 +62,8 @@ pub const ManagedBinding = struct {
     /// The bounded response comes from the administrative, linearizable
     /// store_root_enrollment_status operation, independently of this disk.
     pub fn requireEnrolled(self: ManagedBinding, a: std.mem.Allocator, actual: Enrollment, bytes: []const u8) !void {
-        if (!std.meta.eql(actual, self.enrollment) or bytes.len == 0 or bytes.len > 4096) return error.StoreRootEnrollmentChanged;
-        const confirmed = std.json.parseFromSlice(Enrollment, a, bytes, .{ .ignore_unknown_fields = false, .max_value_len = 4096 }) catch |err|
-            return if (err == error.OutOfMemory) err else error.StoreRootEnrollmentChanged;
-        defer confirmed.deinit();
-        if (!std.meta.eql(confirmed.value, actual)) return error.StoreRootEnrollmentChanged;
+        if (!std.meta.eql(actual, self.enrollment)) return error.StoreRootEnrollmentChanged;
+        try actual.requireEnrolled(a, bytes);
     }
 
     pub fn physicalNamespace(self: ManagedBinding) policy.Namespace {

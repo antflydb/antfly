@@ -33,6 +33,16 @@ pub const Identity = struct {
         _ = Ed25519.PublicKey.fromBytes(self.public_key) catch return error.InvalidStoreRootEnrollment;
     }
 
+    /// Compare a linearizable administrative enrollment response to the exact
+    /// identity selected independently by the caller's current catalog.
+    pub fn requireEnrolled(self: Identity, a: std.mem.Allocator, bytes: []const u8) !void {
+        if (bytes.len == 0 or bytes.len > 4096) return error.StoreRootEnrollmentChanged;
+        const confirmed = std.json.parseFromSlice(Identity, a, bytes, .{ .ignore_unknown_fields = false, .max_value_len = 4096 }) catch |err|
+            return if (err == error.OutOfMemory) err else error.StoreRootEnrollmentChanged;
+        defer confirmed.deinit();
+        if (!std.meta.eql(confirmed.value, self)) return error.StoreRootEnrollmentChanged;
+    }
+
     pub fn digest(self: @This()) ![32]u8 {
         try self.validate();
         var hash = std.crypto.hash.Blake3.init(.{});

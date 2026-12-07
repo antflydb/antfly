@@ -24,8 +24,10 @@ const common = @import("http_common.zig");
 const http_server = @import("http_server.zig");
 const routes = @import("routes.zig");
 const snapshot_transfer = @import("snapshot_transfer.zig");
+const managed_peer = @import("managed_snapshot_peer.zig");
 
 pub const HttpSnapshotConfig = struct {
+    managed_peer_authority: ?managed_peer.Authority = null,
     /// Exclusive sender capacity borrowed from the enclosing runtime owner.
     sender_io: ?std.Io = null,
     root_dir: []const u8,
@@ -649,6 +651,9 @@ pub const HttpSnapshotTransport = struct {
     }
 
     pub fn fetch(self: *HttpSnapshotTransport, req: SnapshotFetch) ![]u8 {
+        if (self.cfg.managed_peer_authority) |authority| {
+            if (try authority.requires_protection(authority.ptr, req.group_id)) return error.SnapshotTransferProtocolUpgradeRequired;
+        }
         var resp = try self.executor.execute(self.alloc, .{
             .method = .GET,
             .uri = req.uri,
@@ -1098,10 +1103,17 @@ pub const HttpSnapshotTransport = struct {
         };
         const headers: []const common.RequestHeader = if (req.from == 0) &.{} else live_headers[0..];
 
-        const requested_format = if (req.locator) |locator|
+        const managed = managed_peer.protected(req.snapshot.data);
+        if (self.cfg.managed_peer_authority) |authority| {
+            if (try authority.requires_protection(authority.ptr, req.group_id) != managed) return error.ManagedSnapshotPeerRejected;
+        }
+        const locator_format = if (req.locator) |locator|
             effectiveLocatorFormat(locator, routes.Routes.snapshot_upload_v2)
         else
             .unknown;
+        if (managed and (self.cfg.managed_peer_authority == null or locator_format == .legacy_envelope_v1 or req.from == 0 or req.to == 0 or req.term == 0))
+            return error.SnapshotTransferProtocolUpgradeRequired;
+        const requested_format = if (managed) .chunked_manifest_v2 else locator_format;
         const legacy_len = try snapshotEnvelopeEncodedLen(req.snapshot);
         const legacy_fits = legacy_len <= self.cfg.legacy_fallback_max_request_bytes;
         const prefer_v2 = req.snapshot.data.len > self.cfg.legacy_max_snapshot_bytes or !legacy_fits;
@@ -1128,10 +1140,10 @@ pub const HttpSnapshotTransport = struct {
                 if (requested_format == .chunked_manifest_v2) {
                     const value = capabilities orelse
                         return error.SnapshotTransferProtocolUpgradeRequired;
-                    return try self.sendChunkedSnapshot(req, target.upload_uri, &live_headers, value.max_chunk_bytes, cancellation);
+                    return try self.sendChunkedSnapshot(req, snapshot_id, target.upload_uri, &live_headers, value.max_chunk_bytes, cancellation);
                 }
                 if (capabilities) |value|
-                    return try self.sendChunkedSnapshot(req, target.upload_uri, &live_headers, value.max_chunk_bytes, cancellation);
+                    return try self.sendChunkedSnapshot(req, snapshot_id, target.upload_uri, &live_headers, value.max_chunk_bytes, cancellation);
             }
             if (!legacy_fits or requested_format == .chunked_manifest_v2)
                 return error.SnapshotTransferProtocolUpgradeRequired;
@@ -1299,6 +1311,7 @@ pub const HttpSnapshotTransport = struct {
     fn sendChunkedSnapshot(
         self: *HttpSnapshotTransport,
         req: raft_engine.runtime.snapshot_transport_iface.SnapshotSendRequest,
+        snapshot_id: []const u8,
         uri: []const u8,
         identity_headers: []const common.RequestHeader,
         peer_max_chunk_bytes: usize,
@@ -1326,8 +1339,22 @@ pub const HttpSnapshotTransport = struct {
         const generation = try snapshot_transfer.generationFromEncodedManifest(encoded_manifest);
         const encoded_generation = snapshot_transfer.encodeGeneration(generation);
 
-        var begin_headers: [7]common.RequestHeader = undefined;
-        const begin_count = appendTransferHeaders(&begin_headers, identity_headers, &encoded_generation, "begin", null, null);
+        var grant: ?[128]u8 = null;
+        if (managed_peer.protected(req.snapshot.data)) {
+            const authority = self.cfg.managed_peer_authority orelse return error.SnapshotTransferProtocolUpgradeRequired;
+            const base = try baseUriFromLegacySnapshotUri(self.alloc, uri, routes.Routes.snapshot_upload_v2, snapshot_id) orelse return error.InvalidSnapshotTransferOperation;
+            defer self.alloc.free(base);
+            const probe_uri = try routes.Routes.join(self.alloc, base, managed_peer.path);
+            defer self.alloc.free(probe_uri);
+            const signature = try authority.negotiate(self.alloc, self.executor, probe_uri, .{ .group = req.group_id, .from = req.from, .to = req.to, .generation = generation }, try self.requestTimeoutUntil(deadline_ns), cancellation);
+            grant = std.fmt.bytesToHex(signature, .lower);
+        }
+        var begin_headers: [8]common.RequestHeader = undefined;
+        var begin_count = appendTransferHeaders(&begin_headers, identity_headers, &encoded_generation, "begin", null, null);
+        if (grant) |*value| {
+            begin_headers[begin_count] = .{ .name = managed_peer.grant_header, .value = value };
+            begin_count += 1;
+        }
         try self.executeExpectedSuccess(.{
             .method = .POST,
             .uri = uri,
@@ -1365,8 +1392,12 @@ pub const HttpSnapshotTransport = struct {
             cancellation,
         );
 
-        var commit_headers: [7]common.RequestHeader = undefined;
-        const commit_count = appendTransferHeaders(&commit_headers, identity_headers, &encoded_generation, "commit", null, null);
+        var commit_headers: [8]common.RequestHeader = undefined;
+        var commit_count = appendTransferHeaders(&commit_headers, identity_headers, &encoded_generation, "commit", null, null);
+        if (grant) |*value| {
+            commit_headers[commit_count] = .{ .name = managed_peer.grant_header, .value = value };
+            commit_count += 1;
+        }
         try self.executeExpectedSuccess(.{
             .method = .POST,
             .uri = uri,
@@ -1492,6 +1523,7 @@ pub const HttpSnapshotTransport = struct {
     fn mapSnapshotUploadStatus(status: u16) !void {
         return switch (status) {
             200...299 => {},
+            403 => error.ManagedSnapshotPeerRejected,
             409 => error.SnapshotArtifactGenerationConflict,
             413 => error.SnapshotArtifactTooLarge,
             429 => error.SnapshotArtifactPressure,
@@ -1505,6 +1537,9 @@ pub const HttpSnapshotTransport = struct {
         receiver: raft_engine.runtime.snapshot_transport_iface.SnapshotReceiver,
     ) !void {
         const self: *HttpSnapshotTransport = @ptrCast(@alignCast(ptr));
+        if (self.cfg.managed_peer_authority) |authority| {
+            if (try authority.requires_protection(authority.ptr, req.group_id)) return error.SnapshotTransferProtocolUpgradeRequired;
+        }
         if (self.cfg.chunk_size < snapshot_transfer.min_chunk_bytes or
             self.cfg.chunk_size > snapshot_transfer.max_chunk_bytes)
             return error.InvalidSnapshotChunkSize;

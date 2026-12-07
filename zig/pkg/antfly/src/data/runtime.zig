@@ -12004,6 +12004,11 @@ pub const DataServer = struct {
         self.write_source.startDroppedTableRecovery();
         try self.http_server.?.resumeRestoreJobsOnce();
         if (self.data_raft) |raft| {
+            if (self.snapshot_key_registry.directory != null and self.primary_key_registry.directory != null and self.store_registration != null) {
+                const authority: ManagedPeer.Authority = .{ .ptr = self, .requires_protection = managedSnapshotGroup, .resolve = resolveManagedPeer };
+                raft.host.http_host.server.cfg.managed_peer_authority = authority;
+                raft.host.http_host.transport_stack.snapshot_transport.cfg.managed_peer_authority = authority;
+            }
             try raft.start();
             self.data_raft_base_uri = try raft.baseUri(self.alloc);
         }
@@ -13467,6 +13472,107 @@ pub const DataServer = struct {
             a.free(self.end);
         }
     };
+
+    const ManagedPeer = @import("../raft/transport/managed_snapshot_peer.zig");
+
+    fn managedSnapshotGroup(ptr: *anyopaque, group: u64) !bool {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
+        defer self.data_raft_mutex.unlock();
+        const raft = self.data_raft orelse return false;
+        const provider = raft.host.owned_wal_replica_provider orelse return false;
+        const state = provider.stateForGroup(group) orelse return false;
+        return state.snapshot_keyring != null;
+    }
+
+    fn resolveManagedPeer(ptr: *anyopaque, a: std.mem.Allocator, transfer: ManagedPeer.Transfer, role: ManagedPeer.Role) !ManagedPeer.Access {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const node = if (role == .source) transfer.from else transfer.to;
+        const registration = self.store_registration orelse return error.StoreRegistrationRequired;
+        if (registration.node_id != node or !std.mem.eql(u8, registration.role, "data")) return error.ManagedSnapshotPeerRejected;
+        const runtime = self.backend_runtime orelse return error.BackendRuntimeUnavailable;
+        const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
+        const context: antfly.public_api.operation.RequestContext = .{ .setting_admin = true, .deadline_ns = platform_time.monotonicNs() +| std.time.ns_per_s, .cancellation = .fromAtomic(&self.background_jobs_shutdown) };
+        const raft = self.data_raft orelse return error.SnapshotTransferProtocolUpgradeRequired;
+        if (try self.durableDataRaftBatchProtocolVersion(transfer.group) < @import("../common/data_raft_protocol.zig").native_managed_snapshot_protocol_version)
+            return error.SnapshotTransferProtocolUpgradeRequired;
+        var catalog = try self.write_source.catalog.adminSnapshotWithBudget(.{ .deadline_ns = context.deadline_ns, .cancellation = context.cancellation });
+        defer self.write_source.catalog.freeAdminSnapshot(&catalog);
+        const incarnation = catalog.status.metadata_incarnation orelse return error.InvalidPrimaryKeyPolicyBinding;
+        if (catalog.peer_view or catalog.planning_view or catalog.status.metadata_epoch == 0 or catalog.reallocation_request != null) return error.InvalidPrimaryKeyPolicyBinding;
+        for (catalog.split_transitions) |split| if (split.source_group_id == transfer.group or split.destination_group_id == transfer.group) return error.InvalidPrimaryKeyPolicyBinding;
+        for (catalog.merge_transitions) |merge| if (merge.donor_group_id == transfer.group or merge.receiver_group_id == transfer.group) return error.InvalidPrimaryKeyPolicyBinding;
+        const policy = @import("antfly_local_sources").common_config.primary_key_policy;
+        var namespace: ?policy.Namespace = null;
+        for (catalog.ranges) |range| {
+            if (range.group_id != transfer.group) continue;
+            if (namespace != null or range.restore_backup_id.len != 0 or range.restore_location.len != 0 or range.restore_snapshot_path.len != 0 or range.restore_connection.len != 0 or range.restore_artifact_backup_id.len != 0) return error.InvalidPrimaryKeyPolicyBinding;
+            namespace = .{ .table_id = range.table_id, .shard_id = range.doc_identity_shard_id, .range_id = range.doc_identity_range_id };
+        }
+        const ns = namespace orelse return error.InvalidPrimaryKeyPolicyBinding;
+        var selected: ?policy.PolicyId = null;
+        for (catalog.tables) |table| {
+            if (table.table_id != ns.table_id) continue;
+            if (selected != null or table.storage.engine != .local or table.storage.dense_embeddings != .primary_lsm or table.storage_migration != null or table.sql_persistence != null or table.routing_storage_binding != null or table.restore_backup_id.len != 0 or table.restore_location.len != 0)
+                return error.InvalidPrimaryKeyPolicyBinding;
+            selected = table.storage.primary_key_policy_id orelse return error.InvalidPrimaryKeyPolicyBinding;
+        }
+        const policy_id = selected orelse return error.InvalidPrimaryKeyPolicyBinding;
+        var placements: [2][]const u64 = undefined;
+        var peers: [2]Retention.Enrollment = undefined;
+        for ([_]u64{ transfer.from, transfer.to }, &peers, &placements) |id, *peer, *voters| {
+            var found = false;
+            for (catalog.stores) |store| {
+                if (store.node_id != id) continue;
+                if (found or !store.live or store.drain_requested or !std.mem.eql(u8, store.role, "data")) return error.StoreRootEnrollmentChanged;
+                peer.* = .{ .metadata_incarnation = incarnation, .node_id = id, .store_id = store.store_id, .root_incarnation = store.replica_root_incarnation, .public_key = store.replica_root_public_key };
+                found = true;
+            }
+            if (!found) return error.StoreRootEnrollmentChanged;
+            try peer.validate();
+            var assigned: ?[]const u64 = null;
+            for (catalog.placement_intents) |intent| {
+                const record = intent.record;
+                if (record.group_id != transfer.group or record.local_node_id != id) continue;
+                if (assigned != null or intent.store_id != peer.store_id or record.replica_id == 0 or record.snapshot_bootstrap != null or record.backup_restore_bootstrap != null or
+                    record.bootstrap_mode == .fetch_snapshot or intent.learner_node_ids.len != 0 or intent.relocation_generation != 0 or intent.serving_state == .retiring or intent.serving_state == .draining)
+                    return error.InvalidPrimaryKeyPolicyBinding;
+                assigned = intent.peer_node_ids;
+            }
+            voters.* = assigned orelse return error.InvalidPrimaryKeyPolicyBinding;
+            const enrollment_status = try self.status_source.systemCatalog(a, context, .{ .store_root_enrollment_status = peer.* });
+            defer a.free(enrollment_status);
+            try peer.requireEnrolled(a, enrollment_status);
+        }
+        const own = if (role == .source) peers[0] else peers[1];
+        if (registration.store_id != own.store_id) return error.StoreRootEnrollmentChanged;
+        var root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+        defer std.crypto.secureZero(u8, &root.seed);
+        if (root.root_incarnation != own.root_incarnation or !std.mem.eql(u8, &root.public_key, &own.public_key)) return error.StoreRootEnrollmentChanged;
+        const bind: Retention.ManagedBinding = .{ .enrollment = own, .policy_id = policy_id.bytes, .metadata_group_id = catalog.status.metadata_group_id, .namespace = @import("antfly_local_sources").storage_db_online_source_contract.namespaceBytes(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id }) };
+        var keys = try bind.resolve(a, io, self.primary_key_registry, own, transfer.group);
+        defer keys.deinit(a);
+        const membership = stable: {
+            if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
+            defer self.data_raft_mutex.unlock();
+            const host = raft.host.http_host.host;
+            const state = host.raftStatus(transfer.group) orelse return error.UnknownGroup;
+            const conf = state.conf_state;
+            if (host.cfg.local_node_id != node or state.soft.leader_id != transfer.from or conf.voters_outgoing.len != 0 or conf.learners.len != 0 or conf.learners_next.len != 0 or
+                std.mem.indexOfScalar(u64, conf.voters, transfer.from) == null or std.mem.indexOfScalar(u64, conf.voters, transfer.to) == null)
+                return error.ManagedSnapshotPeerRejected;
+            const provider = raft.host.owned_wal_replica_provider orelse return error.ManagedSnapshotPeerRejected;
+            const local_state = provider.stateForGroup(transfer.group) orelse return error.UnknownGroup;
+            try Retention.ManagedBinding.requireLive(&keys, local_state.snapshot_keyring);
+            const digest = try ManagedPeer.membershipDigest(conf.voters, state.hard.current_term);
+            for (placements) |voters| {
+                if (!std.mem.eql(u8, &digest, &try ManagedPeer.membershipDigest(voters, state.hard.current_term))) return error.ManagedSnapshotPeerRejected;
+            }
+            break :stable digest;
+        };
+        const ring = try self.snapshot_key_registry.resolve(a, io, policy_id, .{ .metadata_incarnation = incarnation, .metadata_group_id = bind.metadata_group_id, .group_id = transfer.group, .namespace = ns });
+        return .{ .source = peers[0], .recipient = peers[1], .membership = membership, .keyring = ring, .root = root, .io = io };
+    }
 
     /// The node selects both directories. Rejoin the full catalog placement
     /// and enrolled root before interpreting the range inside an image.
