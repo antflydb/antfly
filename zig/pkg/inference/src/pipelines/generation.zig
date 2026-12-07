@@ -3611,6 +3611,17 @@ pub const NativeGenerationPipeline = struct {
             session_factory.traceCudaMemoryPhase(session, std.hash.Wyhash.hash(0, self.model_dir orelse ""), .decode, plan);
         defer if (prefill_last_logits) |logits| allocator.free(logits);
         defer if (prefill_last_hidden) |hidden| self.cb.free(hidden);
+        if (firstTokenTopKTraceCount() > 0) {
+            const logits = prefill_last_logits orelse return error.MissingLogitCapture;
+            try self.debugFirstTokenTopLogits("first_token_top_logits_raw", logits);
+            const suppress_token_ids = self.gpt_config.suppressTokenIds();
+            if (suppress_token_ids.len > 0) {
+                const masked_logits = try allocator.dupe(f32, logits);
+                defer allocator.free(masked_logits);
+                applySuppressTokenMask(masked_logits, suppress_token_ids);
+                try self.debugFirstTokenTopLogits("first_token_top_logits_post_suppress", masked_logits);
+            }
+        }
         if (self.prefill_logits_out) |dest| {
             const row = prefill_last_logits orelse return error.MissingLogitCapture;
             if (dest.len != self.gpt_config.vocab_size or dest.len != row.len) return error.InvalidLogitCapture;
@@ -5130,14 +5141,6 @@ pub const NativeGenerationPipeline = struct {
                     "prefill_first_token source=logits len={d} grammar={}",
                     .{ cached_logits.len, has_grammar },
                 );
-                try self.debugFirstTokenTopLogits("first_token_top_logits_raw", cached_logits);
-                const suppress_token_ids = self.gpt_config.suppressTokenIds();
-                if (suppress_token_ids.len > 0 and firstTokenTopKTraceCount() > 0) {
-                    const masked_logits = try self.allocator.dupe(f32, cached_logits);
-                    defer self.allocator.free(masked_logits);
-                    applySuppressTokenMask(masked_logits, suppress_token_ids);
-                    try self.debugFirstTokenTopLogits("first_token_top_logits_post_suppress", masked_logits);
-                }
                 break :blk try self.sampleNextToken(
                     cached_logits,
                     config,
