@@ -171,3 +171,232 @@ test "Raft handoff requires every distinct source on the same ordered destinatio
     receipts[1] = receipts[0];
     try std.testing.expectError(error.ConflictingHandoff, plan.verifySeals(&receipts, root));
 }
+
+/// A return plan binds the complete transferred state to a fresh Raft
+/// history. prefix_hash commits the entries preceding the terminal decision,
+/// avoiding a circular hash dependency between the plan and the seal.
+pub const ReturnPlan = struct {
+    migration: u128,
+    source_group: u64,
+    source_epoch: u64,
+    source_application: u64,
+    source_incarnation: [32]u8,
+    cut: u64,
+    prefix_hash: [32]u8,
+    target_group: u64,
+    target_incarnation: [32]u8,
+    source_voters: []const u64,
+    target_voters: []const u64,
+    snapshot_sha256: [32]u8,
+    receipts_sha256: [32]u8,
+
+    pub fn digest(self: ReturnPlan) ![32]u8 {
+        if (self.migration == 0 or self.source_group == 0 or self.source_epoch == 0 or
+            self.source_epoch == std.math.maxInt(u64) or self.source_application == 0 or
+            self.cut == 0 or self.cut == std.math.maxInt(u64) or self.target_group == 0 or
+            !validIncarnation(self.source_incarnation) or !validIncarnation(self.target_incarnation) or
+            std.mem.eql(u8, &self.source_incarnation, &self.target_incarnation))
+            return error.InvalidHandoffPlan;
+        try validateReturnRoster(self.source_voters, false);
+        try validateReturnRoster(self.target_voters, true);
+
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("Antfly QuePaxa to Raft cold handoff v1");
+        hashInt(&hash, self.migration);
+        for ([_]u64{ self.source_group, self.source_epoch, self.source_application, self.cut, self.target_group }) |field| {
+            hashInt(&hash, field);
+        }
+        hash.update(&self.source_incarnation);
+        hash.update(&self.target_incarnation);
+        hash.update(&self.prefix_hash);
+        hash.update(&self.snapshot_sha256);
+        hash.update(&self.receipts_sha256);
+        for ([_][]const u64{ self.source_voters, self.target_voters }) |members| {
+            hashInt(&hash, @as(u8, @intCast(members.len)));
+            for (members) |member| hashInt(&hash, member);
+        }
+        return hash.finalResult();
+    }
+
+    /// Called while the caller pins the authenticated application checkpoint
+    /// and exports its durable command outcomes. Signing requires the exact
+    /// local WAL seal and every original request in the exported log prefix.
+    pub fn attest(self: ReturnPlan, a: std.mem.Allocator, log: anytype, applied_index: u64, applied_hash: [32]u8, snapshot: []const u8, rows: []const ReplayReceipt, key: [32]u8) !Receipt {
+        const hash = try self.verifyImage(snapshot, rows);
+        const history = try log.handoffInfo(a);
+        const terminal = try log.raftReturn(a);
+        const incarnation = history.incarnation orelse return error.ConflictingHandoff;
+        if (history.group != self.source_group or history.epoch != self.source_epoch or
+            history.application != self.source_application or history.anchor.index != self.cut or
+            applied_index != self.cut or terminal.cut != self.cut or
+            !std.mem.eql(u8, &history.anchor.hash, &applied_hash) or
+            !std.mem.eql(u8, &incarnation, &self.source_incarnation) or
+            !std.mem.eql(u8, &terminal.plan_digest, &hash) or
+            !std.mem.eql(u64, &log.config.members, self.source_voters) or
+            !std.mem.eql(u8, &try log.prefixHash(self.cut - 1), &self.prefix_hash))
+            return error.ConflictingHandoff;
+
+        var offset: u64 = if (log.config.snapshot_base) |base| base.index else 0;
+        var matched: usize = 0;
+        while (offset < self.cut - 1) {
+            const entry = (try log.next(a, offset)) orelse return error.IncompleteHandoff;
+            defer entry.content.deinit(a);
+            offset = entry.slot.index;
+            if (entry.disposition != .execute) continue;
+            if (matched == rows.len) return error.IncompleteHandoff;
+            const row = rows[matched];
+            if (row.index != entry.slot.index or row.request != entry.content.request or row.value != entry.value)
+                return error.ConflictingHandoff;
+            matched += 1;
+        }
+        if (matched != rows.len) return error.ConflictingHandoff;
+        return Receipt.sign(log.config.node, hash, key);
+    }
+
+    /// Verify against separately provisioned authorization. The receiver also
+    /// checks that it is opening a fresh root with this plan's target identity.
+    pub fn verify(self: ReturnPlan, authorization: Authorization, seals: []const Receipt, snapshot: []const u8, rows: []const ReplayReceipt) !void {
+        const hash = try self.verifyImage(snapshot, rows);
+        if (!std.mem.eql(u8, &hash, &authorization.plan_digest)) return error.ConflictingHandoff;
+        if (seals.len <= self.source_voters.len / 2 or seals.len > self.source_voters.len) return error.IncompleteHandoff;
+        var seen: [255]bool = @splat(false);
+        for (seals) |record| {
+            const i = std.mem.indexOfScalar(u64, self.source_voters, record.node) orelse return error.UnknownSourceVoter;
+            if (seen[i] or !std.mem.eql(u8, &hash, &record.plan)) return error.ConflictingHandoff;
+            const expected = Receipt.sign(record.node, hash, voterKey(authorization.verification_root, self.source_group, record.node));
+            if (!std.crypto.timing_safe.eql([32]u8, expected.authenticator, record.authenticator)) return error.InvalidHandoffReceipt;
+            seen[i] = true;
+        }
+    }
+
+    fn verifyImage(self: ReturnPlan, snapshot: []const u8, rows: []const ReplayReceipt) ![32]u8 {
+        const hash = try self.digest();
+        var image_hash: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(snapshot, &image_hash, .{});
+        if (!std.mem.eql(u8, &image_hash, &self.snapshot_sha256) or
+            !std.mem.eql(u8, &try replayReceiptHash(rows, self.cut), &self.receipts_sha256))
+            return error.ConflictingHandoff;
+        return hash;
+    }
+};
+
+/// An application-supplied encoding of the exact durable command result.
+/// In particular, a rejected command still consumes its original request ID.
+pub const ReplayReceipt = struct { index: u64, request: u128, value: u256, outcome: []const u8 };
+
+pub fn replayReceiptHash(rows: []const ReplayReceipt, cut: u64) ![32]u8 {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update("Antfly QuePaxa replay receipts v1");
+    hashInt(&hash, @as(u64, @intCast(rows.len)));
+    var prior: u64 = 0;
+    for (rows) |row| {
+        if (row.index <= prior or row.index >= cut) return error.InvalidHandoffPlan;
+        hashInt(&hash, row.index);
+        hashInt(&hash, row.request);
+        hashInt(&hash, row.value);
+        hashInt(&hash, @as(u64, @intCast(row.outcome.len)));
+        hash.update(row.outcome);
+        prior = row.index;
+    }
+    return hash.finalResult();
+}
+
+fn hashInt(hash: *std.crypto.hash.sha2.Sha256, value: anytype) void {
+    const T = @TypeOf(value);
+    var bytes: [@sizeOf(T)]u8 = undefined;
+    std.mem.writeInt(T, &bytes, value, .little);
+    hash.update(&bytes);
+}
+
+fn validateReturnRoster(members: []const u64, ordered: bool) !void {
+    if (members.len == 0 or members.len > 255) return error.InvalidHandoffPlan;
+    var previous: u64 = 0;
+    for (members, 0..) |member, i| {
+        if (member == 0 or (ordered and member <= previous) or
+            (!ordered and std.mem.indexOfScalar(u64, members[0..i], member) != null))
+            return error.InvalidHandoffPlan;
+        previous = member;
+    }
+}
+
+fn validIncarnation(incarnation: [32]u8) bool {
+    return !std.mem.allEqual(u8, &incarnation, '0') and
+        for (incarnation) |byte| {
+            if (!std.ascii.isDigit(byte) and !(byte >= 'a' and byte <= 'f')) break false;
+        } else true;
+}
+
+test "QuePaxa return authenticates the target, snapshot and complete original command receipts" {
+    const qp = @import("quepaxa");
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(3, qp.testing.MemoryWal);
+    const members = [3]u64{ 3, 1, 2 };
+    const source = "11111111111111111111111111111111".*;
+    const snapshot = "counter=1";
+    const value = Log.digest(5, "increment");
+    const rows = [_]ReplayReceipt{.{ .index = 1, .request = 5, .value = value, .outcome = "success" }};
+    var wals: [3]qp.testing.MemoryWal = @splat(.{ .allocator = a });
+    defer for (&wals) |*wal| wal.deinit();
+    var logs: [3]Log = undefined;
+    var initialized: usize = 0;
+    defer for (logs[0..initialized]) |*log| log.deinit();
+    for (&logs, &wals, members) |*log, *wal, id| {
+        log.* = try Log.create(a, wal, .{ .node = id, .group = 41, .epoch = 1, .application = 5, .incarnation = source, .members = members, .ordered_membership = true });
+        initialized += 1;
+        try log.retain(value, 5, "increment");
+        try log.learnFrom(3, try log.slot(1), value);
+        try log.learnFrom(3, try log.slot(2), value);
+    }
+    var plan: ReturnPlan = .{
+        .migration = 91,
+        .source_group = 41,
+        .source_epoch = 1,
+        .source_application = 5,
+        .source_incarnation = source,
+        .prefix_hash = try logs[0].prefixHash(2),
+        .cut = 3,
+        .target_group = 41,
+        .target_incarnation = "22222222222222222222222222222222".*,
+        .source_voters = &members,
+        .target_voters = &.{ 4, 5, 6 },
+        .snapshot_sha256 = undefined,
+        .receipts_sha256 = try replayReceiptHash(&rows, 3),
+    };
+    std.crypto.hash.sha2.Sha256.hash(snapshot, &plan.snapshot_sha256, .{});
+    const root: [32]u8 = @splat(81);
+    const auth: Authorization = .{ .plan_digest = try plan.digest(), .verification_root = root };
+    const terminal: Log.RaftReturn = .{ .cut = 3, .plan_digest = auth.plan_digest };
+    const bytes = try terminal.encode(2);
+    var seals: [2]Receipt = undefined;
+    for (logs[0..seals.len], &seals) |*log, *seal| {
+        try log.retain(Log.sealDigest(&bytes), 0, &bytes);
+        try log.learnFrom(3, try log.slot(3), Log.sealDigest(&bytes));
+        const key = voterKey(root, plan.source_group, log.config.node);
+        const hash = try log.prefixHash(3);
+        try std.testing.expectError(error.ConflictingHandoff, plan.attest(a, log, 2, hash, snapshot, &rows, key));
+        seal.* = try plan.attest(a, log, 3, hash, snapshot, &rows, key);
+    }
+    try plan.verify(auth, &seals, snapshot, &rows);
+    try std.testing.expectError(error.IncompleteHandoff, plan.verify(auth, seals[0..1], snapshot, &rows));
+    try std.testing.expectError(error.ConflictingHandoff, plan.verify(auth, &.{ seals[0], seals[0] }, snapshot, &rows));
+    var corrupted = seals;
+    corrupted[1].authenticator[0] ^= 1;
+    try std.testing.expectError(error.InvalidHandoffReceipt, plan.verify(auth, &corrupted, snapshot, &rows));
+    try std.testing.expectError(error.ConflictingHandoff, plan.verify(auth, &seals, "counter=0", &rows));
+    try std.testing.expectError(error.ConflictingHandoff, plan.verify(auth, &seals, snapshot, &.{}));
+    var altered = rows;
+    altered[0].outcome = "rejected";
+    try std.testing.expectError(error.ConflictingHandoff, plan.verify(auth, &seals, snapshot, &altered));
+    var redirected = plan;
+    redirected.target_incarnation = "33333333333333333333333333333333".*;
+    try std.testing.expectError(error.ConflictingHandoff, redirected.verify(auth, &seals, snapshot, &rows));
+
+    // Exercise a different terminal decision on the remaining fixture log.
+    // Even with that decision, the signer can prove the first receipt is missing.
+    plan.receipts_sha256 = try replayReceiptHash(&.{}, 3);
+    const missing: Log.RaftReturn = .{ .cut = 3, .plan_digest = try plan.digest() };
+    const missing_bytes = try missing.encode(2);
+    try logs[2].retain(Log.sealDigest(&missing_bytes), 0, &missing_bytes);
+    try logs[2].learnFrom(1, try logs[2].slot(3), Log.sealDigest(&missing_bytes));
+    try std.testing.expectError(error.IncompleteHandoff, plan.attest(a, &logs[2], 3, try logs[2].prefixHash(3), snapshot, &.{}, voterKey(root, plan.source_group, 2)));
+}
