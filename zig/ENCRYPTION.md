@@ -661,9 +661,10 @@ with local keys and an exact runtime owner provider prepares one bounded
 page per maintenance round. A separate root-signed bootstrap ticket carries
 the original committed cohort. The data node verifies the cohort's exact
 digest, range, member signatures, and local slot before giving the owner
-the ordered voter IDs. The file can be prepared before the runtime is
-ready. It records an installation receipt only when the owner supplies its
-generation and metadata confirms that generation in the store report.
+the ticket, signed request, and ordered voter IDs. The file can be
+prepared before the runtime is ready. It records an installation receipt
+only when the owner supplies its generation and metadata confirms that
+generation in the store report.
 The controlled cohort host seeds the authenticated voter set in its encrypted
 WAL before publishing the local directory. The optional managed Raft HTTP
 routes use enrolled store-root signatures to open a peer channel and
@@ -674,9 +675,11 @@ can send through the bounded Raft HTTP worker pool. It serializes each
 peer's channel, coalesces context-free heartbeats, and lets other peers
 make progress while one delivery is stalled. A node dispatcher can share an
 HTTP listener across managed groups. It drains requests when retiring a
-group and fences stale registrations during replacement. Reopen checks the
-durable voter set against the ticket. The default server still needs
-automatic startup, transport and operator configuration, grant-aware
+group and fences stale registrations during replacement. A managed mount
+owns the host, route and delivery workers as one lifecycle. It copies the
+peer addresses so it can outlive the catalog view used at startup. Reopen
+checks the durable voter set against the ticket. The default server still
+needs automatic startup, transport and operator configuration, grant-aware
 routing and atomic publication for public server creation. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
 
 Named enrollment inside a single Lite file and migration of ordinary tables into

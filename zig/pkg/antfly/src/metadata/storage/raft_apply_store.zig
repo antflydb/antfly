@@ -88988,8 +88988,12 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         ticket_reads: usize = 0,
         receipts: usize = 0,
 
-        fn generation(ptr: *anyopaque, _: managed_file.Plan, voters: []const u64) anyerror!?u64 {
+        fn generation(ptr: *anyopaque, boot: managed_file.BootstrapTicket, request_: managed_file.TicketRequest, voters: []const u64, context: @import("antfly_local_sources").api_operation.RequestContext) anyerror!?u64 {
             const fixture: *@This() = @ptrCast(@alignCast(ptr));
+            try context.ensureActive();
+            const exact = try boot.voterIds(std.testing.allocator, request_);
+            defer std.testing.allocator.free(exact);
+            try std.testing.expectEqualSlices(u64, voters, exact);
             try std.testing.expectEqualSlices(u64, &fixture.voters, voters);
             return fixture.ready;
         }
@@ -89370,23 +89374,17 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     var tap: Tap = .{ .allocator = a, .base = http_executor.executor(), .io = io };
     defer if (tap.batch) |body| a.free(body);
     var hosts: [3]?*DataRuntime.ControlledRaftHost = @splat(null);
-    var links: [3]?cohort_transport.Link = @splat(null);
+    var mounts: [3]?*DataRuntime.ManagedCohortMount = @splat(null);
     var listeners: [3]?Listener = @splat(null);
     var applications: [3]raft_http.HttpServer = undefined;
     var endpoints: [3]cohort_transport.Endpoint = undefined;
     var routers: [3]cohort_transport.Router = undefined;
-    var registrations: [3]?cohort_transport.Router.Registration = @splat(null);
     for (&routers, voter_ids) |*router, voter| router.* = .init(a, io, voter);
     defer {
         tap.release_slow.set(io);
-        for (&links) |*entry| if (entry.*) |*link| link.beginDeliveryShutdown();
+        for (mounts) |entry| if (entry) |mount| mount.deinit();
         for (&listeners) |*entry| if (entry.*) |*listener| listener.deinit();
-        for (&routers, registrations) |*router, registration| {
-            if (registration) |live| _ = router.unregister(live);
-            router.deinit();
-        }
-        for (hosts) |entry| if (entry) |host| host.deinit();
-        for (&links) |*entry| if (entry.*) |*link| link.deinit();
+        for (&routers) |*router| router.deinit();
     }
     for (&applications, &listeners, &endpoints, &routers, voter_ids) |*app, *bound, *endpoint, *router, member| {
         app.* = raft_http.HttpServer.init(a, .{ .managed_cohort_router = router }, raft_engine.runtime.BinaryCodec.codec(), .{ .ptr = &tap, .vtable = &.{ .handle_peer_batch = Tap.rejectOrdinary } }, null, null);
@@ -89400,7 +89398,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     var cfgs: [3]DataRuntime.DataServerConfig = undefined;
     var requests: [3]managed_file.TicketRequest = undefined;
     var tickets: [3]managed_file.BootstrapTicket = undefined;
-    for (&hosts, &links, &cfgs, &requests, &tickets, &peer_routes, second_replicas, 0..) |*owner, *link, *cfg, *boot_request, *boot_ticket, *routes, member, i| {
+    for (&hosts, &mounts, &cfgs, &requests, &tickets, &peer_routes, second_replicas, 0..) |*owner, *mount, *cfg, *boot_request, *boot_ticket, *routes, member, i| {
         const identity = member.identity;
         const directory = try std.fmt.allocPrint(scratch, "{s}/replica-{d}", .{ root_parent, i });
         if (i != 0) {
@@ -89434,11 +89432,14 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         }
         // The listener and transport addresses are stable before the Raft
         // runtime borrows them. Requests begin once all three hosts are installed.
-        link.* = try cohort_transport.Link.init(a, io, directory, boot_ticket.*, boot_request.*, routes, tap.executor(), .{ .ptr = &tap, .accept = pendingCohortReceiver }, 1024 * 1024);
-        owner.* = try cfg.openManagedCohortHost(a, io, boot_ticket.*, boot_request.*, link.*.?.transport());
-        link.*.?.receiver = owner.*.?.cohortReceiver();
-        registrations[i] = try routers[i].register(&link.*.?);
-        try link.*.?.startAsyncDelivery(.{ .async_send_worker_count = 2 });
+        // A catalog view only lends its route addresses during startup.
+        var startup_routes = routes.*;
+        const temporary_uri = try a.dupe(u8, routes[0].base_uri);
+        defer a.free(temporary_uri);
+        startup_routes[0].base_uri = temporary_uri;
+        mount.* = try DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &startup_routes, &routers[i], tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 });
+        @memset(temporary_uri, 0);
+        owner.* = mount.*.?.host;
         try std.testing.expectEqualSlices(u64, &voter_ids, owner.*.?.replica.wal.store.conf_state.voters);
     }
     const first_host = hosts[0].?;
@@ -89493,20 +89494,13 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         try std.testing.expectEqual(@as(u16, 403), rejected.status);
     }
     // Retire one range while the node's listener stays available.
-    links[2].?.beginDeliveryShutdown();
-    const retired_registration = registrations[2].?;
-    try std.testing.expect(routers[2].unregister(retired_registration));
-    registrations[2] = null;
-    hosts[2].?.deinit();
+    const retired_registration = mounts[2].?.registration;
+    mounts[2].?.deinit();
+    mounts[2] = null;
     hosts[2] = null;
-    links[2].?.deinit();
-    links[2] = null;
-    links[2] = try cohort_transport.Link.init(a, io, cfgs[2].replica_root_dir, tickets[2], requests[2], &peer_routes[2], tap.executor(), .{ .ptr = &tap, .accept = pendingCohortReceiver }, 1024 * 1024);
-    hosts[2] = try cfgs[2].openManagedCohortHost(a, io, tickets[2], requests[2], links[2].?.transport());
-    links[2].?.receiver = hosts[2].?.cohortReceiver();
-    registrations[2] = try routers[2].register(&links[2].?);
+    mounts[2] = try DataRuntime.ManagedCohortMount.open(a, io, cfgs[2], tickets[2], requests[2], &peer_routes[2], &routers[2], tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 });
+    hosts[2] = mounts[2].?.host;
     try std.testing.expect(!routers[2].unregister(retired_registration));
-    try links[2].?.startAsyncDelivery(.{ .async_send_worker_count = 2 });
     var stale_delivery = try tap.base.execute(a, .{ .method = .POST, .uri = tap.capture_uri, .body = captured, .content_type = "application/octet-stream" });
     defer stale_delivery.deinit(a);
     try std.testing.expectEqual(@as(u16, 409), stale_delivery.status);

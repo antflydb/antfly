@@ -173,12 +173,12 @@ pub const Link = struct {
         const voter_ids = try parsed.value.voterIds(a);
         errdefer a.free(voter_ids);
         const peers = try a.alloc(Peer, parsed.value.replicas.len);
-        errdefer a.free(peers);
         for (parsed.value.replicas, peers) |replica, *peer| peer.* = .{ .identity = replica.identity, .endpoint = null };
+        errdefer freePeers(a, peers);
         for (destinations) |destination| {
             const index = findPeer(voter_ids, destination.node_id) orelse return error.Forbidden;
             if (destination.node_id == own.node_id or peers[index].endpoint != null or destination.base_uri.len == 0) return error.InvalidArgument;
-            peers[index].endpoint = destination.base_uri;
+            peers[index].endpoint = try a.dupe(u8, destination.base_uri);
         }
         for (peers) |peer| if (peer.identity.node_id != own.node_id and peer.endpoint == null) return error.MissingPeerEndpoint;
         return .{
@@ -221,10 +221,15 @@ pub const Link = struct {
             driver.deinit();
             self.alloc.destroy(driver);
         }
-        self.alloc.free(self.peers);
+        freePeers(self.alloc, self.peers);
         self.alloc.free(self.voter_ids);
         std.crypto.secureZero(u8, &self.signer.seed);
         self.* = undefined;
+    }
+
+    fn freePeers(a: std.mem.Allocator, peers: []Peer) void {
+        for (peers) |peer| if (peer.endpoint) |endpoint| a.free(endpoint);
+        a.free(peers);
     }
 
     fn findPeer(voter_ids: []const u64, node: u64) ?usize {

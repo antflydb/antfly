@@ -206,7 +206,7 @@ pub const ManagedFileProvisioning = struct {
     operator_secret: []const u8,
     field_keyring_path: []const u8,
     ptr: *anyopaque,
-    generation_fn: *const fn (*anyopaque, managed_file.Plan, []const u64) anyerror!?u64,
+    generation_fn: *const fn (*anyopaque, managed_file.BootstrapTicket, managed_file.TicketRequest, []const u64, RequestContext) anyerror!?u64,
 };
 
 const CatalogCall = @import("../system_catalog/server_call.zig").Call;
@@ -266,7 +266,7 @@ pub const ManagedFileSweep = struct {
             if (ack.root.reporter_incarnation == reporter) return;
         }
         try context.ensureActive();
-        const generation = try provisioning.generation_fn(provisioning.ptr, plan, voters);
+        const generation = try provisioning.generation_fn(provisioning.ptr, ticket.value, request, voters, context);
         const ack = (try prepareReservedFile(a, io, node, ticket.value.file, provisioning, generation)) orelse return;
         try context.ensureActive();
         const result = try catalog.call(catalog.ptr, a, context, .{ .managed_table_file = .{ .acknowledge = .{ .plan = plan, .installed = ack } } });

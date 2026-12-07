@@ -4824,6 +4824,52 @@ pub const ControlledRaftHost = struct {
     }
 };
 
+/// Owns the authenticated route, worker pool, and storage host at stable
+/// addresses. The caller serializes Raft rounds and borrows the shared
+/// router and executor until this range has been closed.
+pub const ManagedCohortMount = struct {
+    const cohort = @import("../raft/transport/managed_cohort.zig");
+    const wire = @import("../metadata/managed_table_file.zig");
+    const http_driver = @import("../raft/transport/http_driver.zig");
+
+    alloc: std.mem.Allocator,
+    link: cohort.Link,
+    host: *ControlledRaftHost,
+    router: *cohort.Router,
+    registration: cohort.Router.Registration,
+
+    fn pending(_: *anyopaque, _: @import("../metadata/store_root_enrollment.zig").Identity, _: raft_engine.runtime.transport_iface.PeerBatch) anyerror!void {
+        return error.ReadUnavailable;
+    }
+
+    pub fn open(a: std.mem.Allocator, io: std.Io, cfg: DataServerConfig, ticket: wire.BootstrapTicket, request: wire.TicketRequest, destinations: []const cohort.Endpoint, router: *cohort.Router, executor: antfly.raft.transport.http_common.RequestExecutor, max_bytes: usize, delivery: http_driver.HttpDriverConfig) !*ManagedCohortMount {
+        if (router.local_node != request.identity.node_id) return error.Forbidden;
+        const mount = try a.create(ManagedCohortMount);
+        errdefer a.destroy(mount);
+        mount.alloc = a;
+        mount.router = router;
+        mount.link = try cohort.Link.init(a, io, cfg.replica_root_dir, ticket, request, destinations, executor, .{ .ptr = mount, .accept = pending }, max_bytes);
+        errdefer mount.link.deinit();
+        // Init can queue initial traffic. Run all network delivery off the
+        // Raft owner from the first send, including during host installation.
+        try mount.link.startAsyncDelivery(delivery);
+        mount.host = try cfg.openManagedCohortHost(a, io, ticket, request, mount.link.transport());
+        errdefer mount.host.deinit();
+        mount.link.receiver = mount.host.cohortReceiver();
+        mount.registration = try router.register(&mount.link);
+        return mount;
+    }
+
+    pub fn deinit(self: *ManagedCohortMount) void {
+        self.link.beginDeliveryShutdown();
+        const removed = self.router.unregister(self.registration);
+        std.debug.assert(removed);
+        self.host.deinit();
+        self.link.deinit();
+        self.alloc.destroy(self);
+    }
+};
+
 pub const DataServerConfig = struct {
     /// Bootstrap the ordinary local Raft execution path without installing an
     /// HTTP listener, user-table delegate, or backup restore handler.
