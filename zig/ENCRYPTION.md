@@ -430,12 +430,20 @@ The native and compiled WAL interfaces accept that resolved owner and
 keyring. A managed consensus log writes applied and completed positions into
 its authenticated WAL. Recovery verifies checkpoint and delta state before
 reporting progress. The managed regression passed on macOS and Linux ARM64.
-The macOS snapshot-publication suite passed all 51 tests, including asynchronous
-watermark and checkpoint recovery. The compiled provider rejected missing and
-incorrect credentials on reopen. Server table creation and normal distributed
-admission remain gated pending complete snapshot, recovery and derivative
-coverage. Production groups still advertise protocol 78.
+The compiled provider rejected missing and incorrect credentials on reopen.
 [Consensus recovery](pkg/antfly/src/raft/storage/wal_replica_state.zig)
+
+A managed consensus store writes external snapshots using a fresh file key per
+snapshot. The node authenticates its replica owner, Raft index and term before
+opening the manifest, digests and payload. Retained copies keep the ciphertext
+and require the historical wrapping key on reopen. The 53 macOS ARM64 tests
+covered retained reads, restart, asynchronous supersession, header and body
+corruption, wrong credentials and refusal to adopt plaintext. Schema snapshot
+obligations that can outlive the group require an independent node-owned key
+resolver before enrollment. Server table creation and normal distributed
+admission remain gated pending complete recovery and derivative coverage.
+Production groups still advertise protocol 78.
+[External snapshot storage](pkg/antfly/src/raft/storage/snapshot_payload_store.zig)
 
 Managed SDK mounts reuse authenticated, decoded blocks within each physical
 primary. The cache retains up to 2 MiB of payload across 64 entries and admits
