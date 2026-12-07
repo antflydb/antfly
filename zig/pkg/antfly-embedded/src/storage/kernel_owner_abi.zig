@@ -466,6 +466,15 @@ pub const ManagedFilePrepareRequest = extern struct {
     ticket: BorrowedBytes,
 };
 
+/// Sign from an already mounted file. The caller supplies the exact current
+/// ticket and the selection it will publish in its store report.
+pub const ManagedFileAcknowledgeRequest = extern struct {
+    version: u32 = abi_version,
+    selection_generation: u64,
+    ticket: BorrowedBytes,
+    operator_secret: BorrowedBytes,
+};
+
 /// Process-owned metadata-Raft apply/projection store. Projection requests are
 /// complete control-plane reads (one list/get/stats operation), never backend
 /// cursor or record-level calls.
@@ -2376,6 +2385,19 @@ pub extern fn antfly_managed_file_prepare(
     request: *const ManagedFilePrepareRequest,
     out_receipt: *OwnedBytes,
 ) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_open(
+    request: *const ManagedFilePrepareRequest,
+    out_owner: *?*anyopaque,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_acknowledge(
+    owner: ?*anyopaque,
+    request: *const ManagedFileAcknowledgeRequest,
+    out_receipt: *OwnedBytes,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_close(owner: ?*anyopaque) callconv(.c) void;
 
 pub extern fn antfly_data_apply_store_close(store: ?*anyopaque) callconv(.c) void;
 

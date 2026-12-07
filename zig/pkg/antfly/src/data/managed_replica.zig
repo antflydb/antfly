@@ -231,13 +231,21 @@ pub const ManagedFileConfig = struct {
     }
 };
 
+pub const ManagedFilePreparation = union(enum) {
+    /// The maintenance worker opens the exact file for one operation.
+    prepare: ?u64,
+    /// The runtime already holds the owner. A receipt can be supplied from
+    /// that owner once its selected generation has been observed.
+    retained: ?managed_file.Acknowledgment,
+};
+
 /// Borrowed local authority. Only the exact mounted runtime owner may supply
 /// a generation. Metadata independently matches its committed store report.
 pub const ManagedFileProvisioning = struct {
     operator_secret: []const u8,
     field_keyring_path: []const u8,
     ptr: *anyopaque,
-    generation_fn: *const fn (*anyopaque, managed_file.BootstrapTicket, managed_file.TicketRequest, []const u64, RequestContext) anyerror!?u64,
+    generation_fn: *const fn (*anyopaque, managed_file.BootstrapTicket, managed_file.TicketRequest, []const u64, RequestContext) anyerror!ManagedFilePreparation,
 };
 
 const CatalogCall = @import("../system_catalog/server_call.zig").Call;
@@ -297,8 +305,11 @@ pub const ManagedFileSweep = struct {
             if (ack.root.reporter_incarnation == reporter) return;
         }
         try context.ensureActive();
-        const generation = try provisioning.generation_fn(provisioning.ptr, ticket.value, request, voters, context);
-        const ack = (try prepareReservedFile(a, io, node, ticket.value.file, provisioning, generation)) orelse return;
+        const preparation = try provisioning.generation_fn(provisioning.ptr, ticket.value, request, voters, context);
+        const ack = (switch (preparation) {
+            .prepare => |generation| try prepareReservedFile(a, io, node, ticket.value.file, provisioning, generation),
+            .retained => |receipt| receipt,
+        }) orelse return;
         try context.ensureActive();
         const result = try catalog.call(catalog.ptr, a, context, .{ .managed_table_file = .{ .acknowledge = .{ .plan = plan, .installed = ack } } });
         defer a.free(result);
@@ -381,6 +392,35 @@ pub const ManagedFileOwner = struct {
         self.selected.deinit();
         a.free(self.fields.path);
         a.destroy(self);
+    }
+};
+
+/// The combined runtime owns the native file directly. The split runtime
+/// borrows an opaque handle until the same Raft mount shuts down.
+pub const ManagedFileOwnerRef = struct {
+    native: if (linked) *anyopaque else *ManagedFileOwner,
+
+    pub fn open(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.Ticket, secret: []const u8, fields: []const u8) !ManagedFileOwnerRef {
+        if (!linked) return .{ .native = try ManagedFileOwner.open(a, io, node, ticket, secret, fields, .{}) };
+        const abi = @import("kernel_owner_abi");
+        const bytes = try std.json.Stringify.valueAlloc(a, ticket, .{});
+        defer a.free(bytes);
+        var handle: ?*anyopaque = null;
+        try @import("kernel_error_identity").statusToError(abi.antfly_managed_file_open(&.{
+            .context = node.storage_context,
+            .node_id = node.node_id,
+            .store_id = node.store_id,
+            .replica_root = .fromSlice(node.replica_root_dir),
+            .primary_keyring_registry = .fromSlice(node.registry.directory orelse return error.ManagedPrimaryKeyPolicyUnavailable),
+            .field_keyring = .fromSlice(fields),
+            .operator_secret = .fromSlice(secret),
+            .ticket = .fromSlice(bytes),
+        }, &handle));
+        return .{ .native = handle orelse return error.BackendRuntimeUnavailable };
+    }
+
+    pub fn deinit(self: ManagedFileOwnerRef) void {
+        if (linked) @import("kernel_owner_abi").antfly_managed_file_close(self.native) else self.native.deinit();
     }
 };
 

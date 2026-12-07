@@ -3861,36 +3861,103 @@ pub fn dataApplyStoreOpenScoped(
     return openDataApplyStore(&request.managed.base, &request.managed, request, out_store);
 }
 
+const managed_file_wire = @import("../metadata/managed_table_file.zig");
+const managed_file_replica = @import("../data/managed_replica.zig");
+
+const ManagedFileHandle = struct {
+    context: *StorageOwnerContext,
+    node: managed_file_replica.Node,
+    owner: *managed_file_replica.ManagedFileOwner,
+};
+
+fn validManagedFileProofInput(ticket: kernel_owner_abi.BorrowedBytes, secret: kernel_owner_abi.BorrowedBytes) bool {
+    return ticket.ptr != null and ticket.len != 0 and ticket.len <= managed_file_wire.max_ticket_bytes and
+        secret.ptr != null and secret.len >= 32 and secret.len <= 4096;
+}
+
+fn managedFileNode(request: *const kernel_owner_abi.ManagedFilePrepareRequest) ?managed_file_replica.Node {
+    if (!validManagedFileProofInput(request.ticket, request.operator_secret)) return null;
+    for ([_]kernel_owner_abi.BorrowedBytes{ request.replica_root, request.primary_keyring_registry, request.field_keyring }) |path| {
+        if (path.ptr == null or path.len == 0 or path.len >= std.fs.max_path_bytes or
+            std.mem.indexOfScalar(u8, path.slice(), 0) != null) return null;
+    }
+    return .{
+        .node_id = request.node_id,
+        .store_id = request.store_id,
+        .replica_root_dir = request.replica_root.slice(),
+        .registry = .{ .directory = request.primary_keyring_registry.slice() },
+    };
+}
+
 pub fn managedFilePrepare(
     request: *const kernel_owner_abi.ManagedFilePrepareRequest,
     out_receipt: *kernel_owner_abi.OwnedBytes,
 ) callconv(.c) kernel_owner_abi.Status {
     out_receipt.* = .{};
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
-    const managed_file = @import("../metadata/managed_table_file.zig");
-    if (request.has_selection_generation > 1 or request.ticket.ptr == null or
-        request.ticket.len == 0 or request.ticket.len > managed_file.max_ticket_bytes or
-        request.operator_secret.ptr == null or request.operator_secret.len < 32) return .invalid_argument;
-    for ([_]kernel_owner_abi.BorrowedBytes{ request.replica_root, request.primary_keyring_registry, request.field_keyring }) |path| {
-        if (path.ptr == null or path.len == 0 or path.len >= std.fs.max_path_bytes or
-            std.mem.indexOfScalar(u8, path.slice(), 0) != null) return .invalid_argument;
-    }
+    if (request.has_selection_generation > 1) return .invalid_argument;
+    const node = managedFileNode(request) orelse return .invalid_argument;
     const context = asStorageOwnerContext(request.context) orelse return .invalid_argument;
     context.acquire();
     defer context.release();
     const io = context.backend_runtime.ptr().filesystemIo() orelse return storageOwnerStatusFromError(error.BackendRuntimeIoUnavailable);
-    const replica = @import("../data/managed_replica.zig");
     const a = std.heap.c_allocator;
-    const parsed = std.json.parseFromSlice(managed_file.Ticket, a, request.ticket.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
+    const parsed = std.json.parseFromSlice(managed_file_wire.Ticket, a, request.ticket.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
     defer parsed.deinit();
-    const node: replica.Node = .{
-        .node_id = request.node_id,
-        .store_id = request.store_id,
-        .replica_root_dir = request.replica_root.slice(),
-        .registry = .{ .directory = request.primary_keyring_registry.slice() },
-    };
-    const receipt = replica.prepareManagedFileWithKeyring(a, io, node, parsed.value, request.operator_secret.slice(), request.field_keyring.slice(), if (request.has_selection_generation == 1) request.selection_generation else null) catch |err| return storageOwnerStatusFromError(err);
+    const receipt = managed_file_replica.prepareManagedFileWithKeyring(a, io, node, parsed.value, request.operator_secret.slice(), request.field_keyring.slice(), if (request.has_selection_generation == 1) request.selection_generation else null) catch |err| return storageOwnerStatusFromError(err);
     return metadataProjectionJson(a, out_receipt, receipt);
+}
+
+fn openManagedFileHandle(request: *const kernel_owner_abi.ManagedFilePrepareRequest, context: *StorageOwnerContext, open_node: managed_file_replica.Node) !*ManagedFileHandle {
+    context.acquire();
+    errdefer context.release();
+    const io = context.backend_runtime.ptr().filesystemIo() orelse return error.BackendRuntimeIoUnavailable;
+    const a = std.heap.c_allocator;
+    const ticket = try std.json.parseFromSlice(managed_file_wire.Ticket, a, request.ticket.slice(), .{});
+    defer ticket.deinit();
+    const handle = try a.create(ManagedFileHandle);
+    errdefer a.destroy(handle);
+    var node = open_node;
+    node.replica_root_dir = try a.dupe(u8, open_node.replica_root_dir);
+    errdefer a.free(node.replica_root_dir);
+    const owner = try managed_file_replica.ManagedFileOwner.open(a, io, node, ticket.value, request.operator_secret.slice(), request.field_keyring.slice(), .{});
+    // The mounted providers retain their selected paths. Subsequent proof
+    // requests only reload the enrolled signer from the owned replica root.
+    node.registry = .{};
+    handle.* = .{ .owner = owner, .context = context, .node = node };
+    return handle;
+}
+
+pub fn managedFileOpen(request: *const kernel_owner_abi.ManagedFilePrepareRequest, out_owner: *?*anyopaque) callconv(.c) kernel_owner_abi.Status {
+    out_owner.* = null;
+    if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    if (request.has_selection_generation != 0 or request.selection_generation != 0) return .invalid_argument;
+    const node = managedFileNode(request) orelse return .invalid_argument;
+    const context = asStorageOwnerContext(request.context) orelse return .invalid_argument;
+    out_owner.* = openManagedFileHandle(request, context, node) catch |err| return storageOwnerStatusFromError(err);
+    return .ok;
+}
+
+pub fn managedFileAcknowledge(owner: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileAcknowledgeRequest, out_receipt: *kernel_owner_abi.OwnedBytes) callconv(.c) kernel_owner_abi.Status {
+    out_receipt.* = .{};
+    if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    if (!validManagedFileProofInput(request.ticket, request.operator_secret)) return .invalid_argument;
+    const handle: *ManagedFileHandle = @ptrCast(@alignCast(owner orelse return .invalid_argument));
+    const a = std.heap.c_allocator;
+    const ticket = std.json.parseFromSlice(managed_file_wire.Ticket, a, request.ticket.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
+    defer ticket.deinit();
+    const receipt = handle.owner.acknowledgment(handle.node, ticket.value, request.operator_secret.slice(), request.selection_generation) catch |err| return storageOwnerStatusFromError(err);
+    return metadataProjectionJson(a, out_receipt, receipt);
+}
+
+pub fn managedFileClose(owner: ?*anyopaque) callconv(.c) void {
+    const handle: *ManagedFileHandle = @ptrCast(@alignCast(owner orelse return));
+    const a = std.heap.c_allocator;
+    const context = handle.context;
+    handle.owner.deinit();
+    a.free(handle.node.replica_root_dir);
+    a.destroy(handle);
+    context.release();
 }
 
 fn openDataApplyStore(

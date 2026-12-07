@@ -690,9 +690,11 @@ reservation worker mounts the hosts and the Raft progress loop advances
 them while the catalog table stays hidden. The physical kernel can keep
 either a document or relational Lite owner open with its enrolled file
 and field key providers. The relational owner uses the schema epoch
-from the verified metadata ticket during preparation. Wiring the
-retained owner into grant-aware serving, reporting its generation and
-publishing the table are still open. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
+from the verified metadata ticket during preparation. The data server
+keeps that owner with the managed Raft mount and closes it before
+releasing the storage kernel context. The reservation sweep reuses the
+retained owner. Grant-aware serving, reporting the selected generation
+and publishing the table are still open. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
 
 Named enrollment inside a single Lite file and migration of ordinary tables into
 managed tables remain open. To support managed tables through pgwire, the server

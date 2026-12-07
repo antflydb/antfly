@@ -4839,6 +4839,7 @@ pub const ManagedCohortMount = struct {
     registration: cohort.Router.Registration,
     plan: wire.Plan,
     reporter: u64,
+    physical_file: ?@import("managed_replica.zig").ManagedFileOwnerRef = null,
 
     fn pending(_: *anyopaque, _: @import("../metadata/store_root_enrollment.zig").Identity, _: raft_engine.runtime.transport_iface.PeerBatch) anyerror!void {
         return error.ReadUnavailable;
@@ -4857,6 +4858,7 @@ pub const ManagedCohortMount = struct {
         mount.router = router;
         mount.plan = ticket.file.entry.plan;
         mount.reporter = request.reporter;
+        mount.physical_file = null;
         mount.link = try cohort.Link.init(a, io, cfg.replica_root_dir, ticket, request, destinations, executor, .{ .ptr = mount, .accept = pending }, max_bytes);
         errdefer mount.link.deinit();
         // Init can queue initial traffic. Run all network delivery off the
@@ -4915,6 +4917,7 @@ pub const ManagedCohortMount = struct {
         const removed = self.router.unregister(self.registration);
         std.debug.assert(removed);
         self.host.deinit();
+        if (self.physical_file) |file| file.deinit();
         self.link.deinit();
         self.alloc.destroy(self);
     }
@@ -5024,6 +5027,14 @@ pub const ManagedRaftRanges = struct {
             request.metadata_group != mount.plan.group.metadata_group_id or request.reporter != mount.reporter)
             return error.StoreRootEnrollmentChanged;
         return mount.host;
+    }
+
+    fn attachFile(self: *ManagedRaftRanges, group: u64, file: @import("managed_replica.zig").ManagedFileOwnerRef) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const mount = self.mounts.get(group).?;
+        std.debug.assert(mount.physical_file == null);
+        mount.physical_file = file;
     }
 
     /// Called by the serialized control lane when a range must reopen.
@@ -9373,14 +9384,24 @@ pub const DataServer = struct {
         return true;
     }
 
-    fn mountManagedRange(ptr: *anyopaque, ticket: @import("../metadata/managed_table_file.zig").BootstrapTicket, request: @import("../metadata/managed_table_file.zig").TicketRequest, _: []const u64, context: antfly.public_api.operation.RequestContext) !?u64 {
+    fn mountManagedRange(ptr: *anyopaque, ticket: @import("../metadata/managed_table_file.zig").BootstrapTicket, request: @import("../metadata/managed_table_file.zig").TicketRequest, _: []const u64, context: antfly.public_api.operation.RequestContext) !@import("managed_replica.zig").ManagedFilePreparation {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
-        if (try ranges.existing(ticket, request) != null) return null;
+        if (try ranges.existing(ticket, request) != null) return .{ .retained = null };
+        const keys = self.managed_range_keys orelse return error.ReadUnavailable;
+        const node: @import("managed_replica.zig").Node = .{
+            .node_id = request.identity.node_id,
+            .store_id = request.identity.store_id,
+            .replica_root_dir = self.write_source.replica_root_dir,
+            .registry = self.primary_key_registry,
+            .storage_context = self.storageKernelContextHandle(),
+        };
         const raft = self.data_raft orelse return error.RaftRuntimeUnavailable;
         var catalog = (try self.status_source.linearizableSnapshot(context)) orelse return error.ReadUnavailable;
         defer self.status_source.freeAdminSnapshot(&catalog);
         try context.ensureActive();
+        const file = try @import("managed_replica.zig").ManagedFileOwnerRef.open(self.alloc, ranges.io, node, ticket.file, keys.operator_secret, keys.field_keyring_path);
+        errdefer file.deinit();
         _ = try ranges.ensureMounted(.{
             .replica_root_dir = self.write_source.replica_root_dir,
             .store_registration = self.store_registration,
@@ -9388,10 +9409,10 @@ pub const DataServer = struct {
             .snapshot_key_registry = self.snapshot_key_registry,
             .storage_kernel_context_handle = self.storageKernelContextHandle(),
         }, ticket, request, &catalog, ranges.executor.executor(), raft.host.http_host.server.cfg.max_request_bytes);
-        // The controlled WAL and projection host cannot attest a serving
-        // Lite selection. A later real storage-owner observation will supply
-        // that generation and allow an installation receipt.
-        return null;
+        ranges.attachFile(request.range_group, file);
+        // The mounted Lite owner stays private until the serving generation
+        // has been observed and metadata can accept its receipt.
+        return .{ .retained = null };
     }
 
     fn runManagedFileRound(self: *DataServer) !void {

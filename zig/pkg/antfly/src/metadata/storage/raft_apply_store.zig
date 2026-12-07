@@ -88988,14 +88988,14 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         ticket_reads: usize = 0,
         receipts: usize = 0,
 
-        fn generation(ptr: *anyopaque, boot: managed_file.BootstrapTicket, request_: managed_file.TicketRequest, voters: []const u64, context: @import("antfly_local_sources").api_operation.RequestContext) anyerror!?u64 {
+        fn generation(ptr: *anyopaque, boot: managed_file.BootstrapTicket, request_: managed_file.TicketRequest, voters: []const u64, context: @import("antfly_local_sources").api_operation.RequestContext) anyerror!provisioner.ManagedFilePreparation {
             const fixture: *@This() = @ptrCast(@alignCast(ptr));
             try context.ensureActive();
             const exact = try boot.voterIds(std.testing.allocator, request_);
             defer std.testing.allocator.free(exact);
             try std.testing.expectEqualSlices(u64, voters, exact);
             try std.testing.expectEqualSlices(u64, &fixture.voters, voters);
-            return fixture.ready;
+            return .{ .prepare = fixture.ready };
         }
 
         fn call(ptr: *anyopaque, alloc: std.mem.Allocator, context: @import("antfly_local_sources").api_operation.RequestContext, input: @import("../../system_catalog/server_call.zig").Call) anyerror![]u8 {
@@ -89507,6 +89507,30 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     }
     const relational_ack = (try provisioner.prepareManagedFileWithKeyring(a, io, node, tickets[0].file, secret, fields.path, resumed_config.root_selection_generation)).?;
     try std.testing.expectEqual(second.expected.file_id, relational_ack.file.file_id);
+    {
+        const retained_ticket = try std.json.Stringify.valueAlloc(scratch, tickets[0].file, .{});
+        var handle: ?*anyopaque = null;
+        defer server_owner.managedFileClose(handle);
+        const temporary_root = try a.dupe(u8, replica_path);
+        defer a.free(temporary_root);
+        var open_request = prepare;
+        open_request.has_selection_generation = 0;
+        open_request.selection_generation = 0;
+        open_request.replica_root = .fromSlice(temporary_root);
+        open_request.ticket = .fromSlice(retained_ticket);
+        try std.testing.expectEqual(.ok, server_owner.managedFileOpen(&open_request, &handle));
+        @memset(temporary_root, 0);
+        try std.testing.expectEqual(.busy, server_owner.storageOwnerContextDestroy(storage_context));
+        const acknowledge: abi.ManagedFileAcknowledgeRequest = .{
+            .selection_generation = resumed_config.root_selection_generation,
+            .operator_secret = .fromSlice(secret),
+            .ticket = .fromSlice(retained_ticket),
+        };
+        try std.testing.expectEqual(.ok, server_owner.managedFileAcknowledge(handle, &acknowledge, &output));
+        const abi_relational = try std.json.parseFromSliceLeaky(managed_file.Acknowledgment, scratch, output.slice(), .{});
+        try std.testing.expect(std.meta.eql(relational_ack, abi_relational));
+        server_owner.storageOwnerBufferDestroy(&output);
+    }
     const first_host = hosts[0].?;
     const follower = second_replicas[1].identity;
     const heartbeat: raft_engine.core.Message = .{ .msg_type = .heartbeat, .from = follower.node_id, .to = voter_ids[0] };
