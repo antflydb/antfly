@@ -108,6 +108,15 @@
         {"arm": "per_bank", "sha256": "8fa9019a0048f5c84756e78c08c3e0b3ab7ca64b024ed9c31760047cc0e8e1c9", "model_mapping_successes": 0, "prefill_ms": 215, "total_ms": 377, "gpu_ms": 149.944, "gpu_gap_ms": 55.899, "largest_gpu_gap_ms": 1.014, "largest_gap_before_cpu_commit_ms": 0.803}
       ]
     },
+    "direct_expert_range_screen": {
+      "flag": "ANTFLY_INFERENCE_METAL_RESIDENT_EXPERT_RANGES=1",
+      "scope": "One separate traced one-token rotation. Both expert-range arms used the explicit flag. The per-bank arm also disabled the whole-model buffer. All arms matched the frozen first token.",
+      "runs": [
+        {"arm": "control", "prefill_ms": 219, "total_ms": 384, "gpu_ms": 91.162, "gpu_gap_ms": 118.387, "largest_gpu_gap_ms": 77.831},
+        {"arm": "whole_model_ranges", "prefill_ms": 209, "total_ms": 370, "gpu_ms": 82.689, "gpu_gap_ms": 117.077, "largest_gpu_gap_ms": 76.940},
+        {"arm": "per_bank_ranges", "prefill_ms": 214, "total_ms": 376, "gpu_ms": 151.824, "gpu_gap_ms": 53.144, "largest_gpu_gap_ms": 0.999}
+      ]
+    },
     "cpu_sample": "The main thread was observed in Metal's requestResidency call from whole-model buffer preparation during the first grouped expert projection. The aggregate stack sample did not measure call duration."
   },
   "screens": {
