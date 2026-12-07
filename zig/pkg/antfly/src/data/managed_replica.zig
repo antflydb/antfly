@@ -132,6 +132,7 @@ pub const Node = struct {
             .policy = definition.policy,
             .issuer = definition.issuer,
             .signing_secret = config.operator_secret,
+            .grant_secret = config.grant_secret,
             .auth_revision = config.auth_revision,
             .sql_catalog_epoch = config.sql_catalog_epoch,
             .file_keys = opened.keyring.provider(),
@@ -210,6 +211,7 @@ const OpenedManagedFile = struct {
 
 const ManagedFileKeys = struct {
     operator_secret: []const u8,
+    grant_secret: ?[]const u8 = null,
     auth_revision: *const std.atomic.Value(u64),
     sql_catalog_epoch: ?*const std.atomic.Value(u64) = null,
     field_keys: local.common_secret_record.KeyProvider,
@@ -372,6 +374,7 @@ pub const ManagedFileOwner = struct {
     pub const Options = struct {
         create_if_missing: bool = true,
         read_only_existing: bool = false,
+        grant_secret: ?[]const u8 = null,
     };
 
     pub fn open(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.Ticket, operator_secret: []const u8, field_keyring_path: []const u8, options: Options) !*ManagedFileOwner {
@@ -388,6 +391,7 @@ pub const ManagedFileOwner = struct {
         mounted.reporter = ticket.reporter;
         mounted.selected = try node.openManagedFile(a, io, ticket, .{
             .operator_secret = operator_secret,
+            .grant_secret = options.grant_secret,
             .auth_revision = &mounted.auth_revision,
             .sql_catalog_epoch = &mounted.sql_catalog_epoch,
             .field_keys = mounted.fields.provider(),
@@ -480,13 +484,13 @@ pub const ManagedFileOwnerRef = struct {
 
     native: if (linked) *anyopaque else *ManagedFileOwner,
 
-    pub fn open(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.Ticket, secret: []const u8, fields: []const u8) !ManagedFileOwnerRef {
-        if (!linked) return .{ .native = try ManagedFileOwner.open(a, io, node, ticket, secret, fields, .{}) };
+    pub fn open(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.Ticket, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8) !ManagedFileOwnerRef {
+        if (!linked) return .{ .native = try ManagedFileOwner.open(a, io, node, ticket, secret, fields, .{ .grant_secret = grant_secret }) };
         const abi = @import("kernel_owner_abi");
         const bytes = try std.json.Stringify.valueAlloc(a, ticket, .{});
         defer a.free(bytes);
         var handle: ?*anyopaque = null;
-        try @import("kernel_error_identity").statusToError(abi.antfly_managed_file_open(&.{
+        const request: abi.ManagedFilePrepareRequest = .{
             .context = node.storage_context,
             .node_id = node.node_id,
             .store_id = node.store_id,
@@ -495,7 +499,12 @@ pub const ManagedFileOwnerRef = struct {
             .field_keyring = .fromSlice(fields),
             .operator_secret = .fromSlice(secret),
             .ticket = .fromSlice(bytes),
-        }, &handle));
+        };
+        const status = if (grant_secret) |grant|
+            abi.antfly_managed_file_open_with_grant(&request, .fromSlice(grant), &handle)
+        else
+            abi.antfly_managed_file_open(&request, &handle);
+        try @import("kernel_error_identity").statusToError(status);
         return .{ .native = handle orelse return error.BackendRuntimeUnavailable };
     }
 

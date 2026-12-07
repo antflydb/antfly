@@ -1979,6 +1979,8 @@ pub const LocalStorageConfig = struct {
     managed_field_keyring: ?[]const u8 = null,
     /// Absolute path to a local file containing the exact operator-secret bytes for managed range enrollment. Requires managed_field_keyring.
     managed_operator_secret_file: ?[]const u8 = null,
+    /// Absolute path to the separate managed row-grant verification secret. Requires managed_field_keyring and managed_operator_secret_file.
+    managed_grant_secret_file: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -1987,6 +1989,7 @@ pub const LocalStorageConfig = struct {
         .{ "snapshot_keyring_dir", "snapshot_keyring_dir", true },
         .{ "managed_field_keyring", "managed_field_keyring", true },
         .{ "managed_operator_secret_file", "managed_operator_secret_file", true },
+        .{ "managed_grant_secret_file", "managed_grant_secret_file", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -2017,6 +2020,10 @@ pub const LocalStorageConfig = struct {
         }
         if (self.managed_operator_secret_file) |value| {
             try jw.objectField("managed_operator_secret_file");
+            try jw.write(value);
+        }
+        if (self.managed_grant_secret_file) |value| {
+            try jw.objectField("managed_grant_secret_file");
             try jw.write(value);
         }
         try jw.endObject();

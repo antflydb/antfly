@@ -1399,6 +1399,12 @@ components:
           description: >-
             Absolute path to a local file containing the exact operator-secret
             bytes for managed range enrollment. Requires managed_field_keyring.
+        managed_grant_secret_file:
+          type: string
+          minLength: 1
+          description: >-
+            Absolute path to the separate managed row-grant verification
+            secret. Requires managed_field_keyring and managed_operator_secret_file.
 
     StorageEngine:
       type: string

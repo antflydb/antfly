@@ -4961,6 +4961,7 @@ pub const ManagedCohortMount = struct {
 
 pub const ManagedRangeKeys = struct {
     operator_secret: []const u8,
+    grant_secret: ?[]const u8 = null,
     field_keyring_path: []const u8,
 
     fn load(a: std.mem.Allocator, io: std.Io, files: antfly.common.config.Config.ManagedRangeFiles) !ManagedRangeKeys {
@@ -4973,7 +4974,17 @@ pub const ManagedRangeKeys = struct {
         const secret = try std.Io.Dir.cwd().readFileAlloc(io, files.operator_secret_file, a, .limited(4096));
         errdefer clearSecret(a, secret);
         if (secret.len < 32) return error.InvalidConfig;
-        return .{ .operator_secret = secret, .field_keyring_path = files.field_keyring };
+        const grant = if (files.grant_secret_file) |path| try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4096)) else null;
+        errdefer if (grant) |bytes| clearSecret(a, bytes);
+        if (grant) |bytes| {
+            if (bytes.len < 32 or std.mem.eql(u8, bytes, secret)) return error.InvalidConfig;
+        }
+        return .{ .operator_secret = secret, .grant_secret = grant, .field_keyring_path = files.field_keyring };
+    }
+
+    fn deinit(self: ManagedRangeKeys, a: std.mem.Allocator) void {
+        clearSecret(a, self.operator_secret);
+        if (self.grant_secret) |bytes| clearSecret(a, bytes);
     }
 
     fn clearSecret(a: std.mem.Allocator, secret: []const u8) void {
@@ -5008,9 +5019,23 @@ test "managed range operator keys load exact bytes and reject missing files" {
     const secret = "0123456789abcdef0123456789abcdef\x00\n";
     try tmp.dir.writeFile(io, .{ .sub_path = "operator", .data = secret });
     const loaded = try ManagedRangeKeys.load(a, io, files);
-    defer ManagedRangeKeys.clearSecret(a, loaded.operator_secret);
+    defer loaded.deinit(a);
     try std.testing.expectEqualStrings(secret, loaded.operator_secret);
     try std.testing.expectEqualStrings(fields, loaded.field_keyring_path);
+    try std.testing.expect(loaded.grant_secret == null);
+
+    const grant_path = try std.fs.path.join(a, &.{ parent, "grant" });
+    defer a.free(grant_path);
+    var with_grant = files;
+    with_grant.grant_secret_file = grant_path;
+    try std.testing.expectError(error.FileNotFound, ManagedRangeKeys.load(a, io, with_grant));
+    try tmp.dir.writeFile(io, .{ .sub_path = "grant", .data = secret });
+    try std.testing.expectError(error.InvalidConfig, ManagedRangeKeys.load(a, io, with_grant));
+    const grant = "abcdefghijklmnopqrstuvwxyz012345\x00\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "grant", .data = grant });
+    const isolated = try ManagedRangeKeys.load(a, io, with_grant);
+    defer isolated.deinit(a);
+    try std.testing.expectEqualStrings(grant, isolated.grant_secret.?);
 }
 
 /// Owns the routes for one data server. Mounting uses the serialized control
@@ -9748,7 +9773,7 @@ pub const DataServer = struct {
         var catalog = (try self.status_source.linearizableSnapshot(context)) orelse return error.ReadUnavailable;
         defer self.status_source.freeAdminSnapshot(&catalog);
         try context.ensureActive();
-        const file = try @import("managed_replica.zig").ManagedFileOwnerRef.open(self.alloc, ranges.io, node, ticket.file, keys.operator_secret, keys.field_keyring_path);
+        const file = try @import("managed_replica.zig").ManagedFileOwnerRef.open(self.alloc, ranges.io, node, ticket.file, keys.operator_secret, keys.field_keyring_path, keys.grant_secret);
         errdefer file.deinit();
         _ = try ranges.ensureMounted(.{
             .replica_root_dir = self.write_source.replica_root_dir,
@@ -41596,7 +41621,7 @@ pub fn runFromIterator(
         if (cli.node_id == null or cli.store_id == null) return error.StoreRegistrationRequired;
         break :blk try ManagedRangeKeys.load(alloc, setup_io.io(), files);
     } else null else null;
-    defer if (managed_range_keys) |keys| ManagedRangeKeys.clearSecret(alloc, keys.operator_secret);
+    defer if (managed_range_keys) |keys| keys.deinit(alloc);
     const process_memory_resolution = process_memory_budget.resolveSystemWithConfig(
         cli.process_memory_budget_mb,
         init.environ_map.get(process_memory_budget.canonical_env),

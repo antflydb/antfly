@@ -89925,6 +89925,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         try std.testing.expectEqualStrings("{\"visits\":3}", applied.public_json);
         try std.testing.expectEqualStrings("relational-bytes\x00\xff", applied.private_value.?.bytes);
     }
+    const grant_secret = "separate-row-grant-key-0123456789abcdef";
     const relational_ack = (try provisioner.prepareManagedFileWithKeyring(a, io, node, tickets[0].file, secret, fields.path, resumed_config.root_selection_generation)).?;
     try std.testing.expectEqual(second.expected.file_id, relational_ack.file.file_id);
     {
@@ -89968,6 +89969,27 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         try std.testing.expectEqual(.ok, server_owner.managedFileRead(handle, &.{ .decrypt = 1, .token = .fromSlice(read), .key = .fromSlice("ordered-column") }, &row));
         try std.testing.expectEqual(@as(u8, 1), row.has_private_value);
         try std.testing.expectEqualStrings("relational-bytes\x00\xff", row.private_value.slice());
+        server_owner.managedFileReadResultDestroy(&row);
+        server_owner.managedFileClose(handle);
+        handle = null;
+        open_request.replica_root = .fromSlice(replica_path);
+        try std.testing.expectEqual(.invalid_argument, server_owner.managedFileOpenWithGrant(&open_request, .fromSlice("short"), &handle));
+        try std.testing.expect(handle == null);
+        try std.testing.expectEqual(.ok, server_owner.managedFileOpenWithGrant(&open_request, .fromSlice(grant_secret), &handle));
+        try std.testing.expect(server_owner.managedFileRead(handle, &.{ .token = .fromSlice(read), .key = .fromSlice("ordered-column") }, &row) != .ok);
+        const separate_read = try protected.principal_authority.sign(scratch, grant_secret, def.issuer, .{
+            .principal = "abi-column-reader",
+            .roles = &.{role_alias ++ "11111111111111111111111111111111"},
+            .sql_roles = &.{def.policy.read_role},
+            .auth_revision = 1,
+        }, def.policy.principalScope(.read), @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s)));
+        try std.testing.expectEqual(.ok, server_owner.managedFileRead(handle, &.{ .token = .fromSlice(separate_read), .key = .fromSlice("ordered-column") }, &row));
+        try std.testing.expectEqual(@as(u8, 1), row.found);
+        var bad_ack = acknowledge;
+        bad_ack.operator_secret = .fromSlice(grant_secret);
+        try std.testing.expect(server_owner.managedFileAcknowledge(handle, &bad_ack, &output) != .ok);
+        try std.testing.expectEqual(.ok, server_owner.managedFileAcknowledge(handle, &acknowledge, &output));
+        server_owner.storageOwnerBufferDestroy(&output);
     }
     const first_host = hosts[0].?;
     const follower = second_replicas[1].identity;
@@ -90122,7 +90144,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
             .replica_root_dir = cfg.replica_root_dir,
             .registry = cfg.primary_key_registry,
         };
-        const mounted_file = try provisioner.ManagedFileOwnerRef.open(a, io, native_node.*, boot_ticket.file, secret, fields.path);
+        const mounted_file = try provisioner.ManagedFileOwnerRef.open(a, io, native_node.*, boot_ticket.file, secret, fields.path, grant_secret);
         ranges.attachFile(second_group, mounted_file);
     }
     var altered_bootstrap = tickets[0];
@@ -90139,19 +90161,19 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     const def = tickets[0].file.authority.pending.definition;
     const alias = local.system_catalog_privileges.role_alias_prefix;
     const now: i64 = @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s));
-    const grant = try protected.principal_authority.sign(scratch, secret, def.issuer, .{
+    const grant = try protected.principal_authority.sign(scratch, grant_secret, def.issuer, .{
         .principal = "replicated-column-reader",
         .roles = &.{ alias ++ "11111111111111111111111111111111", alias ++ "33333333333333333333333333333333" },
         .sql_roles = &.{ def.policy.read_role, def.policy.decrypt_role },
         .auth_revision = 1,
     }, def.policy.principalScope(.read), now);
-    const author = try protected.principal_authority.sign(scratch, secret, def.issuer, .{
+    const author = try protected.principal_authority.sign(scratch, grant_secret, def.issuer, .{
         .principal = "replicated-column-author",
         .roles = &.{alias ++ "22222222222222222222222222222222"},
         .sql_roles = &.{def.policy.write_role},
         .auth_revision = 1,
     }, def.policy.principalScope(.write), now);
-    const wrong_revision = try protected.principal_authority.sign(scratch, secret, def.issuer, .{
+    const wrong_revision = try protected.principal_authority.sign(scratch, grant_secret, def.issuer, .{
         .principal = "replicated-column-author",
         .roles = &.{alias ++ "22222222222222222222222222222222"},
         .sql_roles = &.{def.policy.write_role},
@@ -90216,7 +90238,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     try std.testing.expectError(error.ReadUnavailable, mounted_ranges[0].pollRead(a, &barrier, grant, "replicated-row", true));
     try std.testing.expect(mounted_ranges[2].retire(second_group));
     hosts[2] = reopened: {
-        const retained_file = try provisioner.ManagedFileOwnerRef.open(a, io, native_nodes[2], tickets[2].file, secret, fields.path);
+        const retained_file = try provisioner.ManagedFileOwnerRef.open(a, io, native_nodes[2], tickets[2].file, secret, fields.path, grant_secret);
         errdefer retained_file.deinit();
         break :reopened try mounted_ranges[2].ensureMounted(cfgs[2], tickets[2], requests[2], &route_catalog, tap.executor(), 1024 * 1024, retained_file);
     };
@@ -90299,7 +90321,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = reservation });
         const sibling_request = try peer.managedRaftBootstrapRequest(scratch, io, file_authority, sibling_group, member.reporter_incarnation);
         const sibling_ticket = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, try store.managedRaftBootstrapTicketJson(scratch, group, sibling_request), .{});
-        const owner = try provisioner.ManagedFileOwnerRef.open(a, io, peer, sibling_ticket.file, secret, fields.path);
+        const owner = try provisioner.ManagedFileOwnerRef.open(a, io, peer, sibling_ticket.file, secret, fields.path, grant_secret);
         _ = ranges.ensureMounted(cfg, sibling_ticket, sibling_request, &route_catalog, tap.executor(), 1024 * 1024, owner) catch |err| {
             owner.deinit();
             return err;

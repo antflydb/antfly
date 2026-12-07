@@ -119,7 +119,10 @@ fn bindingForOwner(policy: Policy, description: []const u8, issuer: []const u8, 
 pub const Config = struct {
     policy: Policy,
     issuer: []const u8,
+    /// Authenticates physical enrollment and privileged key operations.
     signing_secret: []const u8,
+    /// A separate row-grant verifier when supplied by the owner.
+    grant_secret: ?[]const u8 = null,
     auth_revision: *const std.atomic.Value(u64),
     /// Live SQL ACL/membership epoch of the authenticated catalog. Required by
     /// relational handles. The immutable enrollment epoch is its lower bound.
@@ -239,6 +242,10 @@ const State = struct {
 
     fn allocate(a: A, io: std.Io, cfg: Config, schema: ?[]const u8) !*State {
         if (cfg.signing_secret.len < 32 or cfg.auth_revision.load(.acquire) == 0) return error.InvalidProtectedFieldPolicy;
+        if (cfg.grant_secret) |grant_key| {
+            if (grant_key.len < 32 or grant_key.len > 4096 or std.mem.eql(u8, grant_key, cfg.signing_secret))
+                return error.InvalidProtectedFieldPolicy;
+        }
         const state = try a.create(State);
         errdefer a.destroy(state);
         state.* = .{ .alloc = a, .io = io, .arena = .init(a), .config = cfg, .file_keys = .{ .provider = cfg.file_keys, .alloc = a, .io = io, .binding = undefined, .relational = schema != null, .enrolled_file_id = cfg.enrolled_file_id, .signed_enrollment = cfg.enrollment != .legacy } };
@@ -275,7 +282,10 @@ const State = struct {
             const receipt: EnrollmentReceipt = .{ .file_id = cfg.enrolled_file_id orelse return error.InvalidProtectedFieldPolicy, .tag = cfg.enrollment.confirmed };
             try receipt.verifyBinding(cfg.signing_secret, state.file_keys.binding);
         }
-        state.config.signing_secret = try scratch.dupe(u8, cfg.signing_secret);
+        const signing = try scratch.dupe(u8, cfg.signing_secret);
+        errdefer std.crypto.secureZero(u8, signing);
+        state.config.signing_secret = signing;
+        state.config.grant_secret = if (cfg.grant_secret) |grant_key| try scratch.dupe(u8, grant_key) else null;
         return state;
     }
 
@@ -283,6 +293,7 @@ const State = struct {
         self.alloc.free(self.wrapped);
         if (self.field_key) |*key| std.crypto.secureZero(u8, key);
         std.crypto.secureZero(u8, @constCast(self.config.signing_secret));
+        if (self.config.grant_secret) |grant_key| std.crypto.secureZero(u8, @constCast(grant_key));
         self.arena.deinit();
         self.alloc.destroy(self);
     }
@@ -340,7 +351,7 @@ const State = struct {
             scope.catalog_epoch = self.config.sql_catalog_epoch.?.load(.acquire);
             if (scope.catalog_epoch < p.catalog_epoch) return error.Forbidden;
         }
-        var proof = try roles.verify(self.alloc, self.config.signing_secret, self.config.issuer, scope, @intCast(now), token);
+        var proof = try roles.verify(self.alloc, self.config.grant_secret orelse self.config.signing_secret, self.config.issuer, scope, @intCast(now), token);
         defer proof.deinit();
         const user = proof.value;
         if (user.purpose != .ordinary or user.policy_principal != null or user.setting_principal != null)

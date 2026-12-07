@@ -3920,7 +3920,7 @@ pub fn managedFilePrepare(
     return metadataProjectionJson(a, out_receipt, receipt);
 }
 
-fn openManagedFileHandle(request: *const kernel_owner_abi.ManagedFilePrepareRequest, context: *StorageOwnerContext, open_node: managed_file_replica.Node) !*ManagedFileHandle {
+fn openManagedFileHandle(request: *const kernel_owner_abi.ManagedFilePrepareRequest, context: *StorageOwnerContext, open_node: managed_file_replica.Node, grant_secret: ?[]const u8) !*ManagedFileHandle {
     context.acquire();
     errdefer context.release();
     const io = context.backend_runtime.ptr().filesystemIo() orelse return error.BackendRuntimeIoUnavailable;
@@ -3932,7 +3932,7 @@ fn openManagedFileHandle(request: *const kernel_owner_abi.ManagedFilePrepareRequ
     var node = open_node;
     node.replica_root_dir = try a.dupe(u8, open_node.replica_root_dir);
     errdefer a.free(node.replica_root_dir);
-    const owner = try managed_file_replica.ManagedFileOwner.open(a, io, node, ticket.value, request.operator_secret.slice(), request.field_keyring.slice(), .{});
+    const owner = try managed_file_replica.ManagedFileOwner.open(a, io, node, ticket.value, request.operator_secret.slice(), request.field_keyring.slice(), .{ .grant_secret = grant_secret });
     // The mounted providers retain their selected paths. Subsequent proof
     // requests only reload the enrolled signer from the owned replica root.
     node.registry = .{};
@@ -3941,12 +3941,23 @@ fn openManagedFileHandle(request: *const kernel_owner_abi.ManagedFilePrepareRequ
 }
 
 pub fn managedFileOpen(request: *const kernel_owner_abi.ManagedFilePrepareRequest, out_owner: *?*anyopaque) callconv(.c) kernel_owner_abi.Status {
+    return managedFileOpenImpl(request, null, out_owner);
+}
+
+pub fn managedFileOpenWithGrant(request: *const kernel_owner_abi.ManagedFilePrepareRequest, grant_secret: kernel_owner_abi.BorrowedBytes, out_owner: *?*anyopaque) callconv(.c) kernel_owner_abi.Status {
+    out_owner.* = null;
+    if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    if (grant_secret.ptr == null or grant_secret.len < 32 or grant_secret.len > 4096) return .invalid_argument;
+    return managedFileOpenImpl(request, grant_secret.slice(), out_owner);
+}
+
+fn managedFileOpenImpl(request: *const kernel_owner_abi.ManagedFilePrepareRequest, grant_secret: ?[]const u8, out_owner: *?*anyopaque) kernel_owner_abi.Status {
     out_owner.* = null;
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
     if (request.has_selection_generation != 0 or request.selection_generation != 0) return .invalid_argument;
     const node = managedFileNode(request) orelse return .invalid_argument;
     const context = asStorageOwnerContext(request.context) orelse return .invalid_argument;
-    out_owner.* = openManagedFileHandle(request, context, node) catch |err| return storageOwnerStatusFromError(err);
+    out_owner.* = openManagedFileHandle(request, context, node, grant_secret) catch |err| return storageOwnerStatusFromError(err);
     return .ok;
 }
 

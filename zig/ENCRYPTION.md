@@ -690,7 +690,13 @@ On each enrolled data node, set `storage.local.primary_keyring_dir`,
 `storage.local.managed_operator_secret_file` to absolute paths. The last
 file contains the exact operator-secret bytes used for enrollment. Antfly
 reads 32 to 4096 bytes without trimming and clears its copy at shutdown.
-The field keyring and operator secret stay on the data node. The
+Set `storage.local.managed_grant_secret_file` to a distinct file on
+each enrolled data node to verify row grants with a separate credential.
+The enrolled file and its proofs keep their original operator-secret
+binding after the change. New mounts with this setting accept row
+grants signed with the separate key. Existing deployments without the
+setting retain their original grant verifier. The field keyring and
+operator secret stay on the data node. The
 reservation worker mounts the hosts and the Raft progress loop advances
 them while the catalog table stays hidden. The physical kernel can keep
 either a document or relational Lite owner open with its enrolled file

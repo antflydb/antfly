@@ -2418,6 +2418,12 @@ pub extern fn antfly_managed_file_open(
     out_owner: *?*anyopaque,
 ) callconv(.c) Status;
 
+pub extern fn antfly_managed_file_open_with_grant(
+    request: *const ManagedFilePrepareRequest,
+    grant_secret: BorrowedBytes,
+    out_owner: *?*anyopaque,
+) callconv(.c) Status;
+
 pub extern fn antfly_managed_file_acknowledge(
     owner: ?*anyopaque,
     request: *const ManagedFileAcknowledgeRequest,

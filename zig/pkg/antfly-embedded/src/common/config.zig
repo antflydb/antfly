@@ -258,10 +258,12 @@ pub const Config = struct {
     pub const ManagedRangeFiles = struct {
         field_keyring: []u8,
         operator_secret_file: []u8,
+        grant_secret_file: ?[]u8 = null,
 
         fn deinit(self: ManagedRangeFiles, a: std.mem.Allocator) void {
             a.free(self.field_keyring);
             a.free(self.operator_secret_file);
+            if (self.grant_secret_file) |path| a.free(path);
         }
     };
 
@@ -1205,7 +1207,7 @@ pub const Config = struct {
                     parsed.primary_keyring_dir = try alloc.dupe(u8, dir);
                     try parsed.primaryKeyRegistry().validate();
                 }
-                if (local.managed_field_keyring != null or local.managed_operator_secret_file != null) {
+                if (local.managed_field_keyring != null or local.managed_operator_secret_file != null or local.managed_grant_secret_file != null) {
                     if (parsed.primary_keyring_dir == null) return error.InvalidConfig;
                     const field_path = local.managed_field_keyring orelse return error.InvalidConfig;
                     const operator_path = local.managed_operator_secret_file orelse return error.InvalidConfig;
@@ -1213,11 +1215,19 @@ pub const Config = struct {
                         if (!std.fs.path.isAbsolute(path) or path.len >= std.fs.max_path_bytes or
                             std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidConfig;
                     }
+                    if (local.managed_grant_secret_file) |grant_path| {
+                        if (!std.fs.path.isAbsolute(grant_path) or grant_path.len >= std.fs.max_path_bytes or
+                            std.mem.indexOfScalar(u8, grant_path, 0) != null or std.mem.eql(u8, operator_path, grant_path))
+                            return error.InvalidConfig;
+                    }
                     const owned_field = try alloc.dupe(u8, field_path);
                     errdefer alloc.free(owned_field);
+                    const owned_operator = try alloc.dupe(u8, operator_path);
+                    errdefer alloc.free(owned_operator);
                     parsed.managed_range_files = .{
                         .field_keyring = owned_field,
-                        .operator_secret_file = try alloc.dupe(u8, operator_path),
+                        .operator_secret_file = owned_operator,
+                        .grant_secret_file = if (local.managed_grant_secret_file) |path| try alloc.dupe(u8, path) else null,
                     };
                 }
             },
@@ -1378,7 +1388,7 @@ pub const Config = struct {
                     .object => |object| object,
                     else => return error.InvalidConfig,
                 };
-                if (!objectContainsOnly(local_object, &.{ "base_dir", "primary_keyring_dir", "snapshot_keyring_dir", "managed_field_keyring", "managed_operator_secret_file" })) return error.InvalidConfig;
+                if (!objectContainsOnly(local_object, &.{ "base_dir", "primary_keyring_dir", "snapshot_keyring_dir", "managed_field_keyring", "managed_operator_secret_file", "managed_grant_secret_file" })) return error.InvalidConfig;
             },
             .object => {
                 if (deployment_mode != .serverless) return error.InvalidConfig;
@@ -1649,6 +1659,12 @@ test "common config requires paired absolute managed range key files and a prima
     const files = cfg.storage.managed_range_files.?;
     try std.testing.expectEqualStrings("/run/antfly/fields.json", files.field_keyring);
     try std.testing.expectEqualStrings("/run/antfly/operator", files.operator_secret_file);
+    try std.testing.expect(files.grant_secret_file == null);
+    var separated = try Config.parseFromSlice(a,
+        \\{"storage":{"engine":"local","local":{"primary_keyring_dir":"/run/antfly/primary","managed_field_keyring":"/run/antfly/fields.json","managed_operator_secret_file":"/run/antfly/operator","managed_grant_secret_file":"/run/antfly/grant"}}}
+    );
+    defer separated.deinit();
+    try std.testing.expectEqualStrings("/run/antfly/grant", separated.storage.managed_range_files.?.grant_secret_file.?);
     for ([_][]const u8{
         \\{"storage":{"engine":"local","local":{"primary_keyring_dir":"/run/antfly/primary","managed_field_keyring":"/run/antfly/fields.json"}}}
         ,
