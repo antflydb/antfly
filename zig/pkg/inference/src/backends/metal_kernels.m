@@ -36203,14 +36203,31 @@ static uint32_t termite_metal_lightonocr3_prefill_norm_threads(
     return 0;
 }
 
-static NSUInteger termite_metal_scalar_norm_group_width(termite_metal_decode_runtime *runtime, size_t rows) {
-    if (runtime->resident_scalar_norm_simdgroup && antfly_metal_resident_decode_request &&
-        rows == 870 && runtime->rms_norm_rows_pipeline.threadExecutionWidth == 32) {
-        // Each thread owns a whole row. Distribute rows over 28 groups
-        // without changing the scalar accumulation or output write order.
-        return 32;
+static bool termite_metal_ordered_scalar_norm_rows(termite_metal_decode_runtime *runtime, size_t rows, size_t hidden_size, bool grouped_prefill) {
+    const bool resident_pilot = rows == 870 && antfly_metal_resident_decode_request;
+    return (grouped_prefill || (resident_pilot && runtime->resident_ordered_prefill_norm)) &&
+        hidden_size == 2816u && rows > 32u && rows <= 896u &&
+        runtime->rms_norm_rows_pipeline.threadExecutionWidth == 32u &&
+        !termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_DISABLE_A4B_PREFILL_RMS_ORDERED"));
+}
+
+// The scalar shader supports a whole row per thread or a row per SIMD group.
+static void termite_metal_dispatch_scalar_norm_rows(
+    termite_metal_decode_runtime *runtime,
+    id<MTLComputeCommandEncoder> encoder,
+    size_t rows,
+    size_t hidden_size,
+    bool grouped_prefill
+) {
+    if (termite_metal_ordered_scalar_norm_rows(runtime, rows, hidden_size, grouped_prefill)) {
+        // Lane zero preserves the scalar sum order. All lanes publish the row.
+        antfly_metal_dispatch_threads(encoder, MTLSizeMake(32, rows, 1), MTLSizeMake(32, 1, 1));
+        return;
     }
-    return termite_metal_thread_width(runtime->rms_norm_rows_pipeline, rows);
+    const NSUInteger width = runtime->resident_scalar_norm_simdgroup && rows == 870 && antfly_metal_resident_decode_request &&
+        runtime->rms_norm_rows_pipeline.threadExecutionWidth == 32u
+        ? 32u : termite_metal_thread_width(runtime->rms_norm_rows_pipeline, rows);
+    antfly_metal_dispatch_threads(encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(width, 1, 1));
 }
 
 static void termite_metal_dispatch_rms_norm_rows(
@@ -36240,23 +36257,15 @@ static void termite_metal_dispatch_rms_norm_rows(
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(threads, 1, 1));
         return;
     }
-    // One lane retains the scalar sum order. All lanes publish the wide row.
-    if ((runtime->grouped_flash_prefill || (runtime->resident_ordered_prefill_norm && antfly_metal_resident_decode_request && rows == 870)) &&
-        hidden_size == 2816u && rows > 32u && rows <= 896u &&
-        runtime->rms_norm_rows_pipeline.threadExecutionWidth == 32u &&
-        !termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_DISABLE_A4B_PREFILL_RMS_ORDERED"))) {
-        antfly_metal_set_compute_pipeline(encoder, runtime->rms_norm_rows_pipeline);
-        antfly_metal_dispatch_threads(encoder, MTLSizeMake(32, rows, 1), MTLSizeMake(32, 1, 1));
-        return;
-    }
-    if (termite_metal_rms_norm_rows_reduce_preferred(runtime, rows, hidden_size)) {
+    if (!termite_metal_ordered_scalar_norm_rows(runtime, rows, hidden_size, runtime->grouped_flash_prefill) &&
+        termite_metal_rms_norm_rows_reduce_preferred(runtime, rows, hidden_size)) {
         antfly_metal_set_compute_pipeline(encoder, (runtime->rms_norm_rows_reduce_pipeline));
         [encoder setThreadgroupMemoryLength:256u * sizeof(float) atIndex:0];
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(256, 1, 1));
         return;
     }
     antfly_metal_set_compute_pipeline(encoder, (runtime->rms_norm_rows_pipeline));
-    antfly_metal_dispatch_threads(encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(termite_metal_scalar_norm_group_width(runtime, rows), 1, 1));
+    termite_metal_dispatch_scalar_norm_rows(runtime, encoder, rows, hidden_size, runtime->grouped_flash_prefill);
 }
 
 static int termite_metal_encode_rms_norm_rows(
@@ -67593,7 +67602,7 @@ int termite_metal_decode_runtime_apply_gated_ffn_residual_i2_s_slots(
             [rms_encoder setBuffer:runtime->rms_norm_weight_buffers[post_gate_rms_norm_slot] offset:0 atIndex:1];
             [rms_encoder setBuffer:normed_gated_buffer offset:0 atIndex:2];
             [rms_encoder setBytes:&rms_params length:sizeof(rms_params) atIndex:3];
-            antfly_metal_dispatch_threads(rms_encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(termite_metal_scalar_norm_group_width(runtime, rows), 1, 1));
+            termite_metal_dispatch_scalar_norm_rows(runtime, rms_encoder, rows, intermediate_size, false);
             [rms_encoder endEncoding];
             down_input_buffer = normed_gated_buffer;
         }
@@ -67775,7 +67784,7 @@ static __attribute__((always_inline)) inline int termite_metal_apply_host_gated_
                 [rms_encoder setBuffer:runtime->rms_norm_weight_buffers[post_gate_rms_norm_slot] offset:0 atIndex:1];
                 [rms_encoder setBuffer:normed_gated_buffer offset:0 atIndex:2];
                 [rms_encoder setBytes:&rms_params length:sizeof(rms_params) atIndex:3];
-                antfly_metal_dispatch_threads(rms_encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(termite_metal_scalar_norm_group_width(runtime, rows), 1, 1));
+                termite_metal_dispatch_scalar_norm_rows(runtime, rms_encoder, rows, intermediate_size, false);
                 [rms_encoder endEncoding];
             }
             down_input_buffer = normed_gated_buffer;
@@ -67821,7 +67830,7 @@ static __attribute__((always_inline)) inline int termite_metal_apply_host_gated_
             [post_down_encoder setBuffer:runtime->rms_norm_weight_buffers[post_down_rms_norm_slot] offset:0 atIndex:1];
             [post_down_encoder setBuffer:post_down_buffer offset:0 atIndex:2];
             [post_down_encoder setBytes:&post_down_rms_params length:sizeof(post_down_rms_params) atIndex:3];
-            antfly_metal_dispatch_threads(post_down_encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(termite_metal_scalar_norm_group_width(runtime, rows), 1, 1));
+            termite_metal_dispatch_scalar_norm_rows(runtime, post_down_encoder, rows, hidden_size, false);
             [post_down_encoder endEncoding];
             add_input_buffer = post_down_buffer;
         }
@@ -68310,7 +68319,7 @@ int termite_metal_decode_runtime_apply_gated_ffn_residual_q4_0_pair_q8_0_down_sl
                 [rms_encoder setBuffer:runtime->rms_norm_weight_buffers[post_gate_rms_norm_slot] offset:0 atIndex:1];
                 [rms_encoder setBuffer:normed_gated_buffer offset:0 atIndex:2];
                 [rms_encoder setBytes:&rms_params length:sizeof(rms_params) atIndex:3];
-                antfly_metal_dispatch_threads(rms_encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(termite_metal_scalar_norm_group_width(runtime, rows), 1, 1));
+                termite_metal_dispatch_scalar_norm_rows(runtime, rms_encoder, rows, intermediate_size, false);
                 [rms_encoder endEncoding];
                 down_input_buffer = normed_gated_buffer;
             }
@@ -68340,7 +68349,7 @@ int termite_metal_decode_runtime_apply_gated_ffn_residual_q4_0_pair_q8_0_down_sl
             [post_down_encoder setBuffer:runtime->rms_norm_weight_buffers[post_down_rms_norm_slot] offset:0 atIndex:1];
             [post_down_encoder setBuffer:post_down_buffer offset:0 atIndex:2];
             [post_down_encoder setBytes:&post_down_rms_params length:sizeof(post_down_rms_params) atIndex:3];
-            antfly_metal_dispatch_threads(post_down_encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(termite_metal_scalar_norm_group_width(runtime, rows), 1, 1));
+            termite_metal_dispatch_scalar_norm_rows(runtime, post_down_encoder, rows, hidden_size, false);
             [post_down_encoder endEncoding];
             add_lhs_buffer = post_down_buffer;
         }
@@ -68562,7 +68571,7 @@ int termite_metal_decode_runtime_apply_gated_ffn_residual_q8_0_slots(
                 [rms_encoder setBuffer:runtime->rms_norm_weight_buffers[post_gate_rms_norm_slot] offset:0 atIndex:1];
                 [rms_encoder setBuffer:normed_gated_buffer offset:0 atIndex:2];
                 [rms_encoder setBytes:&rms_params length:sizeof(rms_params) atIndex:3];
-                antfly_metal_dispatch_threads(rms_encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(termite_metal_scalar_norm_group_width(runtime, rows), 1, 1));
+                termite_metal_dispatch_scalar_norm_rows(runtime, rms_encoder, rows, intermediate_size, false);
                 [rms_encoder endEncoding];
                 down_input_buffer = normed_gated_buffer;
             }
@@ -68592,7 +68601,7 @@ int termite_metal_decode_runtime_apply_gated_ffn_residual_q8_0_slots(
             [post_down_encoder setBuffer:runtime->rms_norm_weight_buffers[post_down_rms_norm_slot] offset:0 atIndex:1];
             [post_down_encoder setBuffer:post_down_buffer offset:0 atIndex:2];
             [post_down_encoder setBytes:&post_down_rms_params length:sizeof(post_down_rms_params) atIndex:3];
-            antfly_metal_dispatch_threads(post_down_encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(termite_metal_scalar_norm_group_width(runtime, rows), 1, 1));
+            termite_metal_dispatch_scalar_norm_rows(runtime, post_down_encoder, rows, hidden_size, false);
             [post_down_encoder endEncoding];
             add_lhs_buffer = post_down_buffer;
         }
@@ -69243,7 +69252,7 @@ static int termite_metal_decode_runtime_apply_gated_ffn_residual_q8_0_slots_devi
                 [rms_encoder setBuffer:runtime->rms_norm_weight_buffers[post_gate_rms_norm_slot] offset:0 atIndex:1];
                 [rms_encoder setBuffer:normed_gated_buffer offset:0 atIndex:2];
                 [rms_encoder setBytes:&rms_params length:sizeof(rms_params) atIndex:3];
-                antfly_metal_dispatch_threads(rms_encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(termite_metal_scalar_norm_group_width(runtime, rows), 1, 1));
+                termite_metal_dispatch_scalar_norm_rows(runtime, rms_encoder, rows, intermediate_size, false);
                 termite_metal_end_scoped_compute_encoder(rms_encoder, rms_encoder_owned);
                 down_input_buffer = normed_gated_buffer;
             }

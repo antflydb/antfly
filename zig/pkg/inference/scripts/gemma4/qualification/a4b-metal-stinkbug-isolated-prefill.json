@@ -1,0 +1,844 @@
+{
+  "goal-870-isolated": {
+    "host": "Stinkbug",
+    "package_sha256": "bb87b251077ef1634634ed2db3fb155fb7516b60f6d3a755f50ce799ebde1e61",
+    "prompt_tokens": 870,
+    "output_tokens": 1,
+    "runs": [
+      {
+        "arm": "control",
+        "prefill_ms": 2287,
+        "token_ids": [
+          236798
+        ],
+        "families": [
+          {
+            "kernels": [
+              "termite_apply_head_rms_rope",
+              "termite_apply_rms_norm_add_scale_rows",
+              "termite_apply_rms_norm_rows",
+              "termite_paged_attention_kv_1x",
+              "termite_paged_f16_kv_seed",
+              "termite_q4_0_linear_mm_sg_aligned_tail",
+              "termite_q4_0_pair_linear"
+            ],
+            "encoders": 24,
+            "gpu_ns": 777760958
+          },
+          {
+            "kernels": [
+              "termite_apply_activation_1x",
+              "termite_apply_add_1x",
+              "termite_apply_multiply_1x",
+              "termite_apply_rms_norm_rows",
+              "termite_apply_scale_1x",
+              "termite_gather_axis0_f32_2d",
+              "termite_moe_scatter_add",
+              "termite_q4_0_linear_id",
+              "termite_q4_0_linear_mm_sg_aligned",
+              "termite_q4_0_linear_mm_sg_aligned_tail",
+              "termite_q4_0_pair_linear_id"
+            ],
+            "encoders": 21,
+            "gpu_ns": 538336542
+          },
+          {
+            "kernels": [
+              "termite_apply_activation_1x",
+              "termite_apply_add_1x",
+              "termite_apply_multiply_1x",
+              "termite_apply_rms_norm_rows",
+              "termite_apply_scale_1x",
+              "termite_gather_axis0_f32_2d",
+              "termite_moe_scatter_add",
+              "termite_q4_0_linear_id",
+              "termite_q4_0_linear_mm_sg_aligned_tail",
+              "termite_q4_0_pair_linear_id"
+            ],
+            "encoders": 9,
+            "gpu_ns": 232670961
+          },
+          {
+            "kernels": [
+              "termite_apply_rms_norm_rows"
+            ],
+            "encoders": 61,
+            "gpu_ns": 98069749
+          },
+          {
+            "kernels": [
+              "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1",
+              "termite_apply_head_rms_rope",
+              "termite_apply_rms_norm_add_scale_rows",
+              "termite_apply_rms_norm_rows",
+              "termite_paged_f16_kv_seed",
+              "termite_q4_0_linear_mm_sg_aligned_tail"
+            ],
+            "encoders": 5,
+            "gpu_ns": 93245127
+          },
+          {
+            "kernels": [
+              "termite_apply_head_rms_rope",
+              "termite_apply_rms_norm_add_scale_rows",
+              "termite_apply_rms_norm_rows",
+              "termite_paged_attention_kv_1x",
+              "termite_paged_f16_kv_seed",
+              "termite_q4_0_linear_mm_sg",
+              "termite_q4_0_pair_linear"
+            ],
+            "encoders": 1,
+            "gpu_ns": 41995250
+          },
+          {
+            "kernels": [
+              "termite_q4_0_linear_mm_sg_aligned_tail"
+            ],
+            "encoders": 29,
+            "gpu_ns": 29107415
+          },
+          {
+            "kernels": [
+              "termite_moe_route_select"
+            ],
+            "encoders": 30,
+            "gpu_ns": 16960754
+          },
+          {
+            "kernels": [
+              "termite_apply_linear_multi_row_tiled32_m16_f32"
+            ],
+            "encoders": 30,
+            "gpu_ns": 12239459
+          },
+          {
+            "kernels": [
+              "termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1"
+            ],
+            "encoders": 1,
+            "gpu_ns": 1641416
+          },
+          {
+            "kernels": [
+              "termite_q4_0_linear_mm_sg"
+            ],
+            "encoders": 1,
+            "gpu_ns": 1144250
+          },
+          {
+            "kernels": [
+              "termite_apply_activation_multiply_1x"
+            ],
+            "encoders": 30,
+            "gpu_ns": 1008375
+          },
+          {
+            "kernels": [
+              "termite_q6_k_get_rows"
+            ],
+            "encoders": 1,
+            "gpu_ns": 98625
+          },
+          {
+            "kernels": [
+              "termite_apply_scale_1x"
+            ],
+            "encoders": 1,
+            "gpu_ns": 33667
+          }
+        ],
+        "buffers_sha256": "586a256bb16b0d0df862173b90f520ac8c4227764a4ec2ff846a50d9bde4ba06",
+        "calibration": [
+          542752201603000,
+          542752201603000,
+          542754761595416,
+          542754761595416,
+          125,
+          3
+        ],
+        "prompt_sha256_le_i32": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb"
+      },
+      {
+        "arm": "isolated",
+        "prefill_ms": 2144,
+        "token_ids": [
+          236798
+        ],
+        "families": [
+          {
+            "kernels": [
+              "termite_apply_rms_norm_rows",
+              "termite_q4_0_linear_mm_sg_aligned_tail",
+              "termite_q4_0_pair_linear"
+            ],
+            "encoders": 24,
+            "gpu_ns": 400993166
+          },
+          {
+            "kernels": [
+              "termite_q4_0_linear_mm_sg_aligned",
+              "termite_q4_0_linear_mm_sg_aligned_tail",
+              "termite_q4_0_pair_linear_id"
+            ],
+            "encoders": 21,
+            "gpu_ns": 351946291
+          },
+          {
+            "kernels": [
+              "termite_apply_rms_norm_rows"
+            ],
+            "encoders": 181,
+            "gpu_ns": 294649950
+          },
+          {
+            "kernels": [
+              "termite_paged_attention_kv_1x"
+            ],
+            "encoders": 25,
+            "gpu_ns": 242799623
+          },
+          {
+            "kernels": [
+              "termite_q4_0_linear_mm_sg_aligned_tail"
+            ],
+            "encoders": 116,
+            "gpu_ns": 153519920
+          },
+          {
+            "kernels": [
+              "termite_q4_0_linear_mm_sg_aligned_tail",
+              "termite_q4_0_pair_linear_id"
+            ],
+            "encoders": 9,
+            "gpu_ns": 150828791
+          },
+          {
+            "kernels": [
+              "termite_q4_0_linear_id",
+              "termite_q4_0_linear_mm_sg_aligned",
+              "termite_q4_0_linear_mm_sg_aligned_tail"
+            ],
+            "encoders": 21,
+            "gpu_ns": 95822545
+          },
+          {
+            "kernels": [
+              "termite_q4_0_linear_id",
+              "termite_q4_0_linear_mm_sg_aligned_tail"
+            ],
+            "encoders": 9,
+            "gpu_ns": 40807543
+          },
+          {
+            "kernels": [
+              "termite_apply_rms_norm_rows",
+              "termite_q4_0_linear_mm_sg_aligned_tail"
+            ],
+            "encoders": 5,
+            "gpu_ns": 31096293
+          },
+          {
+            "kernels": [
+              "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1"
+            ],
+            "encoders": 5,
+            "gpu_ns": 22951460
+          },
+          {
+            "kernels": [
+              "termite_apply_rms_norm_rows",
+              "termite_q4_0_linear_mm_sg",
+              "termite_q4_0_pair_linear"
+            ],
+            "encoders": 1,
+            "gpu_ns": 20463500
+          },
+          {
+            "kernels": [
+              "termite_moe_route_select"
+            ],
+            "encoders": 30,
+            "gpu_ns": 16957791
+          },
+          {
+            "kernels": [
+              "termite_apply_linear_multi_row_tiled32_m16_f32"
+            ],
+            "encoders": 30,
+            "gpu_ns": 12241999
+          },
+          {
+            "kernels": [
+              "termite_apply_head_rms_rope"
+            ],
+            "encoders": 60,
+            "gpu_ns": 9744708
+          },
+          {
+            "kernels": [
+              "termite_gather_axis0_f32_2d"
+            ],
+            "encoders": 30,
+            "gpu_ns": 9155209
+          },
+          {
+            "kernels": [
+              "termite_moe_scatter_add"
+            ],
+            "encoders": 30,
+            "gpu_ns": 6890082
+          },
+          {
+            "kernels": [
+              "termite_q4_0_linear_mm_sg"
+            ],
+            "encoders": 4,
+            "gpu_ns": 5659167
+          },
+          {
+            "kernels": [
+              "termite_apply_multiply_1x"
+            ],
+            "encoders": 30,
+            "gpu_ns": 3930622
+          },
+          {
+            "kernels": [
+              "termite_apply_add_1x"
+            ],
+            "encoders": 60,
+            "gpu_ns": 3400002
+          },
+          {
+            "kernels": [
+              "termite_apply_activation_1x"
+            ],
+            "encoders": 30,
+            "gpu_ns": 2732334
+          },
+          {
+            "kernels": [
+              "termite_apply_rms_norm_add_scale_rows"
+            ],
+            "encoders": 30,
+            "gpu_ns": 2187166
+          },
+          {
+            "kernels": [
+              "termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1"
+            ],
+            "encoders": 1,
+            "gpu_ns": 1653666
+          },
+          {
+            "kernels": [
+              "termite_apply_activation_multiply_1x"
+            ],
+            "encoders": 30,
+            "gpu_ns": 1046746
+          },
+          {
+            "kernels": [
+              "termite_apply_scale_1x"
+            ],
+            "encoders": 31,
+            "gpu_ns": 1026669
+          },
+          {
+            "kernels": [
+              "termite_paged_f16_kv_seed"
+            ],
+            "encoders": 30,
+            "gpu_ns": 1013083
+          },
+          {
+            "kernels": [
+              "termite_q6_k_get_rows"
+            ],
+            "encoders": 1,
+            "gpu_ns": 102500
+          }
+        ],
+        "buffers_sha256": "0281a8f0213fddade1795469fd7af59fdb6921ea5abf1cc79e42795f39a70c63",
+        "calibration": [
+          542755590316208,
+          542755590316208,
+          542758004650583,
+          542758004650583,
+          125,
+          3
+        ],
+        "prompt_sha256_le_i32": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb"
+      }
+    ]
+  },
+  "goal-870-isolated-four-row": {
+    "host": "Stinkbug",
+    "package_sha256": "18bbf2bac4327e200be5b07ebe04b62f45ce9698dfd0f6635868011b6aab9481",
+    "prompt_tokens": 870,
+    "output_tokens": 1,
+    "runs": [
+      {
+        "arm": "control",
+        "prefill_ms": 1508,
+        "token_ids": [
+          236798
+        ],
+        "families": [
+          {
+            "kernels": [
+              "termite_apply_head_rms_rope",
+              "termite_apply_rms_norm_add_scale_rows",
+              "termite_apply_rms_norm_rows",
+              "termite_paged_attention_kv_1x",
+              "termite_paged_f16_kv_seed",
+              "termite_q4_0_linear_mm_sg_aligned_tail",
+              "termite_q4_0_pair_linear"
+            ],
+            "encoders": 24,
+            "gpu_ns": 581336627
+          },
+          {
+            "kernels": [
+              "termite_apply_rms_norm_rows"
+            ],
+            "encoders": 121,
+            "gpu_ns": 194466958
+          },
+          {
+            "kernels": [
+              "q4_0_f32_routed_projection_32x64"
+            ],
+            "encoders": 60,
+            "gpu_ns": 176861085
+          },
+          {
+            "kernels": [
+              "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1",
+              "termite_apply_head_rms_rope",
+              "termite_apply_rms_norm_add_scale_rows",
+              "termite_apply_rms_norm_rows",
+              "termite_paged_f16_kv_seed",
+              "termite_q4_0_linear_mm_sg_aligned_tail"
+            ],
+            "encoders": 5,
+            "gpu_ns": 93274875
+          },
+          {
+            "kernels": [
+              "q4_0_f32_grouped_projection_32x64"
+            ],
+            "encoders": 30,
+            "gpu_ns": 87964833
+          },
+          {
+            "kernels": [
+              "termite_apply_add_1x",
+              "termite_apply_rms_norm_rows",
+              "termite_apply_scale_1x"
+            ],
+            "encoders": 30,
+            "gpu_ns": 52207247
+          },
+          {
+            "kernels": [
+              "termite_q4_0_linear_mm_sg_aligned_tail"
+            ],
+            "encoders": 29,
+            "gpu_ns": 29122583
+          },
+          {
+            "kernels": [
+              "termite_apply_head_rms_rope",
+              "termite_apply_rms_norm_add_scale_rows",
+              "termite_apply_rms_norm_rows",
+              "termite_paged_attention_kv_1x",
+              "termite_paged_f16_kv_seed",
+              "termite_q4_0_linear_mm_sg",
+              "termite_q4_0_pair_linear"
+            ],
+            "encoders": 1,
+            "gpu_ns": 28772959
+          },
+          {
+            "kernels": [
+              "termite_apply_linear_multi_row_tiled32_m16_f32"
+            ],
+            "encoders": 30,
+            "gpu_ns": 12268248
+          },
+          {
+            "kernels": [
+              "q4_0_routed_short_pair"
+            ],
+            "encoders": 30,
+            "gpu_ns": 10596248
+          },
+          {
+            "kernels": [
+              "termite_apply_multiply_1x"
+            ],
+            "encoders": 30,
+            "gpu_ns": 8552040
+          },
+          {
+            "kernels": [
+              "termite_apply_activation_1x"
+            ],
+            "encoders": 30,
+            "gpu_ns": 8179956
+          },
+          {
+            "kernels": [
+              "q4_0_routed_short_projection"
+            ],
+            "encoders": 30,
+            "gpu_ns": 7919831
+          },
+          {
+            "kernels": [
+              "termite_moe_scatter_add"
+            ],
+            "encoders": 30,
+            "gpu_ns": 6667497
+          },
+          {
+            "kernels": [
+              "termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1"
+            ],
+            "encoders": 1,
+            "gpu_ns": 1656750
+          },
+          {
+            "kernels": [
+              "termite_q4_0_linear_mm_sg"
+            ],
+            "encoders": 1,
+            "gpu_ns": 1144250
+          },
+          {
+            "kernels": [
+              "termite_apply_activation_multiply_1x"
+            ],
+            "encoders": 30,
+            "gpu_ns": 991417
+          },
+          {
+            "kernels": [
+              "termite_moe_route_select_tg_register"
+            ],
+            "encoders": 30,
+            "gpu_ns": 795753
+          },
+          {
+            "kernels": [
+              "write_q4_projection_directory"
+            ],
+            "encoders": 30,
+            "gpu_ns": 417290
+          },
+          {
+            "kernels": [
+              "compact_expert_runs"
+            ],
+            "encoders": 30,
+            "gpu_ns": 378375
+          },
+          {
+            "kernels": [
+              "prepare_eight_route_scatter"
+            ],
+            "encoders": 30,
+            "gpu_ns": 219500
+          },
+          {
+            "kernels": [
+              "index_expert_routes"
+            ],
+            "encoders": 30,
+            "gpu_ns": 201294
+          },
+          {
+            "kernels": [
+              "termite_q6_k_get_rows"
+            ],
+            "encoders": 1,
+            "gpu_ns": 98417
+          },
+          {
+            "kernels": [
+              "scatter_sorted_routes"
+            ],
+            "encoders": 30,
+            "gpu_ns": 89916
+          },
+          {
+            "kernels": [
+              "swap_q4_projection_dimensions"
+            ],
+            "encoders": 30,
+            "gpu_ns": 85002
+          },
+          {
+            "kernels": [
+              "termite_apply_scale_1x"
+            ],
+            "encoders": 1,
+            "gpu_ns": 33292
+          }
+        ],
+        "buffers_sha256": "47ae0695b1a58b3671d2c869206fee06e311b5e45840ed3737ee2158bdaf7227",
+        "calibration": [
+          542826658629166,
+          542826658629166,
+          542828378710541,
+          542828378710541,
+          125,
+          3
+        ],
+        "prompt_sha256_le_i32": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb"
+      },
+      {
+        "arm": "isolated",
+        "prefill_ms": 1474,
+        "token_ids": [
+          236798
+        ],
+        "families": [
+          {
+            "kernels": [
+              "termite_apply_rms_norm_rows"
+            ],
+            "encoders": 181,
+            "gpu_ns": 290745368
+          },
+          {
+            "kernels": [
+              "termite_paged_attention_kv_1x"
+            ],
+            "encoders": 25,
+            "gpu_ns": 242793041
+          },
+          {
+            "kernels": [
+              "termite_apply_rms_norm_rows",
+              "termite_q4_0_linear_mm_sg_aligned_tail",
+              "termite_q4_0_pair_linear"
+            ],
+            "encoders": 24,
+            "gpu_ns": 204211583
+          },
+          {
+            "kernels": [
+              "q4_0_f32_routed_projection_32x64"
+            ],
+            "encoders": 60,
+            "gpu_ns": 176863081
+          },
+          {
+            "kernels": [
+              "termite_q4_0_linear_mm_sg_aligned_tail"
+            ],
+            "encoders": 116,
+            "gpu_ns": 153509166
+          },
+          {
+            "kernels": [
+              "q4_0_f32_grouped_projection_32x64"
+            ],
+            "encoders": 30,
+            "gpu_ns": 88053710
+          },
+          {
+            "kernels": [
+              "termite_apply_rms_norm_rows",
+              "termite_q4_0_linear_mm_sg_aligned_tail"
+            ],
+            "encoders": 5,
+            "gpu_ns": 31065833
+          },
+          {
+            "kernels": [
+              "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1"
+            ],
+            "encoders": 5,
+            "gpu_ns": 22950542
+          },
+          {
+            "kernels": [
+              "termite_apply_rms_norm_rows",
+              "termite_q4_0_linear_mm_sg",
+              "termite_q4_0_pair_linear"
+            ],
+            "encoders": 1,
+            "gpu_ns": 12898584
+          },
+          {
+            "kernels": [
+              "termite_apply_linear_multi_row_tiled32_m16_f32"
+            ],
+            "encoders": 30,
+            "gpu_ns": 12203626
+          },
+          {
+            "kernels": [
+              "q4_0_routed_short_pair"
+            ],
+            "encoders": 30,
+            "gpu_ns": 10590164
+          },
+          {
+            "kernels": [
+              "termite_apply_head_rms_rope"
+            ],
+            "encoders": 60,
+            "gpu_ns": 9789003
+          },
+          {
+            "kernels": [
+              "termite_apply_multiply_1x"
+            ],
+            "encoders": 30,
+            "gpu_ns": 8547749
+          },
+          {
+            "kernels": [
+              "termite_apply_activation_1x"
+            ],
+            "encoders": 30,
+            "gpu_ns": 8178250
+          },
+          {
+            "kernels": [
+              "q4_0_routed_short_projection"
+            ],
+            "encoders": 30,
+            "gpu_ns": 7927334
+          },
+          {
+            "kernels": [
+              "termite_moe_scatter_add"
+            ],
+            "encoders": 30,
+            "gpu_ns": 6646581
+          },
+          {
+            "kernels": [
+              "termite_q4_0_linear_mm_sg"
+            ],
+            "encoders": 4,
+            "gpu_ns": 5647291
+          },
+          {
+            "kernels": [
+              "termite_apply_add_1x"
+            ],
+            "encoders": 60,
+            "gpu_ns": 3550750
+          },
+          {
+            "kernels": [
+              "termite_apply_rms_norm_add_scale_rows"
+            ],
+            "encoders": 30,
+            "gpu_ns": 2163586
+          },
+          {
+            "kernels": [
+              "termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1"
+            ],
+            "encoders": 1,
+            "gpu_ns": 1652542
+          },
+          {
+            "kernels": [
+              "termite_paged_f16_kv_seed"
+            ],
+            "encoders": 30,
+            "gpu_ns": 1035671
+          },
+          {
+            "kernels": [
+              "termite_apply_activation_multiply_1x"
+            ],
+            "encoders": 30,
+            "gpu_ns": 1004790
+          },
+          {
+            "kernels": [
+              "termite_apply_scale_1x"
+            ],
+            "encoders": 31,
+            "gpu_ns": 833331
+          },
+          {
+            "kernels": [
+              "termite_moe_route_select_tg_register"
+            ],
+            "encoders": 30,
+            "gpu_ns": 781665
+          },
+          {
+            "kernels": [
+              "write_q4_projection_directory"
+            ],
+            "encoders": 30,
+            "gpu_ns": 407503
+          },
+          {
+            "kernels": [
+              "compact_expert_runs"
+            ],
+            "encoders": 30,
+            "gpu_ns": 350461
+          },
+          {
+            "kernels": [
+              "prepare_eight_route_scatter"
+            ],
+            "encoders": 30,
+            "gpu_ns": 205541
+          },
+          {
+            "kernels": [
+              "index_expert_routes"
+            ],
+            "encoders": 30,
+            "gpu_ns": 191209
+          },
+          {
+            "kernels": [
+              "termite_q6_k_get_rows"
+            ],
+            "encoders": 1,
+            "gpu_ns": 102084
+          },
+          {
+            "kernels": [
+              "scatter_sorted_routes"
+            ],
+            "encoders": 30,
+            "gpu_ns": 93205
+          },
+          {
+            "kernels": [
+              "swap_q4_projection_dimensions"
+            ],
+            "encoders": 30,
+            "gpu_ns": 87915
+          }
+        ],
+        "buffers_sha256": "308a7ca5c38dbdab4df48a7ba4be720b90c4a1c026b28ac569f17e79ea32d8f4",
+        "calibration": [
+          542829313224000,
+          542829313224000,
+          542831023347083,
+          542831023347083,
+          125,
+          3
+        ],
+        "prompt_sha256_le_i32": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb"
+      }
+    ]
+  }
+}
