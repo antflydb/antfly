@@ -1,0 +1,334 @@
+{
+  "host": "Wolfspider",
+  "input_tokens": 3750,
+  "output_tokens": 512,
+  "native_sha256": "c2b216ccb6e1757a6a093404d87a43f35f10a193ae12504a694f751b75e1f06b",
+  "selection": "Named M4 Max long-prefill profile, separate encoders. Host override 0. Device routing override unset.",
+  "exact": "Per-engine control for each prompt",
+  "complete_routing_chains_in_command_buffer": {
+    "host": 0,
+    "device": 150
+  },
+  "host_and_device_snapshot_sha256": {
+    "896": {
+      "ids": "d367979e9bdad8cfcc65de1e77641cf38e64913a2fcd223e611a0a8536c87cb9",
+      "probabilities": "a48ae284f78712875b6f83869182d248dfd21a8a3d3a762c5a8d7f9378b640b2",
+      "scaled_weights": "18fda63cf4bf9dd93d6c565de981701fbcb7e21195b85df68abc056dfe8dc735",
+      "output": "6c94190c2070a0c48442b887834f77e9d2c7f6850c3fe23cf9832a5790aed802"
+    },
+    "166": {
+      "ids": "c6a946ffede3e83d8a784224f2fd724ebe46931aafa3201c110e25f819ea2217",
+      "probabilities": "981318a01fa70a5a4b6e24d8e7970b0a50f7032dbe3a5100c743f769359c4bd9",
+      "scaled_weights": "2c9c82ecbe8a27942f07ca05a5a81da9446d914965d80a47356d3210b04abb44",
+      "output": "daaf681dbf0d862fa2e6758e61cab6ef462598b75072811ceb91b83db22692d1"
+    }
+  },
+  "paired_medians": {
+    "separate-prefill-pairs": {
+      "device": {
+        "prefill_ms": 4358.0,
+        "decode_ms": 6616.0,
+        "wall_s": 11.307228250196204
+      },
+      "pinned": {
+        "prefill_ms": 3081.05,
+        "decode_ms": 5477.44,
+        "wall_s": 9.650781624950469
+      }
+    },
+    "separate-prefill-second-prompt": {
+      "device": {
+        "prefill_ms": 4343.0,
+        "decode_ms": 6586.0,
+        "wall_s": 11.312600875040516
+      },
+      "pinned": {
+        "prefill_ms": 3071.89,
+        "decode_ms": 5464.82,
+        "wall_s": 9.560519624967128
+      }
+    }
+  },
+  "rows": [
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "host",
+      "phase": "snapshot",
+      "rep": 0,
+      "prefill_ms": 4969.0,
+      "decode_ms": 6508.0,
+      "wall_s": 15.058120707981288,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "device",
+      "phase": "snapshot",
+      "rep": 0,
+      "prefill_ms": 4359.0,
+      "decode_ms": 6502.0,
+      "wall_s": 11.265544415917248,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "host",
+      "phase": "gate",
+      "rep": 0,
+      "prefill_ms": 4966.0,
+      "decode_ms": 6647.0,
+      "wall_s": 11.982427790993825,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "device",
+      "phase": "gate",
+      "rep": 0,
+      "prefill_ms": 4427.0,
+      "decode_ms": 6629.0,
+      "wall_s": 11.518149041105062,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "host",
+      "phase": "gate",
+      "rep": 0,
+      "prefill_ms": 4973.0,
+      "decode_ms": 6619.0,
+      "wall_s": 11.98332850006409,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "device",
+      "phase": "gate",
+      "rep": 0,
+      "prefill_ms": 4344.0,
+      "decode_ms": 6631.0,
+      "wall_s": 11.354707000078633,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "host",
+      "phase": "trace",
+      "rep": 0,
+      "prefill_ms": 4947.0,
+      "decode_ms": 6502.0,
+      "wall_s": 12.026895500021055,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "device",
+      "phase": "trace",
+      "rep": 0,
+      "prefill_ms": 4335.0,
+      "decode_ms": 6618.0,
+      "wall_s": 11.436574290972203,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "device",
+      "phase": "paired",
+      "rep": 0,
+      "prefill_ms": 4456.0,
+      "decode_ms": 6616.0,
+      "wall_s": 11.439933750079945,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "pinned",
+      "phase": "paired",
+      "rep": 0,
+      "prefill_ms": 3081.05,
+      "decode_ms": 5483.93,
+      "wall_s": 9.609615749912336,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "pinned",
+      "phase": "paired",
+      "rep": 1,
+      "prefill_ms": 3076.98,
+      "decode_ms": 5473.81,
+      "wall_s": 9.707671999931335,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "device",
+      "phase": "paired",
+      "rep": 1,
+      "prefill_ms": 4353.0,
+      "decode_ms": 6616.0,
+      "wall_s": 11.349756750045344,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "device",
+      "phase": "paired",
+      "rep": 2,
+      "prefill_ms": 4363.0,
+      "decode_ms": 6594.0,
+      "wall_s": 11.259985083946958,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "pinned",
+      "phase": "paired",
+      "rep": 2,
+      "prefill_ms": 3084.41,
+      "decode_ms": 5477.44,
+      "wall_s": 9.668482791865245,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "pinned",
+      "phase": "paired",
+      "rep": 3,
+      "prefill_ms": 3085.98,
+      "decode_ms": 5475.1,
+      "wall_s": 9.650781624950469,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "device",
+      "phase": "paired",
+      "rep": 3,
+      "prefill_ms": 4358.0,
+      "decode_ms": 6600.0,
+      "wall_s": 11.277079124934971,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "device",
+      "phase": "paired",
+      "rep": 4,
+      "prefill_ms": 4354.0,
+      "decode_ms": 6631.0,
+      "wall_s": 11.307228250196204,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "pinned",
+      "phase": "paired",
+      "rep": 4,
+      "prefill_ms": 3077.32,
+      "decode_ms": 5478.38,
+      "wall_s": 9.596564792096615,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "device",
+      "phase": "paired",
+      "rep": 0,
+      "prefill_ms": 4341.0,
+      "decode_ms": 6572.0,
+      "wall_s": 11.366284667048603,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "pinned",
+      "phase": "paired",
+      "rep": 0,
+      "prefill_ms": 3066.51,
+      "decode_ms": 5478.49,
+      "wall_s": 9.550964208086953,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "pinned",
+      "phase": "paired",
+      "rep": 1,
+      "prefill_ms": 3073.4,
+      "decode_ms": 5485.65,
+      "wall_s": 9.723044290905818,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "device",
+      "phase": "paired",
+      "rep": 1,
+      "prefill_ms": 4343.0,
+      "decode_ms": 6615.0,
+      "wall_s": 11.252105667022988,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "device",
+      "phase": "paired",
+      "rep": 2,
+      "prefill_ms": 4344.0,
+      "decode_ms": 6617.0,
+      "wall_s": 11.312600875040516,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "pinned",
+      "phase": "paired",
+      "rep": 2,
+      "prefill_ms": 3071.89,
+      "decode_ms": 5462.99,
+      "wall_s": 9.68560816696845,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "pinned",
+      "phase": "paired",
+      "rep": 3,
+      "prefill_ms": 3070.9,
+      "decode_ms": 5463.76,
+      "wall_s": 9.560519624967128,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "device",
+      "phase": "paired",
+      "rep": 3,
+      "prefill_ms": 4342.0,
+      "decode_ms": 6521.0,
+      "wall_s": 11.338057209039107,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "device",
+      "phase": "paired",
+      "rep": 4,
+      "prefill_ms": 4350.0,
+      "decode_ms": 6586.0,
+      "wall_s": 11.239653291879222,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "pinned",
+      "phase": "paired",
+      "rep": 4,
+      "prefill_ms": 3077.74,
+      "decode_ms": 5464.82,
+      "wall_s": 9.533177457982674,
+      "exact": true
+    }
+  ]
+}
