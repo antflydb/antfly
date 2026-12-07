@@ -63,6 +63,7 @@ pub const Provider = struct {
     resident_calls: usize = 0,
     file_matrix_calls: usize = 0,
     file_vector_calls: usize = 0,
+    file_view_calls: usize = 0,
     staged_calls: usize = 0,
     pub fn open(allocator: std.mem.Allocator, path: []const u8) !Provider {
         if (std.mem.eql(u8, path, "builtin")) {
@@ -121,6 +122,7 @@ pub const Provider = struct {
             session = null;
             if (self.device_softmax != null or self.device_bmm != null) std.debug.print("reference resident softmax={d} bmm={d}\n", .{ self.resident_softmax_calls, self.resident_bmm_calls });
             if (self.file_matrix != null) std.debug.print("reference compact expert matrices={d} vectors={d}\n", .{ self.file_matrix_calls, self.file_vector_calls });
+            if (self.file_view_calls > 0) std.debug.print("reference file projection views={d}\n", .{self.file_view_calls});
             std.debug.print("reference linear resident={d} staged={d} RMS resident={d} staged={d}\n", .{ self.resident_calls, self.staged_calls, self.norms_direct, self.norms_staged });
         }
         if (self.lib) |*lib| lib.close();
@@ -181,6 +183,31 @@ pub fn linearFile(cb: *const ops.ComputeBackend, input: CT, fd: std.posix.fd_t, 
         if (rows == 1) session.?.file_vector_calls += 1 else session.?.file_matrix_calls += 1;
     }
     return result;
+}
+
+/// Project a compact expert into its contiguous run in the shared layer output.
+pub fn linearFileInto(cb: *const ops.ComputeBackend, input: CT, output: CT, first_row: usize, fd: std.posix.fd_t, offset: u64, rows: usize, width: usize, columns: usize) !bool {
+    if (comptime !@import("build_options").enable_metal or @import("builtin").os.tag != .macos) return false;
+    if (cb.kind() != .metal or !active() or session.?.lib != null or session.?.file_matrix == null) return false;
+    if (rows == 1 and (width % 8 != 0 or !@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_METAL_COMPACT_EXPERT_VECTOR"))) return false;
+    const metal = @import("../ops/metal_compute.zig").MetalCompute;
+    var x = (try metal.retainDenseDeviceTensor(input)) orelse return false;
+    defer x.deinit();
+    var y = (try metal.retainDenseDeviceTensor(output)) orelse return false;
+    defer y.deinit();
+    if (x.dtype != .f32 or y.dtype != .f32 or x.elemCount() != try std.math.mul(usize, rows, width)) return false;
+    const end = try std.math.add(usize, first_row, rows);
+    if (columns == 0 or end > y.elemCount() / columns) return error.InvalidShape;
+    const byte_offset = try std.math.mul(usize, first_row * columns, @sizeOf(f32));
+    const output_offset = try std.math.add(usize, y.deviceByteOffset(), byte_offset);
+    const Run = *const fn (*anyopaque, usize, *anyopaque, usize, c_int, u64, usize, usize, usize) callconv(.c) c_int;
+    const run = @extern(Run, .{ .name = "antfly_bf16_file_projection_f32_views" });
+    try cb.synchronize();
+    if (run(x.deviceHandle().?, x.deviceByteOffset(), y.deviceHandle().?, output_offset, fd, offset, rows, width, columns) != 0) return error.SourceArithmeticUnavailable;
+    y.noteDeviceWrite();
+    if (rows == 1) session.?.file_vector_calls += 1 else session.?.file_matrix_calls += 1;
+    session.?.file_view_calls += 1;
+    return true;
 }
 
 fn runDeviceMatrix(cb: *const ops.ComputeBackend, input: CT, weight: MatrixWeight, rows: usize, width: usize, columns: usize) !?CT {

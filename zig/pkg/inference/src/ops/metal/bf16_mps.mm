@@ -268,7 +268,8 @@ extern "C" int antfly_reference_device_softmax(void *input, void *output,
 
 template<bool PackedWeight = false>
 static int reference_vector(id<MTLBuffer> a, id<MTLBuffer> b, id<MTLBuffer> c,
-                            size_t k, size_t n, size_t weightOffset = 0) {
+                            size_t k, size_t n, size_t weightOffset = 0,
+                            size_t inputOffset = 0, size_t outputOffset = 0) {
   @autoreleasepool {
     @try {
       id<MTLDevice> dev = a.device;
@@ -339,9 +340,9 @@ kernel void bf16_gemv_simd32_vec8(device const float *x [[buffer(0)]],
       id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
       unsigned int dims[2] = {(unsigned)k, (unsigned)n};
       [e setComputePipelineState:pso];
-      [e setBuffer:a offset:0 atIndex:0];
+      [e setBuffer:a offset:inputOffset atIndex:0];
       [e setBuffer:b offset:weightOffset atIndex:1];
-      [e setBuffer:c offset:0 atIndex:2];
+      [e setBuffer:c offset:outputOffset atIndex:2];
       [e setBytes:dims length:sizeof(dims) atIndex:3];
       [e dispatchThreadgroups:MTLSizeMake((n + 3) / 4, 1, 1)
           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -415,11 +416,12 @@ static id<MTLComputePipelineState> conversion(id<MTLDevice> device,
 }
 static void encodeConversion(id<MTLCommandBuffer> cmd, id<MTLBuffer> a,
                              id<MTLBuffer> b, size_t count,
-                             id<MTLComputePipelineState> pipeline) {
+                             id<MTLComputePipelineState> pipeline,
+                             size_t inputOffset = 0, size_t outputOffset = 0) {
   auto encoder = [cmd computeCommandEncoder];
   [encoder setComputePipelineState:pipeline];
-  [encoder setBuffer:a offset:0 atIndex:0];
-  [encoder setBuffer:b offset:0 atIndex:1];
+  [encoder setBuffer:a offset:inputOffset atIndex:0];
+  [encoder setBuffer:b offset:outputOffset atIndex:1];
   [encoder dispatchThreads:MTLSizeMake(count, 1, 1)
       threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   [encoder endEncoding];
@@ -555,7 +557,8 @@ static MPSGraphTensorData *mappedBf16Weight(id<MTLDevice> device, int fd,
 }
 
 static int deviceBf16Matrix(void *input, void *weight, void *output, size_t m,
-                            size_t k, size_t n, int fd, uint64_t offset) {
+                            size_t k, size_t n, int fd, uint64_t offset,
+                            size_t inputOffset = 0, size_t outputOffset = 0) {
   @autoreleasepool {
     @try {
       id<MTLBuffer> x = (__bridge id<MTLBuffer>)input,
@@ -563,7 +566,9 @@ static int deviceBf16Matrix(void *input, void *weight, void *output, size_t m,
                     y = (__bridge id<MTLBuffer>)output;
       if (!x || !y || (fd < 0 && (!w || x.device != w.device)) || x.device != y.device)
         return 1;
-      if (x.length / 4 < m * k || (fd < 0 && w.length / 4 < n * k) || y.length / 4 < m * n)
+      if (inputOffset % 4 || outputOffset % 4 || inputOffset > x.length || outputOffset > y.length ||
+          (x.length - inputOffset) / 4 < m * k || (fd < 0 && w.length / 4 < n * k) ||
+          (y.length - outputOffset) / 4 < m * n)
         return 2;
       if (m == 1) {
         if (fd < 0)
@@ -572,13 +577,13 @@ static int deviceBf16Matrix(void *input, void *weight, void *output, size_t m,
         if (mapVector && std::strcmp(mapVector, "1") == 0 && offset % 4 == 0) {
           size_t prefix = 0;
           auto mapped = mappedBf16Buffer(x.device, fd, offset, n * k * sizeof(uint16_t), &prefix);
-          if (mapped) return reference_vector<true>(x, mapped, y, k, n, prefix);
+          if (mapped) return reference_vector<true>(x, mapped, y, k, n, prefix, inputOffset, outputOffset);
         }
         auto packed = [x.device newBufferWithLength:n * k * sizeof(uint16_t)
                                             options:MTLResourceStorageModeShared];
         if (!packed) return 3;
         if (int status = readBf16Weight(packed, fd, offset, n * k * sizeof(uint16_t))) return status;
-        return reference_vector<true>(x, packed, y, k, n);
+        return reference_vector<true>(x, packed, y, k, n, 0, inputOffset, outputOffset);
       }
       id<MTLDevice> device = x.device;
       static id<MTLCommandQueue> queue = [device newCommandQueue];
@@ -609,7 +614,7 @@ static int deviceBf16Matrix(void *input, void *weight, void *output, size_t m,
       id<MTLCommandBuffer> prep = bound_result ? command : [queue commandBuffer];
       if (!prep)
         return 4;
-      encodeConversion(prep, x, a, m * k, pack);
+      encodeConversion(prep, x, a, m * k, pack, inputOffset);
       if (fd < 0)
         encodeConversion(prep, w, b, n * k, pack);
       if (!bound_result) {
@@ -671,7 +676,7 @@ static int deviceBf16Matrix(void *input, void *weight, void *output, size_t m,
                                                 offset:0
                                             rowStrides:nullptr];
       }
-      encodeConversion(finish, c, y, m * n, widen);
+      encodeConversion(finish, c, y, m * n, widen, 0, outputOffset);
       [finish commit];
       [finish waitUntilCompleted];
       if (finish.error)
@@ -691,12 +696,23 @@ extern "C" int antfly_reference_device_bf16_matrix(void *input, void *weight,
   return deviceBf16Matrix(input, weight, output, m, k, n, -1, 0);
 }
 
-extern "C" int antfly_reference_bf16_matrix_file_weight(void *input,
-    void *output, int fd, uint64_t offset, size_t m, size_t k, size_t n) {
+static int fileProjection(void *input, size_t inputOffset, void *output, size_t outputOffset,
+                          int fd, uint64_t offset, size_t m, size_t k, size_t n) {
   if (fd < 0 || !k || !n || !m || k > SIZE_MAX / n / 2 ||
       k > SIZE_MAX / m / 4 || n > SIZE_MAX / m / 4)
     return 2;
-  return deviceBf16Matrix(input, nullptr, output, m, k, n, fd, offset);
+  return deviceBf16Matrix(input, nullptr, output, m, k, n, fd, offset, inputOffset, outputOffset);
+}
+
+extern "C" int antfly_bf16_file_projection_f32_views(void *input, size_t inputOffset,
+    void *output, size_t outputOffset, int fd, uint64_t offset, size_t m, size_t k, size_t n) {
+  if (input == output) return 2;
+  return fileProjection(input, inputOffset, output, outputOffset, fd, offset, m, k, n);
+}
+
+extern "C" int antfly_reference_bf16_matrix_file_weight(void *input,
+    void *output, int fd, uint64_t offset, size_t m, size_t k, size_t n) {
+  return fileProjection(input, 0, output, 0, fd, offset, m, k, n);
 }
 
 extern "C" int antfly_reference_device_rms(void *input, void *weights,

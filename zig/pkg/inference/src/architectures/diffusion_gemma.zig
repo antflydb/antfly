@@ -527,6 +527,15 @@ pub const RoutedExperts = struct {
             const x = try cb.sliceRows2D(allocator, input, first, count, bank.columns);
             defer cb.free(x);
             if (cb.kind() == .metal) {
+                if (bank.fd) |fd| {
+                    if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_METAL_EXPERT_PROJECTION_VIEWS")) {
+                        const offset = try std.math.add(u64, bank.file_offset, expert * @divExact(bank.bytes.len, self.experts));
+                        if (try mps_reference.linearFileInto(cb, x, output, first, fd, offset, count, bank.columns, bank.rows)) {
+                            first = end;
+                            continue;
+                        }
+                    }
+                }
                 const projected = try bank.linear(cb, allocator, x, expert, self.experts, count);
                 defer cb.free(projected);
                 if (!try cb.copyRows2D(allocator, output, first, projected, 0, count, bank.rows)) return error.UnsupportedBackendOp;
