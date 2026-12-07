@@ -361,7 +361,8 @@ and refusals with a full waiter queue and with one waiter place left free.
 The slot-turnover experiment runs two independent open-loop producers against
 the native standalone listener. One authenticated user offers transactions from
 16 connections and another offers one transaction every 500 ms across two connections. Each successful
-transaction holds one of four slots for 40 ms before rollback. Eight waiter
+extended-query cycle holds one of four slots for 40 ms after BindComplete, then
+executes SELECT 1 and releases the slot at Sync. Eight waiter
 places are available. The benchmark rotates the order of four policies across
 rounds: FIFO, a per-principal ceiling of four waiters, round-robin grants across
 queued principals, and both changes together. Every policy can use every free

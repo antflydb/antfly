@@ -19,6 +19,8 @@ import argparse
 import json
 import math
 import os
+import socket
+import struct
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -27,9 +29,50 @@ from threading import Event
 from unittest.mock import patch
 
 import conftest as harness
-from bench_pgwire_density import pool_metrics, principal_clients, run_open_loop
+import psycopg
+from bench_pgwire_density import frame, pool_metrics, principal_clients, run_open_loop
 
 POLICIES = ("fifo", "admission", "round_robin", "admission_round_robin")
+
+
+def message(reader):
+    header = reader.read(5)
+    if len(header) != 5:
+        raise EOFError("incomplete pgwire header")
+    length = struct.unpack_from("!I", header, 1)[0]
+    if not 4 <= length <= 65536:
+        raise ValueError(f"unexpected frame length {length}")
+    body = reader.read(length - 4)
+    if len(body) != length - 4:
+        raise EOFError("incomplete pgwire body")
+    return header[:1], body
+
+
+def held_query(channel, hold_seconds):
+    wire, reader = channel
+    wire.sendall(
+        frame(b"P", b"\0SELECT 1\0\0\0") + frame(b"B", b"\0\0" + bytes(6)) + frame(b"H")
+    )
+    for expected in (b"1", b"2"):
+        tag, body = message(reader)
+        if tag == b"E":
+            fields = {field[:1]: field[1:] for field in body.split(b"\0") if field}
+            wire.sendall(frame(b"S"))
+            if message(reader) != (b"Z", b"I"):
+                raise ValueError("refused extended cycle did not return to idle")
+            raise psycopg.errors.lookup(fields[b"C"].decode())(fields[b"M"].decode())
+        if (tag, body) != (expected, b""):
+            raise ValueError(f"unexpected admission response {(tag, body)!r}")
+    time.sleep(hold_seconds)
+    wire.sendall(frame(b"E", bytes(5)) + frame(b"S"))
+    for expected in (
+        (b"D", struct.pack("!HI", 1, 1) + b"1"),
+        (b"C", b"SELECT 1\0"),
+        (b"Z", b"I"),
+    ):
+        actual = message(reader)
+        if actual != expected:
+            raise ValueError(f"expected {expected!r}, received {actual!r}")
 
 
 def read_counters(server, connected, policy, minimum_ns=0):
@@ -70,16 +113,22 @@ def trial(args, policy):
         stack.callback(server.stop)
         clients = stack.enter_context(ExitStack())
 
-        busy = principal_clients(server, clients, "turnover_a", args.clients)
-        sparse = principal_clients(server, clients, "turnover_b", args.sparse_clients)
+        def channels(user, count):
+            result = []
+            for client in principal_clients(server, clients, user, count):
+                wire = clients.enter_context(
+                    socket.fromfd(client.fileno(), socket.AF_INET, socket.SOCK_STREAM)
+                )
+                wire.settimeout(35)
+                result.append((wire, clients.enter_context(wire.makefile("rb"))))
+            return result
+
+        busy = channels("turnover_a", args.clients)
+        sparse = channels("turnover_b", args.sparse_clients)
         before = read_counters(server, len(busy) + len(sparse), policy)
 
-        def transaction(client):
-            client.execute("BEGIN")
-            try:
-                time.sleep(args.hold_ms / 1000)
-            finally:
-                client.execute("ROLLBACK")
+        def transaction(channel):
+            held_query(channel, args.hold_ms / 1000)
 
         # Equal time holding the slot for both principals. A starts first and
         # continues offering until B's last scheduled arrival.
