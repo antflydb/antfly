@@ -31,10 +31,33 @@ const posting_segment = vectorindex.posting_segment;
 const posting_wal = vectorindex.posting_wal;
 
 const protected = @import("protected_posting_segment.zig");
+const frames = @import("protected_vector_wal.zig");
+const frame_magic = "AFPE";
 pub const DirectoryScope = protected.Scope;
 const current_name = "CURRENT";
 pub const authority_name = "AUTHORITY";
 pub const authority_value = "antfly-hbc-native-v1\n";
+pub const AuthorityReceipt = struct {
+    data: [32]u8,
+    length: usize,
+
+    pub fn bytes(self: *const AuthorityReceipt) []const u8 {
+        return self.data[0..self.length];
+    }
+};
+
+fn authorityForOwner(owner: ?*const lsm_backend.WalProtection) AuthorityReceipt {
+    if (owner) |scope| return .{ .data = scope.controlTag("antfly/directory/hbc-native-authority/v1", authority_value), .length = 32 };
+    var receipt: AuthorityReceipt = .{ .data = @splat(0), .length = authority_value.len };
+    @memcpy(receipt.data[0..authority_value.len], authority_value);
+    return receipt;
+}
+
+pub fn authorityReceipt(directory: ?DirectoryScope) AuthorityReceipt {
+    var key = if (directory) |scope| scope.walOwner() else null;
+    defer if (key) |*owner| owner.deinit();
+    return authorityForOwner(if (key) |*owner| owner else null);
+}
 const max_control_bytes = posting_wal.Checkpoint.encoded_len;
 const max_wal_bytes: usize = 512 * 1024 * 1024;
 const max_segment_bytes: usize = if (@sizeOf(usize) >= 8) 4 * 1024 * 1024 * 1024 else std.math.maxInt(usize);
@@ -353,11 +376,13 @@ pub const RecoveredWal = struct {
     alloc: Allocator,
     bytes: []u8,
     replay: posting_wal.Replay,
+    sealed: bool = false,
 
     /// Replay records borrow from bytes. Shrinking in place preserves those
     /// pointers. If the allocator cannot shrink, rebuild from the same prefix.
     fn retainCommittedPrefix(self: *RecoveredWal) !void {
         const len = self.replay.committed_bytes;
+        if (self.sealed) std.crypto.secureZero(u8, self.bytes[len..]);
         if (self.alloc.resize(self.bytes, len)) {
             self.bytes = if (len == 0) &.{} else self.bytes[0..len];
             self.replay.valid_bytes = len;
@@ -366,6 +391,7 @@ pub const RecoveredWal = struct {
         self.replay.deinit();
         self.replay = .{ .alloc = self.alloc };
         const bytes = try self.alloc.dupe(u8, self.bytes[0..len]);
+        if (self.sealed) std.crypto.secureZero(u8, self.bytes);
         self.alloc.free(self.bytes);
         self.bytes = bytes;
         self.replay = try posting_wal.Replay.parse(self.alloc, bytes);
@@ -373,6 +399,7 @@ pub const RecoveredWal = struct {
 
     pub fn deinit(self: *RecoveredWal) void {
         self.replay.deinit();
+        if (self.sealed) std.crypto.secureZero(u8, self.bytes);
         self.alloc.free(self.bytes);
         self.* = undefined;
     }
@@ -561,6 +588,7 @@ fn replayHasStateRecords(replay: *const posting_wal.Replay) bool {
 
 pub const Store = struct {
     protection: ?protected.Protection = null,
+    wal_protection: ?lsm_backend.WalProtection = null,
     read_only: bool = false,
     alloc: Allocator,
     storage: lsm_backend.Storage,
@@ -642,6 +670,7 @@ pub const Store = struct {
         var store: Store = .{
             .read_only = read_only,
             .protection = if (scope) |key| key.derive() else null,
+            .wal_protection = if (scope) |key| key.walOwner() else null,
             .alloc = alloc,
             .storage = storage,
             .root_dir = owned_root,
@@ -661,16 +690,33 @@ pub const Store = struct {
         // std.Io's limited read treats reaching the limit as StreamTooLong;
         // reserve one byte beyond the accepted payload so an exactly sized
         // file can reach EOF and still be admitted by the codec below.
-        const current = storage.readFileAlloc(alloc, current_path, max_control_bytes + 1) catch |err| switch (err) {
+        const current = storage.readFileAlloc(alloc, current_path, max_control_bytes + 1 + @as(usize, if (store.wal_protection != null) frames.manifest_overhead else 0)) catch |err| switch (err) {
             error.FileNotFound => {
                 if (read_only) return err;
+                if (store.wal_protection != null) {
+                    const initial = try store.walPathAlloc(1);
+                    defer alloc.free(initial);
+                    const existing = storage.fileSize(initial) catch |size_err| switch (size_err) {
+                        error.FileNotFound => 0,
+                        else => return size_err,
+                    };
+                    if (existing != 0) return error.MissingPostingCheckpoint;
+                }
                 try store.replaceWal(&.{});
                 return store;
             },
             else => return err,
         };
-        defer alloc.free(current);
-        const checkpoint = try posting_wal.Checkpoint.decode(current);
+        defer {
+            if (store.wal_protection != null) std.crypto.secureZero(u8, current);
+            alloc.free(current);
+        }
+        const plain = if (store.wal_protection) |*owner| stored: {
+            var key = owner.deriveIndex("CURRENT", "antfly/directory/hbc-posting-control/v1");
+            defer key.deinit();
+            break :stored try frames.openControl(&key, current, "AFPM");
+        } else current;
+        const checkpoint = try posting_wal.Checkpoint.decode(plain);
         store.checkpoint = checkpoint;
         store.wal_generation = checkpoint.wal_generation;
         store.covered_source_sequence = checkpoint.covered_source_sequence;
@@ -737,6 +783,7 @@ pub const Store = struct {
 
     pub fn deinit(self: *Store) void {
         if (self.protection) |*scope| scope.deinit();
+        if (self.wal_protection) |*scope| scope.deinit();
         self.alloc.free(self.root_dir);
         self.* = undefined;
     }
@@ -765,6 +812,54 @@ pub const Store = struct {
     /// immutable extent recoverable together with the new append target;
     /// checkpoint preparation can subsequently drop covered extents by name.
     /// The caller owns the writer lane. An ambiguous CURRENT write poisons it.
+    pub fn encodeCheckpoint(self: *const Store, alloc: Allocator, checkpoint: posting_wal.Checkpoint) ![]u8 {
+        const plain = checkpoint.encode();
+        if (self.wal_protection) |*scope| {
+            var key = scope.deriveIndex("CURRENT", "antfly/directory/hbc-posting-control/v1");
+            defer key.deinit();
+            return frames.sealControl(alloc, &key, &plain, "AFPM");
+        }
+        return alloc.dupe(u8, &plain);
+    }
+
+    fn publishCurrent(self: *Store, path: []const u8, plain: []const u8) !void {
+        if (self.wal_protection) |*scope| {
+            var key = scope.deriveIndex("CURRENT", "antfly/directory/hbc-posting-control/v1");
+            defer key.deinit();
+            const encoded = try frames.sealControl(self.alloc, &key, plain, "AFPM");
+            defer self.alloc.free(encoded);
+            return generation_publication.publishControlFile(self.alloc, self.storage, path, encoded);
+        }
+        return generation_publication.publishControlFile(self.alloc, self.storage, path, plain);
+    }
+
+    pub fn activeWireBytes(self: *const Store, committed: u64) !u64 {
+        const owner = if (self.wal_protection) |*scope| scope else return committed;
+        const path = try self.walPathAlloc(self.wal_generation);
+        defer self.alloc.free(path);
+        const result = try frames.readScoped(self.alloc, owner, path, self.wal_generation, .{ .prefix = @intCast(committed) }, false, frame_magic);
+        defer self.alloc.free(result.bytes);
+        return result.wire_bytes;
+    }
+
+    fn writeWal(self: *Store, path: []const u8, generation: u64, contents: []const u8) !void {
+        if (self.wal_protection) |*scope| return frames.replaceScoped(self.alloc, self.storage, path, scope, generation, contents, frame_magic, posting_wal.committedTransactionLen);
+        return atomicReplace(self.alloc, self.storage, path, contents);
+    }
+
+    fn readWal(self: *const Store, path: []const u8, generation: u64, mode: frames.ReadMode) ![]u8 {
+        if (self.wal_protection) |*scope| return (try frames.readScoped(self.alloc, scope, path, generation, mode, true, frame_magic)).bytes;
+        const limit = switch (mode) {
+            inline else => |n| n,
+        };
+        return self.storage.readFileAlloc(self.alloc, path, limit + 1);
+    }
+
+    fn freeWal(self: *const Store, bytes: []u8) void {
+        if (self.wal_protection != null) std.crypto.secureZero(u8, bytes);
+        self.alloc.free(bytes);
+    }
+
     pub fn sealWalForCheckpoint(self: *Store) !bool {
         if (self.read_only) return error.ReadOnly;
         if (self.poisoned) return error.PostingStoreRequiresReopen;
@@ -779,8 +874,10 @@ pub const Store = struct {
         defer self.alloc.free(next_path);
         const current_path = try self.currentPathAlloc();
         defer self.alloc.free(current_path);
+        if (self.wal_protection != null and try self.activeWireBytes(self.wal_committed_bytes - sealed_bytes) != try self.storage.fileSize(old_path))
+            return error.InvalidPostingWalBoundary;
         try self.storage.syncFileContentsAbsolute(old_path);
-        try atomicReplace(self.alloc, self.storage, next_path, &.{});
+        try self.writeWal(next_path, next_generation, &.{});
         checkpoint.sealed_wals[checkpoint.sealed_wal_count] = .{
             .generation = self.wal_generation,
             .committed_bytes = self.wal_committed_bytes - sealed_bytes,
@@ -791,7 +888,7 @@ pub const Store = struct {
         checkpoint.wal_generation = next_generation;
         checkpoint.wal_committed_bytes = self.wal_committed_bytes;
         const encoded = checkpoint.encode();
-        generation_publication.publishControlFile(self.alloc, self.storage, current_path, &encoded) catch |err| {
+        self.publishCurrent(current_path, &encoded) catch |err| {
             self.poisoned = true;
             return err;
         };
@@ -805,7 +902,8 @@ pub const Store = struct {
         if (self.poisoned) return error.PostingStoreRequiresReopen;
         const path = try std.fs.path.join(self.alloc, &.{ self.root_dir, authority_name });
         defer self.alloc.free(path);
-        generation_publication.publishControlFile(self.alloc, self.storage, path, authority_value) catch |err| {
+        const receipt = authorityForOwner(if (self.wal_protection) |*scope| scope else null);
+        generation_publication.publishControlFile(self.alloc, self.storage, path, receipt.bytes()) catch |err| {
             self.poisoned = true;
             return err;
         };
@@ -846,7 +944,10 @@ pub const Store = struct {
             self.last_committed_batch,
             self.covered_source_sequence,
         );
-        defer writer.deinit();
+        defer {
+            if (self.wal_protection != null) std.crypto.secureZero(u8, writer.out.items);
+            writer.deinit();
+        }
         for (records) |record| {
             try writer.append(record.kind, batch_id, record.posting_id, record.source_sequence, record.payload);
         }
@@ -859,7 +960,11 @@ pub const Store = struct {
         defer self.alloc.free(wal_path);
         const encoded_at = if (trace) @import("antfly_platform").time.monotonicNs() else 0;
         var may_have_appended: bool = undefined;
-        self.storage.appendFileAbsoluteChecked(self.alloc, wal_path, writer.bytes(), options.sync, &may_have_appended) catch |err| {
+        const written = if (self.wal_protection) |*scope|
+            frames.appendScoped(self.alloc, self.storage, wal_path, scope, self.wal_generation, self.wal_committed_bytes - self.checkpoint.?.sealedWalBytes(), writer.bytes(), options.sync, &may_have_appended, frame_magic)
+        else
+            self.storage.appendFileAbsoluteChecked(self.alloc, wal_path, writer.bytes(), options.sync, &may_have_appended);
+        written catch |err| {
             // An uncertain append must be reconciled against the durable WAL.
             self.poisoned = may_have_appended;
             return err;
@@ -1322,7 +1427,7 @@ pub const Store = struct {
             self.covered_source_sequence != prepared.previous_sequence or
             self.last_committed_batch != prepared.previous_batch)
             return error.InvalidPostingWalBoundary;
-        generation_publication.publishControlFile(self.alloc, self.storage, prepared.current_path, &prepared.encoded) catch |err| {
+        self.publishCurrent(prepared.current_path, &prepared.encoded) catch |err| {
             self.poisoned = true;
             return err;
         };
@@ -1472,7 +1577,7 @@ pub const Store = struct {
         if (reused_wals == null) {
             const next_wal_path = try self.walPathAlloc(next_wal_generation);
             defer self.alloc.free(next_wal_path);
-            try atomicReplace(self.alloc, self.storage, next_wal_path, tail);
+            try self.writeWal(next_wal_path, next_wal_generation, tail);
         }
 
         var next_checkpoint: posting_wal.Checkpoint = .{
@@ -1549,7 +1654,7 @@ pub const Store = struct {
     pub fn recoverWal(self: *Store) !RecoveredWal {
         const wal_path = try self.walPathAlloc(self.wal_generation);
         defer self.alloc.free(wal_path);
-        const active = self.storage.readFileAlloc(self.alloc, wal_path, max_wal_bytes + 1) catch |err| switch (err) {
+        const active = self.readWal(wal_path, self.wal_generation, .{ .recover = max_wal_bytes }) catch |err| switch (err) {
             error.FileNotFound => if (self.wal_committed_bytes == 0)
                 try self.alloc.alloc(u8, 0)
             else
@@ -1557,13 +1662,16 @@ pub const Store = struct {
             else => return err,
         };
         if (self.checkpoint == null or self.checkpoint.?.sealed_wal_count == 0) {
-            errdefer self.alloc.free(active);
+            errdefer self.freeWal(active);
             if (active.len > max_wal_bytes) return error.PostingWalTooLarge;
-            return .{ .alloc = self.alloc, .bytes = active, .replay = try posting_wal.Replay.parse(self.alloc, active) };
+            return .{ .alloc = self.alloc, .bytes = active, .replay = try posting_wal.Replay.parse(self.alloc, active), .sealed = self.wal_protection != null };
         }
-        defer self.alloc.free(active);
+        defer self.freeWal(active);
         var combined = std.ArrayListUnmanaged(u8).empty;
-        defer combined.deinit(self.alloc);
+        defer {
+            if (self.wal_protection != null) std.crypto.secureZero(u8, combined.items);
+            combined.deinit(self.alloc);
+        }
         if (self.checkpoint) |checkpoint| {
             const sealed_bytes = checkpoint.sealedWalBytes();
             if (sealed_bytes > max_wal_bytes or active.len > max_wal_bytes - sealed_bytes) return error.PostingWalTooLarge;
@@ -1571,11 +1679,11 @@ pub const Store = struct {
             for (checkpoint.sealed_wals[0..checkpoint.sealed_wal_count]) |extent| {
                 const path = try self.walPathAlloc(extent.generation);
                 defer self.alloc.free(path);
-                const bytes = self.storage.readFileAlloc(self.alloc, path, @intCast(extent.committed_bytes + 1)) catch |err| switch (err) {
+                const bytes = self.readWal(path, extent.generation, .{ .exact = @intCast(extent.committed_bytes) }) catch |err| switch (err) {
                     error.FileNotFound => return error.MissingPostingWal,
                     else => return err,
                 };
-                defer self.alloc.free(bytes);
+                defer self.freeWal(bytes);
                 if (bytes.len != extent.committed_bytes) return error.InvalidPostingWalBoundary;
                 var replay = try posting_wal.Replay.parse(self.alloc, bytes);
                 defer replay.deinit();
@@ -1586,11 +1694,12 @@ pub const Store = struct {
         }
         try combined.appendSlice(self.alloc, active);
         const bytes = try combined.toOwnedSlice(self.alloc);
-        errdefer self.alloc.free(bytes);
+        errdefer self.freeWal(bytes);
         return .{
             .alloc = self.alloc,
             .bytes = bytes,
             .replay = try posting_wal.Replay.parse(self.alloc, bytes),
+            .sealed = self.wal_protection != null,
         };
     }
 
@@ -1725,7 +1834,7 @@ pub const Store = struct {
         defer self.alloc.free(path);
         const sealed_bytes: usize = @intCast(if (self.checkpoint) |checkpoint| checkpoint.sealedWalBytes() else 0);
         if (contents.len < sealed_bytes) return error.InvalidPostingWalBoundary;
-        try atomicReplace(self.alloc, self.storage, path, contents[sealed_bytes..]);
+        try self.writeWal(path, self.wal_generation, contents[sealed_bytes..]);
         self.wal_committed_bytes = @intCast(contents.len);
     }
 
@@ -2851,4 +2960,99 @@ test "enrolled HBC posting segments cold-load the directory and authenticate bor
     defer verified.deinit();
     try std.testing.expectEqualStrings("small", (try verified.getBase(8)).?);
     try std.testing.expectError(error.AuthenticationFailed, verified.getBase(7));
+}
+
+test "enrolled HBC posting WAL authenticates sealed extents, active snapshot cuts and checkpoint controls" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var native = try lsm_backend.NativeStorage.init(a, .threaded);
+    defer native.deinit();
+    const storage = native.storage();
+    var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(91), @splat(7));
+    defer parent.deinit();
+    parent.index_format = .posting_wal;
+    const scope = DirectoryScope.init(&parent, "profiles");
+    const wrong = DirectoryScope.init(&parent, "profiles-other");
+    var store = try Store.openScoped(a, storage, root, false, scope);
+    defer store.deinit();
+    var writer = posting_segment.Writer.init(a);
+    defer writer.deinit();
+    try writer.appendBaseAt(7, 0, "base");
+    const segment = try writer.build();
+    defer a.free(segment);
+    try store.publishCheckpoint(1, 0, segment);
+    try store.markAuthoritative();
+    const receipt = try tmp.dir.readFileAlloc(io, authority_name, a, .limited(128));
+    defer a.free(receipt);
+    try std.testing.expectEqualSlices(u8, authorityReceipt(scope).bytes(), receipt);
+    try std.testing.expect(!std.mem.eql(u8, receipt, authorityReceipt(wrong).bytes()));
+    const marker = "posting-patient-data-private";
+    const payload = try a.alloc(u8, 80 * 1024);
+    defer a.free(payload);
+    @memset(payload, 19);
+    @memcpy(payload[65 * 1024 ..][0..marker.len], marker);
+    try store.appendBatch(1, &.{.{ .kind = .base, .posting_id = 7, .source_sequence = 1, .payload = payload }}, 1);
+    const sealed_path = try store.walPathAlloc(store.wal_generation);
+    defer a.free(sealed_path);
+    try std.testing.expect(try store.sealWalForCheckpoint());
+    const sealed = try storage.readFileAlloc(a, sealed_path, 100 * 1024);
+    defer a.free(sealed);
+    try std.testing.expect(std.mem.startsWith(u8, sealed, frame_magic));
+    try std.testing.expect(std.mem.indexOf(u8, sealed, marker) == null);
+    try store.appendBatch(2, &.{.{ .kind = .base, .posting_id = 8, .source_sequence = 2, .payload = marker }}, 2);
+    var checkpoint = store.checkpoint.?;
+    checkpoint.wal_committed_bytes = store.wal_committed_bytes;
+    const cut_bytes = try store.activeWireBytes(checkpoint.wal_committed_bytes - checkpoint.sealedWalBytes());
+    try store.appendBatch(3, &.{.{ .kind = .base, .posting_id = 9, .source_sequence = 3, .payload = "after snapshot" }}, 3);
+    const active_path = try store.walPathAlloc(store.wal_generation);
+    defer a.free(active_path);
+    const active = try storage.readFileAlloc(a, active_path, 1024);
+    defer a.free(active);
+    try std.testing.expect(cut_bytes < active.len and std.mem.indexOf(u8, active, marker) == null);
+    const current = try store.encodeCheckpoint(a, checkpoint);
+    defer a.free(current);
+    try std.testing.expect(std.mem.startsWith(u8, current, "AFPM"));
+    var cut = try tmp.dir.createDirPathOpen(io, "cut", .{});
+    defer cut.close(io);
+    const cut_root = try cut.realPathFileAlloc(io, ".", a);
+    defer a.free(cut_root);
+    const base_path = try checkpointSegmentPathAlloc(a, root, checkpoint.segment_generation);
+    defer a.free(base_path);
+    const base = try storage.readFileAlloc(a, base_path, 4096);
+    defer a.free(base);
+    try cut.writeFile(io, .{ .sub_path = std.fs.path.basename(base_path), .data = base });
+    try cut.writeFile(io, .{ .sub_path = std.fs.path.basename(sealed_path), .data = sealed });
+    try cut.writeFile(io, .{ .sub_path = std.fs.path.basename(active_path), .data = active[0..@intCast(cut_bytes)] });
+    try cut.writeFile(io, .{ .sub_path = authority_name, .data = receipt });
+    try cut.writeFile(io, .{ .sub_path = current_name, .data = current });
+    {
+        var reopened = try Store.openScopedWithSegments(a, storage, cut_root, true, true, scope);
+        defer reopened.deinit();
+        const recovered = &reopened.wal.?.replay;
+        try std.testing.expectEqualSlices(u8, payload, recovered.latest(7, .base).?.payload);
+        try std.testing.expectEqualStrings(marker, recovered.latest(8, .base).?.payload);
+        try std.testing.expect(recovered.latest(9, .base) == null);
+    }
+    try std.testing.expectError(error.AuthenticationFailed, Store.openScoped(a, storage, cut_root, true, wrong));
+    try storage.appendFileAbsolute(a, active_path, "AFP", false);
+    try std.testing.expectError(error.PostingWalUncommittedTail, Store.openScoped(a, storage, root, true, scope));
+    {
+        var repaired = try Store.openScoped(a, storage, root, false, scope);
+        defer repaired.deinit();
+        try std.testing.expectEqual(@as(?u64, 3), repaired.last_committed_batch);
+        try std.testing.expectEqual(@as(u64, active.len), try storage.fileSize(active_path));
+    }
+    sealed[70 * 1024] ^= 1;
+    try storage.writeFileAbsolute(sealed_path, sealed);
+    try std.testing.expectError(error.AuthenticationFailed, Store.openScoped(a, storage, root, false, scope));
+    try cut.deleteFile(io, current_name);
+    try cut.writeFile(io, .{ .sub_path = "wal-1.afpw", .data = sealed });
+    try std.testing.expectError(error.MissingPostingCheckpoint, Store.openScoped(a, storage, cut_root, false, scope));
+    const untouched = try cut.readFileAlloc(io, "wal-1.afpw", a, .limited(100 * 1024));
+    defer a.free(untouched);
+    try std.testing.expectEqualSlices(u8, sealed, untouched);
 }

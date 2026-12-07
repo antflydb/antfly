@@ -6265,6 +6265,7 @@ pub const HBCIndex = struct {
         storage: lsm_backend.Storage,
         root_dir: []u8,
         current_bytes: []u8,
+        authority: posting_segment_store_mod.AuthorityReceipt,
         segment_generations: []u64,
         wal_generation: u64,
         wal_committed_bytes: u64,
@@ -6300,8 +6301,7 @@ pub const HBCIndex = struct {
         // The manifest sequence describes the base, not the tip represented
         // by its WAL. Raising it would make retained older WAL batches overlap
         // the checkpoint during recovery.
-        const encoded = checkpoint.encode();
-        const current_bytes = try alloc.dupe(u8, &encoded);
+        const current_bytes = try store.encodeCheckpoint(alloc, checkpoint);
         errdefer alloc.free(current_bytes);
         const segment_generations = try alloc.alloc(u64, checkpoint.segmentCount());
         errdefer alloc.free(segment_generations);
@@ -6309,14 +6309,16 @@ pub const HBCIndex = struct {
             generation.* = checkpoint.segment(index).generation;
         }
         const root_dir = try alloc.dupe(u8, store.root_dir);
+        errdefer alloc.free(root_dir);
         return .{
             .alloc = alloc,
             .storage = store.storage,
             .root_dir = root_dir,
             .current_bytes = current_bytes,
+            .authority = posting_segment_store_mod.authorityReceipt(self.posting_scope),
             .segment_generations = segment_generations,
             .wal_generation = store.wal_generation,
-            .wal_committed_bytes = store.wal_committed_bytes - checkpoint.sealedWalBytes(),
+            .wal_committed_bytes = try store.activeWireBytes(store.wal_committed_bytes - checkpoint.sealedWalBytes()),
             .sealed_wal_count = checkpoint.sealed_wal_count,
             .sealed_wals = checkpoint.sealed_wals,
         };

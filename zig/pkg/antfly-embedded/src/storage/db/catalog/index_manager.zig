@@ -9993,7 +9993,7 @@ pub const IndexManager = struct {
                 );
                 try native_specs.append(self.alloc, .{
                     .relative_path = authority_relative,
-                    .source = .{ .bytes = posting_segment_store_mod.authority_value },
+                    .source = .{ .bytes = try self.retainNativeBackupAllocation(&native_owned, try self.alloc.dupe(u8, generation.authority.bytes())) },
                 });
                 for (generation.segment_generations) |segment_generation| {
                     const source = try self.retainNativeBackupAllocation(
@@ -24711,7 +24711,7 @@ pub const IndexManager = struct {
         if (trimmed.len == 0) return error.InvalidIndexRootPointer;
         if (!validRelativeRepairIndexRoot(name, trimmed)) return error.InvalidIndexRootPointer;
         if (is_v2 and validation == .physical_authority and
-            !try self.relativeIndexRootHasNativePhysicalAuthority(trimmed))
+            !try self.relativeIndexRootHasNativePhysicalAuthority(trimmed, name))
         {
             return error.InvalidIndexRootPointer;
         }
@@ -24738,7 +24738,7 @@ pub const IndexManager = struct {
         );
     }
 
-    fn relativeIndexRootHasNativePhysicalAuthority(self: *const IndexManager, relative_path: []const u8) !bool {
+    fn relativeIndexRootHasNativePhysicalAuthority(self: *const IndexManager, relative_path: []const u8, name: []const u8) !bool {
         if (builtin.os.tag == .freestanding) return false;
         const index_path = try std.fs.path.join(self.alloc, &.{ self.base_path, relative_path });
         defer self.alloc.free(index_path);
@@ -24753,11 +24753,12 @@ pub const IndexManager = struct {
             &.{ index_path, "posting-segments", posting_segment_store_mod.authority_name },
         );
         defer self.alloc.free(marker_path);
+        const expected_authority = posting_segment_store_mod.authorityReceipt(self.postingScope(name));
         const authority = if (self.effectiveDenseStorage()) |storage|
             storage.readFileAlloc(
                 self.alloc,
                 marker_path,
-                posting_segment_store_mod.authority_value.len + 1,
+                expected_authority.length + 1,
             ) catch |err| switch (err) {
                 error.FileNotFound => return false,
                 else => return err,
@@ -24769,14 +24770,14 @@ pub const IndexManager = struct {
                 io_impl.io(),
                 marker_path,
                 self.alloc,
-                .limited(posting_segment_store_mod.authority_value.len + 1),
+                .limited(expected_authority.length + 1),
             ) catch |err| switch (err) {
                 error.FileNotFound => return false,
                 else => return err,
             };
         };
         defer self.alloc.free(authority);
-        return std.mem.eql(u8, authority, posting_segment_store_mod.authority_value);
+        return std.mem.eql(u8, authority, expected_authority.bytes());
     }
 
     /// Algebraic data lives in the primary store, so its physical namespace
@@ -24811,7 +24812,7 @@ pub const IndexManager = struct {
         } else try fs_paths.createDirPathPortable(io, canonical_path);
         const marker_path = try self.activeIndexRootPointerPath(canonical_path);
         defer self.alloc.free(marker_path);
-        const magic = if (try self.relativeIndexRootHasNativePhysicalAuthority(relative_active_path))
+        const magic = if (try self.relativeIndexRootHasNativePhysicalAuthority(relative_active_path, std.fs.path.basename(canonical_path)))
             active_index_root_pointer_magic_v2
         else
             active_index_root_pointer_magic_v1;

@@ -57,6 +57,16 @@ def test_exact_vector_wal_and_manifest_recover_across_directory_owners(require_n
         assert (root / "CURRENT").read_bytes().startswith(b"AFVM") is protected
         postings = [p.read_bytes() for p in directory.rglob("*.afps")]
         assert postings
+        segments_dir = next(directory.rglob("*.afps")).parent
+        assert (segments_dir / "CURRENT").read_bytes().startswith(b"AFPM") is protected
+        # A logical restore may retain a compatibility posting projection; only
+        # an independently authoritative native generation publishes this receipt.
+        authority_path = segments_dir / "AUTHORITY"
+        if directory == source or authority_path.exists():
+            authority = authority_path.read_bytes()
+            assert len(authority) == 32 if protected else authority == b"antfly-hbc-native-v1\n"
+        posting_wals = [p.read_bytes() for p in segments_dir.glob("*.afpw") if p.stat().st_size]
+        assert all(b.startswith(b"AFPE") is protected for b in posting_wals)
         assert all(b.endswith(b"AFPS") for b in postings) is (not protected)
         assert any(base_marker.encode() in b for b in postings) is (not protected)
         blocks = [p.read_bytes() for p in root.glob("*.afvb")]

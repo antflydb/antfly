@@ -38,6 +38,11 @@ pub const Scope = struct {
         std.crypto.hash.sha2.Sha256.hash(name, &result.name_hash, .{});
         return result;
     }
+    pub fn walOwner(self: Scope) ?wal.Protection {
+        if (!self.parent.index_format.includes(.posting_wal)) return null;
+        return self.parent.deriveIndex(&self.name_hash, "antfly/directory/hbc-posting-wal/v1");
+    }
+
     pub fn derive(self: Scope) Protection {
         var key = self.parent.controlTag("antfly/directory/hbc-posting-segment/v1", &self.name_hash);
         defer std.crypto.secureZero(u8, &key);

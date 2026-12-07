@@ -715,8 +715,17 @@ bound is 64 MiB of serialized posting data across the base and all live
 deltas. A checkpoint above that bound returns
 `ProtectedPostingGenerationTooLarge` before replacing `CURRENT`. Larger
 generations need query-scoped reads for the nested posting directories.
-HBC compatibility LSM files, posting WALs (`.afpw`), their manifests and
-other posting build scratch still need volume encryption. The separately provisioned
+New directory owners also protect active and sealed HBC posting WALs
+(`.afpw`) and the posting checkpoint (`CURRENT`). Each 64 KiB frame
+authenticates its index, WAL generation and logical offset. The `AUTHORITY`
+receipt binds the native posting store to its table and index. A physical
+backup captures the encrypted prefix through its last committed transaction.
+Recovery authenticates complete frames and repairs an interrupted active
+append. The earlier posting-segment format retains its original WAL and
+checkpoint until an encrypted logical restore into a fresh owner.
+
+HBC compatibility LSM files and lake partition spools still require separate
+storage protection. The separately provisioned
 `source-vectors` payload owner also needs volume encryption. Existing directory
 owners retain their original exact-vector format until migration. [Vector storage](pkg/antfly-embedded/src/storage/vector_block_store.zig) · [SDK recovery test](../py/packages/embedded/tests/test_directory_vector_wal_encryption.py)
 

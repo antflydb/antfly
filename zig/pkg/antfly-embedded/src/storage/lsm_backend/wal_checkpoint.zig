@@ -54,6 +54,7 @@ const overhead = header_len + Aead.tag_length;
 const header_domain = "antfly/directory-wal/standalone-checkpoint-header/v1";
 
 fn checkpointKey(scope: *const Protection) [32]u8 {
+    if (scope.index_format == .posting_wal) return scope.controlTag("antfly/directory/standalone-checkpoint-key/through-hbc-posting-wal/v1", &scope.runs.?.key);
     if (scope.index_format == .posting_segments) return scope.controlTag("antfly/directory/standalone-checkpoint-key/through-hbc-posting-segments/v1", &scope.runs.?.key);
     if (scope.index_format == .vector_blocks) return scope.controlTag("antfly/directory/standalone-checkpoint-key/text-sparse-leann-and-exact-vector-storage/v1", &scope.runs.?.key);
     if (scope.index_format == .vector_wal) return scope.controlTag("antfly/directory/standalone-checkpoint-key/text-sparse-leann-and-vector-wal/v1", &scope.runs.?.key);

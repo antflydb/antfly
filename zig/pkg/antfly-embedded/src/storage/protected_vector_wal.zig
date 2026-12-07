@@ -22,7 +22,6 @@ const storage_io = @import("lsm_backend/storage_io.zig");
 const vector_wal = @import("antfly_vectorindex").vector_block_wal;
 const Allocator = std.mem.Allocator;
 const frame_magic = "AFVE";
-const magic_number = std.mem.readInt(u32, frame_magic, .little);
 const chunk_bytes = 64 * 1024;
 const buffer_bytes = chunk_bytes + cipher.overhead;
 
@@ -41,6 +40,10 @@ pub const ReadResult = struct { bytes: []u8, wire_bytes: u64 };
 pub fn read(a: Allocator, parent: *const cipher.Protection, path: []const u8, generation: u64, mode: ReadMode, collect: bool) !ReadResult {
     var scope = parent.deriveIndex("vector-blocks", "antfly/directory/vector-wal/v1");
     defer scope.deinit();
+    return readScoped(a, &scope, path, generation, mode, collect, frame_magic);
+}
+
+pub fn readScoped(a: Allocator, scope: *const cipher.Protection, path: []const u8, generation: u64, mode: ReadMode, collect: bool, comptime magic: *const [4]u8) !ReadResult {
     const limit = switch (mode) {
         inline else => |value| value,
     };
@@ -62,10 +65,10 @@ pub fn read(a: Allocator, parent: *const cipher.Protection, path: []const u8, ge
     while (physical < stat.size and (mode == .recover or logical < limit)) {
         const n: usize = @intCast(@min(cipher.header_len, stat.size - physical));
         if (try file.readPositionalAll(scope.io, buffer[0..n], physical) != n) return error.EndOfStream;
-        const prefix = @min(n, frame_magic.len);
-        if (!std.mem.eql(u8, buffer[0..prefix], frame_magic[0..prefix])) return error.InvalidVectorWalMagic;
+        const prefix = @min(n, magic.len);
+        if (!std.mem.eql(u8, buffer[0..prefix], magic[0..prefix])) return error.InvalidVectorWalMagic;
         const position = cipher.Position{ .lane = .main, .segment = generation, .offset = logical };
-        const header = (try cipher.openHeader(&scope, position, buffer[0..n])) orelse break;
+        const header = (try cipher.openHeader(scope, position, buffer[0..n])) orelse break;
         if (header.len == 0 or header.len > chunk_bytes or header.sequence != logical) return error.InvalidVectorWalExtent;
         const size = header.len + cipher.overhead;
         if (size > stat.size - physical) break;
@@ -73,7 +76,7 @@ pub fn read(a: Allocator, parent: *const cipher.Protection, path: []const u8, ge
         used = @max(used, size);
         const tail = buffer[cipher.header_len..size];
         if (try file.readPositionalAll(scope.io, tail, physical + cipher.header_len) != tail.len) return error.EndOfStream;
-        const frame = (try cipher.open(&scope, position, buffer[0..size])) orelse return error.EndOfStream;
+        const frame = (try cipher.open(scope, position, buffer[0..size])) orelse return error.EndOfStream;
         if (collect) try payload.appendSlice(a, frame.payload);
         logical += header.len;
         physical += size;
@@ -105,7 +108,7 @@ const Destination = union(enum) {
     }
 };
 
-fn writeTransaction(scope: *const cipher.Protection, generation: u64, offset: u64, bytes: []const u8, dest: Destination) !void {
+fn writeTransaction(scope: *const cipher.Protection, generation: u64, offset: u64, bytes: []const u8, dest: Destination, comptime magic: *const [4]u8) !void {
     var wire: [buffer_bytes]u8 = undefined;
     var used: usize = 0;
     defer std.crypto.secureZero(u8, wire[0..used]);
@@ -116,7 +119,7 @@ fn writeTransaction(scope: *const cipher.Protection, generation: u64, offset: u6
         used = @max(used, frame.len);
         @memcpy(frame[cipher.header_len..][0..n], bytes[pos..][0..n]);
         const start = try std.math.add(u64, offset, pos);
-        try cipher.seal(scope, .{ .lane = .main, .segment = generation, .offset = start }, magic_number, start, frame);
+        try cipher.seal(scope, .{ .lane = .main, .segment = generation, .offset = start }, std.mem.readInt(u32, magic, .little), start, frame);
         pos += n;
         try dest.write(frame, pos == bytes.len);
     }
@@ -125,20 +128,28 @@ fn writeTransaction(scope: *const cipher.Protection, generation: u64, offset: u6
 pub fn append(a: Allocator, storage: storage_io.Storage, path: []const u8, parent: *const cipher.Protection, generation: u64, offset: u64, bytes: []const u8, sync: bool, may_have_appended: *bool) !void {
     var scope = parent.deriveIndex("vector-blocks", "antfly/directory/vector-wal/v1");
     defer scope.deinit();
+    return appendScoped(a, storage, path, &scope, generation, offset, bytes, sync, may_have_appended, frame_magic);
+}
+
+pub fn appendScoped(a: Allocator, storage: storage_io.Storage, path: []const u8, scope: *const cipher.Protection, generation: u64, offset: u64, bytes: []const u8, sync: bool, may_have_appended: *bool, comptime magic: *const [4]u8) !void {
     may_have_appended.* = false;
-    try writeTransaction(&scope, generation, offset, bytes, .{ .tail = .{ .a = a, .storage = storage, .path = path, .sync = sync, .may_have_appended = may_have_appended } });
+    try writeTransaction(scope, generation, offset, bytes, .{ .tail = .{ .a = a, .storage = storage, .path = path, .sync = sync, .may_have_appended = may_have_appended } }, magic);
 }
 
 pub fn replace(a: Allocator, storage: storage_io.Storage, path: []const u8, parent: *const cipher.Protection, generation: u64, bytes: []const u8) !void {
     var scope = parent.deriveIndex("vector-blocks", "antfly/directory/vector-wal/v1");
     defer scope.deinit();
+    return replaceScoped(a, storage, path, &scope, generation, bytes, frame_magic, vector_wal.committedTransactionLen);
+}
+
+pub fn replaceScoped(a: Allocator, storage: storage_io.Storage, path: []const u8, scope: *const cipher.Protection, generation: u64, bytes: []const u8, comptime magic: *const [4]u8, comptime transactionLen: anytype) !void {
     var output = try storage.beginAtomicWrite(a, path);
     var active = true;
     defer if (active) output.abort();
     var pos: usize = 0;
     while (pos < bytes.len) {
-        const n = try vector_wal.committedTransactionLen(bytes[pos..]);
-        try writeTransaction(&scope, generation, pos, bytes[pos..][0..n], .{ .atomic = &output });
+        const n = try transactionLen(bytes[pos..]);
+        try writeTransaction(scope, generation, pos, bytes[pos..][0..n], .{ .atomic = &output }, magic);
         pos += n;
     }
     active = false;
@@ -152,21 +163,29 @@ const manifest_position = cipher.Position{ .lane = .main, .segment = 0, .offset 
 pub fn sealManifest(a: Allocator, parent: *const cipher.Protection, bytes: []const u8) ![]u8 {
     var scope = parent.deriveIndex("vector-blocks", "antfly/directory/vector-manifest/v1");
     defer scope.deinit();
+    return sealControl(a, &scope, bytes, manifest_magic);
+}
+
+pub fn sealControl(a: Allocator, scope: *const cipher.Protection, bytes: []const u8, comptime magic: *const [4]u8) ![]u8 {
     const wire = try a.alloc(u8, try std.math.add(usize, bytes.len, manifest_overhead));
     errdefer {
         std.crypto.secureZero(u8, wire);
         a.free(wire);
     }
     @memcpy(wire[cipher.header_len..][0..bytes.len], bytes);
-    try cipher.seal(&scope, manifest_position, std.mem.readInt(u32, manifest_magic, .little), 0, wire);
+    try cipher.seal(scope, manifest_position, std.mem.readInt(u32, magic, .little), 0, wire);
     return wire;
 }
 
 pub fn openManifest(parent: *const cipher.Protection, bytes: []u8) ![]u8 {
-    if (!std.mem.startsWith(u8, bytes, manifest_magic)) return error.InvalidVectorBlockManifest;
     var scope = parent.deriveIndex("vector-blocks", "antfly/directory/vector-manifest/v1");
     defer scope.deinit();
-    const frame = (try cipher.open(&scope, manifest_position, bytes)) orelse return error.InvalidVectorBlockManifest;
+    return openControl(&scope, bytes, manifest_magic);
+}
+
+pub fn openControl(scope: *const cipher.Protection, bytes: []u8, comptime magic: *const [4]u8) ![]u8 {
+    if (!std.mem.startsWith(u8, bytes, magic)) return error.InvalidVectorBlockManifest;
+    const frame = (try cipher.open(scope, manifest_position, bytes)) orelse return error.InvalidVectorBlockManifest;
     if (frame.sequence != 0 or frame.size != bytes.len) return error.InvalidVectorBlockManifest;
     return frame.payload;
 }
