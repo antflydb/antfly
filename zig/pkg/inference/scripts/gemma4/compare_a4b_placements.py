@@ -23,6 +23,8 @@ for distributed placements). For media, set media_sha256 and supply each arm's
 --image or --video path in args. Configure cache warming, model export and
 backend flags identically on the compared machines. The driver hashes the GGUF
 and media before each launch and times the fresh process on its launching host.
+Each distributed request starts new workers. The ready-to-last interval begins
+after their first ready handshake. This harness measures no worker reuse.
 """
 
 import argparse
@@ -136,6 +138,7 @@ def measure(payload):
             )
         }
         measurements["workers"] = row["workers"]
+        measurements["worker_request"] = "first_request_after_ready_handshake"
     else:
         measurements = {
             "prefill_seconds": row["timing_ms"]["prefill_inner"] / 1000,
