@@ -47,9 +47,15 @@ pub fn Protocol(comptime voters: usize) type {
         pub const vote_frame_size = envelope_size + vote_payload_size;
         pub const record_with_content_overhead = envelope_size + 94;
         pub const Content = struct { value: u256, request: u128, bytes: []const u8 };
+        pub const Record = struct {
+            req: Q.Request,
+            content: ?Content,
+            /// Decision digest for the immediately preceding slot in this epoch.
+            predecessor: ?u256 = null,
+        };
         const Kind = enum(u8) { record = 1, vote, learn, fetch, content, lookup, learned, ack, missing, undecided, read_probe, read_bound, candidate, prefix_needed, handoff_info, history_bound, history_lookup, history_entry };
         pub const Message = union(Kind) {
-            record: struct { req: Q.Request, content: ?Content },
+            record: Record,
             vote: Q.Reply,
             learn: Content,
             fetch: u256,
@@ -96,7 +102,10 @@ pub fn Protocol(comptime voters: usize) type {
 
         pub fn encode(a: std.mem.Allocator, key: *const [32]u8, max_bytes: usize, frame: Frame) ![]u8 {
             const payload_size = switch (frame.message) {
-                .record => |r| if (r.content) |c| try std.math.add(usize, 94, c.bytes.len) else 46,
+                .record => |r| blk: {
+                    const fixed: usize = if (r.predecessor != null) 46 + 32 else 46;
+                    break :blk if (r.content) |c| try std.math.add(usize, fixed + 48, c.bytes.len) else fixed;
+                },
                 .vote => vote_payload_size,
                 .learn, .learned, .content => |c| try std.math.add(usize, 48, c.bytes.len),
                 .fetch, .read_probe => 32,
@@ -119,7 +128,12 @@ pub fn Protocol(comptime voters: usize) type {
                     if (!std.meta.eql(r.req.slot, frame.slot)) return error.WrongSlot;
                     try w.writeInt(u64, r.req.step, .little);
                     try proposal(&w, r.req.proposal);
-                    try w.writeByte(@intFromBool(r.content != null));
+                    const flags: u8 = @as(u8, @intFromBool(r.content != null)) | (@as(u8, @intFromBool(r.predecessor != null)) << 1);
+                    try w.writeByte(flags);
+                    if (r.predecessor) |value| {
+                        if (frame.slot.index <= 1) return error.InvalidFrame;
+                        try w.writeInt(u256, value, .big);
+                    }
                     if (r.content) |c| try content(&w, c);
                 },
                 .vote => |v| {
@@ -202,13 +216,12 @@ pub fn Protocol(comptime voters: usize) type {
                 .record => blk: {
                     const req: Q.Request = .{ .slot = slot, .step = try r.int(u64), .proposal = try r.readProposal() };
                     _ = try (Q.Recorder{}).after(req);
-                    const c: ?Content = switch (try r.int(u8)) {
-                        0 => null,
-                        1 => try r.readContent(),
-                        else => return error.InvalidFrame,
-                    };
+                    const flags = try r.int(u8);
+                    if (flags > 3 or (flags & 2 != 0 and slot.index <= 1)) return error.InvalidFrame;
+                    const predecessor = if (flags & 2 != 0) try r.int(u256) else null;
+                    const c = if (flags & 1 != 0) try r.readContent() else null;
                     if (c) |v| if (v.value != req.proposal.value) return error.PayloadDigestMismatch;
-                    break :blk .{ .record = .{ .req = req, .content = c } };
+                    break :blk .{ .record = .{ .req = req, .content = c, .predecessor = predecessor } };
                 },
                 .vote => .{ .vote = .{ .slot = slot, .request_step = try r.int(u64), .step = try r.int(u64), .submitted = try r.readProposal(), .first = try r.readProposal(), .previous = try r.readProposal() } },
                 .learn => .{ .learn = try r.readContent() },
@@ -302,6 +315,19 @@ test "authenticated peer frames bind each vote to a slot, recipient and exact re
     try std.testing.expectError(error.UnexpectedPeerMessage, W.verifyResponse(request, try W.tag(encoded), wrong));
     encoded[encoded.len - Mac.mac_length - 1] ^= 1;
     try std.testing.expectError(error.UnauthenticatedPeer, W.decode(&key, 4096, encoded));
+
+    var with_predecessor = request;
+    with_predecessor.message.record.predecessor = p.value + 1;
+    const extended = try W.encode(a, &key, 4096, with_predecessor);
+    defer a.free(extended);
+    try std.testing.expectEqual(encoded.len + 32, extended.len);
+    try std.testing.expectEqualDeep(with_predecessor, try W.decode(&key, 4096, extended));
+    try std.testing.expectError(error.MismatchedResponse, W.verifyResponse(with_predecessor, try W.tag(extended), vote));
+    extended[extended.len - Mac.mac_length - data.len - 48 - 1] ^= 1;
+    try std.testing.expectError(error.UnauthenticatedPeer, W.decode(&key, 4096, extended));
+    with_predecessor.slot.index = 1;
+    with_predecessor.message.record.req.slot = with_predecessor.slot;
+    try std.testing.expectError(error.InvalidFrame, W.encode(a, &key, 4096, with_predecessor));
 }
 
 test "read quorum replies are bound to the fresh challenge" {

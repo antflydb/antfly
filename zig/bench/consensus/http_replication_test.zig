@@ -65,6 +65,65 @@ test "QuePaxa HTTP first round reads the proposer payload once for all voters" {
     try std.testing.expectEqualSlices(u8, &bytes, recovered.bytes());
 }
 
+test "QuePaxa HTTP records the next vote with its predecessor and falls back for older peers" {
+    const Wire = Log.PeerProtocol;
+    const Http = @import("antfly").raft.transport.http_common;
+    const Trace = struct {
+        inner: Http.RequestExecutor,
+        key: [32]u8,
+        reject_hint: bool = false,
+        hinted: usize = 0,
+        legacy: usize = 0,
+        learns: usize = 0,
+
+        fn exchange(ptr: *anyopaque, alloc: std.mem.Allocator, req: Http.HttpRequest) !Http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const frame = try Wire.decode(&self.key, 1 << 20, req.body);
+            // One healthy remote voter suffices, and only its worker updates these counts.
+            if (frame.to == members[1]) switch (frame.message) {
+                .record => |r| if (r.predecessor != null) {
+                    self.hinted += 1;
+                    if (self.reject_hint) return .{ .status = 400 };
+                } else {
+                    self.legacy += 1;
+                },
+                .learn => self.learns += 1,
+                else => {},
+            };
+            return self.inner.execute(alloc, req);
+        }
+
+        fn concurrent(_: *const anyopaque) bool {
+            return true;
+        }
+    };
+    var cluster: Cluster = undefined;
+    try cluster.initGroups(group_id, 0, true, members, null);
+    defer cluster.deinit();
+    cluster.stop(2);
+    const preferred = &cluster.peers[0];
+    var trace = Trace{ .inner = preferred.transport, .key = preferred.log.config.peerKey(preferred.config.key) };
+    preferred.transport = .{ .ptr = &trace, .vtable = &.{ .execute = Trace.exchange, .supports_concurrent_requests = Trace.concurrent } };
+    var rng = std.Random.DefaultPrng.init(23);
+    try std.testing.expectEqual(1, try preferred.submit(11, "insert", rng.random(), 8));
+    try std.testing.expectEqual(0, cluster.logs[1].committed);
+    try std.testing.expectEqual(2, try preferred.submit(12, "update", rng.random(), 8));
+    try std.testing.expectEqual(1, cluster.logs[1].committed);
+    try std.testing.expectEqual(1, trace.hinted);
+    try std.testing.expectEqual(1, trace.legacy);
+    try std.testing.expectEqual(0, trace.learns);
+
+    trace.reject_hint = true;
+    try std.testing.expectEqual(3, try preferred.submit(13, "another update", rng.random(), 8));
+    try std.testing.expectEqual(2, trace.hinted);
+    try std.testing.expectEqual(3, trace.legacy);
+    try std.testing.expectEqual(1, trace.learns);
+    cluster.stop(1);
+    try cluster.recover(1);
+    try std.testing.expectEqual(2, cluster.logs[1].committed);
+    try std.testing.expectEqual(Log.digest(12, "update"), (try cluster.logs[1].decision(try cluster.logs[1].slot(2))).?);
+}
+
 test "QuePaxa HTTP cancellation finishes the current local application before the next slot" {
     var cluster: Cluster = undefined;
     try cluster.init(group_id);

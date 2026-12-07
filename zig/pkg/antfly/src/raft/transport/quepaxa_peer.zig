@@ -103,6 +103,17 @@ pub fn Peer(comptime Log: type) type {
                     .record => |r| {
                         const protection = self.io.swapCancelProtection(.blocked);
                         defer _ = self.io.swapCancelProtection(protection);
+                        if (r.predecessor) |value| {
+                            // Accept the digest only for the next missing slot.
+                            // A follower farther behind needs the ordinary repair stream.
+                            if (self.log.config.ordered_membership and self.log.committed == req.slot.index - 2) {
+                                const predecessor = try self.log.slot(req.slot.index - 1);
+                                self.log.learnFrom(req.from, predecessor, value) catch |err| switch (err) {
+                                    error.MissingPayload => break :blk .{ .prefix_needed = predecessor.index },
+                                    else => return err,
+                                };
+                            }
+                        }
                         const reply = self.log.recordWithContent(r.req, r.content) catch |err| switch (err) {
                             error.MissingPayload => break :blk .missing,
                             error.MissingCommittedPrefix => break :blk .{ .prefix_needed = self.log.committed + 1 },
@@ -174,7 +185,11 @@ pub fn Peer(comptime Log: type) type {
                 });
             };
             errdefer response.deinit(self.alloc);
-            if (response.status != 200) return error.PeerRequestFailed;
+            if (response.status != 200) {
+                if (message == .record and message.record.predecessor != null and
+                    (response.status == 400 or response.status == 413)) return error.LegacyRecordRequired;
+                return error.PeerRequestFailed;
+            }
             const reply = try Wire.decode(&key, self.config.max_frame_bytes, response.body);
             try Wire.verifyResponse(frame, try Wire.tag(bytes), reply);
             return .{ .voter = voter, .response = response, .message = reply.message };
@@ -270,7 +285,7 @@ pub fn Peer(comptime Log: type) type {
         pub fn vote(self: *Self, voter: usize, req: Log.Request) !Log.Reply {
             const content = try self.initialContent(req.step, req.proposal.value);
             defer if (content) |c| c.deinit(self.alloc);
-            return self.voteWithContent(voter, req, content);
+            return self.voteWithContent(voter, req, content, null);
         }
 
         fn initialContent(self: *Self, step: u64, value: u256) !?Log.Content {
@@ -281,14 +296,27 @@ pub fn Peer(comptime Log: type) type {
             };
         }
 
-        fn voteWithContent(self: *Self, voter: usize, req: Log.Request, initial: ?Log.Content) !Log.Reply {
+        fn voteWithContent(self: *Self, voter: usize, req: Log.Request, initial: ?Log.Content, predecessor: ?u256) !Log.Reply {
+            var hint = predecessor;
             var fetched: ?Log.Content = null;
             defer if (fetched) |c| c.deinit(self.alloc);
             var remaining = self.config.max_prefix_entries_per_vote;
             while (true) {
                 const value = req.proposal.value;
                 const content = initial orelse fetched;
-                var got = try self.call(voter, req.slot, .{ .record = .{ .req = req, .content = if (content) |c| .{ .value = value, .request = c.request, .bytes = c.bytes() } else null } });
+                const record: Wire.Record = .{
+                    .req = req,
+                    .content = if (content) |c| .{ .value = value, .request = c.request, .bytes = c.bytes() } else null,
+                    .predecessor = hint,
+                };
+                hint = null;
+                var got = self.call(voter, req.slot, .{ .record = record }) catch |err| switch (err) {
+                    error.LegacyRecordRequired, error.FrameTooLarge => {
+                        if (record.predecessor == null) return err;
+                        continue;
+                    },
+                    else => return err,
+                };
                 defer got.response.deinit(self.alloc);
                 if (got.message == .vote) return got.message.vote;
                 if (got.message == .prefix_needed) {
@@ -324,8 +352,21 @@ pub fn Peer(comptime Log: type) type {
         }
 
         const VoteResult = struct { voter: usize, reply: anyerror!Log.Reply };
-        fn remoteVote(self: *Self, voter: usize, req: Log.Request, content: ?Log.Content) VoteResult {
-            return .{ .voter = voter, .reply = self.voteWithContent(voter, req, content) };
+        fn remoteVote(self: *Self, voter: usize, req: Log.Request, content: ?Log.Content, predecessor: ?u256) VoteResult {
+            return .{ .voter = voter, .reply = self.voteWithContent(voter, req, content, predecessor) };
+        }
+
+        fn predecessorDecision(self: *Self, slot: Log.SlotId) !?u256 {
+            if (!self.log.config.ordered_membership or slot.index <= 1 or self.config.max_prefix_entries_per_vote == 0) return null;
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            if (slot.index - 1 > self.log.committed) return null;
+            var predecessor = slot;
+            predecessor.index -= 1;
+            return self.log.decision(predecessor) catch |err| switch (err) {
+                error.HistoricalSlot => null,
+                else => return err,
+            };
         }
 
         /// Dispatch remote votes concurrently. All replies are correlated
@@ -338,17 +379,18 @@ pub fn Peer(comptime Log: type) type {
             // the shared, verified WAL frame.
             const content = try self.initialContent(p.step, p.proposal.value);
             defer if (content) |c| c.deinit(self.alloc);
+            const predecessor = try self.predecessorDecision(p.slot);
             var buffer: [n]Event = undefined;
             var sel = std.Io.Select(Event).init(self.io, &buffer);
             defer sel.cancelDiscard();
             for (0..n) |peer| {
                 if (peer == self.log.local) continue;
                 const req = try p.request(peer, random);
-                try sel.concurrent(.vote, remoteVote, .{ self, peer, req, content });
+                try sel.concurrent(.vote, remoteVote, .{ self, peer, req, content, predecessor });
             }
             const local = self.log.local;
             // The local recorder already has custody of the verified frame.
-            const local_reply = try self.voteWithContent(local, try p.request(local, random), null);
+            const local_reply = try self.voteWithContent(local, try p.request(local, random), null, null);
             const action = try self.accept(p, local, local_reply);
             if (action != .wait) return action;
             for (1..n) |_| {
