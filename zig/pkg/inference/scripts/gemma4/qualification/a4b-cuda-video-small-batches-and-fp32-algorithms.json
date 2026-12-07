@@ -842,5 +842,217 @@
     9351,
     2258
   ],
-  "method": "Batch sizes 4, 3, and 2 ran once each with 24 distinct frames and 16 outputs. A separate one-token four-frame CLI cuBLASLt trace reported FP32 operands, COMPUTE_32F, transposed A, zero workspace, and algorithm 16 on all three listed shapes. The algorithm screen used random tensors on the same GPU, up to eight heuristic results each at zero and 32 MiB workspace, and two rotations of six timed GEMMs per candidate. Unequal word counts compare against the first zero-workspace algorithm."
+  "method": "Batch sizes 4, 3, and 2 ran once each with 24 distinct frames and 16 outputs. A separate one-token four-frame CLI cuBLASLt trace reported FP32 operands, COMPUTE_32F, transposed A, zero workspace, and algorithm 16 on all three listed shapes. The algorithm screen used random tensors on the same GPU, up to eight heuristic results each at zero and 32 MiB workspace, and two rotations of six timed GEMMs per candidate. Unequal word counts compare against the first zero-workspace algorithm.",
+  "compute_mode_pilot": {
+    "method": "Separate random-input replay, same three dimensions and seed, zero workspace, first heuristic per mode, two timed rotations of six GEMMs. Mode 68 is FP32, 77 permits TF32 and 78 requests BF16x9 emulation.",
+    "seed": 137,
+    "device": "NVIDIA GB10",
+    "torch": "2.14.1+cu130",
+    "runs": [
+      {
+        "k": 1152,
+        "n": 4304,
+        "rows": 2268,
+        "words": 9761472,
+        "candidates": [
+          {
+            "mode": 68,
+            "relative_l2": 0.0,
+            "algo": [
+              16,
+              4294967296,
+              0,
+              0,
+              558779540176897,
+              0,
+              292057776128,
+              0
+            ],
+            "workspace": 0,
+            "unequal_f32_words": 0,
+            "cuda_ms": [
+              1.7552213668823242,
+              1.6702186266581218
+            ]
+          },
+          {
+            "mode": 77,
+            "relative_l2": 0.0002938231627922505,
+            "algo": [
+              85899345941,
+              4294967301,
+              0,
+              0,
+              558779540176897,
+              0,
+              330712481792,
+              0
+            ],
+            "workspace": 0,
+            "unequal_f32_words": 9760538,
+            "cuda_ms": [
+              0.6829546292622884,
+              0.6201866865158081
+            ]
+          },
+          {
+            "mode": 78,
+            "relative_l2": 0.0,
+            "algo": [
+              16,
+              4294967296,
+              0,
+              0,
+              558779540176897,
+              0,
+              335007449088,
+              0
+            ],
+            "workspace": 0,
+            "unequal_f32_words": 0,
+            "cuda_ms": [
+              1.6714773178100586,
+              1.812869389851888
+            ]
+          }
+        ]
+      },
+      {
+        "k": 4304,
+        "n": 1152,
+        "rows": 2268,
+        "words": 2612736,
+        "candidates": [
+          {
+            "mode": 68,
+            "relative_l2": 0.0,
+            "algo": [
+              16,
+              4294967296,
+              0,
+              0,
+              558779540176897,
+              0,
+              292057776128,
+              0
+            ],
+            "workspace": 0,
+            "unequal_f32_words": 0,
+            "cuda_ms": [
+              1.6983572642008464,
+              1.6982080141703289
+            ]
+          },
+          {
+            "mode": 77,
+            "relative_l2": 0.0002938327379524708,
+            "algo": [
+              77309411349,
+              4294967302,
+              0,
+              0,
+              558779540176897,
+              0,
+              330712481792,
+              0
+            ],
+            "workspace": 0,
+            "unequal_f32_words": 2612489,
+            "cuda_ms": [
+              1.0042346318562825,
+              0.9236213366190592
+            ]
+          },
+          {
+            "mode": 78,
+            "relative_l2": 0.0,
+            "algo": [
+              16,
+              4294967296,
+              0,
+              0,
+              558779540176897,
+              0,
+              335007449088,
+              0
+            ],
+            "workspace": 0,
+            "unequal_f32_words": 0,
+            "cuda_ms": [
+              1.7605706850687664,
+              1.6975305875142415
+            ]
+          }
+        ]
+      },
+      {
+        "k": 1152,
+        "n": 1152,
+        "rows": 2268,
+        "words": 2612736,
+        "candidates": [
+          {
+            "mode": 68,
+            "relative_l2": 0.0,
+            "algo": [
+              16,
+              4294967296,
+              0,
+              0,
+              558779540176897,
+              0,
+              292057776128,
+              0
+            ],
+            "workspace": 0,
+            "unequal_f32_words": 0,
+            "cuda_ms": [
+              0.46410131454467773,
+              0.4633386532465617
+            ]
+          },
+          {
+            "mode": 77,
+            "relative_l2": 0.00029365308000706136,
+            "algo": [
+              77309411349,
+              4294967302,
+              0,
+              0,
+              558779540176897,
+              0,
+              330712481792,
+              0
+            ],
+            "workspace": 0,
+            "unequal_f32_words": 2612507,
+            "cuda_ms": [
+              0.17760000626246134,
+              0.1773279905319214
+            ]
+          },
+          {
+            "mode": 78,
+            "relative_l2": 0.0,
+            "algo": [
+              16,
+              4294967296,
+              0,
+              0,
+              558779540176897,
+              0,
+              335007449088,
+              0
+            ],
+            "workspace": 0,
+            "unequal_f32_words": 0,
+            "cuda_ms": [
+              0.4639679988225301,
+              0.4660693407058716
+            ]
+          }
+        ]
+      }
+    ]
+  }
 }
