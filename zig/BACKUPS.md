@@ -282,6 +282,12 @@ and 0.88 s with authenticated positional reads. Highest process RSS was
 and 0.45 s. Other builds were active, and the binaries ran in separate series.
 The measured benefit at this size is eliminating the plaintext scratch file.
 
+The server recovery regression also accepts `ANTFLY_RECOVERY_SERVER_BIN` for
+testing a new CLI against an earlier server. It supplies an unusable scratch
+path, checks a wrong key before publication, restores a row, removes the
+archive and its key, restarts the server and reads the row again.
+[Recovery test](e2e/antfly/test_encrypted_volume_recovery.py)
+
 For native file-key rotation, add `--rotation` to that command. The benchmark creates an encrypted source, measures physical snapshot, rewrap and rekey in rotating order, and reopens each output with its expected keyring. The JSON includes output bytes, elapsed time and peak process RSS for each trial.
 
 To exercise cold recovery on macOS, build the Antfly binary and run this from

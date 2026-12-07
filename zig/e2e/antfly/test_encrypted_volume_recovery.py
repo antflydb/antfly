@@ -493,13 +493,16 @@ def test_server_recovers_encrypted_portable_table_without_scratch(
     tmp_path, monkeypatch
 ):
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    server_binary = resolve_binary_path(
+        os.environ.get("ANTFLY_RECOVERY_SERVER_BIN", binary)
+    )
     cli = recovery_cli(binary)
     key = keyring(tmp_path / "recovery.json", "recovery")
     archive = tmp_path / "retained.afe"
     scratch = tmp_path / "scratch-unavailable"
     scratch.write_bytes(b"reserved")
     marker = secrets.token_hex(24)
-    with node_on_volume(tmp_path, binary, monkeypatch) as (node, repo):
+    with node_on_volume(tmp_path, server_binary, monkeypatch) as (node, repo):
         source = node.api_url + "/tables/patients"
         requests.post(source, json={"indexes": {}}, timeout=30).raise_for_status()
         requests.post(
@@ -545,6 +548,11 @@ def test_server_recovers_encrypted_portable_table_without_scratch(
         assert requests.get(target, timeout=10).status_code == 404
         assert not target_repo.exists()
         cli(tmp_path, *restore, "--keyring", key)
+        # The running table and its catalog must survive a cold server open
+        # after the portable transport and its recovery key have been removed.
+        key.unlink()
+        archive.unlink()
+        node.restart()
         row = requests.get(target + "/documents/r1", timeout=10)
         row.raise_for_status()
         assert marker in row.text
