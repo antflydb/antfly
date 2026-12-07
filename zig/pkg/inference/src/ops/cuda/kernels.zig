@@ -2889,6 +2889,7 @@ pub const KernelModule = struct {
     primitive_broadcast_f32: driver_mod.CUfunction = null,
     rotary_table_products_bf16_f32: driver_mod.CUfunction = null,
     gather_weighted_pairs8_bf16_f32: driver_mod.CUfunction = null,
+    probability_top8_f32_128: driver_mod.CUfunction = null,
     layer_norm_backward_f32: driver_mod.CUfunction = null,
     primitive_softmax_f32: driver_mod.CUfunction = null,
     row_softmax_f32_warp32: driver_mod.CUfunction = null,
@@ -11776,6 +11777,17 @@ pub const KernelModule = struct {
         var sin = sine.ptr;
         var args = launch_abi.addresses(.{ &dst, &src, &cos, &sin, &n, &h, &d });
         try launch1d(function, ctx, count, &args);
+    }
+
+    pub fn launchProbabilityTop8F32_128(self: *KernelModule, ctx: *context_mod.CudaContext, input: buffer_mod.DeviceBuffer, output: buffer_mod.DeviceBuffer, rows: usize) driver_mod.Error!void {
+        const function = self.probability_top8_f32_128 orelse return error.CudaKernelUnavailable;
+        if (rows == 0 or rows > std.math.maxInt(u32) / 128) return error.InvalidCudaState;
+        try checkBytes(input, try checkedTensorElements(rows, 128));
+        try checkBytes(output, try checkedTensorElements(rows, 16));
+        var src = input.ptr;
+        var dst = output.ptr;
+        var args = launch_abi.addresses(.{ &src, &dst });
+        try launchBlocks(function, ctx, rows, 128, &args);
     }
 
     pub fn launchGatherWeightedPairs8(self: *KernelModule, ctx: *context_mod.CudaContext, output: buffer_mod.DeviceBuffer, grouped: buffer_mod.DeviceBuffer, routes: buffer_mod.DeviceBuffer, rows: usize, width: usize) driver_mod.Error!void {

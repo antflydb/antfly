@@ -172,10 +172,10 @@ int main(int argc, char **argv) {
       shortRows = buf(experts * 8 * sizeof(Tile));
       zeroIds = buf(8 * sizeof(uint32_t));
       memset(zeroIds.contents, 0, zeroIds.length);
-      indexed = pipe(@"indexed_control");
-      indexedShort = pipe(@"indexed_short_rows");
-      indexedRouted = pipe(@"indexed_routed_input");
-      matrixRouted = pipe(@"routed_input_projection");
+      indexed = pipe(@"termite_q4_0_linear_id");
+      indexedShort = pipe(@"q4_0_routed_short_projection");
+      indexedRouted = indexedShort;
+      matrixRouted = pipe(@"q4_0_f32_routed_projection_32x64");
       sourceInput = buf(hidden.size() * 4);
       gpuInput = buf(input.length);
       memcpy(sourceInput.contents, hidden.data(), sourceInput.length);
@@ -361,9 +361,9 @@ int main(int argc, char **argv) {
                 routes, in,      out, in / 32u, down ? out : 2u * out,
                 0,      experts, 0};
             if (device_plan) {
+              [small setBuffer:forward offset:0 atIndex:5];
               if (routed_input) {
                 values[7] = projectionShape[3];
-                [small setBuffer:forward offset:0 atIndex:5];
               }
               [small setBytes:values length:sizeof(values) atIndex:4];
               [small

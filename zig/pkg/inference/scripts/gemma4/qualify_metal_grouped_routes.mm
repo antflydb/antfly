@@ -316,6 +316,7 @@ int main(int argc, const char **argv) {
       fprintf(stderr, "%s\n", error.localizedDescription.UTF8String);
       return 1;
     }
+    source = [@"#include <metal_stdlib>\nusing namespace metal;\n" stringByAppendingString:source];
     auto library = [device newLibraryWithSource:source
                                         options:nil
                                           error:&error];

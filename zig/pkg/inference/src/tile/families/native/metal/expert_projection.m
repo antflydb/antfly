@@ -19,7 +19,7 @@
            "}\n"
 // native-program:entry termite_moe_scatter_add
            "kernel void termite_moe_scatter_add(device const float *base [[buffer(0)]], device const float *updates [[buffer(1)]], device const uint *route_table [[buffer(2)]], device const float *route_weights [[buffer(3)]], device float *output [[buffer(4)]], constant termite_metal_moe_scatter_params &p [[buffer(5)]], uint gid [[thread_position_in_grid]]) {\n"
-           "    uint total = p.base_rows * p.dim; if (gid >= total) return; uint row = gid / p.dim; uint col = gid % p.dim; float value = base[gid];\n"
+           "    uint total = p.base_rows * p.dim; if (gid >= total) return; uint row = gid / p.dim; uint col = gid % p.dim; float value = p.zero_base ? 0.0f : base[gid];\n"
            "    device const uint *routes = route_table + p.base_rows + 1u;\n"
            "    for (uint i = route_table[row]; i < route_table[row + 1u]; ++i) { uint route = routes[i]; value += route_weights[route] * updates[route * p.dim + col]; }\n"
            "    output[gid] = value;\n"

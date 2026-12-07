@@ -81,7 +81,7 @@ def main():
         ),
         between(
             source,
-            '           "template<uint Mode> inline void termite_q4_0_matrix_aligned_impl',
+            '           "template<uint Mode, bool Routed = false> inline void termite_q4_0_matrix_aligned_impl',
             "           // tile-codegen:begin quant_metal.q4_0_mm_sg.1",
         ),
         ";",
@@ -99,93 +99,34 @@ def main():
     )
     if program.count("void termite_q4_0_matrix_aligned_impl") != 1:
         raise ValueError("expected one production matrix implementation")
+    grouped = args.grouped_source.read_text()
     short_program = ""
     if args.route_source:
-        # Replay the deployed indexed Q4 arithmetic. Only the source of the
-        # (grouped row, expert ID) pair changes for the indirect launch.
-        body = between(
-            source,
-            "TERMITE_MSL_ABI_QUANT_EXPERT_SIMD(termite_q4_0_linear_id) ",
-            "// tile-codegen:end",
+        short_program = (
+            "\nstruct termite_metal_linear_id_params { uint rows, in_dim, out_dim, row_blocks, source_out_dim, row_offset, expert_count, reserved; };\n"
+            + args.grouped_source.with_name("indexed_q4_0_projection.metal").read_text()
         )
-        body = "".join(
-            ast.literal_eval(word) for word in re.findall(r'"(?:[^"\\]|\\.)*"', body)
-        )
-        signature = extract_macro(source, "TERMITE_MSL_ABI_QUANT_EXPERT_SIMD")
-        signature = ast.literal_eval(signature.split("#Kernel ", 1)[1])
-        short_program = "\nstruct termite_metal_linear_id_params { uint rows, in_dim, out_dim, row_blocks, source_out_dim, row_offset, expert_count, reserved; };\n"
-        short_program += "kernel void indexed_control" + signature + body
-        assert (
-            body.count("uint r = tg.y;") == 1
-            and body.count("uint expert = expert_ids[r];") == 1
-        )
-        indexed = signature.replace("uint *expert_ids", "uint2 *short_rows")
-        short_program += (
-            "kernel void indexed_short_rows"
-            + indexed
-            + body.replace("uint r = tg.y;", "uint r = short_rows[tg.y].x;").replace(
-                "uint expert = expert_ids[r];", "uint expert = short_rows[tg.y].y;"
-            )
-        )
-        # The matrix and SIMD consumers can fetch the original token row
-        # directly. Preserve every weight load, reduction and output address.
-        address = "uint(r1 + lr1) * p.in_dim"
-        assert program.count(address) == 2
+        # The isolated down projection uses a route-indexed GEGLU fixture.
+        # The serving down projection instead consumes the grouped gate output.
         program = program.replace(
-            "template<uint Mode>", "template<uint Mode, bool Routed = false>"
-        )
-        start = program.index("inline void termite_q4_0_matrix_aligned_impl")
-        signature_end = program.index("uint3 tg) {", start)
-        program = program[:signature_end] + program[signature_end:].replace(
-            "uint3 tg) {",
-            "uint3 tg, device const uint *routes = nullptr, uint fanout = 1) {",
-            1,
-        )
-        program = program.replace(address, "source_row * p.in_dim").replace(
-            "device const float *y = input + source_row",
-            "const uint source_row = Routed ? routes[uint(r1 + lr1)] / fanout : uint(r1 + lr1);\n"
-            "    device const float *y = input + source_row",
-        )
-        grouped = args.grouped_source.read_text().split("kernel void ", 1)[1]
+            "route_rows = nullptr)", "route_rows = nullptr, uint fanout = 8u)"
+        ).replace("] / 8u : uint(r1 + lr1)", "] / fanout : uint(r1 + lr1)")
         grouped = grouped.replace(
-            "q4_0_f32_grouped_projection_32x64(", "routed_input_projection("
-        )
+            "uint3 group) {", "uint3 group, uint fanout = 8u) {"
+        ).replace("position, route_rows);", "position, route_rows, fanout);")
         grouped = grouped.replace(
-            "    threadgroup char *scratch",
-            "    device const uint *routes [[buffer(6)]],\n    constant uint &fanout [[buffer(7)]],\n    threadgroup char *scratch",
-        )
-        grouped = grouped.replace(
-            "input += ulong(plane.first_row) * plane.linear.in_dim;",
-            "routes += plane.first_row;",
-        )
-        assert grouped.count("simd_group, position);") == 2
-        grouped = (
-            grouped.replace("impl<1>", "impl<1, true>")
-            .replace("impl<0>", "impl<0, true>")
-            .replace("simd_group, position);", "simd_group, position, routes, fanout);")
-        )
-        short_program += "\nkernel void " + grouped
-        mapped = indexed.replace(
-            "ushort lane", "device const uint *routes [[buffer(5)]], ushort lane"
-        )
-        assert "uint input_row = p.reserved == 0u ? r : r / p.reserved;" in body
-        routed_body = body.replace(
-            "uint r = tg.y;", "uint r = short_rows[tg.y].x;"
-        ).replace("uint expert = expert_ids[r];", "uint expert = short_rows[tg.y].y;")
-        short_program += (
-            "kernel void indexed_routed_input"
-            + mapped
-            + routed_body.replace(
-                "uint input_row = p.reserved == 0u ? r : r / p.reserved;",
-                "uint input_row = routes[r] / p.reserved;",
-            )
+            "device const uint *route_rows [[buffer(6)]],",
+            "device const uint *route_rows [[buffer(6)]], constant uint &fanout [[buffer(7)]],",
+        ).replace(
+            "route_rows, scratch, thread_id, simd_group, group);",
+            "route_rows, scratch, thread_id, simd_group, group, fanout);",
         )
     args.output.write_text(
         program
         + "\n"
         + args.probe_source.read_text()
         + "\n"
-        + args.grouped_source.read_text()
+        + grouped
         + short_program
         + ("\n" + args.route_source.read_text() if args.route_source else "")
     )

@@ -37,4 +37,6 @@ const grouped_projection = @import("std").mem.cutPrefix(
     @import("../../source_boundary.zig").apache_header,
 ).?;
 
-pub const source_1 = program.join(&.{ program.render(program_0, .{ .name = "termite_q4_0_linear_mm_sg_unrolled", .literal_0 = "2u" }), program.render(program_0, .{ .name = "termite_q4_0_linear_mm_sg_aligned", .literal_0 = "0u" }), program.render(program_0, .{ .name = "termite_q4_0_linear_mm_sg_aligned_tail", .literal_0 = "1u" }), program.metal(grouped_projection) });
+const directory = @import("std").mem.cutPrefix(u8, @embedFile("metal/grouped_route_directory.metal"), @import("../../source_boundary.zig").apache_header).?;
+
+pub const source_1 = program.join(&.{ program.render(program_0, .{ .name = "termite_q4_0_linear_mm_sg_unrolled", .literal_0 = "2u" }), program.render(program_0, .{ .name = "termite_q4_0_linear_mm_sg_aligned", .literal_0 = "0u" }), program.render(program_0, .{ .name = "termite_q4_0_linear_mm_sg_aligned_tail", .literal_0 = "1u" }), program.metal(grouped_projection), program.metal(directory) });

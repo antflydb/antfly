@@ -93,9 +93,9 @@ pub fn run(
     try w.writeAll(&digest);
     try w.flush();
     const run_mode = try r.take(4);
-    const compressed = std.mem.eql(u8, run_mode, "RUNZ");
-    const stop_at_eos = std.mem.eql(u8, run_mode, "GEN1");
-    const return_text = stop_at_eos or std.mem.eql(u8, run_mode, "GENF");
+    const compressed = std.mem.eql(u8, run_mode, "RUNZ") or std.mem.eql(u8, run_mode, "GEZ1") or std.mem.eql(u8, run_mode, "GEZF");
+    const stop_at_eos = std.mem.eql(u8, run_mode, "GEN1") or std.mem.eql(u8, run_mode, "GEZ1");
+    const return_text = stop_at_eos or std.mem.eql(u8, run_mode, "GENF") or std.mem.eql(u8, run_mode, "GEZF");
     if (!return_text and !compressed and !std.mem.eql(u8, run_mode, "RUN1")) return error.InvalidArguments;
     var output_ids: std.ArrayList(i32) = .empty;
     defer output_ids.deinit(allocator);
@@ -105,6 +105,11 @@ pub fn run(
 
     const clock = @import("antfly_platform").time.monotonicNs;
     const trace_boundaries = @import("antfly_platform").env.getenvBool("ANTFLY_A4B_TRACE_BOUNDARIES");
+    // Keep one receiver-owned row for single-token inter-stage transfers.
+    // The host wire bytes outlive the tensor download through the writer flush.
+    const direct_readback = !last and @import("antfly_platform").env.getenvBool("ANTFLY_A4B_REUSE_DECODE_READBACK");
+    const decode_row = if (direct_readback) try allocator.alloc(f32, cfg.hidden_size) else null;
+    defer if (decode_row) |row| allocator.free(row);
     var generated: usize = 0;
     var consumed: usize = 0;
     var previous: i64 = 0;
@@ -149,8 +154,9 @@ pub fn run(
             std.log.info("a4b_boundary seq={d} rows={d} prefill={d} input_wait_ns={d} compute_readback_ns={d} write_ns={d}", .{ seq, rows, @intFromBool(prefill), input_ready_ns - begin_ns, output_ready_ns - input_ready_ns, clock() - output_ready_ns });
         };
         if (!last) {
-            const output_rows = try cb.toFloat32(result, allocator);
-            defer allocator.free(output_rows);
+            const reused = !prefill and decode_row != null and try cb.readFloat32Into(result, decode_row.?);
+            const output_rows = if (reused) decode_row.? else try cb.toFloat32(result, allocator);
+            defer if (!reused) allocator.free(output_rows);
             if (trace_boundaries) output_ready_ns = clock();
             if (output_rows.len != rows * cfg.hidden_size) return error.InvalidShape;
             if (prefill and rows > 1 and scratch != null) {

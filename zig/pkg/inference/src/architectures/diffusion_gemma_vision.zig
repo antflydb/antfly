@@ -41,56 +41,91 @@ pub fn normalizeHeads(cb: *const ops.ComputeBackend, input: CT, weight: ?CT, row
     return normalize(cb, chunks, weight, dim, eps);
 }
 
-pub fn rotate(cb: *const ops.ComputeBackend, a: std.mem.Allocator, normed: CT, grid_x: usize, grid_y: usize, batch: usize, heads: usize, dim: usize, theta: f32) !CT {
-    if (dim == 0 or dim % 4 != 0) return error.InvalidShape;
-    const rows = batch * grid_x * grid_y;
-    const quarter = dim / 4;
-    // Each axis rotates two adjacent quarters of a head independently.
-    const axes = try cb.primReshape(normed, &.{ @intCast(rows * heads * 2), @intCast(2 * quarter) });
-    defer cb.free(axes);
-    const lo = try cb.sliceLastDim(axes, 0, quarter);
-    defer cb.free(lo);
-    const hi = try cb.sliceLastDim(axes, quarter, 2 * quarter);
-    defer cb.free(hi);
-    const swapped = try cb.concat(hi, lo, rows * heads * 2, quarter, quarter);
-    defer cb.free(swapped);
-    const cos = try a.alloc(f32, rows * dim);
-    defer a.free(cos);
-    const sin = try a.alloc(f32, rows * dim);
-    defer a.free(sin);
-    const round = @import("antfly_tile").fexpr.roundBf16Value;
-    for (0..quarter) |lane| {
-        // The loaded BF16 vision tower keeps its registered frequencies in
-        // BF16, then widens them for the position multiply and trigonometry.
-        const inv = round(1 / std.math.pow(f32, theta, @as(f32, @floatFromInt(lane)) / @as(f32, @floatFromInt(quarter))));
-        for (0..rows) |row| {
-            for ([_]usize{ row % grid_x, (row / grid_x) % grid_y }, 0..) |position, axis| {
+pub const AxialRotaryTables = struct {
+    coefficients: [2]CT,
+    patches: usize,
+    dim: usize,
+
+    pub fn init(cb: *const ops.ComputeBackend, a: std.mem.Allocator, grid_x: usize, grid_y: usize, dim: usize, theta: f32) !AxialRotaryTables {
+        if (grid_x == 0 or grid_y == 0 or dim == 0 or dim % 4 != 0) return error.InvalidShape;
+        const patches = try std.math.mul(usize, grid_x, grid_y);
+        const quarter = dim / 4;
+        // Horizontal and vertical coordinates use the same frequency schedule.
+        // Compute each coordinate once. All frames share the resulting patch grid.
+        const axis_width = 2 * quarter;
+        const extent = @max(grid_x, grid_y);
+        const axis_count = try std.math.mul(usize, extent, axis_width);
+        const axis_cos = try a.alloc(f32, axis_count);
+        defer a.free(axis_cos);
+        const axis_sin = try a.alloc(f32, axis_count);
+        defer a.free(axis_sin);
+        const round = @import("antfly_tile").fexpr.roundBf16Value;
+        for (0..quarter) |lane| {
+            const inv = round(1 / std.math.pow(f32, theta, @as(f32, @floatFromInt(lane)) / @as(f32, @floatFromInt(quarter))));
+            for (0..extent) |position| {
                 const angle = @as(f32, @floatFromInt(position)) * inv;
-                const base = row * dim + axis * 2 * quarter + lane;
-                cos[base] = round(@cos(angle));
-                cos[base + quarter] = cos[base];
-                sin[base + quarter] = round(@sin(angle));
-                sin[base] = -sin[base + quarter];
+                const base = position * axis_width + lane;
+                axis_cos[base] = round(@cos(angle));
+                axis_cos[base + quarter] = axis_cos[base];
+                axis_sin[base + quarter] = round(@sin(angle));
+                axis_sin[base] = -axis_sin[base + quarter];
             }
         }
+        const table = try a.alloc(f32, try std.math.mul(usize, patches, dim));
+        defer a.free(table);
+        var coefficients: [2]CT = undefined;
+        var count: usize = 0;
+        errdefer for (coefficients[0..count]) |coeff| cb.free(coeff);
+        for ([_][]const f32{ axis_cos, axis_sin }) |axis| {
+            for (0..grid_y) |y| {
+                for (0..grid_x) |x| {
+                    const dst = table[(y * grid_x + x) * dim ..][0..dim];
+                    @memcpy(dst[0..axis_width], axis[x * axis_width ..][0..axis_width]);
+                    @memcpy(dst[axis_width..], axis[y * axis_width ..][0..axis_width]);
+                }
+            }
+            const coeff = try cb.fromFloat32Shape(table, &.{ @intCast(patches), @intCast(dim) });
+            coefficients[count] = try cb.ensureDeviceResidentOwned(coeff);
+            count += 1;
+        }
+        return .{ .coefficients = coefficients, .patches = patches, .dim = dim };
     }
-    const shape = [_]i64{ @intCast(rows), @intCast(heads), @intCast(dim) };
-    const coeff_shape = [_]i64{ @intCast(rows), @intCast(dim) };
-    var parts: [2]CT = undefined;
-    var initialized: usize = 0;
-    defer for (parts[0..initialized]) |part| cb.free(part);
-    for ([_][]const f32{ cos, sin }, [_]CT{ normed, swapped }) |table, values| {
-        const coeff = try cb.fromFloat32Shape(table, &.{ @intCast(rows), @intCast(dim) });
-        defer cb.free(coeff);
-        const repeated = try cb.primBroadcastInDim(coeff, &shape, &.{ 0, 2 }, &coeff_shape);
-        defer cb.free(repeated);
-        const x = try cb.primReshape(values, &shape);
-        defer cb.free(x);
-        parts[initialized] = try publish(cb, try cb.multiply(x, repeated));
-        initialized += 1;
+
+    pub fn deinit(self: AxialRotaryTables, cb: *const ops.ComputeBackend) void {
+        for (self.coefficients) |coeff| cb.free(coeff);
     }
-    return publish(cb, try cb.add(parts[0], parts[1]));
-}
+
+    pub fn rotate(self: AxialRotaryTables, cb: *const ops.ComputeBackend, normed: CT, batch: usize, heads: usize) !CT {
+        const dim = self.dim;
+        const quarter = dim / 4;
+        const rows = try std.math.mul(usize, batch, self.patches);
+        // Each axis rotates two adjacent quarters of a head independently.
+        const axes = try cb.primReshape(normed, &.{ @intCast(rows * heads * 2), @intCast(2 * quarter) });
+        defer cb.free(axes);
+        const lo = try cb.sliceLastDim(axes, 0, quarter);
+        defer cb.free(lo);
+        const hi = try cb.sliceLastDim(axes, quarter, 2 * quarter);
+        defer cb.free(hi);
+        const swapped = try cb.concat(hi, lo, rows * heads * 2, quarter, quarter);
+        defer cb.free(swapped);
+        const shape = [_]i64{ @intCast(batch), @intCast(self.patches), @intCast(heads), @intCast(dim) };
+        const coeff_shape = [_]i64{ @intCast(self.patches), @intCast(dim) };
+        var parts: [2]CT = undefined;
+        var initialized: usize = 0;
+        defer for (parts[0..initialized]) |part| cb.free(part);
+        for (self.coefficients, [_]CT{ normed, swapped }) |coeff, values| {
+            const repeated = try cb.primBroadcastInDim(coeff, &shape, &.{ 1, 3 }, &coeff_shape);
+            defer cb.free(repeated);
+            const x = try cb.primReshape(values, &shape);
+            defer cb.free(x);
+            parts[initialized] = try publish(cb, try cb.multiply(x, repeated));
+            initialized += 1;
+        }
+        const mixed = try publish(cb, try cb.add(parts[0], parts[1]));
+        defer cb.free(mixed);
+        return cb.primReshape(mixed, &.{ @intCast(rows), @intCast(heads), @intCast(dim) });
+    }
+};
 
 fn headMajor(cb: *const ops.ComputeBackend, input: CT, batch: usize, sequence: usize, heads: usize, dim: usize) !CT {
     const shape = [_]i64{ @intCast(batch), @intCast(sequence), @intCast(heads), @intCast(dim) };

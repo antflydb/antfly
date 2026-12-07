@@ -117,7 +117,7 @@ const layouts = [_]Layout{
         .{ .uint32 = "has_expert_scale reserved0 reserved1 reserved2" },
     } },
     .{ .name = "moe_scatter", .groups = &.{
-        .{ .uint32 = "base_rows route_rows dim reserved" },
+        .{ .uint32 = "base_rows route_rows dim zero_base" },
     } },
     .{ .name = "key_scores", .groups = &.{
         .{ .uint32 = "q_len block_tokens num_heads num_kv_heads head_dim key_row_bytes" },

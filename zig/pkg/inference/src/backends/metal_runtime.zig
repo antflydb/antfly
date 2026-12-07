@@ -7130,6 +7130,29 @@ pub fn decoderRuntimeMoeForwardQ4_0MappedLayer0Device(
     );
 }
 
+pub extern fn antfly_metal_supports_grouped_q4_routed_prefill(runtime: *RawMetalDecodeRuntime) c_int;
+
+extern fn antfly_metal_grouped_q4_routed_ffn(runtime: *RawMetalDecodeRuntime, rows: usize, slots: *const [3]usize, dims: *const [3]usize, offsets: *const [3]usize, activation: u32, input: ?*anyopaque, input_offset: usize, scale: ?*anyopaque, scale_offset: usize, output: ?*anyopaque, output_offset: usize) c_int;
+
+pub fn groupedQ4RoutedFfn(provider: anytype, projections: [3]PackedMoeLinearDescriptor, rows: usize, activation: ops.DecoderRuntimeActivationKind, input: MetalTensor, scale: MetalTensor) !MetalTensor {
+    const runtime = provider.raw_decode_runtime orelse return error.A4bMetalRouteUnavailable;
+    if (rows < 128 or rows > 896 or input.elemCount() != rows * 2816 or scale.elemCount() != 128)
+        return error.A4bMetalRouteUnavailable;
+    var slots: [3]usize = undefined;
+    var dims: [3]usize = undefined;
+    var offsets: [3]usize = undefined;
+    for (projections, 0..) |p, i| {
+        if (p.format != .q4_0 or p.expert_count != 128) return error.A4bMetalRouteUnavailable;
+        slots[i] = p.slot;
+        dims[i] = p.source_out_dim;
+        offsets[i] = p.row_offset;
+    }
+    var output = try MetalTensor.deviceAllocate(runtime, rows * 2816 * @sizeOf(f32), .private, input.shape());
+    errdefer output.deinit();
+    if (antfly_metal_grouped_q4_routed_ffn(runtime, rows, &slots, &dims, &offsets, @backingInt(activation), input.deviceHandle(), input.deviceByteOffset(), scale.deviceHandle(), scale.deviceByteOffset(), output.deviceHandle(), output.deviceByteOffset()) != 0) return error.A4bMetalRouteDispatchFailed;
+    return output;
+}
+
 pub fn decoderRuntimeMoeForwardQ4_0MappedDevice(
     self: anytype,
     layer_index: usize,

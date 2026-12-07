@@ -336,19 +336,34 @@ def run_antfly(
             raise GateError(
                 f"A4B register route-selector rollback was not honored: {log_path}"
             )
-        lm_head_nr4_nsg1 = (
-            high_memory_fast_path
-            or env_flag_enabled(env_extra, "TERMITE_METAL_ENABLE_A4B_LM_HEAD_NR4_NSG1")
-        ) and not env_flag_enabled(
-            env_extra, "TERMITE_METAL_DISABLE_A4B_LM_HEAD_NR4_NSG1"
-        )
-        lm_head_nr4_marker = "metal_a4b_lm_head_nr4_nsg1: enabled=1"
-        if lm_head_nr4_nsg1 and lm_head_nr4_marker not in log:
-            raise GateError(f"A4B NR4/NSG1 LM-head marker missing: {log_path}")
-        if not lm_head_nr4_nsg1 and lm_head_nr4_marker in log:
-            raise GateError(
-                f"A4B NR4/NSG1 LM-head rollback was not honored: {log_path}"
+
+        def lm_head_enabled(schedule: str, automatic: bool = False) -> bool:
+            return (
+                automatic
+                or env_flag_enabled(
+                    env_extra, f"TERMITE_METAL_ENABLE_A4B_LM_HEAD_{schedule}"
+                )
+            ) and not env_flag_enabled(
+                env_extra, f"TERMITE_METAL_DISABLE_A4B_LM_HEAD_{schedule}"
             )
+
+        schedules = ("NR8_NSG1", "NR6_NSG1", "NR4_NSG1", "NR4_NSG2", "NR1")
+        selected_schedule = None
+        if lm_head_enabled("NBODD", high_memory_fast_path):
+            selected_schedule = next(
+                (
+                    s
+                    for s in schedules
+                    if lm_head_enabled(s, s == "NR4_NSG1" and high_memory_fast_path)
+                ),
+                None,
+            )
+        for schedule in schedules:
+            marker = f"metal_a4b_lm_head_{schedule.lower()}: enabled=1"
+            if (schedule == selected_schedule) != (marker in log):
+                raise GateError(
+                    f"A4B LM-head dispatch differs from {selected_schedule}: {log_path}"
+                )
         concurrent_hazard = (
             prepared_a4b
             and (

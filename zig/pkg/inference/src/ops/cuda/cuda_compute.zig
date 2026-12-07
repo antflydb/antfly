@@ -7681,6 +7681,23 @@ pub const CudaCompute = struct {
         return (try preprocessRgbPatches(self, &.{}, tensor.buffer, width, height, @as(usize, width) * 3, target_width, target_height, null, format)) orelse error.UnsupportedVideoBackend;
     }
 
+    /// Quantize and lay out pixels directly into an owned slice of a projection
+    /// batch. The resize kernels use their ordinary weights and rounding.
+    pub fn preprocessResidentRgbInto(self: *CudaCompute, rgb: CT, width: u32, height: u32, target_width: u32, target_height: u32, patches: CT) !void {
+        const source = tensorFromCt(rgb);
+        if (source.dtype != .u8 or !std.mem.eql(i64, source.shape, &.{ height, width, 3 })) return error.InvalidShape;
+        if (target_width == 0 or target_height == 0 or target_width % 16 != 0 or target_height % 16 != 0) return error.InvalidShape;
+        const rows = try checkedMul(target_width / 16, target_height / 16);
+        const target = tensorFromCt(patches);
+        try ensureF32(target);
+        if (!std.mem.eql(i64, target.shape, &.{ @intCast(rows), 768 }) or target.buffer.len < try checkedMul(rows, 768 * @sizeOf(f32))) return error.InvalidShape;
+        if (cudaTensorReadOnly(target) or kernel_geometry.byteRangesOverlap(source.buffer.ptr, source.buffer.len, target.buffer.ptr, target.buffer.len))
+            return error.InvalidAssignedAlias;
+        invalidateRmsQ8Mirror(target);
+        const view = (try preprocessRgbPatches(self, &.{}, source.buffer, width, height, @as(usize, width) * 3, target_width, target_height, target.buffer, .channel_planar_centered)) orelse return error.UnsupportedVideoBackend;
+        freeTensor(self, view);
+    }
+
     pub fn preprocessEmbeddingGemma2ResidentRgb(self: *CudaCompute, rgb: CT, width: u32, height: u32, target_width: u32, target_height: u32) !CT {
         return self.preprocessResidentRgb(rgb, width, height, target_width, target_height, .pixel_rgb_centered);
     }
@@ -26287,6 +26304,37 @@ pub fn wideRowSoftmaxF32(cb: *const ops.ComputeBackend, scores: CT, width: usize
 pub fn persistentRowSoftmaxF32(cb: *const ops.ComputeBackend, input: CT, width: u32) !CT {
     if (cb.kind() != .cuda or width > 1024) return error.UnsupportedShape;
     return primitiveSoftmaxOp(cb.ptr, input, width, .persistent);
+}
+
+/// Select from resident FP32 probabilities. Only the eight ID/weight pairs per
+/// row cross the device boundary for the host expert-grouping step.
+pub fn selectProbabilityTop8F32_128(cb: *const ops.ComputeBackend, probabilities: CT, allocator: std.mem.Allocator) !?ops.MoeRouteSelection {
+    if (cb.kind() != .cuda) return null;
+    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
+    if (self.kernels.probability_top8_f32_128 == null) return null;
+    const input = tensorFromCt(probabilities);
+    try ensureF32(input);
+    if (input.shape.len != 2 or input.shape[0] <= 0 or input.shape[1] != 128) return error.InvalidShape;
+    const rows: usize = @intCast(input.shape[0]);
+    const count = try checkedMul(rows, 8);
+    const pairs = try allocator.alloc([2]u32, count);
+    defer allocator.free(pairs);
+    const bytes = std.mem.sliceAsBytes(pairs);
+    var output = try allocOperationScratch(self, bytes.len);
+    defer releaseDeviceBuffer(self, &output);
+    try self.kernels.launchProbabilityTop8F32_128(&self.ctx, input.buffer, output, rows);
+    try copyToHostTrackedAndSync(self, output, bytes);
+
+    const ids = try allocator.alloc(u32, count);
+    errdefer allocator.free(ids);
+    const weights = try allocator.alloc(f32, count);
+    errdefer allocator.free(weights);
+    for (pairs, ids, weights) |pair, *id, *weight| {
+        if (pair[0] >= 128) return error.InvalidMoeConfig;
+        id.* = pair[0];
+        weight.* = @bitCast(pair[1]);
+    }
+    return .{ .expert_ids = ids, .route_weights = weights, .rows = rows, .top_k = 8 };
 }
 
 pub const CategoricalPosition = extern struct { argmax: u32, sampled: u32, entropy: f32 };

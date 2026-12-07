@@ -950,6 +950,14 @@ pub const LayerFeedForward = struct {
             else
                 try mps_reference.softmax(cb, logits, self.experts, 0, @intCast(rows));
             defer cb.free(probs);
+            if (@import("build_options").enable_cuda and cuda_router and rows == 256 and
+                @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_DEVICE_ROUTER"))
+            {
+                // Explicit screening must report an older CUDA image without the
+                // device entry rather than time the host implementation.
+                break :selected (try @import("../ops/cuda/cuda_compute.zig").selectProbabilityTop8F32_128(cb, probs, allocator)) orelse
+                    return error.CudaKernelUnavailable;
+            }
             const host = try cb.toFloat32(probs, allocator);
             defer allocator.free(host);
             const count = try std.math.mul(usize, rows, self.top_k);

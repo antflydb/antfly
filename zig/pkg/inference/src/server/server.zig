@@ -18658,10 +18658,15 @@ pub const Node = struct {
                 });
             }
         }
-        const idle_prefill_ceiling = decoder_prefill.idleChunkCeiling(
-            backend_kind,
-            gpt_config,
-            self.config.generation_batching.schedulerPolicy().max_idle_prefill_chunk_size,
+        const idle_prefill_ceiling = @import("../execution/architecture_session.zig").cudaTextPrefillCeiling(
+            model.session,
+            prompt_tokens,
+            generateMessagesHaveMedia(effective_messages),
+            decoder_prefill.idleChunkCeiling(
+                backend_kind,
+                gpt_config,
+                self.config.generation_batching.schedulerPolicy().max_idle_prefill_chunk_size,
+            ),
         );
         const cooperative_cuda = native_transfer == null and !selected_kv and
             (!config.prompt_cache_enabled or (kv_dtype == .f16 and config.cache_compaction_ratio == null)) and
@@ -21368,7 +21373,7 @@ pub const Node = struct {
                     continue;
                 };
                 defer batch_generation_slot.release();
-                const idle_prefill_ceiling = decoder_prefill.idleChunkCeiling(
+                const model_prefill_ceiling = decoder_prefill.idleChunkCeiling(
                     backend_kind,
                     gpt_config,
                     self.config.generation_batching.schedulerPolicy().max_idle_prefill_chunk_size,
@@ -21479,7 +21484,10 @@ pub const Node = struct {
                             .requested_units = admission_item_units,
                             .prompt_bytes = prompt_bytes[pos],
                             .prompt_tokens = prompt_tokens[pos],
-                            .prefill_chunk_limit = if (configs[pos].prefill_chunk_size == 0) idle_prefill_ceiling else 0,
+                            .prefill_chunk_limit = if (configs[pos].prefill_chunk_size == 0)
+                                @import("../execution/architecture_session.zig").cudaTextPrefillCeiling(model.session, prompt_tokens[pos], generateMessagesHaveMedia(owned_messages[idx].messages), model_prefill_ceiling)
+                            else
+                                0,
                             .max_tokens = configs[pos].max_tokens,
                         }) catch |err| {
                             results[idx].@"error" = .{ .code = "QUEUE_FULL", .message = @errorName(err), .retryable = true };
@@ -21542,7 +21550,7 @@ pub const Node = struct {
                         @min(
                             prompt_tokens[pos],
                             if (configs[pos].prefill_chunk_size == 0)
-                                idle_prefill_ceiling
+                                @import("../execution/architecture_session.zig").cudaTextPrefillCeiling(model.session, prompt_tokens[pos], generateMessagesHaveMedia(owned_messages[idx].messages), model_prefill_ceiling)
                             else
                                 self.config.generation_batching.schedulerPolicy().max_idle_prefill_chunk_size,
                         );

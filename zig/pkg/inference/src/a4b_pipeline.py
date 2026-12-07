@@ -115,6 +115,7 @@ async def relay_stage(
     compress_prefill=False,
     stopped=None,
     traffic=None,
+    decode_frames=None,
 ):
     proc = workers[idx]
     following = workers[idx + 1] if idx + 1 < len(workers) else None
@@ -177,7 +178,15 @@ async def relay_stage(
                         arrived = time.monotonic()
                         stage_seconds[idx] += arrived - boundaries[idx - 1]
                         boundaries[idx] = arrived
+                        if decode_frames is not None:
+                            decode_frames[idx].setdefault(position, {})[
+                                "received_ns"
+                            ] = time.monotonic_ns()
                     if header:
+                        if decode_frames is not None and not prefill:
+                            decode_frames[idx + 1].setdefault(position, {})[
+                                "sent_ns"
+                            ] = time.monotonic_ns()
                         following.stdin.write(header)
                         header = b""
                     await send(following, block, counts)
@@ -195,6 +204,10 @@ async def relay_stage(
             if traffic is not None:
                 counts["worker_to_coordinator_bytes"] += 4
             arrived = time.monotonic()
+            if decode_frames is not None and position > prompt_len:
+                decode_frames[idx].setdefault(position, {})["received_ns"] = (
+                    time.monotonic_ns()
+                )
             if first_token is None:
                 first_token = arrived
             else:
@@ -220,6 +233,10 @@ async def relay_stage(
                 if traffic is not None:
                     counts["token_feedback_messages"] += 1
                     counts["coordinator_to_next_bytes"] += 4
+                if decode_frames is not None:
+                    decode_frames[0].setdefault(position + 1, {})["sent_ns"] = (
+                        time.monotonic_ns()
+                    )
                 await send(workers[0], token, counts)
     return generated, first_token, prefill_frames
 
@@ -239,10 +256,10 @@ def add_memory_limits(parser):
         parser.add_argument("--" + name.replace("_", "-"), type=int, metavar="MIB")
 
 
-def worker_boundary_timings(log_path):
+def worker_boundary_timings(log_path, decode_frames=None):
     pattern = re.compile(
-        r"a4b_boundary seq=\d+ rows=\d+ prefill=([01]) "
-        r"input_wait_ns=(\d+) compute_readback_ns=(\d+) write_ns=(\d+)"
+        r"a4b_boundary seq=(?P<seq>\d+) rows=\d+ prefill=(?P<prefill>[01]) "
+        r"input_wait_ns=(?P<input_wait_ns>\d+) compute_readback_ns=(?P<compute_readback_ns>\d+) write_ns=(?P<write_ns>\d+)"
     )
     phases = {}
     with log_path.open(errors="replace") as log:
@@ -250,16 +267,20 @@ def worker_boundary_timings(log_path):
             match = pattern.search(line)
             if match is None:
                 continue
-            phase = "prefill" if match[1] == "1" else "decode"
+            phase = "prefill" if match["prefill"] == "1" else "decode"
             totals = phases.setdefault(
                 phase,
                 dict(frames=0, input_wait_ns=0, compute_readback_ns=0, write_ns=0),
             )
             totals["frames"] += 1
-            for index, name in enumerate(
-                ("input_wait_ns", "compute_readback_ns", "write_ns"), 2
-            ):
-                totals[name] += int(match[index])
+            frame = None
+            if decode_frames is not None and phase == "decode":
+                frame = decode_frames.setdefault(int(match["seq"]), {})
+            for name in ("input_wait_ns", "compute_readback_ns", "write_ns"):
+                cost = int(match[name])
+                totals[name] += cost
+                if frame is not None:
+                    frame[name] = cost
     return phases or None
 
 
@@ -329,6 +350,11 @@ async def benchmark(args):
                 "-u",
                 "ANTFLY_INFERENCE_SERVER_URL",
                 *residency_env,
+                *(
+                    ["ANTFLY_A4B_REUSE_DECODE_READBACK=1"]
+                    if getattr(args, "reuse_decode_readback", False)
+                    else []
+                ),
                 *(
                     ["TERMITE_METAL_ENABLE_A4B_SUFFIX_DEVICE_KV=1"]
                     if suffix_device_kv and idx == 1
@@ -430,7 +456,10 @@ async def benchmark(args):
         stopped = asyncio.Event() if text_mode else None
         run_mode = b"RUNZ" if compress_prefill else b"RUN1"
         if text_mode:
-            run_mode = b"GENF" if args.ignore_eos else b"GEN1"
+            if compress_prefill:
+                run_mode = b"GEZF" if args.ignore_eos else b"GEZ1"
+            else:
+                run_mode = b"GENF" if args.ignore_eos else b"GEN1"
         await asyncio.gather(*(send(p, run_mode) for p in workers))
         # Each link can accept the next prefill chunk while later stages
         # process earlier chunks. A sampled token still gates every decode step.
@@ -454,6 +483,7 @@ async def benchmark(args):
                 }
                 for _ in workers
             ]
+        decode_frames = [{} for _ in workers] if traffic is not None else None
         links = [
             asyncio.create_task(
                 relay_stage(
@@ -470,6 +500,7 @@ async def benchmark(args):
                     compress_prefill,
                     stopped,
                     traffic[idx] if traffic is not None else None,
+                    decode_frames,
                 )
             )
             for idx in range(len(workers))
@@ -498,9 +529,23 @@ async def benchmark(args):
         if traffic is not None:
             response["shard_boundary_traffic"] = traffic
             response["shard_worker_timings"] = [
-                worker_boundary_timings(args.out_dir / f"stage-{idx}.log")
+                worker_boundary_timings(
+                    args.out_dir / f"stage-{idx}.log", decode_frames[idx]
+                )
                 for idx in range(len(workers))
             ]
+            # Only the coordinator clock is used for round trips. Worker input
+            # wait overlaps the previous stages and is reported independently.
+            response["shard_decode_frames"] = []
+            for frames in decode_frames:
+                rows = []
+                for position, frame in sorted(frames.items()):
+                    sent = frame.pop("sent_ns", None)
+                    received = frame.pop("received_ns", None)
+                    if sent is not None and received is not None:
+                        frame["round_trip_ns"] = received - sent
+                    rows.append({"position": position, **frame})
+                response["shard_decode_frames"].append(rows)
         return {
             **response,
             "workers": args.worker,
@@ -518,6 +563,7 @@ async def benchmark(args):
             "media_sha256": media_digest,
             "share_media_prompt": share_media_prompt,
             "suffix_device_kv": suffix_device_kv,
+            "reuse_decode_readback": getattr(args, "reuse_decode_readback", False),
             "text_device_kv_stages": [] if media else device_kv_stages,
             "media_device_kv_stages": device_kv_stages if media else [],
             "time_to_first_token_seconds": first_token - verified,
@@ -618,6 +664,11 @@ def delegate(args):
 
 
 def add_media_stage_options(parser):
+    parser.add_argument(
+        "--reuse-decode-readback",
+        action="store_true",
+        help="Download outgoing decode activations directly into a reusable FP32 row",
+    )
     parser.add_argument(
         "--suffix-device-kv",
         action="store_true",
@@ -822,6 +873,16 @@ def public_generate(argv):
         "--streamed-stage", nargs=2, type=int, action="append", default=[]
     )
     parser.add_argument("--prefill-chunk-size", type=int)
+    parser.add_argument(
+        "--compress-prefill",
+        action="store_true",
+        help="Use a lossless codec for multi-row worker activations",
+    )
+    parser.add_argument(
+        "--prefill-read-ahead",
+        action="store_true",
+        help="Buffer one prefill activation frame per relay link",
+    )
     add_media_stage_options(parser)
     add_memory_limits(parser)
     parser.add_argument(
@@ -888,6 +949,9 @@ def public_generate(argv):
         "ignore_eos",
         "disable_thinking",
         "trace_shard_boundaries",
+        "reuse_decode_readback",
+        "compress_prefill",
+        "prefill_read_ahead",
         "share_media_prompt",
         "suffix_device_kv",
     ):

@@ -1,0 +1,56 @@
+{
+  "host": "Wolfspider",
+  "binary_sha256": "1d98fecd20f65a3e98cda50d192dabcb1db6b0532ef7c57a9474839e43f1053d",
+  "profile": "Initial device-routed FFN using independent short gate/up projections and fused activation. Rejected on the native output gate.",
+  "shared_output_prefix": 43,
+  "snapshots": {
+    "896": {
+      "route_ids_equal": 7168,
+      "raw_weights_equal": 7168,
+      "scaled_weights_equal": 7168,
+      "post_scatter_differing_words": 21597,
+      "post_scatter_words": 2523136,
+      "rows_with_short_experts": 16,
+      "rows_with_differences": 16,
+      "snapshot_sha256": {
+        "host": "3c7558e39a136ca2023e60493648a456f015d2b5eef1d4e041390a17810c6038",
+        "device": "8313ceb15587389dd40073acdc093f24d968d705336bf4a890a93c295d4225c4"
+      }
+    },
+    "166": {
+      "route_ids_equal": 1328,
+      "raw_weights_equal": 1328,
+      "scaled_weights_equal": 1328,
+      "post_scatter_differing_words": 49180,
+      "post_scatter_words": 467456,
+      "rows_with_short_experts": 22,
+      "rows_with_differences": 22,
+      "snapshot_sha256": {
+        "host": "4ea51a139d67e452be4ff290b878492e0319780f269bf681a790e667ccf1fddc",
+        "device": "1cff035d3530e9b6c29f0412f2cbadd7ee6dc4d95692683b0bd42a82430fe081"
+      }
+    }
+  },
+  "runs": [
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "host",
+      "phase": "snapshot",
+      "rep": 0,
+      "prefill_ms": 4972.0,
+      "decode_ms": 6582.0,
+      "wall_s": 18.262346625095233,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "device",
+      "phase": "snapshot",
+      "rep": 0,
+      "prefill_ms": 4457.0,
+      "decode_ms": 6576.0,
+      "wall_s": 11.466009707888588,
+      "exact": false
+    }
+  ]
+}

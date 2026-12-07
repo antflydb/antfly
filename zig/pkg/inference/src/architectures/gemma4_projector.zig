@@ -428,6 +428,10 @@ pub fn encodeProjectedVideoWithBudget(
         rows: usize = 0,
         planned_frames: usize = 0,
         pending: [max_video_batch]PendingFrame = undefined,
+        // During bicubic batched NVDEC the resize kernel writes each frame's
+        // final patch rows directly into the matrix consumed by the projector.
+        patch_batch: ?CT = null,
+        direct_patch_batches: bool = false,
         pending_count: usize = 0,
         geometry: ?Geometry = null,
         capacity: usize,
@@ -443,6 +447,9 @@ pub fn encodeProjectedVideoWithBudget(
         trace_phases: bool,
         prepare_ns: u64 = 0,
         project_ns: u64 = 0,
+        patch_assembly_ns: u64 = 0,
+        projection_ns: u64 = 0,
+        row_assembly_ns: u64 = 0,
         staging_event: @import("../ops/cuda/driver.zig").CUevent,
 
         session: ?@import("../backends/session.zig").Session,
@@ -457,6 +464,8 @@ pub fn encodeProjectedVideoWithBudget(
             if (self.session) |source| {
                 const qualified = frames == 24 and self.run_budget != null and gpu.ctx.info.compute_major == 12 and gpu.ctx.info.compute_minor == 1 and
                     gpu.a4b_runtime != null and gpu.a4b_runtime.?.config.residency_mode == .resident;
+                self.direct_patch_batches = qualified and self.resample == .torchvision_bicubic and
+                    self.cb.vtable.sliceRows2D == gpu.computeBackend().vtable.sliceRows2D and !self.cfg.direct_unified and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_VIDEO_DIRECT_PATCH_BATCH");
                 const four_frames = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR", qualified);
                 const batch_override = platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_SIZE");
                 const requested = std.math.clamp(batch_override orelse @as(usize, if (four_frames) 4 else 2), 1, max_video_batch);
@@ -515,7 +524,9 @@ pub fn encodeProjectedVideoWithBudget(
             const g = self.geometry.?;
             const patch_rows = g.grid_x * g.grid_y;
             const patch_width = self.cfg.patch_size * self.cfg.patch_size * 3;
-            const patches = if (count == 1) self.pending[0].patches else joined: {
+            const patches = if (count == 1) self.pending[0].patches else if (self.patch_batch) |storage|
+                try self.cb.sliceRows2D(self.allocator, storage, 0, count * patch_rows, patch_width)
+            else joined: {
                 const merged = (try self.cb.allocUninitF32Shape(&.{ @intCast(count * patch_rows), @intCast(patch_width) })) orelse return error.UnsupportedVideoBackend;
                 errdefer self.cb.free(merged);
                 for (self.pending[0..count], 0..) |entry, slot| {
@@ -537,10 +548,22 @@ pub fn encodeProjectedVideoWithBudget(
             // wider vision score schedule. Reused rows never enter the tower.
             var batch_cfg = self.cfg;
             batch_cfg.video_batch_after_first = subsequentLongVideoBatch(self.batches, count, self.planned_frames);
+            const projection_start = if (self.trace_phases) timed: {
+                try self.cb.synchronize();
+                const now = platform.time.monotonicNs();
+                self.patch_assembly_ns += now - begin;
+                break :timed now;
+            } else 0;
             const projected: ResidentImage = if (matches)
                 .{ .embeddings = self.output.?, .tokens = self.tokens[0] }
             else
                 try encodeResidentPatchBatch(self.cb, self.allocator, self.weights, batch_cfg, patches, g, count, self.resample == .torchvision_bicubic);
+            const assembly_start = if (self.trace_phases) timed: {
+                try self.cb.synchronize();
+                const now = platform.time.monotonicNs();
+                self.projection_ns += now - projection_start;
+                break :timed now;
+            } else 0;
             const distinct = for (self.pending[0..count]) |entry| {
                 if (entry.repetitions != 1) break false;
             } else true;
@@ -579,7 +602,9 @@ pub fn encodeProjectedVideoWithBudget(
             }
             if (self.trace_phases) {
                 try self.cb.synchronize();
-                self.project_ns += platform.time.monotonicNs() - begin;
+                const now = platform.time.monotonicNs();
+                self.row_assembly_ns += now - assembly_start;
+                self.project_ns += now - begin;
             }
             self.max_batch = @max(self.max_batch, count);
         }
@@ -592,7 +617,11 @@ pub fn encodeProjectedVideoWithBudget(
             const self: *@This() = @ptrCast(@alignCast(user_data));
             const display = try frame.displaySize();
             const g = targetGeometry(self.cfg, display[0], display[1]);
-            if (self.geometry) |previous| if (!std.meta.eql(previous, g)) try self.flush();
+            if (self.geometry) |previous| if (!std.meta.eql(previous, g)) {
+                try self.flush();
+                if (self.patch_batch) |storage| self.cb.free(storage);
+                self.patch_batch = null;
+            };
             self.geometry = g;
             const gpu_compute: *cuda.CudaCompute = @ptrCast(@alignCast(self.cb.ptr));
             if (frame.planned_frames == 0 or frame.planned_frames > max_frames or (self.planned_frames != 0 and self.planned_frames != frame.planned_frames)) return error.UnsupportedVideoFormat;
@@ -604,6 +633,15 @@ pub fn encodeProjectedVideoWithBudget(
                 const rgb = try self.preprocess.?.rgb8Gemma4(gpu_compute, frame);
                 defer self.cb.free(rgb);
                 try gpu_compute.ctx.recordEvent(self.staging_event);
+                if (self.direct_patch_batches and self.capacity > 1) {
+                    const rows = g.grid_x * g.grid_y;
+                    const width = self.cfg.patch_size * self.cfg.patch_size * 3;
+                    if (self.patch_batch == null) self.patch_batch = (try self.cb.allocUninitF32Shape(&.{ @intCast(self.capacity * rows), @intCast(width) })) orelse return error.UnsupportedVideoBackend;
+                    const destination = try self.cb.sliceRows2D(self.allocator, self.patch_batch.?, self.pending_count * rows, rows, width);
+                    errdefer self.cb.free(destination);
+                    try gpu_compute.preprocessResidentRgbInto(rgb, raster[0], raster[1], @intCast(g.width), @intCast(g.height), destination);
+                    break :resized destination;
+                }
                 break :resized try gpu_compute.preprocessResidentRgb(rgb, raster[0], raster[1], @intCast(g.width), @intCast(g.height), if (self.cfg.direct_unified) .channel_planar_unit else .channel_planar_centered);
             } else direct: {
                 const owned = try self.preprocess.?.patches(self.cb, frame, @intCast(g.width), @intCast(g.height), @intCast(self.cfg.patch_size), self.cfg.image_mean, self.cfg.image_std);
@@ -633,6 +671,7 @@ pub fn encodeProjectedVideoWithBudget(
     defer if (state.preprocess) |*preprocess| preprocess.deinit();
     defer {
         for (state.pending[0..state.pending_count]) |entry| cb.free(entry.patches);
+        if (state.patch_batch) |storage| cb.free(storage);
         if (state.output) |out| cb.free(out);
     }
     errdefer compute.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
@@ -641,7 +680,7 @@ pub fn encodeProjectedVideoWithBudget(
     try state.flush();
     if (state.trace_phases) {
         const total = platform.time.monotonicNs() - begin;
-        std.log.info("gemma4_video_phases frames={d} decoded={d} batches={d} demux_decode_delivery_ns={d} prepare_pixels_ns={d} vision_and_row_copy_ns={d} total_ns={d}", .{ state.count, stats.decoded_frames, state.batches, total - state.prepare_ns - state.project_ns, state.prepare_ns, state.project_ns, total });
+        std.log.info("gemma4_video_phases frames={d} decoded={d} batches={d} demux_decode_delivery_ns={d} prepare_pixels_ns={d} vision_and_row_copy_ns={d} total_ns={d} patch_assembly_ns={d} projection_ns={d} row_assembly_ns={d}", .{ state.count, stats.decoded_frames, state.batches, total - state.prepare_ns - state.project_ns, state.prepare_ns, state.project_ns, total, state.patch_assembly_ns, state.projection_ns, state.row_assembly_ns });
     }
     if (state.count != state.planned_frames) return error.InvalidVideoGeometry;
     const embeddings = state.output orelse return error.InvalidVideoGeometry;
@@ -1312,6 +1351,13 @@ pub fn videoProjectionWorkspace(file: *const gguf_format.File) !usize {
     return std.math.mul(usize, 2, try imageScratchBytes(cfg, cfg.maxPatchCount()));
 }
 
+// One compact pair is live across all source vision layers in a grid.
+fn diffusionRotaryTableBytes(cfg: Config, patches: usize) !usize {
+    if (cfg.head_count == 0) return error.InvalidTensorShape;
+    const dim = cfg.vision_hidden / cfg.head_count;
+    return std.math.mul(usize, try std.math.mul(usize, patches, dim), 2 * @sizeOf(f32));
+}
+
 /// Source attention keeps the full padded head planes. During each cuBLAS
 /// product a packed BF16 score plane can coexist with its widened F32 owner.
 pub fn diffusionSourceVisionWorkspace(source: *const ProjectorStore, video: bool) !usize {
@@ -1320,7 +1366,8 @@ pub fn diffusionSourceVisionWorkspace(source: *const ProjectorStore, video: bool
     const rows = cfg.maxPatchCount();
     const scores = try std.math.mul(usize, try std.math.mul(usize, rows, rows), cfg.head_count);
     const per_frame = try std.math.add(usize, try imageLayerScratchBytes(cfg, rows), try std.math.mul(usize, scores, @sizeOf(u16)));
-    return std.math.mul(usize, per_frame, if (video) (ImageBatchOptions{}).max_batch else 1);
+    const batch_workspace = try std.math.mul(usize, per_frame, if (video) (ImageBatchOptions{}).max_batch else 1);
+    return std.math.add(usize, batch_workspace, try diffusionRotaryTableBytes(cfg, rows));
 }
 
 /// The MPS softmax stages the source and result on the host and binds a
@@ -1333,7 +1380,7 @@ pub fn diffusionMpsAttentionStaging(source: *const ProjectorStore, image_geometr
     const heads = try std.math.mul(usize, frames, cfg.head_count);
     const scores = try std.math.mul(usize, heads, try std.math.mul(usize, rows, rows));
     const bytes = try std.math.mul(usize, scores, 2 * @sizeOf(f32));
-    return .{ .host = bytes, .device = bytes };
+    return .{ .host = bytes, .device = try std.math.add(usize, bytes, try diffusionRotaryTableBytes(cfg, rows)) };
 }
 
 pub fn imageInputGeometry(file: *const gguf_format.File, width: u32, height: u32) !Geometry {
@@ -4674,6 +4721,8 @@ fn encodePositionedBatchResident(cb: *const ComputeBackend, allocator: std.mem.A
     return encodePositionedBatchResidentInto(cb, allocator, store, cfg, positioned, geometry, batch, null);
 }
 
+const AxialRotaryTables = @import("diffusion_gemma_vision.zig").AxialRotaryTables;
+
 fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, positioned: CT, geometry: Geometry, batch: usize, output: ?CT) !ResidentImage {
     var hidden = positioned;
     var hidden_live = true;
@@ -4728,10 +4777,15 @@ fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.m
         hidden = tower;
     } else {
         if (source_sequence != null) return error.SourceStorageUnavailable;
+        const rotary: ?AxialRotaryTables = if (store.diffusionSource() or store.metalDiffusionSource())
+            try AxialRotaryTables.init(cb, allocator, geometry.grid_x, geometry.grid_y, cfg.vision_hidden / cfg.head_count, cfg.rope_theta)
+        else
+            null;
+        defer if (rotary) |tables| tables.deinit(cb);
         for (0..cfg.block_count) |layer| {
             try cb.checkExecutionControl();
             if (can_group and !frame.owns) frame = if (pipeline) try Submission.beginPipelined(cb) else try Submission.begin(cb);
-            const next = try encoderBlockBatch(cb, allocator, store, cfg, hidden, geometry, layer, batch);
+            const next = try encoderBlockBatch(cb, allocator, store, cfg, hidden, geometry, layer, batch, rotary);
             cb.free(hidden);
             hidden = next;
             if (frame.owns and ((layer + 1) % group == 0 or layer + 1 == cfg.block_count)) {
@@ -7939,6 +7993,7 @@ fn encoderBlockBatch(
     geometry: Geometry,
     layer: usize,
     batch: usize,
+    rotary: ?AxialRotaryTables,
 ) !CT {
     const total = batch * geometry.grid_x * geometry.grid_y;
     var buf: [128]u8 = undefined;
@@ -7956,7 +8011,7 @@ fn encoderBlockBatch(
     try diffusionVisionLayerStage(cb, allocator, store, layer, "attn_norm", normed1);
 
     try profile.phase(cb, "attention_pre_norm");
-    const attn = try selfAttentionBatch(cb, allocator, store, cfg, normed1, geometry, layer, &buf, batch, &profile);
+    const attn = try selfAttentionBatch(cb, allocator, store, cfg, normed1, geometry, layer, &buf, batch, &profile, rotary);
     defer cb.free(attn);
     try diffusionVisionLayerStage(cb, allocator, store, layer, "attn_out", attn);
     const res1 = try visionNorm(cb, cfg, store, attn, input, layer * 4 + 1);
@@ -7997,12 +8052,13 @@ fn selfAttentionBatch(
     buf: *[128]u8,
     batch: usize,
     profile: *VisionProfile,
+    rotary: ?AxialRotaryTables,
 ) !CT {
     const sequence = geometry.grid_x * geometry.grid_y;
     const total = batch * sequence;
     const head_dim = cfg.vision_hidden / cfg.head_count;
 
-    if (store.diffusionSource() or store.metalDiffusionSource()) {
+    if (rotary) |tables| {
         const source = @import("diffusion_gemma_vision.zig");
         var projected: [3]CT = undefined;
         var count: usize = 0;
@@ -8021,7 +8077,7 @@ fn selfAttentionBatch(
             }
             projected[count] = if (index < 2) rotated: {
                 defer cb.free(normed);
-                break :rotated try source.rotate(cb, allocator, normed, geometry.grid_x, geometry.grid_y, batch, cfg.head_count, head_dim, cfg.rope_theta);
+                break :rotated try tables.rotate(cb, normed, batch, cfg.head_count);
             } else normed;
             count += 1;
             if (diffusionVisionTraceLayer(layer)) try diffusionVisionTestStage(cb, allocator, store, try fmt(buf, "layer{d}_{s}_operand", .{ layer, name }), projected[count - 1]);
@@ -10803,10 +10859,10 @@ fn checkVisionViewLifetime(cb: ComputeBackend, reference: ComputeBackend) !void 
     defer reference_weights.deinit();
     for (0..2) |layer| {
         const before = runtime.runtimeMemorySnapshot(raw);
-        const next = try encoderBlockBatch(&cb, a, &weights, cfg, actual, geometry, layer, 1);
+        const next = try encoderBlockBatch(&cb, a, &weights, cfg, actual, geometry, layer, 1, null);
         cb.free(actual);
         actual = next;
-        const reference_next = try encoderBlockBatch(&reference, a, &reference_weights, cfg, expected, geometry, layer, 1);
+        const reference_next = try encoderBlockBatch(&reference, a, &reference_weights, cfg, expected, geometry, layer, 1, null);
         reference.free(expected);
         expected = reference_next;
         try std.testing.expect(runtime.runtimeMemorySnapshot(raw).mps_dense_linear_active_frame_calls >= before.mps_dense_linear_active_frame_calls + 7);
@@ -10816,13 +10872,13 @@ fn checkVisionViewLifetime(cb: ComputeBackend, reference: ComputeBackend) !void 
     // valid through all queued consumers and may only retire after that wait.
     try std.testing.expect(try cb.decoderRuntimeBeginFrame());
     errdefer cb.decoderRuntimeCancelFrame() catch {};
-    const external = try encoderBlockBatch(&cb, a, &weights, cfg, actual, geometry, 0, 1);
+    const external = try encoderBlockBatch(&cb, a, &weights, cfg, actual, geometry, 0, 1, null);
     defer cb.free(external);
     try std.testing.expect(cb.decoderRuntimeHasActiveFrame());
     try std.testing.expect(runtime.termite_metal_decode_runtime_linear_view_bytes(raw, runtime.decoder_runtime_linear_slot_capacity) > 0);
     try cb.decoderRuntimeSubmitAndWaitFrame();
     try cb.releaseFrameActivationViews();
-    const external_reference = try encoderBlockBatch(&reference, a, &reference_weights, cfg, expected, geometry, 0, 1);
+    const external_reference = try encoderBlockBatch(&reference, a, &reference_weights, cfg, expected, geometry, 0, 1, null);
     defer reference.free(external_reference);
     const got = try cb.toFloat32(external, a);
     defer a.free(got);

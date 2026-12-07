@@ -20,7 +20,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
-from a4b_pipeline import activation_blocks, benchmark, file_digests, main  # noqa: E402, F401
+from a4b_pipeline import activation_blocks, benchmark, file_digests, main, on_host  # noqa: E402, F401
 
 if __name__ == "__main__":
     main()

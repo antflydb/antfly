@@ -8956,8 +8956,38 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return result;
     }
 
+    fn groupedQ4RoutedPrefill(self: *MetalCompute, request: *const ops.RunMoeBlockRequest) !?CT {
+        if (request.total < 128 or request.total > 896 or request.hidden_size != 2816 or
+            request.inter_size != 704 or request.num_experts != 128 or request.top_k != 8 or
+            request.activation != .gelu_new) return null;
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        if (metal_runtime.antfly_metal_supports_grouped_q4_routed_prefill(runtime) == 0) return null;
+        const expert_scale = request.expert_scale orelse return null;
+        const gate = (try self.ensurePackedMoeLinearDescriptor(request.w1, 2816, 704)) orelse return null;
+        const up = (try self.ensurePackedMoeLinearDescriptor(request.w3, 2816, 704)) orelse return null;
+        const down = (try self.ensurePackedMoeLinearDescriptor(request.w2, 704, 2816)) orelse return null;
+        if (gate.format != .q4_0 or up.format != .q4_0 or down.format != .q4_0) return null;
+        const logits = toBuf(request.router_logits).metal_tensor orelse return null;
+        if (!logits.isDevice()) return null;
+        const cb = self.computeBackend();
+        var frame = try @import("../execution/submission.zig").Scope.begin(&cb);
+        defer frame.deinit();
+        if (frame.owns) try cb.decoderRuntimeSetActiveFrameRegime(.prefill);
+        var input = try self.ownedDeviceMetalTensorFromCt(request.input);
+        defer self.retireTemporaryWorkspaceValue(&input);
+        var scale = try self.ownedDeviceMetalTensorFromCt(expert_scale);
+        defer self.retireTemporaryWorkspaceValue(&scale);
+        if (!metal_runtime.decoderRuntimeSelectMoeRoutesBufferedDevice(self.provider_impl, request.layer_index, logits, request.total, 128, 8, request.router_logit_scale)) return error.A4bMetalRouteUnavailable;
+        var out = try metal_runtime.groupedQ4RoutedFfn(self.provider_impl, .{ gate, up, down }, request.total, request.activation, input, scale);
+        errdefer out.deinit();
+        try frame.finish();
+        return self.ctFromOwnedMetalTensor(out);
+    }
+
     fn runMoeBlockOp(ctx: *anyopaque, request: *const ops.RunMoeBlockRequest) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        if (request.total > 1 and getenvBool("ANTFLY_INFERENCE_METAL_DEVICE_PREFILL_ROUTES"))
+            return self.groupedQ4RoutedPrefill(request);
         const config = self.data.a4b_inference orelse return null;
         const mapped_layer0 = getenvBool("TERMITE_METAL_ENABLE_A4B_LAYER0_DEVICE_MAPPED_MOE");
         const resident_mapped_requested = a4bHighMemoryFeatureEnabled(

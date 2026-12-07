@@ -652,10 +652,15 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         .pjrt => return error.UnexpectedPjrtBackend,
         .wasm => return error.UnexpectedWasmBackend,
     };
-    const idle_prefill_ceiling = decoder_prefill.idleChunkCeiling(
-        backend_kind,
-        gpt_config,
-        (runtime.scheduler.native_generate.Policy{}).max_idle_prefill_chunk_size,
+    const idle_prefill_ceiling = @import("execution/architecture_session.zig").cudaTextPrefillCeiling(
+        model.session,
+        prompt_tokens,
+        opts.video_path != null or opts.image_count != 0 or opts.audio_count != 0,
+        decoder_prefill.idleChunkCeiling(
+            backend_kind,
+            gpt_config,
+            (runtime.scheduler.native_generate.Policy{}).max_idle_prefill_chunk_size,
+        ),
     );
     const decoder_runtime_scheduler_override = false;
     var native_generate_lease: ?runtime.scheduler.native_generate.Lease = null;

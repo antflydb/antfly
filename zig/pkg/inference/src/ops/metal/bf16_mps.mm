@@ -438,16 +438,25 @@ extern "C" int antfly_reference_device_bf16_bmm(void *input, void *weights,
       static id<MTLCommandQueue> queue = [device newCommandQueue];
       static auto pack = conversion(device, @"pack_bf16"), widen = conversion(device, @"widen_bf16");
       if (queue.device != device || !pack || !widen) return 2;
+      // Heads belonging to one KV group are contiguous in [head,row,column].
+      // Folding them into the graph's row dimension permits one compact KV
+      // operand for both score and value products, with no repeated-head blits.
+      static const bool fold_heads = [] {
+        const char *option = std::getenv("ANTFLY_DIFFUSIONGEMMA_METAL_COMPACT_KV");
+        return option && std::strcmp(option, "1") == 0;
+      }();
+      const size_t batches = fold_heads ? groups : heads;
+      const size_t graph_rows = rows * (heads / batches);
       auto a = [device newBufferWithLength:nx * 2 options:MTLResourceStorageModePrivate];
-      auto b = [device newBufferWithLength:heads * bank * 2 options:MTLResourceStorageModePrivate];
+      auto b = [device newBufferWithLength:batches * bank * 2 options:MTLResourceStorageModePrivate];
       auto c = [device newBufferWithLength:ny * 2 options:MTLResourceStorageModePrivate];
-      auto compact = groups == heads ? b :
+      auto compact = groups == batches ? b :
           [device newBufferWithLength:groups * bank * 2 options:MTLResourceStorageModePrivate];
       MPSCommandBuffer *cmd = [MPSCommandBuffer commandBufferFromCommandQueue:queue];
       if (!a || !b || !c || !compact || !cmd) return 2;
       encodeConversion(cmd, x, a, nx, pack);
       encodeConversion(cmd, w, compact, groups * bank, pack);
-      if (groups != heads) {
+      if (groups != batches) {
         auto blit = [cmd blitCommandEncoder];
         for (size_t h = 0; h < heads; ++h)
           [blit copyFromBuffer:compact sourceOffset:h / (heads / groups) * bank * 2
@@ -457,9 +466,9 @@ extern "C" int antfly_reference_device_bf16_bmm(void *input, void *weights,
       auto data = [](id<MTLBuffer> buf, NSArray *shape) {
         return [[MPSGraphTensorData alloc] initWithMTLBuffer:buf shape:shape dataType:MPSDataTypeBFloat16];
       };
-      auto lhs = data(a, @[ @(heads), @(rows), @(in) ]);
-      auto rhs = data(b, @[ @(heads), @(keys), @(width) ]);
-      auto dst = data(c, @[ @(heads), @(rows), @(out) ]);
+      auto lhs = data(a, @[ @(batches), @(graph_rows), @(in) ]);
+      auto rhs = data(b, @[ @(batches), @(keys), @(width) ]);
+      auto dst = data(c, @[ @(batches), @(graph_rows), @(out) ]);
       const auto &plan = batchedProducts();
       MPSGraphTensor *node = value ? plan.mixed : plan.scores;
       [plan.graph encodeToCommandBuffer:cmd feeds:@{plan.lhs : lhs, plan.rhs : rhs}

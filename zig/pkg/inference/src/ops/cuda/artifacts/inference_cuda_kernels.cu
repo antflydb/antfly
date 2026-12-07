@@ -11974,6 +11974,69 @@ extern "C" __global__ void antfly_top8_f32_warp_128(
 #endif
 // tile-codegen:end selection.direct.9 family
 
+// tile-codegen:begin selection.direct.10 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ void termite_probability_top8_f32_128(
+    const float *probabilities, uint2 *routes) {
+    __shared__ float scores[128];
+    __shared__ unsigned ranked[8], gathered[8];
+    const unsigned id = threadIdx.x;
+    const float value = probabilities[blockIdx.x * 128u + id];
+    scores[id] = value;
+    const bool invalid = __syncthreads_or(!isfinite(value) || value < 0.f);
+    if (invalid) {
+        if (id < 8) routes[blockIdx.x * 8u + id] = make_uint2(128u, 0u);
+        return;
+    }
+    // Only the best eight ranks matter. Equal probabilities at the cutoff
+    // enter in expert-ID order, including on completely flat rows.
+    unsigned rank = 0;
+    for (unsigned peer = 0; peer < 128 && rank < 8; ++peer) {
+        const float candidate = scores[peer];
+        rank += candidate > value || (candidate == value && peer < id);
+    }
+    if (rank < 8) ranked[rank] = id;
+    __syncthreads();
+    if (id >= 32) return;
+    if (id < 8) {
+        const unsigned expert = ranked[id];
+        const float cutoff = scores[ranked[7]];
+        const bool tied = scores[expert] == cutoff;
+        unsigned slot = 0;
+        for (unsigned i = 0; i < 8; ++i) {
+            const unsigned other = ranked[i];
+            const bool other_tied = scores[other] == cutoff;
+            slot += (other_tied < tied) || (other_tied == tied && other < expert);
+        }
+        gathered[slot] = expert;
+    }
+    __syncwarp();
+    unsigned expert = id < 8 ? gathered[id] : 128u;
+    // The upstream CUDA network swaps equal valid scores on descending
+    // stages. Preserve those swaps and the original 32-lane padding.
+    #pragma unroll
+    for (unsigned span = 2; span <= 32; span *= 2) {
+        #pragma unroll
+        for (unsigned stride = span / 2; stride; stride /= 2) {
+            const unsigned peer = __shfl_xor_sync(0xffffffffu, expert, stride);
+            const unsigned left = (id & stride) ? peer : expert;
+            const unsigned right = (id & stride) ? expert : peer;
+            const bool left_first = right == 128u || (left != 128u && scores[left] > scores[right]);
+            if (left_first != ((id & span) == 0u)) expert = peer;
+        }
+    }
+    const float selected = id < 8 ? scores[expert] : 0.f;
+    float sum = selected;
+    #pragma unroll
+    for (unsigned stride = 4; stride; stride /= 2)
+        sum = __fadd_rn(sum, __shfl_down_sync(0xffffffffu, sum, stride));
+    const float total = __shfl_sync(0xffffffffu, sum, 0);
+    if (id < 8)
+        routes[blockIdx.x * 8u + id] = total > 0.f
+            ? make_uint2(expert, __float_as_uint(__fdiv_rn(selected, total)))
+            : make_uint2(128u, 0u);
+}
+// tile-codegen:end selection.direct.10 family
+
 #include "../kernels/routed_q4_q8_warp_columns.cuh"
 
 // tile-codegen:begin expert.projection.direct.4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
