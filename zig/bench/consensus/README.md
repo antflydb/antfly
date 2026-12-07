@@ -382,3 +382,9 @@ Six interleaved trials per workload compared grouped follower commits with the p
 Median matched throughput gains were 6.6% for one-row inserts, 10.1% for one-row updates, 7.0% for eight-row inserts, and 14.4% for eight-row updates.
 
 A four-pair repeat verified another 10,368 documents. Both followers again used grouped commits for every timed candidate write. The repeat's median matched gains were 12.5% for one-row inserts, 16.1% for one-row updates, 1.8% for eight-row inserts, and 6.0% for eight-row updates. [Repeat results and executable digests](results/native-rows-grouped-follower-wal-repeat-macos-arm64.jsonl)
+
+#### Eager proposer vote experiment
+
+The experimental build at `3da2a37e9a` wrote the preferred proposer's payload, binding, and local vote together. All protocol, shard HTTP, WAL, and process recovery tests passed. The benchmark confirmed one grouped proposer append per timed write and verified 15,552 documents on cold majorities across 36 trials.
+
+The six-pair serial run had a median matched change of +2.6% for one-row inserts, −3.7% for one-row updates, −1.7% for eight-row inserts, and −4.4% for eight-row updates. In a separate four-pair run, three independent shards each used one serial client and 96 batches per operation. Aggregate throughput changed by −1.4% for inserts and +2.7% for updates. The experiment was reverted after these measurements. [Serial results and executable digests](results/native-rows-eager-proposer-experiment-macos-arm64.jsonl) [Parallel-shard results](results/native-rows-eager-proposer-parallel-macos-arm64.jsonl)
