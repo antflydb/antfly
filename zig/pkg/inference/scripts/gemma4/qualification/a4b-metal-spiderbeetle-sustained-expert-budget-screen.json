@@ -1,0 +1,38 @@
+{
+  "host": "Spiderbeetle (Apple M4, 16 GiB)",
+  "package_sha256": "beeba89e7320cf95fae9e0d081aec5789d3099aaf15652139c529513d62e5761",
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "profile": "Streamed Metal, compiled whole-model request, 512-row prefill with smaller edge chunks, CLI KV limit 4096 MiB, default host/backend/combined reservations",
+  "prompt_tokens": 3750,
+  "output_cap": 128,
+  "prompt_ids_sha256_le_i32": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+  "frozen_output_ids_sha256_le_i32": "b13208fe69f4e521e85d0c31172fbf610de48ea046493dedee488fcb10e1d46f",
+  "runs": [
+    {
+      "expert_budget_mib": 4096,
+      "expert_slots_per_layer": 24,
+      "prefill_calls": 12,
+      "prefill_s": 53.601,
+      "decode_s": 25.002,
+      "process_s": 79.161163,
+      "matching_output_ids": 128
+    },
+    {
+      "expert_budget_mib": 6144,
+      "expert_slots_per_layer": 45,
+      "elapsed_to_exit_s": 3.196929,
+      "error": "ResourceTemporarilyUnavailable",
+      "phase": "prefill",
+      "output_tokens": 0
+    },
+    {
+      "expert_budget_mib": 7168,
+      "expert_slots_per_layer": 55,
+      "elapsed_to_exit_s": 0.426915,
+      "error": "ResourceTemporarilyUnavailable",
+      "phase": "prefill",
+      "output_tokens": 0
+    }
+  ],
+  "scope": "One fresh process per budget on the warm-file series. The larger requests reached Metal prefill admission without generating tokens. The successful control had no slot-arena, selected-page, or mapped-prefix dispatches."
+}
