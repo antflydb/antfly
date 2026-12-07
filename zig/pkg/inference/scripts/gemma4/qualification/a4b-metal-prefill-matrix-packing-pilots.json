@@ -1,0 +1,424 @@
+{
+  "host": "Wolfspider, Apple M4 Max",
+  "dense_scope": "Isolated 896-row projections with synthetic inputs at the seven measured dense Q4 shapes. GPU time for the candidate includes packing both inputs and weights before the multiply. Each timed pair compared every output word.",
+  "routed_scope": "Isolated projections using the 896-row layer 15 route and activation capture. The half-input arm includes FP16 input packing. Each measured routed arm checked its entire FP32 output against the existing reference. GPU times include the route producer and projection commands.",
+  "dense_shader_sha256": "a935285430009f72d7d624ebdb6a5690a2e116a23250a302ebc6522122d7f3a1",
+  "dense_harness_sha256": "dc8532284e5478e06823d2073f886903113fcb9113bd679bde47aa4b87cf04dd",
+  "routed_shader_sha256": "c6386382500adc2378fc0eb18fd67269de656dc6c31d1807a591a1d0ab833734",
+  "routed_harness_sha256": "82ec3475658154c622e560c54ae6c9d84f9d0dd455f638d50ee69aa00591cf16",
+  "dense": [
+    {
+      "rows": 896,
+      "width": 2816,
+      "columns": 4096,
+      "exact_words_per_run": 3670016,
+      "control_median_ms": 3.791291,
+      "packed_median_ms": 3.9065,
+      "paired_gpu_ms": [
+        [
+          3.791291,
+          3.826125
+        ],
+        [
+          3.778958,
+          3.921292
+        ],
+        [
+          3.783,
+          3.951958
+        ],
+        [
+          3.851583,
+          3.917958
+        ],
+        [
+          3.781875,
+          3.76875
+        ],
+        [
+          3.859875,
+          3.87775
+        ],
+        [
+          3.932125,
+          3.9065
+        ]
+      ]
+    },
+    {
+      "rows": 896,
+      "width": 2816,
+      "columns": 1024,
+      "exact_words_per_run": 917504,
+      "control_median_ms": 0.98375,
+      "packed_median_ms": 1.0295,
+      "paired_gpu_ms": [
+        [
+          0.993167,
+          1.064333
+        ],
+        [
+          0.99025,
+          1.0295
+        ],
+        [
+          0.9825,
+          1.026417
+        ],
+        [
+          0.98375,
+          1.019875
+        ],
+        [
+          0.98375,
+          1.036625
+        ],
+        [
+          0.9865,
+          1.021875
+        ],
+        [
+          0.982875,
+          1.035583
+        ]
+      ]
+    },
+    {
+      "rows": 896,
+      "width": 4096,
+      "columns": 2816,
+      "exact_words_per_run": 2523136,
+      "control_median_ms": 3.837125,
+      "packed_median_ms": 4.071875,
+      "paired_gpu_ms": [
+        [
+          3.844583,
+          4.156792
+        ],
+        [
+          3.843917,
+          4.127875
+        ],
+        [
+          3.835917,
+          3.955625
+        ],
+        [
+          3.8445,
+          4.076125
+        ],
+        [
+          3.83375,
+          4.01975
+        ],
+        [
+          3.837125,
+          4.071875
+        ],
+        [
+          3.834,
+          4.045417
+        ]
+      ]
+    },
+    {
+      "rows": 896,
+      "width": 2816,
+      "columns": 8192,
+      "exact_words_per_run": 7340032,
+      "control_median_ms": 5.064167,
+      "packed_median_ms": 5.8555,
+      "paired_gpu_ms": [
+        [
+          7.575,
+          8.32525
+        ],
+        [
+          7.577625,
+          8.084042
+        ],
+        [
+          4.093458,
+          4.583375
+        ],
+        [
+          5.064167,
+          5.82025
+        ],
+        [
+          7.602875,
+          7.410667
+        ],
+        [
+          4.060375,
+          4.744708
+        ],
+        [
+          5.059125,
+          5.8555
+        ]
+      ]
+    },
+    {
+      "rows": 896,
+      "width": 2816,
+      "columns": 2048,
+      "exact_words_per_run": 1835008,
+      "control_median_ms": 1.914583,
+      "packed_median_ms": 2.015875,
+      "paired_gpu_ms": [
+        [
+          2.003,
+          2.015875
+        ],
+        [
+          1.917125,
+          2.08875
+        ],
+        [
+          1.913208,
+          2.007375
+        ],
+        [
+          1.914583,
+          2.0945
+        ],
+        [
+          1.91275,
+          1.999208
+        ],
+        [
+          1.918458,
+          2.093625
+        ],
+        [
+          1.9115,
+          2.002167
+        ]
+      ]
+    },
+    {
+      "rows": 896,
+      "width": 8192,
+      "columns": 2816,
+      "exact_words_per_run": 2523136,
+      "control_median_ms": 4.277292,
+      "packed_median_ms": 4.767,
+      "paired_gpu_ms": [
+        [
+          7.727416,
+          8.0155
+        ],
+        [
+          3.952625,
+          4.477125
+        ],
+        [
+          4.108375,
+          3.97
+        ],
+        [
+          4.1155,
+          4.766875
+        ],
+        [
+          4.290167,
+          4.767
+        ],
+        [
+          4.277292,
+          4.94025
+        ],
+        [
+          4.752292,
+          5.457417
+        ]
+      ]
+    },
+    {
+      "rows": 896,
+      "width": 2112,
+      "columns": 2816,
+      "exact_words_per_run": 2523136,
+      "control_median_ms": 1.990792,
+      "packed_median_ms": 2.067583,
+      "paired_gpu_ms": [
+        [
+          1.886,
+          1.711042
+        ],
+        [
+          1.992042,
+          2.099083
+        ],
+        [
+          1.990792,
+          2.06
+        ],
+        [
+          1.992042,
+          2.123625
+        ],
+        [
+          1.987042,
+          1.983667
+        ],
+        [
+          1.9945,
+          2.134375
+        ],
+        [
+          1.989125,
+          2.067583
+        ]
+      ]
+    }
+  ],
+  "routed": [
+    {
+      "role": "gate",
+      "control_median_us": 3252.25,
+      "half_input_median_us": 3253.7084999999997,
+      "exact_words_per_run": 5046272,
+      "paired_gpu_us": [
+        [
+          3316.583,
+          3425.458
+        ],
+        [
+          3321.25,
+          3270.75
+        ],
+        [
+          3227.25,
+          3407.0
+        ],
+        [
+          3231.458,
+          3236.667
+        ],
+        [
+          3283.5,
+          3351.792
+        ],
+        [
+          3360.0,
+          3184.833
+        ],
+        [
+          3273.042,
+          3319.583
+        ],
+        [
+          3227.042,
+          3186.125
+        ],
+        [
+          3229.167,
+          3184.5
+        ],
+        [
+          3223.5,
+          3184.667
+        ]
+      ]
+    },
+    {
+      "role": "up",
+      "control_median_us": 3264.1875,
+      "half_input_median_us": 3235.1665000000003,
+      "exact_words_per_run": 5046272,
+      "paired_gpu_us": [
+        [
+          3296.042,
+          3356.208
+        ],
+        [
+          3310.917,
+          3238.833
+        ],
+        [
+          3273.208,
+          3262.375
+        ],
+        [
+          3290.083,
+          3278.5
+        ],
+        [
+          3362.5,
+          3353.667
+        ],
+        [
+          3229.167,
+          3231.5
+        ],
+        [
+          3255.167,
+          3187.125
+        ],
+        [
+          3223.875,
+          3185.375
+        ],
+        [
+          3229.333,
+          3182.625
+        ],
+        [
+          3229.208,
+          3182.833
+        ]
+      ]
+    },
+    {
+      "role": "down",
+      "control_median_us": 3363.5625,
+      "half_input_median_us": 3485.7084999999997,
+      "exact_words_per_run": 20185088,
+      "paired_gpu_us": [
+        [
+          3293.5,
+          3679.833
+        ],
+        [
+          3534.083,
+          3257.542
+        ],
+        [
+          3292.583,
+          3480.542
+        ],
+        [
+          3517.542,
+          3459.875
+        ],
+        [
+          3354.833,
+          3668.667
+        ],
+        [
+          3514.667,
+          3683.917
+        ],
+        [
+          3613.583,
+          3490.875
+        ],
+        [
+          3332.583,
+          3520.625
+        ],
+        [
+          3372.292,
+          3261.583
+        ],
+        [
+          3288.334,
+          3262.875
+        ]
+      ]
+    }
+  ],
+  "advanced": false
+}
