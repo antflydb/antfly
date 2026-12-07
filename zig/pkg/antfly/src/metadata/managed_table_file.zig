@@ -295,6 +295,7 @@ pub const Ticket = struct {
         const plan = self.entry.plan;
         try self.authority.pending.validate(a);
         try plan.validate();
+        try self.authority.requireInitialBounds(a);
         if (self.reporter == 0 or plan.cohort_digest == null or !self.authority.pending.reserve_ranges or
             !std.meta.eql(plan.group, self.authority.binding())) return error.StoreRootEnrollmentChanged;
         try self.authority.pending.requireReplicaPolicy(a, plan.group.metadata_group_id, plan.group.metadata_incarnation, plan.group.namespace.table_id, plan.primary_policy, plan.policy_id, plan.policy_digest);

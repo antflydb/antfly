@@ -5114,6 +5114,7 @@ pub const ManagedRaftRanges = struct {
         const owner = mount.physical_file orelse return error.ManagedPrimaryKeyPolicyUnavailable;
         const replica = &mount.host.replica;
         const scope = replica.row_scope orelse return error.InvalidManagedApplyIdentity;
+        for (rows) |row| try replica.requireRowKey(row.key);
         const time = std.math.cast(i64, platform_time.realtimeNs()) orelse return error.InvalidManagedRowCommand;
         const bytes = try @import("managed_row_log.zig").encode(self.alloc, scope.cohort_digest, time, scope.kind, rows);
         defer {
@@ -5129,12 +5130,13 @@ pub const ManagedRaftRanges = struct {
         try mount.host.raft.host.proposeWithReceipt(group, bytes, accepted_index);
     }
 
-    pub fn beginRead(self: *ManagedRaftRanges, group: u64, minimum_index: u64) !ReadRequest {
+    pub fn beginRead(self: *ManagedRaftRanges, group: u64, minimum_index: u64, key: []const u8) !ReadRequest {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         const mount = self.mounts.get(group) orelse return error.UnknownGroup;
         if (mount.physical_file == null) return error.ManagedPrimaryKeyPolicyUnavailable;
         if (!mount.host.raft.host.isLocalLeader(group)) return error.NotLeader;
+        try mount.host.replica.requireRowKey(key);
         const status = mount.host.raft.host.raftStatus(group) orelse return error.UnknownGroup;
         var buffer: [96]u8 = undefined;
         const registered = try self.reads.register(group, &buffer);
@@ -5166,6 +5168,7 @@ pub const ManagedRaftRanges = struct {
             if (request.quorum == null) request.quorum = self.reads.takeObservedIndex(request.token);
             const completed = mount.host.replica.wal.completedAppliedIndex();
             const proof = try request.prefix.qualify(self.reads.incarnation, mount.registration.serial, status.hard.current_term, mount.host.raft.host.isLocalLeader(group), request.quorum, completed);
+            try mount.host.replica.requireRowKey(key);
             if (proof == null) return .pending;
             const file = mount.physical_file orelse return error.ManagedPrimaryKeyPolicyUnavailable;
             mount.readers += 1;
@@ -5184,7 +5187,7 @@ pub const ManagedRaftRanges = struct {
     pub fn readRow(self: *ManagedRaftRanges, a: std.mem.Allocator, group: u64, minimum_index: u64, grant: []const u8, key: []const u8, decrypt: bool, controls: antfly.raft.ReadSafetyBarrier.Controls) !?ReadRow {
         const timeout = controls.timeout_ms orelse 1000;
         const deadline = std.Io.Clock.awake.now(self.io).nanoseconds + @as(i96, timeout) * std.time.ns_per_ms;
-        var request = try self.beginRead(group, minimum_index);
+        var request = try self.beginRead(group, minimum_index, key);
         defer self.cancelRead(request);
         while (std.Io.Clock.awake.now(self.io).nanoseconds < deadline) {
             if (controls.cancellation.isCancelled()) return error.Cancelled;

@@ -20,6 +20,7 @@ const keys = local.common_config.primary_key_policy;
 const signing = local.storage_db_root_signing_identity;
 const enrollment = @import("store_root_enrollment.zig");
 const birth = @import("managed_table_birth.zig");
+const protocol = @import("topology_protocol.zig");
 const A = std.mem.Allocator;
 
 pub const max_bytes = 256 * 1024;
@@ -31,15 +32,33 @@ pub const Scope = struct {
     field_policy: [16]u8,
     definition_digest: [32]u8,
     transition_generation: u64,
+    range_count: ?u32 = null,
+
+    pub fn requiredVersion(self: Scope) u16 {
+        return if (self.range_count == null) protocol.managed_replica_cohort_version else protocol.managed_cohort_row_bounds_version;
+    }
+
+    pub fn jsonStringify(self: Scope, stream: anytype) @TypeOf(stream.*).Error!void {
+        try stream.beginObject();
+        inline for (@typeInfo(Scope).@"struct".field_names) |field| {
+            if (!std.mem.eql(u8, field, "range_count") or self.range_count != null) {
+                try stream.objectField(field);
+                try stream.write(@field(self, field));
+            }
+        }
+        try stream.endObject();
+    }
 
     pub fn fromAuthority(a: A, authority: birth.RangeAuthority) !Scope {
         const pending = authority.pending;
+        const placement = pending.placement orelse return error.StoreRootEnrollmentChanged;
         return .{
             .range = authority.binding(),
             .primary_policy = pending.primary_policy,
             .field_policy = pending.definition.policy.id,
             .definition_digest = try pending.definition.digest(a),
-            .transition_generation = pending.placement.?.transition_generation,
+            .transition_generation = placement.transition_generation,
+            .range_count = if (placement.ranges > 1) placement.ranges else null,
         };
     }
 
@@ -58,6 +77,12 @@ pub const Scope = struct {
         for (coordinates) |value| {
             var encoded: [8]u8 = undefined;
             std.mem.writeInt(u64, &encoded, value, .big);
+            hash.update(&encoded);
+        }
+        if (self.range_count) |count| {
+            if (count < 2 or count > protocol.max_initial_ranges) return error.StoreRootEnrollmentChanged;
+            var encoded: [4]u8 = undefined;
+            std.mem.writeInt(u32, &encoded, count, .big);
             hash.update(&encoded);
         }
         var result: [32]u8 = undefined;
@@ -134,7 +159,8 @@ pub const Cohort = struct {
     }
 
     pub fn requireAuthority(self: Cohort, a: A, authority: birth.RangeAuthority) !void {
-        const expected = try Scope.fromAuthority(a, authority);
+        var expected = try Scope.fromAuthority(a, authority);
+        if (self.scope.range_count == null) expected.range_count = null;
         if (self.replicas.len != authority.pending.placement.?.replicas or !std.meta.eql(expected, self.scope))
             return error.StoreRootEnrollmentChanged;
     }

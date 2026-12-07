@@ -24981,11 +24981,11 @@ pub const RaftApplyStore = struct {
     }
 
     fn applyManagedReplicaCohortTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, bytes: []const u8, observe: bool) !void {
-        _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.managed_replica_cohort_version);
         var parsed = try managed_cohort.checked(self.alloc, bytes);
         defer parsed.deinit();
         const a = parsed.arena.allocator();
         const plan = parsed.value;
+        const activation = try self.requireTopologyActivationTxn(txn, group, plan.scope.requiredVersion());
         const range = plan.scope.range;
         if (range.metadata_group_id != group) return error.StoreRootEnrollmentChanged;
         try group_ids.requireDataGroupId(range.group_id);
@@ -24999,7 +24999,10 @@ pub const RaftApplyStore = struct {
         if (observe) return error.MetadataMutationOutcomeUnknown;
         const authority = (try self.managedRangeAuthorityTxn(a, txn, group, range.group_id)) orelse return error.StoreRootEnrollmentChanged;
         try plan.requireAuthority(a, authority);
-        const role = authority.pending.placement.?.role;
+        const placement = authority.pending.placement.?;
+        if (activation.version >= topology_protocol.managed_cohort_row_bounds_version and placement.ranges > 1 and plan.scope.range_count == null)
+            return error.StoreRootEnrollmentChanged;
+        const role = placement.role;
         for (plan.replicas) |replica| {
             const identity = replica.identity;
             const store = (try self.loadStoreHeaderTxn(txn, group, identity.store_id)) orelse return error.StoreRootEnrollmentChanged;
@@ -25017,7 +25020,7 @@ pub const RaftApplyStore = struct {
         try txn.put(key, canonical);
     }
 
-    fn verifyManagedCohortRecord(a: std.mem.Allocator, reader: anytype, group: u64, record_key: []const u8, bytes: []const u8) !void {
+    fn verifyManagedCohortRecord(a: std.mem.Allocator, reader: anytype, group: u64, record_key: []const u8, bytes: []const u8) !u16 {
         var parsed = try managed_cohort.checked(a, bytes);
         defer parsed.deinit();
         const scratch = parsed.arena.allocator();
@@ -25044,6 +25047,7 @@ pub const RaftApplyStore = struct {
             const enrolled = (try relationOptional(reader, try store_root_enrollment.key(&key, group, authority.store_id, authority.root_incarnation))) orelse return error.InvalidCatalogRecord;
             try authority.requireEnrolled(scratch, enrolled);
         }
+        return plan.scope.requiredVersion();
     }
 
     fn verifyManagedRangeClaims(reader: anytype, pending: managed_birth.Pending) !usize {
@@ -25110,8 +25114,8 @@ pub const RaftApplyStore = struct {
                 }
                 expected_ranges += try verifyManagedRangeClaims(txn, pending);
             } else if (cohort) {
-                _ = try requireTopologyActivationWithAllocatorTxn(a, txn, group, topology_protocol.managed_replica_cohort_version);
-                try verifyManagedCohortRecord(a, txn, group, key, after);
+                const required = try verifyManagedCohortRecord(a, txn, group, key, after);
+                _ = try requireTopologyActivationWithAllocatorTxn(a, txn, group, required);
             } else received_ranges += 1;
         }
         // Every requested range was point-verified above. Equal counts
@@ -63334,11 +63338,11 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
     for (rows) |row| {
         if (std.mem.startsWith(u8, row.key, managed_range_prefix)) received_managed_ranges += 1;
         if (std.mem.startsWith(u8, row.key, cohort_prefix)) {
-            RaftApplyStore.verifyManagedCohortRecord(alloc, ManagedRangeReader{ .values_by_key = values }, group_id, row.key, row.value) catch |err| switch (err) {
+            const version = RaftApplyStore.verifyManagedCohortRecord(alloc, ManagedRangeReader{ .values_by_key = values }, group_id, row.key, row.value) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return error.InvalidMetadataSnapshot,
             };
-            required_version = @max(required_version, topology_protocol.managed_replica_cohort_version);
+            required_version = @max(required_version, version);
         }
         if (std.mem.startsWith(u8, row.key, managed_birth_prefix)) {
             const raw_cluster = values.get(try metadataIncarnationKeyForGroup(&buf, group_id)) orelse return error.InvalidMetadataSnapshot;
@@ -64177,7 +64181,8 @@ fn verifyRelationGroupTxn(alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn,
     entry = try cursor.seekAtOrAfter(cohorts);
     while (entry) |row| : (entry = try cursor.next()) {
         if (!std.mem.startsWith(u8, row.key, cohorts)) break;
-        try RaftApplyStore.verifyManagedCohortRecord(alloc, txn, group_id, row.key, row.value);
+        const required = try RaftApplyStore.verifyManagedCohortRecord(alloc, txn, group_id, row.key, row.value);
+        _ = try RaftApplyStore.requireTopologyActivationWithAllocatorTxn(alloc, txn, group_id, required);
     }
     const bindings = try system_catalog_storage.tableRecordPrefixForGroup(&buf, group_id);
     entry = try cursor.seekAtOrAfter(bindings);
@@ -89111,6 +89116,16 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
 
     // A second real pending reservation makes the store page exercise its
     // exclusive continuation and isolate a different enrolled store's work.
+    const shard_placement = [_]system_catalog.Mutation{
+        .{ .action = .create, .kind = .tablespace, .name = "managed_shards", .placement_policy = .{ .min_ranges = 2 } },
+        .{ .action = .set_tablespace, .kind = .namespace, .name = system_catalog.default_namespace_name, .tablespace = "managed_shards" },
+    };
+    for (shard_placement) |mutation| {
+        const revision = (try store.systemCatalogMeta(scratch, group)).revision;
+        const ddl = try std.json.Stringify.valueAlloc(scratch, SystemCatalogCommand{ .expected_revision = revision, .mutation = mutation }, .{});
+        try store.applyStandaloneCommand(group, .{ .apply_system_catalog = ddl });
+        try std.testing.expectEqual(revision + 1, (try store.systemCatalogMeta(scratch, group)).revision);
+    }
     var second_request = request;
     second_request.logical_name = "archive";
     second_request.policy_id = @splat(6);
@@ -89121,10 +89136,14 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     try store.applyStandaloneCommand(group, .{ .reserve_managed_table = second_bytes });
     const second_pending = try managed_birth.decode(scratch, second_bytes);
     const second_table = try second_pending.placementTable();
-    const second_group = try RaftApplyStore.managedRangeGroup(second_pending, second_table, 0);
+    try std.testing.expectEqual(@as(u32, 2), second_table.min_ranges);
+    const second_group = try RaftApplyStore.managedRangeGroup(second_pending, second_table, 1);
     const second_authority_bytes = (try store.managedRangeAuthorityJson(scratch, group, second_group)).?;
     const second_authority = try std.json.parseFromSliceLeaky(managed_birth.RangeAuthority, scratch, second_authority_bytes, .{});
+    try std.testing.expectEqualStrings("80", second_authority.range.start_key);
+    try std.testing.expect(second_authority.range.end_key == null);
     const second_scope = try managed_cohort.Scope.fromAuthority(scratch, second_authority);
+    try std.testing.expectEqual(@as(?u32, 2), second_scope.range_count);
     var second_replicas: [3]managed_cohort.Replica = undefined;
     for (&second_replicas, replicas, 0..) |*prospective, prior, index| {
         const name = try std.fmt.allocPrint(scratch, "replica-{d}", .{index});
@@ -89134,7 +89153,18 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     }
     const second_cohort: managed_cohort.Cohort = .{ .scope = second_scope, .replicas = &second_replicas };
     const second_cohort_bytes = try std.json.Stringify.valueAlloc(scratch, second_cohort, .{});
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.managedReplicaCohortControl(group, second_cohort_bytes, false));
+    const bounded_activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{
+        .version = topology_protocol.managed_cohort_row_bounds_version,
+        .incarnation = cluster,
+        .member_count = 1,
+        .membership_fingerprint = @splat(7),
+    }, .{});
+    try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = bounded_activation });
     try store.applyStandaloneCommand(group, .{ .apply_managed_replica_cohort = second_cohort_bytes });
+    var widened = second_cohort;
+    widened.scope.range_count = 3;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, widened.validate(scratch));
     const second_binding: @import("antfly_local_sources").common_config.primary_key_policy.ManagedTableReplica = .{
         .group = second_authority.binding(),
         .store_enrollment = try first.identity.digest(),
@@ -89769,6 +89799,14 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         const mounted_file = try provisioner.ManagedFileOwnerRef.open(a, io, native_node.*, boot_ticket.file, secret, fields.path);
         ranges.attachFile(second_group, mounted_file);
     }
+    var altered_bootstrap = tickets[0];
+    altered_bootstrap.file.authority.range.start_key = "";
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, altered_bootstrap.verifiedCohort(scratch, requests[0]));
+    altered_bootstrap = tickets[0];
+    altered_bootstrap.file.authority.pending.placement.?.ranges = 3;
+    altered_bootstrap.file.authority.range.start_key = "5555";
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, altered_bootstrap.verifiedCohort(scratch, requests[0]));
+
     const wrong_bytes = try row_log.encode(scratch, file_plan.cohort_digest.?, 200, .relational, mutations);
     try std.testing.expectError(error.InvalidManagedApplyIdentity, first_host.raft.host.proposeWithReceipt(second_group, wrong_bytes, &native_index));
     try std.testing.expectError(error.Forbidden, first_host.raft.host.proposeWithReceipt(second_group, row_bytes, &native_index));
@@ -89799,6 +89837,15 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         .{ .key = "bad", .json = "{\"visits\":\"wrong\"}", .private = private_value },
     }, &native_index));
     try std.testing.expect(native_index == null);
+    const mixed = [_]row_log.Row{
+        .{ .key = "80", .json = "{}", .private = private_value },
+        .{ .key = "7-outside", .json = null },
+    };
+    const mixed_bytes = try row_log.encode(scratch, second.cohort_digest.?, 200, .relational, &mixed);
+    try std.testing.expectError(error.ManagedRowOutsideRange, mounted_ranges[0].proposeRows(second_group, author, &mixed, &native_index));
+    try std.testing.expect(native_index == null);
+    try hosts[1].?.replica.requireRowKey("80");
+    try std.testing.expectError(error.ManagedRowOutsideRange, hosts[1].?.replica.requireEntry(.{ .entry_type = .normal, .term = 1, .index = 20, .data = mixed_bytes }));
     try mounted_ranges[0].proposeRows(second_group, author, mutations, &native_index);
     try std.testing.expectError(error.Forbidden, first_host.raft.host.proposeWithReceipt(second_group, row_bytes, &after_reroute));
     for (0..240) |_| {
@@ -89820,7 +89867,8 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     // ReadIndex must complete on the live leader and cross its shared
     // apply cursor. Reading directly on an enrolled follower is fenced.
     try std.testing.expectError(error.NotLeader, mounted_ranges[1].readRow(a, second_group, native_index.?, grant, "replicated-row", true, .{}));
-    var barrier = try mounted_ranges[0].beginRead(second_group, native_index.?);
+    try std.testing.expectError(error.ManagedRowOutsideRange, mounted_ranges[0].readRow(a, second_group, native_index.?, grant, "7-outside", true, .{}));
+    var barrier = try mounted_ranges[0].beginRead(second_group, native_index.?, "replicated-row");
     defer mounted_ranges[0].cancelRead(barrier);
     var replaced = barrier;
     replaced.prefix.replica_epoch += 1;

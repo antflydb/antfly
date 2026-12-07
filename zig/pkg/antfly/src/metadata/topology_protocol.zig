@@ -422,7 +422,9 @@ pub const managed_cohort_file_version: u16 = 271;
 pub const managed_file_provision_ticket_version: u16 = 272;
 /// Stores can discover their retained file reservations by bounded signed page.
 pub const managed_file_work_page_version: u16 = 273;
-pub const current_version: u16 = managed_file_work_page_version;
+/// Multi-range managed cohorts sign the shard count used to derive row bounds.
+pub const managed_cohort_row_bounds_version: u16 = 274;
+pub const current_version: u16 = managed_cohort_row_bounds_version;
 pub const pg_publication_version: u16 = @import("pg_publication.zig").protocol_version;
 pub const changefeed_control_version: u16 = @import("changefeed_control.zig").protocol_version;
 pub const source_control_version: u16 = @import("source_control.zig").protocol_version;

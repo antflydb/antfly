@@ -216,6 +216,22 @@ pub const RangeAuthority = struct {
     range: topology.RangeRecord,
     ordinal: u32,
 
+    /// The ticket carries the range record for the worker, but the bounds
+    /// must be reproducible from the signed range identity and layout.
+    pub fn requireInitialBounds(self: RangeAuthority, a: A) !void {
+        const table = try self.pending.placementTable();
+        const expected = @import("../api/tables.zig").deriveInitialRangeForShard(a, table, self.pending.placement.?.transition_generation, self.ordinal) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.StoreRootEnrollmentChanged,
+        };
+        defer @import("table_manager.zig").freeRange(a, expected);
+        if (self.range.group_id != expected.group_id or self.range.range_id != expected.range_id or self.range.table_id != expected.table_id or
+            !std.mem.eql(u8, self.range.start_key, expected.start_key)) return error.StoreRootEnrollmentChanged;
+        if (expected.end_key) |end| {
+            if (!std.mem.eql(u8, self.range.end_key orelse return error.StoreRootEnrollmentChanged, end)) return error.StoreRootEnrollmentChanged;
+        } else if (self.range.end_key != null) return error.StoreRootEnrollmentChanged;
+    }
+
     pub fn binding(self: RangeAuthority) keys.SnapshotBinding {
         return .{
             .metadata_incarnation = self.pending.cluster,

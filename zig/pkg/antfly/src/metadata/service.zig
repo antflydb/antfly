@@ -4575,7 +4575,14 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
             else
                 metadata_topology_protocol.managed_table_file_version;
         },
-        .apply_managed_replica_cohort => return metadata_topology_protocol.managed_replica_cohort_version,
+        .apply_managed_replica_cohort => |bytes| {
+            const parsed = std.json.parseFromSlice(@import("managed_replica_cohort.zig").Cohort, a, bytes, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return metadata_topology_protocol.managed_cohort_row_bounds_version,
+            };
+            defer parsed.deinit();
+            return parsed.value.scope.requiredVersion();
+        },
         .reserve_managed_table => return metadata_topology_protocol.managed_table_range_reservation_version,
         .apply_store_root_enrollment, .ack_initial_fk_retirement => return metadata_topology_protocol.store_root_enrollment_version,
         .apply_fk_generation_publication => return metadata_topology_protocol.fk_generation_column_addition_version,
@@ -5033,7 +5040,7 @@ pub fn admitManagedReplicaCohort(service: anytype, a: std.mem.Allocator, context
     if (cohort.scope.range.metadata_group_id != group) return error.StoreRootEnrollmentChanged;
     const bytes = try std.json.Stringify.valueAlloc(a, cohort, .{});
     errdefer a.free(bytes);
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_replica_cohort_version);
+    try ensureDurableDecoderActivation(service, context, cohort.scope.requiredVersion());
     try service.ensureLinearizableReadWithContext(context);
     const store = service.projectedStore() orelse return error.MissingMetadataStore;
     service.lockCatalogMutation();

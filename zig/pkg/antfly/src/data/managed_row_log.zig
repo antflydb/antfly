@@ -15,6 +15,7 @@
 
 //! Ordered row commands for a single enrolled managed Raft cohort.
 const std = @import("std");
+const ByteRange = @import("antfly_local_sources").storage_byte_range.ByteRange;
 
 const magic = "AFMLROW1";
 const header_len = magic.len + 32 + 8 + 1 + 2;
@@ -84,6 +85,10 @@ pub fn looksLike(bytes: []const u8) bool {
 }
 
 pub fn decode(bytes: []const u8) !Command {
+    return decodeBounded(bytes, null);
+}
+
+pub fn decodeBounded(bytes: []const u8, bounds: ?ByteRange) !Command {
     if (bytes.len < header_len or bytes.len > max_bytes or !looksLike(bytes)) return error.InvalidManagedRowCommand;
     const binding = bytes[magic.len..][0..32].*;
     const time = std.mem.readInt(i64, bytes[magic.len + 32 ..][0..8], .big);
@@ -94,6 +99,7 @@ pub fn decode(bytes: []const u8) !Command {
     var rows = result.iterator();
     while (try rows.next()) |row| {
         if (row.key[0] == 0 or (kind == .document and row.private.len != 0)) return error.InvalidManagedRowCommand;
+        if (bounds) |range| if (!range.contains(row.key)) return error.ManagedRowOutsideRange;
     }
     return result;
 }
@@ -109,7 +115,10 @@ pub fn encode(a: std.mem.Allocator, digest: [32]u8, time: i64, kind: Kind, rows:
         if (size > max_bytes) return error.InvalidManagedRowCommand;
     }
     const output = try a.alloc(u8, size);
-    errdefer a.free(output);
+    errdefer {
+        std.crypto.secureZero(u8, output);
+        a.free(output);
+    }
     @memcpy(output[0..magic.len], magic);
     output[magic.len..][0..32].* = digest;
     std.mem.writeInt(i64, output[magic.len + 32 ..][0..8], time, .big);

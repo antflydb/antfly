@@ -27,6 +27,7 @@ const raft = @import("raft_engine").core;
 const state_machine = @import("../raft/state_machine/mod.zig");
 const managed_file = @import("../metadata/managed_table_file.zig");
 const row_log = @import("managed_row_log.zig");
+const ByteRange = local.storage_byte_range.ByteRange;
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
 
 const placement_mod = @import("../metadata/managed_primary_placement.zig");
@@ -590,7 +591,7 @@ pub const Replica = struct {
     wal: storage.WalReplicaState,
     projection: apply.RaftApplyStore,
     cohort: ?struct { alloc: std.mem.Allocator, members: []CohortReplica, voters: []u64 } = null,
-    row_scope: ?struct { cohort_digest: [32]u8, kind: row_log.Kind } = null,
+    row_scope: ?struct { cohort_digest: [32]u8, kind: row_log.Kind, bounds: ?ByteRange } = null,
     row_owner: ?ManagedFileOwnerRef = null,
     admitted_row_digest: ?[32]u8 = null,
 
@@ -655,10 +656,24 @@ pub const Replica = struct {
             .namespace = plan.group.namespace,
             .policy_id = .{ .bytes = plan.primary_policy },
         };
+        const range = ticket.file.authority.range;
+        // A legacy single range has a distinct group ID and covers all keys.
+        // A legacy multi-range cohort signed no shard count.
+        const bounds: ?ByteRange = if (verified.value.scope.range_count != null or ticket.file.authority.pending.placement.?.ranges == 1) bounds: {
+            const start = try a.dupe(u8, range.start_key);
+            errdefer a.free(start);
+            break :bounds .{ .start = start, .end = try a.dupe(u8, range.end_key orelse "") };
+        } else null;
+        errdefer if (bounds) |owned| {
+            a.free(owned.start);
+            a.free(owned.end);
+        };
+
         var replica = try openBoundPlacement(a, io, node, placement, voters);
         replica.cohort = .{ .alloc = a, .members = members, .voters = voters };
         replica.row_scope = .{
             .cohort_digest = plan.cohort_digest.?,
+            .bounds = bounds,
             .kind = if (ticket.file.authority.pending.definition.relational_schema != null) .relational else .document,
         };
         return replica;
@@ -797,11 +812,17 @@ pub const Replica = struct {
         try cwd.renamePreserve(staging, cwd, layout.root_dir, io);
     }
 
+    pub fn requireRowKey(self: *const Replica, key: []const u8) !void {
+        const scope = self.row_scope orelse return error.InvalidManagedApplyIdentity;
+        const bounds = scope.bounds orelse return error.ManagedPrimaryKeyPolicyUnavailable;
+        if (!bounds.contains(key)) return error.ManagedRowOutsideRange;
+    }
+
     pub fn requireEntry(self: *const Replica, entry: raft.Entry) !void {
         if (!row_log.looksLike(entry.data)) return requireProjectionEntry(entry);
         if (entry.entry_type != .normal or self.row_owner == null) return error.ManagedPrimaryKeyPolicyUnavailable;
         const scope = self.row_scope orelse return error.InvalidManagedApplyIdentity;
-        const command = try row_log.decode(entry.data);
+        const command = try row_log.decodeBounded(entry.data, scope.bounds orelse return error.ManagedPrimaryKeyPolicyUnavailable);
         try command.requireOwner(scope.cohort_digest, scope.kind);
     }
 
@@ -914,6 +935,10 @@ pub const Replica = struct {
         if (self.cohort) |cohort| {
             cohort.alloc.free(cohort.voters);
             cohort.alloc.free(cohort.members);
+            if (self.row_scope.?.bounds) |bounds| {
+                cohort.alloc.free(bounds.start);
+                cohort.alloc.free(bounds.end);
+            }
         }
         self.* = undefined;
     }
