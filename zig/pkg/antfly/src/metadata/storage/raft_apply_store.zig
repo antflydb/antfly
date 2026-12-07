@@ -89103,6 +89103,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     const resumed_boot_json = try store.managedRaftBootstrapTicketJson(scratch, group, resumed_boot);
     const boot_after_restart = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, resumed_boot_json, .{});
     try std.testing.expectEqualSlices(u64, &voter_ids, try boot_after_restart.voterIds(scratch, resumed_boot));
+    try std.testing.expectError(error.InvalidReplicaState, provisioner.Replica.openBootstrapTicket(a, io, node, boot_after_restart, resumed_boot));
 
     // A second real pending reservation makes the store page exercise its
     // exclusive continuation and isolate a different enrolled store's work.
@@ -89305,6 +89306,108 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     try std.testing.expectEqual(@as(usize, 0), output.slice().len);
     try std.testing.expectError(error.FileNotFound, node.provisionManagedFile(a, io, latest_ticket, resumed_config));
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, relative_file, .{}));
+
+    // Exercise the real Raft runtime on all three independently wrapped
+    // WALs using the signed metadata response for each physical store.
+    const DataRuntime = @import("../../data/runtime.zig");
+    const PeerLink = struct {
+        peer: provisioner.Replica.PeerIdentity,
+        members: *const [3]managed_cohort.Replica,
+        hosts: *[3]?*DataRuntime.ControlledRaftHost,
+
+        fn send(ptr: *anyopaque, target_group: u64, messages: []const raft_engine.core.Message) anyerror!void {
+            const link: *@This() = @ptrCast(@alignCast(ptr));
+            for (messages) |msg| {
+                for (link.members, link.hosts.*) |member, candidate| {
+                    if (member.identity.node_id == msg.to) {
+                        if (candidate) |host| try host.stepFromCohort(target_group, link.peer, msg);
+                        break;
+                    }
+                } else return error.Forbidden;
+            }
+        }
+
+        fn transport(link: *@This()) raft_engine.runtime.transport_iface.Transport {
+            return .{ .ptr = link, .vtable = &.{ .send_messages = send } };
+        }
+    };
+    var hosts: [3]?*DataRuntime.ControlledRaftHost = @splat(null);
+    defer for (hosts) |candidate| {
+        if (candidate) |host| host.deinit();
+    };
+    var links: [3]PeerLink = undefined;
+    var cfgs: [3]DataRuntime.DataServerConfig = undefined;
+    var requests: [3]managed_file.TicketRequest = undefined;
+    var tickets: [3]managed_file.BootstrapTicket = undefined;
+    for (&hosts, &links, &cfgs, &requests, &tickets, second_replicas, 0..) |*owner, *link, *cfg, *boot_request, *boot_ticket, member, i| {
+        const identity = member.identity;
+        const directory = try std.fmt.allocPrint(scratch, "{s}/replica-{d}", .{ root_parent, i });
+        if (i != 0) {
+            var reservation = second;
+            reservation.identity = identity;
+            reservation.replica_id = i + 1;
+            const physical_owner: @import("antfly_local_sources").common_config.primary_key_policy.ManagedTableReplica = .{
+                .group = second.group,
+                .store_enrollment = try identity.digest(),
+            };
+            const bound = try physical_owner.bindFile(second_table.table_id, reservation.policy_id, reservation.policy_digest);
+            reservation.expected = try @import("antfly_local_sources").common_config.primary_key_policy.ManagedFileExpectation.init(secret, bound, @splat(@intCast(9 + i)));
+            const enrollment = try std.json.Stringify.valueAlloc(scratch, managed_file.Command{ .reserve = reservation }, .{});
+            try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = enrollment });
+        }
+        const peer_node: provisioner.Node = .{
+            .node_id = identity.node_id,
+            .store_id = identity.store_id,
+            .replica_root_dir = directory,
+            .registry = .{ .directory = directory },
+        };
+        boot_request.* = try peer_node.managedRaftBootstrapRequest(scratch, io, file_authority, second_group, member.reporter_incarnation);
+        const own_ticket = try store.managedRaftBootstrapTicketJson(scratch, group, boot_request.*);
+        boot_ticket.* = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, own_ticket, .{});
+        cfg.* = .{ .replica_root_dir = directory, .store_registration = .{ .node_id = identity.node_id, .store_id = identity.store_id }, .primary_key_registry = peer_node.registry };
+        link.* = .{ .peer = identity, .members = &second_replicas, .hosts = &hosts };
+        owner.* = try cfg.openManagedCohortHost(a, io, boot_ticket.*, boot_request.*, link.transport());
+        try std.testing.expectEqualSlices(u64, &voter_ids, owner.*.?.replica.wal.store.conf_state.voters);
+    }
+    const first_host = hosts[0].?;
+    const follower = second_replicas[1].identity;
+    const heartbeat: raft_engine.core.Message = .{ .msg_type = .heartbeat, .from = follower.node_id, .to = voter_ids[0] };
+    var false_root = follower;
+    false_root.root_incarnation ^= 1;
+    try std.testing.expectError(error.Forbidden, first_host.stepFromCohort(second_group, false_root, heartbeat));
+    try std.testing.expectError(error.Forbidden, first_host.stepFromCohort(data_group, follower, heartbeat));
+    var forbidden = heartbeat;
+    forbidden.msg_type = .append_entries;
+    forbidden.entries = @constCast(&[_]raft_engine.core.Entry{.{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("unexpected entry") }});
+    try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, first_host.stepFromCohort(second_group, follower, forbidden));
+    try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, first_host.raft.host.step(second_group, heartbeat));
+    try first_host.raft.host.campaignGroup(second_group);
+    for (0..12) |_| for (hosts) |host| {
+        _ = try host.?.raft.runRound(1, 8);
+    };
+    try std.testing.expect(first_host.raft.host.isLocalLeader(second_group));
+    const replicated = "put:cohort=encrypted-replicated-projection";
+    var accepted: ?u64 = null;
+    try first_host.raft.host.proposeWithReceipt(second_group, replicated, &accepted);
+    const committed = accepted orelse return error.TestUnexpectedResult;
+    for (0..12) |_| for (hosts) |host| {
+        _ = try host.?.raft.runRound(1, 8);
+    };
+    for (hosts) |host| {
+        try std.testing.expectEqual(committed, host.?.replica.wal.completedAppliedIndex());
+        try std.testing.expectEqual(committed, (try host.?.replica.projection.latestBatch(second_group)).?.commit_index);
+        var values = try host.?.replica.projection.groupStatePageInRange(a, second_group, .{ .start = "", .end = "" }, null, 2, 1024);
+        defer values.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), values.entries.len);
+        try std.testing.expectEqualStrings("cohort", values.entries[0].key);
+        try std.testing.expectEqualStrings("encrypted-replicated-projection", values.entries[0].value);
+    }
+    hosts[2].?.deinit();
+    hosts[2] = null;
+    hosts[2] = try cfgs[2].openManagedCohortHost(a, io, tickets[2], requests[2], links[2].transport());
+    try std.testing.expectEqual(committed, hosts[2].?.replica.wal.completedAppliedIndex());
+    try std.testing.expectEqualSlices(u64, &voter_ids, hosts[2].?.replica.wal.store.conf_state.voters);
+    try std.testing.expectEqual(committed, (try hosts[2].?.replica.projection.latestBatch(second_group)).?.commit_index);
 }
 
 test "managed file work clearing spans multiple batches without removing another group" {

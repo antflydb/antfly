@@ -330,9 +330,35 @@ pub fn requireProjectionEntry(entry: raft.Entry) !void {
 }
 
 pub const Replica = struct {
+    const CohortReplica = @import("../metadata/managed_replica_cohort.zig").Replica;
+    pub const PeerIdentity = @import("../metadata/store_root_enrollment.zig").Identity;
+
     placement: StoragePlacement,
     wal: storage.WalReplicaState,
     projection: apply.RaftApplyStore,
+    cohort: ?struct { alloc: std.mem.Allocator, members: []CohortReplica, voters: []u64 } = null,
+
+    pub fn voterIds(self: *const Replica) ?[]const u64 {
+        return if (self.cohort) |cohort| cohort.voters else null;
+    }
+
+    pub fn requireCohortMessage(self: *const Replica, group: u64, peer: PeerIdentity, msg: raft.Message) !void {
+        const cohort = self.cohort orelse return error.ManagedPrimaryKeyPolicyUnavailable;
+        const record = self.placement.record;
+        if (group != record.group_id or msg.from != peer.node_id or msg.to != record.local_node_id or
+            msg.from == msg.to or msg.snapshot != null or msg.responses.len != 0) return error.Forbidden;
+        const index = std.sort.binarySearch(u64, cohort.voters, msg.from, struct {
+            fn compare(target: u64, voter: u64) std.math.Order {
+                return std.math.order(target, voter);
+            }
+        }.compare) orelse return error.Forbidden;
+        if (!std.meta.eql(peer, cohort.members[index].identity)) return error.Forbidden;
+        switch (msg.msg_type) {
+            .append_entries => for (msg.entries) |entry| try requireProjectionEntry(entry),
+            .pre_vote, .pre_vote_response, .request_vote, .request_vote_response, .append_entries_response, .heartbeat, .heartbeat_response => if (msg.entries.len != 0) return error.Forbidden,
+            else => return error.ManagedPrimaryKeyPolicyUnavailable,
+        }
+    }
 
     pub fn open(a: std.mem.Allocator, io: std.Io, node: Node, authority: Authority, catalog: *const metadata.AdminSnapshot, group: u64) !Replica {
         const placement = try StoragePlacement.fromCatalog(authority, catalog, group, node.node_id, node.store_id);
@@ -340,6 +366,45 @@ pub const Replica = struct {
     }
 
     pub fn openPlacement(a: std.mem.Allocator, io: std.Io, node: Node, placement: StoragePlacement) !Replica {
+        return openBoundPlacement(a, io, node, placement, null);
+    }
+
+    pub fn openBootstrapTicket(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.BootstrapTicket, request: managed_file.TicketRequest) !Replica {
+        const root = try local.storage_db_root_signing_identity.load(a, io, node.replica_root_dir);
+        const identity = request.identity;
+        if (node.node_id != identity.node_id or node.store_id != identity.store_id or
+            root.root_incarnation != identity.root_incarnation or !std.mem.eql(u8, &root.public_key, &identity.public_key))
+            return error.StoreRootEnrollmentChanged;
+        const verified = try ticket.verifiedCohort(a, request);
+        defer verified.deinit();
+        const voters = try verified.value.voterIds(a);
+        errdefer a.free(voters);
+        const members = try a.dupe(CohortReplica, verified.value.replicas);
+        errdefer a.free(members);
+        const plan = ticket.file.entry.plan;
+        const placement: StoragePlacement = .{
+            .authority = .{ .metadata_group_id = plan.group.metadata_group_id, .metadata_incarnation = plan.group.metadata_incarnation },
+            // A bootstrap ticket pins range authority independently of the catalog revision.
+            .metadata_epoch = 0,
+            .store_id = identity.store_id,
+            .root_incarnation = identity.root_incarnation,
+            .record = .{
+                .group_id = plan.group.group_id,
+                .local_node_id = identity.node_id,
+                .replica_id = plan.replica_id,
+                .bootstrap_mode = if (ticket.file.entry.installed == null) .empty else .persisted,
+                .metadata_version = verified.value.scope.transition_generation,
+            },
+            .serving_state = .bootstrapping,
+            .namespace = plan.group.namespace,
+            .policy_id = .{ .bytes = plan.primary_policy },
+        };
+        var replica = try openBoundPlacement(a, io, node, placement, voters);
+        replica.cohort = .{ .alloc = a, .members = members, .voters = voters };
+        return replica;
+    }
+
+    fn openBoundPlacement(a: std.mem.Allocator, io: std.Io, node: Node, placement: StoragePlacement, voters: ?[]const u64) !Replica {
         const policy_id = placement.policy_id;
         const record = placement.record;
         const group = record.group_id;
@@ -366,7 +431,7 @@ pub const Replica = struct {
         defer a.free(scoped_root);
         const legacy = try hasPath(io, node.replica_root_dir, group_dir, .directory);
         const scoped = try hasPath(io, layout.root_dir, "managed-apply", .directory);
-        if (legacy and scoped) return error.InvalidReplicaState;
+        if (legacy and (scoped or voters != null)) return error.InvalidReplicaState;
         const apply_root = if (legacy) node.replica_root_dir else scoped_root;
 
         // A previous installation must retain all three envelopes. New
@@ -390,11 +455,19 @@ pub const Replica = struct {
         else
             null;
 
-        if (!sentinel) try publishFreshReplica(a, io, node, placement, layout, &keys, scope, snapshot_keys);
+        if (!sentinel) try publishFreshReplica(a, io, node, placement, layout, &keys, scope, snapshot_keys, voters);
         // Retry the directory barrier on reopen if the previous initializer
         // published the name but could not confirm its durability.
         if (!legacy) try fs_paths.syncDirPortable(io, std.fs.path.dirname(layout.root_dir).?);
-        return openOwners(a, io, node, placement, layout, apply_root, &keys, scope, snapshot_keys, false);
+        var replica = try openOwners(a, io, node, placement, layout, apply_root, &keys, scope, snapshot_keys, false);
+        errdefer replica.deinit();
+        if (voters) |expected| {
+            const conf = replica.wal.store.conf_state;
+            if (!std.mem.eql(u64, conf.voters, expected) or conf.learners.len != 0 or conf.learners_next.len != 0 or
+                conf.voters_outgoing.len != 0 or conf.auto_leave or replica.wal.store.snapshot_state.metadata.index != 0)
+                return error.InvalidPrimaryKeyPolicyBinding;
+        }
+        return replica;
     }
 
     fn openOwners(a: std.mem.Allocator, io: std.Io, node: Node, placement: StoragePlacement, layout: storage.ReplicaPathLayout, apply_root: []const u8, keys: *const policy.Resolved, scope: [16]u8, snapshot_keys: ?policy.SnapshotKeyring, create: bool) !Replica {
@@ -414,7 +487,7 @@ pub const Replica = struct {
         return .{ .placement = placement, .wal = wal, .projection = projection };
     }
 
-    fn publishFreshReplica(a: std.mem.Allocator, io: std.Io, node: Node, placement: StoragePlacement, layout: storage.ReplicaPathLayout, keys: *const policy.Resolved, scope: [16]u8, snapshot_keys: ?policy.SnapshotKeyring) !void {
+    fn publishFreshReplica(a: std.mem.Allocator, io: std.Io, node: Node, placement: StoragePlacement, layout: storage.ReplicaPathLayout, keys: *const policy.Resolved, scope: [16]u8, snapshot_keys: ?policy.SnapshotKeyring, voters: ?[]const u64) !void {
         const parent = std.fs.path.dirname(layout.root_dir).?;
         const final_name = std.fs.path.basename(layout.root_dir);
         try fs_paths.createDirPathPortable(io, parent);
@@ -457,7 +530,8 @@ pub const Replica = struct {
                 .snapshot_dir = stage_snapshots,
             }, stage_apply, keys, scope, snapshot_keys, true);
             // No owner may retain a handle whose paths point into staging.
-            prepared.deinit();
+            defer prepared.deinit();
+            if (voters) |expected| try prepared.wal.seedConfStateIfEmpty(expected);
         }
         try local.storage_db_generation_lifecycle.syncTreePortable(a, io, staging, .files_and_directories);
         try cwd.renamePreserve(staging, cwd, layout.root_dir, io);
@@ -516,6 +590,10 @@ pub const Replica = struct {
     pub fn deinit(self: *Replica) void {
         self.wal.deinit();
         self.projection.deinit();
+        if (self.cohort) |cohort| {
+            cohort.alloc.free(cohort.voters);
+            cohort.alloc.free(cohort.members);
+        }
         self.* = undefined;
     }
 };

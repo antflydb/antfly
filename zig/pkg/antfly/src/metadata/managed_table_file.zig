@@ -315,11 +315,11 @@ pub const BootstrapTicket = struct {
     /// reservation's digest, even across JSON readers and catalog upgrades.
     cohort_json: []const u8,
 
-    /// Return the ordered Raft voter IDs only after checking the entire
-    /// signed cohort against the file commitment and the original request.
+    /// Authenticate the ordered cohort against the file commitment and
+    /// the original store request.
     /// The file plan records the local slot. Its index in the cohort is
     /// stable across reporter changes on the same enrolled root.
-    pub fn voterIds(self: BootstrapTicket, a: std.mem.Allocator, request: TicketRequest) ![]u64 {
+    pub fn verifiedCohort(self: BootstrapTicket, a: std.mem.Allocator, request: TicketRequest) !std.json.Parsed(replica_cohort.Cohort) {
         try request.verify(.bootstrap);
         const plan = self.file.entry.plan;
         if (self.file.reporter != request.reporter or plan.group.metadata_group_id != request.metadata_group or
@@ -330,14 +330,18 @@ pub const BootstrapTicket = struct {
             !std.crypto.timing_safe.eql([32]u8, replica_cohort.durableDigest(self.cohort_json), plan.cohort_digest.?))
             return error.StoreRootEnrollmentChanged;
         const parsed = try replica_cohort.checked(a, self.cohort_json);
-        defer parsed.deinit();
+        errdefer parsed.deinit();
         try parsed.value.requireAuthority(a, self.file.authority);
         const replicas = parsed.value.replicas;
         if (plan.replica_id > replicas.len or !std.meta.eql(replicas[@intCast(plan.replica_id - 1)].identity, request.identity))
             return error.StoreRootEnrollmentChanged;
-        const voters = try a.alloc(u64, replicas.len);
-        for (replicas, voters) |replica, *voter| voter.* = replica.identity.node_id;
-        return voters;
+        return parsed;
+    }
+
+    pub fn voterIds(self: BootstrapTicket, a: std.mem.Allocator, request: TicketRequest) ![]u64 {
+        const parsed = try self.verifiedCohort(a, request);
+        defer parsed.deinit();
+        return parsed.value.voterIds(a);
     }
 };
 

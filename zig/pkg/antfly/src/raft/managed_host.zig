@@ -155,14 +155,24 @@ pub const ManagedHost = struct {
     }
 
     pub fn initControlled(alloc: std.mem.Allocator, io: std.Io, runtime: raft_engine.runtime.RuntimeConfig, root: []const u8, factory: host_mod.ReplicaDescriptorFactory, replica: *@import("../data/managed_replica.zig").Replica) !ManagedHost {
+        return initControlledWithTransport(alloc, io, runtime, root, factory, replica, null);
+    }
+
+    pub fn initControlledWithTransport(alloc: std.mem.Allocator, io: std.Io, runtime: raft_engine.runtime.RuntimeConfig, root: []const u8, factory: host_mod.ReplicaDescriptorFactory, replica: *@import("../data/managed_replica.zig").Replica, transport: ?raft_engine.runtime.transport_iface.Transport) !ManagedHost {
         try replica.placement.requireStorageOnly();
+        if ((replica.voterIds() != null) != (transport != null)) return error.InvalidPrimaryKeyPolicyBinding;
         return initStorage(true, alloc, .{ .host = .{
             .metadata_group_id = replica.placement.authority.metadata_group_id,
             .local_node_id = replica.placement.record.local_node_id,
             .runtime = runtime,
             .replica_root_dir = root,
             .replica_state_backend = .wal,
-        } }, .{ .host = .{ .io = io, .descriptor_factory = factory, .data_proposal_admission = replica.proposalAdmission() } }, replica);
+        } }, .{ .host = .{
+            .io = io,
+            .descriptor_factory = factory,
+            .data_proposal_admission = replica.proposalAdmission(),
+            .runtime_hooks = .{ .transport = transport },
+        } }, replica);
     }
 
     fn initStorage(comptime storage_only: bool, alloc: std.mem.Allocator, cfg: ManagedHostConfig, deps: ManagedHostDeps, controlled: ?*@import("../data/managed_replica.zig").Replica) !ManagedHost {
@@ -196,6 +206,9 @@ pub const ManagedHost = struct {
         host_deps.peer_resolver = view.peerResolver();
         host.* = host_mod.Host.init(alloc, cfg.host, host_deps);
         host.storage_only = storage_only;
+        if (controlled) |replica| {
+            if (replica.voterIds() != null) host.controlled_cohort = replica;
+        }
         errdefer host.deinit();
         if (host_deps.replica_catalog != null) _ = try host.restoreReplicasFromCatalog(alloc);
 
@@ -1181,6 +1194,7 @@ fn prepareHostDeps(
                     .controlled = if (controlled) |replica| .{
                         .record = replica.placement.record,
                         .state = &replica.wal,
+                        .cohort_voters = replica.voterIds(),
                         .validate_recovered_entry = @import("../data/managed_replica.zig").requireProjectionEntry,
                     } else null,
                     .state = wal_replica_state_cfg,

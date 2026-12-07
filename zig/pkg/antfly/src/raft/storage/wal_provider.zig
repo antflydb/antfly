@@ -27,6 +27,7 @@ const wal_replica_state = @import("wal_replica_state.zig");
 pub const ControlledWal = struct {
     record: catalog.ReplicaRecord,
     state: *wal_replica_state.WalReplicaState,
+    cohort_voters: ?[]const u64 = null,
     validate_recovered_entry: *const fn (raft_engine.core.Entry) anyerror!void,
 
     fn admits(self: ControlledWal, r: catalog.ReplicaRecord) bool {
@@ -192,11 +193,11 @@ pub const WalReplicaProvider = struct {
         if (self.cfg.controlled) |controlled| {
             const voters = desc.initial_voters orelse desc.group.raft_config.peers;
             const peers = desc.group.raft_config.peers;
+            const expected = controlled.cohort_voters orelse &[_]u64{controlled.record.local_node_id};
             if (desc.group.group_id != controlled.record.group_id or desc.group.local_node_id != controlled.record.local_node_id or
-                voters.len != 1 or voters[0] != controlled.record.local_node_id or peers.len != 1 or peers[0] != controlled.record.local_node_id)
-                return error.InvalidPrimaryKeyPolicyBinding;
+                !std.mem.eql(u64, voters, expected) or !std.mem.eql(u64, peers, expected)) return error.InvalidPrimaryKeyPolicyBinding;
             const conf = state.store.conf_state;
-            if ((conf.voters.len != 0 and (conf.voters.len != 1 or conf.voters[0] != controlled.record.local_node_id)) or
+            if (((controlled.cohort_voters != null or conf.voters.len != 0) and !std.mem.eql(u64, conf.voters, expected)) or
                 conf.learners.len > 0 or conf.voters_outgoing.len > 0 or conf.learners_next.len > 0 or conf.auto_leave or state.store.snapshot_state.metadata.index != 0)
                 return error.InvalidPrimaryKeyPolicyBinding;
             // The recovered suffix may contain commands this storage-only

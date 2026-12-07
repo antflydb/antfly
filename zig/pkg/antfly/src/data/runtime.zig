@@ -4796,6 +4796,12 @@ pub const ControlledRaftHost = struct {
     factory: DataDescriptorFactory,
     raft: antfly.raft.ManagedHost,
 
+    /// Called only after the private transport authenticates the physical
+    /// store root. The ordinary HTTP Raft handlers remain closed here.
+    pub fn stepFromCohort(self: *ControlledRaftHost, group: u64, authenticated_peer: @import("managed_replica.zig").Replica.PeerIdentity, msg: raft_engine.core.Message) !void {
+        try self.raft.host.enqueueCohortMessage(group, authenticated_peer, msg);
+    }
+
     pub fn deinit(self: *ControlledRaftHost) void {
         self.raft.deinit();
         self.factory.deinit();
@@ -4812,10 +4818,26 @@ pub const DataServerConfig = struct {
         const node = try self.controlledReplicaNode();
         const placement = try @import("managed_replica.zig").StoragePlacement.fromCatalog(authority, catalog, group, node.node_id, node.store_id);
         try placement.requireStorageOnly();
-        const result = try a.create(ControlledRaftHost);
+        const replica = try @import("managed_replica.zig").Replica.openPlacement(a, io, node, placement);
+        return self.mountControlledRaftHost(a, io, replica, null);
+    }
+
+    /// The caller owns authentication of its private peer transport and
+    /// supplies the store identity to stepFromCohort for each inbound batch.
+    pub fn openManagedCohortHost(self: DataServerConfig, a: std.mem.Allocator, io: std.Io, ticket: @import("../metadata/managed_table_file.zig").BootstrapTicket, request: @import("../metadata/managed_table_file.zig").TicketRequest, transport: raft_engine.runtime.transport_iface.Transport) !*ControlledRaftHost {
+        const replica = try @import("managed_replica.zig").Replica.openBootstrapTicket(a, io, try self.controlledReplicaNode(), ticket, request);
+        return self.mountControlledRaftHost(a, io, replica, transport);
+    }
+
+    fn mountControlledRaftHost(self: DataServerConfig, a: std.mem.Allocator, io: std.Io, opened: @import("managed_replica.zig").Replica, transport: ?raft_engine.runtime.transport_iface.Transport) !*ControlledRaftHost {
+        const result = a.create(ControlledRaftHost) catch |err| {
+            var replica = opened;
+            replica.deinit();
+            return err;
+        };
         errdefer a.destroy(result);
         result.alloc = a;
-        result.replica = try @import("managed_replica.zig").Replica.openPlacement(a, io, node, placement);
+        result.replica = opened;
         errdefer result.replica.deinit();
         result.fallback = raft_engine.core.MemoryStorage.init(a);
         errdefer result.fallback.deinit();
@@ -4823,7 +4845,15 @@ pub const DataServerConfig = struct {
         errdefer result.factory.deinit();
         result.factory.retirement_root = self.replica_root_dir;
         result.factory.retirement_io = io;
-        result.raft = try antfly.raft.ManagedHost.initControlled(a, io, dataRaftRuntimeConfig(), self.replica_root_dir, result.factory.iface(), &result.replica);
+        if (result.replica.voterIds()) |voters| {
+            const group = result.replica.placement.record.group_id;
+            const peers = try a.dupe(u64, voters);
+            result.factory.peer_sets.put(a, group, peers) catch |err| {
+                a.free(peers);
+                return err;
+            };
+        }
+        result.raft = try antfly.raft.ManagedHost.initControlledWithTransport(a, io, dataRaftRuntimeConfig(), self.replica_root_dir, result.factory.iface(), &result.replica, transport);
         errdefer result.raft.deinit();
         _ = try result.raft.host.ensureReplica(result.replica.placement.record);
         return result;

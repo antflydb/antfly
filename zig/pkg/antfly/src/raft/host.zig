@@ -418,6 +418,7 @@ pub const Host = struct {
     runtime_host: raft_engine.runtime.MultiRaft,
     /// The dedicated managed-storage host has no peer or membership authority.
     storage_only: bool = false,
+    controlled_cohort: ?*const @import("../data/managed_replica.zig").Replica = null,
     bootstrap_statuses: std.AutoHashMapUnmanaged(u64, OwnedBootstrapStatus) = .empty,
     startup_managed_reconcile_pending: bool = false,
     admission_conflicts: std.AutoHashMapUnmanaged(u64, raft_engine.runtime.group.ReplicaAdmissionConflict) = .empty,
@@ -1185,6 +1186,19 @@ pub const Host = struct {
 
     pub fn enqueueInboundBatch(self: *Host, batch: raft_engine.runtime.transport_iface.PeerBatch) !void {
         if (self.storage_only) return error.ManagedPrimaryKeyPolicyUnavailable;
+        return self.queueInboundBatch(batch);
+    }
+
+    pub fn enqueueCohortMessage(self: *Host, group: u64, authenticated_peer: @import("../metadata/store_root_enrollment.zig").Identity, msg: raft_engine.core.Message) !void {
+        const replica = self.controlled_cohort orelse return error.ManagedPrimaryKeyPolicyUnavailable;
+        try replica.requireCohortMessage(group, authenticated_peer, msg);
+        return self.queueInboundBatch(.{
+            .peer_id = authenticated_peer.node_id,
+            .groups = &.{.{ .group_id = group, .messages = &.{msg} }},
+        });
+    }
+
+    fn queueInboundBatch(self: *Host, batch: raft_engine.runtime.transport_iface.PeerBatch) !void {
         var pending = std.ArrayListUnmanaged(PendingInboundMessage).empty;
         defer pending.deinit(self.alloc);
         errdefer {

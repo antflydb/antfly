@@ -661,9 +661,14 @@ with local keys and an exact runtime owner provider prepares one bounded
 page per maintenance round. A separate root-signed bootstrap ticket carries
 the original committed cohort. The data node verifies the cohort's exact
 digest, range, member signatures, and local slot before giving the owner
-the ordered voter IDs. The file can be prepared before the runtime is ready. It records an installation receipt only when the owner
-supplies its generation and metadata confirms that generation in the
-store report. The default server still needs automatic Raft startup,
+the ordered voter IDs. The file can be prepared before the runtime is
+ready. It records an installation receipt only when the owner supplies its
+generation and metadata confirms that generation in the store report.
+The controlled cohort host seeds the authenticated voter set in its encrypted
+WAL before publishing the local directory. An authenticated private peer
+transport can deliver elections, heartbeats and supported log entries to
+that host. Reopen checks the durable voter set against the ticket. The
+default server still needs automatic startup, a production peer transport,
 operator configuration, grant-aware routing and atomic publication for
 public server creation. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
 

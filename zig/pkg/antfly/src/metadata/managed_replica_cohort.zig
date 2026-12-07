@@ -127,6 +127,12 @@ pub const Cohort = struct {
         }
     }
 
+    pub fn voterIds(self: Cohort, a: A) ![]u64 {
+        const voters = try a.alloc(u64, self.replicas.len);
+        for (self.replicas, voters) |replica, *voter| voter.* = replica.identity.node_id;
+        return voters;
+    }
+
     pub fn requireAuthority(self: Cohort, a: A, authority: birth.RangeAuthority) !void {
         const expected = try Scope.fromAuthority(a, authority);
         if (self.replicas.len != authority.pending.placement.?.replicas or !std.meta.eql(expected, self.scope))
