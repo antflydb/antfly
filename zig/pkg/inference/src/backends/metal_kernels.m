@@ -28216,7 +28216,10 @@ static int termite_metal_encode_quant_matmul_generic_pair_on_encoder(
                 group = MTLSizeMake(8, 8, 1);
             }
             const char *four_rows = getenv("ANTFLY_INFERENCE_METAL_Q4_PAIR_FOUR_ROWS");
-            if (four_rows && termite_metal_env_flag_enabled(four_rows)) {
+            const BOOL four_row_default = !rows_setting && !group_setting &&
+                runtime->paired_q4_prefill_schedule && runtime->separate_prefill_encoders &&
+                (descriptor->rows == 896 || descriptor->rows == 166);
+            if (four_rows ? termite_metal_env_flag_enabled(four_rows) : four_row_default) {
                 dispatch_rows = (dispatch_rows + 3) / 4;
             } else if (rows_setting ? termite_metal_env_flag_enabled(rows_setting) : runtime->paired_q4_prefill_schedule) {
                 dispatch_rows = (dispatch_rows + 1) / 2;

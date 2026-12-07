@@ -1,0 +1,349 @@
+{
+  "host": "Wolfspider",
+  "chip": "Apple M4 Max",
+  "tokens": [
+    3750,
+    512
+  ],
+  "binary_sha256": "18bbf2bac4327e200be5b07ebe04b62f45ce9698dfd0f6635868011b6aab9481",
+  "native_profile": "M4 Max long prefill with separate encoders, ordered RMS and automatic device routing. Explicit four-row switch 0 or 1.",
+  "exact": "Frozen per-engine per-prompt continuation",
+  "medians": {
+    "separate-prefill-pairs": {
+      "two": {
+        "prefill_ms": 4347.0,
+        "decode_ms": 6510.0,
+        "wall_s": 11.255057458067313
+      },
+      "four": {
+        "prefill_ms": 4205.0,
+        "decode_ms": 6583.0,
+        "wall_s": 11.1145823339466
+      },
+      "pinned": {
+        "prefill_ms": 3075.67,
+        "decode_ms": 5448.94,
+        "wall_s": 9.54422220820561
+      }
+    },
+    "separate-prefill-second-prompt": {
+      "two": {
+        "prefill_ms": 4341.0,
+        "decode_ms": 6613.0,
+        "wall_s": 11.404240416130051
+      },
+      "four": {
+        "prefill_ms": 4200.0,
+        "decode_ms": 6605.0,
+        "wall_s": 11.164378582965583
+      },
+      "pinned": {
+        "prefill_ms": 3071.57,
+        "decode_ms": 5487.26,
+        "wall_s": 9.600818042177707
+      }
+    }
+  },
+  "rows": [
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "two",
+      "phase": "paired",
+      "rep": 0,
+      "prefill_ms": 4465.0,
+      "decode_ms": 6412.0,
+      "wall_s": 18.216572292149067,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "four",
+      "phase": "paired",
+      "rep": 0,
+      "prefill_ms": 4536.0,
+      "decode_ms": 6400.0,
+      "wall_s": 11.240629874868318,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "pinned",
+      "phase": "paired",
+      "rep": 0,
+      "prefill_ms": 3075.67,
+      "decode_ms": 5436.81,
+      "wall_s": 9.537919708061963,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "two",
+      "phase": "paired",
+      "rep": 1,
+      "prefill_ms": 4734.0,
+      "decode_ms": 6398.0,
+      "wall_s": 11.44725437508896,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "pinned",
+      "phase": "paired",
+      "rep": 1,
+      "prefill_ms": 3072.67,
+      "decode_ms": 5448.94,
+      "wall_s": 9.612515792017803,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "four",
+      "phase": "paired",
+      "rep": 1,
+      "prefill_ms": 4195.0,
+      "decode_ms": 6479.0,
+      "wall_s": 11.114752625115216,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "pinned",
+      "phase": "paired",
+      "rep": 2,
+      "prefill_ms": 3069.17,
+      "decode_ms": 5413.57,
+      "wall_s": 9.492850875016302,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "two",
+      "phase": "paired",
+      "rep": 2,
+      "prefill_ms": 4341.0,
+      "decode_ms": 6589.0,
+      "wall_s": 11.219813625095412,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "four",
+      "phase": "paired",
+      "rep": 2,
+      "prefill_ms": 4202.0,
+      "decode_ms": 6591.0,
+      "wall_s": 11.1145823339466,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "pinned",
+      "phase": "paired",
+      "rep": 3,
+      "prefill_ms": 3076.78,
+      "decode_ms": 5472.85,
+      "wall_s": 9.54636524990201,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "four",
+      "phase": "paired",
+      "rep": 3,
+      "prefill_ms": 4205.0,
+      "decode_ms": 6583.0,
+      "wall_s": 11.092419458087534,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "two",
+      "phase": "paired",
+      "rep": 3,
+      "prefill_ms": 4345.0,
+      "decode_ms": 6510.0,
+      "wall_s": 11.255057458067313,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "four",
+      "phase": "paired",
+      "rep": 4,
+      "prefill_ms": 4216.0,
+      "decode_ms": 6594.0,
+      "wall_s": 11.082294624997303,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "pinned",
+      "phase": "paired",
+      "rep": 4,
+      "prefill_ms": 3082.06,
+      "decode_ms": 5485.89,
+      "wall_s": 9.54422220820561,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "two",
+      "phase": "paired",
+      "rep": 4,
+      "prefill_ms": 4347.0,
+      "decode_ms": 6595.0,
+      "wall_s": 11.233868042007089,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "two",
+      "phase": "paired",
+      "rep": 0,
+      "prefill_ms": 4341.0,
+      "decode_ms": 6613.0,
+      "wall_s": 11.425866625038907,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "four",
+      "phase": "paired",
+      "rep": 0,
+      "prefill_ms": 4191.0,
+      "decode_ms": 6605.0,
+      "wall_s": 11.09671908407472,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "pinned",
+      "phase": "paired",
+      "rep": 0,
+      "prefill_ms": 3071.57,
+      "decode_ms": 5489.36,
+      "wall_s": 9.600818042177707,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "two",
+      "phase": "paired",
+      "rep": 1,
+      "prefill_ms": 4329.0,
+      "decode_ms": 6613.0,
+      "wall_s": 11.26886387495324,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "pinned",
+      "phase": "paired",
+      "rep": 1,
+      "prefill_ms": 3065.89,
+      "decode_ms": 5474.02,
+      "wall_s": 9.596698874840513,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "four",
+      "phase": "paired",
+      "rep": 1,
+      "prefill_ms": 4203.0,
+      "decode_ms": 6597.0,
+      "wall_s": 11.191486416850239,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "pinned",
+      "phase": "paired",
+      "rep": 2,
+      "prefill_ms": 3074.5,
+      "decode_ms": 5485.26,
+      "wall_s": 9.549918875098228,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "two",
+      "phase": "paired",
+      "rep": 2,
+      "prefill_ms": 4344.0,
+      "decode_ms": 6608.0,
+      "wall_s": 11.287328916834667,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "four",
+      "phase": "paired",
+      "rep": 2,
+      "prefill_ms": 4209.0,
+      "decode_ms": 6597.0,
+      "wall_s": 11.168734167004004,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "pinned",
+      "phase": "paired",
+      "rep": 3,
+      "prefill_ms": 3069.93,
+      "decode_ms": 5492.77,
+      "wall_s": 9.652377500198781,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "four",
+      "phase": "paired",
+      "rep": 3,
+      "prefill_ms": 4200.0,
+      "decode_ms": 6606.0,
+      "wall_s": 11.11380233312957,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "two",
+      "phase": "paired",
+      "rep": 3,
+      "prefill_ms": 4341.0,
+      "decode_ms": 6619.0,
+      "wall_s": 11.404240416130051,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "four",
+      "phase": "paired",
+      "rep": 4,
+      "prefill_ms": 4195.0,
+      "decode_ms": 6610.0,
+      "wall_s": 11.164378582965583,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "pinned",
+      "phase": "paired",
+      "rep": 4,
+      "prefill_ms": 3074.22,
+      "decode_ms": 5487.26,
+      "wall_s": 9.620064374990761,
+      "exact": true
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "two",
+      "phase": "paired",
+      "rep": 4,
+      "prefill_ms": 4529.0,
+      "decode_ms": 6614.0,
+      "wall_s": 11.60325379204005,
+      "exact": true
+    }
+  ]
+}
