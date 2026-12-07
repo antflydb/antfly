@@ -285,6 +285,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const admission_api_tests = b.addTest(.{
         .root_module = admission_api_root,
         .filters = &.{
+            "managed enrollment cannot downgrade",
             "commit requirements",
             "http handler honors public serverless sync levels",
             "public table create index preserves permanent inference budget",

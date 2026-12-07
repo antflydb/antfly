@@ -13,12 +13,43 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Client-side handling of committed, not-yet-observable table creation."""
+"""Table creation admission and client observation of committed tables."""
 
 from types import SimpleNamespace
 
 import conftest
 import pytest
+
+
+def test_ordinary_create_rejects_managed_policies_on_both_routes(stateful_api):
+    for prefix in ("/tables", "/databases/default/namespaces/public/tables"):
+        for shape, body in enumerate(
+            (
+                {"managed_encryption": {"field": "notes"}},
+                {"storage_mode": "protected_document"},
+                {"schema": {"storage_mode": "document", "managed_encryption": {}}},
+                {"schema": {"storage_mode": "protected_relational"}},
+            )
+        ):
+            path = f"{prefix}/managed_policy_admission_{shape}"
+            rejected = stateful_api._request("POST", path, body)
+            assert rejected.status_code == 400, (path, rejected.text)
+            absent = stateful_api._request("GET", path)
+            assert absent.status_code == 404, (path, absent.text)
+
+
+def test_serverless_create_rejects_managed_read_and_write_schemas(serverless_api):
+    url = serverless_api.url + "/tables/managed_policy_admission"
+    for body in (
+        {"schema": {"managed_encryption": {"field": "notes"}}},
+        {"schema_json": '{"managed_encryption":{"field":"notes"}}'},
+        {"read_schema_json": '{"storage_mode":"protected_relational"}'},
+        {"schema_json": "{}", "schema": {"managed_encryption": {}}},
+    ):
+        rejected = serverless_api.s.put(url, json=body, timeout=30)
+        assert rejected.status_code == 400, rejected.text
+        absent = serverless_api.s.get(url, timeout=30)
+        assert absent.status_code == 404, absent.text
 
 
 class Client:

@@ -26,9 +26,53 @@ import zlib
 from pathlib import Path
 
 import requests
+import pytest
 from conftest import DEFAULT_ANTFLY_BIN, StandaloneAntflyServer, resolve_binary_path
 from helpers import wait_until
 from port_reservations import LoopbackPortReservations
+
+
+def write_pre_enrollment_lite(binary: str, directory: Path) -> Path:
+    db = directory / "legacy.aflite"
+    schema = directory / "legacy-schema.json"
+    schema.write_text(json.dumps({"managed_encryption": {"field": "notes"}}))
+    batch = directory / "legacy-batch.json"
+    batch.write_text(json.dumps({"inserts": {"patient-1": {"notes": "legacy-note"}}}))
+    for args in (
+        ["init", db],
+        ["schema", "set", db, "--file", schema],
+        ["batch", db, "--file", batch],
+    ):
+        subprocess.run(
+            [binary, "lite", *args], check=True, capture_output=True, timeout=90
+        )
+    return db
+
+
+def test_pre_enrollment_lite_schema_refuses_cold_row_access_after_upgrade(tmp_path):
+    old = os.environ.get("ANTFLY_BASELINE_BIN")
+    new = os.environ.get("ANTFLY_BIN")
+    if not old or not new:
+        pytest.skip(
+            "Set ANTFLY_BASELINE_BIN and ANTFLY_BIN to qualify the Lite upgrade"
+        )
+    old = resolve_binary_path(old)
+    new = resolve_binary_path(new)
+    assert not os.path.samefile(old, new)
+    db = write_pre_enrollment_lite(old, tmp_path)
+    lookup = ["lite", "lookup", db, "--key", "patient-1"]
+    original = subprocess.run(
+        [old, *lookup], check=True, capture_output=True, timeout=90
+    )
+    assert b"legacy-note" in original.stdout
+    refused = subprocess.run([new, *lookup], capture_output=True, timeout=90)
+    assert refused.returncode != 0, refused.stdout
+    assert b"InvalidSchemaUpdateRequest" in refused.stderr
+    assert b"legacy-note" not in refused.stdout + refused.stderr
+    recovered = subprocess.run(
+        [old, *lookup], check=True, capture_output=True, timeout=90
+    )
+    assert recovered.stdout == original.stdout
 
 
 class SeededLiteServer(StandaloneAntflyServer):
@@ -305,3 +349,38 @@ def test_embedded_text_segments_survive_standalone_adoption(tmp_path):
         failed = False
     finally:
         server.stop(test_failed=failed)
+
+
+def test_offline_schema_setter_rejects_unenrolled_field_policy(tmp_path):
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    db = tmp_path / "records.aflite"
+    schema_file = tmp_path / "schema.json"
+
+    def lite(*args, check=True):
+        return subprocess.run(
+            [binary, "lite", *args],
+            cwd=tmp_path,
+            capture_output=True,
+            timeout=90,
+            check=check,
+        )
+
+    lite("init", db)
+    ordinary = {"storage_mode": "document"}
+    initial = json.loads(lite("schema", "get", db).stdout)
+    policy = {
+        "field": "notes",
+        "read_role": "reader",
+        "write_role": "author",
+        "decrypt_role": "clinician",
+    }
+    for declaration in (
+        {"managed_encryption": policy},
+        {"schema": {"managed_encryption": policy}},
+    ):
+        schema_file.write_text(json.dumps(declaration))
+        assert lite("schema", "set", db, "--file", schema_file, check=False).returncode
+        assert json.loads(lite("schema", "get", db).stdout) == initial
+    schema_file.write_text(json.dumps(ordinary))
+    lite("schema", "set", db, "--file", schema_file)
+    assert json.loads(lite("schema", "get", db).stdout) == ordinary

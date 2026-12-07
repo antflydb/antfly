@@ -100,6 +100,38 @@ pub fn parseCreateTableRequest(alloc: std.mem.Allocator, body: []const u8) !tabl
     return parseCreateTableRequestWithOptions(alloc, body, .{});
 }
 
+test "managed enrollment cannot downgrade at ordinary table create or schema mutation" {
+    const a = std.testing.allocator;
+    inline for (.{ parseCreateTableRequest, tables_api.parseCreateTableRequest, tables_api.parseStoredCreateTableRequest }) |parse| {
+        for ([_][]const u8{
+            "{\"managed_encryption\":{\"field\":\"notes\"}}",
+            "{\"storage_mode\":\"protected_document\"}",
+            "{\"storage_mode\":\"protected_relational\",\"indexes\":{}}",
+        }) |body| try std.testing.expectError(error.InvalidCreateTableRequest, parse(a, body));
+        for ([_][]const u8{
+            "{\"schema\":{\"managed_encryption\":{},\"storage_mode\":\"document\"}}",
+            "{\"schema\":{\"storage_mode\":\"protected_relational\"}}",
+            "{\"schema\":{\"schema\":{\"managed_encryption\":null}}}",
+            "{\"schema_json\":\"{\\\"managed_encryption\\\":{}}\"}",
+            "{\"read_schema\":{\"managed_encryption\":true}}",
+            "{\"read_schema_json\":\"{\\\"storage_mode\\\":\\\"protected_relational\\\"}\"}",
+        }) |body| try std.testing.expectError(error.InvalidCreateTableSchemaRequest, parse(a, body));
+        // A user-defined document property may have the same name.
+        var ordinary = try parse(a, "{\"schema\":{\"default_type\":\"doc\",\"document_schemas\":{\"doc\":{\"schema\":{\"type\":\"object\",\"properties\":{\"managed_encryption\":{\"type\":\"string\"}}}}}}}");
+        defer ordinary.deinit(a);
+        try std.testing.expect(std.mem.indexOf(u8, ordinary.schema_json.?, "managed_encryption") != null);
+    }
+    const schema = @import("antfly_local_sources").schema_table_schema_impl;
+    const declared = "{\"storage_mode\":\"document\",\"managed_encryption\":{\"field\":\"notes\"}}";
+    try std.testing.expectError(error.InvalidSchemaUpdateRequest, parseSchemaUpdateRequest(a, declared));
+    try std.testing.expectError(error.InvalidSchemaUpdateRequest, schema.parseSchema(a, declared));
+    try std.testing.expectError(error.InvalidSchemaUpdateRequest, schema.parseSchema(a, "{\"schema\":{\"managed_encryption\":{}}}"));
+    try std.testing.expectError(error.InvalidSchemaUpdateRequest, mergeSchemaPatchRequest(a, "{}", declared));
+    try std.testing.expectError(error.InvalidSchemaUpdateRequest, mergeSchemaPatchRequest(a, declared, "{\"managed_encryption\":null}"));
+    const legacy = tables_api.deriveTableRecord("legacy", .{ .schema_json = @constCast(declared) });
+    try std.testing.expectError(error.InvalidSchemaUpdateRequest, tables_api.applySchemaMutationRecord(a, &legacy, .replace, "{}"));
+}
+
 const EmbeddingInitOptions = @import("antfly_local_sources").inference_managed_embedder.InitOptions;
 
 pub fn parseCreateTableRequestWithOptions(alloc: std.mem.Allocator, body: []const u8, embedding_options: EmbeddingInitOptions) !tables_api.CreateTableRequest {
@@ -122,6 +154,7 @@ pub fn parseCreateTableRequestWithOptions(alloc: std.mem.Allocator, body: []cons
         .object => |object| object,
         else => return error.InvalidCreateTableRequest,
     };
+    try tables_api.requireOrdinaryCreateEnvelope(alloc, raw_root);
     if (raw_root.get("sql_persistence") != null) return error.InvalidCreateTableRequest;
     if (raw_root.get("enrichments") != null or raw_root.get("artifact_enrichments") != null) {
         return error.TableEnrichmentsRequireArtifactEndpoint;

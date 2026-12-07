@@ -509,6 +509,12 @@ and a damaged final frame left the destination empty across a cold reopen.
 Named enrollment inside a single Lite file, migration of ordinary tables into
 managed tables, cluster enrollment and pgwire access remain open.
 
+#### Upgrading databases with a previously ignored declaration
+
+Older ordinary table APIs could accept a `managed_encryption` schema annotation or a misplaced `protected_document` or `protected_relational` create option and return success. The ordinary storage owner never installed the field key or decrypt grants. Existing rows, indexes, logs, snapshots and backups have only the protection their actual storage and backup settings provided. A create option discarded before persistence may be visible only in the original request or deployment configuration.
+
+Current ordinary create, schema replacement and merge-patch paths reject these declarations. A stored native schema containing the reserved declaration fails validation with `InvalidSchemaUpdateRequest`. The object-store owner rejects a managed declaration in either its read or write schema with `InvalidTableSchema` during capability validation. For an affected database, preserve a consistent copy with its historical keys. Use the previous release offline on that copy to read the original rows. Create a fresh protected table in an embedded directory, write the values through its authorized owner, and verify row counts, redacted reads and authorized decryption after a cold reopen. The protected table's catalog policy and key envelopes identify a successful enrollment. Account for historical copies and indexes separately when setting retention or retiring the source.
+
 #### Rotating a named table’s wrapping keys
 
 Deploy an active successor wrapping key in the mounted file or field keyring while retaining the predecessor. Call `antfly_db_protected_rewrap_key` on the writer root or use the corresponding Python method. The trusted host supplies its operator signing secret and the intended wrapping key ID. A row grant cannot authorize this operation.

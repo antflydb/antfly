@@ -1278,6 +1278,29 @@ pub fn validateCreateSchemaVersion(value: std.json.Value, comptime allow_normali
     }
 }
 
+/// Public, internal and forwarded requests all reach an ordinary shard
+/// owner. Reject policy declarations before permissive compatibility parsing.
+pub fn requireOrdinaryCreateEnvelope(alloc: std.mem.Allocator, root: std.json.ObjectMap) !void {
+    const schema = @import("antfly_local_sources").schema_table_schema_impl;
+    if (root.get("schema")) |value| if (value == .object and schema.requestsManagedEncryption(value.object))
+        return error.InvalidCreateTableSchemaRequest;
+    if (schema.requestsManagedEncryption(root)) return error.InvalidCreateTableRequest;
+    // Some clients send the object-store API's read or serialized schema
+    // aliases. Generic compatibility decoders otherwise discard them.
+    inline for (.{ "schema_json", "read_schema", "read_schema_json" }) |name| {
+        if (root.get(name)) |value| switch (value) {
+            .object => |object| if (schema.requestsManagedEncryption(object)) return error.InvalidCreateTableSchemaRequest,
+            .string => |bytes| {
+                if (std.json.parseFromSlice(std.json.Value, alloc, bytes, .{ .parse_numbers = false })) |decoded| {
+                    defer decoded.deinit();
+                    if (decoded.value == .object and schema.requestsManagedEncryption(decoded.value.object)) return error.InvalidCreateTableSchemaRequest;
+                } else |err| if (err == error.OutOfMemory) return err;
+            },
+            else => {},
+        };
+    }
+}
+
 fn parseCreateTableRequestWithOptions(alloc: std.mem.Allocator, body: []const u8, comptime allow_private_index_fields: bool) !CreateTableRequest {
     if (body.len == 0) return .{};
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
@@ -1292,6 +1315,7 @@ fn parseCreateTableRequestWithOptions(alloc: std.mem.Allocator, body: []const u8
         else => return error.InvalidCreateTableRequest,
     };
 
+    try requireOrdinaryCreateEnvelope(alloc, root);
     var req: CreateTableRequest = .{};
     errdefer req.deinit(alloc);
 
@@ -1739,6 +1763,7 @@ pub fn mergeSchemaPatchDocumentAlloc(
         return error.InvalidSchemaUpdateRequest;
     if (current != .object or patch != .object) return error.InvalidSchemaUpdateRequest;
     const schema_impl = @import("antfly_local_sources").schema_table_schema_impl;
+    if (schema_impl.requestsManagedEncryption(current.object) or schema_impl.requestsManagedEncryption(patch.object)) return error.InvalidSchemaUpdateRequest;
     if (schema_impl.hasFlatTtlFields(patch)) return error.InvalidSchemaUpdateRequest;
     try schema_impl.normalizeStoredTtl(arena, &current);
     try schema_mod.table_triggers.rejectPublic(patch);
@@ -4504,9 +4529,11 @@ fn normalizeSchemaRecord(alloc: std.mem.Allocator, schema_json: []const u8, vers
     const source = if (schema_json.len > 0) schema_json else "{}";
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, source, .{ .parse_numbers = false });
     defer parsed.deinit();
-    try @import("relational_expression_contract.zig").canonicalizeSchemaValue(parsed.arena.allocator(), &parsed.value);
-
     if (parsed.value != .object) return error.InvalidSchemaUpdateRequest;
+    // Schema comparison normally permits a replacement to repair obsolete
+    // annotations. An unenforced protection declaration needs explicit recovery.
+    if (@import("antfly_local_sources").schema_table_schema_impl.requestsManagedEncryption(parsed.value.object)) return error.InvalidSchemaUpdateRequest;
+    try @import("relational_expression_contract.zig").canonicalizeSchemaValue(parsed.arena.allocator(), &parsed.value);
     const root = &parsed.value.object;
     if (format == .lineage_v1) {
         removeBindingHistory(root);
