@@ -206,6 +206,7 @@ def test_lite_cli_cold_recovery_with_independent_keys(tmp_path):
                 "--staging-dir",
                 tmp_path / "scratch",
             ],
+            check=False,
             capture_output=True,
             timeout=180,
         )
@@ -462,6 +463,104 @@ def check_lite_cli_cold_recovery(
         assert row["_source"]["value"] == marker
 
 
+def lite_cli(binary, cwd, *args, key=None, check=True):
+    options = ("--file-keyring", str(key)) if key is not None else ()
+    return subprocess.run(
+        [binary, "lite", *options, *map(str, args)],
+        cwd=cwd,
+        capture_output=True,
+        timeout=90,
+        check=check,
+    )
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.skipif(
+    not os.environ.get("ANTFLY_PREVIOUS_ENCRYPTED_LITE_BIN"),
+    reason="requires a second build that supports encrypted Lite files",
+)
+def test_encrypted_lite_mixed_version_cold_handoff(tmp_path):
+    current = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    previous = resolve_binary_path(os.environ["ANTFLY_PREVIOUS_ENCRYPTED_LITE_BIN"])
+    assert not os.path.samefile(previous, current)
+    key = keyring(tmp_path / "keyring.json", "writer")
+    wrong = keyring(tmp_path / "other.json", "writer")
+    db = tmp_path / "database.aflite"
+    snapshot = tmp_path / "previous.aflite"
+    batch = tmp_path / "writes.json"
+    large = secrets.token_hex(48 * 1024)
+    rows = {}
+
+    def write(binary, values):
+        batch.write_text(json.dumps({"inserts": values}))
+        lite_cli(binary, tmp_path, "batch", db, "--file", batch, key=key)
+        rows.update(values)
+
+    def read(binary, database, expected):
+        lite_cli(binary, tmp_path, "check", database, key=key)
+        for ident, value in expected.items():
+            result = lite_cli(
+                binary, tmp_path, "lookup", database, "--key", ident, key=key
+            )
+            assert json.loads(result.stdout)["_source"] == value
+
+    lite_cli(previous, tmp_path, "init", db, key=key)
+    write(previous, {"initial": {"value": large}, "shared": {"generation": 1}})
+    before = rows.copy()
+    lite_cli(previous, tmp_path, "snapshot", db, "--out", snapshot, key=key)
+    read(current, db, rows)
+    write(current, {"current": {"value": "added"}, "shared": {"generation": 2}})
+    lite_cli(current, tmp_path, "compact", db, key=key)
+    read(previous, db, rows)
+    write(previous, {"previous": {"value": "after compact"}})
+    for binary in (current, previous):
+        assert lite_cli(
+            binary, tmp_path, "status", db, key=wrong, check=False
+        ).returncode
+        read(binary, db, rows)
+        read(binary, snapshot, before)
+    assert large[:64].encode() not in db.read_bytes()
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.skipif(
+    not os.environ.get("ANTFLY_PRE_ENCRYPTION_LITE_BIN"),
+    reason="requires a Lite build that predates file encryption",
+)
+def test_pre_encryption_lite_writer_preserves_protected_generation(tmp_path):
+    current = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    legacy = resolve_binary_path(os.environ["ANTFLY_PRE_ENCRYPTION_LITE_BIN"])
+    assert not os.path.samefile(legacy, current)
+    plain = tmp_path / "ordinary.aflite"
+    db = tmp_path / "protected.aflite"
+    key = keyring(tmp_path / "keyring.json", "writer")
+    batch = tmp_path / "write.json"
+    batch.write_text(json.dumps({"inserts": {"row": {"value": "before handoff"}}}))
+
+    lite_cli(legacy, tmp_path, "init", plain)
+    lite_cli(legacy, tmp_path, "batch", plain, "--file", batch)
+    assert (
+        json.loads(lite_cli(legacy, tmp_path, "lookup", plain, "--key", "row").stdout)[
+            "_source"
+        ]["value"]
+        == "before handoff"
+    )
+    lite_cli(current, tmp_path, "init", db, key=key)
+    lite_cli(current, tmp_path, "batch", db, "--file", batch, key=key)
+    original = hashlib.sha256(db.read_bytes()).digest()
+    batch.write_text(json.dumps({"inserts": {"row": {"value": "unexpected write"}}}))
+    for args in (
+        ("lookup", db, "--key", "row"),
+        ("batch", db, "--file", batch),
+        ("compact", db),
+    ):
+        assert lite_cli(legacy, tmp_path, *args, check=False).returncode
+        assert hashlib.sha256(db.read_bytes()).digest() == original
+    lite_cli(current, tmp_path, "check", db, key=key)
+    recovered = lite_cli(current, tmp_path, "lookup", db, "--key", "row", key=key)
+    assert json.loads(recovered.stdout)["_source"]["value"] == "before handoff"
+
+
 def recovery_server_binary(cli_binary):
     return resolve_binary_path(os.environ.get("ANTFLY_RECOVERY_SERVER_BIN", cli_binary))
 
@@ -478,6 +577,7 @@ def recovery_cli(binary):
         result = subprocess.run(
             [binary, "--no-agent", *map(str, args)],
             env={**env, "TMPDIR": str(workdir)},
+            check=False,
             cwd=workdir,
             capture_output=True,
             timeout=timeout,
@@ -695,6 +795,7 @@ def test_distributed_recovery_with_offline_leader_volume(monkeypatch):
     from helpers import wait_until
 
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    server_binary = recovery_server_binary(binary)
     cli = recovery_cli(binary)
     table = "patients"
     keys = ("0:first", "8:middle", "z:last")
@@ -706,7 +807,7 @@ def test_distributed_recovery_with_offline_leader_volume(monkeypatch):
         with monkeypatch.context() as env:
             env.setenv("TMPDIR", str(control))
             cluster = backups.ThreeByThreeBackupCluster(
-                binary, root_parent=control, data_volumes=data_volumes
+                server_binary, root_parent=control, data_volumes=data_volumes
             )
             try:
                 yield cluster

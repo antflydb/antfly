@@ -830,7 +830,19 @@ def aggregate(workers: list[dict]) -> dict:
 
 def native_cases(args):
     library = str(Path(args.library).resolve())
-    fingerprint = hashlib.sha256(Path(library).read_bytes()).hexdigest()
+    previous = (
+        str(Path(args.previous_library).resolve()) if args.previous_library else None
+    )
+    libraries = [library, previous] if previous else [library]
+    fingerprints = []
+    for path in libraries:
+        digest = hashlib.sha256()
+        with open(path, "rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        fingerprints.append(digest.hexdigest())
+    if previous and fingerprints[0] == fingerprints[1]:
+        raise ValueError("--previous-library must identify a different build")
     context = mp.get_context("spawn")
     for concurrency in args.concurrency:
         for repeat in range(args.repeats):
@@ -847,7 +859,7 @@ def native_cases(args):
                         sys.executable,
                         str(Path(__file__).resolve()),
                         "_seed",
-                        library,
+                        previous or library,
                         str(database),
                         str(args.seed_records),
                         str(int(args.no_sync)),
@@ -908,7 +920,14 @@ def native_cases(args):
             processes = [
                 context.Process(
                     target=native_worker,
-                    args=(config, i, ready, start, results, finish),
+                    args=(
+                        {**config, "library": libraries[i % len(libraries)]},
+                        i,
+                        ready,
+                        start,
+                        results,
+                        finish,
+                    ),
                 )
                 for i in range(concurrency)
             ]
@@ -940,7 +959,7 @@ def native_cases(args):
                 "repeat": repeat,
                 "encrypted": bool(args.file_keyring),
                 "pipelined_seal_setting": os.environ.get("ANTFLY_LITE_PIPELINED_SEAL"),
-                "library_sha256": fingerprint,
+                "library_sha256": fingerprints[0],
                 "timeout_ms": args.timeout_ms,
                 "no_sync": args.no_sync,
                 "workload": args.workload,
@@ -951,6 +970,10 @@ def native_cases(args):
                 "admission_metric_scope": "successful positive-timeout mutation admission before its body; percentile bounds from log2 nanosecond buckets",
                 "proof_counter_scope": "process-owner totals between diagnostic snapshots; includes readiness wait, background work, and final diagnostic admission",
             }
+            if previous:
+                row["worker_library_sha256"] = [
+                    fingerprints[i % 2] for i in range(concurrency)
+                ]
             try:
                 ready_by = time.monotonic() + args.watchdog
                 for process in processes:
@@ -1061,36 +1084,40 @@ def native_cases(args):
                 row["expected_last_writes"] = expected
                 expected = acknowledged_writes(workers)
                 row["expected_latest_writes"] = expected
-                try:
-                    checked = subprocess.run(
-                        [
-                            sys.executable,
-                            str(Path(__file__).resolve()),
-                            "_verify",
-                            library,
-                            str(database),
-                            "-",
-                            args.file_keyring or "",
-                        ],
-                        input=json.dumps(expected),
-                        capture_output=True,
-                        check=False,
-                        text=True,
-                        timeout=args.watchdog,
-                    )
-                    if checked.returncode:
-                        detail = (checked.stdout + checked.stderr)[-4000:]
-                        row["verification_error"] = detail
-                        if not workload_failed:
-                            row.update(status="verification_error", diagnostic=detail)
-                    else:
-                        row["verification"] = json.loads(checked.stdout)
-                except subprocess.TimeoutExpired:
-                    row["verification_error"] = "verification_watchdog_timeout"
-                    if not workload_failed:
-                        row.update(
-                            status="verification_watchdog_timeout", censored=True
+                for index, reader_library in enumerate(libraries):
+                    field = "previous_verification" if index else "verification"
+                    try:
+                        checked = subprocess.run(
+                            [
+                                sys.executable,
+                                str(Path(__file__).resolve()),
+                                "_verify",
+                                reader_library,
+                                str(database),
+                                "-",
+                                args.file_keyring or "",
+                            ],
+                            input=json.dumps(expected),
+                            capture_output=True,
+                            check=False,
+                            text=True,
+                            timeout=args.watchdog,
                         )
+                        if checked.returncode:
+                            detail = (checked.stdout + checked.stderr)[-4000:]
+                            row[f"{field}_error"] = detail
+                            if not workload_failed:
+                                row.update(
+                                    status="verification_error", diagnostic=detail
+                                )
+                        else:
+                            row[field] = json.loads(checked.stdout)
+                    except subprocess.TimeoutExpired:
+                        row[f"{field}_error"] = "verification_watchdog_timeout"
+                        if not workload_failed:
+                            row.update(
+                                status="verification_watchdog_timeout", censored=True
+                            )
             yield row
             if row["status"] not in ("ok", "no_progress", "starved_workers"):
                 return
@@ -1104,6 +1131,10 @@ def main():
         "--binary", default=str(ROOT / "zig/zig-out/bin/lite-queue-bench")
     )
     parser.add_argument("--library")
+    parser.add_argument(
+        "--previous-library",
+        help="native: seed with this older build, alternate worker libraries, and cold-verify with both",
+    )
     parser.add_argument(
         "--concurrency", nargs="+", type=int, default=[1, 2, 4, 8, 16, 32]
     )
@@ -1182,6 +1213,10 @@ def main():
         parser.error("--file-keyring requires synchronous native storage")
     if args.mode == "native" and not args.library:
         parser.error("native mode requires --library")
+    if args.previous_library and (args.mode != "native" or min(args.concurrency) < 2):
+        parser.error(
+            "--previous-library requires native mode and at least two workers per run"
+        )
     output = Path(args.output).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("x"):
