@@ -67,6 +67,20 @@ eliminated plaintext archive scratch and took longer on both fixtures.
 | 128 | 8.0 MiB | 6.19 s | 8.56 s | 255.3 MiB | 251.6 MiB |
 | 512 | 32.2 MiB | 22.83 s | 32.37 s | 538.7 MiB | 364.4 MiB |
 
+Native Lite now stages each table directly into its empty physical namespace.
+It opens the active database only after the archive passes its final checks.
+A second comparison alternated three trials per library on the same fixtures.
+Both libraries exported the same 152 C functions. Each trial checked every
+row in both tables after a read-only reopen. Other builds shared the host.
+
+| Rows | Median with a dormant DB per table | Median with direct staging | Highest RSS with dormant DBs | Highest direct-staging RSS |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 6.18 s | 6.15 s | 275.7 MiB | 277.8 MiB |
+| 512 | 26.11 s | 25.17 s | 357.2 MiB | 379.9 MiB |
+
+The timing ranges overlapped on both fixtures. Direct staging removed the
+per-table database opens, while the highest observed RSS increased.
+
 ### Native Lite writer recovery
 
 A native Zig application using short writer leases passes its file-key provider

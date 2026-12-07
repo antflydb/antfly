@@ -50280,6 +50280,23 @@ pub const DB = struct {
 
     fn stageEmbeddedImageLocked(self: *DB, alloc: Allocator, reader: anytype, target_identity: doc_identity.Namespace) !void {
         if (!(try self.portableImportTargetEmptyLocked(alloc))) return error.LiteImportTargetNotEmpty;
+        try stageEmbeddedImageRecords(alloc, self.core.store, reader, target_identity);
+    }
+
+    /// Used only with an exclusively owned, unpublished Lite generation.
+    /// A named namespace can share its physical backend with earlier images.
+    pub fn stageFreshEmbeddedStore(alloc: Allocator, store: *docstore_mod.DocStore, reader: anytype, target_identity: doc_identity.Namespace) !void {
+        {
+            var txn = try store.beginReadTxn();
+            defer txn.abort();
+            var cursor = try txn.openPhysicalKeyCursorAdapter();
+            defer cursor.close();
+            if (try cursor.first() != null) return error.LiteImportTargetNotEmpty;
+        }
+        try stageEmbeddedImageRecords(alloc, store, reader, target_identity);
+    }
+
+    fn stageEmbeddedImageRecords(alloc: Allocator, store: *docstore_mod.DocStore, reader: anytype, target_identity: doc_identity.Namespace) !void {
         // Input buffers may be released as soon as the batch is committed.
         var entries: std.ArrayList(docstore_mod.KVPair) = .empty;
         defer entries.deinit(alloc);
@@ -50288,27 +50305,26 @@ pub const DB = struct {
             try entries.append(alloc, entry);
             bytes += entry.key.len + entry.value.len;
             if (bytes >= 1024 * 1024 or entries.items.len >= 1024) {
-                try self.core.store.putBatch(entries.items, &.{});
+                try store.putBatch(entries.items, &.{});
                 entries.clearRetainingCapacity();
                 if (@hasDecl(@TypeOf(reader.*), "releaseBatch")) reader.releaseBatch();
                 bytes = 0;
             }
         }
         if (entries.items.len != 0) {
-            try self.core.store.putBatch(entries.items, &.{});
+            try store.putBatch(entries.items, &.{});
             if (@hasDecl(@TypeOf(reader.*), "releaseBatch")) reader.releaseBatch();
         }
-        try portable_backup.validateCompleteEmbeddedDatabaseImageAlloc(alloc, self.core.store);
-        // A streamed restore closes this dormant owner and reopens it only
-        // after the archive authenticates. Apply the existing policy-admission
-        // rule before a subsequent cold open can inspect this catalog.
-        if (try table_catalog_mod.load(alloc, self.core.store)) |catalog| {
+        try portable_backup.validateCompleteEmbeddedDatabaseImageAlloc(alloc, store);
+        // The active owner opens only after the archive authenticates.
+        // Reject protected catalog epochs before that open can inspect them.
+        if (try table_catalog_mod.load(alloc, store)) |catalog| {
             if (catalog.row_policy_phase != .disabled) return error.RowPolicyAuthenticationRequired;
         }
         // An untouched default table has no persisted identity rows. Its
         // identity is still part of the database manifest and must be admitted
         // before the restored runtime can create its first document.
-        const namespace = try doc_identity.loadOrInitNamespace(self.core.store, target_identity, true);
+        const namespace = try doc_identity.loadOrInitNamespace(store, target_identity, true);
         if (!namespace.eql(target_identity)) return error.IdentityNamespaceMismatch;
     }
 

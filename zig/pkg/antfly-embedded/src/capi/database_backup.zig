@@ -426,7 +426,7 @@ fn applyImage(db: *h.db_mod.DB, alloc: std.mem.Allocator, image: Image, comptime
 
 fn populateImage(alloc: std.mem.Allocator, root: *h.db_mod.DB, backend: ?*h.lite_backend.Handle, path: []const u8, ordinal: usize, image: Image, comptime action: ImageAction, reader: anytype, directory_keys: ?*DirectoryKeys) !void {
     if (ordinal == 0) return applyImage(root, alloc, image, action, reader);
-    const namespace = try std.fmt.allocPrint(alloc, "embedded/tables/{d}", .{image.id});
+    const namespace = try @import("../storage/lite/embedded_catalog.zig").namespaceAlloc(alloc, image.id);
     defer alloc.free(namespace);
     const child_path = if (backend != null) try alloc.dupe(u8, path) else try std.fs.path.join(alloc, &.{ path, namespace });
     defer alloc.free(child_path);
@@ -441,22 +441,46 @@ fn populateImage(alloc: std.mem.Allocator, root: *h.db_mod.DB, backend: ?*h.lite
     if (action == .stage) try db.closeFallible();
 }
 
-/// Stage the primary bytes in their final namespaces with all background
-/// workers disabled. Only the root and current child are open concurrently.
-/// A caller may open an active owner once both terminal checks succeed.
+fn stageFreshLiteImage(alloc: std.mem.Allocator, backend: *h.lite_backend.Handle, ordinal: usize, image: Image, reader: *StreamEntries) !void {
+    var opts: h.db_mod.OpenOptions = .{};
+    if (ordinal == 0) {
+        try backend.configureDbOpenOptions(&opts);
+    } else {
+        const namespace = try @import("../storage/lite/embedded_catalog.zig").namespaceAlloc(alloc, image.id);
+        defer alloc.free(namespace);
+        try backend.configureDbOpenOptionsForNamespace(&opts, namespace);
+    }
+    // Passing the pointer borrows the physical store. Its generation key and
+    // namespace prefix stay with the exclusive staging backend.
+    var store = try store_mod.DocStore.openRuntime(alloc, opts.primary_runtime_store orelse return error.UnsupportedOperation);
+    defer store.close();
+    try h.db_mod.DB.stageFreshEmbeddedStore(alloc, &store, reader, .{ .table_id = image.id, .shard_id = image.shard_id, .range_id = image.range_id });
+}
+
+/// Stage into an exclusively created Lite backend or an unpublished directory
+/// generation. Only the authenticated archive can advance to activation.
 pub fn stageStream(archive: *StreamArchive, alloc: std.mem.Allocator, backend: ?*h.lite_backend.Handle, path: []const u8, root_options: h.db_mod.OpenOptions, directory_keys: ?*DirectoryKeys) !void {
-    var opts = root_options;
-    configureDormant(&opts);
-    var root = try h.db_mod.DB.open(alloc, path, opts);
-    defer root.close();
+    if (backend != null and directory_keys != null) return error.InvalidArgument;
+    var directory_root: ?h.db_mod.DB = null;
+    defer if (directory_root) |*root| root.close();
+    if (backend == null) {
+        var opts = root_options;
+        configureDormant(&opts);
+        directory_root = try h.db_mod.DB.open(alloc, path, opts);
+    }
     for (0..archive.images.len) |ordinal| {
         if (ordinal != 0) try archive.readImageHeader(ordinal);
         var reader: StreamEntries = .{ .source = archive, .alloc = alloc };
         defer reader.deinit();
-        try populateImage(alloc, &root, backend, path, ordinal, archive.images[ordinal], .stage, &reader, directory_keys);
+        const image = archive.images[ordinal];
+        if (backend) |lite| {
+            try stageFreshLiteImage(alloc, lite, ordinal, image, &reader);
+        } else {
+            try populateImage(alloc, &directory_root.?, null, path, ordinal, image, .stage, &reader, directory_keys);
+        }
     }
     try archive.finish();
-    try root.closeFallible();
+    if (directory_root) |*root| try root.closeFallible();
 }
 
 /// Populates all namespaces before the caller publishes the enclosing file or
@@ -519,6 +543,35 @@ pub const MappedBackup = struct {
         self.file.close(io);
     }
 };
+
+test "fresh embedded archive staging refuses an occupied physical namespace before consuming input" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const folder = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(folder);
+    const path = try std.fs.path.join(a, &.{ folder, "unpublished.aflite" });
+    defer a.free(path);
+    var backend = try h.lite_backend.Handle.createWithOptions(a, path, .{ .exclusive = true, .io = io, .no_sync = true });
+    defer backend.deinit();
+    var opts: h.db_mod.OpenOptions = .{};
+    try backend.configureDbOpenOptionsForNamespace(&opts, "embedded/tables/2");
+    var store = try store_mod.DocStore.openRuntime(a, opts.primary_runtime_store.?);
+    defer store.close();
+    try store.putBatch(&.{.{ .key = "previous", .value = "preserve" }}, &.{});
+    var input: Reader = .{ .bytes = &.{} };
+    try std.testing.expectError(error.LiteImportTargetNotEmpty, h.db_mod.DB.stageFreshEmbeddedStore(a, &store, &input, .{ .table_id = 2, .shard_id = 2, .range_id = 2 }));
+    // A distinct empty namespace may share this already populated file.
+    try backend.configureDbOpenOptionsForNamespace(&opts, "embedded/tables/3");
+    var empty_store = try store_mod.DocStore.openRuntime(a, opts.primary_runtime_store.?);
+    defer empty_store.close();
+    var empty_image: Reader = .{ .bytes = &.{ 0, 0, 0, 0 } };
+    try h.db_mod.DB.stageFreshEmbeddedStore(a, &empty_store, &empty_image, .{ .table_id = 3, .shard_id = 3, .range_id = 3 });
+    const previous = try store.get(a, "previous");
+    defer a.free(previous);
+    try std.testing.expectEqualStrings("preserve", previous);
+}
 
 test "streamed embedded archive verifies both footers and key ordering across released batches" {
     const a = std.testing.allocator;
