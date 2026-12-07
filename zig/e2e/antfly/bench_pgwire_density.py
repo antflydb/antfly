@@ -472,6 +472,11 @@ def measure_two_tenants(server, args):
             baseline = offers()
 
             def trial(waiter_count):
+                # Metrics refresh asynchronously. Cross an idle snapshot so a
+                # transient waiter count from the previous trial cannot qualify.
+                _wait_for_pool(
+                    server, transaction_slots_in_use=0, transaction_waiters=0
+                )
                 for owner in owners:
                     owner.execute("BEGIN")
                 try:
