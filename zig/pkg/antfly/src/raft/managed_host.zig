@@ -155,10 +155,10 @@ pub const ManagedHost = struct {
     }
 
     pub fn initControlled(alloc: std.mem.Allocator, io: std.Io, runtime: raft_engine.runtime.RuntimeConfig, root: []const u8, factory: host_mod.ReplicaDescriptorFactory, replica: *@import("../data/managed_replica.zig").Replica) !ManagedHost {
-        return initControlledWithTransport(alloc, io, runtime, root, factory, replica, null);
+        return initControlledWithTransport(alloc, io, runtime, root, factory, replica, null, null);
     }
 
-    pub fn initControlledWithTransport(alloc: std.mem.Allocator, io: std.Io, runtime: raft_engine.runtime.RuntimeConfig, root: []const u8, factory: host_mod.ReplicaDescriptorFactory, replica: *@import("../data/managed_replica.zig").Replica, transport: ?raft_engine.runtime.transport_iface.Transport) !ManagedHost {
+    pub fn initControlledWithTransport(alloc: std.mem.Allocator, io: std.Io, runtime: raft_engine.runtime.RuntimeConfig, root: []const u8, factory: host_mod.ReplicaDescriptorFactory, replica: *@import("../data/managed_replica.zig").Replica, transport: ?raft_engine.runtime.transport_iface.Transport, observer: ?state_machine.ReadStateObserver) !ManagedHost {
         try replica.placement.requireStorageOnly();
         if ((replica.voterIds() != null) != (transport != null)) return error.InvalidPrimaryKeyPolicyBinding;
         return initStorage(true, alloc, .{ .host = .{
@@ -172,7 +172,7 @@ pub const ManagedHost = struct {
             .descriptor_factory = factory,
             .data_proposal_admission = replica.proposalAdmission(),
             .runtime_hooks = .{ .transport = transport },
-        } }, replica);
+        }, .read_state_observer = observer }, replica);
     }
 
     fn initStorage(comptime storage_only: bool, alloc: std.mem.Allocator, cfg: ManagedHostConfig, deps: ManagedHostDeps, controlled: ?*@import("../data/managed_replica.zig").Replica) !ManagedHost {

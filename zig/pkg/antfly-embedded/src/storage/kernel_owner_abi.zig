@@ -481,6 +481,20 @@ pub const ManagedFileAuthorizeRowsRequest = extern struct {
     token: BorrowedBytes,
 };
 
+pub const ManagedFileReadRequest = extern struct {
+    version: u32 = abi_version,
+    decrypt: u8 = 0,
+    token: BorrowedBytes,
+    key: BorrowedBytes,
+};
+
+pub const ManagedFileReadResult = extern struct {
+    found: u8 = 0,
+    has_private_value: u8 = 0,
+    json: OwnedBytes = .{},
+    private_value: OwnedBytes = .{},
+};
+
 pub const ManagedFileApplyRowsRequest = extern struct {
     version: u32 = abi_version,
     term: u64,
@@ -2419,6 +2433,14 @@ pub extern fn antfly_managed_file_apply_rows(
     owner: ?*anyopaque,
     request: *const ManagedFileApplyRowsRequest,
 ) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_read(
+    owner: ?*anyopaque,
+    request: *const ManagedFileReadRequest,
+    out_row: *ManagedFileReadResult,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_read_result_destroy(out_row: *ManagedFileReadResult) callconv(.c) void;
 
 pub extern fn antfly_managed_file_close(owner: ?*anyopaque) callconv(.c) void;
 

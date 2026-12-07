@@ -344,6 +344,19 @@ fn prepareReservedFile(a: std.mem.Allocator, io: std.Io, node: Node, ticket: man
     return parsed.value;
 }
 
+pub const ManagedReadRow = struct {
+    const Secret = local.common_secret_record.SecretBytes;
+
+    json: Secret,
+    private_value: ?Secret = null,
+
+    pub fn deinit(self: *ManagedReadRow, a: std.mem.Allocator) void {
+        self.json.deinit(a);
+        if (self.private_value) |*value| value.deinit(a);
+        self.* = undefined;
+    }
+};
+
 /// Physical owner for the exact file selected by an authenticated ticket.
 /// The protecting engine copies policy, schema and secret bytes. The owner
 /// keeps both key-provider paths and its authorization counters alive.
@@ -387,6 +400,16 @@ pub const ManagedFileOwner = struct {
         authorize: []const u8,
         apply: local.storage_lite_protected_documents.CommittedPosition,
     };
+
+    pub fn readRow(self: *ManagedFileOwner, a: std.mem.Allocator, token: []const u8, key: []const u8, decrypt: bool) !?ManagedReadRow {
+        return switch (self.selected.owner) {
+            .document => |owner| .{ .json = (try owner.get(a, token, key, decrypt)) orelse return null },
+            .relational => |owner| blk: {
+                const row = (try owner.get(a, token, key, decrypt)) orelse return null;
+                break :blk .{ .json = .{ .bytes = row.public_json }, .private_value = row.private_value };
+            },
+        };
+    }
 
     pub fn authorizeRows(self: *ManagedFileOwner, token: []const u8, bytes: []const u8) !void {
         try self.dispatchRows(try row_log.decode(bytes), .{ .authorize = token });
@@ -473,6 +496,23 @@ pub const ManagedFileOwnerRef = struct {
             .ticket = .fromSlice(bytes),
         }, &handle));
         return .{ .native = handle orelse return error.BackendRuntimeUnavailable };
+    }
+
+    pub fn readRow(self: ManagedFileOwnerRef, a: std.mem.Allocator, token: []const u8, key: []const u8, decrypt: bool) !?ManagedReadRow {
+        if (!linked) return self.native.readRow(a, token, key, decrypt);
+        const abi = @import("kernel_owner_abi");
+        var row: abi.ManagedFileReadResult = .{};
+        defer abi.antfly_managed_file_read_result_destroy(&row);
+        try @import("kernel_error_identity").statusToError(abi.antfly_managed_file_read(self.native, &.{
+            .decrypt = @intFromBool(decrypt),
+            .token = .fromSlice(token),
+            .key = .fromSlice(key),
+        }, &row));
+        if (row.found == 0) return null;
+        var result: ManagedReadRow = .{ .json = .{ .bytes = try a.dupe(u8, row.json.slice()) } };
+        errdefer result.deinit(a);
+        if (row.has_private_value != 0) result.private_value = .{ .bytes = try a.dupe(u8, row.private_value.slice()) };
+        return result;
     }
 
     pub fn authorizeRows(self: ManagedFileOwnerRef, token: []const u8, bytes: []const u8) !void {

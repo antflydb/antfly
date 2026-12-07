@@ -3968,6 +3968,32 @@ pub fn managedFileApplyRows(owner: ?*anyopaque, request: *const kernel_owner_abi
     return .ok;
 }
 
+pub fn managedFileRead(owner: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileReadRequest, out_row: *kernel_owner_abi.ManagedFileReadResult) callconv(.c) kernel_owner_abi.Status {
+    out_row.* = .{};
+    if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    if (request.decrypt > 1 or request.token.ptr == null or request.token.len == 0 or request.key.ptr == null or request.key.len == 0 or request.key.len > 1024)
+        return .invalid_argument;
+    const handle: *ManagedFileHandle = @ptrCast(@alignCast(owner orelse return .invalid_argument));
+    const a = std.heap.c_allocator;
+    const row = (handle.owner.readRow(a, request.token.slice(), request.key.slice(), request.decrypt == 1) catch |err|
+        return storageOwnerStatusFromError(err)) orelse return .ok;
+    out_row.found = 1;
+    out_row.json = .{ .ptr = if (row.json.bytes.len != 0) row.json.bytes.ptr else null, .len = row.json.bytes.len };
+    if (row.private_value) |value| {
+        out_row.has_private_value = 1;
+        out_row.private_value = .{ .ptr = if (value.bytes.len != 0) value.bytes.ptr else null, .len = value.bytes.len };
+    }
+    return .ok;
+}
+
+pub fn managedFileReadResultDestroy(out_row: *kernel_owner_abi.ManagedFileReadResult) callconv(.c) void {
+    for ([_]*kernel_owner_abi.OwnedBytes{ &out_row.json, &out_row.private_value }) |buffer| {
+        std.crypto.secureZero(u8, @constCast(buffer.slice()));
+        storageOwnerBufferDestroy(buffer);
+    }
+    out_row.* = .{};
+}
+
 pub fn managedFileClose(owner: ?*anyopaque) callconv(.c) void {
     const handle: *ManagedFileHandle = @ptrCast(@alignCast(owner orelse return));
     const a = std.heap.c_allocator;

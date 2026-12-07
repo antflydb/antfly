@@ -704,8 +704,12 @@ writing rows and skips applied positions after reopen. Local managed Raft
 ingress checks the write-scoped grant and row schema on the enrolled
 writer before proposing. Each proposal can append only the exact bytes
 admitted for that call. Followers replay the committed command without
-a bearer grant. Public routing, live authority updates and atomic table
-publication are still open. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
+a bearer grant. An internal point read uses the local leader's quorum
+ReadIndex and waits for durable apply before reading the retained owner
+with the requested grants. It returns the redacted document or public
+columns by default. Access to the private value requires the decrypt
+grant. Public routing, live authority updates and atomic table publication
+are still open. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
 
 Named enrollment inside a single Lite file and migration of ordinary tables into
 managed tables remain open. To support managed tables through pgwire, the server

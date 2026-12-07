@@ -89408,7 +89408,14 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     var applications: [3]raft_http.HttpServer = undefined;
     var endpoints: [3]cohort_transport.Endpoint = undefined;
     var mounted_ranges: [3]DataRuntime.ManagedRaftRanges = undefined;
-    for (&mounted_ranges, voter_ids) |*ranges, voter| ranges.* = .init(a, io, voter);
+    {
+        var ready: usize = 0;
+        errdefer for (mounted_ranges[0..ready]) |*ranges| ranges.deinit();
+        for (&mounted_ranges, voter_ids) |*ranges, voter| {
+            ranges.* = try .init(a, io, voter);
+            ready += 1;
+        }
+    }
     defer {
         tap.release_slow.set(io);
         for (&listeners) |*entry| if (entry.*) |*listener| listener.deinit();
@@ -89484,17 +89491,17 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         if (i == 0) {
             var unauthorized = route_catalog;
             unauthorized.status.metadata_incarnation.?[0] ^= 1;
-            try std.testing.expectError(error.StoreRootEnrollmentChanged, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &unauthorized, &ranges.router, tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }, null));
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &unauthorized, &ranges.router, tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }, null, null));
             unauthorized = route_catalog;
             unauthorized.peer_view = true;
-            try std.testing.expectError(error.StoreRootEnrollmentChanged, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &unauthorized, &ranges.router, tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }, null));
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &unauthorized, &ranges.router, tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }, null, null));
             // A healthy endpoint name cannot substitute a different root.
             route_stores[peer_index].replica_root_incarnation ^= 1;
-            try std.testing.expectError(error.StoreRootEnrollmentChanged, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &route_catalog, &ranges.router, tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }, null));
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &route_catalog, &ranges.router, tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }, null, null));
             route_stores[peer_index].replica_root_incarnation ^= 1;
             const actual_address = route_stores[peer_index].raft_url;
             route_stores[peer_index].raft_url = "https://user:secret@wrong.invalid";
-            try std.testing.expectError(error.MissingPeerEndpoint, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &route_catalog, &ranges.router, tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }, null));
+            try std.testing.expectError(error.MissingPeerEndpoint, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &route_catalog, &ranges.router, tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }, null, null));
             route_stores[peer_index].raft_url = actual_address;
         }
         // A catalog view only lends its route addresses during startup.
@@ -89587,6 +89594,24 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         const abi_relational = try std.json.parseFromSliceLeaky(managed_file.Acknowledgment, scratch, output.slice(), .{});
         try std.testing.expect(std.meta.eql(relational_ack, abi_relational));
         server_owner.storageOwnerBufferDestroy(&output);
+        const def = tickets[0].file.authority.pending.definition;
+        const role_alias = local.system_catalog_privileges.role_alias_prefix;
+        const read = try protected.principal_authority.sign(scratch, secret, def.issuer, .{
+            .principal = "abi-column-reader",
+            .roles = &.{ role_alias ++ "11111111111111111111111111111111", role_alias ++ "33333333333333333333333333333333" },
+            .sql_roles = &.{ def.policy.read_role, def.policy.decrypt_role },
+            .auth_revision = 1,
+        }, def.policy.principalScope(.read), @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s)));
+        var row: abi.ManagedFileReadResult = .{};
+        defer server_owner.managedFileReadResultDestroy(&row);
+        try std.testing.expectEqual(.ok, server_owner.managedFileRead(handle, &.{ .token = .fromSlice(read), .key = .fromSlice("ordered-column") }, &row));
+        try std.testing.expectEqual(@as(u8, 1), row.found);
+        try std.testing.expectEqual(@as(u8, 0), row.has_private_value);
+        try std.testing.expectEqualStrings("{\"visits\":3}", row.json.slice());
+        server_owner.managedFileReadResultDestroy(&row);
+        try std.testing.expectEqual(.ok, server_owner.managedFileRead(handle, &.{ .decrypt = 1, .token = .fromSlice(read), .key = .fromSlice("ordered-column") }, &row));
+        try std.testing.expectEqual(@as(u8, 1), row.has_private_value);
+        try std.testing.expectEqualStrings("relational-bytes\x00\xff", row.private_value.slice());
     }
     const first_host = hosts[0].?;
     const follower = second_replicas[1].identity;
@@ -89792,6 +89817,29 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         try std.testing.expect(std.mem.startsWith(u8, latest.data, "\x00managed-row-digest:"));
         try std.testing.expect(std.mem.indexOf(u8, latest.data, private_value) == null);
     }
+    // ReadIndex must complete on the live leader and cross its shared
+    // apply cursor. Reading directly on an enrolled follower is fenced.
+    try std.testing.expectError(error.NotLeader, mounted_ranges[1].readRow(a, second_group, native_index.?, grant, "replicated-row", true, .{}));
+    var barrier = try mounted_ranges[0].beginRead(second_group, native_index.?);
+    defer mounted_ranges[0].cancelRead(barrier);
+    var replaced = barrier;
+    replaced.prefix.replica_epoch += 1;
+    try std.testing.expectError(error.NotLeader, mounted_ranges[0].pollRead(a, &replaced, grant, "replicated-row", true));
+    try std.testing.expect((try mounted_ranges[0].pollRead(a, &barrier, grant, "replicated-row", true)) == .pending);
+    for (0..240) |_| {
+        try tap.tick(&mounted_ranges);
+        switch (try mounted_ranges[0].pollRead(a, &barrier, grant, "replicated-row", true)) {
+            .pending => {},
+            .complete => |value| {
+                var row = value orelse return error.TestUnexpectedResult;
+                defer row.deinit(a);
+                try std.testing.expectEqualStrings(private_value, row.private_value.?.bytes);
+                break;
+            },
+        }
+    } else return error.TestUnexpectedResult;
+
+    try std.testing.expectError(error.ReadUnavailable, mounted_ranges[0].pollRead(a, &barrier, grant, "replicated-row", true));
     try std.testing.expect(mounted_ranges[2].retire(second_group));
     hosts[2] = reopened: {
         const retained_file = try provisioner.ManagedFileOwnerRef.open(a, io, native_nodes[2], tickets[2].file, secret, fields.path);

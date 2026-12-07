@@ -4841,6 +4841,7 @@ pub const ManagedCohortMount = struct {
     plan: wire.Plan,
     reporter: u64,
     physical_file: ?FileOwner = null,
+    readers: usize = 0,
 
     fn pending(_: *anyopaque, _: @import("../metadata/store_root_enrollment.zig").Identity, _: raft_engine.runtime.transport_iface.PeerBatch) anyerror!void {
         return error.ReadUnavailable;
@@ -4849,7 +4850,7 @@ pub const ManagedCohortMount = struct {
     /// The catalog must come from a linearizable metadata read. Its store
     /// directory supplies addresses for the ticket's original voters,
     /// including voters temporarily marked offline.
-    pub fn open(a: std.mem.Allocator, io: std.Io, cfg: DataServerConfig, ticket: wire.BootstrapTicket, request: wire.TicketRequest, catalog: *const antfly.metadata_api.AdminSnapshot, router: *cohort.Router, executor: antfly.raft.transport.http_common.RequestExecutor, max_bytes: usize, delivery: http_driver.HttpDriverConfig, file: ?FileOwner) !*ManagedCohortMount {
+    pub fn open(a: std.mem.Allocator, io: std.Io, cfg: DataServerConfig, ticket: wire.BootstrapTicket, request: wire.TicketRequest, catalog: *const antfly.metadata_api.AdminSnapshot, router: *cohort.Router, executor: antfly.raft.transport.http_common.RequestExecutor, max_bytes: usize, delivery: http_driver.HttpDriverConfig, file: ?FileOwner, observer: ?antfly.raft.state_machine.ReadStateObserver) !*ManagedCohortMount {
         if (router.local_node != request.identity.node_id) return error.Forbidden;
         const destinations = try resolveEndpoints(a, ticket, request, catalog);
         defer a.free(destinations);
@@ -4860,12 +4861,13 @@ pub const ManagedCohortMount = struct {
         mount.plan = ticket.file.entry.plan;
         mount.reporter = request.reporter;
         mount.physical_file = file;
+        mount.readers = 0;
         mount.link = try cohort.Link.init(a, io, cfg.replica_root_dir, ticket, request, destinations, executor, .{ .ptr = mount, .accept = pending }, max_bytes);
         errdefer mount.link.deinit();
         // Init can queue initial traffic. Run all network delivery off the
         // Raft owner from the first send, including during host installation.
         try mount.link.startAsyncDelivery(delivery);
-        mount.host = try cfg.openManagedCohortHost(a, io, ticket, request, mount.link.transport(), file);
+        mount.host = try cfg.openManagedCohortHost(a, io, ticket, request, mount.link.transport(), file, observer);
         errdefer mount.host.deinit();
         mount.link.receiver = mount.host.cohortReceiver();
         mount.registration = try router.register(&mount.link);
@@ -4941,6 +4943,7 @@ pub const ManagedCohortMount = struct {
     }
 
     pub fn deinit(self: *ManagedCohortMount) void {
+        std.debug.assert(self.readers == 0);
         self.link.beginDeliveryShutdown();
         const removed = self.router.unregister(self.registration);
         std.debug.assert(removed);
@@ -5013,16 +5016,33 @@ pub const ManagedRaftRanges = struct {
     const wire = @import("../metadata/managed_table_file.zig");
     const HttpExecutor = @import("../raft/transport/std_http_executor.zig").StdHttpExecutor;
     const Executor = antfly.raft.transport.http_common.RequestExecutor;
+    const ReadTracker = @import("../raft/read_gate.zig").AppliedReadTracker;
+    const ReadRow = @import("managed_replica.zig").ManagedReadRow;
+
+    pub const ReadRequest = struct {
+        token: ReadTracker.Token,
+        prefix: antfly.raft.ReadSafetyBarrier.CompletedPrefix,
+        quorum: ?u64 = null,
+        completed: bool = false,
+    };
+
+    pub const ReadResult = union(enum) { pending, complete: ?ReadRow };
 
     alloc: std.mem.Allocator,
     io: std.Io,
     router: cohort.Router,
     mutex: std.Io.Mutex = .init,
     mounts: std.AutoArrayHashMapUnmanaged(u64, *ManagedCohortMount) = .empty,
+    reads: ReadTracker,
+    readers_drained: std.Io.Condition = .init,
     executor: HttpExecutor,
 
-    pub fn init(a: std.mem.Allocator, io: std.Io, node_id: u64) ManagedRaftRanges {
+    pub fn init(a: std.mem.Allocator, io: std.Io, node_id: u64) !ManagedRaftRanges {
+        var incarnation: u128 = 0;
+        try io.randomSecure(std.mem.asBytes(&incarnation));
+        if (incarnation == 0) return error.InvalidControlReceiptPosition;
         return .{
+            .reads = .init(a, incarnation),
             .alloc = a,
             .io = io,
             .router = .init(a, io, node_id),
@@ -5043,7 +5063,7 @@ pub const ManagedRaftRanges = struct {
             defer self.mutex.unlock(self.io);
             try self.mounts.ensureUnusedCapacity(self.alloc, 1);
         }
-        const mount = try ManagedCohortMount.open(self.alloc, self.io, cfg, ticket, request, catalog, &self.router, executor, max_bytes, .{ .async_send_worker_count = 2 }, file);
+        const mount = try ManagedCohortMount.open(self.alloc, self.io, cfg, ticket, request, catalog, &self.router, executor, max_bytes, .{ .async_send_worker_count = 2 }, file, self.reads.observer());
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         self.mounts.putAssumeCapacityNoClobber(group, mount);
@@ -5109,12 +5129,83 @@ pub const ManagedRaftRanges = struct {
         try mount.host.raft.host.proposeWithReceipt(group, bytes, accepted_index);
     }
 
+    pub fn beginRead(self: *ManagedRaftRanges, group: u64, minimum_index: u64) !ReadRequest {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        const mount = self.mounts.get(group) orelse return error.UnknownGroup;
+        if (mount.physical_file == null) return error.ManagedPrimaryKeyPolicyUnavailable;
+        if (!mount.host.raft.host.isLocalLeader(group)) return error.NotLeader;
+        const status = mount.host.raft.host.raftStatus(group) orelse return error.UnknownGroup;
+        var buffer: [96]u8 = undefined;
+        const registered = try self.reads.register(group, &buffer);
+        errdefer self.reads.cancel(registered.token);
+        try mount.host.raft.host.readIndex(group, registered.request_ctx);
+        return .{
+            .token = registered.token,
+            .prefix = .{
+                .incarnation = self.reads.incarnation,
+                .replica_epoch = mount.registration.serial,
+                .term = status.hard.current_term,
+                .minimum_index = @max(1, minimum_index),
+            },
+        };
+    }
+
+    pub fn cancelRead(self: *ManagedRaftRanges, request: ReadRequest) void {
+        self.reads.cancel(request.token);
+    }
+
+    pub fn pollRead(self: *ManagedRaftRanges, a: std.mem.Allocator, request: *ReadRequest, grant: []const u8, key: []const u8, decrypt: bool) !ReadResult {
+        if (request.completed) return error.ReadUnavailable;
+        const group = request.token.group_id;
+        const retained = acquire: {
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            const mount = self.mounts.get(group) orelse return error.NotLeader;
+            const status = mount.host.raft.host.raftStatus(group) orelse return error.UnknownGroup;
+            if (request.quorum == null) request.quorum = self.reads.takeObservedIndex(request.token);
+            const completed = mount.host.replica.wal.completedAppliedIndex();
+            const proof = try request.prefix.qualify(self.reads.incarnation, mount.registration.serial, status.hard.current_term, mount.host.raft.host.isLocalLeader(group), request.quorum, completed);
+            if (proof == null) return .pending;
+            const file = mount.physical_file orelse return error.ManagedPrimaryKeyPolicyUnavailable;
+            mount.readers += 1;
+            request.completed = true;
+            break :acquire .{ .mount = mount, .file = file };
+        };
+        defer {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            retained.mount.readers -= 1;
+            if (retained.mount.readers == 0) self.readers_drained.broadcast(self.io);
+        }
+        return .{ .complete = try retained.file.readRow(a, grant, key, decrypt) };
+    }
+
+    pub fn readRow(self: *ManagedRaftRanges, a: std.mem.Allocator, group: u64, minimum_index: u64, grant: []const u8, key: []const u8, decrypt: bool, controls: antfly.raft.ReadSafetyBarrier.Controls) !?ReadRow {
+        const timeout = controls.timeout_ms orelse 1000;
+        const deadline = std.Io.Clock.awake.now(self.io).nanoseconds + @as(i96, timeout) * std.time.ns_per_ms;
+        var request = try self.beginRead(group, minimum_index);
+        defer self.cancelRead(request);
+        while (std.Io.Clock.awake.now(self.io).nanoseconds < deadline) {
+            if (controls.cancellation.isCancelled()) return error.Cancelled;
+            switch (try self.pollRead(a, &request, grant, key, decrypt)) {
+                .pending => try self.io.sleep(.fromMilliseconds(2), .awake),
+                .complete => |row| return row,
+            }
+        }
+        return error.ReadUnavailable;
+    }
+
     /// Called by the serialized control lane when a range must reopen.
     pub fn retire(self: *ManagedRaftRanges, group: u64) bool {
         self.mutex.lockUncancelable(self.io);
-        const removed = self.mounts.fetchSwapRemove(group);
-        self.mutex.unlock(self.io);
-        const mount = (removed orelse return false).value;
+        const mount = removed: {
+            defer self.mutex.unlock(self.io);
+            const mounted = (self.mounts.fetchSwapRemove(group) orelse return false).value;
+            self.reads.retireGroup(group);
+            while (mounted.readers != 0) self.readers_drained.waitUncancelable(self.io, &self.mutex);
+            break :removed mounted;
+        };
         mount.deinit();
         return true;
     }
@@ -5140,6 +5231,7 @@ pub const ManagedRaftRanges = struct {
     pub fn deinit(self: *ManagedRaftRanges) void {
         for (self.mounts.values()) |mount| mount.deinit();
         self.mounts.deinit(self.alloc);
+        self.reads.deinit();
         self.router.deinit();
         self.executor.deinit();
     }
@@ -5153,18 +5245,18 @@ pub const DataServerConfig = struct {
         const placement = try @import("managed_replica.zig").StoragePlacement.fromCatalog(authority, catalog, group, node.node_id, node.store_id);
         try placement.requireStorageOnly();
         const replica = try @import("managed_replica.zig").Replica.openPlacement(a, io, node, placement);
-        return self.mountControlledRaftHost(a, io, replica, null);
+        return self.mountControlledRaftHost(a, io, replica, null, null);
     }
 
     /// The caller owns authentication of its private peer transport and
     /// supplies the store identity to stepFromCohort for each inbound batch.
-    pub fn openManagedCohortHost(self: DataServerConfig, a: std.mem.Allocator, io: std.Io, ticket: @import("../metadata/managed_table_file.zig").BootstrapTicket, request: @import("../metadata/managed_table_file.zig").TicketRequest, transport: raft_engine.runtime.transport_iface.Transport, file: ?ManagedCohortMount.FileOwner) !*ControlledRaftHost {
+    pub fn openManagedCohortHost(self: DataServerConfig, a: std.mem.Allocator, io: std.Io, ticket: @import("../metadata/managed_table_file.zig").BootstrapTicket, request: @import("../metadata/managed_table_file.zig").TicketRequest, transport: raft_engine.runtime.transport_iface.Transport, file: ?ManagedCohortMount.FileOwner, observer: ?antfly.raft.state_machine.ReadStateObserver) !*ControlledRaftHost {
         var replica = try @import("managed_replica.zig").Replica.openBootstrapTicket(a, io, try self.controlledReplicaNode(), ticket, request);
         replica.row_owner = file;
-        return self.mountControlledRaftHost(a, io, replica, transport);
+        return self.mountControlledRaftHost(a, io, replica, transport, observer);
     }
 
-    fn mountControlledRaftHost(self: DataServerConfig, a: std.mem.Allocator, io: std.Io, opened: @import("managed_replica.zig").Replica, transport: ?raft_engine.runtime.transport_iface.Transport) !*ControlledRaftHost {
+    fn mountControlledRaftHost(self: DataServerConfig, a: std.mem.Allocator, io: std.Io, opened: @import("managed_replica.zig").Replica, transport: ?raft_engine.runtime.transport_iface.Transport, observer: ?antfly.raft.state_machine.ReadStateObserver) !*ControlledRaftHost {
         const result = a.create(ControlledRaftHost) catch |err| {
             var replica = opened;
             replica.deinit();
@@ -5188,7 +5280,7 @@ pub const DataServerConfig = struct {
                 return err;
             };
         }
-        result.raft = try antfly.raft.ManagedHost.initControlledWithTransport(a, io, dataRaftRuntimeConfig(), self.replica_root_dir, result.factory.iface(), &result.replica, transport);
+        result.raft = try antfly.raft.ManagedHost.initControlledWithTransport(a, io, dataRaftRuntimeConfig(), self.replica_root_dir, result.factory.iface(), &result.replica, transport, observer);
         errdefer result.raft.deinit();
         _ = try result.raft.host.ensureReplica(result.replica.placement.record);
         return result;
@@ -12493,7 +12585,8 @@ pub const DataServer = struct {
                 const runtime = self.backend_runtime orelse return error.BackendRuntimeUnavailable;
                 const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
                 const ranges = try self.alloc.create(ManagedRaftRanges);
-                ranges.* = .init(self.alloc, io, registration.node_id);
+                errdefer self.alloc.destroy(ranges);
+                ranges.* = try .init(self.alloc, io, registration.node_id);
                 self.managed_raft_ranges = ranges;
                 raft.host.http_host.server.cfg.managed_cohort_router = &ranges.router;
             }
