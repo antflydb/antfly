@@ -3633,9 +3633,14 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
         gemma4_runtime.isQualifiedA4bArchitecture(config) and
         !getenvBool("TERMITE_METAL_DISABLE_A4B_LAYER_FRAME") and
         !getenvBool("TERMITE_METAL_DISABLE_A4B_FORWARD_FRAME");
-    var a4b_frame: Submission = if (frame_needed) try Submission.begin(cb) else .{ .backend = cb };
+    const a4b_metal_prefill = cb.kind() == .metal and batch == 1 and trace_sink == null and
+        decode_context != null and decode_context.?.attention_mode == .paged_prefill and query_seq_len > 1 and
+        gemma4_runtime.isQualifiedA4bArchitecture(config) and a4b_feature_flags.highMemoryFastPathEnabled() and
+        !getenvBool("TERMITE_METAL_DISABLE_A4B_PREFILL_LAYER_FRAME");
+    const pair_prefill_layers = a4b_metal_prefill and getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS");
+    var a4b_frame: Submission = if (frame_needed or pair_prefill_layers) try Submission.begin(cb) else .{ .backend = cb };
     defer a4b_frame.deinit();
-    if (a4b_frame.owns) try cb.decoderRuntimeSetActiveFrameRegime(.decode);
+    if (a4b_frame.owns) try cb.decoderRuntimeSetActiveFrameRegime(if (pair_prefill_layers) .prefill else .decode);
 
     // Keep a frame active across eager Qwen3-VL decode layers. This coalesces
     // adjacent work around required runtime drains while preserving mRoPE,
@@ -3698,7 +3703,7 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
     }
 
     var a4b_moe_checkpoint_started = false;
-    if (a4b_frame.owns and pre_norm_out == null and trace_sink == null and
+    if (frame_needed and a4b_frame.owns and pre_norm_out == null and trace_sink == null and
         layer0DecoderOverridesEmpty(effective_overrides))
     {
         const top_k: usize = @intCast(config.num_experts_per_tok);
@@ -3720,7 +3725,8 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
     // layer. Let the naturally device-resident result flow directly instead.
     // A shared-KV suffix can change the row count. An unnormalized return
     // must also outlive reuse of both runtime-owned banks.
-    var reserved_hidden: ?ReservedHiddenCarrier = if (a4b_frame.owns or !final_norm or shared_boundary != null)
+    const direct_prefill_hidden = a4b_metal_prefill and getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_DIRECT_HIDDEN");
+    var reserved_hidden: ?ReservedHiddenCarrier = if (a4b_frame.owns or direct_prefill_hidden or !final_norm or shared_boundary != null)
         null
     else
         try ReservedHiddenCarrier.init(cb, hidden, total, hidden_size);
@@ -3845,6 +3851,13 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
             }
             hidden = cloned_hidden;
             owns_hidden = true;
+        }
+        if (pair_prefill_layers and a4b_frame.owns and (layer + 1) % 2 == 0 and layer + 1 < config.num_hidden_layers) {
+            try a4b_frame.finish();
+            for (deferred_a4b_hidden_frees.items) |tensor| cb.free(tensor);
+            deferred_a4b_hidden_frees.clearRetainingCapacity();
+            try cb.checkExecutionControl();
+            a4b_frame = try Submission.beginDecoder(cb, .prefill, false, false);
         }
         if (lightOnStreamBoundary(layer + 1, config.num_hidden_layers, stream_first_layers, stream_chunks)) {
             try cb.checkExecutionControl();
