@@ -89114,6 +89114,9 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     var second_request = request;
     second_request.logical_name = "archive";
     second_request.policy_id = @splat(6);
+    second_request.schema_json =
+        \\{"version":1,"storage_mode":"protected_relational","managed_encryption":{"field":"notes","read_role":"11111111111111111111111111111111","write_role":"22222222222222222222222222222222","decrypt_role":"33333333333333333333333333333333"},"default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"visits":{"type":"integer"},"notes":{"type":"blob"}},"required":["visits","notes"],"additionalProperties":false}}}}
+    ;
     const second_bytes = try store.prepareManagedTableReservation(scratch, group, second_request);
     try store.applyStandaloneCommand(group, .{ .reserve_managed_table = second_bytes });
     const second_pending = try managed_birth.decode(scratch, second_bytes);
@@ -89481,6 +89484,29 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         try std.testing.expectError(error.StoreRootEnrollmentChanged, ranges.ensureMounted(cfg.*, changed_ticket, boot_request.*, &route_catalog, tap.executor(), 1024 * 1024));
         try std.testing.expectEqualSlices(u64, &voter_ids, owner.*.?.replica.wal.store.conf_state.voters);
     }
+    // Retain a real relational Lite writer after the input ticket and
+    // field-keyring path supplied at open have been released.
+    {
+        const mounted = open: {
+            const path_copy = try a.dupe(u8, fields.path);
+            defer a.free(path_copy);
+            const encoded = try std.json.Stringify.valueAlloc(a, tickets[0].file, .{});
+            defer a.free(encoded);
+            const parsed = try std.json.parseFromSlice(managed_file.Ticket, a, encoded, .{});
+            defer parsed.deinit();
+            const owner = try provisioner.ManagedFileOwner.open(a, io, node, parsed.value, secret, path_copy, .{});
+            @memset(path_copy, 0);
+            break :open owner;
+        };
+        defer mounted.deinit();
+        const relational_ack = try mounted.acknowledgment(node, tickets[0].file, secret, resumed_config.root_selection_generation);
+        try std.testing.expectEqual(second.expected.file_id, relational_ack.file.file_id);
+        var incorrect = tickets[0].file;
+        incorrect.reporter += 1;
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, mounted.acknowledgment(node, incorrect, secret, resumed_config.root_selection_generation));
+    }
+    const relational_ack = (try provisioner.prepareManagedFileWithKeyring(a, io, node, tickets[0].file, secret, fields.path, resumed_config.root_selection_generation)).?;
+    try std.testing.expectEqual(second.expected.file_id, relational_ack.file.file_id);
     const first_host = hosts[0].?;
     const follower = second_replicas[1].identity;
     const heartbeat: raft_engine.core.Message = .{ .msg_type = .heartbeat, .from = follower.node_id, .to = voter_ids[0] };

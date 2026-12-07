@@ -687,8 +687,12 @@ file contains the exact operator-secret bytes used for enrollment. Antfly
 reads 32 to 4096 bytes without trimming and clears its copy at shutdown.
 The field keyring and operator secret stay on the data node. The
 reservation worker mounts the hosts and the Raft progress loop advances
-them while the catalog table stays hidden. Serving-owner generation
-reports, grant-aware routing and atomic publication are still open. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
+them while the catalog table stays hidden. The physical kernel can keep
+either a document or relational Lite owner open with its enrolled file
+and field key providers. The relational owner uses the schema epoch
+from the verified metadata ticket during preparation. Wiring the
+retained owner into grant-aware serving, reporting its generation and
+publishing the table are still open. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
 
 Named enrollment inside a single Lite file and migration of ordinary tables into
 managed tables remain open. To support managed tables through pgwire, the server

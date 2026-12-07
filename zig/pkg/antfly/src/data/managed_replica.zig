@@ -87,15 +87,26 @@ pub const Node = struct {
     pub fn provisionManagedFile(self: Node, a: std.mem.Allocator, io: std.Io, ticket: managed_file.Ticket, config: ManagedFileConfig) !managed_file.Acknowledgment {
         if (ticket.reporter != config.reporter) return error.StoreRootEnrollmentChanged;
         try ticket.validate(a);
-        return (try self.prepareManagedFile(a, io, ticket, config.keys(), config.root_selection_generation, true)).?;
+        _ = try local.storage_db_root_signing_identity.attestedRootGeneration(config.root_selection_generation);
+        const opened = try self.openManagedFile(a, io, ticket, config.keys(), true, true);
+        defer opened.deinit();
+        return self.signManagedFile(a, io, ticket, config.operator_secret, opened.owner, config.root_selection_generation);
     }
 
-    fn prepareManagedFile(self: Node, a: std.mem.Allocator, io: std.Io, ticket: managed_file.Ticket, config: ManagedFileKeys, selection_generation: ?u64, create_if_missing: bool) !?managed_file.Acknowledgment {
-        const plan = ticket.entry.plan;
-        const identity = plan.identity;
-        const root = try local.storage_db_root_signing_identity.load(a, io, self.replica_root_dir);
+    fn matchingRoot(self: Node, a: std.mem.Allocator, io: std.Io, ticket: managed_file.Ticket) !local.storage_db_root_signing_identity.State {
+        const identity = ticket.entry.plan.identity;
+        var root = try local.storage_db_root_signing_identity.load(a, io, self.replica_root_dir);
+        errdefer std.crypto.secureZero(u8, &root.seed);
         if (identity.node_id != self.node_id or identity.store_id != self.store_id or identity.root_incarnation != root.root_incarnation or
             !std.mem.eql(u8, &identity.public_key, &root.public_key) or ticket.reporter == 0) return error.StoreRootEnrollmentChanged;
+        return root;
+    }
+
+    fn openManagedFile(self: Node, a: std.mem.Allocator, io: std.Io, ticket: managed_file.Ticket, config: ManagedFileKeys, create_if_missing: bool, read_only_existing: bool) !*OpenedManagedFile {
+        const plan = ticket.entry.plan;
+        const identity = plan.identity;
+        var root = try self.matchingRoot(a, io, ticket);
+        std.crypto.secureZero(u8, &root.seed);
         const definition = ticket.authority.pending.definition;
         const replica: policy.ManagedTableReplica = .{ .group = plan.group, .store_enrollment = try identity.digest() };
         const binding = try replica.bindFile(plan.group.namespace.table_id, plan.policy_id, plan.policy_digest);
@@ -103,19 +114,16 @@ pub const Node = struct {
         const expectation = try policy.ManagedFileExpectation.init(config.operator_secret, binding, file_id);
         if (!std.crypto.timing_safe.eql([32]u8, expectation.installed_digest, plan.expected.installed_digest)) return error.Forbidden;
 
-        const root_generation = if (selection_generation) |generation|
-            try local.storage_db_root_signing_identity.attestedRootGeneration(generation)
-        else
-            null;
-        const keyring_path = try self.registry.keyringPath(a, io, .{ .bytes = plan.primary_policy });
-        defer a.free(keyring_path);
-        var disk: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = keyring_path };
+        const opened = try a.create(OpenedManagedFile);
+        errdefer a.destroy(opened);
+        opened.keyring = .{ .alloc = a, .io = io, .path = try self.registry.keyringPath(a, io, .{ .bytes = plan.primary_policy }) };
+        errdefer a.free(opened.keyring.path);
         const parent = try std.fs.path.join(a, &.{ self.replica_root_dir, "managed-tables" });
         defer a.free(parent);
         const directory = try std.fmt.allocPrint(a, "{s}/group-{d}", .{ parent, plan.group.group_id });
         defer a.free(directory);
-        const path = try std.fs.path.join(a, &.{ directory, "primary.aflite" });
-        defer a.free(path);
+        opened.path = try std.fs.path.join(a, &.{ directory, "primary.aflite" });
+        errdefer a.free(opened.path);
 
         const protected = local.storage_lite_protected_documents;
         var open: protected.Config = .{
@@ -124,7 +132,7 @@ pub const Node = struct {
             .signing_secret = config.operator_secret,
             .auth_revision = config.auth_revision,
             .sql_catalog_epoch = config.sql_catalog_epoch,
-            .file_keys = disk.provider(),
+            .file_keys = opened.keyring.provider(),
             .field_keys = config.field_keys,
             .replica = replica,
             .enrollment = .{ .reserved = .{
@@ -146,22 +154,22 @@ pub const Node = struct {
             try fs_paths.syncDirPortable(io, parent);
             try fs_paths.syncDirPortable(io, self.replica_root_dir);
         }
-        const owner: managed_file.Owner = if (definition.relational_schema) |schema| .{ .relational = if (open.enrolled_file_id != null)
-            try protected.ColumnTable.open(a, io, path, open, schema, true)
+        opened.owner = if (definition.relational_schema) |schema| .{ .relational = if (open.enrolled_file_id != null)
+            try protected.ColumnTable.open(a, io, opened.path, open, schema, read_only_existing)
         else
-            try protected.ColumnTable.provision(a, io, path, open, schema) } else .{ .document = if (open.enrolled_file_id != null)
-            try protected.Table.open(a, io, path, open, true)
+            try protected.ColumnTable.provision(a, io, opened.path, open, schema) } else .{ .document = if (open.enrolled_file_id != null)
+            try protected.Table.open(a, io, opened.path, open, read_only_existing)
         else
-            try protected.Table.provision(a, io, path, open) };
-        defer switch (owner) {
-            inline else => |table| table.close(),
-        };
-        const generation = root_generation orelse {
-            _ = switch (owner) {
-                inline else => |table| try table.confirmEnrollment(config.operator_secret),
-            };
-            return null;
-        };
+            try protected.Table.provision(a, io, opened.path, open) };
+        return opened;
+    }
+
+    fn signManagedFile(self: Node, a: std.mem.Allocator, io: std.Io, ticket: managed_file.Ticket, secret: []const u8, owner: managed_file.Owner, selection_generation: u64) !managed_file.Acknowledgment {
+        const plan = ticket.entry.plan;
+        const identity = plan.identity;
+        const generation = try local.storage_db_root_signing_identity.attestedRootGeneration(selection_generation);
+        var root = try self.matchingRoot(a, io, ticket);
+        defer std.crypto.secureZero(u8, &root.seed);
         const registration = try std.json.Stringify.valueAlloc(a, identity, .{});
         defer a.free(registration);
         const current: managed_file.Placement = .{
@@ -171,7 +179,30 @@ pub const Node = struct {
             .reporter_incarnation = ticket.reporter,
             .root_generation = generation,
         };
-        return try managed_file.Acknowledgment.fromOwner(a, owner, config.operator_secret, current, registration, plan.policy_id, plan.policy_digest, plan.expected, root);
+        return try managed_file.Acknowledgment.fromOwner(a, owner, secret, current, registration, plan.policy_id, plan.policy_digest, plan.expected, root);
+    }
+};
+
+const OpenedManagedFile = struct {
+    keyring: local.common_secret_keyring.Keyring,
+    path: []const u8,
+    owner: managed_file.Owner,
+
+    fn confirm(self: *const OpenedManagedFile, secret: []const u8, expected_file: [16]u8) !void {
+        const file_id = switch (self.owner) {
+            inline else => |table| try table.confirmEnrollment(secret),
+        };
+        if (!std.crypto.timing_safe.eql([16]u8, file_id, expected_file)) return error.StoreRootEnrollmentChanged;
+    }
+
+    fn deinit(self: *OpenedManagedFile) void {
+        const a = self.keyring.alloc;
+        switch (self.owner) {
+            inline else => |table| table.close(),
+        }
+        a.free(self.path);
+        a.free(self.keyring.path);
+        a.destroy(self);
     }
 };
 
@@ -301,19 +332,69 @@ fn prepareReservedFile(a: std.mem.Allocator, io: std.Io, node: Node, ticket: man
     return parsed.value;
 }
 
-/// Used by the physical kernel and the combined build. This transient
-/// mount has no user-facing data or grant methods.
+/// Physical owner for the exact file selected by an authenticated ticket.
+/// The protecting engine copies policy, schema and secret bytes. The owner
+/// keeps both key-provider paths and its authorization counters alive.
+pub const ManagedFileOwner = struct {
+    fields: local.common_secret_keyring.Keyring,
+    auth_revision: std.atomic.Value(u64),
+    sql_catalog_epoch: std.atomic.Value(u64),
+    selected: *OpenedManagedFile,
+    plan: managed_file.Plan,
+    reporter: u64,
+
+    pub const Options = struct {
+        create_if_missing: bool = true,
+        read_only_existing: bool = false,
+    };
+
+    pub fn open(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.Ticket, operator_secret: []const u8, field_keyring_path: []const u8, options: Options) !*ManagedFileOwner {
+        try ticket.validate(a);
+        if (!std.fs.path.isAbsolute(field_keyring_path) or field_keyring_path.len >= std.fs.max_path_bytes or
+            std.mem.indexOfScalar(u8, field_keyring_path, 0) != null) return error.InvalidConfig;
+        const mounted = try a.create(ManagedFileOwner);
+        errdefer a.destroy(mounted);
+        mounted.fields = .{ .alloc = a, .io = io, .path = try a.dupe(u8, field_keyring_path) };
+        errdefer a.free(mounted.fields.path);
+        mounted.auth_revision = .init(1);
+        mounted.sql_catalog_epoch = .init(ticket.authority.pending.definition.policy.catalog_epoch);
+        mounted.plan = ticket.entry.plan;
+        mounted.reporter = ticket.reporter;
+        mounted.selected = try node.openManagedFile(a, io, ticket, .{
+            .operator_secret = operator_secret,
+            .auth_revision = &mounted.auth_revision,
+            .sql_catalog_epoch = &mounted.sql_catalog_epoch,
+            .field_keys = mounted.fields.provider(),
+        }, options.create_if_missing, options.read_only_existing);
+        errdefer mounted.selected.deinit();
+        try mounted.selected.confirm(operator_secret, mounted.plan.expected.file_id);
+        return mounted;
+    }
+
+    pub fn acknowledgment(self: *ManagedFileOwner, node: Node, ticket: managed_file.Ticket, operator_secret: []const u8, generation: u64) !managed_file.Acknowledgment {
+        if (!std.meta.eql(ticket.entry.plan, self.plan) or ticket.reporter != self.reporter) return error.StoreRootEnrollmentChanged;
+        return node.signManagedFile(self.fields.alloc, self.fields.io, ticket, operator_secret, self.selected.owner, generation);
+    }
+
+    pub fn deinit(self: *ManagedFileOwner) void {
+        const a = self.fields.alloc;
+        self.selected.deinit();
+        a.free(self.fields.path);
+        a.destroy(self);
+    }
+};
+
+/// Compatibility entry point for preparation without keeping the owner
+/// mounted. A missing path cannot be recreated while acknowledging it.
 pub fn prepareManagedFileWithKeyring(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.Ticket, operator_secret: []const u8, field_keyring_path: []const u8, generation: ?u64) !?managed_file.Acknowledgment {
-    try ticket.validate(a);
-    if (!std.fs.path.isAbsolute(field_keyring_path) or field_keyring_path.len >= std.fs.max_path_bytes or
-        std.mem.indexOfScalar(u8, field_keyring_path, 0) != null) return error.InvalidConfig;
-    var fields: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = field_keyring_path };
-    const revision: std.atomic.Value(u64) = .init(1);
-    return node.prepareManagedFile(a, io, ticket, .{
-        .operator_secret = operator_secret,
-        .auth_revision = &revision,
-        .field_keys = fields.provider(),
-    }, generation, generation == null);
+    if (generation) |value| _ = try local.storage_db_root_signing_identity.attestedRootGeneration(value);
+    const mounted = try ManagedFileOwner.open(a, io, node, ticket, operator_secret, field_keyring_path, .{
+        .create_if_missing = generation == null,
+        .read_only_existing = true,
+    });
+    defer mounted.deinit();
+    if (generation) |value| return try mounted.acknowledgment(node, ticket, operator_secret, value);
+    return null;
 }
 
 /// Storage-only proposals can update the legacy key/value projection. Native

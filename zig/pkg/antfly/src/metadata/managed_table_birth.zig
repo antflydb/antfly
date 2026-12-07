@@ -137,7 +137,9 @@ pub const Pending = struct {
         const derived = std.hash.Wyhash.hash(0x54424c45, physical);
         if (!std.mem.eql(u8, physical, binding.physical_name) or policy.table_id != (if (derived == 0) @as(u64, 1) else derived))
             return error.InvalidProtectedFieldPolicy;
-        _ = try self.definition.validate(a);
+        var schema_validation = std.heap.ArenaAllocator.init(a);
+        defer schema_validation.deinit();
+        _ = try self.definition.validate(schema_validation.allocator());
         if (self.reserve_ranges and self.placement == null) return error.InvalidProtectedFieldPolicy;
         if (self.placement) |placement| try placement.validate();
     }
