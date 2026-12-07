@@ -1022,7 +1022,10 @@ payload in memory. Derived stores it rebuilds have separate storage policies.
 The native data Raft apply store can also mount under trusted local keys.
 It derives separate owners for the store sentinel and each group. New
 controlled replicas keep their sentinel, projection, and snapshot spool in
-the local range directory. A storage node can host managed ranges with
+the local range directory. First boot seals the encrypted WAL and apply
+owners in a private sibling directory, then publishes both with one
+nonreplacing rename. A retry holds the same initialization lock while it
+clears any abandoned sibling. A storage node can host managed ranges with
 different keys alongside its ordinary apply store. An existing controlled
 replica can still open its original node-wide layout when all three
 envelopes are present. A logical snapshot install stages a fresh encrypted

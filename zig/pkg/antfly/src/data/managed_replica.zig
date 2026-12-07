@@ -367,25 +367,91 @@ pub const Replica = struct {
         const projection_exists = try hasEnvelope(a, io, apply_root, group_dir);
         const wal_exists = try hasEnvelope(a, io, layout.log_dir, "state-wal");
         if (sentinel != projection_exists or sentinel != wal_exists or
-            (!sentinel and (legacy or scoped or record.bootstrap_mode == .persisted or
-                try hasPath(io, layout.root_dir, "raft-log", .directory) or
-                try hasPath(io, layout.root_dir, "snapshots", .directory))))
+            (!sentinel and (legacy or scoped or record.bootstrap_mode != .empty or
+                try hasPath(io, std.fs.path.dirname(layout.root_dir).?, std.fs.path.basename(layout.root_dir), .directory))))
             return error.InvalidReplicaState;
 
-        const cfg: apply.RaftApplyStoreConfig = if (linked)
-            .{ .root_dir = apply_root, .create_if_missing = !sentinel, .context = node.storage_context }
+        var transfer = if (node.snapshot_registry.directory != null)
+            try node.snapshot_registry.resolve(a, io, policy_id, .{ .metadata_incarnation = placement.authority.metadata_incarnation, .metadata_group_id = placement.authority.metadata_group_id, .group_id = group, .namespace = placement.namespace })
         else
-            .{ .root_dir = apply_root, .create_if_missing = !sentinel, .io = io };
-        var projection = if (node.snapshot_registry.directory != null) blk: {
-            var transfer = try node.snapshot_registry.resolve(a, io, policy_id, .{ .metadata_incarnation = placement.authority.metadata_incarnation, .metadata_group_id = placement.authority.metadata_group_id, .group_id = group, .namespace = placement.namespace });
-            defer transfer.deinit(a);
-            break :blk try apply.RaftApplyStore.initManagedKeyringWithSnapshot(a, cfg, group, scope, keys.keyring_path, .{ .scope = transfer.scope, .keyring_path = transfer.keyring_path });
-        } else try apply.RaftApplyStore.initManagedKeyring(a, cfg, group, scope, keys.keyring_path);
+            null;
+        defer if (transfer) |*keyring| keyring.deinit(a);
+        const snapshot_keys: ?policy.SnapshotKeyring = if (transfer) |keyring|
+            .{ .scope = keyring.scope, .keyring_path = keyring.keyring_path }
+        else
+            null;
+
+        if (!sentinel) try publishFreshReplica(a, io, node, placement, layout, &keys, scope, snapshot_keys);
+        // Retry the directory barrier on reopen if the previous initializer
+        // published the name but could not confirm its durability.
+        if (!legacy) try fs_paths.syncDirPortable(io, std.fs.path.dirname(layout.root_dir).?);
+        return openOwners(a, io, node, placement, layout, apply_root, &keys, scope, snapshot_keys, false);
+    }
+
+    fn openOwners(a: std.mem.Allocator, io: std.Io, node: Node, placement: StoragePlacement, layout: storage.ReplicaPathLayout, apply_root: []const u8, keys: *const policy.Resolved, scope: [16]u8, snapshot_keys: ?policy.SnapshotKeyring, create: bool) !Replica {
+        const group = placement.record.group_id;
+        const cfg: apply.RaftApplyStoreConfig = if (linked)
+            .{ .root_dir = apply_root, .create_if_missing = create, .context = node.storage_context }
+        else
+            .{ .root_dir = apply_root, .create_if_missing = create, .io = io };
+        var projection = if (snapshot_keys) |transfer|
+            try apply.RaftApplyStore.initManagedKeyringWithSnapshot(a, cfg, group, scope, keys.keyring_path, transfer)
+        else
+            try apply.RaftApplyStore.initManagedKeyring(a, cfg, group, scope, keys.keyring_path);
         errdefer projection.deinit();
         const wal = try storage.WalReplicaState.init(a, layout, .{
-            .wal = .{ .backend = .lsm, .directory_keyring = .{ .owner = &keys.owner, .keyring_path = keys.keyring_path, .create_if_missing = !wal_exists } },
+            .wal = .{ .backend = .lsm, .directory_keyring = .{ .owner = &keys.owner, .keyring_path = keys.keyring_path, .create_if_missing = create } },
         });
         return .{ .placement = placement, .wal = wal, .projection = projection };
+    }
+
+    fn publishFreshReplica(a: std.mem.Allocator, io: std.Io, node: Node, placement: StoragePlacement, layout: storage.ReplicaPathLayout, keys: *const policy.Resolved, scope: [16]u8, snapshot_keys: ?policy.SnapshotKeyring) !void {
+        const parent = std.fs.path.dirname(layout.root_dir).?;
+        const final_name = std.fs.path.basename(layout.root_dir);
+        try fs_paths.createDirPathPortable(io, parent);
+        try fs_paths.syncDirPortable(io, node.replica_root_dir);
+
+        // Keep the lock inode across attempts so that two processes never
+        // initialize or discard the same unpublished sibling concurrently.
+        const lock_path = try std.fmt.allocPrint(a, "{s}/.{s}.managed-bootstrap.lock", .{ parent, final_name });
+        defer a.free(lock_path);
+        const lock = fs_paths.createFilePortable(io, lock_path, .{
+            .truncate = false,
+            .lock = .exclusive,
+            .lock_nonblocking = true,
+        }) catch |err| switch (err) {
+            error.WouldBlock, error.FileBusy => return error.StorageOwnerAdmissionPending,
+            else => return err,
+        };
+        defer lock.close(io);
+        if (try hasPath(io, parent, final_name, .directory)) return error.PathAlreadyExists;
+
+        const staging_name = try std.fmt.allocPrint(a, ".{s}.managed-staging", .{final_name});
+        defer a.free(staging_name);
+        const staging = try std.fs.path.join(a, &.{ parent, staging_name });
+        defer a.free(staging);
+        const cwd = std.Io.Dir.cwd();
+        if (try hasPath(io, parent, staging_name, .directory)) try cwd.deleteTree(io, staging);
+        try cwd.createDir(io, staging, .default_dir);
+        defer cwd.deleteTree(io, staging) catch {};
+
+        const stage_log = try std.fs.path.join(a, &.{ staging, "raft-log" });
+        defer a.free(stage_log);
+        const stage_snapshots = try std.fs.path.join(a, &.{ staging, "snapshots" });
+        defer a.free(stage_snapshots);
+        const stage_apply = try std.fs.path.join(a, &.{ staging, "managed-apply" });
+        defer a.free(stage_apply);
+        {
+            var prepared = try openOwners(a, io, node, placement, .{
+                .root_dir = staging,
+                .log_dir = stage_log,
+                .snapshot_dir = stage_snapshots,
+            }, stage_apply, keys, scope, snapshot_keys, true);
+            // No owner may retain a handle whose paths point into staging.
+            prepared.deinit();
+        }
+        try local.storage_db_generation_lifecycle.syncTreePortable(a, io, staging, .files_and_directories);
+        try cwd.renamePreserve(staging, cwd, layout.root_dir, io);
     }
 
     pub fn proposalAdmission(self: *Replica) raft.ProposalAdmission {
@@ -748,8 +814,31 @@ test "controlled data replica isolates two encrypted groups beside an ordinary p
 
         var first = try Replica.open(a, io, node, authority, &cut, 31);
         defer first.deinit();
+
+        // Interrupt a predecessor after it creates part of the unpublished
+        // directory. An active initializer's lock keeps that state private.
+        const staging = "group-32/.node-4.managed-staging";
+        try tmp.dir.createDirPath(io, staging ++ "/managed-apply/data-apply-store");
+        try tmp.dir.writeFile(io, .{ .sub_path = staging ++ "/managed-apply/data-apply-store/previous-attempt", .data = "abandoned" });
+        {
+            const lock = try tmp.dir.createFile(io, "group-32/.node-4.managed-bootstrap.lock", .{ .truncate = false, .lock = .exclusive });
+            defer lock.close(io);
+            try std.testing.expectError(error.StorageOwnerAdmissionPending, Replica.open(a, io, node, authority, &cut, 32));
+            _ = try tmp.dir.statFile(io, staging ++ "/managed-apply/data-apply-store/previous-attempt", .{});
+            try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "group-32/node-4", .{}));
+        }
+        // An existing final directory must remain intact even when it is
+        // an incomplete or incompatible owner.
+        try tmp.dir.createDir(io, "group-32/node-4", .default_dir);
+        try tmp.dir.writeFile(io, .{ .sub_path = "group-32/node-4/other-owner", .data = "preserve" });
+        try std.testing.expectError(error.InvalidReplicaState, Replica.open(a, io, node, authority, &cut, 32));
+        _ = try tmp.dir.statFile(io, "group-32/node-4/other-owner", .{});
+        try tmp.dir.rename("group-32/node-4", tmp.dir, "retained-other-owner", io);
+
         var second = try Replica.open(a, io, node, authority, &cut, 32);
         defer second.deinit();
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, staging, .{}));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "group-32/node-4/managed-apply/data-apply-store/previous-attempt", .{}));
         for ([_]*Replica{ &first, &second }) |replica| {
             const group = replica.placement.record.group_id;
             try replica.wal.groupStorage().persistReady(group, .{
