@@ -303,5 +303,46 @@
         "delegated_request_s": 11.411110665999999
       }
     ]
+  },
+  "suffix_device_activation_upload_short_text_screen": {
+    "scope": "One 16-output pair each for 29 and 870 input tokens on the same placement. Both pairs matched all prompt and output IDs. Upload slowed the shorter decode and changed the 870-token decode by under 1 percent. Automatic resident text upload is scoped to more than 2048 prompt tokens, the cutoff for the short host attention schedule.",
+    "runs": [
+      {
+        "prompt_tokens": 29,
+        "arm": "upload",
+        "prompt_ids_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+        "output_ids_sha256": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8",
+        "prefill_s": 0.9250085839999995,
+        "decode_s": 1.430970833,
+        "suffix_compute_readback_s": 0.625024
+      },
+      {
+        "prompt_tokens": 29,
+        "arm": "control",
+        "prompt_ids_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+        "output_ids_sha256": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8",
+        "prefill_s": 0.867358166999999,
+        "decode_s": 1.0007326250000013,
+        "suffix_compute_readback_s": 0.571616
+      },
+      {
+        "prompt_tokens": 870,
+        "arm": "control",
+        "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "output_ids_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f",
+        "prefill_s": 4.118617790999999,
+        "decode_s": 1.1707962090000006,
+        "suffix_compute_readback_s": 0.713768
+      },
+      {
+        "prompt_tokens": 870,
+        "arm": "upload",
+        "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "output_ids_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f",
+        "prefill_s": 4.096088167,
+        "decode_s": 1.161044500000001,
+        "suffix_compute_readback_s": 0.699702
+      }
+    ]
   }
 }

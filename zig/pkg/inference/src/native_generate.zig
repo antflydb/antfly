@@ -1012,9 +1012,12 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         if (opts.stage_device_kv != .automatic) {
             if (kv_storage.device_write_hook == null) return error.StageDeviceKvUnavailable;
             if (comptime build_options.enable_metal) {
-                if (opts.a4b_residency_mode == .streamed or opts.stage_device_kv == .text) {
-                    // Start forwarded text activations on Metal so projections
-                    // can append device KV and use paged attention directly.
+                // Beyond 2048 prompt rows, global attention's host fallback
+                // stages the long K/V span repeatedly during decode.
+                const long_text_stage = opts.stage_device_kv == .text and prompt_tokens > 2048;
+                if (opts.a4b_residency_mode == .streamed or long_text_stage) {
+                    // Device activations let projections append KV and use
+                    // paged attention without staging that span on the host.
                     const metal: *@import("ops/metal_compute.zig").MetalCompute = @ptrCast(@alignCast(cb.ptr));
                     metal.upload_f32_inputs = true;
                 }
