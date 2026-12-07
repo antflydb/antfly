@@ -297,6 +297,19 @@ were 0.822 s and 0.525 s respectively. Highest process RSS was 103.8 MiB for
 the sparse reader and 102.2 MiB for the cached reader. Each trial used a
 regular file as the staging path and returned the same complete inventory.
 
+To compare inspection of a retained portable archive on two CLI builds, run
+the command below on the host that holds the recovery keyring. The earlier
+CLI receives a private scratch directory on the selected volume. The current
+CLI receives a regular file as its staging path. The benchmark requires
+identical complete reports, discards one warmup per build, alternates the
+remaining trials and records elapsed time and peak process RSS.
+
+```sh
+python3 scripts/bench/portable_backup_inspect.py --baseline /opt/previous/antfly \
+  --binary zig/zig-out/bin/antfly --archive /mnt/encrypted/retained.afe \
+  --keyring /mnt/keys/recovery.json --work-dir /mnt/encrypted/bench
+```
+
 The server recovery regression also accepts `ANTFLY_RECOVERY_SERVER_BIN` for
 testing a new CLI against an earlier server. It supplies an unusable scratch
 path, checks a wrong key before publication, restores a row, removes the
