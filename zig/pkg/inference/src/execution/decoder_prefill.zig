@@ -817,6 +817,8 @@ pub const FixedWindow = struct {
     query_rows: usize,
     prefix_rows: usize,
     limit: usize,
+    /// Optional row cap for the first window and a partial final window.
+    edge_rows: ?usize = null,
 
     pub const Chunk = struct {
         start: usize,
@@ -838,7 +840,15 @@ pub const FixedWindow = struct {
     pub fn next(self: *FixedWindow) ?Chunk {
         if (self.processed == self.query_rows) return null;
         const start = self.processed;
-        const end = start + @min(self.limit, self.query_rows - start);
+        const remaining = self.query_rows - start;
+        const rows = if (self.edge_rows) |edge|
+            if (start < self.limit or remaining < self.limit)
+                @min(@max(edge, 1), self.limit - start % self.limit)
+            else
+                self.limit
+        else
+            self.limit;
+        const end = start + @min(rows, remaining);
         self.processed = end;
         return .{ .start = start, .end = end, .total_end = self.prefix_rows + end, .final = end == self.query_rows };
     }
@@ -852,6 +862,18 @@ test "fixed prefill windows preserve logical prefix and produce the exact final 
     try std.testing.expect(window.next() == null);
     try std.testing.expectError(error.InvalidPreparedPrompt, FixedWindow.init(1, 0, 0));
     try std.testing.expectError(error.Overflow, FixedWindow.init(1, std.math.maxInt(usize), 1));
+}
+
+test "prefill edge chunks keep the interior windows aligned" {
+    var window = try FixedWindow.init(3750, 0, 512);
+    window.edge_rows = 128;
+    const endpoints = [_]usize{ 128, 256, 384, 512, 1024, 1536, 2048, 2560, 3072, 3584, 3712, 3750 };
+    for (endpoints) |endpoint| {
+        const chunk = window.next().?;
+        try std.testing.expectEqual(endpoint, chunk.total_end);
+        try std.testing.expectEqual(endpoint == 3750, chunk.final);
+    }
+    try std.testing.expect(window.next() == null);
 }
 
 pub const EmbeddingRoute = enum { prepared_last_row, ordinary_last_row };

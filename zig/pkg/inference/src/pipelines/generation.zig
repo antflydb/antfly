@@ -4670,6 +4670,12 @@ pub const NativeGenerationPipeline = struct {
                 .{ seq_len, prefill_chunk_size, decode_state.allow_swa_ring },
             );
             var window = try decoder_prefill.FixedWindow.init(prompt_ids.len, prefilled_tokens, prefill_chunk_size);
+            if (prefill_chunk_size == 512 and prompt_ids.len > prefill_chunk_size and prefilled_tokens == 0 and
+                self.cb.kind() == .metal and gemma4_runtime.isQualifiedA4bArchitecture(self.gpt_config) and
+                platform.env.getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_SMALL_EDGE_CHUNKS"))
+            {
+                window.edge_rows = 128;
+            }
             while (window.next()) |attempt| {
                 const chunk = prompt_ids[attempt.start..attempt.end];
                 const total_chunk_end = attempt.total_end;
