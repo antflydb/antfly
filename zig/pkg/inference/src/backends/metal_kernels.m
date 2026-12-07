@@ -28212,13 +28212,20 @@ static int termite_metal_encode_quant_matmul_generic_pair_on_encoder(
         if (pipeline == runtime->q4_0_pair_pipeline && descriptor->rows >= 8) {
             const char *group_setting = getenv("ANTFLY_INFERENCE_METAL_Q4_PAIR_2D_GROUP");
             const char *rows_setting = getenv("ANTFLY_INFERENCE_METAL_Q4_PAIR_TWO_ROWS");
-            if (thread_width >= 64 && (group_setting ? termite_metal_env_flag_enabled(group_setting) : runtime->paired_q4_prefill_schedule)) {
+            const char *four_rows = getenv("ANTFLY_INFERENCE_METAL_Q4_PAIR_FOUR_ROWS");
+            BOOL resident_four_rows = NO;
+            if (!four_rows && !rows_setting && !group_setting && descriptor->rows == 870 &&
+                antfly_metal_resident_decode_request && !runtime->grouped_flash_prefill && thread_width >= 64) {
+                const char *routing = getenv("ANTFLY_INFERENCE_METAL_DEVICE_PREFILL_ROUTES");
+                resident_four_rows = !routing || termite_metal_env_flag_enabled(routing);
+            }
+            if (thread_width >= 64 && (group_setting ? termite_metal_env_flag_enabled(group_setting) :
+                (resident_four_rows || runtime->paired_q4_prefill_schedule))) {
                 group = MTLSizeMake(8, 8, 1);
             }
-            const char *four_rows = getenv("ANTFLY_INFERENCE_METAL_Q4_PAIR_FOUR_ROWS");
-            const BOOL four_row_default = !rows_setting && !group_setting &&
+            const BOOL four_row_default = resident_four_rows || (!rows_setting && !group_setting &&
                 runtime->paired_q4_prefill_schedule && runtime->separate_prefill_encoders &&
-                (descriptor->rows == 896 || descriptor->rows == 166);
+                (descriptor->rows == 896 || descriptor->rows == 166));
             if (four_rows ? termite_metal_env_flag_enabled(four_rows) : four_row_default) {
                 dispatch_rows = (dispatch_rows + 3) / 4;
             } else if (rows_setting ? termite_metal_env_flag_enabled(rows_setting) : runtime->paired_q4_prefill_schedule) {
