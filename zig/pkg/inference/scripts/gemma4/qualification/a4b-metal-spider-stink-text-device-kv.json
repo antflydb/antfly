@@ -250,5 +250,58 @@
       7.441846761999976,
       31.802234488000025
     ]
+  },
+  "suffix_device_activation_upload_raw_media_screen": {
+    "scope": "One paired 16-output pilot for the raw invoice PNG and the forward video MP4, with opposite launch orders. Each pair used share-media-prompt, explicit suffix device KV, and 256-row chunks. All frozen IDs match. The upload candidate slowed decode on each fixture. Further media rollout requires an improvement on these capped runs.",
+    "runs": [
+      {
+        "modality": "image",
+        "arm": "control",
+        "prompt_tokens": 294,
+        "prompt_ids_sha256_le_i32": "29bd4beab5b8f50989e94a435a871123dc9ec0ea159888da9ca2df16f75f8315",
+        "output_ids_sha256_le_i32": "a8f2ca3f5d8d106c0c92ab961baad496af82b73677df4646ced7fd0f51a573a8",
+        "frozen_matching_positions": 16,
+        "prefill_s": 1.8488102089999998,
+        "decode_s": 0.9630922910000024,
+        "suffix_compute_readback_s": 0.536313,
+        "delegated_request_s": 19.178206624999998
+      },
+      {
+        "modality": "image",
+        "arm": "upload",
+        "prompt_tokens": 294,
+        "prompt_ids_sha256_le_i32": "29bd4beab5b8f50989e94a435a871123dc9ec0ea159888da9ca2df16f75f8315",
+        "output_ids_sha256_le_i32": "a8f2ca3f5d8d106c0c92ab961baad496af82b73677df4646ced7fd0f51a573a8",
+        "frozen_matching_positions": 16,
+        "prefill_s": 1.650211875,
+        "decode_s": 1.3474815000000007,
+        "suffix_compute_readback_s": 0.69629,
+        "delegated_request_s": 18.659178958
+      },
+      {
+        "modality": "video",
+        "arm": "upload",
+        "prompt_tokens": 163,
+        "prompt_ids_sha256_le_i32": "12e1e9126c91ee51d0d35c1d5093880a58f72afbe095f333b15a7aafae5d226b",
+        "output_ids_sha256_le_i32": "1e3fd50dc0eac34ef39dc36c586af2cd20848cc26a104ecfdb029e39d4cb1526",
+        "frozen_matching_positions": 16,
+        "prefill_s": 1.287665875,
+        "decode_s": 1.6885116659999984,
+        "suffix_compute_readback_s": 0.87957,
+        "delegated_request_s": 17.208925084
+      },
+      {
+        "modality": "video",
+        "arm": "control",
+        "prompt_tokens": 163,
+        "prompt_ids_sha256_le_i32": "12e1e9126c91ee51d0d35c1d5093880a58f72afbe095f333b15a7aafae5d226b",
+        "output_ids_sha256_le_i32": "1e3fd50dc0eac34ef39dc36c586af2cd20848cc26a104ecfdb029e39d4cb1526",
+        "frozen_matching_positions": 16,
+        "prefill_s": 1.229045000000001,
+        "decode_s": 1.1662302919999998,
+        "suffix_compute_readback_s": 0.693307,
+        "delegated_request_s": 11.411110665999999
+      }
+    ]
   }
 }
