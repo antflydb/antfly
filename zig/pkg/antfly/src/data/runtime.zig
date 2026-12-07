@@ -4839,6 +4839,8 @@ pub const ManagedCohortMount = struct {
     router: *cohort.Router,
     registration: cohort.Router.Registration,
     plan: wire.Plan,
+    policy_generation: u64,
+    catalog_epoch: u64,
     reporter: u64,
     physical_file: ?FileOwner = null,
     readers: usize = 0,
@@ -4859,6 +4861,9 @@ pub const ManagedCohortMount = struct {
         mount.alloc = a;
         mount.router = router;
         mount.plan = ticket.file.entry.plan;
+        const policy = ticket.file.authority.pending.definition.policy;
+        mount.policy_generation = policy.generation;
+        mount.catalog_epoch = policy.catalog_epoch;
         mount.reporter = request.reporter;
         mount.physical_file = file;
         mount.readers = 0;
@@ -5102,6 +5107,36 @@ pub const ManagedRaftRanges = struct {
         }
     }
 
+    const PointRoute = @import("../metadata/managed_table_birth.zig").PointRoute;
+
+    fn requirePointMount(mount: *const ManagedCohortMount, route: PointRoute) !void {
+        const plan = mount.plan;
+        const mounted = mount.host.replica.cohort orelse return error.InvalidManagedApplyIdentity;
+        const policy = route.scope.managed_table orelse return error.InvalidManagedApplyIdentity;
+        if (plan.cohort_digest == null or !std.meta.eql(plan.group, route.range) or
+            !std.mem.eql(u8, &plan.cohort_digest.?, &route.cohort_digest) or
+            !std.mem.eql(u8, &plan.primary_policy, &route.primary_policy) or
+            !std.mem.eql(u8, &plan.policy_digest, &route.policy_digest) or
+            !std.mem.eql(u8, &plan.policy_id, &route.publication.policy_id) or
+            !std.mem.eql(u8, &plan.policy_id, &policy.policy_id) or
+            plan.group.namespace.table_id != route.publication.table_id or route.scope.table_id != route.publication.table_id or
+            mount.policy_generation != route.scope.policy_generation or mount.catalog_epoch != route.publication.catalog_epoch or
+            route.scope.catalog_epoch != route.publication.catalog_epoch or
+            route.replicas.len != mounted.members.len) return error.InvalidManagedApplyIdentity;
+        for (route.replicas, mounted.members) |candidate, member| {
+            if (!std.meta.eql(candidate, member.identity)) return error.InvalidManagedApplyIdentity;
+        }
+    }
+
+    pub fn proposePointRows(self: *ManagedRaftRanges, route: PointRoute, token: []const u8, rows: []const @import("managed_row_log.zig").Row, accepted_index: *?u64) !void {
+        accepted_index.* = null;
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        const mount = self.mounts.get(route.range.group_id) orelse return error.UnknownGroup;
+        try requirePointMount(mount, route);
+        try self.proposeMountedRows(mount, token, rows, accepted_index);
+    }
+
     /// Local Raft ingress for an already resolved managed range. The grant
     /// and row schema are checked before the leader can append this command.
     /// Followers replay the committed bytes without requiring a live grant.
@@ -5110,6 +5145,11 @@ pub const ManagedRaftRanges = struct {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         const mount = self.mounts.get(group) orelse return error.UnknownGroup;
+        try self.proposeMountedRows(mount, token, rows, accepted_index);
+    }
+
+    fn proposeMountedRows(self: *ManagedRaftRanges, mount: *ManagedCohortMount, token: []const u8, rows: []const @import("managed_row_log.zig").Row, accepted_index: *?u64) !void {
+        const group = mount.plan.group.group_id;
         if (!mount.host.raft.host.isLocalLeader(group)) return error.NotLeader;
         const owner = mount.physical_file orelse return error.ManagedPrimaryKeyPolicyUnavailable;
         const replica = &mount.host.replica;
@@ -5130,10 +5170,23 @@ pub const ManagedRaftRanges = struct {
         try mount.host.raft.host.proposeWithReceipt(group, bytes, accepted_index);
     }
 
+    pub fn beginPointRead(self: *ManagedRaftRanges, route: PointRoute, minimum_index: u64, key: []const u8) !ReadRequest {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        const mount = self.mounts.get(route.range.group_id) orelse return error.UnknownGroup;
+        try requirePointMount(mount, route);
+        return self.beginMountedRead(mount, minimum_index, key);
+    }
+
     pub fn beginRead(self: *ManagedRaftRanges, group: u64, minimum_index: u64, key: []const u8) !ReadRequest {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         const mount = self.mounts.get(group) orelse return error.UnknownGroup;
+        return self.beginMountedRead(mount, minimum_index, key);
+    }
+
+    fn beginMountedRead(self: *ManagedRaftRanges, mount: *ManagedCohortMount, minimum_index: u64, key: []const u8) !ReadRequest {
+        const group = mount.plan.group.group_id;
         if (mount.physical_file == null) return error.ManagedPrimaryKeyPolicyUnavailable;
         if (!mount.host.raft.host.isLocalLeader(group)) return error.NotLeader;
         try mount.host.replica.requireRowKey(key);

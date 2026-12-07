@@ -25120,6 +25120,75 @@ pub const RaftApplyStore = struct {
         return true;
     }
 
+    pub fn managedTablePointRouteJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, request: managed_birth.PointRouteRequest) !?[]u8 {
+        try request.target.validate();
+        var key_storage: [managed_birth.PointRouteRequest.max_key_bytes]u8 = undefined;
+        const row_key = try request.key(&key_storage);
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const route = (try self.managedTablePointRouteTxn(a, &txn, group, request.target, row_key)) orelse return null;
+        return try std.json.Stringify.valueAlloc(alloc, route, .{});
+    }
+
+    fn managedTablePointRouteTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, target: system_catalog.Target, row_key: []const u8) !?managed_birth.PointRoute {
+        const view: system_catalog_storage.View = .{ .alloc = a, .txn = txn, .group_id = group, .meta = try system_catalog_storage.readMeta(a, txn, group) };
+        const database = (try view.lookup(.database, 0, target.database)) orelse return null;
+        const namespace = (try view.lookup(.namespace, database.id, target.namespace)) orelse return null;
+        if (namespace.sql_temporary_owner != null) return null;
+        var registry = try RelationRegistry(docstore.DocStore.Txn).init(a, txn, group);
+        const name = (try registry.getEntry(.{ .namespace_id = namespace.id, .name = target.table })) orelse return null;
+        const reservation = name.pending orelse return null;
+        if (name.active != null or reservation.kind != .table) return null;
+
+        var key: [256]u8 = undefined;
+        const published = (try stagingGet(txn, try managed_birth.Publication.key(&key, group, reservation.table_id))) orelse return null;
+        const publication = try managed_birth.Publication.decode(a, published);
+        const activation = try requireTopologyActivationWithAllocatorTxn(a, txn, group, topology_protocol.managed_table_seal_version);
+        if (!try relationWriterEnabledTxn(txn, group)) return error.InvalidCatalogRecord;
+        const source = (try stagingGet(txn, try managed_birth.keyForTable(&key, group, reservation.table_id))) orelse return error.InvalidCatalogRecord;
+        const pending = try managed_birth.decode(a, source);
+        const policy = pending.definition.policy;
+        const scope = policy.principalScope(.read);
+        const managed = scope.managed_table orelse return error.InvalidCatalogRecord;
+        if (!pending.reserve_ranges or pending.group != group or pending.namespace_id != namespace.id or
+            !std.mem.eql(u8, &pending.cluster, &activation.incarnation) or !std.mem.eql(u8, policy.database, target.database) or
+            !std.mem.eql(u8, managed.namespace, target.namespace) or !std.mem.eql(u8, policy.table, target.table) or
+            policy.table_id != reservation.table_id or publication.table_id != policy.table_id or publication.catalog_epoch != policy.catalog_epoch or
+            !std.mem.eql(u8, &policy.id, &publication.policy_id)) return error.InvalidCatalogRecord;
+        const table = try self.requireHiddenManagedTableTxn(a, txn, pending);
+        const policy_digest = reservation.schema_digest;
+        if (publication.ranges != table.min_ranges or publication.copies != table.min_ranges * table.desired_replica_count)
+            return error.InvalidCatalogRecord;
+        const ordinal = try @import("../../api/tables.zig").initialShardForKey(table.min_ranges, row_key);
+        const data_group = try managedRangeGroup(pending, table, ordinal);
+        const witness = (try stagingGet(txn, try managed_birth.rangeKey(&key, group, data_group))) orelse return error.InvalidCatalogRecord;
+        const selected = try managed_birth.RangeReservation.decode(witness);
+        if (selected.table_id != table.table_id or selected.shard != ordinal) return error.InvalidCatalogRecord;
+        const authority = try requireHiddenManagedRangeTxn(a, txn, pending, table, data_group, ordinal);
+        const cohort_bytes = (try stagingGet(txn, try managed_cohort.key(&key, group, data_group))) orelse return error.InvalidCatalogRecord;
+        if (cohort_bytes.len == 0 or cohort_bytes.len > managed_cohort.max_bytes) return error.InvalidCatalogRecord;
+        // Seal, snapshot installation and standby replay verify the signatures.
+        // The serving node also matches these exact bytes against its mount.
+        const cohort = try std.json.parseFromSliceLeaky(managed_cohort.Cohort, a, cohort_bytes, .{});
+        try cohort.requireScope(try managed_cohort.Scope.fromDefinitionDigest(authority, policy_digest), table.desired_replica_count);
+        if (activation.version < cohort.scope.requiredVersion() or (table.min_ranges > 1 and cohort.scope.range_count == null))
+            return error.InvalidCatalogRecord;
+        const replicas = try a.alloc(store_root_enrollment.Identity, cohort.replicas.len);
+        for (replicas, cohort.replicas) |*out, member| out.* = member.identity;
+        return .{
+            .publication = publication,
+            .range = authority.binding(),
+            .cohort_digest = managed_cohort.durableDigest(cohort_bytes),
+            .primary_policy = pending.primary_policy,
+            .policy_digest = policy_digest,
+            .scope = scope,
+            .replicas = replicas,
+        };
+    }
+
     pub fn managedTableSealControl(self: *RaftApplyStore, group: u64, ready: managed_birth.Ready, observe: bool) !void {
         var txn = try self.store.beginWriteTxn();
         defer txn.abort();
@@ -90243,6 +90312,9 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     try std.testing.expectEqual(@as(u32, 6), ready.copies);
     try std.testing.expectEqual(second_pending.definition.policy.catalog_epoch, ready.catalog_epoch);
     try std.testing.expect((try store.managedTableReadiness(group, .{ .table_id = readiness.table_id, .policy_id = @splat(99) })) == null);
+    const route_key = std.fmt.bytesToHex("replicated-row", .lower);
+    const point: managed_birth.PointRouteRequest = .{ .target = .{ .table = second_request.logical_name }, .key_hex = &route_key };
+    try std.testing.expect((try store.managedTablePointRouteJson(scratch, group, point)) == null);
 
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.managedTableSealControl(group, ready, false));
     const seal_activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{
@@ -90288,6 +90360,57 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     try std.testing.expectEqualDeep(ready, (try store.managedTableReadiness(group, readiness)).?);
     try store.applyStandaloneCommand(group, seal);
     try store.managedTableSealControl(group, ready, true);
+    const point_json = (try store.managedTablePointRouteJson(scratch, group, point)).?;
+    const point_route = try std.json.parseFromSliceLeaky(managed_birth.PointRoute, scratch, point_json, .{});
+    try std.testing.expectEqualDeep(ready.publication(), point_route.publication);
+    try std.testing.expectEqual(second_group, point_route.range.group_id);
+    try std.testing.expectEqual(second.cohort_digest.?, point_route.cohort_digest);
+    try std.testing.expectEqualStrings(second_request.logical_name, point_route.scope.table);
+    try std.testing.expectEqualStrings(second_table.name, point_route.scope.managed_table.?.physical_name);
+    try std.testing.expectEqual(@as(usize, 3), point_route.replicas.len);
+    for (point_route.replicas, second_replicas) |identity, expected| try std.testing.expectEqualDeep(expected.identity, identity);
+
+    var edge_point = point;
+    edge_point.key_hex = "37";
+    const left_json = (try store.managedTablePointRouteJson(scratch, group, edge_point)).?;
+    const left = try std.json.parseFromSliceLeaky(managed_birth.PointRoute, scratch, left_json, .{});
+    try std.testing.expectEqual(sibling_group, left.range.group_id);
+    for ([_][]const u8{ "3830", "ff" }) |key_hex| {
+        edge_point.key_hex = key_hex;
+        try std.testing.expectEqualStrings(point_json, (try store.managedTablePointRouteJson(scratch, group, edge_point)).?);
+    }
+    edge_point.key_hex = "00";
+    try std.testing.expectError(error.InvalidCatalogMutation, store.managedTablePointRouteJson(scratch, group, edge_point));
+    edge_point = point;
+    edge_point.target.namespace = "other_schema";
+    try std.testing.expect((try store.managedTablePointRouteJson(scratch, group, edge_point)) == null);
+    edge_point.target = .{ .table = request.logical_name };
+    try std.testing.expect((try store.managedTablePointRouteJson(scratch, group, edge_point)) == null);
+
+    // A route from a different cohort or scope cannot authorize work on
+    // this mount, even when the request presents a valid table grant.
+    var wrong_point = point_route;
+    wrong_point.cohort_digest[0] ^= 1;
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, mounted_ranges[0].beginPointRead(wrong_point, native_index.?, "replicated-row"));
+    var routed_index: ?u64 = null;
+    const routed_mutations = &[_]row_log.Row{.{ .key = "routed-row", .json = "{\"visits\":8}", .private = private_value }};
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, mounted_ranges[0].proposePointRows(wrong_point, author, routed_mutations, &routed_index));
+    try std.testing.expectError(error.Forbidden, mounted_ranges[0].proposePointRows(point_route, grant, routed_mutations, &routed_index));
+    try mounted_ranges[0].proposePointRows(point_route, author, routed_mutations, &routed_index);
+    var routed_read = try mounted_ranges[0].beginPointRead(point_route, routed_index.?, "routed-row");
+    defer mounted_ranges[0].cancelRead(routed_read);
+    for (0..240) |_| {
+        try tap.tick(&mounted_ranges);
+        switch (try mounted_ranges[0].pollRead(a, &routed_read, grant, "routed-row", true)) {
+            .pending => {},
+            .complete => |value| {
+                var row = value orelse return error.TestUnexpectedResult;
+                defer row.deinit(a);
+                try std.testing.expectEqualStrings(private_value, row.private_value.?.bytes);
+                break;
+            },
+        }
+    } else return error.TestUnexpectedResult;
 
     // The committed installation survives reporter loss and can be verified
     // from the durable signed file receipts during cold metadata recovery.
@@ -90324,6 +90447,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         var receiver = try RaftApplyStore.init(a, .{ .root_dir = sealed_root });
         defer receiver.deinit();
         try receiver.managedTableSealControl(group, ready, true);
+        try std.testing.expectEqualStrings(point_json, (try receiver.managedTablePointRouteJson(scratch, group, point)).?);
         try std.testing.expect((try receiver.getTable(a, group, second_table.table_id)) == null);
     }
     try std.testing.expect((try store.getTable(a, group, second_table.table_id)) == null);

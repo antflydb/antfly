@@ -1656,6 +1656,24 @@ pub fn deriveInitialRangesForGeneration(
     return out;
 }
 
+/// Find the same byte-ordered shard as the initial range records without
+/// materializing the range list. An exact boundary belongs to its successor.
+pub fn initialShardForKey(shard_count: u32, key: []const u8) !u32 {
+    if (shard_count == 0 or shard_count > max_table_initial_ranges) return error.InvalidCreateTableRequest;
+    var low: u32 = 0;
+    var high = shard_count;
+    var boundary: [4]u8 = undefined;
+    while (low + 1 < high) {
+        const middle = low + (high - low) / 2;
+        if (std.mem.order(u8, key, encodeShardBoundaryKey(&boundary, middle, shard_count)) == .lt) {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    return low;
+}
+
 /// Derive one owned shard directly from the same layout used for full creates.
 pub fn deriveInitialRangeForShard(
     alloc: std.mem.Allocator,
@@ -4747,13 +4765,18 @@ fn deriveShardGroupIdForGeneration(
 }
 
 fn deriveShardBoundaryKey(alloc: std.mem.Allocator, shard_index: u32, shard_count: u32) ![]u8 {
-    const pos = (@as(u32, shard_index) * 65536) / shard_count;
+    var buf: [4]u8 = undefined;
+    return alloc.dupe(u8, encodeShardBoundaryKey(&buf, shard_index, shard_count));
+}
+
+fn encodeShardBoundaryKey(buf: *[4]u8, shard_index: u32, shard_count: u32) []const u8 {
+    const pos = shard_index * 65536 / shard_count;
     const hi: u8 = @truncate(pos >> 8);
-    const lo: u8 = @truncate(pos & 0xff);
-    if (lo == 0) {
-        return try std.fmt.allocPrint(alloc, "{x:0>2}", .{hi});
-    }
-    return try std.fmt.allocPrint(alloc, "{x:0>2}{x:0>2}", .{ hi, lo });
+    const lo: u8 = @truncate(pos);
+    return if (lo == 0)
+        std.fmt.bufPrint(buf, "{x:0>2}", .{hi}) catch unreachable
+    else
+        std.fmt.bufPrint(buf, "{x:0>2}{x:0>2}", .{ hi, lo }) catch unreachable;
 }
 
 test "metadata.table status encoder emits antfly-style shard map" {

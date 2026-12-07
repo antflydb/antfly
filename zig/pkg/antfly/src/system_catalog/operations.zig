@@ -3030,6 +3030,13 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         // a future store-bound transport, but never serve it through this
         // generic operation.
         .fk_initial_retirement_page => error.InitialFkRetirementNotActivated,
+        .managed_table_point_route => |request| blk: {
+            if (!context.setting_admin) return error.Forbidden;
+            try context.ensureActive();
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk (try store.managedTablePointRouteJson(alloc, svc.metadata_group_id, request)) orelse try alloc.dupe(u8, "null");
+        },
         .managed_table_readiness => |request| blk: {
             if (!context.setting_admin) return error.Forbidden;
             try context.ensureActive();

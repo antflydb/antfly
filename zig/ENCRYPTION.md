@@ -730,9 +730,14 @@ the administrative seal rechecks that evidence in the commit transaction
 and writes one immutable decision for the table. The decision commits
 the installed files and signed cohorts, so a retry can observe it after
 a reporter disappears. Metadata recovery verifies it against the
-durable receipts before accepting the snapshot. The SQL name stays
-reserved until grant-aware table publication and public routing are
-implemented. Live authority updates remain open. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
+durable receipts before accepting the snapshot. An administrative point
+lookup resolves a qualified table name and binary row key only after the
+seal commits. It locates the shard by comparing the key with the
+deterministic boundaries and returns the scoped policy and the exact
+enrolled voters. The receiving mount matches the cohort, policy
+generation and replica identities before admitting a scoped proposal or
+starting a quorum read. The SQL name stays reserved pending public
+catalog publication and routing. Live authority updates remain open. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
 
 Named enrollment inside a single Lite file and migration of ordinary tables into
 managed tables remain open. To support managed tables through pgwire, the server

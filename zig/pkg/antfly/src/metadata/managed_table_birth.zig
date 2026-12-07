@@ -20,6 +20,7 @@ const local = @import("antfly_local_sources");
 const definitions = local.storage_lite_protected_documents.definition;
 const catalog = local.system_catalog_domain;
 const names = local.system_catalog_relation_names;
+const enrollment = @import("store_root_enrollment.zig");
 const incarnation = local.metadata_incarnation;
 const topology = local.common_topology_records;
 const keys = local.common_config.primary_key_policy;
@@ -42,6 +43,35 @@ pub const Request = struct {
             self.issuer.len == 0 or self.issuer.len > 256 or self.schema_json.len == 0 or self.schema_json.len > 64 * 1024 or
             std.mem.allEqual(u8, &self.policy_id, 0) or std.mem.allEqual(u8, &self.primary_policy, 0)) return error.InvalidProtectedFieldPolicy;
     }
+};
+
+pub const PointRouteRequest = struct {
+    target: catalog.Target,
+    key_hex: []const u8,
+
+    pub const max_key_bytes = 1024;
+
+    pub fn key(self: PointRouteRequest, storage: *[max_key_bytes]u8) ![]const u8 {
+        if (self.key_hex.len == 0 or self.key_hex.len > 2 * storage.len or self.key_hex.len % 2 != 0)
+            return error.InvalidCatalogMutation;
+        const decoded = std.fmt.hexToBytes(storage[0 .. self.key_hex.len / 2], self.key_hex) catch return error.InvalidCatalogMutation;
+        if (decoded[0] == 0) return error.InvalidCatalogMutation;
+        return decoded;
+    }
+};
+
+/// Private routing authority. Ordinary SQL and document catalogs cannot
+/// substitute their storage engines for this enrolled owner.
+pub const PointRoute = struct {
+    publication: Publication,
+    range: keys.SnapshotBinding,
+    cohort_digest: [32]u8,
+    primary_policy: [16]u8,
+    policy_digest: [32]u8,
+    scope: local.storage_lite_protected_documents.principal_authority.Scope,
+    replicas: []const enrollment.Identity,
+
+    pub const max_encoded_bytes = 256 * 1024;
 };
 
 pub const ReadyRequest = struct {

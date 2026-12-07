@@ -3836,6 +3836,12 @@ const LocalStandaloneMetadata = struct {
                 store.managedReplicaCohortControl(group, bytes, true) catch return error.MetadataMutationOutcomeUnknown;
                 return bytes;
             },
+            .managed_table_point_route => |request| {
+                if (!context.setting_admin) return error.Forbidden;
+                try context.ensureActive();
+                const store = self.lifecycle_store orelse return error.UnsupportedOperation;
+                return (try store.managedTablePointRouteJson(alloc, group_ids.main_metadata_group_id, request)) orelse try alloc.dupe(u8, "null");
+            },
             .managed_table_readiness => |request| {
                 if (!context.setting_admin) return error.Forbidden;
                 try context.ensureActive();

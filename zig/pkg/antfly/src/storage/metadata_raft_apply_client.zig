@@ -1396,6 +1396,10 @@ pub const RaftApplyStore = struct {
         return self.catalogProjection(?@import("../metadata/managed_table_birth.zig").Ready, self.alloc, group, .{ .managed_table_readiness = request });
     }
 
+    pub fn managedTablePointRouteJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, request: @import("../metadata/managed_table_birth.zig").PointRouteRequest) !?[]u8 {
+        return self.catalogProjection(?[]u8, alloc, group, .{ .managed_table_point_route = request });
+    }
+
     pub fn managedTableSealControl(self: *RaftApplyStore, group: u64, ready: @import("../metadata/managed_table_birth.zig").Ready, observe: bool) !void {
         const ok = try self.catalogProjection(bool, self.alloc, group, .{ .managed_table_seal_control = .{ .ready = ready, .observe = observe } });
         if (!ok) return error.MetadataMutationOutcomeUnknown;

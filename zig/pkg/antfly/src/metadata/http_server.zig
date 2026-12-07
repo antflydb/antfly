@@ -6085,7 +6085,9 @@ test "managed table file reservations require exact administrative HTTP authorit
     try std.testing.expect(readiness.requiresAdministrativeGrant() and !readiness.isMutation());
     const seal: Call = .{ .seal_managed_table = .{ .table_id = 7, .policy_id = @splat(1), .catalog_epoch = 2, .ranges = 1, .copies = 3, .installation = @splat(2), .evidence = @splat(3) } };
     try std.testing.expect(seal.requiresAdministrativeGrant() and seal.isMutation());
-    try expectCatalogAdministrativeGrants(&.{ reserve, birth, cohort, readiness, seal });
+    const point: Call = .{ .managed_table_point_route = .{ .target = .{ .table = "records" }, .key_hex = "80" } };
+    try std.testing.expect(point.requiresAdministrativeGrant() and !point.isMutation());
+    try expectCatalogAdministrativeGrants(&.{ reserve, birth, cohort, readiness, seal, point });
     const ack: Call = .{ .managed_table_file = .{ .acknowledge = .{ .plan = plan, .installed = .{ .file = .{ .file_id = @splat(1), .tag = @splat(2) }, .root = .{ .identity = plan.identity, .authority = .{ .raft = 1 }, .reporter_incarnation = 1, .root_generation = 1, .signature = @splat(0) } } } } };
     try std.testing.expect(ack.isMutation() and !ack.requiresAdministrativeGrant());
     const bootstrap: Call = .{ .managed_raft_bootstrap_ticket = std.mem.zeroes(wire.TicketRequest) };
