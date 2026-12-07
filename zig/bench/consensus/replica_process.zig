@@ -106,6 +106,7 @@ const CrashWal = struct {
     inner: antfly.wal.WAL,
     fault: *Fault,
     synced_manifest_pending: bool = false,
+    synced_triples: std.atomic.Value(u64) = .init(0),
 
     pub fn appendAt(self: *CrashWal, lsn: u64, data: []const u8) !u64 {
         const index = try self.inner.appendAt(lsn, data);
@@ -122,6 +123,15 @@ const CrashWal = struct {
         const lsn = try self.inner.appendSyncedPair(first, second);
         try self.afterSynced(first);
         try self.afterSynced(second);
+        return lsn;
+    }
+
+    pub fn appendSyncedTriple(self: *CrashWal, first: []const u8, second: []const u8, third: []const u8) !u64 {
+        const lsn = try self.inner.appendSyncedTriple(first, second, third);
+        _ = self.synced_triples.fetchAdd(1, .monotonic);
+        try self.afterSynced(first);
+        try self.afterSynced(second);
+        try self.afterSynced(third);
         return lsn;
     }
 
@@ -680,6 +690,8 @@ pub fn main(init: std.process.Init) !void {
         try follower.check();
         if (std.mem.eql(u8, line, "wal-pairs")) {
             try out.print("{d}\n", .{wal.inner.statsSnapshot().append_batch_calls});
+        } else if (std.mem.eql(u8, line, "wal-triples")) {
+            try out.print("{d}\n", .{wal.synced_triples.load(.monotonic)});
         } else {
             control.command(line, &input.interface, out) catch |err| try out.print("error {s}\n", .{@errorName(err)});
         }

@@ -103,18 +103,8 @@ pub fn Peer(comptime Log: type) type {
                     .record => |r| {
                         const protection = self.io.swapCancelProtection(.blocked);
                         defer _ = self.io.swapCancelProtection(protection);
-                        if (r.predecessor) |value| {
-                            // Accept the digest only for the next missing slot.
-                            // A follower farther behind needs the ordinary repair stream.
-                            if (self.log.config.ordered_membership and self.log.committed == req.slot.index - 2) {
-                                const predecessor = try self.log.slot(req.slot.index - 1);
-                                self.log.learnFrom(req.from, predecessor, value) catch |err| switch (err) {
-                                    error.MissingPayload => break :blk .{ .prefix_needed = predecessor.index },
-                                    else => return err,
-                                };
-                            }
-                        }
-                        const reply = self.log.recordWithContent(r.req, r.content) catch |err| switch (err) {
+                        const reply = self.log.recordWithPredecessor(req.from, r.req, r.content, r.predecessor) catch |err| switch (err) {
+                            error.MissingPredecessorPayload => break :blk .{ .prefix_needed = req.slot.index - 1 },
                             error.MissingPayload => break :blk .missing,
                             error.MissingCommittedPrefix => break :blk .{ .prefix_needed = self.log.committed + 1 },
                             else => return err,

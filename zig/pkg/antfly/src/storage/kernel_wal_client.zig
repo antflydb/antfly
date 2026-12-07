@@ -115,6 +115,27 @@ pub const WAL = struct {
         return result.assigned_lsn;
     }
 
+    pub fn appendSyncedTriple(self: *WAL, first: []const u8, second: []const u8, third: []const u8) !u64 {
+        const first_end = try std.math.add(usize, 8, first.len);
+        const second_end = try std.math.add(usize, first_end, second.len);
+        const alloc = std.heap.c_allocator;
+        const bytes = try alloc.alloc(u8, try std.math.add(usize, second_end, third.len));
+        defer alloc.free(bytes);
+        std.mem.writeInt(u64, bytes[0..8], @intCast(second.len), .little);
+        @memcpy(bytes[8..first_end], first);
+        @memcpy(bytes[first_end..second_end], second);
+        @memcpy(bytes[second_end..], third);
+        var result = abi.WalAppendResult{};
+        try statusToError(abi.antfly_storage_wal_append(self.handle, &.{
+            .mode = .synced_triple,
+            .expected_next_lsn = @intCast(first.len),
+            .data = .fromSlice(bytes),
+        }, &result));
+        if (result.assigned_lsn == 0 or result.next_lsn != try std.math.add(u64, result.assigned_lsn, 3))
+            return error.StorageKernelFailure;
+        return result.assigned_lsn;
+    }
+
     fn appendWithMode(self: *WAL, data: []const u8, mode: abi.WalAppendMode) !u64 {
         var result = abi.WalAppendResult{};
         try statusToError(abi.antfly_storage_wal_append(self.handle, &.{

@@ -1898,18 +1898,28 @@ test "opaque WAL preserves durable operations and exact failure identity" {
     try std.testing.expectEqual(@as(u64, 0), rejected.assigned_lsn);
     try std.testing.expectEqual(@as(u64, 2), try wal.appendSynced("beta"));
     try std.testing.expectEqual(@as(u64, 3), try wal.appendSyncedPair("payload", "vote"));
-    try std.testing.expectEqual(@as(u64, 4), wal.lastLsn());
+    try std.testing.expectEqual(abi.Status.invalid_argument, abi.antfly_storage_wal_append(wal.handle, &.{
+        .mode = .synced_triple,
+        .expected_next_lsn = 0,
+        .data = .fromSlice("\xff\xff\xff\xff\xff\xff\xff\xff"),
+    }, &rejected));
+    try std.testing.expectEqual(@as(u64, 0), rejected.assigned_lsn);
+    try std.testing.expectEqual(@as(u64, 5), try wal.appendSyncedTriple("decision", "next payload", "next vote"));
+    try std.testing.expectEqual(@as(u64, 7), wal.lastLsn());
 
     const entries = try wal.iterateFrom(std.testing.allocator, 1);
     defer {
         for (entries) |entry| std.testing.allocator.free(@constCast(entry.data));
         std.testing.allocator.free(entries);
     }
-    try std.testing.expectEqual(@as(usize, 4), entries.len);
+    try std.testing.expectEqual(@as(usize, 7), entries.len);
     try std.testing.expectEqualStrings("alpha", entries[0].data);
     try std.testing.expectEqualStrings("beta", entries[1].data);
     try std.testing.expectEqualStrings("payload", entries[2].data);
     try std.testing.expectEqualStrings("vote", entries[3].data);
+    try std.testing.expectEqualStrings("decision", entries[4].data);
+    try std.testing.expectEqualStrings("next payload", entries[5].data);
+    try std.testing.expectEqualStrings("next vote", entries[6].data);
 
     const second = (try wal.readAt(std.testing.allocator, 2)).?;
     defer std.testing.allocator.free(@constCast(second.data));
@@ -1922,8 +1932,8 @@ test "opaque WAL preserves durable operations and exact failure identity" {
     try std.testing.expectEqual(@as(u64, 2), try wal.append("gamma"));
     const stats = wal.statsSnapshot();
     try std.testing.expectEqual(@as(u64, 3), stats.append_calls);
-    try std.testing.expectEqual(@as(u64, 1), stats.append_batch_calls);
-    try std.testing.expectEqual(@as(u64, 5), stats.logical_entries);
+    try std.testing.expectEqual(@as(u64, 2), stats.append_batch_calls);
+    try std.testing.expectEqual(@as(u64, 8), stats.logical_entries);
     try std.testing.expectError(error.Overflow, wal.truncateAfter(std.math.maxInt(u64)));
 
     const bootstrap_z = try std.testing.allocator.dupeSentinel(u8, bootstrap_path, 0);
@@ -1945,6 +1955,7 @@ test "opaque WAL preserves durable operations and exact failure identity" {
     try std.testing.expectError(error.ReadOnly, read_only.append("rejected"));
     try std.testing.expectError(error.ReadOnly, read_only.appendSynced("rejected"));
     try std.testing.expectError(error.ReadOnly, read_only.appendSyncedPair("rejected", "vote"));
+    try std.testing.expectError(error.ReadOnly, read_only.appendSyncedTriple("decision", "rejected", "vote"));
 
     try std.testing.expectError(
         error.UnsupportedKernelWalOptions,

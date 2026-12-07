@@ -102,12 +102,27 @@ pub fn append(
             const data = request.data.slice();
             break :pair handle.wal.appendSyncedPair(data[0..first_len], data[first_len..]);
         },
+        .synced_triple => triple: {
+            const len = std.math.cast(usize, request.data.len) orelse return .invalid_argument;
+            if (len < 8 or request.data.ptr == null or request.expected_next_lsn > len - 8) return .invalid_argument;
+            const data = request.data.slice();
+            const first_end: usize = 8 + @as(usize, @intCast(request.expected_next_lsn));
+            const second_len = std.mem.readInt(u64, data[0..8], .little);
+            if (second_len > len - first_end) return .invalid_argument;
+            const second_end = first_end + @as(usize, @intCast(second_len));
+            break :triple handle.wal.appendSyncedTriple(data[8..first_end], data[first_end..second_end], data[second_end..]);
+        },
         _ => return .invalid_argument,
     }) catch |err| {
         if (err == error.WalLsnMismatch) return .wal_lsn_mismatch;
         return statusFromError(err);
     };
-    const assigned_next_lsn = std.math.add(u64, assigned_lsn, if (request.mode == .synced_pair) 2 else 1) catch return .arithmetic_overflow;
+    const count: u64 = switch (request.mode) {
+        .synced_pair => 2,
+        .synced_triple => 3,
+        else => 1,
+    };
+    const assigned_next_lsn = std.math.add(u64, assigned_lsn, count) catch return .arithmetic_overflow;
     out_result.* = .{
         .assigned_lsn = assigned_lsn,
         .next_lsn = assigned_next_lsn,

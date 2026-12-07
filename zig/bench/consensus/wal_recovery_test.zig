@@ -157,6 +157,66 @@ test "QuePaxa persists payload and initial consensus transition together" {
     }
 }
 
+test "QuePaxa commits the predecessor decision and next vote in one transaction" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(3, WAL);
+    const config: Log.Config = .{ .node = 2, .group = 5, .epoch = 1, .members = .{ 1, 2, 3 }, .ordered_membership = true };
+    const path = "/quepaxa/replicas/node-2/votes";
+    const cmd = struct {
+        fn request(index: u64, value: u256) Log.Request {
+            return .{ .slot = .{ .group = 5, .configuration = 1, .index = index }, .step = 4, .proposal = .{ .priority = 1, .author = 0, .value = value } };
+        }
+        fn content(id: u128, bytes: []const u8) Log.PeerProtocol.Content {
+            return .{ .value = Log.digest(id, bytes), .request = id, .bytes = bytes };
+        }
+    };
+    const first = cmd.content(11, "insert");
+    const second = cmd.content(12, "update");
+    const third = cmd.content(13, "another update");
+
+    for ([_]bool{ false, true }) |no_sync| {
+        var device = @import("wal").storage_sim.ModeledDevice.init(a);
+        defer device.deinit();
+        const options: @import("wal").WalOptions = .{ .backend = .lsm, .storage = device.storage(), .no_sync = no_sync, .lsm_options = .{ .wal_segment_bytes = 32 } };
+        {
+            var wal = try WAL.open(path, options);
+            defer wal.abandonAfterCrash();
+            var log = try Log.create(a, &wal, config);
+            defer log.deinit();
+            const vote = cmd.request(2, second.value);
+            try std.testing.expectError(error.MissingPredecessorPayload, log.recordWithPredecessor(1, vote, second, first.value));
+            _ = try log.recordWithContent(cmd.request(1, first.value), first);
+            try std.testing.expectError(error.UnknownVoter, log.recordWithPredecessor(99, vote, second, first.value));
+            try std.testing.expectEqual(@as(u64, 3), wal.lastLsn());
+            const commits = wal.statsSnapshot().physical_commits;
+            const reply = try log.recordWithPredecessor(1, vote, second, first.value);
+            try std.testing.expectEqualDeep(reply, try log.recordWithPredecessor(1, vote, second, first.value));
+            try std.testing.expectEqual(@as(u64, 6), wal.lastLsn());
+            try std.testing.expectEqual(commits + 1, wal.statsSnapshot().physical_commits);
+            try std.testing.expectEqual(@as(u64, 1), log.committed);
+            const later = cmd.request(3, third.value);
+            device.injectSyncFailure();
+            try std.testing.expectError(error.InjectedSyncFault, log.recordWithPredecessor(1, later, third, second.value));
+            try std.testing.expectEqual(@as(u64, 1), log.committed);
+            try std.testing.expectError(error.RecoveryRequired, log.record(vote));
+            try device.device().crash();
+        }
+        var wal = try WAL.open(path, options);
+        defer wal.close();
+        try std.testing.expect(wal.lastLsn() == 6 or wal.lastLsn() == 9);
+        var log = try Log.recover(a, &wal, config);
+        defer log.deinit();
+        try std.testing.expectEqual(first.value, (try log.decision(try log.slot(1))).?);
+        try std.testing.expectEqual(second.value, (try log.recordedValue(try log.slot(2))).?);
+        const retained = try log.fetch(a, second.value);
+        defer retained.deinit(a);
+        try std.testing.expectEqualStrings(second.bytes, retained.bytes());
+        _ = try log.recordWithPredecessor(1, cmd.request(3, third.value), third, second.value);
+        try std.testing.expectEqual(@as(u64, 2), log.committed);
+        try std.testing.expectEqual(third.value, (try log.recordedValue(try log.slot(3))).?);
+    }
+}
+
 test "QuePaxa WAL retries a failed directory barrier on an asynchronous handle" {
     const a = std.testing.allocator;
     var device = @import("wal").storage_sim.ModeledDevice.init(a);

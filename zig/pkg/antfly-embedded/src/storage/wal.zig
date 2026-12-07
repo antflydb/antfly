@@ -539,6 +539,10 @@ pub const WAL = struct {
         return self.appendSyncedEntries(&.{ first, second });
     }
 
+    pub fn appendSyncedTriple(self: *WAL, first: []const u8, second: []const u8, third: []const u8) !u64 {
+        return self.appendSyncedEntries(&.{ first, second, third });
+    }
+
     fn appendSyncedEntries(self: *WAL, entries: []const []const u8) !u64 {
         const result = try self.appendBatch(entries);
         if (!self.store_owner.commitProvidesDurability()) try self.sync(true);

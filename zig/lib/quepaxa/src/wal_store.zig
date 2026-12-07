@@ -74,7 +74,7 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
         pub fn bind(self: *Self, slot: SlotId, value: Value) !Value {
             const image = try self.get(slot);
             if (image.initial) |bound| return bound;
-            _ = try self.append(image, .{ .slot = slot, .kind = .bind, .step = 0, .proposal = .{ .value = value } }, null);
+            _ = try self.append(image, .{ .slot = slot, .kind = .bind, .step = 0, .proposal = .{ .value = value } }, &.{});
             return value;
         }
 
@@ -82,22 +82,23 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
             if (!std.meta.eql(slot, req.slot)) return error.WrongSlot;
             const image = try self.get(slot);
             if (!std.meta.eql(before, image.recorder)) return error.StaleRecorder;
-            _ = try self.append(image, .{ .slot = slot, .kind = .record, .step = req.step, .proposal = req.proposal }, null);
+            _ = try self.append(image, .{ .slot = slot, .kind = .record, .step = req.step, .proposal = req.proposal }, &.{});
         }
 
         pub fn bindAfterPayload(self: *Self, slot: SlotId, value: Value, frame: []const u8) !u64 {
             const image = try self.get(slot);
             if (image.initial != null) return self.appendFrame(frame);
-            return self.append(image, .{ .slot = slot, .kind = .bind, .step = 0, .proposal = .{ .value = value } }, frame);
+            return self.append(image, .{ .slot = slot, .kind = .bind, .step = 0, .proposal = .{ .value = value } }, &.{frame});
         }
 
-        pub fn recordAfterPayload(self: *Self, req: Q.Request, frame: []const u8) !struct { lsn: u64, reply: Q.Reply } {
+        pub fn recordWithFrames(self: *Self, req: Q.Request, prefix: []const []const u8) !struct { lsn: u64, reply: Q.Reply } {
+            std.debug.assert(prefix.len > 0 and prefix.len <= 2);
             const image = try self.get(req.slot);
             const next = try image.recorder.after(req);
             const lsn = if (std.meta.eql(next, image.recorder))
-                try self.appendFrame(frame)
+                try self.appendFrames(prefix)
             else
-                try self.append(image, .{ .slot = req.slot, .kind = .record, .step = req.step, .proposal = req.proposal }, frame);
+                try self.append(image, .{ .slot = req.slot, .kind = .record, .step = req.step, .proposal = req.proposal }, prefix);
             return .{ .lsn = lsn, .reply = next.replyFor(req) };
         }
 
@@ -114,7 +115,7 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
             return next;
         }
 
-        fn append(self: *Self, image: Image, event: Event, payload_frame: ?[]const u8) !u64 {
+        fn append(self: *Self, image: Image, event: Event, prefix: []const []const u8) !u64 {
             const next = try apply(image, event);
             if (!self.images.contains(event.slot)) try self.images.ensureUnusedCapacity(self.a, 1);
             var frame: Frame = undefined;
@@ -130,27 +131,30 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
             std.mem.writeInt(u32, frame[48..52], event.proposal.priority, .little);
             frame[52] = event.proposal.author;
             std.mem.writeInt(Value, frame[53..], event.proposal.value, .little);
-            const lsn = if (payload_frame) |payload|
-                try self.appendPair(payload, &frame)
-            else
-                try self.appendFrame(&frame);
+            var frames: [3][]const u8 = undefined;
+            @memcpy(frames[0..prefix.len], prefix);
+            frames[prefix.len] = &frame;
+            const lsn = try self.appendFrames(frames[0 .. prefix.len + 1]);
             self.images.putAssumeCapacity(event.slot, next);
             return lsn;
         }
 
-        // Keep the two logical frames on consecutive LSNs so replay can
-        // still read the payload before the transition that references it.
-        fn appendPair(self: *Self, first: []const u8, second: []const u8) !u64 {
+        // Consecutive logical frames retain their original replay order.
+        fn appendFrames(self: *Self, frames: []const []const u8) !u64 {
+            if (frames.len == 1) return self.appendFrame(frames[0]);
             if (self.poisoned) return error.RecoveryRequired;
             const expected = try std.math.add(u64, self.last_lsn, 1);
-            const last = try std.math.add(u64, expected, 1);
-            if (!@hasDecl(Wal, "appendSyncedPair")) {
-                _ = try self.appendFrame(first);
-                _ = try self.appendFrame(second);
-                return expected;
-            }
+            const last = try std.math.add(u64, self.last_lsn, frames.len);
             errdefer self.poisoned = true;
-            if (try self.wal.appendSyncedPair(first, second) != expected) return error.WrongLogSequence;
+            const assigned = if (@hasDecl(Wal, "appendSyncedTriple") and frames.len == 3)
+                try self.wal.appendSyncedTriple(frames[0], frames[1], frames[2])
+            else if (@hasDecl(Wal, "appendSyncedPair") and frames.len == 2)
+                try self.wal.appendSyncedPair(frames[0], frames[1])
+            else {
+                for (frames) |frame| _ = try self.appendFrame(frame);
+                return expected;
+            };
+            if (assigned != expected) return error.WrongLogSequence;
             self.last_lsn = last;
             return expected;
         }

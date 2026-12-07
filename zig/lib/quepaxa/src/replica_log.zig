@@ -24,6 +24,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
     const Store = qp.WalStore(u256, voters, Wal);
     const Payload = struct { lsn: u64, request: u128, successor_epoch: u64, raft_cut: ?u64 = null };
     const PreparedPayload = struct { frame: []u8, payload: Payload };
+    const PendingDecision = struct { index: u64, value: u256, request: u128 };
     const content_header = 4 + 32 + 16;
 
     return struct {
@@ -347,12 +348,16 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         }
 
         fn checkFrontier(self: *const Self, index: u64) !void {
+            try self.checkFrontierAt(index, self.committed);
+        }
+
+        fn checkFrontierAt(self: *const Self, index: u64, committed: u64) !void {
             if (self.config.snapshot_base) |base| if (index <= base.index) return error.HistoricalSlot;
             if (!self.config.ordered_membership) return;
             if (!self.activated) return error.IncompleteHandoff;
             if (self.sealed) |cut| if (index > cut) return error.ConfigurationSealed;
             if (self.config.parent) |p| if (index <= p.index) return error.HistoricalSlot;
-            if (index - 1 > self.committed) return error.MissingCommittedPrefix;
+            if (index - 1 > committed) return error.MissingCommittedPrefix;
         }
 
         pub fn propose(self: *Self, index: u64, value: u256) !Proposal {
@@ -389,29 +394,74 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         }
 
         pub fn recordWithContent(self: *Self, req: Request, content: ?PeerProtocol.Content) !Reply {
+            return self.recordWithPredecessor(self.config.node, req, content, null);
+        }
+
+        /// The sender must be authenticated as for learnFrom. A follower that
+        /// holds the predecessor can publish its decision and the next vote
+        /// together once their original WAL frames are durable.
+        pub fn recordWithPredecessor(self: *Self, sender: u64, req: Request, content: ?PeerProtocol.Content, predecessor: ?u256) !Reply {
             try self.checkReady();
             try self.checkSlot(req.slot);
-            try self.checkFrontier(req.slot.index);
-            const reply = try self.recordDurable(req, content);
+            var pending_decision: ?PendingDecision = null;
+            if (predecessor) |value| {
+                if (self.config.ordered_membership and req.slot.index > 1 and self.committed == req.slot.index - 2) {
+                    if (std.mem.indexOfScalar(u64, &self.config.members, sender) == null) return error.UnknownVoter;
+                    const index = req.slot.index - 1;
+                    try self.checkFrontier(index);
+                    const payload = self.nativePayload(value, index) catch |err| switch (err) {
+                        error.MissingPayload => return error.MissingPredecessorPayload,
+                        else => return err,
+                    };
+                    // A terminal decision seals the configuration. A vote
+                    // without content can still need a separate payload fetch.
+                    if (payload.successor_epoch != 0 or content == null or !@hasDecl(Wal, "appendSyncedTriple")) {
+                        try self.learn(try self.slot(index), value);
+                    } else {
+                        pending_decision = .{ .index = index, .value = value, .request = payload.request };
+                    }
+                }
+            }
+            try self.checkFrontierAt(req.slot.index, if (pending_decision) |entry| entry.index else self.committed);
+            const reply = try self.recordDurable(req, content, pending_decision);
             self.highest_observed = @max(self.highest_observed, req.slot.index);
             return reply;
         }
 
-        fn recordDurable(self: *Self, req: Request, content: ?PeerProtocol.Content) !Reply {
+        fn recordDurable(self: *Self, req: Request, content: ?PeerProtocol.Content, pending_decision: ?PendingDecision) !Reply {
+            var prepared: ?PreparedPayload = null;
             if (content) |c| {
                 if (c.value != req.proposal.value) return error.PayloadDigestMismatch;
-                if (try self.preparePayload(c.value, c.request, c.bytes)) |pending| {
-                    var prepared = pending;
-                    defer self.store.a.free(prepared.frame);
-                    try self.checkPayloadSlot(prepared.payload, req.slot.index);
-                    const recorded = try self.store.recordAfterPayload(req, prepared.frame);
-                    prepared.payload.lsn = recorded.lsn;
-                    self.payloads.putAssumeCapacity(c.value, prepared.payload);
-                    return recorded.reply;
-                }
+                prepared = try self.preparePayload(c.value, c.request, c.bytes);
             }
-            _ = try self.nativePayload(req.proposal.value, req.slot.index);
-            return Core.Recorder.record(req.slot, req, &self.store);
+            defer if (prepared) |p| self.store.a.free(p.frame);
+            if (prepared) |p| {
+                try self.checkPayloadSlot(p.payload, req.slot.index);
+            } else {
+                _ = try self.nativePayload(req.proposal.value, req.slot.index);
+                if (pending_decision == null) return Core.Recorder.record(req.slot, req, &self.store);
+            }
+
+            var frames: [2][]const u8 = undefined;
+            var count: usize = 0;
+            var prior: [44]u8 = undefined;
+            if (pending_decision) |entry| {
+                try self.reserveDecision(entry.request);
+                prior = decisionFrame(entry.index, entry.value);
+                frames[0] = &prior;
+                count += 1;
+            }
+            if (prepared) |p| {
+                frames[count] = p.frame;
+                count += 1;
+            }
+            const recorded = try self.store.recordWithFrames(req, frames[0..count]);
+            if (pending_decision) |entry| self.installDecision(entry.index, entry.value, entry.request, self.config.epoch);
+            if (prepared) |*p| {
+                p.payload.lsn = recorded.lsn + @intFromBool(pending_decision != null);
+                self.payloads.putAssumeCapacity(req.proposal.value, p.payload);
+            }
+            return recorded.reply;
         }
 
         /// Count a reply from an authenticated configured node. Persist a local
@@ -448,12 +498,16 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             }
             const payload = try self.nativePayload(value, id.index);
             try self.reserveDecision(payload.request);
+            _ = try self.store.appendFrame(&decisionFrame(id.index, value));
+            self.installDecision(id.index, value, payload.request, self.config.epoch);
+        }
+
+        fn decisionFrame(index: u64, value: u256) [44]u8 {
             var frame: [44]u8 = undefined;
             @memcpy(frame[0..4], "QPD1");
-            std.mem.writeInt(u64, frame[4..12], id.index, .little);
+            std.mem.writeInt(u64, frame[4..12], index, .little);
             std.mem.writeInt(u256, frame[12..44], value, .big);
-            _ = try self.store.appendFrame(&frame);
-            self.installDecision(id.index, value, payload.request, self.config.epoch);
+            return frame;
         }
 
         fn reserveDecision(self: *Self, request: u128) !void {

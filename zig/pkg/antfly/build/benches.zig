@@ -406,7 +406,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     native_row_comparison.addArtifactArg(replica_exe);
     native_row_comparison.addArg("--raft");
     native_row_comparison.addArtifactArg(raft_replica);
-    native_row_comparison.addArg("--require-paired-wal");
+    native_row_comparison.addArgs(&.{ "--require-paired-wal", "--require-follower-wal" });
     native_row_comparison.addPassthruArgs();
     native_row_comparison.setCwd(b.path("."));
     native_row_comparison.has_side_effects = true;
