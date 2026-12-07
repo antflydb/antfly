@@ -37,5 +37,13 @@
       {"arm": "pinned", "prefill_ms": 73714.83, "decode_ms": 31329.85, "fresh_s": 144.601342},
       {"arm": "antfly", "prefill_chunk_rows": 512, "prefill_ms": 47026, "decode_ms": 82571, "fresh_s": 130.641130}
     ]
+  },
+  "same_package_continuation_control": {
+    "output_tokens": 32,
+    "scope": "One warm-file run per chunk size in the order shown, using the same native package and memory budgets. Both arms reproduced all 3750 frozen prompt IDs. The 128-row arm reproduced all 32 frozen output IDs. The 512-row arm first differed at output 18, reproducing the divergence observed in the separate 64- and 512-output runs.",
+    "runs": [
+      {"prefill_chunk_rows": 128, "prefill_ms": 58465, "decode_ms": 6967, "fresh_s": 66.307518, "output_ids_sha256_le_i32": "6de0e45f3ebf99216c0f015fc1164936dda519917995056f372bfc411075b784", "token_18": 236764},
+      {"prefill_chunk_rows": 512, "prefill_ms": 46718, "decode_ms": 5993, "fresh_s": 53.456323, "output_ids_sha256_le_i32": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c", "token_18": 48835}
+    ]
   }
 }
