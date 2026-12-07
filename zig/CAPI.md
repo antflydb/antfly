@@ -664,6 +664,15 @@ secret, the historical file and field wrapping keys, and current principal
 and catalog revisions. A plaintext backup selecting a managed table fails.
 [Managed named-table backup and recovery](ENCRYPTION.md#named-managed-tables-in-an-embedded-directory)
 
+To check which keys a recovered managed table still needs, call
+`antfly_db_protected_key_dependencies` or the Python method
+`table.key_dependencies(operator_secret=secret)`. The owner reopens the
+active file and field key envelopes with the mounted providers and returns
+`file_wrapping_key_id`, `field_wrapping_key_id`, `file_id` and `policy_id`.
+Keep this evidence with the digest and version of the archive used in the
+recovery drill. A separately retained copy or predecessor file has its own
+key dependencies.
+
 The embedded database archive and the single-table Lite CLI archive use
 different payload formats. Use the embedded import for a database archive.
 The `antfly backup verify` command authenticates either envelope. An AWS

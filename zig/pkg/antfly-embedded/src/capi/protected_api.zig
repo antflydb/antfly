@@ -194,6 +194,23 @@ fn select(root: *h.Handle, name: []const u8, proof: []const u8, sql: []const u8,
     out.* = try api.stringifyJson(result.output);
 }
 
+pub fn antfly_db_protected_key_dependencies(ptr: ?*anyopaque, name: Slice, operator_secret: Slice, out_ptr: ?*Buffer) callconv(.c) Code {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_key_dependencies), .{ .name = "antfly_db_protected_key_dependencies" }), .{ ptr, name, operator_secret, out_ptr });
+    const out = out_ptr orelse return h.capi.mapError(error.InvalidArgument);
+    out.* = .{};
+    return call(ptr, false, .{ name.bytes(), operator_secret.bytes(), out }, keyDependencies);
+}
+
+fn keyDependencies(root: *h.Handle, name: []const u8, secret: []const u8, out: *Buffer) !void {
+    const authority = root.protected_authority orelse return error.Forbidden;
+    try @import("../storage/lite/protected_documents.zig").requireOperator(authority.secret, secret);
+    const bytes = switch (try catalog.getProtected(root, name)) {
+        inline else => |t| try t.keyDependenciesJson(std.heap.c_allocator, secret),
+    };
+    out.* = .{ .ptr = bytes.ptr, .len = bytes.len };
+}
+
 pub fn antfly_db_protected_rewrap_key(ptr: ?*anyopaque, name: Slice, operator_secret: Slice, request: Slice, out_ptr: ?*Buffer) callconv(.c) Code {
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_rewrap_key), .{ .name = "antfly_db_protected_rewrap_key" }), .{ ptr, name, operator_secret, request, out_ptr });
@@ -212,7 +229,7 @@ fn rewrap(root: *h.Handle, name: []const u8, secret: []const u8, request: []cons
 }
 
 comptime {
-    @import("exports.zig").publish(@This(), &.{ "antfly_db_set_protected_table_authority", "antfly_db_set_protected_table_revisions", "antfly_db_protected_table_policy", "antfly_db_protected_put", "antfly_db_protected_document_batch", "antfly_db_protected_document_patch", "antfly_db_protected_document_get_versioned", "antfly_db_protected_get", "antfly_db_protected_delete", "antfly_db_protected_select_json", "antfly_db_protected_rewrap_key" });
+    @import("exports.zig").publish(@This(), &.{ "antfly_db_set_protected_table_authority", "antfly_db_set_protected_table_revisions", "antfly_db_protected_table_policy", "antfly_db_protected_put", "antfly_db_protected_document_batch", "antfly_db_protected_document_patch", "antfly_db_protected_document_get_versioned", "antfly_db_protected_get", "antfly_db_protected_delete", "antfly_db_protected_select_json", "antfly_db_protected_key_dependencies", "antfly_db_protected_rewrap_key" });
 }
 
 test "capi named protected table enrollment guards ordinary access and database backups across reopen" {

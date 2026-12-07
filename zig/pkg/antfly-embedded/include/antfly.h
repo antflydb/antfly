@@ -730,6 +730,9 @@ antfly_error_code antfly_db_protected_document_get_versioned(antfly_db *db, antf
 antfly_error_code antfly_db_protected_get(antfly_db *db, antfly_slice table_name, antfly_slice proof, antfly_slice row_key, bool decrypt, antfly_buffer *out_json, antfly_buffer *out_private_bytes);
 antfly_error_code antfly_db_protected_delete(antfly_db *db, antfly_slice table_name, antfly_slice proof, antfly_slice row_key);
 antfly_error_code antfly_db_protected_select_json(antfly_db *db, antfly_slice table_name, antfly_slice proof, antfly_slice sql, antfly_slice parameters_json, antfly_buffer *out_result);
+/* Reauthenticate a named table's active file and field wrapping keys and
+ * report their IDs together with the enrolled file and policy IDs. */
+antfly_error_code antfly_db_protected_key_dependencies(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_buffer *out_json);
 /* Operator-only rotation. request_json specifies scope "file" or "field"
  * and the active key_id in the corresponding mounted keyring. Returns a
  * JSON boolean. A verified, already completed rotation returns false. */

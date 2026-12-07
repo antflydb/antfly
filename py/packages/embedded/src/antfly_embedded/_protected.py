@@ -163,6 +163,13 @@ class ProtectedTable:
         )
         return decode_json_response(value, raw), private_bytes
 
+    def key_dependencies(self, *, operator_secret: bytes) -> dict:
+        """Authenticate the file and field wrapping keys for this mounted generation."""
+        if not isinstance(operator_secret, bytes):
+            raise TypeError("operator_secret must be bytes")
+        (result,) = protected_call(self._root, "protected_key_dependencies", self._name, operator_secret, outputs=1)
+        return decode_json_response(result, False)
+
     def rewrap_key(self, scope: str, key_id: str, *, operator_secret: bytes) -> bool:
         """Rotate the mounted file or field wrapping key. A verified completed retry returns False."""
         if scope not in {"file", "field"} or not isinstance(operator_secret, bytes):

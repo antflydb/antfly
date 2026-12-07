@@ -103,6 +103,10 @@ with af.open("flat", storage=af.Storage.DIRECTORY) as db:
         table = db.protected_table("reports")
         restored_descriptor = table.policy()
         assert len(bytes(restored_descriptor["enrolled_file_id"])) == 16
+        dependencies = table.key_dependencies(operator_secret=secret)
+        assert dependencies["file_id"] == bytes(restored_descriptor["enrolled_file_id"]).hex()
+        assert dependencies["field_wrapping_key_id"] == json.loads(Path(options["field_keyring"]).read_text())["active"]
+        assert dependencies["file_wrapping_key_id"] == json.loads(Path(options["file_keyring"]).read_text())["active"]
         proof = _proof(secret, restored_descriptor["policy"], ["reader", "doctor"], "read", relational=False)
         assert table.get(proof, "old") == ({"title": "public"}, None)
         assert table.get(proof, "old", decrypt=True) == ({"title": "public", "notes": "old secret"}, None)

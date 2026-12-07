@@ -426,16 +426,28 @@ const State = struct {
         return true;
     }
 
-    fn authenticatesFileKey(s: *State, target_id: ?[]const u8) !bool {
+    fn authenticatedGeneration(s: *State) !@import("native.zig").GenerationKey {
         var generation = try s.connection.backend.native_docstore.?.file.captureGenerationKey(s.alloc) orelse return error.LiteFileKeyRequired;
-        defer generation.deinit(s.alloc);
+        errdefer generation.deinit(s.alloc);
         const file_cipher = @import("file_cipher.zig").FileCipher;
         var recovered = try file_cipher.unlock(s.alloc, s.file_keys.scoped(), generation.cipher.file_id, generation.envelope);
         defer recovered.deinit();
         if (!std.crypto.timing_safe.eql(record.DataKey, recovered.key, generation.cipher.key)) return error.CorruptInput;
-        const outer = try record.decode(generation.envelope);
-        const current = (try record.decode(outer.wrapped_key)).key_id;
-        return if (target_id) |requested| std.mem.eql(u8, current, requested) else true;
+        return generation;
+    }
+
+    fn fileWrappingId(envelope: []const u8) ![]const u8 {
+        return (try record.decode((try record.decode(envelope)).wrapped_key)).key_id;
+    }
+
+    fn authenticatedFieldRecord(s: *State) ![]u8 {
+        const provider = s.config.field_keys orelse return error.ProtectedFieldKeyRequired;
+        const encoded = try s.connection.backend.native_docstore.?.getCatalogRecordAlloc(s.alloc, s.catalogKey()) orelse return error.ProtectedFieldKeyRequired;
+        errdefer s.alloc.free(encoded);
+        var key = try record.open(s.alloc, provider, s.keyIdentity(), encoded);
+        defer key.deinit(s.alloc);
+        if (key.bytes.len != @sizeOf(record.DataKey)) return error.CorruptInput;
+        return encoded;
     }
 
     fn associated(self: *State, row: []const u8) [32]u8 {
@@ -713,7 +725,9 @@ pub const Table = opaque {
         const s = self.state();
         try requireOperator(s.config.signing_secret, operator_secret);
         try contract.validateName(target_id);
-        return s.authenticatesFileKey(target_id);
+        var generation = try s.authenticatedGeneration();
+        defer generation.deinit(s.alloc);
+        return std.mem.eql(u8, try State.fileWrappingId(generation.envelope), target_id);
     }
 
     /// Read both enrolled key envelopes and prove current control of their
@@ -721,14 +735,30 @@ pub const Table = opaque {
     pub fn confirmEnrollment(self: *Table, operator_secret: []const u8) ![16]u8 {
         const s = self.state();
         try requireOperator(s.config.signing_secret, operator_secret);
-        _ = try s.authenticatesFileKey(null);
-        const provider = s.config.field_keys orelse return error.ProtectedFieldKeyRequired;
-        const encoded = try s.connection.backend.native_docstore.?.getCatalogRecordAlloc(s.alloc, s.catalogKey()) orelse return error.ProtectedFieldKeyRequired;
+        var generation = try s.authenticatedGeneration();
+        defer generation.deinit(s.alloc);
+        const encoded = try s.authenticatedFieldRecord();
         defer s.alloc.free(encoded);
-        var key = try record.open(s.alloc, provider, s.keyIdentity(), encoded);
-        defer key.deinit(s.alloc);
-        if (key.bytes.len != 32) return error.CorruptInput;
-        return s.config.enrolled_file_id.?;
+        return generation.cipher.file_id;
+    }
+
+    /// Reauthenticate the two active wrappers even if their unwrapped data
+    /// keys are cached. This evidence describes only the selected generation.
+    pub fn keyDependenciesJson(self: *Table, a: A, operator_secret: []const u8) ![]u8 {
+        const s = self.state();
+        try requireOperator(s.config.signing_secret, operator_secret);
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
+        var generation = try s.authenticatedGeneration();
+        defer generation.deinit(s.alloc);
+        const field = try s.authenticatedFieldRecord();
+        defer s.alloc.free(field);
+        return std.json.Stringify.valueAlloc(a, .{
+            .file_id = std.fmt.bytesToHex(generation.cipher.file_id, .lower)[0..],
+            .policy_id = std.fmt.bytesToHex(s.config.policy.id, .lower)[0..],
+            .file_wrapping_key_id = try State.fileWrappingId(generation.envelope),
+            .field_wrapping_key_id = (try record.decode(field)).key_id,
+        }, .{});
     }
 
     pub fn signedEnrollment(self: *Table, operator_secret: []const u8) !EnrollmentReceipt {
@@ -1033,6 +1063,10 @@ pub const ColumnTable = opaque {
 
     pub fn rewrapFieldKey(self: *ColumnTable, operator_secret: []const u8, target_id: []const u8) !bool {
         return self.table().rewrapFieldKey(operator_secret, target_id);
+    }
+
+    pub fn keyDependenciesJson(self: *ColumnTable, a: A, operator_secret: []const u8) ![]u8 {
+        return self.table().keyDependenciesJson(a, operator_secret);
     }
 
     pub fn signedEnrollment(self: *ColumnTable, operator_secret: []const u8) !EnrollmentReceipt {

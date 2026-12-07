@@ -152,7 +152,10 @@ wrapper, and a directory entry checks the store key envelope. Values inside
 an archive or database can have their own field keys. Before retirement,
 account for those keys, unlisted versions, running databases, volume
 snapshots and object-store encryption separately. A recovery drill should
-exercise access to the protected data inside the restored database.
+exercise access to the protected data inside the restored database. For a
+restored named managed table, `table.key_dependencies(operator_secret=secret)`
+authenticates the child file and field wrapping keys. Record its policy and
+file IDs with the archive version. [Embedded recovery API](../../zig/CAPI.md#encrypted-lite-connections)
 
 ## Report version 1
 

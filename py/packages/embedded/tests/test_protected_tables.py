@@ -123,6 +123,14 @@ def test_named_protected_tables_with_signed_grants(require_native, tmp_path, rel
         enrollment = table.policy()
         assert len(bytes(enrollment["enrollment_tag"])) == 32
         policy = enrollment["policy"]
+        assert table.key_dependencies(operator_secret=secret) == {
+            "file_id": bytes(enrollment["enrolled_file_id"]).hex(),
+            "policy_id": bytes(policy["id"]).hex(),
+            "file_wrapping_key_id": "key",
+            "field_wrapping_key_id": "key",
+        }
+        with pytest.raises(af.errors.AntflyError):
+            table.key_dependencies(operator_secret=secrets.token_bytes(32))
         if sql_ddl:
             assert int(receipt["table_id"]) == policy["table_id"]
             assert receipt["enrolled_file_id"] == bytes(enrollment["enrolled_file_id"]).hex()
@@ -417,7 +425,16 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
         table = db.protected_table("reports")
         policy = table.policy()["policy"]
         table.put(_proof(secret, policy, ["writer"], "write", relational=False), "one", {"notes": "secret", "v": 9})
+        before = table.key_dependencies(operator_secret=secret)
+        expected = dict(before)
         for scope in keys:
+            # The keys used for the preceding write are cached. The custody
+            # check still has to obtain both historical keys from the providers.
+            deploy(scope, "new", ["new"])
+            with pytest.raises(af.errors.AntflyError):
+                table.key_dependencies(operator_secret=secret)
+            deploy(scope, "old", ["old"])
+            assert table.key_dependencies(operator_secret=secret) == expected
             assert not table.rewrap_key(scope, "old", operator_secret=secret)
             with pytest.raises(af.errors.InvalidArgumentError):
                 table.rewrap_key(scope, "new", operator_secret=b"not the operator")
@@ -426,6 +443,8 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
             deploy(scope, "new", ["old", "new"])
             assert table.rewrap_key(scope, "new", operator_secret=secret)
             deploy(scope, "new", ["new"])
+            expected[scope + "_wrapping_key_id"] = "new"
+            assert table.key_dependencies(operator_secret=secret) == expected
             assert not table.rewrap_key(scope, "new", operator_secret=secret)
         enrollment = table.policy()
         assert enrollment["policy"] == policy
@@ -438,6 +457,7 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
         db.configure_protected_tables(options, signing_secret=secret)
         table = db.protected_table("reports")
         assert table.policy() == enrollment
+        assert table.key_dependencies(operator_secret=secret) == expected
         assert all(not table.rewrap_key(scope, "new", operator_secret=secret) for scope in keys)
         proof = _proof(secret, policy, ["reader", "doctor"], "read", relational=False)
         assert table.get(proof, "one", decrypt=True) == ({"v": 9, "notes": "secret"}, None)
