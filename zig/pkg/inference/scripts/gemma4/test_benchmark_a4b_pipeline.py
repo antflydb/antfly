@@ -337,6 +337,10 @@ w.flush()
                             for frame in worker:
                                 self.assertGreater(frame["round_trip_ns"], 0)
                                 self.assertEqual(frame["compute_readback_ns"], 3)
+                    self.assertEqual(len(result["shard_verify_seconds"]), 3)
+                    for elapsed in result["shard_verify_seconds"]:
+                        self.assertGreater(elapsed, 0)
+                        self.assertLessEqual(elapsed, result["verify_seconds"])
                     traffic = result["shard_boundary_traffic"]
                     self.assertEqual(len(traffic), 3)
                     for stage in result["shard_worker_timings"]:
@@ -581,7 +585,12 @@ os.execvp(argv[0], argv)
             cli[cli.index("--kv-budget-mb") + 1] = "1"
             failed_run = subprocess.run(cli, capture_output=True, env=env, timeout=20)
             self.assertNotEqual(failed_run.returncode, 0)
-            self.assertIn("AssertionError", (failed / "stage-0.log").read_text())
+            # Either worker can report the invalid budget before its peer exits.
+            self.assertIn(
+                "AssertionError",
+                (failed / "stage-0.log").read_text()
+                + (failed / "stage-1.log").read_text(),
+            )
             self.assertFalse((failed / "timing.json").exists())
 
             media = [root / "first-copy", root / "second-copy"]

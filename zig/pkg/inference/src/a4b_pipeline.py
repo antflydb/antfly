@@ -370,10 +370,20 @@ async def benchmark(args):
         if media:
             for files, media_path in zip(paths, media):
                 files.append(media_path)
+        # Each interval includes the SSH launch and hashing the stage's files.
+        # The requests overlap, so the longest interval locates a slow worker.
+        verify_by_stage = [0.0] * len(paths)
+
+        async def verify_stage(index, worker, files):
+            before = time.monotonic()
+            result = await file_digests(worker[0], files, known_hosts)
+            verify_by_stage[index] = time.monotonic() - before
+            return result
+
         digests = await asyncio.gather(
             *(
-                file_digests(worker[0], files, known_hosts)
-                for worker, files in zip(args.worker, paths)
+                verify_stage(idx, worker, files)
+                for idx, (worker, files) in enumerate(zip(args.worker, paths))
             )
         )
         if any(result[0] != args.sha256 for result in digests):
@@ -576,6 +586,7 @@ async def benchmark(args):
             raise RuntimeError("a worker failed during shutdown")
         workers_exited = time.monotonic()
         if traffic is not None:
+            response["shard_verify_seconds"] = verify_by_stage
             response["shard_boundary_traffic"] = traffic
             response["shard_worker_timings"] = [
                 worker_boundary_timings(
