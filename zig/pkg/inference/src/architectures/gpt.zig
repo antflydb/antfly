@@ -3637,10 +3637,15 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
         decode_context != null and decode_context.?.attention_mode == .paged_prefill and query_seq_len > 1 and
         gemma4_runtime.isQualifiedA4bArchitecture(config) and a4b_feature_flags.highMemoryFastPathEnabled() and
         !getenvBool("TERMITE_METAL_DISABLE_A4B_PREFILL_LAYER_FRAME");
-    const pair_prefill_layers = a4b_metal_prefill and getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS");
-    var a4b_frame: Submission = if (frame_needed or pair_prefill_layers) try Submission.begin(cb) else .{ .backend = cb };
+    const prefill_frame_layers: usize = if (a4b_metal_prefill)
+        std.math.clamp(platform.env.getenvUsize("ANTFLY_INFERENCE_METAL_PREFILL_LAYERS_PER_FRAME") orelse
+            @as(usize, if (getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS")) 2 else 1), 1, 8)
+    else
+        1;
+    const group_prefill_layers = prefill_frame_layers > 1;
+    var a4b_frame: Submission = if (frame_needed or group_prefill_layers) try Submission.begin(cb) else .{ .backend = cb };
     defer a4b_frame.deinit();
-    if (a4b_frame.owns) try cb.decoderRuntimeSetActiveFrameRegime(if (pair_prefill_layers) .prefill else .decode);
+    if (a4b_frame.owns) try cb.decoderRuntimeSetActiveFrameRegime(if (group_prefill_layers) .prefill else .decode);
 
     // Keep a frame active across eager Qwen3-VL decode layers. This coalesces
     // adjacent work around required runtime drains while preserving mRoPE,
@@ -3852,7 +3857,7 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
             hidden = cloned_hidden;
             owns_hidden = true;
         }
-        if (pair_prefill_layers and a4b_frame.owns and (layer + 1) % 2 == 0 and layer + 1 < config.num_hidden_layers) {
+        if (group_prefill_layers and a4b_frame.owns and (layer + 1) % prefill_frame_layers == 0 and layer + 1 < config.num_hidden_layers) {
             try a4b_frame.finish();
             for (deferred_a4b_hidden_frees.items) |tensor| cb.free(tensor);
             deferred_a4b_hidden_frees.clearRetainingCapacity();
@@ -7277,6 +7282,9 @@ fn decoderBlockImpl(
             try attnProject(cb, allocator, config, normed, total, hidden_size, @intCast(q_projection_dim), layer, "q", &name_buf);
         var q_projected_owned = true;
         defer if (q_projected_owned) freeTensorWithCleanup(cb, q_projected, raw_overrides.cleanup);
+        const separate_kv_prefill = cb.kind() == .metal and a4b_feature_flags.resident_decode_request and
+            total > 1 and hidden_size == 2816 and num_kv_heads * head_dim == 2048 and
+            getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_SEPARATE_KV");
         const k: CT, const v_omitted_local: bool, const v_local: CT = if (shares_kv)
             .{ try createZeroCT(cb, allocator, total, kv_dim), false, try createZeroCT(cb, allocator, total, kv_dim) }
         else if (attn_k_slot != null and attn_v_slot != null and (config.family == .qwen3 or config.family == .qwen3_vl)) blk_kv: {
@@ -7305,7 +7313,7 @@ fn decoderBlockImpl(
                 .out_dim = num_kv_heads * head_dim,
             })) orelse try attnProjectPair(cb, config, normed, total, hidden_size, num_kv_heads * head_dim, layer, "k", "v", &name_buf);
             break :blk_kv .{ kv.first, false, kv.second };
-        } else if (config.family == .gemma and !config.layerOmitsVProj(layer)) blk_kv: {
+        } else if (config.family == .gemma and !config.layerOmitsVProj(layer) and !separate_kv_prefill) blk_kv: {
             if (attn_k_slot != null and attn_v_slot != null) {
                 const kv = (try cb.decoderRuntimeApplyLinearPair(&.{
                     .slot_a = attn_k_slot.?,
