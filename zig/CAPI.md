@@ -615,8 +615,8 @@ database's API fence and never own the file runtime. Close them with
 entered calls, invalidates its table handles, and releases all sessions and
 cursors. Database SQL/catalog/session operations require the database handle.
 
-Portable `.afb` archives contain the complete embedded database: its live
-table catalog, schemas, documents, index and enrichment definitions, stored
+Portable `.afb` archives cover ordinary tables, including the live table
+catalog, schemas, documents, index and enrichment definitions, stored
 artifacts, and UNIQUE/FK constraint state. Export and import require the
 database handle. Import requires an empty database without open table handles,
 SQL sessions, or cursors. Restore builds every table in an unpublished
@@ -641,6 +641,16 @@ reader holds one 256 KiB frame and one write batch, plus the current record
 and catalog. Pass NULL or an empty staging path for streaming-only restore.
 Older native libraries use the supplied staging directory for
 plaintext scratch. Supply a protected directory when supporting those versions.
+
+For managed named tables, configure the directory handle with
+`antfly_db_set_protected_table_authority` before encrypted export or import.
+Their backup payload carries an encrypted native snapshot for each selected
+managed child. It preserves that child's file identity, scoped field envelope,
+schema, public indexes and access policy. Restore requires the matching signing
+secret, the historical file and field wrapping keys, and current principal
+and catalog revisions. A plaintext backup selecting a managed table fails.
+[Managed named-table backup and recovery](ENCRYPTION.md#named-managed-tables-in-an-embedded-directory)
+
 The embedded database archive and the single-table Lite CLI archive use
 different payload formats. Use the embedded import for a database archive.
 The `antfly backup verify` command authenticates either envelope. An AWS

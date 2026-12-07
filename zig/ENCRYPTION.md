@@ -459,7 +459,34 @@ with af.open(path, storage=af.Storage.DIRECTORY) as db:
     result = vitals.select(read_proof, "SELECT visits FROM vitals")
 ```
 
-Whole-database logical export and replacement of an enrolled directory reject the operation until the archive can preserve each child and policy. A selected logical backup can include ordinary tables. Recover the complete protected database from a consistent physical copy taken after closing the directory root, including every child file, with the matching provider configuration and historical keys. Named enrollment inside a single Lite file, migrations of existing ordinary tables, cluster enrollment, and pgwire access remain open.
+A configured directory root can export all tables or select named tables with
+`db.backup_to_file(path, keyring=archive_keyring, tables=...)`. An archive that
+includes a managed table records its stable identity, schema, issuer and policy
+alongside an encrypted physical snapshot. Each child keeps its file and field
+key envelopes, including historical wrapping-key IDs. Capture checks the
+snapshot with both providers. An independent archive key authenticates the
+outer AFE stream. The configured signing secret authenticates the inner
+digest, principal revision and catalog epoch. The export stages one encrypted
+child at a time beside the output.
+
+To recover, open an empty directory database, call
+`configure_protected_tables` with the matching database, issuer, signing secret
+and historical file and field key providers, then call
+`import_encrypted_file(path, keyring=archive_keyring)`. The current principal
+revision and catalog epoch must be at least those captured in the archive.
+Restore verifies both archive footers, the protected files, schema bindings
+and field envelopes in an unpublished directory generation before installing
+its catalog. Generic plaintext exports still reject managed tables. A
+selection containing only ordinary tables retains the original database
+archive format. Single-file Lite destinations reject managed archives.
+A packaged macOS arm64 library restored a mixed archive after source deletion
+and restored a selected managed table after its initial file and field keys
+were retired. Missing or incorrect credentials, stale authorization revisions
+and a damaged final frame left the destination empty across a cold reopen.
+[Embedded recovery test](../py/packages/embedded/tests/test_protected_archives.py)
+
+Named enrollment inside a single Lite file, migration of ordinary tables into
+managed tables, cluster enrollment and pgwire access remain open.
 
 #### Rotating a named table’s wrapping keys
 

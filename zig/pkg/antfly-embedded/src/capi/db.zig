@@ -4564,6 +4564,11 @@ fn importDatabaseImage(handle: *Handle, source: anytype) capi.ErrorCode {
     var parsed = if (in_memory) @import("database_backup.zig").parse(handle.alloc, source.bytes()) catch |err| return capi.mapError(err) else {};
     defer if (in_memory) parsed.deinit();
     const archive = if (in_memory) &parsed else source;
+    if (!in_memory and archive.has_managed) {
+        if (handle.owned_lite_backend != null or handle.protected_authority == null or handle.protected_authority.?.field == null)
+            return capi.mapError(error.Forbidden);
+        archive.authority = handle.protected_authority;
+    }
     @import("sql_ddl.zig").invalidate(handle);
     handle.sql_commit_recovery_needed = true;
     if (handle.owned_lite_backend != null) {

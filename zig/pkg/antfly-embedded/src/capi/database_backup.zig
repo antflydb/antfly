@@ -24,8 +24,13 @@ const portable = @import("../storage/portable_backup.zig");
 const store_mod = @import("../storage/docstore.zig");
 const lite_restore = @import("../storage/lite/portable_restore.zig");
 const magic = "ANTFLYDBAFB\x00\x01";
+const managed_magic = "ANTFLYDBAFB\x00\x02";
+const catalog_mod = @import("../storage/lite/embedded_catalog.zig");
+const protected = @import("protected_tables.zig");
 const max_tables = 4096;
-const catalog_key = @import("../storage/lite/embedded_catalog.zig").key;
+const max_policy_bytes = 512 * 1024;
+const max_policies_bytes = 16 * 1024 * 1024;
+const catalog_key = catalog_mod.key;
 
 fn imageKey(key: []const u8) bool {
     // Keep the engine's portable primary boundary. Source index checkpoints,
@@ -46,10 +51,10 @@ pub fn exportDatabase(handle: *h.Handle, out: *std.ArrayList(u8)) !void {
 pub fn exportTables(handle: *h.Handle, out: *std.ArrayList(u8), selected: ?[]const []const u8) !void {
     var output = std.Io.Writer.Allocating.fromArrayList(handle.alloc, out);
     defer out.* = output.toArrayList();
-    try exportTablesToWriter(handle, &output.writer, selected);
+    try exportTablesToWriter(handle, &output.writer, selected, null);
 }
 
-fn exportTablesToWriter(handle: *h.Handle, sink: *std.Io.Writer, selected: ?[]const []const u8) !void {
+fn exportTablesToWriter(handle: *h.Handle, sink: *std.Io.Writer, selected: ?[]const []const u8, encrypted_output: ?[]const u8) !void {
     try tables.requireDatabase(handle);
     try tables.loadCatalog(handle);
     var requested: std.StringHashMapUnmanaged(void) = .empty;
@@ -58,11 +63,23 @@ fn exportTablesToWriter(handle: *h.Handle, sink: *std.Io.Writer, selected: ?[]co
         for (names) |name| {
             if (std.mem.eql(u8, name, "default")) continue;
             if ((try requested.getOrPut(handle.alloc, name)).found_existing) return error.InvalidArgument;
-            _ = try tables.get(handle, name);
+            const id = handle.embedded_table_records.get(name) orelse return error.UndefinedTable;
+            if (!handle.protected_records.contains(id)) _ = try tables.get(handle, name);
         }
-    } else try tables.load(handle);
-    const count = if (selected != null) requested.count() + 1 else handle.embedded_tables.count() + 1;
-    if (count > max_tables) return error.SqlProgramLimitExceeded;
+    } else try tables.loadOrdinary(handle);
+    var managed: std.ArrayList(catalog_mod.Record) = .empty;
+    defer managed.deinit(handle.alloc);
+    var entries = handle.embedded_table_records.iterator();
+    while (entries.next()) |entry| {
+        if (selected != null and !requested.contains(entry.key_ptr.*)) continue;
+        if (handle.protected_records.get(entry.value_ptr.*)) |policy| {
+            if (encrypted_output == null or handle.protected_authority == null) return error.Forbidden;
+            try managed.append(handle.alloc, .{ .id = entry.value_ptr.*, .name = entry.key_ptr.*, .protection = policy.value });
+        }
+    }
+    const total: usize = if (selected != null) requested.count() + 1 else handle.embedded_table_records.count() + 1;
+    if (total > max_tables) return error.SqlProgramLimitExceeded;
+    const count = total - managed.items.len;
     const owners = try handle.alloc.alloc(*h.db_mod.DB, count);
     defer handle.alloc.free(owners);
     const names = try handle.alloc.alloc([]const u8, count);
@@ -106,7 +123,7 @@ fn exportTablesToWriter(handle: *h.Handle, sink: *std.Io.Writer, selected: ?[]co
     defer std.crypto.secureZero(u8, &buffer);
     var hashing = sink.hashed(&hash, &buffer);
     const out = &hashing.writer;
-    try out.writeAll(magic);
+    try out.writeAll(if (managed.items.len == 0) magic else managed_magic);
     try out.writeInt(u32, @intCast(count), .little);
     try out.writeInt(u64, handle.embedded_next_table_id, .little);
     for (owners, names) |db, name| {
@@ -142,8 +159,62 @@ fn exportTablesToWriter(handle: *h.Handle, sink: *std.Io.Writer, selected: ?[]co
         }
         try out.writeInt(u32, 0, .little);
     }
+    if (managed.items.len > 0) try writeManagedSnapshots(handle, io, out, managed.items, encrypted_output.?);
     try out.flush();
-    try sink.writeAll(&hash.finalResult());
+    const digest = hash.finalResult();
+    try sink.writeAll(&digest);
+    if (managed.items.len > 0) try sink.writeAll(&authorityTag(handle.protected_authority.?.secret, &digest));
+}
+
+fn authorityTag(secret: []const u8, digest: *const [32]u8) [32]u8 {
+    const Mac = std.crypto.auth.hmac.sha2.HmacSha256;
+    var mac = Mac.init(secret);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&mac));
+    mac.update("antfly/embedded/protected-backup/v1\x00");
+    mac.update(digest);
+    var tag: [32]u8 = undefined;
+    mac.final(&tag);
+    return tag;
+}
+
+fn writeManagedSnapshots(handle: *h.Handle, io: std.Io, out: *std.Io.Writer, records: []const catalog_mod.Record, encrypted_output: []const u8) !void {
+    const authority = handle.protected_authority orelse return error.Forbidden;
+    if (authority.field == null) return error.ProtectedFieldKeyRequired;
+    try out.writeInt(u64, authority.revision.load(.acquire), .little);
+    try out.writeInt(u64, authority.epoch.load(.acquire), .little);
+    try out.writeInt(u32, @intCast(records.len), .little);
+    // At most one stable, already encrypted child is staged at a time. Its
+    // file and field envelopes remain bound to the original policy and file ID.
+    const dir = try std.mem.concat(handle.alloc, u8, &.{ encrypted_output, ".children" });
+    defer handle.alloc.free(dir);
+    try std.Io.Dir.cwd().createDir(io, dir, .fromMode(0o700));
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch |err| std.log.err("cannot remove encrypted backup staging {s}: {s}", .{ dir, @errorName(err) });
+    const path = try std.fs.path.join(handle.alloc, &.{ dir, "child.aflite" });
+    defer handle.alloc.free(path);
+    var policy_bytes: usize = 0;
+    for (records) |record| {
+        const descriptor = try std.json.Stringify.valueAlloc(handle.alloc, record, .{});
+        defer handle.alloc.free(descriptor);
+        policy_bytes += descriptor.len;
+        if (descriptor.len > max_policy_bytes or policy_bytes > max_policies_bytes) return error.BackupManifestTooLarge;
+        const owner = try tables.getProtected(handle, record.name);
+        switch (owner) {
+            inline else => |table| try table.copyArchiveSnapshot(authority.secret, path),
+        }
+        defer std.Io.Dir.cwd().deleteFile(io, path) catch |err| std.log.err("cannot remove encrypted backup child {s}: {s}", .{ path, @errorName(err) });
+        var file = try std.Io.Dir.cwd().openFile(io, path, .{ .lock = .shared });
+        defer file.close(io);
+        const stat = try file.stat(io);
+        if (stat.kind != .file or stat.size == 0 or stat.size > lite_restore.max_afb_file_bytes) return error.BackupExpansionLimitExceeded;
+        try out.writeInt(u32, @intCast(descriptor.len), .little);
+        try out.writeAll(descriptor);
+        try out.writeInt(u64, stat.size, .little);
+        var buf: [64 * 1024]u8 = undefined;
+        var reader = file.reader(io, &buf);
+        try reader.interface.streamExact64(out, stat.size);
+        const after = try file.stat(io);
+        if (after.size != stat.size or !std.meta.eql(after.mtime, stat.mtime) or !std.meta.eql(after.ctime, stat.ctime)) return error.SourceFileChanged;
+    }
 }
 
 pub fn exportEncryptedFile(handle: *h.Handle, path: []const u8, keyring_path: []const u8, selected: ?[]const []const u8) !void {
@@ -157,7 +228,7 @@ pub fn exportEncryptedFile(handle: *h.Handle, path: []const u8, keyring_path: []
     var archive = try @import("../storage/encrypted_backup.zig").Sealer.init(a, io, ring.provider(), "", &writer.interface);
     defer archive.deinit(a);
     var limited = @import("../storage/lite/restore_staging.zig").LimitedWriter.init(&archive.interface, lite_restore.max_afb_file_bytes);
-    exportTablesToWriter(handle, &limited.interface, selected) catch |err| {
+    exportTablesToWriter(handle, &limited.interface, selected, staged.path) catch |err| {
         if (limited.exceeded) return error.BackupExpansionLimitExceeded;
         return err;
     };
@@ -253,6 +324,9 @@ pub fn parse(alloc: std.mem.Allocator, bytes: []const u8) !Archive {
 pub const StreamArchive = struct {
     source: *@import("../storage/encrypted_backup.zig").Opener,
     authenticated: bool = false,
+    has_managed: bool = false,
+    authority: ?*protected.Mount = null,
+    managed_records: []const catalog_mod.Record = &.{},
     input: *std.Io.Reader.Limited,
     arena: std.heap.ArenaAllocator,
     images: []Image = &.{},
@@ -266,7 +340,8 @@ pub const StreamArchive = struct {
         errdefer self.deinit();
         var signature: [magic.len]u8 = undefined;
         try self.readAll(&signature, true);
-        if (!std.mem.eql(u8, &signature, magic)) return error.InvalidBackupRequest;
+        self.has_managed = std.mem.eql(u8, &signature, managed_magic);
+        if (!self.has_managed and !std.mem.eql(u8, &signature, magic)) return error.InvalidBackupRequest;
         const count = try self.int(u32);
         self.next_id = try self.int(u64);
         if (count == 0 or count > max_tables or self.next_id < 2) return error.InvalidBackupRequest;
@@ -342,8 +417,14 @@ pub const StreamArchive = struct {
         const expected = self.hash.finalResult();
         var digest: [32]u8 = undefined;
         try self.readAll(&digest, false);
-        if (!std.mem.eql(u8, &expected, &digest) or self.chunk.len != 0 or try self.source.nextFrame() != null)
-            return error.InvalidBackupRequest;
+        if (!std.mem.eql(u8, &expected, &digest)) return error.InvalidBackupRequest;
+        if (self.has_managed) {
+            const authority = self.authority orelse return error.Forbidden;
+            var supplied: [32]u8 = undefined;
+            try self.readAll(&supplied, false);
+            if (!std.crypto.timing_safe.eql([32]u8, supplied, authorityTag(authority.secret, &digest))) return error.Forbidden;
+        }
+        if (self.chunk.len != 0 or try self.source.nextFrame() != null) return error.InvalidBackupRequest;
         var extra: [1]u8 = undefined;
         if (self.input.remaining != .nothing or try self.input.unlimited.readSliceShort(&extra) != 0) return error.SourceFileChanged;
         self.authenticated = true;
@@ -457,10 +538,76 @@ fn stageFreshLiteImage(alloc: std.mem.Allocator, backend: *h.lite_backend.Handle
     try h.db_mod.DB.stageFreshEmbeddedStore(alloc, &store, reader, .{ .table_id = image.id, .shard_id = image.shard_id, .range_id = image.range_id });
 }
 
+fn stageManaged(archive: *StreamArchive, alloc: std.mem.Allocator, io: std.Io, path: []const u8) !void {
+    const authority = archive.authority orelse return error.Forbidden;
+    const revision = try archive.int(u64);
+    const epoch = try archive.int(u64);
+    if (revision == 0 or epoch == 0 or revision > authority.revision.load(.acquire) or epoch > authority.epoch.load(.acquire)) return error.Forbidden;
+    const n = try archive.int(u32);
+    if (n == 0 or n > max_tables - archive.images.len) return error.InvalidBackupRequest;
+    const owned = archive.arena.allocator();
+    const records = try owned.alloc(catalog_mod.Record, n);
+    var policy_bytes: usize = 0;
+    const dir = try std.fs.path.join(alloc, &.{ path, "embedded", "tables" });
+    defer alloc.free(dir);
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+    for (records) |*slot| {
+        const len = try archive.int(u32);
+        if (len == 0 or len > max_policy_bytes or len > max_policies_bytes - policy_bytes) return error.BackupManifestTooLarge;
+        policy_bytes += len;
+        const bytes = try alloc.alloc(u8, len);
+        defer alloc.free(bytes);
+        try archive.readAll(bytes, true);
+        slot.* = try std.json.parseFromSliceLeaky(catalog_mod.Record, owned, bytes, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
+        const desc = slot.protection orelse return error.InvalidBackupRequest;
+        if (slot.id == archive.images[0].id or slot.name.len > 1024 or std.mem.indexOfScalar(u8, slot.name, 0) != null) return error.InvalidBackupRequest;
+        try catalog_mod.validate(alloc, .{ .next_id = archive.next_id, .tables = &.{slot.*} });
+        _ = try authority.config(desc);
+        const size = try archive.int(u64);
+        if (size == 0 or size > archive.remaining) return error.InvalidBackupRequest;
+        const child = try protected.pathAlloc(alloc, path, slot.*);
+        defer alloc.free(child);
+        var file = try std.Io.Dir.cwd().createFile(io, child, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+        defer file.close(io);
+        var offset: u64 = 0;
+        while (offset < size) {
+            const part = try archive.part(@intCast(@min(size - offset, 64 * 1024)), true);
+            try file.writePositionalAll(io, part, offset);
+            offset += part.len;
+        }
+        try file.sync(io);
+    }
+    const fs = @import("antfly_runtime_fs").fs_paths;
+    try fs.syncDirPortable(io, dir);
+    try fs.syncDirPortable(io, std.fs.path.dirname(dir).?);
+    try fs.syncDirPortable(io, path);
+    archive.managed_records = records;
+}
+
+fn verifyManagedChildren(archive: *StreamArchive, alloc: std.mem.Allocator, io: std.Io, path: []const u8) !void {
+    const authority = archive.authority orelse return error.Forbidden;
+    const values = @import("../storage/lite/protected_documents.zig");
+    for (archive.managed_records) |record| {
+        const desc = record.protection.?;
+        const config = try authority.config(desc);
+        const child = try protected.pathAlloc(alloc, path, record);
+        defer alloc.free(child);
+        const owner: protected.Owner = if (desc.relational_schema) |schema|
+            .{ .relational = try values.ColumnTable.open(alloc, io, child, config, schema, true) }
+        else
+            .{ .document = try values.Table.open(alloc, io, child, config, true) };
+        defer owner.close();
+        switch (owner) {
+            inline else => |table| try table.verifyArchiveAccess(authority.secret),
+        }
+    }
+}
+
 /// Stage into an exclusively created Lite backend or an unpublished directory
 /// generation. Only the authenticated archive can advance to activation.
 pub fn stageStream(archive: *StreamArchive, alloc: std.mem.Allocator, backend: ?*h.lite_backend.Handle, path: []const u8, root_options: h.db_mod.OpenOptions, directory_keys: ?*DirectoryKeys) !void {
     if (backend != null and directory_keys != null) return error.InvalidArgument;
+    if (archive.has_managed and (backend != null or archive.authority == null or archive.authority.?.field == null)) return error.Forbidden;
     var directory_root: ?h.db_mod.DB = null;
     defer if (directory_root) |*root| root.close();
     if (backend == null) {
@@ -479,7 +626,9 @@ pub fn stageStream(archive: *StreamArchive, alloc: std.mem.Allocator, backend: ?
             try populateImage(alloc, &directory_root.?, null, path, ordinal, image, .stage, &reader, directory_keys);
         }
     }
+    if (archive.has_managed) try stageManaged(archive, alloc, directory_root.?.backend_runtime.io().?, path);
     try archive.finish();
+    if (archive.has_managed) try verifyManagedChildren(archive, alloc, directory_root.?.backend_runtime.io().?, path);
     if (directory_root) |*root| try root.closeFallible();
 }
 
@@ -497,10 +646,13 @@ pub fn populate(alloc: std.mem.Allocator, root: *h.db_mod.DB, backend: ?*h.lite_
     }
     // Reconstruct only live catalog entries; dropped physical namespaces and
     // transaction receipts are deliberately outside the portable image.
-    const records = try alloc.alloc(struct { name: []const u8, id: u64 }, archive.images.len - 1);
+    const managed: []const catalog_mod.Record = if (@TypeOf(archive) == *StreamArchive) archive.managed_records else &.{};
+    const ordinary = archive.images[1..];
+    const records = try alloc.alloc(catalog_mod.Record, ordinary.len + managed.len);
     defer alloc.free(records);
-    for (records, archive.images[1..]) |*record, image| record.* = .{ .name = image.name, .id = image.id };
-    const catalog = try std.json.Stringify.valueAlloc(alloc, .{ .next_id = archive.next_id, .tables = records }, .{});
+    for (records[0..ordinary.len], ordinary) |*record, image| record.* = .{ .name = image.name, .id = image.id };
+    @memcpy(records[ordinary.len..], managed);
+    const catalog = try catalog_mod.encode(alloc, .{ .next_id = archive.next_id, .tables = records });
     defer alloc.free(catalog);
     var write = try root.core.store.beginWriteTxn();
     errdefer write.abort();
