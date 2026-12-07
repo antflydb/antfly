@@ -243,22 +243,29 @@ pub fn Peer(comptime Log: type) type {
         pub const Start = union(enum) { committed: u64, proposal: Log.Proposal };
 
         pub fn start(self: *Self, request_id: u128, bytes: []const u8) !Start {
-            return self.startAfter(null, request_id, bytes, false);
+            return self.startAfter(null, try self.prepareSubmission(request_id, bytes, false), false);
         }
 
-        fn startAfter(self: *Self, prefix: ?u64, request_id: u128, bytes: []const u8, control: bool) !Start {
+        fn prepareSubmission(self: *Self, request_id: u128, bytes: []const u8, control: bool) !Wire.Content {
             if (self.config.max_frame_bytes < @max(Wire.vote_frame_size, Wire.record_with_content_overhead) or bytes.len > self.config.max_frame_bytes - Wire.record_with_content_overhead)
                 return error.FrameTooLarge;
-            const value = if (control) Log.sealDigest(bytes) else Log.digest(request_id, bytes);
+            return .{
+                .value = if (control) Log.sealDigest(bytes) else Log.digest(request_id, bytes),
+                .request = request_id,
+                .bytes = bytes,
+            };
+        }
+
+        fn startAfter(self: *Self, prefix: ?u64, content: Wire.Content, control: bool) !Start {
             const protection = try self.lockForMutation();
             defer self.unlockAfterMutation(protection);
             if (control) if (self.log.sealed) |cut| {
-                if ((try self.log.decision(try self.log.slot(cut))).? != value) return error.WrongSuccessor;
+                if ((try self.log.decision(try self.log.slot(cut))).? != content.value) return error.WrongSuccessor;
                 if (prefix) |expected| if (cut - 1 != expected) return error.PrefixChanged;
                 return .{ .committed = cut };
             };
             if (!control) {
-                if (try self.log.receipt(request_id, value)) |index| {
+                if (try self.log.receipt(content.request, content.value)) |index| {
                     if (prefix) |expected| if (index - 1 != expected) return error.PrefixChanged;
                     return .{ .committed = index };
                 }
@@ -266,7 +273,7 @@ pub fn Peer(comptime Log: type) type {
             if (prefix) |expected| if (self.log.committed != expected) return error.PrefixChanged;
             if (self.log.sealed != null) return error.ConfigurationSealed;
             const index = try std.math.add(u64, self.log.committed, 1);
-            return .{ .proposal = try self.log.proposeWithPayload(index, value, request_id, bytes) };
+            return .{ .proposal = try self.log.proposeWithPayload(index, content.value, content.request, content.bytes) };
         }
 
         /// Each request belongs to one recorder and may be dispatched
@@ -275,28 +282,39 @@ pub fn Peer(comptime Log: type) type {
         pub fn vote(self: *Self, voter: usize, req: Log.Request) !Log.Reply {
             const content = try self.initialContent(req.step, req.proposal.value);
             defer if (content) |c| c.deinit(self.alloc);
-            return self.voteWithContent(voter, req, content, null);
+            return self.voteWithContent(voter, req, wireContent(req.proposal.value, content), null);
+        }
+
+        fn wireContent(value: u256, content: ?Log.Content) ?Wire.Content {
+            const c = content orelse return null;
+            return .{ .value = value, .request = c.request, .bytes = c.bytes() };
         }
 
         fn initialContent(self: *Self, step: u64, value: u256) !?Log.Content {
             if (step != 4) return null;
-            return self.localContent(value) catch |err| switch (err) {
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            return self.fetchIfRetained(value);
+        }
+
+        fn fetchIfRetained(self: *Self, value: u256) !?Log.Content {
+            return self.log.fetch(self.alloc, value) catch |err| switch (err) {
                 error.MissingPayload => null,
                 else => return err,
             };
         }
 
-        fn voteWithContent(self: *Self, voter: usize, req: Log.Request, initial: ?Log.Content, predecessor: ?u256) !Log.Reply {
+        fn voteWithContent(self: *Self, voter: usize, req: Log.Request, initial: ?Wire.Content, predecessor: ?u256) !Log.Reply {
             var hint = predecessor;
             var fetched: ?Log.Content = null;
             defer if (fetched) |c| c.deinit(self.alloc);
             var remaining = self.config.max_prefix_entries_per_vote;
             while (true) {
                 const value = req.proposal.value;
-                const content = initial orelse fetched;
+                const content = initial orelse wireContent(value, fetched);
                 const record: Wire.Record = .{
                     .req = req,
-                    .content = if (content) |c| .{ .value = value, .request = c.request, .bytes = c.bytes() } else null,
+                    .content = content,
                     .predecessor = hint,
                 };
                 hint = null;
@@ -342,14 +360,13 @@ pub fn Peer(comptime Log: type) type {
         }
 
         const VoteResult = struct { voter: usize, reply: anyerror!Log.Reply };
-        fn remoteVote(self: *Self, voter: usize, req: Log.Request, content: ?Log.Content, predecessor: ?u256) VoteResult {
+        fn remoteVote(self: *Self, voter: usize, req: Log.Request, content: ?Wire.Content, predecessor: ?u256) VoteResult {
             return .{ .voter = voter, .reply = self.voteWithContent(voter, req, content, predecessor) };
         }
 
+        // The caller holds the peer mutex.
         fn predecessorDecision(self: *Self, slot: Log.SlotId) !?u256 {
             if (!self.log.config.ordered_membership or slot.index <= 1 or self.config.max_prefix_entries_per_vote == 0) return null;
-            try self.mutex.lock(self.io);
-            defer self.mutex.unlock(self.io);
             if (slot.index - 1 > self.log.committed) return null;
             var predecessor = slot;
             predecessor.index -= 1;
@@ -363,20 +380,31 @@ pub fn Peer(comptime Log: type) type {
         /// with their original requests; pending RPCs are cancelled and joined
         /// when a quorum advances the step. Keep local WAL I/O on the caller.
         pub fn round(self: *Self, p: *Log.Proposal, random: std.Random) !Log.Action {
+            return self.roundWithSubmission(p, random, null);
+        }
+
+        fn roundWithSubmission(self: *Self, p: *Log.Proposal, random: std.Random, submission: ?Wire.Content) !Log.Action {
             const Event = union(enum) { vote: VoteResult };
-            // All first-step requests carry the same value, including when
-            // their recorder priorities differ. Join every RPC before freeing
-            // the shared, verified WAL frame.
-            const content = try self.initialContent(p.step, p.proposal.value);
-            defer if (content) |c| c.deinit(self.alloc);
-            const predecessor = try self.predecessorDecision(p.slot);
+            // The caller keeps its bytes until every RPC joins. If an earlier
+            // binding won this slot, fetch that proposal's retained payload.
+            const borrowed = if (p.step == 4 and submission != null and submission.?.value == p.proposal.value) submission else null;
+            const state = blk: {
+                try self.mutex.lock(self.io);
+                defer self.mutex.unlock(self.io);
+                _ = try self.log.readUpperBound();
+                const predecessor = try self.predecessorDecision(p.slot);
+                const retained = if (p.step == 4 and borrowed == null) try self.fetchIfRetained(p.proposal.value) else null;
+                break :blk .{ .predecessor = predecessor, .retained = retained };
+            };
+            defer if (state.retained) |c| c.deinit(self.alloc);
+            const content = borrowed orelse wireContent(p.proposal.value, state.retained);
             var buffer: [n]Event = undefined;
             var sel = std.Io.Select(Event).init(self.io, &buffer);
             defer sel.cancelDiscard();
             for (0..n) |peer| {
                 if (peer == self.log.local) continue;
                 const req = try p.request(peer, random);
-                try sel.concurrent(.vote, remoteVote, .{ self, peer, req, content, predecessor });
+                try sel.concurrent(.vote, remoteVote, .{ self, peer, req, content, state.predecessor });
             }
             const local = self.log.local;
             // The local recorder already has custody of the verified frame.
@@ -440,15 +468,16 @@ pub fn Peer(comptime Log: type) type {
         }
 
         fn submitValue(self: *Self, request_id: u128, bytes: []const u8, random: std.Random, step_budget: usize, control: bool) !u64 {
+            const content = try self.prepareSubmission(request_id, bytes, control);
             var steps: usize = 0;
             while (true) {
-                var p = switch (try self.startAfter(null, request_id, bytes, control)) {
+                var p = switch (try self.startAfter(null, content, control)) {
                     .committed => |index| return index,
                     .proposal => |p| p,
                 };
                 while (steps < step_budget) {
                     steps += 1;
-                    if (try self.round(&p, random) == .decide) break;
+                    if (try self.roundWithSubmission(&p, random, content) == .decide) break;
                 } else return error.ProposalBudgetExhausted;
             }
         }
@@ -468,14 +497,14 @@ pub fn Peer(comptime Log: type) type {
         }
 
         fn submitValueAfter(self: *Self, prefix: u64, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize, control: bool) !u64 {
-            var proposal = switch (try self.startAfter(prefix, request_id, bytes, control)) {
+            const content = try self.prepareSubmission(request_id, bytes, control);
+            var proposal = switch (try self.startAfter(prefix, content, control)) {
                 .committed => |index| return index,
                 .proposal => |p| p,
             };
-            for (0..max_rounds) |_| switch (try self.round(&proposal, random)) {
+            for (0..max_rounds) |_| switch (try self.roundWithSubmission(&proposal, random, content)) {
                 .decide => |value| {
-                    const expected = if (control) Log.sealDigest(bytes) else Log.digest(request_id, bytes);
-                    if (value != expected) return error.PrefixChanged;
+                    if (value != content.value) return error.PrefixChanged;
                     return proposal.slot.index;
                 },
                 else => {},
