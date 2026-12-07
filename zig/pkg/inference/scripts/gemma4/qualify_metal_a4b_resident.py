@@ -46,6 +46,22 @@ def median_times(runs):
     return {k: statistics.median(r[k] for r in runs) for k in PHASES}
 
 
+def paired_gaps(native, comparator):
+    # Subtract phases within each pair before taking medians. Positive is slower.
+    if len(native) != len(comparator):
+        raise ValueError("incomplete timing pairs")
+    fields = (*PHASES, "outside_phases_s")
+    gaps = [
+        {key: a[key] - b[key] for key in fields} for a, b in zip(native, comparator)
+    ]
+    return {
+        "native_minus_comparator_s": gaps,
+        "median_gap_s": {
+            key: statistics.median(g[key] for g in gaps) for key in fields
+        },
+    }
+
+
 def configurations(switches):
     return [
         arm
@@ -345,6 +361,7 @@ def main():
     med = {k: median_times(v) for k, v in pairs.items()}
     result = dict(
         selected=selected,
+        natural=paired_gaps(pairs["native"], pairs["pinned"]),
         medians=med,
         median_wins={k: med["native"][k] < med["pinned"][k] for k in PHASES},
         pair_wins={
@@ -353,6 +370,7 @@ def main():
         },
     )
     (dest / "comparison.json").write_text(json.dumps(result, indent=2))
+    replay = {"native": [], "fixed": []}
     for rep in range(3):
         for engine in ("native", "fixed") if rep % 2 == 0 else ("fixed", "native"):
             row = run(
@@ -360,6 +378,9 @@ def main():
             )
             if not row["correct"]:
                 raise ValueError("native and replay histories differ")
+            replay[engine].append(row)
+    result["fixed_history"] = paired_gaps(replay["native"], replay["fixed"])
+    (dest / "comparison.json").write_text(json.dumps(result, indent=2))
     for engine in ("native", "fixed"):
         row = run(
             f"profile-{engine}",

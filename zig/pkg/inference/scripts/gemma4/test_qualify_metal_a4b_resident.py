@@ -149,6 +149,15 @@ class ResidentQualificationTest(unittest.TestCase):
                 qualification.main()
             result = json.loads((out / "comparison.json").read_text())
             self.assertEqual(result["selected"], ["gate"])
+            for mode, count in (("natural", 5), ("fixed_history", 3)):
+                gaps = result[mode]["native_minus_comparator_s"]
+                self.assertEqual(len(gaps), count)
+                self.assertAlmostEqual(result[mode]["median_gap_s"]["decode_s"], -0.4)
+                for gap in gaps:
+                    self.assertAlmostEqual(
+                        gap["fresh_s"],
+                        gap["prefill_s"] + gap["decode_s"] + gap["outside_phases_s"],
+                    )
             self.assertEqual(len(list(out.glob("pair-*/receipt.json"))), 10)
             self.assertEqual(len(list(out.glob("replay-*/receipt.json"))), 6)
             self.assertFalse(list(out.glob("screen-*-attention")))
