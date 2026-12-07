@@ -36807,11 +36807,6 @@ termite_metal_decode_runtime *termite_metal_decode_runtime_create_for_quant_form
         runtime->q4_0_mmv_variant_override = (uint8_t)termite_metal_q4_0_mmv_variant_parse(
             q4_0_mmv_override_value,
             &q4_0_mmv_override_valid);
-        if (runtime->q4_0_mmv_variant_override == TERMITE_METAL_Q4_0_MMV_VARIANT_AUTO &&
-            termite_metal_a4b_high_memory_fast_path_enabled())
-        {
-            runtime->q4_0_mmv_variant_override = TERMITE_METAL_Q4_0_MMV_VARIANT_NR4_NSG4;
-        }
         if (!q4_0_mmv_override_valid) {
             fprintf(
                 stderr,
@@ -36838,6 +36833,16 @@ termite_metal_decode_runtime *termite_metal_decode_runtime_create_for_quant_form
             runtime,
             TERMITE_METAL_Q4_0_MMV_WORKLOAD_TAIL,
             "TERMITE_METAL_Q4_0_MMV_TAIL_VARIANT");
+        // The high-memory schedule is a default for otherwise unconfigured
+        // workloads. An explicit global override still takes precedence in
+        // the selector, including when several workloads share a descriptor.
+        if (runtime->q4_0_mmv_variant_override == TERMITE_METAL_Q4_0_MMV_VARIANT_AUTO &&
+            termite_metal_a4b_high_memory_fast_path_enabled()) {
+            for (unsigned workload = 0; workload < TERMITE_METAL_Q4_0_MMV_WORKLOAD_COUNT; ++workload) {
+                if (runtime->q4_0_mmv_workload_variant_overrides[workload] == TERMITE_METAL_Q4_0_MMV_VARIANT_AUTO)
+                    runtime->q4_0_mmv_workload_variant_overrides[workload] = TERMITE_METAL_Q4_0_MMV_VARIANT_NR4_NSG4;
+            }
+        }
         // Default-on for compatible Apple GPUs: interleaved A/B measured
         // a repeatable win with bit-identical tokens on E2B and E4B, and the
         // fusion removes ~84 dispatches/frame (2 matvecs + activation-multiply
