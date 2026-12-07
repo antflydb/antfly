@@ -2892,6 +2892,8 @@ pub const KernelModule = struct {
     probability_top8_f32_128: driver_mod.CUfunction = null,
     layer_norm_backward_f32: driver_mod.CUfunction = null,
     primitive_softmax_f32: driver_mod.CUfunction = null,
+    prefix_softmax_bf16_warp32: driver_mod.CUfunction = null,
+    prefix_softmax_bf16_block1024: driver_mod.CUfunction = null,
     row_softmax_f32_warp32: driver_mod.CUfunction = null,
     sdpa_f32_hd72_scores_q8k32: driver_mod.CUfunction = null,
     sdpa_f32_hd72_scores_q64k32: driver_mod.CUfunction = null,
@@ -3116,6 +3118,7 @@ pub const KernelModule = struct {
         if (std.mem.eql(u8, field, "gemma4_vision_attention_registers")) return "antfly_gemma4_vision_attention_registers";
         if (std.mem.eql(u8, field, "linear_gemma4_q4_0_bf16_raw")) return "antfly_linear_gemma4_q4_0_bf16_raw";
         if (std.mem.startsWith(u8, field, "sdpa_f32_hd72_")) return "antfly_" ++ field;
+        if (std.mem.eql(u8, field, "prefix_softmax_bf16_warp32") or std.mem.eql(u8, field, "prefix_softmax_bf16_block1024")) return "antfly_" ++ field;
         // Reuse the existing unmasked F32 row program's historical device ABI.
         if (std.mem.eql(u8, field, "row_softmax_f32_warp32")) return "termite_embedding_gemma2_training_softmax_f32";
         if (std.mem.eql(u8, field, "e4b_head_prefetch_l2")) return "antfly_gemma4_e4b_head_prefetch_l2";
@@ -11875,6 +11878,26 @@ pub const KernelModule = struct {
     /// Returns the actual submission count for the caller's operation counters.
     pub fn launchRowSoftmaxF32(self: *KernelModule, ctx: *context_mod.CudaContext, output: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, rows: usize, width: usize) !usize {
         return self.launchRowSoftmaxF32WithWideSchedule(ctx, output, input, rows, width, .warp_32);
+    }
+
+    pub fn prefixSoftmaxBf16(self: *const KernelModule, width: usize) driver_mod.CUfunction {
+        if (width <= 512 or width > 3072) return null;
+        return if (width <= 1024) self.prefix_softmax_bf16_warp32 else self.prefix_softmax_bf16_block1024;
+    }
+
+    pub fn launchPrefixSoftmaxBf16(self: *const KernelModule, ctx: *context_mod.CudaContext, scores: buffer_mod.DeviceBuffer, rows: usize, width: usize, valid: usize) !void {
+        const function = self.prefixSoftmaxBf16(width) orelse return error.CudaKernelUnavailable;
+        const count = try checkedTensorElements(rows, width);
+        if (count > std.math.maxInt(u32) or rows == 0 or valid == 0 or valid > width or scores.ptr == 0 or scores.len / 2 < count) return error.InvalidCudaState;
+        var ptr = scores.ptr;
+        var r = try toU32(rows);
+        var w = try toU32(width);
+        var v = try toU32(valid);
+        var args = launch_abi.addresses(.{ &ptr, &r, &w, &v });
+        const warp = width <= 1024;
+        try ctx.makeCurrent();
+        try ctx.launchKernel(function, if (warp) (r + 3) / 4 else r, 1, 1, if (warp) 32 else 1024, if (warp) 4 else 1, 1, 0, ctx.stream, &args, null);
+        ctx.noteKernelLaunch();
     }
 
     pub const WideSoftmaxSchedule = enum { warp_32, register_block_1024 };

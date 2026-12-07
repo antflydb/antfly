@@ -1164,6 +1164,39 @@ extern "C" __global__ void termite_embedding_gemma2_training_softmax_f32(
         probabilities[base + key] = sum > 0.0f ? __fdiv_rn(probabilities[base + key], sum) : 0.0f;
 }
 
+// One block owns a physical row of 1025..3072 scores. Keep the three
+// unrounded exponentials in registers until the common FP32 sum is known.
+extern "C" __global__ void antfly_prefix_softmax_bf16_block1024(
+    __nv_bfloat16* scores, unsigned rows, unsigned width, unsigned valid_columns
+) {
+    const unsigned row = blockIdx.x;
+    if (row >= rows) return;
+    __nv_bfloat16* base = scores + (size_t)row * width;
+    float values[3];
+    float maximum = -__int_as_float(0x7f800000);
+    #pragma unroll
+    for (unsigned i = 0; i < 3; ++i) {
+        const unsigned key = threadIdx.x + i * 1024;
+        values[i] = key < valid_columns ? __bfloat162float(base[key]) : -__int_as_float(0x7f800000);
+        maximum = fmaxf(maximum, values[i]);
+    }
+    __shared__ float partials[32], total;
+    maximum = antfly_score_row_reduce<true>(maximum, partials, &total);
+    __syncthreads();
+    float sum = 0.0f;
+    #pragma unroll
+    for (unsigned i = 0; i < 3; ++i) {
+        values[i] = expf(__fsub_rn(values[i], maximum));
+        sum = __fadd_rn(sum, values[i]);
+    }
+    sum = antfly_score_row_reduce<false>(sum, partials, &total);
+    #pragma unroll
+    for (unsigned i = 0; i < 3; ++i) {
+        const unsigned key = threadIdx.x + i * 1024;
+        if (key < width) base[key] = __float2bfloat16_rn(__fdiv_rn(values[i], sum));
+    }
+}
+
 extern "C" __global__ void termite_embedding_gemma2_training_softmax_vjp_f32(
     float* dscores, const float* dprobabilities, const float* probabilities,
     unsigned int batch, unsigned int sequence, unsigned int heads) {

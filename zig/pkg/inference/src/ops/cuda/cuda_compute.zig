@@ -25223,7 +25223,18 @@ const SourceRmsGeometry = struct {
     }
 };
 
-fn sourceBatchedMatmul(self: *CudaCompute, lhs_ct: CT, rhs_ct: CT, transpose_rhs: bool) !?CT {
+/// Preserve cuBLAS's BF16 score publication through normalization and the
+/// next value product. Older kernel bundles can still use the F32 boundary.
+pub fn tryCompactAttentionProbabilities(cb: *const ops.ComputeBackend, q: CT, k: CT, valid: usize, width: usize) !?CT {
+    if (cb.kind() != .cuda or valid == 0 or valid > width) return null;
+    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
+    if (self.kernels.prefixSoftmaxBf16(width) == null) return null;
+    const keys = tensorFromCt(k);
+    if (keys.shape.len != 3 or keys.shape[1] != @as(i64, @intCast(width))) return error.InvalidShape;
+    return sourceBatchedMatmul(self, q, k, true, valid);
+}
+
+fn sourceBatchedMatmul(self: *CudaCompute, lhs_ct: CT, rhs_ct: CT, transpose_rhs: bool, softmax_prefix: ?usize) !?CT {
     const lhs = tensorFromCt(lhs_ct);
     const rhs = tensorFromCt(rhs_ct);
     if (lhs.shape.len != 3 or rhs.shape.len != 3 or lhs.shape[0] != rhs.shape[0] or lhs.shape[2] != rhs.shape[if (transpose_rhs) @as(usize, 2) else 1]) return error.InvalidShape;
@@ -25243,28 +25254,34 @@ fn sourceBatchedMatmul(self: *CudaCompute, lhs_ct: CT, rhs_ct: CT, transpose_rhs
     var cursor: usize = 0;
     const left = if (lhs.dtype == .f32) try appendWorkspaceRegion(&cursor, try checkedMul(lhs_count, 2)) else null;
     const right = try appendWorkspaceRegion(&cursor, try checkedMul(rhs_count, 2));
-    const dest = try appendWorkspaceRegion(&cursor, try checkedMul(count, 2));
+    const dest = if (softmax_prefix == null) try appendWorkspaceRegion(&cursor, try checkedMul(count, 2)) else null;
     var arena = try allocDeviceBuffer(self, cursor);
     defer releaseDeviceBuffer(self, &arena);
     const x = if (left) |offset| try arena.borrowRange(offset, lhs_count * 2) else lhs.buffer;
     const w = try arena.borrowRange(right, rhs_count * 2);
-    const y = try arena.borrowRange(dest, count * 2);
-    var output = try OwnedF32Output.alloc(self, &shape, count);
-    defer output.deinit();
-    const module = try self.encoderMultimodalModule();
+    const output = try self.createEmbeddingGemma2Tensor(&shape, if (dest == null) .bf16 else .f32);
+    errdefer freeTensor(self, output);
+    const output_buffer = tensorFromCt(output).buffer;
+    const y = if (dest) |offset| try arena.borrowRange(offset, count * 2) else output_buffer;
     if (left != null) try self.kernels.launchF32ToBf16(&self.ctx, x, lhs.buffer, lhs_count);
     try self.kernels.launchF32ToBf16(&self.ctx, w, rhs.buffer, rhs_count);
     try blas.stridedBatchedBf16(self.ctx.stream, @ptrFromInt(y.ptr), @ptrFromInt(x.ptr), @ptrFromInt(w.ptr), @intCast(shape[0]), @intCast(shape[1]), @intCast(lhs.shape[2]), @intCast(columns), transpose_rhs);
-    try module.launchBf16ToF32(&self.ctx, output.buffer, y, @intCast(count));
     self.stats.launch_linear += 1;
-    return output.intoTensor();
+    if (softmax_prefix) |valid| {
+        const width: usize = @intCast(columns);
+        try self.kernels.launchPrefixSoftmaxBf16(&self.ctx, y, count / width, width, valid);
+    } else {
+        const module = try self.encoderMultimodalModule();
+        try module.launchBf16ToF32(&self.ctx, output_buffer, y, @intCast(count));
+    }
+    return output;
 }
 
 fn bf16SourceOperationOp(ctx: *anyopaque, request: *const ops.Bf16SourceOperation) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     if (request.* == .batched_matmul) {
         const op = request.batched_matmul;
-        return sourceBatchedMatmul(self, op.lhs, op.rhs, op.transpose_rhs);
+        return sourceBatchedMatmul(self, op.lhs, op.rhs, op.transpose_rhs, null);
     }
     if (sourceScalarStorageOp(ctx, .linear) != .bf16) return null;
     return switch (request.*) {
