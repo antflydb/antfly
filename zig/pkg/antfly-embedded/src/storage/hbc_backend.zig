@@ -182,6 +182,7 @@ pub fn openBackendWithStorage(alloc: Allocator, path: [*:0]const u8, config: any
 }
 
 pub const LsmOptions = struct {
+    posting_scope: ?posting_segment_store.DirectoryScope = null,
     backend_options: lsm_backend.Options = .{},
     storage: ?lsm_backend.Storage = null,
     cache: ?*lsm_backend.Cache = null,

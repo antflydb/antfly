@@ -71,6 +71,7 @@ pub const Protection = struct {
     }
 
     pub fn runMarker(self: *const Protection) [64]u8 {
+        if (self.index_format == .posting_segments) return self.directoryMarker("antfly/directory/required-mode/v9", "managed-primary-text-sparse-leann-exact-vectors-and-posting-segments");
         if (self.index_format == .vector_blocks) return self.directoryMarker("antfly/directory/required-mode/v8", "managed-primary-text-sparse-leann-and-exact-vector-storage");
         if (self.index_format == .vector_wal) return self.directoryMarker("antfly/directory/required-mode/v7", "managed-primary-text-sparse-leann-and-vector-wal");
         if (self.index_format == .leann) return self.directoryMarker("antfly/directory/required-mode/v6", "managed-primary-text-sparse-and-leann");

@@ -55,6 +55,10 @@ def test_exact_vector_wal_and_manifest_recover_across_directory_owners(require_n
         assert len(roots) == 1
         root = roots[0]
         assert (root / "CURRENT").read_bytes().startswith(b"AFVM") is protected
+        postings = [p.read_bytes() for p in directory.rglob("*.afps")]
+        assert postings
+        assert all(b.endswith(b"AFPS") for b in postings) is (not protected)
+        assert any(base_marker.encode() in b for b in postings) is (not protected)
         blocks = [p.read_bytes() for p in root.glob("*.afvb")]
         assert blocks
         assert all(b.startswith(b"AFVBLK") for b in blocks) is (not protected)
@@ -120,6 +124,9 @@ def test_large_encrypted_vector_blocks_cold_search_and_restore(require_native, t
             assert any(p.stat().st_size > 4096 for p in blocks)
             assert all(marker.encode() not in p.read_bytes() for p in blocks)
             assert all(not p.read_bytes().startswith(b"AFVBLK") for p in blocks)
+            postings = [p.read_bytes() for p in path.rglob("*.afps")]
+            assert postings
+            assert all(marker.encode() not in b and not b.endswith(b"AFPS") for b in postings)
 
     with af.open(src, storage=af.Storage.DIRECTORY, directory_keyring=src_key, directory_owner="writer") as db:
         db.create_table("reports", {})

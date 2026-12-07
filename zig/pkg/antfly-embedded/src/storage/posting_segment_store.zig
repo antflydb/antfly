@@ -30,6 +30,8 @@ const vectorindex = @import("antfly_vectorindex");
 const posting_segment = vectorindex.posting_segment;
 const posting_wal = vectorindex.posting_wal;
 
+const protected = @import("protected_posting_segment.zig");
+pub const DirectoryScope = protected.Scope;
 const current_name = "CURRENT";
 pub const authority_name = "AUTHORITY";
 pub const authority_value = "antfly-hbc-native-v1\n";
@@ -54,6 +56,7 @@ pub fn checkpointWalPathAlloc(alloc: Allocator, root_dir: []const u8, generation
 }
 
 pub const RetainedSegment = union(enum) {
+    paged: *protected.Segment,
     heap: []u8,
     mapped: @import("../segment_source.zig").MappedArtifact,
     shared: *Shared,
@@ -134,6 +137,23 @@ pub const RetainedSegment = union(enum) {
             .heap => |data| data,
             .mapped => |artifact| artifact.bytes,
             .shared => |value| value.payload.bytes(),
+            .paged => unreachable, // Contiguous plaintext exists only for ordinary owners.
+        };
+    }
+
+    pub fn len(self: RetainedSegment) usize {
+        return switch (self) {
+            .paged => |segment| @intCast(segment.source.len()),
+            .shared => |shared| shared.payload.len(),
+            else => self.bytes().len,
+        };
+    }
+
+    fn matchesProtection(self: RetainedSegment, key: ?protected.Protection) bool {
+        return switch (self) {
+            .paged => |segment| if (key) |*scope| segment.matches(scope) else false,
+            .shared => |shared| shared.payload.matchesProtection(key),
+            else => key == null,
         };
     }
 
@@ -156,7 +176,7 @@ pub const RetainedSegment = union(enum) {
     pub fn mappedBytes(self: RetainedSegment) ?[]align(std.heap.page_size_min) u8 {
         return switch (self) {
             .mapped => |artifact| artifact.bytes,
-            .heap => null,
+            .heap, .paged => null,
             .shared => |value| value.payload.mappedBytes(),
         };
     }
@@ -184,6 +204,7 @@ pub const RetainedSegment = union(enum) {
             },
             .heap => |data| alloc.free(data),
             .mapped => |*artifact| artifact.deinit(),
+            .paged => |segment| segment.deinit(),
         }
         self.* = undefined;
     }
@@ -293,6 +314,7 @@ pub const StagedCheckpointWriter = struct {
     generation: u64,
     path: []u8,
     output_sink: ?lsm_backend.storage_io.AtomicWriteSink,
+    sealed: bool = false,
 
     pub fn output(self: *StagedCheckpointWriter) *lsm_backend.storage_io.AtomicWriteSink {
         return &self.output_sink.?;
@@ -301,6 +323,7 @@ pub const StagedCheckpointWriter = struct {
     pub fn finish(self: *StagedCheckpointWriter, admission_checksum: u32) !StagedCheckpointSegment {
         var sink = self.output_sink orelse return error.CheckpointWriterFinished;
         const bytes: u64 = @intCast(sink.len());
+        if (self.sealed and bytes > protected.max_generation_bytes) return error.ProtectedPostingGenerationTooLarge;
         const checksum = if (admission_checksum == 0)
             try sink.crc32Prefix(sink.len())
         else
@@ -310,7 +333,7 @@ pub const StagedCheckpointWriter = struct {
             return err;
         };
         self.output_sink = null;
-        if (try self.storage.fileSize(self.path) != bytes) return error.MissingPostingSegment;
+        if (try self.storage.fileSize(self.path) != (if (self.sealed) try protected.physicalSize(bytes) else bytes)) return error.MissingPostingSegment;
         return .{
             .generation = self.generation,
             .bytes = bytes,
@@ -537,6 +560,7 @@ fn replayHasStateRecords(replay: *const posting_wal.Replay) bool {
 }
 
 pub const Store = struct {
+    protection: ?protected.Protection = null,
     read_only: bool = false,
     alloc: Allocator,
     storage: lsm_backend.Storage,
@@ -551,10 +575,10 @@ pub const Store = struct {
     poisoned: bool,
 
     pub fn open(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8) !Store {
-        return try openInternal(alloc, storage, root_dir, null, .writer);
+        return try openInternal(alloc, storage, root_dir, null, .writer, null);
     }
     pub fn openReadOnly(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8) !Store {
-        return try openInternal(alloc, storage, root_dir, null, .read_only);
+        return try openInternal(alloc, storage, root_dir, null, .read_only, null);
     }
 
     /// Opens and validates the store while retaining the already-read segment
@@ -562,24 +586,33 @@ pub const Store = struct {
     /// This avoids reading and checksumming a large immutable segment twice on
     /// process startup.
     pub fn openWithSegmentAlloc(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8) !OpenedWithSegment {
-        return openRetainingSegments(alloc, storage, root_dir, .read_serving);
+        return openRetainingSegments(alloc, storage, root_dir, .read_serving, null);
     }
 
     pub fn openReadOnlyWithSegmentAlloc(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8) !OpenedWithSegment {
-        return openRetainingSegments(alloc, storage, root_dir, .read_only);
+        return openRetainingSegments(alloc, storage, root_dir, .read_only, null);
     }
 
     /// Fence the recovered WAL before its coverage can drive source replay.
     /// Read-only activation may sync a complete WAL but cannot repair a tail.
     pub fn openAuthoritativeWithSegmentAlloc(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8, read_only: bool) !OpenedWithSegment {
-        return openRetainingSegments(alloc, storage, root_dir, if (read_only) .authoritative_read_only else .writer);
+        return openRetainingSegments(alloc, storage, root_dir, if (read_only) .authoritative_read_only else .writer, null);
     }
 
     const OpenMode = enum { writer, read_serving, read_only, authoritative_read_only };
 
-    fn openRetainingSegments(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8, mode: OpenMode) !OpenedWithSegment {
+    pub fn openScoped(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8, read_only: bool, scope: ?DirectoryScope) !Store {
+        return openInternal(alloc, storage, root_dir, null, if (read_only) .read_only else .writer, scope);
+    }
+
+    pub fn openScopedWithSegments(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8, read_only: bool, authoritative: bool, scope: ?DirectoryScope) !OpenedWithSegment {
+        const mode: OpenMode = if (authoritative) (if (read_only) .authoritative_read_only else .writer) else (if (read_only) .read_only else .read_serving);
+        return openRetainingSegments(alloc, storage, root_dir, mode, scope);
+    }
+
+    fn openRetainingSegments(alloc: Allocator, storage: lsm_backend.Storage, root_dir: []const u8, mode: OpenMode, scope: ?DirectoryScope) !OpenedWithSegment {
         var retained: ?RetainedOpen = null;
-        var store = try openInternal(alloc, storage, root_dir, &retained, mode);
+        var store = try openInternal(alloc, storage, root_dir, &retained, mode, scope);
         errdefer store.deinit();
         const snapshot = retained orelse return error.MissingPostingCheckpoint;
         return .{ .store = store, .segments = snapshot.segments, .wal = snapshot.wal };
@@ -596,7 +629,9 @@ pub const Store = struct {
         root_dir: []const u8,
         retained_open: ?*?RetainedOpen,
         mode: OpenMode,
+        scope: ?DirectoryScope,
     ) !Store {
+        if (scope != null and !storage.supportsHostPathGenerationPublication()) return error.Unsupported;
         const read_only = mode == .read_only or mode == .authoritative_read_only;
         const owned_root = try alloc.dupe(u8, root_dir);
         if (!read_only) storage.createDirPath(owned_root) catch |err| {
@@ -606,6 +641,7 @@ pub const Store = struct {
 
         var store: Store = .{
             .read_only = read_only,
+            .protection = if (scope) |key| key.derive() else null,
             .alloc = alloc,
             .storage = storage,
             .root_dir = owned_root,
@@ -646,10 +682,11 @@ pub const Store = struct {
             alloc.free(retained);
         }
         for (0..checkpoint.segmentCount()) |index| {
-            retained[index] = try store.readSegmentRetainedFor(checkpoint.segment(index));
+            retained[index] = try store.readSegmentLimit(checkpoint.segment(index), protected.max_generation_bytes -| store.segment_bytes);
             retained_count += 1;
-            store.segment_bytes = std.math.add(u64, store.segment_bytes, retained[index].bytes().len) catch
+            store.segment_bytes = std.math.add(u64, store.segment_bytes, retained[index].len()) catch
                 return error.PostingSegmentTooLarge;
+            if (store.protection != null and store.segment_bytes > protected.max_generation_bytes) return error.ProtectedPostingGenerationTooLarge;
         }
         var recovered = try store.recoverWal();
         var recovered_owned = true;
@@ -699,6 +736,7 @@ pub const Store = struct {
     }
 
     pub fn deinit(self: *Store) void {
+        if (self.protection) |*scope| scope.deinit();
         self.alloc.free(self.root_dir);
         self.* = undefined;
     }
@@ -930,8 +968,13 @@ pub const Store = struct {
         };
         const segment_path = try self.segmentPathAlloc(segment_generation);
         defer self.alloc.free(segment_path);
-        try generation_publication.replaceColdImmutable(self.alloc, self.storage, segment_path, segment_bytes);
+        try self.writeSegment(segment_path, segment_generation, segment_bytes);
         return receipt;
+    }
+
+    fn writeSegment(self: *Store, path: []const u8, generation: u64, bytes: []const u8) !void {
+        if (self.protection) |*scope| return protected.publish(self.alloc, self.storage, path, scope, generation, bytes);
+        return generation_publication.replaceColdImmutable(self.alloc, self.storage, path, bytes);
     }
 
     /// Begins a bounded-memory immutable segment build. Production native
@@ -948,7 +991,7 @@ pub const Store = struct {
         }
         const path = try self.segmentPathAlloc(segment_generation);
         errdefer self.alloc.free(path);
-        var output_sink = try self.storage.beginAtomicWrite(self.alloc, path);
+        var output_sink = if (self.protection) |*scope| try protected.begin(self.alloc, self.alloc, self.storage, path, scope, segment_generation) else try self.storage.beginAtomicWrite(self.alloc, path);
         output_sink.setCacheIntent(.cold_sequential);
         return .{
             .alloc = self.alloc,
@@ -956,6 +999,7 @@ pub const Store = struct {
             .generation = segment_generation,
             .path = path,
             .output_sink = output_sink,
+            .sealed = self.protection != null,
         };
     }
 
@@ -1133,7 +1177,7 @@ pub const Store = struct {
         for (segments, 0..) |*segment, index| {
             const wanted = checkpoint.segment(index);
             segment.* = reuse: {
-                for (previous) |retained| if (retained.retainMatching(next.root_dir, wanted)) |shared|
+                for (previous) |retained| if (retained.matchesProtection(next.protection)) if (retained.retainMatching(next.root_dir, wanted)) |shared|
                     break :reuse shared;
                 break :reuse try next.readSegmentRetainedFor(wanted);
             };
@@ -1182,7 +1226,7 @@ pub const Store = struct {
             for (segments, 0..) |*segment, index| {
                 const descriptor = checkpoint.segment(index);
                 segment.* = reuse: {
-                    for (previous) |retained| if (retained.retainMatching(next.root_dir, descriptor)) |shared|
+                    for (previous) |retained| if (retained.matchesProtection(next.protection)) if (retained.retainMatching(next.root_dir, descriptor)) |shared|
                         break :reuse shared;
                     break :reuse try next.readSegmentRetainedFor(descriptor);
                 };
@@ -1406,7 +1450,7 @@ pub const Store = struct {
             {
                 return error.InvalidStagedPostingSegment;
             }
-            if (try self.storage.fileSize(segment_path) != receipt.bytes) return error.MissingPostingSegment;
+            if (try self.storage.fileSize(segment_path) != (if (self.protection != null) try protected.physicalSize(receipt.bytes) else receipt.bytes)) return error.MissingPostingSegment;
             break :blk receipt.checksum;
         } else 0;
         const segment_admission_checksum = if (staged) |receipt|
@@ -1422,7 +1466,7 @@ pub const Store = struct {
             break :blk @import("antfly_hash").Crc32.hash(segment_bytes.?);
         };
         if (staged == null) {
-            try generation_publication.replaceColdImmutable(self.alloc, self.storage, segment_path, segment_bytes.?);
+            try self.writeSegment(segment_path, segment_generation, segment_bytes.?);
         }
 
         if (reused_wals == null) {
@@ -1464,12 +1508,18 @@ pub const Store = struct {
             .compact_deltas => blk: {
                 const base_path = try self.segmentPathAlloc(self.checkpoint.?.segment_generation);
                 defer self.alloc.free(base_path);
+                if (self.protection) |*scope| {
+                    var source = try @import("protected_text_segment.zig").open(self.alloc, self.storage, base_path, scope, self.checkpoint.?.segment_generation);
+                    defer source.close();
+                    break :blk source.len();
+                }
                 break :blk try self.storage.fileSize(base_path);
             },
         };
         const next_segment_bytes: u64 =
             std.math.add(u64, retained_segment_bytes, published_segment_bytes) catch
                 return error.PostingSegmentTooLarge;
+        if (self.protection != null and next_segment_bytes > protected.max_generation_bytes) return error.ProtectedPostingGenerationTooLarge;
         const encoded = next_checkpoint.encode();
         const current_path = try self.currentPathAlloc();
         errdefer self.alloc.free(current_path);
@@ -1608,7 +1658,10 @@ pub const Store = struct {
     fn readSegmentAllocFor(self: *Store, descriptor: posting_wal.Checkpoint.Segment) ![]u8 {
         const path = try self.segmentPathAlloc(descriptor.generation);
         defer self.alloc.free(path);
-        const bytes = try self.readSegmentBytes(path);
+        const bytes = if (self.protection) |*scope|
+            try protected.readOwned(self.alloc, self.storage, path, scope, descriptor.generation)
+        else
+            try self.readSegmentBytes(path);
         errdefer self.alloc.free(bytes);
         _ = try validateSegment(bytes, descriptor);
         return bytes;
@@ -1634,8 +1687,22 @@ pub const Store = struct {
     }
 
     fn readSegmentRetainedFor(self: *Store, descriptor: posting_wal.Checkpoint.Segment) !RetainedSegment {
+        return self.readSegmentLimit(descriptor, protected.max_generation_bytes);
+    }
+
+    fn readSegmentLimit(self: *Store, descriptor: posting_wal.Checkpoint.Segment, max_bytes: u64) !RetainedSegment {
         const path = try self.segmentPathAlloc(descriptor.generation);
         defer self.alloc.free(path);
+        if (self.protection) |*scope| {
+            const segment = try protected.Segment.open(self.alloc, self.storage, path, scope, descriptor.generation, max_bytes);
+            errdefer segment.deinit();
+            if (descriptor.admission_checksum != 0) {
+                if (segment.reader.admissionChecksum() != descriptor.admission_checksum) return error.PostingSegmentChecksumMismatch;
+            } else {
+                if (try segment.checksum() != descriptor.checksum) return error.PostingSegmentChecksumMismatch;
+            }
+            return RetainedSegment.share(self.alloc, .{ .paged = segment }, self.root_dir, descriptor, segment.reader);
+        }
         const mapped = self.storage.mapValidatedImmutableArtifact(self.alloc, path, true, descriptor, posting_segment.Reader, validateSegment) catch |err| switch (err) {
             error.FileNotFound => return error.MissingPostingSegment,
             error.EmptySegment => return error.CorruptedPostingSegment,
@@ -2713,4 +2780,75 @@ test "storage.posting segment invalidation removes only the publication pointer"
     store = try Store.open(alloc, memory.storage(), "/posting-invalidate");
     defer store.deinit();
     try std.testing.expect(store.checkpoint == null);
+}
+
+test "enrolled HBC posting segments cold-load the directory and authenticate borrowed values" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var native = try lsm_backend.NativeStorage.init(a, .threaded);
+    defer native.deinit();
+    const storage = native.storage();
+    var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(39), @splat(107));
+    defer parent.deinit();
+    const scope = DirectoryScope.init(&parent, "profiles");
+    const marker = "diagnosis-private-patient-posting";
+    const value = try a.alloc(u8, 4 * 1024 * 1024);
+    defer a.free(value);
+    @memset(value, 19);
+    @memcpy(value[120..][0..marker.len], marker);
+    {
+        var store = try Store.openScoped(a, storage, root, false, scope);
+        defer store.deinit();
+        var staged = try store.beginStagedCheckpointSegment(1);
+        defer staged.deinit();
+        var writer = posting_segment.StreamingWriter.init(a);
+        defer writer.deinit();
+        try writer.appendValueAt(staged.output(), 7, .base, 1, value);
+        try writer.appendValueAt(staged.output(), 8, .base, 1, "small");
+        const receipt = try writer.finish(staged.output());
+        const segment = try staged.finish(receipt.admission_checksum);
+        var prepared = try store.prepareStagedCheckpoint(1, 1, segment);
+        defer prepared.deinit();
+        try store.commitPrepared(&prepared);
+        var too_big = try store.beginStagedCheckpointSegment(2);
+        defer too_big.deinit();
+        // Exceed the logical bound using encrypted scratch. The rejected
+        // generation never replaces CURRENT or the live posting receipts.
+        const chunk: [1024 * 1024]u8 = @splat(47);
+        for (0..protected.max_generation_bytes / chunk.len + 1) |_| try too_big.output().appendSlice(&chunk);
+        try std.testing.expectError(error.ProtectedPostingGenerationTooLarge, too_big.finish(16));
+        try std.testing.expectEqual(@as(u64, 1), store.checkpoint.?.segment_generation);
+    }
+    const path = try checkpointSegmentPathAlloc(a, root, 1);
+    defer a.free(path);
+    const wire = try storage.readFileAlloc(a, path, 8 * 1024 * 1024);
+    defer a.free(wire);
+    try std.testing.expect(std.mem.indexOf(u8, wire, marker) == null);
+    try std.testing.expectError(error.AuthenticationFailed, Store.openScopedWithSegments(a, storage, root, true, true, DirectoryScope.init(&parent, "other")));
+    {
+        var mounted = try Store.openScopedWithSegments(a, storage, root, true, true, scope);
+        defer mounted.deinit();
+        const segment = mounted.segments[0].shared.payload.paged;
+        try std.testing.expect(segment.reader.data.len < 1024);
+        try std.testing.expect(segment.values[0].address.load(.acquire) == null);
+        var verified = try mounted.segments[0].verifiedReader(a);
+        defer verified.deinit();
+        try std.testing.expectEqualStrings("small", (try verified.getBase(8)).?);
+        try std.testing.expect(segment.values[0].address.load(.acquire) == null);
+        const cold = (try verified.getBase(7)).?;
+        try std.testing.expectEqualSlices(u8, value, cold);
+        try std.testing.expectEqual(cold.ptr, (try verified.getBase(7)).?.ptr);
+    }
+    wire[64 * 1024] ^= 1;
+    try generation_publication.replaceColdImmutable(a, storage, path, wire);
+    var damaged = try Store.openScopedWithSegments(a, storage, root, true, true, scope);
+    defer damaged.deinit();
+    var verified = try damaged.segments[0].verifiedReader(a);
+    defer verified.deinit();
+    try std.testing.expectEqualStrings("small", (try verified.getBase(8)).?);
+    try std.testing.expectError(error.AuthenticationFailed, verified.getBase(7));
 }

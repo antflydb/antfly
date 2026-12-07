@@ -7606,6 +7606,7 @@ pub const IndexManager = struct {
             .no_meta_sync = self.relaxed_split_durability,
         }, .{
             .backend_options = self.dense_lsm_options,
+            .posting_scope = self.postingScope(entry.config.name),
             .storage = self.effectiveDenseStorage(),
             .cache = self.lsm_cache,
             .root_generation = self.lsm_root_generation,
@@ -7690,6 +7691,12 @@ pub const IndexManager = struct {
         // a v2 index rebuilds that authority from this empty root, through
         // the compatibility store, like any repair candidate.
         try self.reopenDenseIndexStorage(entry, path, .fresh);
+    }
+
+    fn postingScope(self: *const IndexManager, name: []const u8) ?@import("../../posting_segment_store.zig").DirectoryScope {
+        const parent = self.vectorWalOwner() orelse return null;
+        if (!parent.index_format.includes(.posting_segments)) return null;
+        return .init(parent, name);
     }
 
     fn vectorWalOwner(self: *const IndexManager) ?*const lsm_backend_mod.WalProtection {
@@ -25729,6 +25736,7 @@ pub const IndexManager = struct {
                     .no_meta_sync = self.relaxed_split_durability,
                 }, .{
                     .backend_options = self.dense_lsm_options,
+                    .posting_scope = self.postingScope(cfg.name),
                     .storage = self.effectiveDenseStorage(),
                     .cache = self.lsm_cache,
                     .root_generation = self.lsm_root_generation,

@@ -1,0 +1,151 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Authenticated HBC posting values borrow stable storage for the lifetime of
+//! a read generation. Cold opens pin ciphertext and retain the fixed directory.
+//! Values are decrypted once on demand under the aggregate publication bound.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const pages = @import("protected_text_segment.zig");
+const Source = @import("../segment_source.zig").Source;
+const wal = @import("lsm_backend/wal_cipher.zig");
+const Storage = @import("lsm_backend/storage_io.zig").Storage;
+const posting = @import("antfly_vectorindex").posting_segment;
+
+pub const max_generation_bytes: usize = 64 * 1024 * 1024;
+pub const Protection = pages.Protection;
+pub const physicalSize = @import("lsm_backend/run_cipher.zig").physicalSize;
+pub const begin = pages.begin;
+
+pub const Scope = struct {
+    parent: *const wal.Protection,
+    name_hash: [32]u8,
+
+    pub fn init(parent: *const wal.Protection, name: []const u8) Scope {
+        var result: Scope = .{ .parent = parent, .name_hash = undefined };
+        std.crypto.hash.sha2.Sha256.hash(name, &result.name_hash, .{});
+        return result;
+    }
+    pub fn derive(self: Scope) Protection {
+        var key = self.parent.controlTag("antfly/directory/hbc-posting-segment/v1", &self.name_hash);
+        defer std.crypto.secureZero(u8, &key);
+        return .initForStore(self.parent.io, &key, self.parent.scope_id);
+    }
+};
+
+pub fn publish(a: Allocator, storage: Storage, path: []const u8, protection: *const Protection, id: u64, bytes: []const u8) !void {
+    if (bytes.len > max_generation_bytes) return error.ProtectedPostingGenerationTooLarge;
+    var source = try pages.publish(a, storage, path, protection, id, bytes);
+    source.close();
+}
+
+pub fn readOwned(a: Allocator, storage: Storage, path: []const u8, protection: *const Protection, id: u64) ![]u8 {
+    var source = try pages.open(a, storage, path, protection, id);
+    defer source.close();
+    if (source.len() > max_generation_bytes) return error.ProtectedPostingGenerationTooLarge;
+    const bytes = try a.alloc(u8, @intCast(source.len()));
+    errdefer {
+        std.crypto.secureZero(u8, bytes);
+        a.free(bytes);
+    }
+    try source.readInto(0, bytes);
+    return bytes;
+}
+
+pub const Segment = struct {
+    alloc: Allocator,
+    io: std.Io,
+    source: Source,
+    reader: posting.Reader,
+    // A held value may outlive its originating search in an HBC row lease.
+    // The fixed reader directory gives each such value exactly one slot.
+    values: []CachedValue,
+    mutex: std.Io.Mutex = .init,
+    scope_hash: [32]u8,
+
+    const CachedValue = struct {
+        address: std.atomic.Value(?[*]align(64) u8) = .init(null),
+        len: usize = 0,
+    };
+
+    pub fn open(a: Allocator, storage: Storage, path: []const u8, protection: *const Protection, id: u64, max_bytes: u64) !*Segment {
+        const self = try a.create(Segment);
+        errdefer a.destroy(self);
+        self.* = .{ .alloc = a, .io = protection.io, .source = try pages.open(a, storage, path, protection, id), .scope_hash = undefined, .reader = undefined, .values = undefined };
+        errdefer self.source.close();
+        if (self.source.len() > max_bytes) return error.ProtectedPostingGenerationTooLarge;
+        std.crypto.hash.sha2.Sha256.hash(&protection.key, &self.scope_hash, .{});
+        self.reader = try posting.Reader.initRange(a, .{ .context = self, .length = @intCast(self.source.len()), .read_into = read, .borrow_value = borrow });
+        errdefer a.free(self.reader.data);
+        self.values = try a.alloc(CachedValue, self.reader.entry_count);
+        @memset(self.values, .{});
+        return self;
+    }
+
+    pub fn checksum(self: *const Segment) !u32 {
+        var scratch: [16 * 1024]u8 = undefined;
+        defer std.crypto.secureZero(u8, &scratch);
+        var crc = @import("antfly_hash").Crc32.init();
+        var offset: u64 = 0;
+        while (offset < self.source.len()) {
+            const n: usize = @intCast(@min(scratch.len, self.source.len() - offset));
+            try self.source.readInto(offset, scratch[0..n]);
+            crc.update(scratch[0..n]);
+            offset += n;
+        }
+        return crc.final();
+    }
+
+    pub fn matches(self: *const Segment, protection: *const Protection) bool {
+        var hash: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(&protection.key, &hash, .{});
+        return std.mem.eql(u8, &self.scope_hash, &hash);
+    }
+    fn read(ptr: *anyopaque, offset: usize, output: []u8) !void {
+        const self: *Segment = @ptrCast(@alignCast(ptr));
+        try self.source.readInto(offset, output);
+    }
+    fn borrow(ptr: *anyopaque, index: usize, offset: usize, len: usize) ![]const u8 {
+        const self: *Segment = @ptrCast(@alignCast(ptr));
+        if (len == 0) return &.{};
+        const slot = &self.values[index];
+        if (slot.address.load(.acquire)) |cached| return cached[0..len];
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (slot.address.load(.monotonic)) |cached| return cached[0..len];
+        const bytes = try self.alloc.alignedAlloc(u8, .@"64", len);
+        errdefer {
+            std.crypto.secureZero(u8, bytes);
+            self.alloc.free(bytes);
+        }
+        try self.source.readInto(offset, bytes);
+        slot.len = bytes.len;
+        slot.address.store(bytes.ptr, .release);
+        return bytes;
+    }
+
+    pub fn deinit(self: *Segment) void {
+        for (self.values) |*slot| if (slot.address.load(.monotonic)) |address| {
+            const bytes = address[0..slot.len];
+            std.crypto.secureZero(u8, bytes);
+            self.alloc.free(bytes);
+        };
+        self.alloc.free(self.values);
+        std.crypto.secureZero(u8, @constCast(self.reader.data));
+        self.alloc.free(self.reader.data);
+        self.source.close();
+        self.alloc.destroy(self);
+    }
+};

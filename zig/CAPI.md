@@ -93,8 +93,10 @@ independent keys for each full-text index's catalog, WAL and immutable
 segments, each sparse index's WAL, manifests and sorted runs, and every
 LEANN index's graph file. Fresh directory owners also protect the shared
 exact-vector WAL, generation manifest, immutable blocks and build spills.
-HBC posting segments, posting WALs, their build spools and the optional
-`source-vectors` payload store need volume encryption.
+Fresh HBC indexes encrypt their immutable posting segments, with a 64 MiB
+aggregate limit for one published base and its deltas. HBC compatibility LSMs,
+posting WALs, their control files and the optional `source-vectors` payload
+store need volume encryption.
 A directory enrolled by a primary-only build keeps its original
 format on reopen and rewrap. Its full-text segments can contain the original
 indexed values. Older primary-only and full-text-only owners can expose row IDs

@@ -3099,7 +3099,7 @@ const ExperimentalPostingReadState = struct {
             }
         }
         var segment_bytes: u64 = 0;
-        for (self.retained_segments) |segment| segment_bytes +|= segment.bytes().len;
+        for (self.retained_segments) |segment| segment_bytes +|= segment.len();
         self.compact_obsolete_scans = shouldCompactObsoletePostingScans(segment_bytes, self.obsolete_delta_scan_bytes);
         self.leaf_scan_shadows_ready = true;
     }
@@ -3928,14 +3928,14 @@ const NativePostingRowResolver = struct {
 
     fn openSegment(self: *@This(), segment: posting_segment_store_mod.RetainedSegment, bytes: []const u8) !*posting_rows.Chunk {
         const alloc = self.alloc;
+        if (segment != .shared) return self.openCopy(bytes);
         const origin = try self.originForChunk(bytes);
-        const offset = @intFromPtr(bytes.ptr) - @intFromPtr(segment.bytes().ptr);
         var retained = try segment.retain(alloc);
         errdefer retained.deinit(alloc);
         const lease = try alloc.create(SegmentLease);
         errdefer alloc.destroy(lease);
         lease.* = .{ .alloc = alloc, .segment = retained };
-        return posting_rows.Chunk.open(alloc, retained.bytes()[offset..][0..bytes.len], .{ .leased = .{ .ptr = lease, .release = SegmentLease.release } }, origin);
+        return posting_rows.Chunk.open(alloc, bytes, .{ .leased = .{ .ptr = lease, .release = SegmentLease.release } }, origin);
     }
 
     fn openCopy(self: *@This(), bytes: []const u8) !*posting_rows.Chunk {
@@ -5384,9 +5384,9 @@ fn shouldFoldPostingSuffix(state: ?*const ExperimentalPostingReadState, delta_co
     if (@import("dense_perf_experiments.zig").enabledOverride("ANTFLY_EXPERIMENT_COMPACT_POSTING_DELTAS")) |enabled| return enabled;
     if (delta_count != managedPostingMaxDeltaSegments or root.retained_segments.len != 1 + delta_count or
         root.compact_obsolete_scans) return false;
-    const limit = @min(root.retained_segments[0].bytes().len / managedPostingMaxDeltaSegments, managedPostingIdleCheckpointWalBytes);
+    const limit = @min(root.retained_segments[0].len() / managedPostingMaxDeltaSegments, managedPostingIdleCheckpointWalBytes);
     var suffix_bytes = wal_bytes;
-    for (root.retained_segments[1..]) |segment| suffix_bytes +|= segment.bytes().len;
+    for (root.retained_segments[1..]) |segment| suffix_bytes +|= segment.len();
     return suffix_bytes <= limit;
 }
 
@@ -5521,6 +5521,7 @@ pub const HBCIndex = struct {
         if (backend.sink.resumeMaintenance) |f| f(backend.sink.ptr);
     }
 
+    posting_scope: ?posting_segment_store_mod.DirectoryScope = null,
     idle_inline_writer: ?*HBCIndex = null,
     /// Borrowed only by private synchronous construction owners. close() joins
     /// any native work before the owner may release this callback.
@@ -6686,15 +6687,10 @@ pub const HBCIndex = struct {
         return try openWithLsmOptions(alloc, path, config, .{ .storage = lsm_storage });
     }
 
-    fn openNativePostingStartupSnapshot(alloc: Allocator, backend: *hbc_backend.NativeBackend, authoritative: bool) !posting_segment_store_mod.OpenedWithSegment {
+    fn openNativePostingStartupSnapshot(alloc: Allocator, backend: *hbc_backend.NativeBackend, authoritative: bool, scope: ?posting_segment_store_mod.DirectoryScope) !posting_segment_store_mod.OpenedWithSegment {
         const posting_root = try std.fs.path.join(alloc, &.{ backend.root_dir, "posting-segments" });
         defer alloc.free(posting_root);
-        var opened = if (authoritative)
-            try posting_segment_store_mod.Store.openAuthoritativeWithSegmentAlloc(alloc, backend.storage, posting_root, backend.read_only)
-        else if (backend.read_only)
-            try posting_segment_store_mod.Store.openReadOnlyWithSegmentAlloc(alloc, backend.storage, posting_root)
-        else
-            try posting_segment_store_mod.Store.openWithSegmentAlloc(alloc, backend.storage, posting_root);
+        var opened = try posting_segment_store_mod.Store.openScopedWithSegments(alloc, backend.storage, posting_root, backend.read_only, authoritative, scope);
         if (!backend.read_only) _ = opened.store.reclaimUnreferencedFiles() catch |err| {
             std.log.warn("posting startup cleanup deferred root={s} err={s}", .{ posting_root, @errorName(err) });
         };
@@ -6752,7 +6748,7 @@ pub const HBCIndex = struct {
         var posting_snapshot: ?posting_segment_store_mod.OpenedWithSegment = null;
         defer if (posting_snapshot) |*snapshot| snapshot.deinit();
         const metadata = if (opened == .native) blk: {
-            posting_snapshot = try openNativePostingStartupSnapshot(alloc, opened.native, lsm_options.retain_native_posting_startup_snapshot);
+            posting_snapshot = try openNativePostingStartupSnapshot(alloc, opened.native, lsm_options.retain_native_posting_startup_snapshot, lsm_options.posting_scope);
             break :blk try loadNativeIndexMetadata(alloc, &posting_snapshot.?);
         } else if (lsm_options.backend_options.backend.read_only) blk: {
             var txn = try store.beginRead();
@@ -6808,6 +6804,7 @@ pub const HBCIndex = struct {
         };
 
         var idx = try initOwnedRuntime(alloc, std.mem.span(path), config, opened, store, metadata);
+        idx.posting_scope = lsm_options.posting_scope;
         if (lsm_options.retain_native_posting_startup_snapshot) {
             idx.native_posting_startup_snapshot = posting_snapshot;
             posting_snapshot = null;
@@ -10125,18 +10122,14 @@ pub const HBCIndex = struct {
         const location = try self.experimentalPostingStoreLocation();
         const posting_root = try std.fs.path.join(self.alloc, &.{ location.root_dir, "posting-segments" });
         defer self.alloc.free(posting_root);
-        if (location.read_only) return try posting_segment_store_mod.Store.openReadOnly(self.alloc, location.storage, posting_root);
-        return try posting_segment_store_mod.Store.open(self.alloc, location.storage, posting_root);
+        return posting_segment_store_mod.Store.openScoped(self.alloc, location.storage, posting_root, location.read_only, self.posting_scope);
     }
 
     fn openExperimentalPostingStoreWithSegment(self: *HBCIndex, authoritative: bool) !posting_segment_store_mod.OpenedWithSegment {
         const location = try self.experimentalPostingStoreLocation();
         const posting_root = try std.fs.path.join(self.alloc, &.{ location.root_dir, "posting-segments" });
         defer self.alloc.free(posting_root);
-        const read_only = location.read_only;
-        if (authoritative) return posting_segment_store_mod.Store.openAuthoritativeWithSegmentAlloc(self.alloc, location.storage, posting_root, read_only);
-        if (read_only) return posting_segment_store_mod.Store.openReadOnlyWithSegmentAlloc(self.alloc, location.storage, posting_root);
-        return try posting_segment_store_mod.Store.openWithSegmentAlloc(self.alloc, location.storage, posting_root);
+        return posting_segment_store_mod.Store.openScopedWithSegments(self.alloc, location.storage, posting_root, location.read_only, authoritative, self.posting_scope);
     }
 
     fn discardExperimentalPostingCheckpointBuild(self: *HBCIndex) void {
@@ -28114,7 +28107,7 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
             const root = experimentalPostingRootState(cut).?;
             // This WAL fits the base-relative budget on its own. The retained
             // delta files put the combined input over the limit.
-            const wal_budget = root.retained_segments[0].bytes().len / 8;
+            const wal_budget = root.retained_segments[0].len() / 8;
             try std.testing.expectEqual(fold_override orelse false, shouldFoldPostingSuffix(root, managedPostingMaxDeltaSegments, wal_budget));
             try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, null));
             const build = idx.experimental_posting_checkpoint_build.?;
