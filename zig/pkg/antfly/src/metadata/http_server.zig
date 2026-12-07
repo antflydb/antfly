@@ -6077,7 +6077,9 @@ test "managed table file reservations require exact administrative HTTP authorit
     try std.testing.expect(reserve.requiresAdministrativeGrant() and reserve.isMutation());
     const birth: Call = .{ .reserve_managed_table = std.mem.zeroes(@import("managed_table_birth.zig").Request) };
     try std.testing.expect(birth.requiresAdministrativeGrant() and birth.isMutation());
-    try expectCatalogAdministrativeGrants(&.{ reserve, birth });
+    const cohort: Call = .{ .admit_managed_replica_cohort = std.mem.zeroes(@import("managed_replica_cohort.zig").Cohort) };
+    try std.testing.expect(cohort.requiresAdministrativeGrant() and cohort.isMutation());
+    try expectCatalogAdministrativeGrants(&.{ reserve, birth, cohort });
     const ack: Call = .{ .managed_table_file = .{ .acknowledge = .{ .plan = plan, .installed = .{ .file = .{ .file_id = @splat(1), .tag = @splat(2) }, .root = .{ .identity = plan.identity, .authority = .{ .raft = 1 }, .reporter_incarnation = 1, .root_generation = 1, .signature = @splat(0) } } } } };
     try std.testing.expect(ack.isMutation() and !ack.requiresAdministrativeGrant());
 }

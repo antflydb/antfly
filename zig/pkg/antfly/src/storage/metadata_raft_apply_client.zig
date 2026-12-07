@@ -1392,6 +1392,11 @@ pub const RaftApplyStore = struct {
         return self.catalogProjection(?[]u8, alloc, group, .{ .managed_range_authority = data_group });
     }
 
+    pub fn managedReplicaCohortControl(self: *RaftApplyStore, group: u64, bytes: []const u8, observe: bool) !void {
+        const ok = try self.catalogProjection(bool, self.alloc, group, .{ .managed_replica_cohort_control = .{ .bytes = bytes, .observe = observe } });
+        if (!ok) return error.MetadataMutationOutcomeUnknown;
+    }
+
     pub fn managedTableFileControlJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, request: @import("../metadata/managed_table_file.zig").Control) ![]u8 {
         return self.catalogProjection([]u8, alloc, group_id, .{ .managed_table_file = request });
     }

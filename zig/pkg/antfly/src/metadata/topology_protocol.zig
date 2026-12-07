@@ -414,7 +414,9 @@ pub const managed_table_birth_version: u16 = 267;
 pub const managed_table_placement_version: u16 = 268;
 /// Managed table birth owns every provisional range before placement.
 pub const managed_table_range_reservation_version: u16 = 269;
-pub const current_version: u16 = managed_table_range_reservation_version;
+/// Store-root-signed initial encrypted replica selections.
+pub const managed_replica_cohort_version: u16 = 270;
+pub const current_version: u16 = managed_replica_cohort_version;
 pub const pg_publication_version: u16 = @import("pg_publication.zig").protocol_version;
 pub const changefeed_control_version: u16 = @import("changefeed_control.zig").protocol_version;
 pub const source_control_version: u16 = @import("source_control.zig").protocol_version;

@@ -4565,6 +4565,7 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
     const requires_v11 = switch (command) {
         .apply_sql_completion_reference => return metadata_topology_protocol.sql_completion_reference_version,
         .apply_managed_table_file => return metadata_topology_protocol.managed_table_file_version,
+        .apply_managed_replica_cohort => return metadata_topology_protocol.managed_replica_cohort_version,
         .reserve_managed_table => return metadata_topology_protocol.managed_table_range_reservation_version,
         .apply_store_root_enrollment, .ack_initial_fk_retirement => return metadata_topology_protocol.store_root_enrollment_version,
         .apply_fk_generation_publication => return metadata_topology_protocol.fk_generation_column_addition_version,
@@ -5011,6 +5012,30 @@ pub fn reserveManagedTable(service: anytype, a: std.mem.Allocator, context: api_
     service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
     service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
     store.managedTableReservationControl(group, bytes, true) catch return error.MetadataMutationOutcomeUnknown;
+    return bytes;
+}
+
+pub fn admitManagedReplicaCohort(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, cohort: @import("managed_replica_cohort.zig").Cohort) ![]u8 {
+    if (!context.setting_admin) return error.Forbidden;
+    try context.ensureActive();
+    try cohort.validate(a);
+    const group = service.metadata_group_id;
+    if (cohort.scope.range.metadata_group_id != group) return error.StoreRootEnrollmentChanged;
+    const bytes = try std.json.Stringify.valueAlloc(a, cohort, .{});
+    errdefer a.free(bytes);
+    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_replica_cohort_version);
+    try service.ensureLinearizableReadWithContext(context);
+    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    service.lockCatalogMutation();
+    var locked = true;
+    defer if (locked) service.unlockCatalogMutation();
+    try store.managedReplicaCohortControl(group, bytes, false);
+    const receipt = try proposeCatalogWithContext(service, context, .{ .apply_managed_replica_cohort = bytes });
+    service.unlockCatalogMutation();
+    locked = false;
+    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
+    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
+    store.managedReplicaCohortControl(group, bytes, true) catch return error.MetadataMutationOutcomeUnknown;
     return bytes;
 }
 

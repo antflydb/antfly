@@ -3803,6 +3803,23 @@ const LocalStandaloneMetadata = struct {
                 store.managedTableReservationControl(group, bytes, true) catch return error.MetadataMutationOutcomeUnknown;
                 return bytes;
             },
+            .admit_managed_replica_cohort => |cohort| {
+                if (!context.setting_admin) return error.Forbidden;
+                const store = self.lifecycle_store orelse return error.UnsupportedOperation;
+                const group = group_ids.main_metadata_group_id;
+                const bytes = try std.json.Stringify.valueAlloc(alloc, cohort, .{});
+                errdefer alloc.free(bytes);
+                try store.managedReplicaCohortControl(group, bytes, false);
+                const prior_revision = self.durable_revision;
+                try context.ensureActive();
+                store.applyStandaloneCommand(group, .{ .apply_managed_replica_cohort = bytes }) catch return error.MetadataMutationOutcomeUnknown;
+                const revision = store.standaloneRevision() catch return error.MetadataMutationOutcomeUnknown;
+                if (prior_revision != 0 and prior_revision != std.math.maxInt(u64) and revision == prior_revision + 1) {
+                    self.certifyProjectionRevisionLocked(revision) catch return error.MetadataMutationOutcomeUnknown;
+                } else self.reloadLifecycleProjectionLocked() catch return error.MetadataMutationOutcomeUnknown;
+                store.managedReplicaCohortControl(group, bytes, true) catch return error.MetadataMutationOutcomeUnknown;
+                return bytes;
+            },
             .managed_table_file => |command| {
                 if (command == .reserve and !context.setting_admin) return error.Forbidden;
                 const store = self.lifecycle_store orelse return error.UnsupportedOperation;

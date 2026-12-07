@@ -3115,6 +3115,10 @@ pub fn metadataApplyStoreProjection(
                     const value = handle.store.managedRangeAuthorityJson(a, group_id, input) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
+                .managed_replica_cohort_control => |input| {
+                    handle.store.managedReplicaCohortControl(group_id, input.bytes, input.observe) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, true);
+                },
                 .managed_table_file => |input| {
                     const value = handle.store.managedTableFileControlJson(a, group_id, input) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);

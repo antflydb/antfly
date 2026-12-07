@@ -1,0 +1,151 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Immutable initial replica selection for a pending managed range.
+const std = @import("std");
+const local = @import("antfly_local_sources");
+const keys = local.common_config.primary_key_policy;
+const signing = local.storage_db_root_signing_identity;
+const enrollment = @import("store_root_enrollment.zig");
+const birth = @import("managed_table_birth.zig");
+const A = std.mem.Allocator;
+
+pub const max_bytes = 256 * 1024;
+const max_replicas = 255;
+
+pub const Scope = struct {
+    range: keys.SnapshotBinding,
+    primary_policy: [16]u8,
+    field_policy: [16]u8,
+    definition_digest: [32]u8,
+    transition_generation: u64,
+
+    pub fn fromAuthority(a: A, authority: birth.RangeAuthority) !Scope {
+        const pending = authority.pending;
+        return .{
+            .range = authority.binding(),
+            .primary_policy = pending.primary_policy,
+            .field_policy = pending.definition.policy.id,
+            .definition_digest = try pending.definition.digest(a),
+            .transition_generation = pending.placement.?.transition_generation,
+        };
+    }
+
+    fn digest(self: Scope) ![32]u8 {
+        if (std.mem.allEqual(u8, &self.primary_policy, 0) or std.mem.allEqual(u8, &self.field_policy, 0) or
+            std.mem.allEqual(u8, &self.definition_digest, 0)) return error.StoreRootEnrollmentChanged;
+        try self.range.validate();
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly/managed-range-cohort/v1");
+        hash.update(&self.range.metadata_incarnation);
+        hash.update(&self.primary_policy);
+        hash.update(&self.field_policy);
+        hash.update(&self.definition_digest);
+        const ns = self.range.namespace;
+        const coordinates = [_]u64{ self.range.metadata_group_id, self.range.group_id, ns.table_id, ns.shard_id, ns.range_id, self.transition_generation };
+        for (coordinates) |value| {
+            var encoded: [8]u8 = undefined;
+            std.mem.writeInt(u64, &encoded, value, .big);
+            hash.update(&encoded);
+        }
+        var result: [32]u8 = undefined;
+        hash.final(&result);
+        return result;
+    }
+};
+
+pub const Replica = struct {
+    identity: enrollment.Identity,
+    reporter_incarnation: u64,
+    signature: [64]u8,
+
+    /// Opening the local keyring precedes signing. Field-key installation is
+    /// attested by the later file receipt with its own authority and file ID.
+    pub fn attest(a: A, io: std.Io, registry: keys.Registry, root_path: []const u8, scope: Scope, identity: enrollment.Identity, reporter: u64) !Replica {
+        const root = try signing.load(a, io, root_path);
+        const path = try registry.keyringPath(a, io, .{ .bytes = scope.primary_policy });
+        defer a.free(path);
+        return sign(scope, identity, reporter, root);
+    }
+
+    fn sign(scope: Scope, identity: enrollment.Identity, reporter: u64, root: signing.State) !Replica {
+        if (root.root_incarnation != identity.root_incarnation or !std.mem.eql(u8, &root.public_key, &identity.public_key))
+            return error.StoreRootEnrollmentChanged;
+        const message = try messageFor(try scope.digest(), scope.range.metadata_incarnation, identity, reporter);
+        return .{ .identity = identity, .reporter_incarnation = reporter, .signature = try root.sign(&message) };
+    }
+
+    fn messageFor(scope_digest: [32]u8, cluster: [32]u8, identity: enrollment.Identity, reporter: u64) ![72]u8 {
+        if (reporter == 0 or !std.mem.eql(u8, &identity.metadata_incarnation, &cluster))
+            return error.StoreRootEnrollmentChanged;
+        var bytes: [72]u8 = undefined;
+        bytes[0..32].* = scope_digest;
+        bytes[32..64].* = try identity.digest();
+        std.mem.writeInt(u64, bytes[64..72], reporter, .big);
+        return bytes;
+    }
+};
+
+pub const Cohort = struct {
+    scope: Scope,
+    /// Ordered by node ID. The position plus one is the Raft replica ID.
+    replicas: []const Replica,
+
+    pub fn validate(self: Cohort, a: A) !void {
+        if (self.replicas.len == 0 or self.replicas.len > max_replicas) return error.StoreRootEnrollmentChanged;
+        const scoped = try self.scope.digest();
+        var stores: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer stores.deinit(a);
+        var roots: std.AutoHashMapUnmanaged(u128, void) = .empty;
+        defer roots.deinit(a);
+        var verifiers: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
+        defer verifiers.deinit(a);
+        try verifiers.ensureTotalCapacity(a, @intCast(self.replicas.len));
+        try stores.ensureTotalCapacity(a, @intCast(self.replicas.len));
+        try roots.ensureTotalCapacity(a, @intCast(self.replicas.len));
+        var last: u64 = 0;
+        for (self.replicas) |replica| {
+            const identity = replica.identity;
+            if (identity.node_id <= last or stores.getOrPutAssumeCapacity(identity.store_id).found_existing or
+                roots.getOrPutAssumeCapacity(identity.root_incarnation).found_existing or
+                verifiers.getOrPutAssumeCapacity(identity.public_key).found_existing) return error.StoreRootEnrollmentChanged;
+            last = identity.node_id;
+            const message = try Replica.messageFor(scoped, self.scope.range.metadata_incarnation, identity, replica.reporter_incarnation);
+            signing.verify(identity.public_key, &message, replica.signature) catch return error.StoreRootEnrollmentChanged;
+        }
+    }
+
+    pub fn requireAuthority(self: Cohort, a: A, authority: birth.RangeAuthority) !void {
+        const expected = try Scope.fromAuthority(a, authority);
+        if (self.replicas.len != authority.pending.placement.?.replicas or !std.meta.eql(expected, self.scope))
+            return error.StoreRootEnrollmentChanged;
+    }
+};
+
+pub fn prefix(buf: []u8, group: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, "\x00\x00__metadata__:managed_replica_cohort:v1:{d}:", .{group});
+}
+
+pub fn key(buf: []u8, group: u64, data: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, "\x00\x00__metadata__:managed_replica_cohort:v1:{d}:{x:0>16}", .{ group, data });
+}
+
+pub fn checked(a: A, bytes: []const u8) !std.json.Parsed(Cohort) {
+    if (bytes.len == 0 or bytes.len > max_bytes) return error.CatalogCommandTooLarge;
+    const parsed = try std.json.parseFromSlice(Cohort, a, bytes, .{});
+    errdefer parsed.deinit();
+    try parsed.value.validate(a);
+    return parsed;
+}
