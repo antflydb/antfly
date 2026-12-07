@@ -606,6 +606,8 @@ pub const ExecutionPlan = struct {
     value: []const distributed_txn.TableCommitRequest,
     // Only the caller that durably chose this plan can prove a first dispatch.
     publication: ?ExecutionPlan.Publication = null,
+    // Owned by the plan arena when selected by the external preparation registry.
+    external_seal: []const u8 = &.{},
 
     pub fn firstAttempt(self: @This()) bool {
         return self.publication != null;
@@ -6550,7 +6552,9 @@ pub const SessionRegistry = struct {
             defer region.deinit();
             const existing = try std.json.parseFromSliceLeaky(ExternalPreparationSeal, region.allocator(), bytes, .{});
             if (!(try existing.identity.owner(alloc)).eql(try seal.identity.owner(alloc))) return error.ExternalTransactionDecisionChanged;
-            const plan = try parseExecutionPlan(alloc, candidate.execution_plan orelse return error.InvalidTransactionSessionRecord);
+            var plan = try parseExecutionPlan(alloc, candidate.execution_plan orelse return error.InvalidTransactionSessionRecord);
+            errdefer plan.deinit();
+            plan.external_seal = try plan.arena.allocator().dupe(u8, bytes);
             candidate.deinit(alloc);
             return plan;
         }
@@ -6566,6 +6570,7 @@ pub const SessionRegistry = struct {
         if (sealed.len > @import("../system_catalog/prepared_transactions.zig").max_bytes) return error.TransactionSessionTooLarge;
         var result = try parseExecutionPlan(alloc, plan_bytes);
         errdefer result.deinit();
+        result.external_seal = try result.arena.allocator().dupe(u8, sealed);
         if (candidate.commit_body_digest == null) candidate.commit_body_digest = try commitBodyDigest(alloc, null);
         candidate.execution_plan = plan_bytes;
         candidate.external_preparation = sealed;
@@ -15208,8 +15213,12 @@ test "distributed txn external session purpose and delivery receipts survive col
         var plan = (try writer.sealExternalExecutionPlan(a, txn_id, seal, &tables)).?;
         defer plan.deinit();
         try std.testing.expectEqualStrings("exact-policy", plan.value[0].row_policy_principal_proof);
-        var retry = (try writer.sealExternalExecutionPlan(a, txn_id, seal, &.{.{ .table_name = "different" }})).?;
+        var reproposed = seal;
+        reproposed.admitted_at_ns += 1;
+        var retry = (try writer.sealExternalExecutionPlan(a, txn_id, reproposed, &.{.{ .table_name = "different" }})).?;
         defer retry.deinit();
+        try std.testing.expect(plan.external_seal.len != 0);
+        try std.testing.expectEqualSlices(u8, plan.external_seal, retry.external_seal);
         try std.testing.expectEqualStrings("docs", retry.value[0].table_name);
         try std.testing.expectError(error.TransactionCommitSealed, writer.sealExecutionPlan(a, try writer.mutation(a, txn_id, 7), &tables));
         try std.testing.expect(!writer.removeBeforeExecution(a, txn_id));

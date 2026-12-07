@@ -1599,12 +1599,10 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
         .manifest_digest = try registry.manifestDigest(a, cohort.manifest, std.fmt.bytesToHex(cut.incarnation, .lower)),
     };
     const seal: transactions.ExternalPreparationSeal = .{ .admission_head = cut.head, .admitted_at_ns = now, .standalone = cut.standalone, .identity = identity, .actor = actor, .participants = cohort.manifest };
-    // Keep this attempt's exact seal across delivery. Maintenance may already
-    // have adopted the receipt by the time delivery returns.
-    const bytes = try std.json.Stringify.valueAlloc(a, seal, .{});
     if (context.sql_completion) |completion| try completion.prepare_transaction(completion.ptr, id);
     var plan = (try server.txn_sessions.sealExternalEncodedExecutionPlan(server.alloc, id, seal, encoded)) orelse return error.SqlTransactionNotActive;
     defer plan.deinit();
+    const bytes = plan.external_seal;
     // A zero-row transaction can still own transaction locks. It traverses the
     // same durable decision and release barriers, without requiring a fictitious
     // table participant or constructing a transport that will never be called.
