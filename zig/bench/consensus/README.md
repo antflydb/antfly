@@ -336,3 +336,28 @@ The median matched throughput gain was 13.0% for single-row inserts, 18.8% for s
 A separate loopback trace of 32 sequential inserts with the paired WAL recorded a missing-predecessor response from each follower on every slot. The proposer sends the previous decision and retries the vote when a follower reports that gap.
 
 A repeat through the build target verified another 10,368 documents. Median matched throughput gains were 9.6% and 9.1% for single-row inserts and updates, and 15.6% and 16.8% for eight-row inserts and updates. With the paired WAL, QuePaxa handled 227 single-row inserts/s and 214 single-row updates/s. Raft handled 441 and 401 respectively. For eight-row batches, QuePaxa handled 1,602 inserts/s and 1,581 updates/s. Raft handled 2,678 and 2,820 respectively. [Repeat results and executable digests](results/native-rows-paired-wal-repeat-macos-arm64.jsonl)
+
+#### Predecessor digest with the vote
+
+A proposer in an ordered epoch attaches the digest of its durable predecessor to the next vote request. A follower one slot behind can learn the predecessor and record its vote in that request when it already holds the predecessor bytes. Followers missing content or earlier slots use the same bounded repair stream. Peers that reject the extension receive the legacy vote encoding.
+
+The loopback trace observed 64 missing-predecessor responses on 32 native writes before this change. With the digest attached, all 64 follower votes completed on the first request. The mixed-version process test used the old executable as the only available remote voter, recovered the acknowledged updates on a cold majority, and then issued another update through the old proposer.
+
+```sh
+python3 bench/consensus/process_recovery.py /path/to/quepaxa-test-replica --previous-binary /path/to/previous/quepaxa-test-replica
+```
+
+Six interleaved trials per workload compared the predecessor digest with the paired-WAL build and the same fixed-shard Raft fixture. The cold majorities verified all 15,552 documents across 36 trials. The table reports median rows per second. [Per-trial results and executable digests](results/native-rows-predecessor-digest-macos-arm64.jsonl)
+
+| Rows per batch | Engine | Inserts/s | Updates/s |
+| ---: | --- | ---: | ---: |
+| 1 | Raft | 494.6 | 467.2 |
+| 1 | QuePaxa with paired WAL | 276.5 | 256.5 |
+| 1 | QuePaxa with predecessor digest | 317.3 | 287.9 |
+| 8 | Raft | 3,332.1 | 3,070.1 |
+| 8 | QuePaxa with paired WAL | 1,972.3 | 1,799.4 |
+| 8 | QuePaxa with predecessor digest | 2,175.7 | 2,107.3 |
+
+Median matched throughput gains over the paired-WAL baseline were 14.1% for one-row inserts, 13.4% for one-row updates, 9.9% for eight-row inserts, and 15.7% for eight-row updates.
+
+A four-pair repeat verified another 10,368 documents. The repeat's median matched gains were 8.4% for one-row inserts, 6.4% for one-row updates, 9.8% for eight-row inserts, and 11.1% for eight-row updates. Every matched operation and batch size improved in the repeat. [Repeat results and executable digests](results/native-rows-predecessor-digest-repeat-macos-arm64.jsonl)
