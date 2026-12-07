@@ -16,6 +16,25 @@
 //! CUDA reference arithmetic for the 128-expert, top-eight DiffusionGemma router.
 const std = @import("std");
 
+/// The CUDA result only depends on the eighth-largest finite score and the
+/// original expert order. Maintain that threshold without permuting 128 IDs.
+pub fn eighthScore(scores: *const [128]f32) f32 {
+    var best: [8]f32 = @splat(-std.math.inf(f32));
+    for (scores) |score| {
+        if (score <= best[0]) continue;
+        var parent: usize = 0;
+        while (2 * parent + 1 < best.len) {
+            var child = 2 * parent + 1;
+            if (child + 1 < best.len and best[child + 1] < best[child]) child += 1;
+            if (score <= best[child]) break;
+            best[parent] = best[child];
+            parent = child;
+        }
+        best[parent] = score;
+    }
+    return best[0];
+}
+
 /// Gather the selected experts in index order, then apply the same 32-lane
 /// bitonic ordering as CUDA topk. Equal scores retain its lane-dependent order.
 pub fn ordered(scores: *const [128]f32, cutoff: f32) [8]u32 {

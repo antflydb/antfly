@@ -31,11 +31,16 @@ kernel void index_expert_routes(device const uint *ids [[buffer(0)]],
                                 uint simd [[simdgroup_index_in_threadgroup]]) {
     // The validated shape has 128 experts, four 32-lane SIMD groups per block.
     threadgroup atomic_uint counts[4][128];
+    threadgroup atomic_uint first_lane[128];
+    atomic_store_explicit(&first_lane[tid], 128u, memory_order_relaxed);
     for (uint group = 0; group < 4; ++group) atomic_store_explicit(&counts[group][tid], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint route = block * 128u + tid;
     const uint id = route < s.rows * s.top_k ? ids[route] : 128u;
-    if (id < 128u) atomic_fetch_add_explicit(&counts[simd][id], 1u, memory_order_relaxed);
+    if (id < 128u) {
+        atomic_fetch_add_explicit(&counts[simd][id], 1u, memory_order_relaxed);
+        atomic_fetch_min_explicit(&first_lane[id], tid, memory_order_relaxed);
+    }
     uint before = 0;
     for (ushort j = 0; j < 32; ++j) {
         const uint peer = simd_shuffle(id, j);
@@ -48,31 +53,36 @@ kernel void index_expert_routes(device const uint *ids [[buffer(0)]],
     }
     uint count = 0;
     for (uint group = 0; group < 4; ++group) count += atomic_load_explicit(&counts[group][tid], memory_order_relaxed);
-    histogram[block * 128u + tid] = count;
+    histogram[block * 128u + tid] = count | (atomic_load_explicit(&first_lane[tid], memory_order_relaxed) << 8);
 }
 
-// A lane owns one expert. The four SIMD groups scan expert totals to publish
-// the same expert order and small-run / matrix-tile boundary as the CPU path.
+// A lane owns one expert. The request runtime visits active experts in order
+// of first selection. Keep that order through projection and scatter-add.
 kernel void compact_expert_runs(device uint *histogram [[buffer(0)]],
                                 device ExpertRun *runs [[buffer(1)]],
                                 device uint2 *tiles [[buffer(2)]],
                                 constant RouteShape &s [[buffer(3)]],
-                                uint expert [[thread_index_in_threadgroup]],
-                                uint lane [[thread_index_in_simdgroup]],
-                                uint simd [[simdgroup_index_in_threadgroup]]) {
+                                uint expert [[thread_index_in_threadgroup]]) {
     const uint blocks = (s.rows * s.top_k + 127u) / 128u;
     uint count = 0;
+    uint first = s.rows * s.top_k + expert;
     for (uint block = 0; block < blocks; ++block) {
         const uint ix = block * 128u + expert;
-        const uint n = histogram[ix]; histogram[ix] = count; count += n;
+        const uint entry = histogram[ix];
+        const uint n = entry & 255u;
+        if (n && !count) first = block * 128u + (entry >> 8);
+        histogram[ix] = count;
+        count += n;
     }
     const uint nt = count > 8 ? (count + s.tile_rows - 1) / s.tile_rows : 0;
-    uint start = simd_prefix_exclusive_sum(count), tile = simd_prefix_exclusive_sum(nt);
-    const uint total = simd_sum(count), tile_total = simd_sum(nt);
-    threadgroup uint2 totals[4];
-    if (lane == 0) totals[simd] = uint2(total, tile_total);
+    threadgroup uint3 contributions[128];
+    contributions[expert] = uint3(first, count, nt);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint prior = 0; prior < simd; ++prior) { start += totals[prior].x; tile += totals[prior].y; }
+    uint start = 0, tile = 0;
+    for (uint other = 0; other < 128; ++other) {
+        uint3 peer = contributions[other];
+        if (peer.x < first) { start += peer.y; tile += peer.z; }
+    }
     runs[expert] = {start, count, tile, nt};
     for (uint t = 0; t < nt; ++t) tiles[tile+t] = uint2(expert, t*s.tile_rows);
 }
@@ -101,4 +111,86 @@ kernel void gather_expert_inputs(device const uint *forward [[buffer(0)]],
     if (gid >= s.rows*s.top_k*width4) return;
     const uint route = forward[gid/width4];
     packed[gid] = input[(route/s.top_k)*width4 + gid%width4];
+}
+
+// Publish the packed eight-word plane ABI used by q4_0_f32_grouped_projection_32x64.
+// The x/y/z indirect grid is written by the last nonempty run in first-use order.
+kernel void write_q4_projection_directory(device const ExpertRun *runs [[buffer(0)]],
+                                          device uint *planes [[buffer(1)]],
+                                          device uint2 *projection_tiles [[buffer(2)]],
+                                          device uint *grid [[buffer(3)]],
+                                          device uint2 *short_rows [[buffer(4)]],
+                                          constant uint4 &shape [[buffer(5)]],
+                                          uint expert [[thread_position_in_grid]]) {
+    const ExpertRun run = runs[expert];
+    device uint *plane = planes + 8u * expert;
+    plane[0] = run.count;
+    plane[1] = run.count ? shape.x : 0;
+    plane[2] = run.count ? shape.y : 0;
+    plane[3] = plane[1] / 32u;
+    plane[4] = plane[5] = 0;
+    plane[6] = run.count ? run.start : 0;
+    plane[7] = run.count ? expert : 0;
+    for (uint i = 0; i < run.tiles; ++i)
+        projection_tiles[run.tile_start + i] = uint2(expert, i);
+    const bool last = run.count && run.start + run.count == shape.z;
+    uint short_start = 0;
+    if (last || (run.count && run.count <= 8)) {
+        for (uint i = 0; i < 128; ++i) {
+            const ExpertRun other = runs[i];
+            if (other.count <= 8 && other.start < run.start) short_start += other.count;
+        }
+        if (run.count <= 8) {
+            for (uint row = 0; row < run.count; ++row)
+                short_rows[short_start + row] = uint2(run.start + row, expert);
+        }
+    }
+    if (last) {
+        grid[3] = shape.y / 8u;
+        grid[4] = short_start + (run.count <= 8 ? run.count : 0);
+        grid[5] = 1;
+        grid[0] = shape.y / 64u;
+        grid[1] = run.tile_start + run.tiles;
+        grid[2] = 1;
+    }
+}
+
+kernel void gather_projection_rows(device const uint *forward [[buffer(0)]],
+                                   device const uint4 *input [[buffer(1)]],
+                                   device uint4 *packed [[buffer(2)]],
+                                   constant uint4 &shape [[buffer(3)]],
+                                   uint gid [[thread_position_in_grid]]) {
+    const uint width = shape.x / 4u;
+    if (gid >= shape.z * width) return;
+    const uint source = forward[gid / width] / shape.w;
+    packed[gid] = input[source * width + gid % width];
+}
+
+// In the runtime the scatter table is built by walking the grouped projections
+// in increasing row order. Sorting each token's eight inverse positions gives
+// that same addition order, including when expert IDs are non-monotonic.
+kernel void prepare_eight_route_scatter(device const uint *inverse [[buffer(0)]],
+                                        device const uint *ids [[buffer(1)]],
+                                        device const float *weights [[buffer(2)]],
+                                        device const float *expert_scales [[buffer(3)]],
+                                        device uint *table [[buffer(4)]],
+                                        device float *grouped_weights [[buffer(5)]],
+                                        constant uint &rows [[buffer(6)]],
+                                        uint row [[thread_position_in_grid]]) {
+    if (row >= rows) return;
+    uint sorted[8];
+    for (uint k = 0; k < 8; ++k) {
+        uint slot = 8 * row + k;
+        uint position = inverse[slot];
+        grouped_weights[position] = weights[slot] * expert_scales[ids[slot]];
+        uint i = k;
+        while (i && sorted[i - 1] > position) {
+            sorted[i] = sorted[i - 1];
+            --i;
+        }
+        sorted[i] = position;
+    }
+    table[row] = 8 * row;
+    if (row + 1 == rows) table[rows] = 8 * rows;
+    for (uint k = 0; k < 8; ++k) table[rows + 1 + 8 * row + k] = sorted[k];
 }

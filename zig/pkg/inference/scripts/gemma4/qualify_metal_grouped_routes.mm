@@ -37,10 +37,16 @@ static uint32_t matrixTiles(uint32_t count, Shape s) {
 }
 static void cpuPlan(const uint32_t *ids, Shape s, Plan &out) {
   std::array<uint32_t, 128> counts{}, cursors{};
-  for (size_t route = 0; route < out.forward.size(); ++route)
-    ++counts[ids[route]];
+  std::array<uint32_t, 128> order{};
+  unsigned active = 0;
+  for (size_t route = 0; route < out.forward.size(); ++route) {
+    unsigned expert = ids[route];
+    if (counts[expert]++ == 0) order[active++] = expert;
+  }
+  for (unsigned e = 0; e < s.experts; ++e)
+    if (counts[e] == 0) order[active++] = e;
   uint32_t start = 0, tile = 0;
-  for (unsigned e = 0; e < s.experts; ++e) {
+  for (auto e : order) {
     auto n = counts[e], tiles = matrixTiles(n, s);
     out.runs[e] = {start, n, tile, tiles};
     for (unsigned t = 0; t < tiles; ++t)
@@ -96,8 +102,9 @@ static void trial(id<MTLDevice> device, id<MTLCommandQueue> queue,
                   id<MTLComputePipelineState> index,
                   id<MTLComputePipelineState> compact,
                   id<MTLComputePipelineState> scatter,
-                  id<MTLComputePipelineState> gather, const Words &ids, Shape s,
-                  const char *name) {
+                  id<MTLComputePipelineState> gather,
+                  id<MTLComputePipelineState> weightedScatter, const Words &ids,
+                  Shape s, const char *name) {
   const auto bytes = ids.size() * sizeof(uint32_t);
   auto shared = [&](size_t n) {
     auto b = [device newBufferWithLength:n
@@ -125,8 +132,12 @@ static void trial(id<MTLDevice> device, id<MTLCommandQueue> queue,
   cpuPlan(ids.data(), s, reference);
   Words oracle(ids.size());
   std::iota(oracle.begin(), oracle.end(), 0);
+  std::array<size_t, 128> first;
+  first.fill(ids.size());
+  for (size_t i = 0; i < ids.size(); ++i)
+    first[ids[i]] = std::min(first[ids[i]], i);
   std::stable_sort(oracle.begin(), oracle.end(),
-                   [&](auto a, auto b) { return ids[a] < ids[b]; });
+                   [&](auto a, auto b) { return first[ids[a]] < first[ids[b]]; });
   check(oracle == reference.forward, "stable reference");
   auto ranks = shared(bytes),
        counts = shared(((ids.size() + 127) / 128) * 128 * sizeof(uint32_t));
@@ -140,8 +151,9 @@ static void trial(id<MTLDevice> device, id<MTLCommandQueue> queue,
   auto tiles = shared(reference.tiles.size() * sizeof(reference.tiles[0])),
        readback = shared(bytes);
   auto verify = [&] {
-    auto last = reference.runs.back();
-    auto used_tiles = last.tile_start + last.tiles;
+    size_t used_tiles = 0;
+    for (auto run : reference.runs)
+      used_tiles += run.tiles;
     check(!memcmp(runs.contents, reference.runs.data(), runs.length),
           "expert runs");
     check(!memcmp(forward.contents, oracle.data(), bytes), "stable routes");
@@ -151,6 +163,26 @@ static void trial(id<MTLDevice> device, id<MTLCommandQueue> queue,
                   used_tiles * sizeof(reference.tiles[0])),
           "projection tiles");
   };
+  // Exercise signed expert scales and non-uniform route weights on the device.
+  auto weights = shared(bytes), scales = shared(s.experts * sizeof(float));
+  auto groupedWeights = shared(bytes),
+       scatterTable = shared(bytes + 4 * (s.rows + 1));
+  std::vector<float> expectedWeights(ids.size());
+  Words expectedTable(s.rows + 1 + ids.size()), next(s.rows);
+  for (unsigned row = 0; row <= s.rows; ++row)
+    expectedTable[row] = row * s.top_k;
+  for (unsigned row = 0; row < s.rows; ++row)
+    next[row] = expectedTable[row];
+  for (unsigned e = 0; e < s.experts; ++e)
+    ((float *)scales.contents)[e] = (int(e % 17) - 8) * 0.125f;
+  for (size_t k = 0; k < ids.size(); ++k)
+    ((float *)weights.contents)[k] = float((k % 23) + 1) / 23.f;
+  for (size_t grouped = 0; grouped < oracle.size(); ++grouped) {
+    auto slot = oracle[grouped];
+    expectedTable[s.rows + 1 + next[slot / s.top_k]++] = grouped;
+    expectedWeights[grouped] = ((float *)weights.contents)[slot] *
+                               ((float *)scales.contents)[ids[slot]];
+  }
   const MTLSize threads = MTLSizeMake(128, 1, 1);
   auto encodeGather = [&](id<MTLCommandBuffer> cb) {
     auto e = [cb computeCommandEncoder];
@@ -167,7 +199,7 @@ static void trial(id<MTLDevice> device, id<MTLCommandQueue> queue,
     for (unsigned rep = 0; rep < 12; ++rep) {
       for (unsigned arm = 0; arm < 2; ++arm)
         @autoreleasepool {
-          const bool on_device = (arm + rep) % 2 == 1;
+          const bool on_device = (arm + rep) % 2 == 0;
           auto start = Clock::now();
           auto cb = [queue commandBuffer];
           if (on_device) {
@@ -220,9 +252,10 @@ static void trial(id<MTLDevice> device, id<MTLCommandQueue> queue,
             memcpy(runs.contents, host.runs.data(), runs.length);
             memcpy(forward.contents, host.forward.data(), bytes);
             memcpy(inverse.contents, host.inverse.data(), bytes);
-            auto last = host.runs.back();
+            size_t used_tiles = 0;
+            for (auto run : host.runs) used_tiles += run.tiles;
             memcpy(tiles.contents, host.tiles.data(),
-                   (last.tile_start + last.tiles) * sizeof(host.tiles[0]));
+                   used_tiles * sizeof(host.tiles[0]));
             if (consume) {
               auto next = [queue commandBuffer];
               encodeGather(next);
@@ -248,6 +281,23 @@ static void trial(id<MTLDevice> device, id<MTLCommandQueue> queue,
                    consume ? "gather" : "schedule", wall, ready, gpu);
         }
     }
+  auto cb = [queue commandBuffer];
+  auto enc = [cb computeCommandEncoder];
+  [enc setComputePipelineState:weightedScatter];
+  id<MTLBuffer> arguments[] = {inverse, src,          weights,
+                               scales,  scatterTable, groupedWeights};
+  for (unsigned i = 0; i < 6; ++i)
+    [enc setBuffer:arguments[i] offset:0 atIndex:i];
+  [enc setBytes:&s.rows length:sizeof(s.rows) atIndex:6];
+  [enc dispatchThreads:MTLSizeMake(s.rows, 1, 1) threadsPerThreadgroup:threads];
+  [enc endEncoding];
+  [cb commit];
+  [cb waitUntilCompleted];
+  check(!cb.error && !memcmp(scatterTable.contents, expectedTable.data(),
+                             scatterTable.length),
+        "scatter order");
+  check(!memcmp(groupedWeights.contents, expectedWeights.data(), bytes),
+        "grouped weights");
 }
 int main(int argc, const char **argv) {
   @autoreleasepool {
@@ -276,7 +326,8 @@ int main(int argc, const char **argv) {
     auto index = pipeline(device, library, @"index_expert_routes"),
          compact = pipeline(device, library, @"compact_expert_runs");
     auto scatter = pipeline(device, library, @"scatter_sorted_routes"),
-         gather = pipeline(device, library, @"gather_expert_inputs");
+         gather = pipeline(device, library, @"gather_expert_inputs"),
+         weightedScatter = pipeline(device, library, @"prepare_eight_route_scatter");
     if (const char *ready = getenv("ANTFLY_ROUTE_BENCH_READY")) {
       std::ofstream(ready).put('1');
       if (const char *go = getenv("ANTFLY_ROUTE_BENCH_GO")) {
@@ -305,13 +356,13 @@ int main(int argc, const char **argv) {
           seen[id] = true;
         }
       }
-      trial(device, queue, index, compact, scatter, gather, ids,
+      trial(device, queue, index, compact, scatter, gather, weightedScatter, ids,
             {uint32_t(ids.size() / 8), 128, 8, 32}, "recorded");
     } else {
       for (uint32_t rows : {1u, 29u, 128u, 166u, 896u, 1875u})
         for (bool skew : {false, true}) {
           Shape s{rows, 128, 8, 32};
-          trial(device, queue, index, compact, scatter, gather,
+          trial(device, queue, index, compact, scatter, gather, weightedScatter,
                 fixture(s, skew), s, skew ? "skew" : "uniform");
         }
     }

@@ -816,6 +816,7 @@ test "DiffusionGemma CUDA reference router weights against captured probabilitie
             for (0..rows.len / 128) |row| {
                 const scores = rows[row * 128 ..][0..128];
                 const cutoff = scores[partitionTopEight(scores)[7]];
+                try std.testing.expectEqual(cutoff, router.eighthScore(scores));
                 const chosen = router.ordered(scores, cutoff);
                 const total = router.total(scores, chosen);
                 for (chosen, 0..) |id, rank| {
@@ -959,9 +960,13 @@ pub const LayerFeedForward = struct {
             for (0..rows) |row| {
                 const scores = host[row * 128 ..][0..128];
                 for (scores) |score| if (!std.math.isFinite(score)) return error.InvalidMoeConfig;
-                var chosen = if (mps_reference.active()) mps_reference.stableTopEight(scores) else partitionTopEight(scores);
                 const reference_router = @import("diffusion_gemma_cuda_router.zig");
-                if (cuda_router) chosen = reference_router.ordered(scores, scores[chosen[7]]);
+                const chosen = if (cuda_router)
+                    reference_router.ordered(scores, reference_router.eighthScore(scores))
+                else if (mps_reference.active())
+                    mps_reference.stableTopEight(scores)
+                else
+                    partitionTopEight(scores);
                 @memcpy(ids[row * 8 ..][0..8], &chosen);
                 var total: f32 = 0;
                 if (cuda_router) {
