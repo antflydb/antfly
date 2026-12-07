@@ -8754,6 +8754,7 @@ pub const Node = struct {
     }
 
     const Qwen3VlReadResult = struct {
+        grid: ?*ruled_form.Result = null,
         truncated: bool = false,
         text: []u8,
         prompt_tokens: usize,
@@ -8762,6 +8763,7 @@ pub const Node = struct {
         max_native_step_items: usize = 0,
 
         pub fn deinit(self: *Qwen3VlReadResult, allocator: std.mem.Allocator) void {
+            if (self.grid) |grid| allocator.destroy(grid);
             allocator.free(self.text);
             self.* = undefined;
         }
@@ -8776,6 +8778,7 @@ pub const Node = struct {
             if (result.native_execution_id != 0) {
                 execution.native_items += 1;
                 try native_ids.put(allocator, result.native_execution_id, {});
+                if (result.grid) |grid| for (grid.execution_ids[0..grid.execution_count]) |id| try native_ids.put(allocator, id, {});
             } else execution.serial_items += 1;
         }
         execution.native_batches = native_ids.count();
@@ -8793,6 +8796,39 @@ pub const Node = struct {
             .rejected_items = 0,
             .fallback_items = 0,
         };
+    }
+
+    fn structuredGridRead(a: std.mem.Allocator, result: Qwen3VlReadResult, index: usize) !api.ReadObject {
+        var item = try toApiReadObject(a, .{ .allocator = a, .text = result.text, .completion = if (result.truncated) .length else .complete }, index);
+        const grid = result.grid orelse return item;
+        // This release represents document tables as generic JSON objects.
+        var cells = std.json.Array.init(a);
+        try cells.ensureTotalCapacity(grid.count);
+        for (grid.cells[0..grid.count]) |span| {
+            var cell: std.json.ObjectMap = .empty;
+            try cell.ensureTotalCapacity(a, 3);
+            cell.putAssumeCapacity("row", .{ .integer = @intCast(span.cell.row) });
+            cell.putAssumeCapacity("column", .{ .integer = @intCast(span.cell.column) });
+            cell.putAssumeCapacity("text", .{ .string = result.text[span.start..span.end] });
+            cells.appendAssumeCapacity(.{ .object = cell });
+        }
+        const tables = try a.alloc(std.json.ArrayHashMap(std.json.Value), 1);
+        tables[0] = .{};
+        const table = &tables[0].map;
+        try table.ensureTotalCapacity(a, 5);
+        table.putAssumeCapacity("id", .{ .integer = 0 });
+        table.putAssumeCapacity("rows", .{ .integer = @intCast(grid.rows) });
+        table.putAssumeCapacity("columns", .{ .integer = @intCast(grid.columns) });
+        table.putAssumeCapacity("origin", .{ .string = "native" });
+        table.putAssumeCapacity("cells", .{ .array = cells });
+        item.tables = tables;
+        return item;
+    }
+
+    fn gridDocument(a: std.mem.Allocator, result: Qwen3VlReadResult, index: usize) ![]u8 {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        return std.json.Stringify.valueAlloc(a, try structuredGridRead(arena.allocator(), result, index), .{ .emit_null_optional_fields = false });
     }
 
     fn qwen3VlEncodedReadBatchResult(
@@ -8813,6 +8849,7 @@ pub const Node = struct {
             item.item_id = if (image.item_id.len > 0) try allocator.dupe(u8, image.item_id) else "";
             item.source_fingerprint = if (image.source_fingerprint) |value| try allocator.dupe(u8, value) else null;
             item.page_number = image.page_number;
+            if (result.grid != null) item.document_json = try gridDocument(allocator, result, initialized - 1);
         }
         const usage = try readers_api.measuredUsage(out);
         const execution = try qwenReadExecution(allocator, results);
@@ -9888,7 +9925,7 @@ pub const Node = struct {
         var result = try pipeline.generate(&messages, .{ .max_tokens = max_tokens, .prefill_chunk_size = chunk });
         defer result.deinit();
         try control.check();
-        if (std.mem.eql(u8, result.finish_reason, "length")) return error.ReadOutputTruncated;
+        if (std.mem.eql(u8, result.finish_reason, "length")) return readTruncation(result.tokens_used);
         return .{ .text = try a.dupe(u8, result.text), .prompt_tokens = result.prompt_tokens, .completion_tokens = result.tokens_used, .native_execution_id = if (state.batched_decode_steps > 0) ctx.execution_id else 0, .max_native_step_items = state.max_native_step_items };
     }
 
@@ -10098,7 +10135,7 @@ pub const Node = struct {
                 std.debug.print("LIGHTONOCR3 tokens prompt={d} completion={d}\n", .{ result.prompt_tokens, result.tokens_used });
                 if (result.timing_ms) |timing| std.debug.print("LIGHTONOCR3 phases vision_prepare={d} runtime_prepare={d} prefill={d} decode={d} total={d}\n", .{ timing.multimodal_prepare, timing.runtime_prepare, timing.prefill, timing.decode, timing.total });
             }
-            if (std.mem.eql(u8, result.finish_reason, "length")) return error.ReadOutputTruncated;
+            if (std.mem.eql(u8, result.finish_reason, "length")) return readTruncation(result.tokens_used);
             try self.item.control.check();
             try self.payload.control.check();
             self.item.slot.setValue(Qwen3VlReadResult, .{ .text = try self.item.allocator.dupe(u8, result.text), .prompt_tokens = result.prompt_tokens, .completion_tokens = result.tokens_used, .max_native_step_items = self.pipeline.decode_state.?.max_native_step_items }, if (self.pipeline.decode_state.?.batched_decode_steps > 0) .native_batch else .serial);
@@ -10335,11 +10372,130 @@ pub const Node = struct {
         try validateInferenceExecutorInvocation(contract, .{ .item_count = image_datas.len, .output_tokens_per_item = @intCast(max_tokens), .has_image = true });
 
         const prompt = try resolveGenerativeReadPrompt(&resident_model_handle.get().manifest, requested_prompt);
-        if (resident_model_handle.get().manifest.isLightOnOcr3() and (resident_model_handle.get().session.backend() == .metal or
-            (resident_model_handle.get().session.backend() == .cuda and self.lightOnCudaBatchEnabled())) and
+        return self.readGenerativePagesWithLayout(allocator, resident_model_handle.get(), model_path, image_datas, prompt, max_tokens, reserved_units, control, allow_incomplete, contract.batch.mode == .native);
+    }
+
+    const ruled_form = @import("../readers/ruled_form.zig");
+
+    const GenerativeRead = struct {
+        node: *Node,
+        allocator: std.mem.Allocator,
+        model: *model_manager_mod.LoadedModel,
+        path: []const u8,
+        prompt: []const u8,
+        max_tokens: i32,
+        reserved_units: *usize,
+        control: InferenceExecutionControl,
+        allow_incomplete: bool,
+        native_batch: bool,
+
+        fn pages(read: GenerativeRead, images: []const []const u8, cap: i32) ![]Qwen3VlReadResult {
+            return read.node.readPreparedGenerativePages(read.allocator, read.model, read.path, images, read.prompt, cap, read.reserved_units, read.control, read.allow_incomplete, read.native_batch);
+        }
+
+        fn copyRun(read: GenerativeRead, images: []const []const u8, out: []Qwen3VlReadResult) !void {
+            if (images.len == 0) return;
+            const results = try read.pages(images, read.max_tokens);
+            defer read.allocator.free(results);
+            @memcpy(out, results);
+        }
+
+        fn form(read: anytype, prepared: *const ruled_form.Prepared) !Qwen3VlReadResult {
+            const a = read.allocator;
+            const grid = try a.create(ruled_form.Result);
+            errdefer a.destroy(grid);
+            grid.* = .{ .rows = prepared.layout.rows, .columns = prepared.layout.columns };
+            var text: std.ArrayList(u8) = .empty;
+            defer text.deinit(a);
+            var prompt_tokens: usize = 0;
+            var completion: usize = 0;
+            var truncated = false;
+            var max_step: usize = 0;
+            var native_id: u64 = 0;
+            for (prepared.layout.regions[0..prepared.count], prepared.crops[0..prepared.count]) |region, crop| {
+                try read.control.check();
+                const remaining = @as(usize, @intCast(read.max_tokens)) -| completion;
+                if (remaining == 0) {
+                    truncated = true;
+                    break;
+                }
+                const results = try read.pages(&.{crop}, @intCast(remaining));
+                defer {
+                    results[0].deinit(a);
+                    a.free(results);
+                }
+                const item = results[0];
+                if (item.native_execution_id != 0) {
+                    native_id = item.native_execution_id;
+                    grid.execution_ids[grid.execution_count] = native_id;
+                    grid.execution_count += 1;
+                }
+                max_step = @max(max_step, item.max_native_step_items);
+                completion += item.completion_tokens;
+                prompt_tokens += item.prompt_tokens;
+                truncated = item.truncated;
+                const literal = std.mem.trim(u8, item.text, &std.ascii.whitespace);
+                if (literal.len == 0 and !truncated) return error.DocumentUnresolved;
+                if (text.items.len != 0) try text.append(a, '\n');
+                const start = text.items.len;
+                try text.appendSlice(a, literal);
+                if (region.cell) |cell| {
+                    grid.cells[grid.count] = .{ .cell = cell, .start = start, .end = text.items.len };
+                    grid.count += 1;
+                }
+                if (truncated) break;
+            }
+            if (truncated and !read.allow_incomplete) return readTruncation(completion);
+            try read.control.check();
+            const owned_text = try text.toOwnedSlice(a);
+            if (truncated) a.destroy(grid);
+            return .{ .text = owned_text, .truncated = truncated, .prompt_tokens = prompt_tokens, .completion_tokens = completion, .grid = if (truncated) null else grid, .native_execution_id = native_id, .max_native_step_items = max_step };
+        }
+    };
+
+    fn readTruncation(completion_tokens: usize) anyerror {
+        std.log.warn("OCR output truncated finish_reason=length completion_tokens={d}", .{completion_tokens});
+        return error.ReadOutputTruncated;
+    }
+
+    fn readGenerativePagesWithLayout(self: *Node, a: std.mem.Allocator, model: *model_manager_mod.LoadedModel, path: []const u8, images: []const []const u8, prompt: []const u8, cap: i32, units: *usize, control: InferenceExecutionControl, allow_incomplete: bool, native_batch: bool) ![]Qwen3VlReadResult {
+        const read = GenerativeRead{ .node = self, .allocator = a, .model = model, .path = path, .prompt = prompt, .max_tokens = cap, .reserved_units = units, .control = control, .allow_incomplete = allow_incomplete, .native_batch = native_batch };
+        if (!model.manifest.isLightOnOcr3() or prompt.len != 0) return read.pages(images, cap);
+        var out: ?[]Qwen3VlReadResult = null;
+        var filled: usize = 0;
+        errdefer if (out) |items| {
+            for (items[0..filled]) |*r| r.deinit(a);
+            a.free(items);
+        };
+        for (images, 0..) |bytes, i| {
+            if (!ruled_form.candidate(bytes)) continue;
+            try control.check();
+            var memory = @import("../pipelines/preprocessing_memory.zig").Scope.init(a, model.session.withAdmissionControl(control), .{}, null);
+            defer memory.deinit();
+            const scratch = try memory.allocator();
+            var prepared = (ruled_form.prepare(scratch, bytes, control.imageWorkControl()) catch |err| return memory.failure(err)) orelse continue;
+            defer prepared.deinit(scratch);
+            try memory.trim();
+            if (out == null) out = try a.alloc(Qwen3VlReadResult, images.len);
+            try read.copyRun(images[filled..i], out.?[filled..i]);
+            filled = i;
+            out.?[i] = try GenerativeRead.form(read, &prepared);
+            filled += 1;
+        }
+        if (out) |items| {
+            try read.copyRun(images[filled..], items[filled..]);
+            return items;
+        }
+        return read.pages(images, cap);
+    }
+
+    fn readPreparedGenerativePages(self: *Node, allocator: std.mem.Allocator, model: *model_manager_mod.LoadedModel, model_path: []const u8, image_datas: []const []const u8, prompt: []const u8, max_tokens: i32, reserved_units: *usize, control: InferenceExecutionControl, allow_incomplete: bool, native_batch: bool) ![]Qwen3VlReadResult {
+        const manifest = &model.manifest;
+        if (model.manifest.isLightOnOcr3() and (model.session.backend() == .metal or
+            (model.session.backend() == .cuda and self.lightOnCudaBatchEnabled())) and
             platform.env.getenvBoolDefault("ANTFLY_LIGHTONOCR3_BATCH", true) and
-            (try resolvedInferenceExecutorContract(self, "read", &resident_model_handle.get().manifest)).batch.mode == .native)
-            return self.readLightOnImagesViaBroker(allocator, resident_model_handle.get(), model_path, image_datas, prompt, max_tokens, control);
+            native_batch)
+            return self.readLightOnImagesViaBroker(allocator, model, model_path, image_datas, prompt, max_tokens, control);
         const out = try allocator.alloc(Qwen3VlReadResult, image_datas.len);
         var filled: usize = 0;
         errdefer {
@@ -10401,10 +10557,8 @@ pub const Node = struct {
                 .{ i, read_timing.resolve_ms, read_timing.load_ms, read_timing.setup_ms, read_timing.generate_ms, read_timing.total_ms },
             );
             if (generated.truncated and !allow_incomplete) {
-                if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
-                    std.debug.print("LIGHTONOCR3 truncated completion={d} text={s}\n", .{ generated.completion_tokens, generated.text });
                 allocator.free(generated.text);
-                return error.ReadOutputTruncated;
+                return readTruncation(generated.completion_tokens);
             }
             out[i] = .{
                 .text = generated.text,
@@ -10574,6 +10728,7 @@ pub const Node = struct {
             for (qwen_results, 0..) |result, i| {
                 out[i] = .{ .text = try allocator.dupe(u8, result.text) };
                 initialized += 1;
+                if (result.grid != null) out[i].document_json = try gridDocument(allocator, result, i);
             }
             return out;
         }
@@ -23867,10 +24022,13 @@ pub const Node = struct {
             ) catch |err| switch (err) {
                 error.ReadOutputTruncated => return ctx.status(400).json(.{
                     .@"error" = "OUTPUT_TRUNCATED",
+                    .finish_reason = "length",
+                    .max_tokens = max_tokens.?,
                     .message = try std.fmt.allocPrint(ctx.allocator, "{s} reached max_tokens={d} before completing OCR; increase max_tokens within model and deployment limits, or inspect output for repetition if already at the limit", .{
                         if (admission_manifest.isLightOnOcr3()) @as([]const u8, "LightOnOCR-3") else "Qwen3-VL", max_tokens.?,
                     }),
                 }),
+                error.DocumentUnresolved => return documentFailureResponse(ctx, err),
                 error.ImageDecodeFailed => return readImageErrorResponse(ctx, err),
                 error.QueueFull => return transientCapacityFailureResponse(
                     ctx,
@@ -23897,11 +24055,7 @@ pub const Node = struct {
             for (qwen_results, 0..) |result, i| {
                 prompt_tokens = std.math.add(usize, prompt_tokens, result.prompt_tokens) catch std.math.maxInt(usize);
                 completion_tokens = std.math.add(usize, completion_tokens, result.completion_tokens) catch std.math.maxInt(usize);
-                results_out[i] = try toApiReadObject(alloc, .{
-                    .allocator = alloc,
-                    .text = result.text,
-                    .completion = if (result.truncated) .length else .complete,
-                }, i);
+                results_out[i] = try structuredGridRead(alloc, result, i);
                 filled = i + 1;
             }
             return ctx.json(api.ReadResponse{
@@ -55235,4 +55389,66 @@ test "hosted image reader routes the inference API alias to chat completions" {
     try std.testing.expectEqual(@as(usize, 1), node.inference_admission.inFlightUnits());
     response.releaseBody();
     try std.testing.expectEqual(@as(usize, 0), node.inference_admission.inFlightUnits());
+}
+test "dense ruled form reports native shape and cell text through the read API" {
+    var grid = Node.ruled_form.Result{ .rows = 47, .columns = 6, .count = 1 };
+    grid.cells[0] = .{ .cell = .{ .row = 7, .column = 0 }, .start = 0, .end = 5 };
+    var transcript = "27.50\nFORM01234567".*;
+    const result = Node.Qwen3VlReadResult{ .grid = &grid, .text = &transcript, .prompt_tokens = 0, .completion_tokens = 0 };
+    const json = try Node.gridDocument(std.testing.allocator, result, 0);
+    defer std.testing.allocator.free(json);
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
+    defer parsed.deinit();
+    const table = parsed.value.object.get("tables").?.array.items[0].object;
+    try std.testing.expectEqual(@as(i64, 47), table.get("rows").?.integer);
+    try std.testing.expectEqual(@as(i64, 6), table.get("columns").?.integer);
+    try std.testing.expectEqualStrings("native", table.get("origin").?.string);
+    const cell = table.get("cells").?.array.items[0].object;
+    try std.testing.expectEqual(@as(i64, 7), cell.get("row").?.integer);
+    try std.testing.expectEqualStrings("27.50", cell.get("text").?.string);
+}
+
+test "dense ruled form shares one output budget across cell and footer and requires completed reads" {
+    const Fake = struct {
+        allocator: std.mem.Allocator = std.testing.allocator,
+        control: InferenceExecutionControl = .{},
+        max_tokens: i32 = 3,
+        allow_incomplete: bool = false,
+        calls: usize = 0,
+        empty: bool = false,
+        fn pages(self: *@This(), images: []const []const u8, cap: i32) ![]Node.Qwen3VlReadResult {
+            try std.testing.expectEqual(@as(usize, 1), images.len);
+            try std.testing.expectEqual(self.max_tokens - @as(i32, @intCast(self.calls * 2)), cap);
+            const result = try self.allocator.alloc(Node.Qwen3VlReadResult, 1);
+            errdefer self.allocator.free(result);
+            const literal: []const u8 = if (self.empty) "" else if (self.calls == 0) "27.50" else "footer";
+            self.calls += 1;
+            result[0] = .{ .text = try self.allocator.dupe(u8, literal), .prompt_tokens = 4, .completion_tokens = if (self.calls == 1) 2 else 1, .native_execution_id = self.calls };
+            return result;
+        }
+    };
+    var read = Fake{};
+    var prepared = Node.ruled_form.Prepared{ .layout = .{ .rows = 47, .columns = 6, .len = 2 }, .count = 2 };
+    const bounds: @TypeOf(prepared.layout.regions[0].box) = .{ .left = 0, .top = 0, .right = 1, .bottom = 1 };
+    prepared.layout.regions[0] = .{ .box = bounds, .cell = .{ .row = 7, .column = 0 } };
+    prepared.layout.regions[1] = .{ .box = bounds, .cell = null };
+    var crop = [_]u8{1};
+    prepared.crops[0] = &crop;
+    prepared.crops[1] = &crop;
+    var result = try Node.GenerativeRead.form(&read, &prepared);
+    defer result.deinit(read.allocator);
+    try std.testing.expectEqualStrings("27.50\nfooter", result.text);
+    try std.testing.expectEqual(@as(usize, 3), result.completion_tokens);
+    try std.testing.expectEqual(@as(usize, 8), result.prompt_tokens);
+    const execution = try Node.qwenReadExecution(read.allocator, &.{result});
+    try std.testing.expectEqual(@as(usize, 2), execution.native_batches);
+    read = .{ .max_tokens = 2 };
+    try std.testing.expectError(error.ReadOutputTruncated, Node.GenerativeRead.form(&read, &prepared));
+    try std.testing.expectEqual(@as(usize, 1), read.calls);
+    read = .{ .allow_incomplete = true, .max_tokens = 2 };
+    var partial = try Node.GenerativeRead.form(&read, &prepared);
+    defer partial.deinit(read.allocator);
+    try std.testing.expect(partial.truncated and partial.grid == null);
+    read = .{ .empty = true };
+    try std.testing.expectError(error.DocumentUnresolved, Node.GenerativeRead.form(&read, &prepared));
 }
