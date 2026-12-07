@@ -35,6 +35,7 @@ pub const Node = struct {
     store_id: u64,
     replica_root_dir: []const u8,
     registry: policy.Registry,
+    snapshot_registry: policy.SnapshotRegistry = .{},
     storage_context: ?*anyopaque = null,
 };
 
@@ -97,7 +98,11 @@ pub const Replica = struct {
             .{ .root_dir = node.replica_root_dir, .create_if_missing = !sentinel_exists, .context = node.storage_context }
         else
             .{ .root_dir = node.replica_root_dir, .create_if_missing = !sentinel_exists, .io = io };
-        var projection = try apply.RaftApplyStore.initManagedKeyring(a, cfg, group, scope, keys.keyring_path);
+        var projection = if (node.snapshot_registry.directory != null) blk: {
+            var transfer = try node.snapshot_registry.resolve(a, io, policy_id, .{ .metadata_incarnation = placement.authority.metadata_incarnation, .metadata_group_id = placement.authority.metadata_group_id, .group_id = group, .namespace = placement.namespace });
+            defer transfer.deinit(a);
+            break :blk try apply.RaftApplyStore.initManagedKeyringWithSnapshot(a, cfg, group, scope, keys.keyring_path, .{ .scope = transfer.scope, .keyring_path = transfer.keyring_path });
+        } else try apply.RaftApplyStore.initManagedKeyring(a, cfg, group, scope, keys.keyring_path);
         errdefer projection.deinit();
         const wal = try storage.WalReplicaState.init(a, layout, .{
             .wal = .{ .backend = .lsm, .directory_keyring = .{ .owner = &keys.owner, .keyring_path = keys.keyring_path, .create_if_missing = !wal_exists } },
@@ -226,6 +231,31 @@ test "controlled data replica requires catalog and physical authority for both d
             try std.testing.expectError(error.InvalidManagedApplyIdentity, replica.projection.snapshotBuilder().applyBatch(.{ .group_id = 32, .commit_index = 1, .entries_bytes = encoded }));
         }
         try replica.wal.setAppliedIndex(1);
+    }
+    {
+        // The transfer registry is independent of node-local WAL credentials.
+        // The actual Raft host keeps its peer export/install admission closed.
+        try tmp.dir.createDir(io, "transfer", .default_dir);
+        const transfer_dir = try tmp.dir.realPathFileAlloc(io, "transfer", a);
+        defer a.free(transfer_dir);
+        var scoped_config = config;
+        scoped_config.snapshot_key_registry.directory = transfer_dir;
+        try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, scoped_config.openControlledReplica(a, io, authority, &cut, 31));
+        const transfer_file = try std.fs.path.join(a, &.{ "transfer", filename });
+        defer a.free(transfer_file);
+        try tmp.dir.writeFile(io, .{ .sub_path = transfer_file, .data =
+            \\{"active":"transfer","keys":[{"id":"transfer","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+        });
+        var replica = try scoped_config.openControlledReplica(a, io, authority, &cut, 31);
+        defer replica.deinit();
+        if (linked) {
+            var prepared = (try replica.projection.prepareSnapshot(31, 1)) orelse return error.InvalidSnapshot;
+            defer prepared.deinit();
+        } else {
+            const prepared = (try replica.projection.prepareSnapshotHandle(31, 1)) orelse return error.InvalidSnapshot;
+            defer prepared.destroy();
+        }
+        try std.testing.expectError(error.ManagedApplySnapshotProtectionRequired, replica.projectionBuilder().buildSnapshot(a, 31));
     }
     var files = try tmp.dir.walk(a);
     defer files.deinit();

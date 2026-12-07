@@ -62,14 +62,22 @@ pub const RaftApplyStore = struct {
         return .{ .handle = handle orelse return error.StorageKernelFailure, .native_source_delegate = cfg.native_source_delegate };
     }
 
+    fn managedRequest(cfg: RaftApplyStoreConfig, group_id: u64, node_scope: [16]u8, keyring_path: []const u8) abi.ManagedDataApplyOpenRequest {
+        return .{ .base = openRequest(cfg), .require_existing = @intFromBool(!cfg.create_if_missing), .group_id = group_id, .node_scope = node_scope, .keyring_path = .fromSlice(keyring_path) };
+    }
+
     pub fn initManagedKeyring(_: std.mem.Allocator, cfg: RaftApplyStoreConfig, group_id: u64, node_scope: [16]u8, keyring_path: []const u8) !RaftApplyStore {
         var handle: ?*anyopaque = null;
-        try statusToError(abi.antfly_data_apply_store_open_managed(&.{
-            .base = openRequest(cfg),
-            .require_existing = @intFromBool(!cfg.create_if_missing),
-            .group_id = group_id,
-            .node_scope = node_scope,
-            .keyring_path = .fromSlice(keyring_path),
+        try statusToError(abi.antfly_data_apply_store_open_managed(&managedRequest(cfg, group_id, node_scope, keyring_path), &handle));
+        return .{ .handle = handle orelse return error.StorageKernelFailure, .native_source_delegate = cfg.native_source_delegate };
+    }
+
+    pub fn initManagedKeyringWithSnapshot(_: std.mem.Allocator, cfg: RaftApplyStoreConfig, group_id: u64, node_scope: [16]u8, keyring_path: []const u8, transfer: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring) !RaftApplyStore {
+        var handle: ?*anyopaque = null;
+        try statusToError(abi.antfly_data_apply_store_open_scoped(&.{
+            .managed = managedRequest(cfg, group_id, node_scope, keyring_path),
+            .snapshot_scope = transfer.scope,
+            .snapshot_keyring_path = .fromSlice(transfer.keyring_path),
         }, &handle));
         return .{ .handle = handle orelse return error.StorageKernelFailure, .native_source_delegate = cfg.native_source_delegate };
     }

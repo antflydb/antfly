@@ -135,6 +135,7 @@ pub const RaftApplyStore = struct {
     controlled_group: ?u64 = null,
     create_if_missing: bool = true,
     keyring_mount: ?*@import("antfly_local_sources").common_directory_key_mount.Mount = null,
+    snapshot_mount: ?*@import("antfly_local_sources").common_directory_key_mount.Mount = null,
     no_sync: bool,
     native_source_delegate: bool,
     read_only: bool,
@@ -267,6 +268,18 @@ pub const RaftApplyStore = struct {
         _ = (try store.groupStoreLocked(store.batchShard(group_id), group_id, !cfg.read_only)) orelse return error.FileNotFound;
         // Following cache eviction this group must authenticate its original directory.
         store.create_if_missing = false;
+        return store;
+    }
+
+    pub fn initManagedKeyringWithSnapshot(alloc: std.mem.Allocator, cfg: RaftApplyStoreConfig, group_id: u64, node_scope: [16]u8, keyring_path: []const u8, transfer: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring) !RaftApplyStore {
+        if (std.mem.allEqual(u8, &transfer.scope, 0) or std.mem.eql(u8, &node_scope, &transfer.scope)) return error.InvalidManagedApplyIdentity;
+        const Mount = @import("antfly_local_sources").common_directory_key_mount.Mount;
+        const snapshot = try Mount.init(alloc, .{ .owner = &std.fmt.bytesToHex(transfer.scope, .lower), .keyring_path = transfer.keyring_path });
+        errdefer snapshot.deinit();
+        try snapshot.keyring.validate();
+        var store = try initManagedKeyring(alloc, cfg, group_id, node_scope, keyring_path);
+        store.snapshot_mount = snapshot;
+        store.managed_keys.?.snapshot_authority = .{ .scope = transfer.scope, .provider = snapshot.keyring.provider() };
         return store;
     }
 
@@ -548,6 +561,7 @@ pub const RaftApplyStore = struct {
             shard.mutex.unlock(io);
         }
         self.backend.close();
+        if (self.snapshot_mount) |mount| mount.deinit();
         if (self.keyring_mount) |mount| mount.deinit();
         if (self.root_key_owner) |owner| self.alloc.free(owner);
         self.alloc.free(self.groups_root);

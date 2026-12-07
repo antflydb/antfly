@@ -261,11 +261,16 @@ pub const Config = struct {
         lite_fsync: bool = true,
         local_base_dir: ?[]u8 = null,
         primary_keyring_dir: ?[]u8 = null,
+        snapshot_keyring_dir: ?[]u8 = null,
         object_connection: ?[]u8 = null,
         object_bucket: ?[]u8 = null,
         object_prefix: ?[]u8 = null,
         object_lanes: ObjectStorageLanes = .{},
         artifacts: ObjectStorageLocation = .{},
+
+        pub fn snapshotKeyRegistry(self: *const StorageConfig) primary_key_policy.SnapshotRegistry {
+            return .{ .directory = self.snapshot_keyring_dir };
+        }
 
         pub fn primaryKeyRegistry(self: *const StorageConfig) primary_key_policy.Registry {
             return .{ .directory = self.primary_keyring_dir };
@@ -275,6 +280,7 @@ pub const Config = struct {
             if (self.lite_path) |value| alloc.free(value);
             if (self.local_base_dir) |value| alloc.free(value);
             if (self.primary_keyring_dir) |value| alloc.free(value);
+            if (self.snapshot_keyring_dir) |value| alloc.free(value);
             if (self.object_connection) |value| alloc.free(value);
             if (self.object_bucket) |value| alloc.free(value);
             if (self.object_prefix) |value| alloc.free(value);
@@ -1176,6 +1182,10 @@ pub const Config = struct {
             .local => {
                 const local = value.local.?;
                 if (local.base_dir) |base_dir| parsed.local_base_dir = try alloc.dupe(u8, base_dir);
+                if (local.snapshot_keyring_dir) |dir| {
+                    parsed.snapshot_keyring_dir = try alloc.dupe(u8, dir);
+                    try parsed.snapshotKeyRegistry().validate();
+                }
                 if (local.primary_keyring_dir) |dir| {
                     parsed.primary_keyring_dir = try alloc.dupe(u8, dir);
                     try parsed.primaryKeyRegistry().validate();
@@ -1334,7 +1344,7 @@ pub const Config = struct {
                     .object => |object| object,
                     else => return error.InvalidConfig,
                 };
-                if (!objectContainsOnly(local_object, &.{ "base_dir", "primary_keyring_dir" })) return error.InvalidConfig;
+                if (!objectContainsOnly(local_object, &.{ "base_dir", "primary_keyring_dir", "snapshot_keyring_dir" })) return error.InvalidConfig;
             },
             .object => {
                 if (deployment_mode != .serverless) return error.InvalidConfig;
@@ -1584,6 +1594,12 @@ test "common config loads an optional node-local primary key policy registry" {
     var cfg = try Config.parseFromSlice(a, "{\"storage\":{\"engine\":\"local\",\"local\":{\"primary_keyring_dir\":\"/run/antfly/keyrings\"}}}");
     defer cfg.deinit();
     try std.testing.expectEqualStrings("/run/antfly/keyrings", cfg.storage.primaryKeyRegistry().directory.?);
+    try std.testing.expect(cfg.storage.snapshotKeyRegistry().directory == null);
+    var portable = try Config.parseFromSlice(a, "{\"storage\":{\"engine\":\"local\",\"local\":{\"snapshot_keyring_dir\":\"/run/antfly/transfer\"}}}");
+    defer portable.deinit();
+    try std.testing.expectEqualStrings("/run/antfly/transfer", portable.storage.snapshotKeyRegistry().directory.?);
+    try std.testing.expect(portable.storage.primaryKeyRegistry().directory == null);
+    try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(a, "{\"storage\":{\"engine\":\"local\",\"local\":{\"snapshot_keyring_dir\":\"relative\"}}}"));
     var plain = try Config.parseFromSlice(a, "{}");
     defer plain.deinit();
     try std.testing.expect(plain.storage.primaryKeyRegistry().directory == null);

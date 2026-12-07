@@ -104,9 +104,13 @@ pub const Registry = struct {
     }
 
     pub fn resolve(self: Registry, a: std.mem.Allocator, io: std.Io, policy: PolicyId, scope: Binding) !Resolved {
+        const owner = try scope.owner(policy);
+        return .{ .owner = owner, .keyring_path = try self.keyringPath(a, io, policy) };
+    }
+
+    pub fn keyringPath(self: Registry, a: std.mem.Allocator, io: std.Io, policy: PolicyId) ![]u8 {
         const dir = self.directory orelse return error.ManagedPrimaryKeyPolicyUnavailable;
         try self.validate();
-        const owner = try scope.owner(policy);
         const filename = std.fmt.bytesToHex(policy.bytes, .lower) ++ ".json";
         const path = try std.fs.path.join(a, &.{ dir, filename });
         errdefer a.free(path);
@@ -115,7 +119,55 @@ pub const Registry = struct {
             error.Unavailable => return error.ManagedPrimaryKeyPolicyUnavailable,
             else => return err,
         };
-        return .{ .owner = owner, .keyring_path = path };
+        return path;
+    }
+};
+
+/// Administrative transfer authority, shared only across the enrolled
+/// replicas of the same catalog incarnation, group, namespace and policy.
+pub const SnapshotBinding = struct {
+    metadata_incarnation: incarnation.MetadataClusterIncarnation,
+    metadata_group_id: u64,
+    group_id: u64,
+    namespace: Namespace,
+
+    pub fn scope(self: SnapshotBinding, policy: PolicyId) ![16]u8 {
+        if (!incarnation.isValid(self.metadata_incarnation) or self.metadata_group_id == 0 or self.group_id == 0 or self.group_id == self.metadata_group_id)
+            return error.InvalidPrimaryKeyPolicyBinding;
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly/portable-raft-snapshot-key-policy/v1");
+        hash.update(&self.metadata_incarnation);
+        hash.update(&policy.bytes);
+        Binding.addInt(&hash, self.metadata_group_id);
+        Binding.addInt(&hash, self.group_id);
+        try Binding.addReplicaNamespace(&hash, self.namespace);
+        return hash.finalResult()[0..16].*;
+    }
+};
+
+pub const SnapshotKeyring = struct { scope: [16]u8, keyring_path: []const u8 };
+
+pub const SnapshotRegistry = struct {
+    directory: ?[]const u8 = null,
+
+    pub const ResolvedSnapshot = struct {
+        scope: [16]u8,
+        keyring_path: []u8,
+
+        pub fn deinit(self: *@This(), a: std.mem.Allocator) void {
+            a.free(self.keyring_path);
+            self.* = undefined;
+        }
+    };
+
+    pub fn validate(self: SnapshotRegistry) !void {
+        try (Registry{ .directory = self.directory }).validate();
+    }
+
+    pub fn resolve(self: SnapshotRegistry, a: std.mem.Allocator, io: std.Io, policy: PolicyId, binding: SnapshotBinding) !ResolvedSnapshot {
+        const scope = try binding.scope(policy);
+        const registry = Registry{ .directory = self.directory };
+        return .{ .scope = scope, .keyring_path = try registry.keyringPath(a, io, policy) };
     }
 };
 

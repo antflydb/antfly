@@ -3791,19 +3791,27 @@ pub fn dataApplyStoreOpen(
     request: *const kernel_owner_abi.DataApplyOpenRequest,
     out_store: *?*anyopaque,
 ) callconv(.c) kernel_owner_abi.Status {
-    return openDataApplyStore(request, null, out_store);
+    return openDataApplyStore(request, null, null, out_store);
 }
 
 pub fn dataApplyStoreOpenManaged(
     request: *const kernel_owner_abi.ManagedDataApplyOpenRequest,
     out_store: *?*anyopaque,
 ) callconv(.c) kernel_owner_abi.Status {
-    return openDataApplyStore(&request.base, request, out_store);
+    return openDataApplyStore(&request.base, request, null, out_store);
+}
+
+pub fn dataApplyStoreOpenScoped(
+    request: *const kernel_owner_abi.ScopedDataApplyOpenRequest,
+    out_store: *?*anyopaque,
+) callconv(.c) kernel_owner_abi.Status {
+    return openDataApplyStore(&request.managed.base, &request.managed, request, out_store);
 }
 
 fn openDataApplyStore(
     request: *const kernel_owner_abi.DataApplyOpenRequest,
     managed: ?*const kernel_owner_abi.ManagedDataApplyOpenRequest,
+    scoped: ?*const kernel_owner_abi.ScopedDataApplyOpenRequest,
     out_store: *?*anyopaque,
 ) kernel_owner_abi.Status {
     out_store.* = null;
@@ -3828,7 +3836,9 @@ fn openDataApplyStore(
         .io = if (context) |value| value.backend_runtime.ptr().filesystemIo() else null,
     };
     const handle = alloc.create(DataApplyStoreHandle) catch return .out_of_memory;
-    const store = (if (managed) |keys|
+    const store = (if (scoped) |keys|
+        data_raft_apply.RaftApplyStore.initManagedKeyringWithSnapshot(alloc, cfg, keys.managed.group_id, keys.managed.node_scope, keys.managed.keyring_path.slice(), .{ .scope = keys.snapshot_scope, .keyring_path = keys.snapshot_keyring_path.slice() })
+    else if (managed) |keys|
         data_raft_apply.RaftApplyStore.initManagedKeyring(alloc, cfg, keys.group_id, keys.node_scope, keys.keyring_path.slice())
     else
         data_raft_apply.RaftApplyStore.init(alloc, cfg)) catch |err| {

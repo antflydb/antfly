@@ -442,6 +442,14 @@ pub const ManagedDataApplyOpenRequest = extern struct {
     keyring_path: BorrowedBytes,
 };
 
+/// Separate symbol and request keep previously compiled owners from accepting
+/// a projected store while silently discarding its transfer authority.
+pub const ScopedDataApplyOpenRequest = extern struct {
+    managed: ManagedDataApplyOpenRequest,
+    snapshot_scope: [16]u8,
+    snapshot_keyring_path: BorrowedBytes,
+};
+
 /// Process-owned metadata-Raft apply/projection store. Projection requests are
 /// complete control-plane reads (one list/get/stats operation), never backend
 /// cursor or record-level calls.
@@ -2339,6 +2347,11 @@ pub extern fn antfly_data_apply_store_open(
 
 pub extern fn antfly_data_apply_store_open_managed(
     request: *const ManagedDataApplyOpenRequest,
+    out_store: *?*anyopaque,
+) callconv(.c) Status;
+
+pub extern fn antfly_data_apply_store_open_scoped(
+    request: *const ScopedDataApplyOpenRequest,
     out_store: *?*anyopaque,
 ) callconv(.c) Status;
 

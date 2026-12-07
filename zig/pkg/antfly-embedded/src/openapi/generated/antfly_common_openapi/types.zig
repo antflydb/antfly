@@ -1966,11 +1966,14 @@ pub const LocalStorageConfig = struct {
     base_dir: ?[]const u8 = null,
     /// Absolute directory on this node for primary encryption policy keyrings. Each operator-provisioned file is named with its 32-character lowercase hexadecimal policy ID and the .json suffix.
     primary_keyring_dir: ?[]const u8 = null,
+    /// Absolute directory for portable data-Raft snapshot keyrings shared by authorized replicas. The filename is the 32-character lowercase hexadecimal primary policy ID followed by .json.
+    snapshot_keyring_dir: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "base_dir", "base_dir", true },
         .{ "primary_keyring_dir", "primary_keyring_dir", true },
+        .{ "snapshot_keyring_dir", "snapshot_keyring_dir", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -1989,6 +1992,10 @@ pub const LocalStorageConfig = struct {
         }
         if (self.primary_keyring_dir) |value| {
             try jw.objectField("primary_keyring_dir");
+            try jw.write(value);
+        }
+        if (self.snapshot_keyring_dir) |value| {
+            try jw.objectField("snapshot_keyring_dir");
             try jw.write(value);
         }
         try jw.endObject();
