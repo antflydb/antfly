@@ -573,6 +573,7 @@ pub const CatalogProjectionRequest = union(enum) {
     prepare_managed_table_reservation: @import("../managed_table_birth.zig").Request,
     managed_table_reservation_control: struct { bytes: []const u8, observe: bool },
     managed_range_authority: u64,
+    managed_table_readiness: @import("../managed_table_birth.zig").ReadyRequest,
     managed_file_provision_ticket: @import("../managed_table_file.zig").TicketRequest,
     managed_file_work_page: @import("../managed_table_file.zig").WorkRequest,
     managed_replica_cohort_control: struct { bytes: []const u8, observe: bool },

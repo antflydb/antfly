@@ -3820,6 +3820,12 @@ const LocalStandaloneMetadata = struct {
                 store.managedReplicaCohortControl(group, bytes, true) catch return error.MetadataMutationOutcomeUnknown;
                 return bytes;
             },
+            .managed_table_readiness => |request| {
+                if (!context.setting_admin) return error.Forbidden;
+                try context.ensureActive();
+                const store = self.lifecycle_store orelse return error.UnsupportedOperation;
+                return std.json.Stringify.valueAlloc(alloc, try store.managedTableReadiness(group_ids.main_metadata_group_id, request), .{});
+            },
             .managed_file_work_page => |request| {
                 try context.ensureActive();
                 const store = self.lifecycle_store orelse return error.UnsupportedOperation;

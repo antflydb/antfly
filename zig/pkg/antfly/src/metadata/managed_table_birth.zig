@@ -44,6 +44,22 @@ pub const Request = struct {
     }
 };
 
+pub const ReadyRequest = struct {
+    table_id: u64,
+    policy_id: [16]u8,
+};
+
+/// A digest of the verified cohort and installed file receipts in shard and
+/// voter order. Publication must recompute this in its metadata write cut.
+pub const Ready = struct {
+    table_id: u64,
+    policy_id: [16]u8,
+    catalog_epoch: u64,
+    ranges: u32,
+    copies: u32,
+    evidence: [32]u8,
+};
+
 /// Inputs to the ordinary deterministic range layout. Keep one compact
 /// policy in the reservation so retries need neither a scheduler read nor a
 /// duplicate copy of every range and row-key boundary.

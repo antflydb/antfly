@@ -1392,6 +1392,10 @@ pub const RaftApplyStore = struct {
         return self.catalogProjection(?[]u8, alloc, group, .{ .managed_range_authority = data_group });
     }
 
+    pub fn managedTableReadiness(self: *RaftApplyStore, group: u64, request: @import("../metadata/managed_table_birth.zig").ReadyRequest) !?@import("../metadata/managed_table_birth.zig").Ready {
+        return self.catalogProjection(?@import("../metadata/managed_table_birth.zig").Ready, self.alloc, group, .{ .managed_table_readiness = request });
+    }
+
     pub fn managedFileWorkPageJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, request: @import("../metadata/managed_table_file.zig").WorkRequest) ![]u8 {
         return self.catalogProjection([]u8, alloc, group, .{ .managed_file_work_page = request });
     }

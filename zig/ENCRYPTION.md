@@ -713,9 +713,14 @@ protocol 274. The store checks the ticket's key bounds against the
 deterministic layout and enforces those bounds at write admission, Raft
 replay, and point reads. Previously enrolled single-range cohorts can
 still serve internal row operations. Older multi-range enrollments
-without a signed shard count stay fenced for row operations. Public
-routing, live authority updates and atomic table publication are still
-open. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
+without a signed shard count stay fenced for row operations. An internal
+administrative readiness read at the metadata leader checks every
+reserved range and replica in one committed catalog snapshot. The
+result includes a digest of the signed cohorts and verified file
+receipts. A missing receipt or a changed active reporter or file
+selection invalidates readiness. A future publication transaction must
+recheck that evidence before making the table visible. Public routing,
+live authority updates and atomic table publication are still open. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
 
 Named enrollment inside a single Lite file and migration of ordinary tables into
 managed tables remain open. To support managed tables through pgwire, the server

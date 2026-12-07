@@ -476,7 +476,7 @@ pub const ManagedFileOwnerRef = struct {
     /// selection protocol reserves zero for that path and uses nonzero
     /// selections only for explicitly published successors.
     pub const root_selection: u64 = 0;
-    pub const report_source = "managed_lite";
+    pub const report_source = managed_file.report_source;
 
     native: if (linked) *anyopaque else *ManagedFileOwner,
 

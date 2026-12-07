@@ -27,6 +27,8 @@ const replica_cohort = @import("managed_replica_cohort.zig");
 
 const RootProof = roots.ProofFor("antfly/managed-table/store-install/v1", "antfly/managed-table/accepted-install/v1");
 
+pub const report_source = "managed_lite";
+
 pub const Owner = union(enum) { document: *storage.Table, relational: *storage.ColumnTable };
 
 pub const Placement = struct {

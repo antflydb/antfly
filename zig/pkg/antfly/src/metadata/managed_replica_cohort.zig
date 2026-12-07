@@ -50,13 +50,17 @@ pub const Scope = struct {
     }
 
     pub fn fromAuthority(a: A, authority: birth.RangeAuthority) !Scope {
+        return fromDefinitionDigest(authority, try authority.pending.definition.digest(a));
+    }
+
+    pub fn fromDefinitionDigest(authority: birth.RangeAuthority, definition_digest: [32]u8) !Scope {
         const pending = authority.pending;
         const placement = pending.placement orelse return error.StoreRootEnrollmentChanged;
         return .{
             .range = authority.binding(),
             .primary_policy = pending.primary_policy,
             .field_policy = pending.definition.policy.id,
-            .definition_digest = try pending.definition.digest(a),
+            .definition_digest = definition_digest,
             .transition_generation = placement.transition_generation,
             .range_count = if (placement.ranges > 1) placement.ranges else null,
         };
@@ -159,9 +163,13 @@ pub const Cohort = struct {
     }
 
     pub fn requireAuthority(self: Cohort, a: A, authority: birth.RangeAuthority) !void {
-        var expected = try Scope.fromAuthority(a, authority);
+        return self.requireScope(try Scope.fromAuthority(a, authority), authority.pending.placement.?.replicas);
+    }
+
+    pub fn requireScope(self: Cohort, scope: Scope, replica_count: u16) !void {
+        var expected = scope;
         if (self.scope.range_count == null) expected.range_count = null;
-        if (self.replicas.len != authority.pending.placement.?.replicas or !std.meta.eql(expected, self.scope))
+        if (self.replicas.len != replica_count or !std.meta.eql(expected, self.scope))
             return error.StoreRootEnrollmentChanged;
     }
 };
