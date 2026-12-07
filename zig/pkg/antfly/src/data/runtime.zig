@@ -12004,7 +12004,7 @@ pub const DataServer = struct {
         self.write_source.startDroppedTableRecovery();
         try self.http_server.?.resumeRestoreJobsOnce();
         if (self.data_raft) |raft| {
-            if (self.snapshot_key_registry.directory != null and self.primary_key_registry.directory != null and self.store_registration != null) {
+            if ((self.snapshot_key_registry.directory != null or self.primary_key_registry.directory != null) and self.store_registration != null) {
                 const authority: ManagedPeer.Authority = .{ .local_node_id = self.store_registration.?.node_id, .ptr = self, .requires_protection = managedSnapshotGroup, .resolve = resolveManagedPeer, .open_checkpoint = openManagedPeerCheckpoint };
                 raft.host.http_host.server.cfg.managed_peer_authority = authority;
                 raft.host.http_host.server.cfg.max_managed_checkpoint_bytes = raft.host.http_host.transport_stack.snapshot_transport.cfg.max_snapshot_bytes;
@@ -13478,12 +13478,19 @@ pub const DataServer = struct {
 
     fn managedSnapshotGroup(ptr: *anyopaque, group: u64) !bool {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
-        defer self.data_raft_mutex.unlock();
-        const raft = self.data_raft orelse return false;
-        const provider = raft.host.owned_wal_replica_provider orelse return false;
-        const state = provider.stateForGroup(group) orelse return false;
-        return state.snapshot_keyring != null;
+        if (!@import("antfly_local_sources").common_group_ids.isDataGroupId(group)) return false;
+        {
+            if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
+            defer self.data_raft_mutex.unlock();
+            if (self.data_raft) |raft| if (raft.host.owned_wal_replica_provider) |provider| if (provider.stateForGroup(group)) |state| {
+                if (state.snapshot_keyring != null) return true;
+            };
+        }
+        // A fresh or misconfigured replica cannot use the absence of an open
+        // keyring to opt a managed table into the legacy snapshot decoder.
+        var catalog = try self.write_source.catalog.adminSnapshotWithBudget(.{ .deadline_ns = platform_time.monotonicNs() +| std.time.ns_per_s, .cancellation = .fromAtomic(&self.background_jobs_shutdown) });
+        defer self.write_source.catalog.freeAdminSnapshot(&catalog);
+        return @import("../metadata/managed_primary_placement.zig").requiresManagedSnapshot(&catalog, group);
     }
 
     fn openManagedPeerCheckpoint(ptr: *anyopaque, a: std.mem.Allocator, t: ManagedPeer.Transfer) !@import("../raft/storage/snapshot_payload_store.zig").PublishedCheckpoint {
@@ -13512,7 +13519,11 @@ pub const DataServer = struct {
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
         const context: antfly.public_api.operation.RequestContext = .{ .setting_admin = true, .deadline_ns = platform_time.monotonicNs() +| std.time.ns_per_s, .cancellation = .fromAtomic(&self.background_jobs_shutdown) };
         const raft = self.data_raft orelse return error.SnapshotTransferProtocolUpgradeRequired;
-        if (try self.durableDataRaftBatchProtocolVersion(transfer.group) < @import("../common/data_raft_protocol.zig").native_managed_snapshot_protocol_version)
+        const projection = raft.host.owned_data_store orelse return error.UnsupportedOperation;
+        const durable_version = try projection.raftBatchProtocolVersionForRequest(transfer.group);
+        const empty_projection = transfer.bootstrap_read and role == .recipient and durable_version == 0 and
+            (try projection.latestBatchForTransition(transfer.group)) == null;
+        if (durable_version < @import("../common/data_raft_protocol.zig").native_managed_snapshot_protocol_version and !empty_projection)
             return error.SnapshotTransferProtocolUpgradeRequired;
         var catalog = try self.write_source.catalog.adminSnapshotWithBudget(.{ .deadline_ns = context.deadline_ns, .cancellation = context.cancellation });
         defer self.write_source.catalog.freeAdminSnapshot(&catalog);
@@ -13580,18 +13591,11 @@ pub const DataServer = struct {
             defer self.data_raft_mutex.unlock();
             const host = raft.host.http_host.host;
             const state = host.raftStatus(transfer.group) orelse return error.UnknownGroup;
-            const conf = state.conf_state;
-            if (host.cfg.local_node_id != node or state.soft.leader_id != transfer.from or conf.voters_outgoing.len != 0 or conf.learners.len != 0 or conf.learners_next.len != 0 or
-                std.mem.indexOfScalar(u64, conf.voters, transfer.from) == null or std.mem.indexOfScalar(u64, conf.voters, transfer.to) == null)
-                return error.ManagedSnapshotPeerRejected;
+            if (host.cfg.local_node_id != node) return error.ManagedSnapshotPeerRejected;
             const provider = raft.host.owned_wal_replica_provider orelse return error.ManagedSnapshotPeerRejected;
             const local_state = provider.stateForGroup(transfer.group) orelse return error.UnknownGroup;
             try Retention.ManagedBinding.requireLive(&keys, local_state.snapshot_keyring);
-            const digest = try ManagedPeer.membershipDigest(conf.voters, state.hard.current_term);
-            for (placements) |voters| {
-                if (!std.mem.eql(u8, &digest, &try ManagedPeer.membershipDigest(voters, state.hard.current_term))) return error.ManagedSnapshotPeerRejected;
-            }
-            break :stable digest;
+            break :stable try ManagedPeer.localMembership(transfer, role, placements, state, durable_version, empty_projection and local_state.emptyForManagedBootstrap());
         };
         const ring = try self.snapshot_key_registry.resolve(a, io, policy_id, .{ .metadata_incarnation = incarnation, .metadata_group_id = bind.metadata_group_id, .group_id = transfer.group, .namespace = ns });
         return .{ .source = peers[0], .recipient = peers[1], .membership = membership, .keyring = ring, .root = root, .io = io };

@@ -280,6 +280,37 @@ pub fn membershipDigest(voters: []const u64, leader_term: u64) ![32]u8 {
     return h.finalResult();
 }
 
+/// A new voter has no replicated decoder floor. Its catalog-pinned bootstrap
+/// term is useful only when the current leader signs the same membership and
+/// generation under a durable managed floor. Existing replicas use local state.
+pub fn localMembership(t: Transfer, role: Role, placements: [2][]const u64, status: @import("raft_engine").core.Status, durable_version: u16, empty_replica: bool) ![32]u8 {
+    try t.validate();
+    const id = if (role == .source) t.from else t.to;
+    const conf = status.conf_state;
+    if (status.id != id or status.group_id != t.group or conf.auto_leave or conf.voters_outgoing.len != 0 or conf.learners.len != 0 or conf.learners_next.len != 0)
+        return error.ManagedSnapshotPeerRejected;
+    const fresh = t.bootstrap_read and role == .recipient and empty_replica and durable_version == 0;
+    const term = if (fresh) t.bootstrap_term else status.hard.current_term;
+    if (fresh) {
+        if (status.soft.role != .follower or (status.soft.leader_id != null and status.soft.leader_id != t.from) or
+            status.hard.current_term > term or status.hard.commit_index != 0 or status.applied_index != 0 or status.last_index != 0)
+            return error.ManagedSnapshotPeerRejected;
+    } else {
+        if (durable_version < protocol.native_managed_snapshot_protocol_version) return error.SnapshotTransferProtocolUpgradeRequired;
+        if (status.soft.leader_id != t.from or (role == .source and status.soft.role != .leader) or
+            (t.bootstrap_read and term != t.bootstrap_term)) return error.ManagedSnapshotPeerRejected;
+    }
+    const desired = placements[0];
+    if (std.mem.indexOfScalar(u64, desired, t.from) == null or std.mem.indexOfScalar(u64, desired, t.to) == null)
+        return error.ManagedSnapshotPeerRejected;
+    const expected = try membershipDigest(desired, term);
+    if (!std.mem.eql(u8, &expected, &try membershipDigest(placements[1], term))) return error.ManagedSnapshotPeerRejected;
+    if (!fresh or conf.voters.len > 0) {
+        if (!std.mem.eql(u8, &expected, &try membershipDigest(conf.voters, term))) return error.ManagedSnapshotPeerRejected;
+    }
+    return expected;
+}
+
 const Offer = struct { transfer: Transfer, version: u16, capsule: []const u8, signature: Signature };
 
 fn capsuleIdentity(name: []const u8) record.Identity {

@@ -3248,6 +3248,31 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
     try tmp.dir.writeFile(io, .{ .sub_path = "other.json", .data =
         \\{"active":"key","keys":[{"id":"key","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
     });
+    {
+        const tm = @import("../metadata/table_manager.zig");
+        const placement = @import("../metadata/managed_primary_placement.zig");
+        var tables = [_]tm.TableRecord{.{ .table_id = 7, .name = "payments" }};
+        var ranges = [_]tm.RangeRecord{.{ .group_id = 31, .table_id = 7, .range_id = 1, .start_key = "" }};
+        var cut: @import("../metadata/api.zig").AdminSnapshot = .{
+            .status = .{ .metadata_group_id = 1, .metadata_epoch = 1, .metrics = .{} },
+            .tables = &tables,
+            .ranges = &ranges,
+            .stores = &.{},
+            .placement_intents = &.{},
+            .split_transitions = &.{},
+            .merge_transitions = &.{},
+        };
+        try std.testing.expect(!try placement.requiresManagedSnapshot(&cut, 31));
+        tables[0].storage.primary_key_policy_id = .{ .bytes = @splat(11) };
+        try std.testing.expect(try placement.requiresManagedSnapshot(&cut, 31));
+        try std.testing.expectError(error.UnknownGroup, placement.requiresManagedSnapshot(&cut, 32));
+        cut.peer_view = true;
+        try std.testing.expectError(error.ReadUnavailable, placement.requiresManagedSnapshot(&cut, 31));
+        cut.peer_view = false;
+        var ambiguous = [_]tm.RangeRecord{ ranges[0], ranges[0] };
+        cut.ranges = &ambiguous;
+        try std.testing.expectError(error.InvalidPrimaryKeyPolicyBinding, placement.requiresManagedSnapshot(&cut, 31));
+    }
     const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
     const TestAuthority = struct {
         roots: [2]signing.State,
@@ -3258,7 +3283,7 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
         published_metadata: raft_engine.core.types.SnapshotMetadata = .{},
         published_receipt: consensus.PayloadReceipt = undefined,
         opens: std.atomic.Value(u32) = .init(0),
-        mode: std.atomic.Value(enum(u8) { normal, wrong_key, replaced, revoke_commit }) = .init(.normal),
+        mode: std.atomic.Value(enum(u8) { normal, wrong_key, replaced, revoke_commit, dirty_receiver, old_donor, new_leader_term, changed_assignment }) = .init(.normal),
         recipient_reads: std.atomic.Value(u32) = .init(0),
         installs: std.atomic.Value(u32) = .init(0),
 
@@ -3275,11 +3300,22 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
                 if (mode == .revoke_commit and reads >= 2) return error.StoreRootEnrollmentChanged;
                 if (mode == .replaced) recipient.root_incarnation += 1;
             }
+            const fresh = t.bootstrap_read and role == .recipient;
             const inc = "0123456789abcdef0123456789abcdef".*;
+            var voters = [_]u64{ 1, 2 };
+            var status: raft_engine.core.Status = .{
+                .id = if (role == .source) 1 else 2,
+                .group_id = 31,
+                .soft = if (fresh) .{} else .{ .leader_id = 1, .role = if (role == .source) .leader else .follower },
+                .hard = if (fresh) .{} else .{ .current_term = 3, .commit_index = 2 },
+                .conf_state = if (fresh) .{} else .{ .voters = &voters },
+            };
+            if (role == .source and mode == .new_leader_term) status.hard.current_term += 1;
+            if (fresh and mode == .dirty_receiver) status.last_index = 1;
             return .{
                 .source = .{ .metadata_incarnation = inc, .node_id = 1, .store_id = 10, .root_incarnation = self.roots[0].root_incarnation, .public_key = self.roots[0].public_key },
                 .recipient = .{ .metadata_incarnation = inc, .node_id = 2, .store_id = 20, .root_incarnation = recipient.root_incarnation, .public_key = recipient.public_key },
-                .membership = try peer.membershipDigest(&.{ 2, 1 }, 3),
+                .membership = try peer.localMembership(t, role, .{ &voters, if (mode == .changed_assignment) &.{ 3, 1 } else &.{ 2, 1 } }, status, if (fresh) 0 else if (mode == .old_donor and role == .source) 78 else 79, fresh),
                 .root = if (role == .source) self.roots[0] else recipient,
                 .keyring = .{ .scope = @splat(19), .keyring_path = try alloc.dupe(u8, if (mode == .wrong_key and role == .recipient) self.wrong_keys else self.keys) },
                 .io = std.testing.io,
@@ -3440,6 +3476,12 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
     var legacy_fetch = fetch;
     legacy_fetch.locator.format = .legacy_envelope_v1;
     try std.testing.expectError(error.SnapshotTransferProtocolUpgradeRequired, downloader.fetchSnapshot(legacy_fetch, target));
+    inline for (.{ .dirty_receiver, .changed_assignment, .new_leader_term, .old_donor }) |mode| {
+        authority.mode.store(mode, .release);
+        try std.testing.expectError(error.ManagedSnapshotPeerRejected, downloader.fetchSnapshot(fetch, target));
+        try std.testing.expectEqual(@as(u32, 0), authority.opens.load(.acquire));
+    }
+    authority.mode.store(.normal, .release);
     var wrong_term = fetch;
     wrong_term.term = 4;
     try std.testing.expectError(error.ManagedSnapshotPeerRejected, downloader.fetchSnapshot(wrong_term, target));

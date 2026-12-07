@@ -312,6 +312,17 @@ pub const WalReplicaState = struct {
     }
 
     /// Snapshot persistence is deliberately not state-machine completion.
+    /// Only a WAL without a committed, appended or applied history can borrow
+    /// bootstrap authority from the current enrolled donor.
+    pub fn emptyForManagedBootstrap(self: *WalReplicaState) bool {
+        return self.managed_wal and self.snapshot_keyring != null and !self.append_in_progress and
+            self.durable_last_index == 0 and self.durable_hard_state.commit_index == 0 and
+            self.durable_snapshot.index == 0 and self.durable_snapshot_receipt == null and
+            self.prepared_snapshot_receipt == null and self.applied_index == 0 and
+            self.completed_applied_index == 0 and self.durable_applied_index == 0 and
+            self.durable_completed_applied_index == 0 and (self.storage().lastIndex() catch return false) == 0;
+    }
+
     pub fn completedAppliedIndex(self: *const WalReplicaState) u64 {
         return self.completed_applied_index;
     }
@@ -1666,10 +1677,12 @@ test "managed replica WAL authenticates consensus entries and applied progress a
     {
         var state = try WalReplicaState.init(a, layout, options);
         defer state.deinit();
+        try std.testing.expect(state.emptyForManagedBootstrap());
         try state.groupStorage().persistReady(197, .{
             .hard_state = .{ .current_term = 2, .voted_for = 3, .commit_index = 1 },
             .entries = &.{.{ .term = 2, .index = 1, .data = @constCast(marker) }},
         });
+        try std.testing.expect(!state.emptyForManagedBootstrap());
         try state.setAppliedIndex(1);
     }
     {

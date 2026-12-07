@@ -595,7 +595,13 @@ into the bounded artifact store with a 64 KiB buffer. The reader verifies the
 ciphertext digest and rechecks enrollment before installation. A two-listener
 macOS ARM64 test rejected a wrong key and a revocation before install, retried
 the retained artifact and cold-opened the recovered row under the follower key.
-The test supplied enrollment and the WAL handle.
+The test supplied enrollment and the WAL handle. A fresh recipient can
+authenticate the catalog-pinned donor term before it has a local protocol
+marker. This requires an empty encrypted consensus WAL, an empty projection,
+matching voter assignments and a countersignature from the current enrolled
+leader with a durable v79 marker. The listener checks the table policy even
+before the managed WAL opens. Loopback qualification rejected an old donor,
+a changed leadership term, a changed assignment and a nonempty recipient.
 
 A separate three-voter macOS ARM64 test used the Raft scheduler and HTTP
 listeners with independent local keys for each voter's consensus WAL and

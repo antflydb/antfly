@@ -27,6 +27,26 @@ pub const Authority = struct {
     metadata_incarnation: metadata.MetadataClusterIncarnation,
 };
 
+/// Resolve the format before a newly assigned voter's WAL is available. Only
+/// an authoritative, unambiguous table identity can select the plain decoder.
+pub fn requiresManagedSnapshot(catalog: *const metadata.AdminSnapshot, group: u64) !bool {
+    if (catalog.peer_view or catalog.planning_view or catalog.status.metadata_epoch == 0) return error.ReadUnavailable;
+    var table_id: ?u64 = null;
+    for (catalog.ranges) |range| {
+        if (range.group_id != group) continue;
+        if (table_id != null or range.table_id == 0) return error.InvalidPrimaryKeyPolicyBinding;
+        table_id = range.table_id;
+    }
+    const id = table_id orelse return error.UnknownGroup;
+    var managed: ?bool = null;
+    for (catalog.tables) |table| {
+        if (table.table_id != id) continue;
+        if (managed != null) return error.InvalidPrimaryKeyPolicyBinding;
+        managed = table.storage.primary_key_policy_id != null;
+    }
+    return managed orelse error.UnknownGroup;
+}
+
 pub const StoragePlacement = struct {
     authority: Authority,
     metadata_epoch: u64,
