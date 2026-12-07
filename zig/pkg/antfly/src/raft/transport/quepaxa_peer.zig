@@ -37,7 +37,10 @@ pub fn Peer(comptime Log: type) type {
             // configuration. All members are trusted under the crash model.
             key: [32]u8,
             // Full RPC URI per voter, in the persisted membership order.
-            endpoints: [n][]const u8,
+            endpoints: [n][]const u8 = @splat(""),
+            /// When supplied, resolve every remote RPC through the live host
+            /// view. Membership and frame authentication come from the WAL.
+            peer_resolver: ?@import("../peer_resolver.zig").PeerResolver = null,
             max_frame_bytes: usize,
             request_timeout_ms: u32,
             max_prefix_entries_per_vote: usize = 32,
@@ -156,15 +159,20 @@ pub fn Peer(comptime Log: type) type {
             defer self.alloc.free(bytes);
             var response: http.HttpResponse = if (voter == self.log.local)
                 .{ .status = 200, .body = try self.handle(self.alloc, bytes) }
-            else
-                try self.send(.{
+            else remote: {
+                const resolved = if (self.config.peer_resolver) |resolver| try resolver.resolveHttpUri(self.alloc, slot.group, frame.to, route) else null;
+                defer if (resolved) |uri| self.alloc.free(uri);
+                const uri = resolved orelse self.config.endpoints[voter];
+                if (uri.len == 0) return error.UnknownPeer;
+                break :remote try self.send(.{
                     .method = .POST,
-                    .uri = self.config.endpoints[voter],
+                    .uri = uri,
                     .body = bytes,
                     .content_type = "application/octet-stream",
                     .max_response_bytes = self.config.max_frame_bytes,
                     .timeout_ms = self.config.request_timeout_ms,
                 });
+            };
             errdefer response.deinit(self.alloc);
             if (response.status != 200) return error.PeerRequestFailed;
             const reply = try Wire.decode(&key, self.config.max_frame_bytes, response.body);

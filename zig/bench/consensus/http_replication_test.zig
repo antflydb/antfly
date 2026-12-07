@@ -273,6 +273,76 @@ test "QuePaxa HTTP shared listeners isolate groups and serve both epochs during 
     try std.testing.expectEqual(@as(u64, 4), try fresh.peers[1].submit(53, "unaffected", random, 32));
 }
 
+test "QuePaxa HTTP votes and handoff follow live metadata routes for the exact group and voter" {
+    var old: Cluster = undefined;
+    try old.initGroups(group_id, 17, true, members, null);
+    defer old.deinit();
+    var sibling: Cluster = undefined;
+    try sibling.initOn(group_id + 1, 17, true, members, null, &old);
+    defer sibling.deinit();
+    var view = antfly.raft.MetadataView.init(a);
+    defer view.deinit();
+    const directory = view.peerResolver();
+    // Both peers still have usable static addresses. With discovery enabled,
+    // a missing metadata route must leave the voter unreachable.
+    old.peers[0].config.peer_resolver = directory;
+    sibling.peers[0].config.peer_resolver = directory;
+    const base0 = try old.listeners[0].baseUri(a);
+    defer a.free(base0);
+    const base1 = try old.listeners[1].baseUri(a);
+    defer a.free(base1);
+    const base2 = try old.listeners[2].baseUri(a);
+    defer a.free(base2);
+    const publish = struct {
+        fn route(v: *antfly.raft.MetadataView, group: u64, node: u64, base: []const u8) !void {
+            try v.apply(.{ .peer_route = .{ .upsert = .{ .group_id = group, .node_id = node, .endpoints = &.{
+                .{ .protocol = .quic, .address = "unused" }, .{ .protocol = .http, .address = base },
+            } } } });
+        }
+    }.route;
+    try publish(&view, group_id + 1, members[2], base2);
+    var rng = std.Random.DefaultPrng.init(2003);
+    const random = rng.random();
+    try std.testing.expectEqual(@as(u64, 1), try sibling.peers[0].submit(10, "sibling", random, 32));
+    // A live address belonging to the wrong voter cannot provide its vote.
+    try publish(&view, group_id, members[1], base0);
+    try std.testing.expectError(error.QuorumUnavailable, old.peers[0].submit(11, "first", random, 32));
+    try publish(&view, group_id, members[1], base1);
+    try std.testing.expectEqual(@as(u64, 1), try old.peers[0].submit(11, "first", random, 32));
+
+    // Move the only reachable remote voter. The manifest, WAL and mounted
+    // peers stay live, and the old port is closed after the new listener opens.
+    var moved = transport.StdHttpListener.init(a, .{}, old.servers[1].executor());
+    defer moved.deinit();
+    try moved.start();
+    const moved_base = try moved.baseUri(a);
+    defer a.free(moved_base);
+    old.listeners[1].deinit();
+    old.listening[1] = false;
+    try publish(&view, group_id, members[1], moved_base);
+    try std.testing.expectEqual(@as(u64, 2), try old.peers[0].submit(12, "moved", random, 32));
+    try view.apply(.{ .peer_route = .{ .remove = .{ .group_id = group_id, .node_id = members[1] } } });
+    try std.testing.expectError(error.UnknownPeer, old.peers[0].announce(1, 2));
+    try std.testing.expectError(error.QuorumUnavailable, old.peers[0].submit(13, "later", random, 32));
+    try std.testing.expectEqual(@as(u64, 2), try sibling.peers[0].submit(13, "independent", random, 32));
+    try publish(&view, group_id, members[1], moved_base);
+    try std.testing.expectEqual(@as(u64, 3), try old.peers[0].submit(13, "later", random, 32));
+    const successor = [_]u64{ 81, 82, 83 };
+    try std.testing.expectEqual(@as(u64, 4), try old.peers[0].reconfigure(&successor, random, 32));
+
+    var donor = old.source(&old.peers[0], successor[0]);
+    donor.peer_resolver = directory;
+    try std.testing.expectError(error.UnknownPeer, donor.handoffInfo(a));
+    try publish(&view, group_id, members[0], base0);
+    try std.testing.expectEqual(@as(u64, 4), (try donor.handoffInfo(a)).anchor.index);
+    try publish(&view, group_id, members[0], moved_base);
+    try std.testing.expectError(error.HandoffUnavailable, donor.next(a, 0));
+    try publish(&view, group_id, members[0], base0);
+    const entry = (try donor.next(a, 0)).?;
+    defer entry.content.deinit(a);
+    try std.testing.expectEqualStrings("first", entry.content.bytes());
+}
+
 test "QuePaxa HTTP host drains one mounted peer while other groups stay available" {
     const Fake = struct {
         const Self = @This();

@@ -26,7 +26,9 @@ pub fn Client(comptime Log: type) type {
         donor: u64,
         receiver: u64,
         key: [32]u8,
-        endpoint: []const u8,
+        endpoint: []const u8 = "",
+        /// Resolve the predecessor donor, including when it is outside the successor roster.
+        peer_resolver: ?@import("../peer_resolver.zig").PeerResolver = null,
         transport: http.RequestExecutor,
         max_bytes: usize,
         timeout_ms: u32,
@@ -36,7 +38,11 @@ pub fn Client(comptime Log: type) type {
             const request: Wire.Frame = .{ .from = self.receiver, .to = self.donor, .slot = .{ .group = self.group, .configuration = self.epoch, .index = index }, .message = message };
             const frame = try Wire.encode(a, &self.key, self.max_bytes, request);
             defer a.free(frame);
-            var response = try self.transport.execute(a, .{ .method = .POST, .uri = self.endpoint, .body = frame, .content_type = "application/octet-stream", .max_response_bytes = self.max_bytes, .timeout_ms = self.timeout_ms });
+            const resolved = if (self.peer_resolver) |resolver| try resolver.resolveHttpUri(a, self.group, self.donor, @import("routes.zig").Routes.quepaxa_peer) else null;
+            defer if (resolved) |uri| a.free(uri);
+            const uri = resolved orelse self.endpoint;
+            if (uri.len == 0) return error.UnknownPeer;
+            var response = try self.transport.execute(a, .{ .method = .POST, .uri = uri, .body = frame, .content_type = "application/octet-stream", .max_response_bytes = self.max_bytes, .timeout_ms = self.timeout_ms });
             errdefer response.deinit(a);
             if (response.status != 200) return error.HandoffUnavailable;
             const reply = try Wire.decode(&self.key, self.max_bytes, response.body);

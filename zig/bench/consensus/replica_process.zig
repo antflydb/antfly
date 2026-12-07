@@ -513,12 +513,14 @@ pub fn main(init: std.process.Init) !void {
         documents.deinit();
         app_dir.close(init.io);
     };
+    var view = antfly.raft.MetadataView.init(a);
+    defer view.deinit();
     var peer = Peer{
         .io = init.io,
         .alloc = a,
         .log = &log,
         .transport = http.executor(),
-        .config = .{ .key = @splat(71), .endpoints = @splat(""), .max_frame_bytes = 1 << 20, .request_timeout_ms = peer_timeout_ms },
+        .config = .{ .key = @splat(71), .peer_resolver = view.peerResolver(), .max_frame_bytes = 1 << 20, .request_timeout_ms = peer_timeout_ms },
     };
     var router = transport.QuePaxaRouter(qp.wire){ .alloc = a, .io = init.io };
     defer router.deinit();
@@ -559,16 +561,11 @@ pub fn main(init: std.process.Init) !void {
     try out.flush();
     const setup = try input.interface.takeDelimiter('\n') orelse return error.MissingEndpoints;
     var endpoints = std.mem.tokenizeScalar(u8, setup, ' ');
-    var urls: [3][]u8 = undefined;
-    var count: usize = 0;
-    defer for (urls[0..count]) |uri| a.free(uri);
-    for (&urls) |*uri| {
+    for (voters) |voter| {
         const addr = endpoints.next() orelse return error.MissingEndpoints;
-        uri.* = try std.mem.concat(a, u8, &.{ addr, transport.Routes.quepaxa_peer });
-        count += 1;
+        try view.apply(.{ .peer_route = .{ .upsert = .{ .group_id = group, .node_id = voter, .endpoints = &.{.{ .protocol = .http, .address = addr }} } } });
     }
     if (endpoints.next() != null) return error.InvalidEndpoints;
-    for (urls, 0..) |uri, i| peer.config.endpoints[i] = uri;
     var follower = transport.QuePaxaFollower(Peer, Sink){ .peer = &peer, .sink = &sink, .idle_ms = 10, .entry_budget = 32 };
     if (migrated or mode == .@"follow-create" or mode == .@"follow-recover") try follower.start();
     defer follower.stop();
