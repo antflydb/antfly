@@ -116,5 +116,25 @@
       7.140136079999898,
       86.8548383780001
     ]
+  },
+  "sustained_pinned_natural_run": {
+    "process_s": 281.92624037499996,
+    "setup_and_process_s": 286.5580625,
+    "prefill_s": 19.48153,
+    "decode_s": 59.85047,
+    "decode_steps": 511,
+    "model_load_s": 19.55554,
+    "stdout_sha256": "6914872cc498100ee803d0a91c996ebb0c90ad99d848ff9a5ae242f6cc233e7e",
+    "scope": "One instrumented pinned llama.cpp RPC process after the native pilot. All 31 device assignments matched the native split of decoder layers and output projection. The process clock excludes RPC startup and file warming. RPC forwarding used the local launcher. Native coordination ran on Spiderbeetle.",
+    "executable_sha256": "d5f4d77efe3de465b4f23810b94c8c3f5b14cc4da9f932cd6e95b0cf53b4303d",
+    "matching_prompt_ids": 3750,
+    "matching_output_prefix": 17,
+    "matching_output_positions": 17,
+    "output_ids_sha256_le_i32": "ff41534d9344890545ce89b8a99d87870724e98f6dfcc6ab45afde53dd2fe76a",
+    "first_differing_output": {
+      "position": 18,
+      "antfly": 236764,
+      "pinned": 48835
+    }
   }
 }
