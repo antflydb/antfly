@@ -565,8 +565,16 @@ into the bounded artifact store with a 64 KiB buffer. The reader verifies the
 ciphertext digest and rechecks enrollment before installation. A two-listener
 macOS ARM64 test rejected a wrong key and a revocation before install, retried
 the retained artifact and cold-opened the recovered row under the follower key.
-The test supplied enrollment and the WAL handle. Group protocol activation,
-catalog provisioning of a new voter and full-cluster recovery remain pending.
+The test supplied enrollment and the WAL handle.
+
+A separate three-voter macOS ARM64 test used the Raft scheduler and HTTP
+listeners with independent local keys for each voter's consensus WAL and
+data projection. Two voters committed a row while the third was offline.
+The returning voter caught up from the replicated log. Cold opens recovered
+the row and the durable commit and applied positions on all three voters.
+A scan of their consensus and projection files found no plaintext row marker.
+The test supplied replica placement and keyrings. Catalog provisioning of
+new voters, protocol activation and full-cluster recovery remain pending.
 [Peer negotiation](pkg/antfly/src/raft/transport/managed_snapshot_peer.zig)
 [Managed apply snapshots](pkg/antfly/src/data/storage/managed_apply_snapshot.zig)
 
