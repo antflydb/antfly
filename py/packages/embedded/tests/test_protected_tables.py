@@ -24,6 +24,7 @@ import time
 import pytest
 
 import antfly_embedded as af
+from antfly_embedded._sql import SQLStateError
 
 
 def _proof(secret, policy, grants, access, *, relational, auth_revision=7, catalog_epoch=None):
@@ -47,7 +48,8 @@ def _proof(secret, policy, grants, access, *, relational, auth_revision=7, catal
 
 
 @pytest.mark.parametrize("relational", [False, True], ids=["document", "relational"])
-def test_named_protected_tables_with_signed_grants(require_native, tmp_path, relational):
+@pytest.mark.parametrize("sql_ddl", [False, True], ids=["schema", "sql-ddl"])
+def test_named_protected_tables_with_signed_grants(require_native, tmp_path, relational, sql_ddl):
     path = tmp_path / "main"
     secret = secrets.token_bytes(32)
     options = {"database": "main", "issuer": "hospital", "auth_revision": 7, "catalog_epoch": 4}
@@ -74,9 +76,23 @@ def test_named_protected_tables_with_signed_grants(require_native, tmp_path, rel
             "additionalProperties": False,
         }
         schema.update(version=1, default_type="row", document_schemas={"row": {"schema": row_schema}})
+    columns = "visits BIGINT NOT NULL, notes BYTEA NOT NULL" if relational else ""
+    grants = json.dumps(schema["managed_encryption"])
+    statement = f"CREATE TABLE reports({columns}) WITH (antfly.storage_mode='{schema['storage_mode']}', antfly.managed_encryption='{grants}')"
     with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        if sql_ddl:
+            with pytest.raises(SQLStateError) as unavailable:
+                db.sql(statement)
+            assert unavailable.value.sqlstate == "0A000"
+            assert "reports" not in db.list_tables()
         db.configure_protected_tables(options, signing_secret=secret)
-        db.create_table("reports", schema)
+        if sql_ddl:
+            db.sql(statement)
+            with pytest.raises(SQLStateError) as ambiguous:
+                db.sql(statement.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS", 1))
+            assert ambiguous.value.sqlstate == "0A000"
+        else:
+            db.create_table("reports", schema)
         assert "reports" in db.list_tables()
         table = db.protected_table("reports")
         policy = table.policy()["policy"]

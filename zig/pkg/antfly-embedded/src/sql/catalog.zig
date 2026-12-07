@@ -1977,6 +1977,8 @@ pub const Backend = struct {
     supports_graph_relations: bool = false,
     /// The DDL owner captures native placement and connection lifetime.
     supports_native_relation_lifetimes: bool = false,
+    /// The DDL owner can atomically publish an enrolled physical table.
+    supports_managed_table_enrollment: bool = false,
     supports_native_partition_membership: bool = false,
     /// Captured connection identity for relation namespace lookup only.
     temporary_relation_owner: ?@import("../common/relation_persistence.zig").Owner = null,

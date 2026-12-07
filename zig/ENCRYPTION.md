@@ -495,6 +495,18 @@ with af.open(path, storage=af.Storage.DIRECTORY) as db:
     result = vitals.select(read_proof, "SELECT visits FROM vitals")
 ```
 
+A directory writer with its protected authority mounted can also enroll a fresh table through ordinary embedded SQL. Pass the same public policy JSON as the `antfly.managed_encryption` storage option.
+
+```sql
+CREATE TABLE vitals (visits BIGINT NOT NULL, notes BYTEA NOT NULL)
+WITH (
+  antfly.storage_mode = 'protected_relational',
+  antfly.managed_encryption = '{"field":"notes","read_role":"11111111111111111111111111111111","write_role":"22222222222222222222222222222222","decrypt_role":"33333333333333333333333333333333"}'
+);
+```
+
+Use the SQL catalog’s immutable role IDs for the three relational grants. The private column must be `BYTEA`. Public columns can be `TEXT`, `BIGINT`, or `BOOLEAN`, and all columns must be `NOT NULL`. For documents, use an empty column list, `protected_document`, and the document role names. Both forms publish the same protected catalog entry as `create_table`. Subsequent reads and writes use the proof-bearing table API. This DDL accepts fresh permanent tables without constraints, defaults, or generated columns. Standalone and clustered SQL owners reject the declaration.
+
 A configured directory root can export all tables or select named tables with
 `db.backup_to_file(path, keyring=archive_keyring, tables=...)`. An archive that
 includes a managed table records its stable identity, schema, issuer and policy
