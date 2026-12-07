@@ -325,8 +325,10 @@ pass. After validation, inspection presents this metadata before the documents.
 When the catalog exceeds the budget, the reader streams a separate metadata
 pass. In five paired runs on that larger fixture, the native Debug inspection
 entry point took 5.37 s before the change and 4.17 s with metadata reuse.
-These latter timings cover the reader entry point. The CLI figures above
-include process and command initialization.
+The same entry point built with ReleaseFast took 0.475 s before the change
+and 0.389 s afterward across 15 alternating pairs after warmup. Both optimized
+builds inspected the same retained ciphertext with the same limits. These
+entry-point timings exclude CLI initialization.
 
 To compare inspection of a retained portable archive on two CLI builds, run
 the command below on the host that holds the recovery keyring. The earlier
