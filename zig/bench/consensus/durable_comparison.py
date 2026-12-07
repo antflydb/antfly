@@ -176,38 +176,48 @@ def main():
     )
     parser.add_argument("--value-bytes", type=int, choices=(64, 4096), default=64)
     parser.add_argument("--trials", type=int, default=4)
+    parser.add_argument(
+        "--baseline-quepaxa",
+        type=Path,
+        help="interleave a previous QuePaxa binary with the Raft and QuePaxa trials",
+    )
     parser.add_argument("--fault", choices=("kill", "pause", "both"), default="both")
     args = parser.parse_args()
     if args.trials < 1:
         parser.error("--trials must be positive")
     cache = Path(".zig-cache")
     cache.mkdir(exist_ok=True)
-    protocols = ["raft", "quepaxa"]
+    replicas = [("raft", args.raft, None), ("quepaxa", args.quepaxa, "candidate")]
+    if args.baseline_quepaxa:
+        replicas.append(("quepaxa", args.baseline_quepaxa, "baseline"))
     executable_hashes = {}
-    for protocol in protocols:
+    for _, binary, _ in replicas:
         digest = hashlib.sha256()
-        with getattr(args, protocol).open("rb") as binary:
-            for block in iter(lambda: binary.read(1024 * 1024), b""):
+        with binary.open("rb") as executable:
+            for block in iter(lambda: executable.read(1024 * 1024), b""):
                 digest.update(block)
-        executable_hashes[protocol] = digest.hexdigest()
+        executable_hashes[binary] = digest.hexdigest()
     faults = ["kill", "pause"] if args.fault == "both" else [args.fault]
     for trial in range(1, args.trials + 1):
         for fault in faults:
-            for protocol in protocols:
+            for protocol, binary, build in replicas:
                 with tempfile.TemporaryDirectory(
                     prefix="durable-consensus-", dir=cache
                 ) as root:
                     result = run_cluster(
-                        getattr(args, protocol).resolve(),
+                        binary.resolve(),
                         protocol,
                         Path(root),
                         args.writes,
                         fault,
                         args.value_bytes,
                     )
-                    result["replica_sha256"] = executable_hashes[protocol]
+                    result["replica_sha256"] = executable_hashes[binary]
+                    if args.baseline_quepaxa and build is not None:
+                        result["build"] = build
                     print(json.dumps({"trial": trial, **result}), flush=True)
-        protocols.reverse()
+        # Rotate so the middle build also changes in a three-build trial.
+        replicas = replicas[1:] + replicas[:1]
         faults.reverse()
 
 

@@ -195,6 +195,40 @@ and 3.5–4.5 s with Raft under this routing policy and election configuration.
 The controller knows which voter it stopped. The timings exclude client failure
 detection and cover a single loopback raw shard. [Per-trial measurements](results/durable-payload-sizes-macos-arm64.jsonl).
 
+### Shared vote payloads at 4 KiB
+
+The candidate QuePaxa proposer reads its first-round payload from the WAL once
+and shares the bytes across the voter requests. The first comparison used four
+SIGKILL and four SIGSTOP clusters per engine. Median healthy throughput was
+390 writes/s for Raft and 179 for QuePaxa. Across all 16 clusters, each voter
+recovered all 153 acknowledged keys and their exact values.
+[Four-trial results](results/durable-shared-payload-macos-arm64.jsonl).
+
+A second run interleaved the same Raft and QuePaxa candidates with the earlier
+QuePaxa binary from the payload-size trials. Each fault had six trials. Each
+binary occupied every position in the sequence twice per fault. All 36 clusters
+passed the same recovery check. The table gives medians of per-cluster results
+on the shared M4 Max workstation. The controller knew which voter it had stopped.
+
+| Engine and build | Healthy p50 | Healthy p99 | Healthy writes/s | Gap after SIGKILL | Gap after SIGSTOP | Cold majority |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Raft | 2.71 ms | 32.15 ms | 200 | 3,316 ms | 3,818 ms | 4,220 ms |
+| QuePaxa baseline | 6.98 ms | 29.67 ms | 114 | 20.7 ms | 14.6 ms | 150 ms |
+| QuePaxa candidate | 6.97 ms | 26.93 ms | 107 | 18.6 ms | 16.0 ms | 146 ms |
+
+Within the 12 matched trial/fault pairs, the candidate beat the earlier
+QuePaxa binary on healthy throughput six times. The median candidate-to-baseline
+ratio was 0.997, with a range of 0.58–1.83. The reduced WAL read count is
+verified by the first-round replication test. This workload showed no consistent
+throughput improvement. Raft led the candidate on healthy throughput in all
+12 pairs. [WAL read-count test](http_replication_test.zig) · [Interleaved per-cluster measurements](results/durable-quepaxa-builds-macos-arm64.jsonl).
+
+To repeat the three-build comparison, supply a saved baseline replica.
+
+```sh
+zig build shard-consensus-durable-bench -Doptimize=ReleaseSafe -- --trials 6 --value-bytes 4096 --baseline-quepaxa /path/to/baseline/quepaxa-test-replica
+```
+
 ### Cold handoff between engines
 
 From `zig/`, build and run the three-source, three-destination raw shard test with the command below. To exercise the previous Raft reader, also supply its saved `raft-bench-replica` binary.
