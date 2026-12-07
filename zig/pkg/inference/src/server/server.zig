@@ -29138,25 +29138,38 @@ pub const Node = struct {
         var initial = httpInferenceExecutionControl(self, ctx);
         try initial.check();
         const bytes = (try ctx.body()) orelse return ctx.status(400).json(.{ .@"error" = "missing_body" });
-        if (bytes.len > 8 * 1024 * 1024) return ctx.status(413).json(.{ .@"error" = "PLACEMENT_REQUEST_TOO_LARGE" });
-        if (try self.acquireSlotUnits(ctx, 1)) |response| return response;
-        defer self.releaseSlotUnits(1);
+        if (bytes.len > readInlineSourceByteCap(self)) return ctx.status(413).json(.{ .@"error" = "PLACEMENT_REQUEST_TOO_LARGE" });
+        var reserved_units = @max(@as(usize, 1), admissionUnitsFor(bytes.len *| 2, read_admission_bytes_per_unit));
+        if (try self.acquireSlotUnits(ctx, reserved_units)) |response| return response;
+        defer self.releaseSlotUnits(reserved_units);
         const Request = struct { model: []const u8, image_base64: []const u8, max_tokens: u31, prompt: ?[]const u8 = null, cache_dtype: ?[]const u8 = null };
         var parsed = std.json.parseFromSlice(Request, ctx.allocator, bytes, .{}) catch
             return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST" });
         defer parsed.deinit();
         const body = parsed.value;
-        if (body.model.len == 0 or body.max_tokens == 0) return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST" });
+        _ = validateReadMaxTokens(body.max_tokens) catch return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST" });
+        if (body.model.len == 0) return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST" });
         if (body.cache_dtype) |dtype| initial.reader_cache_dtype = runtime.kv.pool.parseReaderKvDType(dtype) catch |err| return inferenceFailureResponse(ctx, err);
         const decoder = std.base64.standard.Decoder;
         const n = decoder.calcSizeForSlice(body.image_base64) catch return ctx.status(400).json(.{ .@"error" = "INVALID_IMAGE" });
         if (n == 0) return ctx.status(400).json(.{ .@"error" = "INVALID_IMAGE" });
         if (n > readInlineSourceByteCap(self)) return ctx.status(413).json(.{ .@"error" = "PLACEMENT_REQUEST_TOO_LARGE" });
+        const security = effectiveRequestContentSecurity(self);
+        if (security.max_download_size_bytes) |limit| if (n > limit) return ctx.status(413).json(.{ .@"error" = "PLACEMENT_REQUEST_TOO_LARGE" });
         const image = try ctx.allocator.alloc(u8, n);
         defer ctx.allocator.free(image);
         decoder.decode(image, body.image_base64) catch return ctx.status(400).json(.{ .@"error" = "INVALID_IMAGE" });
-        const info = antfly_image.inspectEncoded(image) catch return ctx.status(400).json(.{ .@"error" = "INVALID_IMAGE" });
-
+        const info = image_pipeline.inspectEncodedForInference(image, security.max_image_dimension) catch |err| switch (err) {
+            error.ImageTooLarge => return ctx.status(413).json(.{ .@"error" = "IMAGE_DIMENSION_LIMIT" }),
+            else => return ctx.status(400).json(.{ .@"error" = "INVALID_IMAGE" }),
+        };
+        const pixels = try info.pixels();
+        const admission = readResidentEncodedAdmissionForLimits(1, bytes.len +| n, self.inference_admission.capacity, security.max_image_dimension);
+        var image_budget = ReadDecodedImageBudget.init(admission, security.max_image_dimension);
+        image_budget.addPixels(std.math.cast(usize, pixels) orelse return inferenceFailureResponse(ctx, error.ImageBatchTooLarge)) catch |err| return inferenceFailureResponse(ctx, err);
+        const work_units = @max(reserved_units, image_budget.requiredUnits());
+        if (try self.growSlotUnits(ctx, reserved_units, work_units)) |response| return response;
+        reserved_units = work_units;
         const selected = self.resolveReadRequestModelSelection(ctx.allocator, ctx.io, body.model) catch |err| return requestModelResolutionError(ctx, err);
         defer ctx.allocator.free(selected.path);
         if (try rejectDisallowedModel(self, ctx, selected.path)) |res| return res;
@@ -29170,8 +29183,7 @@ pub const Node = struct {
         if (contract.batch.mode != .native) return ctx.status(422).json(.{ .@"error" = "PLACEMENT_UNAVAILABLE" });
         const mime = image_pipeline.mimeEssenceForEncoded(image) orelse return ctx.status(400).json(.{ .@"error" = "INVALID_IMAGE" });
         if (!manifestAcceptsExecutorMime(&model.manifest, mime)) return inferenceExecutorContractFailureResponse(ctx, error.UnsupportedInferenceMimeType);
-        if (effectiveRequestContentSecurity(self).max_image_dimension) |limit| if (info.width > limit or info.height > limit) return ctx.status(413).json(.{ .@"error" = "IMAGE_DIMENSION_LIMIT" });
-        validateInferenceExecutorInvocation(contract, .{ .item_count = 1, .text_bytes_per_item = if (body.prompt) |prompt| prompt.len else 0, .encoded_media_bytes = image.len, .decoded_pixels = try info.pixels(), .output_tokens_per_item = body.max_tokens, .media_parts_per_item = 1, .has_image = true }) catch |err| return inferenceExecutorContractFailureResponse(ctx, err);
+        validateInferenceExecutorInvocation(contract, .{ .item_count = 1, .text_bytes_per_item = if (body.prompt) |prompt| prompt.len else 0, .encoded_media_bytes = image.len, .decoded_pixels = pixels, .output_tokens_per_item = body.max_tokens, .media_parts_per_item = 1, .has_image = true }) catch |err| return inferenceExecutorContractFailureResponse(ctx, err);
         const prompt = resolveGenerativeReadPrompt(&model.manifest, body.prompt) catch return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST" });
         var excluded_epoch: ?u64 = null;
         const floor = self.lightOnPageFor(true, model, selected.path, image, prompt, @intCast(body.max_tokens), control, &excluded_epoch) catch |err| switch (err) {
@@ -61945,5 +61957,48 @@ test "read admission preflight rejects invalid images and zero output before mod
         var response = try node.estimateReadPlacement(&ctx);
         defer response.deinit();
         try std.testing.expectEqual(@as(u16, 400), response.status.code);
+    }
+}
+
+test "resident reader placement returns a measured floor without decoding" {
+    const model_root = platform.env.getenv("ANTFLY_TEST_LIGHTONOCR3_PLACEMENT_MODELS_DIR") orelse return error.SkipZigTest;
+    const ref = platform.env.getenv("ANTFLY_TEST_LIGHTONOCR3_PLACEMENT_MODEL") orelse return error.SkipZigTest;
+    const a = std.heap.smp_allocator;
+    const io = std.testing.io;
+    const scratch_gib = platform.env.getenvUsize("ANTFLY_TEST_LIGHTONOCR3_SCRATCH_LIMIT_GIB") orelse 4;
+    const cap = try std.math.mul(usize, scratch_gib, 1024 * 1024 * 1024);
+    var node = try Node.init(a, .{ .models_dir = model_root, .max_concurrent_requests = 64, .process_termination_available = true, .generation_budget_overrides = .{ .scratch_limit_bytes = cap } });
+    defer node.deinit();
+    try node.attachIo(io);
+    const selected = try node.resolveReadRequestModelSelection(a, io, ref);
+    defer a.free(selected.path);
+    const external = if (platform.env.getenv("ANTFLY_TEST_LIGHTONOCR3_IMAGE_PATH")) |path| try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(readInlineSourceByteCap(&node))) else null;
+    defer if (external) |bytes| a.free(bytes);
+    const image = external orelse @embedFile("../models/testdata/lightonocr3/invoice.png");
+    const encoder = std.base64.standard.Encoder;
+    const buffer = try a.alloc(u8, encoder.calcSize(image.len));
+    defer a.free(buffer);
+    const payload = try std.json.Stringify.valueAlloc(a, .{ .model = ref, .image_base64 = encoder.encode(buffer, image), .max_tokens = @as(u32, 8192) }, .{});
+    defer a.free(payload);
+    for ([_]bool{ false, true }) |activate| {
+        var handle = if (activate) try node.model_manager.acquireFromDirWithControl(selected.path, node.bindModelSelection(selected, .{ .io = io })) else null;
+        defer if (handle) |*pin| pin.release();
+        if (handle) |*pin| if (!node.lightOnContinuousEnabled(pin.get().session.backend())) return error.SkipZigTest;
+        var request = try httpx.Request.init(a, .POST, "/ai/v1/_placement/read");
+        defer request.deinit();
+        request.body = payload;
+        var ctx = httpx.Context.init(a, io, &request);
+        defer ctx.deinit();
+        var res = try node.estimateReadPlacement(&ctx);
+        defer res.deinit();
+        try std.testing.expectEqual(@as(u16, if (activate) 200 else 409), res.status.code);
+        if (activate) {
+            const Result = struct { fits_single_page_floor: bool, floor: Node.ReadAdmissionFloor };
+            const parsed = try std.json.parseFromSlice(Result, a, res.body.?, .{ .ignore_unknown_fields = true });
+            defer parsed.deinit();
+            try std.testing.expect(parsed.value.floor.prompt_tokens > 0 and parsed.value.floor.required_scratch_bytes > 0);
+            try std.testing.expectEqual(parsed.value.floor.denial == null, parsed.value.fits_single_page_floor);
+            std.debug.print("reader placement {s}\n", .{res.body.?});
+        } else try std.testing.expectEqual(@as(usize, 0), node.model_manager.loaded.count());
     }
 }
