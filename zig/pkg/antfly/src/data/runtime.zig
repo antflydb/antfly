@@ -4797,6 +4797,7 @@ pub const DataServerConfig = struct {
     replica_root_dir: []const u8,
     replica_catalog_path: ?[]const u8 = null,
     snapshot_root_dir: ?[]const u8 = null,
+    primary_key_registry: @import("antfly_local_sources").common_config.primary_key_policy.Registry = .{},
     store_registration: ?StoreRegistrationConfig = null,
     native_owner_report: ?NativeOwnerReportPort = null,
     group_leadership_source: ?GroupLeadershipSource = null,
@@ -6091,6 +6092,7 @@ pub const DataServer = struct {
     data_raft_apply: ?*RaftTableApplyStateMachine = null,
     data_raft_base_uri: ?[]u8 = null,
     metadata_local_providers_registered: bool = false,
+    primary_key_registry: @import("antfly_local_sources").common_config.primary_key_policy.Registry = .{},
     store_registration: ?StoreRegistrationConfig = null,
     store_registration_confirmed: bool = false,
     store_root_registration_active: std.atomic.Value(bool) = .init(false),
@@ -6738,6 +6740,7 @@ pub const DataServer = struct {
     ) DataServer {
         return .{
             .alloc = alloc,
+            .primary_key_registry = cfg.primary_key_registry,
             .store_registration = cfg.store_registration,
             .native_owner_report = cfg.native_owner_report,
             .group_leadership_source = cfg.group_leadership_source,
@@ -6783,6 +6786,7 @@ pub const DataServer = struct {
         return .{
             .alloc = alloc,
             .metadata_service = svc,
+            .primary_key_registry = cfg.primary_key_registry,
             .store_registration = cfg.store_registration,
             .native_owner_report = cfg.native_owner_report,
             .group_leadership_source = cfg.group_leadership_source orelse GroupLeadershipSource.fromManagedHostService(&svc.raft),
@@ -6828,6 +6832,7 @@ pub const DataServer = struct {
         return .{
             .alloc = alloc,
             .metadata_http_service = svc,
+            .primary_key_registry = cfg.primary_key_registry,
             .store_registration = cfg.store_registration,
             .native_owner_report = cfg.native_owner_report,
             .group_leadership_source = cfg.group_leadership_source orelse GroupLeadershipSource.fromManagedHttpHostService(&svc.raft),
@@ -32418,6 +32423,7 @@ pub const DataServer = struct {
             .data_raft_factory = data_raft_factory,
             .data_raft_store = data_raft_store,
             .data_raft_apply = data_raft_apply,
+            .primary_key_registry = cfg.primary_key_registry,
             .store_registration = cfg.store_registration,
             .native_owner_report = cfg.native_owner_report,
             .group_leadership_source = cfg.group_leadership_source orelse if (data_raft) |raft| GroupLeadershipSource.fromManagedHttpHostService(raft) else null,
@@ -40425,6 +40431,7 @@ pub fn runFromIterator(
 
     antfly.common.listener_security.warnIfUnauthenticated("data", cli.bind_host orelse "127.0.0.1", cli.bind_port orelse 0, effective_auth_enabled);
     var data_server = try DataServer.initFromMetadataApiUrls(alloc, .{
+        .primary_key_registry = if (loaded_config) |*cfg| cfg.storage.primaryKeyRegistry() else .{},
         .bind_host = cli.bind_host orelse "127.0.0.1",
         .bind_port = cli.bind_port orelse 0,
         .raft_bind_host = cli.raft_bind_host orelse "127.0.0.1",

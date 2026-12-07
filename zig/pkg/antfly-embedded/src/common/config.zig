@@ -65,6 +65,8 @@ pub const DeploymentMode = enum {
     }
 };
 
+pub const primary_key_policy = @import("primary_key_policy.zig");
+
 pub const Config = struct {
     registry: provider_registry.Registry,
     transcribers: transcribing.Registry,
@@ -258,15 +260,21 @@ pub const Config = struct {
         lite_path: ?[]u8 = null,
         lite_fsync: bool = true,
         local_base_dir: ?[]u8 = null,
+        primary_keyring_dir: ?[]u8 = null,
         object_connection: ?[]u8 = null,
         object_bucket: ?[]u8 = null,
         object_prefix: ?[]u8 = null,
         object_lanes: ObjectStorageLanes = .{},
         artifacts: ObjectStorageLocation = .{},
 
+        pub fn primaryKeyRegistry(self: *const StorageConfig) primary_key_policy.Registry {
+            return .{ .directory = self.primary_keyring_dir };
+        }
+
         pub fn deinit(self: *StorageConfig, alloc: std.mem.Allocator) void {
             if (self.lite_path) |value| alloc.free(value);
             if (self.local_base_dir) |value| alloc.free(value);
+            if (self.primary_keyring_dir) |value| alloc.free(value);
             if (self.object_connection) |value| alloc.free(value);
             if (self.object_bucket) |value| alloc.free(value);
             if (self.object_prefix) |value| alloc.free(value);
@@ -1168,6 +1176,10 @@ pub const Config = struct {
             .local => {
                 const local = value.local.?;
                 if (local.base_dir) |base_dir| parsed.local_base_dir = try alloc.dupe(u8, base_dir);
+                if (local.primary_keyring_dir) |dir| {
+                    parsed.primary_keyring_dir = try alloc.dupe(u8, dir);
+                    try parsed.primaryKeyRegistry().validate();
+                }
             },
             .object => {
                 const storage_value = raw_storage orelse return error.InvalidConfig;
@@ -1322,7 +1334,7 @@ pub const Config = struct {
                     .object => |object| object,
                     else => return error.InvalidConfig,
                 };
-                if (!objectContainsOnly(local_object, &.{"base_dir"})) return error.InvalidConfig;
+                if (!objectContainsOnly(local_object, &.{ "base_dir", "primary_keyring_dir" })) return error.InvalidConfig;
             },
             .object => {
                 if (deployment_mode != .serverless) return error.InvalidConfig;
@@ -1565,6 +1577,17 @@ fn optionalU64Field(root: std.json.ObjectMap, field_name: []const u8) !?u64 {
         .integer => std.math.cast(u64, value.integer) orelse error.InvalidConfig,
         else => error.InvalidConfig,
     };
+}
+
+test "common config loads an optional node-local primary key policy registry" {
+    const a = std.testing.allocator;
+    var cfg = try Config.parseFromSlice(a, "{\"storage\":{\"engine\":\"local\",\"local\":{\"primary_keyring_dir\":\"/run/antfly/keyrings\"}}}");
+    defer cfg.deinit();
+    try std.testing.expectEqualStrings("/run/antfly/keyrings", cfg.storage.primaryKeyRegistry().directory.?);
+    var plain = try Config.parseFromSlice(a, "{}");
+    defer plain.deinit();
+    try std.testing.expect(plain.storage.primaryKeyRegistry().directory == null);
+    try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(a, "{\"storage\":{\"engine\":\"local\",\"local\":{\"primary_keyring_dir\":\"relative\"}}}"));
 }
 
 test "common config rejects multiple storage engines without integer overflow" {

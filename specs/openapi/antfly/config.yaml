@@ -1373,6 +1373,13 @@ components:
           default: "antflydb"
           minLength: 1
           example: "antflydb"
+        primary_keyring_dir:
+          type: string
+          minLength: 1
+          description: >-
+            Absolute directory on this node for primary encryption policy keyrings.
+            Each operator-provisioned file is named with its 32-character lowercase
+            hexadecimal policy ID and the .json suffix.
 
     StorageEngine:
       type: string

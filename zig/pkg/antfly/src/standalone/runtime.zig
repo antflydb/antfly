@@ -8188,6 +8188,7 @@ pub fn runFromIterator(
     // Initialize DataServer without starting its listener — the unified
     // httpx.Server will serve the public API instead.
     var data_server = antfly.data.runtime.DataServer.initFromLocalMetadataSources(alloc, .{
+        .primary_key_registry = if (loaded_config) |*cfg| cfg.storage.primaryKeyRegistry() else .{},
         .bind_host = public_listener.bind_host,
         .bind_port = public_listener.bind_port,
         .enable_data_raft = false,

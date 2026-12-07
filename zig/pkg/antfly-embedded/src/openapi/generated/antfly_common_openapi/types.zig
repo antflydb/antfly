@@ -1964,10 +1964,13 @@ pub const LiteStorageConfig = struct {
 pub const LocalStorageConfig = struct {
     /// Root directory for all antfly data storage. Defaults to 'antflydb'.
     base_dir: ?[]const u8 = null,
+    /// Absolute directory on this node for primary encryption policy keyrings. Each operator-provisioned file is named with its 32-character lowercase hexadecimal policy ID and the .json suffix.
+    primary_keyring_dir: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "base_dir", "base_dir", true },
+        .{ "primary_keyring_dir", "primary_keyring_dir", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -1982,6 +1985,10 @@ pub const LocalStorageConfig = struct {
         try jw.beginObject();
         if (self.base_dir) |value| {
             try jw.objectField("base_dir");
+            try jw.write(value);
+        }
+        if (self.primary_keyring_dir) |value| {
+            try jw.objectField("primary_keyring_dir");
             try jw.write(value);
         }
         try jw.endObject();
