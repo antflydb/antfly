@@ -185,7 +185,7 @@ const Reader = struct {
         return .{ .key = try self.take(key_len), .value = try self.take(value_len) };
     }
 };
-const Image = struct { name: []const u8, id: u64, shard_id: u64, range_id: u64, entries: []const u8 };
+const Image = struct { name: []const u8, id: u64, shard_id: u64, range_id: u64, entries: []const u8 = "" };
 /// Borrows immutable entry spans from the input for the lifetime of the restore.
 pub const Archive = struct {
     arena: std.heap.ArenaAllocator,
@@ -199,6 +199,13 @@ pub const Archive = struct {
         return .{ .table_id = root.id, .shard_id = root.shard_id, .range_id = root.range_id };
     }
 };
+
+fn validateImageHeader(previous_images: []const Image, next_id: u64, name: []const u8, id: u64, shard_id: u64, range_id: u64) !void {
+    if (id == 0 or shard_id == 0 or range_id == 0 or (previous_images.len != 0 and id >= next_id) or std.mem.indexOfScalar(u8, name, 0) != null or !std.unicode.utf8ValidateSlice(name)) return error.InvalidBackupRequest;
+    if (previous_images.len == 0 and !std.mem.eql(u8, name, "default")) return error.InvalidBackupRequest;
+    if (previous_images.len != 0 and (id != shard_id or id != range_id)) return error.InvalidBackupRequest;
+    for (previous_images) |previous| if (id == previous.id or std.mem.eql(u8, name, previous.name)) return error.InvalidBackupRequest;
+}
 
 pub fn parse(alloc: std.mem.Allocator, bytes: []const u8) !Archive {
     if (bytes.len < magic.len + 12 + 32 or !std.mem.startsWith(u8, bytes, magic)) return error.InvalidBackupRequest;
@@ -222,10 +229,7 @@ pub fn parse(alloc: std.mem.Allocator, bytes: []const u8) !Archive {
         const id = try reader.int(u64);
         const shard_id = try reader.int(u64);
         const range_id = try reader.int(u64);
-        if (id == 0 or shard_id == 0 or range_id == 0 or (ordinal != 0 and id >= next_id) or std.mem.indexOfScalar(u8, name, 0) != null or !std.unicode.utf8ValidateSlice(name)) return error.InvalidBackupRequest;
-        if (ordinal == 0 and !std.mem.eql(u8, name, "default")) return error.InvalidBackupRequest;
-        if (ordinal != 0 and (id != shard_id or id != range_id)) return error.InvalidBackupRequest;
-        for (images[0..ordinal]) |previous| if (id == previous.id or std.mem.eql(u8, name, previous.name)) return error.InvalidBackupRequest;
+        try validateImageHeader(images[0..ordinal], next_id, name, id, shard_id, range_id);
         const start = reader.offset;
         var previous: []const u8 = "";
         while (true) {
@@ -243,34 +247,229 @@ pub fn parse(alloc: std.mem.Allocator, bytes: []const u8) !Archive {
     return .{ .arena = arena, .next_id = next_id, .images = images };
 }
 
+/// AFE frames authenticate before their plaintext enters the unpublished
+/// destination. The AFB digest and AFE terminator must both pass before the
+/// generation can be published. No archive-sized payload spans are retained.
+pub const StreamArchive = struct {
+    source: *@import("../storage/encrypted_backup.zig").Opener,
+    authenticated: bool = false,
+    input: *std.Io.Reader.Limited,
+    arena: std.heap.ArenaAllocator,
+    images: []Image = &.{},
+    next_id: u64 = 0,
+    chunk: []const u8 = "",
+    remaining: u64,
+    hash: std.crypto.hash.sha2.Sha256 = .init(.{}),
+
+    pub fn init(a: std.mem.Allocator, source: *@import("../storage/encrypted_backup.zig").Opener, input: *std.Io.Reader.Limited, max_payload: u64) !StreamArchive {
+        var self: StreamArchive = .{ .source = source, .input = input, .arena = .init(a), .remaining = max_payload };
+        errdefer self.deinit();
+        var signature: [magic.len]u8 = undefined;
+        try self.readAll(&signature, true);
+        if (!std.mem.eql(u8, &signature, magic)) return error.InvalidBackupRequest;
+        const count = try self.int(u32);
+        self.next_id = try self.int(u64);
+        if (count == 0 or count > max_tables or self.next_id < 2) return error.InvalidBackupRequest;
+        self.images = try self.arena.allocator().alloc(Image, count);
+        try self.readImageHeader(0);
+        return self;
+    }
+
+    pub fn deinit(self: *StreamArchive) void {
+        self.arena.deinit();
+    }
+
+    pub fn rootIdentity(self: *const StreamArchive) h.db_mod.DocIdentityNamespace {
+        const root = self.images[0];
+        return .{ .table_id = root.id, .shard_id = root.shard_id, .range_id = root.range_id };
+    }
+
+    fn part(self: *StreamArchive, len: usize, hash: bool) ![]const u8 {
+        if (len > self.remaining) return error.InvalidBackupRequest;
+        if (self.chunk.len == 0) self.chunk = try self.source.nextFrame() orelse return error.InvalidBackupRequest;
+        const n = @min(self.chunk.len, len);
+        const bytes = self.chunk[0..n];
+        self.chunk = self.chunk[n..];
+        self.remaining -= n;
+        if (hash) self.hash.update(bytes);
+        return bytes;
+    }
+
+    fn readAll(self: *StreamArchive, dest: []u8, hash: bool) !void {
+        var offset: usize = 0;
+        while (offset < dest.len) {
+            const bytes = try self.part(dest.len - offset, hash);
+            @memcpy(dest[offset..][0..bytes.len], bytes);
+            offset += bytes.len;
+        }
+    }
+
+    fn int(self: *StreamArchive, comptime T: type) !T {
+        var buf: [@sizeOf(T)]u8 = undefined;
+        try self.readAll(&buf, true);
+        return std.mem.readInt(T, &buf, .little);
+    }
+
+    fn readImageHeader(self: *StreamArchive, ordinal: usize) !void {
+        const len = try self.int(u32);
+        if (len == 0 or len > 1024) return error.InvalidBackupRequest;
+        const name = try self.arena.allocator().alloc(u8, len);
+        try self.readAll(name, true);
+        const id = try self.int(u64);
+        const shard_id = try self.int(u64);
+        const range_id = try self.int(u64);
+        try validateImageHeader(self.images[0..ordinal], self.next_id, name, id, shard_id, range_id);
+        self.images[ordinal] = .{ .name = name, .id = id, .shard_id = shard_id, .range_id = range_id };
+    }
+
+    fn readOwned(self: *StreamArchive, a: std.mem.Allocator, len: usize) ![]u8 {
+        // Grow only after a frame authenticates, even if the inner length
+        // claims the entire archive and the source ends in this frame.
+        if (len == 0) return a.alloc(u8, 0);
+        const first = try self.part(len, true);
+        if (first.len == len) return a.dupe(u8, first);
+        var bytes: std.ArrayList(u8) = .empty;
+        defer {
+            std.crypto.secureZero(u8, bytes.items);
+            bytes.deinit(a);
+        }
+        try bytes.appendSlice(a, first);
+        while (bytes.items.len < len) try bytes.appendSlice(a, try self.part(len - bytes.items.len, true));
+        return bytes.toOwnedSlice(a);
+    }
+
+    fn finish(self: *StreamArchive) !void {
+        const expected = self.hash.finalResult();
+        var digest: [32]u8 = undefined;
+        try self.readAll(&digest, false);
+        if (!std.mem.eql(u8, &expected, &digest) or self.chunk.len != 0 or try self.source.nextFrame() != null)
+            return error.InvalidBackupRequest;
+        var extra: [1]u8 = undefined;
+        if (self.input.remaining != .nothing or try self.input.unlimited.readSliceShort(&extra) != 0) return error.SourceFileChanged;
+        self.authenticated = true;
+    }
+};
+
+const StreamEntries = struct {
+    source: *StreamArchive,
+    alloc: std.mem.Allocator,
+    batch: std.ArrayList(store_mod.KVPair) = .empty,
+    previous_key: []u8 = &.{},
+
+    fn discard(self: *StreamEntries, bytes: []const u8) void {
+        std.crypto.secureZero(u8, @constCast(bytes));
+        self.alloc.free(bytes);
+    }
+
+    fn deinit(self: *StreamEntries) void {
+        self.releaseBatch();
+        self.discard(self.previous_key);
+        self.batch.deinit(self.alloc);
+    }
+
+    pub fn releaseBatch(self: *StreamEntries) void {
+        // Keep the final key to validate ordering across write batches.
+        for (self.batch.items, 0..) |kv, i| {
+            self.discard(kv.value);
+            if (i + 1 < self.batch.items.len) self.discard(kv.key) else {
+                self.discard(self.previous_key);
+                self.previous_key = @constCast(kv.key);
+            }
+        }
+        self.batch.clearRetainingCapacity();
+    }
+
+    pub fn next(self: *StreamEntries) !?store_mod.KVPair {
+        const k = try self.source.int(u32);
+        if (k == 0) return null;
+        const v = std.math.cast(usize, try self.source.int(u64)) orelse return error.InvalidBackupRequest;
+        const key = try self.source.readOwned(self.alloc, k);
+        errdefer self.discard(key);
+        const previous = if (self.batch.getLastOrNull()) |kv| kv.key else self.previous_key;
+        if (!imageKey(key) or std.mem.order(u8, previous, key) != .lt) return error.InvalidBackupRequest;
+        const value = try self.source.readOwned(self.alloc, v);
+        errdefer self.discard(value);
+        const entry: store_mod.KVPair = .{ .key = key, .value = value };
+        try self.batch.append(self.alloc, entry);
+        return entry;
+    }
+};
+
 pub fn validate(alloc: std.mem.Allocator, bytes: []const u8) !void {
     var archive = try parse(alloc, bytes);
     defer archive.deinit();
 }
 
+const DirectoryKeys = @import("directory_keys.zig").Mount;
+
+fn configureDormant(opts: *h.db_mod.OpenOptions) void {
+    opts.start_index_workers = false;
+    opts.start_optional_runtimes = false;
+    opts.start_optional_runtime_workers = false;
+    opts.start_independent_maintenance = false;
+    opts.start_resolver_workers = false;
+    opts.defer_derived_replay_on_open = true;
+    opts.defer_index_backfill_on_open = true;
+}
+
+const ImageAction = enum { stage, activate, stage_and_activate };
+
+fn applyImage(db: *h.db_mod.DB, alloc: std.mem.Allocator, image: Image, comptime action: ImageAction, reader: anytype) !void {
+    const identity: h.db_mod.DocIdentityNamespace = .{ .table_id = image.id, .shard_id = image.shard_id, .range_id = image.range_id };
+    switch (action) {
+        .stage => return db.stageEmbeddedImageIntoUnpublishedEmpty(alloc, reader, identity),
+        .activate => try db.activateStagedEmbeddedImage(identity),
+        .stage_and_activate => try db.importEmbeddedImageIntoUnpublishedEmpty(alloc, reader, identity),
+    }
+    try lite_restore.finalizeRestoredLiteDb(alloc, db);
+}
+
+fn populateImage(alloc: std.mem.Allocator, root: *h.db_mod.DB, backend: ?*h.lite_backend.Handle, path: []const u8, ordinal: usize, image: Image, comptime action: ImageAction, reader: anytype, directory_keys: ?*DirectoryKeys) !void {
+    if (ordinal == 0) return applyImage(root, alloc, image, action, reader);
+    const namespace = try std.fmt.allocPrint(alloc, "embedded/tables/{d}", .{image.id});
+    defer alloc.free(namespace);
+    const child_path = if (backend != null) try alloc.dupe(u8, path) else try std.fs.path.join(alloc, &.{ path, namespace });
+    defer alloc.free(child_path);
+    var opts = h.db_mod.OpenOptions{ .identity_namespace = .{ .table_id = image.id, .shard_id = image.shard_id, .range_id = image.range_id }, .backend_runtime = root.backend_runtime };
+    var owner: [64]u8 = undefined;
+    if (directory_keys) |keys| opts.primary_backend.lsm.directory_key = keys.table(image.id, &owner);
+    if (backend) |selected| try selected.configureDbOpenOptionsForNamespace(&opts, namespace);
+    if (action == .stage) configureDormant(&opts);
+    var db = try h.db_mod.DB.open(alloc, child_path, opts);
+    defer db.close();
+    try applyImage(&db, alloc, image, action, reader);
+    if (action == .stage) try db.closeFallible();
+}
+
+/// Stage the primary bytes in their final namespaces with all background
+/// workers disabled. Only the root and current child are open concurrently.
+/// A caller may open an active owner once both terminal checks succeed.
+pub fn stageStream(archive: *StreamArchive, alloc: std.mem.Allocator, backend: ?*h.lite_backend.Handle, path: []const u8, root_options: h.db_mod.OpenOptions, directory_keys: ?*DirectoryKeys) !void {
+    var opts = root_options;
+    configureDormant(&opts);
+    var root = try h.db_mod.DB.open(alloc, path, opts);
+    defer root.close();
+    for (0..archive.images.len) |ordinal| {
+        if (ordinal != 0) try archive.readImageHeader(ordinal);
+        var reader: StreamEntries = .{ .source = archive, .alloc = alloc };
+        defer reader.deinit();
+        try populateImage(alloc, &root, backend, path, ordinal, archive.images[ordinal], .stage, &reader, directory_keys);
+    }
+    try archive.finish();
+    try root.closeFallible();
+}
+
 /// Populates all namespaces before the caller publishes the enclosing file or
 /// directory generation. The supplied root and backend remain caller-owned.
-pub fn populate(alloc: std.mem.Allocator, root: *h.db_mod.DB, backend: ?*h.lite_backend.Handle, path: []const u8, archive: *const Archive, directory_keys: ?*@import("directory_keys.zig").Mount) !void {
+pub fn populate(alloc: std.mem.Allocator, root: *h.db_mod.DB, backend: ?*h.lite_backend.Handle, path: []const u8, archive: anytype, directory_keys: ?*DirectoryKeys) !void {
+    if (@TypeOf(archive) == *StreamArchive and !archive.authenticated) return error.InvalidBackupRequest;
     for (archive.images, 0..) |image, ordinal| {
-        const identity: @TypeOf(root.core.identity_namespace) = .{ .table_id = image.id, .shard_id = image.shard_id, .range_id = image.range_id };
-        var reader = Reader{ .bytes = image.entries };
-        if (ordinal == 0) {
-            try root.importEmbeddedImageIntoUnpublishedEmpty(alloc, &reader, identity);
-            try lite_restore.finalizeRestoredLiteDb(alloc, root);
-            continue;
+        if (@TypeOf(archive) == *StreamArchive) {
+            try populateImage(alloc, root, backend, path, ordinal, image, .activate, {}, directory_keys);
+        } else {
+            var reader: Reader = .{ .bytes = image.entries };
+            try populateImage(alloc, root, backend, path, ordinal, image, .stage_and_activate, &reader, directory_keys);
         }
-        const namespace = try std.fmt.allocPrint(alloc, "embedded/tables/{d}", .{image.id});
-        defer alloc.free(namespace);
-        const child_path = if (backend != null) try alloc.dupe(u8, path) else try std.fs.path.join(alloc, &.{ path, namespace });
-        defer alloc.free(child_path);
-        var opts = h.db_mod.OpenOptions{ .identity_namespace = identity, .prefer_existing_identity_namespace = false, .backend_runtime = root.backend_runtime };
-        var owner: [64]u8 = undefined;
-        if (directory_keys) |keys| opts.primary_backend.lsm.directory_key = keys.table(image.id, &owner);
-        if (backend) |selected| try selected.configureDbOpenOptionsForNamespace(&opts, namespace);
-        var db = try h.db_mod.DB.open(alloc, child_path, opts);
-        defer db.close();
-        try db.importEmbeddedImageIntoUnpublishedEmpty(alloc, &reader, identity);
-        try lite_restore.finalizeRestoredLiteDb(alloc, &db);
     }
     // Reconstruct only live catalog entries; dropped physical namespaces and
     // transaction receipts are deliberately outside the portable image.
@@ -286,14 +485,18 @@ pub fn populate(alloc: std.mem.Allocator, root: *h.db_mod.DB, backend: ?*h.lite_
     try root.sync(true);
 }
 
-pub fn importLite(handle: *h.Handle, archive: *const Archive) !void {
+pub fn importLite(handle: *h.Handle, archive: anytype) !void {
     const Populate = struct {
-        fn run(backup: *const Archive, alloc: std.mem.Allocator, prepared: *lite_restore.LiteDb) !void {
+        fn stage(backup: *StreamArchive, alloc: std.mem.Allocator, backend: *h.lite_backend.Handle, path: []const u8, opts: h.db_mod.OpenOptions) !void {
+            try stageStream(backup, alloc, backend, path, opts, null);
+        }
+
+        fn run(backup: @TypeOf(archive), alloc: std.mem.Allocator, prepared: *lite_restore.LiteDb) !void {
             try populate(alloc, &prepared.db, &prepared.backend, prepared.db.core.path, backup, null);
         }
     };
     const backend = if (handle.owned_lite_backend) |*selected| selected else return error.InvalidArgument;
-    try lite_restore.importPreparedIntoLiteDb(handle.alloc, &handle.db, backend, archive.rootIdentity(), archive, Populate.run);
+    try lite_restore.importStagedIntoLiteDb(handle.alloc, &handle.db, backend, archive.rootIdentity(), archive, if (@TypeOf(archive) == *StreamArchive) Populate.stage else null, Populate.run);
     handle.embedded_catalog_loaded = false;
 }
 
@@ -316,3 +519,79 @@ pub const MappedBackup = struct {
         self.file.close(io);
     }
 };
+
+test "streamed embedded archive verifies both footers and key ordering across released batches" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const codec = @import("../storage/encrypted_backup.zig");
+    const keys = @import("../storage/internal_keys.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "keyring", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const path = try tmp.dir.realPathFileAlloc(io, "keyring", a);
+    defer a.free(path);
+    var ring: @import("../common/secret_keyring.zig").Keyring = .{ .alloc = a, .io = io, .path = path };
+    const cases = enum { valid, bad_inner, bad_outer, trailing, unordered };
+    for ([_]cases{ .valid, .bad_inner, .bad_outer, .trailing, .unordered }) |case| {
+        var inner: std.Io.Writer.Allocating = .init(a);
+        defer inner.deinit();
+        const w = &inner.writer;
+        try w.writeAll(magic);
+        try w.writeInt(u32, 1, .little);
+        try w.writeInt(u64, 2, .little);
+        try w.writeInt(u32, 7, .little);
+        try w.writeAll("default");
+        for (0..3) |_| try w.writeInt(u64, 1, .little);
+        for (0..2) |index| {
+            try w.writeInt(u32, 2, .little);
+            try w.writeInt(u64, 300_000, .little);
+            try w.writeByte(keys.user_namespace);
+            try w.writeByte(if (index == 0 or case == .unordered) 'a' else 'b');
+            try w.splatByteAll('x', 300_000);
+        }
+        try w.writeInt(u32, 0, .little);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(inner.written(), &digest, .{});
+        if (case == .bad_inner) digest[0] ^= 1;
+        try w.writeAll(&digest);
+        var plain: std.Io.Reader = .fixed(inner.written());
+        var wire: std.Io.Writer.Allocating = .init(a);
+        defer wire.deinit();
+        try codec.seal(a, io, ring.provider(), "", &plain, &wire.writer);
+        if (case == .bad_outer) wire.written()[wire.written().len - 1] ^= 1;
+        const size = wire.written().len;
+        if (case == .trailing) try wire.writer.writeByte(0);
+        var raw: std.Io.Reader = .fixed(wire.written());
+        var buf: [1024]u8 = undefined;
+        var input = raw.limited(.limited(size), &buf);
+        var source = try codec.Opener.init(a, ring.provider(), &input.interface, inner.written().len);
+        defer source.deinit(a);
+        var archive = try StreamArchive.init(a, &source, &input, size);
+        defer archive.deinit();
+        var reader: StreamEntries = .{ .source = &archive, .alloc = a };
+        defer reader.deinit();
+        try std.testing.expect(!archive.authenticated);
+        const first = (try reader.next()).?;
+        try std.testing.expectEqual(@as(usize, 300_000), first.value.len);
+        reader.releaseBatch();
+        if (case == .unordered) {
+            try std.testing.expectError(error.InvalidBackupRequest, reader.next());
+            try std.testing.expect(!archive.authenticated);
+            continue;
+        }
+        const second = (try reader.next()).?;
+        try std.testing.expectEqual(@as(u8, 'b'), second.key[1]);
+        try std.testing.expect(std.mem.allEqual(u8, second.value, 'x'));
+        try std.testing.expect(try reader.next() == null);
+        switch (case) {
+            .valid => try archive.finish(),
+            .bad_inner => try std.testing.expectError(error.InvalidBackupRequest, archive.finish()),
+            .bad_outer => try std.testing.expectError(error.InvalidEncryptedBackup, archive.finish()),
+            .trailing => try std.testing.expectError(error.SourceFileChanged, archive.finish()),
+            .unordered => unreachable,
+        }
+        try std.testing.expectEqual(case == .valid, archive.authenticated);
+    }
+}

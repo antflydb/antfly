@@ -386,8 +386,9 @@ antfly_error_code antfly_db_backup_json(antfly_db *db, antfly_slice options_json
  * options_json may be empty or contain the same tables array as backup_json. */
 antfly_error_code antfly_db_backup_encrypted_file(antfly_db *db, const char *path,
     const char *keyring, antfly_slice options_json);
-/** Authenticate the archive, using private plaintext scratch in staging_dir,
- * then import into the empty mounted database under its existing file key. */
+/** Stream an archive into an unpublished generation of the empty mounted database.
+ * Publish after validation under the destination storage policy. staging_dir is
+ * optional and may be NULL. Older libraries require protected plaintext scratch. */
 antfly_error_code antfly_db_import_encrypted_file(antfly_db *db, const char *path,
     const char *keyring, const char *staging_dir);
 antfly_error_code antfly_db_import_backup(antfly_db *db, antfly_slice backup);

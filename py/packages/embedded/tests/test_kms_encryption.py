@@ -272,7 +272,7 @@ def test_kms_directory_primaries_bind_owners_and_recover_into_fresh_keys(require
     recovery = ring("restored", RECOVERY)
     source, destination, archive = (tmp_path / name for name in ("source", "destination", "backup.afe"))
     stage = tmp_path / "stage"
-    stage.mkdir(mode=0o700)
+    stage.write_bytes(b"no archive scratch")
     options = dict(storage=af.Storage.DIRECTORY, directory_owner="source-id", directory_keyring=writer)
     with af.open(source, **options) as db:
         db.create_table("patients", {})
@@ -293,7 +293,12 @@ def test_kms_directory_primaries_bind_owners_and_recover_into_fresh_keys(require
     with pytest.raises(af.errors.AntflyError):
         af.open(source, **options)
     opts = dict(storage=af.Storage.DIRECTORY, directory_owner="destination-id", directory_keyring=recovery)
+    damaged = tmp_path / "truncated.afe"
+    damaged.write_bytes(archive.read_bytes()[:-1])
     with af.open(destination, **opts) as restored:
+        with pytest.raises(af.errors.InvalidArgumentError):
+            restored.import_encrypted_file(damaged, keyring=archive_key, staging_dir=stage)
+        assert "patients" not in restored.list_tables()
         restored.import_encrypted_file(archive, keyring=archive_key, staging_dir=stage)
     reopened = len(calls)
     with af.open(destination, **opts) as restored, restored.open_table("patients") as table:
@@ -301,7 +306,7 @@ def test_kms_directory_primaries_bind_owners_and_recover_into_fresh_keys(require
             assert table.lookup(str(value))["ordinal"] == value
     assert calls[reopened:] == [("TrentService.Decrypt", RECOVERY)] * 2
     assert len(bindings[RECOVERY]) == 2
-    assert list(stage.iterdir()) == []
+    assert stage.read_bytes() == b"no archive scratch"
 
 
 def test_packaged_directory_rewrap_uses_three_kms_requests(require_native, tmp_path, kms):

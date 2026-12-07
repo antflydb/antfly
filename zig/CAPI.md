@@ -631,11 +631,16 @@ same read fences as a plain export. The destination must be a new `.afe` file.
 An optional `tables` array includes the default table and the named selections.
 
 Import the result with `antfly_db_import_encrypted_file` on an empty mounted
-database. Supply a scratch directory on a protected volume for the private
-plaintext image. The importer authenticates the full archive before applying
-its normal database import checks. It verifies the inner digest and indexes the
-table boundaries once, then copies records from the mapped image into an
-unpublished generation. The destination retains its own file key.
+database. The importer authenticates each AFE frame as it copies records into
+an unpublished destination generation under the destination's own storage
+policy. It validates the table catalog, record ordering, inner digest,
+authenticated end frame and physical EOF before activating restored schemas,
+rebuilding indexes or running enrichments. The complete generation is then
+published atomically. The streaming
+reader holds one 256 KiB frame and one write batch, plus the current record
+and catalog. Pass NULL or an empty staging path for streaming-only restore.
+Older native libraries use the supplied staging directory for
+plaintext scratch. Supply a protected directory when supporting those versions.
 The embedded database archive and the single-table Lite CLI archive use
 different payload formats. Use the embedded import for a database archive.
 The `antfly backup verify` command authenticates either envelope. An AWS
@@ -646,16 +651,14 @@ KMS keyring requires access to its KMS endpoint for verification.
 with af.open("source.aflite", file_keyring="writer.json") as source:
     source.backup_to_file("all-tables.afe", keyring="archive.json")
 with af.create("recovered.aflite", file_keyring="destination.json") as target:
-    target.import_encrypted_file(
-        "all-tables.afe", keyring="archive.json", staging_dir="/encrypted/scratch"
-    )
+    target.import_encrypted_file("all-tables.afe", keyring="archive.json")
 ```
 
 | Binding | Export | Import into an empty database |
 | --- | --- | --- |
-| Go | `db.BackupEncryptedFile(path, keyring, optionsJSON)` | `db.ImportEncryptedFile(path, keyring, stagingDir)` |
-| Rust | `db.backup_encrypted_file(path, keyring, options_json)` | `db.import_encrypted_file(path, keyring, staging_dir)` |
-| Node | `db.backupEncryptedFile(path, keyring, { tables })` | `db.importEncryptedFile(path, keyring, stagingDir)` |
+| Go | `db.BackupEncryptedFile(path, keyring, optionsJSON)` | `db.ImportEncryptedFile(path, keyring, "")` |
+| Rust | `db.backup_encrypted_file(path, keyring, options_json)` | `db.import_encrypted_file(path, keyring, "")` |
+| Node | `db.backupEncryptedFile(path, keyring, { tables })` | `db.importEncryptedFile(path, keyring)` |
 
 Embedded SQL catalog DDL uses the shared schema translator and native schema
 publication. `CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON table (...)`

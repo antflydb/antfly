@@ -2934,7 +2934,7 @@ func TestEncryptedLiteSQLConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer recovered.Close()
-	if err := recovered.ImportEncryptedFile(archive, ring, dir); err != nil {
+	if err := recovered.ImportEncryptedFile(archive, ring, ""); err != nil {
 		t.Fatal(err)
 	}
 	if row, err := recovered.LookupJSON("record"); err != nil || !strings.Contains(string(row), "encrypted archive") {

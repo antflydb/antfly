@@ -216,8 +216,12 @@ The manifest preserves range boundaries, shard IDs and artifact digests. A
 single-range portable export keeps its existing AFB payload and companion.
 Use `antfly restore --input` to restore the file bundle to a server table.
 
-Readers authenticate into private scratch before handing the AFB and companion
-to the existing validator. `backup rewrap` verifies and copies the original
+Server and single-table Lite CLI readers authenticate into private scratch before
+handing the AFB and companion to their validator. The embedded SDK importer
+streams a multi-table AFE into an unpublished destination generation. Index and
+enrichment work starts after the full archive authenticates.
+
+`backup rewrap` verifies and copies the original
 frames and wraps their archive key under the new recovery key. `backup rekey`
 generates a new archive ID and data key, authenticates each source frame, and
 streams the recovered bytes into the new ciphertext. Both operations publish

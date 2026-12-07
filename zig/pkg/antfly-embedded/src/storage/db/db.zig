@@ -50257,7 +50257,16 @@ pub const DB = struct {
     /// Its owner must discard the unpublished generation on any failure. Unlike
     /// a table transfer, the database archive retains every constraint owner
     /// and the original namespace IDs, so claims and references remain valid.
-    pub fn importEmbeddedImageIntoUnpublishedEmpty(
+    pub fn importEmbeddedImageIntoUnpublishedEmpty(self: *DB, alloc: Allocator, reader: anytype, target_identity: doc_identity.Namespace) !void {
+        if (self.open_mode != .writer) return error.UnsupportedOperation;
+        lockApply(self);
+        defer self.core.unlockApply();
+        try self.stageEmbeddedImageLocked(alloc, reader, target_identity);
+        try self.refreshPortableImportedGenerationLocked(target_identity);
+    }
+
+    /// Store and validate primary records while schema and index activation is deferred.
+    pub fn stageEmbeddedImageIntoUnpublishedEmpty(
         self: *DB,
         alloc: Allocator,
         reader: anytype,
@@ -50266,9 +50275,12 @@ pub const DB = struct {
         if (self.open_mode != .writer) return error.UnsupportedOperation;
         lockApply(self);
         defer self.core.unlockApply();
+        try self.stageEmbeddedImageLocked(alloc, reader, target_identity);
+    }
+
+    fn stageEmbeddedImageLocked(self: *DB, alloc: Allocator, reader: anytype, target_identity: doc_identity.Namespace) !void {
         if (!(try self.portableImportTargetEmptyLocked(alloc))) return error.LiteImportTargetNotEmpty;
-        // Keep archive-sized data file-backed; only one bounded transaction's
-        // borrowed key/value spans live in the import heap at a time.
+        // Input buffers may be released as soon as the batch is committed.
         var entries: std.ArrayList(docstore_mod.KVPair) = .empty;
         defer entries.deinit(alloc);
         var bytes: usize = 0;
@@ -50278,16 +50290,34 @@ pub const DB = struct {
             if (bytes >= 1024 * 1024 or entries.items.len >= 1024) {
                 try self.core.store.putBatch(entries.items, &.{});
                 entries.clearRetainingCapacity();
+                if (@hasDecl(@TypeOf(reader.*), "releaseBatch")) reader.releaseBatch();
                 bytes = 0;
             }
         }
-        if (entries.items.len != 0) try self.core.store.putBatch(entries.items, &.{});
+        if (entries.items.len != 0) {
+            try self.core.store.putBatch(entries.items, &.{});
+            if (@hasDecl(@TypeOf(reader.*), "releaseBatch")) reader.releaseBatch();
+        }
         try portable_backup.validateCompleteEmbeddedDatabaseImageAlloc(alloc, self.core.store);
+        // A streamed restore closes this dormant owner and reopens it only
+        // after the archive authenticates. Apply the existing policy-admission
+        // rule before a subsequent cold open can inspect this catalog.
+        if (try table_catalog_mod.load(alloc, self.core.store)) |catalog| {
+            if (catalog.row_policy_phase != .disabled) return error.RowPolicyAuthenticationRequired;
+        }
         // An untouched default table has no persisted identity rows. Its
         // identity is still part of the database manifest and must be admitted
         // before the restored runtime can create its first document.
         const namespace = try doc_identity.loadOrInitNamespace(self.core.store, target_identity, true);
         if (!namespace.eql(target_identity)) return error.IdentityNamespaceMismatch;
+    }
+
+    /// Only install the restored schema and indexes after the complete archive
+    /// has been authenticated, including every sibling table and the footer.
+    pub fn activateStagedEmbeddedImage(self: *DB, target_identity: doc_identity.Namespace) !void {
+        if (self.open_mode != .writer) return error.UnsupportedOperation;
+        lockApply(self);
+        defer self.core.unlockApply();
         try self.refreshPortableImportedGenerationLocked(target_identity);
     }
 

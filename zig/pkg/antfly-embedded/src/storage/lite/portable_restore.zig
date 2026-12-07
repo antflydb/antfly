@@ -132,6 +132,18 @@ pub fn importPreparedIntoLiteDb(
     context: anytype,
     comptime populate: anytype,
 ) !void {
+    return importStagedIntoLiteDb(allocator, db, lite_backend, root_identity, context, null, populate);
+}
+
+pub fn importStagedIntoLiteDb(
+    allocator: Allocator,
+    db: *db_mod.DB,
+    lite_backend: *@import("backend.zig").Handle,
+    root_identity: db_mod.DocIdentityNamespace,
+    context: anytype,
+    comptime stage: anytype,
+    comptime populate: anytype,
+) !void {
     if (!(try db.isPortableImportTargetEmpty(allocator))) return error.LiteImportTargetNotEmpty;
     if (lite_backend.engine != .native_single_file) return error.UnsupportedOperation;
 
@@ -184,6 +196,8 @@ pub fn importPreparedIntoLiteDb(
     errdefer if (staged_backend_owned) staged_backend.deinit();
     var staged_opts = db_mod.OpenOptions{ .identity_namespace = root_identity, .prefer_existing_identity_namespace = false };
     try staged_backend.configureDbOpenOptions(&staged_opts);
+    if (comptime @TypeOf(stage) != @TypeOf(null))
+        try stage(context, allocator, &staged_backend, tmp_path, staged_opts);
     var prepared = LiteDb{ .db = try db_mod.DB.open(allocator, tmp_path, staged_opts), .backend = staged_backend, .open_mode = .writer };
     staged_backend_owned = false;
     var prepared_live = true;

@@ -632,7 +632,7 @@ func (db *DB) BackupEncryptedFile(path, keyring string, optionsJSON []byte) erro
 }
 
 // ImportEncryptedFile recovers a .afe database archive into this empty handle.
-// stagingDir holds private plaintext scratch during authentication and import.
+// The native reader streams into a private destination generation. Pass an empty string for streaming-only restore. Older libraries require protected plaintext scratch.
 func (db *DB) ImportEncryptedFile(path, keyring, stagingDir string) error {
 	if strings.IndexByte(path, 0) >= 0 || strings.IndexByte(keyring, 0) >= 0 || strings.IndexByte(stagingDir, 0) >= 0 {
 		return InvalidArgument

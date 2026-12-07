@@ -286,7 +286,7 @@ fn encrypted_lite_requires_credentials_for_each_connection() {
         db.backup_encrypted_file(&archive, &ring, []).unwrap();
         let recovered = Database::create(dir.join("restored.aflite"), &keyed).unwrap();
         recovered
-            .import_encrypted_file(&archive, &ring, &dir)
+            .import_encrypted_file(&archive, &ring, "")
             .unwrap();
         assert!(
             String::from_utf8(recovered.lookup_json("record").unwrap())

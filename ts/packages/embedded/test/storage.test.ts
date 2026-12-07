@@ -163,7 +163,7 @@ describeWithLibrary("encrypted Lite storage", () => {
         await db.backupEncryptedFile(archive, fileKeyring);
         const recovered = await createWithOptions(join(dir, "restored.aflite"), { fileKeyring });
         try {
-          await recovered.importEncryptedFile(archive, fileKeyring, dir);
+          await recovered.importEncryptedFile(archive, fileKeyring);
           expect(await recovered.lookup("doc")).toEqual({ title: "encrypted" });
         } finally {
           await recovered.close();

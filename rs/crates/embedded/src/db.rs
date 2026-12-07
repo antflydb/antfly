@@ -433,7 +433,7 @@ impl Database {
         })
     }
 
-    /// Import into an empty database, using private plaintext scratch in staging_dir.
+    /// Stream into an unpublished generation of the empty database. Pass an empty string for streaming-only restore. Older libraries require protected plaintext scratch.
     pub fn import_encrypted_file(
         &self,
         path: impl AsRef<Path>,

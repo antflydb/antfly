@@ -10,7 +10,7 @@ The choice depends on who may read the data. Volume encryption protects an offli
 | --- | --- | --- |
 | Host volumes | On macOS, the standalone build at `ea7583fb95` restored a document on a replacement encrypted APFS volume after removal of the source volume, repository and writer key. All four combinations of portable or native backup and wrapping-key or data-key rotation passed. Missing and wrong keys, damaged ciphertext and truncation leave the destination table unpublished. A six-process Raft deployment also restored all three portable shards to a fresh cluster after failover, rewrap and source-volume destruction. Each replacement data endpoint served the write committed while the original leader’s disk was offline. [Recovery test](e2e/antfly/test_encrypted_volume_recovery.py) | Qualify other volume providers and restore retained cloud backups with production recovery roles. |
 | S3 storage | Named connections can request SSE-KMS for single and multipart writes. The request tests check the signed headers and the serverless pool test exercises distinct keys for different storage lanes. A read-only operator check verifies attached EBS volume keys, the retained snapshot that supplied a replacement volume, bucket and object encryption, and a pinned S3 read under recovery credentials. [Configuration and verification](../docs/reference/s3-storage.md) | Run against the deployment's original and replacement nodes, buckets, replicas and IAM identities. |
-| Copied backups | Server and Lite file exports support the authenticated `.afe` format. `backup rewrap` changes the wrapping key and preserves frames. `backup rekey` rewrites frames under a fresh data key from the retained archive. The format tests unwrap the keys to verify both operations. Offline verification authenticates the whole archive and reports its wrapping key ID and ciphertext digest without staging plaintext. Restore uses private plaintext scratch on the selected staging volume. [Backup format](BACKUPS.md#encrypted-afb-exports) | Repeat throughput, restore-time and memory measurements across database sizes and engines. |
+| Copied backups | Server and Lite file exports support the authenticated `.afe` format. `backup rewrap` changes the wrapping key and preserves frames. `backup rekey` rewrites frames under a fresh data key from the retained archive. The format tests unwrap the keys to verify both operations. Offline verification authenticates the whole archive and reports its wrapping key ID and ciphertext digest without staging plaintext. The embedded SDK imports directly into an unpublished destination generation. Server and single-table Lite CLI restore use private plaintext scratch on the selected staging volume. [Backup format](BACKUPS.md#encrypted-afb-exports) | Repeat throughput, restore-time and memory measurements across database sizes and engines. |
 | Writable Lite | The native Zig connection and the Lite CLI accept a wrapping provider at create and open. It wraps a fresh file key and authenticates pages at their physical locations. Synchronous commits encrypt redo groups in the writer's assembly buffer. Recovery authenticates the durable journal boundary and its records before serving or appending. Compaction encrypts the new generation during the copy. Inspection authenticates checkpoint candidates and can select a valid predecessor. Each page reserves 40 bytes for a nonce and tag. The writer batches entropy and I/O in runs of up to 64 KiB. [Native storage](pkg/antfly-embedded/src/storage/lite/native.zig) · [Page codec](pkg/antfly-embedded/src/storage/lite/file_cipher.zig) | Extend the indexed-writer trials to longer runs on production filesystems, and qualify mixed-version writers. |
 | Embedded clients | C, Go, Rust, Python and Node clients can create and reopen an encrypted Lite file with a keyring. Each new handle authenticates the file, including a handle that shares a process with a mounted writer. A Python integration test hands writes between two live processes and reads document and SQL records from a physical snapshot in a fresh process. Clients can stream full or table-scoped database archives to an independent keyring and import them into an empty database. The Python recovery test checks named documents and SQL rows after removing the source file and writer key. [Client API](CAPI.md#encrypted-lite-connections) · [Recovery test](../py/packages/embedded/tests/test_file_encryption.py) | Qualify released language packages on each supported platform. |
 | Lite snapshots, restores and indexes | Snapshot readers, integrity checks and index artifact readers authenticate their file with the mounted key. A portable import into a mounted encrypted database creates its temporary database under the destination key before writing restored data. Index builders encrypt spill files in 64 KiB blocks under a disposable key. Readers access encrypted index pages by range. A cold snapshot or restored database requires recovery credentials. [Restore](pkg/antfly-embedded/src/storage/lite/portable_restore.zig) · [Index storage](pkg/antfly-embedded/src/storage/lite/index_storage.zig) | Measure large index builds and queries, including memory for text build and merge paths that ordinarily use filesystem scratch. Qualify temporary storage across other engines and backup entry points. |
@@ -44,14 +44,28 @@ the archive cipher. [Embedded database backup API](CAPI.md)
 | 512 | AFB | 33,735,474 | 3.48 s | 342.6 MiB |
 | 512 | AFE | 33,739,202 | 1.72 s | 108.0 MiB |
 
-The embedded importer validates the inner archive digest and record framing
-once before publishing a replacement. On the 512-row fixture, three macOS
-debug trials per version alternated order. Creating, importing and closing
-the encrypted destination took a median 12.74 s before this change
-(range 12.45–13.13 s) and 12.29 s after it (12.29–13.65 s). Peak process
-RSS, including a read-only reopen and integrity check, reached 493.2 MiB
-and 469.2 MiB respectively. The timing ranges overlap. A separate restore
-reopened read-only and matched all 512 values against the seeded input.
+Embedded clients can restore an encrypted multi-table archive without a scratch
+directory. The importer writes authenticated records into the unpublished
+destination and verifies both the AFB digest and AFE terminator before activating
+schemas or rebuilding indexes. An older native library rejects a request with
+no staging path. The macOS ARM64 Python tests covered a damaged final frame,
+truncation, trailing data, unavailable or incorrect keys, named documents,
+SQL records, and index and enrichment recovery in Lite and directory storage.
+Go, Rust and Node each restored an encrypted archive through the public SDK.
+[Embedded database restore](CAPI.md#encrypted-lite-connections) ·
+[Restore benchmark](../scripts/bench/embedded_archive_restore.py)
+
+
+Three macOS ARM64 Debug trials per importer restored each fixture under an
+independent key. The benchmark times destination creation, restore and close,
+then checks every value after a read-only reopen. Peak RSS includes the Python
+process through close. Other builds ran concurrently. The streaming importer
+eliminated plaintext archive scratch and took longer on both fixtures.
+
+| Rows | Archive size | Median with plaintext scratch | Median streaming | Highest RSS with scratch | Highest streaming RSS |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 8.0 MiB | 6.19 s | 8.56 s | 255.3 MiB | 251.6 MiB |
+| 512 | 32.2 MiB | 22.83 s | 32.37 s | 538.7 MiB | 364.4 MiB |
 
 ### Native Lite writer recovery
 
@@ -289,7 +303,7 @@ antfly lite --file-keyring db-keys.json rekey patients.aflite --out rekeyed.afli
 
 Both commands publish a new file containing a consistent snapshot. Rewrap keeps the file ID and data key. It can copy existing encrypted pages directly and verifies the redo prefix before copying it. If the snapshot requires reconstruction from redo, it materializes the pinned state under the same key. Rekey copies live documents, catalog records and indexes into a compact generation encrypted from its first data write with a fresh key and file ID. Budget disk space for the source and the new output. Verify the output with `antfly lite --file-keyring next-keys.json check FILE` before switching consumers. Other physical copies still require their own rotation, and writes committed after the captured snapshot belong to the source.
 
-A portable `.afb` export contains plaintext. Restoring an `.afe` uses private plaintext scratch in the selected staging directory (the working directory by default). Promoting an encrypted Lite database stages an ordinary portable backup for the server. Put both the promotion scratch (`--staging-dir`, defaulting to the encrypted source file's directory when a file keyring is supplied) and the shared backup destination on encrypted storage. [Backup formats and keys](BACKUPS.md#encrypted-afb-exports)
+A portable `.afb` export contains plaintext. Server and single-table Lite CLI restores of an `.afe` use private plaintext scratch in the selected staging directory (the working directory by default). Promoting an encrypted Lite database stages an ordinary portable backup for the server. Put both the promotion scratch (`--staging-dir`, defaulting to the encrypted source file's directory when a file keyring is supplied) and the shared backup destination on encrypted storage. [Backup formats and keys](BACKUPS.md#encrypted-afb-exports)
 
 ## Proposed native protection
 

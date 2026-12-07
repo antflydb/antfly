@@ -4506,23 +4506,32 @@ pub fn antfly_db_import_encrypted_file(handle_ptr: ?*anyopaque, path: ?[*:0]cons
     capi.clearLastError();
     const input = cStringSpan(path) orelse return capi.mapError(error.InvalidArgument);
     const key_path = cStringSpan(keyring) orelse return capi.mapError(error.InvalidArgument);
-    const scratch = cStringSpan(staging_dir) orelse return capi.mapError(error.InvalidArgument);
-    if (handle_ptr == null or !std.mem.endsWith(u8, input, ".afe") or key_path.len == 0 or scratch.len == 0) return capi.mapError(error.InvalidArgument);
+    if (handle_ptr == null or !std.mem.endsWith(u8, input, ".afe") or key_path.len == 0) return capi.mapError(error.InvalidArgument);
     const guard = enterHandle(handle_ptr, .catalog) orelse return capi.mapError(error.InvalidArgument);
     defer guard.leave();
     if (guard.entry_error) |code| return capi.ensureError(code, @src().fn_name);
     @import("tables.zig").requireDatabase(guard.handle) catch |err| return capi.mapError(err);
     if (!liteOpenModeCanWrite(guard.handle.open_mode)) return capi.mapError(error.ReadOnly);
-    const a = std.heap.c_allocator;
+    const a = guard.handle.alloc;
     var thread_io = std.Io.Threaded.init(a, .{});
     defer thread_io.deinit();
     const io = thread_io.io();
-    const files = @import("../common/backup_files.zig");
-    const prepared = files.prepare(a, io, input, key_path, scratch, files.default_input_limit, @import("../storage/lite/portable_restore.zig").max_afb_file_bytes) catch |err| return encryptedArchiveError(err, @src().fn_name);
-    defer prepared.deinit(a, io);
-    var image = @import("database_backup.zig").MappedBackup.open(io, prepared.path) catch |err| return capi.mapErrorContext(err, @src().fn_name);
-    defer image.deinit(io);
-    return importDatabaseImage(guard.handle, .fromSlice(image.bytes));
+    const file = std.Io.Dir.cwd().openFile(io, input, .{ .lock = .shared }) catch |err| return encryptedArchiveError(err, @src().fn_name);
+    defer file.close(io);
+    const stat = file.stat(io) catch |err| return encryptedArchiveError(err, @src().fn_name);
+    if (stat.kind != .file) return encryptedArchiveError(error.InvalidBackupRequest, @src().fn_name);
+    if (stat.size > @import("../common/backup_files.zig").default_input_limit) return encryptedArchiveError(error.BackupInputLimitExceeded, @src().fn_name);
+    var raw_buf: [8192]u8 = undefined;
+    var file_reader = file.reader(io, &raw_buf);
+    var limit_buf: [8192]u8 = undefined;
+    var limited = file_reader.interface.limited(.limited64(stat.size), &limit_buf);
+    var ring: @import("../common/secret_keyring.zig").Keyring = .{ .alloc = a, .io = io, .path = key_path };
+    const max_bytes = @import("../storage/lite/portable_restore.zig").max_afb_file_bytes;
+    var source = @import("../storage/encrypted_backup.zig").Opener.init(a, ring.provider(), &limited.interface, max_bytes) catch |err| return encryptedArchiveError(err, @src().fn_name);
+    defer source.deinit(a);
+    var archive = @import("database_backup.zig").StreamArchive.init(a, &source, &limited, @min(stat.size, max_bytes)) catch |err| return encryptedArchiveError(err, @src().fn_name);
+    defer archive.deinit();
+    return importDatabaseImage(guard.handle, &archive);
 }
 
 pub fn antfly_db_import_backup(handle_ptr: ?*anyopaque, backup: capi.Slice) callconv(.c) capi.ErrorCode {
@@ -4538,11 +4547,12 @@ pub fn antfly_db_import_backup(handle_ptr: ?*anyopaque, backup: capi.Slice) call
     return importDatabaseImage(guard.handle, backup);
 }
 
-fn importDatabaseImage(handle: *Handle, backup: capi.Slice) capi.ErrorCode {
+fn importDatabaseImage(handle: *Handle, source: anytype) capi.ErrorCode {
+    const in_memory = @TypeOf(source) == capi.Slice;
     @import("tables.zig").requireDatabase(handle) catch |err| return capi.mapError(err);
     if (!liteOpenModeCanWrite(handle.open_mode)) return capi.mapError(error.ReadOnly);
     @import("tables.zig").load(handle) catch |err| return capi.mapError(err);
-    if (backup.len == 0 or backup.ptr == null) return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": backup bytes must be nonempty and have a non-null pointer");
+    if (in_memory and (source.len == 0 or source.ptr == null)) return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": backup bytes must be nonempty and have a non-null pointer");
     if (handle.embedded_tables.count() != 0) return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": backup import requires a database without named tables");
     if (handle.sql_cursors.count() != 0 or handle.sql_sessions.count() != 0) return capi.recordError(.busy, @src().fn_name ++ ": close SQL cursors and sessions before importing a backup");
     for (handle.table_handles.items) |id| {
@@ -4551,12 +4561,13 @@ fn importDatabaseImage(handle: *Handle, backup: capi.Slice) capi.ErrorCode {
         HandleRegistry.leave(slot);
         return capi.recordError(.busy, @src().fn_name ++ ": close table handles before importing a backup");
     }
-    var archive = @import("database_backup.zig").parse(handle.alloc, backup.bytes()) catch |err| return capi.mapError(err);
-    defer archive.deinit();
+    var parsed = if (in_memory) @import("database_backup.zig").parse(handle.alloc, source.bytes()) catch |err| return capi.mapError(err) else {};
+    defer if (in_memory) parsed.deinit();
+    const archive = if (in_memory) &parsed else source;
     @import("sql_ddl.zig").invalidate(handle);
     handle.sql_commit_recovery_needed = true;
     if (handle.owned_lite_backend != null) {
-        @import("database_backup.zig").importLite(handle, &archive) catch |err| return capi.mapError(err);
+        @import("database_backup.zig").importLite(handle, archive) catch |err| return if (in_memory) capi.mapError(err) else encryptedArchiveError(err, @src().fn_name);
     } else {
         if (!(handle.db.isPortableImportTargetEmpty(handle.alloc) catch |err| return capi.mapError(err))) return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": backup import requires an empty destination database");
         const path = handle.embedded_path orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": operation requires a file-backed Lite database");
@@ -4567,7 +4578,7 @@ fn importDatabaseImage(handle: *Handle, backup: capi.Slice) capi.ErrorCode {
         // whichever generation the durable publication selected.
         handle.db.close();
         handle.db_live = false;
-        const restored = restoreDatabaseArchiveToDirectory(handle.alloc, io_impl.io(), path, &archive, true, handle.directory_keys);
+        const restored = restoreDatabaseArchiveToDirectory(handle.alloc, io_impl.io(), path, archive, true, handle.directory_keys);
         var opts = handle.embedded_open_options;
         opts.backend_runtime = null;
         opts.identity_namespace = .{ .table_id = 1, .shard_id = 1, .range_id = 1 };
@@ -4578,7 +4589,7 @@ fn importDatabaseImage(handle: *Handle, backup: capi.Slice) capi.ErrorCode {
         };
         handle.db_live = true;
         handle.embedded_catalog_loaded = false;
-        restored catch |err| return capi.mapError(err);
+        restored catch |err| return if (in_memory) capi.mapError(err) else encryptedArchiveError(err, @src().fn_name);
     }
     return .ok;
 }
@@ -4904,6 +4915,8 @@ fn restoreDatabaseArchiveToDirectory(
     {
         var options = db_mod.OpenOptions{ .staged_generation = &staged, .identity_namespace = archive.rootIdentity() };
         if (directory_keys) |keys| options.primary_backend.lsm.directory_key = keys.root();
+        if (@TypeOf(archive) == *@import("database_backup.zig").StreamArchive)
+            try @import("database_backup.zig").stageStream(archive, alloc, null, staged.path(), options, directory_keys);
         var db = try db_mod.DB.open(alloc, staged.path(), options);
         defer db.close();
         try @import("database_backup.zig").populate(alloc, &db, null, staged.path(), archive, directory_keys);

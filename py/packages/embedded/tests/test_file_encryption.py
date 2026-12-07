@@ -182,8 +182,9 @@ def test_encrypted_multitable_archive_recovers_under_independent_keys(require_na
     archive = tmp_path / "complete.afe"
     scoped = tmp_path / "patients.afe"
     scratch = tmp_path / "stage"
-    scratch.mkdir(mode=0o700)
-    marker = secrets.token_hex(48 * 1024)
+    # A regular file makes a temporary plaintext archive beneath it impossible.
+    scratch.write_bytes(b"unchanged")
+    marker = secrets.token_hex(160 * 1024)
     with af.create(source, file_keyring=writer) as db:
         db.create_table("patients", {})
         db.create_table("billing", {})
@@ -203,17 +204,26 @@ def test_encrypted_multitable_archive_recovers_under_independent_keys(require_na
     source.unlink()
     damaged = tmp_path / "incomplete.afe"
     damaged.write_bytes(original[:-1])
+    appended = tmp_path / "trailing.afe"
+    appended.write_bytes(original + b"extra")
+    modified = tmp_path / "terminal.afe"
+    modified.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
     assert marker[:64].encode() not in original
     assert b"clinical-note" not in original
     for backup, has_billing in ((archive, True), (scoped, False)):
         dest = tmp_path / f"{backup.stem}.aflite"
         with af.create(dest, file_keyring=recovery) as target:
-            for artifact, keys in ((damaged, archive_key), (backup, recovery)):
+            for artifact, keys in (
+                (damaged, archive_key),
+                (modified, archive_key),
+                (appended, archive_key),
+                (backup, recovery),
+            ):
                 with pytest.raises(af.errors.InvalidArgumentError):
                     target.import_encrypted_file(artifact, keyring=keys, staging_dir=scratch)
-                assert list(scratch.iterdir()) == []
-            target.import_encrypted_file(backup, keyring=archive_key, staging_dir=scratch)
-            assert list(scratch.iterdir()) == []
+                assert scratch.read_bytes() == b"unchanged"
+            target.import_encrypted_file(backup, keyring=archive_key)
+            assert scratch.read_bytes() == b"unchanged"
         with af.open_readonly(dest, file_keyring=recovery) as reader:
             assert reader.sql("SELECT note FROM vitals")["rows"] == [["clinical-note"]]
             with reader.open_table("patients") as patients:

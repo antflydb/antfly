@@ -485,11 +485,16 @@ class Database:
             self._release()
 
     def import_encrypted_file(
-        self, path: str | os.PathLike[str], *, keyring: str | os.PathLike[str], staging_dir: str | os.PathLike[str]
+        self,
+        path: str | os.PathLike[str],
+        *,
+        keyring: str | os.PathLike[str],
+        staging_dir: str | os.PathLike[str] | None = None,
     ) -> None:
         """Authenticate a .afe archive and import it into this empty database.
 
-        staging_dir holds private plaintext scratch and should be on a protected volume.
+        The native reader streams into an unpublished generation of this database.
+        Older native libraries use staging_dir for plaintext scratch.
         """
         if not str(path).endswith(".afe"):
             raise errors.InvalidArgumentError()
@@ -503,7 +508,7 @@ class Database:
                     ctypes.c_void_p(handle),
                     _archive_path(path),
                     _archive_path(keyring),
-                    _archive_path(staging_dir),
+                    _archive_path(staging_dir) if staging_dir is not None else None,
                 )
             )
         finally:

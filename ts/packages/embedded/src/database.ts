@@ -449,8 +449,8 @@ export class Database implements AsyncDisposable {
     await this.#invokeCode(fn, path, keyring, jsonSlice(options));
   }
 
-  /** Import a .afe archive using private plaintext scratch in stagingDir. */
-  async importEncryptedFile(path: string, keyring: string, stagingDir: string): Promise<void> {
+  /** Stream a .afe archive into an unpublished generation. Older libraries use stagingDir for plaintext scratch. */
+  async importEncryptedFile(path: string, keyring: string, stagingDir = ""): Promise<void> {
     const fn = this.#native.dbImportEncryptedFile;
     if (!fn) throw new UnsupportedError("Loaded libantfly lacks encrypted database archives");
     if ([path, keyring, stagingDir].some((value) => value.includes("\0")))
