@@ -74,7 +74,7 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
         pub fn bind(self: *Self, slot: SlotId, value: Value) !Value {
             const image = try self.get(slot);
             if (image.initial) |bound| return bound;
-            try self.append(image, .{ .slot = slot, .kind = .bind, .step = 0, .proposal = .{ .value = value } });
+            _ = try self.append(image, .{ .slot = slot, .kind = .bind, .step = 0, .proposal = .{ .value = value } }, null);
             return value;
         }
 
@@ -82,7 +82,23 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
             if (!std.meta.eql(slot, req.slot)) return error.WrongSlot;
             const image = try self.get(slot);
             if (!std.meta.eql(before, image.recorder)) return error.StaleRecorder;
-            try self.append(image, .{ .slot = slot, .kind = .record, .step = req.step, .proposal = req.proposal });
+            _ = try self.append(image, .{ .slot = slot, .kind = .record, .step = req.step, .proposal = req.proposal }, null);
+        }
+
+        pub fn bindAfterPayload(self: *Self, slot: SlotId, value: Value, frame: []const u8) !u64 {
+            const image = try self.get(slot);
+            if (image.initial != null) return self.appendFrame(frame);
+            return self.append(image, .{ .slot = slot, .kind = .bind, .step = 0, .proposal = .{ .value = value } }, frame);
+        }
+
+        pub fn recordAfterPayload(self: *Self, req: Q.Request, frame: []const u8) !struct { lsn: u64, reply: Q.Reply } {
+            const image = try self.get(req.slot);
+            const next = try image.recorder.after(req);
+            const lsn = if (std.meta.eql(next, image.recorder))
+                try self.appendFrame(frame)
+            else
+                try self.append(image, .{ .slot = req.slot, .kind = .record, .step = req.step, .proposal = req.proposal }, frame);
+            return .{ .lsn = lsn, .reply = next.replyFor(req) };
         }
 
         fn apply(image: Image, event: Event) !Image {
@@ -98,7 +114,7 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
             return next;
         }
 
-        fn append(self: *Self, image: Image, event: Event) !void {
+        fn append(self: *Self, image: Image, event: Event, payload_frame: ?[]const u8) !u64 {
             const next = try apply(image, event);
             if (!self.images.contains(event.slot)) try self.images.ensureUnusedCapacity(self.a, 1);
             var frame: Frame = undefined;
@@ -114,8 +130,29 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
             std.mem.writeInt(u32, frame[48..52], event.proposal.priority, .little);
             frame[52] = event.proposal.author;
             std.mem.writeInt(Value, frame[53..], event.proposal.value, .little);
-            _ = try self.appendFrame(&frame);
+            const lsn = if (payload_frame) |payload|
+                try self.appendPair(payload, &frame)
+            else
+                try self.appendFrame(&frame);
             self.images.putAssumeCapacity(event.slot, next);
+            return lsn;
+        }
+
+        // Keep the two logical frames on consecutive LSNs so replay can
+        // still read the payload before the transition that references it.
+        fn appendPair(self: *Self, first: []const u8, second: []const u8) !u64 {
+            if (self.poisoned) return error.RecoveryRequired;
+            const expected = try std.math.add(u64, self.last_lsn, 1);
+            const last = try std.math.add(u64, expected, 1);
+            if (!@hasDecl(Wal, "appendSyncedPair")) {
+                _ = try self.appendFrame(first);
+                _ = try self.appendFrame(second);
+                return expected;
+            }
+            errdefer self.poisoned = true;
+            if (try self.wal.appendSyncedPair(first, second) != expected) return error.WrongLogSequence;
+            self.last_lsn = last;
+            return expected;
         }
 
         // The ordered log interleaves content, decisions, and these recorder

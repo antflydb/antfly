@@ -23,6 +23,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
     const Core = qp.Slot(u256, voters);
     const Store = qp.WalStore(u256, voters, Wal);
     const Payload = struct { lsn: u64, request: u128, successor_epoch: u64, raft_cut: ?u64 = null };
+    const PreparedPayload = struct { frame: []u8, payload: Payload };
     const content_header = 4 + 32 + 16;
 
     return struct {
@@ -289,28 +290,39 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
 
         fn nativePayload(self: *const Self, value: u256, index: u64) !Payload {
             const payload = self.payloads.get(value) orelse return error.MissingPayload;
-            if (payload.successor_epoch != 0 and payload.successor_epoch - 1 != self.config.epoch) return error.WrongSuccessor;
-            if (payload.raft_cut) |cut| if (index != cut) return error.WrongSlot;
+            try self.checkPayloadSlot(payload, index);
             return payload;
         }
 
-        /// Both local submissions and fetched payloads enter here. A recorder
-        /// may only vote after custody of the referenced bytes is durable.
+        fn checkPayloadSlot(self: *const Self, payload: Payload, index: u64) !void {
+            if (payload.successor_epoch != 0 and payload.successor_epoch - 1 != self.config.epoch) return error.WrongSuccessor;
+            if (payload.raft_cut) |cut| if (index != cut) return error.WrongSlot;
+        }
+
+        /// Retain fetched content independently of a proposal or vote.
         pub fn retain(self: *Self, expected: u256, request: u128, data: []const u8) !void {
             try self.checkReady();
+            var prepared = (try self.preparePayload(expected, request, data)) orelse return;
+            defer self.store.a.free(prepared.frame);
+            prepared.payload.lsn = try self.store.appendFrame(prepared.frame);
+            self.payloads.putAssumeCapacity(expected, prepared.payload);
+        }
+
+        fn preparePayload(self: *Self, expected: u256, request: u128, data: []const u8) !?PreparedPayload {
             const control = try isControl(expected, request, data);
             const terminal = try self.terminalPayload(control, data);
-            if (self.payloads.contains(expected)) return;
+            if (self.payloads.contains(expected)) return null;
             const a = self.store.a;
             try self.payloads.ensureUnusedCapacity(a, 1);
             const frame = try a.alloc(u8, try std.math.add(usize, content_header, data.len));
-            defer a.free(frame);
             @memcpy(frame[0..4], if (control) "QPT1" else "QPB1");
             std.mem.writeInt(u256, frame[4..36], expected, .big);
             std.mem.writeInt(u128, frame[36..52], request, .little);
             @memcpy(frame[content_header..], data);
-            const lsn = try self.store.appendFrame(frame);
-            self.payloads.putAssumeCapacity(expected, .{ .lsn = lsn, .request = request, .successor_epoch = terminal.epoch, .raft_cut = terminal.raft_cut });
+            return .{
+                .frame = frame,
+                .payload = .{ .lsn = 0, .request = request, .successor_epoch = terminal.epoch, .raft_cut = terminal.raft_cut },
+            };
         }
 
         pub fn fetch(self: *Self, a: std.mem.Allocator, value: u256) !Content {
@@ -351,6 +363,27 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             return Proposal.init(id, self.local, value, &self.store);
         }
 
+        /// Durably retain the bytes and bind a preferred proposal before it
+        /// can be sent to any recorder.
+        pub fn proposeWithPayload(self: *Self, index: u64, value: u256, request: u128, data: []const u8) !Proposal {
+            try self.checkReady();
+            const id = try self.slot(index);
+            try self.checkFrontier(index);
+            if (try self.preparePayload(value, request, data)) |pending| {
+                var prepared = pending;
+                defer self.store.a.free(prepared.frame);
+                try self.checkPayloadSlot(prepared.payload, index);
+                prepared.payload.lsn = if (self.local == Core.preferred_voter)
+                    try self.store.bindAfterPayload(id, value, prepared.frame)
+                else
+                    try self.store.appendFrame(prepared.frame);
+                self.payloads.putAssumeCapacity(value, prepared.payload);
+            } else {
+                _ = try self.nativePayload(value, index);
+            }
+            return Proposal.init(id, self.local, value, &self.store);
+        }
+
         pub fn record(self: *Self, req: Request) !Reply {
             return self.recordWithContent(req, null);
         }
@@ -359,14 +392,26 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             try self.checkReady();
             try self.checkSlot(req.slot);
             try self.checkFrontier(req.slot.index);
-            if (content) |c| {
-                if (c.value != req.proposal.value) return error.PayloadDigestMismatch;
-                try self.retain(c.value, c.request, c.bytes);
-            }
-            _ = try self.nativePayload(req.proposal.value, req.slot.index);
-            const reply = try Core.Recorder.record(req.slot, req, &self.store);
+            const reply = try self.recordDurable(req, content);
             self.highest_observed = @max(self.highest_observed, req.slot.index);
             return reply;
+        }
+
+        fn recordDurable(self: *Self, req: Request, content: ?PeerProtocol.Content) !Reply {
+            if (content) |c| {
+                if (c.value != req.proposal.value) return error.PayloadDigestMismatch;
+                if (try self.preparePayload(c.value, c.request, c.bytes)) |pending| {
+                    var prepared = pending;
+                    defer self.store.a.free(prepared.frame);
+                    try self.checkPayloadSlot(prepared.payload, req.slot.index);
+                    const recorded = try self.store.recordAfterPayload(req, prepared.frame);
+                    prepared.payload.lsn = recorded.lsn;
+                    self.payloads.putAssumeCapacity(c.value, prepared.payload);
+                    return recorded.reply;
+                }
+            }
+            _ = try self.nativePayload(req.proposal.value, req.slot.index);
+            return Core.Recorder.record(req.slot, req, &self.store);
         }
 
         /// Count a reply from an authenticated configured node. Persist a local

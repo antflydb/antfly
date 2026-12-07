@@ -90,16 +90,24 @@ pub fn append(
     if (request.mode == .positioned and request.expected_next_lsn == 0) return .invalid_argument;
     const handle = asHandle(raw) orelse return .invalid_argument;
 
+    const data = request.data.slice();
+    const first_len = if (request.mode == .synced_pair)
+        std.math.cast(usize, request.expected_next_lsn) orelse return .invalid_argument
+    else
+        0;
+    if (request.mode == .synced_pair and first_len > data.len) return .invalid_argument;
+
     const assigned_lsn = (switch (request.mode) {
-        .ordinary => handle.wal.append(request.data.slice()),
-        .positioned => handle.wal.appendAt(request.expected_next_lsn, request.data.slice()),
-        .synced => handle.wal.appendSynced(request.data.slice()),
+        .ordinary => handle.wal.append(data),
+        .positioned => handle.wal.appendAt(request.expected_next_lsn, data),
+        .synced => handle.wal.appendSynced(data),
+        .synced_pair => handle.wal.appendSyncedPair(data[0..first_len], data[first_len..]),
         _ => return .invalid_argument,
     }) catch |err| {
         if (err == error.WalLsnMismatch) return .wal_lsn_mismatch;
         return statusFromError(err);
     };
-    const assigned_next_lsn = std.math.add(u64, assigned_lsn, 1) catch return .arithmetic_overflow;
+    const assigned_next_lsn = std.math.add(u64, assigned_lsn, if (request.mode == .synced_pair) 2 else 1) catch return .arithmetic_overflow;
     out_result.* = .{
         .assigned_lsn = assigned_lsn,
         .next_lsn = assigned_next_lsn,
@@ -115,7 +123,7 @@ pub fn sync(raw: ?*anyopaque, request: *const abi.WalSyncRequest) callconv(.c) a
     return .ok;
 }
 
-test "storage owner synced WAL append survives loss of unsynced device state" {
+test "storage owner synced WAL append survives loss of unsynced device state for both frames" {
     const a = std.testing.allocator;
     const path = "/metadata/agents/voter/wal";
     for ([_]bool{ false, true }) |no_sync| {
@@ -126,23 +134,41 @@ test "storage owner synced WAL append survives loss of unsynced device state" {
             var voter: Handle = .{ .wal = try wal_mod.WAL.open(path, options) };
             defer voter.wal.abandonAfterCrash();
             var receipt: abi.WalAppendResult = .{};
-            try std.testing.expectEqual(abi.Status.ok, append(&voter, &.{ .mode = .synced, .data = .fromSlice("vote") }, &receipt));
+            try std.testing.expectEqual(abi.Status.invalid_argument, append(&voter, &.{
+                .mode = .synced_pair,
+                .expected_next_lsn = 100,
+                .data = .fromSlice("payloadvote"),
+            }, &receipt));
+            try std.testing.expectEqual(@as(u64, 0), voter.wal.lastLsn());
+            try std.testing.expectEqual(abi.Status.ok, append(&voter, &.{
+                .mode = .synced_pair,
+                .expected_next_lsn = "payload".len,
+                .data = .fromSlice("payloadvote"),
+            }, &receipt));
             try std.testing.expectEqual(@as(u64, 1), receipt.assigned_lsn);
+            try std.testing.expectEqual(@as(u64, 3), receipt.next_lsn);
             try device.device().crash();
         }
         {
             var voter: Handle = .{ .wal = try wal_mod.WAL.open(path, options) };
             defer voter.wal.abandonAfterCrash();
-            try std.testing.expectEqual(@as(u64, 1), voter.wal.lastLsn());
+            try std.testing.expectEqual(@as(u64, 2), voter.wal.lastLsn());
             var receipt: abi.WalAppendResult = .{ .assigned_lsn = 1 };
             device.injectSyncFailure();
-            try std.testing.expect(append(&voter, &.{ .mode = .synced, .data = .fromSlice("next") }, &receipt) != .ok);
+            try std.testing.expect(append(&voter, &.{
+                .mode = .synced_pair,
+                .expected_next_lsn = "later".len,
+                .data = .fromSlice("latervote"),
+            }, &receipt) != .ok);
             try std.testing.expectEqual(@as(u64, 0), receipt.assigned_lsn);
             try device.device().crash();
         }
         var reopened = try wal_mod.WAL.open(path, options);
         defer reopened.close();
-        const vote = (try reopened.readAt(a, 1)) orelse return error.LostAcknowledgedVote;
+        const payload = (try reopened.readAt(a, 1)) orelse return error.LostAcknowledgedPayload;
+        defer a.free(payload.data);
+        try std.testing.expectEqualStrings("payload", payload.data);
+        const vote = (try reopened.readAt(a, 2)) orelse return error.LostAcknowledgedVote;
         defer a.free(vote.data);
         try std.testing.expectEqualStrings("vote", vote.data);
     }

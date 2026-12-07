@@ -532,9 +532,17 @@ pub const WAL = struct {
     /// configured for asynchronous durability. A synchronous WAL commit has
     /// already persisted its replay state and needs no LSM checkpoint here.
     pub fn appendSynced(self: *WAL, data: []const u8) !u64 {
-        const lsn = try self.append(data);
+        return self.appendSyncedEntries(&.{data});
+    }
+
+    pub fn appendSyncedPair(self: *WAL, first: []const u8, second: []const u8) !u64 {
+        return self.appendSyncedEntries(&.{ first, second });
+    }
+
+    fn appendSyncedEntries(self: *WAL, entries: []const []const u8) !u64 {
+        const result = try self.appendBatch(entries);
         if (!self.store_owner.commitProvidesDurability()) try self.sync(true);
-        return lsn;
+        return result.first_lsn;
     }
 
     /// Choose the first LSN of an empty timeline in the append coordinator.

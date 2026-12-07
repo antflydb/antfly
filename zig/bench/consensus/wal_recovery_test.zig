@@ -106,6 +106,57 @@ test "QuePaxa acknowledged votes survive loss of all unsynced device state" {
     }
 }
 
+test "QuePaxa persists payload and initial consensus transition together" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(3, WAL);
+    const config: Log.Config = .{ .node = 1, .group = 4, .epoch = 1, .members = .{ 1, 2, 3 } };
+    const path = "/quepaxa/replicas/node-1/content";
+    const proposed = Log.digest(1, "insert");
+    const voted = Log.digest(2, "update");
+    const later = Log.digest(3, "another update");
+    var rng = std.Random.DefaultPrng.init(42);
+    for ([_]bool{ false, true }) |no_sync| {
+        var device = @import("wal").storage_sim.ModeledDevice.init(a);
+        defer device.deinit();
+        const options: @import("wal").WalOptions = .{
+            .backend = .lsm,
+            .storage = device.storage(),
+            .no_sync = no_sync,
+            .lsm_options = .{ .wal_segment_bytes = 32 },
+        };
+        const vote: Log.Request = .{ .slot = .{ .group = 4, .configuration = 1, .index = 2 }, .step = 4, .proposal = .{ .priority = 1, .author = 1, .value = voted } };
+        const later_vote: Log.Request = .{ .slot = .{ .group = 4, .configuration = 1, .index = 3 }, .step = 4, .proposal = .{ .priority = 1, .author = 1, .value = later } };
+        {
+            var wal = try WAL.open(path, options);
+            defer wal.abandonAfterCrash();
+            var log = try Log.create(a, &wal, config);
+            defer log.deinit();
+            _ = try log.proposeWithPayload(1, proposed, 1, "insert");
+            const reply = try log.recordWithContent(vote, .{ .value = voted, .request = 2, .bytes = "update" });
+            try std.testing.expectEqualDeep(reply, try log.record(vote));
+            try std.testing.expectEqual(@as(u64, 5), wal.lastLsn());
+            try std.testing.expectEqual(@as(u64, 2), wal.statsSnapshot().append_batch_calls);
+            device.injectSyncFailure();
+            try std.testing.expectError(error.InjectedSyncFault, log.recordWithContent(later_vote, .{ .value = later, .request = 3, .bytes = "another update" }));
+            try std.testing.expectError(error.RecoveryRequired, log.record(vote));
+            try device.device().crash();
+        }
+        var wal = try WAL.open(path, options);
+        defer wal.close();
+        try std.testing.expect(wal.lastLsn() == 5 or wal.lastLsn() == 7);
+        var log = try Log.recover(a, &wal, config);
+        defer log.deinit();
+        const payload = try log.fetch(a, voted);
+        defer payload.deinit(a);
+        try std.testing.expectEqualStrings("update", payload.bytes());
+        try std.testing.expectEqualDeep(vote.proposal, (try log.record(vote)).first);
+        var recovered = try log.proposeWithPayload(1, Log.digest(4, "retry"), 4, "retry");
+        try std.testing.expectEqual(proposed, (try recovered.request(0, rng.random())).proposal.value);
+        const reply = try log.recordWithContent(later_vote, .{ .value = later, .request = 3, .bytes = "another update" });
+        try std.testing.expectEqualDeep(later_vote.proposal, reply.first);
+    }
+}
+
 test "QuePaxa WAL retries a failed directory barrier on an asynchronous handle" {
     const a = std.testing.allocator;
     var device = @import("wal").storage_sim.ModeledDevice.init(a);

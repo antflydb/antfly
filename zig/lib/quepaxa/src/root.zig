@@ -54,7 +54,7 @@ pub fn Slot(comptime Value: type, comptime voters: usize) type {
         const quorum = voters / 2 + 1;
         // Membership is ordered and immutable for the configuration. Every
         // replica derives the same fast proposer even across restarts.
-        const preferred_voter: u8 = 0;
+        pub const preferred_voter: u8 = 0;
         pub const Proposal = struct {
             priority: u32 = 0,
             author: u8 = 0,
@@ -101,7 +101,11 @@ pub fn Slot(comptime Value: type, comptime voters: usize) type {
                 const before: Recorder = try store.load(slot);
                 const next = try before.after(req);
                 if (!std.meta.eql(next, before)) try store.save(slot, before, req);
-                return .{ .slot = slot, .request_step = req.step, .submitted = req.proposal, .step = next.step, .first = next.first, .previous = next.previous };
+                return next.replyFor(req);
+            }
+
+            pub fn replyFor(self: Recorder, req: Request) Reply {
+                return .{ .slot = req.slot, .request_step = req.step, .submitted = req.proposal, .step = self.step, .first = self.first, .previous = self.previous };
             }
         };
 

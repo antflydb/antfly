@@ -98,6 +98,23 @@ pub const WAL = struct {
         return self.appendWithMode(data, .synced);
     }
 
+    pub fn appendSyncedPair(self: *WAL, first: []const u8, second: []const u8) !u64 {
+        const alloc = std.heap.c_allocator;
+        const bytes = try alloc.alloc(u8, try std.math.add(usize, first.len, second.len));
+        defer alloc.free(bytes);
+        @memcpy(bytes[0..first.len], first);
+        @memcpy(bytes[first.len..], second);
+        var result = abi.WalAppendResult{};
+        try statusToError(abi.antfly_storage_wal_append(self.handle, &.{
+            .mode = .synced_pair,
+            .expected_next_lsn = @intCast(first.len),
+            .data = .fromSlice(bytes),
+        }, &result));
+        if (result.assigned_lsn == 0 or result.next_lsn != try std.math.add(u64, result.assigned_lsn, 2))
+            return error.StorageKernelFailure;
+        return result.assigned_lsn;
+    }
+
     fn appendWithMode(self: *WAL, data: []const u8, mode: abi.WalAppendMode) !u64 {
         var result = abi.WalAppendResult{};
         try statusToError(abi.antfly_storage_wal_append(self.handle, &.{

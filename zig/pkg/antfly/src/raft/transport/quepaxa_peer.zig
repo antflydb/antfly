@@ -260,9 +260,8 @@ pub fn Peer(comptime Log: type) type {
             }
             if (prefix) |expected| if (self.log.committed != expected) return error.PrefixChanged;
             if (self.log.sealed != null) return error.ConfigurationSealed;
-            try self.log.retain(value, request_id, bytes);
             const index = try std.math.add(u64, self.log.committed, 1);
-            return .{ .proposal = try self.log.propose(index, value) };
+            return .{ .proposal = try self.log.proposeWithPayload(index, value, request_id, bytes) };
         }
 
         /// Each request belongs to one recorder and may be dispatched

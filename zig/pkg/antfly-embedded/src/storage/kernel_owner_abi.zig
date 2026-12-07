@@ -127,13 +127,14 @@ pub const WalOpenResult = extern struct {
 };
 
 /// Values 0 and 1 retain the original reposition flag encoding. Older
-/// owners reject 2 before appending, so they cannot acknowledge it unsynced.
-pub const WalAppendMode = enum(u8) { ordinary = 0, positioned = 1, synced = 2, _ };
+/// owners reject unknown modes before appending.
+pub const WalAppendMode = enum(u8) { ordinary = 0, positioned = 1, synced = 2, synced_pair = 3, _ };
 
 pub const WalAppendRequest = extern struct {
     version: u32 = abi_version,
     mode: WalAppendMode = .ordinary,
     _reserved0: [3]u8 = @splat(0),
+    // For synced_pair, data contains two frames split at this byte offset.
     expected_next_lsn: u64 = 1,
     data: BorrowedBytes = .{},
 };
