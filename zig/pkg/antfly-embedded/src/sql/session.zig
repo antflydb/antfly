@@ -45,6 +45,8 @@ pub const ConstraintFailure = enum { unique_constraint_violation, foreign_key_pa
 pub const CommitResult = struct {
     outcome: CommitOutcome,
     reconciliation_id: Id,
+    /// A durable abort may still own connection-scoped native lock cleanup.
+    pending_abort_cleanup: bool = false,
     abort_cause: ?error{ RowPolicyDenied, StorageReadTemporarilyUnavailable } = null,
     constraint_failure: ?ConstraintFailure = null,
 };

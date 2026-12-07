@@ -25,6 +25,7 @@ pub const Pool = struct {
     queue: std.DoublyLinkedList = .{},
     used: u16 = 0,
     waiting: u16 = 0,
+    draining: bool = false,
     open_transactions: u16 = 0,
     rejected: u64 = 0,
     timed_out: u64 = 0,
@@ -48,12 +49,14 @@ pub const Pool = struct {
     pub fn tryAcquire(self: *Pool, io: std.Io, slot: *Slot) !bool {
         try self.mutex.lock(io);
         defer self.mutex.unlock(io);
+        if (self.draining) return error.AdminShutdown;
         return self.takeAvailable(slot);
     }
 
     pub fn wait(self: *Pool, io: std.Io, slot: *Slot, canceled: *const std.atomic.Value(bool), deadline: std.Io.Clock.Timestamp) !void {
         try self.mutex.lock(io);
         defer self.mutex.unlock(io);
+        if (self.draining) return error.AdminShutdown;
         if (canceled.load(.acquire)) return error.QueryCanceled;
         if (deadline.raw.nanoseconds <= std.Io.Clock.awake.now(io).nanoseconds) {
             self.timed_out += 1;
@@ -75,6 +78,7 @@ pub const Pool = struct {
             self.wakeNext(io);
         }
         while (true) {
+            if (self.draining) return error.AdminShutdown;
             if (canceled.load(.acquire)) return error.QueryCanceled;
             if (deadline.raw.nanoseconds <= std.Io.Clock.awake.now(io).nanoseconds) {
                 self.timed_out += 1;
@@ -93,6 +97,17 @@ pub const Pool = struct {
                 error.Timeout => {},
                 error.Canceled => return err,
             };
+        }
+    }
+
+    pub fn beginDrain(self: *Pool, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.draining = true;
+        var next = self.queue.first;
+        while (next) |node| : (next = node.next) {
+            const slot: *Slot = @fieldParentPtr("node", node);
+            slot.wake.set(io);
         }
     }
 

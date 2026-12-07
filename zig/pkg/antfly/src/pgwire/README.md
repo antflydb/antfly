@@ -345,6 +345,48 @@ Execute must preserve that shape, apply authorization on every resolution, and
 return its real transaction status. It must not infer that a canceled client
 request means an already committed mutation was rolled back.
 
+During a planned stop, the pgwire listener closes to new connections. Idle
+sessions and queued transactions receive a fatal `57P01` and can reconnect.
+Admitted transactions can commit or roll back within the remaining process
+shutdown deadline. An extended-query cycle can finish through Sync. Trusted
+gateways continue reading the completion witness after the fatal error. When
+the deadline expires, the server cancels and joins outstanding owners. A
+missing witness or an interrupted COMMIT still requires reconciliation.
+
+The density harness accepts `--two-tenant` to compare one authenticated
+principal's fixed-rate queries with another principal occupying all transaction
+slots. It reports time to first success, successful offer-to-completion latency,
+and refusals with a full waiter queue and with one waiter place left free.
+
+The slot-turnover experiment runs two independent open-loop producers against
+the native standalone listener. One authenticated user offers transactions from
+16 connections and another offers one transaction every 500 ms across two connections. Each successful
+extended-query cycle holds one of four slots for 40 ms after BindComplete, then
+executes SELECT 1 and releases the slot at Sync. Eight waiter
+places are available. The benchmark rotates the order of four policies across
+rounds: FIFO, a per-principal ceiling of four waiters, round-robin grants across
+queued principals, and both changes together. Every policy can use every free
+slot. Each JSON result includes both principals' queue refusals, SQL execution
+errors by SQLSTATE, and local offer drops,
+successful offer-to-completion latency, total completed transactions per second,
+and mean idle slots calculated from cumulative native slot holding time. Throughput
+and occupancy cover the first offer through the last reply, including queue drain.
+Successful latency percentiles include only completed queries. Server errors
+are counted after Sync confirms that the connection returned to idle.
+
+To reproduce from the repository root in a worktree:
+
+```sh
+git apply zig/e2e/antfly/fixtures/pgwire_turnover.patch
+(cd zig && zig build antfly -Doptimize=Debug -Dstrip=true -j2)
+PYTHONPATH=zig/scripts uv run --project zig/e2e/antfly --with 'psycopg[binary]' \
+  python zig/e2e/antfly/bench_pgwire_turnover.py --binary zig/zig-out/bin/antfly
+git apply -R zig/e2e/antfly/fixtures/pgwire_turnover.patch
+```
+
+The patch enables the experimental disciplines and slot-time instrumentation
+in the benchmark binary. A normal build uses the listener's FIFO queue.
+
 Native results can retain an owner release hook, which runs before the portal
 arena is reclaimed. This avoids a second full row copy while charging the native
 arena to the connection budget. The adapter joins native work before returning

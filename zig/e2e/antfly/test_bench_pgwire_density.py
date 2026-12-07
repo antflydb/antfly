@@ -22,6 +22,31 @@ from types import SimpleNamespace
 import pytest
 
 
+def test_turnover_execution_failure_is_counted_separately_after_sync():
+    from io import BytesIO
+
+    pytest.importorskip("psycopg")
+    from bench_pgwire_density import frame, run_open_loop
+    from bench_pgwire_turnover import query_error
+
+    outcomes = iter([b"XX000", b"53300", None])
+
+    def execute(_):
+        code = next(outcomes)
+        if code:
+            query_error(
+                BytesIO(frame(b"Z", b"I")),
+                b"SERROR\0C" + code + b"\0Mexample\0\0",
+                waiting_for_slot=code == b"53300",
+            )
+
+    with ThreadPoolExecutor(1) as workers:
+        result = run_open_loop(workers, [None], 3, 1, 3, execute=execute)
+    assert result["completed"] == 1
+    assert result["failed_by_sqlstate"] == {"XX000": 1}
+    assert result["refused_by_sqlstate"] == {"53300": 1}
+
+
 def test_open_loop_counts_offers_independently_of_replies():
     psycopg = pytest.importorskip("psycopg")
     from bench_pgwire_density import run_open_loop
@@ -50,6 +75,7 @@ def test_open_loop_counts_offers_independently_of_replies():
     assert result["dropped"] == 3
     assert result["client_queue"]["count"] == result["start_to_reply"]["count"] == 2
     assert result["offer_to_completion"]["count"] == 1
+    assert result["first_success_ms"] is not None
 
 
 @pytest.mark.parametrize("keep_query_in_flight", [False, True])

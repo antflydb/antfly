@@ -241,7 +241,24 @@ def query_one(client):
         raise RuntimeError("unexpected SELECT result")
 
 
-def run_open_loop(workers, clients, queries, interval_ms, capacity, pressure=None):
+class QueryFailure(Exception):
+    """A server error with a verified idle connection after the failed offer."""
+
+    def __init__(self, sqlstate, message):
+        super().__init__(message)
+        self.sqlstate = sqlstate
+
+
+def run_open_loop(
+    workers,
+    clients,
+    queries,
+    interval_ms,
+    capacity,
+    pressure=None,
+    offering=None,
+    execute=query_one,
+):
     """Offer queries independently of replies. One worker owns each connection."""
     pending = deque()
     ready = Condition()
@@ -249,13 +266,21 @@ def run_open_loop(workers, clients, queries, interval_ms, capacity, pressure=Non
 
     def consume(client):
         waits, service, completions = [], [], []
-        refused = Counter()
+        outcomes = Counter()
         last_reply = 0.0
+        first_success = None
         while True:
             with ready:
                 ready.wait_for(lambda: pending or finished)
                 if not pending:
-                    return waits, service, completions, refused, last_reply
+                    return (
+                        waits,
+                        service,
+                        completions,
+                        outcomes,
+                        last_reply,
+                        first_success,
+                    )
                 offered_at, queued_at = pending.popleft()
             started = time.perf_counter()
             waits.append(started - queued_at)
@@ -263,17 +288,22 @@ def run_open_loop(workers, clients, queries, interval_ms, capacity, pressure=Non
             if pressure is not None:
                 pressure.start_query()
             try:
-                query_one(client)
+                execute(client)
             except psycopg.Error as exc:
                 if exc.sqlstate not in {"53300", "57014"}:
                     raise
-                refused[exc.sqlstate] += 1
+                outcomes["refused", exc.sqlstate] += 1
+                accepted = False
+            except QueryFailure as exc:
+                outcomes["failed", exc.sqlstate] += 1
                 accepted = False
             finally:
                 if pressure is not None:
                     pressure.finish_query(refused=not accepted)
             last_reply = time.perf_counter()
             if accepted:
+                if first_success is None:
+                    first_success = last_reply
                 completions.append(last_reply - offered_at)
             service.append(last_reply - started)
 
@@ -286,6 +316,8 @@ def run_open_loop(workers, clients, queries, interval_ms, capacity, pressure=Non
         for client in clients:
             jobs.append(workers.submit(consume, client))
         origin = time.perf_counter()
+        if offering is not None:
+            offering.set()
         interval = interval_ms / (1000 * len(clients))
         for index in range(offered):
             offered_at = origin + interval * index
@@ -307,30 +339,44 @@ def run_open_loop(workers, clients, queries, interval_ms, capacity, pressure=Non
             ready.notify_all()
 
     waits, service, completed = [], [], []
-    refused = Counter()
+    outcomes = Counter()
     drained_at = offered_at
+    successes = []
     for job in jobs:
-        queue_times, reply_times, completions, refusals, last_reply = job.result()
+        queue_times, reply_times, completions, errors, last_reply, first_success = (
+            job.result()
+        )
+        if first_success is not None:
+            successes.append(first_success)
         waits.extend(queue_times)
         service.extend(reply_times)
         completed.extend(completions)
-        refused.update(refusals)
+        outcomes.update(errors)
         drained_at = max(drained_at, last_reply)
     started = len(waits)
-    if started + dropped != offered or len(completed) + refused.total() != started:
+    if started + dropped != offered or len(completed) + outcomes.total() != started:
         raise RuntimeError("open-loop query counts do not reconcile")
+    refused = {
+        code: count for (kind, code), count in outcomes.items() if kind == "refused"
+    }
+    failed = {
+        code: count for (kind, code), count in outcomes.items() if kind == "failed"
+    }
     return {
         "offered": offered,
         "started": started,
         "completed": len(completed),
-        "refused": refused.total(),
-        "refused_by_sqlstate": dict(refused),
+        "refused": sum(refused.values()),
+        "refused_by_sqlstate": refused,
+        "failed": sum(failed.values()),
+        "failed_by_sqlstate": failed,
         "dropped": dropped,
         "queue_capacity": capacity,
         "peak_queued": high_water,
         "client_queue": distribution(waits) if waits else None,
         "start_to_reply": distribution(service) if service else None,
         "offer_to_completion": distribution(completed) if completed else None,
+        "first_success_ms": 1000 * (min(successes) - origin) if successes else None,
         "max_offer_lag_ms": 1000 * max_offer_lag,
         "last_offer_to_drain_ms": 1000 * (drained_at - offered_at),
     }
@@ -404,6 +450,105 @@ def complete_under_pressure(workers, held, peer, active, args):
             "peer_rollback_overlapping_queries": rollback_overlap,
             "arrivals": results,
         }
+
+
+def principal_clients(server, stack, user, count):
+    response = requests.post(
+        server.url + "/auth/v1/users/" + user,
+        auth=("admin", harness.AUTH_BOOTSTRAP_PASSWORD),
+        json={"password": "density-test-only", "initial_policies": []},
+        timeout=10,
+    )
+    response.raise_for_status()
+    return [
+        stack.enter_context(
+            psycopg.connect(
+                host=server.host,
+                port=server.pgwire_port,
+                dbname="default",
+                user=user,
+                password="density-test-only",
+                autocommit=True,
+                sslmode="disable",
+                connect_timeout=5,
+            )
+        )
+        for _ in range(count)
+    ]
+
+
+def measure_two_tenants(server, args):
+    """A holds all slots and fills the queue before B starts offering queries."""
+    with ExitStack() as stack:
+        tenant_a = principal_clients(
+            server, stack, "density_a", args.slots + args.active
+        )
+        owners, waiters = tenant_a[: args.slots], tenant_a[args.slots :]
+        (tenant_b,) = principal_clients(server, stack, "density_b", 1)
+        query_one(tenant_b)
+        with ThreadPoolExecutor(len(waiters) + 2) as workers:
+
+            def offers():
+                return run_open_loop(
+                    workers,
+                    [tenant_b],
+                    args.queries,
+                    args.offer_interval_ms,
+                    args.queries,
+                )
+
+            baseline = offers()
+
+            def trial(waiter_count):
+                # Metrics refresh asynchronously. Cross an idle snapshot so a
+                # transient waiter count from the previous trial cannot qualify.
+                _wait_for_pool(
+                    server, transaction_slots_in_use=0, transaction_waiters=0
+                )
+                for owner in owners:
+                    owner.execute("BEGIN")
+                try:
+                    pending = [
+                        workers.submit(query_one, client)
+                        for client in waiters[:waiter_count]
+                    ]
+                    _wait_for_pool(
+                        server,
+                        transaction_slots_in_use=args.slots,
+                        transaction_waiters=waiter_count,
+                    )
+                    offering = Event()
+                    results = workers.submit(
+                        run_open_loop,
+                        workers,
+                        [tenant_b],
+                        args.queries,
+                        args.offer_interval_ms,
+                        args.queries,
+                        offering=offering,
+                    )
+                    if not offering.wait(5):
+                        raise RuntimeError("tenant B did not start")
+                    time.sleep(args.offer_interval_ms * (args.queries - 1) / 2000)
+                finally:
+                    for owner in owners:
+                        owner.execute("ROLLBACK")
+                for job in pending:
+                    job.result()
+                contended = results.result()
+                query_one(tenant_b)
+                return {
+                    **contended,
+                    "a_waiters": waiter_count,
+                    "rejection_rate": contended["refused"] / contended["offered"],
+                }
+
+            return {
+                "baseline": baseline,
+                "a_slots": len(owners),
+                "full_queue": trial(len(waiters)),
+                "one_place_free": trial(len(waiters) - 1),
+            }
 
 
 def measure(server, args, report):
@@ -634,6 +779,11 @@ def main():
     parser.add_argument("--active", type=int, default=2)
     parser.add_argument("--slots", type=int, default=2)
     parser.add_argument("--queries", type=int, default=30)
+    parser.add_argument(
+        "--two-tenant",
+        action="store_true",
+        help="measure an independent principal while another fills every slot and waiter",
+    )
     parser.add_argument("--recovery-seconds", type=float, default=1)
     parser.add_argument(
         "--mixed",
@@ -682,10 +832,12 @@ def main():
         help="Measure held-cursor COMMIT and a peer ROLLBACK with both slots occupied as SQL arrives",
     )
     args = parser.parse_args()
+    if args.two_tenant and (args.mixed or args.completion_pressure):
+        parser.error("--two-tenant runs independently of the mixed workload")
     if args.completion_pressure and args.slots != 2:
         parser.error("--completion-pressure needs two slots, one per transaction")
     args.mixed = args.mixed or args.completion_pressure
-    args.open_loop = args.open_loop or args.mixed
+    args.open_loop = args.open_loop or args.mixed or args.two_tenant
     if args.offer_queue < 1:
         parser.error("offer queue capacity must be positive")
     if not all(
@@ -704,6 +856,8 @@ def main():
             "active, slots and queries must be positive and recovery nonnegative"
         )
     max_connections = max(args.idle) + args.active + 2 * int(args.mixed)
+    if args.two_tenant:
+        max_connections = args.slots + args.active + 1
     if max(max_connections, args.slots) > 65535 or not math.isfinite(
         args.recovery_seconds
     ):
@@ -718,6 +872,14 @@ def main():
         pgwire_options={
             "max_connections": max(max_connections, args.slots),
             "max_transactions": args.slots,
+            **(
+                {
+                    "max_transaction_waiters": args.active,
+                    "transaction_wait_timeout_ms": 60000,
+                }
+                if args.two_tenant
+                else {}
+            ),
             **({"idle_transaction_timeout_ms": 3000} if args.mixed else {}),
         },
     )
@@ -731,7 +893,10 @@ def main():
         "reader_delay_ms": args.reader_delay_ms if args.mixed else None,
     }
     try:
-        measure(server, args, report)
+        if args.two_tenant:
+            report["two_tenant"] = measure_two_tenants(server, args)
+        else:
+            measure(server, args, report)
         if "connection_failure" in report:
             raise SystemExit(1)
     except Exception as exc:
