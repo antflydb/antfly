@@ -38,6 +38,33 @@
         "fresh_ms": 576
       }
     ],
+    "one_token_command_timing": {
+      "scope": "Separate one-token GPU traces of the same two routing paths. The window begins at embedding and ends at the first logit readback. The gap split uses the observer CPU commit timestamp and the calibrated GPU command-buffer timestamps. It does not identify the host call occupying the interval.",
+      "arms": {
+        "control": {
+          "trace_sha256": "c855c330737d4e277d712a76ddbd79fc220baba59afc654573017985d8dca9f1",
+          "command_buffers": 117,
+          "embedding_through_first_logit_readback_ms": 203.066,
+          "gpu_active_ms": 83.166,
+          "gap_ms": 119.9,
+          "largest_gap_ms": 79.22,
+          "largest_gap_before_next_commit_ms": 78.563,
+          "largest_gap_after_next_commit_ms": 0.657,
+          "next_command_at_largest_gap": "termite_metal_make_private_buffer_from_staging"
+        },
+        "device": {
+          "trace_sha256": "81dc78cac02d842bf9ab59c61d8aefbfcd528045ca26e068e1a7ef58706e38ec",
+          "command_buffers": 27,
+          "embedding_through_first_logit_readback_ms": 180.858,
+          "gpu_active_ms": 81.491,
+          "gap_ms": 99.366,
+          "largest_gap_ms": 79.234,
+          "largest_gap_before_next_commit_ms": 78.563,
+          "largest_gap_after_next_commit_ms": 0.671,
+          "next_command_at_largest_gap": "termite_metal_decode_runtime_frame"
+        }
+      }
+    },
     "one_token_dispatch_proof": {
       "control": {
         "index_expert_routes": 0,
