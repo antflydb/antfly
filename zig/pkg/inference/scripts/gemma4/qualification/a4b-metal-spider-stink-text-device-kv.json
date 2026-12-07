@@ -102,5 +102,19 @@
       "layers_1_through_29_and_output": "Stinkbug"
     },
     "scope": "One instrumented pinned llama.cpp RPC run. All 31 device assignments, including the output head, were checked. The packaged Spiderbeetle prefill pilot overlapped this run. The process measurement begins after RPC servers and file warming. The setup-inclusive measurement starts before both."
+  },
+  "sustained_native_run": {
+    "scope": "One 3750/512 native pilot after both standalone Metal pilots completed. The delegated Spiderbeetle coordinator used the same 6144 MiB streamed expert budget and 2048-row prefill as the short run. Stinkbug held the suffix KV on the device. A preceding attempt during standalone work was rejected by live-memory admission. The retry kept the same budgets.",
+    "matching_prompt_ids": 3750,
+    "matching_single_spiderbeetle_output_ids": 512,
+    "output_ids_sha256_le_i32": "724a55b067711fca73cec9c6c1bf0c16aac475d80fc72364efe80364a6e142b9",
+    "prefill_s": 18.898683625,
+    "decode_s": 93.994974458,
+    "verify_through_worker_exit_s": 120.326525667,
+    "delegated_request_s": 120.748803292,
+    "decode_stage_and_transport_s": [
+      7.140136079999898,
+      86.8548383780001
+    ]
   }
 }
