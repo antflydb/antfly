@@ -100,14 +100,16 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                     decrypt = (
                         f"SELECT pgp_sym_decrypt{suffix}(%s::bytea, %s::text, %s::text)"
                     )
-                    for option, cipher_id in (
-                        ("cipher-algo=aes", 7),
-                        ("CIPHER-ALGO = AES256 ", 9),
+                    for option, cipher_id, hash_id in (
+                        ("cipher-algo=aes", 7, 2),
+                        ("CIPHER-ALGO = AES256 ", 9, 2),
+                        ("cipher-algo=aes128,s2k-digest-algo=sha256", 7, 8),
+                        ("cipher-algo=aes256,s2k-digest-algo=sha256", 9, 8),
                     ):
                         msg = src.execute(encrypt, (data, password, option)).fetchone()[
                             0
                         ]
-                        assert msg[:4] == bytes((0xC3, 13, 4, cipher_id))
+                        assert msg[:6] == bytes((0xC3, 13, 4, cipher_id, 3, hash_id))
                         assert (
                             dst.execute(
                                 decrypt, (msg, password, "cipher-algo=aes128")

@@ -253,10 +253,11 @@ raises SQLSTATE `39000`. Whitespace is part of the passphrase.
 
 The default uses AES-128, as in PostgreSQL. To encrypt a binary value with
 AES-256, call `pgp_sym_encrypt_bytea($1::bytea, $2::text, 'cipher-algo=aes256')`.
-Decryption reads the cipher from the message. The supported options are
-`cipher-algo` (`aes`, `aes128`, or `aes256`) and `compress-algo=0`. Both
-ciphers use the uncompressed OpenPGP profile, iterated salted SHA-1 key
-derivation, and an integrity-protected data packet.
+The supported options are `cipher-algo` (`aes`, `aes128`, or `aes256`),
+`s2k-digest-algo` (`sha1` or `sha256`) and `compress-algo=0`. The
+iterated salted passphrase derivation defaults to SHA-1. Decryption reads the
+cipher and derivation hash from the message. Both ciphers use uncompressed
+OpenPGP packets with an integrity check.
 The application owns passphrase distribution and rotation. Volume
 and backup encryption cover separate copies of the data. [PostgreSQL pgcrypto](https://www.postgresql.org/docs/18/pgcrypto.html)
 
