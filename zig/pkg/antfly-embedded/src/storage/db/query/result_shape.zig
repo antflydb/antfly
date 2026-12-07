@@ -3748,6 +3748,7 @@ test "unit grouping batch-loads candidates and uses sanitized projected unit pay
     try std.testing.expectEqual(@as(usize, 1), loader.projected_batch_calls);
     for (result.hits) |hit| {
         const stored = hit.stored_data orelse return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.indexOf(u8, stored, "\"_embeddings\":{\"semantic\":[") != null);
         try std.testing.expect(std.mem.indexOf(u8, stored, ".00]") != null);
         try std.testing.expect(std.mem.indexOf(u8, stored, hierarchy_navigation.unit_fingerprint_field) == null);
     }

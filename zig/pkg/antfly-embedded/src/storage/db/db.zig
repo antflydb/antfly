@@ -62743,9 +62743,13 @@ fn loadStoredSearchDocumentsMany(
 
     const materialize_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
     const values_authenticated = self.core.store.valuesAreAuthenticated();
+    // The native result is intermediate only when public search still needs
+    // numeric normalization. Retire it per row even with an arena response.
+    const normalize_relational = if (direct_projection) |req| !req.preserve_json_numbers else false;
+    const native_output = if (normalize_relational) @import("antfly_platform").allocator.reclaimingScratch(alloc) else alloc;
     var schema_plans = SearchSchemaPlans{
         .db = self,
-        .alloc = alloc,
+        .alloc = native_output,
         .fields = if (direct_projection) |req| req.fields else null,
         .pinned = if (schema_view) |*view| view else null,
     };
@@ -62784,8 +62788,8 @@ fn loadStoredSearchDocumentsMany(
             continue;
         }
         const bytes = try schema_plans.materialize(value, values_authenticated);
-        if (direct_projection != null and !direct_projection.?.preserve_json_numbers) {
-            defer alloc.free(bytes);
+        if (normalize_relational) {
+            defer native_output.free(bytes);
             if (normalized == null) normalized = try document_query.SpanProjectionPlan.init(alloc, .{ .fields = &.{"*"} });
             loaded[item.original_index] = (try document_query.lookupJsonWithPlan(alloc, alloc, bytes, &normalized.?)).json;
         } else loaded[item.original_index] = bytes;
@@ -62804,8 +62808,12 @@ fn loadStoredSearchDocumentsMany(
 /// scratch still owns the bytes. Only the selected result escapes the row.
 fn copySearchDocument(self: *DB, alloc: Allocator, id: []const u8, physical: []const u8, raw: []const u8, projection: ?*const types.SearchRequest) ![]u8 {
     if (scalarSearchAsset(self, physical)) {
-        const wrapped = try std.json.Stringify.valueAlloc(alloc, .{ .@"$" = raw }, .{});
-        if (projection) |req| return projectOwnedStoredBytesForSearch(self, alloc, req.*, id, wrapped);
+        const owner = if (projection != null) @import("antfly_platform").allocator.reclaimingScratch(alloc) else alloc;
+        const wrapped = try std.json.Stringify.valueAlloc(owner, .{ .@"$" = raw }, .{});
+        if (projection) |req| {
+            defer owner.free(wrapped);
+            return projectStoredBytesForSearch(self, alloc, req.*, id, wrapped);
+        }
         return wrapped;
     }
     if (projection) |req| return projectStoredBytesForSearch(self, alloc, req.*, id, raw);
@@ -64856,6 +64864,8 @@ test "db artifact member navigation reads selected logical chunks without whole-
     defer a.free(first);
     const second = try internal_keys.chunkArtifactKeyAlloc(a, "parent", "chunks", 1);
     defer a.free(second);
+    const third = try internal_keys.chunkArtifactKeyAlloc(a, "parent", "chunks", 2);
+    defer a.free(third);
     const stale = try internal_keys.chunkArtifactKeyAlloc(a, "parent", "chunks", 9);
     defer a.free(stale);
     const scope = (try manifests.keyForMemberAlloc(a, first)).?;
@@ -64865,12 +64875,13 @@ test "db artifact member navigation reads selected logical chunks without whole-
     const second_value = "9007199254740993.0";
     try output.append(0, first_value);
     try output.append(1, second_value);
+    try output.append(2, "opaque");
     const spec = try generations.Spec.init(.{ .namespace = @splat(1), .epoch = 1, .catalog_digest = @splat(2) }, scope, @splat(3), output.finish(), 1);
     var plan = try generations.Plan.init(a, scope, spec);
     defer plan.deinit();
     const encoded = spec.encode();
     try db.core.store.putBatch(&.{ .{ .key = plan.head_key, .value = &encoded }, .{ .key = stale, .value = "obsolete" } }, &.{});
-    for ([_][]const u8{ first_value, second_value, "unpublished tail" }, 0..) |value, ordinal| {
+    for ([_][]const u8{ first_value, second_value, "opaque", "unpublished tail" }, 0..) |value, ordinal| {
         const key = try a.alloc(u8, plan.row_prefix.len + 4);
         defer a.free(key);
         @memcpy(key[0..plan.row_prefix.len], plan.row_prefix);
@@ -64901,10 +64912,11 @@ test "db artifact member navigation reads selected logical chunks without whole-
             .include_all_fields = false,
             .fields = &.{"n"},
             .preserve_json_numbers = preserve,
-            .limit = 2,
+            .limit = 3,
         }, "chunks");
         defer members.deinit();
-        try std.testing.expectEqual(@as(usize, 2), members.hits.len);
+        try std.testing.expectEqual(@as(usize, 3), members.hits.len);
+        try std.testing.expectEqualStrings("{\"$\":\"opaque\"}", members.hits[2].stored_data.?);
         try std.testing.expectEqualStrings(if (preserve) "{\"n\":1.2500}" else "{\"n\":1.25}", members.hits[0].stored_data.?);
         try std.testing.expectEqualStrings(if (preserve) "{\"$\":9007199254740993.0}" else "{\"$\":9007199254740992}", members.hits[1].stored_data.?);
     }
@@ -83793,12 +83805,28 @@ test "batched search hydration applies indexed relational selectors once" {
     var db = try DB.open(a, dir.path(), .{ .start_index_workers = false });
     defer db.close();
     try db.setSchema(.{ .version = 1, .storage_mode = .relational, .relational_columns = &.{.{ .name = "payload", .path = "payload", .column_type = .json, .is_json = true, .json_kind = .any }} });
-    try db.batch(.{ .writes = &.{.{ .key = "row", .value = "{\"payload\":[0,9007199254740993.0]}" }} });
+    try db.batch(.{ .writes = &.{.{ .key = "row", .value = "{\"payload\":[0,0.123456789012345678901]}" }} });
     for ([_]bool{ false, true }) |preserve| {
         const rows = try db.loadProjectedSearchDocumentMany(a, .{ .fields = &.{"payload.1"}, .include_all_fields = false, .preserve_json_numbers = preserve }, &.{ "row", "missing" });
         defer freeOptionalOwnedBytes(a, rows);
-        try std.testing.expectEqualStrings(if (preserve) "{\"payload\":[9007199254740993.0]}" else "{\"payload\":[9007199254740992]}", rows[0].?);
+        try std.testing.expectEqualStrings(if (preserve) "{\"payload\":[0.123456789012345678901]}" else "{\"payload\":[0.12345678901234568]}", rows[0].?);
         try std.testing.expect(rows[1] == null);
+    }
+    // Normalizing an already selected native cell must not retain a second
+    // response-sized body in a caller arena.
+    const wide = try a.alloc(u8, 128 * 1024);
+    defer a.free(wide);
+    @memset(wide, 'x');
+    const doc = try std.json.Stringify.valueAlloc(a, .{ .payload = wide }, .{});
+    defer a.free(doc);
+    try db.batch(.{ .writes = &.{.{ .key = "wide", .value = doc }} });
+    var direct_capacity: usize = 0;
+    for ([_]bool{ true, false }) |preserve| {
+        var response = std.heap.ArenaAllocator.init(a);
+        defer response.deinit();
+        const rows = try db.loadProjectedSearchDocumentMany(response.allocator(), .{ .fields = &.{"payload"}, .include_all_fields = false, .preserve_json_numbers = preserve }, &.{"wide"});
+        try std.testing.expectEqualStrings(doc, rows[0].?);
+        if (preserve) direct_capacity = response.queryCapacity() else try std.testing.expect(response.queryCapacity() <= direct_capacity + 16 * 1024);
     }
 }
 
