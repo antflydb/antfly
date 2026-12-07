@@ -4837,6 +4837,8 @@ pub const ManagedCohortMount = struct {
     host: *ControlledRaftHost,
     router: *cohort.Router,
     registration: cohort.Router.Registration,
+    plan: wire.Plan,
+    reporter: u64,
 
     fn pending(_: *anyopaque, _: @import("../metadata/store_root_enrollment.zig").Identity, _: raft_engine.runtime.transport_iface.PeerBatch) anyerror!void {
         return error.ReadUnavailable;
@@ -4853,6 +4855,8 @@ pub const ManagedCohortMount = struct {
         errdefer a.destroy(mount);
         mount.alloc = a;
         mount.router = router;
+        mount.plan = ticket.file.entry.plan;
+        mount.reporter = request.reporter;
         mount.link = try cohort.Link.init(a, io, cfg.replica_root_dir, ticket, request, destinations, executor, .{ .ptr = mount, .accept = pending }, max_bytes);
         errdefer mount.link.deinit();
         // Init can queue initial traffic. Run all network delivery off the
@@ -4913,6 +4917,99 @@ pub const ManagedCohortMount = struct {
         self.host.deinit();
         self.link.deinit();
         self.alloc.destroy(self);
+    }
+};
+
+pub const ManagedRangeKeys = struct {
+    operator_secret: []const u8,
+    field_keyring_path: []const u8,
+};
+
+/// Owns the routes for one data server. Mounting uses the serialized control
+/// lane. Only the final insertion and Raft progress take the range lock, so
+/// metadata reads and key or storage I/O cannot hold up other ranges.
+pub const ManagedRaftRanges = struct {
+    const cohort = @import("../raft/transport/managed_cohort.zig");
+    const wire = @import("../metadata/managed_table_file.zig");
+    const HttpExecutor = @import("../raft/transport/std_http_executor.zig").StdHttpExecutor;
+    const Executor = antfly.raft.transport.http_common.RequestExecutor;
+
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    router: cohort.Router,
+    mutex: std.Io.Mutex = .init,
+    mounts: std.AutoArrayHashMapUnmanaged(u64, *ManagedCohortMount) = .empty,
+    executor: HttpExecutor,
+
+    pub fn init(a: std.mem.Allocator, io: std.Io, node_id: u64) ManagedRaftRanges {
+        return .{
+            .alloc = a,
+            .io = io,
+            .router = .init(a, io, node_id),
+            .executor = .init(a, .{ .resolve_before_connect = true }),
+        };
+    }
+
+    pub fn ensureMounted(self: *ManagedRaftRanges, cfg: DataServerConfig, ticket: wire.BootstrapTicket, request: wire.TicketRequest, catalog: *const antfly.metadata_api.AdminSnapshot, executor: Executor, max_bytes: usize) !*ControlledRaftHost {
+        const group = request.range_group;
+        if (try self.existing(ticket, request)) |host| return host;
+        // Reserve capacity before bootstrap so a published route can't be
+        // stranded by allocation failure on insertion.
+        {
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            try self.mounts.ensureUnusedCapacity(self.alloc, 1);
+        }
+        const mount = try ManagedCohortMount.open(self.alloc, self.io, cfg, ticket, request, catalog, &self.router, executor, max_bytes, .{ .async_send_worker_count = 2 });
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.mounts.putAssumeCapacityNoClobber(group, mount);
+        return mount.host;
+    }
+
+    fn existing(self: *ManagedRaftRanges, ticket: wire.BootstrapTicket, request: wire.TicketRequest) !?*ControlledRaftHost {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        const mount = self.mounts.get(request.range_group) orelse return null;
+        if (!std.meta.eql(ticket.file.entry.plan, mount.plan) or !std.meta.eql(request.identity, mount.plan.identity) or
+            request.metadata_group != mount.plan.group.metadata_group_id or request.reporter != mount.reporter)
+            return error.StoreRootEnrollmentChanged;
+        return mount.host;
+    }
+
+    /// Called by the serialized control lane when a range must reopen.
+    pub fn retire(self: *ManagedRaftRanges, group: u64) bool {
+        self.mutex.lockUncancelable(self.io);
+        const removed = self.mounts.fetchSwapRemove(group);
+        self.mutex.unlock(self.io);
+        const mount = (removed orelse return false).value;
+        mount.deinit();
+        return true;
+    }
+
+    pub fn runRound(self: *ManagedRaftRanges, tick: bool) !void {
+        // A control task can own the lock during insertion. Let the next Raft
+        // turn drain this lane when the lock is busy.
+        if (!self.mutex.tryLock()) return;
+        defer self.mutex.unlock(self.io);
+        for (self.mounts.values()) |mount| {
+            const raft = &mount.host.raft;
+            _ = (if (tick) raft.runRound(1, 8) else raft.runProgressRoundBounded(32, 8)) catch |err| switch (err) {
+                error.Canceled, error.Cancelled => return err,
+                else => {
+                    std.log.warn("managed raft range deferred group={d} err={s}", .{ mount.link.group, @errorName(err) });
+                    continue;
+                },
+            };
+        }
+    }
+
+    /// The control and progress lanes are quiescent before destruction.
+    pub fn deinit(self: *ManagedRaftRanges) void {
+        for (self.mounts.values()) |mount| mount.deinit();
+        self.mounts.deinit(self.alloc);
+        self.router.deinit();
+        self.executor.deinit();
     }
 };
 
@@ -4997,6 +5094,7 @@ pub const DataServerConfig = struct {
     store_registration: ?StoreRegistrationConfig = null,
     /// Borrowed node-local keys and exact managed runtime owner selection.
     managed_file_provisioning: ?@import("managed_replica.zig").ManagedFileProvisioning = null,
+    managed_range_keys: ?ManagedRangeKeys = null,
     native_owner_report: ?NativeOwnerReportPort = null,
     group_leadership_source: ?GroupLeadershipSource = null,
     group_membership_source: ?GroupMembershipSource = null,
@@ -6237,6 +6335,8 @@ pub const DataServer = struct {
     data_raft_reconcile_mutex: std.atomic.Mutex = .unlocked,
     initial_fk_retirement_running: std.atomic.Value(bool) = .init(false),
     managed_file_provisioning: ?@import("managed_replica.zig").ManagedFileProvisioning = null,
+    managed_range_keys: ?ManagedRangeKeys = null,
+    managed_raft_ranges: ?*ManagedRaftRanges = null,
     managed_file_running: std.atomic.Value(bool) = .init(false),
     managed_file_sweep: @import("managed_replica.zig").ManagedFileSweep = .{},
     managed_file_next_at_ns: u64 = 0,
@@ -6947,6 +7047,7 @@ pub const DataServer = struct {
             .snapshot_key_registry = cfg.snapshot_key_registry,
             .store_registration = cfg.store_registration,
             .managed_file_provisioning = cfg.managed_file_provisioning,
+            .managed_range_keys = cfg.managed_range_keys,
             .native_owner_report = cfg.native_owner_report,
             .group_leadership_source = cfg.group_leadership_source,
             .group_membership_source = cfg.group_membership_source,
@@ -6995,6 +7096,7 @@ pub const DataServer = struct {
             .snapshot_key_registry = cfg.snapshot_key_registry,
             .store_registration = cfg.store_registration,
             .managed_file_provisioning = cfg.managed_file_provisioning,
+            .managed_range_keys = cfg.managed_range_keys,
             .native_owner_report = cfg.native_owner_report,
             .group_leadership_source = cfg.group_leadership_source orelse GroupLeadershipSource.fromManagedHostService(&svc.raft),
             .group_membership_source = cfg.group_membership_source orelse GroupMembershipSource.fromManagedHostService(&svc.raft),
@@ -7043,6 +7145,7 @@ pub const DataServer = struct {
             .snapshot_key_registry = cfg.snapshot_key_registry,
             .store_registration = cfg.store_registration,
             .managed_file_provisioning = cfg.managed_file_provisioning,
+            .managed_range_keys = cfg.managed_range_keys,
             .native_owner_report = cfg.native_owner_report,
             .group_leadership_source = cfg.group_leadership_source orelse GroupLeadershipSource.fromManagedHttpHostService(&svc.raft),
             .group_membership_source = cfg.group_membership_source orelse GroupMembershipSource.fromManagedHttpHostService(&svc.raft),
@@ -9221,8 +9324,37 @@ pub const DataServer = struct {
         return true;
     }
 
+    fn mountManagedRange(ptr: *anyopaque, ticket: @import("../metadata/managed_table_file.zig").BootstrapTicket, request: @import("../metadata/managed_table_file.zig").TicketRequest, _: []const u64, context: antfly.public_api.operation.RequestContext) !?u64 {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
+        if (try ranges.existing(ticket, request) != null) return null;
+        const raft = self.data_raft orelse return error.RaftRuntimeUnavailable;
+        var catalog = (try self.status_source.linearizableSnapshot(context)) orelse return error.ReadUnavailable;
+        defer self.status_source.freeAdminSnapshot(&catalog);
+        try context.ensureActive();
+        _ = try ranges.ensureMounted(.{
+            .replica_root_dir = self.write_source.replica_root_dir,
+            .store_registration = self.store_registration,
+            .primary_key_registry = self.primary_key_registry,
+            .snapshot_key_registry = self.snapshot_key_registry,
+            .storage_kernel_context_handle = self.storageKernelContextHandle(),
+        }, ticket, request, &catalog, ranges.executor.executor(), raft.host.http_host.server.cfg.max_request_bytes);
+        // The controlled WAL and projection host cannot attest a serving
+        // Lite selection. A later real storage-owner observation will supply
+        // that generation and allow an installation receipt.
+        return null;
+    }
+
     fn runManagedFileRound(self: *DataServer) !void {
-        const provisioning = self.managed_file_provisioning orelse return;
+        const provisioning = self.managed_file_provisioning orelse blk: {
+            const keys = self.managed_range_keys orelse return;
+            break :blk @import("managed_replica.zig").ManagedFileProvisioning{
+                .operator_secret = keys.operator_secret,
+                .field_keyring_path = keys.field_keyring_path,
+                .ptr = self,
+                .generation_fn = mountManagedRange,
+            };
+        };
         if (self.data_raft == null or !self.store_registration_confirmed) return;
         const registration = self.store_registration orelse return;
         if (self.managed_file_running.swap(true, .acq_rel)) return;
@@ -12200,6 +12332,17 @@ pub const DataServer = struct {
                 raft.host.http_host.server.cfg.max_managed_checkpoint_bytes = raft.host.http_host.transport_stack.snapshot_transport.cfg.max_snapshot_bytes;
                 raft.host.http_host.transport_stack.snapshot_transport.cfg.managed_peer_authority = authority;
             }
+            if (self.managed_range_keys != null and self.managed_raft_ranges == null) {
+                const registration = self.store_registration orelse return error.StoreRegistrationRequired;
+                if (self.primary_key_registry.directory == null or raft.host.owned_wal_replica_provider == null)
+                    return error.ManagedPrimaryKeyPolicyUnavailable;
+                const runtime = self.backend_runtime orelse return error.BackendRuntimeUnavailable;
+                const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
+                const ranges = try self.alloc.create(ManagedRaftRanges);
+                ranges.* = .init(self.alloc, io, registration.node_id);
+                self.managed_raft_ranges = ranges;
+                raft.host.http_host.server.cfg.managed_cohort_router = &ranges.router;
+            }
             try raft.start();
             self.data_raft_base_uri = try raft.baseUri(self.alloc);
             if (raft.host.http_host.host.startup_managed_reconcile_pending and raft.host.http_host.host.deps.managed_bootstrap_authority != null) {
@@ -12307,6 +12450,7 @@ pub const DataServer = struct {
             defer self.data_raft_mutex.unlock();
             try raft.runRound();
         }
+        if (self.managed_raft_ranges) |ranges| try ranges.runRound(true);
     }
 
     /// Advances one production Raft progress turn, applying the same
@@ -12326,8 +12470,11 @@ pub const DataServer = struct {
         // Preserve the blocking ticker's ordering: charging may suspend.
         if (self.work_cost_port) |port| try port.charge(.raft_round, 1);
         if (!self.data_raft_mutex.tryLock()) return false;
-        defer self.data_raft_mutex.unlock();
-        raft.runRound() catch |err| try handleRaftProgressError(err);
+        {
+            defer self.data_raft_mutex.unlock();
+            raft.runRound() catch |err| try handleRaftProgressError(err);
+        }
+        if (self.managed_raft_ranges) |ranges| try ranges.runRound(true);
         return true;
     }
 
@@ -12410,9 +12557,12 @@ pub const DataServer = struct {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const raft = self.data_raft orelse return;
         if (self.work_cost_port) |port| try port.charge(.raft_round, 1);
-        lockAtomic(&self.data_raft_mutex);
-        defer self.data_raft_mutex.unlock();
-        raft.runRaftProgressOnly() catch |err| try handleRaftProgressError(err);
+        {
+            lockAtomic(&self.data_raft_mutex);
+            defer self.data_raft_mutex.unlock();
+            raft.runRaftProgressOnly() catch |err| try handleRaftProgressError(err);
+        }
+        if (self.managed_raft_ranges) |ranges| try ranges.runRound(false);
     }
 
     fn raftQuarantineAdminSource(self: *DataServer) antfly.public_api.http_server.RaftQuarantineAdminSource {
@@ -12812,6 +12962,12 @@ pub const DataServer = struct {
         // Drain them before destroying Raft, not merely before destroying the
         // apply state that owns the write source.
         if (self.data_raft_apply) |apply_sm| apply_sm.write_source.quiesce();
+        if (self.managed_raft_ranges) |ranges| {
+            if (self.data_raft) |raft| raft.host.http_host.server.cfg.managed_cohort_router = null;
+            ranges.deinit();
+            self.alloc.destroy(ranges);
+            self.managed_raft_ranges = null;
+        }
         if (self.data_raft) |raft| {
             raft.deinit();
             self.alloc.destroy(raft);
@@ -33048,6 +33204,7 @@ pub const DataServer = struct {
             .snapshot_key_registry = cfg.snapshot_key_registry,
             .store_registration = cfg.store_registration,
             .managed_file_provisioning = cfg.managed_file_provisioning,
+            .managed_range_keys = cfg.managed_range_keys,
             .native_owner_report = cfg.native_owner_report,
             .group_leadership_source = cfg.group_leadership_source orelse if (data_raft) |raft| GroupLeadershipSource.fromManagedHttpHostService(raft) else null,
             .group_membership_source = cfg.group_membership_source orelse if (data_raft) |raft| GroupMembershipSource.fromManagedHttpHostService(raft) else null,

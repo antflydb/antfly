@@ -89356,8 +89356,8 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
             return true;
         }
 
-        fn tick(tap: *@This(), hosted: [3]?*DataRuntime.ControlledRaftHost) !void {
-            for (hosted) |candidate| _ = try candidate.?.raft.runRound(1, 8);
+        fn tick(tap: *@This(), ranges: *[3]DataRuntime.ManagedRaftRanges) !void {
+            for (ranges) |*owned| try owned.runRound(true);
             try tap.io.sleep(.fromMilliseconds(2), .awake);
         }
 
@@ -89374,20 +89374,18 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     var tap: Tap = .{ .allocator = a, .base = http_executor.executor(), .io = io };
     defer if (tap.batch) |body| a.free(body);
     var hosts: [3]?*DataRuntime.ControlledRaftHost = @splat(null);
-    var mounts: [3]?*DataRuntime.ManagedCohortMount = @splat(null);
     var listeners: [3]?Listener = @splat(null);
     var applications: [3]raft_http.HttpServer = undefined;
     var endpoints: [3]cohort_transport.Endpoint = undefined;
-    var routers: [3]cohort_transport.Router = undefined;
-    for (&routers, voter_ids) |*router, voter| router.* = .init(a, io, voter);
+    var mounted_ranges: [3]DataRuntime.ManagedRaftRanges = undefined;
+    for (&mounted_ranges, voter_ids) |*ranges, voter| ranges.* = .init(a, io, voter);
     defer {
         tap.release_slow.set(io);
-        for (mounts) |entry| if (entry) |mount| mount.deinit();
         for (&listeners) |*entry| if (entry.*) |*listener| listener.deinit();
-        for (&routers) |*router| router.deinit();
+        for (&mounted_ranges) |*ranges| ranges.deinit();
     }
-    for (&applications, &listeners, &endpoints, &routers, voter_ids) |*app, *bound, *endpoint, *router, member| {
-        app.* = raft_http.HttpServer.init(a, .{ .managed_cohort_router = router }, raft_engine.runtime.BinaryCodec.codec(), .{ .ptr = &tap, .vtable = &.{ .handle_peer_batch = Tap.rejectOrdinary } }, null, null);
+    for (&applications, &listeners, &endpoints, &mounted_ranges, voter_ids) |*app, *bound, *endpoint, *ranges, member| {
+        app.* = raft_http.HttpServer.init(a, .{ .managed_cohort_router = &ranges.router }, raft_engine.runtime.BinaryCodec.codec(), .{ .ptr = &tap, .vtable = &.{ .handle_peer_batch = Tap.rejectOrdinary } }, null, null);
         bound.* = Listener.init(a, .{}, app.executor());
         try bound.*.?.start();
         endpoint.* = .{ .node_id = member, .base_uri = try bound.*.?.baseUri(scratch) };
@@ -89419,7 +89417,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     var cfgs: [3]DataRuntime.DataServerConfig = undefined;
     var requests: [3]managed_file.TicketRequest = undefined;
     var tickets: [3]managed_file.BootstrapTicket = undefined;
-    for (&hosts, &mounts, &cfgs, &requests, &tickets, &peer_routes, second_replicas, 0..) |*owner, *mount, *cfg, *boot_request, *boot_ticket, *routes, member, i| {
+    for (&hosts, &mounted_ranges, &cfgs, &requests, &tickets, &peer_routes, second_replicas, 0..) |*owner, *ranges, *cfg, *boot_request, *boot_ticket, *routes, member, i| {
         const identity = member.identity;
         const directory = try std.fmt.allocPrint(scratch, "{s}/replica-{d}", .{ root_parent, i });
         if (i != 0) {
@@ -89456,17 +89454,17 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         if (i == 0) {
             var unauthorized = route_catalog;
             unauthorized.status.metadata_incarnation.?[0] ^= 1;
-            try std.testing.expectError(error.StoreRootEnrollmentChanged, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &unauthorized, &routers[i], tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }));
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &unauthorized, &ranges.router, tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }));
             unauthorized = route_catalog;
             unauthorized.peer_view = true;
-            try std.testing.expectError(error.StoreRootEnrollmentChanged, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &unauthorized, &routers[i], tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }));
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &unauthorized, &ranges.router, tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }));
             // A healthy endpoint name cannot substitute a different root.
             route_stores[peer_index].replica_root_incarnation ^= 1;
-            try std.testing.expectError(error.StoreRootEnrollmentChanged, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &route_catalog, &routers[i], tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }));
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &route_catalog, &ranges.router, tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }));
             route_stores[peer_index].replica_root_incarnation ^= 1;
             const actual_address = route_stores[peer_index].raft_url;
             route_stores[peer_index].raft_url = "https://user:secret@wrong.invalid";
-            try std.testing.expectError(error.MissingPeerEndpoint, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &route_catalog, &routers[i], tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }));
+            try std.testing.expectError(error.MissingPeerEndpoint, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &route_catalog, &ranges.router, tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }));
             route_stores[peer_index].raft_url = actual_address;
         }
         // A catalog view only lends its route addresses during startup.
@@ -89474,10 +89472,13 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         const temporary_uri = try a.dupe(u8, original);
         defer a.free(temporary_uri);
         route_stores[peer_index].raft_url = temporary_uri;
-        mount.* = try DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &route_catalog, &routers[i], tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 });
+        owner.* = try ranges.ensureMounted(cfg.*, boot_ticket.*, boot_request.*, &route_catalog, tap.executor(), 1024 * 1024);
         route_stores[peer_index].raft_url = original;
         @memset(temporary_uri, 0);
-        owner.* = mount.*.?.host;
+        try std.testing.expectEqual(owner.*.?, try ranges.ensureMounted(cfg.*, boot_ticket.*, boot_request.*, &route_catalog, tap.executor(), 1024 * 1024));
+        var changed_ticket = boot_ticket.*;
+        changed_ticket.file.entry.plan.expected.file_id[0] ^= 1;
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, ranges.ensureMounted(cfg.*, changed_ticket, boot_request.*, &route_catalog, tap.executor(), 1024 * 1024));
         try std.testing.expectEqualSlices(u64, &voter_ids, owner.*.?.replica.wal.store.conf_state.voters);
     }
     const first_host = hosts[0].?;
@@ -89495,7 +89496,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     try first_host.raft.host.campaignGroup(second_group);
     for (0..240) |_| {
         if (first_host.raft.host.isLocalLeader(second_group) and tap.slow_started.load(.acquire)) break;
-        try tap.tick(hosts);
+        try tap.tick(&mounted_ranges);
     }
     try std.testing.expect(tap.slow_started.load(.acquire));
     try std.testing.expect(first_host.raft.host.isLocalLeader(second_group));
@@ -89505,14 +89506,14 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     const committed = accepted orelse return error.TestUnexpectedResult;
     for (0..240) |_| {
         if (hosts[2].?.replica.wal.completedAppliedIndex() >= committed) break;
-        try tap.tick(hosts);
+        try tap.tick(&mounted_ranges);
     }
     try std.testing.expectEqual(committed, hosts[2].?.replica.wal.completedAppliedIndex());
     try std.testing.expect(hosts[1].?.replica.wal.completedAppliedIndex() < committed);
     tap.release_slow.set(io);
     for (0..240) |_| {
         if (hosts[1].?.replica.wal.completedAppliedIndex() >= committed) break;
-        try tap.tick(hosts);
+        try tap.tick(&mounted_ranges);
     }
     for (hosts) |host| {
         try std.testing.expectEqual(committed, host.?.replica.wal.completedAppliedIndex());
@@ -89532,13 +89533,11 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         try std.testing.expectEqual(@as(u16, 403), rejected.status);
     }
     // Retire one range while the node's listener stays available.
-    const retired_registration = mounts[2].?.registration;
-    mounts[2].?.deinit();
-    mounts[2] = null;
+    const retired_registration = mounted_ranges[2].mounts.get(second_group).?.registration;
+    try std.testing.expect(mounted_ranges[2].retire(second_group));
     hosts[2] = null;
-    mounts[2] = try DataRuntime.ManagedCohortMount.open(a, io, cfgs[2], tickets[2], requests[2], &route_catalog, &routers[2], tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 });
-    hosts[2] = mounts[2].?.host;
-    try std.testing.expect(!routers[2].unregister(retired_registration));
+    hosts[2] = try mounted_ranges[2].ensureMounted(cfgs[2], tickets[2], requests[2], &route_catalog, tap.executor(), 1024 * 1024);
+    try std.testing.expect(!mounted_ranges[2].router.unregister(retired_registration));
     var stale_delivery = try tap.base.execute(a, .{ .method = .POST, .uri = tap.capture_uri, .body = captured, .content_type = "application/octet-stream" });
     defer stale_delivery.deinit(a);
     try std.testing.expectEqual(@as(u16, 409), stale_delivery.status);
@@ -89549,7 +89548,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     try first_host.raft.host.proposeWithReceipt(second_group, "put:cohort=restarted-channel", &after_restart);
     for (0..240) |_| {
         if (hosts[2].?.replica.wal.completedAppliedIndex() >= after_restart.?) break;
-        try tap.tick(hosts);
+        try tap.tick(&mounted_ranges);
     }
     try std.testing.expectEqual(after_restart.?, hosts[2].?.replica.wal.completedAppliedIndex());
 
@@ -89586,8 +89585,8 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     extra_tap.capture_uri = try std.fmt.allocPrint(scratch, "{s}{s}", .{ endpoints[0].base_uri, cohort_transport.batch_path });
     var extra_link = try cohort_transport.Link.init(a, io, replica_path, boot_after_restart, resumed_boot, &peer_routes[0], tap.base, .{ .ptr = &extra_receiver, .accept = ExtraReceiver.accept }, 1024 * 1024);
     defer extra_link.deinit();
-    const extra_registration = try routers[0].register(&extra_link);
-    defer _ = routers[0].unregister(extra_registration);
+    const extra_registration = try mounted_ranges[0].router.register(&extra_link);
+    defer _ = mounted_ranges[0].router.unregister(extra_registration);
     var alternate_peer = try cohort_transport.Link.init(a, io, other_node.replica_root_dir, other_ticket, other_boot, &peer_routes[1], extra_tap.executor(), .{ .ptr = &extra_tap, .accept = pendingCohortReceiver }, 1024 * 1024);
     defer alternate_peer.deinit();
     try alternate_peer.transport().sendPeerBatches(&.{.{
@@ -89605,7 +89604,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     try first_host.raft.host.proposeWithReceipt(second_group, "put:cohort=shared-listener", &after_reroute);
     for (0..240) |_| {
         if (hosts[2].?.replica.wal.completedAppliedIndex() >= after_reroute.?) break;
-        try tap.tick(hosts);
+        try tap.tick(&mounted_ranges);
     }
     try std.testing.expectEqual(after_reroute.?, hosts[2].?.replica.wal.completedAppliedIndex());
     try std.testing.expectEqual(@as(usize, 1), extra_receiver.deliveries.load(.acquire));

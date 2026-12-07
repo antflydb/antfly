@@ -680,8 +680,11 @@ owns the host, route and delivery workers as one lifecycle. It copies the
 peer addresses from the authoritative store directory so it can outlive
 that catalog view. Each address must match the physical root named by the
 signed cohort. Reopen checks the durable voter set against the ticket.
-The default server still needs automatic startup, transport and operator
-configuration, grant-aware routing and atomic publication for public server creation. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
+A data server configured with node-local managed range keys mounts these
+hosts from its reservation worker and drives them from its Raft progress
+loop. The mount can replicate its controlled state while the catalog table
+stays hidden. Operator configuration, serving-owner generation reports,
+grant-aware routing and atomic publication are still open. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
 
 Named enrollment inside a single Lite file and migration of ordinary tables into
 managed tables remain open. To support managed tables through pgwire, the server
