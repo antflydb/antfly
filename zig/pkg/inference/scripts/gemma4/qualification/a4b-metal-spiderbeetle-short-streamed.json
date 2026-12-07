@@ -1,0 +1,27 @@
+{
+  "host": "Spiderbeetle",
+  "device": "Apple M4",
+  "memory_bytes": 17179869184,
+  "os_build": "macOS 27.0.1 (26A434)",
+  "prompt_tokens": 29,
+  "output_tokens": 16,
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "prompt_ids_sha256_le_i32": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+  "native_binary_sha256": "3578b25bef019b45c7eeaa2c1837c348c76c880c807c23dd5d161e77b8e4b0d0",
+  "pinned_binary_sha256": "1501e9c7f78fbbc0c57fd554eccd0639c0d8c08f4ba78630a059fc487c40f63a",
+  "pinned_token_trace_binary_sha256": "0ebc084bb487459692d507e9aa245826fa4fa0f1cbd7031f92c665b7dba3305f",
+  "native_output_ids_sha256_le_i32": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8",
+  "pinned_output_ids_sha256_le_i32": "929c8ac06cba738b6245aad9bf71f4627dc539c3e0f44eb3892b733900e29433",
+  "scope": "One warm-file rotation at greedy settings with F16 KV. Antfly used compiled whole-model execution and streamed Metal expert residency. Pinned llama.cpp used automatic fitting and reported CPU tensor overrides. Its separate token trace reproduced the timed process stdout. Both Antfly runs matched all 16 frozen native IDs.",
+  "runs": [
+    {"arm": "antfly", "budget_mib": 6144, "expert_slots": 45, "prefill_ms": 2773, "decode_ms": 2688, "fresh_s": 14.576840},
+    {"arm": "antfly", "budget_mib": 4096, "expert_slots": 24, "prefill_ms": 861, "decode_ms": 2310, "fresh_s": 3.705715},
+    {"arm": "pinned", "prefill_ms": 5810.69, "decode_ms": 2600.40, "fresh_s": 44.273226}
+  ],
+  "earlier_package": {
+    "sha256": "98e142cebbb3793544b14ce4b232299a18496e72c4f8c02e813f2701ccce01e0",
+    "exit_code": 86,
+    "budgets_mib": [6144, 4096],
+    "failure": "The Metal compiler rejected mixed SIMD input attribute types in both routed expert entry points before generation. The succeeding package includes the existing matching-type fix at 00f415f199f."
+  }
+}
