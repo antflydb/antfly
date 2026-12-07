@@ -1,0 +1,106 @@
+{
+  "package_sha256": "beeba89e7320cf95fae9e0d081aec5789d3099aaf15652139c529513d62e5761",
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "compiler": "Nix Zig 0.17.0",
+  "stinkbug_short_prefill_device_route": {
+    "scope": "Single timing pair with a separate one-token dispatch trace. Both timed arms matched all 16 frozen native output IDs.",
+    "prompt_tokens": 29,
+    "output_tokens": 16,
+    "output_ids": [
+      236798,
+      13215,
+      7146,
+      659,
+      35813,
+      573,
+      4903,
+      236772,
+      53767,
+      112168,
+      1547,
+      901,
+      4959,
+      4940,
+      19874,
+      1131
+    ],
+    "runs": [
+      {
+        "arm": "control",
+        "prefill_ms": 211,
+        "decode_ms": 215,
+        "fresh_ms": 618
+      },
+      {
+        "arm": "device",
+        "prefill_ms": 187,
+        "decode_ms": 219,
+        "fresh_ms": 576
+      }
+    ],
+    "one_token_dispatch_proof": {
+      "control": {
+        "index_expert_routes": 0,
+        "compact_expert_runs": 0,
+        "scatter_sorted_routes": 0,
+        "prepare_eight_route_scatter": 0
+      },
+      "device": {
+        "index_expert_routes": 30,
+        "compact_expert_runs": 30,
+        "scatter_sorted_routes": 30,
+        "prepare_eight_route_scatter": 30
+      }
+    }
+  },
+  "spiderbeetle_mixed_prefill": {
+    "scope": "One streamed timing pair with 4096 MiB for expert weights. The 512-row arm uses smaller edge chunks. Both arms matched all 3750 prompt IDs and all 32 frozen native output IDs.",
+    "prompt_tokens": 3750,
+    "output_tokens": 32,
+    "prompt_ids_sha256_le_i32": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+    "output_ids_sha256_le_i32": "6de0e45f3ebf99216c0f015fc1164936dda519917995056f372bfc411075b784",
+    "runs": [
+      {
+        "arm": "control",
+        "prefill_calls": 30,
+        "prefill_s": 69.848,
+        "decode_s": 5.931,
+        "fresh_s": 76.573293
+      },
+      {
+        "arm": "edge",
+        "prefill_calls": 12,
+        "prefill_s": 50.564,
+        "decode_s": 6.667,
+        "fresh_s": 58.087669
+      }
+    ]
+  },
+  "spiderbeetle_mapped_decode": {
+    "scope": "One streamed timing pair with identical 29 prompt IDs and 16 frozen native output IDs. The traced candidate used four mapped layers on each of 15 decode steps.",
+    "prompt_tokens": 29,
+    "output_tokens": 16,
+    "prompt_ids_sha256_le_i32": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+    "output_ids_sha256_le_i32": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8",
+    "runs": [
+      {
+        "arm": "control",
+        "mapped_calls": 0,
+        "prefill_s": 2.904,
+        "decode_s": 2.62,
+        "fresh_s": 6.409805,
+        "peak_rss_bytes": 413597696,
+        "peak_footprint_bytes": 453381456
+      },
+      {
+        "arm": "traced",
+        "mapped_calls": 60,
+        "prefill_s": 1.55,
+        "decode_s": 3.963,
+        "fresh_s": 6.086246,
+        "peak_rss_bytes": 417349632,
+        "peak_footprint_bytes": 453102904
+      }
+    ]
+  }
+}
