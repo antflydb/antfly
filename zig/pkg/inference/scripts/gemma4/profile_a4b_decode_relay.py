@@ -127,6 +127,9 @@ def main():
     parser.add_argument("--steps", type=int, default=32)
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--timeout", type=float, default=120)
+    parser.add_argument(
+        "--caller-known-hosts", help="Known-hosts file on the calling machine"
+    )
     parser.add_argument("--worker-known-hosts", help="Known-hosts file on each relay")
     parser.add_argument("--output", type=Path, required=True)
     opts = parser.parse_args()
@@ -167,7 +170,9 @@ def main():
                 payload = [
                     opts.hosts,
                     opts.caller_worker if idx is None else idx,
-                    opts.worker_known_hosts,
+                    opts.worker_known_hosts
+                    if idx is not None
+                    else opts.caller_known_hosts,
                     opts.steps,
                     worker_code,
                     opts.timeout,
@@ -176,7 +181,7 @@ def main():
                     on_host(
                         host,
                         ["python3", "-", json.dumps(payload)],
-                        opts.worker_known_hosts,
+                        opts.caller_known_hosts,
                     ),
                     input=code,
                     capture_output=True,
@@ -222,7 +227,11 @@ def main():
         {"coordinator_worker": idx, "seconds": value} for idx, value in medians.items()
     ]
     if medians:
-        profile["coordinator_worker"] = min(medians, key=medians.get)
+        selected = min(medians, key=medians.get)
+        profile["coordinator_worker"] = selected
+        profile["worker_known_hosts"] = (
+            opts.caller_known_hosts if selected is None else opts.worker_known_hosts
+        )
     with opts.output.open("x") as f:
         json.dump(profile, f, indent=2)
         f.write("\n")

@@ -933,6 +933,11 @@ def public_generate(argv):
                 type(selected) is not int or not 0 <= selected < len(opts.a4b_worker)
             ):
                 raise ValueError("invalid coordinator worker index")
+            if opts.worker_known_hosts is None:
+                known_hosts = profile.get("worker_known_hosts")
+                if known_hosts is not None and not isinstance(known_hosts, str):
+                    raise ValueError("invalid known-hosts file in relay profile")
+                opts.worker_known_hosts = known_hosts
             opts.coordinator_worker = selected
             if caller_worker is not None:
                 opts.a4b_worker[caller_worker][0] = (
