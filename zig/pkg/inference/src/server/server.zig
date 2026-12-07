@@ -265,6 +265,21 @@ fn shouldDeferStreamContentForReasoning(
         config.grammar == null;
 }
 
+test "DiffusionGemma direct and batch dispatch recognize the resident model" {
+    inline for (.{ backends_mod.BackendType.cuda, backends_mod.BackendType.metal }) |kind| {
+        if (comptime (kind == .cuda and build_options.enable_cuda) or (kind == .metal and build_options.enable_metal)) {
+            // These paths inspect the vtable and template before touching the device.
+            var runtime_stub: Node.DiffusionGemma.Runtime(kind) = undefined;
+            const resident = Node.ResidentGenerator.fromSession(runtime_stub.asSession()) orelse return error.TestExpectedResidentGenerator;
+            try std.testing.expect(if (kind == .cuda) resident == .diffusion_cuda else resident == .diffusion_metal);
+            try std.testing.expectEqual(@as(usize, 1), resident.maxActiveRequests());
+            var model: model_manager_mod.LoadedModel = undefined;
+            model.chat_tmpl = null;
+            try std.testing.expectError(error.MissingChatTemplate, resident.init(std.testing.allocator, &model, .{}, &.{}, .{}, null, 0));
+        }
+    }
+}
+
 test "channel streaming defers content only when reasoning can precede it" {
     const Probe = struct { gpt_config: gpt_model_mod.Config };
     const pipeline = Probe{ .gpt_config = .{
@@ -6543,18 +6558,23 @@ pub const Node = struct {
 
     const InklingCuda = @import("../architectures/inkling2_session.zig");
     const InklingMetal = @import("../architectures/inkling2_session_metal.zig");
+    const DiffusionGemma = @import("../architectures/diffusion_gemma_session.zig");
 
     const Qwen4Cuda = @import("../architectures/qwen4_session.zig");
     const ResidentGenerator = union(enum) {
         qwen4: *Qwen4Cuda.Runtime,
         cuda: *InklingCuda.Runtime,
         metal: *InklingMetal.Runtime,
+        diffusion_cuda: *DiffusionGemma.Runtime(.cuda),
+        diffusion_metal: *DiffusionGemma.Runtime(.metal),
 
         fn fromSession(session: backends_mod.Session) ?ResidentGenerator {
             if (comptime build_options.enable_metal) {
+                if (DiffusionGemma.Runtime(.metal).fromSession(session)) |resident| return .{ .diffusion_metal = resident };
                 if (InklingMetal.Runtime.fromSession(session)) |resident| return .{ .metal = resident };
             }
             if (comptime build_options.enable_cuda) {
+                if (DiffusionGemma.Runtime(.cuda).fromSession(session)) |resident| return .{ .diffusion_cuda = resident };
                 if (Qwen4Cuda.Runtime.fromSession(session)) |model| return .{ .qwen4 = model };
                 if (InklingCuda.Runtime.fromSession(session)) |resident| return .{ .cuda = resident };
             }
@@ -6566,10 +6586,19 @@ pub const Node = struct {
                 .qwen4 => Qwen4Cuda.max_active_requests,
                 .cuda => InklingCuda.max_active_requests,
                 .metal => InklingMetal.max_active_requests,
+                .diffusion_cuda, .diffusion_metal => DiffusionGemma.max_active_requests,
             };
         }
 
-        fn init(self: ResidentGenerator, allocator: std.mem.Allocator, model: *model_manager_mod.LoadedModel, control: InferenceExecutionControl, input: []const generation.Message, config: generation.GenerationConfig, limit: ?usize) !ResidentPipeline {
+        fn unsupportedRequest(self: ResidentGenerator) anyerror {
+            return switch (self) {
+                .qwen4 => error.UnsupportedQwen4Request,
+                .cuda, .metal => error.UnsupportedInkling2Request,
+                .diffusion_cuda, .diffusion_metal => error.UnsupportedDiffusionOption,
+            };
+        }
+
+        fn init(self: ResidentGenerator, allocator: std.mem.Allocator, model: *model_manager_mod.LoadedModel, control: InferenceExecutionControl, input: []const generation.Message, config: generation.GenerationConfig, limit: ?usize, explicit_scratch_limit: usize) !ResidentPipeline {
             return switch (self) {
                 .qwen4 => |resident| if (comptime build_options.enable_cuda) .{ .qwen4 = try Qwen4Cuda.Pipeline.init(allocator, resident, model.session, model.getTokenizer(), control, input, config, limit) } else unreachable,
                 .cuda => |resident| if (comptime build_options.enable_cuda)
@@ -6584,20 +6613,46 @@ pub const Node = struct {
                     } }
                 else
                     unreachable,
+                .diffusion_cuda => |resident| if (comptime build_options.enable_cuda)
+                    .{ .diffusion_cuda = try initDiffusionPipeline(.cuda, allocator, model, resident, control, limit, explicit_scratch_limit) }
+                else
+                    unreachable,
+                .diffusion_metal => |resident| if (comptime build_options.enable_metal)
+                    .{ .diffusion_metal = try initDiffusionPipeline(.metal, allocator, model, resident, control, limit, explicit_scratch_limit) }
+                else
+                    unreachable,
             };
         }
     };
+
+    fn initDiffusionPipeline(comptime kind: backends_mod.BackendType, allocator: std.mem.Allocator, model: *model_manager_mod.LoadedModel, resident: *DiffusionGemma.Runtime(kind), control: InferenceExecutionControl, input_limit: ?usize, explicit_scratch_limit: usize) !DiffusionGemma.ServingPipeline(kind) {
+        const template = model.chat_tmpl orelse return error.MissingChatTemplate;
+        return .{
+            .allocator = allocator,
+            .session = model.session,
+            .resident = resident,
+            .tokenizer = model.getTokenizer(),
+            .manifest = &model.manifest,
+            .control = control,
+            .template = template,
+            .input_limit = input_limit,
+            .explicit_scratch_limit = explicit_scratch_limit,
+        };
+    }
 
     const ResidentPipeline = union(enum) {
         qwen4: Qwen4Cuda.Pipeline,
         cuda: InklingCuda.Pipeline,
         metal: InklingMetal.ServingPipeline,
+        diffusion_cuda: DiffusionGemma.ServingPipeline(.cuda),
+        diffusion_metal: DiffusionGemma.ServingPipeline(.metal),
 
         fn deinit(self: *ResidentPipeline) void {
             switch (self.*) {
                 .qwen4 => |*pipeline| if (comptime build_options.enable_cuda) pipeline.deinit() else unreachable,
                 .cuda => |*pipeline| if (comptime build_options.enable_cuda) pipeline.deinit() else unreachable,
                 .metal => |*pipeline| if (comptime build_options.enable_metal) pipeline.deinit() else unreachable,
+                .diffusion_cuda, .diffusion_metal => {},
             }
         }
 
@@ -6612,6 +6667,8 @@ pub const Node = struct {
                     generateWith(pipeline, input, config, stream)
                 else
                     unreachable,
+                .diffusion_cuda => |*pipeline| if (comptime build_options.enable_cuda) generateWith(pipeline, input, config, stream) else unreachable,
+                .diffusion_metal => |*pipeline| if (comptime build_options.enable_metal) generateWith(pipeline, input, config, stream) else unreachable,
             };
         }
 
@@ -6839,11 +6896,11 @@ pub const Node = struct {
         }
         if (ResidentGenerator.fromSession(model.session)) |resident| {
             if (a4b_request != null or prompt_cache_key != null or preflight.audio_transcription)
-                return if (resident == .qwen4) error.UnsupportedQwen4Request else error.UnsupportedInkling2Request;
+                return resident.unsupportedRequest();
             const slot = try model.generation_admission.acquire(execution_control, false, runtime.scheduler.generation_admission.Limits.forRequests(self.config.max_concurrent_requests, resident.maxActiveRequests()));
             defer slot.release();
             const config: generation.GenerationConfig = .{ .max_tokens = max_tokens };
-            var pipeline = try resident.init(allocator, model, execution_control, messages, config, executor_contract.batch.max_input_tokens_per_item);
+            var pipeline = try resident.init(allocator, model, execution_control, messages, config, executor_contract.batch.max_input_tokens_per_item, self.config.generation_budget_overrides.scratch_limit_bytes);
             defer pipeline.deinit();
             const setup_at_ns = embedTimingNowNs();
             var result = try pipeline.generate(messages, config, stream);
@@ -18351,22 +18408,11 @@ pub const Node = struct {
 
         inline for (.{ backends_mod.BackendType.cuda, backends_mod.BackendType.metal }) |kind| {
             if (comptime (kind == .cuda and build_options.enable_cuda) or (kind == .metal and build_options.enable_metal)) {
-                const diffusion = @import("../architectures/diffusion_gemma_session.zig");
-                if (diffusion.Runtime(kind).fromSession(model.session)) |resident| {
+                if (DiffusionGemma.Runtime(kind).fromSession(model.session)) |resident| {
                     if (owned_messages.decoded_audio.len != 0 or body.context_management != null or native_transfer != null or requested_draft_model_name != null or body.speculation_calibration != null or body.tools != null or wants_logprobs or backend_selection.graph_mode_requested or backend_selection.compiled_partition_backend != null)
                         return generationErrorResponse(ctx, error.UnsupportedDiffusionOption);
-                    var pipeline = diffusion.ServingPipeline(kind){
-                        .allocator = ctx.allocator,
-                        .session = model.session,
-                        .resident = resident,
-                        .tokenizer = model.getTokenizer(),
-                        .manifest = &model.manifest,
-                        .control = execution_control,
-                        .template = model.chat_tmpl orelse return generationErrorResponse(ctx, error.MissingChatTemplate),
-                        .input_limit = executor_contract.batch.max_input_tokens_per_item,
-                        .explicit_scratch_limit = self.config.generation_budget_overrides.scratch_limit_bytes,
-                    };
-                    const slot = model.generation_admission.acquire(execution_control, false, runtime.scheduler.generation_admission.Limits.forRequests(self.config.max_concurrent_requests, 1)) catch |err| {
+                    var pipeline = initDiffusionPipeline(kind, ctx.allocator, model, resident, execution_control, executor_contract.batch.max_input_tokens_per_item, self.config.generation_budget_overrides.scratch_limit_bytes) catch |err| return generationErrorResponse(ctx, err);
+                    const slot = model.generation_admission.acquire(execution_control, false, runtime.scheduler.generation_admission.Limits.forRequests(self.config.max_concurrent_requests, DiffusionGemma.max_active_requests)) catch |err| {
                         if (err == error.GenerationQueueFull) return modelResourceBusyResponse(ctx);
                         return inferenceFailureResponse(ctx, err);
                     };
@@ -21295,7 +21341,7 @@ pub const Node = struct {
                             continue;
                         };
                         defer slot.release();
-                        var pipeline = resident.init(ctx.allocator, model, execution_control, input, cfg, executor_contract.batch.max_input_tokens_per_item) catch |err| {
+                        var pipeline = resident.init(ctx.allocator, model, execution_control, input, cfg, executor_contract.batch.max_input_tokens_per_item, self.config.generation_budget_overrides.scratch_limit_bytes) catch |err| {
                             results[idx].@"error" = batchGenerationError(err);
                             continue;
                         };

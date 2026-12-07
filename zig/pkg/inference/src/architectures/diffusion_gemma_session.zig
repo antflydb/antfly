@@ -22,6 +22,8 @@ const diffusion = @import("../pipelines/block_diffusion.zig");
 const Scheduler = @import("../runtime/embedding_scheduler.zig").Scheduler;
 const Control = @import("../execution_control.zig").InferenceExecutionControl;
 
+pub const max_active_requests = 1;
+
 const media = @import("../pipelines/diffusion_media.zig");
 const projector_mod = @import("gemma4_projector.zig");
 const multimodal = @import("gemma4_multimodal.zig");
@@ -202,6 +204,10 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             if (backend_kind == .metal) self.source_provider = try mps.Provider.openConfigured(a);
             errdefer if (self.source_provider) |*provider| provider.close();
             self.weights = try diffusion.model.TextModel.loadGguf(&self.device.computeBackend(), a, self.store);
+            return self.asSession();
+        }
+
+        pub fn asSession(self: *Self) backends.Session {
             return .{ .ptr = self, .vtable = &vtable };
         }
 
