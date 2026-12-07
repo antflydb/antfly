@@ -155,7 +155,7 @@ class CancellationE2E(unittest.TestCase):
         status, result = self.request(
             "POST",
             "/ai/v1/rerank",
-            {"model": self.model, "query": "ab", "prompts": ["ab"]},
+            {"model": self.model, "query": "ab", "documents": ["ab"]},
         )
         self.assertEqual(status, 200, (result, self.read_log()))
         return result
@@ -244,7 +244,7 @@ class CancellationE2E(unittest.TestCase):
         client = socket.create_connection(("127.0.0.1", self.port), timeout=2)
         self.addCleanup(client.close)
         body = json.dumps(
-            {"model": self.model, "query": "ab", "prompts": ["ab"] * 30}
+            {"model": self.model, "query": "ab", "documents": ["ab"] * 30}
             if path == "/ai/v1/rerank"
             else (
                 {"model": self.model, "input": ["ab"]} if path == "/ai/v1/embed" else {}
