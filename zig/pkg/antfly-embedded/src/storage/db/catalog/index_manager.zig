@@ -12423,7 +12423,9 @@ pub const IndexManager = struct {
                 }
                 std.mem.sort(Lookup, misses[0..missing_count], {}, Lookup.lessThan);
                 for (misses[0..missing_count], 0..) |miss, i| missing_ids[i] = miss.id;
-                try self.metadata.getManySorted(missing_ids[0..missing_count], metadata[0..missing_count]);
+                var selected: hbc_mod.HBCIndex.MetadataRows = .{};
+                defer self.metadata.releaseRows(&selected);
+                try self.metadata.getManySortedWithRows(&selected, missing_ids[0..missing_count], metadata[0..missing_count]);
                 for (misses[0..missing_count], metadata[0..missing_count]) |miss, doc| {
                     const key = try self.artifactKey(prepared.alloc, doc orelse return error.PreparedInputUnavailable);
                     const found = try opened.locateHashed(key, vector_block_mod.keyHash(key), self.metadata.source_sequence, null);

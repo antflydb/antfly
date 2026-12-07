@@ -41,6 +41,7 @@ pub const IndexFormat = enum(u8) {
     dense_lsm = 8,
     source_vectors = 9,
     paged_postings = 10,
+    paged_vector_metadata = 11,
 
     pub fn includes(self: IndexFormat, minimum: IndexFormat) bool {
         return @backingInt(self) >= @backingInt(minimum);

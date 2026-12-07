@@ -14,9 +14,14 @@
 # limitations under the License.
 
 import base64
+import hashlib
 import json
+import os
 import secrets
 import struct
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 from test_file_encryption import write_ring
@@ -182,3 +187,72 @@ def test_large_encrypted_vector_blocks_cold_search_and_restore(require_native, t
         db.import_encrypted_file(archive, keyring=backup_key)
     (tmp_path / "source.json").unlink()
     search_and_inspect(dst, dst_key, "recovery")
+
+
+def test_paged_vector_metadata_restores_prior_archive(require_native, tmp_path):
+    previous = os.environ.get("ANTFLY_PAGED_POSTINGS_LIBRARY")
+    if not previous:
+        pytest.skip("set ANTFLY_PAGED_POSTINGS_LIBRARY to the v13 embedded library")
+    prior = str(Path(previous).resolve())
+    src, dst = tmp_path / "source", tmp_path / "destination"
+    source_key = write_ring(tmp_path / "writer.json")
+    destination_key = write_ring(tmp_path / "target.json")
+    archive_key = write_ring(tmp_path / "backup.json")
+    archive = tmp_path / "backup.afe"
+    env = {**os.environ, "ANTFLY_LIBRARY": prior}
+    build = """
+import base64, json, struct, sys
+import antfly_embedded as af
+
+path, key, archive, archive_key = sys.argv[1:]
+with af.open(path, storage=af.Storage.DIRECTORY, directory_keyring=key, directory_owner="writer") as db:
+    db.create_table("reports", {})
+    with db.open_table("reports") as table:
+        config = dict(field="embedding", dims=16, metric="l2_squared", algorithm="hbc", external=True)
+        table.add_index(dict(name="profile", kind="dense_vector", config_json=json.dumps(config)))
+        writes = []
+        for i in range(12):
+            vector = base64.b64encode(struct.pack("<16f", *(i + j / 10 for j in range(16)))).decode()
+            row = {"title": "measurement", "_embeddings": {"profile": vector}}
+            writes.append(af.WriteIntent(key=f"row{i}", value=json.dumps(row).encode()))
+        table.batch(writes, timestamp=1)
+        table.run_until_idle()
+    db.backup_to_file(archive, keyring=archive_key)
+"""
+    subprocess.run(
+        [sys.executable, "-c", build, str(src), str(source_key), str(archive), str(archive_key)],
+        env=env,
+        check=True,
+    )
+    source_key.unlink()
+    with af.open(
+        dst, storage=af.Storage.DIRECTORY, directory_keyring=destination_key, directory_owner="recovery"
+    ) as db:
+        db.import_encrypted_file(archive, keyring=archive_key)
+    archive.unlink()
+    archive_key.unlink()
+    vector = base64.b64encode(struct.pack("<16f", *(4 + j / 10 for j in range(16)))).decode()
+    with af.open(
+        dst, storage=af.Storage.DIRECTORY, directory_keyring=destination_key, directory_owner="recovery"
+    ) as db:
+        with db.open_table("reports") as table:
+            result = table.search({"embeddings": {"profile": vector}, "indexes": ["profile"], "limit": 1})
+            assert result["responses"][0]["hits"]["hits"][0]["_id"] == "row4"
+
+    def digests():
+        return {p.relative_to(dst): hashlib.sha256(p.read_bytes()).digest() for p in dst.rglob("*") if p.is_file()}
+
+    before = digests()
+    refuse = """
+import sys
+import antfly_embedded as af
+try:
+    with af.open(sys.argv[1], storage=af.Storage.DIRECTORY, directory_keyring=sys.argv[2], directory_owner="recovery"):
+        pass
+except af.errors.AntflyError as exc:
+    assert "InvalidDirectoryCredentials" in str(exc), str(exc)
+else:
+    raise AssertionError("the previous writer accepted the new directory format")
+"""
+    subprocess.run([sys.executable, "-c", refuse, str(dst), str(destination_key)], env=env, check=True)
+    assert digests() == before

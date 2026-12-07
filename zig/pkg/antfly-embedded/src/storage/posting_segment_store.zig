@@ -172,6 +172,14 @@ pub const RetainedSegment = union(enum) {
         };
     }
 
+    pub fn vectorDirectory(self: RetainedSegment) ?@import("antfly_vectorindex").hbc_vector_directory.Reader {
+        return switch (self) {
+            .paged => |segment| if (segment.vector_directory) |directory| directory.borrow() else null,
+            .shared => |shared| shared.payload.vectorDirectory(),
+            else => null,
+        };
+    }
+
     pub fn quantizedDirectory(self: RetainedSegment) ?@import("antfly_vectorindex").quantized_directory.VerifiedReader {
         return switch (self) {
             .paged => |segment| if (segment.nested) |nested| nested.borrow() else null,
@@ -188,10 +196,10 @@ pub const RetainedSegment = union(enum) {
         };
     }
 
-    fn matchesProtection(self: RetainedSegment, key: ?protected.Protection, paged_format: bool) bool {
+    fn matchesProtection(self: RetainedSegment, key: ?protected.Protection, paged_format: bool, paged_vectors: bool) bool {
         return switch (self) {
-            .paged => |segment| if (key) |*scope| segment.matches(scope, paged_format) else false,
-            .shared => |shared| shared.payload.matchesProtection(key, paged_format),
+            .paged => |segment| if (key) |*scope| segment.matches(scope, paged_format, paged_vectors) else false,
+            .shared => |shared| shared.payload.matchesProtection(key, paged_format, paged_vectors),
             else => key == null,
         };
     }
@@ -605,6 +613,7 @@ fn replayHasStateRecords(replay: *const posting_wal.Replay) bool {
 
 pub const Store = struct {
     paged_quantized: bool = false,
+    paged_vectors: bool = false,
     base_retained_bytes: u64 = 0,
     generation_retained_bytes: u64 = 0,
     protection: ?protected.Protection = null,
@@ -689,6 +698,7 @@ pub const Store = struct {
 
         var store: Store = .{
             .read_only = read_only,
+            .paged_vectors = if (scope) |key| key.parent.index_format.includes(.paged_vector_metadata) else false,
             .paged_quantized = if (scope) |key| key.parent.index_format.includes(.paged_postings) else false,
             .protection = if (scope) |key| key.derive() else null,
             .wal_protection = if (scope) |key| key.walOwner() else null,
@@ -1309,7 +1319,7 @@ pub const Store = struct {
         for (segments, 0..) |*segment, index| {
             const wanted = checkpoint.segment(index);
             segment.* = reuse: {
-                for (previous) |retained| if (retained.matchesProtection(next.protection, next.paged_quantized)) if (retained.retainMatching(next.root_dir, wanted)) |shared|
+                for (previous) |retained| if (retained.matchesProtection(next.protection, next.paged_quantized, next.paged_vectors)) if (retained.retainMatching(next.root_dir, wanted)) |shared|
                     break :reuse shared;
                 break :reuse try next.readSegmentLimit(wanted, remaining, index == 0);
             };
@@ -1363,7 +1373,7 @@ pub const Store = struct {
             for (segments, 0..) |*segment, index| {
                 const descriptor = checkpoint.segment(index);
                 segment.* = reuse: {
-                    for (previous) |retained| if (retained.matchesProtection(next.protection, next.paged_quantized)) if (retained.retainMatching(next.root_dir, descriptor)) |shared|
+                    for (previous) |retained| if (retained.matchesProtection(next.protection, next.paged_quantized, next.paged_vectors)) if (retained.retainMatching(next.root_dir, descriptor)) |shared|
                         break :reuse shared;
                     break :reuse try next.readSegmentRetainedFor(descriptor);
                 };
@@ -1855,7 +1865,7 @@ pub const Store = struct {
         const path = try self.segmentPathAlloc(descriptor.generation);
         defer self.alloc.free(path);
         if (self.protection) |*scope| {
-            const segment = try protected.Segment.open(self.alloc, self.storage, path, scope, descriptor.generation, max_bytes, self.paged_quantized, is_base, max_segment_bytes);
+            const segment = try protected.Segment.open(self.alloc, self.storage, path, scope, descriptor.generation, max_bytes, self.paged_quantized, self.paged_vectors, is_base, max_segment_bytes);
             errdefer segment.deinit();
             if (descriptor.admission_checksum != 0) {
                 if (segment.reader.admissionChecksum() != descriptor.admission_checksum) return error.PostingSegmentChecksumMismatch;

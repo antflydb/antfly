@@ -2553,6 +2553,7 @@ const PostingValueReadLease = struct {
     alloc: Allocator,
     entries: std.AutoHashMapUnmanaged(u128, *PostingPatchEntry) = .empty,
     quantized: vectorindex_quantized_directory.QueryViews = .{},
+    vectors: vectorindex_hbc_vector_directory.QueryRows = .{},
 
     fn acquire(alloc: Allocator, slot: *PostingLeaseSlot) !*PostingValueReadLease {
         if (slot.*) |held| {
@@ -2568,7 +2569,13 @@ const PostingValueReadLease = struct {
     fn view(alloc: Allocator, slot: ?*PostingLeaseSlot, reader: *vectorindex_quantized_directory.VerifiedReader, id: u64) !?vectorindex_quantized_directory.View {
         if (reader.range == null) return reader.get(id);
         const values = try acquire(alloc, slot orelse return error.QuantizedEntryRequiresLease);
-        return values.quantized.get(alloc, reader, id);
+        return values.quantized.get(alloc, reader, id, vectorindex_quantized_directory.max_query_bytes -| values.vectors.charge());
+    }
+
+    fn vector(alloc: Allocator, slot: ?*PostingLeaseSlot, directory: vectorindex_hbc_vector_directory.Reader, kind: vectorindex_hbc_vector_directory.Kind, id: u64) !?[]const u8 {
+        if (directory.range == null) return directory.get(kind, id);
+        const owner = try acquire(alloc, slot orelse return error.VectorDirectoryRequiresLease);
+        return owner.vectors.get(alloc, directory, kind, id, vectorindex_hbc_vector_directory.max_query_bytes -| owner.quantized.charge());
     }
 
     fn releaseOpaque(ptr: *anyopaque) void {
@@ -2577,6 +2584,7 @@ const PostingValueReadLease = struct {
         while (entries.next()) |entry| entry.*.release();
         self.entries.deinit(self.alloc);
         self.quantized.deinit(self.alloc);
+        self.vectors.deinit(self.alloc);
         self.alloc.destroy(self);
     }
     /// Consumes one entry reference, including on failure and duplicate hits.
@@ -2603,9 +2611,13 @@ const ExperimentalPostingPatchCacheShard = struct {
 const ExperimentalPostingResolvedValue = struct {
     bytes: []const u8,
     owned: ?[]u8 = null,
+    secret: bool = false,
 
     pub fn deinit(self: *ExperimentalPostingResolvedValue, alloc: Allocator) void {
-        if (self.owned) |bytes| alloc.free(bytes);
+        if (self.owned) |bytes| {
+            if (self.secret) std.crypto.secureZero(u8, bytes);
+            alloc.free(bytes);
+        }
         self.* = undefined;
     }
 };
@@ -2813,11 +2825,7 @@ const ExperimentalPostingReadState = struct {
                     if (try self.segments[index].getValue(posting_id, experimentalPostingSegmentKind(kind).?)) |value_bytes| return value_bytes;
                     if (try self.segments[index].getValue(posting_id, experimentalPostingSegmentTombstoneKind(kind).?)) |_| return error.NotFound;
                 }
-                return switch (kind) {
-                    .vector_leaf => try directory.get(.leaf, posting_id),
-                    .vector_metadata => try directory.get(.metadata, posting_id),
-                    else => unreachable,
-                };
+                return PostingValueReadLease.vector(self.alloc, values_lease, directory, if (kind == .vector_leaf) .leaf else .metadata, posting_id);
             },
             else => {},
         };
@@ -3409,8 +3417,12 @@ const ExperimentalPostingReadState = struct {
         }
 
         if (self.vector_directory) |directory| switch (kind) {
-            .vector_leaf => return .{ .bytes = (try directory.get(.leaf, posting_id)) orelse return null },
-            .vector_metadata => return .{ .bytes = (try directory.get(.metadata, posting_id)) orelse return null },
+            .vector_leaf, .vector_metadata => {
+                const plane: vectorindex_hbc_vector_directory.Kind = if (kind == .vector_leaf) .leaf else .metadata;
+                if (directory.range == null) return .{ .bytes = (try directory.get(plane, posting_id)) orelse return null };
+                const owned = (try directory.readOwned(alloc, plane, posting_id)) orelse return null;
+                return .{ .bytes = owned, .owned = owned, .secret = true };
+            },
             else => {},
         };
 
@@ -4891,6 +4903,11 @@ const ExperimentalVectorRowIterator = struct {
             .leaves = .init(directory, overrides[0..metadata_start], .leaf),
             .metadata = .init(directory, overrides[metadata_start..], .metadata),
         };
+    }
+
+    fn deinit(self: *ExperimentalVectorRowIterator) void {
+        self.leaves.base.deinit();
+        self.metadata.base.deinit();
     }
 
     fn next(self: *ExperimentalVectorRowIterator) !?ExperimentalVectorDirectoryRow {
@@ -10039,7 +10056,7 @@ pub const HBCIndex = struct {
             return if (captured) |blob| blob.bytes() else null;
         }
         const generation = self.experimental_posting_mutation_base_generation orelse return null;
-        return generation.value(vector_id, .vector_metadata) catch |err| switch (err) {
+        return generation.valueWithValues(vector_id, .vector_metadata, &self.experimental_posting_mutation_value_lease) catch |err| switch (err) {
             error.NotFound => null,
             else => return err,
         };
@@ -11783,10 +11800,12 @@ pub const HBCIndex = struct {
         try metadata_values.resize(alloc, count);
         try projection_values.resize(alloc, count);
         try payload_scratch.resize(alloc, payload_len);
+        var selected: PostingLeaseSlot = null;
+        defer if (selected) |held| held.release(held.ptr);
         for (vector_ids.items, metadata_values.items, projection_values.items, 0..) |*vector_id, *metadata_value, *projection, i| {
             const offset = i * @sizeOf(u64);
             vector_id.* = std.mem.readInt(u64, member_id_bytes[offset..][0..@sizeOf(u64)], .little);
-            metadata_value.* = generation.value(vector_id.*, .vector_metadata) catch |err| switch (err) {
+            metadata_value.* = generation.valueWithValues(vector_id.*, .vector_metadata, &selected) catch |err| switch (err) {
                 error.NotFound => null,
                 else => return err,
             };
@@ -12326,6 +12345,7 @@ pub const HBCIndex = struct {
             return error.OutOfMemory;
         try directory_writer.reserveEntries(directory_entry_bound);
         var rows = ExperimentalVectorRowIterator.init(base_directory, vector_overrides.items);
+        defer rows.deinit();
         var directory_items: usize = 0;
         while (try rows.next()) |row| {
             directory_items += 1;
@@ -13433,7 +13453,7 @@ pub const HBCIndex = struct {
         // block once when first touched. Avoid the generic segment payload CRC
         // here: hashing the entire nested container would fault every metadata
         // page on an otherwise cold mmap.
-        var vector_directory = if (try segments[0].getNestedContainer(0, .vector_directory)) |bytes|
+        var vector_directory = if (opened.store.paged_vectors) opened.segments[0].vectorDirectory() else if (try segments[0].getNestedContainer(0, .vector_directory)) |bytes|
             try vectorindex_hbc_vector_directory.Reader.init(alloc, bytes)
         else
             null;
@@ -18271,7 +18291,7 @@ pub const HBCIndex = struct {
         const mutation = self.exactVectorReplayMutation(vector_id) orelse return error.NotFound;
         if (!mutation.previous_from_base) return error.NotFound;
         const base = self.experimental_posting_mutation_base_generation orelse return error.NotFound;
-        const old_metadata = (try base.value(vector_id, .vector_metadata)) orelse return error.NotFound;
+        const old_metadata = (try base.valueWithValues(vector_id, .vector_metadata, &self.experimental_posting_mutation_value_lease)) orelse return error.NotFound;
         if (!std.mem.eql(u8, old_metadata, mutation.metadata)) return error.NotFound;
         const loader = self.external_previous_vector_scratch_loader orelse return error.NotFound;
         return loader(self.external_vector_ctx orelse return error.NotFound, vector_id, mutation.metadata, scratch);
@@ -19641,16 +19661,30 @@ pub const HBCIndex = struct {
 
     /// Immutable metadata ownership for detached maintenance. This handle
     /// never stores an index pointer and remains valid after index retirement.
+    pub const MetadataRows = vectorindex_hbc_vector_directory.QueryRows;
     pub const PostingMetadataSnapshot = struct {
         generation: *ExperimentalPostingReadGeneration,
         source_sequence: u64,
+        rows: MetadataRows = .{},
+        rows_mutex: std.atomic.Mutex = .unlocked,
 
         pub fn deinit(self: *@This()) void {
+            self.rows.deinit(self.generation.alloc);
             self.generation.release();
             self.* = undefined;
         }
 
         pub fn getManySorted(self: *@This(), ids: []const u64, values: []?[]const u8) !void {
+            lockAtomic(&self.rows_mutex);
+            defer self.rows_mutex.unlock();
+            return self.getManySortedWithRows(&self.rows, ids, values);
+        }
+
+        pub fn releaseRows(self: *@This(), rows: *MetadataRows) void {
+            rows.deinit(self.generation.alloc);
+        }
+
+        pub fn getManySortedWithRows(self: *@This(), rows: *MetadataRows, ids: []const u64, values: []?[]const u8) !void {
             if (ids.len != values.len or ids.len > 256) return error.InvalidArgument;
             for (ids, 0..) |id, i| if (i != 0 and ids[i - 1] > id) return error.InvalidArgument;
             @memset(values, null);
@@ -19698,7 +19732,10 @@ pub const HBCIndex = struct {
                             positions[count] = i;
                             count += 1;
                         }
-                        try directory.getManySorted(.metadata, missing_ids[0..count], output[0..count]);
+                        if (directory.range != null) {
+                            for (missing_ids[0..count], output[0..count]) |id, *value|
+                                value.* = try rows.get(self.generation.alloc, directory, .metadata, id, vectorindex_hbc_vector_directory.max_query_bytes);
+                        } else try directory.getManySorted(.metadata, missing_ids[0..count], output[0..count]);
                         for (positions[0..count], output[0..count]) |i, value| values[i] = value;
                     } else {
                         for (ids, 0..) |id, i| {
@@ -39102,4 +39139,125 @@ test "enrolled large quantized posting directory cold-opens and leases individua
     defer txn.abort();
     try std.testing.expectError(error.AuthenticationFailed, idx.loadNativeLeafScanView(&txn, 1));
     try std.testing.expectEqual(@as(u64, 37 * count), (try idx.loadNativeLeafScanView(&txn, 37)).?.member_ids[0]);
+}
+
+test "enrolled large vector metadata directory leases selected rows and streams checkpoints" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var native = try lsm_backend.NativeStorage.init(a, .threaded);
+    defer native.deinit();
+    var owner = lsm_backend.WalProtection.initForDirectory(io, &@splat(89), @splat(51));
+    owner.index_format = .paged_vector_metadata;
+    defer owner.deinit();
+    const scope = posting_segment_store_mod.DirectoryScope.init(&owner, "enrolled-vector-metadata");
+    const rows = 36_864;
+    const marker = "confidential-vector-metadata-patient";
+    var tp: TestPath = .{};
+    const index_path = tp.init();
+    defer tp.cleanup();
+    var idx = try HBCIndex.open(a, index_path, .{ .dims = 8, .use_quantization = false });
+    defer idx.close();
+    var length: usize = 0;
+    {
+        var store = try posting_segment_store_mod.Store.openScoped(a, native.storage(), root, false, scope);
+        defer store.deinit();
+        var staged = try store.beginStagedCheckpointSegment(1);
+        defer staged.deinit();
+        var outer = vectorindex_posting_segment.StreamingWriter.init(a);
+        defer outer.deinit();
+        var metadata_buf: [IndexMetadata.encoded_size]u8 = undefined;
+        try outer.appendValueAt(staged.output(), 0, .index_metadata, 1, idx.metadata.encode(&metadata_buf));
+        try outer.alignForValue(staged.output(), .vector_directory);
+        var body = try vectorindex_hbc_vector_directory.StreamingWriter.init(a, staged.output());
+        defer body.deinit();
+        var value: [2048]u8 = @splat(37);
+        @memcpy(value[8..][0..marker.len], marker);
+        for (1..rows + 1) |n| {
+            const id = n * 3;
+            std.mem.writeInt(u64, value[0..8], id, .little);
+            try body.appendRow(staged.output(), id, if (n % 2 == 0) value[0..8] else null, &value);
+        }
+        const nested = try body.finish(staged.output());
+        try outer.appendWrittenValueAt(staged.output(), 0, .vector_directory, 1, nested.offset, nested.len, nested.outer_checksum);
+        const ended = try outer.finish(staged.output());
+        length = staged.output().len();
+        try std.testing.expect(length > vectorindex_hbc_vector_directory.max_query_bytes);
+        const receipt = try staged.finish(ended.admission_checksum);
+        var prepared = try store.prepareStagedCheckpoint(1, 1, receipt);
+        defer prepared.deinit();
+        try store.commitPrepared(&prepared);
+    }
+    var old = owner;
+    old.index_format = .paged_postings;
+    defer old.deinit();
+    try std.testing.expectError(error.ProtectedPostingGenerationTooLarge, posting_segment_store_mod.Store.openScopedWithSegments(a, native.storage(), root, true, true, .init(&old, "enrolled-vector-metadata")));
+    const start = std.Io.Clock.awake.now(io).nanoseconds;
+    const opened = try posting_segment_store_mod.Store.openScopedWithSegments(a, native.storage(), root, true, true, scope);
+    const charged = opened.store.generation_retained_bytes;
+    try std.testing.expect(charged < 128 * 1024);
+    const state = try idx.loadExperimentalPostingStateFromOpened(opened, 1);
+    const generation = try ExperimentalPostingReadGeneration.createRoot(a, state);
+    idx.installExperimentalPostingReadGeneration(generation);
+    const activated = std.Io.Clock.awake.now(io).nanoseconds;
+    const directory = state.vector_directory.?;
+    try std.testing.expectEqual(@as(usize, rows), directory.entryCount());
+    try std.testing.expectError(error.VectorDirectoryRequiresLease, state.segments[0].getNestedContainer(0, .vector_directory));
+    try std.testing.expect(try directory.contains(.metadata, 3));
+    try std.testing.expect(!try directory.contains(.leaf, 3));
+    try std.testing.expect(!try directory.contains(.metadata, 4));
+    var first: PostingLeaseSlot = null;
+    defer if (first) |held| held.release(held.ptr);
+    const selected = (try generation.valueWithValues(96, .vector_metadata, &first)).?;
+    const cold = std.Io.Clock.awake.now(io).nanoseconds;
+    try std.testing.expectEqual(@as(u64, 96), std.mem.readInt(u64, selected[0..8], .little));
+    try std.testing.expectEqualStrings(marker, selected[8..][0..marker.len]);
+    for (0..100) |_| try std.testing.expectEqual(selected.ptr, (try generation.valueWithValues(96, .vector_metadata, &first)).?.ptr);
+    const warm = std.Io.Clock.awake.now(io).nanoseconds;
+    const held_values: *PostingValueReadLease = @ptrCast(@alignCast(first.?.ptr));
+    const first_charge = held_values.vectors.charge();
+    try std.testing.expect(first_charge < 80 * 1024);
+    var snapshot: HBCIndex.PostingMetadataSnapshot = .{ .generation = generation, .source_sequence = 1 };
+    generation.retain();
+    defer snapshot.deinit();
+    var ids: [256]u64 = undefined;
+    for (&ids, 0..) |*id, i| id.* = 3 * (1 + i * 139);
+    var values: [256]?[]const u8 = undefined;
+    try snapshot.getManySorted(&ids, &values);
+    for (ids, values) |id, value| try std.testing.expectEqual(id, std.mem.readInt(u64, value.?[0..8], .little));
+    try std.testing.expectEqual(@as(usize, 256 * 2048), snapshot.rows.selected_bytes);
+    try std.testing.expect(snapshot.rows.charge() < 700 * 1024);
+    try std.testing.expectEqual(@as(u64, 96), std.mem.readInt(u64, selected[0..8], .little));
+    var iterator = ExperimentalVectorRowIterator.init(directory, &.{});
+    defer iterator.deinit();
+    var peak: usize = 0;
+    var count: usize = 0;
+    while (try iterator.next()) |row| {
+        count += 1;
+        try std.testing.expectEqual(@as(u64, count * 3), row.id);
+        try std.testing.expectEqual(row.id, std.mem.readInt(u64, row.metadata.?[0..8], .little));
+        try std.testing.expectEqual(count % 2 == 0, row.leaf != null);
+        const leaf_bytes = if (iterator.leaves.base.active) |block| block.residentBytes() else 0;
+        const meta_bytes = if (iterator.metadata.base.active) |block| block.residentBytes() else 0;
+        peak = @max(peak, leaf_bytes + meta_bytes);
+    }
+    try std.testing.expectEqual(@as(usize, rows), count);
+    try std.testing.expect(peak > 60 * 1024 and peak < 80 * 1024);
+    try std.testing.expect(iterator.metadata.base.active == null and iterator.leaves.base.active == null);
+    if (@import("dense_perf_experiments.zig").enabled("ANTFLY_DB_OPEN_PROFILE")) std.debug.print("encrypted vector metadata bytes={} retained={} one={} batch={} iteration={} activation_ns={} first_ns={} warm_ns={}\n", .{ length, charged, first_charge, snapshot.rows.charge(), peak, activated - start, cold - activated, @divTrunc(warm - cold, 100) });
+    const file = try tmp.dir.openFile(io, "segment-1.afps", .{ .mode = .read_write });
+    defer file.close(io);
+    var changed: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 1), try file.readPositionalAll(io, &changed, 16384));
+    changed[0] ^= 1;
+    try file.writePositionalAll(io, &changed, 16384);
+    try file.sync(io);
+    var independent: PostingLeaseSlot = null;
+    defer if (independent) |held| held.release(held.ptr);
+    try std.testing.expectError(error.AuthenticationFailed, generation.valueWithValues(3, .vector_metadata, &independent));
+    const last = (try generation.valueWithValues(rows * 3, .vector_metadata, &independent)).?;
+    try std.testing.expectEqual(@as(u64, rows * 3), std.mem.readInt(u64, last[0..8], .little));
 }

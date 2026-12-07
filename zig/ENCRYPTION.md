@@ -797,9 +797,10 @@ maintenance releases each leaf before advancing.
 On 64-bit systems, an encrypted HBC base segment can span up to 4 GiB.
 Publication checks a separate 64 MiB aggregate limit for retained posting
 indexes, other base values and live deltas before replacing `CURRENT`.
-The nested vector metadata directory and row chunk values still count toward
-this limit. Formats v9 through v12 retain their 64 MiB serialized generation
-limit. An encrypted logical restore into a fresh owner adopts v13.
+In v13 the nested vector metadata directory and row chunks still count
+toward this limit. Formats v9 through v12 retain their 64 MiB serialized
+generation limit. A logical restore into a fresh owner creates the current
+format.
 
 In three arm64 macOS debug runs, a 72.8 MiB checkpoint with 144 quantized
 leaves and 864,000 membership entries took a median 6.89 ms to cold-open
@@ -809,6 +810,19 @@ The posting generation charged 9,024 bytes for its retained indexes and
 metadata, and one selected leaf occupied 530,228 bytes in the query. These
 measurements used a warm filesystem cache and fresh processes.
 [Native HBC qualification](pkg/antfly-embedded/src/storage/hbc_adapter.zig)
+
+Fresh v14 owners also read base HBC vector metadata one authenticated
+block at a time. Queries retain the blocks and values they reference.
+Checkpoint iteration releases processed blocks as it advances through
+the two metadata planes. A 75,872,405-byte checkpoint with 36,864 metadata
+values retained 81,152 bytes at cold open, used 66,315 bytes for one
+selected value and cache, and used 629,883 bytes for 256 sparse selections.
+A full iteration held at most 63,862 bytes across the active planes. Other
+durable classes, including row-native chunks and deltas, still have size
+limits. A v13 archive restored into a fresh v14 owner and served a cold
+query after the source and archive keys were removed. A v13 writer refused
+the new directory without changing any file digests.
+[Cross-version SDK regression](../py/packages/embedded/tests/test_directory_vector_wal_encryption.py)
 
 New directory owners also protect active and sealed HBC posting WALs
 (`.afpw`) and the posting checkpoint (`CURRENT`). Each 64 KiB frame

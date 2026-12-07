@@ -1465,7 +1465,15 @@ pub const QueryViews = struct {
         self.* = .{};
     }
 
-    pub fn get(self: *QueryViews, alloc: Allocator, reader: *VerifiedReader, id: u64) !?View {
+    fn mapCharge(count: usize) usize {
+        return if (count == 0) 0 else @max(16, count * 4) * (@sizeOf(Key) + @sizeOf(VerifiedReader.OwnedView) + 1);
+    }
+
+    pub fn charge(self: *const QueryViews) usize {
+        return self.resident_bytes + mapCharge(self.entries.count());
+    }
+
+    pub fn get(self: *QueryViews, alloc: Allocator, reader: *VerifiedReader, id: u64, limit: usize) !?View {
         if (reader.range == null) return reader.get(id);
         const key: Key = .{ .reader = @intFromPtr(reader), .id = id };
         if (self.entries.getPtr(key)) |entry| return entry.view;
@@ -1473,8 +1481,8 @@ pub const QueryViews = struct {
         const size = std.mem.alignForward(usize, header_size, entry_alignment) +| location.len +| index_entry_size;
         // Leave room for the hash table through its next doubling. The table
         // uses at most four slots per live entry, including its initial group.
-        const metadata = @max(16, (@as(usize, self.entries.count()) + 1) * 4) * (@sizeOf(Key) + @sizeOf(VerifiedReader.OwnedView) + 1);
-        if (size +| metadata > max_query_bytes - self.resident_bytes) return error.ResourceBudgetExceeded;
+        const metadata = mapCharge(@as(usize, self.entries.count()) + 1);
+        if (size +| metadata > limit -| self.resident_bytes) return error.ResourceBudgetExceeded;
         try self.entries.ensureUnusedCapacity(alloc, 1);
         const entry = (try reader.readOwned(alloc, id)) orelse return error.InvalidQuantizedDirectory;
         self.entries.putAssumeCapacity(key, entry);

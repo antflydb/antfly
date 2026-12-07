@@ -71,6 +71,7 @@ pub const Protection = struct {
     }
 
     pub fn runMarker(self: *const Protection) [64]u8 {
+        if (self.index_format == .paged_vector_metadata) return self.directoryMarker("antfly/directory/required-mode/v14", "managed-directory-through-paged-vector-metadata");
         if (self.index_format == .paged_postings) return self.directoryMarker("antfly/directory/required-mode/v13", "managed-directory-through-paged-postings");
         if (self.index_format == .source_vectors) return self.directoryMarker("antfly/directory/required-mode/v12", "managed-directory-through-source-vectors");
         if (self.index_format == .dense_lsm) return self.directoryMarker("antfly/directory/required-mode/v11", "managed-directory-through-dense-lsm");
