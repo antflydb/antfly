@@ -51478,28 +51478,48 @@ pub const DB = struct {
         target_identity: doc_identity.Namespace,
     ) !void {
         if (comptime storage_engine.enabled) return storage_engine.call("importPortableFileIntoUnpublishedEmpty", .{ self, alloc, io, file, file_size, target_identity });
-        return self.importPortableLogicalSourceFile(alloc, io, file, file_size, target_identity, null, .none);
+        return self.importPortableLogicalSourceFile(alloc, io, file, file_size, target_identity, null, .none, null);
+    }
+
+    pub fn importEncryptedPortableFileIntoUnpublishedEmpty(self: *DB, alloc: Allocator, io: Io, file: std.Io.File, keyring_path: []const u8, max_wire: u64, max_plain: u64, target_identity: doc_identity.Namespace) !void {
+        if (comptime storage_engine.enabled) return storage_engine.call("importEncryptedPortableFileIntoUnpublishedEmpty", .{ self, alloc, io, file, keyring_path, max_wire, max_plain, target_identity });
+        var keys: @import("../../common/secret_keyring.zig").Keyring = .{ .alloc = alloc, .io = io, .path = keyring_path };
+        var source = try @import("../encrypted_backup.zig").IndexedFile.init(alloc, io, file, keys.provider(), max_wire, max_plain);
+        defer source.deinit();
+        if (source.manifest.bytes.len != 0) {
+            const backups = @import("../../api/backups.zig");
+            var companion = try backups.parsePortableCompanion(alloc, source.manifest.bytes);
+            defer companion.deinit(alloc);
+            try backups.verifyPortableCompanion(&companion, source.size, &std.fmt.bytesToHex(source.sha256, .lower));
+            if (companion.read_schema_json.len != 0) return error.UnsupportedBackupMigrationState;
+        }
+        try self.importPortableLogicalSourceFile(alloc, io, file, source.size, target_identity, null, .none, &source);
+        try source.checkUnchanged();
     }
 
     pub fn importCohortPortableFileIntoUnpublishedEmpty(self: *DB, alloc: Allocator, io: Io, file: std.Io.File, file_size: u64, proof: portable_backup.CohortProof, cancellation: types.CancellationToken) !void {
         if (comptime storage_engine.enabled) return storage_engine.call("importCohortPortableFileIntoUnpublishedEmpty", .{ self, alloc, io, file, file_size, proof, cancellation });
-        return self.importPortableLogicalSourceFile(alloc, io, file, file_size, proof.namespace, proof, cancellation);
+        return self.importPortableLogicalSourceFile(alloc, io, file, file_size, proof.namespace, proof, cancellation, null);
     }
 
-    fn importPortableLogicalSourceFile(self: *DB, alloc: Allocator, io: Io, file: std.Io.File, file_size: u64, target_identity: doc_identity.Namespace, cohort: ?portable_backup.CohortProof, cancellation: types.CancellationToken) !void {
+    fn importPortableLogicalSourceFile(self: *DB, alloc: Allocator, io: Io, file: std.Io.File, file_size: u64, target_identity: doc_identity.Namespace, cohort: ?portable_backup.CohortProof, cancellation: types.CancellationToken, encrypted: ?*@import("../encrypted_backup.zig").IndexedFile) !void {
         if (self.open_mode == .status_only or self.open_mode == .query_readonly) return error.UnsupportedOperation;
 
         lockApply(self);
         defer self.core.unlockApply();
         if (!(try self.portableImportTargetEmptyLocked(alloc))) return error.LiteImportTargetNotEmpty;
-        try portable_backup.importPortableFileWithOptions(alloc, self.core.store, io, file, file_size, .{
+        const opts: portable_backup.ImportOptions = .{
             .cohort = cohort,
             .detach_uncoordinated_cohort = cohort == null,
             .cancellation = cancellation,
             .identity_namespace = target_identity,
             .prefer_existing_identity_namespace = true,
             .unpublished_staging = true,
-        });
+        };
+        if (encrypted) |source| {
+            var reader = @import("../backup_codec.zig").FileReader.initEncrypted(source);
+            try portable_backup.importUnpublishedPortableReader(alloc, self.core.store, &reader, opts);
+        } else try portable_backup.importPortableFileWithOptions(alloc, self.core.store, io, file, file_size, opts);
         portable_backup.validateCompleteDatabaseImageWithCohort(alloc, self.core.store, cohort) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidBackupRequest,

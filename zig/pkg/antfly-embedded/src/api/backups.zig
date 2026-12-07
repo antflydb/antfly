@@ -2065,6 +2065,23 @@ pub fn readManifestFromLocationWithDigest(
     return manifest;
 }
 
+pub fn parsePortableCompanion(allocator: std.mem.Allocator, bytes: []const u8) !TableBackupManifest {
+    const Header = struct { backup_id: []const u8 };
+    const header = try std.json.parseFromSlice(Header, allocator, bytes, .{ .ignore_unknown_fields = true });
+    defer header.deinit();
+    var manifest = try parseTableBackupManifest(allocator, bytes, header.value.backup_id);
+    errdefer manifest.deinit(allocator);
+    if (manifest.format != .portable or manifest.shards.len != 1) return error.BackupArtifactFormatMismatch;
+    return manifest;
+}
+
+pub fn verifyPortableCompanion(manifest: *const TableBackupManifest, size_bytes: u64, sha256: []const u8) !void {
+    if (manifest.format != .portable or manifest.shards.len != 1) return error.BackupArtifactFormatMismatch;
+    const shard = manifest.shards[0];
+    if (shard.artifact_size_bytes != size_bytes or !std.mem.eql(u8, shard.artifact_sha256, sha256))
+        return error.BackupArtifactIntegrityMismatch;
+}
+
 pub fn parseTableBackupManifest(
     alloc: std.mem.Allocator,
     body: []const u8,

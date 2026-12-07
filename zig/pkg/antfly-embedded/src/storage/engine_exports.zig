@@ -2074,6 +2074,11 @@ fn importPortableRestoreFileIntoUnpublishedEmpty(self: *DB, alloc: std.mem.Alloc
     return .{ .value = self.importPortableRestoreFileIntoUnpublishedEmpty(alloc, receiver.io(), file, file_size, options) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
+fn importEncryptedPortableFileIntoUnpublishedEmpty(self: *DB, alloc: std.mem.Allocator, io: native.IoBorrow, file: std.Io.File, keyring_path: []const u8, max_wire: u64, max_plain: u64, target_identity: @import("db/doc_identity.zig").Namespace) engine.Outcome(void) {
+    var receiver = io.receive() catch |err| return .{ .failure = .init(@errorName(err)) };
+    return .{ .value = self.importEncryptedPortableFileIntoUnpublishedEmpty(alloc, receiver.io(), file, keyring_path, max_wire, max_plain, target_identity) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
 fn importPortableFileIntoUnpublishedEmpty(self: *DB, alloc: std.mem.Allocator, io: native.IoBorrow, file: std.Io.File, file_size: u64, target_identity: @import("db/doc_identity.zig").Namespace) engine.Outcome(void) {
     var receiver = io.receive() catch |err| return .{ .failure = .init(@errorName(err)) };
     const received_io = receiver.io();

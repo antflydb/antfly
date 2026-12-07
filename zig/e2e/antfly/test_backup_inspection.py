@@ -362,25 +362,35 @@ def test_lite_encrypted_export_restore_and_import(tmp_path):
     source.unlink()
     restored = tmp_path / "restored.aflite"
     imported = tmp_path / "imported.aflite"
-    lite("restore", archive, "--out", restored, "--keyring", key)
+    # A regular file cannot contain plaintext staging files or a companion.
+    scratch = tmp_path / "scratch"
+    scratch.write_bytes(b"reserved")
+    restore_args = ("--keyring", key, "--staging-dir", scratch)
+    lite("restore", archive, "--out", restored, *restore_args)
     lite("init", imported)
-    lite("import", imported, "--from", archive, "--keyring", key)
+    lite("import", imported, "--from", archive, *restore_args)
     for db in (restored, imported):
         result = json.loads(lite("query", db, "--file", query).stdout)
         assert result["responses"][0]["hits"]["hits"][0]["_id"] == "doc"
     damaged = tmp_path / "bad.afe"
-    damaged.write_bytes(archive.read_bytes()[:-1])
     before = hashlib.sha256(restored.read_bytes()).digest()
-    result = lite(
-        "restore",
-        damaged,
-        "--out",
-        restored,
-        "--replace",
-        "--keyring",
-        key,
-        check=False,
-    )
-    assert result.returncode != 0
-    assert hashlib.sha256(restored.read_bytes()).digest() == before
+    ciphertext = archive.read_bytes()
+    for malformed in (
+        ciphertext[:-1],
+        ciphertext + b"x",
+        ciphertext[:-1] + bytes([ciphertext[-1] ^ 1]),
+    ):
+        damaged.write_bytes(malformed)
+        failed = lite(
+            "restore",
+            damaged,
+            "--out",
+            restored,
+            "--replace",
+            *restore_args,
+            check=False,
+        )
+        assert failed.returncode != 0
+        assert hashlib.sha256(restored.read_bytes()).digest() == before
+    assert scratch.read_bytes() == b"reserved"
     assert not list(tmp_path.glob(".antfly-restore-*"))

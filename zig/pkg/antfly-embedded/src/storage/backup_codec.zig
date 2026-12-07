@@ -346,6 +346,7 @@ pub const FileReader = struct {
 
     io: std.Io,
     file: std.Io.File,
+    encrypted: ?*@import("encrypted_backup.zig").IndexedFile = null,
     size: u64,
     pos: u64 = 0,
     hasher: Blake3 = Blake3.init(.{}),
@@ -355,6 +356,15 @@ pub const FileReader = struct {
 
     pub fn init(io: std.Io, file: std.Io.File, size: u64) FileReader {
         return .{ .io = io, .file = file, .size = size };
+    }
+
+    pub fn initEncrypted(source: *@import("encrypted_backup.zig").IndexedFile) FileReader {
+        return .{ .io = source.io, .file = source.file, .size = source.size, .encrypted = source };
+    }
+
+    pub fn readAt(self: *FileReader, out: []u8, offset: u64) !usize {
+        if (self.encrypted) |source| return source.readAt(out, offset);
+        return self.file.readPositionalAll(self.io, out, offset);
     }
 
     pub fn reset(self: *FileReader) void {
@@ -374,7 +384,7 @@ pub const FileReader = struct {
 
     fn readExact(self: *FileReader, out: []u8) !void {
         if (out.len > self.size -| self.pos) return error.EndOfStream;
-        const n = try self.file.readPositionalAll(self.io, out, self.pos);
+        const n = try self.readAt(out, self.pos);
         if (n != out.len) return error.EndOfStream;
         self.pos += out.len;
         self.hasher.update(out);

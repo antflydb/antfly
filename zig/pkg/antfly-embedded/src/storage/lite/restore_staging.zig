@@ -257,7 +257,7 @@ fn inspectInput(allocator: Allocator, input_path: []const u8, options: preflight
             defer if (companion) |*manifest| manifest.deinit(allocator);
             report.catalog_source = if (companion != null) "companion" else "archive";
             if (companion) |manifest| {
-                try verifyPortableCompanion(&manifest, initial.size, &digest);
+                try backups_api.verifyPortableCompanion(&manifest, initial.size, &digest);
                 report.catalog_sha256 = catalog_digest;
                 if (hasActiveMigration(&manifest))
                     report.restore_blocker = "unsupported_schema_migration";
@@ -687,7 +687,7 @@ fn stagePortableFile(
             var digest: [32]u8 = undefined;
             hasher.final(&digest);
             const hex = std.fmt.bytesToHex(digest, .lower);
-            try verifyPortableCompanion(manifest, initial_stat.size, &hex);
+            try backups_api.verifyPortableCompanion(manifest, initial_stat.size, &hex);
             return error.UnsupportedBackupMigrationState;
         }
     }
@@ -714,7 +714,7 @@ fn stagePortableFile(
     const snapshot_path = try std.fmt.allocPrint(allocator, "{s}.afb", .{portable_backup_id});
     errdefer allocator.free(snapshot_path);
     if (detached) |*manifest| {
-        try verifyPortableCompanion(manifest, integrity.size_bytes, integrity.sha256);
+        try backups_api.verifyPortableCompanion(manifest, integrity.size_bytes, integrity.sha256);
         try rebasePortableCompanion(allocator, manifest, table_name, portable_backup_id, snapshot_path);
     }
     const inspection_options: portable_backup.FileInspectionOptions = .{
@@ -788,12 +788,7 @@ fn readPortableCompanion(
         else => return err,
     };
     defer allocator.free(bytes);
-    const Header = struct { backup_id: []const u8 };
-    const header = try std.json.parseFromSlice(Header, allocator, bytes, .{ .ignore_unknown_fields = true });
-    defer header.deinit();
-    var manifest = try backups_api.parseTableBackupManifest(allocator, bytes, header.value.backup_id);
-    errdefer manifest.deinit(allocator);
-    if (manifest.format != .portable or manifest.shards.len != 1) return error.BackupArtifactFormatMismatch;
+    const manifest = try backups_api.parsePortableCompanion(allocator, bytes);
     if (companion_digest) |output| output.* = preflight.hash(bytes);
     return manifest;
 }
@@ -807,14 +802,8 @@ pub fn validateLiteRestoreCompanion(alloc: Allocator, io: std.Io, path: []const 
     try backups_api.hashFileContents(io, source, stat, &hash);
     var digest: [32]u8 = undefined;
     hash.final(&digest);
-    try verifyPortableCompanion(&manifest, stat.size, &std.fmt.bytesToHex(digest, .lower));
+    try backups_api.verifyPortableCompanion(&manifest, stat.size, &std.fmt.bytesToHex(digest, .lower));
     if (hasActiveMigration(&manifest)) return error.UnsupportedBackupMigrationState;
-}
-
-fn verifyPortableCompanion(manifest: *const backups_api.TableBackupManifest, size_bytes: u64, sha256: []const u8) !void {
-    const shard = manifest.shards[0];
-    if (shard.artifact_size_bytes != size_bytes or !std.mem.eql(u8, shard.artifact_sha256, sha256))
-        return error.BackupArtifactIntegrityMismatch;
 }
 
 fn hasActiveMigration(manifest: *const backups_api.TableBackupManifest) bool {

@@ -2173,7 +2173,7 @@ fn readAndLimitAfb2Trailer(comptime RawReader: type, raw: *RawReader) !backup_bu
         if (raw.size < backup_codec.header_size + backup_bundle.trailer_size)
             return error.InvalidBundleFooter;
         var encoded: [backup_bundle.trailer_size]u8 = undefined;
-        if (try raw.file.readPositionalAll(raw.io, &encoded, raw.size - backup_bundle.trailer_size) != encoded.len)
+        if (try raw.readAt(&encoded, raw.size - backup_bundle.trailer_size) != encoded.len)
             return error.InvalidBundleFooter;
         const trailer = try backup_bundle.decodeTrailer(&encoded, raw.size);
         raw.size -= backup_bundle.trailer_size;
@@ -3408,10 +3408,7 @@ pub fn importPortableFileWithOptions(
 
     if (opts.unpublished_staging) {
         var raw = backup_codec.FileReader.init(io, file, file_size);
-        var reader = try PortableArchiveReader(backup_codec.FileReader).initWithBase(&raw, opts.bundle_base);
-        defer reader.deinit(alloc);
-        const imported_identity = try validateAndImportPortableStagingReader(alloc, store, &reader, opts);
-        try finishPortableIdentityImport(alloc, store, opts, imported_identity);
+        try importUnpublishedPortableReader(alloc, store, &raw, opts);
         const final_stat = try file.stat(io);
         if (final_stat.size != initial_stat.size or
             !std.meta.eql(final_stat.mtime, initial_stat.mtime) or
@@ -3444,6 +3441,16 @@ pub fn importPortableFileWithOptions(
         !std.meta.eql(final_stat.mtime, initial_stat.mtime) or
         !std.meta.eql(final_stat.ctime, initial_stat.ctime))
         return error.SourceFileChanged;
+}
+
+pub fn importUnpublishedPortableReader(alloc: Allocator, store: *DocStore, raw: *backup_codec.FileReader, opts: ImportOptions) !void {
+    if (!opts.unpublished_staging or (opts.cohort != null and opts.source_copy != null) or
+        (opts.detach_uncoordinated_cohort and (opts.cohort != null or opts.source_copy != null))) return error.InvalidBackupRequest;
+    try opts.cancellation.check();
+    var reader = try PortableArchiveReader(backup_codec.FileReader).initWithBase(raw, opts.bundle_base);
+    defer reader.deinit(alloc);
+    const imported_identity = try validateAndImportPortableStagingReader(alloc, store, &reader, opts);
+    try finishPortableIdentityImport(alloc, store, opts, imported_identity);
 }
 
 /// AFB2 restore path for a disposable destination. Framing, manifest digests,
@@ -8209,4 +8216,45 @@ test "native backup receipt envelope accounts for only bounded auxiliary bytes" 
     try std.testing.expectError(error.BackupArtifactIntegrityMismatch, seal.validateExportEnvelope(a, zero, 1024, 1024 + zero.len));
     const oversized: [4097]u8 = @splat(0);
     try std.testing.expectError(error.BackupArtifactIntegrityMismatch, seal.validateExportEnvelope(a, &oversized, 1024, 1024 + oversized.len));
+}
+
+test "encrypted positional portable restore reads released AFB1 and AFB2 generations" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const codec = @import("encrypted_backup.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "key", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const path = try tmp.dir.realPathFileAlloc(io, "key", a);
+    defer a.free(path);
+    var ring: @import("../common/secret_keyring.zig").Keyring = .{ .alloc = a, .io = io, .path = path };
+    for ([_]struct { afb: []const u8, key: []const u8, value: []const u8 }{
+        .{ .afb = @embedFile("testdata/cross_backend_v1.afb"), .key = "alan-turing", .value = "Alan Turing" },
+        .{ .afb = @embedFile("testdata/v02-server/portable.afb"), .key = "a", .value = "zebrafish" },
+    }) |fixture| {
+        const file = try tmp.dir.createFile(io, "source.afe", .{ .read = true });
+        defer file.close(io);
+        var buf: [8192]u8 = undefined;
+        var writer = file.writer(io, &buf);
+        var input: std.Io.Reader = .fixed(fixture.afb);
+        try codec.seal(a, io, ring.provider(), "", &input, &writer.interface);
+        try writer.end();
+
+        var dst = std.testing.tmpDir(.{});
+        defer dst.cleanup();
+        var store = try openTestStore(a, &dst);
+        defer store.close();
+        var opened = try codec.IndexedFile.init(a, io, file, ring.provider(), 64 * 1024, fixture.afb.len);
+        defer opened.deinit();
+        var raw = backup_codec.FileReader.initEncrypted(&opened);
+        try importUnpublishedPortableReader(a, &store, &raw, .{ .unpublished_staging = true });
+        try opened.checkUnchanged();
+        const key = try internal_keys.documentKeyAlloc(a, fixture.key);
+        defer a.free(key);
+        const value = try store.get(a, key);
+        defer a.free(value);
+        try std.testing.expect(std.mem.indexOf(u8, value, fixture.value) != null);
+    }
 }

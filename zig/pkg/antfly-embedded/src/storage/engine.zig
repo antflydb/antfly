@@ -207,6 +207,7 @@ pub const VTable = struct {
     beginRestoreStaging: *const fn (self: *DB, alloc: std.mem.Allocator, scope: @import("db/restore_staging.zig").Scope) Outcome(void),
     finishRestoreStaging: *const fn (self: *DB, alloc: std.mem.Allocator, scope: @import("db/restore_staging.zig").Digest, phase: @import("db/restore_staging.zig").Phase) Outcome(@import("db/restore_staging.zig").Digest),
     importPortableRestoreFileIntoUnpublishedEmpty: *const fn (self: *DB, alloc: std.mem.Allocator, io: native.IoBorrow, file: std.Io.File, file_size: u64, options: PortableRestoreImportOptions) Outcome(void),
+    importEncryptedPortableFileIntoUnpublishedEmpty: *const fn (*DB, Allocator, native.IoBorrow, std.Io.File, []const u8, u64, u64, @import("db/doc_identity.zig").Namespace) Outcome(void),
     importPortableFileIntoUnpublishedEmpty: *const fn (self: *DB, alloc: std.mem.Allocator, io: native.IoBorrow, file: std.Io.File, file_size: u64, target_identity: @import("db/doc_identity.zig").Namespace) Outcome(void),
     importCohortPortableFileIntoUnpublishedEmpty: *const fn (self: *DB, alloc: std.mem.Allocator, io: native.IoBorrow, file: std.Io.File, file_size: u64, proof: @import("portable_backup.zig").CohortProof, cancellation: types.CancellationToken) Outcome(void),
     openRelationalReadSession: *const fn (self: *DB, alloc: std.mem.Allocator, from_key: []const u8, to_key: []const u8, opts: types.ScanOptions) Outcome(session_contract.Handle),
@@ -692,7 +693,8 @@ pub fn fieldsFor(comptime T: type) []const FieldLayout {
 /// Version 86 carries resumable progress across repair result layouts.
 /// Version 87 carries the single-table check in portable export options.
 /// Version 88 adds per-operation protection for the split destination.
-pub const descriptor_version: u32 = 88;
+/// Version 89 adds encrypted positional portable import into an unpublished generation.
+pub const descriptor_version: u32 = 89;
 pub const Descriptor = extern struct {
     version: u32 = descriptor_version,
     table_layout: native.TypeContract,

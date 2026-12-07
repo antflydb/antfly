@@ -608,18 +608,14 @@ pub fn restore(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterato
 fn restoreWithFileKey(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const source_path = args.next() orelse cli.fatal("backup path is required", .{});
     const options = try parseArchiveOptions(args, .restore);
-    const input = try options.prepare(allocator, io, source_path, options.path);
-    defer input.deinit(allocator, io);
-    try restoreFromSourceFile(file_key, allocator, io, input.path, options.path, options.replace);
+    try restoreFromSourceFile(file_key, options.keyring, allocator, io, source_path, options.path, options.replace);
 }
 
 fn importBackup(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const path = args.next() orelse cli.fatal("database path is required", .{});
     try requireAflitePath(path);
     const options = try parseArchiveOptions(args, .import);
-    const input = try options.prepare(allocator, io, options.path, path);
-    defer input.deinit(allocator, io);
-    importFromSourceFile(file_key, allocator, io, input.path, path, options.replace) catch |err| switch (err) {
+    importFromSourceFile(file_key, options.keyring, allocator, io, options.path, path, options.replace) catch |err| switch (err) {
         error.AfliteImportRequiresReplace => cli.fatal("importing a .aflite snapshot over an existing target requires --replace", .{}),
         error.LiteImportTargetNotEmpty => cli.fatal("target database is not empty; pass --replace to replace it: {s}", .{path}),
         else => return err,
@@ -628,32 +624,34 @@ fn importBackup(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, ar
 
 fn importFromSourceFile(
     file_key: ?FileKeyProvider,
+    archive_keyring: ?[]const u8,
     allocator: Allocator,
     io: std.Io,
     source_path: []const u8,
     target_path: []const u8,
     replace: bool,
 ) !void {
-    try requireRestoreSourcePath(source_path);
+    try requireRestoreArchive(source_path, archive_keyring);
     try requireAflitePath(target_path);
     if (!replace and pathExists(io, target_path)) {
-        if (!std.mem.endsWith(u8, source_path, ".afb")) {
+        if (archive_keyring == null and !std.mem.endsWith(u8, source_path, ".afb")) {
             return error.AfliteImportRequiresReplace;
         }
-        try importPortableIntoExistingLite(file_key, allocator, io, source_path, target_path);
+        try importPortableIntoExistingLite(file_key, archive_keyring, allocator, io, source_path, target_path);
         return;
     }
-    try restoreFromSourceFile(file_key, allocator, io, source_path, target_path, replace);
+    try restoreFromSourceFile(file_key, archive_keyring, allocator, io, source_path, target_path, replace);
 }
 
 fn importPortableIntoExistingLite(
     file_key: ?FileKeyProvider,
+    archive_keyring: ?[]const u8,
     allocator: Allocator,
     io: std.Io,
     source_path: []const u8,
     target_path: []const u8,
 ) !void {
-    try requireAfbPath(source_path);
+    if (archive_keyring == null) try requireAfbPath(source_path);
     try requireAflitePath(target_path);
     if (try pathsReferToSameExistingFile(allocator, io, source_path, target_path)) {
         std.debug.print("error: source and target database paths must be different: {s}\n", .{source_path});
@@ -678,18 +676,19 @@ fn importPortableIntoExistingLite(
         }
     }
 
-    try publishRestoreFromSourceFileLocked(file_key, allocator, io, source_path, target_path);
+    try publishRestoreFromSourceFileLocked(file_key, archive_keyring, allocator, io, source_path, target_path);
 }
 
 fn restoreFromSourceFile(
     file_key: ?FileKeyProvider,
+    archive_keyring: ?[]const u8,
     allocator: Allocator,
     io: std.Io,
     source_path: []const u8,
     out_path: []const u8,
     replace: bool,
 ) !void {
-    try requireRestoreSourcePath(source_path);
+    try requireRestoreArchive(source_path, archive_keyring);
     try requireAflitePath(out_path);
     if (std.mem.eql(u8, source_path, out_path) or try pathsReferToSameExistingFile(allocator, io, source_path, out_path)) {
         std.debug.print("error: source and output database paths must be different: {s}\n", .{source_path});
@@ -706,11 +705,12 @@ fn restoreFromSourceFile(
         cli.fatal("output database already exists; pass --replace to overwrite: {s}", .{out_path});
     }
 
-    try publishRestoreFromSourceFileLocked(file_key, allocator, io, source_path, out_path);
+    try publishRestoreFromSourceFileLocked(file_key, archive_keyring, allocator, io, source_path, out_path);
 }
 
 fn publishRestoreFromSourceFileLocked(
     file_key: ?FileKeyProvider,
+    archive_keyring: ?[]const u8,
     allocator: Allocator,
     io: std.Io,
     source_path: []const u8,
@@ -718,7 +718,7 @@ fn publishRestoreFromSourceFileLocked(
 ) !void {
     var target_key = try antfly.lite.native.replacementGenerationKey(allocator, io, out_path, file_key);
     defer if (target_key) |*key| key.deinit(allocator);
-    if (std.mem.endsWith(u8, source_path, ".aflite")) {
+    if (archive_keyring == null and std.mem.endsWith(u8, source_path, ".aflite")) {
         const json = try restoreResultJsonAlloc(allocator, "snapshot", "aflite", out_path);
         defer allocator.free(json);
         const tmp_path = try restoreTempPathAlloc(allocator, out_path);
@@ -746,8 +746,10 @@ fn publishRestoreFromSourceFileLocked(
         try std.Io.Dir.cwd().openFile(io, source_path, .{});
     defer source_file.close(io);
     const source_stat = try source_file.stat(io);
-    if (source_stat.size > max_afb_file_bytes) return error.StreamTooLong;
-    try lite_restore_staging.validateLiteRestoreCompanion(allocator, io, source_path, source_file, source_stat);
+    if (archive_keyring == null) {
+        if (source_stat.size > max_afb_file_bytes) return error.StreamTooLong;
+        try lite_restore_staging.validateLiteRestoreCompanion(allocator, io, source_path, source_file, source_stat);
+    }
 
     const tmp_path = try restoreTempPathAlloc(allocator, out_path);
     defer allocator.free(tmp_path);
@@ -757,7 +759,10 @@ fn publishRestoreFromSourceFileLocked(
     {
         var lite = try LiteDb.createGeneration(allocator, tmp_path, true, .{ .file_key_provider = file_key }, if (target_key) |*key| key else null);
         defer lite.close();
-        try lite_restore_staging.populateUnpublishedLiteDbFromPortableFile(
+        if (archive_keyring) |key_path| {
+            try lite.db.importEncryptedPortableFileIntoUnpublishedEmpty(allocator, io, source_file, key_path, backup_files.default_input_limit, max_afb_file_bytes, antfly.lite.connection.embeddedRootIdentity());
+            try lite_restore_staging.finalizeRestoredLiteDb(allocator, &lite.db);
+        } else try lite_restore_staging.populateUnpublishedLiteDbFromPortableFile(
             allocator,
             &lite.db,
             io,
@@ -1259,21 +1264,14 @@ fn parseReadFileFlag(args: *std.process.Args.Iterator) []const u8 {
 const ArchiveOptions = struct {
     path: []const u8,
     keyring: ?[]const u8,
-    staging_dir: ?[]const u8,
     replace: bool,
-
-    fn prepare(self: ArchiveOptions, alloc: Allocator, io: std.Io, source: []const u8, target: []const u8) !backup_files.Input {
-        if (!std.mem.endsWith(u8, source, ".afe")) try requireRestoreSourcePath(source);
-        if (std.mem.eql(u8, source, target) or try pathsReferToSameExistingFile(alloc, io, source, target)) return error.InvalidArguments;
-        if (self.keyring == null and !std.mem.endsWith(u8, source, ".afe")) return .{ .path = source };
-        return backup_files.prepare(alloc, io, source, self.keyring, self.staging_dir orelse ".", backup_files.default_input_limit, max_afb_file_bytes);
-    }
 };
 
 fn parseArchiveOptions(args: *std.process.Args.Iterator, operation: enum { backup, restore, import }) !ArchiveOptions {
     var path: ?[]const u8 = null;
     var keyring: ?[]const u8 = null;
-    var staging_dir: ?[]const u8 = null;
+    // Older clients may still pass a staging directory for encrypted imports.
+    var legacy_staging_dir: ?[]const u8 = null;
     var replace = false;
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--replace") and operation != .backup) {
@@ -1283,7 +1281,7 @@ fn parseArchiveOptions(args: *std.process.Args.Iterator, operation: enum { backu
         const field = if (std.mem.eql(u8, arg, "--keyring"))
             &keyring
         else if (std.mem.eql(u8, arg, "--staging-dir") and operation != .backup)
-            &staging_dir
+            &legacy_staging_dir
         else if (operation == .import and std.mem.eql(u8, arg, "--from"))
             &path
         else if (operation != .import and (std.mem.eql(u8, arg, "--out") or std.mem.eql(u8, arg, "-o")))
@@ -1293,7 +1291,7 @@ fn parseArchiveOptions(args: *std.process.Args.Iterator, operation: enum { backu
         if (field.* != null) return error.DuplicateArgument;
         field.* = args.next() orelse return error.MissingArgument;
     }
-    return .{ .path = path orelse return error.MissingArgument, .keyring = keyring, .staging_dir = staging_dir, .replace = replace };
+    return .{ .path = path orelse return error.MissingArgument, .keyring = keyring, .replace = replace };
 }
 
 fn parseNameFlag(args: *std.process.Args.Iterator, flag_name: []const u8) []const u8 {
@@ -1335,6 +1333,14 @@ fn requireAfbPath(path: []const u8) !void {
         std.debug.print("error: Antfly portable backup paths must end in .afb: {s}\n", .{path});
         return error.InvalidArguments;
     }
+}
+
+fn requireRestoreArchive(path: []const u8, keyring: ?[]const u8) !void {
+    if (std.mem.endsWith(u8, path, ".afe")) {
+        if (keyring == null) return error.BackupKeyRequired;
+        return;
+    }
+    try requireRestoreSourcePath(path);
 }
 
 fn requireRestoreSourcePath(path: []const u8) !void {
@@ -1487,9 +1493,9 @@ fn printUsage(argv0: []const u8) void {
         \\  export <db.aflite> --out backup.afb
         \\  snapshot <db.aflite> --out copy.aflite [--replace]
         \\  rewrap|rekey <db.aflite> --out <new.aflite> --new-keyring FILE (requires --file-keyring FILE)
-        \\  restore <backup.afb|backup.afe> --out <db.aflite> [--keyring FILE] [--staging-dir DIR] [--replace]
+        \\  restore <backup.afb|backup.afe> --out <db.aflite> [--keyring FILE] [--replace]
         \\  restore <source.aflite> --out <db.aflite> [--replace] (stable snapshot copy)
-        \\  import <db.aflite> --from <backup.afb|backup.afe|source.aflite> [--keyring FILE] [--staging-dir DIR] [--replace]
+        \\  import <db.aflite> --from <backup.afb|backup.afe|source.aflite> [--keyring FILE] [--replace]
         \\  promote <db.aflite> --target <url> --table <name> --connection <reader> --location <shared-uri> [--backup-id <id>] [--idempotency-key <key>] [--staging-dir DIR] [--no-wait] [--wait-timeout <seconds>]
         \\  check <db.aflite>
         \\  compact <db.aflite>
@@ -1831,7 +1837,7 @@ test "lite backup command exports stable data while writer has open transaction"
     defer allocator.free(body);
     try portable_backup.validatePortable(allocator, body);
 
-    try restoreFromSourceFile(null, allocator, io, backup_path, restored_path, false);
+    try restoreFromSourceFile(null, null, allocator, io, backup_path, restored_path, false);
 
     var restored = try LiteDb.open(allocator, restored_path, .query_readonly);
     defer restored.close();
@@ -1888,7 +1894,7 @@ test "lite export subcommand dispatches portable backup alias" {
     defer allocator.free(body);
     try portable_backup.validatePortable(allocator, body);
 
-    try restoreFromSourceFile(null, allocator, io, backup_path, restored_path, false);
+    try restoreFromSourceFile(null, null, allocator, io, backup_path, restored_path, false);
 
     var restored = try LiteDb.open(allocator, restored_path, .query_readonly);
     defer restored.close();
@@ -1921,7 +1927,7 @@ test "lite restore source can be an aflite database" {
         try std.testing.expect(std.mem.indexOf(u8, json, "\"inserted\":1") != null);
     }
 
-    try restoreFromSourceFile(null, allocator, io, src_path, dst_path, false);
+    try restoreFromSourceFile(null, null, allocator, io, src_path, dst_path, false);
 
     {
         var reopened = try LiteDb.open(allocator, dst_path, .query_readonly);
@@ -1961,7 +1967,7 @@ test "lite restore target writer lock is held before staging" {
     var target_lock = try antfly.lite.native.lockWriterPath(allocator, dst_path);
     defer target_lock.close();
 
-    try std.testing.expectError(error.WouldBlock, restoreFromSourceFile(null, allocator, io, src_path, dst_path, false));
+    try std.testing.expectError(error.WouldBlock, restoreFromSourceFile(null, null, allocator, io, src_path, dst_path, false));
     try std.testing.expect(!pathExists(io, dst_path));
     try std.testing.expect(!pathExists(io, tmp_path));
 }
@@ -2034,7 +2040,7 @@ test "lite restore publishes staged aflite from aflite source" {
         try std.testing.expect(std.mem.indexOf(u8, json, "\"inserted\":1") != null);
     }
 
-    try restoreFromSourceFile(null, allocator, io, src_path, dst_path, false);
+    try restoreFromSourceFile(null, null, allocator, io, src_path, dst_path, false);
     try std.testing.expect(pathExists(io, dst_path));
     try std.testing.expect(!pathExists(io, tmp_path));
 
@@ -2134,7 +2140,7 @@ test "lite backup output restores schema indexes enrichments and documents" {
     try backup(allocator, io, &backup_args);
     try std.testing.expect(pathExists(io, backup_path));
 
-    try restoreFromSourceFile(null, allocator, io, backup_path, dst_path, false);
+    try restoreFromSourceFile(null, null, allocator, io, backup_path, dst_path, false);
 
     {
         var restored = try LiteDb.open(allocator, dst_path, .status_only);
@@ -2230,7 +2236,7 @@ test "lite backup output restores schema indexes enrichments and documents" {
         var empty_target = try LiteDb.create(allocator, import_path, true);
         empty_target.close();
     }
-    try importPortableIntoExistingLite(null, allocator, io, backup_path, import_path);
+    try importPortableIntoExistingLite(null, null, allocator, io, backup_path, import_path);
 
     {
         var imported = try LiteDb.open(allocator, import_path, .status_only);
@@ -2263,7 +2269,7 @@ test "lite backup output restores schema indexes enrichments and documents" {
         var target_lock = try antfly.lite.native.lockWriterPath(allocator, locked_import_path);
         defer target_lock.close();
 
-        try std.testing.expectError(error.WouldBlock, importPortableIntoExistingLite(null, allocator, io, backup_path, locked_import_path));
+        try std.testing.expectError(error.WouldBlock, importPortableIntoExistingLite(null, null, allocator, io, backup_path, locked_import_path));
     }
     try std.testing.expect(!pathExists(io, locked_tmp_path));
     {
@@ -2279,7 +2285,7 @@ test "lite backup output restores schema indexes enrichments and documents" {
         defer allocator.free(json);
         try std.testing.expect(std.mem.indexOf(u8, json, "\"inserted\":1") != null);
     }
-    try std.testing.expectError(error.LiteImportTargetNotEmpty, importPortableIntoExistingLite(null, allocator, io, backup_path, nonempty_import_path));
+    try std.testing.expectError(error.LiteImportTargetNotEmpty, importPortableIntoExistingLite(null, null, allocator, io, backup_path, nonempty_import_path));
 
     {
         var nonempty = try LiteDb.open(allocator, nonempty_import_path, .query_readonly);
@@ -2319,7 +2325,7 @@ test "lite restore replace fails before truncating active writer target" {
         defer allocator.free(json);
     }
 
-    try std.testing.expectError(error.WouldBlock, restoreFromSourceFile(null, allocator, io, src_path, dst_path, true));
+    try std.testing.expectError(error.WouldBlock, restoreFromSourceFile(null, null, allocator, io, src_path, dst_path, true));
 
     const live_json = try lookupJson(allocator, &target.db, "doc:target", "");
     defer allocator.free(live_json);
@@ -2362,7 +2368,7 @@ test "lite import from aflite requires replace for existing target" {
         defer allocator.free(json);
     }
 
-    try std.testing.expectError(error.AfliteImportRequiresReplace, importFromSourceFile(null, allocator, io, src_path, dst_path, false));
+    try std.testing.expectError(error.AfliteImportRequiresReplace, importFromSourceFile(null, null, allocator, io, src_path, dst_path, false));
 
     {
         var target = try LiteDb.open(allocator, dst_path, .query_readonly);
@@ -2372,7 +2378,7 @@ test "lite import from aflite requires replace for existing target" {
         try std.testing.expect(std.mem.indexOf(u8, json, "\"target import survives\"") != null);
     }
 
-    try importFromSourceFile(null, allocator, io, src_path, dst_path, true);
+    try importFromSourceFile(null, null, allocator, io, src_path, dst_path, true);
 
     {
         var replaced = try LiteDb.open(allocator, dst_path, .query_readonly);
@@ -2412,7 +2418,7 @@ test "lite restore rejects same existing aflite through different path spelling"
         defer allocator.free(json);
     }
 
-    try std.testing.expectError(error.InvalidArguments, restoreFromSourceFile(null, allocator, io, src_path, alias_path, true));
+    try std.testing.expectError(error.InvalidArguments, restoreFromSourceFile(null, null, allocator, io, src_path, alias_path, true));
 
     var reopened = try LiteDb.open(allocator, src_path, .query_readonly);
     defer reopened.close();
@@ -2494,7 +2500,7 @@ test "lite backup refuses to publish a partial database with named tables" {
         try write.commit();
         try std.testing.expect(!(try lite_restore_staging.isImportTargetEmpty(a, &source.db)));
     }
-    try std.testing.expectError(error.LiteImportTargetNotEmpty, importPortableIntoExistingLite(null, a, io, incoming, path));
+    try std.testing.expectError(error.LiteImportTargetNotEmpty, importPortableIntoExistingLite(null, null, a, io, incoming, path));
     try std.testing.expectError(error.UnsupportedEmbeddedLiteTables, lite_restore_staging.stageAfliteRestoreBackupWithOptions(
         a,
         path,
@@ -2599,7 +2605,7 @@ test "lite restore malformed backup leaves target untouched" {
         defer allocator.free(json);
     }
 
-    try std.testing.expectError(error.EndOfStream, restoreFromSourceFile(null, allocator, io, backup_path, dst_path, true));
+    try std.testing.expectError(error.EndOfStream, restoreFromSourceFile(null, null, allocator, io, backup_path, dst_path, true));
     try std.testing.expect(!pathExists(io, dst_tmp_path));
 
     {
@@ -2610,7 +2616,7 @@ test "lite restore malformed backup leaves target untouched" {
         try std.testing.expect(std.mem.indexOf(u8, json, "\"target survives malformed restore\"") != null);
     }
 
-    try std.testing.expectError(error.Truncated, restoreFromSourceFile(null, allocator, io, logical_malformed_path, dst_path, true));
+    try std.testing.expectError(error.Truncated, restoreFromSourceFile(null, null, allocator, io, logical_malformed_path, dst_path, true));
     try std.testing.expect(!pathExists(io, dst_tmp_path));
 
     {
@@ -2621,7 +2627,7 @@ test "lite restore malformed backup leaves target untouched" {
         try std.testing.expect(std.mem.indexOf(u8, json, "\"target survives malformed restore\"") != null);
     }
 
-    try std.testing.expectError(error.EndOfStream, restoreFromSourceFile(null, allocator, io, backup_path, missing_dst_path, false));
+    try std.testing.expectError(error.EndOfStream, restoreFromSourceFile(null, null, allocator, io, backup_path, missing_dst_path, false));
     try std.testing.expect(!pathExists(io, missing_dst_path));
     try std.testing.expect(!pathExists(io, missing_tmp_path));
 }
@@ -3114,7 +3120,7 @@ test "lite import without replace preserves live secrets and deleted scope revis
             if (deleted) _ = try writer.removeOverride("scope", "token", .{ .exact = 1 });
         }
         // CLI dispatch, explicitly without --replace, must reject before staging.
-        try std.testing.expectError(error.LiteImportTargetNotEmpty, importFromSourceFile(null, alloc, io, backup_path, target_path, false));
+        try std.testing.expectError(error.LiteImportTargetNotEmpty, importFromSourceFile(null, null, alloc, io, backup_path, target_path, false));
         const staged = try restoreTempPathAlloc(alloc, target_path);
         defer alloc.free(staged);
         try std.testing.expect(!pathExists(io, staged));
@@ -3134,7 +3140,7 @@ test "lite import without replace preserves live secrets and deleted scope revis
             try std.testing.expect((try target.db.lookup(alloc, "document", .{})) == null);
         }
         // Deliberate whole-file replacement retains its existing CLI semantics.
-        try importFromSourceFile(null, alloc, io, backup_path, target_path, true);
+        try importFromSourceFile(null, null, alloc, io, backup_path, target_path, true);
         var replaced = try LiteDb.open(alloc, target_path, .status_only);
         defer replaced.close();
         try std.testing.expect(!try replaced.backend.native_docstore.?.file.hasSecretState());
