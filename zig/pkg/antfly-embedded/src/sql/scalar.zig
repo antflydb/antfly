@@ -4186,7 +4186,7 @@ pub fn validateFunctionArity(function: Function, count: usize) !void {
         return;
     }
     if (pgpSignature(function) != null) {
-        if (count != 2) return error.SqlUndefinedFunction;
+        if (count != 2 and count != 3) return error.SqlUndefinedFunction;
         return;
     }
     const valid = switch (function) {
@@ -6736,6 +6736,13 @@ const Evaluator = struct {
                     if (pass.value != .string) return error.SqlTypeMismatch;
                     const value = if (pgp.input == .bytea) input.bytes() orelse return error.SqlTypeMismatch else if (input.value == .string) input.value.string else return error.SqlTypeMismatch;
                     const codec = @import("pgcrypto_value.zig");
+                    const cipher = if (call.args.len == 3) selected: {
+                        const options = try self.runDatum(call.args[2], depth + 1);
+                        if (options.sql_null) break :blk .{};
+                        if (options.value != .string) return error.SqlTypeMismatch;
+                        try self.workOwner().charge(options.value.string.len);
+                        break :selected try codec.parseCipherOptions(options.value.string);
+                    } else codec.Cipher.aes128;
                     const limit = self.limits.output_bytes -| self.outputBytes().*;
                     const bytes = if (pgp.encrypting) encrypted: {
                         const io = self.limits.execution_io orelse return error.SqlEntropyUnavailable;
@@ -6745,7 +6752,7 @@ const Evaluator = struct {
                             error.Canceled => return error.Canceled,
                             else => return error.SqlEntropyUnavailable,
                         };
-                        break :encrypted try codec.encrypt(self.alloc, if (pgp.input == .bytea) .binary else .text, value, pass.value.string, &entropy, limit, self.workOwner());
+                        break :encrypted try codec.encrypt(self.alloc, cipher, if (pgp.input == .bytea) .binary else .text, value, pass.value.string, &entropy, limit, self.workOwner());
                     } else try codec.decrypt(self.alloc, if (pgp.result == .bytea) .binary else .text, value, pass.value.string, limit, self.workOwner());
                     errdefer {
                         std.crypto.secureZero(u8, bytes);
@@ -11906,6 +11913,8 @@ test "pgcrypto SQL functions bind typed values and require entropy only for non-
     const cases = [_]struct { sql: []const u8, expected: []const u8, binary: bool }{
         .{ .sql = "pgp_sym_decrypt(pgp_sym_encrypt('snow 雪', 'pw'), 'pw')", .expected = "snow 雪", .binary = false },
         .{ .sql = "pgp_sym_decrypt_bytea(pgp_sym_encrypt_bytea($1::bytea, 'pw'), 'pw')", .expected = &.{ 0, 255, 1 }, .binary = true },
+        .{ .sql = "pgp_sym_decrypt(pgp_sym_encrypt('rotated', 'pw', 'cipher-algo=aes256'), 'pw', 'cipher-algo=aes128')", .expected = "rotated", .binary = false },
+        .{ .sql = "pgp_sym_decrypt_bytea(pgp_sym_encrypt_bytea($1::bytea, 'pw', 'cipher-algo=aes256'), 'pw')", .expected = &.{ 0, 255, 1 }, .binary = true },
     };
     for (cases) |case| {
         var compiled = try @import("compiler.zig").compileScalar(a, case.sql, .{});

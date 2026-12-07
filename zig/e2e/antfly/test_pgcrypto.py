@@ -92,6 +92,37 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                     assert password not in str(failure.value)
                     assert text not in str(failure.value)
             for src, dst in ((antfly, reference), (reference, antfly)):
+                for suffix, data, kind in (
+                    ("", text, "text"),
+                    ("_bytea", b"\x00\xff", "bytea"),
+                ):
+                    encrypt = f"SELECT pgp_sym_encrypt{suffix}(%s::{kind}, %s::text, %s::text)"
+                    decrypt = (
+                        f"SELECT pgp_sym_decrypt{suffix}(%s::bytea, %s::text, %s::text)"
+                    )
+                    for option, cipher_id in (
+                        ("cipher-algo=aes", 7),
+                        ("CIPHER-ALGO = AES256 ", 9),
+                    ):
+                        msg = src.execute(encrypt, (data, password, option)).fetchone()[
+                            0
+                        ]
+                        assert msg[:4] == bytes((0xC3, 13, 4, cipher_id))
+                        assert (
+                            dst.execute(
+                                decrypt, (msg, password, "cipher-algo=aes128")
+                            ).fetchone()[0]
+                            == data
+                        )
+                    assert (
+                        src.execute(encrypt, (data, password, None)).fetchone()[0]
+                        is None
+                    )
+                    assert (
+                        src.execute(decrypt, (msg, password, None)).fetchone()[0]
+                        is None
+                    )
+            for src, dst in ((antfly, reference), (reference, antfly)):
                 for suffix, data in (("", text), ("_bytea", text.encode())):
                     kind = "bytea" if suffix else "text"
                     encrypt = f"SELECT pgp_sym_encrypt{suffix}(%s::{kind}, %s::text)"
