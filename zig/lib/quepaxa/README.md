@@ -158,7 +158,7 @@ Production qualification still requires production group provisioning and client
 From `zig/`, run:
 
 ```sh
-zig build quepaxa-test quepaxa-wal-test quepaxa-http-test quepaxa-process-test quepaxa-raft-handoff-test shard-consensus-bench -Doptimize=ReleaseSafe
+zig build quepaxa-test quepaxa-wal-test quepaxa-http-test raft-metadata-snapshot-compat-test quepaxa-process-test quepaxa-raft-handoff-test shard-consensus-bench -Doptimize=ReleaseSafe
 make tla-check-quepaxa-round tla-check-quepaxa-read tla-check-quepaxa-owner tla-check-quepaxa-application tla-check-quepaxa-result tla-check-quepaxa-membership tla-check-quepaxa-raft-handoff
 ```
 

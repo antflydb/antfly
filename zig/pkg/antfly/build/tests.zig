@@ -419,6 +419,15 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const raft_agent_run = addFilteredTestRunArtifact(b, raft_agent_authority);
     raft_agent_run.addArg("--require-no-skips");
     b.step("raft-agent-work-authority-test", "Fence delayed job publications across two real Raft leadership transfers").dependOn(&raft_agent_run.step);
+    const metadata_snapshot_compat = b.addTest(.{
+        .name = "raft-metadata-snapshot-compat",
+        .root_module = metadata_unit_baseline_mods[metadata_unit_baseline_mods.len - 1],
+        .filters = &.{ "metadata raft apply store snapshot installation receipts", "metadata raft apply store checkpoints validate format" },
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    const metadata_snapshot_compat_run = addFilteredTestRunArtifact(b, metadata_snapshot_compat);
+    metadata_snapshot_compat_run.addArg("--require-no-skips");
+    b.step("raft-metadata-snapshot-compat-test", "Verify Raft snapshot retry receipts and historic watermark decoding").dependOn(&metadata_snapshot_compat_run.step);
     const native_reporter_recovery_tests = b.addTest(.{
         .root_module = metadata_unit_baseline_mods[metadata_unit_baseline_mods.len - 1],
         .filters = &.{ "native reporter", "system catalog baseline", "system catalog schema reader baseline", "runtime status report GC" },
