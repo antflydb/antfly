@@ -88,7 +88,21 @@ const Weights = struct {
         defer self.cb.free(b);
         return self.cb.layerNorm(input, g, b, dim, layer_norm_eps);
     }
+
+    /// Residual `a + b` and its layer norm, fused when the backend can.
+    fn addLayerNorm(self: *Weights, a: CT, b: CT, dim: usize, comptime fmt: []const u8, args: anytype) !AddNorm {
+        const g = try self.get(fmt ++ ".weight", args);
+        defer self.cb.free(g);
+        const beta = try self.get(fmt ++ ".bias", args);
+        defer self.cb.free(beta);
+        if (try self.cb.addLayerNormSum(a, b, g, beta, dim, layer_norm_eps)) |fused| return .{ .sum = fused.sum, .normed = fused.normed };
+        const sum = try self.cb.add(a, b);
+        errdefer self.cb.free(sum);
+        return .{ .sum = sum, .normed = try self.cb.layerNorm(sum, g, beta, dim, layer_norm_eps) };
+    }
 };
+
+const AddNorm = struct { sum: CT, normed: CT };
 
 fn shapeI32(dims: anytype) [dims.len]i32 {
     var out: [dims.len]i32 = undefined;
@@ -231,49 +245,45 @@ fn convOut(length: usize, kernel: usize, stride: usize, padding: usize) usize {
 
 fn conformerBlock(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, w: *Weights, layer: usize, input: CT, positions: CT, t: usize, clock: *Clock) !CT {
     const d: usize = config.hidden_size;
-    const count = t * d;
 
-    const ff1 = try feedForward(cb, config, w, layer, 1, input, t);
+    const ff1_in = try w.layerNorm(input, d, "encoder.layers.{d}.norm_feed_forward1", .{layer});
+    defer cb.free(ff1_in);
+    const ff1 = try feedForward(cb, config, w, layer, 1, ff1_in, t);
     defer cb.free(ff1);
-    const x1 = try cb.add(input, ff1);
-    defer cb.free(x1);
+    const x1 = try w.addLayerNorm(input, ff1, d, "encoder.layers.{d}.norm_self_att", .{layer});
+    defer cb.free(x1.sum);
+    defer cb.free(x1.normed);
     try clock.lap("feed_forward_ns");
 
-    const attn_in = try w.layerNorm(x1, d, "encoder.layers.{d}.norm_self_att", .{layer});
-    defer cb.free(attn_in);
-    const attn = try selfAttention(cb, allocator, config, w, layer, attn_in, positions, t);
+    const attn = try selfAttention(cb, allocator, config, w, layer, x1.normed, positions, t);
     defer cb.free(attn);
-    const x2 = try cb.add(x1, attn);
-    defer cb.free(x2);
+    const x2 = try w.addLayerNorm(x1.sum, attn, d, "encoder.layers.{d}.norm_conv", .{layer});
+    defer cb.free(x2.sum);
+    defer cb.free(x2.normed);
     try clock.lap("attention_ns");
 
-    const conv_in = try w.layerNorm(x2, d, "encoder.layers.{d}.norm_conv", .{layer});
-    defer cb.free(conv_in);
-    const conv = try convolutionModule(cb, allocator, config, w, layer, conv_in, t);
+    const conv = try convolutionModule(cb, allocator, config, w, layer, x2.normed, t);
     defer cb.free(conv);
-    const x3 = try cb.add(x2, conv);
-    defer cb.free(x3);
+    const x3 = try w.addLayerNorm(x2.sum, conv, d, "encoder.layers.{d}.norm_feed_forward2", .{layer});
+    defer cb.free(x3.sum);
+    defer cb.free(x3.normed);
     try clock.lap("convolution_ns");
 
-    const ff2 = try feedForward(cb, config, w, layer, 2, x3, t);
+    const ff2 = try feedForward(cb, config, w, layer, 2, x3.normed, t);
     defer cb.free(ff2);
-    const x4 = try cb.add(x3, ff2);
-    defer cb.free(x4);
+    const x4 = try w.addLayerNorm(x3.sum, ff2, d, "encoder.layers.{d}.norm_out", .{layer});
+    cb.free(x4.sum);
+    errdefer cb.free(x4.normed);
     try clock.lap("feed_forward_ns");
-    _ = count;
-    const out = try w.layerNorm(x4, d, "encoder.layers.{d}.norm_out", .{layer});
-    errdefer cb.free(out);
-    try clock.lap("norm_ns");
-    return out;
+    return x4.normed;
 }
 
-/// Half-step macaron FFN: `0.5 * W2(silu(W1(LN(x))))`.
-fn feedForward(cb: *const ComputeBackend, config: Config, w: *Weights, layer: usize, comptime which: u8, input: CT, t: usize) !CT {
+/// Half-step macaron FFN on an already normalized input:
+/// `0.5 * W2(silu(W1(x)))`.
+fn feedForward(cb: *const ComputeBackend, config: Config, w: *Weights, layer: usize, comptime which: u8, normed: CT, t: usize) !CT {
     const d: usize = config.hidden_size;
     const ff: usize = config.intermediate_size;
     const which_name = std.fmt.comptimePrint("{d}", .{which});
-    const normed = try w.layerNorm(input, d, "encoder.layers.{d}.norm_feed_forward" ++ which_name, .{layer});
-    defer cb.free(normed);
     const up = try w.linear(normed, t, d, ff, config.attention_bias, "encoder.layers.{d}.feed_forward" ++ which_name ++ ".linear1", .{layer});
     defer cb.free(up);
     const act = try cb.silu(up);
@@ -315,6 +325,12 @@ fn selfAttention(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
     // softmax(((q + u) k^T + shift((q + v) r^T)) / sqrt(dh)) v: the content
     // term runs inside dense attention, the position term is its additive bias.
     var span = if (w.clock) |clock| try clock.start() else null;
+    const factor = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+    if (try cb.relativeShiftAttention(q_u, q_v, k, v, r, t, heads, head_dim, factor)) |fused| {
+        defer cb.free(fused);
+        if (span) |*value| try value.charge("attention_core_ns");
+        return w.linear(fused, t, d, d, bias, "encoder.layers.{d}.self_attn.o_proj", .{layer});
+    }
     const position = try positionBias(cb, allocator, q_v, r, t, heads, head_dim);
     defer cb.free(position);
     if (span) |*value| try value.charge("position_bias_ns");
@@ -513,6 +529,9 @@ pub const Timing = struct {
     encoder_ns: u64 = 0,
     sections: Sections = .{},
     decode_ns: u64 = 0,
+    /// Parts of `decode_ns`: the joint network and the prediction network.
+    joint_ns: u64 = 0,
+    predictor_ns: u64 = 0,
     encoder_frames: usize = 0,
     decode_steps: usize = 0,
 };
@@ -624,7 +643,8 @@ const Predictor = struct {
     hidden: []f32,
     cell: []f32,
     output: []f32,
-    gates: []f32,
+    /// `bias_ih + bias_hh` per layer, `[layers, 4h]`.
+    biases: []f32,
 
     fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config) !Predictor {
         const h: usize = config.decoder_hidden_size;
@@ -635,17 +655,27 @@ const Predictor = struct {
         errdefer allocator.free(cell);
         const output = try allocator.alloc(f32, h);
         errdefer allocator.free(output);
-        const gates = try allocator.alloc(f32, 4 * h);
+        const biases = try allocator.alloc(f32, layers * 4 * h);
+        errdefer allocator.free(biases);
+        var w = Weights{ .cb = cb };
+        for (0..layers) |layer| {
+            const b_ih = try w.host(allocator, "decoder.lstm.bias_ih_l{d}", .{layer});
+            defer allocator.free(b_ih);
+            const b_hh = try w.host(allocator, "decoder.lstm.bias_hh_l{d}", .{layer});
+            defer allocator.free(b_hh);
+            if (b_ih.len != 4 * h or b_hh.len != 4 * h) return error.InvalidWeightShape;
+            for (biases[layer * 4 * h ..][0 .. 4 * h], b_ih, b_hh) |*sum, x, y| sum.* = x + y;
+        }
         @memset(hidden, 0);
         @memset(cell, 0);
-        return .{ .cb = cb, .allocator = allocator, .config = config, .hidden = hidden, .cell = cell, .output = output, .gates = gates };
+        return .{ .cb = cb, .allocator = allocator, .config = config, .hidden = hidden, .cell = cell, .output = output, .biases = biases };
     }
 
     fn deinit(self: *Predictor) void {
         self.allocator.free(self.hidden);
         self.allocator.free(self.cell);
         self.allocator.free(self.output);
-        self.allocator.free(self.gates);
+        self.allocator.free(self.biases);
     }
 
     /// Advance the LSTM by one token and refresh `output`.
@@ -672,19 +702,16 @@ const Predictor = struct {
             defer cb.free(total);
             const pre = try cb.toFloat32(total, self.allocator);
             defer self.allocator.free(pre);
-            const b_ih = try w.host(self.allocator, "decoder.lstm.bias_ih_l{d}", .{layer});
-            defer self.allocator.free(b_ih);
-            const b_hh = try w.host(self.allocator, "decoder.lstm.bias_hh_l{d}", .{layer});
-            defer self.allocator.free(b_hh);
-            if (pre.len != 4 * h or b_ih.len != 4 * h or b_hh.len != 4 * h) return error.InvalidWeightShape;
+            if (pre.len != 4 * h) return error.InvalidOutputShape;
+            const b = self.biases[layer * 4 * h ..][0 .. 4 * h];
             // PyTorch gate order: input, forget, cell, output.
             const hidden = self.hidden[layer * h ..][0..h];
             const cell = self.cell[layer * h ..][0..h];
             for (0..h) |j| {
-                const i_gate = sigmoid(pre[j] + b_ih[j] + b_hh[j]);
-                const f_gate = sigmoid(pre[h + j] + b_ih[h + j] + b_hh[h + j]);
-                const g_gate = std.math.tanh(pre[2 * h + j] + b_ih[2 * h + j] + b_hh[2 * h + j]);
-                const o_gate = sigmoid(pre[3 * h + j] + b_ih[3 * h + j] + b_hh[3 * h + j]);
+                const i_gate = sigmoid(pre[j] + b[j]);
+                const f_gate = sigmoid(pre[h + j] + b[h + j]);
+                const g_gate = std.math.tanh(pre[2 * h + j] + b[2 * h + j]);
+                const o_gate = sigmoid(pre[3 * h + j] + b[3 * h + j]);
                 cell[j] = f_gate * cell[j] + i_gate * g_gate;
                 hidden[j] = o_gate * std.math.tanh(cell[j]);
             }
@@ -706,7 +733,8 @@ fn sigmoid(x: f32) f32 {
 }
 
 /// Greedy token-and-duration transducer decoding.
-pub fn tdtGreedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, encoded: CT, t: usize, steps_out: ?*usize) ![]Token {
+pub fn tdtGreedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, encoded: CT, t: usize, timing: ?*Timing) ![]Token {
+    const now = @import("antfly_platform").time.monotonicNs;
     const h: usize = config.decoder_hidden_size;
     const v: usize = config.vocab_size;
     const outputs: usize = config.jointOutputs();
@@ -725,7 +753,10 @@ pub fn tdtGreedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
 
     var predictor = try Predictor.init(cb, allocator, config);
     defer predictor.deinit();
+    var mark = now();
     try predictor.step(config.blank_token_id);
+    var predictor_ns: u64 = now() -| mark;
+    var joint_ns: u64 = 0;
 
     const joint = try allocator.alloc(f32, h);
     defer allocator.free(joint);
@@ -736,6 +767,7 @@ pub fn tdtGreedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
     var steps: usize = 0;
     while (frame < t) {
         steps += 1;
+        mark = now();
         const enc_row = projected[frame * h ..][0..h];
         for (joint, enc_row, predictor.output) |*out, e, p| out.* = @max(e + p, 0);
         const joint_ct = try cb.fromFloat32Shape(joint, &shapeI32(.{ 1, h }));
@@ -747,16 +779,23 @@ pub fn tdtGreedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
         if (logits.len != outputs) return error.InvalidOutputShape;
         const id: u32 = @intCast(argmax(logits[0..v]));
         var duration = config.durations[argmax(logits[v..outputs])];
+        joint_ns += now() -| mark;
         if (id != config.blank_token_id) {
             try tokens.append(allocator, .{ .id = id, .frame = @intCast(frame), .duration = duration });
+            mark = now();
             try predictor.step(id);
+            predictor_ns += now() -| mark;
             symbols += 1;
         } else if (duration == 0) duration = 1;
         if (duration == 0 and symbols >= config.max_symbols_per_step) duration = 1;
         if (duration > 0) symbols = 0;
         frame += duration;
     }
-    if (steps_out) |out| out.* = steps;
+    if (timing) |out| {
+        out.decode_steps = steps;
+        out.joint_ns = joint_ns;
+        out.predictor_ns = predictor_ns;
+    }
     return tokens.toOwnedSlice(allocator);
 }
 
@@ -783,7 +822,7 @@ pub fn transcribeFeatures(cb: *const ComputeBackend, allocator: std.mem.Allocato
     timing.encoder_frames = t;
     const tokens = switch (config.head) {
         .ctc => try ctcGreedy(cb, allocator, config, encoded, t),
-        .tdt => try tdtGreedy(cb, allocator, config, encoded, t, &timing.decode_steps),
+        .tdt => try tdtGreedy(cb, allocator, config, encoded, t, &timing),
     };
     timing.decode_ns = platform.time.monotonicNs() -| encoded_ns;
     if (config.head == .ctc) timing.decode_steps = t;

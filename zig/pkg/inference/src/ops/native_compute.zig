@@ -8021,6 +8021,8 @@ pub const vtable_impl: ComputeBackend.VTable = .{
     .geluNew = &geluNewOp,
     .relu = &reluOp,
     .silu = &siluOp,
+    .addLayerNormSum = &addLayerNormSumOp,
+    .relativeShiftAttention = &relativeShiftAttentionOp,
     .quickGelu = &quickGeluOp,
     .sigmoid = &sigmoidOp,
     .gluRows = &gluRowsOp,
@@ -10455,6 +10457,121 @@ fn layerNormConsumeInputOp(ctx: *anyopaque, input: CT, gamma: CT, beta: CT, dim:
     activations_mod.layerNorm(buf.data, getData(gamma), getData(beta), dim, eps);
     return input;
 }
+
+/// Runs `job.runRows(start, end)` over `[0, rows)`, split across pool
+/// workers once the pass touches at least `1 << 18` elements in total.
+fn dispatchRowRanges(comptime Job: type, io: ?std.Io, job: Job, rows: usize, elements: usize) !void {
+    const Part = struct {
+        job: Job,
+        start: usize,
+        end: usize,
+
+        fn run(raw: *anyopaque) void {
+            const part: *const @This() = @ptrCast(@alignCast(raw));
+            part.job.runRows(part.start, part.end);
+        }
+    };
+    const workers = if (elements < 1 << 18) 1 else @max(1, @min(@min(linalg.pool.max_workers, linalg.pool.cachedCpuCount()), rows));
+    if (workers <= 1) return job.runRows(0, rows);
+    var parts: [linalg.pool.max_workers]Part = undefined;
+    var jobs: [linalg.pool.max_workers]linalg.pool.Job = undefined;
+    for (0..workers) |w| {
+        parts[w] = .{ .job = job, .start = rows * w / workers, .end = rows * (w + 1) / workers };
+        jobs[w] = .{ .fn_ptr = Part.run, .ctx = @ptrCast(&parts[w]) };
+    }
+    if (io) |runtime_io| {
+        try linalg.pool.dispatchJobsIo(runtime_io, jobs[0..workers]);
+    } else linalg.pool.dispatchJobs(jobs[0..workers]);
+}
+
+/// `sum = a + b` and `normed = layer_norm(sum)` row by row, so each row is
+/// still in cache for the norm. Same kernels as add followed by layerNorm.
+const AddLayerNormRows = struct {
+    a: []const f32,
+    b: []const f32,
+    gamma: []const f32,
+    beta: []const f32,
+    sum: []f32,
+    normed: []f32,
+    dim: usize,
+    eps: f32,
+
+    fn runRows(self: AddLayerNormRows, start: usize, end: usize) void {
+        const dim = self.dim;
+        for (start..end) |r| {
+            const sum = self.sum[r * dim ..][0..dim];
+            for (sum, self.a[r * dim ..][0..dim], self.b[r * dim ..][0..dim]) |*value, x, y| value.* = x + y;
+            const normed = self.normed[r * dim ..][0..dim];
+            @memcpy(normed, sum);
+            activations_mod.layerNorm(normed, self.gamma[0..dim], self.beta[0..dim], dim, self.eps);
+        }
+    }
+};
+
+fn addLayerNormSumOp(ctx: *anyopaque, a: CT, b: CT, gamma: CT, beta: CT, dim: usize, eps: f32) anyerror!?ops.AddLayerNormSumResult {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    defer maybeDiscardMappedWeightAfterUse(self, gamma);
+    defer maybeDiscardMappedWeightAfterUse(self, beta);
+    if (dim == 0) return error.InvalidTensorShape;
+    try prepareDataRead(a);
+    try prepareDataRead(b);
+    try prepareDataRead(gamma);
+    try prepareDataRead(beta);
+    const a_data = try getDataChecked(a);
+    const b_data = try getDataChecked(b);
+    const gamma_data = try getDataChecked(gamma);
+    const beta_data = try getDataChecked(beta);
+    if (a_data.len != b_data.len or a_data.len % dim != 0 or gamma_data.len < dim or beta_data.len < dim) return null;
+    var sum_output = try OwnedDenseOutput.alloc(self, a_data.len);
+    defer sum_output.deinit();
+    var normed_output = try OwnedDenseOutput.alloc(self, a_data.len);
+    defer normed_output.deinit();
+    const rows = a_data.len / dim;
+    try dispatchRowRanges(AddLayerNormRows, self.io, .{
+        .a = a_data,
+        .b = b_data,
+        .gamma = gamma_data,
+        .beta = beta_data,
+        .sum = sum_output.storage.?,
+        .normed = normed_output.storage.?,
+        .dim = dim,
+        .eps = eps,
+    }, rows, a_data.len);
+    const sum = try sum_output.intoLike(a);
+    errdefer freeTensor(self, sum);
+    const normed = try normed_output.intoLike(a);
+    return .{ .sum = sum, .normed = normed };
+}
+
+/// Elementwise passes over a flat buffer, split into fixed chunks so large
+/// activations use every worker.
+const ElementwiseChunks = struct {
+    const chunk = 4096;
+    input: []const f32,
+    output: []f32,
+    kind: enum { silu, scale },
+    factor: f32 = 1,
+
+    fn runRows(self: ElementwiseChunks, start: usize, end: usize) void {
+        const from = start * chunk;
+        const to = @min(end * chunk, self.output.len);
+        if (from >= to) return;
+        const out = self.output[from..to];
+        switch (self.kind) {
+            .silu => {
+                @memcpy(out, self.input[from..to]);
+                activations_mod.silu(out);
+            },
+            .scale => for (out, self.input[from..to]) |*value, x| {
+                value.* = x * self.factor;
+            },
+        }
+    }
+
+    fn dispatch(self: ElementwiseChunks, io: ?std.Io) !void {
+        try dispatchRowRanges(ElementwiseChunks, io, self, std.math.divCeil(usize, self.output.len, chunk) catch unreachable, self.output.len);
+    }
+};
 
 pub const LayerNormBackwardGrads = struct {
     dx: []f32,
@@ -34629,10 +34746,10 @@ const decodeFp16Le = quant_codec.decodeFp16Le;
 
 fn multiplyScalarOp(ctx: *anyopaque, input: CT, scale: f32) anyerror!?CT {
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
-    var owned_output = try OwnedDenseOutput.copy(self, getData(input));
+    const data = getData(input);
+    var owned_output = try OwnedDenseOutput.alloc(self, data.len);
     defer owned_output.deinit();
-    const values = owned_output.storage.?;
-    for (values) |*value| value.* *= scale;
+    try (ElementwiseChunks{ .input = data, .output = owned_output.storage.?, .kind = .scale, .factor = scale }).dispatch(self.io);
     return owned_output.intoLike(input);
 }
 
@@ -34748,10 +34865,10 @@ fn reluOp(ctx: *anyopaque, input: CT) anyerror!CT {
 
 fn siluOp(ctx: *anyopaque, input: CT) anyerror!CT {
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
-    var owned_output = try OwnedDenseOutput.copy(self, getData(input));
+    const data = getData(input);
+    var owned_output = try OwnedDenseOutput.alloc(self, data.len);
     defer owned_output.deinit();
-    const output = owned_output.storage.?;
-    activations_mod.silu(output);
+    try (ElementwiseChunks{ .input = data, .output = owned_output.storage.?, .kind = .silu }).dispatch(self.io);
     return owned_output.intoLike(input);
 }
 
@@ -36131,6 +36248,32 @@ const DepthwiseCausalRows = struct {
         }
     }
 };
+
+fn relativeShiftAttentionOp(ctx: *anyopaque, q_content: CT, q_position: CT, k: CT, v: CT, positions: CT, seq_len: usize, num_heads: usize, head_dim: usize, scale: f32) anyerror!?CT {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    const width = std.math.mul(usize, num_heads, head_dim) catch return error.InvalidInputShape;
+    const count = std.math.mul(usize, seq_len, width) catch return error.InvalidInputShape;
+    var owned_output = try OwnedDenseOutput.alloc(self, count);
+    defer owned_output.deinit();
+    linalg.relativeShiftAttentionHost(
+        self.allocator,
+        self.io,
+        try getDataChecked(q_content),
+        try getDataChecked(q_position),
+        try getDataChecked(k),
+        try getDataChecked(v),
+        try getDataChecked(positions),
+        seq_len,
+        num_heads,
+        head_dim,
+        scale,
+        owned_output.storage.?,
+    ) catch |err| switch (err) {
+        error.InvalidAttentionShape => return error.InvalidInputShape,
+        else => |e| return e,
+    };
+    return try owned_output.intoShape(&.{ @intCast(seq_len), @intCast(width) });
+}
 
 fn depthwiseCausalConv1dOp(ctx: *anyopaque, input: CT, weight: CT, rows: usize, dim: usize, kernel_size: usize) anyerror!?CT {
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
@@ -52137,6 +52280,70 @@ test "native depthwise causal conv1d matches an ordered tap reference on one and
     const short = try cb.fromFloat32Shape(&.{ 1, 2, 3 }, &.{3});
     defer cb.free(short);
     try std.testing.expectError(error.InvalidInputShape, cb.depthwiseCausalConv1d(short, short, 2, 2, 1));
+}
+
+test "native fused add layer norm and threaded elementwise ops match the unfused ops" {
+    const allocator = std.testing.allocator;
+    var weight_store = WeightStore{ .allocator = allocator, .resident_weights = .{}, .lazy_weights = .{} };
+    var compute = NativeCompute.init(allocator, &weight_store, null);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+
+    // The second shape crosses the threading threshold.
+    for ([_][2]usize{ .{ 3, 19 }, .{ 300, 1024 } }) |shape| {
+        const rows, const dim = shape;
+        const a = try allocator.alloc(f32, rows * dim);
+        defer allocator.free(a);
+        const b = try allocator.alloc(f32, rows * dim);
+        defer allocator.free(b);
+        const gamma = try allocator.alloc(f32, dim);
+        defer allocator.free(gamma);
+        const beta = try allocator.alloc(f32, dim);
+        defer allocator.free(beta);
+        for (a, 0..) |*value, i| value.* = @as(f32, @floatFromInt((i * 7) % 23)) / 5 - 2;
+        for (b, 0..) |*value, i| value.* = @as(f32, @floatFromInt((i * 11) % 29)) / 7 - 2;
+        for (gamma, 0..) |*value, i| value.* = 0.5 + @as(f32, @floatFromInt(i % 5)) / 4;
+        for (beta, 0..) |*value, i| value.* = @as(f32, @floatFromInt(i % 3)) / 3 - 0.3;
+        const tensor_shape = [_]i64{ @intCast(rows), @intCast(dim) };
+        const a_ct = try cb.fromFloat32Shape(a, &tensor_shape);
+        defer cb.free(a_ct);
+        const b_ct = try cb.fromFloat32Shape(b, &tensor_shape);
+        defer cb.free(b_ct);
+        const gamma_ct = try cb.fromFloat32Shape(gamma, &.{@intCast(dim)});
+        defer cb.free(gamma_ct);
+        const beta_ct = try cb.fromFloat32Shape(beta, &.{@intCast(dim)});
+        defer cb.free(beta_ct);
+
+        const fused = (try cb.addLayerNormSum(a_ct, b_ct, gamma_ct, beta_ct, dim, 1e-5)).?;
+        defer cb.free(fused.sum);
+        defer cb.free(fused.normed);
+        const sum_ct = try cb.add(a_ct, b_ct);
+        defer cb.free(sum_ct);
+        const normed_ct = try cb.layerNorm(sum_ct, gamma_ct, beta_ct, dim, 1e-5);
+        defer cb.free(normed_ct);
+        inline for (.{ .{ fused.sum, sum_ct }, .{ fused.normed, normed_ct } }) |pair| {
+            const got = try cb.toFloat32(pair[0], allocator);
+            defer allocator.free(got);
+            const want = try cb.toFloat32(pair[1], allocator);
+            defer allocator.free(want);
+            try std.testing.expectEqualSlices(f32, want, got);
+        }
+
+        const silu_ct = try cb.silu(a_ct);
+        defer cb.free(silu_ct);
+        const silu = try cb.toFloat32(silu_ct, allocator);
+        defer allocator.free(silu);
+        const expected_silu = try allocator.dupe(f32, a);
+        defer allocator.free(expected_silu);
+        activations_mod.silu(expected_silu);
+        try std.testing.expectEqualSlices(f32, expected_silu, silu);
+
+        const half_ct = (try cb.multiplyScalar(b_ct, 0.5)).?;
+        defer cb.free(half_ct);
+        const half = try cb.toFloat32(half_ct, allocator);
+        defer allocator.free(half);
+        for (b, half) |x, y| try std.testing.expectEqual(x * 0.5, y);
+    }
 }
 
 test "native rejects mismatched shaped buffers before conv2d" {

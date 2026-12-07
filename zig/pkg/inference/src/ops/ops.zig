@@ -3613,6 +3613,9 @@ pub const ComputeBackend = struct {
         /// to scaledDotProductAttention with an all-ones mask, but lets
         /// backends avoid a host mask allocation/upload.
         scaledDotProductAttentionFull: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, attn_bias: ?CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!?CT = null,
+        /// Transformer-XL relative-position attention over one sequence; see
+        /// `ComputeBackend.relativeShiftAttention`. Null declines.
+        relativeShiftAttention: ?*const fn (ctx: *anyopaque, q_content: CT, q_position: CT, K: CT, V: CT, positions: CT, seq_len: usize, num_heads: usize, head_dim: usize, scale: f32) anyerror!?CT = null,
         /// Segment-masked attention for tree-packed sequences; see
         /// `SegmentAttention`. Null declines to the host implementation.
         segmentAttention: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, request: *const SegmentAttention) anyerror!?CT = null,
@@ -5657,6 +5660,17 @@ pub const ComputeBackend = struct {
         const out = try @import("inference_linalg").segmentAttentionHost(allocator, q, k, v, request.ranges, request.query_positions, request.key_positions, request.window, request.queries, request.keys, request.num_heads, request.head_dim);
         defer allocator.free(out);
         return self.fromFloat32Shape(out, &.{ @intCast(request.queries), @intCast(request.num_heads * request.head_dim) });
+    }
+
+    /// Relative-position attention with the Transformer-XL shift. Inputs
+    /// are `[seq_len, heads * head_dim]`; `positions` is
+    /// `[2 * seq_len - 1, heads * head_dim]`, row `seq_len - 1 - i + j`
+    /// pairing query `i` with key `j`. Per head,
+    /// `softmax_j(scale * (q_content[i].K[j] + q_position[i].positions[seq_len-1-i+j])) V`.
+    /// Null when the backend has no fused kernel.
+    pub fn relativeShiftAttention(self: *const ComputeBackend, q_content: CT, q_position: CT, K: CT, V: CT, positions: CT, seq_len: usize, num_heads: usize, head_dim: usize, scale: f32) !?CT {
+        if (self.vtable.relativeShiftAttention) |f| return f(self.ptr, q_content, q_position, K, V, positions, seq_len, num_heads, head_dim, scale);
+        return null;
     }
 
     pub fn scaledDotProductAttentionFull(self: *const ComputeBackend, Q: CT, K: CT, V: CT, attn_bias: ?CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) !?CT {

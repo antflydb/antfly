@@ -358,6 +358,8 @@ fn writeJson(allocator: std.mem.Allocator, path: []const u8, weights: []const u8
             .features = ms(t.features_ns),
             .encoder = ms(t.encoder_ns),
             .decode = ms(t.decode_ns),
+            .joint = ms(t.joint_ns),
+            .predictor = ms(t.predictor_ns),
             .total = total_ms,
             .encoder_frames = t.encoder_frames,
             .decode_steps = t.decode_steps,
