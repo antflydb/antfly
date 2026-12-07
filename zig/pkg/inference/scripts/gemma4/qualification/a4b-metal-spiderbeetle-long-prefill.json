@@ -58,5 +58,14 @@
     "samples_under_expert_route_selection": 913,
     "samples_under_route_selection_command_completion_wait": 896,
     "stack_sample_sha256": "b975f060308e2d3f380528c1a402d90466168f4621f56efcb3088045fd0a14c9"
+  },
+  "layer_zero_chunk_trace": {
+    "output_tokens": 1,
+    "scope": "One trace per chunk size on the same streamed package. Each hash covers the last row of one prompt chunk, compared at identical absolute positions. Both launches matched the first frozen output ID. These synchronized traces are diagnostic.",
+    "common_prompt_rows_with_matching_hidden_hash": [1024, 1536, 2048, 2560, 3072, 3584],
+    "first_differing_captured_stage_at_row_512": "routed expert output",
+    "first_differing_captured_stage_at_row_3750": "router logits",
+    "router_logits_hash_at_row_3750": {"chunk_128": "2cd401583c84eec7", "chunk_512": "12fef5201ffdc846"},
+    "router_logits_max_at_row_3750": {"chunk_128": 207.9971, "chunk_512": 207.99734}
   }
 }

@@ -7812,9 +7812,6 @@ fn decoderBlockImpl(
                     try applyGemmaMoeFfnPreNorm(cb, allocator, config, sa_out, layer, &name_buf);
                 defer if (parallel_ffn_norms == null) freeTensorWithCleanup(cb, moe_normed, raw_overrides.cleanup);
                 try maybeDumpGatedLayerStageStats(cb, allocator, layer, "a4b-routed-pre", moe_normed, hidden_size);
-                if (parallel_ffn_norms) |norms| {
-                    try maybeDumpGatedLayerStageStats(cb, allocator, layer, "a4b-router-pre", norms.third, hidden_size);
-                }
                 debug_timing_stats.norm_nanos += @intCast(monotonicNowNs() - norm_started_at);
                 const moe_started_at = monotonicNowNs();
                 const precomputed_router_input: ?CT = if (parallel_ffn_norms) |norms| norms.third else null;
@@ -11984,6 +11981,7 @@ fn moeFeedForwardInner(
         try scaleMoeRouterInput(cb, config, raw_router_input, hidden_size, layer, name_buf, !defer_router_hidden_scale);
     defer if (precomputed_router_input == null and router_input != raw_router_input) cb.free(router_input);
 
+    if (config.family == .gemma) try maybeDumpGatedLayerStageStats(cb, allocator, layer, "a4b-router-pre", router_input, hidden_size);
     const router_proj_started_at = monotonicNowNs();
     const router_logits_ct = try cb.linearNoBias(router_input, router_w, total, hidden_size, num_experts);
     defer cb.free(router_logits_ct);
