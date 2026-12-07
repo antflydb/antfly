@@ -279,18 +279,16 @@ detached and reopened the mapping, read the sentinel, and removed the mount
 and image. The test keeps the disposable volume key in the dm-crypt target
 so containers can run it with kernel keyring syscalls restricted.
 
-Two overlapping LinuxKit runs subsequently exercised the ARM64 ReleaseFast CLI.
-The four standalone recovery cases timed out on the initial full-index write,
-before backup or restore. One distributed run returned a committed-create
-repair status without a table ID. The other stopped during LUKS setup. A subsequent single-runner qualification on the pinned Linux ARM64 package
-passed all four standalone replacement-volume cases and 13 volume fixtures.
-The distributed case completed source failover and archive creation. The fresh
-cluster rejected restore during metadata admission with
-`CatalogOccupancyNotReady`. A later ARM64 package built while the source
-checkout was changing passed the 13 volume fixtures. Its standalone
-recovery cases disconnected during the database write, and the distributed
-case failed at source table creation with `CatalogNotFound`. Distributed
-Linux recovery remains open pending the fixed-revision rerun.
+The isolated LinuxKit run built an ARM64 ReleaseFast CLI from
+`5f4cc0a78c89467490b0ef7776f1a77fbdce505e` with SHA-256
+`a966b8b978b169f41a11b073b9ded73fea680a66035285332d62f75b2079f228`.
+All 18 cases passed in 66.50 seconds. Thirteen exercised volume setup and
+cleanup, four crossed native and portable backups with wrapping-key and
+data-key rotation on replacement volumes, and the six-process distributed
+drill completed in 48.55 seconds. Each replacement endpoint returned the
+write committed with the original leader's volume offline. This run
+qualifies the pinned package. Changes after that revision require their
+own packaged qualification.
 
 ### Using an AWS KMS wrapping key
 
