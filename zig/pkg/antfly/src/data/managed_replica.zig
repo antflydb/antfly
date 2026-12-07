@@ -398,6 +398,12 @@ pub const ManagedFileOwner = struct {
 /// The combined runtime owns the native file directly. The split runtime
 /// borrows an opaque handle until the same Raft mount shuts down.
 pub const ManagedFileOwnerRef = struct {
+    /// The leased writer is opened at the current primary path. The root
+    /// selection protocol reserves zero for that path and uses nonzero
+    /// selections only for explicitly published successors.
+    pub const root_selection: u64 = 0;
+    pub const report_source = "managed_lite";
+
     native: if (linked) *anyopaque else *ManagedFileOwner,
 
     pub fn open(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.Ticket, secret: []const u8, fields: []const u8) !ManagedFileOwnerRef {
@@ -417,6 +423,23 @@ pub const ManagedFileOwnerRef = struct {
             .ticket = .fromSlice(bytes),
         }, &handle));
         return .{ .native = handle orelse return error.BackendRuntimeUnavailable };
+    }
+
+    pub fn selectedAcknowledgment(self: ManagedFileOwnerRef, a: std.mem.Allocator, node: Node, ticket: managed_file.Ticket, secret: []const u8) !managed_file.Acknowledgment {
+        if (!linked) return self.native.acknowledgment(node, ticket, secret, root_selection);
+        const abi = @import("kernel_owner_abi");
+        const bytes = try std.json.Stringify.valueAlloc(a, ticket, .{});
+        defer a.free(bytes);
+        var output: abi.OwnedBytes = .{};
+        try @import("kernel_error_identity").statusToError(abi.antfly_managed_file_acknowledge(self.native, &.{
+            .selection_generation = root_selection,
+            .ticket = .fromSlice(bytes),
+            .operator_secret = .fromSlice(secret),
+        }, &output));
+        defer abi.antfly_storage_owner_buffer_destroy(&output);
+        const parsed = try std.json.parseFromSlice(managed_file.Acknowledgment, a, output.slice(), .{});
+        defer parsed.deinit();
+        return parsed.value;
     }
 
     pub fn deinit(self: ManagedFileOwnerRef) void {

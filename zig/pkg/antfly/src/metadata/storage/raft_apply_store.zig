@@ -89658,6 +89658,49 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     }
     try std.testing.expectEqual(after_reroute.?, hosts[2].?.replica.wal.completedAppliedIndex());
     try std.testing.expectEqual(@as(usize, 1), extra_receiver.deliveries.load(.acquire));
+
+    // The retained writer supplies the report's current root selection and
+    // signs the same file only after that observation reaches metadata.
+    const file = try provisioner.ManagedFileOwnerRef.open(a, io, node, tickets[0].file, secret, fields.path);
+    mounted_ranges[0].attachFile(second_group, file);
+    const relational_mount = mounted_ranges[0].mounts.get(second_group).?;
+    const selected = try file.selectedAcknowledgment(a, node, tickets[0].file, secret);
+    const acknowledgment: managed_file.Command = .{ .acknowledge = .{ .plan = second, .installed = selected } };
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, store.managedTableFileControlJson(scratch, group, .{ .preflight = acknowledgment }));
+    const selection = relational_mount.fileObservation(1).?;
+    try std.testing.expectEqual(second_table.table_id, selection.table_id);
+    try std.testing.expect(!selection.target_observation_complete);
+    var report_store: metadata.StoreRecord = .{
+        .store_id = first.identity.store_id,
+        .node_id = first.identity.node_id,
+        .reporter_incarnation = resumed_config.reporter,
+        .replica_root_incarnation = first.identity.root_incarnation,
+        .replica_root_public_key = first.identity.public_key,
+        .relational_topology_protocol_version = metadata_table_manager.relational_topology_protocol_version,
+        .schema_reader = .current,
+    };
+    try std.testing.expect(!relational_mount.observesFileSelection(report_store.reporter_incarnation, report_store.runtime_statuses));
+    var runtime_selection = selection;
+    runtime_selection.lsm_root_generation += 1;
+    var wrong_reports = [_]metadata.RuntimeGroupStatusReport{runtime_selection};
+    report_store.runtime_statuses = &wrong_reports;
+    try std.testing.expect(!relational_mount.observesFileSelection(report_store.reporter_incarnation, report_store.runtime_statuses));
+    try store.applyStandaloneCommand(group, .{ .register_store = report_store });
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, store.managedTableFileControlJson(scratch, group, .{ .preflight = acknowledgment }));
+    var exact_reports = [_]metadata.RuntimeGroupStatusReport{selection};
+    report_store.runtime_statuses = &exact_reports;
+    try store.applyStandaloneCommand(group, .{ .register_store = report_store });
+    const observed_stores = try store.listStores(scratch, group);
+    for (observed_stores) |observed_store| {
+        if (observed_store.store_id != first.identity.store_id) continue;
+        try std.testing.expect(relational_mount.observesFileSelection(observed_store.reporter_incarnation, observed_store.runtime_statuses));
+        break;
+    } else return error.TestUnexpectedResult;
+    _ = try store.managedTableFileControlJson(scratch, group, .{ .preflight = acknowledgment });
+    const report_receipt = try std.json.Stringify.valueAlloc(scratch, acknowledgment, .{});
+    try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = report_receipt });
+    _ = try store.managedTableFileControlJson(scratch, group, .{ .observe = acknowledgment });
+    try std.testing.expect((try store.getTable(a, group, second_table.table_id)) == null);
 }
 
 fn pendingCohortReceiver(_: *anyopaque, _: @import("../store_root_enrollment.zig").Identity, _: raft_engine.runtime.transport_iface.PeerBatch) anyerror!void {

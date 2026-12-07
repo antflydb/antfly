@@ -4912,6 +4912,33 @@ pub const ManagedCohortMount = struct {
         return found orelse error.StoreRootEnrollmentChanged;
     }
 
+    pub fn fileObservation(self: *const ManagedCohortMount, updated_at_ns: u64) ?antfly.metadata.table_manager.RuntimeGroupStatusReport {
+        if (self.physical_file == null) return null;
+        const Ref = @import("managed_replica.zig").ManagedFileOwnerRef;
+        return .{
+            .table_id = self.plan.group.namespace.table_id,
+            .group_id = self.plan.group.group_id,
+            .store_id = self.plan.identity.store_id,
+            .node_id = self.plan.identity.node_id,
+            .updated_at_ns = updated_at_ns,
+            .source = Ref.report_source,
+            .freshness = "local",
+            .lsm_root_generation = Ref.root_selection,
+            .target_observation_complete = false,
+        };
+    }
+
+    pub fn observesFileSelection(self: *const ManagedCohortMount, reporter: u64, reports: []const antfly.metadata.table_manager.RuntimeGroupStatusReport) bool {
+        if (reporter != self.reporter) return false;
+        const local = self.fileObservation(0) orelse return false;
+        for (reports) |report| {
+            if (report.group_id == local.group_id and report.table_id == local.table_id and report.store_id == local.store_id and
+                report.node_id == local.node_id and report.lsm_root_generation == local.lsm_root_generation and
+                std.mem.eql(u8, report.source, local.source)) return true;
+        }
+        return false;
+    }
+
     pub fn deinit(self: *ManagedCohortMount) void {
         self.link.beginDeliveryShutdown();
         const removed = self.router.unregister(self.registration);
@@ -5004,7 +5031,7 @@ pub const ManagedRaftRanges = struct {
 
     pub fn ensureMounted(self: *ManagedRaftRanges, cfg: DataServerConfig, ticket: wire.BootstrapTicket, request: wire.TicketRequest, catalog: *const antfly.metadata_api.AdminSnapshot, executor: Executor, max_bytes: usize) !*ControlledRaftHost {
         const group = request.range_group;
-        if (try self.existing(ticket, request)) |host| return host;
+        if (try self.existing(ticket, request)) |mount| return mount.host;
         // Reserve capacity before bootstrap so a published route can't be
         // stranded by allocation failure on insertion.
         {
@@ -5019,22 +5046,35 @@ pub const ManagedRaftRanges = struct {
         return mount.host;
     }
 
-    fn existing(self: *ManagedRaftRanges, ticket: wire.BootstrapTicket, request: wire.TicketRequest) !?*ControlledRaftHost {
+    fn existing(self: *ManagedRaftRanges, ticket: wire.BootstrapTicket, request: wire.TicketRequest) !?*ManagedCohortMount {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         const mount = self.mounts.get(request.range_group) orelse return null;
         if (!std.meta.eql(ticket.file.entry.plan, mount.plan) or !std.meta.eql(request.identity, mount.plan.identity) or
             request.metadata_group != mount.plan.group.metadata_group_id or request.reporter != mount.reporter)
             return error.StoreRootEnrollmentChanged;
-        return mount.host;
+        return mount;
     }
 
-    fn attachFile(self: *ManagedRaftRanges, group: u64, file: @import("managed_replica.zig").ManagedFileOwnerRef) void {
+    pub fn attachFile(self: *ManagedRaftRanges, group: u64, file: @import("managed_replica.zig").ManagedFileOwnerRef) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const mount = self.mounts.get(group).?;
         std.debug.assert(mount.physical_file == null);
         mount.physical_file = file;
+    }
+
+    fn appendHiddenObservations(self: *ManagedRaftRanges, alloc: std.mem.Allocator, reports: *std.ArrayListUnmanaged(antfly.metadata.table_manager.RuntimeGroupStatusReport), catalog_index: *const report_collection.Index, updated_at_ns: u64) !void {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        for (self.mounts.values()) |mount| {
+            // Public range status has a separate serving owner path.
+            if (catalog_index.range(mount.plan.group.group_id) != null) continue;
+            const report = mount.fileObservation(updated_at_ns) orelse continue;
+            try reports.ensureUnusedCapacity(alloc, 1);
+            const owned = try antfly.metadata.table_manager.cloneRuntimeGroupStatusReport(alloc, report);
+            reports.appendAssumeCapacity(owned);
+        }
     }
 
     /// Called by the serialized control lane when a range must reopen.
@@ -9387,7 +9427,7 @@ pub const DataServer = struct {
     fn mountManagedRange(ptr: *anyopaque, ticket: @import("../metadata/managed_table_file.zig").BootstrapTicket, request: @import("../metadata/managed_table_file.zig").TicketRequest, _: []const u64, context: antfly.public_api.operation.RequestContext) !@import("managed_replica.zig").ManagedFilePreparation {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
-        if (try ranges.existing(ticket, request) != null) return .{ .retained = null };
+        const mounted = try ranges.existing(ticket, request);
         const keys = self.managed_range_keys orelse return error.ReadUnavailable;
         const node: @import("managed_replica.zig").Node = .{
             .node_id = request.identity.node_id,
@@ -9396,6 +9436,17 @@ pub const DataServer = struct {
             .registry = self.primary_key_registry,
             .storage_context = self.storageKernelContextHandle(),
         };
+        if (mounted) |range_mount| {
+            const observed = confirmed: {
+                lockAtomic(&self.store_status_cache_mutex);
+                defer self.store_status_cache_mutex.unlock();
+                const cache = &self.store_status_heartbeat_cache;
+                break :confirmed cache.valid and range_mount.observesFileSelection(cache.reporter_incarnation, cache.runtime_statuses);
+            };
+            if (!observed) return .{ .retained = null };
+            const file = range_mount.physical_file orelse return error.ReadUnavailable;
+            return .{ .retained = try file.selectedAcknowledgment(self.alloc, node, ticket.file, keys.operator_secret) };
+        }
         const raft = self.data_raft orelse return error.RaftRuntimeUnavailable;
         var catalog = (try self.status_source.linearizableSnapshot(context)) orelse return error.ReadUnavailable;
         defer self.status_source.freeAdminSnapshot(&catalog);
@@ -9410,6 +9461,7 @@ pub const DataServer = struct {
             .storage_kernel_context_handle = self.storageKernelContextHandle(),
         }, ticket, request, &catalog, ranges.executor.executor(), raft.host.http_host.server.cfg.max_request_bytes);
         ranges.attachFile(request.range_group, file);
+        self.store_status_dirty.store(true, .release);
         // The mounted Lite owner stays private until the serving generation
         // has been observed and metadata can accept its receipt.
         return .{ .retained = null };
@@ -27688,6 +27740,7 @@ pub const DataServer = struct {
             snapshot.tables,
             snapshot.ranges,
             registration,
+            true,
         );
         defer antfly.metadata.table_manager.freeRuntimeGroupStatusReports(self.alloc, runtime_statuses);
         // Publish the new observation only after coordinated decoder readiness.
@@ -29299,6 +29352,7 @@ pub const DataServer = struct {
         tables: []const antfly.metadata.table_manager.TableRecord,
         ranges: []const antfly.metadata.table_manager.RangeRecord,
         registration: StoreRegistrationConfig,
+        include_hidden_managed: bool,
     ) ![]antfly.metadata.table_manager.RuntimeGroupStatusReport {
         var collection_index = try report_collection.Index.init(alloc, tables, ranges);
         defer collection_index.deinit(alloc);
@@ -29324,6 +29378,9 @@ pub const DataServer = struct {
             ));
         }
 
+        if (include_hidden_managed) {
+            if (self.managed_raft_ranges) |mounted| try mounted.appendHiddenObservations(alloc, &reports, &collection_index, self.backgroundRealtimeMs() * std.time.ns_per_ms);
+        }
         return try reports.toOwnedSlice(alloc);
     }
 
@@ -33054,6 +33111,7 @@ pub const DataServer = struct {
             tables,
             ranges,
             registration,
+            false,
         );
         defer antfly.metadata.table_manager.freeRuntimeGroupStatusReports(alloc, runtime_statuses);
         const stores = [_]antfly.metadata.StoreRecord{.{
