@@ -133,7 +133,11 @@ pub fn readManifestFromFile(
 }
 
 pub fn readManifestFromFileLimited(alloc: std.mem.Allocator, io: std.Io, source: std.Io.File, source_size: u64, max_block_bytes: usize) !bundle.ParsedManifest {
-    var reader = backup_codec.FileReader.init(io, source, source_size);
+    return readManifestFromReaderLimited(alloc, backup_codec.FileReader.init(io, source, source_size), max_block_bytes);
+}
+
+pub fn readManifestFromReaderLimited(alloc: std.mem.Allocator, source: backup_codec.FileReader, max_block_bytes: usize) !bundle.ParsedManifest {
+    var reader = source;
     reader.max_block_bytes = max_block_bytes;
     const header = try reader.readHeader();
     if (header.format_version != backup_codec.format_version)
@@ -162,6 +166,10 @@ pub fn readNativeObjectAlloc(
     path: []const u8,
     max_bytes: usize,
 ) ![]u8 {
+    return readNativeObjectFromReader(alloc, backup_codec.FileReader.init(io, source, source_size), manifest, path, max_bytes);
+}
+
+pub fn readNativeObjectFromReader(alloc: std.mem.Allocator, source: backup_codec.FileReader, manifest: bundle.Manifest, path: []const u8, max_bytes: usize) ![]u8 {
     if (manifest.representation == .portable or manifest.mode != .full) return error.BackupArtifactFormatMismatch;
     const object = for (manifest.objects) |object| {
         if (std.mem.eql(u8, object.logical_path, path)) break object;
@@ -176,9 +184,10 @@ pub fn readNativeObjectAlloc(
     const index_entry_bytes = Sha256.digest_length + 2 * @sizeOf(u64);
     const index_count_bytes = @sizeOf(u32);
     const expected_footer_size = index_count_bytes + manifest.blobs.len * index_entry_bytes;
-    const trailer = try readTrailerFromFile(io, source, source_size);
+    var reader = source;
+    const trailer = try readTrailerFromReader(&reader);
     if (trailer.footer_payload_size != expected_footer_size) return error.InvalidBundleFooter;
-    var reader = backup_codec.FileReader.init(io, source, source_size - bundle.trailer_size);
+    reader.size -= bundle.trailer_size;
     reader.pos = trailer.footer_offset;
     // A full bundle includes every digest-sorted blob in ordinal order.
     const offset_in_footer = index_count_bytes + ordinal * index_entry_bytes;
@@ -192,7 +201,8 @@ pub fn readNativeObjectAlloc(
     if (entry.header_offset >= trailer.footer_offset or entry.stored_size_bytes != object.size_bytes)
         return error.InvalidBundleFooter;
 
-    reader = backup_codec.FileReader.init(io, source, trailer.footer_offset);
+    reader = source;
+    reader.size = trailer.footer_offset;
     reader.pos = entry.header_offset;
     const header_block = try reader.readPlainBlock(alloc, .blob_header, bundle.max_blob_header_bytes);
     defer alloc.free(header_block.payload);
@@ -227,14 +237,14 @@ pub fn readNativeObjectAlloc(
     return body;
 }
 
-fn readTrailerFromFile(io: std.Io, source: std.Io.File, source_size: u64) !bundle.Trailer {
-    if (source_size < backup_codec.header_size + bundle.trailer_size)
+fn readTrailerFromReader(reader: *backup_codec.FileReader) !bundle.Trailer {
+    if (reader.size < backup_codec.header_size + bundle.trailer_size)
         return error.InvalidBundleFooter;
     var encoded: [bundle.trailer_size]u8 = undefined;
-    const offset = source_size - bundle.trailer_size;
-    if (try source.readPositionalAll(io, &encoded, offset) != encoded.len)
+    const offset = reader.size - bundle.trailer_size;
+    if (try reader.readAt(&encoded, offset) != encoded.len)
         return error.InvalidBundleFooter;
-    return try bundle.decodeTrailer(&encoded, source_size);
+    return try bundle.decodeTrailer(&encoded, reader.size);
 }
 
 pub fn packNativeDirectoryToWriter(
@@ -780,6 +790,10 @@ pub fn extractNativeFileToStagingDirectoryCancellableLimited(alloc: std.mem.Allo
 }
 
 fn extractNativeFileToStagingDirectoryOptions(alloc: std.mem.Allocator, io: std.Io, source: std.Io.File, source_size: u64, staging_root: []const u8, base: ?NativeBaseBlobSource, cancellation: @import("antfly_cancellation").CancellationToken, private_scratch: bool, max_block_bytes: usize) !void {
+    return extractReaderToStagingDirectory(alloc, io, backup_codec.FileReader.init(io, source, source_size), staging_root, base, cancellation, private_scratch, max_block_bytes);
+}
+
+pub fn extractReaderToStagingDirectory(alloc: std.mem.Allocator, io: std.Io, source: backup_codec.FileReader, staging_root: []const u8, base: ?NativeBaseBlobSource, cancellation: @import("antfly_cancellation").CancellationToken, private_scratch: bool, max_block_bytes: usize) !void {
     try cancellation.check();
     if (pathExists(io, staging_root)) return error.PathAlreadyExists;
     const blob_root = try std.fmt.allocPrint(alloc, "{s}.afb2-blobs", .{staging_root});
@@ -790,8 +804,9 @@ fn extractNativeFileToStagingDirectoryOptions(alloc: std.mem.Allocator, io: std.
     if (private_scratch) try createPrivateExtractionDirectory(io, blob_root) else try fs_paths.createDirPathPortable(io, blob_root);
     defer std.Io.Dir.cwd().deleteTree(io, blob_root) catch {};
 
-    const trailer = try readTrailerFromFile(io, source, source_size);
-    var reader = backup_codec.FileReader.init(io, source, source_size - bundle.trailer_size);
+    var reader = source;
+    const trailer = try readTrailerFromReader(&reader);
+    reader.size -= bundle.trailer_size;
     reader.max_block_bytes = max_block_bytes;
     const header = try reader.readHeader();
     if (header.format_version != backup_codec.format_version) return error.BackupArtifactFormatMismatch;

@@ -77,12 +77,14 @@ It streams authenticated plaintext frames in memory into a fresh archive with a 
 ID and data key. The original archive and any copies still use the old data key.
 Back up the keyring separately from the encrypted archive.
 
-Inspection and input restore decrypt into a private temporary directory
-under `--staging-dir` (the current directory by default). Put that directory,
-the restore location and any engine temporary storage on protected volumes.
-Normal completion and handled errors remove the private directory. After a
-process or host crash, an operator may need to remove a remaining
-`.antfly-restore-*` directory. The AFB inspector reports the authenticated
+Inspection and server input restore read single-shard portable AFBs directly
+from the authenticated archive. The server restore writes a portable shard and
+manifest to the configured backup repository. Protect that destination with
+filesystem or object-store encryption. For native or multi-shard bundles,
+choose an encrypted volume for `--staging-dir` (the working directory by
+default for encrypted archives). Antfly extracts the component files there
+and removes them on normal completion or handled errors. After a crash, check
+the staging directory for leftover files. The inspector reports the authenticated
 inner source and companion identities. A missing keyring argument produces
 an incomplete report with `backup_key_required`. Damaged authenticated data
 or a wrong key produces `encrypted_input_invalid`.
@@ -213,8 +215,9 @@ server inspector.
 
 Native archives are authenticated into private scratch;
 every shard is opened read-only and exported through the same bounded portable
-visitor. No target table or enrichment runtime is started. Scratch uses
-`TMPDIR`, then `TEMP`, then `/tmp`, and is removed on normal completion/error.
+visitor. No target table or enrichment runtime is started. For plain native inputs, scratch defaults to `TMPDIR`, then `TEMP`, then
+`/tmp`. For encrypted native archives it defaults to the working directory.
+Supply `--staging-dir` to select the volume.
 Process death can leave native/export scratch; durable orphan cleanup is a
 separate responsibility. Cancellation is checked while hashing, extracting,
 copying, exporting and visiting blocks/records.

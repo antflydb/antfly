@@ -36,6 +36,7 @@ pub const Digest = [64]u8;
 pub const Verdict = enum { compatible, blocked, unknown };
 pub const Kind = enum { embedded, source_local, source_external, source_expiring, archive_retrieval, page_retrieval, connection, replication_source, model, producer_model, dynamic_loader, source_unresolved };
 pub const Options = struct {
+    archive_keyring: ?[]const u8 = null,
     file_keyring: ?[]const u8 = null,
     staging_dir: ?[]const u8 = null,
     max_input_bytes: u64 = 64 * 1024 * 1024 * 1024,

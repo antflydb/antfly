@@ -274,9 +274,12 @@ def test_encrypted_backup_recovery_after_wrapping_key_rotation(tmp_path):
         inspect(rekeyed, "--keyring", old)["completeness"]["failure_code"]
         == "backup_key_unavailable"
     )
-    assert inspect(rekeyed, "--keyring", new, "--staging-dir", tmp_path) == baseline
+    no_scratch = tmp_path / "scratch-unavailable"
+    no_scratch.write_bytes(b"reserved")
+    assert inspect(rekeyed, "--keyring", new, "--staging-dir", no_scratch) == baseline
     old.unlink()
-    assert inspect(rotated, "--keyring", new, "--staging-dir", tmp_path) == baseline
+    assert inspect(rotated, "--keyring", new, "--staging-dir", no_scratch) == baseline
+    assert no_scratch.read_bytes() == b"reserved"
 
     blob = bytearray(rotated.read_bytes())
     blob[-1] ^= 0x40

@@ -3096,9 +3096,48 @@ fn inspectPortableFile(
     if (initial_stat.kind != .file) return error.InvalidBackupRequest;
     if (initial_stat.size > options.max_input_bytes) return error.BackupInputLimitExceeded;
     var raw = backup_codec.FileReader.init(io, file, initial_stat.size);
+    const result = try inspectPortableReader(alloc, &raw, options, context, visitor);
+    const final_stat = try file.stat(io);
+    if (final_stat.size != initial_stat.size or
+        !std.meta.eql(final_stat.mtime, initial_stat.mtime) or
+        !std.meta.eql(final_stat.ctime, initial_stat.ctime)) return error.SourceFileChanged;
+    return result;
+}
+
+pub fn inspectEncryptedPortableBlocks(
+    alloc: Allocator,
+    source: *@import("encrypted_backup.zig").IndexedFile,
+    options: FileInspectionOptions,
+    context: anytype,
+    comptime visit: fn (@TypeOf(context), backup_codec.BlockType, []const u8) anyerror!void,
+) !FileInspection {
+    try options.cancellation.check();
+    if (source.size > options.max_input_bytes) return error.BackupInputLimitExceeded;
+    var raw = backup_codec.FileReader.initEncrypted(source);
+    const result = try inspectPortableReader(alloc, &raw, options, context, visit);
+    try source.checkUnchanged();
+    return result;
+}
+
+pub fn validateEncryptedPortableWithLimits(alloc: Allocator, source: *@import("encrypted_backup.zig").IndexedFile, options: FileInspectionOptions) !void {
+    if (source.size > options.max_input_bytes) return error.BackupInputLimitExceeded;
+    var raw = backup_codec.FileReader.initEncrypted(source);
+    _ = try inspectPortableReader(alloc, &raw, options, {}, null);
+    try source.checkUnchanged();
+}
+
+fn inspectPortableReader(
+    alloc: Allocator,
+    raw: *backup_codec.FileReader,
+    options: FileInspectionOptions,
+    context: anytype,
+    comptime visitor: ?fn (@TypeOf(context), backup_codec.BlockType, []const u8) anyerror!void,
+) !FileInspection {
+    // AFB2 excludes the physical trailer from the reader's logical end.
+    const source_size = raw.size;
     raw.max_block_bytes = std.math.cast(usize, options.max_logical_bytes) orelse std.math.maxInt(usize);
     var reader: InspectionReader = .{
-        .inner = try PortableArchiveReader(backup_codec.FileReader).init(&raw),
+        .inner = try PortableArchiveReader(backup_codec.FileReader).init(raw),
         .options = options,
     };
     defer reader.inner.deinit(alloc);
@@ -3107,7 +3146,7 @@ fn inspectPortableFile(
     // constraint schemas and admission records remain rejected by the reader.
     try validatePortableImportReader(alloc, &reader, .{ .cancellation = options.cancellation, .detach_uncoordinated_cohort = true });
     const fingerprint = try reader.verifiedFingerprint();
-    var format_version: u32 = undefined;
+    const format_version = (try reader.readHeader()).format_version;
     if (comptime visitor) |visit| {
         try reader.reset(alloc);
         if (options.metadata_first) {
@@ -3120,7 +3159,7 @@ fn inspectPortableFile(
             try reader.inner.verifyFingerprint(fingerprint);
             try reader.reset(alloc);
         }
-        format_version = (try reader.readHeader()).format_version;
+        _ = try reader.readHeader();
         while (reader.hasRemaining()) {
             const block = try reader.readBlock(alloc);
             defer alloc.free(block.payload);
@@ -3128,18 +3167,11 @@ fn inspectPortableFile(
                 try visit(context, block.block_type, block.payload);
         }
         try reader.inner.verifyFingerprint(fingerprint);
-    } else {
-        var header_reader = backup_codec.FileReader.init(io, file, initial_stat.size);
-        format_version = (try header_reader.readHeader()).format_version;
     }
-    const final_stat = try file.stat(io);
-    if (final_stat.size != initial_stat.size or
-        !std.meta.eql(final_stat.mtime, initial_stat.mtime) or
-        !std.meta.eql(final_stat.ctime, initial_stat.ctime)) return error.SourceFileChanged;
     try options.cancellation.check();
     return .{
         .format_version = format_version,
-        .size_bytes = initial_stat.size,
+        .size_bytes = source_size,
         .logical_bytes = reader.logical_bytes,
         .fingerprint = fingerprint,
     };
@@ -8248,6 +8280,16 @@ test "encrypted positional portable restore reads released AFB1 and AFB2 generat
         defer store.close();
         var opened = try codec.IndexedFile.init(a, io, file, ring.provider(), 64 * 1024, fixture.afb.len);
         defer opened.deinit();
+        const Visitor = struct {
+            fn visit(count: *usize, kind: backup_codec.BlockType, _: []const u8) !void {
+                if (kind == .document_batch) count.* += 1;
+            }
+        };
+        var count: usize = 0;
+        const report = try inspectEncryptedPortableBlocks(a, &opened, .{ .metadata_first = true }, &count, Visitor.visit);
+        try std.testing.expectEqual(fixture.afb.len, report.size_bytes);
+        try std.testing.expectEqual(std.mem.readInt(u32, fixture.afb[8..12], .little), report.format_version);
+        try std.testing.expect(count > 0);
         var raw = backup_codec.FileReader.initEncrypted(&opened);
         try importUnpublishedPortableReader(a, &store, &raw, .{ .unpublished_staging = true });
         try opened.checkUnchanged();

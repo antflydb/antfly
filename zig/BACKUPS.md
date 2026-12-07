@@ -224,8 +224,13 @@ The CLI checks the embedded companion against the recovered payload and stages
 the database under the destination's file policy. It accepts the legacy
 `--staging-dir` argument without creating plaintext scratch.
 
-Server restore and offline backup inspection still use private scratch for
-decrypted AFBs and companions. The embedded SDK importer streams a multi-table
+For a single portable shard, offline inspection and server input restore read
+the AFB and its companion from authenticated frames. Server restore writes the
+ordinary portable shard and manifest to the configured backup repository. Use
+an encrypted filesystem or an encrypted object-store destination for that copy.
+Native and multi-shard bundles materialize their component files under
+`--staging-dir` (the working directory by default for AFE). Put that directory
+on an encrypted volume. The embedded SDK importer streams a multi-table
 AFE into an unpublished generation and starts index and enrichment work after
 the full archive authenticates.
 

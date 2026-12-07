@@ -489,6 +489,69 @@ def recovery_cli(binary):
 
 
 @pytest.mark.e2e_resource("antfly_process")
+def test_server_recovers_encrypted_portable_table_without_scratch(
+    tmp_path, monkeypatch
+):
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    cli = recovery_cli(binary)
+    key = keyring(tmp_path / "recovery.json", "recovery")
+    archive = tmp_path / "retained.afe"
+    scratch = tmp_path / "scratch-unavailable"
+    scratch.write_bytes(b"reserved")
+    marker = secrets.token_hex(24)
+    with node_on_volume(tmp_path, binary, monkeypatch) as (node, repo):
+        source = node.api_url + "/tables/patients"
+        requests.post(source, json={"indexes": {}}, timeout=30).raise_for_status()
+        requests.post(
+            source + "/batch",
+            json={"inserts": {"r1": {"value": marker}}, "sync_level": "full_index"},
+            timeout=30,
+        ).raise_for_status()
+        common = ["--connection", "recovery", "--url", node.url]
+        cli(
+            tmp_path,
+            "backup",
+            "--table",
+            "patients",
+            "--format",
+            "portable",
+            "--backup-id",
+            "source",
+            "--location",
+            repo.as_uri(),
+            "--out",
+            archive,
+            "--keyring",
+            key,
+            *common,
+        )
+        target_repo = repo / "recovered"
+        restore = [
+            "restore",
+            "--table",
+            "recovered",
+            "--input",
+            archive,
+            "--staging-dir",
+            scratch,
+            "--location",
+            target_repo.as_uri(),
+            "--wait",
+            *common,
+        ]
+        wrong = keyring(tmp_path / "wrong.json", "recovery")
+        assert cli(tmp_path, *restore, "--keyring", wrong, check=False).returncode
+        target = node.api_url + "/tables/recovered"
+        assert requests.get(target, timeout=10).status_code == 404
+        assert not target_repo.exists()
+        cli(tmp_path, *restore, "--keyring", key)
+        row = requests.get(target + "/documents/r1", timeout=10)
+        row.raise_for_status()
+        assert marker in row.text
+        assert scratch.read_bytes() == b"reserved"
+
+
+@pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.skipif(
     sys.platform != "darwin"
     or os.environ.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") != "1",

@@ -381,6 +381,7 @@ pub const IndexedFile = struct {
     io: std.Io,
     file: std.Io.File,
     initial_stat: std.Io.File.Stat,
+    owns_lock: bool = false,
     header: Header,
     manifest: record.SecretBytes,
     size: u64 = 0,
@@ -393,6 +394,14 @@ pub const IndexedFile = struct {
     pub fn init(alloc: Allocator, io: std.Io, file: std.Io.File, provider: record.KeyProvider, max_wire: u64, max_plain: u64) !IndexedFile {
         if (!try file.tryLock(io, .shared)) return error.WriterLocked;
         errdefer file.unlock(io);
+        var result = try initUnderSharedLock(alloc, io, file, provider, max_wire, max_plain, .none);
+        result.owns_lock = true;
+        return result;
+    }
+
+    /// The caller keeps the shared descriptor lock through deinit.
+    pub fn initUnderSharedLock(alloc: Allocator, io: std.Io, file: std.Io.File, provider: record.KeyProvider, max_wire: u64, max_plain: u64, cancellation: @import("antfly_cancellation").CancellationToken) !IndexedFile {
+        try cancellation.check();
         const stat = try file.stat(io);
         if (stat.kind != .file) return error.InvalidBackupRequest;
         if (stat.size > max_wire) return error.BackupInputLimitExceeded;
@@ -420,6 +429,7 @@ pub const IndexedFile = struct {
         var body_hash = Sha256.init(.{});
         var max_group: usize = 0;
         while (!cursor.ended) {
+            try cancellation.check();
             const start = reader.logicalPos();
             const ordinal = cursor.index;
             var len: u32 = 0;
@@ -451,7 +461,7 @@ pub const IndexedFile = struct {
     }
 
     pub fn deinit(self: *IndexedFile) void {
-        self.file.unlock(self.io);
+        if (self.owns_lock) self.file.unlock(self.io);
         self.header.key.deinit(self.alloc);
         self.manifest.deinit(self.alloc);
         for ([_][]u8{ self.frame_buffer, self.cache }) |bytes| {

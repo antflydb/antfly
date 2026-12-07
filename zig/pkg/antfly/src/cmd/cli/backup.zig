@@ -134,29 +134,7 @@ pub fn runInspect(allocator: std.mem.Allocator, io: std.Io, args: *std.process.A
     validateInspectArgs(opts) catch cli.argumentError("backup inspect requires --input FILE and positive size limits", .{});
     const capabilities = if (opts.destination_capabilities) |path| try cli.readFileAlloc(io, allocator, path, 1024 * 1024) else null;
     defer if (capabilities) |bytes| allocator.free(bytes);
-    const json = blk: {
-        const input = encrypted.prepare(allocator, io, opts.input_path.?, opts.keyring, opts.staging_dir orelse ".", opts.max_input_bytes, opts.max_expanded_bytes) catch |err| {
-            if (err == error.OutOfMemory) return err;
-            var report: @import("antfly_local_sources").storage_lite_backup_preflight.Report = .{
-                .allocator = allocator,
-                .analysis_complete = false,
-                .failure_code = switch (err) {
-                    error.BackupKeyRequired => "backup_key_required",
-                    error.Unavailable => "backup_key_unavailable",
-                    error.CorruptInput, error.InvalidEncryptedBackup, error.EndOfStream => "encrypted_input_invalid",
-                    error.UnsupportedBackupEncryption => "unsupported_backup_encryption",
-                    error.BackupInputLimitExceeded, error.BackupExpansionLimitExceeded, error.BackupManifestTooLarge => "limit_exceeded",
-                    error.SourceFileChanged => "source_changed",
-                    error.Canceled => "cancelled",
-                    else => "input_uninspectable",
-                },
-            };
-            defer report.deinit();
-            break :blk try report.jsonAlloc(capabilities);
-        };
-        defer input.deinit(allocator, io);
-        break :blk try lite_restore_staging.inspectInputWithKeysJsonAlloc(allocator, input.path, capabilities, opts.max_input_bytes, opts.max_expanded_bytes, opts.file_keyring, opts.staging_dir orelse input.directory);
-    };
+    const json = try lite_restore_staging.inspectInputWithArchiveKeysJsonAlloc(allocator, opts.input_path.?, capabilities, opts.max_input_bytes, opts.max_expanded_bytes, opts.file_keyring, opts.staging_dir, opts.keyring);
     defer allocator.free(json);
     // The inspection report is a portable JSON artifact. Presentation policy
     // must not summarize, envelope, fingerprint or truncate its inventory.
@@ -542,9 +520,7 @@ pub fn runRestore(allocator: std.mem.Allocator, io: std.Io, client: *antfly_clie
         const tbl = opts.table_name orelse cli.argumentError("--table is required with --input", .{});
         const location = try restoreInputLocationAlloc(allocator, input, opts);
         defer allocator.free(location);
-        const prepared = try encrypted.prepare(allocator, io, input, opts.keyring, opts.staging_dir orelse ".", encrypted.default_input_limit, encrypted.default_input_limit);
-        defer prepared.deinit(allocator, io);
-        var plan = try prepareInputRestorePlan(allocator, prepared.path, tbl, opts.backup_id, location, connection, opts.staging_dir orelse prepared.directory);
+        var plan = try prepareInputRestorePlanWithKey(allocator, input, tbl, opts.backup_id, location, connection, opts.staging_dir, opts.keyring);
         defer plan.deinit(allocator);
         var resp = try client.restoreTableWithOptions(plan.tableName(), plan.request, .{ .idempotency_key = opts.idempotency_key });
         defer resp.deinit();
@@ -617,7 +593,11 @@ pub fn prepareInputRestorePlan(
     connection: []const u8,
     staging_dir: ?[]const u8,
 ) !InputRestorePlan {
-    const staged = lite_restore_staging.stageInputRestoreBackup(allocator, input_path, table_name, backup_id orelse "", location, staging_dir) catch |err| {
+    return prepareInputRestorePlanWithKey(allocator, input_path, table_name, backup_id, location, connection, staging_dir, null);
+}
+
+fn prepareInputRestorePlanWithKey(allocator: std.mem.Allocator, input_path: []const u8, table_name: []const u8, backup_id: ?[]const u8, location: []const u8, connection: []const u8, staging_dir: ?[]const u8, archive_keyring: ?[]const u8) !InputRestorePlan {
+    const staged = lite_restore_staging.stageInputRestoreBackupWithKey(allocator, input_path, table_name, backup_id orelse "", location, staging_dir, archive_keyring) catch |err| {
         if (err == error.UnsupportedBackupMigrationState) {
             std.log.err("the backup contains an active schema migration; finish the migration on the source server and take a new backup", .{});
         } else if (err == error.UnsupportedEmbeddedLiteIndex) {
