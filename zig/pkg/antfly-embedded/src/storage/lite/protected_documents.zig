@@ -720,6 +720,8 @@ pub const Table = opaque {
     pub fn fieldRekeyFence(self: *Table, secret: []const u8, successor: [16]u8, mode: FenceMode) !void {
         const s = self.state();
         try requireOperator(s.config.signing_secret, secret);
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
         const store = s.connection.backend.native_docstore.?;
         const saved = try store.getCatalogRecordAlloc(s.alloc, rekey_fence);
         defer if (saved) |bytes| s.alloc.free(bytes);
@@ -964,6 +966,10 @@ pub const Table = opaque {
         key: []const u8,
         /// A null value deletes the document.
         document: ?[]const u8,
+
+        fn payload(self: Mutation) ?MutationPayload {
+            return .{ .json = self.document orelse return null };
+        }
     };
 
     pub const max_batch_count = 1024;
@@ -999,45 +1005,19 @@ pub const Table = opaque {
         const s = self.state();
         const grant = try s.admit(token, .write, false);
         if (!db.openModeCanWrite(s.connection.open_mode)) return error.ReadOnly;
-        if (mutations.len > max_batch_count) return error.ProtectedFieldTooLarge;
         if (mutations.len == 0) return;
-
-        var remaining: usize = max_batch_bytes;
-        var keys: std.StringHashMapUnmanaged(void) = .empty;
-        defer keys.deinit(s.alloc);
-        try keys.ensureTotalCapacity(s.alloc, @intCast(mutations.len));
-        var insert_count: usize = 0;
-        for (mutations) |mutation| {
-            try checkRow(mutation.key);
-            if (keys.getOrPutAssumeCapacity(mutation.key).found_existing) return error.InvalidProtectedDocumentKey;
-            remaining = std.math.sub(usize, remaining, mutation.key.len) catch return error.ProtectedFieldTooLarge;
-            if (mutation.document) |json| {
-                if (json.len > max_document) return error.ProtectedFieldTooLarge;
-                remaining = std.math.sub(usize, remaining, json.len) catch return error.ProtectedFieldTooLarge;
-                insert_count += 1;
-            }
-        }
-
-        const writes = try s.alloc.alloc(@import("../db/types.zig").BatchWrite, insert_count);
-        defer s.alloc.free(writes);
-        const deletes = try s.alloc.alloc([]const u8, mutations.len - insert_count);
-        defer s.alloc.free(deletes);
-        var written: usize = 0;
-        defer for (writes[0..written]) |item| s.alloc.free(item.value);
-        var deleted: usize = 0;
-        for (mutations) |mutation| {
-            if (mutation.document) |json| {
-                writes[written] = .{ .key = mutation.key, .value = try encodeDocument(s, mutation.key, json) };
-                written += 1;
-            } else {
-                deletes[deleted] = mutation.key;
-                deleted += 1;
-            }
-        }
-        // The wrapping provider may block. Revalidate the admitted principal
-        // just before the single native commit for all writes and deletes.
+        var prepared = try prepareMutations(s, mutations);
+        defer prepared.deinit(s.alloc);
+        // Wrapping can contact an external provider. Recheck the admitted
+        // principal before the native commit.
         try grant.check(s);
-        try s.connection.db.batch(.{ .writes = writes, .deletes = deletes, .sync_level = .write });
+        try s.connection.db.batch(prepared.request());
+    }
+
+    /// Apply an already authorized Raft entry through a managed file owner.
+    /// The row mutations and the ordered receipt share one primary commit.
+    pub fn applyCommitted(self: *Table, position: CommittedPosition, mutations: []const Mutation) !void {
+        try applyCommittedMutations(self.state(), position, mutations);
     }
 
     /// Accept the scalar subset of the public document transform operations.
@@ -1257,10 +1237,23 @@ pub const ColumnTable = opaque {
         return self.table().copyRewrappedFile(operator_secret, destination, provider, target_id);
     }
 
-    pub fn put(self: *ColumnTable, token: []const u8, row: []const u8, public_json: []const u8, private: []const u8) !void {
-        const s = self.table().state();
-        try s.authorized(token, .write, false);
-        if (!db.openModeCanWrite(s.connection.open_mode)) return error.ReadOnly;
+    pub const RowMutation = struct {
+        public_json: []const u8,
+        private_value: []const u8,
+    };
+
+    pub const Mutation = struct {
+        key: []const u8,
+        /// A null value deletes the row.
+        row: ?RowMutation,
+
+        fn payload(self: Mutation) ?MutationPayload {
+            const row = self.row orelse return null;
+            return .{ .json = row.public_json, .private_value = row.private_value };
+        }
+    };
+
+    fn encodeRow(s: *State, row: []const u8, public_json: []const u8, private: []const u8) ![]u8 {
         try checkRow(row);
         var parsed = try parseDocument(s.alloc, public_json, max_document, false);
         defer parsed.deinit();
@@ -1269,10 +1262,21 @@ pub const ColumnTable = opaque {
         const sealed = try s.seal(s.alloc, row, private);
         defer s.alloc.free(sealed);
         try parsed.value.object.put(parsed.arena.allocator(), name, .{ .string = sealed });
-        const stored = try std.json.Stringify.valueAlloc(s.alloc, parsed.value, .{});
+        return std.json.Stringify.valueAlloc(s.alloc, parsed.value, .{});
+    }
+
+    pub fn put(self: *ColumnTable, token: []const u8, row: []const u8, public_json: []const u8, private: []const u8) !void {
+        const s = self.table().state();
+        try s.authorized(token, .write, false);
+        if (!db.openModeCanWrite(s.connection.open_mode)) return error.ReadOnly;
+        const stored = try encodeRow(s, row, public_json, private);
         defer s.alloc.free(stored);
         try s.authorized(token, .write, false);
         try s.connection.db.batch(.{ .writes = &.{.{ .key = row, .value = stored }}, .sync_level = .write });
+    }
+
+    pub fn applyCommitted(self: *ColumnTable, position: CommittedPosition, mutations: []const Mutation) !void {
+        try applyCommittedMutations(self.table().state(), position, mutations);
     }
 
     pub const Row = struct {
@@ -1384,6 +1388,95 @@ pub const ColumnTable = opaque {
         try self.table().delete(token, row);
     }
 };
+
+const db_types = @import("../db/types.zig");
+
+pub const CommittedPosition = struct {
+    term: u64,
+    index: u64,
+    committed_at_ns: i64,
+};
+
+const MutationPayload = struct {
+    json: []const u8,
+    private_value: ?[]const u8 = null,
+};
+
+const PreparedMutations = struct {
+    writes: []db_types.BatchWrite,
+    deletes: [][]const u8,
+
+    fn deinit(self: PreparedMutations, a: A) void {
+        for (self.writes) |write| a.free(write.value);
+        a.free(self.writes);
+        a.free(self.deletes);
+    }
+
+    fn request(self: PreparedMutations) db_types.BatchRequest {
+        return .{ .writes = self.writes, .deletes = self.deletes, .sync_level = .write };
+    }
+};
+
+fn prepareMutations(s: *State, mutations: anytype) !PreparedMutations {
+    if (mutations.len > Table.max_batch_count) return error.ProtectedFieldTooLarge;
+    var remaining: usize = Table.max_batch_bytes;
+    var keys: std.StringHashMapUnmanaged(void) = .empty;
+    defer keys.deinit(s.alloc);
+    try keys.ensureTotalCapacity(s.alloc, @intCast(mutations.len));
+    var insert_count: usize = 0;
+    for (mutations) |mutation| {
+        try checkRow(mutation.key);
+        if (keys.getOrPutAssumeCapacity(mutation.key).found_existing) return error.InvalidProtectedDocumentKey;
+        remaining = std.math.sub(usize, remaining, mutation.key.len) catch return error.ProtectedFieldTooLarge;
+        if (mutation.payload()) |payload| {
+            if (payload.json.len > max_document) return error.ProtectedFieldTooLarge;
+            remaining = std.math.sub(usize, remaining, payload.json.len) catch return error.ProtectedFieldTooLarge;
+            if (payload.private_value) |bytes| {
+                if (bytes.len > max_string) return error.ProtectedFieldTooLarge;
+                remaining = std.math.sub(usize, remaining, bytes.len) catch return error.ProtectedFieldTooLarge;
+            }
+            insert_count += 1;
+        }
+    }
+    const writes = try s.alloc.alloc(db_types.BatchWrite, insert_count);
+    errdefer s.alloc.free(writes);
+    const deletes = try s.alloc.alloc([]const u8, mutations.len - insert_count);
+    errdefer s.alloc.free(deletes);
+    var written: usize = 0;
+    errdefer for (writes[0..written]) |item| s.alloc.free(item.value);
+    var deleted: usize = 0;
+    for (mutations) |mutation| {
+        if (mutation.payload()) |payload| {
+            const encoded = if (payload.private_value) |bytes|
+                try ColumnTable.encodeRow(s, mutation.key, payload.json, bytes)
+            else
+                try Table.encodeDocument(s, mutation.key, payload.json);
+            writes[written] = .{ .key = mutation.key, .value = encoded };
+            written += 1;
+        } else {
+            deletes[deleted] = mutation.key;
+            deleted += 1;
+        }
+    }
+    return .{ .writes = writes, .deletes = deletes };
+}
+
+fn applyCommittedMutations(s: *State, position: CommittedPosition, mutations: anytype) !void {
+    if (s.config.replica == null or s.config.enrollment != .confirmed) return error.InvalidProtectedFieldPolicy;
+    if (!db.openModeCanWrite(s.connection.open_mode)) return error.ReadOnly;
+    if (position.committed_at_ns <= 0) return error.InvalidBatchRequest;
+    const receipt: db_types.OrderedApplyReceipt = .{ .term = position.term, .index = position.index };
+    if (try s.connection.db.orderedMutationAlreadyApplied(receipt)) return;
+    if (s.frozen.load(.acquire)) return error.FileBusy;
+    var prepared = try prepareMutations(s, mutations);
+    defer prepared.deinit(s.alloc);
+    s.mutex.lockUncancelable(s.io);
+    defer s.mutex.unlock(s.io);
+    if (s.frozen.load(.acquire)) return error.FileBusy;
+    var request = prepared.request();
+    request.source_producer = .ordinary;
+    try s.connection.db.applyOrderedTimestampedMutation(request, receipt, position.committed_at_ns, true);
+}
 
 test "protected Lite documents encrypt the actual document field and enforce scoped role proofs" {
     const a = std.testing.allocator;

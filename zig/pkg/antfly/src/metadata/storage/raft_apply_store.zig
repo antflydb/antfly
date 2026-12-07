@@ -89308,6 +89308,33 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     const abi_ack = try std.json.parseFromSliceLeaky(managed_file.Acknowledgment, scratch, output.slice(), .{});
     try std.testing.expect(std.meta.eql(resumed_ack, abi_ack));
     server_owner.storageOwnerBufferDestroy(&output);
+    {
+        const owner = try provisioner.ManagedFileOwner.open(a, io, node, latest_ticket, secret, fields.path, .{});
+        defer owner.deinit();
+        const table = owner.selected.owner.document;
+        try table.applyCommitted(.{ .term = 2, .index = 3, .committed_at_ns = 100 }, &.{
+            .{ .key = "ordered-doc", .document = "{\"notes\":\"original\",\"public\":1}" },
+        });
+        try table.applyCommitted(.{ .term = 2, .index = 3, .committed_at_ns = 100 }, &.{
+            .{ .key = "ordered-doc", .document = null },
+        });
+        try std.testing.expectError(error.ConflictingOrderedApplyReceipt, table.applyCommitted(.{ .term = 3, .index = 3, .committed_at_ns = 100 }, &.{}));
+    }
+    {
+        const owner = try provisioner.ManagedFileOwner.open(a, io, node, latest_ticket, secret, fields.path, .{});
+        defer owner.deinit();
+        const table = owner.selected.owner.document;
+        try table.applyCommitted(.{ .term = 2, .index = 3, .committed_at_ns = 100 }, &.{.{ .key = "ordered-doc", .document = null }});
+        const now: i64 = @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s));
+        const read = try protected.principal_authority.sign(scratch, secret, definition.issuer, .{
+            .principal = "managed-doc-reader",
+            .roles = &.{ "reader", "clinical" },
+            .auth_revision = 1,
+        }, definition.policy.principalScope(.read), now);
+        var document = (try table.get(a, read, "ordered-doc", true)).?;
+        defer document.deinit(a);
+        try std.testing.expectEqualStrings("{\"notes\":\"original\",\"public\":1}", document.bytes);
+    }
     try tmp.dir.deleteFile(io, relative_file);
     try std.testing.expect(server_owner.managedFilePrepare(&prepare, &output) != .ok);
     try std.testing.expectEqual(@as(usize, 0), output.slice().len);
@@ -89501,9 +89528,39 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         defer mounted.deinit();
         const relational_ack = try mounted.acknowledgment(node, tickets[0].file, secret, resumed_config.root_selection_generation);
         try std.testing.expectEqual(second.expected.file_id, relational_ack.file.file_id);
+        const table = mounted.selected.owner.relational;
+        const position: protected.CommittedPosition = .{ .term = 3, .index = 5, .committed_at_ns = 100 };
+        const col = protected.ColumnTable.RowMutation{ .public_json = "{\"visits\":3}", .private_value = "relational-bytes\x00\xff" };
+        try std.testing.expectError(error.InvalidProtectedRow, table.applyCommitted(position, &.{
+            .{ .key = "rollback", .row = col },
+            .{ .key = "invalid", .row = .{ .public_json = "{\"visits\":\"wrong\"}", .private_value = "discard" } },
+        }));
+        try table.applyCommitted(position, &.{.{ .key = "ordered-column", .row = col }});
+        try table.applyCommitted(position, &.{.{ .key = "ordered-column", .row = null }});
         var incorrect = tickets[0].file;
         incorrect.reporter += 1;
         try std.testing.expectError(error.StoreRootEnrollmentChanged, mounted.acknowledgment(node, incorrect, secret, resumed_config.root_selection_generation));
+    }
+    {
+        const mounted = try provisioner.ManagedFileOwner.open(a, io, node, tickets[0].file, secret, fields.path, .{});
+        defer mounted.deinit();
+        const table = mounted.selected.owner.relational;
+        const def = tickets[0].file.authority.pending.definition;
+        const role_alias = local.system_catalog_privileges.role_alias_prefix;
+        const reader = role_alias ++ "11111111111111111111111111111111";
+        const clinical = role_alias ++ "33333333333333333333333333333333";
+        const now: i64 = @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s));
+        const read = try protected.principal_authority.sign(scratch, secret, def.issuer, .{
+            .principal = "managed-column-reader",
+            .roles = &.{ reader, clinical },
+            .sql_roles = &.{ def.policy.read_role, def.policy.decrypt_role },
+            .auth_revision = 1,
+        }, def.policy.principalScope(.read), now);
+        try std.testing.expect((try table.get(a, read, "rollback", false)) == null);
+        var applied = (try table.get(a, read, "ordered-column", true)).?;
+        defer applied.deinit(a);
+        try std.testing.expectEqualStrings("{\"visits\":3}", applied.public_json);
+        try std.testing.expectEqualStrings("relational-bytes\x00\xff", applied.private_value.?.bytes);
     }
     const relational_ack = (try provisioner.prepareManagedFileWithKeyring(a, io, node, tickets[0].file, secret, fields.path, resumed_config.root_selection_generation)).?;
     try std.testing.expectEqual(second.expected.file_id, relational_ack.file.file_id);

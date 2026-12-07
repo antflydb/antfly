@@ -694,8 +694,11 @@ releasing the storage kernel context. The node reports the retained
 owner's current root selection through its normal store status. The
 reservation sweep signs from that owner after its report is accepted.
 Metadata checks that the generation still matches when it commits the
-receipt. The table remains hidden pending grant-aware serving and atomic
-publication. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
+receipt. For replay, the protected Lite owner can commit an ordered
+document or relational batch with its Raft position in the same native
+transaction. It seals private values before writing rows and skips
+already applied positions after reopen. The table remains hidden pending
+Raft command admission, grant-aware serving and atomic publication. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
 
 Named enrollment inside a single Lite file and migration of ordinary tables into
 managed tables remain open. To support managed tables through pgwire, the server
