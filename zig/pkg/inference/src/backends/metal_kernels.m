@@ -57409,14 +57409,22 @@ int antfly_metal_grouped_q4_routed_ffn(termite_metal_decode_runtime *runtime, si
                                       @"q4_0_routed_short_projection",
                                       @"q4_0_routed_short_pair",
                                       @"q4_0_f32_routed_pair_32x64"};
-    const bool paired_matrix = termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_ROUTED_Q4_PAIR")) &&
-        runtime->device.maxThreadgroupMemoryLength >= 12288;
-    for (unsigned i = 0; i < (paired_matrix ? PipelineCount : PairedMatrix); ++i) {
+    for (unsigned i = 0; i < PairedMatrix; ++i) {
         if (!runtime->routed_prefill_pipelines[i])
             runtime->routed_prefill_pipelines[i] =
                 termite_metal_make_pipeline(runtime->device, runtime->library, names[i]);
         if (!runtime->routed_prefill_pipelines[i])
             return -5;
+    }
+    bool paired_matrix = false;
+    if (termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_ROUTED_Q4_PAIR")) &&
+        runtime->device.maxThreadgroupMemoryLength >= 12288) {
+        if (!runtime->routed_prefill_pipelines[PairedMatrix])
+            runtime->routed_prefill_pipelines[PairedMatrix] =
+                termite_metal_make_pipeline(runtime->device, runtime->library, names[PairedMatrix]);
+        id<MTLComputePipelineState> pair = runtime->routed_prefill_pipelines[PairedMatrix];
+        paired_matrix = pair && pair.threadExecutionWidth == 32 && pair.maxTotalThreadsPerThreadgroup >= 128 &&
+            pair.staticThreadgroupMemoryLength <= runtime->device.maxThreadgroupMemoryLength - 12288;
     }
     const size_t intermediate = routes * 704 * sizeof(float);
     if (!termite_metal_reserve_routed_workspace(runtime, intermediate, intermediate,
