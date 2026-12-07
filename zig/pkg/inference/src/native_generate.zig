@@ -1012,9 +1012,9 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         if (opts.stage_device_kv != .automatic) {
             if (kv_storage.device_write_hook == null) return error.StageDeviceKvUnavailable;
             if (comptime build_options.enable_metal) {
-                if (opts.a4b_residency_mode == .streamed) {
-                    // Streamed layers can otherwise enter single-row decode with host
-                    // activations while the preceding prompt KV lives on Metal.
+                if (opts.a4b_residency_mode == .streamed or opts.stage_device_kv == .text) {
+                    // Start forwarded text activations on Metal so projections
+                    // can append device KV and use paged attention directly.
                     const metal: *@import("ops/metal_compute.zig").MetalCompute = @ptrCast(@alignCast(cb.ptr));
                     metal.upload_f32_inputs = true;
                 }

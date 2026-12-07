@@ -234,5 +234,21 @@
       "median_gpu_ns": 358291.5,
       "scope": "Individual submitted command frames sampled by Metal counters. A command frame covers a portion of a decoder step."
     }
+  },
+  "suffix_device_activation_upload_pilot": {
+    "scope": "One 3750/512 run with TERMITE_METAL_UPLOAD_FLOAT32_INPUTS=1 on the Stinkbug worker using the existing package. The 2048-row prefill, placement, caller, budgets and both device KV policies match the earlier native run. All 512 frozen Antfly IDs match. The timing includes boundary tracing. The earlier long native run and pinned fixed-history replay ran in separate launches.",
+    "matching_prompt_ids": 3750,
+    "matching_output_ids": 512,
+    "output_ids_sha256_le_i32": "724a55b067711fca73cec9c6c1bf0c16aac475d80fc72364efe80364a6e142b9",
+    "prefill_s": 19.246194457999998,
+    "decode_s": 39.24408125,
+    "verify_through_worker_exit_s": 65.943259791,
+    "delegated_request_s": 66.278931333,
+    "suffix_compute_readback_s": 21.772095,
+    "suffix_median_compute_readback_ms": 38.016,
+    "decode_stage_and_transport_s": [
+      7.441846761999976,
+      31.802234488000025
+    ]
   }
 }
