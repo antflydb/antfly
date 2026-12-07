@@ -1040,7 +1040,7 @@ pub fn fillDenseQwen3LayerSpecs(
     return out[0..layer_count];
 }
 
-pub const PrefillRowsOutput = enum { all, kv_only, shared_last, shared_donor_only };
+pub const PrefillRowsOutput = enum { all, last_tile, kv_only, shared_last, shared_donor_only };
 
 const DirectHiddenResult = struct {
     hidden: ops.CT,
@@ -2284,15 +2284,24 @@ fn forwardFinalHiddenTensorGemmaDirect(
         return null;
     }
 
+    const full_stack = row_output == .all or row_output == .last_tile or row_output == .shared_last;
+    // Keep at least 64 query rows on the ordinary matrix path. Keeping the
+    // original 32-row tile boundary also preserves the last partial tile.
+    const skip_rows = switch (row_output) {
+        .shared_last => decode_context.query_sequence_len - 1,
+        .last_tile => (decode_context.query_sequence_len -| 64) / 32 * 32,
+        else => 0,
+    };
     const layer_limit: usize = switch (row_output) {
-        .all => gpt_config.num_hidden_layers,
+        .all, .last_tile => gpt_config.num_hidden_layers,
+        .shared_last => if (cb.kind() == .metal and phase == .prefill and gpt_arch.metalSharedKvTextPrefillContextEligible(decode_context.*)) gpt_config.num_hidden_layers else return null,
         .kv_only => limit: {
             if (cb.kind() != .metal or phase != .prefill or decode_context.query_sequence_len <= 1) return null;
             break :limit gpt_config.sharedKvPrefillDonorLayers() orelse return null;
         },
-        .shared_last, .shared_donor_only => limit: {
-            if (cb.kind() != .metal or phase != .prefill) return null;
-            break :limit gpt_arch.metalE2bSharedKvPrefillBoundary(gpt_config, decode_context.*) orelse return null;
+        .shared_donor_only => limit: {
+            if (cb.kind() != .metal or phase != .prefill or !gpt_arch.metalSharedKvTextPrefillContextEligible(decode_context.*)) return null;
+            break :limit gpt_config.metalE2bSharedKvPrefillDonorLayers() orelse gpt_config.sharedKvPrefillDonorLayers() orelse return null;
         },
     };
     const should_use_decoder_frame = shouldUseDecoderRuntimeFrame(phase, gpt_config, configured_layer_count, decode_context);
@@ -2361,7 +2370,7 @@ fn forwardFinalHiddenTensorGemmaDirect(
             .final_norm_slot = finalNormSlot(configured_layer_count),
             .final_lm_head_slot = finalLmHeadSlot(configured_layer_count),
             .layers = planned_frame_layers,
-            .include_tail = row_output == .all,
+            .include_tail = full_stack,
         });
         const frame_plan_finished_at = monotonicNowNs();
         if (frame_plan_finished_at > frame_plan_started_at) {
@@ -2384,6 +2393,7 @@ fn forwardFinalHiddenTensorGemmaDirect(
         gatedFamilyDumpLayer() == null)
     {
         var frame_hidden: ?ops.CT = null;
+        const frame_skip_rows = if (row_output == .shared_donor_only) decode_context.query_sequence_len - 1 else skip_rows;
         const frame_attention = gpt_arch.attentionContextFromDecode(decode_context);
         const frame_execute_started_at = monotonicNowNs();
         if (try cb.decoderRuntimeExecuteGraphCommandPlanFrame(&.{
@@ -2404,7 +2414,8 @@ fn forwardFinalHiddenTensorGemmaDirect(
             .hidden = hidden_input,
             .ple_vectors = ple_vectors,
             .layers = planned_frame_layers,
-            .include_tail = row_output == .all,
+            .include_tail = full_stack,
+            .shared_suffix = if (frame_skip_rows != 0) .{ .first_layer = gpt_config.num_hidden_layers - gpt_config.num_kv_shared_layers, .skip_rows = frame_skip_rows } else null,
             .output_hidden = &frame_hidden,
             .execution_control = cb.execution_control,
         })) {
@@ -2415,31 +2426,17 @@ fn forwardFinalHiddenTensorGemmaDirect(
             const completed_hidden = frame_hidden orelse return error.UnexpectedNull;
             if (row_output == .shared_last or row_output == .shared_donor_only) {
                 std.log.info("metal_shared_kv_prefill query_rows={d} donor_layers={d} shared_layers={d} output={s}", .{
-                    decode_context.query_sequence_len,                                            layer_limit, gpt_config.num_kv_shared_layers,
+                    decode_context.query_sequence_len,                                            gpt_config.num_hidden_layers - gpt_config.num_kv_shared_layers, gpt_config.num_kv_shared_layers,
                     if (row_output == .shared_donor_only) @as([]const u8, "kv_only") else "last",
                 });
-            }
-            if (row_output == .shared_last) {
-                defer cb.free(completed_hidden);
-                if (planned_barriers_suppressed) {
-                    try cb.decoderRuntimePopPlannedComputeBarrierSuppression();
-                    planned_barriers_suppressed = false;
-                }
-                // The singleton suffix reads the ordinary paged donor KV.
-                try cb.decoderRuntimeSubmitAndWaitFrame();
-                decoder_frame_active = false;
-                return .{
-                    .hidden = try gpt_arch.forwardE2bSharedKvSuffix(cb, allocator, gpt_config, completed_hidden, decode_context.*, ple_vectors.?, layer_limit),
-                    .total_rows = 1,
-                };
             }
             return_decoder_frame = decoder_frame_active;
             return .{
                 .hidden = completed_hidden,
-                .total_rows = decode_context.query_sequence_len,
+                .total_rows = decode_context.query_sequence_len - frame_skip_rows,
                 .decoder_frame_active = return_decoder_frame,
             };
-        } else if (row_output != .all) return error.PreparedKvPrefixExecutionFailed else if (prefillTraceRequested()) {
+        } else if (!full_stack) return error.PreparedKvPrefixExecutionFailed else if (prefillTraceRequested()) {
             std.debug.print(
                 "prefill-trace: gemma-direct frame_execute=false layers={d} rows={d}\n",
                 .{ planned_frame_layers.len, decode_context.query_sequence_len },
@@ -2461,7 +2458,7 @@ fn forwardFinalHiddenTensorGemmaDirect(
         );
     }
 
-    if (row_output != .all) return null; // no frame means no KV writes occurred
+    if (!full_stack) return null; // no frame means no KV writes occurred
 
     const use_copy_based_reserved_hidden = !decoder_frame_active or phase != .prefill or decode_context.query_sequence_len <= 1;
     var reserved_hidden: ?ReservedHiddenCarrier = if (disableReservedHiddenCarrierRequested() or !use_copy_based_reserved_hidden)
@@ -2485,6 +2482,7 @@ fn forwardFinalHiddenTensorGemmaDirect(
     }
 
     const layer_count: usize = gpt_config.num_hidden_layers;
+    const use_sliding_attention = !platform.env.getenvBoolDefault("TERMITE_DISABLE_SLIDING_ATTENTION", false);
     for (0..layer_count) |layer| {
         if (phase == .prefill) timing_stats.prefill_layers += 1;
         var layer_input_snapshot: ?ops.CT = null;
@@ -2509,6 +2507,10 @@ fn forwardFinalHiddenTensorGemmaDirect(
         const attention_started_at = monotonicNowNs();
         const shares_kv = gpt_config.layerSharesKv(layer);
         const kv_layer_index = if (shares_kv) gpt_config.kvDonorLayerIndex(layer).? else layer;
+        var layer_attention = gpt_arch.attentionContextFromDecode(decode_context);
+        layer_attention.layer_index = kv_layer_index;
+        layer_attention.skip_kv_write = shares_kv;
+        layer_attention.sliding_window = if (gpt_config.layerUsesSlidingAttention(layer) and use_sliding_attention) gpt_config.sliding_window else 0;
         const head_dim = gpt_config.effectiveHeadDimForLayer(layer);
         const num_kv_heads = gpt_config.effectiveKVHeadsForLayer(layer);
         const attention_input_size = gpt_config.num_attention_heads * head_dim;
@@ -2562,9 +2564,7 @@ fn forwardFinalHiddenTensorGemmaDirect(
                 block_output_scale = getLayerOutputScaleWeight(cb, gpt_config, layer);
             }
 
-            var attention = gpt_arch.attentionContextFromDecode(decode_context);
-            attention.layer_index = kv_layer_index;
-            attention.skip_kv_write = shares_kv;
+            const attention = layer_attention;
             const rope_dim: usize = gpt_config.layerRopeActiveDim(layer);
             const rope_theta = gpt_config.layerRopeEffectiveTheta(layer);
 
@@ -3081,9 +3081,7 @@ fn forwardFinalHiddenTensorGemmaDirect(
             );
         }
         if (decode_context.attention_mode == .paged_prefill and !shares_kv and !disableDirectPrefillSeedRequested()) {
-            var attention_seed = gpt_arch.attentionContextFromDecode(decode_context);
-            attention_seed.layer_index = kv_layer_index;
-            attention_seed.skip_kv_write = shares_kv;
+            const attention_seed = layer_attention;
             const seed_k = try prepareKeyForPagedPrefillSeed(
                 cb,
                 gpt_config,
@@ -3172,8 +3170,7 @@ fn forwardFinalHiddenTensorGemmaDirect(
         }
 
         if (decode_context.attention_mode == .paged_prefill and !disableGatedFamilyRuntimePrefillBlockRequested(gpt_config, configured_layer_count) and (shares_kv or prefill_span_seeded)) {
-            var attention = gpt_arch.attentionContextFromDecode(decode_context);
-            attention.layer_index = kv_layer_index;
+            var attention = layer_attention;
             attention.skip_kv_write = true;
 
             const q_block = blk: {
@@ -3367,9 +3364,7 @@ fn forwardFinalHiddenTensorGemmaDirect(
         }
 
         if (decode_context.attention_mode == .paged_decode and decode_context.query_sequence_len == 1 and !disableActivePagedGatedBlockForDecodeRequested() and (gpt_config.position_encoding != .rope or qk_already_roped)) {
-            var attention = gpt_arch.attentionContextFromDecode(decode_context);
-            attention.layer_index = kv_layer_index;
-            attention.skip_kv_write = shares_kv;
+            const attention = layer_attention;
             const block_started_at = monotonicNowNs();
             if (try cb.runGatedDecoderBlock(&.{
                 .q = q_for_attn,
@@ -3505,9 +3500,7 @@ fn forwardFinalHiddenTensorGemmaDirect(
         }
 
         if (decode_context.attention_mode == .paged_decode and decode_context.query_sequence_len == 1 and !disableActivePagedGatedBlockForDecodeRequested()) {
-            var attention = gpt_arch.attentionContextFromDecode(decode_context);
-            attention.layer_index = kv_layer_index;
-            attention.skip_kv_write = shares_kv;
+            const attention = layer_attention;
             const q_block = blk: {
                 if (gpt_config.global_head_dim != 0 and gpt_config.position_encoding == .rope) {
                     const scale: f32 = @sqrt(@as(f32, @floatFromInt(head_dim)));
@@ -5041,7 +5034,7 @@ fn forwardFinalHiddenTensorDirect(
         ple_vectors,
         row_output,
     )) |gemma_hidden| return gemma_hidden;
-    if (row_output != .all) return null;
+    if (row_output != .all and row_output != .last_tile) return null;
     if (!supportsDirectGatedRuntime(gpt_config, configured_layer_count, decode_context)) return null;
 
     var decoder_frame_active = if (shouldUseDecoderRuntimeFrame(phase, gpt_config, configured_layer_count, decode_context))
@@ -6540,11 +6533,15 @@ pub fn forwardPrefillLastPreparedTail(
     options: PrefillTailOptions,
 ) !?PrefillPreparedTail {
     if (options.prefer_shared_kv_last_row and options.execution == .compatible and options.input_embeddings == null and
-        metalE2bSharedKvPrefillEligible(cb, gpt_config, input_ids, seq_len, decode_context))
+        metalSharedKvLastRowEligible(cb, gpt_config, input_ids, seq_len, decode_context))
     {
         if (try forwardPrefillPreparedTail(cb, allocator, gpt_config, configured_layer_count, input_ids, seq_len, decode_context, options, .shared_last)) |tail| return tail;
     }
-    return forwardPrefillPreparedTail(cb, allocator, gpt_config, configured_layer_count, input_ids, seq_len, decode_context, options, .all);
+    const keep_final_tile = options.prefer_shared_kv_last_row and options.execution == .compatible and options.input_embeddings == null and
+        configured_layer_count == gpt_config.num_hidden_layers and decode_context.query_sequence_len >= 128 and
+        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_SHARED_KV_FINAL_TILE", true) and
+        metalSharedKvTextRowsEligible(cb, gpt_config, input_ids, seq_len, decode_context);
+    return forwardPrefillPreparedTail(cb, allocator, gpt_config, configured_layer_count, input_ids, seq_len, decode_context, options, if (keep_final_tile) .last_tile else .all);
 }
 
 fn forwardPrefillPreparedTail(
@@ -7178,19 +7175,31 @@ pub fn forwardPrefillLastLogits(
     return result;
 }
 
-pub fn metalE2bSharedKvPrefillEligible(
+pub fn metalSharedKvLastRowEligible(
     cb: *const ops.ComputeBackend,
     config: gpt_mod.Config,
     input_ids: []const i64,
     seq_len: usize,
     context: *const gpt_arch.DecodeContext,
 ) bool {
-    // The singleton suffix requires checkpoint-logit qualification near the cutoff.
-    if (cb.kind() != .metal or
-        !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_SHARED_KV_PREFILL", true) or
-        !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_E2B_SHARED_KV_LAST_ROW", false) or
-        gpt_arch.metalE2bSharedKvPrefillBoundary(config, context.*) == null or
-        context.query_sequence_len != input_ids.len or context.total_sequence_len != seq_len or
+    const enabled = if (config.isGemma4E2bDenseLayout())
+        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_E2B_SHARED_KV_LAST_ROW", true)
+    else
+        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_E4B_SHARED_KV_LAST_ROW", true);
+    return enabled and metalSharedKvTextRowsEligible(cb, config, input_ids, seq_len, context);
+}
+
+fn metalSharedKvTextRowsEligible(
+    cb: *const ops.ComputeBackend,
+    config: gpt_mod.Config,
+    input_ids: []const i64,
+    seq_len: usize,
+    context: *const gpt_arch.DecodeContext,
+) bool {
+    if (cb.kind() != .metal or !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_SHARED_KV_PREFILL", true) or
+        !gpt_arch.metalSharedKvTextPrefillContextEligible(context.*)) return false;
+    if (config.metalE2bSharedKvPrefillDonorLayers() == null and config.sharedKvPrefillDonorLayers() == null) return false;
+    if (context.query_sequence_len != input_ids.len or context.total_sequence_len != seq_len or
         gatedFamilyCompareRequested() or gatedFamilyDumpLayer() != null)
         return false;
     const storage = context.kv_storage orelse return false;
@@ -7206,7 +7215,7 @@ pub fn metalE2bSharedKvPrefillEligible(
 
 /// Null declines before publishing any donor KV. Execution errors belong to
 /// the owning prefill attempt and must propagate to its rollback boundary.
-pub fn tryMetalE2bSharedKvPrefill(
+pub fn tryMetalSharedKvPrefill(
     cb: *const ops.ComputeBackend,
     allocator: std.mem.Allocator,
     config: gpt_mod.Config,
@@ -7216,7 +7225,11 @@ pub fn tryMetalE2bSharedKvPrefill(
     context: *const gpt_arch.DecodeContext,
     intent: contracts.PrefillOutputIntent,
 ) !?gpt_arch.PrefillHeadResult {
-    if (intent.capturesHidden() or !metalE2bSharedKvPrefillEligible(cb, config, input_ids, seq_len, context)) return null;
+    if (intent.capturesHidden() or configured_layers != config.num_hidden_layers or
+        !metalSharedKvTextRowsEligible(cb, config, input_ids, seq_len, context)) return null;
+    // Intermediate chunks publish only donor KV. They never use the numerical
+    // path for running a singleton final query through the shared suffix.
+    if (intent != .kv_only and !metalSharedKvLastRowEligible(cb, config, input_ids, seq_len, context)) return null;
     const mode: PrefillRowsOutput = if (intent == .kv_only) .shared_donor_only else .shared_last;
     const tail = (try forwardPrefillPreparedTail(cb, allocator, config, configured_layers, input_ids, seq_len, context, .{}, mode)) orelse return null;
     defer cb.free(tail.final_hidden);
