@@ -16,6 +16,7 @@
 const std = @import("std");
 const syntax = @import("pdf_syntax");
 const values = @import("pdf_values");
+const rules = @import("antfly_image").ruled_grid;
 const Box = values.PageBox;
 
 pub const Shape = values.RuledGridShape;
@@ -58,14 +59,14 @@ pub fn classify(alloc: std.mem.Allocator, bytes: []const u8, w: usize, h: usize,
     if (left >= right or top >= bottom) return null;
     const width = right - left + 1;
     const height = bottom - top + 1;
-    const columns = ruleIntervals(xs[left .. right + 1], height) orelse return null;
-    const rows = ruleIntervals(ys[top .. bottom + 1], width) orelse return null;
+    const columns = rules.ruleIntervals(xs[left .. right + 1], height, 4) orelse return null;
+    const rows = rules.ruleIntervals(ys[top .. bottom + 1], width, 4) orelse return null;
     if (rows.intervals == 1 and columns.intervals == 1) return null;
     for (top..bottom + 1) |y| {
         if (y % 16 == 0) try cancellation.check();
-        const row_is_rule = candidateRule(ys[y], width);
+        const row_is_rule = rules.candidateRule(ys[y], width);
         for (left..right + 1) |x| {
-            const column_is_rule = candidateRule(xs[x], height);
+            const column_is_rule = rules.candidateRule(xs[x], height);
             if (row_is_rule and column_is_rule) continue;
             const expected = if (row_is_rule) bytes[y * w + left + columns.first_gap] else if (column_is_rule) bytes[(top + rows.first_gap) * w + x] else 255;
             if ((row_is_rule or column_is_rule) and expected == 255) return null;
@@ -80,35 +81,6 @@ pub fn classify(alloc: std.mem.Allocator, bytes: []const u8, w: usize, h: usize,
         .min_y = @as(f64, @floatFromInt(h - bottom - 1)) / hf,
         .max_y = @as(f64, @floatFromInt(h - top)) / hf,
     } };
-}
-
-const Bands = struct { intervals: usize, first_gap: usize };
-
-// Small white gaps at intersections occur in exported spreadsheets. Marginal
-// counts only propose rules. Every pixel between intersections must still
-// exactly match its rule shade or the white paper.
-fn candidateRule(count: u16, span: usize) bool {
-    return span - @as(usize, count) <= @min(4, span / 8);
-}
-
-fn ruleIntervals(counts: []const u16, span: usize) ?Bands {
-    if (!candidateRule(counts[0], span) or !candidateRule(counts[counts.len - 1], span)) return null;
-    var at: usize = 0;
-    var bands: usize = 0;
-    var first_gap: usize = 0;
-    while (at < counts.len) {
-        const start = at;
-        while (at < counts.len and candidateRule(counts[at], span)) at += 1;
-        if (at - start > 4) return null;
-        bands += 1;
-        if (at == counts.len) break;
-        const gap = at;
-        if (bands == 1) first_gap = gap;
-        while (at < counts.len and !candidateRule(counts[at], span)) at += 1;
-        if (at - gap < 4) return null;
-    }
-    if (bands < 2) return null;
-    return .{ .intervals = bands - 1, .first_gap = first_gap };
 }
 
 pub fn disjoint(a: Box, b: Box) bool {
