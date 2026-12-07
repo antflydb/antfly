@@ -273,6 +273,15 @@ python3 scripts/bench/lite_backup_encryption.py --binary zig/zig-out/bin/antfly 
   --work-dir /mnt/encrypted/bench --rows 512 --value-bytes 32768 --repeats 4
 ```
 
+Add `--inspect` to measure offline inventory and verify the document count.
+A macOS arm64 Debug comparison used 64 rows, 16,384 random bytes per row and
+three trials per format per binary. The encrypted archive was 1,414,206 bytes.
+Median encrypted inspection took 0.39 s with the temporary decrypted file
+and 0.88 s with authenticated positional reads. Highest process RSS was
+100.6 and 101.1 MiB, respectively. Plain AFB inspection medians were 0.43
+and 0.45 s. Other builds were active, and the binaries ran in separate series.
+The measured benefit at this size is eliminating the plaintext scratch file.
+
 For native file-key rotation, add `--rotation` to that command. The benchmark creates an encrypted source, measures physical snapshot, rewrap and rekey in rotating order, and reopens each output with its expected keyring. The JSON includes output bytes, elapsed time and peak process RSS for each trial.
 
 To exercise cold recovery on macOS, build the Antfly binary and run this from

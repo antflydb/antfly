@@ -697,8 +697,8 @@ fn stageAfbRestoreBackupWithOptions(
     try backup_bundle.validatePreparationSizeLimit(root_manifest.value, options.max_prepared_bytes);
     if (root_manifest.value.representation == .portable_shards) {
         var remaining = options.max_prepared_bytes;
-        // Charge the actual overlap: deduplicated blobs are extracted once
-        // but each referenced path gets its own materialized file.
+        // Charge extracted blobs and materialized paths conservatively, even
+        // when the extractor can move the final reference into place.
         for (root_manifest.value.objects) |object| remaining -= object.size_bytes;
         for (root_manifest.value.blobs) |blob| if (blob.included) {
             if (blob.logical_size_bytes > remaining) return error.BackupExpansionLimitExceeded;

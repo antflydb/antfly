@@ -946,11 +946,11 @@ pub fn extractReaderToStagingDirectory(alloc: std.mem.Allocator, io: std.Io, sou
         const destination = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ staging_root, object.logical_path });
         defer alloc.free(destination);
         if (std.fs.path.dirname(destination)) |parent| try fs_paths.createDirPathPortable(io, parent);
-        // Native generations overwhelmingly map one content blob to one file.
-        // Move those authenticated bytes into place instead of writing the
-        // database a second time. Shared blobs retain copy semantics so future
-        // mutations of one restored file cannot alias another.
-        if (blob_reference_counts.get(object.sha256).? == 1)
+        // Earlier references receive independent files. The final reference
+        // can take the verified blob itself, including when it was shared.
+        const remaining = blob_reference_counts.getPtr(object.sha256).?;
+        remaining.* -= 1;
+        if (remaining.* == 0)
             try renameFilePortable(io, blob_path, destination)
         else
             try copyFileBoundedCancellable(io, blob_path, destination, object.size_bytes, cancellation);
@@ -1100,6 +1100,20 @@ test "AFB2 portable shard export verifies every deduplicated source and seals th
     try std.testing.expectEqual(bundle.portable_shards_reader_version, manifest.value.compatibility.min_afb_reader);
     try std.testing.expectEqual(@as(usize, 2), manifest.value.blobs.len);
     try std.testing.expectEqual(@as(usize, 3), manifest.value.objects.len);
+    const staged = try std.fs.path.join(a, &.{ root, "restored" });
+    defer a.free(staged);
+    try extractNativeFileToStagingDirectory(a, io, file, (try file.stat(io)).size, staged);
+    for ([_][]const u8{ "restored/first.afb", "restored/second.afb" }) |path| {
+        const bytes = try tmp.dir.readFileAlloc(io, path, a, .limited(contents.len + 1));
+        defer a.free(bytes);
+        try std.testing.expectEqualStrings(contents, bytes);
+    }
+    // A restored shard may be changed independently even if its source
+    // shared a blob with another shard.
+    try tmp.dir.writeFile(io, .{ .sub_path = "restored/first.afb", .data = "changed" });
+    const sibling = try tmp.dir.readFileAlloc(io, "restored/second.afb", a, .limited(contents.len + 1));
+    defer a.free(sibling);
+    try std.testing.expectEqualStrings(contents, sibling);
     var underdeclared = manifest.value;
     underdeclared.compatibility.min_afb_reader -= 1;
     try std.testing.expectError(error.InvalidBackupManifest, bundle.validateManifest(underdeclared));
