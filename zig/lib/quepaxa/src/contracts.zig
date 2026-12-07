@@ -544,6 +544,19 @@ test "a restarted preferred proposer preserves its fast decision across differen
 test "a cold backup preserves an unannounced slow decision across a later round" {
     const Core = qp.Slot(u64, 3);
     const Replica = qp.WalStore(u64, 3, TestWal);
+    // Copy the recovered recorders at each branch. The protocol still generates
+    // requests, records transitions, and counts replies through its normal API.
+    const BranchRecorder = struct {
+        state: Core.Recorder,
+
+        pub fn load(self: *@This(), _: qp.SlotId) !Core.Recorder {
+            return self.state;
+        }
+        pub fn save(self: *@This(), _: qp.SlotId, before: Core.Recorder, req: Core.Request) !void {
+            try std.testing.expectEqualDeep(self.state, before);
+            self.state = try before.after(req);
+        }
+    };
     const Schedule = struct {
         // Disjoint backups draw different, non-fast priorities at step four.
         // The lower-priority value is first at the intersection recorder.
@@ -553,14 +566,35 @@ test "a cold backup preserves an unannounced slow decision across a later round"
             @memset(buffer, self.byte);
         }
 
-        fn send(p: *Core.Proposer, voter: usize, replicas: *[3]Replica, random: std.Random) !Core.Action {
+        fn send(p: *Core.Proposer, voter: usize, replicas: anytype, random: std.Random) !Core.Action {
             const req = try p.request(voter, random);
             return p.receive(voter, try Core.Recorder.record(id, req, &replicas[voter]));
         }
 
-        fn quorum(p: *Core.Proposer, first: usize, second: usize, replicas: *[3]Replica, random: std.Random) !Core.Action {
+        fn quorum(p: *Core.Proposer, first: usize, second: usize, replicas: anytype, random: std.Random) !Core.Action {
             try std.testing.expectEqual(.wait, try send(p, first, replicas, random));
             return send(p, second, replicas, random);
+        }
+
+        fn explore(p: Core.Proposer, recorders: [3]BranchRecorder, chosen: u64, seed: u64, decisions: *[11]usize) anyerror!void {
+            try std.testing.expect(p.step <= 10);
+            for (0..3) |first| {
+                for (0..3) |last| {
+                    if (first == last) continue;
+                    var next = p;
+                    var stores = recorders;
+                    const branch = seed *% 7 +% (first * 3 + last);
+                    var draws = std.Random.DefaultPrng.init(branch);
+                    switch (try quorum(&next, first, last, &stores, draws.random())) {
+                        .wait => return error.MajorityDidNotRespond,
+                        .broadcast => try explore(next, stores, chosen, branch, decisions),
+                        .decide => |value| {
+                            try std.testing.expectEqual(chosen, value);
+                            decisions[p.step] += 1;
+                        },
+                    }
+                }
+            }
         }
     };
     const a = std.testing.allocator;
@@ -602,6 +636,13 @@ test "a cold backup preserves an unannounced slow decision across a later round"
                 }
 
                 var recovery = try Core.Proposer.init(id, 2, 44, &replicas[2]);
+                if (!low_reply_last) {
+                    var initial: [3]BranchRecorder = undefined;
+                    for (&initial, &replicas) |*copy, *replica| copy.state = try replica.load(id);
+                    var decisions: [11]usize = @splat(0);
+                    try Schedule.explore(recovery, initial, chosen, shared, &decisions);
+                    try std.testing.expect(decisions[6] > 0 and decisions[10] > 0);
+                }
                 const first = if (low_reply_last) shared else right;
                 const last = if (low_reply_last) right else shared;
                 try std.testing.expectEqual(.broadcast, try Schedule.quorum(&recovery, first, last, &replicas, lower));
