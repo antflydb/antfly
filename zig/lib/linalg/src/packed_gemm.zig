@@ -121,8 +121,8 @@ pub const Encoding = enum(u8) {
 /// Panel geometry for one target: `mr` rows of A against `panel_vectors`
 /// vectors of panel columns per register tile, `depth` values of k per
 /// packed block, `block_columns` columns of B per packed block. One block
-/// of B (depth x block_columns f32, 256 KiB) and one packed tile of A live
-/// on the calling thread's stack.
+/// of B (depth x block_columns f32, 256 KiB) lives on the calling thread's
+/// stack; A is read in place.
 pub fn PanelTile(comptime vector: usize) type {
     return struct {
         pub const lanes = vector;
@@ -140,9 +140,9 @@ pub const panel_tile = PanelTile(width);
 /// C[0..m, n_start..n_end] += alpha * A[m, k] * B[n, k]^T where B rows are
 /// `encoding` values with `rowBytes(k)` bytes each. Per block of k and of
 /// output columns, rows of B are decoded a vector at a time and transposed
-/// in registers into column panels; then each `mr`-row tile of A is packed
-/// once and streamed against every panel of the block with a broadcast FMA
-/// register tile. Callers split work by output columns, so each worker
+/// in registers into column panels; then each `mr`-row tile of A is
+/// streamed against every panel of the block with a broadcast FMA register
+/// tile. Callers split work by output columns, so each worker
 /// decodes only its own rows of B, once per call.
 pub fn transBColumns(encoding: Encoding, n_start: usize, n_end: usize, m: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const u8, c: []f32) void {
     switch (encoding) {
@@ -154,7 +154,6 @@ pub fn transBColumnsTiled(comptime encoding: Encoding, comptime T: type, n_start
     const NR = T.nr;
     const row_bytes = encoding.rowBytes(k).?;
     var block: [T.depth * T.block_columns]f32 align(64) = undefined;
-    var tile: [T.depth * T.mr]f32 align(64) = undefined;
     var offsets: [T.block_columns / NR]usize = undefined;
     for (&offsets, 0..) |*offset, p| offset.* = p * T.depth * NR;
     const tiles = (m + T.mr - 1) / T.mr;
@@ -169,7 +168,7 @@ pub fn transBColumnsTiled(comptime encoding: Encoding, comptime T: type, n_start
             // Pull the next block's weight rows toward L2 while this block
             // computes, so packing does not stall on memory.
             var ahead = Prefetch.next(encoding, T, b, row_bytes, n_start, n_end, k, kb, jb, tiles * panels);
-            computeBlock(T, NR, &block, offsets[0..panels], m, n, k, alpha, a, c, kb, kc, jb, nc, &tile, &ahead);
+            computeBlock(T, NR, &block, offsets[0..panels], m, n, k, alpha, a, c, kb, kc, jb, nc, &ahead);
         }
     }
 }
@@ -235,7 +234,6 @@ pub fn transBPrepackedTiled(comptime encoding: Encoding, comptime T: type, n_sta
     const NR = T.nr;
     comptime std.debug.assert(G % NR == 0 and T.block_columns % G == 0);
     std.debug.assert(n_start % G == 0);
-    var tile: [T.depth * T.mr]f32 align(64) = undefined;
     var block: if (encoding == .f32) void else [T.depth * T.block_columns]f32 align(64) = undefined;
     var offsets: [T.block_columns / NR]usize = undefined;
     var kb: usize = 0;
@@ -272,28 +270,25 @@ pub fn transBPrepackedTiled(comptime encoding: Encoding, comptime T: type, n_sta
                 }
                 break :blk &block;
             };
-            computeBlock(T, G, source, offsets[0..panels], m, n, k, alpha, a, c, kb, kc, jb, nc, &tile, null);
+            computeBlock(T, G, source, offsets[0..panels], m, n, k, alpha, a, c, kb, kc, jb, nc, null);
         }
     }
 }
 
 /// One packed block of B against every `mr`-row tile of A: panel `p`
 /// holds `nr` columns starting at `source[offsets[p]]`, `stride` values
-/// apart per step of k.
-inline fn computeBlock(comptime T: type, comptime stride: usize, source: []const f32, offsets: []const usize, m: usize, n: usize, k: usize, alpha: f32, a: []const f32, c: []f32, kb: usize, kc: usize, jb: usize, nc: usize, tile: *[T.depth * T.mr]f32, ahead: ?*Prefetch) void {
+/// apart per step of k. A is broadcast straight from its rows, which stay
+/// in L1 across the block's panels; a short last tile repeats row `m - 1`
+/// and drops those results. Packing A into tiles instead cost 10-20% at
+/// 83-368 rows on AVX-512.
+inline fn computeBlock(comptime T: type, comptime stride: usize, source: []const f32, offsets: []const usize, m: usize, n: usize, k: usize, alpha: f32, a: []const f32, c: []f32, kb: usize, kc: usize, jb: usize, nc: usize, ahead: ?*Prefetch) void {
     const V = @Vector(T.lanes, f32);
     const NR = T.nr;
     var i: usize = 0;
     while (i < m) : (i += T.mr) {
         const live = @min(T.mr, m - i);
-        for (0..T.mr) |r| {
-            if (r < live) {
-                const src = a[(i + r) * k + kb ..][0..kc];
-                for (src, 0..) |value, l| tile[l * T.mr + r] = value;
-            } else for (0..kc) |l| {
-                tile[l * T.mr + r] = 0;
-            }
-        }
+        var a_rows: [T.mr][*]const f32 = undefined;
+        inline for (0..T.mr) |r| a_rows[r] = a[@min(i + r, m - 1) * k + kb ..].ptr;
         for (offsets, 0..) |offset, p| {
             if (ahead) |prefetch| prefetch.step();
             const panel = source[offset..];
@@ -305,7 +300,7 @@ inline fn computeBlock(comptime T: type, comptime stride: usize, source: []const
                 var bv: [T.panel_vectors]V = undefined;
                 inline for (0..T.panel_vectors) |v| bv[v] = panel[l * stride + v * T.lanes ..][0..T.lanes].*;
                 inline for (0..T.mr) |r| {
-                    const av: V = @splat(tile[l * T.mr + r]);
+                    const av: V = @splat(a_rows[r][l]);
                     inline for (0..T.panel_vectors) |v| acc[r][v] = primitives.mulAdd(V, av, bv[v], acc[r][v]);
                 }
             }

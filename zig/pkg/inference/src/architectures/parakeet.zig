@@ -153,12 +153,57 @@ pub fn relativePositions(allocator: std.mem.Allocator, t: usize, dim: usize) ![]
     return out;
 }
 
+/// Per-layer relative-position projections `relative_k_proj(positions)`
+/// kept across transcriptions. They depend only on the frame count, and the
+/// rows for `T` frames are the centre rows of those for any longer input,
+/// so one projection at the longest input seen serves every shorter one.
+pub const PositionCache = struct {
+    allocator: std.mem.Allocator,
+    /// Largest cached projection size; longer inputs project per call.
+    max_bytes: usize = 256 << 20,
+    frames: usize = 0,
+    /// `[2 * frames - 1, hidden]` per layer; empty until that layer runs.
+    layers: [][]f32 = &.{},
+
+    pub fn deinit(self: *PositionCache) void {
+        self.clear();
+    }
+
+    fn clear(self: *PositionCache) void {
+        for (self.layers) |layer| self.allocator.free(layer);
+        self.allocator.free(self.layers);
+        self.layers = &.{};
+        self.frames = 0;
+    }
+
+    /// Make room for `t` frames over `layers` layers. False when `t`
+    /// frames exceed the budget and must be projected per call.
+    fn reserve(self: *PositionCache, t: usize, layers: usize, dim: usize) !bool {
+        if (t <= self.frames and self.layers.len == layers) return true;
+        const bytes = std.math.mul(usize, (2 * t - 1) * dim * @sizeOf(f32), layers) catch return false;
+        if (bytes > self.max_bytes) return false;
+        self.clear();
+        const slots = try self.allocator.alloc([]f32, layers);
+        for (slots) |*slot| slot.* = &.{};
+        self.layers = slots;
+        self.frames = t;
+        return true;
+    }
+
+    /// Cached rows for `t` frames, or null when the layer is not filled yet.
+    fn rows(self: *const PositionCache, layer: usize, t: usize, dim: usize) ?[]const f32 {
+        const values = self.layers[layer];
+        if (values.len == 0) return null;
+        return values[(self.frames - t) * dim ..][0 .. (2 * t - 1) * dim];
+    }
+};
+
 // ---------------------------------------------------------------------------
 // Encoder
 
 /// Run the encoder over time-major log-mel features `[frames, n_mels]` and
 /// return the hidden states `[enc_frames, hidden]` resident on the backend.
-pub fn encoderForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, features: []const f32, frames: usize, sections: ?*Sections) !CT {
+pub fn encoderForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, features: []const f32, frames: usize, sections: ?*Sections, position_cache: ?*PositionCache) !CT {
     const mels: usize = config.num_mel_bins;
     if (frames == 0 or features.len != frames * mels) return error.InvalidInputShape;
     const d: usize = config.hidden_size;
@@ -223,27 +268,59 @@ pub fn encoderForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, c
     errdefer cb.free(x);
     try clock.lap("subsampling_ns");
 
-    // 2. Relative positions, shared by every layer.
-    const positions_host = try relativePositions(allocator, t, d);
-    defer allocator.free(positions_host);
-    const positions = try cb.fromFloat32Shape(positions_host, &shapeI32(.{ 2 * t - 1, d }));
-    defer cb.free(positions);
+    // 2. Relative positions, shared by every layer, projected per layer
+    // unless the cache already holds that layer's projection.
+    var cache: ?*PositionCache = position_cache;
+    if (cache) |value| if (!try value.reserve(t, config.num_hidden_layers, d)) {
+        cache = null;
+    };
+    var positions = Positions{ .cache = cache, .t = t, .dim = d };
+    defer positions.deinit(cb);
 
     // 3. Conformer blocks.
     for (0..config.num_hidden_layers) |layer| {
-        const next = try conformerBlock(cb, allocator, config, &w, layer, x, positions, t, &clock);
+        const next = try conformerBlock(cb, allocator, config, &w, layer, x, &positions, t, &clock);
         cb.free(x);
         x = next;
     }
     return x;
 }
 
+/// Projected relative positions for one input: from the cache when it holds
+/// a layer, otherwise projected from the sinusoidal table (built on first
+/// use) and stored when there is a cache.
+const Positions = struct {
+    cache: ?*PositionCache,
+    t: usize,
+    dim: usize,
+    table: ?CT = null,
+
+    fn deinit(self: *Positions, cb: *const ComputeBackend) void {
+        if (self.table) |table| cb.free(table);
+    }
+
+    fn projected(self: *Positions, cb: *const ComputeBackend, allocator: std.mem.Allocator, w: *Weights, layer: usize) !CT {
+        const p = 2 * self.t - 1;
+        const shape = shapeI32(.{ p, self.dim });
+        if (self.cache) |cache| if (cache.rows(layer, self.t, self.dim)) |values| return cb.fromFloat32Shape(values, &shape);
+        if (self.table == null) {
+            const host = try relativePositions(allocator, self.t, self.dim);
+            defer allocator.free(host);
+            self.table = try cb.fromFloat32Shape(host, &shape);
+        }
+        const r = try w.linear(self.table.?, p, self.dim, self.dim, false, "encoder.layers.{d}.self_attn.relative_k_proj", .{layer});
+        errdefer cb.free(r);
+        if (self.cache) |cache| cache.layers[layer] = try cb.toFloat32(r, cache.allocator);
+        return r;
+    }
+};
+
 fn convOut(length: usize, kernel: usize, stride: usize, padding: usize) usize {
     if (length + 2 * padding < kernel) return 0;
     return (length + 2 * padding - kernel) / stride + 1;
 }
 
-fn conformerBlock(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, w: *Weights, layer: usize, input: CT, positions: CT, t: usize, clock: *Clock) !CT {
+fn conformerBlock(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, w: *Weights, layer: usize, input: CT, positions: *Positions, t: usize, clock: *Clock) !CT {
     const d: usize = config.hidden_size;
 
     const ff1_in = try w.layerNorm(input, d, "encoder.layers.{d}.norm_feed_forward1", .{layer});
@@ -293,12 +370,11 @@ fn feedForward(cb: *const ComputeBackend, config: Config, w: *Weights, layer: us
     return scale(cb, down, 0.5, t * d);
 }
 
-fn selfAttention(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, w: *Weights, layer: usize, input: CT, positions: CT, t: usize) !CT {
+fn selfAttention(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, w: *Weights, layer: usize, input: CT, positions: *Positions, t: usize) !CT {
     const d: usize = config.hidden_size;
     const heads: usize = config.num_attention_heads;
     const head_dim: usize = config.headDim();
     const bias = config.attention_bias;
-    const p = 2 * t - 1;
 
     const q = try w.linear(input, t, d, d, bias, "encoder.layers.{d}.self_attn.q_proj", .{layer});
     defer cb.free(q);
@@ -306,7 +382,7 @@ fn selfAttention(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
     defer cb.free(k);
     const v = try w.linear(input, t, d, d, bias, "encoder.layers.{d}.self_attn.v_proj", .{layer});
     defer cb.free(v);
-    const r = try w.linear(positions, p, d, d, false, "encoder.layers.{d}.self_attn.relative_k_proj", .{layer});
+    const r = try positions.projected(cb, allocator, w, layer);
     defer cb.free(r);
 
     const bias_u = try w.get("encoder.layers.{d}.self_attn.bias_u", .{layer});
@@ -808,11 +884,11 @@ pub const Transcript = struct {
 };
 
 /// Encoder plus head decode over precomputed features.
-pub fn transcribeFeatures(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, features: []const f32, frames: usize) !Transcript {
+pub fn transcribeFeatures(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, features: []const f32, frames: usize, position_cache: ?*PositionCache) !Transcript {
     const platform = @import("antfly_platform");
     var timing = Timing{};
     const start = platform.time.monotonicNs();
-    const encoded = try encoderForward(cb, allocator, config, features, frames, &timing.sections);
+    const encoded = try encoderForward(cb, allocator, config, features, frames, &timing.sections, position_cache);
     defer cb.free(encoded);
     const t = config.encoderFrames(frames);
     try cb.synchronize();
@@ -839,4 +915,20 @@ test "relative positions interleave sin and cos from T-1 down to -(T-1)" {
     try std.testing.expectApproxEqAbs(@as(f32, 0), table[2 * 4], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 1), table[2 * 4 + 1], 1e-6);
     try std.testing.expectApproxEqAbs(@sin(@as(f32, -2.0) / 100.0), table[4 * 4 + 2], 1e-6);
+}
+
+test "position cache serves shorter inputs from the centre rows of a longer projection" {
+    const a = std.testing.allocator;
+    var cache = PositionCache{ .allocator = a };
+    defer cache.deinit();
+    try std.testing.expect(try cache.reserve(5, 2, 4));
+    try std.testing.expect(cache.rows(0, 5, 4) == null);
+    cache.layers[1] = try relativePositions(a, 5, 4);
+    try std.testing.expect(try cache.reserve(3, 2, 4));
+    const short = try relativePositions(a, 3, 4);
+    defer a.free(short);
+    try std.testing.expectEqualSlices(f32, short, cache.rows(1, 3, 4).?);
+    cache.max_bytes = 0;
+    try std.testing.expect(!try cache.reserve(6, 2, 4));
+    try std.testing.expectEqual(@as(usize, 5), cache.frames);
 }

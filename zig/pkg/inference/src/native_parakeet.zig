@@ -148,6 +148,8 @@ pub const Model = struct {
     store: *native.WeightStore,
     compute: *native.NativeCompute,
     weight_bytes: usize,
+    /// Relative-position projections reused across transcriptions.
+    positions: parakeet_arch.PositionCache,
 
     /// `io` lets the native kernels split work across threads; without it
     /// every operation runs on the calling thread.
@@ -203,7 +205,7 @@ pub const Model = struct {
         // prepared copy of every quantized matrix would cost several times
         // the file size.
         compute.prepare_native_weight_matrices = false;
-        var model: Model = .{ .allocator = allocator, .config = config, .vocab = vocab, .store = store, .compute = compute, .weight_bytes = weight_bytes };
+        var model: Model = .{ .allocator = allocator, .config = config, .vocab = vocab, .store = store, .compute = compute, .weight_bytes = weight_bytes, .positions = .{ .allocator = allocator } };
         model.warmUp();
         return model;
     }
@@ -220,6 +222,7 @@ pub const Model = struct {
     }
 
     pub fn deinit(self: *Model) void {
+        self.positions.deinit();
         self.compute.deinit();
         self.allocator.destroy(self.compute);
         self.store.deinitOwned();
@@ -256,7 +259,7 @@ pub const Model = struct {
             var features = try features_mod.compute(self.allocator, self.config, piece);
             defer features.deinit(self.allocator);
             timing.features_ns += platform.time.monotonicNs() -| feature_start;
-            var transcript = try parakeet_arch.transcribeFeatures(&cb, self.allocator, self.config, features.data, features.frames);
+            var transcript = try parakeet_arch.transcribeFeatures(&cb, self.allocator, self.config, features.data, features.frames, &self.positions);
             defer transcript.deinit(self.allocator);
             timing.encoder_ns += transcript.timing.encoder_ns;
             timing.decode_ns += transcript.timing.decode_ns;

@@ -52304,7 +52304,7 @@ test "native fused add layer norm and threaded elementwise ops match the unfused
         for (b, 0..) |*value, i| value.* = @as(f32, @floatFromInt((i * 11) % 29)) / 7 - 2;
         for (gamma, 0..) |*value, i| value.* = 0.5 + @as(f32, @floatFromInt(i % 5)) / 4;
         for (beta, 0..) |*value, i| value.* = @as(f32, @floatFromInt(i % 3)) / 3 - 0.3;
-        const tensor_shape = [_]i64{ @intCast(rows), @intCast(dim) };
+        const tensor_shape = [_]i32{ @intCast(rows), @intCast(dim) };
         const a_ct = try cb.fromFloat32Shape(a, &tensor_shape);
         defer cb.free(a_ct);
         const b_ct = try cb.fromFloat32Shape(b, &tensor_shape);
