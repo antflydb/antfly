@@ -28,6 +28,42 @@ fn unwrapArchiveKey(bytes: []const u8, keyring: *Keyring) !record.SecretBytes {
     return record.open(std.testing.allocator, keyring.provider(), .{ .scope = "antfly/backup-stream-key/v1", .key = &id, .revision = 1 }, envelope);
 }
 
+test "scoped backup frame reader binds its recipient and retains terminal failure" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const path = try tmp.dir.realPathFileAlloc(io, "ring", a);
+    defer a.free(path);
+    var ring: Keyring = .{ .alloc = a, .io = io, .path = path };
+    const scope: record.Identity = .{ .scope = "snapshot", .key = "replica-a", .revision = 2 };
+    var wire: std.Io.Writer.Allocating = .init(a);
+    defer wire.deinit();
+    var seal = try codec.Sealer.initScoped(a, io, ring.provider(), scope, "receipt", &wire.writer);
+    defer seal.deinit(a);
+    try seal.interface.writeAll("row");
+    try std.testing.expectEqual(@as(u64, 3), seal.plaintextSize());
+    try seal.finish();
+    try std.testing.expectEqual(@as(u64, 3), seal.plaintextSize());
+    var input: std.Io.Reader = .fixed(wire.written());
+    try std.testing.expectError(error.CorruptInput, codec.Opener.init(a, ring.provider(), &input, 10));
+    input = .fixed(wire.written());
+    var wrong = scope;
+    wrong.key = "replica-b";
+    try std.testing.expectError(error.CorruptInput, codec.Opener.initScoped(a, ring.provider(), &input, wrong, 10));
+    input = .fixed(wire.written());
+    var open = try codec.Opener.initScoped(a, ring.provider(), &input, scope, 10);
+    defer open.deinit(a);
+    try std.testing.expectEqualStrings("receipt", open.manifest.bytes);
+    try std.testing.expectEqualStrings("row", (try open.nextFrame()).?);
+    wire.written()[wire.written().len - 1] ^= 1;
+    try std.testing.expectError(error.InvalidEncryptedBackup, open.nextFrame());
+    try std.testing.expectError(error.InvalidEncryptedBackup, open.nextFrame());
+}
+
 test "encrypted backup stream authenticates every chunk and its end before publication" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;

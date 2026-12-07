@@ -53,6 +53,10 @@ const Header = struct {
     key: record.SecretBytes,
 
     fn read(alloc: Allocator, provider: record.KeyProvider, input: *std.Io.Reader, wrapping_key_id: ?*[]u8) !Header {
+        return readScoped(alloc, provider, input, wrapping_key_id, null);
+    }
+
+    fn readScoped(alloc: Allocator, provider: record.KeyProvider, input: *std.Io.Reader, wrapping_key_id: ?*[]u8, expected: ?record.Identity) !Header {
         var prefix: Prefix = undefined;
         try input.readSliceAll(&prefix);
         if (!std.mem.eql(u8, prefix[0..magic.len], magic)) return error.InvalidEncryptedBackup;
@@ -64,7 +68,7 @@ const Header = struct {
         defer alloc.free(envelope);
         try input.readSliceAll(envelope);
         const id = std.fmt.bytesToHex(prefix[magic.len + 2 ..].*, .lower);
-        var key = try record.open(alloc, provider, keyIdentity(&id), envelope);
+        var key = try record.open(alloc, provider, expected orelse keyIdentity(&id), envelope);
         errdefer key.deinit(alloc);
         if (key.bytes.len != Aead.key_length) return error.InvalidEncryptedBackup;
         if (wrapping_key_id) |id_out| id_out.* = try alloc.dupe(u8, (try record.decode(envelope)).key_id);
@@ -82,9 +86,16 @@ pub const Sealer = struct {
     prefix: Prefix,
     key: record.DataKey,
     next_frame: u64 = 1,
+    framed_bytes: u64 = 0,
     closed: bool = false,
 
     pub fn init(alloc: Allocator, io: std.Io, provider: record.KeyProvider, manifest: []const u8, out: *std.Io.Writer) !Sealer {
+        return initScoped(alloc, io, provider, null, manifest, out);
+    }
+
+    /// An application can bind the per-stream key to an independently trusted
+    /// storage identity. Reading then requires the identical scoped identity.
+    pub fn initScoped(alloc: Allocator, io: std.Io, provider: record.KeyProvider, expected: ?record.Identity, manifest: []const u8, out: *std.Io.Writer) !Sealer {
         if (manifest.len > max_manifest_bytes) return error.BackupManifestTooLarge;
         var prefix: Prefix = undefined;
         @memcpy(prefix[0..magic.len], magic);
@@ -94,7 +105,7 @@ pub const Sealer = struct {
         defer std.crypto.secureZero(u8, &key);
         try io.randomSecure(&key);
         const id = std.fmt.bytesToHex(prefix[magic.len + 2 ..].*, .lower);
-        const wrapped = try record.seal(alloc, io, provider, keyIdentity(&id), &key);
+        const wrapped = try record.seal(alloc, io, provider, expected orelse keyIdentity(&id), &key);
         defer alloc.free(wrapped);
         const buffer = try alloc.alloc(u8, chunk_bytes);
         errdefer alloc.free(buffer);
@@ -123,6 +134,7 @@ pub const Sealer = struct {
         if (self.closed) return error.WriteFailed;
         errdefer self.closed = true;
         const bytes = self.interface.buffer[0..self.interface.end];
+        self.framed_bytes = std.math.add(u64, self.framed_bytes, bytes.len) catch return error.WriteFailed;
         var frame: [4 + Aead.tag_length]u8 = undefined;
         std.mem.writeInt(u32, frame[0..4], @intCast(bytes.len), .little);
         Aead.encrypt(bytes, frame[4..], bytes, &self.prefix, nonce(self.next_frame), self.key);
@@ -150,6 +162,10 @@ pub const Sealer = struct {
         try self.interface.flush();
         try self.writeFrame();
         self.closed = true;
+    }
+
+    pub fn plaintextSize(self: *const Sealer) u64 {
+        return self.framed_bytes + self.interface.end;
     }
 };
 
@@ -257,31 +273,92 @@ fn readManifest(alloc: Allocator, header: *const Header, input: *std.Io.Reader, 
     return manifest;
 }
 
+/// A borrowed frame is valid until the next read. Only a null result proves
+/// that both the authenticated terminator and the physical EOF were consumed.
+pub const Opener = struct {
+    input: *std.Io.Reader,
+    header: Header,
+    manifest: record.SecretBytes,
+    buffer: []u8,
+    frame: FrameCursor,
+    failure: ?anyerror = null,
+
+    pub fn init(alloc: Allocator, provider: record.KeyProvider, input: *std.Io.Reader, max_plaintext_bytes: u64) !Opener {
+        return initHeader(alloc, input, try Header.read(alloc, provider, input, null), max_plaintext_bytes);
+    }
+
+    pub fn initScoped(alloc: Allocator, provider: record.KeyProvider, input: *std.Io.Reader, expected: record.Identity, max_plaintext_bytes: u64) !Opener {
+        return initHeader(alloc, input, try Header.readScoped(alloc, provider, input, null, expected), max_plaintext_bytes);
+    }
+
+    fn initHeader(alloc: Allocator, input: *std.Io.Reader, owned_header: Header, max_plaintext_bytes: u64) !Opener {
+        var header = owned_header;
+        errdefer header.key.deinit(alloc);
+        var manifest = try readManifest(alloc, &header, input, null, max_plaintext_bytes);
+        errdefer manifest.deinit(alloc);
+        return .{
+            .input = input,
+            .header = header,
+            .manifest = manifest,
+            .buffer = try alloc.alloc(u8, chunk_bytes),
+            .frame = .{ .remaining = max_plaintext_bytes - manifest.bytes.len },
+        };
+    }
+
+    pub fn deinit(self: *Opener, alloc: Allocator) void {
+        self.header.key.deinit(alloc);
+        self.manifest.deinit(alloc);
+        std.crypto.secureZero(u8, self.buffer);
+        alloc.free(self.buffer);
+        self.* = undefined;
+    }
+
+    pub fn nextFrame(self: *Opener) !?[]const u8 {
+        if (self.failure) |err| return err;
+        return self.frame.next(&self.header, self.input, self.buffer, .verify) catch |err| {
+            self.failure = err;
+            return err;
+        };
+    }
+};
+
+const FrameCursor = struct {
+    remaining: u64,
+    index: u64 = 1,
+    ended: bool = false,
+
+    fn next(self: *FrameCursor, header: *const Header, input: *std.Io.Reader, buffer: []u8, output: Output) !?[]const u8 {
+        if (self.ended) return null;
+        var frame: [4 + Aead.tag_length]u8 = undefined;
+        try input.readSliceAll(&frame);
+        const n = std.mem.readInt(u32, frame[0..4], .little);
+        if (n > buffer.len) return error.InvalidEncryptedBackup;
+        if (n > self.remaining) return error.BackupExpansionLimitExceeded;
+        const bytes = buffer[0..n];
+        try input.readSliceAll(bytes);
+        try output.retainFrame(&frame, bytes);
+        Aead.decrypt(bytes, bytes, frame[4..].*, &header.prefix, nonce(self.index), header.key.bytes[0..32].*) catch
+            return error.InvalidEncryptedBackup;
+        if (n == 0) {
+            if (try input.readSliceShort(buffer[0..1]) != 0) return error.InvalidEncryptedBackup;
+            self.ended = true;
+            return null;
+        }
+        self.remaining -= n;
+        self.index = try std.math.add(u64, self.index, 1);
+        return bytes;
+    }
+};
+
 fn transferFrames(alloc: Allocator, header: *const Header, input: *std.Io.Reader, output: Output, max_payload_bytes: u64) !u64 {
     const buffer = try alloc.alloc(u8, chunk_bytes);
     defer {
         std.crypto.secureZero(u8, buffer);
         alloc.free(buffer);
     }
-    var remaining = max_payload_bytes;
-    var index: u64 = 1;
-    while (true) {
-        var frame: [4 + Aead.tag_length]u8 = undefined;
-        try input.readSliceAll(&frame);
-        const n = std.mem.readInt(u32, frame[0..4], .little);
-        if (n > chunk_bytes) return error.InvalidEncryptedBackup;
-        if (n > remaining) return error.BackupExpansionLimitExceeded;
-        const bytes = buffer[0..n];
-        try input.readSliceAll(bytes);
-        try output.retainFrame(&frame, bytes);
-        Aead.decrypt(bytes, bytes, frame[4..].*, &header.prefix, nonce(index), header.key.bytes[0..32].*) catch
-            return error.InvalidEncryptedBackup;
-        if (n == 0) {
-            if (try input.readSliceShort(buffer[0..1]) != 0) return error.InvalidEncryptedBackup;
-            return max_payload_bytes - remaining;
-        }
+    var cursor: FrameCursor = .{ .remaining = max_payload_bytes };
+    while (try cursor.next(header, input, buffer, output)) |bytes| {
         if (output == .open) try output.open.writeAll(bytes);
-        remaining -= n;
-        index = try std.math.add(u64, index, 1);
     }
+    return max_payload_bytes - cursor.remaining;
 }
