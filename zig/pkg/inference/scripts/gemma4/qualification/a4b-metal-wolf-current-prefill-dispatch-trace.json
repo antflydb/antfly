@@ -163,5 +163,60 @@
         }
       ]
     }
+  },
+  "native_indirect_dispatch_followup": {
+    "scope": "Same binary, prompt and cap. An observer with indirect dispatch hooks attributed the 730 previously unlabeled encoders. The first frozen native output ID matched.",
+    "raw_trace_sha256": "7f4f40d60ad1468bf05bc70c3884f1f85ce1f6b3417887949c8221bf3f12ae76",
+    "reported_prefill_ms": 4200,
+    "encoders_without_sample": 170,
+    "indirect_timestamped_encoders": [
+      {
+        "label": "q4_0_f32_routed_projection_32x64",
+        "count": 300,
+        "gpu_ms": 752.504
+      },
+      {
+        "label": "q4_0_routed_short_pair",
+        "count": 140,
+        "gpu_ms": 43.393
+      },
+      {
+        "label": "q4_0_f32_grouped_projection_32x64",
+        "count": 150,
+        "gpu_ms": 372.917
+      },
+      {
+        "label": "q4_0_routed_short_projection",
+        "count": 140,
+        "gpu_ms": 32.263
+      }
+    ],
+    "other_top_timestamped_encoders": [
+      {
+        "label": "termite_q4_0_linear_mm_sg_aligned",
+        "count": 615,
+        "gpu_ms": 904.651
+      },
+      {
+        "label": "termite_q4_0_pair_linear",
+        "count": 125,
+        "gpu_ms": 519.569
+      },
+      {
+        "label": "antfly_paged_attention_prefill_flash_generated_msl_v1",
+        "count": 125,
+        "gpu_ms": 337.132
+      },
+      {
+        "label": "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1",
+        "count": 25,
+        "gpu_ms": 267.115
+      },
+      {
+        "label": "termite_apply_rms_norm_rows",
+        "count": 1205,
+        "gpu_ms": 250.917
+      }
+    ]
   }
 }
