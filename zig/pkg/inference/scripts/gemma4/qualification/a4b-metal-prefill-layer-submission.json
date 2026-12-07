@@ -70,6 +70,23 @@
       {"arm": "dag", "flag": "TERMITE_METAL_ENABLE_A4B_DAG_SCHEDULER=1", "prefill_ms": 1090, "total_ms": 1718, "matched_prefix": 32}
     ]
   },
+  "stinkbug_short_frame_screen": {
+    "package_sha256": "3578b25bef019b45c7eeaa2c1837c348c76c880c807c23dd5d161e77b8e4b0d0",
+    "prompt_tokens": 29,
+    "output_tokens": 16,
+    "scope": "One warm-file native fresh process per arm on Stinkbug. The candidate enabled shared prefill slots and paired layer submission.",
+    "output_ids_sha256_le_i32": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8",
+    "runs": [
+      {"arm": "control", "prefill_ms": 242, "decode_ms": 225, "total_ms": 640, "matched_prefix": 16},
+      {"arm": "pair_shared", "prefill_ms": 209, "decode_ms": 224, "total_ms": 605, "matched_prefix": 16}
+    ],
+    "trace_scope": "Separate one-output-token runs with planned encoder coalescing disabled for attribution. Both reproduced the first frozen token. GPU time and gaps cover recorded command buffers before the first token.",
+    "traces": [
+      {"arm": "control", "sha256": "b0fd945bc8fccd8863dca00b9fad87f7edfa46715c067cb793c107345117e49d", "prefill_ms": 240, "gpu_ms": 95.453, "gpu_gap_ms": 135.836, "command_buffers": 224, "largest_gap_ms": 77.085, "largest_gap_before_cpu_commit_ms": 76.459},
+      {"arm": "pair_shared", "sha256": "56084e746e73772a7a146a0c16229715e4a371bdb64aa756f5bb4b512b818a77", "prefill_ms": 210, "gpu_ms": 82.850, "gpu_gap_ms": 117.987, "command_buffers": 117, "largest_gap_ms": 77.397, "largest_gap_before_cpu_commit_ms": 76.736}
+    ],
+    "largest_gap_location": "Both intervals began at completion of the first layer's expert-selection command buffer. The gap ended when the subsequent command started, either staging data or executing the first expert projections."
+  },
   "screens": {
     "resident-pilot": {
       "host": "Stinkbug",
