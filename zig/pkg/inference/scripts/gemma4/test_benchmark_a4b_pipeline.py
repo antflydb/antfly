@@ -29,9 +29,40 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from benchmark_a4b_pipeline import activation_blocks, benchmark, file_digests
+from a4b_pipeline import read_stage_headers, reap_worker
 
 
 class PipelineTest(unittest.TestCase):
+    def test_failed_header_read_releases_other_workers_stdout(self):
+        async def run():
+            closed = asyncio.StreamReader()
+            waiting = asyncio.StreamReader()
+            closed.feed_eof()
+            workers = [SimpleNamespace(stdout=stream) for stream in (closed, waiting)]
+            with self.assertRaises(asyncio.IncompleteReadError):
+                await read_stage_headers(workers)
+            waiting.feed_data(b"ready")
+            self.assertEqual(await waiting.readexactly(5), b"ready")
+
+        asyncio.run(run())
+
+    def test_worker_reap_drains_blocked_stdout(self):
+        async def run():
+            child = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-c",
+                "import os; os.write(1, b'x' * (1024 * 1024))",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                limit=1024,
+            )
+            await child.stdout.readexactly(1)
+            await asyncio.wait_for(reap_worker(child), timeout=2)
+            self.assertIsNotNone(child.returncode)
+            self.assertEqual(await child.stdout.read(), b"")
+
+        asyncio.run(run())
+
     def test_worker_returns_ordered_binary_digests_for_all_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             paths = [Path(tmp) / "model file", Path(tmp) / "image\nfile"]
@@ -609,16 +640,21 @@ for step, (position, rows) in enumerate([(7, 7), (9, 2), (10, 1), (11, 1)]):
             ssh.write_text("""#!/usr/bin/env python3
 import os, shlex, sys
 assert sys.argv[sys.argv.index('--')+1] == 'relay.test'
+assert 'StrictHostKeyChecking=yes' in sys.argv
+assert 'UserKnownHostsFile=' + os.environ['TEST_KNOWN_HOSTS'] in sys.argv
 argv = shlex.split(sys.argv[-1])
 os.execvp(argv[0], argv)
 """)
             ssh.chmod(0o755)
             delegated = root / "delegated"
+            known_hosts = str(root / "worker host keys")
             cli = [
                 sys.executable,
                 str(Path(__file__).with_name("benchmark_a4b_pipeline.py")),
                 "--coordinator-worker",
                 "0",
+                "--worker-known-hosts",
+                known_hosts,
                 "--worker",
                 "relay.test",
                 str(public_binary),
@@ -642,7 +678,11 @@ os.execvp(argv[0], argv)
                 "--out-dir",
                 str(delegated),
             ]
-            env = {**os.environ, "PATH": f"{root}{os.pathsep}{os.environ['PATH']}"}
+            env = {
+                **os.environ,
+                "PATH": f"{root}{os.pathsep}{os.environ['PATH']}",
+                "TEST_KNOWN_HOSTS": known_hosts,
+            }
             subprocess.run(cli, check=True, capture_output=True, env=env, timeout=20)
             received = json.loads((delegated / "timing.json").read_text())
             self.assertEqual(received["token_ids"], [1, 2, 3])

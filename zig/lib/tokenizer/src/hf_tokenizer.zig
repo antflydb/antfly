@@ -203,7 +203,7 @@ pub const HfTokenizer = struct {
     end_of_word_suffix: []const u8,
     byte_fallback: bool,
     /// GGUF distinguishes BYTE and NORMAL pieces even when their spelling matches.
-    typed_byte_ids: ?std.AutoHashMapUnmanaged(i32, void) = null,
+    typed_byte_ids: ?TypedByteFallback = null,
     // Unigram fields
     unigram_vocab: std.ArrayListUnmanaged(UnigramPiece),
     unigram_unk_id: i32,
@@ -221,6 +221,11 @@ pub const HfTokenizer = struct {
     arena_strings: std.ArrayListUnmanaged([]const u8),
     string_storage: []u8,
     string_storage_used: usize,
+
+    const TypedByteFallback = struct {
+        by_id: std.AutoHashMapUnmanaged(i32, void) = .empty,
+        by_byte: [256]i32 = @splat(-1),
+    };
 
     const UnigramPiece = struct {
         token: []const u8,
@@ -7298,15 +7303,7 @@ pub const HfTokenizer = struct {
                 } else if (self.vocab.get(bytes)) |id| {
                     try ids.append(allocator, id);
                 } else if (self.byte_fallback) {
-                    for (bytes) |byte| {
-                        var hex_buf: [6]u8 = undefined;
-                        const hex = std.fmt.bufPrint(&hex_buf, "<0x{X:0>2}>", .{byte}) catch continue;
-                        if (self.vocab.get(hex)) |id| {
-                            try ids.append(allocator, id);
-                        } else {
-                            try ids.append(allocator, self.special.unk_id);
-                        }
-                    }
+                    try self.appendBpeFallbackBytes(allocator, ids, bytes);
                 } else {
                     try ids.append(allocator, self.special.unk_id);
                 }
@@ -7375,18 +7372,7 @@ pub const HfTokenizer = struct {
             const end_cp = @min(start + cp_len, word.len);
             const piece = word[start..end_cp];
             if (self.byte_fallback) {
-                for (piece) |byte| {
-                    var buf: [6]u8 = undefined;
-                    const hex = std.fmt.bufPrint(&buf, "<0x{X:0>2}>", .{byte}) catch {
-                        try ids.append(allocator, self.special.unk_id);
-                        continue;
-                    };
-                    if (self.vocab.get(hex)) |id| {
-                        try ids.append(allocator, id);
-                    } else {
-                        try ids.append(allocator, self.special.unk_id);
-                    }
-                }
+                try self.appendBpeFallbackBytes(allocator, ids, piece);
             } else {
                 try ids.append(allocator, self.special.unk_id);
             }
@@ -7426,18 +7412,7 @@ pub const HfTokenizer = struct {
             if (self.vocab.get(piece)) |id| {
                 try ids.append(allocator, id);
             } else if (self.byte_fallback) {
-                for (piece) |byte| {
-                    var buf: [6]u8 = undefined;
-                    const hex = std.fmt.bufPrint(&buf, "<0x{X:0>2}>", .{byte}) catch {
-                        try ids.append(allocator, self.special.unk_id);
-                        continue;
-                    };
-                    if (self.vocab.get(hex)) |id| {
-                        try ids.append(allocator, id);
-                    } else {
-                        try ids.append(allocator, self.special.unk_id);
-                    }
-                }
+                try self.appendBpeFallbackBytes(allocator, ids, piece);
             } else {
                 try ids.append(allocator, self.special.unk_id);
             }
@@ -7783,24 +7758,10 @@ pub const HfTokenizer = struct {
             try ids.append(allocator, id);
             return;
         }
-        if (self.byte_fallback) {
-            var complete = true;
-            for (piece) |byte| {
-                var buffer: [6]u8 = undefined;
-                const key = try std.fmt.bufPrint(&buffer, "<0x{X:0>2}>", .{byte});
-                if (!self.vocab.contains(key)) {
-                    complete = false;
-                    break;
-                }
-            }
-            if (complete) {
-                for (piece) |byte| {
-                    var buffer: [6]u8 = undefined;
-                    const key = try std.fmt.bufPrint(&buffer, "<0x{X:0>2}>", .{byte});
-                    try ids.append(allocator, self.vocab.get(key).?);
-                }
-                return;
-            }
+        if (self.byte_fallback) fallback: {
+            for (piece) |byte| if (self.byteFallbackId(byte) == null) break :fallback;
+            for (piece) |byte| try ids.append(allocator, self.byteFallbackId(byte).?);
+            return;
         }
         try ids.append(allocator, self.unigram_unk_id);
     }
@@ -7909,10 +7870,37 @@ pub const HfTokenizer = struct {
     // Decoding
     // =====================================================================
 
-    fn byteFallbackValue(self: *const HfTokenizer, id: i32, token: []const u8) ?u8 {
-        if (!self.byte_fallback or token.len != 6 or !std.mem.startsWith(u8, token, "<0x") or token[5] != '>') return null;
-        if (self.typed_byte_ids) |ids| if (!ids.contains(id)) return null;
+    fn parseByteFallbackPiece(token: []const u8) ?u8 {
+        if (token.len != 6 or !std.mem.startsWith(u8, token, "<0x") or token[5] != '>') return null;
         return std.fmt.parseInt(u8, token[3..5], 16) catch null;
+    }
+
+    pub fn registerTypedByteFallback(self: *HfTokenizer, id: i32, token: []const u8) !void {
+        const byte = parseByteFallbackPiece(token) orelse return;
+        const typed = &self.typed_byte_ids.?;
+        try typed.by_id.put(self.allocator, id, {});
+        typed.by_byte[byte] = id;
+    }
+
+    fn byteFallbackId(self: *const HfTokenizer, byte: u8) ?i32 {
+        if (self.typed_byte_ids) |*typed| {
+            const id = typed.by_byte[byte];
+            return if (id >= 0) id else null;
+        }
+        var hex_buf: [6]u8 = undefined;
+        const hex = std.fmt.bufPrint(&hex_buf, "<0x{X:0>2}>", .{byte}) catch unreachable;
+        return self.vocab.get(hex);
+    }
+
+    fn appendBpeFallbackBytes(self: *const HfTokenizer, allocator: std.mem.Allocator, ids: *std.ArrayListUnmanaged(i32), bytes: []const u8) !void {
+        for (bytes) |byte| try ids.append(allocator, self.byteFallbackId(byte) orelse self.special.unk_id);
+    }
+
+    fn byteFallbackValue(self: *const HfTokenizer, id: i32, token: []const u8) ?u8 {
+        if (!self.byte_fallback) return null;
+        const byte = parseByteFallbackPiece(token) orelse return null;
+        if (self.typed_byte_ids) |*typed| if (!typed.by_id.contains(id)) return null;
+        return byte;
     }
     fn tokenPieceForVTable(self: *HfTokenizer, allocator: std.mem.Allocator, id: i32) ?Tokenizer.TokenPiece {
         const bytes = self.tokenBytes(allocator, id) catch return null;
@@ -8074,7 +8062,7 @@ pub const HfTokenizer = struct {
         if (self.template_append_ids.len > 0) allocator.free(self.template_append_ids);
         self.vocab.deinit(allocator);
         self.id_to_token.deinit(allocator);
-        if (self.typed_byte_ids) |*ids| ids.deinit(allocator);
+        if (self.typed_byte_ids) |*typed| typed.by_id.deinit(allocator);
         self.added_tokens.deinit(allocator);
         self.special_token_ids.deinit(allocator);
         self.added_trie.deinit(allocator);

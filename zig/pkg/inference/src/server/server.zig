@@ -18364,6 +18364,7 @@ pub const Node = struct {
                         .control = execution_control,
                         .template = model.chat_tmpl orelse return generationErrorResponse(ctx, error.MissingChatTemplate),
                         .input_limit = executor_contract.batch.max_input_tokens_per_item,
+                        .explicit_scratch_limit = self.config.generation_budget_overrides.scratch_limit_bytes,
                     };
                     const slot = model.generation_admission.acquire(execution_control, false, runtime.scheduler.generation_admission.Limits.forRequests(self.config.max_concurrent_requests, 1)) catch |err| {
                         if (err == error.GenerationQueueFull) return modelResourceBusyResponse(ctx);

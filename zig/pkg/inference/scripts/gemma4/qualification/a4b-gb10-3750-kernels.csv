@@ -23,4 +23,3 @@ Time (%),Total Time (ns),Instances,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (n
 0.1,2086432,288,7244.6,7088.0,5408,26656,1687.2,termite_binary_scalar_f32
 0.0,1285280,48,26776.7,26624.0,26016,35840,1363.7,nvjet_sm121_tss_mma_96x64x64_4_16x64x64_tmaAB_alignCD4_bz_TNNN
 0.0,138752,10,13875.2,13840.0,12864,14912,596.2,termite_embedding_lookup_q6_k_f32
-

@@ -428,7 +428,7 @@ fn tokenizerFromGgufMetadata(allocator: std.mem.Allocator, parsed: *const gguf_f
         const id = std.math.cast(i32, index) orelse return error.InvalidTokenizerMetadata;
         try tok.addTokenIdAliasForDecode(token, id);
         if (typed_bytes) |types| {
-            if (try metadataI64At(types, index) == 6) try tok.typed_byte_ids.?.put(allocator, id, {});
+            if (try metadataI64At(types, index) == 6) try tok.registerTypedByteFallback(id, token);
         }
     }
     const bos_id = metadataTokenId(parsed, "tokenizer.ggml.bos_token_id");
@@ -1083,11 +1083,12 @@ test "GGUF BPE retains duplicate decode IDs, merge order, normalization and spec
         .{ .string = "<0x9F>" },
         .{ .string = "<0xAA>" },
         .{ .string = "<0xB2>" },
+        .{ .string = "<0xF0>" }, // A later NORMAL alias must not win byte fallback.
     };
     var merges = [_]Value{ .{ .string = "missing-delimiter" }, .{ .string = "a b" }, .{ .string = "a b" }, .{ .string = "▁ ab" } };
     var types: [tokens.len]Value = @splat(.{ .i32 = 1 });
     types[9] = .{ .i32 = 4 };
-    @memset(types[11..], .{ .i32 = 6 });
+    @memset(types[11..15], .{ .i32 = 6 });
     var entries = [_]gguf_format.MetadataEntry{
         .{ .key = "tokenizer.ggml.model", .value = .{ .string = "gemma4" } },
         .{ .key = "tokenizer.ggml.tokens", .value = .{ .array = .{ .element_type = .string, .values = &tokens } } },
@@ -1119,9 +1120,13 @@ test "GGUF BPE retains duplicate decode IDs, merge order, normalization and spec
     defer a.free(ids);
     try std.testing.expectEqualSlices(i32, &.{ 6, 9 }, ids);
 
-    const decoded = try hf.tokenizer().decode(a, &.{ 10, 11, 12, 13, 14 });
+    try std.testing.expectEqual(@as(i32, 15), hf.vocab.get("<0xF0>").?);
+    const byte_ids = try hf.tokenizer().encode(a, "🪲");
+    defer a.free(byte_ids);
+    try std.testing.expectEqualSlices(i32, &.{ 11, 12, 13, 14 }, byte_ids);
+    const decoded = try hf.tokenizer().decode(a, &.{ 10, 11, 12, 13, 14, 15 });
     defer a.free(decoded);
-    try std.testing.expectEqualStrings("<0xF0>🪲", decoded);
+    try std.testing.expectEqualStrings("<0xF0>🪲<0xF0>", decoded);
 
     merges[0] = .{ .string = "\xff" };
     try std.testing.expectError(error.SyntaxError, tokenizerFromGgufMetadata(a, &parsed));

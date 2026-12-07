@@ -82,6 +82,40 @@ async def send(proc, data, counts=None):
         counts["coordinator_send_ns"] += time.monotonic_ns() - start
 
 
+async def read_stage_headers(workers):
+    readers = [asyncio.create_task(worker.stdout.readexactly(64)) for worker in workers]
+    try:
+        return await asyncio.gather(*readers)
+    finally:
+        for reader in readers:
+            reader.cancel()
+        await asyncio.gather(*readers, return_exceptions=True)
+
+
+async def reap_worker(proc):
+    proc.stdin.close()
+
+    def signal(action):
+        if proc.returncode is None:
+            try:
+                action()
+            except ProcessLookupError:
+                pass
+
+    async def drain_and_wait():
+        # A paused reader can keep wait() pending even after process exit.
+        while await proc.stdout.read(64 * 1024):
+            pass
+        await proc.wait()
+
+    signal(proc.terminate)
+    try:
+        await asyncio.wait_for(drain_and_wait(), timeout=5)
+    except asyncio.TimeoutError:
+        signal(proc.kill)
+        await drain_and_wait()
+
+
 async def activation_blocks(reader, raw_bytes, compressed, read_ahead=False):
     if read_ahead and not compressed:
         # Let the producer start its next frame before writing to the suffix.
@@ -499,12 +533,9 @@ async def benchmark(args):
             # prompt length for KV positions and its digest for the receipt.
             descriptor = b"PFX1" + prefix_header[20:24] + prefix_header[-32:]
             await asyncio.gather(*(send(p, descriptor) for p in workers[1:]))
-            headers = [
-                prefix_header,
-                *await asyncio.gather(*(p.stdout.readexactly(64) for p in workers[1:])),
-            ]
+            headers = [prefix_header, *await read_stage_headers(workers[1:])]
         else:
-            headers = await asyncio.gather(*(p.stdout.readexactly(64) for p in workers))
+            headers = await read_stage_headers(workers)
         begin = 0
         for header, spec in zip(headers, args.worker):
             magic, lower, upper, layers, width, prompt_len, chunk, tokens, _ = (
@@ -677,21 +708,11 @@ async def benchmark(args):
         for check in checks:
             check.cancel()
         await asyncio.gather(*checks, return_exceptions=True)
-        for proc in launched.values():
-            if proc.returncode is None:
-                proc.stdin.close()
-                try:
-                    proc.terminate()
-                except ProcessLookupError:
-                    pass
-        for proc in launched.values():
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=5)
-            except asyncio.TimeoutError:
-                proc.kill()
-                await proc.wait()
-        for log in logs:
-            log.close()
+        try:
+            await asyncio.gather(*(reap_worker(proc) for proc in launched.values()))
+        finally:
+            for log in logs:
+                log.close()
 
 
 def run_on_selected_worker(args):
@@ -723,7 +744,11 @@ def delegate(args):
     host = args.worker[args.coordinator_worker][0]
     # Feed the exact caller-side coordinator to Python over the authenticated
     # connection. The worker needs no installed coordinator or shared directory.
-    command = on_host(host, ["python3", "-", "--return-worker-logs", *sys.argv[1:]])
+    command = on_host(
+        host,
+        ["python3", "-", "--return-worker-logs", *sys.argv[1:]],
+        args.worker_known_hosts,
+    )
     started = time.monotonic()
     source = globals().get("_embedded_source")
     code = source.encode() if source is not None else Path(__file__).read_bytes()
