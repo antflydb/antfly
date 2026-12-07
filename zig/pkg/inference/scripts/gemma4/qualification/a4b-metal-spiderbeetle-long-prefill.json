@@ -26,5 +26,16 @@
       {"arm": "antfly", "prefill_chunk_rows": 896, "prefill_ms": 50128, "decode_ms": 2994, "fresh_s": 54.226411},
       {"arm": "antfly", "prefill_chunk_rows": 512, "prefill_ms": 47934, "decode_ms": 3812, "fresh_s": 52.551131}
     ]
+  },
+  "sustained_decode_pilot": {
+    "output_tokens": 512,
+    "scope": "One warm-file pair in the order shown, using the same binaries, prompt, placement and memory budgets as the 16-output screen. Both timed processes succeeded. The pinned stdout matched the earlier 512-output pinned runs. Antfly matched the 3750 frozen input IDs and only 431 of 512 output positions against the earlier 128-row package, with the first difference at output 18. These timings are unqualified for the frozen native continuation. No fixed-history replay was run.",
+    "frozen_native_output_ids_sha256_le_i32": "724a55b067711fca73cec9c6c1bf0c16aac475d80fc72364efe80364a6e142b9",
+    "native_output_ids_sha256_le_i32": "752f699bda49fe03e16fc77e29e980638dcb39cd38076ee2202541014b8980c6",
+    "pinned_stdout_sha256": "bf22a4a8221836dbdb7472ea6dc7b6f7e31d31e32a25660be91c426a9e9875e2",
+    "runs": [
+      {"arm": "pinned", "prefill_ms": 73714.83, "decode_ms": 31329.85, "fresh_s": 144.601342},
+      {"arm": "antfly", "prefill_chunk_rows": 512, "prefill_ms": 47026, "decode_ms": 82571, "fresh_s": 130.641130}
+    ]
   }
 }
