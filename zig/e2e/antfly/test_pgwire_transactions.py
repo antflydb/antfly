@@ -453,7 +453,8 @@ def test_pgwire_rejected_bound_read_does_not_pin_transaction_snapshot():
             assert client.execute(read, prepare=True).fetchall() == [("first",)]
             writer.execute("INSERT INTO snapshot_rows VALUES ('second')")
             assert psycopg.ClientCursor(client).execute(read).fetchall() == [("first",)]
-            client.execute("COMMIT")
+            # End this snapshot without committing a range changed by the writer.
+            client.execute("ROLLBACK")
             assert client.execute(read, prepare=True).fetchall() == [
                 ("first",),
                 ("second",),
