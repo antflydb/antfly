@@ -1392,6 +1392,10 @@ pub const RaftApplyStore = struct {
         return self.catalogProjection(?[]u8, alloc, group, .{ .managed_range_authority = data_group });
     }
 
+    pub fn managedFileWorkPageJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, request: @import("../metadata/managed_table_file.zig").WorkRequest) ![]u8 {
+        return self.catalogProjection([]u8, alloc, group, .{ .managed_file_work_page = request });
+    }
+
     pub fn managedFileProvisionTicketJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, request: @import("../metadata/managed_table_file.zig").TicketRequest) ![]u8 {
         return self.catalogProjection([]u8, alloc, group, .{ .managed_file_provision_ticket = request });
     }

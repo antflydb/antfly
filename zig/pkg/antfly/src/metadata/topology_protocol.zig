@@ -420,7 +420,9 @@ pub const managed_replica_cohort_version: u16 = 270;
 pub const managed_cohort_file_version: u16 = 271;
 /// Enrolled stores can resume an exact file reservation under a fresh reporter.
 pub const managed_file_provision_ticket_version: u16 = 272;
-pub const current_version: u16 = managed_file_provision_ticket_version;
+/// Stores can discover their retained file reservations by bounded signed page.
+pub const managed_file_work_page_version: u16 = 273;
+pub const current_version: u16 = managed_file_work_page_version;
 pub const pg_publication_version: u16 = @import("pg_publication.zig").protocol_version;
 pub const changefeed_control_version: u16 = @import("changefeed_control.zig").protocol_version;
 pub const source_control_version: u16 = @import("source_control.zig").protocol_version;

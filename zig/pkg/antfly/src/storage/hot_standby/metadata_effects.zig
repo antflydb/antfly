@@ -38,8 +38,13 @@ pub fn encode(alloc: std.mem.Allocator, capture: *capture_mod.Capture, txn: anyt
     defer alloc.free(keys);
     var iterator = capture.keys.keyIterator();
     var index: usize = 0;
-    while (iterator.next()) |key| : (index += 1) keys[index] = key.*;
-    std.mem.sort([]const u8, keys, {}, struct {
+    while (iterator.next()) |key| {
+        if (@import("../../metadata/managed_table_file.zig").isWorkKey(key.*)) continue;
+        keys[index] = key.*;
+        index += 1;
+    }
+    const replicated = keys[0..index];
+    std.mem.sort([]const u8, replicated, {}, struct {
         fn less(_: void, a: []const u8, b: []const u8) bool {
             return std.mem.lessThan(u8, a, b);
         }
@@ -50,8 +55,8 @@ pub fn encode(alloc: std.mem.Allocator, capture: *capture_mod.Capture, txn: anyt
     try out.appendSlice(alloc, &header.source);
     try appendInt(alloc, &out, u64, header.sequence);
     try appendInt(alloc, &out, u64, header.group_id);
-    try appendInt(alloc, &out, u32, @intCast(keys.len));
-    for (keys) |key| {
+    try appendInt(alloc, &out, u32, @intCast(replicated.len));
+    for (replicated) |key| {
         if (std.mem.startsWith(u8, key, prefix)) return error.InvalidMetadataHAEffect;
         const value = txn.get(key) catch |err| switch (err) {
             error.NotFound => null,

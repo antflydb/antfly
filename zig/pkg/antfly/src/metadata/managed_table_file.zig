@@ -164,6 +164,105 @@ pub const TicketRequest = struct {
     }
 };
 
+pub const max_work_page_items = 64;
+
+pub const WorkRequest = struct {
+    identity: enrollment.Identity,
+    metadata_group: u64,
+    reporter: u64,
+    after_group: ?u64 = null,
+    limit: u16 = max_work_page_items,
+    signature: [64]u8 = @splat(0),
+
+    fn digest(self: WorkRequest) ![32]u8 {
+        if (self.metadata_group == 0 or self.reporter == 0 or self.limit == 0 or self.limit > max_work_page_items)
+            return error.StoreRootEnrollmentChanged;
+        if (self.after_group) |after| if (!local.common_group_ids.isDataGroupId(after)) return error.StoreRootEnrollmentChanged;
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly/managed-table/provision-work/v1");
+        hash.update(&try self.identity.digest());
+        var numbers: [26]u8 = undefined;
+        std.mem.writeInt(u64, numbers[0..8], self.metadata_group, .big);
+        std.mem.writeInt(u64, numbers[8..16], self.reporter, .big);
+        std.mem.writeInt(u64, numbers[16..24], self.after_group orelse 0, .big);
+        std.mem.writeInt(u16, numbers[24..26], self.limit, .big);
+        hash.update(&numbers);
+        var result: [32]u8 = undefined;
+        hash.final(&result);
+        return result;
+    }
+
+    pub fn sign(self: WorkRequest, root: local.storage_db_root_signing_identity.State) !WorkRequest {
+        if (root.root_incarnation != self.identity.root_incarnation or !std.mem.eql(u8, &root.public_key, &self.identity.public_key))
+            return error.StoreRootEnrollmentChanged;
+        var request = self;
+        request.signature = try root.sign(&try self.digest());
+        return request;
+    }
+
+    pub fn verify(self: WorkRequest) !void {
+        local.storage_db_root_signing_identity.verify(self.identity.public_key, &try self.digest(), self.signature) catch return error.Forbidden;
+    }
+};
+
+pub const WorkItem = struct {
+    range_group: u64,
+    table_id: u64,
+    file_id: [16]u8,
+    installed_reporter: ?u64,
+};
+
+pub const WorkPage = struct {
+    items: []const WorkItem,
+    next_after: ?u64,
+};
+
+const work_key_prefix = "\x00\x00__metadata_derived__:managed_file_work:v1:";
+
+pub fn isWorkKey(key: []const u8) bool {
+    return std.mem.startsWith(u8, key, work_key_prefix);
+}
+
+pub fn workGroupPrefix(buf: []u8, group: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, work_key_prefix ++ "{d}:", .{group});
+}
+
+pub fn workStorePrefix(buf: []u8, group: u64, store: u64, root: u128) ![]const u8 {
+    return std.fmt.bufPrint(buf, work_key_prefix ++ "{d}:{x:0>16}:{x:0>32}:", .{ group, store, root });
+}
+
+pub fn workKey(buf: []u8, group: u64, store: u64, root: u128, range: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, work_key_prefix ++ "{d}:{x:0>16}:{x:0>32}:{x:0>16}", .{ group, store, root, range });
+}
+
+pub fn indexWork(txn: anytype, entry: Entry) !void {
+    const plan = entry.plan;
+    if (plan.cohort_digest == null) return;
+    var buf: [160]u8 = undefined;
+    const key = try workKey(&buf, plan.group.metadata_group_id, plan.identity.store_id, plan.identity.root_incarnation, plan.group.group_id);
+    var value: [32]u8 = undefined;
+    std.mem.writeInt(u64, value[0..8], plan.group.namespace.table_id, .big);
+    value[8..24].* = plan.expected.file_id;
+    std.mem.writeInt(u64, value[24..32], if (entry.installed) |ack| ack.root.reporter_incarnation else 0, .big);
+    try txn.put(key, &value);
+}
+
+pub fn readWork(prefix_bytes: []const u8, key: []const u8, value: []const u8) !WorkItem {
+    if (!std.mem.startsWith(u8, key, prefix_bytes) or !validKeyId(key[prefix_bytes.len..]) or value.len != 32)
+        return error.InvalidDerivedCatalogIndex;
+    const group = std.fmt.parseInt(u64, key[prefix_bytes.len..], 16) catch return error.InvalidDerivedCatalogIndex;
+    const table = std.mem.readInt(u64, value[0..8], .big);
+    const reporter = std.mem.readInt(u64, value[24..32], .big);
+    if (table == 0 or std.mem.allEqual(u8, value[8..24], 0) or !local.common_group_ids.isDataGroupId(group))
+        return error.InvalidDerivedCatalogIndex;
+    return .{
+        .range_group = group,
+        .table_id = table,
+        .file_id = value[8..24].*,
+        .installed_reporter = if (reporter == 0) null else reporter,
+    };
+}
+
 pub const Ticket = struct {
     authority: birth.RangeAuthority,
     entry: Entry,

@@ -13443,7 +13443,7 @@ pub const ExtensionLifecycleTablePrecondition = struct {
 pub const TableRestoreAdmission = apply_contract.TableRestoreAdmission;
 pub const TableDropProjection = apply_contract.TableDropProjection;
 
-const derived_catalog_index_version = "24";
+const derived_catalog_index_version = "25";
 
 /// One durable, atomic table-topology intent. Placement changes remain the
 /// responsibility of the normal reconciler, but the catalog definition and
@@ -19752,6 +19752,7 @@ pub const RaftApplyStore = struct {
         var file_key: [128]u8 = undefined;
         const protected_file_prefix = try managed_file.prefix(&file_key, descriptor.group_id);
         while (try decoder.next()) |row| {
+            if (managed_file.isWorkKey(row.key)) return error.InvalidMetadataHAEffect;
             if (!relation_journal.attached and (try managed_birth.rangeFromKey(row.key, descriptor.group_id) != null or
                 std.mem.startsWith(u8, row.key, try managed_cohort.prefix(&cohort_key, descriptor.group_id)) or
                 std.mem.startsWith(u8, row.key, protected_file_prefix) or
@@ -25070,6 +25071,8 @@ pub const RaftApplyStore = struct {
         const cohort_prefix = try managed_cohort.prefix(&buf, group);
         var file_buf: [128]u8 = undefined;
         const file_prefix = try managed_file.prefix(&file_buf, group);
+        var work: std.ArrayListUnmanaged(managed_file.Entry) = .empty;
+        defer work.deinit(a);
         var changes = journal.originals.iterator();
         while (changes.next()) |change| {
             const key = change.key_ptr.*;
@@ -25087,6 +25090,7 @@ pub const RaftApplyStore = struct {
                     if (!std.meta.eql(prior.plan, summary.entry.plan) or (prior.installed != null and summary.entry.installed == null))
                         return error.InvalidCatalogRecord;
                 }
+                if (summary.entry.plan.cohort_digest != null) try work.append(a, summary.entry);
                 continue;
             }
             if (change.value_ptr.*) |before| {
@@ -25113,6 +25117,7 @@ pub const RaftApplyStore = struct {
         // Every requested range was point-verified above. Equal counts
         // exclude extra claims without decoding each table once per shard.
         if (expected_ranges != received_ranges) return error.InvalidCatalogRecord;
+        for (work.items) |entry| try managed_file.indexWork(txn, entry);
     }
 
     pub fn managedTableReservationControl(self: *RaftApplyStore, group: u64, bytes: []const u8, observe: bool) !void {
@@ -25194,10 +25199,15 @@ pub const RaftApplyStore = struct {
     /// storage generation. Only an encrypted primary in initial placement is
     /// eligible until migration and relocation can transfer field ownership.
     fn applyManagedTableFileTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, bytes: []const u8) !void {
-        return self.checkManagedTableFileTxn(txn, group_id, bytes, false);
+        const plan = try self.checkManagedTableFileTxn(txn, group_id, bytes, false);
+        if (plan.cohort_digest != null) {
+            const stored = (try managed_file.read(self.alloc, txn, plan)) orelse return error.InvalidCatalogRecord;
+            defer stored.deinit();
+            try managed_file.indexWork(txn, stored.value);
+        }
     }
 
-    fn checkManagedTableFileTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, bytes: []const u8, observe: bool) !void {
+    fn checkManagedTableFileTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, bytes: []const u8, observe: bool) !managed_file.Plan {
         _ = try self.requireTopologyActivationTxn(txn, group_id, topology_protocol.managed_table_file_version);
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
@@ -25230,9 +25240,47 @@ pub const RaftApplyStore = struct {
         if (observe and command == .acknowledge) {
             const installed = try managed_file.requireInstalled(a, txn, plan, current, registration);
             if (!std.meta.eql(installed, command.acknowledge.installed)) return error.MetadataMutationOutcomeUnknown;
-            return;
+            return plan;
         }
         try managed_file.apply(a, txn, command, current, registration);
+        return plan;
+    }
+
+    pub fn managedFileWorkPageJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, request: managed_file.WorkRequest) ![]u8 {
+        try request.verify();
+        if (request.metadata_group != group) return error.StoreRootEnrollmentChanged;
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        const activation = try requireTopologyActivationWithAllocatorTxn(alloc, &txn, group, topology_protocol.managed_file_work_page_version);
+        if (!std.mem.eql(u8, &activation.incarnation, &request.identity.metadata_incarnation)) return error.StoreRootEnrollmentChanged;
+        try requireDerivedCatalogIndexesTxn(&txn, group);
+        const store = try self.requireManagedFileStoreTxn(&txn, group, request.identity);
+        defer metadata_table_manager.freeStore(self.alloc, store);
+        if (store.reporter_incarnation != request.reporter) return error.StoreRootEnrollmentChanged;
+        try self.requireStoreRootEnrollmentTxn(&txn, group, request.identity);
+        var key: [160]u8 = undefined;
+        const start = try managed_file.workStorePrefix(&key, group, store.store_id, store.replica_root_incarnation);
+        var after_buf: [160]u8 = undefined;
+        const seek = if (request.after_group) |after| try managed_file.workKey(&after_buf, group, store.store_id, store.replica_root_incarnation, after) else start;
+        var cursor = try txn.openCursor();
+        defer cursor.close();
+        var row = try cursor.seekAtOrAfter(seek);
+        if (request.after_group != null) if (row) |entry| {
+            if (std.mem.eql(u8, entry.key, seek)) row = try cursor.next();
+        };
+        var items: [managed_file.max_work_page_items]managed_file.WorkItem = undefined;
+        var count: usize = 0;
+        var next_after: ?u64 = null;
+        while (row) |entry| : (row = try cursor.next()) {
+            if (!std.mem.startsWith(u8, entry.key, start)) break;
+            if (count == request.limit) {
+                next_after = items[count - 1].range_group;
+                break;
+            }
+            items[count] = try managed_file.readWork(start, entry.key, entry.value);
+            count += 1;
+        }
+        return std.json.Stringify.valueAlloc(alloc, managed_file.WorkPage{ .items = items[0..count], .next_after = next_after }, .{});
     }
 
     pub fn managedFileProvisionTicketJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, request: managed_file.TicketRequest) ![]u8 {
@@ -25375,7 +25423,7 @@ pub const RaftApplyStore = struct {
             const entry = (try managed_file.read(a, &txn, plan)) orelse return error.MetadataMutationOutcomeUnknown;
             defer entry.deinit();
         }
-        try self.checkManagedTableFileTxn(&txn, group_id, bytes, control == .observe);
+        _ = try self.checkManagedTableFileTxn(&txn, group_id, bytes, control == .observe);
         return std.json.Stringify.valueAlloc(a, managed_file.Status{ .file_id = plan.expected.file_id, .phase = if (command == .acknowledge) .installed else .reserved }, .{});
     }
 
@@ -37335,6 +37383,68 @@ pub const RaftApplyStore = struct {
         for (rows) |row| try txn.delete(row.key);
     }
 
+    fn clearManagedFileWorkTxn(txn: *docstore.DocStore.Txn, prefix: []const u8) !void {
+        var keys: [64][160]u8 = undefined;
+        var lengths: [64]usize = undefined;
+        while (true) {
+            var count: usize = 0;
+            {
+                var cursor = try txn.openCursor();
+                defer cursor.close();
+                var row = try cursor.seekAtOrAfter(prefix);
+                while (row) |entry| : (row = try cursor.next()) {
+                    if (!std.mem.startsWith(u8, entry.key, prefix)) break;
+                    if (entry.key.len > keys[count].len) return error.InvalidDerivedCatalogIndex;
+                    lengths[count] = entry.key.len;
+                    @memcpy(keys[count][0..entry.key.len], entry.key);
+                    count += 1;
+                    if (count == keys.len) break;
+                }
+            }
+            for (keys[0..count], lengths[0..count]) |*key, len| try txn.delete(key[0..len]);
+            if (count < keys.len) return;
+        }
+    }
+
+    fn rebuildManagedFileWorkTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64) !void {
+        var index_buf: [160]u8 = undefined;
+        try clearManagedFileWorkTxn(txn, try managed_file.workGroupPrefix(&index_buf, group));
+        var source_buf: [128]u8 = undefined;
+        const source = try managed_file.prefix(&source_buf, group);
+        var resume_buf: [160]u8 = undefined;
+        var resume_len: usize = 0;
+        var batch: [64]managed_file.Entry = undefined;
+        while (true) {
+            var scanned: usize = 0;
+            var retained: usize = 0;
+            {
+                var cursor = try txn.openCursor();
+                defer cursor.close();
+                const after = if (resume_len == 0) source else resume_buf[0..resume_len];
+                var row = try cursor.seekAtOrAfter(after);
+                if (resume_len != 0) if (row) |entry| {
+                    if (std.mem.eql(u8, entry.key, after)) row = try cursor.next();
+                };
+                while (row) |entry| : (row = try cursor.next()) {
+                    if (!std.mem.startsWith(u8, entry.key, source)) break;
+                    if (entry.key.len > resume_buf.len) return error.InvalidCatalogRecord;
+                    const file = try managed_file.validateStored(self.alloc, group, entry.key, entry.value);
+                    if (file.plan.cohort_digest != null) {
+                        batch[retained] = file;
+                        retained += 1;
+                    }
+                    @memcpy(resume_buf[0..entry.key.len], entry.key);
+                    resume_len = entry.key.len;
+                    scanned += 1;
+                    if (scanned == batch.len) break;
+                }
+            }
+            // Writes can invalidate a borrowed metadata cursor.
+            for (batch[0..retained]) |entry| try managed_file.indexWork(txn, entry);
+            if (scanned < batch.len) return;
+        }
+    }
+
     /// Returns true when the transaction was mutated.
     fn ensureDerivedCatalogIndexesTxn(
         self: *RaftApplyStore,
@@ -37522,6 +37632,7 @@ pub const RaftApplyStore = struct {
         try self.deleteDerivedPrefixTxn(txn, try std.fmt.allocPrint(listing_alloc, "\x00\x00__metadata_derived__:owner_merge:{d}:", .{group_id}));
         try self.rebuildDecisionTransitionsTxn(txn, group_id, metadata.SplitTransitionRecord);
         try self.rebuildDecisionTransitionsTxn(txn, group_id, metadata.MergeTransitionRecord);
+        try self.rebuildManagedFileWorkTxn(txn, group_id);
         try txn.put(version_key, derived_catalog_index_version);
         return true;
     }
@@ -38872,6 +38983,7 @@ pub const RaftApplyStore = struct {
             try derivedCatalogIndexVersionKey(&prefix_buf, group_id),
         );
         try appendMetadataPrefixRowsTxn(alloc, txn, &rows, try restoreProgressRangeIndexPrefixForGroup(&prefix_buf, group_id));
+        try appendMetadataPrefixRowsTxn(alloc, txn, &rows, try managed_file.workGroupPrefix(&prefix_buf, group_id));
         return try rows.toOwnedSlice(alloc);
     }
 
@@ -88616,7 +88728,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = cluster });
     _ = try adoptLiveRelationWriterForTest(&store, a, group);
     const activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{
-        .version = topology_protocol.managed_file_provision_ticket_version,
+        .version = topology_protocol.managed_file_work_page_version,
         .incarnation = cluster,
         .member_count = 1,
         .membership_fingerprint = @splat(7),
@@ -88896,6 +89008,107 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     const latest_ticket = try std.json.parseFromSliceLeaky(managed_file.Ticket, scratch, latest_bytes, .{});
     try std.testing.expect(std.meta.eql(resumed_ack, latest_ticket.entry.installed.?));
 
+    // A second real pending reservation makes the store page exercise its
+    // exclusive continuation and isolate a different enrolled store's work.
+    var second_request = request;
+    second_request.logical_name = "archive";
+    second_request.policy_id = @splat(6);
+    const second_bytes = try store.prepareManagedTableReservation(scratch, group, second_request);
+    try store.applyStandaloneCommand(group, .{ .reserve_managed_table = second_bytes });
+    const second_pending = try managed_birth.decode(scratch, second_bytes);
+    const second_table = try second_pending.placementTable();
+    const second_group = try RaftApplyStore.managedRangeGroup(second_pending, second_table, 0);
+    const second_authority_bytes = (try store.managedRangeAuthorityJson(scratch, group, second_group)).?;
+    const second_authority = try std.json.parseFromSliceLeaky(managed_birth.RangeAuthority, scratch, second_authority_bytes, .{});
+    const second_scope = try managed_cohort.Scope.fromAuthority(scratch, second_authority);
+    var second_replicas: [3]managed_cohort.Replica = undefined;
+    for (&second_replicas, replicas, 0..) |*prospective, prior, index| {
+        const name = try std.fmt.allocPrint(scratch, "replica-{d}", .{index});
+        const directory = try std.fs.path.join(scratch, &.{ root_parent, name });
+        const reporter = if (index == 0) resumed_config.reporter else prior.reporter_incarnation;
+        prospective.* = try managed_cohort.Replica.attest(scratch, io, .{ .directory = directory }, directory, second_scope, prior.identity, reporter);
+    }
+    const second_cohort: managed_cohort.Cohort = .{ .scope = second_scope, .replicas = &second_replicas };
+    const second_cohort_bytes = try std.json.Stringify.valueAlloc(scratch, second_cohort, .{});
+    try store.applyStandaloneCommand(group, .{ .apply_managed_replica_cohort = second_cohort_bytes });
+    const second_binding: @import("antfly_local_sources").common_config.primary_key_policy.ManagedTableReplica = .{
+        .group = second_authority.binding(),
+        .store_enrollment = try first.identity.digest(),
+    };
+    const second = managed_file.Plan{
+        .identity = first.identity,
+        .group = second_authority.binding(),
+        .replica_id = 1,
+        .primary_policy = second_scope.primary_policy,
+        .policy_id = second_scope.field_policy,
+        .policy_digest = second_scope.definition_digest,
+        .expected = try @import("antfly_local_sources").common_config.primary_key_policy.ManagedFileExpectation.init(
+            secret,
+            try second_binding.bindFile(second_table.table_id, second_scope.field_policy, second_scope.definition_digest),
+            @splat(8),
+        ),
+        .cohort_digest = managed_cohort.durableDigest(second_cohort_bytes),
+    };
+    const second_file_bytes = try std.json.Stringify.valueAlloc(scratch, managed_file.Command{ .reserve = second }, .{});
+    try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = second_file_bytes });
+    const work_scope: @import("../../data/managed_replica.zig").Authority = .{ .metadata_group_id = group, .metadata_incarnation = cluster };
+    const page_request = try node.managedFileWorkRequest(scratch, io, work_scope, resumed_config.reporter, null, 1);
+    var altered_page = page_request;
+    altered_page.limit = 2;
+    try std.testing.expectError(error.Forbidden, store.managedFileWorkPageJson(scratch, group, altered_page));
+    const foreign_page = try other_node.managedFileWorkRequest(scratch, io, work_scope, other.reporter_incarnation, null, 1);
+    const foreign_bytes = try store.managedFileWorkPageJson(scratch, group, foreign_page);
+    const foreign = try std.json.parseFromSliceLeaky(managed_file.WorkPage, scratch, foreign_bytes, .{});
+    try std.testing.expectEqual(@as(usize, 0), foreign.items.len);
+    const page_bytes = try store.managedFileWorkPageJson(scratch, group, page_request);
+    const page = try std.json.parseFromSliceLeaky(managed_file.WorkPage, scratch, page_bytes, .{});
+    try std.testing.expectEqual(@min(data_group, second_group), page.items[0].range_group);
+    try std.testing.expectEqual(page.items[0].range_group, page.next_after.?);
+    const tail_request = try node.managedFileWorkRequest(scratch, io, work_scope, resumed_config.reporter, page.next_after, 1);
+    const tail_bytes = try store.managedFileWorkPageJson(scratch, group, tail_request);
+    const tail = try std.json.parseFromSliceLeaky(managed_file.WorkPage, scratch, tail_bytes, .{});
+    try std.testing.expectEqual(@max(data_group, second_group), tail.items[0].range_group);
+    try std.testing.expect(tail.next_after == null);
+    {
+        // Binary standby changes carry the journal row. Its local work
+        // index is reconstructed only after verifying the retained receipt.
+        var writer = try store.store.beginWriteTxn();
+        defer writer.abort();
+        var index_buf: [160]u8 = undefined;
+        const index_key = try managed_file.workKey(&index_buf, group, first.identity.store_id, first.identity.root_incarnation, data_group);
+        try writer.delete(index_key);
+        var source_buf: [160]u8 = undefined;
+        const file_key = try file_plan.key(&source_buf);
+        const original = try scratch.dupe(u8, try writer.get(file_key));
+        var journal = command_journal.Journal.init(scratch, &writer);
+        defer journal.deinit();
+        try journal.attach();
+        try writer.put(file_key, original);
+        try RaftApplyStore.verifyManagedRangeReplayTxn(scratch, &writer, group, &journal);
+        var prefix: [160]u8 = undefined;
+        const indexed = try managed_file.readWork(try managed_file.workStorePrefix(&prefix, group, first.identity.store_id, first.identity.root_incarnation), index_key, try writer.get(index_key));
+        try std.testing.expectEqual(resumed_config.reporter, indexed.installed_reporter.?);
+        const effect = try RaftApplyStore.metadata_hot_standby.encode(scratch, &journal.capture, &writer, .{
+            .source = @splat(7),
+            .sequence = 1,
+            .group_id = group,
+            .count = 0,
+        });
+        var decoded = try RaftApplyStore.metadata_hot_standby.Decoder.init(effect);
+        try std.testing.expectEqualStrings(file_key, (try decoded.next()).?.key);
+        try std.testing.expect((try decoded.next()) == null);
+    }
+    const items = [_]managed_file.WorkItem{ page.items[0], tail.items[0] };
+    for (items) |item| {
+        if (item.range_group == data_group) {
+            try std.testing.expectEqual(resumed_config.reporter, item.installed_reporter.?);
+            try std.testing.expectEqual(reserved.file_id, item.file_id);
+        } else {
+            try std.testing.expect(item.installed_reporter == null);
+            try std.testing.expectEqual(second.expected.file_id, item.file_id);
+        }
+    }
+
     const other_table: metadata.TableRecord = .{ .table_id = 8, .name = "other" };
     const conflicting = [_]metadata.RangeRecord{.{ .group_id = data_group, .table_id = other_table.table_id, .range_id = data_group, .start_key = "" }};
     try store.applyStandaloneCommand(group, .{ .apply_table_topology = .{ .create = .{
@@ -88946,6 +89159,8 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         try std.testing.expectEqual(.installed, status.phase);
         try std.testing.expectEqual(reserved.file_id, status.file_id);
         try std.testing.expectEqualStrings(latest_bytes, try recovered.managedFileProvisionTicketJson(scratch, group, resumed_request));
+        try std.testing.expectEqualStrings(page_bytes, try recovered.managedFileWorkPageJson(scratch, group, page_request));
+        try std.testing.expectEqualStrings(tail_bytes, try recovered.managedFileWorkPageJson(scratch, group, tail_request));
         try std.testing.expectEqualStrings(bytes, try recovered.prepareManagedTableReservation(scratch, group, request));
     }
     var buf: [128]u8 = undefined;
@@ -88960,4 +89175,31 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     try tmp.dir.deleteFile(io, relative_file);
     try std.testing.expectError(error.FileNotFound, node.provisionManagedFile(a, io, latest_ticket, resumed_config));
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, relative_file, .{}));
+}
+
+test "managed file work clearing spans multiple batches without removing another group" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/work", .{tmp.sub_path}, 0);
+    defer a.free(path);
+    var store = try docstore.DocStore.open(a, path, .{});
+    defer store.close();
+    var txn = try store.beginWriteTxn();
+    defer txn.abort();
+    var other_buf: [160]u8 = undefined;
+    const other = try managed_file.workKey(&other_buf, 2, 3, 4, 5);
+    try txn.put(other, "untouched");
+    for (1..132) |range| {
+        var buf: [160]u8 = undefined;
+        try txn.put(try managed_file.workKey(&buf, 1, 3, 4, range), "old index");
+    }
+    var prefix_buf: [160]u8 = undefined;
+    const prefix = try managed_file.workGroupPrefix(&prefix_buf, 1);
+    try RaftApplyStore.clearManagedFileWorkTxn(&txn, prefix);
+    var cursor = try txn.openCursor();
+    defer cursor.close();
+    const next = (try cursor.seekAtOrAfter(prefix)).?;
+    try std.testing.expectEqualStrings(other, next.key);
+    try std.testing.expectEqualStrings("untouched", next.value);
 }

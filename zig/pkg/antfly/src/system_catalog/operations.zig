@@ -3030,6 +3030,12 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         // a future store-bound transport, but never serve it through this
         // generic operation.
         .fk_initial_retirement_page => error.InitialFkRetirementNotActivated,
+        .managed_file_work_page => |request| blk: {
+            try context.ensureActive();
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk store.managedFileWorkPageJson(alloc, svc.metadata_group_id, request);
+        },
         .managed_file_provision_ticket => |request| blk: {
             try context.ensureActive();
             try svc.ensureLinearizableReadWithContext(context);

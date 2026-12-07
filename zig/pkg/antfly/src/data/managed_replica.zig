@@ -43,18 +43,34 @@ pub const Node = struct {
     pub fn managedFileTicketRequest(self: Node, a: std.mem.Allocator, io: std.Io, authority: Authority, group: u64, reporter: u64) !managed_file.TicketRequest {
         const root = try local.storage_db_root_signing_identity.load(a, io, self.replica_root_dir);
         const request: managed_file.TicketRequest = .{
-            .identity = .{
-                .metadata_incarnation = authority.metadata_incarnation,
-                .node_id = self.node_id,
-                .store_id = self.store_id,
-                .root_incarnation = root.root_incarnation,
-                .public_key = root.public_key,
-            },
+            .identity = self.managedFileIdentity(authority, root),
             .metadata_group = authority.metadata_group_id,
             .range_group = group,
             .reporter = reporter,
         };
         return request.sign(root);
+    }
+
+    pub fn managedFileWorkRequest(self: Node, a: std.mem.Allocator, io: std.Io, authority: Authority, reporter: u64, after: ?u64, limit: u16) !managed_file.WorkRequest {
+        const root = try local.storage_db_root_signing_identity.load(a, io, self.replica_root_dir);
+        const request: managed_file.WorkRequest = .{
+            .identity = self.managedFileIdentity(authority, root),
+            .metadata_group = authority.metadata_group_id,
+            .reporter = reporter,
+            .after_group = after,
+            .limit = limit,
+        };
+        return request.sign(root);
+    }
+
+    fn managedFileIdentity(self: Node, authority: Authority, root: local.storage_db_root_signing_identity.State) @import("../metadata/store_root_enrollment.zig").Identity {
+        return .{
+            .metadata_incarnation = authority.metadata_incarnation,
+            .node_id = self.node_id,
+            .store_id = self.store_id,
+            .root_incarnation = root.root_incarnation,
+            .public_key = root.public_key,
+        };
     }
 
     /// Provision or reopen the exact child authorized by metadata and prove
