@@ -137,7 +137,10 @@ fn cloneOver(allocator: std.mem.Allocator, io: std.Io, src: []const u8, dst: []c
     const cwd = std.Io.Dir.cwd();
     var nonce: [16]u8 = undefined;
     io.random(&nonce);
-    const temp = try std.fmt.allocPrint(allocator, "{s}/.{s}{s}", .{ std.fs.path.dirname(dst) orelse ".", std.fmt.bytesToHex(nonce, .lower), temp_suffix });
+    // A killed clone can always be collected from the store. Its temporary
+    // must never become an unlisted file in a published staging tree.
+    const blob = if (verify_digest != null) src else dst;
+    const temp = try std.fmt.allocPrint(allocator, "{s}/.{s}{s}", .{ std.fs.path.dirname(blob) orelse ".", std.fmt.bytesToHex(nonce, .lower), temp_suffix });
     defer allocator.free(temp);
     if (!try cloneNew(allocator, io, src, temp)) return false;
     defer cwd.deleteFile(io, temp) catch {};

@@ -80,10 +80,15 @@ pub fn remove(allocator: std.mem.Allocator, io: std.Io, models_dir: []const u8, 
     const destination = try allocator.dupe(u8, install_dir);
     errdefer allocator.free(destination);
     const cwd = std.Io.Dir.cwd();
-    cwd.access(io, destination, .{}) catch |err| switch (err) {
-        error.FileNotFound => return error.ModelNotInstalled,
-        else => return err,
-    };
+    if (!try download.pathExists(cwd, io, destination)) {
+        const backup = try download.managedSiblingPath(allocator, destination, download.managed_download_backup_suffix);
+        defer allocator.free(backup);
+        if (!try download.pathExists(cwd, io, backup)) {
+            const lock_path = try download.managedModelLockPathAlloc(allocator, destination);
+            defer allocator.free(lock_path);
+            if (!try download.pathExists(cwd, io, lock_path)) return error.ModelNotInstalled;
+        }
+    }
     try publication_lease.Lease.assertMutable(allocator, io, models_dir);
     const canonical_root = try cwd.realPathFileAlloc(io, models_dir, allocator);
     defer allocator.free(canonical_root);
@@ -102,46 +107,61 @@ pub fn remove(allocator: std.mem.Allocator, io: std.Io, models_dir: []const u8, 
 fn removeLocked(allocator: std.mem.Allocator, io: std.Io, models_dir: []const u8, destination: []u8, ref: ModelRef) !RemoveResult {
     const cwd = std.Io.Dir.cwd();
     const parent = std.fs.path.dirname(destination) orelse models_dir;
-    var publication = try catalog_publication.Publication.prepare(allocator, io, models_dir, relativeTo(models_dir, destination));
-    defer publication.deinit();
-    try publication.recoverDestination();
-    var receipt = (try managed_receipt.loadValidated(allocator, io, destination)) orelse {
-        try publication.finish();
-        return error.ModelNotInstalled;
-    };
-    defer receipt.deinit();
-    if (!install_layout.matchesRef(&receipt, ref)) {
-        try publication.finish();
-        return error.ModelNotInstalled;
-    }
-    const bytes = treeBytes(io, destination);
-
-    // Exclusive parent lease: no reader may be constructing from the
-    // installation while it disappears. The journal marks the catalog as
-    // changing until finish() publishes a new stable generation.
-    try publication.start();
-
-    // Drop recovery and resume state first. Without a backup, recovery has
-    // nothing it could restore over the removal.
-    for ([_][]const u8{ download.managed_download_backup_suffix, download.managed_download_staging_suffix }) |suffix| {
-        const sibling = try download.managedSiblingPath(allocator, destination, suffix);
-        defer allocator.free(sibling);
-        try download.removeTreeIfExists(cwd, io, sibling);
-    }
     const nonce = try nonceAlloc(allocator, io);
     defer allocator.free(nonce);
     const tombstone_suffix = try std.fmt.allocPrint(allocator, "{s}{s}", .{ download.managed_removed_marker, nonce });
     defer allocator.free(tombstone_suffix);
     const tombstone = try download.managedSiblingPath(allocator, destination, tombstone_suffix);
     defer allocator.free(tombstone);
-    try std.Io.Dir.rename(cwd, destination, cwd, tombstone, io);
-    try download.syncManagedDirectory(io, parent);
-    try publication.finish();
+    {
+        var publication = try catalog_publication.Publication.prepare(allocator, io, models_dir, relativeTo(models_dir, destination));
+        defer publication.deinit();
+        try publication.recoverDestination();
+        var receipt = (try managed_receipt.loadValidated(allocator, io, destination)) orelse {
+            try publication.finish();
+            return error.ModelNotInstalled;
+        };
+        defer receipt.deinit();
+        if (!install_layout.matchesRef(&receipt, ref)) {
+            try publication.finish();
+            return error.ModelNotInstalled;
+        }
 
+        // Exclusive parent lease: no reader may be constructing from the
+        // installation while it disappears. The journal marks the catalog as
+        // changing until finish() publishes a new stable generation.
+        try publication.start();
+
+        // Drop recovery and resume state first. Without a backup, recovery has
+        // nothing it could restore over the removal.
+        for ([_][]const u8{ download.managed_download_backup_suffix, download.managed_download_staging_suffix }) |suffix| {
+            const sibling = try download.managedSiblingPath(allocator, destination, suffix);
+            defer allocator.free(sibling);
+            try download.removeTreeIfExists(cwd, io, sibling);
+        }
+        try std.Io.Dir.rename(cwd, destination, cwd, tombstone, io);
+        try download.syncManagedDirectory(io, parent);
+        try publication.finish();
+    }
+    const bytes = treeBytes(io, tombstone);
     // Outside the namespace mutation: deleting a hidden tombstone needs no
     // locks, and prune finishes the job if this is interrupted.
     download.removeTreeIfExists(cwd, io, tombstone) catch {};
     return .{ .path = destination, .bytes = bytes };
+}
+
+/// Check all physical locations, including a backup-only interrupted publication.
+/// Each candidate is authenticated under its download and catalog locks.
+pub fn removeRef(allocator: std.mem.Allocator, io: std.Io, models_dir: []const u8, ref: ModelRef) !RemoveResult {
+    for ([_]install_layout.Location{ .primary, .alternate, .legacy }) |location| {
+        const path = try location.path(allocator, models_dir, ref);
+        defer allocator.free(path);
+        return remove(allocator, io, models_dir, path, ref) catch |err| switch (err) {
+            error.ModelNotInstalled, error.NotDir => continue,
+            else => return err,
+        };
+    }
+    return error.ModelNotInstalled;
 }
 
 pub const MigrationReport = struct {
@@ -194,6 +214,9 @@ fn completeFlatConversion(allocator: std.mem.Allocator, io: std.Io, repo: []cons
         try renameDurably(io, migrating, target);
         return true;
     }
+    var receipt = (try managed_receipt.loadValidated(allocator, io, target)) orelse return error.ManagedModelIdentityMismatch;
+    defer receipt.deinit();
+    if (!install_layout.matchesRef(&receipt, .{ .owner = std.fs.path.basename(std.fs.path.dirname(repo).?), .name = std.fs.path.basename(repo), .variant = "auto" })) return error.ManagedModelIdentityMismatch;
     // A default installation was published meanwhile; the moved legacy copy
     // is superseded and only awaits deletion.
     const tombstone_suffix = try std.fmt.allocPrint(allocator, "{s}migrated", .{download.managed_removed_marker});
@@ -233,6 +256,21 @@ fn migrateFlat(allocator: std.mem.Allocator, io: std.Io, models_dir: []const u8,
         // Settle an interrupted legacy publication before moving it.
         try publication.recoverDestination();
         if (!(install_layout.hasFlatContent(io, repo) and hasManagedMarkers(io, repo))) return publication.finish();
+    }
+    // The spelling of a legacy hashed leaf is also a syntactically valid
+    // repository name. Its receipt owns it even if that spelling is pulled.
+    const original = if (interrupted) migrating else repo;
+    if (managed_receipt.loadValidated(allocator, io, original) catch |err| switch (err) {
+        error.InvalidManagedDownload, error.IncompleteManagedDownload => null,
+        else => return err,
+    }) |value| {
+        var receipt = value;
+        defer receipt.deinit();
+        if (receipt.parsed.value.source) |source| {
+            if (!std.mem.eql(u8, source.owner, std.fs.path.basename(std.fs.path.dirname(repo).?)) or
+                !std.mem.eql(u8, source.name, std.fs.path.basename(repo)) or
+                !std.mem.eql(u8, source.variant, "auto")) return error.ManagedModelIdentityMismatch;
+        }
     }
     // Exclusive lease on <owner>: no reader may resolve the legacy path while
     // it moves. The journal keeps the catalog marked as changing meanwhile.
@@ -697,12 +735,12 @@ test "model store leaves hand-placed flat models in place and finishes interrupt
     try tmp.dir.access(io, "models/acme/manual/config.json", .{});
 
     // A conversion interrupted after its first rename.
-    try writeInstall(io, tmp.dir, "models/acme/.half.antfly-migrating", "auto", "half weights");
+    try writeInstall(io, tmp.dir, "models/acme/.model.antfly-migrating", "auto", "half weights");
     const dry = try prune(a, io, models, true);
     try std.testing.expectEqual(@as(u64, 1), dry.conversions_finished);
     _ = try prune(a, io, models, false);
-    try tmp.dir.access(io, "models/acme/half/default/model.gguf", .{});
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "models/acme/.half.antfly-migrating", .{}));
+    try tmp.dir.access(io, "models/acme/model/default/model.gguf", .{});
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "models/acme/.model.antfly-migrating", .{}));
 }
 
 test "model store refuses removal of hand-placed directories and immutable catalogs" {
@@ -753,4 +791,33 @@ test "model store migrates and removes a colon-qualified variant" {
     defer a.free(path);
     var removed = try remove(a, io, models, path, ref);
     defer removed.deinit(a);
+}
+
+test "remove by reference settles a backup-only publication" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const models = try testModelsDir(a, &tmp);
+    defer a.free(models);
+    try writeInstall(io, tmp.dir, "models/acme/model/.default.antfly-download-backup", "auto", "prior");
+    var removed = try removeRef(a, io, models, try ModelRef.parse("acme/model"));
+    defer removed.deinit(a);
+    try std.testing.expect(removed.bytes >= "prior".len);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "models/acme/model/default", .{}));
+}
+
+test "a repository name cannot take over another installation's legacy leaf" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const models = try testModelsDir(a, &tmp);
+    defer a.free(models);
+    const ref = try ModelRef.parse("acme/model:gguf");
+    const legacy = try install_layout.legacyModelInstallDirAlloc(a, "models", ref);
+    defer a.free(legacy);
+    try writeInstall(io, tmp.dir, legacy, "gguf", "existing");
+    try std.testing.expectError(error.ManagedModelIdentityMismatch, migrateLegacy(a, io, models, "acme", std.fs.path.basename(legacy)));
+    try tmp.dir.access(io, legacy, .{});
 }

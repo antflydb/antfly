@@ -3290,7 +3290,16 @@ fn downloadFileAtRevisionUnchecked(
         return .cached;
     }
     if (config.blob_store_dir) |store| if (expected_sha256) |digest| {
-        if (try blob_store.reuse(allocator, io, store, digest, dest_path)) return .shared;
+        if (try blob_store.reuse(allocator, io, store, digest, dest_path)) {
+            const partial = try std.fmt.allocPrint(allocator, "{s}.part", .{dest_path});
+            defer allocator.free(partial);
+            dest.deleteFile(io, partial) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            };
+            try syncManagedDirectory(io, std.fs.path.dirname(dest_path) orelse ".");
+            return .shared;
+        }
     };
 
     var headers_buf: [4][2][]const u8 = undefined;
@@ -4459,6 +4468,9 @@ test "downloadFile reuses a verified shared blob without network access" {
 
     const staging = try testTmpPath(allocator, tmp, "models/acme/.second.antfly-download-staging");
     defer allocator.free(staging);
+    try tmp.dir.createDirPath(io, "models/acme/.second.antfly-download-staging/nested");
+    const partial = "models/acme/.second.antfly-download-staging/nested/tokenizer.json.part";
+    try tmp.dir.writeFile(io, .{ .sub_path = partial, .data = "partial" });
     // The Hub URL is unreachable: success proves the bytes came from the store.
     try std.testing.expectError(error.DownloadSizeLimitExceeded, downloadFile(
         allocator,
@@ -4491,6 +4503,7 @@ test "downloadFile reuses a verified shared blob without network access" {
         null,
     );
     try std.testing.expect(cached);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, partial, .{}));
     const staged = try testTmpPath(allocator, tmp, "models/acme/.second.antfly-download-staging/nested/model.gguf");
     defer allocator.free(staged);
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, staged, allocator, .limited(1024));

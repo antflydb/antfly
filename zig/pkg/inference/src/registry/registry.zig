@@ -238,26 +238,18 @@ pub const pullInstallDirAlloc = install_layout.pullInstallDirAlloc;
 /// Locate an existing installation of `ref`, in the container or at its
 /// legacy location. Returns null when it is not installed.
 pub fn installedModelDirAlloc(allocator: std.mem.Allocator, io: Io, models_dir: []const u8, ref: ModelRef) !?[]u8 {
-    const candidates = [_]*const fn (std.mem.Allocator, []const u8, ModelRef) anyerror![]u8{
-        modelInstallDirAlloc,
-        alternateInstallDirForRef,
-        legacyModelInstallDirAlloc,
-    };
-    for (candidates, 0..) |candidate, index| {
-        const path = try candidate(allocator, models_dir, ref);
-        const matches = switch (download.managedDownloadState(allocator, io, path)) {
-            .complete => install_layout.installMatches(allocator, io, path, ref),
-            .unmanaged => index == candidates.len - 1 and isModelDir(io, path),
-            .incomplete => false,
+    for ([_]install_layout.Location{ .primary, .alternate, .legacy }) |location| {
+        const path = try location.path(allocator, models_dir, ref);
+        errdefer allocator.free(path);
+        const matches = switch (try install_layout.receiptMatch(allocator, io, path, ref)) {
+            .matching => true,
+            .unmanaged => location == .legacy and isModelDir(io, path),
+            .different, .incomplete => false,
         };
         if (matches) return path;
         allocator.free(path);
     }
     return null;
-}
-
-fn alternateInstallDirForRef(allocator: std.mem.Allocator, models_dir: []const u8, ref: ModelRef) ![]u8 {
-    return install_layout.alternateInstallDirAlloc(allocator, models_dir, ref.owner, ref.name, ref.variant);
 }
 
 /// Return the stable Hub request name recorded by a validated managed-model

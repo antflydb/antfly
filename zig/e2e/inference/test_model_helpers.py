@@ -209,6 +209,31 @@ def test_bare_model_name_prefers_the_default_installation(monkeypatch, tmp_path)
     )
 
 
+def test_feature_discovery_returns_the_variant_that_supplied_the_config(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("ANTFLY_INFERENCE_MODELS_DIR", str(tmp_path))
+    monkeypatch.delenv("ANTFLY_INFERENCE_TOOL_MODEL", raising=False)
+    model = tmp_path / "acme" / "model" / "gguf%3AQ4"
+    model.mkdir(parents=True)
+    (model / "genai_config.json").write_text(
+        json.dumps({"tool_call_format": "functiongemma"})
+    )
+    (model / models.MANAGED_DOWNLOAD_COMPLETE).write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "source": {"owner": "acme", "name": "model", "variant": "gguf:Q4"},
+            }
+        )
+    )
+    assert (
+        models.find_tool_model_name({"acme/model", "acme/model:gguf:Q4"})
+        == "acme/model:gguf:Q4"
+    )
+    assert models.find_tool_model_name() == "acme/model:gguf:Q4"
+
+
 def test_flat_nested_payload_keeps_model_root(monkeypatch, tmp_path):
     monkeypatch.setenv("ANTFLY_INFERENCE_MODELS_DIR", str(tmp_path))
     repo = tmp_path / "owner" / "manual"

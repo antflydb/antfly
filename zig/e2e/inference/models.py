@@ -837,17 +837,42 @@ def listed_model_name(available_models: set[str], request_name: str) -> str | No
     return variants[0] if variants else None
 
 
-def _listed_name_for_model_path(
-    root: Path, model_path: Path, available_models: set[str]
-) -> str | None:
-    relative = model_path.relative_to(root)
-    parts = list(relative.parts)
+def _request_name_for_model_path(root: Path, model_path: Path) -> str | None:
+    parts = list(model_path.relative_to(root).parts)
+    if any(part.startswith(".") for part in parts):
+        return None
+    if (model_path / MANAGED_DOWNLOAD_IN_PROGRESS).exists() or (
+        model_path / MANAGED_DOWNLOAD_PLAN
+    ).exists():
+        return None
+    receipt = model_path / MANAGED_DOWNLOAD_COMPLETE
+    if receipt.exists():
+        try:
+            with receipt.open("rb") as stream:
+                data = stream.read(MAX_MANAGED_DOWNLOAD_RECEIPT_BYTES + 1)
+            if len(data) > MAX_MANAGED_DOWNLOAD_RECEIPT_BYTES:
+                return None
+            completion = json.loads(data)
+            source = completion.get("source")
+            if source:
+                repo = f"{source['owner']}/{source['name']}"
+                variant = source["variant"]
+                if variant == "auto":
+                    return repo
+                if variant.startswith("auto@"):
+                    return repo + variant[4:]
+                if variant.startswith("@"):
+                    return repo + variant
+                return f"{repo}:{variant}"
+        except (OSError, AttributeError, ValueError, KeyError, TypeError):
+            return None
     if len(parts) == 3:
-        # <owner>/<name>/<install>: listed under the repository name.
-        parts = parts[:2]
-    else:
-        parts[-1] = parts[-1].split("--antfly-", 1)[0]
-    return listed_model_name(available_models, PurePosixPath(*parts).as_posix())
+        if parts[0] in TASK_NAME_BY_DIR:
+            parts.pop(0)
+        else:
+            parts.pop()
+    parts[-1] = parts[-1].split("--antfly-", 1)[0]
+    return PurePosixPath(*parts).as_posix()
 
 
 def default_generator_model_name(
@@ -922,11 +947,12 @@ def find_tool_model_name(available_generators: set[str] | None = None) -> str | 
                 seen.add(model_path)
                 if detect_tool_call_format(model_path) is None:
                     continue
+                request_name = _request_name_for_model_path(root, model_path)
+                if request_name is None:
+                    continue
                 if available_generators is None:
-                    return model_path.relative_to(root).as_posix()
-                if model_name := _listed_name_for_model_path(
-                    root, model_path, available_generators
-                ):
+                    return request_name
+                if model_name := listed_model_name(available_generators, request_name):
                     return model_name
 
     if available_generators is not None:
@@ -996,11 +1022,12 @@ def find_multimodal_generator_model_name(
             if not detect_multimodal_generator(model_path):
                 continue
 
+            request_name = _request_name_for_model_path(root, model_path)
+            if request_name is None:
+                continue
             if available_generators is None:
-                return model_path.relative_to(root).as_posix()
-            if model_name := _listed_name_for_model_path(
-                root, model_path, available_generators
-            ):
+                return request_name
+            if model_name := listed_model_name(available_generators, request_name):
                 return model_name
 
     if available_generators is not None:

@@ -1014,15 +1014,7 @@ fn removeModels(alloc: std.mem.Allocator, io: std.Io, args: *std.process.Args.It
             failed = true;
             continue;
         };
-        // The container installation, or the pre-container location if the
-        // model has not been pulled since upgrading.
-        const install_dir = (try inference.registry.installedModelDirAlloc(alloc, io, models_dir, ref)) orelse {
-            std.debug.print("rm: {s}: not installed in {s}\n", .{ ref_str, models_dir });
-            failed = true;
-            continue;
-        };
-        defer alloc.free(install_dir);
-        var removed = inference.registry.model_store.remove(alloc, io, models_dir, install_dir, ref) catch |err| switch (err) {
+        var removed = inference.registry.model_store.removeRef(alloc, io, models_dir, ref) catch |err| switch (err) {
             error.ModelNotInstalled => {
                 std.debug.print("rm: {s}: not installed in {s}\n", .{ ref_str, models_dir });
                 failed = true;

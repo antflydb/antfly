@@ -941,8 +941,8 @@ fn gemma4MtpAssistantSiblingPath(
     // (`.../<repo>-gguf/<install>`); the companion drafter is pulled as the
     // default installation of the sibling `-unquantized-assistant` repository.
     // Pre-container installs sit directly at `.../<repo>-gguf`.
-    const in_container = !std.mem.endsWith(u8, model_path, suffix);
-    const repo_path = if (in_container) std.fs.path.dirname(model_path) orelse return null else model_path;
+    const parent = std.fs.path.dirname(model_path) orelse return null;
+    const repo_path = if (std.mem.endsWith(u8, parent, suffix) and registry_mod.install_layout.isInstallContainer(io, parent)) parent else model_path;
     if (!std.mem.endsWith(u8, repo_path, suffix)) return null;
     const base_name = std.fs.path.basename(repo_path);
     if (ascii_compat.indexOfIgnoreCase(base_name, "gemma-4-") == null) return null;
@@ -953,7 +953,6 @@ fn gemma4MtpAssistantSiblingPath(
     if (dirContainsModel(current)) return current;
     allocator.free(current);
     if (dirContainsModel(sibling)) return allocator.dupe(u8, sibling) catch null;
-    _ = io;
     return null;
 }
 
@@ -13066,40 +13065,30 @@ pub const Node = struct {
     /// registry's variant leaf for the explicit `.onnx` file name, or that
     /// file directly under the repository directory. Caller frees.
     fn resolveSpeakerModelPath(self: *Node) ![]const u8 {
-        const ref = try registry_mod.ModelRef.parse(speaker_embedding_mod.default_model_ref);
-        const variant_dir = try registry_mod.modelInstallDirAlloc(self.allocator, self.config.models_dir, ref);
-        defer self.allocator.free(variant_dir);
-        const legacy_variant_dir = try registry_mod.legacyModelInstallDirAlloc(self.allocator, self.config.models_dir, ref);
-        defer self.allocator.free(legacy_variant_dir);
-        const default_dir = try registry_mod.install_layout.installDirAlloc(self.allocator, self.config.models_dir, ref.owner, ref.name, "auto");
-        defer self.allocator.free(default_dir);
-        const flat_dir = try registry_mod.install_layout.repoDirAlloc(self.allocator, self.config.models_dir, ref.owner, ref.name);
-        defer self.allocator.free(flat_dir);
-        // The variant installation, then the repository's default
-        // installation, in the container layout and the pre-container one.
-        for ([_][]const u8{ variant_dir, legacy_variant_dir, default_dir, flat_dir }) |dir| {
-            const path = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ dir, speaker_embedding_mod.default_model_file });
-            if (dirExists(path)) return path;
-            self.allocator.free(path);
-        }
-        return error.SpeakerModelUnavailable;
+        return self.resolveChunkSpeakerPath(self.allocator, speaker_embedding_mod.default_model_ref);
     }
 
     fn resolveChunkSpeakerPath(self: *Node, a: std.mem.Allocator, name: []const u8) ![]const u8 {
         const ref = try registry_mod.ModelRef.parse(name);
         if (!std.mem.endsWith(u8, ref.variant, ".onnx")) return error.UnsupportedSpeakerModel;
-        const dir = try registry_mod.modelInstallDirAlloc(a, self.config.models_dir, ref);
-        defer a.free(dir);
-        const legacy_dir = try registry_mod.legacyModelInstallDirAlloc(a, self.config.models_dir, ref);
-        defer a.free(legacy_dir);
-        const default_dir = try registry_mod.install_layout.installDirAlloc(a, self.config.models_dir, ref.owner, ref.name, "auto");
-        defer a.free(default_dir);
-        const flat_dir = try registry_mod.install_layout.repoDirAlloc(a, self.config.models_dir, ref.owner, ref.name);
-        defer a.free(flat_dir);
-        for ([_][]const u8{ dir, legacy_dir, default_dir, flat_dir }) |candidate| {
-            const path = try std.fs.path.join(a, &.{ candidate, ref.variant });
-            if (dirExists(path)) return path;
-            a.free(path);
+        const io = std.Options.debug_io;
+        for ([_][]const u8{ ref.variant, "auto" }) |variant| {
+            const selection = registry_mod.ModelRef{ .owner = ref.owner, .name = ref.name, .variant = variant };
+            for ([_]registry_mod.install_layout.Location{ .alternate, .primary, .legacy }) |location| {
+                const dir = try location.path(a, self.config.models_dir, selection);
+                defer a.free(dir);
+                switch (try registry_mod.install_layout.receiptMatch(a, io, dir, selection)) {
+                    .different, .incomplete => continue,
+                    .unmanaged, .matching => {},
+                }
+                const path = try std.fs.path.join(a, &.{ dir, ref.variant });
+                const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch {
+                    a.free(path);
+                    continue;
+                };
+                if (stat.kind == .file) return path;
+                a.free(path);
+            }
         }
         return error.SpeakerModelUnavailable;
     }

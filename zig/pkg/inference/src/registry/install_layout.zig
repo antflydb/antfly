@@ -277,6 +277,20 @@ pub fn legacyModelInstallDirAlloc(
     return legacyInstallDirAlloc(allocator, models_dir, ref.owner, ref.name, ref.variant);
 }
 
+pub const Location = enum {
+    primary,
+    alternate,
+    legacy,
+
+    pub fn path(self: Location, allocator: std.mem.Allocator, models_dir: []const u8, ref: ModelRef) ![]u8 {
+        return switch (self) {
+            .primary => modelInstallDirAlloc(allocator, models_dir, ref),
+            .alternate => alternateInstallDirAlloc(allocator, models_dir, ref.owner, ref.name, ref.variant),
+            .legacy => legacyModelInstallDirAlloc(allocator, models_dir, ref),
+        };
+    }
+};
+
 /// The directory a pull of `ref` installs into. A hand-placed model directly
 /// at `<owner>/<name>` cannot become a container, so pulls there keep the
 /// legacy locations. A primary name already held by a different variant (only
@@ -289,7 +303,8 @@ pub fn pullInstallDirAlloc(allocator: std.mem.Allocator, io: std.Io, models_dir:
     errdefer allocator.free(alternate);
     if (try download.pathExists(std.Io.Dir.cwd(), io, alternate)) return alternate;
     const primary = try modelInstallDirAlloc(allocator, models_dir, ref);
-    if (download.managedDownloadState(allocator, io, primary) == .complete and !installMatches(allocator, io, primary, ref)) {
+    errdefer allocator.free(primary);
+    if (try receiptMatch(allocator, io, primary, ref) == .different) {
         allocator.free(primary);
         return alternate;
     }
@@ -325,11 +340,15 @@ pub fn lockPullDestination(allocator: std.mem.Allocator, io: std.Io, models_dir:
     }
 }
 
-/// A completed installation at `path` was pulled for `ref`.
-pub fn installMatches(allocator: std.mem.Allocator, io: std.Io, path: []const u8, ref: ModelRef) bool {
-    var receipt = (managed_receipt.loadValidated(allocator, io, path) catch return false) orelse return false;
+pub const ReceiptMatch = enum { matching, different, incomplete, unmanaged };
+
+pub fn receiptMatch(allocator: std.mem.Allocator, io: std.Io, path: []const u8, ref: ModelRef) !ReceiptMatch {
+    var receipt = (managed_receipt.loadValidated(allocator, io, path) catch |err| switch (err) {
+        error.InvalidManagedDownload, error.IncompleteManagedDownload, error.ModelArtifactOutsideRoot, error.InvalidModelArtifactPath, error.IsDir, error.NotDir, error.StreamTooLong, error.SymLinkLoop => return .incomplete,
+        else => return err,
+    }) orelse return .unmanaged;
     defer receipt.deinit();
-    return matchesRef(&receipt, ref);
+    return if (matchesRef(&receipt, ref)) .matching else .different;
 }
 
 pub fn matchesRef(receipt: *const managed_receipt.ValidatedReceipt, ref: ModelRef) bool {
