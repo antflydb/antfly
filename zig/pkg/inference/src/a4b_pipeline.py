@@ -118,6 +118,7 @@ async def relay_stage(
     traffic=None,
     decode_frames=None,
     coalesce_decode=False,
+    buffer_prefill_writes=False,
 ):
     proc = workers[idx]
     following = workers[idx + 1] if idx + 1 < len(workers) else None
@@ -202,12 +203,23 @@ async def relay_stage(
                         await send(following, block, counts)
                     del buffered
                 else:
+                    queued = 0
                     async for block in blocks:
                         wire_bytes += len(block)
                         if header:
                             following.stdin.write(header)
                             header = b""
-                        await send(following, block, counts)
+                        if buffer_prefill_writes:
+                            following.stdin.write(block)
+                            queued += len(block)
+                            if queued < 512 * 1024:
+                                continue
+                            await send(following, b"", counts)
+                            queued = 0
+                        else:
+                            await send(following, block, counts)
+                    if queued:
+                        await send(following, b"", counts)
             if counts is not None:
                 # Includes reading the upstream payload and any downstream pipe backpressure.
                 counts["activation_forward_ns"] += time.monotonic_ns() - header_received
@@ -576,6 +588,7 @@ async def benchmark(args):
                     traffic[idx] if traffic is not None else None,
                     decode_frames,
                     getattr(args, "coalesce_decode", False),
+                    getattr(args, "buffer_prefill_writes", False),
                 )
             )
             for idx in range(len(workers))
@@ -652,6 +665,7 @@ async def benchmark(args):
             "prefill_chunk": chunk,
             "prefill_read_ahead": args.prefill_read_ahead,
             "coalesce_decode": getattr(args, "coalesce_decode", False),
+            "buffer_prefill_writes": getattr(args, "buffer_prefill_writes", False),
             "compress_prefill": compress_prefill,
             "token_ids": generated,
             "overlap_verified_startup": overlap_startup,
@@ -839,6 +853,11 @@ def main():
         help="Buffer one activation frame per link during prefill",
     )
     parser.add_argument(
+        "--buffer-prefill-writes",
+        action="store_true",
+        help="Drain streamed prefill relay writes in 512 KiB batches",
+    )
+    parser.add_argument(
         "--compress-prefill",
         action="store_true",
         help="Use lossless compression for multi-row prefill frames (requires RUNZ-capable workers)",
@@ -994,6 +1013,11 @@ def public_generate(argv):
         action="store_true",
         help="Buffer one prefill activation frame per relay link",
     )
+    parser.add_argument(
+        "--buffer-prefill-writes",
+        action="store_true",
+        help="Drain streamed prefill relay writes in 512 KiB batches",
+    )
     add_media_stage_options(parser)
     add_memory_limits(parser)
     parser.add_argument(
@@ -1108,6 +1132,7 @@ def public_generate(argv):
         "compress_prefill",
         "coalesce_decode",
         "prefill_read_ahead",
+        "buffer_prefill_writes",
         "share_media_prompt",
         "suffix_device_kv",
     ):
