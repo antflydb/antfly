@@ -27,6 +27,7 @@ import antfly_embedded as af
 @pytest.mark.parametrize("protected", [False, True], ids=["ordinary-control", "enrolled-directory"])
 def test_exact_vector_wal_and_manifest_recover_across_directory_owners(require_native, tmp_path, protected):
     marker = "vector-patient-" + secrets.token_hex(24)
+    base_marker = "immutable-base-" + secrets.token_hex(24)
     recovery_marker = "recovery-" + secrets.token_hex(24)
     archive = tmp_path / "snapshot.afe"
     archive_key = write_ring(tmp_path / "archive.json")
@@ -54,6 +55,10 @@ def test_exact_vector_wal_and_manifest_recover_across_directory_owners(require_n
         assert len(roots) == 1
         root = roots[0]
         assert (root / "CURRENT").read_bytes().startswith(b"AFVM") is protected
+        blocks = [p.read_bytes() for p in root.glob("*.afvb")]
+        assert blocks
+        assert all(b.startswith(b"AFVBLK") for b in blocks) is (not protected)
+        assert any(base_marker.encode() in b for b in blocks) is (not protected)
         logs = [p.read_bytes() for p in root.glob("*.afvw") if p.stat().st_size]
         assert logs
         assert all(b.startswith(b"AFVE") for b in logs) is protected
@@ -74,7 +79,7 @@ def test_exact_vector_wal_and_manifest_recover_across_directory_owners(require_n
                     ),
                 }
             )
-            add(table, "seed", 1)
+            add(table, base_marker, 1)
             add(table, marker, 2)
             search(table, marker, 2)
             inspect(source, marker, 2)
@@ -90,3 +95,64 @@ def test_exact_vector_wal_and_manifest_recover_across_directory_owners(require_n
         add(table, recovery_marker, 3)
         search(table, recovery_marker, 3)
         inspect(target, recovery_marker, 3)
+
+
+def test_large_encrypted_vector_blocks_cold_search_and_restore(require_native, tmp_path):
+    # Wide non-half-exact values make an individual row larger than one
+    # authenticated page, even when the builder gives it a whole shard.
+    dims = 1536
+    marker = "immutable-vector-" + secrets.token_hex(24)
+    archive = tmp_path / "cut.afe"
+    backup_key = write_ring(tmp_path / "backup.json")
+    src_key = write_ring(tmp_path / "source.json")
+    dst_key = write_ring(tmp_path / "target.json")
+    src, dst = tmp_path / "src", tmp_path / "dst"
+
+    def vector(i):
+        return base64.b64encode(struct.pack(f"<{dims}f", *((j % 31 + i * 0.317) / 13 for j in range(dims)))).decode()
+
+    def search_and_inspect(path, keyring, owner):
+        with af.open(path, storage=af.Storage.DIRECTORY, directory_keyring=keyring, directory_owner=owner) as db:
+            with db.open_table("reports") as table:
+                result = table.search({"embeddings": {"profiles": vector(3)}, "indexes": ["profiles"], "limit": 1})
+                assert result["responses"][0]["hits"]["hits"][0]["_id"] == f"{marker}-3"
+            blocks = list(path.rglob("*.afvb"))
+            assert any(p.stat().st_size > 4096 for p in blocks)
+            assert all(marker.encode() not in p.read_bytes() for p in blocks)
+            assert all(not p.read_bytes().startswith(b"AFVBLK") for p in blocks)
+
+    with af.open(src, storage=af.Storage.DIRECTORY, directory_keyring=src_key, directory_owner="writer") as db:
+        db.create_table("reports", {})
+        with db.open_table("reports") as table:
+            table.add_index(
+                {
+                    "name": "profiles",
+                    "kind": "dense_vector",
+                    "config_json": json.dumps(
+                        {
+                            "field": "embedding",
+                            "dims": dims,
+                            "metric": "l2_squared",
+                            "algorithm": "hbc",
+                            "external": True,
+                        }
+                    ),
+                }
+            )
+            table.batch(
+                [
+                    af.WriteIntent(
+                        key=f"{marker}-{i}",
+                        value=json.dumps({"title": "measurement", "_embeddings": {"profiles": vector(i)}}).encode(),
+                    )
+                    for i in range(8)
+                ],
+                timestamp=1,
+            )
+            table.run_until_idle()
+        db.backup_to_file(archive, keyring=backup_key)
+    search_and_inspect(src, src_key, "writer")
+    with af.open(dst, storage=af.Storage.DIRECTORY, directory_keyring=dst_key, directory_owner="recovery") as db:
+        db.import_encrypted_file(archive, keyring=backup_key)
+    (tmp_path / "source.json").unlink()
+    search_and_inspect(dst, dst_key, "recovery")

@@ -34053,7 +34053,12 @@ pub const IndexManager = struct {
             !vectorBlockGenerationExactAtSequence(generation, base)) return error.NotFound;
         const key = try denseVectorArtifactKeyForMetadataAlloc(manager.alloc, entry, metadata);
         defer manager.alloc.free(key);
-        const found = try generation.opened.get(key, base, null);
+        var read_buffer: std.ArrayList(u8) = .empty;
+        defer {
+            std.crypto.secureZero(u8, read_buffer.allocatedSlice());
+            read_buffer.deinit(manager.alloc);
+        }
+        const found = try generation.opened.getWithReadBuffer(key, vector_block_mod.keyHash(key), base, null, &read_buffer, manager.alloc);
         const value = switch (found) {
             .vector => |value| value,
             .missing, .tombstone => return error.NotFound,
@@ -34498,9 +34503,14 @@ pub const IndexManager = struct {
             const shard_count = generation.opened.store.manifest.?.shard_count;
             std.mem.sort(DenseArtifactReadKey, artifact_reads[0..key_count], shard_count, DenseArtifactReadKey.blockLessThan);
             var remaining_count: usize = 0;
+            var read_buffer: std.ArrayList(u8) = .empty;
+            defer {
+                std.crypto.secureZero(u8, read_buffer.allocatedSlice());
+                read_buffer.deinit(manager.alloc);
+            }
             for (artifact_reads[0..key_count]) |artifact_read| {
                 const source_sequence = generation.opened.store.covered_source_sequence;
-                const found = generation.opened.getHashed(artifact_read.key, artifact_read.block_hash, source_sequence, null) catch {
+                const found = generation.opened.getWithReadBuffer(artifact_read.key, artifact_read.block_hash, source_sequence, null, &read_buffer, manager.alloc) catch {
                     artifact_reads[remaining_count] = artifact_read;
                     remaining_count += 1;
                     continue;

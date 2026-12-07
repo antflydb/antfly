@@ -14,7 +14,7 @@ The choice depends on who may read the data. Volume encryption protects an offli
 | Writable Lite | The native Zig connection and the Lite CLI accept a wrapping provider at create and open. It wraps a fresh file key and authenticates pages at their physical locations. Synchronous commits encrypt redo groups in the writer's assembly buffer. Recovery authenticates the durable journal boundary and its records before serving or appending. Compaction encrypts the new generation during the copy. Inspection authenticates checkpoint candidates and can select a valid predecessor. Each page reserves 40 bytes for a nonce and tag. The writer batches entropy and I/O in runs of up to 64 KiB. [Native storage](pkg/antfly-embedded/src/storage/lite/native.zig) · [Page codec](pkg/antfly-embedded/src/storage/lite/file_cipher.zig) | Qualify longer runs on production filesystems and rolling upgrades between released builds. |
 | Embedded clients | C, Go, Rust, Python and Node clients can create and reopen an encrypted Lite file with a keyring. Each new handle authenticates the file, including a handle that shares a process with a mounted writer. A Python integration test hands writes between two live processes and reads document and SQL records from a physical snapshot in a fresh process. Clients can stream full or table-scoped database archives to an independent keyring and import them into an empty database. The Python recovery test checks named documents and SQL rows after removing the source file and writer key. [Client API](CAPI.md#encrypted-lite-connections) · [Recovery test](../py/packages/embedded/tests/test_file_encryption.py) | Qualify released language packages on each supported platform. |
 | Lite snapshots, restores and indexes | Snapshot readers, integrity checks and index artifact readers authenticate their file with the mounted key. A portable import into a mounted encrypted database creates its temporary database under the destination key before writing restored data. Index builders encrypt spill files in 64 KiB blocks under a disposable key. Readers access encrypted index pages by range. A cold snapshot or restored database requires recovery credentials. [Restore](pkg/antfly-embedded/src/storage/lite/portable_restore.zig) · [Index storage](pkg/antfly-embedded/src/storage/lite/index_storage.zig) | Measure large index builds and queries, including memory for text build and merge paths that ordinarily use filesystem scratch. Qualify temporary storage across other engines and backup entry points. |
-| Transparent tables | A Lite file key covers resident document and relational tables. Directory primaries protect the WAL, changefeed, runs and live manifests through flush, ingest, compaction and split. Fresh embedded directory keyring owners also encrypt their full-text WAL, catalog and immutable segments, their sparse WAL, manifests and sorted runs, each LEANN graph store, and the shared exact-vector WAL and generation manifest. Earlier directory enrollments can expose indexed values or row IDs in secondary files. Root and named owners can have independent keys. Explicitly enrolled Raft peers have recovered encrypted consensus logs, apply state and transferred checkpoints. Three HTTP voters recovered a committed row after one voter was offline. [Managed directory primaries](#managed-directory-primaries) | Admit ordinary distributed table creation only after every eligible replica can resolve the policy. Qualify replacement voters, membership changes and all history, secondary index, artifact and temporary storage paths. |
+| Transparent tables | A Lite file key covers resident document and relational tables. Directory primaries protect the WAL, changefeed, runs and live manifests through flush, ingest, compaction and split. Fresh embedded directory keyring owners also encrypt their full-text WAL, catalog and immutable segments, their sparse WAL, manifests and sorted runs, each LEANN graph store, and the shared exact-vector blocks, WAL, generation manifest and build spills. Earlier directory enrollments can expose indexed values or row IDs in secondary files. Root and named owners can have independent keys. Explicitly enrolled Raft peers have recovered encrypted consensus logs, apply state and transferred checkpoints. Three HTTP voters recovered a committed row after one voter was offline. [Managed directory primaries](#managed-directory-primaries) | Admit ordinary distributed table creation only after every eligible replica can resolve the policy. Qualify replacement voters, membership changes and all history, secondary index, artifact and temporary storage paths. |
 | Values and derivatives | PostgreSQL 18.7 and Antfly exchange encrypted text and binary values. Pgwire tests recovered ciphertext from a relational `bytea` column after restart. Embedded protected owners support one document string field at the root or within nested objects, or one binary relational column. Signed grants authorize reads, writes and decryption. Named tables support atomic document batches and read-only SQL over public relational columns and equality indexes. Whole or selected encrypted directory archives recover both kinds of managed table. [Named enrollments and recovery](#named-managed-tables-in-an-embedded-directory) · [Pgcrypto interoperability](e2e/antfly/test_pgcrypto.py) | Extend grant-aware operations to multiple private paths per table, pgwire, distributed owners and explicit grants for derivatives such as search matches, snippets and embeddings. |
 | Key lifecycle | Lite files and archives accept independent offline or AWS KMS wrapping keys. A stopped directory primary supports in-place rewrap. The Lite CLI can rewrap a copy or rewrite its pages under a fresh file ID and data key. Named protected tables can rewrap their field key in one metadata write or switch their file wrapping key by publishing a verified successor generation. Retained archives preserve the historical envelopes they need for recovery. [Named table rotation](#rotating-a-named-tables-wrapping-keys) | Qualify live IAM recovery and fleet-wide rotation. Implement resumable managed-field data-key migrations and reconcile retained copies before retiring a key. |
 
@@ -666,17 +666,31 @@ A cold open authenticates every page before decoding the graph. Earlier
 directory formats retain plaintext LEANN files until an encrypted logical
 export and fresh restore. [LEANN store](pkg/antfly-embedded/src/storage/leann_store.zig) · [SDK restore regression](../py/packages/embedded/tests/test_directory_leann_encryption.py)
 
-Fresh exact-vector stores protect `vector-blocks/CURRENT` and the active
+Fresh embedded directory owners protect `indexes/vector-blocks/CURRENT` and the active
 and sealed `.afvw` files with separate keys derived from the table owner.
 The WAL binds each authenticated frame to its generation and logical offset.
 Recovery checks the sealed transaction receipts and truncates an interrupted
 active append at the last committed vector transaction. A native backup pins
 the ciphertext prefix for its captured commit. An encrypted logical restore
-rebuilds the files under the destination owner's keys. HBC compatibility
-LSM files, native posting segments (`.afps`), posting WALs (`.afpw`),
-their manifests, immutable exact-vector blocks (`.afvb`) and vector build
-spools still need volume encryption. Older directory enrollments retain their
-original exact-vector WAL and manifest until migration. [Vector storage](pkg/antfly-embedded/src/storage/vector_block_store.zig) · [SDK recovery test](../py/packages/embedded/tests/test_directory_vector_wal_encryption.py)
+rebuilds the files under the destination owner's keys. Immutable exact-vector
+blocks (`.afvb`) authenticate 4 KiB pages under a per-shard key bound to the
+generation. Cold readers retain each block's verified directory and row keys.
+Candidate and compaction reads decrypt selected pages into caller-owned buffers.
+Sub-page blocks can stay resident until the generation closes. Exact-vector
+primary-build and reshard spills use a disposable per-build key and verify the
+shard, offset and captured length before sorting. HBC compatibility LSM files,
+native posting segments (`.afps`), posting WALs (`.afpw`), their manifests and
+posting build spools still need volume encryption. The separately provisioned
+`source-vectors` payload owner also needs volume encryption. Existing directory
+owners retain their original exact-vector format until migration. [Vector storage](pkg/antfly-embedded/src/storage/vector_block_store.zig) · [SDK recovery test](../py/packages/embedded/tests/test_directory_vector_wal_encryption.py)
+
+An arm64 macOS comparison used 160 rows with 512 float32 dimensions and
+three interleaved fresh processes per version. With WAL-only and then
+block-and-WAL protection, median batch and checkpoint time was 321 and
+363 ms, cold open was 29.9 and 41.8 ms, and a warm top-five query took
+1.92 and 2.29 ms. The debug libraries ran alongside other build work. One
+block-protected batch took 3.82 s. Larger release-build workloads remain
+to be measured.
 
 **Existing primary-only and full-text-only directories retain their original
 format.** Both can expose row IDs in sparse runs and manifests. In primary-only

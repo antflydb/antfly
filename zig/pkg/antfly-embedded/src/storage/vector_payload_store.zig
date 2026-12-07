@@ -2312,7 +2312,7 @@ pub const Store = struct {
         }
         if (self.opened.readers.len == 0) return true;
         var input_bytes: u64 = 0;
-        for (self.opened.blocks) |block| input_bytes += block.bytes().len;
+        for (self.opened.blocks) |block| input_bytes += block.len();
         const current_shards = self.opened.store.manifest.?.shard_count;
         const target_shards = self.segment_sizing.shardCount(input_bytes, current_shards);
         const bootstrap = self.opened.baseVectorCount() == 0;
@@ -2341,7 +2341,7 @@ pub const Store = struct {
         };
         self.refreshDirectory(false, false);
         self.stats.checkpoint_bytes_read += input_bytes;
-        for (self.opened.blocks) |block| self.stats.checkpoint_bytes_written += block.bytes().len;
+        for (self.opened.blocks) |block| self.stats.checkpoint_bytes_written += block.len();
         return true;
     }
 
@@ -2378,7 +2378,7 @@ pub const Store = struct {
         };
         self.refreshDirectory(false, false);
         for (self.opened.readers, self.opened.blocks) |reader, block| {
-            if (reader.generation > prior_generation) self.stats.checkpoint_bytes_written += block.bytes().len;
+            if (reader.generation > prior_generation) self.stats.checkpoint_bytes_written += block.len();
         }
     }
 
@@ -2420,7 +2420,7 @@ pub const Store = struct {
         const generation = input.store.manifest.?.latest_generation;
         const input_bytes = if (base_shards != null) blk: {
             var total = input.store.wal_committed_bytes;
-            for (input.blocks) |block| total += block.bytes().len;
+            for (input.blocks) |block| total += block.len();
             break :blk total;
         } else input.store.wal_committed_bytes;
         self.checkpoint_running = true;
@@ -2596,7 +2596,7 @@ pub const Store = struct {
             stats.heap_bytes += cache.resident_bytes.load(.monotonic);
         };
         stats.active_wal_bytes = self.opened.store.wal_committed_bytes;
-        for (self.opened.blocks) |block| stats.immutable_block_bytes += block.bytes().len;
+        for (self.opened.blocks) |block| stats.immutable_block_bytes += block.len();
         return stats;
     }
 
@@ -4413,7 +4413,7 @@ test "source vector payloads retain online consolidation output for serving" {
         defer alloc.free(prior);
         try std.testing.expectEqualSlices(u8, artifact, prior);
         var output_bytes = @as(u64, shards) * 4096 + source.opened.store.wal_committed_bytes;
-        for (source.opened.blocks) |block| output_bytes += block.bytes().len;
+        for (source.opened.blocks) |block| output_bytes += block.len();
         available = manager.disk_safety_floor_bytes + output_bytes;
         if (reshard) {
             // One output fits, but its temporary reshard spools do not.
