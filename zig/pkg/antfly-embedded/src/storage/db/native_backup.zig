@@ -942,7 +942,7 @@ pub fn validateAndMaterializeWithCancellation(
         defer alloc.free(source);
         const destination = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ destination_root, artifact.install_path });
         defer alloc.free(destination);
-        _ = try copyFileDurableCancellable(io, source, destination, cancellation);
+        _ = try copyArtifact(io, source, destination, cancellation, null, artifact);
     }
     return loaded;
 }
@@ -1405,21 +1405,23 @@ fn ensureActive(cancellation: CancellationToken) !void {
     if (cancellation.isCancelled()) return error.Canceled;
 }
 
-fn copyFileDurableCancellable(
-    io: Io,
-    source_path: []const u8,
-    destination_path: []const u8,
-    cancellation: CancellationToken,
-) !u64 {
-    return try copyFileDurableCancellableWithSink(io, source_path, destination_path, cancellation, null);
-}
-
 pub fn copyFileDurableCancellableWithSink(
     io: Io,
     source_path: []const u8,
     destination_path: []const u8,
     cancellation: CancellationToken,
     sink: ?native_artifact_sink.Sink,
+) !u64 {
+    return copyArtifact(io, source_path, destination_path, cancellation, sink, null);
+}
+
+fn copyArtifact(
+    io: Io,
+    source_path: []const u8,
+    destination_path: []const u8,
+    cancellation: CancellationToken,
+    sink: ?native_artifact_sink.Sink,
+    expected: ?Artifact,
 ) !u64 {
     if (std.fs.path.dirname(destination_path)) |parent| try fs_paths.createDirPathPortable(io, parent);
     var source = if (std.fs.path.isAbsolute(source_path))
@@ -1429,8 +1431,10 @@ pub fn copyFileDurableCancellableWithSink(
     defer source.close(io);
     const initial = try source.stat(io);
     if (initial.kind != .file) return error.UnsupportedFileType;
+    if (expected) |artifact| if (initial.size != artifact.size_bytes) return error.NativeBackupArtifactIntegrityMismatch;
 
     var destination = try fs_paths.createFilePortable(io, destination_path, .{ .truncate = true });
+    errdefer if (expected != null) std.Io.Dir.cwd().deleteFile(io, destination_path) catch {};
     defer destination.close(io);
     var writer_buffer: [64 * 1024]u8 = undefined;
     var writer = destination.writer(io, &writer_buffer);
@@ -1443,7 +1447,7 @@ pub fn copyFileDurableCancellableWithSink(
         const read = try source.readPositionalAll(io, buffer[0..wanted], offset);
         if (read != wanted) return error.SourceFileChanged;
         try writer.interface.writeAll(buffer[0..read]);
-        hasher.update(buffer[0..read]);
+        if (sink != null or expected != null) hasher.update(buffer[0..read]);
         offset += read;
     }
     try writer.end();
@@ -1451,12 +1455,16 @@ pub fn copyFileDurableCancellableWithSink(
     const final = try source.stat(io);
     if (final.size != initial.size or !std.meta.eql(final.mtime, initial.mtime))
         return error.SourceFileChanged;
-    try destination.sync(io);
-    if (sink) |active| {
-        var digest: [Sha256.digest_length]u8 = undefined;
+    var digest: [Sha256.digest_length]u8 = undefined;
+    if (sink != null or expected != null) {
         hasher.final(&digest);
-        try active.record(destination_path, initial.size, digest);
+        // The copy opens the source again after inventory preflight. Compare
+        // the bytes actually written before accepting the staged artifact.
+        if (expected) |artifact| if (!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), artifact.sha256))
+            return error.NativeBackupArtifactIntegrityMismatch;
     }
+    try destination.sync(io);
+    if (sink) |active| try active.record(destination_path, initial.size, digest);
     const parent = std.fs.path.dirname(destination_path) orelse if (std.fs.path.isAbsolute(destination_path)) "/" else ".";
     try fs_paths.syncDirPortable(io, parent);
     return initial.size;
@@ -1955,6 +1963,29 @@ test "native materialization receipts construct the manifest in one corpus pass"
     Sha256.hash("dense-receipt", &expected_digest, .{});
     const expected_hex = std.fmt.bytesToHex(expected_digest, .lower);
     try std.testing.expectEqualStrings(&expected_hex, loaded.value().artifacts[0].sha256);
+}
+
+test "native restore verifies the artifact digest of the bytes copied into staging" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const source = try std.fs.path.join(a, &.{ root, "source" });
+    defer a.free(source);
+    const destination = try std.fs.path.join(a, &.{ root, "staged" });
+    defer a.free(destination);
+    const payload = "retained bytes";
+    var digest: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(payload, &digest, .{});
+    const sha256 = std.fmt.bytesToHex(digest, .lower);
+    const artifact = Artifact{ .path = "source", .size_bytes = payload.len, .sha256 = &sha256, .role = .primary, .projection_name = "" };
+    try tmp.dir.writeFile(io, .{ .sub_path = "source", .data = payload });
+    try std.testing.expectEqual(@as(u64, payload.len), try copyArtifact(io, source, destination, .none, null, artifact));
+    try tmp.dir.writeFile(io, .{ .sub_path = "source", .data = "replaced bytes" });
+    try std.testing.expectError(error.NativeBackupArtifactIntegrityMismatch, copyArtifact(io, source, destination, .none, null, artifact));
+    try std.testing.expect(!try pathExists(io, destination));
 }
 
 test "native generation projection inventory is complete and revision exact" {
