@@ -163,13 +163,21 @@ fn keyPadding(cb: *const ops.ComputeBackend, a: std.mem.Allocator, sequence: usi
     return cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(bias, &.{@intCast(physical)}));
 }
 
-fn scoreProbabilities(cb: *const ops.ComputeBackend, q: CT, k: CT, padding: ?CT, rows: usize, physical: usize) !CT {
+fn scoreProbabilities(cb: *const ops.ComputeBackend, a: std.mem.Allocator, q: CT, k: CT, sequence: usize, rows: usize, physical: usize) !CT {
     if (comptime !@import("build_options").enable_cuda) return error.SourceArithmeticUnavailable;
     const normalized = block: {
         var scores = (try cb.tryBf16SourceOperation(&.{ .batched_matmul = .{ .lhs = q, .rhs = k, .transpose_rhs = true } })) orelse return error.SourceArithmeticUnavailable;
         errdefer cb.free(scores);
-        if (padding) |bias| scores = (try cb.addBiasRowsConsume(scores, bias, rows, physical)) orelse return error.SourceArithmeticUnavailable;
-        try @import("../ops/cuda/cuda_compute.zig").sourceRowSoftmaxInPlace(cb, scores, physical);
+        const cuda = @import("../ops/cuda/cuda_compute.zig");
+        if (sequence < physical and physical > 1024 and physical <= 3072 and rows / physical <= 65535 and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_MASKED_VISION_SOFTMAX")) {
+            try cuda.sourceMaskedSquareSoftmaxInPlace(cb, scores, sequence, physical);
+        } else {
+            if (try keyPadding(cb, a, sequence, physical)) |bias| {
+                defer cb.free(bias);
+                scores = (try cb.addBiasRowsConsume(scores, bias, rows, physical)) orelse return error.SourceArithmeticUnavailable;
+            }
+            try cuda.sourceRowSoftmaxInPlace(cb, scores, physical);
+        }
         break :block scores;
     };
     if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_PACKED_VISION_SOFTMAX")) {
@@ -198,14 +206,12 @@ pub fn attend(cb: *const ops.ComputeBackend, a: std.mem.Allocator, query: CT, ke
     defer cb.free(k);
     const v = try paddedHeads(cb, a, value, batch, sequence, extent, heads, dim);
     defer cb.free(v);
-    const mask = if (metal_source) null else try keyPadding(cb, a, sequence, extent);
-    defer if (mask) |t| cb.free(t);
     try cb.checkExecutionControl();
     const probs = if (metal_source) probabilities: {
         const scores = try mps.attentionDot(cb, q, k, operand_shape, operand_shape, false);
         defer cb.free(scores);
         break :probabilities try mps.softmaxPaddedWidth(cb, scores, extent, operand_shape[0], operand_shape[1], if (physical_mps) physical else extent);
-    } else try scoreProbabilities(cb, q, k, mask, batch * heads * extent, extent);
+    } else try scoreProbabilities(cb, a, q, k, sequence, batch * heads * extent, extent);
     defer cb.free(probs);
     const mixed = if (metal_source) try mps.attentionDot(cb, probs, v, .{ operand_shape[0], operand_shape[1], operand_shape[1] }, operand_shape, true) else (try cb.tryBf16SourceOperation(&.{ .batched_matmul = .{ .lhs = probs, .rhs = v, .transpose_rhs = false } })) orelse return error.SourceArithmeticUnavailable;
     defer cb.free(mixed);

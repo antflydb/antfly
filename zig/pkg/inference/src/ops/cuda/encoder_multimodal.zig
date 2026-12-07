@@ -1631,6 +1631,23 @@ pub const Module = struct {
         try launchShared(ctx, self.training_softmax, &args, .{ s, h, b }, .{ 32, 1, 1 }, 0);
         self.stats_.launches += 1;
     }
+
+    pub fn launchMaskedSquareSoftmaxF32Block1024(self: *Module, ctx: *Context, scores: Buffer, mask: Buffer, width: u32, planes: u32) !void {
+        if (width <= 1024 or width > 3072 or planes == 0 or planes > 65535 or mask.ptr == 0) return error.InvalidShape;
+        const elements = try std.math.mul(usize, planes, try std.math.mul(usize, width, width));
+        try require(scores, try std.math.mul(usize, elements, @sizeOf(f32)));
+        try require(mask, try std.math.mul(usize, width, @sizeOf(i64)));
+        var sp = scores.ptr;
+        var mp = mask.ptr;
+        var batch: u32 = 1;
+        var seq = width;
+        var heads = planes;
+        var radius: u32 = 0;
+        var args = [_]?*anyopaque{ @ptrCast(&sp), @ptrCast(&sp), @ptrCast(&mp), @ptrCast(&batch), @ptrCast(&seq), @ptrCast(&heads), @ptrCast(&radius) };
+        try launchShared(ctx, self.training_softmax, &args, .{ seq, heads, 1 }, .{ 1024, 1, 1 }, 0);
+        self.stats_.launches += 1;
+    }
+
     pub fn launchTrainingSoftmaxVjp(self: *Module, ctx: *Context, dscores: Buffer, dprobabilities: Buffer, probabilities: Buffer, shape: Attention) !void {
         try shape.validate();
         if (shape.seq > 512) return error.InvalidEmbeddingGemma2TrainingShape;

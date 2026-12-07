@@ -26400,6 +26400,26 @@ pub fn sourceRowSoftmaxInPlace(cb: *const ops.ComputeBackend, scores: CT, width:
     _ = try self.kernels.launchRowSoftmaxF32WithWideSchedule(&self.ctx, tensor.buffer, tensor.buffer, tensor.elem_count / width, width, if (width <= 1024) .warp_32 else .register_block_1024);
 }
 
+/// All planes share the same logical prefix. The caller discards padded
+/// queries after the value product, so their zero rows never reach a token.
+pub fn sourceMaskedSquareSoftmaxInPlace(cb: *const ops.ComputeBackend, scores: CT, valid: usize, width: usize) !void {
+    if (cb.kind() != .cuda or width <= 1024 or width > 3072 or valid == 0 or valid >= width) return error.UnsupportedShape;
+    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
+    const tensor = tensorFromCt(scores);
+    try ensureF32(tensor);
+    const plane = width * width;
+    if (!canMutateOwnedSourceF32(self, tensor) or tensor.elem_count % plane != 0) return error.InvalidShape;
+    const planes = tensor.elem_count / plane;
+    if (planes == 0 or planes > 65535) return error.UnsupportedShape;
+    const mask = try self.allocator.alloc(i64, width);
+    defer self.allocator.free(mask);
+    @memset(mask[0..valid], 1);
+    @memset(mask[valid..], 0);
+    const device_mask = try uploadCachedAttentionMaskI64(self, mask);
+    const module = try self.encoderMultimodalModule();
+    try module.launchMaskedSquareSoftmaxF32Block1024(&self.ctx, tensor.buffer, device_mask, @intCast(width), @intCast(planes));
+}
+
 fn primSoftmaxOp(ctx: *anyopaque, input: CT, last_dim: u32) anyerror!CT {
     return primitiveSoftmaxOp(ctx, input, last_dim, .softmax);
 }
