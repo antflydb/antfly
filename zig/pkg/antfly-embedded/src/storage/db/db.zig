@@ -55381,7 +55381,10 @@ pub const DB = struct {
             } else if (hit.stored_data) |stored| {
                 var scratch = std.heap.ArenaAllocator.init(alloc);
                 defer scratch.deinit();
-                const value = std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), stored, .{}) catch std.json.Value{ .string = stored };
+                const value = std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), stored, .{ .parse_numbers = !req.preserve_json_numbers }) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => std.json.Value{ .string = stored },
+                };
                 // Query hits expose projected objects. A scalar artifact is a
                 // logical root value, represented by the reserved "$" selector;
                 // it must not turn _source into a scalar rejected by typed RPCs.
@@ -55390,7 +55393,7 @@ pub const DB = struct {
                     alloc.free(stored);
                     hit.stored_data = projected;
                 } else if (!req.include_all_fields) {
-                    const projected = try projectLookupStoredBytes(self, alloc, hit.id, stored, .{ .fields = req.fields, .include_all_fields = false });
+                    const projected = try projectLookupStoredBytes(self, alloc, hit.id, stored, db_query_search.searchLookupOptions(req));
                     alloc.free(stored);
                     hit.stored_data = projected;
                 }
@@ -55747,14 +55750,11 @@ pub const DB = struct {
                 return error.InvalidDocumentExtractionState;
             }
             const projected = if (req.fields.len > 0 or !req.include_all_fields)
-                try projectLookupStoredBytes(self, alloc, unit_key, stored, .{
-                    .fields = req.fields,
-                    .include_all_fields = req.include_all_fields,
-                })
+                try projectLookupStoredBytes(self, alloc, unit_key, stored, db_query_search.searchLookupOptions(req))
             else
                 try alloc.dupe(u8, stored);
             defer alloc.free(projected);
-            hit.stored_data = try hierarchy_navigation.stripUnitFingerprintAlloc(alloc, projected);
+            hit.stored_data = try hierarchy_navigation.stripUnitFingerprintWithOptions(alloc, projected, .{ .parse_numbers = !req.preserve_json_numbers });
         }
         // Close the read-publication race after all selected payloads are in
         // owned memory. If extraction started or completed since the initial
@@ -61830,18 +61830,7 @@ pub const DB = struct {
         keys: []const []const u8,
     ) anyerror![]?[]u8 {
         const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
-        const loaded = try loadStoredSearchDocumentsMany(self, alloc, keys, ordinalProjectionFields(query.fields, query.include_all_fields));
-        errdefer freeOptionalOwnedBytes(alloc, loaded);
-        for (loaded, keys, 0..) |maybe_stored, key, i| {
-            const stored = maybe_stored orelse continue;
-            const projected = try projectLookupStoredBytes(self, alloc, key, stored, .{
-                .fields = query.fields,
-                .include_all_fields = query.include_all_fields,
-            });
-            alloc.free(stored);
-            loaded[i] = projected;
-        }
-        return loaded;
+        return self.loadProjectedSearchDocumentMany(alloc, .{ .fields = query.fields, .include_all_fields = query.include_all_fields }, keys);
     }
 
     fn executeShortestPathCallback(
@@ -62050,23 +62039,25 @@ pub const DB = struct {
     ) ![]?[]u8 {
         const bench_profile = benchQueryProfileEnabled();
         const total_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
-        const direct_fields = if (req.defer_stored_projection) null else ordinalProjectionFields(req.fields, req.include_all_fields);
-        const loaded = try loadStoredSearchDocumentsMany(self, alloc, keys, direct_fields);
-        errdefer freeOptionalOwnedBytes(alloc, loaded);
-
         var project_ns: u64 = 0;
-        for (loaded, 0..) |maybe_stored, i| {
-            if (maybe_stored) |stored| {
-                const project_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
-                loaded[i] = try projectOwnedStoredBytesForSearch(self, alloc, req, keys[i], stored);
-                if (bench_profile) project_ns += platform_time.monotonicNs() - project_start_ns;
-            }
-        }
-        if (bench_profile) {
+        defer if (bench_profile) {
             std.log.info(
                 "antfly_bench_projected_many total_us={d} project_us={d} keys={d}",
                 .{ (platform_time.monotonicNs() - total_start_ns) / 1000, project_ns / 1000, keys.len },
             );
+        };
+        const direct = !req.defer_stored_projection and RelationalProjectionPlan.supports(req.fields, req.include_all_fields);
+        const loaded = try loadStoredSearchDocumentsMany(self, alloc, keys, if (direct) &req else null);
+        if (direct or req.defer_stored_projection or !db_query_projection.shouldProjectSearchStored(req)) return loaded;
+        errdefer freeOptionalOwnedBytes(alloc, loaded);
+
+        for (loaded, 0..) |maybe_stored, i| {
+            if (maybe_stored) |stored| {
+                const project_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
+                loaded[i] = null; // The projector consumes stored even on error.
+                loaded[i] = try projectOwnedStoredBytesForSearch(self, alloc, req, keys[i], stored);
+                if (bench_profile) project_ns += platform_time.monotonicNs() - project_start_ns;
+            }
         }
         return loaded;
     }
@@ -62516,7 +62507,7 @@ fn loadStoredSearchDocumentsMany(
     self: *DB,
     alloc: Allocator,
     keys: []const []const u8,
-    direct_fields: ?[]const []const u8,
+    direct_projection: ?*const types.SearchRequest,
 ) ![]?[]u8 {
     const bench_profile = benchQueryProfileEnabled();
     const total_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
@@ -62636,13 +62627,9 @@ fn loadStoredSearchDocumentsMany(
 
         fn materialize(
             plans: *@This(),
-            store_key: []const u8,
             stored_value: []const u8,
             values_authenticated: bool,
         ) ![]u8 {
-            if (!internal_keys.isRelationalRowKey(store_key))
-                return try plans.alloc.dupe(u8, stored_value);
-
             const version = try relational_store.rowSchemaVersion(stored_value);
             if (plans.pinned) |view| if (view.version() == version) {
                 const row = if (values_authenticated)
@@ -62710,8 +62697,9 @@ fn loadStoredSearchDocumentsMany(
     defer if (schema_view) |*view| view.release();
 
     const key_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
+    try pending.ensureTotalCapacity(alloc, keys.len);
     for (keys, 0..) |key, i| {
-        try pending.append(alloc, .{
+        pending.appendAssumeCapacity(.{
             .original_index = i,
             .store_key = try encodeStoreLookupKeyWithPinnedSchemaAlloc(self, alloc, key, schema_view),
         });
@@ -62758,10 +62746,15 @@ fn loadStoredSearchDocumentsMany(
     var schema_plans = SearchSchemaPlans{
         .db = self,
         .alloc = alloc,
-        .fields = direct_fields,
+        .fields = if (direct_projection) |req| req.fields else null,
         .pinned = if (schema_view) |*view| view else null,
     };
     defer schema_plans.deinit();
+    // Ordinal projection has already applied array indexes. Only normalize
+    // the resulting numbers for public search, never apply the mask twice.
+    const document_query = @import("document_query.zig");
+    var normalized: ?document_query.SpanProjectionPlan = null;
+    defer if (normalized) |*plan| plan.deinit();
     var virtual_pages = std.heap.ArenaAllocator.init(alloc);
     defer virtual_pages.deinit();
     var verified_pages: std.AutoHashMapUnmanaged(usize, void) = .empty;
@@ -62783,26 +62776,19 @@ fn loadStoredSearchDocumentsMany(
             };
             // Authenticate the complete document, then retain only the selected
             // output. Unselected bodies and validation DOMs expire per row.
-            loaded[item.original_index] = if (scalarSearchAsset(self, item.store_key))
-                try std.json.Stringify.valueAlloc(alloc, .{ .@"$" = safe }, .{})
-            else if (direct_fields) |fields|
-                try db_query_projection.projectLookupStoredBytesWithOutput(row, alloc, id, safe, .{ .fields = fields, .include_all_fields = false }, .{
-                    .ctx = self,
-                    .load_chunks = loadChunkFieldValueCallback,
-                    .load_embeddings = loadEmbeddingFieldValueCallback,
-                    .open_embeddings = openEmbeddingStreamCallback,
-                    .load_embeddings_compact = loadEmbeddingFieldsCallback,
-                    .load_artifacts = loadArtifactFieldValueCallback,
-                    .load_seed_view = loadSeedViewCallback,
-                })
-            else
-                try alloc.dupe(u8, safe);
+            loaded[item.original_index] = try copySearchDocument(self, alloc, id, item.store_key, safe, direct_projection);
             continue;
         }
-        loaded[item.original_index] = if (scalarSearchAsset(self, item.store_key))
-            try std.json.Stringify.valueAlloc(alloc, .{ .@"$" = value }, .{})
-        else
-            try schema_plans.materialize(item.store_key, value, values_authenticated);
+        if (!internal_keys.isRelationalRowKey(item.store_key)) {
+            loaded[item.original_index] = try copySearchDocument(self, alloc, keys[item.original_index], item.store_key, value, direct_projection);
+            continue;
+        }
+        const bytes = try schema_plans.materialize(value, values_authenticated);
+        if (direct_projection != null and !direct_projection.?.preserve_json_numbers) {
+            defer alloc.free(bytes);
+            if (normalized == null) normalized = try document_query.SpanProjectionPlan.init(alloc, .{ .fields = &.{"*"} });
+            loaded[item.original_index] = (try document_query.lookupJsonWithPlan(alloc, alloc, bytes, &normalized.?)).json;
+        } else loaded[item.original_index] = bytes;
     }
     if (bench_profile) dupe_ns = platform_time.monotonicNs() - materialize_start_ns;
     if (bench_profile) {
@@ -62812,6 +62798,18 @@ fn loadStoredSearchDocumentsMany(
         );
     }
     return loaded;
+}
+
+/// Copy or project a borrowed document while its transaction or privacy
+/// scratch still owns the bytes. Only the selected result escapes the row.
+fn copySearchDocument(self: *DB, alloc: Allocator, id: []const u8, physical: []const u8, raw: []const u8, projection: ?*const types.SearchRequest) ![]u8 {
+    if (scalarSearchAsset(self, physical)) {
+        const wrapped = try std.json.Stringify.valueAlloc(alloc, .{ .@"$" = raw }, .{});
+        if (projection) |req| return projectOwnedStoredBytesForSearch(self, alloc, req.*, id, wrapped);
+        return wrapped;
+    }
+    if (projection) |req| return projectStoredBytesForSearch(self, alloc, req.*, id, raw);
+    return alloc.dupe(u8, raw);
 }
 
 fn freeOptionalOwnedBytes(alloc: Allocator, values: []?[]u8) void {
@@ -64863,14 +64861,16 @@ test "db artifact member navigation reads selected logical chunks without whole-
     const scope = (try manifests.keyForMemberAlloc(a, first)).?;
     defer a.free(scope);
     var output = manifests.Builder.init();
-    try output.append(0, "one");
-    try output.append(1, "two");
+    const first_value = "{\"n\":1.2500,\"text\":\"one\"}";
+    const second_value = "9007199254740993.0";
+    try output.append(0, first_value);
+    try output.append(1, second_value);
     const spec = try generations.Spec.init(.{ .namespace = @splat(1), .epoch = 1, .catalog_digest = @splat(2) }, scope, @splat(3), output.finish(), 1);
     var plan = try generations.Plan.init(a, scope, spec);
     defer plan.deinit();
     const encoded = spec.encode();
     try db.core.store.putBatch(&.{ .{ .key = plan.head_key, .value = &encoded }, .{ .key = stale, .value = "obsolete" } }, &.{});
-    for ([_][]const u8{ "one", "two", "unpublished tail" }, 0..) |value, ordinal| {
+    for ([_][]const u8{ first_value, second_value, "unpublished tail" }, 0..) |value, ordinal| {
         const key = try a.alloc(u8, plan.row_prefix.len + 4);
         defer a.free(key);
         @memcpy(key[0..plan.row_prefix.len], plan.row_prefix);
@@ -64893,6 +64893,21 @@ test "db artifact member navigation reads selected logical chunks without whole-
     }, "chunks");
     defer first_page.deinit();
     try std.testing.expectEqual(@as(usize, 1), first_page.hits.len);
+    for ([_]bool{ false, true }) |preserve| {
+        var members = try db.navigateArtifactMembers(a, .{
+            .hierarchy_children = .{ .parent_id = "parent", .artifact_name = "chunks" },
+            .return_mode = .member,
+            .include_stored = true,
+            .include_all_fields = false,
+            .fields = &.{"n"},
+            .preserve_json_numbers = preserve,
+            .limit = 2,
+        }, "chunks");
+        defer members.deinit();
+        try std.testing.expectEqual(@as(usize, 2), members.hits.len);
+        try std.testing.expectEqualStrings(if (preserve) "{\"n\":1.2500}" else "{\"n\":1.25}", members.hits[0].stored_data.?);
+        try std.testing.expectEqualStrings(if (preserve) "{\"$\":9007199254740993.0}" else "{\"$\":9007199254740992}", members.hits[1].stored_data.?);
+    }
     const page1 = try db.artifactMemberKeysPage(a, .{}, "parent", "chunks", .chunk, prefix, null, 1);
     defer freeOwnedKeySlice(a, page1);
     try std.testing.expectEqual(@as(usize, 1), page1.len);
@@ -83751,6 +83766,42 @@ fn seedColumnScanPlanRows(db: *DB, alloc: Allocator, row_count: usize) !void {
     try drainTestRelationalMaintenance(db);
 }
 
+test "batched search hydration releases failed projections" {
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("search-projection");
+    defer dir.cleanup();
+    var db = try DB.open(a, dir.path(), .{ .start_index_workers = false });
+    defer db.close();
+    const source = "{\"payload\":[0,9007199254740993.0],\"other\":true}";
+    try db.batch(.{ .writes = &.{.{ .key = "doc", .value = source }} });
+    const Exercise = struct {
+        fn run(alloc: Allocator, database: *DB, field: []const u8) !void {
+            const rows = try database.loadProjectedSearchDocumentMany(alloc, .{ .fields = &.{field}, .include_all_fields = false }, &.{ "doc", "doc" });
+            defer freeOptionalOwnedBytes(alloc, rows);
+            try std.testing.expect(rows[0] != null and rows[1] != null);
+        }
+    };
+    // Cover both the direct and the synthetic/negative selector ownership paths.
+    for ([_][]const u8{ "payload.1", "-other" }) |field|
+        try std.testing.checkAllAllocationFailures(a, Exercise.run, .{ &db, field });
+}
+
+test "batched search hydration applies indexed relational selectors once" {
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("relational-search-projection");
+    defer dir.cleanup();
+    var db = try DB.open(a, dir.path(), .{ .start_index_workers = false });
+    defer db.close();
+    try db.setSchema(.{ .version = 1, .storage_mode = .relational, .relational_columns = &.{.{ .name = "payload", .path = "payload", .column_type = .json, .is_json = true, .json_kind = .any }} });
+    try db.batch(.{ .writes = &.{.{ .key = "row", .value = "{\"payload\":[0,9007199254740993.0]}" }} });
+    for ([_]bool{ false, true }) |preserve| {
+        const rows = try db.loadProjectedSearchDocumentMany(a, .{ .fields = &.{"payload.1"}, .include_all_fields = false, .preserve_json_numbers = preserve }, &.{ "row", "missing" });
+        defer freeOptionalOwnedBytes(a, rows);
+        try std.testing.expectEqualStrings(if (preserve) "{\"payload\":[9007199254740993.0]}" else "{\"payload\":[9007199254740992]}", rows[0].?);
+        try std.testing.expect(rows[1] == null);
+    }
+}
+
 test "relational columnar JSON numeric predicates preserve document semantics" {
     const alloc = std.testing.allocator;
     for ([_]PrimaryBackend{.{ .lsm = .{ .flush_threshold = 1 } }}) |backend| {
@@ -100560,7 +100611,7 @@ test "db hierarchy navigation seeks only the descriptor blocks needed by the pag
     const first_block = try hierarchyNavigationBlockValueAlloc(alloc, 0, descriptors[0..hierarchy_navigation_block_size]);
     defer alloc.free(first_block);
     try db.core.store.put(first_block_key, first_block);
-    try db.core.store.put(descriptors[0].key, "{\"_artifact_unit_fingerprint\":\"fingerprint-1\"}");
+    try db.core.store.put(descriptors[0].key, "{\"_artifact_unit_fingerprint\":\"fingerprint-1\",\"n\":9007199254740993.0}");
     const second_block_key = try internal_keys.documentUnitNavigationBlockKeyAlloc(alloc, "doc:blocked", "document_units_v1", 1);
     defer alloc.free(second_block_key);
     // A corrupt later block is intentional: the first page must not touch it.
@@ -100582,6 +100633,20 @@ test "db hierarchy navigation seeks only the descriptor blocks needed by the pag
     try std.testing.expectEqual(@as(u32, hierarchy_navigation_block_size + 1), first_page.total_hits);
     try std.testing.expectEqual(@as(usize, 1), first_page.hits.len);
     try std.testing.expectEqualStrings("page:000001", first_page.hits[0].artifact_ref.?.unit_id.?);
+    for ([_]bool{ false, true }) |preserve| {
+        var projected = try db.search(alloc, .{
+            .hierarchy_children = .{ .parent_id = "doc:blocked" },
+            .return_mode = .unit,
+            .order_by = &order,
+            .limit = 1,
+            .include_stored = true,
+            .include_all_fields = false,
+            .fields = &.{"n"},
+            .preserve_json_numbers = preserve,
+        });
+        defer projected.deinit();
+        try std.testing.expectEqualStrings(if (preserve) "{\"n\":9007199254740993.0}" else "{\"n\":9007199254740992}", projected.hits[0].stored_data.?);
+    }
 
     try std.testing.expectError(error.InvalidQueryRequest, db.search(alloc, .{
         .hierarchy_children = .{ .parent_id = "doc:blocked" },
@@ -171633,7 +171698,7 @@ test "privacy protected hit hydration bounds row scratch and retains only select
     const padding = try a.alloc(u8, 128 * 1024);
     defer a.free(padding);
     @memset(padding, 'x');
-    const source = try std.json.Stringify.valueAlloc(a, .{ .ordinal = 1, .ignored = padding }, .{});
+    const source = try std.json.Stringify.valueAlloc(a, .{ .scores = .{ 0, std.json.Value{ .number_string = "9007199254740993.0" } }, .ignored = padding }, .{});
     defer a.free(source);
     var keys: [20][]const u8 = undefined;
     var initialized: usize = 0;
@@ -171650,9 +171715,9 @@ test "privacy protected hit hydration bounds row scratch and retains only select
         // row's validation workspace, independently of the hit count.
         var budget = inference_work.BoundedInvocationAllocator.init(a, 8 * 1024 * 1024);
         {
-            const values = try loadStoredSearchDocumentsMany(&db, budget.allocator(), keys[0..count], &.{"ordinal"});
+            const values = try db.loadProjectedSearchDocumentMany(budget.allocator(), .{ .fields = &.{"scores.1"}, .include_all_fields = false, .preserve_json_numbers = true }, keys[0..count]);
             defer freeOptionalOwnedBytes(budget.allocator(), values);
-            for (values) |value| try std.testing.expectEqualStrings("{\"ordinal\":1}", value.?);
+            for (values) |value| try std.testing.expectEqualStrings("{\"scores\":[9007199254740993.0]}", value.?);
         }
         try std.testing.expectEqual(@as(usize, 0), budget.live_bytes);
         if (count == 1) single_peak = budget.peak_live_bytes else {
