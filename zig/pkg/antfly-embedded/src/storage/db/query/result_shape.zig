@@ -824,7 +824,7 @@ fn loadUnitStoredForGroupedHits(
                 if (req.defer_hierarchy_child_hydration) continue;
                 return error.StoredDocMissing;
             };
-            hit.stored_data = try hierarchy_navigation.stripUnitFingerprintAlloc(alloc, stored);
+            hit.stored_data = try hierarchy_navigation.stripUnitFingerprintWithOptions(alloc, stored, .{ .parse_numbers = !req.preserve_json_numbers });
             alloc.free(stored);
             loaded[i] = null;
         }
@@ -840,7 +840,7 @@ fn loadUnitStoredForGroupedHits(
             return error.StoredDocMissing;
         };
         defer alloc.free(value);
-        hit.stored_data = try hierarchy_navigation.stripUnitFingerprintAlloc(alloc, value);
+        hit.stored_data = try hierarchy_navigation.stripUnitFingerprintWithOptions(alloc, value, .{ .parse_numbers = !req.preserve_json_numbers });
     }
 }
 
@@ -887,7 +887,7 @@ fn loadGroupedUnitAncestors(
                 if (req.defer_hierarchy_child_hydration) continue;
                 return error.StoredDocMissing;
             };
-            hit.ancestor_unit_data = try hierarchy_navigation.stripUnitFingerprintAlloc(alloc, stored);
+            hit.ancestor_unit_data = try hierarchy_navigation.stripUnitFingerprintWithOptions(alloc, stored, .{ .parse_numbers = !req.preserve_json_numbers });
         }
         return;
     }
@@ -902,7 +902,7 @@ fn loadGroupedUnitAncestors(
             return error.StoredDocMissing;
         };
         defer alloc.free(value);
-        hit.ancestor_unit_data = try hierarchy_navigation.stripUnitFingerprintAlloc(alloc, value);
+        hit.ancestor_unit_data = try hierarchy_navigation.stripUnitFingerprintWithOptions(alloc, value, .{ .parse_numbers = !req.preserve_json_numbers });
     }
 }
 
@@ -3707,7 +3707,7 @@ test "unit grouping batch-loads candidates and uses sanitized projected unit pay
             for (keys, 0..) |_, i| {
                 out[i] = try std.fmt.allocPrint(
                     inner_alloc,
-                    "{{\"_embeddings\":{{\"semantic\":[{d}]}},\"_artifact_unit_fingerprint\":\"internal\"}}",
+                    "{{\"_embeddings\":{{\"semantic\":[{d}.00]}},\"_artifact_unit_fingerprint\":\"internal\"}}",
                     .{i + 1},
                 );
                 initialized += 1;
@@ -3722,6 +3722,7 @@ test "unit grouping batch-loads candidates and uses sanitized projected unit pay
     raw_hits[1] = .{ .id = try alloc.dupe(u8, "chunk:b"), .score = 0.8 };
     var result = try postprocessVectorSearchResult(alloc, .{
         .return_mode = .unit,
+        .preserve_json_numbers = true,
         .limit = 2,
         .include_stored = true,
         .include_all_fields = false,
@@ -3747,7 +3748,8 @@ test "unit grouping batch-loads candidates and uses sanitized projected unit pay
     try std.testing.expectEqual(@as(usize, 1), loader.projected_batch_calls);
     for (result.hits) |hit| {
         const stored = hit.stored_data orelse return error.TestUnexpectedResult;
-        try std.testing.expect(std.mem.indexOf(u8, stored, "_embeddings") != null);
+        try std.testing.expect(std.mem.indexOf(u8, stored, "\"_embeddings\":{\"semantic\":[") != null);
+        try std.testing.expect(std.mem.indexOf(u8, stored, ".00]") != null);
         try std.testing.expect(std.mem.indexOf(u8, stored, hierarchy_navigation.unit_fingerprint_field) == null);
     }
 }

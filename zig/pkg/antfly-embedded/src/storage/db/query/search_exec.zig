@@ -955,6 +955,7 @@ pub const ResolvedTextDocNumFilter = struct {
 
 pub fn searchLookupOptions(req: types.SearchRequest) types.LookupOptions {
     return .{
+        .preserve_json_numbers = req.preserve_json_numbers,
         .fields = req.fields,
         .include_all_fields = req.include_all_fields,
     };

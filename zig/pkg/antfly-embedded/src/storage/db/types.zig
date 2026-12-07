@@ -1660,6 +1660,8 @@ pub const LookupOptions = struct {
     /// Local output allocation policy; never parsed from public requests.
     /// Raw copies and flat native projections already allocate exact bodies.
     output_exact: bool = false,
+    /// Preserve stored number tokens when projecting a typed SQL value.
+    preserve_json_numbers: bool = false,
     row_policy_principal_proof: []const u8 = "",
     row_policy_database: []const u8 = "",
     /// Private metadata-coordinator probe. Public HTTP lookup parsing must
@@ -2465,6 +2467,8 @@ pub const SearchRequest = struct {
     /// Allocation policy captured before synchronization obscures the owner.
     /// Exact bodies use reclaimable encoding scratch; never serialized.
     document_output_exact: bool = false,
+    /// Embedded SQL reads projected JSONB at its stored precision and scale.
+    preserve_json_numbers: bool = false,
     /// Immutable local projection borrowed until synchronous search completion.
     /// Never serialized or populated by a public request.
     document_projection_plan: ?@import("document_query.zig").BorrowedSpanProjection = null,
@@ -2682,6 +2686,7 @@ const hierarchy_children_supported_internal_fields = [_][]const u8{
     "document_authority_group",
     "document_output_allocator",
     "document_output_exact",
+    "preserve_json_numbers",
     "document_projection_plan",
     "response_table_name",
     "response_live_read",
