@@ -168,7 +168,30 @@
           ]
         }
       ]
+    },
+    "contiguous half-vector Q4 staging and transposed SIMD load": {
+      "host": "Stinkbug",
+      "control_sha256": "27dc557efbee1e9a5c1c7dadb455368e3e765ab3bfe351d541db2a930ead1a22",
+      "candidate_sha256": "029079a57708d2bfc6e7a3259b427fc4f2642cf08051da02b966ca11a59ff4de",
+      "prompt_tokens": 870,
+      "output_tokens": 1,
+      "runs": [
+        {
+          "arm": "control",
+          "prefill_ms": 1257,
+          "token_ids": [
+            236798
+          ]
+        },
+        {
+          "arm": "candidate",
+          "prefill_ms": 1311,
+          "token_ids": [
+            236798
+          ]
+        }
+      ]
     }
   },
-  "decision": "Both candidates fell below the 15% preliminary prefill improvement threshold. Stopped after one pair each."
+  "decision": "All three candidates fell below the 15% preliminary prefill improvement threshold. Stopped after one pair each."
 }
