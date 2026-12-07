@@ -1,0 +1,235 @@
+{
+  "workload": "32 serial decode steps with 11,272-byte activation frames and 4-byte token feedback. Transport probe with synthetic peers; no model loaded.",
+  "order": "Spiderbeetle, caller (four-worker only), Stinkbug, Wolfspider",
+  "trials": {
+    "four_workers": {
+      "caller_worker": 1,
+      "medians": [
+        {
+          "coordinator_worker": null,
+          "seconds": 5.723454917
+        }
+      ],
+      "selected_coordinator_worker": null,
+      "runs": [
+        {
+          "rep": 0,
+          "coordinator_worker": null,
+          "decode_seconds": 5.723454917,
+          "stage_and_transport_seconds": [
+            2.0023351690000015,
+            0.023243788999995907,
+            2.4859869190000015,
+            1.2118890400000009
+          ],
+          "ready_to_last_token_seconds": 7.050644542,
+          "launch_to_exit_seconds": 7.873913625
+        },
+        {
+          "rep": 0,
+          "coordinator_worker": 0,
+          "failure": "Caller SSH port refused the inbound connection (confirmed by diagnostic replay).",
+          "launch_to_exit_seconds": 2.3127953330000004
+        },
+        {
+          "rep": 0,
+          "coordinator_worker": 2,
+          "failure": "Caller SSH port refused the inbound connection (confirmed by diagnostic replay).",
+          "launch_to_exit_seconds": 2.4164485829999993
+        },
+        {
+          "rep": 0,
+          "coordinator_worker": 3,
+          "failure": "Caller SSH port refused the inbound connection (confirmed by diagnostic replay).",
+          "launch_to_exit_seconds": 0.4115676669999999
+        },
+        {
+          "rep": 1,
+          "coordinator_worker": 0,
+          "failure": "Caller SSH port refused the inbound connection (confirmed by diagnostic replay).",
+          "launch_to_exit_seconds": 0.6168649999999989
+        },
+        {
+          "rep": 1,
+          "coordinator_worker": 2,
+          "failure": "Caller SSH port refused the inbound connection (confirmed by diagnostic replay).",
+          "launch_to_exit_seconds": 2.0059161250000006
+        },
+        {
+          "rep": 1,
+          "coordinator_worker": 3,
+          "failure": "Caller SSH port refused the inbound connection (confirmed by diagnostic replay).",
+          "launch_to_exit_seconds": 0.35793824999999835
+        },
+        {
+          "rep": 1,
+          "coordinator_worker": null,
+          "decode_seconds": 13.979422167,
+          "stage_and_transport_seconds": [
+            8.173621707000008,
+            0.027921663999993296,
+            4.1428585020000055,
+            1.6350202939999927
+          ],
+          "ready_to_last_token_seconds": 15.039267041999999,
+          "launch_to_exit_seconds": 16.213872583999997
+        },
+        {
+          "rep": 2,
+          "coordinator_worker": 2,
+          "failure": "Caller SSH port refused the inbound connection (confirmed by diagnostic replay).",
+          "launch_to_exit_seconds": 1.6037742910000006
+        },
+        {
+          "rep": 2,
+          "coordinator_worker": 3,
+          "failure": "Caller SSH port refused the inbound connection (confirmed by diagnostic replay).",
+          "launch_to_exit_seconds": 0.32343533299999905
+        },
+        {
+          "rep": 2,
+          "coordinator_worker": null,
+          "decode_seconds": 4.4599871250000005,
+          "stage_and_transport_seconds": [
+            1.4560880859999976,
+            0.038559916000000305,
+            1.83653596,
+            1.1288031630000024
+          ],
+          "ready_to_last_token_seconds": 4.607677666000001,
+          "launch_to_exit_seconds": 6.2937818750000005
+        },
+        {
+          "rep": 2,
+          "coordinator_worker": 0,
+          "failure": "Caller SSH port refused the inbound connection (confirmed by diagnostic replay).",
+          "launch_to_exit_seconds": 0.30684516699999875
+        }
+      ]
+    },
+    "three_workers": {
+      "caller_worker": null,
+      "medians": [
+        {
+          "coordinator_worker": null,
+          "seconds": 5.9879785420000005
+        },
+        {
+          "coordinator_worker": 0,
+          "seconds": 4.687758875
+        }
+      ],
+      "selected_coordinator_worker": 0,
+      "runs": [
+        {
+          "rep": 0,
+          "coordinator_worker": null,
+          "decode_seconds": 5.9879785420000005,
+          "stage_and_transport_seconds": [
+            1.5798971249999987,
+            3.398643626999999,
+            1.0094377900000024
+          ],
+          "ready_to_last_token_seconds": 6.0494885,
+          "launch_to_exit_seconds": 6.576817709
+        },
+        {
+          "rep": 0,
+          "coordinator_worker": 0,
+          "decode_seconds": 13.270869584,
+          "stage_and_transport_seconds": [
+            0.007192333000005213,
+            10.758311084000004,
+            2.5053661669999907
+          ],
+          "ready_to_last_token_seconds": 14.899097124999999,
+          "launch_to_exit_seconds": 16.057867458
+        },
+        {
+          "rep": 0,
+          "coordinator_worker": 1,
+          "failure": "tailscale: tailnet policy does not permit you to SSH to this node",
+          "launch_to_exit_seconds": 1.5637140410000008
+        },
+        {
+          "rep": 0,
+          "coordinator_worker": 2,
+          "failure": "No ED25519 host key is known for 100.67.114.40 and you have requested strict checking.",
+          "launch_to_exit_seconds": 0.3747197920000005
+        },
+        {
+          "rep": 1,
+          "coordinator_worker": 0,
+          "decode_seconds": 4.687758875,
+          "stage_and_transport_seconds": [
+            0.0071137109999999115,
+            3.6539875399999993,
+            1.0266576240000014
+          ],
+          "ready_to_last_token_seconds": 5.644545417,
+          "launch_to_exit_seconds": 6.414870541999999
+        },
+        {
+          "rep": 1,
+          "coordinator_worker": 1,
+          "failure": "tailscale: tailnet policy does not permit you to SSH to this node",
+          "launch_to_exit_seconds": 0.5326857499999988
+        },
+        {
+          "rep": 1,
+          "coordinator_worker": 2,
+          "failure": "No ED25519 host key is known for 100.68.110.121 and you have requested strict checking.",
+          "launch_to_exit_seconds": 0.4091599580000036
+        },
+        {
+          "rep": 1,
+          "coordinator_worker": null,
+          "decode_seconds": 5.653192833,
+          "stage_and_transport_seconds": [
+            3.827804961,
+            1.1347044160000004,
+            0.6906834559999996
+          ],
+          "ready_to_last_token_seconds": 5.693962125,
+          "launch_to_exit_seconds": 6.369655041999998
+        },
+        {
+          "rep": 2,
+          "coordinator_worker": 1,
+          "failure": "tailscale: tailnet policy does not permit you to SSH to this node",
+          "launch_to_exit_seconds": 1.3938435829999989
+        },
+        {
+          "rep": 2,
+          "coordinator_worker": 2,
+          "failure": "No ED25519 host key is known for 100.68.110.121 and you have requested strict checking.",
+          "launch_to_exit_seconds": 0.3829910000000041
+        },
+        {
+          "rep": 2,
+          "coordinator_worker": null,
+          "decode_seconds": 20.851356875,
+          "stage_and_transport_seconds": [
+            12.619212125000006,
+            6.757788710000002,
+            1.4743560399999924
+          ],
+          "ready_to_last_token_seconds": 21.303297208,
+          "launch_to_exit_seconds": 22.005156458000002
+        },
+        {
+          "rep": 2,
+          "coordinator_worker": 0,
+          "decode_seconds": 3.346800708,
+          "stage_and_transport_seconds": [
+            0.006680333000000482,
+            1.788535377,
+            1.5515849979999992
+          ],
+          "ready_to_last_token_seconds": 3.4054554579999996,
+          "launch_to_exit_seconds": 5.553356624999999
+        }
+      ]
+    }
+  }
+}
