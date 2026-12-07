@@ -13,9 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A single Lite document table with one managed string field. The file-key
-//! purpose fences every ordinary SQL, document, index, and backup opener. The
-//! private value is a ciphertext in the same DB.batch as the public document.
+//! Dedicated Lite tables with a managed document string or relational bytea
+//! column. Each file purpose fences generic SQL, document, index and backup
+//! access. The private value and public fields share the native row commit.
 const std = @import("std");
 const db = @import("connection.zig");
 const record = @import("../../common/secret_record.zig");
@@ -32,7 +32,7 @@ const field_overhead = nonce_len + Cipher.tag_length;
 const max_document = 256 * 1024;
 const max_string = 64 * 1024;
 const envelope_prefix = "AFPV1.";
-const key_record = "\x00antfly/protected-document/field-key/v1";
+const ColumnSchema = @import("protected_column_schema.zig");
 
 /// Immutable enrollment; changing its meaning requires an explicit migration.
 pub const Policy = struct {
@@ -78,10 +78,15 @@ const FileKeys = struct {
     alloc: A,
     io: std.Io,
     binding: [32]u8,
+    relational: bool,
+
+    fn label(self: *FileKeys) []const u8 {
+        return if (self.relational) "protected-column" else "protected-document";
+    }
 
     fn expected(self: *FileKeys, id: record.Identity, buffer: []u8) !record.Identity {
         if (!std.mem.eql(u8, id.scope, "antfly/lite-file-key/v1") or id.revision != 1 or id.key.len != 32) return error.InvalidProtectedFieldPolicy;
-        return .{ .scope = "antfly/lite/protected-document-file/v1", .key = try std.fmt.bufPrint(buffer, "{x}/{s}", .{ &self.binding, id.key }), .revision = 1 };
+        return .{ .scope = if (self.relational) "antfly/lite/protected-column-file/v1" else "antfly/lite/protected-document-file/v1", .key = try std.fmt.bufPrint(buffer, "{x}/{s}", .{ &self.binding, id.key }), .revision = 1 };
     }
 
     fn wrap(ptr: *anyopaque, a: A, id: record.Identity, key: *const record.DataKey) !record.WrappedKey {
@@ -89,14 +94,14 @@ const FileKeys = struct {
         var buf: [97]u8 = undefined;
         const encoded = try record.seal(a, self.io, self.provider, try self.expected(id, &buf), key);
         errdefer a.free(encoded);
-        return .{ .key_id = try std.fmt.allocPrint(a, "protected-document/{x}", .{&self.binding}), .bytes = encoded };
+        return .{ .key_id = try std.fmt.allocPrint(a, "{s}/{x}", .{ self.label(), &self.binding }), .bytes = encoded };
     }
 
     fn unwrap(ptr: *anyopaque, id: record.Identity, key_id: []const u8, wrapped: []const u8, key: *record.DataKey) !void {
         const self: *FileKeys = @ptrCast(@alignCast(ptr));
         var buf: [97]u8 = undefined;
         var id_buf: [96]u8 = undefined;
-        const expected_id = try std.fmt.bufPrint(&id_buf, "protected-document/{x}", .{&self.binding});
+        const expected_id = try std.fmt.bufPrint(&id_buf, "{s}/{x}", .{ self.label(), &self.binding });
         if (!std.mem.eql(u8, key_id, expected_id)) return error.InvalidProtectedFieldPolicy;
         var opened = try record.open(self.alloc, self.provider, try self.expected(id, &buf), wrapped);
         defer opened.deinit(self.alloc);
@@ -120,20 +125,33 @@ const State = struct {
     wrapped: []u8 = undefined,
     mutex: std.Io.Mutex = .init,
     field_key: ?record.DataKey = null,
+    column_schema: ?ColumnSchema.Schema = null,
+    schema_bytes: ?[]const u8 = null,
 
-    fn allocate(a: A, io: std.Io, cfg: Config) !*State {
+    fn allocate(a: A, io: std.Io, cfg: Config, schema: ?[]const u8) !*State {
         try cfg.policy.validate();
         if (cfg.signing_secret.len < 32 or cfg.issuer.len == 0 or cfg.auth_revision.load(.acquire) == 0) return error.InvalidProtectedFieldPolicy;
         const state = try a.create(State);
         errdefer a.destroy(state);
-        state.* = .{ .alloc = a, .io = io, .arena = .init(a), .config = cfg, .file_keys = .{ .provider = cfg.file_keys, .alloc = a, .io = io, .binding = undefined } };
+        state.* = .{ .alloc = a, .io = io, .arena = .init(a), .config = cfg, .file_keys = .{ .provider = cfg.file_keys, .alloc = a, .io = io, .binding = undefined, .relational = schema != null } };
         errdefer state.arena.deinit();
         const scratch = state.arena.allocator();
         const description = try std.json.Stringify.valueAlloc(scratch, cfg.policy, .{});
         state.config.policy = try std.json.parseFromSliceLeaky(Policy, scratch, description, .{ .allocate = .alloc_always });
         state.config.issuer = try scratch.dupe(u8, cfg.issuer);
         var hash = Sha.init(.{});
-        hash.update("antfly/protected-document-policy/v1\x00");
+        if (schema) |bytes| {
+            state.column_schema = try ColumnSchema.parse(scratch, bytes, cfg.policy.field);
+            state.schema_bytes = try scratch.dupe(u8, bytes);
+            inline for (.{ cfg.policy.read_role, cfg.policy.write_role, cfg.policy.decrypt_role }) |role| {
+                if (role.len != 32 or std.mem.allEqual(u8, role, '0')) return error.InvalidProtectedColumnPolicy;
+                for (role) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.InvalidProtectedColumnPolicy;
+            }
+            hash.update("antfly/protected-relational-policy/v1\x00");
+            var schema_hash: [32]u8 = undefined;
+            Sha.hash(bytes, &schema_hash, .{});
+            hash.update(&schema_hash);
+        } else hash.update("antfly/protected-document-policy/v1\x00");
         hash.update(description);
         hash.update(state.config.issuer);
         state.file_keys.binding = hash.finalResult();
@@ -151,14 +169,23 @@ const State = struct {
     fn setFileIdentity(self: *State) !void {
         const cipher = self.connection.backend.native_docstore.?.file.page_cipher orelse return error.InvalidProtectedFieldPolicy;
         var hash = Sha.init(.{});
-        hash.update("antfly/protected-document/field-key/v1\x00");
+        hash.update(self.keyScope());
+        hash.update("\x00");
         hash.update(&self.file_keys.binding);
         hash.update(&cipher.file_id);
         self.field_id = std.fmt.bytesToHex(hash.finalResult(), .lower);
     }
 
+    fn keyScope(self: *State) []const u8 {
+        return if (self.column_schema != null) "antfly/protected-column/field-key/v1" else "antfly/protected-document/field-key/v1";
+    }
+
+    fn catalogKey(self: *State) []const u8 {
+        return if (self.column_schema != null) "\x00antfly/protected-column/field-key/v1" else "\x00antfly/protected-document/field-key/v1";
+    }
+
     fn keyIdentity(self: *State) record.Identity {
-        return .{ .scope = "antfly/protected-document/field-key/v1", .key = &self.field_id, .revision = 1 };
+        return .{ .scope = self.keyScope(), .key = &self.field_id, .revision = 1 };
     }
 
     fn authorized(self: *State, token: []const u8, access: roles.Access, decrypt: bool) !void {
@@ -169,7 +196,8 @@ const State = struct {
         const user = proof.value;
         if (user.purpose != .ordinary or user.policy_principal != null or user.setting_principal != null or user.auth_revision != self.config.auth_revision.load(.acquire))
             return error.Forbidden;
-        if (!hasRole(user.roles, if (access == .write) p.write_role else p.read_role) or (decrypt and !hasRole(user.roles, p.decrypt_role))) return error.Forbidden;
+        const grants = if (self.column_schema != null) user.sql_roles else user.roles;
+        if (!hasRole(grants, if (access == .write) p.write_role else p.read_role) or (decrypt and !hasRole(grants, p.decrypt_role))) return error.Forbidden;
     }
 
     fn secret(self: *State) !*const record.DataKey {
@@ -187,7 +215,7 @@ const State = struct {
 
     fn associated(self: *State, row: []const u8) [32]u8 {
         var hash = Sha.init(.{});
-        hash.update("antfly/protected-document/string/v1\x00");
+        hash.update(if (self.column_schema != null) "antfly/protected-column/bytea/v1\x00" else "antfly/protected-document/string/v1\x00");
         hash.update(&self.field_id);
         hash.update(row);
         return hash.finalResult();
@@ -200,15 +228,17 @@ const State = struct {
         const nonce = sealed[0..nonce_len];
         try self.io.randomSecure(nonce);
         Cipher.encrypt(sealed[field_overhead..], sealed[nonce_len..field_overhead], string, &self.associated(row), nonce.*, (try self.secret()).*);
-        const result = try a.alloc(u8, envelope_prefix.len + std.base64.standard.Encoder.calcSize(sealed.len));
-        @memcpy(result[0..envelope_prefix.len], envelope_prefix);
-        _ = std.base64.standard.Encoder.encode(result[envelope_prefix.len..], sealed);
+        const prefix = if (self.column_schema == null) envelope_prefix else "";
+        const result = try a.alloc(u8, prefix.len + std.base64.standard.Encoder.calcSize(sealed.len));
+        @memcpy(result[0..prefix.len], prefix);
+        _ = std.base64.standard.Encoder.encode(result[prefix.len..], sealed);
         return result;
     }
 
     fn unseal(self: *State, a: A, row: []const u8, encoded: []const u8) !record.SecretBytes {
-        if (!std.mem.startsWith(u8, encoded, envelope_prefix)) return error.CorruptInput;
-        const input = encoded[envelope_prefix.len..];
+        const prefix = if (self.column_schema == null) envelope_prefix else "";
+        if (!std.mem.startsWith(u8, encoded, prefix)) return error.CorruptInput;
+        const input = encoded[prefix.len..];
         const n = try std.base64.standard.Decoder.calcSizeForSlice(input);
         if (n < field_overhead or n - field_overhead > max_string) return error.CorruptInput;
         const sealed = try a.alloc(u8, n);
@@ -236,7 +266,10 @@ fn validField(name: []const u8) bool {
 }
 
 fn checkRow(row: []const u8) !void {
-    if (row.len == 0 or row.len > 1024 or row[0] == 0) return error.InvalidProtectedDocumentKey;
+    if (row.len == 0 or row.len > 1024 or row[0] == 0 or
+        @import("../internal_keys.zig").isInternalUserKey(row) or
+        @import("../db/execution_resources.zig").isSplitMetadataKey(row) or
+        @import("../db/group_source_identity.zig").isAnchor(row)) return error.InvalidProtectedDocumentKey;
 }
 
 fn parseDocument(a: A, json: []const u8, limit: usize) !std.json.Parsed(std.json.Value) {
@@ -260,8 +293,12 @@ pub const Table = opaque {
     }
 
     pub fn create(a: A, io: std.Io, path: []const u8, config: Config) !*Table {
+        return createWithSchema(a, io, path, config, null);
+    }
+
+    fn createWithSchema(a: A, io: std.Io, path: []const u8, config: Config, schema: ?[]const u8) !*Table {
         const field_provider = config.field_keys orelse return error.ProtectedFieldKeyRequired;
-        const s = try State.allocate(a, io, config);
+        const s = try State.allocate(a, io, config, schema);
         errdefer s.destroy();
         const parent = std.fs.path.dirname(path) orelse ".";
         var random: [16]u8 = undefined;
@@ -275,13 +312,14 @@ pub const Table = opaque {
         {
             s.connection = try db.Connection.createWithOptions(a, candidate, true, .{ .file_key_provider = s.file_keys.scoped(), .create_default_full_text_index = false });
             defer s.connection.close();
+            if (s.schema_bytes) |bytes| try s.connection.db.setSchemaJson(a, bytes);
             try s.setFileIdentity();
             var key: record.DataKey = undefined;
             defer std.crypto.secureZero(u8, &key);
             try io.randomSecure(&key);
             const encoded = try record.seal(a, io, field_provider, s.keyIdentity(), &key);
             defer a.free(encoded);
-            try s.connection.backend.native_docstore.?.putCatalogRecord(key_record, encoded);
+            try s.connection.backend.native_docstore.?.putCatalogRecord(s.catalogKey(), encoded);
             try s.connection.db.sync(true);
         }
         try std.Io.Dir.cwd().renamePreserve(candidate, .cwd(), path, io);
@@ -290,7 +328,11 @@ pub const Table = opaque {
     }
 
     pub fn open(a: A, io: std.Io, path: []const u8, config: Config, read_only: bool) !*Table {
-        const s = try State.allocate(a, io, config);
+        return openWithSchema(a, io, path, config, read_only, null);
+    }
+
+    fn openWithSchema(a: A, io: std.Io, path: []const u8, config: Config, read_only: bool, schema: ?[]const u8) !*Table {
+        const s = try State.allocate(a, io, config, schema);
         errdefer s.destroy();
         return try mount(s, path, read_only);
     }
@@ -298,8 +340,13 @@ pub const Table = opaque {
     fn mount(s: *State, path: []const u8, read_only: bool) !*Table {
         s.connection = try db.Connection.openWithOptions(s.alloc, path, if (read_only) .query_readonly else .writer, .{ .file_key_provider = s.file_keys.scoped() });
         errdefer s.connection.close();
+        if (s.schema_bytes) |expected| {
+            const stored = (try s.connection.db.getSchemaJson(s.alloc)) orelse return error.InvalidProtectedColumnPolicy;
+            defer s.alloc.free(stored);
+            if (!std.mem.eql(u8, expected, stored) or !s.connection.db.usesRelationalStorage()) return error.InvalidProtectedColumnPolicy;
+        }
         try s.setFileIdentity();
-        s.wrapped = try s.connection.backend.native_docstore.?.getCatalogRecordAlloc(s.arena.allocator(), key_record) orelse return error.ProtectedFieldKeyRequired;
+        s.wrapped = try s.connection.backend.native_docstore.?.getCatalogRecordAlloc(s.arena.allocator(), s.catalogKey()) orelse return error.ProtectedFieldKeyRequired;
         const encoded = try record.decode(s.wrapped);
         if (!encoded.identity.eql(s.keyIdentity())) return error.CorruptInput;
         return @ptrCast(s);
@@ -361,6 +408,79 @@ pub const Table = opaque {
         if (!db.openModeCanWrite(s.connection.open_mode)) return error.ReadOnly;
         try checkRow(row);
         try s.connection.db.batch(.{ .deletes = &.{row}, .sync_level = .write });
+    }
+};
+
+/// One relational file, addressed by native row key. Public columns and the
+/// encrypted bytea payload share the native packed row and commit lifetime.
+pub const ColumnTable = opaque {
+    fn table(self: *ColumnTable) *Table {
+        return @ptrCast(self);
+    }
+
+    pub fn create(a: A, io: std.Io, path: []const u8, cfg: Config, schema: []const u8) !*ColumnTable {
+        return @ptrCast(try Table.createWithSchema(a, io, path, cfg, schema));
+    }
+
+    pub fn open(a: A, io: std.Io, path: []const u8, cfg: Config, schema: []const u8, read_only: bool) !*ColumnTable {
+        return @ptrCast(try Table.openWithSchema(a, io, path, cfg, read_only, schema));
+    }
+
+    pub fn close(self: *ColumnTable) void {
+        self.table().close();
+    }
+
+    pub fn put(self: *ColumnTable, token: []const u8, row: []const u8, public_json: []const u8, private: []const u8) !void {
+        const s = self.table().state();
+        try s.authorized(token, .write, false);
+        if (!db.openModeCanWrite(s.connection.open_mode)) return error.ReadOnly;
+        try checkRow(row);
+        var parsed = try parseDocument(s.alloc, public_json, max_document);
+        defer parsed.deinit();
+        const name = s.config.policy.field;
+        try s.column_schema.?.checkPublic(parsed.value, name);
+        const sealed = try s.seal(s.alloc, row, private);
+        defer s.alloc.free(sealed);
+        try parsed.value.object.put(parsed.arena.allocator(), name, .{ .string = sealed });
+        const stored = try std.json.Stringify.valueAlloc(s.alloc, parsed.value, .{});
+        defer s.alloc.free(stored);
+        try s.authorized(token, .write, false);
+        try s.connection.db.batch(.{ .writes = &.{.{ .key = row, .value = stored }}, .sync_level = .write });
+    }
+
+    pub const Row = struct {
+        public_json: []u8,
+        private_value: ?record.SecretBytes,
+
+        pub fn deinit(self: *Row, a: A) void {
+            a.free(self.public_json);
+            if (self.private_value) |*value| value.deinit(a);
+            self.* = undefined;
+        }
+    };
+
+    pub fn get(self: *ColumnTable, a: A, token: []const u8, row: []const u8, decrypt: bool) !?Row {
+        const s = self.table().state();
+        try s.authorized(token, .read, decrypt);
+        try checkRow(row);
+        const stored = (try s.connection.db.get(a, row)) orelse return null;
+        defer a.free(stored);
+        var parsed = try parseDocument(a, stored, 2 * max_document);
+        defer parsed.deinit();
+        const name = s.config.policy.field;
+        const removed = parsed.value.object.fetchOrderedRemove(name) orelse return error.CorruptInput;
+        if (removed.value != .string) return error.CorruptInput;
+        try s.column_schema.?.checkPublic(parsed.value, name);
+        const public = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+        errdefer a.free(public);
+        var private = if (decrypt) try s.unseal(a, row, removed.value.string) else null;
+        errdefer if (private) |*value| value.deinit(a);
+        try s.authorized(token, .read, decrypt);
+        return .{ .public_json = public, .private_value = private };
+    }
+
+    pub fn delete(self: *ColumnTable, token: []const u8, row: []const u8) !void {
+        try self.table().delete(token, row);
     }
 };
 
@@ -468,4 +588,105 @@ test "protected Lite documents encrypt the actual document field and enforce sco
     var reinserted = (try resumed.get(a, token, "one", true)).?;
     defer reinserted.deinit(a);
     try std.testing.expectEqualStrings(next, reinserted.bytes);
+}
+
+test "protected Lite relational columns bind SQL grants to encrypted typed rows" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "disk", .data =
+        \\{"active":"disk","keys":[{"id":"disk","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "private", .data =
+        \\{"active":"private","keys":[{"id":"private","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var disk: Keyring = .{ .alloc = a, .io = io, .path = try tmp.dir.realPathFileAlloc(io, "disk", scratch) };
+    var field: Keyring = .{ .alloc = a, .io = io, .path = try tmp.dir.realPathFileAlloc(io, "private", scratch) };
+    const path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(disk.path).?, "typed.aflite" });
+    const schema =
+        \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"visits":{"type":"integer"},"notes":{"type":"blob"}},"required":["visits","notes"],"additionalProperties":false}}}}
+    ;
+    const rdr = "11111111111111111111111111111111";
+    const wr = "22222222222222222222222222222222";
+    const priv = "33333333333333333333333333333333";
+    const alias = @import("../../system_catalog/privileges.zig").role_alias_prefix;
+    const policy: Policy = .{ .id = @splat(12), .database = "test", .table = "vitals", .table_id = 8, .field = "notes", .generation = 1, .catalog_epoch = 4, .read_role = rdr, .write_role = wr, .decrypt_role = priv };
+    var revision: std.atomic.Value(u64) = .init(7);
+    const cfg: Config = .{ .policy = policy, .issuer = "hospital", .signing_secret = "11111111111111111111111111111111", .auth_revision = &revision, .file_keys = disk.provider(), .field_keys = field.provider() };
+    const now: i64 = @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s));
+    const author = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{ .principal = "alice", .roles = &.{alias ++ wr}, .sql_roles = &.{wr}, .auth_revision = 7 }, policy.principalScope(.write), now);
+    const doctor = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{ .principal = "alice", .roles = &.{ alias ++ rdr, alias ++ priv }, .sql_roles = &.{ rdr, priv }, .auth_revision = 7 }, policy.principalScope(.read), now);
+    const reader = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{ .principal = "bob", .roles = &.{alias ++ rdr}, .sql_roles = &.{rdr}, .auth_revision = 7 }, policy.principalScope(.read), now);
+    const native = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{ .principal = "native", .roles = &.{ rdr, priv }, .auth_revision = 7 }, policy.principalScope(.read), now);
+    const marker = "private-binary-value\x00\xff\x01";
+    const pubrow = "{\"visits\":3}";
+    for ([_][]const u8{ "relational_indexes", "primary_key", "unique_constraints", "foreign_keys", "checks", "generated", "ttl", "triggers" }) |kind| {
+        const unsupported = try std.fmt.allocPrint(scratch, "{{\"{s}\":[\"notes\"],{s}", .{ kind, schema[1..] });
+        try std.testing.expectError(error.InvalidProtectedColumnPolicy, ColumnTable.create(a, io, path, cfg, unsupported));
+    }
+    {
+        const t = try ColumnTable.create(a, io, path, cfg, schema);
+        defer t.close();
+        const underlying = &t.table().state().connection.db;
+        try std.testing.expect(underlying.usesRelationalStorage());
+        try std.testing.expect(underlying.indexGeneration(@import("../../common/full_text_index_defaults.zig").default_full_text_index_name) == null);
+        try t.put(author, "one", pubrow, marker);
+        for ([_][]const u8{ "\x01private", "splitstate:one", "splitdelta:one", "\x00catalog" }) |reserved|
+            try std.testing.expectError(error.InvalidProtectedDocumentKey, t.delete(author, reserved));
+        try std.testing.expectError(error.InvalidProtectedRow, t.put(author, "one", "{\"visits\":\"3\"}", marker));
+        try std.testing.expectError(error.InvalidProtectedRow, t.put(author, "one", "{\"notes\":\"manual\"}", marker));
+        const rk = try @import("../internal_keys.zig").relationalRowKeyAlloc(scratch, "one");
+        const packed_row = (try underlying.core.getStoreValue(scratch, rk)).?;
+        try std.testing.expect(std.mem.startsWith(u8, packed_row, "AROW"));
+        try std.testing.expect(std.mem.indexOf(u8, packed_row, marker) == null);
+        try t.put(author, "one", pubrow, marker);
+        const overwritten = (try underlying.core.getStoreValue(scratch, rk)).?;
+        try std.testing.expect(!std.mem.eql(u8, packed_row, overwritten));
+        try std.testing.expectError(error.Forbidden, t.get(a, native, "one", false));
+        try std.testing.expectError(error.Forbidden, t.get(a, reader, "one", true));
+        var plain = (try t.get(a, doctor, "one", true)).?;
+        defer plain.deinit(a);
+        try std.testing.expectEqualStrings(pubrow, plain.public_json);
+        try std.testing.expectEqualSlices(u8, marker, plain.private_value.?.bytes);
+        const stored = (try underlying.get(scratch, "one")).?;
+        try underlying.batch(.{ .writes = &.{.{ .key = "two", .value = stored }}, .sync_level = .write });
+        try std.testing.expectError(error.AuthenticationFailed, t.get(a, doctor, "two", true));
+        try t.delete(author, "two");
+    }
+    try std.testing.expectError(error.InvalidProtectedFieldPolicy, Table.open(a, io, path, cfg, true));
+    try std.testing.expectError(error.Unavailable, db.Connection.openWithOptions(a, path, .query_readonly, .{ .file_key_provider = disk.provider() }));
+    try std.testing.expectError(error.Unavailable, db.Connection.openOrCreateWithOptions(a, path, .{ .file_key_provider = disk.provider() }));
+    try std.testing.expectError(error.Unavailable, db.Connection.createWithOptions(a, path, false, .{ .file_key_provider = disk.provider() }));
+    const other_schema = try std.mem.replaceOwned(u8, scratch, schema, "integer", "keyword");
+    try std.testing.expectError(error.InvalidProtectedFieldPolicy, ColumnTable.open(a, io, path, cfg, other_schema, true));
+    try std.testing.expectError(error.Unavailable, @import("restore_staging.zig").stageAfliteRestoreBackupWithOptions(a, path, "vitals", "portable", "file:///unused", .{ .file_key_provider = disk.provider(), .staging_dir = std.fs.path.dirname(path) }));
+    var public_cfg = cfg;
+    public_cfg.field_keys = null;
+    {
+        const t = try ColumnTable.open(a, io, path, public_cfg, schema, true);
+        defer t.close();
+        var public = (try t.get(a, reader, "one", false)).?;
+        defer public.deinit(a);
+        try std.testing.expectEqualStrings(pubrow, public.public_json);
+        try std.testing.expect(public.private_value == null);
+        try std.testing.expectError(error.ProtectedFieldKeyRequired, t.get(a, doctor, "one", true));
+        try std.testing.expectError(error.ReadOnly, t.delete(author, "one"));
+    }
+    const t = try ColumnTable.open(a, io, path, cfg, schema, false);
+    defer t.close();
+    var cold = (try t.get(a, doctor, "one", true)).?;
+    defer cold.deinit(a);
+    try std.testing.expectEqualSlices(u8, marker, cold.private_value.?.bytes);
+    try t.delete(author, "one");
+    try std.testing.expect((try t.get(a, doctor, "one", true)) == null);
+    try t.put(author, "one", pubrow, "");
+    var empty = (try t.get(a, doctor, "one", true)).?;
+    defer empty.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), empty.private_value.?.bytes.len);
+    revision.store(8, .release);
+    try std.testing.expectError(error.Forbidden, t.get(a, doctor, "one", true));
 }
