@@ -243,7 +243,7 @@ pub fn installedModelDirAlloc(allocator: std.mem.Allocator, io: Io, models_dir: 
         errdefer allocator.free(path);
         const matches = switch (try install_layout.receiptMatch(allocator, io, path, ref)) {
             .matching => true,
-            .unmanaged => location == .legacy and isModelDir(io, path),
+            .unmanaged => location == .legacy and install_layout.hasFlatContent(io, path),
             .different, .incomplete => false,
         };
         if (matches) return path;
@@ -495,7 +495,7 @@ pub const ModelRegistry = struct {
             if (install.name.len == 0 or install.name[0] == '.' or install.kind != .directory) continue;
             const install_path = try std.fs.path.join(self.allocator, &.{ repo_path, install.name });
             defer self.allocator.free(install_path);
-            if (download.managedDownloadState(self.allocator, io, install_path) == .unmanaged or !isModelDir(io, install_path)) continue;
+            if (download.managedDownloadState(self.allocator, io, install_path) != .complete) continue;
             const install_name = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ repo_name, install.name });
             defer self.allocator.free(install_name);
             try self.appendDiscoveredModel(io, entries, seen, install_path, if (std.mem.eql(u8, install.name, install_layout.default_install_name)) repo_name else install_name, kind_mode, null);
@@ -3085,6 +3085,11 @@ test "discovery and selection resolve installations inside repository containers
     const bare = (try resolveInstalledModelSelector(a, io, models, "owner/model", null)).?;
     defer a.free(bare);
     try std.testing.expect(std.mem.endsWith(u8, bare, "owner/model/default"));
+    const trailing = try std.fmt.allocPrint(a, "{s}/", .{models});
+    defer a.free(trailing);
+    const trailing_bare = (try resolveInstalledModelSelector(a, io, trailing, "owner/model", null)).?;
+    defer a.free(trailing_bare);
+    try std.testing.expectEqualStrings(bare, trailing_bare);
     const qualified = (try resolveInstalledModelSelector(a, io, models, "owner/model:onnx", null)).?;
     defer a.free(qualified);
     try std.testing.expect(std.mem.endsWith(u8, qualified, "owner/model/onnx"));
@@ -3462,4 +3467,18 @@ test "model selection unrelated failed pull recovers the journaled publication" 
     const selected = (try cache.resolveSelection(a, io, root, "acme/first:gguf@0123456789abcdef0123456789abcdef01234567", null)).?;
     defer a.free(selected.path);
     try std.testing.expect(std.mem.endsWith(u8, selected.path, "/acme/first"));
+}
+
+test "chat can locate a hand-placed flat model containing just an ONNX file" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "models/acme/manual");
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/acme/manual/model.onnx", .data = "model" });
+    const models = try tmp.dir.realPathFileAlloc(io, "models", a);
+    defer a.free(models);
+    const path = (try installedModelDirAlloc(a, io, models, try ModelRef.parse("acme/manual"))).?;
+    defer a.free(path);
+    try std.testing.expect(std.mem.endsWith(u8, path, "acme/manual"));
 }

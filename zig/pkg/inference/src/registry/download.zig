@@ -3286,21 +3286,23 @@ fn downloadFileAtRevisionUnchecked(
     var dest = std.Io.Dir.cwd();
     const dest_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dest_dir, filename });
     defer allocator.free(dest_path);
-    if (try existingFinalFileSatisfies(dest, io, dest_path, expected_sha256, expected_git_blob_sha1)) {
-        return .cached;
+    const hit: ?DownloadOutcome = if (try existingFinalFileSatisfies(dest, io, dest_path, expected_sha256, expected_git_blob_sha1, config.max_artifact_bytes))
+        .cached
+    else if (config.blob_store_dir != null and expected_sha256 != null and
+        try blob_store.reuse(allocator, io, config.blob_store_dir.?, expected_sha256.?, dest_path, config.max_artifact_bytes))
+        .shared
+    else
+        null;
+    if (hit) |outcome| {
+        const partial = try std.fmt.allocPrint(allocator, "{s}.part", .{dest_path});
+        defer allocator.free(partial);
+        const removed = if (dest.deleteFile(io, partial)) true else |err| switch (err) {
+            error.FileNotFound => false,
+            else => return err,
+        };
+        if (outcome == .shared or removed) try syncManagedDirectory(io, std.fs.path.dirname(dest_path) orelse ".");
+        return outcome;
     }
-    if (config.blob_store_dir) |store| if (expected_sha256) |digest| {
-        if (try blob_store.reuse(allocator, io, store, digest, dest_path)) {
-            const partial = try std.fmt.allocPrint(allocator, "{s}.part", .{dest_path});
-            defer allocator.free(partial);
-            dest.deleteFile(io, partial) catch |err| switch (err) {
-                error.FileNotFound => {},
-                else => return err,
-            };
-            try syncManagedDirectory(io, std.fs.path.dirname(dest_path) orelse ".");
-            return .shared;
-        }
-    };
 
     var headers_buf: [4][2][]const u8 = undefined;
     var n_headers: usize = 0;
@@ -3606,11 +3608,13 @@ fn existingFinalFileSatisfies(
     path: []const u8,
     expected_sha256: ?[]const u8,
     expected_git_blob_sha1: ?[]const u8,
+    max_bytes: u64,
 ) !bool {
-    dir.access(io, path, .{}) catch |err| switch (err) {
+    const stat = dir.statFile(io, path, .{}) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => return err,
     };
+    if (stat.size > max_bytes) return false;
     if (expected_sha256) |sum| {
         verifyFileSha256(dir, io, path, sum) catch return false;
         return true;
@@ -4183,9 +4187,9 @@ test "completed artifact cache reuses only digest-verified files" {
 
     const matching = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9";
     const mismatched = "0000000000000000000000000000000000000000000000000000000000000000";
-    try std.testing.expect(try existingFinalFileSatisfies(tmp.dir, std.testing.io, "payload.bin", matching, null));
-    try std.testing.expect(!(try existingFinalFileSatisfies(tmp.dir, std.testing.io, "payload.bin", mismatched, null)));
-    try std.testing.expect(!(try existingFinalFileSatisfies(tmp.dir, std.testing.io, "payload.bin", null, null)));
+    try std.testing.expect(try existingFinalFileSatisfies(tmp.dir, std.testing.io, "payload.bin", matching, null, 1024));
+    try std.testing.expect(!(try existingFinalFileSatisfies(tmp.dir, std.testing.io, "payload.bin", mismatched, null, 1024)));
+    try std.testing.expect(!(try existingFinalFileSatisfies(tmp.dir, std.testing.io, "payload.bin", null, null, 1024)));
 }
 
 test "completed artifact cache reuses Git blob verified files" {
@@ -4199,8 +4203,8 @@ test "completed artifact cache reuses Git blob verified files" {
 
     const matching = "95d09f2b10159347eece71399a7e2e907ea3df4f";
     const mismatched = "0000000000000000000000000000000000000000";
-    try std.testing.expect(try existingFinalFileSatisfies(tmp.dir, std.testing.io, "payload.bin", null, matching));
-    try std.testing.expect(!(try existingFinalFileSatisfies(tmp.dir, std.testing.io, "payload.bin", null, mismatched)));
+    try std.testing.expect(try existingFinalFileSatisfies(tmp.dir, std.testing.io, "payload.bin", null, matching, 1024));
+    try std.testing.expect(!(try existingFinalFileSatisfies(tmp.dir, std.testing.io, "payload.bin", null, mismatched, 1024)));
 }
 
 test "hub blob metadata records sha256 identities for cache reuse" {
@@ -4469,7 +4473,7 @@ test "downloadFile reuses a verified shared blob without network access" {
     const staging = try testTmpPath(allocator, tmp, "models/acme/.second.antfly-download-staging");
     defer allocator.free(staging);
     try tmp.dir.createDirPath(io, "models/acme/.second.antfly-download-staging/nested");
-    const partial = "models/acme/.second.antfly-download-staging/nested/tokenizer.json.part";
+    const partial = "models/acme/.second.antfly-download-staging/nested/model.gguf.part";
     try tmp.dir.writeFile(io, .{ .sub_path = partial, .data = "partial" });
     // The Hub URL is unreachable: success proves the bytes came from the store.
     try std.testing.expectError(error.DownloadSizeLimitExceeded, downloadFile(

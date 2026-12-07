@@ -236,10 +236,10 @@ pub const Inventory = struct {
         // A bare repository selector belongs to its default installation (or
         // the flat pre-container path), exactly as in the task-scoped owners.
         if (std.mem.indexOfAny(u8, selector, ":@") == null) {
-            var buf: [std.fs.max_path_bytes]u8 = undefined;
-            const flat = std.fmt.bufPrint(&buf, "{s}/{s}", .{ self.models_dir, selector }) catch "";
-            var default_buf: [std.fs.max_path_bytes]u8 = undefined;
-            const default_install = std.fmt.bufPrint(&default_buf, "{s}/{s}/{s}", .{ self.models_dir, selector, install_layout.default_install_name }) catch "";
+            var buf: [std.fs.max_path_bytes * 2]u8 = undefined;
+            var storage = std.heap.FixedBufferAllocator.init(&buf);
+            const flat = std.fs.path.join(storage.allocator(), &.{ self.models_dir, selector }) catch "";
+            const default_install = std.fs.path.join(storage.allocator(), &.{ flat, install_layout.default_install_name }) catch "";
             for (self.discovered, self.names) |entry, selectors| for (selectors) |name| {
                 if (!std.mem.eql(u8, name, selector)) continue;
                 if (std.mem.eql(u8, entry.path, flat) or std.mem.eql(u8, entry.path, default_install)) return entry.path;

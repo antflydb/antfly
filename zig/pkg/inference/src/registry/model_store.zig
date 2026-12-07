@@ -227,17 +227,16 @@ fn completeFlatConversion(allocator: std.mem.Allocator, io: std.Io, repo: []cons
     return false;
 }
 
-/// Convert a legacy flat installation at `<owner>/<name>` into
-/// `<owner>/<name>/default`, or finish a conversion a crash interrupted.
-fn migrateFlat(allocator: std.mem.Allocator, io: std.Io, models_dir: []const u8, repo: []const u8, report: *MigrationReport) !void {
-    const cwd = std.Io.Dir.cwd();
-    try cwd.createDirPath(io, std.fs.path.dirname(repo).?);
-    // Exclude a legacy-layout pull of the same installation.
+fn lockRepository(allocator: std.mem.Allocator, io: std.Io, repo: []const u8) !std.Io.File {
     const lock_path = try download.managedModelLockPathAlloc(allocator, repo);
     defer allocator.free(lock_path);
-    var lock = try cwd.createFile(io, lock_path, .{ .truncate = false, .lock = .exclusive });
-    defer lock.close(io);
+    return std.Io.Dir.cwd().createFile(io, lock_path, .{ .truncate = false, .lock = .exclusive });
+}
 
+/// The repository's legacy download lock protects the choice between a flat
+/// install and a container across both halves of migration.
+fn migrateFlatLocked(allocator: std.mem.Allocator, io: std.Io, models_dir: []const u8, repo: []const u8, report: *MigrationReport) !void {
+    const cwd = std.Io.Dir.cwd();
     const migrating = try download.managedSiblingPath(allocator, repo, migrating_suffix);
     defer allocator.free(migrating);
     if (cwd.statFile(io, repo, .{ .follow_symlinks = false })) |stat| {
@@ -381,7 +380,10 @@ pub fn migrateLegacy(allocator: std.mem.Allocator, io: std.Io, models_dir: []con
     defer allocator.free(root);
     try checkDirectoryWithinRoot(allocator, io, root, owner_dir);
     try checkDirectoryWithinRoot(allocator, io, root, repo);
-    try migrateFlat(allocator, io, models_dir, repo, &report);
+    try std.Io.Dir.cwd().createDirPath(io, owner_dir);
+    var lock = try lockRepository(allocator, io, repo);
+    defer lock.close(io);
+    try migrateFlatLocked(allocator, io, models_dir, repo, &report);
 
     var leaves = std.ArrayListUnmanaged([]u8).empty;
     defer {
@@ -495,7 +497,9 @@ fn pruneSiblings(allocator: std.mem.Allocator, io: std.Io, models_dir: []const u
                 const repo = try std.fs.path.join(allocator, &.{ path, entry.name[1 .. entry.name.len - migrating_suffix.len] });
                 defer allocator.free(repo);
                 var ignored: MigrationReport = .{};
-                try migrateFlat(allocator, io, models_dir, repo, &ignored);
+                var lock = try lockRepository(allocator, io, repo);
+                defer lock.close(io);
+                try migrateFlatLocked(allocator, io, models_dir, repo, &ignored);
             }
             continue;
         }

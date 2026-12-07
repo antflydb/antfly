@@ -125,7 +125,9 @@ pub fn alternateInstallDirAlloc(allocator: std.mem.Allocator, models_dir: []cons
 pub fn legacyInstallDirAlloc(allocator: std.mem.Allocator, models_dir: []const u8, owner: []const u8, name: []const u8, variant: []const u8) ![]u8 {
     if (std.mem.eql(u8, variant, "auto")) return repoDirAlloc(allocator, models_dir, owner, name);
     const digest = variantDigestHex(variant);
-    return std.fmt.allocPrint(allocator, "{s}/{s}/{s}{s}{s}", .{ models_dir, owner, name, legacy_variant_marker, digest });
+    const leaf = try std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ name, legacy_variant_marker, digest });
+    defer allocator.free(leaf);
+    return std.fs.path.join(allocator, &.{ models_dir, owner, leaf });
 }
 
 /// `candidate` is a legacy explicit-variant leaf of `requested_name`:

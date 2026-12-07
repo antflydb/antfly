@@ -133,32 +133,42 @@ fn cloneNew(allocator: std.mem.Allocator, io: std.Io, src: []const u8, dst: []co
 /// Atomically replace (or create) `dst` with a clone of `src`: clone to a
 /// sibling temporary name, then rename over the destination so readers never
 /// see it missing. Returns false when cloning is unavailable.
-fn cloneOver(allocator: std.mem.Allocator, io: std.Io, src: []const u8, dst: []const u8, verify_digest: ?[]const u8) !bool {
+const CloneMode = union(enum) {
+    publish,
+    repair,
+    materialize: struct { digest: []const u8, max_bytes: u64 },
+};
+
+fn cloneOver(allocator: std.mem.Allocator, io: std.Io, src: []const u8, dst: []const u8, mode: CloneMode) !bool {
     const cwd = std.Io.Dir.cwd();
     var nonce: [16]u8 = undefined;
     io.random(&nonce);
     // A killed clone can always be collected from the store. Its temporary
     // must never become an unlisted file in a published staging tree.
-    const blob = if (verify_digest != null) src else dst;
+    const blob = if (mode == .materialize) src else dst;
     const temp = try std.fmt.allocPrint(allocator, "{s}/.{s}{s}", .{ std.fs.path.dirname(blob) orelse ".", std.fmt.bytesToHex(nonce, .lower), temp_suffix });
     defer allocator.free(temp);
     if (!try cloneNew(allocator, io, src, temp)) return false;
     defer cwd.deleteFile(io, temp) catch {};
-    if (verify_digest) |digest| {
+    if (mode == .materialize) {
         // Verify the private snapshot we will publish. The store pathname
         // can be replaced or pruned by another process at any time.
         const stat = try cwd.statFile(io, temp, .{ .follow_symlinks = false });
-        if (stat.kind != .file or !try fileSha256Matches(io, temp, digest)) return false;
+        if (stat.kind != .file) return false;
+        if (stat.size > mode.materialize.max_bytes) return false;
+        if (!try fileSha256Matches(io, temp, mode.materialize.digest)) return false;
     }
     const file = try cwd.openFile(io, temp, .{});
     defer file.close(io);
     try file.sync(io);
-    try std.Io.Dir.rename(cwd, temp, cwd, dst, io);
+    if (mode == .publish) {
+        try std.Io.Dir.renamePreserve(cwd, temp, cwd, dst, io);
+    } else try std.Io.Dir.rename(cwd, temp, cwd, dst, io);
     return true;
 }
 
-fn bestEffortClone(allocator: std.mem.Allocator, io: std.Io, src: []const u8, dst: []const u8, digest: ?[]const u8) !bool {
-    return cloneOver(allocator, io, src, dst, digest) catch |err| switch (err) {
+fn bestEffortClone(allocator: std.mem.Allocator, io: std.Io, src: []const u8, dst: []const u8, mode: CloneMode) !bool {
+    return cloneOver(allocator, io, src, dst, mode) catch |err| switch (err) {
         error.Canceled, error.OutOfMemory => return err,
         else => false,
     };
@@ -172,6 +182,7 @@ pub fn reuse(
     store_dir: []const u8,
     sha256_hex: []const u8,
     dest_path: []const u8,
+    max_bytes: u64,
 ) !bool {
     if (!isDigest(sha256_hex)) return false;
     const blob = try blobPathAlloc(allocator, store_dir, sha256_hex);
@@ -185,7 +196,7 @@ pub fn reuse(
         error.Canceled => return err,
         else => return false,
     };
-    return bestEffortClone(allocator, io, blob, dest_path, sha256_hex);
+    return bestEffortClone(allocator, io, blob, dest_path, .{ .materialize = .{ .digest = sha256_hex, .max_bytes = max_bytes } });
 }
 
 /// Record a verified artifact in the store, and when an identical blob was
@@ -207,10 +218,23 @@ pub fn adopt(
         else => return,
     };
 
-    if (try bestEffortClone(allocator, io, blob, path, sha256_hex)) return;
+    if (cwd.access(io, blob, .{})) |_| {} else |err| switch (err) {
+        error.Canceled => return err,
+        error.FileNotFound => {
+            // Concurrent first publishers keep the winner's inode and share
+            // its blocks, even when both have already downloaded the bytes.
+            if (try bestEffortClone(allocator, io, path, blob, .publish)) return;
+            cwd.access(io, blob, .{}) catch |check_err| switch (check_err) {
+                error.Canceled => return check_err,
+                else => return,
+            };
+        },
+        else => return,
+    }
+    if (try bestEffortClone(allocator, io, blob, path, .{ .materialize = .{ .digest = sha256_hex, .max_bytes = std.math.maxInt(u64) } })) return;
     // Missing or damaged store entry. Publish a complete clone of the
     // verified staging artifact under its digest.
-    _ = try bestEffortClone(allocator, io, path, blob, null);
+    _ = try bestEffortClone(allocator, io, path, blob, .repair);
 }
 
 pub const PruneStats = struct {
@@ -357,7 +381,8 @@ test "blob store reuse clones a verified blob and rejects a damaged one" {
 
     const staged = try std.fs.path.join(a, &.{ root, "staging/nested/tokenizer.json" });
     defer a.free(staged);
-    try std.testing.expect(try reuse(a, io, store, &digest, staged));
+    try std.testing.expect(!try reuse(a, io, store, &digest, staged, payload.len - 1));
+    try std.testing.expect(try reuse(a, io, store, &digest, staged, 1024));
     const got = try tmp.dir.readFileAlloc(io, "staging/nested/tokenizer.json", a, .limited(1024));
     defer a.free(got);
     try std.testing.expectEqualStrings(payload, got);
@@ -369,10 +394,10 @@ test "blob store reuse clones a verified blob and rejects a damaged one" {
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = blob, .data = "corrupted" });
     const other = try std.fs.path.join(a, &.{ root, "other/tokenizer.json" });
     defer a.free(other);
-    try std.testing.expect(!try reuse(a, io, store, &digest, other));
+    try std.testing.expect(!try reuse(a, io, store, &digest, other, 1024));
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, other, .{}));
     try adopt(a, io, store, &digest, seed);
-    try std.testing.expect(try reuse(a, io, store, &digest, other));
+    try std.testing.expect(try reuse(a, io, store, &digest, other, 1024));
 }
 
 test "blob store reuse reports a missing blob without touching the destination" {
@@ -387,10 +412,10 @@ test "blob store reuse reports a missing blob without touching the destination" 
     const digest = sha256Hex("absent");
     const dest = try std.fs.path.join(a, &.{ root, "m/model.gguf" });
     defer a.free(dest);
-    try std.testing.expect(!try reuse(a, io, store, &digest, dest));
+    try std.testing.expect(!try reuse(a, io, store, &digest, dest, 1024));
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, dest, .{}));
     // Malformed digests are never used as store paths.
-    try std.testing.expect(!try reuse(a, io, store, "../../etc/passwd", dest));
+    try std.testing.expect(!try reuse(a, io, store, "../../etc/passwd", dest, 1024));
 }
 
 test "blob store prune removes only blobs no receipt references" {
