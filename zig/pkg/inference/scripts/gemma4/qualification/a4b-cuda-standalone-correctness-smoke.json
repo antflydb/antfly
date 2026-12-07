@@ -1,0 +1,34 @@
+{
+  "host": "Glowworm",
+  "scope": "Correctness smoke with the archived CUDA standalone build from the pageable-experts worktree while a separate compile was active. Both cases used the standalone generate entry point. Frozen prompt and output IDs came from packaged Antfly runs.",
+  "version": "antfly-inference-dev vdev\nbackends: native=true onnx=true metal=false cuda=true",
+  "runs": [
+    {
+      "case": "gemma4",
+      "returncode": 0,
+      "binary_sha256": "be52de9baa77e1a8a0a0fa8bb246e7173b2da39687e76a2a4bc0b3b4f3d8e02c",
+      "input_count": 29,
+      "input_ok": true,
+      "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "output_count": 16,
+      "output_ok": true,
+      "output_sha256": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8",
+      "committed_blocks": null,
+      "decoder_passes": null
+    },
+    {
+      "case": "diffusiongemma-invoice",
+      "returncode": 0,
+      "binary_sha256": "be52de9baa77e1a8a0a0fa8bb246e7173b2da39687e76a2a4bc0b3b4f3d8e02c",
+      "input_count": 287,
+      "input_ok": true,
+      "prompt_sha256": "e067e82889058a3867f8801bfce780ce23273eb5e0f1df082be0284fab9d7fb2",
+      "output_count": 15,
+      "output_ok": true,
+      "output_sha256": "fd3ce82c0ec56ec2f6fae383f914e46129431552342ce5ee8f1e7765458d1536",
+      "committed_blocks": 1,
+      "decoder_passes": 2,
+      "answer_ok": true
+    }
+  ]
+}
