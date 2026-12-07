@@ -64,6 +64,17 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
 
             const Manifest = [76 + 8 * voters]u8;
 
+            /// Names the local bootstrap claim. Include the local voter and
+            /// the exact versioned WAL manifest, including voter order.
+            pub fn genesisIdentity(self: Config) ![32]u8 {
+                _ = try self.local();
+                if (self.epoch != 1 or self.parent != null or self.snapshot_base != null) return error.InvalidConfiguration;
+                var frame: Manifest = undefined;
+                var identity: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(self.manifest(&frame), &identity, .{});
+                return identity;
+            }
+
             fn manifest(self: Config, frame: *Manifest) []const u8 {
                 @memcpy(frame[0..4], if (self.snapshot_base != null) "QPL4" else if (self.ordered_membership) "QPL3" else if (self.application == 0) "QPL1" else "QPL2");
                 std.mem.writeInt(u64, frame[4..12], self.node, .little);

@@ -30,6 +30,8 @@ const runtime = @import("runtime.zig");
 const protocol = @import("../common/data_raft_protocol.zig");
 const incarnation = @import("antfly_local_sources").metadata_incarnation;
 
+pub const Genesis = @import("quepaxa_genesis.zig").Genesis;
+
 const linked_storage = @import("storage_source_options").control_only;
 // This profile supports revisioned rows on both physical and linked owners.
 pub const row_protocol = protocol.batch_row_producer_protocol_version;

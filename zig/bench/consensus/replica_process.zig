@@ -41,7 +41,7 @@ const Mode = enum {
     }
 };
 
-const Cut = enum(u8) { none, raft_manifest, raft_image, vote, decision, lose_decision_reply, projection, document, cancel_read_at_document, retry_document, applied, inherited, activation };
+const Cut = enum(u8) { none, genesis_claim, genesis_manifest, genesis_checkpoint, genesis_ready, raft_manifest, raft_image, vote, decision, lose_decision_reply, projection, document, cancel_read_at_document, retry_document, applied, inherited, activation };
 const Fault = struct {
     io: std.Io,
     armed: std.atomic.Value(Cut) = .init(.none),
@@ -78,6 +78,10 @@ const Fault = struct {
     fn visit(self: *Fault, point: Cut) !void {
         if (point == .none or self.armed.load(.acquire) != point) return;
         try std.Io.File.stdout().writeStreamingAll(self.io, switch (point) {
+            .genesis_claim => "cut genesis_claim\n",
+            .genesis_manifest => "cut genesis_manifest\n",
+            .genesis_checkpoint => "cut genesis_checkpoint\n",
+            .genesis_ready => "cut genesis_ready\n",
             .raft_manifest => "cut raft_manifest\n",
             .raft_image => "cut raft_image\n",
             .vote => "cut vote\n",
@@ -464,8 +468,6 @@ pub fn main(init: std.process.Init) !void {
     const apply_path = try std.fmt.allocPrint(a, "{s}/shard", .{root});
     defer a.free(apply_path);
     var fault = Fault{ .io = init.io };
-    var wal = CrashWal{ .inner = try antfly.wal.WAL.open(wal_path.ptr, .{ .backend = .lsm }), .fault = &fault };
-    defer wal.inner.close();
     const peer_timeout_ms = try std.fmt.parseInt(u32, init.environ_map.get("ANTFLY_TEST_PEER_TIMEOUT_MS") orelse "2000", 10);
     var http: transport.StdHttpExecutor = undefined;
     try http.initInPlaceFallible(a, .{ .request_timeout_ms = peer_timeout_ms });
@@ -476,12 +478,12 @@ pub fn main(init: std.process.Init) !void {
     const installed = mode == .@"successor-recover" or mode == .@"document-successor-recover";
     const migrated = mode == .@"raft-install" or mode == .@"raft-recover";
     const voters = if (join or installed or migrated) successor else members;
-    var store = try antfly.data.ApplyStore.init(a, .{ .root_dir = apply_path, .native_source_delegate = documents_enabled });
-    defer store.deinit();
     const replacement_catalog = if (table_mode) blk: {
         const identity = args.next() orelse break :blk false;
-        if (!std.mem.eql(u8, identity, "new-incarnation") or args.next() != null) return error.InvalidTableBinding;
-        break :blk true;
+        if (args.next() != null) return error.InvalidTableBinding;
+        if (std.mem.eql(u8, identity, "new-incarnation")) break :blk true;
+        fault.armed.store(std.meta.stringToEnum(Cut, identity) orelse return error.UnknownCut, .release);
+        break :blk false;
     } else false;
     const table_binding: antfly.data.quepaxa_table.Binding = .{
         .table = if (group == 162) "docs" else "ledger",
@@ -490,7 +492,19 @@ pub fn main(init: std.process.Init) !void {
         .metadata_incarnation = if (replacement_catalog) "22222222222222222222222222222222".* else doc.fixture_incarnation,
     };
     const cfg: Log.Config = .{ .node = voters[node], .group = group, .epoch = if (join or installed) 2 else 1, .members = voters, .application = if (table_mode) try table_binding.applicationId() else if (documents_enabled) 0x444f435332 else 0, .ordered_membership = mode != .create and mode != .recover };
-    var log = if (migrated) blk: {
+    const Genesis = antfly.data.quepaxa_table.Genesis(Log);
+    var genesis: ?Genesis = if (table_mode) blk: {
+        const parent = try std.Io.Dir.cwd().openDir(init.io, std.fs.path.dirname(root) orelse ".", .{});
+        defer parent.close(init.io);
+        break :blk try Genesis.open(init.io, parent, std.fs.path.basename(root), cfg, if (mode == .@"table-create") .provision else .recover);
+    } else null;
+    defer if (genesis) |*claim| claim.deinit();
+    try fault.visit(.genesis_claim);
+    var wal = CrashWal{ .inner = try antfly.wal.WAL.open(wal_path.ptr, .{ .backend = .lsm }), .fault = &fault };
+    defer wal.inner.close();
+    var store = try antfly.data.ApplyStore.init(a, .{ .root_dir = apply_path, .native_source_delegate = documents_enabled });
+    defer store.deinit();
+    var log = if (genesis) |*claim| try claim.openLog(a, &wal) else if (migrated) blk: {
         const package = try @import("handoff_fixture.zig").read(init.io, a, args.next() orelse return error.MissingPackage);
         defer package.deinit();
         if (package.value.plan.group != group or !std.mem.eql(u64, package.value.plan.target_voters, &voters)) return error.WrongSuccessor;
@@ -509,10 +523,11 @@ pub fn main(init: std.process.Init) !void {
         var transfer: Peer.HandoffClient = .{ .group = group, .epoch = 1, .donor = donor, .receiver = cfg.node, .key = parent.handoffKey(@splat(71), cfg.node), .endpoint = uri, .transport = http.executor(), .max_bytes = 1 << 20, .timeout_ms = 2000 };
         break :blk try Log.installSuccessor(a, &wal, &transfer, cfg.node, successor);
     } else if (installed) try Log.recoverInstalled(a, &wal, cfg) else switch (mode) {
-        .create, .@"follow-create", .@"ordered-create", .@"document-create", .@"table-create" => try Log.create(a, &wal, cfg),
+        .create, .@"follow-create", .@"ordered-create", .@"document-create" => try Log.create(a, &wal, cfg),
         else => try Log.recover(a, &wal, cfg),
     };
     defer log.deinit();
+    try fault.visit(.genesis_manifest);
     if (migrated) try fault.visit(.raft_image);
     var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() };
     var sink = Sink{ .machine = .{ .machine = machine.stateMachine(), .cursor_ctx = &store, .read_cursor = cursor }, .fault = &fault };
@@ -526,7 +541,16 @@ pub fn main(init: std.process.Init) !void {
         fault.documents = &documents;
         errdefer documents.deinit();
         machine.delegate = documents.machine();
-        checkpoint = try sm.QuePaxaCheckpointedApply.openWithResults(init.io, app_dir, &log, machine.stateMachine(), if (mode == .@"document-create" or mode == .@"table-create" or mode == .@"document-join") .create else .recover, documents.outcomes.observer());
+        checkpoint = if (genesis) |*claim|
+            try claim.openApplication(&log, machine.stateMachine(), documents.outcomes.observer())
+        else
+            try sm.QuePaxaCheckpointedApply.openWithResults(init.io, app_dir, &log, machine.stateMachine(), if (mode == .@"document-create" or mode == .@"document-join") .create else .recover, documents.outcomes.observer());
+        errdefer checkpoint.deinit();
+        if (genesis) |*claim| {
+            try fault.visit(.genesis_checkpoint);
+            try claim.finish(&log, &checkpoint);
+            try fault.visit(.genesis_ready);
+        }
         sink.checkpoint = &checkpoint;
     }
     defer if (documents_enabled) {

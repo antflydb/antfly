@@ -623,7 +623,88 @@ def exercise_routed_table(binary, directory):
             raise AssertionError(f"missing document revision at slot {index}")
         return row["version"]
 
+    def reject_start(peer, mode, error, *extra, voter=None):
+        result = subprocess.run(
+            [
+                binary,
+                str(peer.node if voter is None else voter),
+                mode,
+                "0",
+                str(peer.root),
+                str(peer.group),
+                *extra,
+            ],
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            timeout=20,
+            env={**os.environ, "ANTFLY_TEST_RECOVERY_KEY": SERVICE_KEY},
+        )
+        if result.returncode == 0 or error.encode() not in result.stderr:
+            raise AssertionError(f"{mode} expected {error}: {result.stderr!r}")
+
     try:
+        # Only a provision request may reserve an empty directory. An
+        # existing data root cannot be adopted, even before the first vote.
+        b.root.rmdir()
+        reject_start(b, "table-recover", "MissingReplicaLog")
+        expect(b.root.exists(), False)
+        reject_start(a, "table-recover", "MissingReplicaLog")
+        foreign = a.root / "foreign-data"
+        foreign.write_bytes(b"belongs to another deployment")
+        reject_start(a, "table-create", "ReplicaDirectoryOccupied")
+        expect(foreign.read_bytes(), b"belongs to another deployment")
+        foreign.unlink()
+
+        # Interrupt the same voter at each boundary, then resume the claim
+        # with ordinary recovery before a peer route has opened.
+        for point in (
+            "genesis_claim",
+            "genesis_manifest",
+            "genesis_checkpoint",
+            "genesis_ready",
+        ):
+            a.start(
+                "table-create" if point == "genesis_claim" else "table-recover",
+                extra=(point,),
+                cut=point,
+            )
+            reject_start(a, "table-create", "ReplicaAlreadyOpen")
+            a.kill()
+            if point == "genesis_claim":
+                reject_start(a, "table-create", "ReplicaManifestMismatch", voter=b.node)
+            reject_start(
+                a, "table-recover", "ReplicaManifestMismatch", "new-incarnation"
+            )
+
+        # A completed installation always needs its durable application,
+        # including when its prefix is empty and the provision call repeats.
+        receipt = a.root / "quepaxa-applied.v1"
+        saved = receipt.with_suffix(".saved")
+        receipt.rename(saved)
+        reject_start(a, "table-create", "FileNotFound")
+        expect(receipt.exists(), False)
+        saved.rename(receipt)
+        wal = a.root / "wal"
+        saved_wal = root / "saved-wal"
+        wal.rename(saved_wal)
+        reject_start(a, "table-create", "MissingReplicaLog")
+        if wal.exists():
+            wal.rename(root / "rejected-empty-wal")
+        saved_wal.rename(wal)
+
+        # Previous builds already have a manifest and checkpoint but no
+        # enrollment markers. They can recover in place, never be adopted as new.
+        markers = [
+            next(a.root.glob("quepaxa-genesis-v1-*")),
+            a.root / "quepaxa-serving.v1",
+        ]
+        for marker in markers:
+            marker.rename(root / marker.name)
+        reject_start(a, "table-create", "ReplicaDirectoryOccupied")
+        a.start("table-recover")
+        a.kill()
+        for marker in markers:
+            (root / marker.name).rename(marker)
         start(*nodes)
         a.check(
             'batch docs {"inserts":{"counter":{"count":0}},"sync_level":"write"}', "ok"
@@ -677,6 +758,14 @@ def exercise_routed_table(binary, directory):
         state(c, 9, 7)
         c.check(increment.replace('"write"', '"full_index"'), "ok")
         c.kill()
+        b.kill()
+        # Losing the serving marker must never turn an already participating
+        # WAL back into a fresh voter, even when the caller repeats provision.
+        ready = b.root / "quepaxa-serving.v1"
+        ready.rename(root / ready.name)
+        reject_start(b, "table-create", "ReplicaAlreadyParticipated")
+        (root / ready.name).rename(ready)
+        b.start("table-create")
         b.kill()
         wrong = subprocess.run(
             [binary, "1", "table-recover", "0", str(b.root), "162", "new-incarnation"],
@@ -1153,5 +1242,5 @@ if __name__ == "__main__":
         exercise_table_reads(binary, directory)
         exercise_cross_shard(binary, directory)
     print(
-        "Process recovery passed at vote, decision, application, document projection, native mutation, cross-shard decision delivery, history import and epoch activation boundaries."
+        "Process recovery passed at table voter enrollment, vote, decision, application, document projection, native mutation, cross-shard decision delivery, history import and epoch activation boundaries."
     )
