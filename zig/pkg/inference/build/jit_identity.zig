@@ -270,6 +270,14 @@ fn add(b: *std.Build, tool: *std.Build.Step.Compile, root: std.Build.LazyPath, b
     if (backend == .cuda) {
         const dispatch_dependencies = [_][]const u8{
             "src/ops/cuda/cuda_compute.zig",
+            "src/ops/cuda/cuda_compute_deberta.zig",
+            "src/ops/cuda/cuda_compute_embedding_gemma2.zig",
+            "src/ops/cuda/cuda_compute_florence.zig",
+            "src/ops/cuda/cuda_compute_gemma4.zig",
+            "src/ops/cuda/cuda_compute_glide.zig",
+            "src/ops/cuda/cuda_compute_gliner.zig",
+            "src/ops/cuda/cuda_compute_lighton.zig",
+            "src/ops/cuda/cuda_compute_qwen.zig",
             "src/ops/cuda/cublaslt.zig",
             "src/architectures/deberta.zig",
             "src/architectures/gliner/boundary_engine_device.zig",

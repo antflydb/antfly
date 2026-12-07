@@ -319,7 +319,9 @@ def account(root, baseline, candidate=None):
                 group = "authored_cuda_device"
             elif name.endswith(("/cuda/kernels.zig", "/cuda/launch_abi.zig")):
                 group = "authored_cuda_launch"
-            elif name.endswith(("/native_compute.zig", "/cuda/cuda_compute.zig")):
+            elif re.search(
+                r"/(native_compute|cuda/cuda_compute)_[a-z0-9_]+\.zig$", name
+            ) or name.endswith(("/native_compute.zig", "/cuda/cuda_compute.zig")):
                 group = "authored_cpu_and_result_ownership"
             elif "/src/tile/" in name or name.startswith("zig/lib/tile/"):
                 group = "authored_tile_program_owners"
