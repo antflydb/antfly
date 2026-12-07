@@ -156,5 +156,106 @@
         2040
       ]
     }
-  ]
+  ],
+  "pinned_same_history_pilot": {
+    "method": "One replay against the same three physical GPU workers with all 31 assignments verified, including the untied output position on Wolfspider. Pinned explicitly replays native IDs. Its process clock starts after RPC startup and file warm-up. Setup and process is reported separately.",
+    "base_revision": "b1b770d90",
+    "replay_binary_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+    "tensor_split": [
+      1,
+      28,
+      33
+    ],
+    "assigned_positions_by_device": {
+      "Spiderbeetle": 1,
+      "Stinkbug": 14,
+      "Wolfspider": 16
+    },
+    "process_s": 396.0563639999999,
+    "setup_and_process_s": 401.66616229199997,
+    "prefill_s": 31.88328,
+    "decode_s": 213.75162,
+    "decode_steps": 511,
+    "model_load_s": 31.919220000000003,
+    "stdout_sha256": "52ac0600ca3560b7e2ac03e3f7adbc39266efc06b9673d8e210a7a639ddf855f",
+    "matching_prompt_ids": 3750,
+    "replayed_output_ids": 512,
+    "output_ids_sha256_le_i32": "724a55b067711fca73cec9c6c1bf0c16aac475d80fc72364efe80364a6e142b9"
+  },
+  "resident_mapping_pilot": {
+    "method": "One serial pair on the same 1/14/15 placement with forwarded uploads in both arms. Fourteen and fifteen resident layer slices expose the complete GGUF in the model arm and one allocation per packed bank in the banks arm. The recorded residency allocation size is distinct from process RSS. Elapsed times include the caller relay.",
+    "runs": [
+      {
+        "arm": "model",
+        "matching_outputs": 16,
+        "output_ids_sha256_le_i32": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+        "prefill_s": 23.004514583999992,
+        "decode_s": 2.453025541000045,
+        "fresh_s": 33.13167974999999,
+        "resident_workers": [
+          {
+            "residency_allocations": 8,
+            "residency_allocation_bytes": 14468988928,
+            "peak_rss_bytes": 4184506368
+          },
+          {
+            "residency_allocations": 8,
+            "residency_allocation_bytes": 14468988928,
+            "peak_rss_bytes": 2407170048
+          }
+        ]
+      },
+      {
+        "arm": "banks",
+        "matching_outputs": 16,
+        "output_ids_sha256_le_i32": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+        "prefill_s": 44.350871290999976,
+        "decode_s": 2.5591985000000363,
+        "fresh_s": 54.39310783399998,
+        "resident_workers": [
+          {
+            "residency_allocations": 28,
+            "residency_allocation_bytes": 5995429888,
+            "peak_rss_bytes": 4184817664
+          },
+          {
+            "residency_allocations": 30,
+            "residency_allocation_bytes": 6423674880,
+            "peak_rss_bytes": 3132489728
+          }
+        ]
+      }
+    ]
+  },
+  "prefix_coordinator_pilot": {
+    "method": "One serial 128-output pair with forwarded uploads on both resident workers. Both runs launched fresh workers. Prefix means Spiderbeetle relayed on two strictly host-key-verified SSH connections. Its request time includes the caller SSH connection and the return of the receipt.",
+    "runs": [
+      {
+        "arm": "prefix",
+        "cap": 128,
+        "output_ids_sha256_le_i32": "b13208fe69f4e521e85d0c31172fbf610de48ea046493dedee488fcb10e1d46f",
+        "prefill_s": 25.976752666000003,
+        "decode_s": 12.692207208999996,
+        "request_s": 46.35309079100006,
+        "decode_stage_and_transport_s": [
+          1.8881831649999725,
+          6.046214044000024,
+          4.757809999999999
+        ]
+      },
+      {
+        "arm": "caller",
+        "cap": 128,
+        "output_ids_sha256_le_i32": "b13208fe69f4e521e85d0c31172fbf610de48ea046493dedee488fcb10e1d46f",
+        "prefill_s": 26.008821667000007,
+        "decode_s": 20.985611790999997,
+        "request_s": 54.51856529099996,
+        "decode_stage_and_transport_s": [
+          5.38890242199966,
+          9.23064220400056,
+          6.366067164999777
+        ]
+      }
+    ]
+  }
 }
