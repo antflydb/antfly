@@ -23,6 +23,44 @@ const model = @import("models/gpt.zig");
 const ops = @import("ops/ops.zig");
 const generation = @import("pipelines/generation.zig");
 
+fn prepareStageWeightRange(cb: *const ops.ComputeBackend, cfg: model.Config, layers: [2]u16) !void {
+    const MetalCompute = @import("ops/metal_compute.zig").MetalCompute;
+    const metal: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+    const runtime = metal.data.a4b_inference orelse return;
+    if (runtime.residency_mode != .resident) return;
+    var source: ?[]const u8 = null;
+    var start: usize = std.math.maxInt(usize);
+    var end: usize = 0;
+    var name_buf: [256]u8 = undefined;
+    for (layers[0]..layers[1]) |layer| {
+        try cb.checkExecutionControl();
+        // Gate and up may share a bank or use separate banks.
+        for ([_][]const u8{ "w1", "w2", "w3" }) |projection| {
+            const name = try std.fmt.bufPrint(&name_buf, "model.layers.{d}.block_sparse_moe.packed.{s}.weight", .{ layer, projection });
+            const weight = gpt.getModelWeight(cb, cfg, name) catch |err| switch (err) {
+                error.MissingWeight, error.WeightNotFound => return,
+                else => return err,
+            };
+            defer cb.free(weight);
+            const storage = MetalCompute.getQuantizedStorage(cb, weight) orelse return;
+            if (storage.raw_owned or !storage.raw_mmap_backed or storage.packed_expert == null or
+                !storage.tensor_type.eql(.{ .known = .Q4_0 }) or storage.raw_bytes.len == 0) return;
+            const mapped = storage.raw_mmap_source_bytes orelse return;
+            if (source) |previous| {
+                if (previous.ptr != mapped.ptr or previous.len != mapped.len) return;
+            } else {
+                source = mapped;
+            }
+            const offset = std.math.sub(usize, @intFromPtr(storage.raw_bytes.ptr), @intFromPtr(mapped.ptr)) catch return;
+            if (offset > mapped.len or storage.raw_bytes.len > mapped.len - offset) return;
+            start = @min(start, offset);
+            end = @max(end, offset + storage.raw_bytes.len);
+        }
+    }
+    const bytes = metal.prepareResidentWeightRange(source orelse return, start, end);
+    if (bytes != 0) std.log.info("a4b_stage_weight_range: layers={d}:{d} mapped_bytes={d}", .{ layers[0], layers[1], bytes });
+}
+
 pub fn usesDeviceKv(stage: ?[2]u16, media: bool, f16_kv: bool, layer_count: usize, visual_suffix_enabled: bool) bool {
     const layers = stage orelse return true;
     return layers[0] == 0 or (visual_suffix_enabled and media and f16_kv and layer_count == 30 and layers[0] == 1 and layers[1] == layer_count);
@@ -83,6 +121,13 @@ pub fn run(
         !@import("architectures/gemma4_runtime.zig").isQualifiedA4bArchitecture(cfg) or
         cfg.ple_hidden_size != 0 or cfg.num_kv_shared_layers != 0 or layers[0] >= layers[1] or
         layers[1] > cfg.num_hidden_layers or tokens == 0) return error.UnsupportedShape;
+    if (comptime @import("build_options").enable_metal) {
+        if (cb.kind() == .metal and (layers[0] != 0 or layers[1] != cfg.num_hidden_layers) and
+            @import("antfly_platform").env.getenvBool("ANTFLY_INFERENCE_METAL_STAGE_WEIGHT_RANGE"))
+        {
+            try prepareStageWeightRange(cb, cfg, layers);
+        }
+    }
     var in_buf: [8192]u8 = undefined;
     // A complete A4B decode frame fits in one aligned writer buffer.
     var out_buf: [8 + 2816 * @sizeOf(f32)]u8 align(@alignOf(f32)) = undefined;

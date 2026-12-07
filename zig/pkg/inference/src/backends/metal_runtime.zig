@@ -26846,6 +26846,20 @@ pub fn tryApplyQuantizedRuntimeLinearBiasGelu(
 /// Publish a packed expert tensor as one no-copy linear slot. A descriptor
 /// identifies the logical projection inside the [expert, out, in] storage;
 /// the model-owned mmap remains the single source of truth.
+pub fn prepareMappedQuantizedWeightRange(self: anytype, source: []const u8, start: usize, end: usize) usize {
+    if (self.raw_model_mapped_buffer_prepared or start >= end or end > source.len or
+        !a4bHighMemoryFeatureEnabled("TERMITE_METAL_ENABLE_A4B_MODEL_BUFFER", "TERMITE_METAL_DISABLE_A4B_MODEL_BUFFER")) return 0;
+    const runtime = self.raw_decode_runtime orelse return 0;
+    const span = mappedDenseRawSpan(source[start..end], source, end - start, @alignOf(u16), .canonical_file_mapping) orelse return 0;
+    if (span.base_len >= source.len) return 0;
+    var device: MetalDeviceInfo = .{};
+    if (termite_metal_device_info_get(&device) != 0 or span.base_len > device.max_buffer_length) return 0;
+    // The file mapping owns the final partial page, as with the full model mapping.
+    if (termite_metal_decode_runtime_prepare_model_mapped_buffer(runtime, span.base_ptr, span.base_len) != 0) return 0;
+    self.raw_model_mapped_buffer_prepared = true;
+    return span.base_len;
+}
+
 pub fn decoderRuntimePreparePackedMoeLinear(
     self: anytype,
     storage: *const QuantizedStorage,

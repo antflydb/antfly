@@ -3391,6 +3391,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return buf.quantized_storage orelse buf.runtime_quantized_storage;
     }
 
+    pub fn prepareResidentWeightRange(self: *MetalCompute, source: []const u8, start: usize, end: usize) usize {
+        return metal_runtime.prepareMappedQuantizedWeightRange(self.provider_impl, source, start, end);
+    }
+
     /// Build a Metal weight wrapper that owns a standalone packed GGUF view.
     ///
     /// Projector/component stores are intentionally independent from the main
