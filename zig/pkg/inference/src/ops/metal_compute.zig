@@ -197,6 +197,8 @@ const A4bMappedMoeRoute = enum {
     /// Legacy opt-in probe kept for resident configurations without the full
     /// resident route enabled.
     layer0,
+    /// Opt-in, bounded prefix of a streamed model with no full residency request.
+    streamed_prefix,
 
     fn residencyPolicy(self: A4bMappedMoeRoute) metal_runtime_mod.A4bMappedMoeResidencyPolicy {
         return if (self == .resident) .resident else .streamed;
@@ -208,6 +210,7 @@ fn resolveA4bMappedMoeRoute(
     layer_index: usize,
     mapped_layer0_requested: bool,
     resident_mapped_requested: bool,
+    requested_streamed_prefix_layers: usize,
 ) error{A4bMetalRouteUnavailable}!?A4bMappedMoeRoute {
     if (config.residency_mode == .auto) return error.A4bMetalRouteUnavailable;
     if (resident_mapped_requested) {
@@ -219,6 +222,18 @@ fn resolveA4bMappedMoeRoute(
         return .resident;
     }
     if (mapped_layer0_requested and layer_index == 0) return .layer0;
+    if (config.residency_mode == .streamed and requested_streamed_prefix_layers != 0) {
+        // Charge a whole expert bank per mapped layer against the equivalent
+        // count of admitted expert slots. Keep the whole-model route resident-only.
+        const geometry = config.geometry;
+        const budgeted_experts = @as(usize, config.expert_cache_slots) * geometry.moe_layer_count;
+        const prefix_layers = @min(
+            requested_streamed_prefix_layers,
+            budgeted_experts / geometry.expert_count,
+            @as(usize, geometry.moe_layer_count) -| 1,
+        );
+        if (layer_index < prefix_layers) return .streamed_prefix;
+    }
     return null;
 }
 
@@ -9010,6 +9025,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             request.layer_index,
             mapped_layer0,
             resident_mapped_requested,
+            if (slot_arena) 0 else getenvUsize("ANTFLY_INFERENCE_METAL_MAPPED_DECODE_PREFIX_LAYERS") orelse 0,
         );
         if (mapped_route == null and !selected_page_mapped and !slot_arena) return null;
         const layout = qualifiedMoeSlotLayout(request) orelse return null;
@@ -9124,7 +9140,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                     "TERMITE_METAL_ENABLE_A4B_FUSED_GATE_UP",
                     "TERMITE_METAL_DISABLE_A4B_FUSED_GATE_UP",
                 ),
-                .layer0 => false,
+                .layer0, .streamed_prefix => false,
             };
             const fuse_gate_up = fuse_requested and mappedMoeGateUpCanFuse(
                 gate_descriptor,
@@ -9391,6 +9407,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     fn noteA4bMappedMoeAttempt(self: *MetalCompute, route: A4bMappedMoeRoute, fused_gate_up: bool) void {
         switch (route) {
             .layer0 => self.timing_stats.a4b_moe_mapped_layer0_attempts += 1,
+            .streamed_prefix => self.timing_stats.a4b_moe_mapped_prefix_attempts += 1,
             .resident => {
                 self.timing_stats.a4b_moe_resident_mapped_attempts += 1;
                 if (fused_gate_up) {
@@ -9405,6 +9422,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     fn noteA4bMappedMoeFailure(self: *MetalCompute, route: A4bMappedMoeRoute, fused_gate_up: bool) void {
         switch (route) {
             .layer0 => self.timing_stats.a4b_moe_mapped_layer0_failures += 1,
+            .streamed_prefix => self.timing_stats.a4b_moe_mapped_prefix_failures += 1,
             .resident => {
                 self.timing_stats.a4b_moe_resident_mapped_failures += 1;
                 if (fused_gate_up) {
@@ -9419,6 +9437,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     fn noteA4bMappedMoeSuccess(self: *MetalCompute, route: A4bMappedMoeRoute, fused_gate_up: bool) void {
         switch (route) {
             .layer0 => self.timing_stats.a4b_moe_mapped_layer0_successes += 1,
+            .streamed_prefix => self.timing_stats.a4b_moe_mapped_prefix_successes += 1,
             .resident => {
                 self.timing_stats.a4b_moe_resident_mapped_successes += 1;
                 if (fused_gate_up) {
@@ -52906,14 +52925,15 @@ test "metal_compute: streamed A4B policy rejects implicit mapped residency" {
         .residency_mode = .streamed,
         .memory_budget_mb = 2048,
     }, geometry);
-    try std.testing.expect((try resolveA4bMappedMoeRoute(streamed, 0, false, false)) == null);
+    try std.testing.expect((try resolveA4bMappedMoeRoute(streamed, 0, false, false, 0)) == null);
     try std.testing.expect((try resolveA4bMappedMoeRoute(
         streamed,
         geometry.moe_layer_count - 1,
         false,
         false,
+        0,
     )) == null);
-    const layer0 = (try resolveA4bMappedMoeRoute(streamed, 0, true, false)) orelse
+    const layer0 = (try resolveA4bMappedMoeRoute(streamed, 0, true, false, 0)) orelse
         return error.TestUnexpectedResult;
     try std.testing.expectEqual(A4bMappedMoeRoute.layer0, layer0);
     try std.testing.expectEqual(
@@ -52923,8 +52943,14 @@ test "metal_compute: streamed A4B policy rejects implicit mapped residency" {
     try std.testing.expect(!a4bConfigAllowsPreparedResidentMoe(streamed));
     try std.testing.expectError(
         error.A4bMetalRouteUnavailable,
-        resolveA4bMappedMoeRoute(streamed, 0, false, true),
+        resolveA4bMappedMoeRoute(streamed, 0, false, true, 0),
     );
+    // The 2 GiB minimum covers one complete bank using the equivalent slots.
+    const prefix = (try resolveA4bMappedMoeRoute(streamed, 0, false, false, 8)) orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expectEqual(A4bMappedMoeRoute.streamed_prefix, prefix);
+    try std.testing.expectEqual(metal_runtime_mod.A4bMappedMoeResidencyPolicy.streamed, prefix.residencyPolicy());
+    try std.testing.expect((try resolveA4bMappedMoeRoute(streamed, 1, false, false, 8)) == null);
 
     const resident = try backend_contracts.buildA4bInferenceConfig(.{
         .residency_mode = .resident,
@@ -52933,19 +52959,19 @@ test "metal_compute: streamed A4B policy rejects implicit mapped residency" {
     try std.testing.expect(a4bConfigAllowsPreparedResidentMoe(resident));
     try std.testing.expectEqual(
         A4bMappedMoeRoute.resident,
-        (try resolveA4bMappedMoeRoute(resident, 1, false, true)).?,
+        (try resolveA4bMappedMoeRoute(resident, 1, false, true, 0)).?,
     );
     try std.testing.expectEqual(
         A4bMappedMoeRoute.layer0,
-        (try resolveA4bMappedMoeRoute(resident, 0, true, false)).?,
+        (try resolveA4bMappedMoeRoute(resident, 0, true, false, 0)).?,
     );
-    try std.testing.expect((try resolveA4bMappedMoeRoute(resident, 1, true, false)) == null);
+    try std.testing.expect((try resolveA4bMappedMoeRoute(resident, 1, true, false, 8)) == null);
 
     var unresolved = streamed;
     unresolved.residency_mode = .auto;
     try std.testing.expectError(
         error.A4bMetalRouteUnavailable,
-        resolveA4bMappedMoeRoute(unresolved, 0, false, false),
+        resolveA4bMappedMoeRoute(unresolved, 0, false, false, 0),
     );
 }
 

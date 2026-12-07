@@ -57463,8 +57463,8 @@ int termite_metal_decode_runtime_moe_forward_q4_0_selected_pages_device(
 
 // Device-routed A4B MoE over mmap-backed packed expert tensors. Routes never
 // leave the GPU, and the dispatch remains inside the caller-owned decode
-// frame. Binding every layer can establish residency for the full model, so
-// callers must keep this entry point behind the full-resident policy gate.
+// frame. Binding every layer requires the full-resident policy. The streamed
+// callers use a budgeted layer prefix and skip the full residency request.
 static bool termite_metal_decode_runtime_request_mapped_moe_residency(
     termite_metal_decode_runtime *runtime,
     const size_t slots[3],
