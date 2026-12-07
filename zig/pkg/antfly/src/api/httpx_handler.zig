@@ -10250,6 +10250,7 @@ pub const AntflyApiHandler = struct {
             error.TableNotFound => jsonErrorResponse(ctx, 404, "not found"),
             error.TooManyActiveJobs => jsonErrorResponse(ctx, 429, "too many active research jobs"),
             error.NotLeader => metadataNotLeaderResponse(ctx),
+            error.ReadUnavailable, error.TopologyChanged => jsonErrorResponse(ctx, 503, "agent job metadata temporarily unavailable"),
             error.TableTopologyProtocolUpgradeRequired => jsonErrorResponse(ctx, 503, "agent job storage requires a cluster upgrade"),
             error.AgentJobStateTooLarge, error.AgentJobResultTooLarge => jsonErrorResponse(ctx, 422, "research job state exceeds the durable job size limit"),
             error.RateLimit => jsonErrorResponse(ctx, 429, "agent generation rate limited"),

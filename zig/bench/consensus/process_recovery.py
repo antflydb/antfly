@@ -696,10 +696,22 @@ def exercise_metadata_voters(binary, directory):
         a.check("claim 0", "error MissingMetadataIncarnation")
         a.check(f"incarnation {other_id}", "error ConflictingIncarnation")
         a.check("incarnation 0123456789abcdef0123456789abcdef", "ok")
+        c.check("poll alice", "null")
         generation = claim(a, 0)
         old_token = a.request("token")
         expect(json.loads(old_token)["generation"], generation)
-        value = '{"owner":"alice","state":"queued"}'
+        value = json.dumps(
+            {
+                "job_id": "rsj_0123456789abcdef0123456789abcdef",
+                "owner": "alice",
+                "state": "queued",
+                "request": "{}",
+                "created_at_ms": 1,
+                "updated_at_ms": 1,
+                "expires_at_ms": 0,
+            },
+            separators=(",", ":"),
+        )
 
         # Establish a fully independent history with the very same numeric
         # owner and generation. Only the original token's incarnation differs.
@@ -730,7 +742,19 @@ def exercise_metadata_voters(binary, directory):
         a.check("read", "null")
         token = a.request("token")
         expect(json.loads(token)["generation"], returned)
+        # The polling replica misses publication, then restarts with the
+        # owner offline. It must repair its row using the remaining majority.
+        c.kill()
         a.check(f"publish {token} {value}", "ok")
+        a.kill()
+        start(c)
+        c.check("poll alice", "queued")
+        c.check("poll mallory", "null")
+        c.check("token", "error NotLeader")
+        b.kill()
+        c.check("poll alice", "error ReadUnavailable")
+        c.check("poll mallory", "error ReadUnavailable")
+        start(a, b)
         claim(b, returned)
         b.check("read", value)
         for peer in nodes:

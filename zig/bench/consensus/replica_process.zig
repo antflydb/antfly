@@ -677,7 +677,8 @@ fn runMetadata(io: std.Io, root: []const u8, port: u16, genesis: *antfly.raft.st
 }
 
 fn metadataCommand(jobs: *MetadataGroup, line: []const u8, out: *std.Io.Writer) !void {
-    const key = "documents/agents:research:process-recovery";
+    const job_id = "rsj_0123456789abcdef0123456789abcdef";
+    const key = "documents/agents:research:" ++ job_id;
     var words = std.mem.tokenizeScalar(u8, line, ' ');
     const verb = words.next() orelse return error.InvalidCommand;
     if (std.mem.eql(u8, verb, "incarnation")) {
@@ -702,6 +703,16 @@ fn metadataCommand(jobs: *MetadataGroup, line: []const u8, out: *std.Io.Writer) 
         const value = words.rest();
         const published = try jobs.workAuthority().publish(token.value, key, null, value);
         return out.writeAll(if (published) "ok\n" else "conflict\n");
+    }
+    if (std.mem.eql(u8, verb, "poll")) {
+        const principal = words.next() orelse return error.InvalidCommand;
+        var store = antfly.public_api.research_jobs.Store.init(a, .{});
+        defer store.deinit();
+        try store.attachReplicatedWithAuthority(jobs.persistence(), jobs.workAuthority());
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const record = try store.load(arena.allocator(), job_id, principal) orelse return out.writeAll("null\n");
+        return out.print("{s}\n", .{@tagName(record.state)});
     }
     if (std.mem.eql(u8, verb, "read")) {
         const row = try jobs.persistence().get(a, key) orelse return out.writeAll("null\n");

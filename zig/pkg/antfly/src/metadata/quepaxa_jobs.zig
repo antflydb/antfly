@@ -330,8 +330,39 @@ pub fn Group(comptime Peer: type) type {
             if (!std.mem.startsWith(u8, key, "documents/")) return error.InvalidDocumentCheckpoint;
             try self.mutex.lock(self.peer.io);
             defer self.mutex.unlock(self.peer.io);
+            if (jobs.isAgentStateKey(key)) {
+                if (self.peer.log.config.incarnation) |id| return self.getAgentRow(a, key, id);
+            }
             _ = try self.requireLocal(try self.readPrefix());
             return self.store.getJobState(a, self.peer.log.config.group, key);
+        }
+
+        fn getAgentRow(self: *Self, a: A, key: []const u8, id: incarnation.MetadataClusterIncarnation) !?[]u8 {
+            // A status lookup needs a current projection, even on a voter
+            // that has never held the worker assignment. Capture the row
+            // while the verified application cursor is pinned.
+            const Capture = struct {
+                group: *Self,
+                alloc: A,
+                key: []const u8,
+                incarnation_id: incarnation.MetadataClusterIncarnation,
+                row: ?[]u8 = null,
+
+                pub fn open(c: *@This(), _: u64) !void {
+                    const group_id = c.group.peer.log.config.group;
+                    const projected = try c.group.store.getMetadataIncarnation(group_id) orelse return error.MissingMetadataIncarnation;
+                    if (!std.meta.eql(projected, c.incarnation_id)) return error.ConflictingIncarnation;
+                    c.row = try c.group.store.getJobState(c.alloc, group_id, c.key);
+                }
+            };
+            var capture = Capture{ .group = self, .alloc = a, .key = key, .incarnation_id = id };
+            const source: std.Random.IoSource = .{ .io = self.peer.io };
+            _ = self.peer.readSnapshot(self, source.interface(), self.max_entries, self.max_rounds, &capture) catch |err| switch (err) {
+                error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted => return error.ReadUnavailable,
+                error.ConfigurationSealed => return error.TopologyChanged,
+                else => return err,
+            };
+            return capture.row;
         }
 
         fn scan(raw: *anyopaque, a: A, after: ?[]const u8) ![]u8 {

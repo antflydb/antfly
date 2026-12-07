@@ -203,6 +203,11 @@ test "QuePaxa scoped metadata voter publishes through the linked WAL and project
         defer registration.unmount() catch unreachable;
         if (pass == 0) {
             try voter.jobs.provisionIncarnation(id);
+            const persistence = voter.jobs.persistence();
+            try std.testing.expectEqual(null, try persistence.get(a, key));
+            try std.testing.expectError(error.NotLeader, persistence.get(a, "documents/pending"));
+            try std.testing.expectError(error.NotLeader, persistence.scan(a, null));
+            try std.testing.expectError(error.NotLeader, voter.jobs.workAuthority().acquire());
             _ = try voter.jobs.claim(0);
             original = try voter.jobs.workAuthority().acquire();
             try std.testing.expect(try voter.jobs.workAuthority().publish(original, key, null, row));
