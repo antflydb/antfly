@@ -49884,8 +49884,8 @@ static int antfly_metal_capture_routed_prefill(
     id<MTLBuffer> grouped_weights, size_t weight_offset, id<MTLBuffer> output, size_t output_offset
 ) {
     const char *dir = getenv("ANTFLY_INFERENCE_METAL_PREFILL_ROUTE_DUMP");
-    if (!dir || !*dir || (rows != 896 && rows != 166)) return 0;
-    const unsigned bit = rows == 896 ? 1u : 2u;
+    if (!dir || !*dir || (rows != 896 && rows != 166 && rows != 870)) return 0;
+    const unsigned bit = rows == 896 ? 1u : (rows == 166 ? 2u : 4u);
     if (runtime->routed_prefill_capture_mask & bit) return 0;
     const size_t vector = rows * 8 * sizeof(uint32_t), activation = rows * 2816 * sizeof(float);
     id<MTLBuffer> ids = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_IDS_SLOT];
@@ -57423,12 +57423,13 @@ static bool termite_metal_decode_runtime_request_mapped_moe_residency(
 
 int termite_metal_decode_runtime_retain_active_frame_buffer(termite_metal_decode_runtime *, void *);
 
-// Automatic admission covers the full and tail chunks checked on both
-// long prompts on M4 Max. An explicit setting also serves the other trials.
+// The resident 870-row request uses the ordinary attention schedule. The
+// two long-prompt chunk sizes were qualified with separate prefill encoders.
 int antfly_metal_use_grouped_q4_routed_prefill(termite_metal_decode_runtime *runtime, size_t rows) {
     if (!runtime) return 0;
     const char *setting = getenv("ANTFLY_INFERENCE_METAL_DEVICE_PREFILL_ROUTES");
     if (setting != NULL) return termite_metal_env_flag_enabled(setting);
+    if (rows == 870 && !runtime->grouped_flash_prefill) return antfly_metal_resident_decode_request;
     return runtime->paired_q4_prefill_schedule && runtime->separate_prefill_encoders &&
         (rows == 896 || rows == 166);
 }

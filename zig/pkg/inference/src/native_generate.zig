@@ -6655,9 +6655,10 @@ fn tryRunLiveWholeModelExecutorGenerate(
     // Passing the complete long-context prompt to prepare() would preplan and
     // reserve full-prompt Metal scratch before chunked execution begins.
     const admitted_chunk = liveWholeModelPrefillChunkSize(config, prompt_ids.len);
+    const requested_chunk = @min(prompt_tokens, metal_long_prefill_chunk);
     const long_prefill_enabled = if (comptime build_options.enable_metal)
         opts.a4b_metal_long_prefill and model.session.backend() == .metal and kv_dtype == .f16 and
-            admitted_chunk >= metal_long_prefill_chunk and qualifiesMetalLongPrefill(opts.*, prompt_tokens) and
+            admitted_chunk >= requested_chunk and qualifiesMetalLongPrefill(opts.*, prompt_tokens) and
             gemma4_runtime.supportsPreparedA4bRuntimeConfig(gpt_config) and isPureGreedyConfig(config) and
             @import("util/a4b_feature_flags.zig").highMemoryFastPathEnabled() and metal_runtime.isM4Max() and
             graph_mod.metal_executor.setGroupedFlashPrefill(&runtime_model, true)
@@ -6666,7 +6667,7 @@ fn tryRunLiveWholeModelExecutorGenerate(
     defer if (comptime build_options.enable_metal) {
         if (long_prefill_enabled) _ = graph_mod.metal_executor.setGroupedFlashPrefill(&runtime_model, false);
     };
-    const prefill_chunk_size = if (long_prefill_enabled) metal_long_prefill_chunk else admitted_chunk;
+    const prefill_chunk_size = if (long_prefill_enabled) requested_chunk else admitted_chunk;
     if (opts.a4b_metal_long_prefill and opts.print_timing) {
         print("metal_a4b_long_prefill: enabled={d} admitted_chunk={d} effective_chunk={d}\n", .{ @intFromBool(long_prefill_enabled), admitted_chunk, prefill_chunk_size });
     }
@@ -8229,7 +8230,7 @@ fn qualifiesMetalLongPrefill(opts: Options, prompt_tokens: usize) bool {
     return opts.mode == .eager and opts.a4b_residency_mode == .resident and
         opts.pipeline_stage == null and opts.draft_model == null and opts.raw_prompt and
         opts.image_count == 0 and opts.video_path == null and opts.audio_count == 0 and
-        prompt_tokens >= metal_long_prefill_chunk and
+        (prompt_tokens == 870 or prompt_tokens >= metal_long_prefill_chunk) and
         (opts.prefill_chunk_size == 0 or opts.prefill_chunk_size == metal_long_prefill_chunk);
 }
 
@@ -8237,6 +8238,8 @@ test "Metal long prefill preserves shorter, streamed and explicit chunk routes" 
     var opts = try parseArgs(&.{ "model", "prompt", "--mode", "eager", "--backend", "metal", "--a4b-residency-mode", "resident", "--raw-prompt", "--max-tokens", "512", "--a4b-metal-long-prefill" });
     try std.testing.expect(opts.a4b_metal_long_prefill);
     try std.testing.expect(qualifiesMetalLongPrefill(opts, 3750));
+    try std.testing.expect(qualifiesMetalLongPrefill(opts, 870));
+    try std.testing.expect(!qualifiesMetalLongPrefill(opts, 869));
     try std.testing.expect(!qualifiesMetalLongPrefill(opts, metal_long_prefill_chunk - 1));
     try std.testing.expect(qualifiesMetalLongPrefill(opts, metal_long_prefill_chunk));
     try std.testing.expect(qualifiesMetalLongPrefill(opts, metal_long_prefill_chunk + 1));
