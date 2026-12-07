@@ -278,7 +278,7 @@ pub const Row = struct {
         if (!self.req.include_all_fields and self.req.fields.len == 0) return output.dupe(u8, "{}");
         const bytes = if (self.base_prefetched) self.prefetched.? else try self.load(if (self.req.include_all_fields) &.{} else self.req.fields);
         if (self.public_plan) |plan| return (try plan.apply(self.a, output, bytes)).json;
-        var plan = try query.PublicPlan.init(self.a, .{ .fields = self.req.fields, .include_all_fields = self.req.include_all_fields });
+        var plan = try query.PublicPlan.init(self.a, @import("query/search_exec.zig").searchLookupOptions(self.req));
         defer plan.deinit();
         return (try plan.apply(self.a, output, bytes)).json;
     }

@@ -66,13 +66,14 @@ pub fn buildLookupFieldSelectionPlan(opts: types.LookupOptions) FieldSelectionPl
     var plan = buildFieldSelectionPlan(opts.fields, opts.include_all_fields);
     plan.projection.artifact_view = opts.artifact_view;
     plan.projection.output_exact = opts.output_exact;
+    plan.projection.preserve_json_numbers = opts.preserve_json_numbers;
     plan.projection.cypher_presence_fields = opts.cypher_presence_fields;
     plan.projection.cypher_projection_json = opts.cypher_projection_json;
     return plan;
 }
 
 pub fn buildSearchFieldSelectionPlan(req: types.SearchRequest) FieldSelectionPlan {
-    return buildFieldSelectionPlan(req.fields, req.include_all_fields);
+    return buildLookupFieldSelectionPlan(search_exec.searchLookupOptions(req));
 }
 
 pub fn shouldProjectSearchStored(req: types.SearchRequest) bool {
@@ -118,9 +119,9 @@ pub fn projectStoredBytesForSearch(
     if (!shouldProjectSearchStored(req)) return try alloc.dupe(u8, raw);
     var arena = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc));
     defer arena.deinit();
-    const opts = search_exec.searchLookupOptions(req);
-    const prepared = if (req.document_projection_plan) |shared| (if (shared.matches(opts)) shared.plan else null) else null;
-    return projectWithSelectionAndOutput(arena.allocator(), alloc, doc_key, raw, buildSearchFieldSelectionPlan(req), loader, prepared);
+    const selection = buildSearchFieldSelectionPlan(req);
+    const prepared = if (req.document_projection_plan) |shared| (if (shared.matches(selection.projection)) shared.plan else null) else null;
+    return projectWithSelectionAndOutput(arena.allocator(), alloc, doc_key, raw, selection, loader, prepared);
 }
 
 pub fn projectOwnedStoredBytesForSearch(
@@ -282,7 +283,9 @@ fn projectWithSelectionAndOutput(alloc: Allocator, output: Allocator, doc_key: [
             compact = try loader.load_embeddings_compact.?(loader.ctx, alloc, doc_key);
         } else values[2] = try loader.load_embeddings(loader.ctx, alloc, doc_key);
     }
-    for (&values) |*value| if (value.*) |*logical| try normalizeLoadedNumbers(alloc, logical);
+    if (!selection.projection.preserve_json_numbers) {
+        for (&values) |*value| if (value.*) |*logical| try normalizeLoadedNumbers(alloc, logical);
+    }
     var sources: [3]document_query.ProjectionSource = undefined;
     var count: usize = 0;
     for (values, names) |value, name| if (value) |logical| {
@@ -309,7 +312,7 @@ fn projectWithSelectionAndOutput(alloc: Allocator, output: Allocator, doc_key: [
     var arena = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc));
     defer arena.deinit();
     const scratch = arena.allocator();
-    var root = try std.json.parseFromSliceLeaky(std.json.Value, scratch, raw, .{});
+    var root = try std.json.parseFromSliceLeaky(std.json.Value, scratch, raw, .{ .parse_numbers = !selection.projection.preserve_json_numbers });
     if (root != .object) root = .{ .object = .empty };
     for (sources[0..count]) |source| try root.object.put(scratch, source.name, source.value);
     var projected = try document_query.projectLookupView(scratch, root, selection.projection);
@@ -461,7 +464,7 @@ test "public graph metric borrowed wire local search shares plans and bounds syn
     const loader: SpecialFieldLoader = .{ .ctx = null, .load_chunks = Loader.none, .load_artifacts = Loader.none, .load_embeddings = Loader.small };
     var input = std.Io.Writer.Allocating.init(a);
     defer input.deinit();
-    try input.writer.writeAll("{\"keep\":1,\"omit\":[");
+    try input.writer.writeAll("{\"keep\":1.00,\"omit\":[");
     for (0..20000) |i| {
         if (i != 0) try input.writer.writeByte(',');
         try input.writer.writeAll("{\"n\":0,\"s\":\"x\"}");
@@ -477,6 +480,14 @@ test "public graph metric borrowed wire local search shares plans and bounds syn
             const result = try projectStoredBytesForSearch(counter.allocator(), req, "doc", input.written(), loader);
             defer counter.allocator().free(result);
             try std.testing.expectEqualStrings(if (fields.len == 1 or std.mem.endsWith(u8, fields[1], ".*")) "{\"keep\":1}" else "{\"keep\":1,\"_embeddings\":1}", result);
+        }
+        var sql_req = req;
+        sql_req.preserve_json_numbers = true;
+        try std.testing.expect(!req.document_projection_plan.?.matches(search_exec.searchLookupOptions(sql_req)));
+        {
+            const result = try projectStoredBytesForSearch(counter.allocator(), sql_req, "doc", input.written(), loader);
+            defer counter.allocator().free(result);
+            try std.testing.expectEqualStrings(if (fields.len == 1 or std.mem.endsWith(u8, fields[1], ".*")) "{\"keep\":1.00}" else "{\"keep\":1.00,\"_embeddings\":1}", result);
         }
         try std.testing.expectEqual(before, plan.arena.queryCapacity());
         try std.testing.expectEqual(@as(usize, 0), counter.live);

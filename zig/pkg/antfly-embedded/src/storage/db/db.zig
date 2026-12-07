@@ -54421,7 +54421,7 @@ pub const DB = struct {
         if (request.value_search_work == null) request.value_search_work = &value_work;
         var projection: ?@import("document_query.zig").SpanProjectionPlan = null;
         defer if (projection) |*plan| plan.deinit();
-        const projection_opts: types.LookupOptions = .{ .fields = req.fields, .include_all_fields = req.include_all_fields };
+        const projection_opts = db_query_search.searchLookupOptions(req);
         const shared_matches = if (req.document_projection_plan) |shared| shared.matches(projection_opts) else false;
         if (req.include_stored and !req.count_only and req.limit != 0 and !req.defer_stored_projection and db_query_projection.shouldProjectSearchStored(req) and !shared_matches) {
             projection = try @import("document_query.zig").SpanProjectionPlan.init(alloc, projection_opts);
@@ -54449,7 +54449,7 @@ pub const DB = struct {
         var owned_plan: ?protocol.Plan = if (borrowed == null) try protocol.decode(arena.allocator(), req.field_projection_json) else null;
         defer if (owned_plan) |*owned| owned.deinit();
         const plan = borrowed orelse &owned_plan.?;
-        var public_plan = try @import("document_query.zig").PublicPlan.init(arena.allocator(), .{ .fields = req.fields, .include_all_fields = req.include_all_fields });
+        var public_plan = try @import("document_query.zig").PublicPlan.init(arena.allocator(), db_query_search.searchLookupOptions(req));
         defer public_plan.deinit();
         const operands = try @import("field_projection_source.zig").OperandPlans.init(arena.allocator(), plan);
         var schema = self.core.acquireSchemaView();
@@ -54530,7 +54530,7 @@ pub const DB = struct {
         var owned_scalar: ?scalar.Plan = if (scalar_eligible and borrowed_scalar == null) try scalar.decode(scalar_arena.allocator(), req.field_projection_json) else null;
         defer if (owned_scalar) |*plan| plan.deinit();
         const scalar_plan: ?*const scalar.Plan = borrowed_scalar orelse (if (owned_scalar) |*plan| plan else null);
-        var scalar_public_plan = if (scalar_plan != null) try @import("document_query.zig").PublicPlan.init(scalar_arena.allocator(), .{ .fields = req.fields, .include_all_fields = req.include_all_fields }) else null;
+        var scalar_public_plan = if (scalar_plan != null) try @import("document_query.zig").PublicPlan.init(scalar_arena.allocator(), db_query_search.searchLookupOptions(req)) else null;
         defer if (scalar_public_plan) |*plan| plan.deinit();
         const scalar_operands = if (scalar_plan) |plan| try @import("field_projection_source.zig").OperandPlans.init(scalar_arena.allocator(), plan) else null;
         var scalar_authorities: @import("../conditional_source.zig").Window = .{};
@@ -54539,7 +54539,12 @@ pub const DB = struct {
         var scalar_metadata_rows: usize = 0;
         var scalar_certificate_rows: usize = 0;
         var scalar_fallback_rows: usize = 0;
-        const lookup_opts: types.LookupOptions = .{ .output_exact = req.document_output_exact, .fields = if (req.defer_stored_projection) &.{} else req.fields, .include_all_fields = req.defer_stored_projection or req.include_all_fields };
+        var lookup_opts = db_query_search.searchLookupOptions(req);
+        lookup_opts.output_exact = req.document_output_exact;
+        if (req.defer_stored_projection) {
+            lookup_opts.fields = &.{};
+            lookup_opts.include_all_fields = true;
+        }
         var plans = try LookupProjectionPlans.init(alloc, lookup_opts);
         defer plans.deinit();
         var read: ?docstore_mod.DocStore.Txn = if (pinned) |captured_read| try captured_read.forkRead() else try self.core.store.beginReadTxn();
