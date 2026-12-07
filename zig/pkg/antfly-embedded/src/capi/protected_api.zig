@@ -88,6 +88,27 @@ fn put(root: *h.Handle, name: []const u8, proof: []const u8, key: []const u8, js
     }
 }
 
+pub fn antfly_db_protected_document_batch(ptr: ?*anyopaque, name: Slice, token: Slice, intents: ?[*]const h.capi.WriteIntent, count: usize) callconv(.c) Code {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_document_batch), .{ .name = "antfly_db_protected_document_batch" }), .{ ptr, name, token, intents, count });
+    const Table = @import("../storage/lite/protected_documents.zig").Table;
+    if ((intents == null and count != 0) or count > Table.max_batch_count) return h.capi.mapError(error.InvalidArgument);
+    return call(ptr, true, .{ name.bytes(), token.bytes(), if (intents) |items| items[0..count] else &.{} }, documentBatch);
+}
+
+fn documentBatch(root: *h.Handle, name: []const u8, proof: []const u8, intents: []const h.capi.WriteIntent) !void {
+    const table = try catalog.getProtected(root, name);
+    if (table != .document) return error.InvalidArgument;
+    const Table = @import("../storage/lite/protected_documents.zig").Table;
+    const mutations = try root.alloc.alloc(Table.Mutation, intents.len);
+    defer root.alloc.free(mutations);
+    for (intents, mutations) |intent, *mutation| {
+        if (intent.key.ptr == null or (intent.value.ptr == null and intent.value.len != 0) or (intent.is_delete and intent.value.len != 0)) return error.InvalidArgument;
+        mutation.* = .{ .key = intent.key.bytes(), .document = if (intent.is_delete) null else intent.value.bytes() };
+    }
+    try table.document.batch(proof, mutations);
+}
+
 pub fn antfly_db_protected_get(ptr: ?*anyopaque, name: Slice, token: Slice, key: Slice, decrypt: bool, out_ptr: ?*Buffer, bytes_ptr: ?*Buffer) callconv(.c) Code {
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_get), .{ .name = "antfly_db_protected_get" }), .{ ptr, name, token, key, decrypt, out_ptr, bytes_ptr });
@@ -159,7 +180,7 @@ fn rewrap(root: *h.Handle, name: []const u8, secret: []const u8, request: []cons
 }
 
 comptime {
-    @import("exports.zig").publish(@This(), &.{ "antfly_db_set_protected_table_authority", "antfly_db_set_protected_table_revisions", "antfly_db_protected_table_policy", "antfly_db_protected_put", "antfly_db_protected_get", "antfly_db_protected_delete", "antfly_db_protected_select_json", "antfly_db_protected_rewrap_key" });
+    @import("exports.zig").publish(@This(), &.{ "antfly_db_set_protected_table_authority", "antfly_db_set_protected_table_revisions", "antfly_db_protected_table_policy", "antfly_db_protected_put", "antfly_db_protected_document_batch", "antfly_db_protected_get", "antfly_db_protected_delete", "antfly_db_protected_select_json", "antfly_db_protected_rewrap_key" });
 }
 
 test "capi named protected table enrollment guards ordinary access and database backups across reopen" {

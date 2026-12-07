@@ -719,6 +719,9 @@ antfly_error_code antfly_db_protected_table_policy(antfly_db *db, antfly_slice t
  * empty. For relational rows, JSON carries public values and private_bytes is
  * the binary column. Release decrypted buffers with antfly_buffer_free_zero. */
 antfly_error_code antfly_db_protected_put(antfly_db *db, antfly_slice table_name, antfly_slice proof, antfly_slice row_key, antfly_slice json, antfly_slice private_bytes);
+/* Atomically insert/replace and delete distinct keys in a protected document table.
+ * A write carries document JSON including the enrolled field. Deletes have empty values. */
+antfly_error_code antfly_db_protected_document_batch(antfly_db *db, antfly_slice table_name, antfly_slice proof, const antfly_write_intent *writes, size_t write_count);
 antfly_error_code antfly_db_protected_get(antfly_db *db, antfly_slice table_name, antfly_slice proof, antfly_slice row_key, bool decrypt, antfly_buffer *out_json, antfly_buffer *out_private_bytes);
 antfly_error_code antfly_db_protected_delete(antfly_db *db, antfly_slice table_name, antfly_slice proof, antfly_slice row_key);
 antfly_error_code antfly_db_protected_select_json(antfly_db *db, antfly_slice table_name, antfly_slice proof, antfly_slice sql, antfly_slice parameters_json, antfly_buffer *out_result);

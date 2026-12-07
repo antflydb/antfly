@@ -507,10 +507,16 @@ pub const Table = opaque {
         return s.connection.backend.copyStableSnapshotWithKeys(destination, false, .{ .rotation = .{ .mode = .rewrap, .provider = keys.scoped() } });
     }
 
-    pub fn put(self: *Table, token: []const u8, row: []const u8, json: []const u8) !void {
-        const s = self.state();
-        try s.authorized(token, .write, false);
-        if (!db.openModeCanWrite(s.connection.open_mode)) return error.ReadOnly;
+    pub const Mutation = struct {
+        key: []const u8,
+        /// A null value deletes the document.
+        document: ?[]const u8,
+    };
+
+    pub const max_batch_count = 1024;
+    pub const max_batch_bytes = 16 * 1024 * 1024;
+
+    fn encodeDocument(s: *State, row: []const u8, json: []const u8) ![]u8 {
         try checkRow(row);
         var parsed = try parseDocument(s.alloc, json, max_document);
         defer parsed.deinit();
@@ -521,12 +527,64 @@ pub const Table = opaque {
         const encoded = try s.seal(s.alloc, row, input);
         defer s.alloc.free(encoded);
         value.* = .{ .string = encoded };
-        const stored = try std.json.Stringify.valueAlloc(s.alloc, parsed.value, .{});
+        return std.json.Stringify.valueAlloc(s.alloc, parsed.value, .{});
+    }
+
+    pub fn put(self: *Table, token: []const u8, row: []const u8, json: []const u8) !void {
+        const s = self.state();
+        try s.authorized(token, .write, false);
+        if (!db.openModeCanWrite(s.connection.open_mode)) return error.ReadOnly;
+        const stored = try encodeDocument(s, row, json);
         defer s.alloc.free(stored);
         // Wrapping on first use can contact an external provider. Recheck the
         // role revision and token lifetime before submitting the mutation.
         try s.authorized(token, .write, false);
         try s.connection.db.batch(.{ .writes = &.{.{ .key = row, .value = stored }}, .sync_level = .write });
+    }
+
+    pub fn batch(self: *Table, token: []const u8, mutations: []const Mutation) !void {
+        const s = self.state();
+        const grant = try s.admit(token, .write, false);
+        if (!db.openModeCanWrite(s.connection.open_mode)) return error.ReadOnly;
+        if (mutations.len > max_batch_count) return error.ProtectedFieldTooLarge;
+        if (mutations.len == 0) return;
+
+        var remaining: usize = max_batch_bytes;
+        var keys: std.StringHashMapUnmanaged(void) = .empty;
+        defer keys.deinit(s.alloc);
+        try keys.ensureTotalCapacity(s.alloc, @intCast(mutations.len));
+        var insert_count: usize = 0;
+        for (mutations) |mutation| {
+            try checkRow(mutation.key);
+            if (keys.getOrPutAssumeCapacity(mutation.key).found_existing) return error.InvalidProtectedDocumentKey;
+            remaining = std.math.sub(usize, remaining, mutation.key.len) catch return error.ProtectedFieldTooLarge;
+            if (mutation.document) |json| {
+                if (json.len > max_document) return error.ProtectedFieldTooLarge;
+                remaining = std.math.sub(usize, remaining, json.len) catch return error.ProtectedFieldTooLarge;
+                insert_count += 1;
+            }
+        }
+
+        const writes = try s.alloc.alloc(@import("../db/types.zig").BatchWrite, insert_count);
+        defer s.alloc.free(writes);
+        const deletes = try s.alloc.alloc([]const u8, mutations.len - insert_count);
+        defer s.alloc.free(deletes);
+        var written: usize = 0;
+        defer for (writes[0..written]) |item| s.alloc.free(item.value);
+        var deleted: usize = 0;
+        for (mutations) |mutation| {
+            if (mutation.document) |json| {
+                writes[written] = .{ .key = mutation.key, .value = try encodeDocument(s, mutation.key, json) };
+                written += 1;
+            } else {
+                deletes[deleted] = mutation.key;
+                deleted += 1;
+            }
+        }
+        // The wrapping provider may block. Revalidate the admitted principal
+        // just before the single native commit for all writes and deletes.
+        try grant.check(s);
+        try s.connection.db.batch(.{ .writes = writes, .deletes = deletes, .sync_level = .write });
     }
 
     pub fn get(self: *Table, a: A, token: []const u8, row: []const u8, decrypt: bool) !?record.SecretBytes {
@@ -756,6 +814,22 @@ test "protected Lite documents encrypt the actual document field and enforce sco
         const read = try issue(scratch, policy, .read, &.{"reader"}, now);
         const decrypt = try issue(scratch, policy, .read, &.{ "reader", "clinician" }, now);
         try table.put(put, "one", patient);
+        const pair: []const Table.Mutation = &.{ .{ .key = "two", .document = patient }, .{ .key = "three", .document = patient } };
+        try std.testing.expectError(error.Forbidden, table.batch(read, pair));
+        try table.batch(put, pair);
+        const raw_two = (try table.state().connection.db.get(scratch, "two")).?;
+        const raw_three = (try table.state().connection.db.get(scratch, "three")).?;
+        try std.testing.expect(!std.mem.eql(u8, raw_two, raw_three));
+        try std.testing.expect(std.mem.indexOf(u8, raw_two, marker) == null);
+        try std.testing.expectError(error.ProtectedFieldRequired, table.batch(put, &.{ .{ .key = "two", .document = null }, .{ .key = "four", .document = patient }, .{ .key = "five", .document = "{}" } }));
+        try std.testing.expectError(error.InvalidProtectedDocumentKey, table.batch(put, &.{ .{ .key = "two", .document = null }, .{ .key = "two", .document = patient } }));
+        try std.testing.expectEqualStrings(raw_two, (try table.state().connection.db.get(scratch, "two")).?);
+        try std.testing.expect((try table.get(a, read, "four", false)) == null);
+        try table.batch(put, &.{ .{ .key = "two", .document = null }, .{ .key = "four", .document = patient } });
+        try std.testing.expect((try table.get(a, read, "two", false)) == null);
+        var fourth = (try table.get(a, decrypt, "four", true)).?;
+        defer fourth.deinit(a);
+        try std.testing.expectEqualStrings(patient, fourth.bytes);
         const raw = (try table.state().connection.db.get(scratch, "one")).?;
         try std.testing.expect(std.mem.indexOf(u8, raw, marker) == null);
         try table.put(put, "one", patient);

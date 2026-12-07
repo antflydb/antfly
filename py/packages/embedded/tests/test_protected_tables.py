@@ -89,6 +89,15 @@ def test_named_protected_tables_with_signed_grants(require_native, tmp_path, rel
             table.put(author, "key", public, private_bytes=value)
         else:
             table.put(author, "key", {**public, "notes": value})
+        if not relational:
+            payload = {**public, "notes": value}
+            table.batch(author, [("another", payload), ("third", payload)])
+            with pytest.raises(af.errors.InvalidArgumentError):
+                table.batch(author, [af.WriteIntent("another", delete=True), ("invalid", public)])
+            assert table.get(decrypt, "another", decrypt=True) == (payload, None)
+            table.batch(author, [af.WriteIntent("third", delete=True), ("fourth", payload)])
+            with pytest.raises(af.errors.NotFoundError):
+                table.get(read, "third")
         with pytest.raises(af.errors.InvalidArgumentError):
             db.open_table("reports")
         with pytest.raises(af.errors.InvalidArgumentError):

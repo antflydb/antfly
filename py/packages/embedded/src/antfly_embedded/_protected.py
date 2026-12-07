@@ -25,10 +25,12 @@ from . import _ffi, errors
 from ._json import JSONInput, decode_json_response, encode_json_input, encode_text
 
 if TYPE_CHECKING:
-    from ._database import Database
+    from ._database import Database, WriteLike
 
 
-def protected_call(root: Database, operation: str, *inputs: bytes | int | bool, outputs: int = 0) -> list[bytes | None]:
+def protected_call(
+    root: Database, operation: str, *inputs: bytes | int | bool | ctypes.Array | None, outputs: int = 0
+) -> list[bytes | None]:
     function = getattr(root._lib, "antfly_db_" + operation, None)
     wipe = getattr(root._lib, "antfly_buffer_free_zero", None)
     if function is None or wipe is None:
@@ -82,6 +84,34 @@ class ProtectedTable:
             encode_json_input(value),
             private_bytes,
         )
+
+    def batch(self, proof: str | bytes, writes: Sequence[WriteLike]) -> None:
+        """Atomically insert, replace or delete distinct protected document keys."""
+        from ._database import _build_write_intents, _normalize_write
+
+        if len(writes) > 1024:
+            raise ValueError("protected document batches accept at most 1024 keys")
+        normalized = []
+        size = 0
+        for write in writes:
+            try:
+                item = _normalize_write(write)
+            except TypeError:
+                raise TypeError("expected a WriteIntent or a write tuple") from None
+            value_size = 0 if item.delete else len(item.value)
+            size += len(encode_text(item.key)) + value_size
+            if value_size > 256 * 1024 or size > 16 * 1024 * 1024:
+                raise ValueError("protected document batch exceeds the size limit")
+            normalized.append(item)
+        intents, owners = _build_write_intents(normalized)
+        try:
+            protected_call(
+                self._root, "protected_document_batch", self._name, encode_text(proof), intents, len(normalized)
+            )
+        finally:
+            for owner in owners or ():
+                if owner is not None:
+                    ctypes.memset(owner, 0, ctypes.sizeof(owner))
 
     def get(
         self, proof: str | bytes, key: str | bytes, *, decrypt: bool = False, raw: bool = False

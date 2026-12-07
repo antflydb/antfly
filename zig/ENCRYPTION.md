@@ -386,7 +386,16 @@ var full = (try patients.get(allocator, clinician_proof, "patient-1", true)).?;
 defer full.deinit(allocator); // includes notes
 ```
 
-This mode accepts whole-document point writes, reads and deletes. Documents may contain up to 256 top-level scalar fields and 256 KiB of input. Field names start with an ASCII letter and contain letters, digits or underscores. The protected field holds a string of up to 64 KiB. The owner creates no full-text index. Ordinary SQL, query, index, enrichment, patch, bulk import and logical backup entry points cannot open the file with a conventional Lite keyring, including the underlying file keyring used at enrollment.
+This mode accepts whole-document point writes, reads, deletes and atomic write batches. Documents may contain up to 256 top-level scalar fields and 256 KiB of input. Field names start with an ASCII letter and contain letters, digits or underscores. The protected field holds a string of up to 64 KiB. The owner creates no full-text index. Ordinary SQL, query, index, enrichment, patch, bulk import and logical backup entry points cannot open the file with a conventional Lite keyring, including the underlying file keyring used at enrollment.
+
+A signed writer can use `Table.batch` to insert, replace, and delete documents
+in one commit. In Python, for example, `table.batch(proof, [("p2", document),
+WriteIntent("p1", delete=True)])` replaces or creates `p2` and removes `p1`.
+The native owner validates every key, seals each protected value, then checks the
+writer grant again before committing. A malformed document or a repeated key
+rejects the batch. Each call accepts up to 1,024 distinct keys and 16 MiB of
+combined key and input document bytes. Named C callers use
+`antfly_db_protected_document_batch`.
 
 For recovery, close the writer, take a physical copy of the complete Lite file, and keep the trusted policy, issuer configuration and both wrapping keys recoverable. Open the copy through `Table.open`. A host with only the authorized file provider can serve public fields. It needs the independent field provider to decrypt private values. The authorized owner caches the unwrapped field key for the lifetime of the handle and checks the principal revision on each operation. Existing named tables, relational columns, nested paths, logical export, online policy changes and key retirement remain outside this mode.
 
