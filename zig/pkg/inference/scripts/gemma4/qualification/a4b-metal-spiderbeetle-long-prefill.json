@@ -1,0 +1,19 @@
+{
+  "host": "Spiderbeetle",
+  "device": "Apple M4",
+  "memory_bytes": 17179869184,
+  "prompt_tokens": 3750,
+  "output_tokens": 16,
+  "native_binary_sha256": "3578b25bef019b45c7eeaa2c1837c348c76c880c807c23dd5d161e77b8e4b0d0",
+  "pinned_binary_sha256": "1501e9c7f78fbbc0c57fd554eccd0639c0d8c08f4ba78630a059fc487c40f63a",
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "prompt_file_sha256": "22ae7bf63236240fc180213e0fe51ae5e0c68801afc6a55c1e1b13c01daac83e",
+  "native_prompt_ids_sha256_le_i32": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+  "native_output_ids_sha256_le_i32": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+  "scope": "One warm-file fresh process per arm, in table order. Both native arms used compiled whole-model streamed Metal, a 4096 MiB expert budget and a 4096 MiB KV budget. Pinned used automatic fitting, batch and microbatch 512, and context 4352. All arms used a raw prompt, greedy sampling and F16 KV. Both native runs reproduced the first 16 IDs of the earlier 128-chunk 512-output run. The independent pinned token trace is pending.",
+  "runs": [
+    {"arm": "antfly", "prefill_chunk_rows": 128, "prefill_ms": 60265, "decode_ms": 3524, "fresh_s": 64.662937},
+    {"arm": "antfly", "prefill_chunk_rows": 512, "prefill_ms": 48052, "decode_ms": 3200, "fresh_s": 52.130952},
+    {"arm": "pinned", "prefill_ms": 80876.15, "decode_ms": 3622.11, "fresh_s": 121.425982}
+  ]
+}
