@@ -46,7 +46,7 @@ pub fn reserveWorkspace(estimate: *@import("../runtime/tier/memory.zig").Estimat
 
 pub const Provider = struct {
     allocator: std.mem.Allocator,
-    lib: std.DynLib,
+    lib: ?std.DynLib,
     matrix: Matrix,
     vector: Vector,
     bmm: Bmm,
@@ -64,6 +64,23 @@ pub const Provider = struct {
     file_matrix_calls: usize = 0,
     staged_calls: usize = 0,
     pub fn open(allocator: std.mem.Allocator, path: []const u8) !Provider {
+        if (std.mem.eql(u8, path, "builtin")) {
+            if (comptime !@import("build_options").enable_metal or @import("builtin").os.tag != .macos) return error.InvalidReferenceProvider;
+            const env = @import("antfly_platform").env;
+            return .{
+                .allocator = allocator,
+                .lib = null,
+                .device_rms = @extern(DeviceRms, .{ .name = "antfly_reference_device_rms" }),
+                .file_matrix = if (env.getenvBool("ANTFLY_DIFFUSIONGEMMA_METAL_COMPACT_EXPERT_READ")) @extern(FileMatrix, .{ .name = "antfly_reference_bf16_matrix_file_weight" }) else null,
+                .device_matrix = @extern(DeviceMatrix, .{ .name = "antfly_reference_device_bf16_matrix" }),
+                .matrix = @extern(Matrix, .{ .name = "antfly_reference_bf16_matrix" }),
+                .vector = @extern(Vector, .{ .name = "antfly_reference_bf16_vector" }),
+                .device_bmm = if (env.getenvBool("ANTFLY_DIFFUSIONGEMMA_METAL_RESIDENT_BMM")) @extern(DeviceBmm, .{ .name = "antfly_reference_device_bf16_bmm" }) else null,
+                .bmm = @extern(Bmm, .{ .name = "antfly_reference_bf16_bmm" }),
+                .device_softmax = if (env.getenvBool("ANTFLY_DIFFUSIONGEMMA_METAL_RESIDENT_SOFTMAX")) @extern(DeviceSoftmax, .{ .name = "antfly_reference_device_softmax" }) else null,
+                .probabilities = @extern(Probabilities, .{ .name = "antfly_reference_softmax" }),
+            };
+        }
         var lib = try std.DynLib.open(path);
         errdefer lib.close();
         return .{
@@ -82,7 +99,7 @@ pub const Provider = struct {
     }
     pub fn openConfigured(allocator: std.mem.Allocator) !?Provider {
         const path = configuredPath() orelse return null;
-        if (!std.fs.path.isAbsolute(path)) return error.InvalidReferenceProvider;
+        if (!std.mem.eql(u8, path, "builtin") and !std.fs.path.isAbsolute(path)) return error.InvalidReferenceProvider;
         var provider = try open(allocator, path);
         errdefer provider.close();
         if (provider.device_matrix == null or provider.device_rms == null) return error.InvalidReferenceProvider;
@@ -105,7 +122,7 @@ pub const Provider = struct {
             if (self.file_matrix != null) std.debug.print("reference compact expert matrices={d}\n", .{self.file_matrix_calls});
             std.debug.print("reference linear resident={d} staged={d} RMS resident={d} staged={d}\n", .{ self.resident_calls, self.staged_calls, self.norms_direct, self.norms_staged });
         }
-        self.lib.close();
+        if (self.lib) |*lib| lib.close();
     }
 };
 

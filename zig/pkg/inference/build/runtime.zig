@@ -1098,6 +1098,9 @@ pub fn configureMetal(
     module.linkFramework("Metal", .{});
     module.linkFramework("MetalPerformanceShaders", .{});
     module.addCSourceFile(.{ .file = b.path(pathJoin(b, paths.inference_root, "src/backends/metal_kernels.m")), .flags = &.{"-fobjc-arc"} });
+    module.linkFramework("MetalPerformanceShadersGraph", .{});
+    module.link_libcpp = true;
+    module.addCSourceFile(.{ .file = b.path(pathJoin(b, paths.inference_root, "src/ops/metal/bf16_mps.mm")), .flags = &.{ "-fobjc-arc", "-std=c++17" } });
 }
 
 fn addMacosSdkPaths(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget) void {
