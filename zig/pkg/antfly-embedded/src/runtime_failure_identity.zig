@@ -1136,6 +1136,9 @@ const mappings = [_]Mapping{
     .{ .status = .graph_constraint_not_validated, .err = error.GraphConstraintNotValidated },
     .{ .status = .graph_constraint_already_exists, .err = error.GraphConstraintAlreadyExists },
     .{ .status = .transaction_prepare_aborted_graph_cycle, .err = error.TransactionPrepareAbortedGraphCycle },
+    .{ .status = .lsm_directory_key_required, .err = error.LsmDirectoryKeyRequired },
+    .{ .status = .corrupt_input, .err = error.CorruptInput },
+    .{ .status = .unavailable, .err = error.Unavailable },
 };
 
 pub fn statusFromError(err: anyerror) abi.Status {

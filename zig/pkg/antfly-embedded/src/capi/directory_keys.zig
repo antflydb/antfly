@@ -17,55 +17,8 @@
 //! table opens, backup imports or native checkpoint readers can use them.
 const std = @import("std");
 const envelope = @import("../common/directory_key.zig");
-const Keyring = @import("../common/secret_keyring.zig").Keyring;
-
-pub const Options = struct {
-    owner: []const u8,
-    keyring_path: []const u8,
-};
-
-pub const Mount = struct {
-    executor: std.Io.Threaded,
-    keyring: Keyring,
-    owner: []u8,
-
-    pub fn init(alloc: std.mem.Allocator, options: Options) !*Mount {
-        const self = try alloc.create(Mount);
-        errdefer alloc.destroy(self);
-        self.owner = try alloc.dupe(u8, options.owner);
-        errdefer alloc.free(self.owner);
-        const path = try alloc.dupe(u8, options.keyring_path);
-        self.executor = .init(alloc, .{});
-        self.keyring = .{ .alloc = alloc, .io = self.executor.io(), .path = path };
-        return self;
-    }
-
-    pub fn deinit(self: *Mount) void {
-        const alloc = self.keyring.alloc;
-        self.executor.deinit();
-        alloc.free(self.keyring.path);
-        alloc.free(self.owner);
-        alloc.destroy(self);
-    }
-
-    pub fn root(self: *Mount) envelope.Managed {
-        return .{ .io = self.keyring.io, .provider = self.keyring.provider(), .owner = self.owner };
-    }
-
-    /// The catalog supplies a stable numeric ID. Renames keep that identity.
-    pub fn table(self: *Mount, table_id: u64, output: *[64]u8) envelope.Managed {
-        var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        hash.update("antfly/embedded/directory-table-owner/v1\x00");
-        hash.update(self.owner);
-        var id: [8]u8 = undefined;
-        std.mem.writeInt(u64, &id, table_id, .little);
-        hash.update(&id);
-        output.* = std.fmt.bytesToHex(hash.finalResult(), .lower);
-        var managed = self.root();
-        managed.owner = output;
-        return managed;
-    }
-};
+pub const Options = @import("../common/directory_key_mount.zig").Options;
+pub const Mount = @import("../common/directory_key_mount.zig").Mount;
 
 /// Run under the generation publication lease, including for path-only restore.
 /// A caller can publish a new generation over a managed primary only after

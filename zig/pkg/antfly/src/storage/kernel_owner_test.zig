@@ -1875,6 +1875,48 @@ test "opaque schema owner acknowledgement owns bounded diagnostics without chang
     try std.testing.expectEqual(@as(u64, 4), result.position.sequence);
 }
 
+test "opaque WAL copies managed credentials and refuses plaintext fallback" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "wrap.json", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const key_path = try tmp.dir.realPathFileAlloc(io, "wrap.json", a);
+    defer a.free(key_path);
+    const path = try std.fmt.allocPrintSentinel(a, "{s}/wal", .{std.fs.path.dirname(key_path).?}, 0);
+    defer a.free(path);
+    var opts: wal_client.WalOptions = .{ .directory_keyring = .{ .owner = "consensus-197-3", .keyring_path = key_path } };
+    const marker = "important-encrypted-consensus-payload";
+    {
+        const temporary_path = try a.dupe(u8, key_path);
+        defer a.free(temporary_path);
+        var temporary_owner = "consensus-197-3".*;
+        var transient = opts;
+        transient.directory_keyring = .{ .owner = &temporary_owner, .keyring_path = temporary_path };
+        var wal = try wal_client.WAL.open(path.ptr, transient);
+        defer wal.close();
+        @memset(temporary_path, 'z');
+        @memset(&temporary_owner, 'z');
+        try std.testing.expectEqual(@as(u64, 1), try wal.append(marker));
+        try wal.sync(true);
+    }
+    {
+        opts.read_only = true;
+        var wal = try wal_client.WAL.open(path.ptr, opts);
+        defer wal.close();
+        const entry = (try wal.readAt(a, 1)).?;
+        defer a.free(@constCast(entry.data));
+        try std.testing.expectEqualStrings(marker, entry.data);
+    }
+    try std.testing.expectError(error.LsmDirectoryKeyRequired, wal_client.WAL.open(path.ptr, wal_client.WalOptions{ .read_only = true }));
+    opts.directory_keyring.?.owner = "another-replica";
+    try std.testing.expectError(error.CorruptInput, wal_client.WAL.open(path.ptr, opts));
+    opts.directory_keyring = .{ .owner = "", .keyring_path = "" };
+    try std.testing.expectError(error.InvalidArgument, wal_client.WAL.open(path.ptr, opts));
+}
+
 test "opaque WAL preserves durable operations and exact failure identity" {
     const root = "/tmp/antfly-storage-kernel-wal-owner";
     const path = root ++ "/wal";

@@ -107,6 +107,7 @@ pub const WalReplicaState = struct {
     wal_dir_z: [:0]u8,
     applied_watermark_path: []u8,
     wal: wal_mod.WAL,
+    managed_wal: bool,
     store: raft_engine.core.MemoryStorage,
     applied_index: raft_engine.core.types.Index = 0,
     durable_applied_index: raft_engine.core.types.Index = 0,
@@ -157,6 +158,19 @@ pub const WalReplicaState = struct {
         const snapshot_dir = try alloc.dupe(u8, layout.snapshot_dir);
         var snapshot_dir_owned = true;
         errdefer if (snapshot_dir_owned) alloc.free(snapshot_dir);
+        const managed_wal = cfg.wal.directory_keyring != null;
+        if (managed_wal) {
+            // Existing sidecars have no authentication binding to this WAL.
+            // An operator must recover or migrate those files before enrollment.
+            var snapshots = try std.Io.Dir.cwd().openDir(io_impl.io(), layout.snapshot_dir, .{ .iterate = true });
+            defer snapshots.close(io_impl.io());
+            var files = snapshots.iterate();
+            if (try files.next(io_impl.io()) != null) return error.UnsupportedSnapshotFormat;
+            if (std.Io.Dir.cwd().openFile(io_impl.io(), applied_watermark_path, .{})) |f| {
+                f.close(io_impl.io());
+                return error.InvalidReplicaState;
+            } else |err| if (err != error.FileNotFound) return err;
+        }
         var wal = try wal_mod.WAL.open(wal_dir_z.ptr, cfg.wal);
         var wal_owned = true;
         errdefer if (wal_owned) wal.close();
@@ -174,8 +188,10 @@ pub const WalReplicaState = struct {
             .wal_dir_z = wal_dir_z,
             .applied_watermark_path = applied_watermark_path,
             .wal = wal,
+            .managed_wal = managed_wal,
             .store = raft_engine.core.MemoryStorage.init(alloc),
         };
+        self.cfg.wal.directory_keyring = null;
         io_owned = false;
         wal_dir_owned = false;
         wal_dir_z_owned = false;
@@ -446,6 +462,7 @@ pub const WalReplicaState = struct {
                 owner.deltaRecordsPersisted(task.encoded.len);
             }
             if (task.watermark) {
+                if (owner.managed_wal) owner.deltaRecordsPersisted(applied_watermark_payload_len);
                 owner.durable_applied_index = @max(owner.durable_applied_index, task.applied);
                 owner.durable_completed_applied_index = @max(owner.durable_completed_applied_index, task.completed_applied);
                 owner.stats.applied_index_persist_calls += 1;
@@ -508,6 +525,7 @@ pub const WalReplicaState = struct {
     fn beginReady(ptr: *anyopaque, group_id: u64, ready: raft_engine.core.Ready, wake: ?storage_iface.PersistenceWake) !?storage_iface.PendingReadyPersistence {
         _ = group_id;
         const self: *WalReplicaState = @ptrCast(@alignCast(ptr));
+        if (ready.snapshot != null and self.managed_wal) return error.UnsupportedSnapshotFormat;
         self.async_enabled = true;
         if (self.asynchronous_failure) |err| return err;
         if (self.append_in_progress) return error.ReplicaPersistenceBusy;
@@ -530,7 +548,8 @@ pub const WalReplicaState = struct {
         if (self.asynchronous_failure) |err| return err;
         if (self.append_in_progress) return error.ReplicaPersistenceBusy;
         const checkpoint = self.checkpointNeeded();
-        const watermark = self.shouldPersistAppliedWatermark(self.completed_applied_index);
+        // A managed checkpoint already authenticates both cursors in its image.
+        const watermark = !(self.managed_wal and checkpoint) and self.shouldPersistAppliedWatermark(self.completed_applied_index);
         if (!checkpoint and !watermark and self.cleanup_snapshot == null) return null;
         const task = try self.alloc.create(AppendTask);
         task.* = .{ .owner = self, .encoded = &.{}, .checkpoint = checkpoint, .watermark = watermark, .applied = self.applied_index, .completed_applied = self.completed_applied_index, .cleanup = self.cleanup_snapshot, .wake = wake };
@@ -546,6 +565,7 @@ pub const WalReplicaState = struct {
     fn beginCompactSnapshot(ptr: *anyopaque, group_id: u64, metadata: raft_engine.core.types.SnapshotMetadata, payload: storage_iface.SnapshotMaterialization, compact_index: u64, admission: *storage_iface.PersistenceAdmission, wake: ?storage_iface.PersistenceWake) !?storage_iface.PendingReadyPersistence {
         _ = group_id;
         const self: *WalReplicaState = @ptrCast(@alignCast(ptr));
+        if (self.managed_wal) return error.UnsupportedSnapshotFormat;
         if (!self.async_enabled) return null;
         if (self.asynchronous_failure) |err| return err;
         if (self.append_in_progress) return error.ReplicaPersistenceBusy;
@@ -597,6 +617,7 @@ pub const WalReplicaState = struct {
     ) !void {
         _ = group_id;
         const self: *WalReplicaState = @ptrCast(@alignCast(ptr));
+        if (self.managed_wal) return error.UnsupportedSnapshotFormat;
         if (self.append_in_progress) return error.ReplicaPersistenceBusy;
         const previous = snapshotIdentity(self.store.snapshot_state.metadata);
         const started_ns = nowNs();
@@ -704,7 +725,7 @@ pub const WalReplicaState = struct {
             };
             try self.decodeWalRecord(entry.data);
         }
-        try self.loadAppliedWatermark();
+        if (!self.managed_wal) try self.loadAppliedWatermark();
         // Application completion and an installed snapshot each prove a
         // committed prefix even if the last commit-only Ready was not logged.
         // Reject an unbound/corrupt watermark instead of manufacturing log
@@ -730,6 +751,7 @@ pub const WalReplicaState = struct {
     }
 
     fn publishSnapshotPayload(self: *WalReplicaState, snapshot: raft_engine.core.types.Snapshot) !void {
+        if (self.managed_wal) return error.UnsupportedSnapshotFormat;
         self.prepared_snapshot_receipt = try snapshot_payload_store.writeWithReceipt(
             self.alloc,
             self.io_impl.io(),
@@ -769,6 +791,7 @@ pub const WalReplicaState = struct {
             if (snapshot.data.len != 0) return error.InvalidReplicaState;
             return;
         }
+        if (self.managed_wal) return error.UnsupportedSnapshotFormat;
         if (snapshot.data.len != 0) return error.InvalidReplicaState;
         self.prepared_snapshot_receipt = try snapshot_payload_store.validateWithReceipt(
             self.alloc,
@@ -988,9 +1011,12 @@ pub const WalReplicaState = struct {
     }
 
     fn persistAppliedWatermark(self: *WalReplicaState) !void {
+        if (self.managed_wal and self.applied_index == self.durable_applied_index and
+            self.completed_applied_index == self.durable_completed_applied_index) return;
         self.stats.applied_index_persist_calls += 1;
         const started_ns = nowNs();
         try self.writeAppliedWatermark(self.applied_index, self.completed_applied_index);
+        if (self.managed_wal) self.deltaRecordsPersisted(applied_watermark_payload_len);
         self.durable_applied_index = self.applied_index;
         self.durable_completed_applied_index = self.completed_applied_index;
         self.stats.applied_watermark_persist_ns += elapsedSince(started_ns);
@@ -1004,7 +1030,9 @@ pub const WalReplicaState = struct {
         std.mem.writeInt(u64, payload[8..16], applied, .little);
         std.mem.writeInt(u64, payload[16..24], completed, .little);
         std.mem.writeInt(u32, payload[24..28], Crc32.hash(payload[0..24]), .little);
-        try writeFileAtomically(self.io_impl.io(), self.applied_watermark_path, &payload);
+        if (self.managed_wal) {
+            _ = try self.wal.append(&payload);
+        } else try writeFileAtomically(self.io_impl.io(), self.applied_watermark_path, &payload);
     }
 
     fn shouldPersistAppliedWatermark(self: *const WalReplicaState, index: raft_engine.core.types.Index) bool {
@@ -1034,6 +1062,12 @@ pub const WalReplicaState = struct {
         var payload: [applied_watermark_payload_len]u8 = undefined;
         try reader.interface.readSliceAll(payload[0..@intCast(payload_len)]);
 
+        try self.applyWatermark(payload[0..@intCast(payload_len)]);
+    }
+
+    fn applyWatermark(self: *WalReplicaState, payload: []const u8) !void {
+        const payload_len = payload.len;
+        if (payload_len != 20 and payload_len != applied_watermark_payload_len) return error.InvalidReplicaState;
         const file_magic = std.mem.readInt(u32, payload[0..4], .little);
         if (file_magic != applied_watermark_magic) return error.InvalidReplicaState;
         const file_version = std.mem.readInt(u32, payload[4..8], .little);
@@ -1060,6 +1094,11 @@ pub const WalReplicaState = struct {
             magic => {
                 try self.decodeIntoStore(bytes);
                 self.checkpoint_encoded_bytes = bytes.len;
+            },
+            applied_watermark_magic => {
+                if (!self.managed_wal) return error.InvalidReplicaState;
+                try self.applyWatermark(bytes);
+                self.deltaRecordsPersisted(bytes.len);
             },
             delta_magic => {
                 try self.decodeDeltaIntoStore(bytes);
@@ -1599,6 +1638,81 @@ test "wal replica state migrates legacy checkpoints and delta tails" {
         defer snapshot.deinit(std.testing.allocator);
         try std.testing.expectEqualStrings("delta-snapshot", snapshot.data);
     }
+}
+
+test "managed replica WAL authenticates consensus entries and applied progress across checkpoints" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "wrap.json", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const key_path = try tmp.dir.realPathFileAlloc(io, "wrap.json", a);
+    defer a.free(key_path);
+    var layout = try storage_mod.ReplicaPathLayout.initForReplica(a, std.fs.path.dirname(key_path).?, 197, 3);
+    defer layout.deinit(a);
+    const options: WalReplicaStateConfig = .{
+        .wal = .{ .directory_keyring = .{ .owner = "fixture-group197-replica3-consensus", .keyring_path = key_path } },
+        .checkpoint_replay_records_threshold = 0,
+        .checkpoint_replay_bytes_threshold = 0,
+        .applied_watermark_persist_interval = 1,
+    };
+    const marker = "patient-record-39447-with-private-lab-results";
+    const snapshot: raft_engine.core.types.Snapshot = .{ .metadata = .{ .index = 1, .term = 2 }, .data = @constCast(marker) };
+    {
+        var state = try WalReplicaState.init(a, layout, options);
+        defer state.deinit();
+        try state.groupStorage().persistReady(197, .{
+            .hard_state = .{ .current_term = 2, .voted_for = 3, .commit_index = 1 },
+            .entries = &.{.{ .term = 2, .index = 1, .data = @constCast(marker) }},
+        });
+        try state.setAppliedIndex(1);
+        try std.testing.expectError(error.UnsupportedSnapshotFormat, state.groupStorage().persistReady(197, .{ .snapshot = snapshot }));
+        try std.testing.expectError(error.UnsupportedSnapshotFormat, WalReplicaState.beginReady(&state, 197, .{ .snapshot = snapshot }, null));
+        try std.testing.expectError(error.UnsupportedSnapshotFormat, state.groupStorage().compactSnapshot(197, snapshot, 1));
+    }
+    {
+        var log_dir = try std.Io.Dir.cwd().openDir(io, layout.log_dir, .{ .iterate = true });
+        defer log_dir.close(io);
+        var files = try log_dir.walk(a);
+        defer files.deinit();
+        var saw_key = false;
+        while (try files.next(io)) |entry| {
+            if (entry.kind != .file) continue;
+            if (std.mem.eql(u8, entry.basename, "directory.key")) saw_key = true;
+            try std.testing.expect(!std.mem.eql(u8, entry.basename, "applied-watermark.bin"));
+            const data = try log_dir.readFileAlloc(io, entry.path, a, .limited(16 * 1024 * 1024));
+            defer a.free(data);
+            try std.testing.expect(std.mem.indexOf(u8, data, marker) == null);
+        }
+        try std.testing.expect(saw_key);
+    }
+    for (0..3) |i| {
+        var state = try WalReplicaState.init(a, layout, options);
+        defer state.deinit();
+        try std.testing.expectEqual(@as(u64, if (i == 0) 1 else 2), state.completed_applied_index);
+        const entries = try state.storage().entries(a, 1, 2, 0);
+        defer raft_engine.core.types.freeEntries(a, entries);
+        try std.testing.expectEqualStrings(marker, entries[0].data);
+        if (i == 0) {
+            const task = (try WalReplicaState.beginReady(&state, 197, .{
+                .hard_state = .{ .current_term = 2, .voted_for = 3, .commit_index = 2 },
+                .entries = &.{.{ .term = 2, .index = 2, .data = @constCast(marker) }},
+            }, null)).?;
+            defer task.deinit();
+            try awaitPersistence(task);
+            try state.setAppliedIndex(2);
+            var admission: storage_iface.PersistenceAdmission = .{ .max_bytes = 1024 * 1024 };
+            const maintenance = (try WalReplicaState.beginMaintenance(&state, 197, &admission, null)).?;
+            defer maintenance.deinit();
+            try awaitPersistence(maintenance);
+        } else if (i == 1) try state.flushForShutdown();
+    }
+    const sidecar = try std.fs.path.join(a, &.{ layout.log_dir, "applied-watermark.bin" });
+    defer a.free(sidecar);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = sidecar, .data = "untrusted" });
+    try std.testing.expectError(error.InvalidReplicaState, WalReplicaState.init(a, layout, options));
 }
 
 test "wal replica state defaults to lsm backend" {

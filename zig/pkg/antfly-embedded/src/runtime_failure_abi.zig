@@ -1097,6 +1097,9 @@ pub const Status = enum(u32) {
     graph_constraint_not_validated = 1143,
     graph_constraint_already_exists = 1144,
     transaction_prepare_aborted_graph_cycle = 1145,
+    lsm_directory_key_required = 1146,
+    corrupt_input = 1147,
+    unavailable = 1148,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.

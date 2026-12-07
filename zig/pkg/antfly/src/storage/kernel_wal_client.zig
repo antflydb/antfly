@@ -37,10 +37,15 @@ pub const WalStats = abi.WalStats;
 
 pub const CommitBackend = enum { sync, worker_thread, async_io, adaptive };
 pub const StorageBackend = enum { lsm, lsm_memory };
+pub const DirectoryKeyringOptions = struct {
+    owner: []const u8,
+    keyring_path: []const u8,
+};
 
 /// The opaque owner accepts logical WAL policy, not native backend handles.
 /// Keep the control-side options independent of LMDB and physical LSM types.
 pub const WalOptions = struct {
+    directory_keyring: ?DirectoryKeyringOptions = null,
     no_sync: bool = false,
     artificial_sync_delay_ns: u64 = 0,
     group_commit_window_ns: u64 = 0,
@@ -64,9 +69,16 @@ pub const WAL = struct {
 
     pub fn open(path: [*:0]const u8, opts: anytype) !WAL {
         try validateOptions(opts);
+        const directory_keyring: ?DirectoryKeyringOptions = if (@hasField(@TypeOf(opts), "directory_keyring") and opts.directory_keyring != null)
+            .{ .owner = opts.directory_keyring.?.owner, .keyring_path = opts.directory_keyring.?.keyring_path }
+        else
+            null;
         var result = abi.WalOpenResult{};
         try statusToError(abi.antfly_storage_wal_open(&.{
             .path = .fromSlice(std.mem.span(path)),
+            .has_directory_keyring = @intFromBool(directory_keyring != null),
+            .directory_owner = if (directory_keyring) |keys| .fromSlice(keys.owner) else .{},
+            .keyring_path = if (directory_keyring) |keys| .fromSlice(keys.keyring_path) else .{},
             .artificial_sync_delay_ns = opts.artificial_sync_delay_ns,
             .group_commit_window_ns = opts.group_commit_window_ns,
             .group_commit_max_requests = @intCast(opts.group_commit_max_requests),
