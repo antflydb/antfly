@@ -57,5 +57,33 @@
       ],
       "delegated_request_s": 32.505705916
     }
+  ],
+  "reverse_order_runs": [
+    {
+      "kv": "device-kv",
+      "coordinator": "caller",
+      "device_kv_stages": [
+        1
+      ],
+      "prefill_s": 28.536273334,
+      "decode_s": 2.586326082999996,
+      "verify_through_worker_exit_s": 38.65221325,
+      "decode_stage_and_transport_s": [
+        0.5383837930000013,
+        2.0479422899999946
+      ]
+    },
+    {
+      "kv": "host-kv",
+      "coordinator": "caller",
+      "device_kv_stages": [],
+      "prefill_s": 54.524109458999995,
+      "decode_s": 56.90338362500002,
+      "verify_through_worker_exit_s": 119.058631709,
+      "decode_stage_and_transport_s": [
+        1.7853757910000212,
+        55.118007834
+      ]
+    }
   ]
 }
