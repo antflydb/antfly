@@ -366,11 +366,13 @@ executes SELECT 1 and releases the slot at Sync. Eight waiter
 places are available. The benchmark rotates the order of four policies across
 rounds: FIFO, a per-principal ceiling of four waiters, round-robin grants across
 queued principals, and both changes together. Every policy can use every free
-slot. Each JSON result includes both clients' refusals and local offer drops,
+slot. Each JSON result includes both principals' queue refusals, SQL execution
+errors by SQLSTATE, and local offer drops,
 successful offer-to-completion latency, total completed transactions per second,
 and mean idle slots calculated from cumulative native slot holding time. Throughput
 and occupancy cover the first offer through the last reply, including queue drain.
-Successful latency percentiles exclude refusals and client-side drops.
+Successful latency percentiles include only completed queries. Server errors
+are counted after Sync confirms that the connection returned to idle.
 
 To reproduce from the repository root in a worktree:
 

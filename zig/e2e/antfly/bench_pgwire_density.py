@@ -241,6 +241,14 @@ def query_one(client):
         raise RuntimeError("unexpected SELECT result")
 
 
+class QueryFailure(Exception):
+    """A server error with a verified idle connection after the failed offer."""
+
+    def __init__(self, sqlstate, message):
+        super().__init__(message)
+        self.sqlstate = sqlstate
+
+
 def run_open_loop(
     workers,
     clients,
@@ -258,7 +266,7 @@ def run_open_loop(
 
     def consume(client):
         waits, service, completions = [], [], []
-        refused = Counter()
+        outcomes = Counter()
         last_reply = 0.0
         first_success = None
         while True:
@@ -269,7 +277,7 @@ def run_open_loop(
                         waits,
                         service,
                         completions,
-                        refused,
+                        outcomes,
                         last_reply,
                         first_success,
                     )
@@ -284,7 +292,10 @@ def run_open_loop(
             except psycopg.Error as exc:
                 if exc.sqlstate not in {"53300", "57014"}:
                     raise
-                refused[exc.sqlstate] += 1
+                outcomes["refused", exc.sqlstate] += 1
+                accepted = False
+            except QueryFailure as exc:
+                outcomes["failed", exc.sqlstate] += 1
                 accepted = False
             finally:
                 if pressure is not None:
@@ -328,11 +339,11 @@ def run_open_loop(
             ready.notify_all()
 
     waits, service, completed = [], [], []
-    refused = Counter()
+    outcomes = Counter()
     drained_at = offered_at
     successes = []
     for job in jobs:
-        queue_times, reply_times, completions, refusals, last_reply, first_success = (
+        queue_times, reply_times, completions, errors, last_reply, first_success = (
             job.result()
         )
         if first_success is not None:
@@ -340,17 +351,25 @@ def run_open_loop(
         waits.extend(queue_times)
         service.extend(reply_times)
         completed.extend(completions)
-        refused.update(refusals)
+        outcomes.update(errors)
         drained_at = max(drained_at, last_reply)
     started = len(waits)
-    if started + dropped != offered or len(completed) + refused.total() != started:
+    if started + dropped != offered or len(completed) + outcomes.total() != started:
         raise RuntimeError("open-loop query counts do not reconcile")
+    refused = {
+        code: count for (kind, code), count in outcomes.items() if kind == "refused"
+    }
+    failed = {
+        code: count for (kind, code), count in outcomes.items() if kind == "failed"
+    }
     return {
         "offered": offered,
         "started": started,
         "completed": len(completed),
-        "refused": refused.total(),
-        "refused_by_sqlstate": dict(refused),
+        "refused": sum(refused.values()),
+        "refused_by_sqlstate": refused,
+        "failed": sum(failed.values()),
+        "failed_by_sqlstate": failed,
         "dropped": dropped,
         "queue_capacity": capacity,
         "peak_queued": high_water,

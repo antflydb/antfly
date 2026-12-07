@@ -30,7 +30,13 @@ from unittest.mock import patch
 
 import conftest as harness
 import psycopg
-from bench_pgwire_density import frame, pool_metrics, principal_clients, run_open_loop
+from bench_pgwire_density import (
+    QueryFailure,
+    frame,
+    pool_metrics,
+    principal_clients,
+    run_open_loop,
+)
 
 POLICIES = ("fifo", "admission", "round_robin", "admission_round_robin")
 
@@ -48,6 +54,16 @@ def message(reader):
     return header[:1], body
 
 
+def query_error(reader, body, waiting_for_slot):
+    fields = {field[:1]: field[1:] for field in body.split(b"\0") if field}
+    if fields[b"S"] != b"ERROR" or message(reader) != (b"Z", b"I"):
+        raise RuntimeError(f"failed cycle did not return to idle: {fields!r}")
+    code, detail = fields[b"C"].decode(), fields[b"M"].decode()
+    if waiting_for_slot and code in {"53300", "57014"}:
+        raise psycopg.errors.lookup(code)(detail)
+    raise QueryFailure(code, detail)
+
+
 def held_query(channel, hold_seconds):
     wire, reader = channel
     wire.sendall(
@@ -56,11 +72,8 @@ def held_query(channel, hold_seconds):
     for expected in (b"1", b"2"):
         tag, body = message(reader)
         if tag == b"E":
-            fields = {field[:1]: field[1:] for field in body.split(b"\0") if field}
             wire.sendall(frame(b"S"))
-            if message(reader) != (b"Z", b"I"):
-                raise ValueError("refused extended cycle did not return to idle")
-            raise psycopg.errors.lookup(fields[b"C"].decode())(fields[b"M"].decode())
+            query_error(reader, body, waiting_for_slot=expected == b"1")
         if (tag, body) != (expected, b""):
             raise ValueError(f"unexpected admission response {(tag, body)!r}")
     time.sleep(hold_seconds)
@@ -71,6 +84,8 @@ def held_query(channel, hold_seconds):
         (b"Z", b"I"),
     ):
         actual = message(reader)
+        if actual[0] == b"E":
+            query_error(reader, actual[1], waiting_for_slot=False)
         if actual != expected:
             raise ValueError(f"expected {expected!r}, received {actual!r}")
 
