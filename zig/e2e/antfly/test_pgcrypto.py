@@ -116,7 +116,20 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                             ).fetchone()[0]
                             == data
                         )
+                    for count, code in ((1024, 0), (1025, 1), (12345, 57)):
+                        msg = src.execute(
+                            encrypt, (data, password, f"s2k-count={count}")
+                        ).fetchone()[0]
+                        assert msg[14] == code
+                        assert (
+                            dst.execute(
+                                decrypt, (msg, password, "s2k-count=1024")
+                            ).fetchone()[0]
+                            == data
+                        )
                     for option, diagnostic in (
+                        ("s2k-count=1023", "Illegal argument to function"),
+                        ("s2k-count=65011713", "Illegal argument to function"),
                         ("s2k-digest-algo=unknown", "Unsupported digest algorithm"),
                         ("s2k-digest-algo=", "Illegal argument to function"),
                         ("cipher-algo=unknown", "Unsupported cipher algorithm"),

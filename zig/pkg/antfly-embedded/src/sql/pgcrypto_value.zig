@@ -27,7 +27,30 @@ const mdc_header = [2]u8{ 0xd3, 20 };
 pub const Cipher = enum(u8) { aes128 = 7, aes256 = 9 };
 
 pub const S2kHash = enum(u8) { sha1 = 2, sha256 = 8 };
-pub const Options = struct { cipher: Cipher = .aes128, s2k_hash: S2kHash = .sha1 };
+pub const Options = struct {
+    cipher: Cipher = .aes128,
+    s2k_hash: S2kHash = .sha1,
+    s2k_count_code: ?u8 = null,
+};
+
+fn s2kByteCount(code: u8) u32 {
+    return (@as(u32, 16) + (code & 15)) << @intCast(6 + (code >> 4));
+}
+
+fn parseS2kCount(value: []const u8) !u8 {
+    // pgcrypto parses a decimal prefix and rounds up to the first work
+    // factor representable by an OpenPGP count octet.
+    const digits = if (value.len != 0 and value[0] == '+') value[1..] else value;
+    var end: usize = 0;
+    while (end < digits.len and std.ascii.isDigit(digits[end])) end += 1;
+    const count = std.fmt.parseInt(u32, digits[0..end], 10) catch return error.PgpInvalidOption;
+    if (count < s2kByteCount(0) or count > s2kByteCount(255)) return error.PgpInvalidOption;
+    for (0..256) |i| {
+        const code: u8 = @intCast(i);
+        if (s2kByteCount(code) >= count) return code;
+    }
+    unreachable;
+}
 
 pub fn parseOptions(options: []const u8) !Options {
     var result: Options = .{};
@@ -44,6 +67,8 @@ pub fn parseOptions(options: []const u8) !Options {
             result.cipher = if (std.ascii.eqlIgnoreCase(value, "aes") or std.ascii.eqlIgnoreCase(value, "aes128")) .aes128 else if (std.ascii.eqlIgnoreCase(value, "aes256")) .aes256 else return error.PgpUnsupportedCipher;
         } else if (std.ascii.eqlIgnoreCase(name, "s2k-digest-algo")) {
             result.s2k_hash = if (std.ascii.eqlIgnoreCase(value, "sha1")) .sha1 else if (std.ascii.eqlIgnoreCase(value, "sha256")) .sha256 else return error.PgpUnsupportedDigest;
+        } else if (std.ascii.eqlIgnoreCase(name, "s2k-count")) {
+            result.s2k_count_code = try parseS2kCount(value);
         } else if (!std.ascii.eqlIgnoreCase(name, "compress-algo") or !std.mem.eql(u8, value, "0")) return error.PgpInvalidOption;
         remaining = if (comma == remaining.len) "" else remaining[comma + 1 ..];
     }
@@ -155,7 +180,7 @@ fn mdc(bytes: []const u8, out: *[20]u8, work: *Context) !void {
 }
 
 fn s2kDigest(comptime Hash: type, password: []const u8, salt: *const [8]u8, code: u8, extended: bool, work: *Context) ![Hash.digest_length]u8 {
-    const iter_bytes = (@as(usize, 16) + (code & 15)) << @intCast(6 + (code >> 4));
+    const iter_bytes: usize = s2kByteCount(code);
     const period = std.math.add(usize, salt.len, password.len) catch return error.PgpValueTooLarge;
     var remaining = @max(iter_bytes, period);
     const hashed_bytes = std.math.add(usize, remaining, @intFromBool(extended)) catch return error.PgpValueTooLarge;
@@ -253,7 +278,7 @@ pub fn encrypt(alloc: Allocator, options: Options, kind: Kind, data: []const u8,
     }
     var writer: std.Io.Writer = .fixed(out);
     const salt = entropy[16..24];
-    const code = 96 + (entropy[24] & 31);
+    const code = options.s2k_count_code orelse (96 + (entropy[24] & 31));
     try writePacketHeader(&writer, 3, 13);
     try writer.writeAll(&.{ 4, @backingInt(options.cipher), 3, @backingInt(options.s2k_hash) });
     try writer.writeAll(salt);
@@ -416,4 +441,33 @@ test "pgcrypto SQL cipher options accept the supported PostgreSQL spellings" {
     try std.testing.expectError(error.PgpUnsupportedDigest, parseOptions("s2k-digest-algo=unknown"));
     try std.testing.expectError(error.PgpInvalidOption, parseOptions("s2k-digest-algo="));
     try std.testing.expectError(error.PgpInvalidOption, parseOptions("cipher-algo="));
+}
+
+test "pgcrypto S2K counts round upward across all OpenPGP work factors" {
+    for (0..256) |i| {
+        const code: u8 = @intCast(i);
+        var buffer: [16]u8 = undefined;
+        const exact = try std.fmt.bufPrint(&buffer, "{d}", .{s2kByteCount(code)});
+        try std.testing.expectEqual(code, try parseS2kCount(exact));
+        if (code != 0) {
+            const rounded = try std.fmt.bufPrint(&buffer, "{d}", .{s2kByteCount(code - 1) + 1});
+            try std.testing.expectEqual(code, try parseS2kCount(rounded));
+        }
+    }
+    for ([_][]const u8{ "", "0", "1023", "65011713", "-1024", "0x400", "1234567890123456789" }) |bad| {
+        try std.testing.expectError(error.PgpInvalidOption, parseS2kCount(bad));
+    }
+    for ([_][]const u8{ "1025", "+1025", "01025", "1025extra" }) |input| try std.testing.expectEqual(@as(u8, 1), try parseS2kCount(input));
+    const options = try parseOptions("s2k-count=1024,s2k-count=12345");
+    var work: Context = .{ .alloc = std.testing.allocator };
+    const entropy: [entropy_size]u8 = @splat(0);
+    const msg = try encrypt(std.testing.allocator, options, .binary, "value", "pass", &entropy, 1024, &work);
+    defer std.testing.allocator.free(msg);
+    try std.testing.expectEqual(@as(u8, 57), msg[14]);
+    const recovered = try decrypt(std.testing.allocator, .binary, msg, "pass", 1024, &work);
+    defer std.testing.allocator.free(recovered);
+    try std.testing.expectEqualStrings("value", recovered);
+    var limited: Context = .{ .alloc = std.testing.allocator, .remaining = 100 };
+    const expensive = try parseOptions("s2k-count=65011712");
+    try std.testing.expectError(error.SqlProgramLimitExceeded, encrypt(std.testing.allocator, expensive, .binary, "value", "pass", &entropy, 1024, &limited));
 }
