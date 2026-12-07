@@ -418,12 +418,24 @@ Managed senders reject snapshot creation before they write a plaintext spool.
 The managed regression passed on macOS and Linux ARM64, and all 31 macOS
 apply-store cases passed. [Raft apply store](pkg/antfly/src/data/storage/raft_apply_store.zig)
 
-The catalog representation reserves a nonsecret 128-bit
-`storage.primary_key_policy_id`, rendered as 32 lowercase hex digits.
-Catalog read support permits inspection of the policy. Server creation
-and owner admission reject it until nodes can resolve local credentials and
-activate all required Raft, apply, snapshot and recovery paths together. The group protocol
-advertisement still excludes NRSP4.
+The catalog retains a nonsecret 128-bit `storage.primary_key_policy_id`
+rendered as 32 lowercase hex digits. A node can resolve the ID to a keyring
+in its configured `storage.local.primary_keyring_dir`. The resolver binds
+its owner to the verified metadata incarnation, physical root incarnation,
+group and storage role. Directory primaries also bind table, shard and range.
+Consensus WAL owners bind the logical Raft node. Private credentials stay
+on each node. [Policy resolver](pkg/antfly-embedded/src/common/primary_key_policy.zig)
+
+The native and compiled WAL interfaces accept that resolved owner and
+keyring. A managed consensus log writes applied and completed positions into
+its authenticated WAL. Recovery verifies checkpoint and delta state before
+reporting progress. The managed regression passed on macOS and Linux ARM64.
+The macOS snapshot-publication suite passed all 51 tests, including asynchronous
+watermark and checkpoint recovery. The compiled provider rejected missing and
+incorrect credentials on reopen. Server table creation and normal distributed
+admission remain gated pending complete snapshot, recovery and derivative
+coverage. Production groups still advertise protocol 78.
+[Consensus recovery](pkg/antfly/src/raft/storage/wal_replica_state.zig)
 
 Managed SDK mounts reuse authenticated, decoded blocks within each physical
 primary. The cache retains up to 2 MiB of payload across 64 entries and admits
