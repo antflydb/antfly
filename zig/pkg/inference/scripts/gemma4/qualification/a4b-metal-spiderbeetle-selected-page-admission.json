@@ -1,0 +1,43 @@
+{
+  "host": "Spiderbeetle (Apple M4, 16 GiB)",
+  "package_sha256": "beeba89e7320cf95fae9e0d081aec5789d3099aaf15652139c529513d62e5761",
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "prompt_tokens": 870,
+  "output_cap": 32,
+  "expert_budget_mib": 4096,
+  "prompt_ids_sha256_le_i32": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+  "frozen_output_ids_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+  "cohorts": [
+    {
+      "prefill": "automatic",
+      "selected_page": {
+        "prefill_s": 14.999,
+        "decode_s": 6.293,
+        "fresh_s": 21.803529,
+        "matching_ids": 32
+      }
+    },
+    {
+      "prefill": "explicit 128-row cap",
+      "selected_page": {
+        "prefill_s": 17.093,
+        "decode_s": 6.332,
+        "fresh_s": 23.97912,
+        "matching_ids": 32
+      }
+    }
+  ],
+  "rejected_in_both_cohorts": {
+    "arms": [
+      "compiled",
+      "compiled slot arena",
+      "eager",
+      "eager slot arena"
+    ],
+    "failure": "CommandBufferFailed with Metal Insufficient Memory (error code 8)",
+    "residency_set_allocations": 47,
+    "residency_set_size_bytes": 12429705216,
+    "generated_tokens": 0
+  },
+  "scope": "One warm-file process per arm in each cohort. Both selected-page processes used eager Metal, preserved all prompt and output IDs, and did not use a persistent page cache. Each working request mapped its selected expert projections without weight copies."
+}
