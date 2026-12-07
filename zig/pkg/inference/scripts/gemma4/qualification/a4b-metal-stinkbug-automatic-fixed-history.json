@@ -1,0 +1,147 @@
+{
+  "provenance": {
+    "host": "stinkbug",
+    "native_sha256": "861076bcb130054a43348395db2a9b1df2483a2784a81454945603de4893f964",
+    "pinned_sha256": "1501e9c7f78fbbc0c57fd554eccd0639c0d8c08f4ba78630a059fc487c40f63a",
+    "trace_sha256": "0ebc084bb487459692d507e9aa245826fa4fa0f1cbd7031f92c665b7dba3305f",
+    "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "chip": "Apple M4 Max",
+    "memory_bytes": 38654705664
+  },
+  "natural_trials": "a4b-metal-stinkbug-automatic-decode-chunks.csv",
+  "protocol": "Resident eager public CLI, F16 cache and explicit budgets. Each automatic run printed metal_a4b_resident_decode: enabled. Warm-file fresh processes. The separate pinned replay binary consumed the native natural IDs and verified each prompt and output token.",
+  "fixed_history_controls": [
+    {
+      "tokens": 29,
+      "cap": 16,
+      "rep": 0,
+      "arm": "fixed",
+      "first_difference": null,
+      "prefill_ms": 69.58,
+      "decode_ms": 147.78,
+      "fresh_s": 1.0541927079902962,
+      "output_sha256": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8"
+    },
+    {
+      "tokens": 29,
+      "cap": 16,
+      "rep": 0,
+      "arm": "natural",
+      "first_difference": 3,
+      "prefill_ms": 70.67,
+      "decode_ms": 148.3,
+      "fresh_s": 1.052530833054334,
+      "output_sha256": "929c8ac06cba738b6245aad9bf71f4627dc539c3e0f44eb3892b733900e29433"
+    },
+    {
+      "tokens": 29,
+      "cap": 16,
+      "rep": 1,
+      "arm": "fixed",
+      "first_difference": null,
+      "prefill_ms": 71.03,
+      "decode_ms": 148.06,
+      "fresh_s": 1.0538516660453752,
+      "output_sha256": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8"
+    },
+    {
+      "tokens": 29,
+      "cap": 16,
+      "rep": 1,
+      "arm": "natural",
+      "first_difference": 3,
+      "prefill_ms": 71.75,
+      "decode_ms": 148.34,
+      "fresh_s": 1.057935000048019,
+      "output_sha256": "929c8ac06cba738b6245aad9bf71f4627dc539c3e0f44eb3892b733900e29433"
+    },
+    {
+      "tokens": 29,
+      "cap": 16,
+      "rep": 2,
+      "arm": "fixed",
+      "first_difference": null,
+      "prefill_ms": 71.12,
+      "decode_ms": 147.63,
+      "fresh_s": 1.0675827090162784,
+      "output_sha256": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8"
+    },
+    {
+      "tokens": 29,
+      "cap": 16,
+      "rep": 2,
+      "arm": "natural",
+      "first_difference": 3,
+      "prefill_ms": 69.85,
+      "decode_ms": 148.29,
+      "fresh_s": 1.0520546659827232,
+      "output_sha256": "929c8ac06cba738b6245aad9bf71f4627dc539c3e0f44eb3892b733900e29433"
+    },
+    {
+      "tokens": 870,
+      "cap": 512,
+      "rep": 0,
+      "arm": "fixed",
+      "first_difference": null,
+      "prefill_ms": 673.29,
+      "decode_ms": 5289.86,
+      "fresh_s": 6.851361750042997,
+      "output_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65"
+    },
+    {
+      "tokens": 870,
+      "cap": 512,
+      "rep": 0,
+      "arm": "natural",
+      "first_difference": 16,
+      "prefill_ms": 679.42,
+      "decode_ms": 5315.38,
+      "fresh_s": 6.908062291098759,
+      "output_sha256": "a4d19780d75608ba0174c5aa5b01b1613aada313b19ce95fab1ec70959f9041f"
+    },
+    {
+      "tokens": 870,
+      "cap": 512,
+      "rep": 1,
+      "arm": "fixed",
+      "first_difference": null,
+      "prefill_ms": 675.84,
+      "decode_ms": 5326.85,
+      "fresh_s": 6.917742165969685,
+      "output_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65"
+    },
+    {
+      "tokens": 870,
+      "cap": 512,
+      "rep": 1,
+      "arm": "natural",
+      "first_difference": 16,
+      "prefill_ms": 673.69,
+      "decode_ms": 5293.81,
+      "fresh_s": 6.868291374994442,
+      "output_sha256": "a4d19780d75608ba0174c5aa5b01b1613aada313b19ce95fab1ec70959f9041f"
+    },
+    {
+      "tokens": 870,
+      "cap": 512,
+      "rep": 2,
+      "arm": "fixed",
+      "first_difference": null,
+      "prefill_ms": 677.76,
+      "decode_ms": 5305.55,
+      "fresh_s": 6.883245041943155,
+      "output_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65"
+    },
+    {
+      "tokens": 870,
+      "cap": 512,
+      "rep": 2,
+      "arm": "natural",
+      "first_difference": 16,
+      "prefill_ms": 674.64,
+      "decode_ms": 5299.02,
+      "fresh_s": 6.86298266693484,
+      "output_sha256": "a4d19780d75608ba0174c5aa5b01b1613aada313b19ce95fab1ec70959f9041f"
+    }
+  ]
+}
