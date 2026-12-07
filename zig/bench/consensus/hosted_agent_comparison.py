@@ -86,13 +86,7 @@ def lifecycle(host, worker, query):
         raise AssertionError("HTTP 202 returned a different job")
     host.check_read(worker, path, 200, accepted)
     read = time.monotonic_ns()
-    url = host.cluster[str(worker)]["orchestration_url"] + path + "/cancel"
-    with urllib.request.urlopen(
-        urllib.request.Request(url, data=b""), timeout=15
-    ) as response:
-        if response.status != 200:
-            raise AssertionError(f"cancel returned HTTP {response.status}")
-        row = json.load(response)
+    row = host.cancel_job(worker, path)
     cancelled = time.monotonic_ns()
     if any(
         row[field] != accepted[field] for field in ("job_id", "created_at_ms", "query")

@@ -143,15 +143,28 @@ class MetadataCluster:
             raise AssertionError("job receipt and Location disagree")
         return accepted, location
 
-    def check_retired_worker(self, node):
-        try:
-            self.create_job(node)
-        except urllib.error.HTTPError as err:
-            with err:
-                if err.code != 503:
-                    raise
-        else:
-            raise AssertionError("the retired worker accepted a new job")
+    def cancel_job(self, node, path):
+        url = self.cluster[str(node)]["orchestration_url"] + path + "/cancel"
+        with urllib.request.urlopen(
+            urllib.request.Request(url, data=b""), timeout=15
+        ) as response:
+            if response.status != 200:
+                raise AssertionError(f"cancel returned HTTP {response.status}")
+            return json.load(response)
+
+    def check_worker_unavailable(self, node, path):
+        for operation, args in (
+            (self.create_job, (node,)),
+            (self.cancel_job, (node, path)),
+        ):
+            try:
+                operation(*args)
+            except urllib.error.HTTPError as err:
+                with err:
+                    if err.code != 503:
+                        raise
+            else:
+                raise AssertionError(f"node {node} acknowledged {operation.__name__}")
 
     def check_read(self, node, path, expected, accepted=None):
         url = self.cluster[str(node)]["orchestration_url"] + path
@@ -194,6 +207,7 @@ def exercise(binary, root):
         host.stop(1)
         host.stop(3)
         host.check_read(2, job_path, 503)
+        host.check_worker_unavailable(2, job_path)
         host.stop(2)
         # A crossed profile must be rejected even if the old quorum is down.
         host.start(1, "recover", incarnation="3" * 32)
@@ -212,7 +226,16 @@ def exercise(binary, root):
         host.start(2, "recover", 0)
         host.wait_for(2, "retained the newer committed worker assignment")
         host.check_read(2, job_path, 200, accepted)
-        host.check_retired_worker(2)
+        host.check_worker_unavailable(2, job_path)
+        for node in (1, 2, 3):
+            if host.check_read(node, job_path, 200, accepted)["cancel_requested"]:
+                raise AssertionError("an isolated or retired worker cancelled the job")
+        cancellation = host.cancel_job(3, job_path)
+        if cancellation["state"] != "cancelled" or not cancellation["cancel_requested"]:
+            raise AssertionError("successor failed to cancel the queued job")
+        for node in (1, 2, 3):
+            if host.check_read(node, job_path, 200, accepted) != cancellation:
+                raise AssertionError(f"node {node} lost the successor's cancellation")
         accepted, job_path = host.create_job(3)
         for node in (1, 2, 3):
             host.check_read(node, job_path, 200, accepted)
@@ -251,7 +274,7 @@ def exercise_rolling(candidate, previous, root):
                 host.check_read(node, path, 200, receipt)
         host.start(2, "recover", 0)
         host.wait_for(2, "retained the newer committed worker assignment")
-        host.check_retired_worker(2)
+        host.check_worker_unavailable(2, receipts[-1][1])
         for receipt, path in receipts:
             host.check_read(2, path, 200, receipt)
         return len(receipts)
