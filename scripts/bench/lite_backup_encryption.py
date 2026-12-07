@@ -30,10 +30,10 @@ import time
 from pathlib import Path
 
 
-def measure(command):
+def measure(command, *, stdout=subprocess.DEVNULL):
     # wait4 gives this child's peak RSS, independent of earlier, larger jobs.
     start = time.monotonic()
-    with subprocess.Popen(command, stdout=subprocess.DEVNULL) as process:
+    with subprocess.Popen(command, stdout=stdout) as process:
         _, status, usage = os.wait4(process.pid, 0)
         process.returncode = os.waitstatus_to_exitcode(status)
         if process.returncode:
@@ -175,17 +175,41 @@ def benchmark(args, root):
                     ]
                 )
                 verify(restored)
-                samples.append(
-                    {
-                        "trial": trial + 1,
-                        "format": mode,
-                        "archive_bytes": archive_bytes,
-                        "export": export,
-                        "restore": restore,
-                    }
-                )
+                sample = {
+                    "trial": trial + 1,
+                    "format": mode,
+                    "archive_bytes": archive_bytes,
+                    "export": export,
+                    "restore": restore,
+                }
+                if args.inspect:
+                    with tempfile.TemporaryFile(dir=destination) as report:
+                        sample["inspect"] = measure(
+                            [
+                                str(args.binary.resolve()),
+                                "backup",
+                                "inspect",
+                                "--input",
+                                archive,
+                                "--staging-dir",
+                                destination,
+                                *credentials,
+                            ],
+                            stdout=report,
+                        )
+                        report.seek(0)
+                        inventory = json.load(report)
+                    if (
+                        not inventory["completeness"]["scan_complete"]
+                        or inventory["inventory"]["documents"] != args.rows
+                    ):
+                        raise ValueError(f"Incomplete inventory for {archive}")
+                samples.append(sample)
     ratios = {}
-    for operation in ("export", "restore"):
+    operations = (
+        ("export", "restore", "inspect") if args.inspect else ("export", "restore")
+    )
+    for operation in operations:
         times = {
             mode: statistics.median(
                 row[operation]["seconds"] for row in samples if row["format"] == mode
@@ -215,10 +239,17 @@ def main():
         action="store_true",
         help="Compare encrypted snapshot, wrapping-key rotation and data-key rotation",
     )
+    parser.add_argument(
+        "--inspect",
+        action="store_true",
+        help="Also measure offline inspection and verify the full document count",
+    )
     parser.add_argument("--rows", type=int, default=512)
     parser.add_argument("--value-bytes", type=int, default=1024)
     parser.add_argument("--repeats", type=int, default=3)
     args = parser.parse_args()
+    if args.rotation and args.inspect:
+        parser.error("--inspect applies to portable archives")
     if min(args.rows, args.value_bytes, args.repeats) < 1:
         parser.error("rows, value bytes and repeats must be positive")
     with tempfile.TemporaryDirectory(dir=args.work_dir) as directory:
