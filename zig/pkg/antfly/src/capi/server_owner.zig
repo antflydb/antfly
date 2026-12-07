@@ -3950,6 +3950,15 @@ pub fn managedFileAcknowledge(owner: ?*anyopaque, request: *const kernel_owner_a
     return metadataProjectionJson(a, out_receipt, receipt);
 }
 
+pub fn managedFileApplyRows(owner: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileApplyRowsRequest) callconv(.c) kernel_owner_abi.Status {
+    if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    if (request.command.ptr == null or request.command.len == 0 or request.term == 0 or request.index == 0)
+        return .invalid_argument;
+    const handle: *ManagedFileHandle = @ptrCast(@alignCast(owner orelse return .invalid_argument));
+    handle.owner.applyRows(request.term, request.index, request.command.slice()) catch |err| return storageOwnerStatusFromError(err);
+    return .ok;
+}
+
 pub fn managedFileClose(owner: ?*anyopaque) callconv(.c) void {
     const handle: *ManagedFileHandle = @ptrCast(@alignCast(owner orelse return));
     const a = std.heap.c_allocator;

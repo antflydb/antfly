@@ -148,6 +148,7 @@ comptime {
     exportInternal(&storage_kernel_exports.managedFileOpen, "antfly_managed_file_open");
     exportInternal(&storage_kernel_exports.managedFileAcknowledge, "antfly_managed_file_acknowledge");
     exportInternal(&storage_kernel_exports.managedFileClose, "antfly_managed_file_close");
+    exportInternal(&storage_kernel_exports.managedFileApplyRows, "antfly_managed_file_apply_rows");
     exportInternal(&storage_kernel_exports.dataApplyStoreOpenScoped, "antfly_data_apply_store_open_scoped");
     exportInternal(&storage_kernel_exports.dataApplyStoreOpenManaged, "antfly_data_apply_store_open_managed");
     exportInternal(&storage_kernel_exports.dataApplyStoreOpen, "antfly_data_apply_store_open");

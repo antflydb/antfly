@@ -4831,6 +4831,7 @@ pub const ManagedCohortMount = struct {
     const cohort = @import("../raft/transport/managed_cohort.zig");
     const wire = @import("../metadata/managed_table_file.zig");
     const http_driver = @import("../raft/transport/http_driver.zig");
+    const FileOwner = @import("managed_replica.zig").ManagedFileOwnerRef;
 
     alloc: std.mem.Allocator,
     link: cohort.Link,
@@ -4839,7 +4840,7 @@ pub const ManagedCohortMount = struct {
     registration: cohort.Router.Registration,
     plan: wire.Plan,
     reporter: u64,
-    physical_file: ?@import("managed_replica.zig").ManagedFileOwnerRef = null,
+    physical_file: ?FileOwner = null,
 
     fn pending(_: *anyopaque, _: @import("../metadata/store_root_enrollment.zig").Identity, _: raft_engine.runtime.transport_iface.PeerBatch) anyerror!void {
         return error.ReadUnavailable;
@@ -4848,7 +4849,7 @@ pub const ManagedCohortMount = struct {
     /// The catalog must come from a linearizable metadata read. Its store
     /// directory supplies addresses for the ticket's original voters,
     /// including voters temporarily marked offline.
-    pub fn open(a: std.mem.Allocator, io: std.Io, cfg: DataServerConfig, ticket: wire.BootstrapTicket, request: wire.TicketRequest, catalog: *const antfly.metadata_api.AdminSnapshot, router: *cohort.Router, executor: antfly.raft.transport.http_common.RequestExecutor, max_bytes: usize, delivery: http_driver.HttpDriverConfig) !*ManagedCohortMount {
+    pub fn open(a: std.mem.Allocator, io: std.Io, cfg: DataServerConfig, ticket: wire.BootstrapTicket, request: wire.TicketRequest, catalog: *const antfly.metadata_api.AdminSnapshot, router: *cohort.Router, executor: antfly.raft.transport.http_common.RequestExecutor, max_bytes: usize, delivery: http_driver.HttpDriverConfig, file: ?FileOwner) !*ManagedCohortMount {
         if (router.local_node != request.identity.node_id) return error.Forbidden;
         const destinations = try resolveEndpoints(a, ticket, request, catalog);
         defer a.free(destinations);
@@ -4858,13 +4859,13 @@ pub const ManagedCohortMount = struct {
         mount.router = router;
         mount.plan = ticket.file.entry.plan;
         mount.reporter = request.reporter;
-        mount.physical_file = null;
+        mount.physical_file = file;
         mount.link = try cohort.Link.init(a, io, cfg.replica_root_dir, ticket, request, destinations, executor, .{ .ptr = mount, .accept = pending }, max_bytes);
         errdefer mount.link.deinit();
         // Init can queue initial traffic. Run all network delivery off the
         // Raft owner from the first send, including during host installation.
         try mount.link.startAsyncDelivery(delivery);
-        mount.host = try cfg.openManagedCohortHost(a, io, ticket, request, mount.link.transport());
+        mount.host = try cfg.openManagedCohortHost(a, io, ticket, request, mount.link.transport(), file);
         errdefer mount.host.deinit();
         mount.link.receiver = mount.host.cohortReceiver();
         mount.registration = try router.register(&mount.link);
@@ -5029,9 +5030,12 @@ pub const ManagedRaftRanges = struct {
         };
     }
 
-    pub fn ensureMounted(self: *ManagedRaftRanges, cfg: DataServerConfig, ticket: wire.BootstrapTicket, request: wire.TicketRequest, catalog: *const antfly.metadata_api.AdminSnapshot, executor: Executor, max_bytes: usize) !*ControlledRaftHost {
+    pub fn ensureMounted(self: *ManagedRaftRanges, cfg: DataServerConfig, ticket: wire.BootstrapTicket, request: wire.TicketRequest, catalog: *const antfly.metadata_api.AdminSnapshot, executor: Executor, max_bytes: usize, file: ?ManagedCohortMount.FileOwner) !*ControlledRaftHost {
         const group = request.range_group;
-        if (try self.existing(ticket, request)) |mount| return mount.host;
+        if (try self.existing(ticket, request)) |mount| {
+            if (file != null) return error.ManagedCohortAlreadyRegistered;
+            return mount.host;
+        }
         // Reserve capacity before bootstrap so a published route can't be
         // stranded by allocation failure on insertion.
         {
@@ -5039,7 +5043,7 @@ pub const ManagedRaftRanges = struct {
             defer self.mutex.unlock(self.io);
             try self.mounts.ensureUnusedCapacity(self.alloc, 1);
         }
-        const mount = try ManagedCohortMount.open(self.alloc, self.io, cfg, ticket, request, catalog, &self.router, executor, max_bytes, .{ .async_send_worker_count = 2 });
+        const mount = try ManagedCohortMount.open(self.alloc, self.io, cfg, ticket, request, catalog, &self.router, executor, max_bytes, .{ .async_send_worker_count = 2 }, file);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         self.mounts.putAssumeCapacityNoClobber(group, mount);
@@ -5062,6 +5066,7 @@ pub const ManagedRaftRanges = struct {
         const mount = self.mounts.get(group).?;
         std.debug.assert(mount.physical_file == null);
         mount.physical_file = file;
+        mount.host.replica.row_owner = file;
     }
 
     fn appendHiddenObservations(self: *ManagedRaftRanges, alloc: std.mem.Allocator, reports: *std.ArrayListUnmanaged(antfly.metadata.table_manager.RuntimeGroupStatusReport), catalog_index: *const report_collection.Index, updated_at_ns: u64) !void {
@@ -5126,8 +5131,9 @@ pub const DataServerConfig = struct {
 
     /// The caller owns authentication of its private peer transport and
     /// supplies the store identity to stepFromCohort for each inbound batch.
-    pub fn openManagedCohortHost(self: DataServerConfig, a: std.mem.Allocator, io: std.Io, ticket: @import("../metadata/managed_table_file.zig").BootstrapTicket, request: @import("../metadata/managed_table_file.zig").TicketRequest, transport: raft_engine.runtime.transport_iface.Transport) !*ControlledRaftHost {
-        const replica = try @import("managed_replica.zig").Replica.openBootstrapTicket(a, io, try self.controlledReplicaNode(), ticket, request);
+    pub fn openManagedCohortHost(self: DataServerConfig, a: std.mem.Allocator, io: std.Io, ticket: @import("../metadata/managed_table_file.zig").BootstrapTicket, request: @import("../metadata/managed_table_file.zig").TicketRequest, transport: raft_engine.runtime.transport_iface.Transport, file: ?ManagedCohortMount.FileOwner) !*ControlledRaftHost {
+        var replica = try @import("managed_replica.zig").Replica.openBootstrapTicket(a, io, try self.controlledReplicaNode(), ticket, request);
+        replica.row_owner = file;
         return self.mountControlledRaftHost(a, io, replica, transport);
     }
 
@@ -9459,8 +9465,7 @@ pub const DataServer = struct {
             .primary_key_registry = self.primary_key_registry,
             .snapshot_key_registry = self.snapshot_key_registry,
             .storage_kernel_context_handle = self.storageKernelContextHandle(),
-        }, ticket, request, &catalog, ranges.executor.executor(), raft.host.http_host.server.cfg.max_request_bytes);
-        ranges.attachFile(request.range_group, file);
+        }, ticket, request, &catalog, ranges.executor.executor(), raft.host.http_host.server.cfg.max_request_bytes, file);
         self.store_status_dirty.store(true, .release);
         // The mounted Lite owner stays private until the serving generation
         // has been observed and metadata can accept its receipt.

@@ -28,7 +28,8 @@ pub const ControlledWal = struct {
     record: catalog.ReplicaRecord,
     state: *wal_replica_state.WalReplicaState,
     cohort_voters: ?[]const u64 = null,
-    validate_recovered_entry: *const fn (raft_engine.core.Entry) anyerror!void,
+    validator_context: *anyopaque,
+    validate_recovered_entry: *const fn (*anyopaque, raft_engine.core.Entry) anyerror!void,
 
     fn admits(self: ControlledWal, r: catalog.ReplicaRecord) bool {
         return r.group_id == self.record.group_id and r.local_node_id == self.record.local_node_id and r.replica_id == self.record.replica_id and
@@ -208,7 +209,7 @@ pub const WalReplicaProvider = struct {
                 tail -= 1;
                 const entry = state.store.entries_state.items[tail];
                 if (entry.index <= applied) break;
-                try controlled.validate_recovered_entry(entry);
+                try controlled.validate_recovered_entry(controlled.validator_context, entry);
             }
         }
         try state.seedConfStateIfEmpty(desc.initial_voters orelse desc.group.raft_config.peers);

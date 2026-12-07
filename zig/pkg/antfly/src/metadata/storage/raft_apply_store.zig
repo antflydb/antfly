@@ -89484,17 +89484,17 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         if (i == 0) {
             var unauthorized = route_catalog;
             unauthorized.status.metadata_incarnation.?[0] ^= 1;
-            try std.testing.expectError(error.StoreRootEnrollmentChanged, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &unauthorized, &ranges.router, tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }));
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &unauthorized, &ranges.router, tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }, null));
             unauthorized = route_catalog;
             unauthorized.peer_view = true;
-            try std.testing.expectError(error.StoreRootEnrollmentChanged, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &unauthorized, &ranges.router, tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }));
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &unauthorized, &ranges.router, tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }, null));
             // A healthy endpoint name cannot substitute a different root.
             route_stores[peer_index].replica_root_incarnation ^= 1;
-            try std.testing.expectError(error.StoreRootEnrollmentChanged, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &route_catalog, &ranges.router, tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }));
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &route_catalog, &ranges.router, tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }, null));
             route_stores[peer_index].replica_root_incarnation ^= 1;
             const actual_address = route_stores[peer_index].raft_url;
             route_stores[peer_index].raft_url = "https://user:secret@wrong.invalid";
-            try std.testing.expectError(error.MissingPeerEndpoint, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &route_catalog, &ranges.router, tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }));
+            try std.testing.expectError(error.MissingPeerEndpoint, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &route_catalog, &ranges.router, tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }, null));
             route_stores[peer_index].raft_url = actual_address;
         }
         // A catalog view only lends its route addresses during startup.
@@ -89502,13 +89502,13 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         const temporary_uri = try a.dupe(u8, original);
         defer a.free(temporary_uri);
         route_stores[peer_index].raft_url = temporary_uri;
-        owner.* = try ranges.ensureMounted(cfg.*, boot_ticket.*, boot_request.*, &route_catalog, tap.executor(), 1024 * 1024);
+        owner.* = try ranges.ensureMounted(cfg.*, boot_ticket.*, boot_request.*, &route_catalog, tap.executor(), 1024 * 1024, null);
         route_stores[peer_index].raft_url = original;
         @memset(temporary_uri, 0);
-        try std.testing.expectEqual(owner.*.?, try ranges.ensureMounted(cfg.*, boot_ticket.*, boot_request.*, &route_catalog, tap.executor(), 1024 * 1024));
+        try std.testing.expectEqual(owner.*.?, try ranges.ensureMounted(cfg.*, boot_ticket.*, boot_request.*, &route_catalog, tap.executor(), 1024 * 1024, null));
         var changed_ticket = boot_ticket.*;
         changed_ticket.file.entry.plan.expected.file_id[0] ^= 1;
-        try std.testing.expectError(error.StoreRootEnrollmentChanged, ranges.ensureMounted(cfg.*, changed_ticket, boot_request.*, &route_catalog, tap.executor(), 1024 * 1024));
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, ranges.ensureMounted(cfg.*, changed_ticket, boot_request.*, &route_catalog, tap.executor(), 1024 * 1024, null));
         try std.testing.expectEqualSlices(u64, &voter_ids, owner.*.?.replica.wal.store.conf_state.voters);
     }
     // Retain a real relational Lite writer after the input ticket and
@@ -89643,7 +89643,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     const retired_registration = mounted_ranges[2].mounts.get(second_group).?.registration;
     try std.testing.expect(mounted_ranges[2].retire(second_group));
     hosts[2] = null;
-    hosts[2] = try mounted_ranges[2].ensureMounted(cfgs[2], tickets[2], requests[2], &route_catalog, tap.executor(), 1024 * 1024);
+    hosts[2] = try mounted_ranges[2].ensureMounted(cfgs[2], tickets[2], requests[2], &route_catalog, tap.executor(), 1024 * 1024, null);
     try std.testing.expect(!mounted_ranges[2].router.unregister(retired_registration));
     var stale_delivery = try tap.base.execute(a, .{ .method = .POST, .uri = tap.capture_uri, .body = captured, .content_type = "application/octet-stream" });
     defer stale_delivery.deinit(a);
@@ -89718,9 +89718,76 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
 
     // The retained writer supplies the report's current root selection and
     // signs the same file only after that observation reaches metadata.
-    const file = try provisioner.ManagedFileOwnerRef.open(a, io, node, tickets[0].file, secret, fields.path);
-    mounted_ranges[0].attachFile(second_group, file);
+    const row_log = @import("../../data/managed_row_log.zig");
+    const private_value = "replicated-private\x00\xff";
+    const mutations = &[_]row_log.Row{.{ .key = "replicated-row", .json = "{\"visits\":4}", .private = private_value }};
+    const row_bytes = try row_log.encode(scratch, second.cohort_digest.?, 200, .relational, mutations);
+    var native_index: ?u64 = null;
+    try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, first_host.raft.host.proposeWithReceipt(second_group, row_bytes, &native_index));
+    while (first_host.replica.wal.completedAppliedIndex() < 5) {
+        var padding: ?u64 = null;
+        try first_host.raft.host.proposeWithReceipt(second_group, "put:pad=before-native", &padding);
+        for (0..240) |_| {
+            if (first_host.replica.wal.completedAppliedIndex() >= padding.?) break;
+            try tap.tick(&mounted_ranges);
+        }
+        try std.testing.expectEqual(padding.?, first_host.replica.wal.completedAppliedIndex());
+    }
+    var native_nodes: [3]provisioner.Node = undefined;
+    for (&native_nodes, &mounted_ranges, second_replicas, cfgs, tickets) |*native_node, *ranges, member, cfg, boot_ticket| {
+        native_node.* = .{
+            .node_id = member.identity.node_id,
+            .store_id = member.identity.store_id,
+            .replica_root_dir = cfg.replica_root_dir,
+            .registry = cfg.primary_key_registry,
+        };
+        const mounted_file = try provisioner.ManagedFileOwnerRef.open(a, io, native_node.*, boot_ticket.file, secret, fields.path);
+        ranges.attachFile(second_group, mounted_file);
+    }
+    const wrong_bytes = try row_log.encode(scratch, file_plan.cohort_digest.?, 200, .relational, mutations);
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, first_host.raft.host.proposeWithReceipt(second_group, wrong_bytes, &native_index));
+    try first_host.raft.host.proposeWithReceipt(second_group, row_bytes, &native_index);
+    for (0..240) |_| {
+        if (hosts[1].?.replica.wal.completedAppliedIndex() >= native_index.? and hosts[2].?.replica.wal.completedAppliedIndex() >= native_index.?) break;
+        try tap.tick(&mounted_ranges);
+    }
+    const def = tickets[0].file.authority.pending.definition;
+    const alias = local.system_catalog_privileges.role_alias_prefix;
+    const now: i64 = @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s));
+    const grant = try protected.principal_authority.sign(scratch, secret, def.issuer, .{
+        .principal = "replicated-column-reader",
+        .roles = &.{ alias ++ "11111111111111111111111111111111", alias ++ "33333333333333333333333333333333" },
+        .sql_roles = &.{ def.policy.read_role, def.policy.decrypt_role },
+        .auth_revision = 1,
+    }, def.policy.principalScope(.read), now);
+    for (&mounted_ranges, hosts) |*ranges, host| {
+        try std.testing.expectEqual(native_index.?, host.?.replica.wal.completedAppliedIndex());
+        const native_writer = ranges.mounts.get(second_group).?.physical_file.?.native;
+        var row = (try native_writer.selected.owner.relational.get(a, grant, "replicated-row", true)).?;
+        defer row.deinit(a);
+        try std.testing.expectEqualStrings(private_value, row.private_value.?.bytes);
+        const projection = try host.?.replica.projection.appliedNormalEntries(scratch, second_group);
+        const latest = projection[projection.len - 1];
+        try std.testing.expectEqual(native_index.?, latest.index);
+        try std.testing.expect(std.mem.startsWith(u8, latest.data, "\x00managed-row-digest:"));
+        try std.testing.expect(std.mem.indexOf(u8, latest.data, private_value) == null);
+    }
+    try std.testing.expect(mounted_ranges[2].retire(second_group));
+    hosts[2] = reopened: {
+        const retained_file = try provisioner.ManagedFileOwnerRef.open(a, io, native_nodes[2], tickets[2].file, secret, fields.path);
+        errdefer retained_file.deinit();
+        break :reopened try mounted_ranges[2].ensureMounted(cfgs[2], tickets[2], requests[2], &route_catalog, tap.executor(), 1024 * 1024, retained_file);
+    };
+    try std.testing.expectEqual(native_index.?, hosts[2].?.replica.wal.completedAppliedIndex());
+    {
+        const retained_file = mounted_ranges[2].mounts.get(second_group).?.physical_file.?.native;
+        var reopened = (try retained_file.selected.owner.relational.get(a, grant, "replicated-row", true)).?;
+        defer reopened.deinit(a);
+        try std.testing.expectEqualStrings(private_value, reopened.private_value.?.bytes);
+    }
+
     const relational_mount = mounted_ranges[0].mounts.get(second_group).?;
+    const file = relational_mount.physical_file.?;
     const selected = try file.selectedAcknowledgment(a, node, tickets[0].file, secret);
     const acknowledgment: managed_file.Command = .{ .acknowledge = .{ .plan = second, .installed = selected } };
     try std.testing.expectError(error.StoreRootEnrollmentChanged, store.managedTableFileControlJson(scratch, group, .{ .preflight = acknowledgment }));

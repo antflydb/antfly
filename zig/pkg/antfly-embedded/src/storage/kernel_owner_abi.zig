@@ -475,6 +475,13 @@ pub const ManagedFileAcknowledgeRequest = extern struct {
     operator_secret: BorrowedBytes,
 };
 
+pub const ManagedFileApplyRowsRequest = extern struct {
+    version: u32 = abi_version,
+    term: u64,
+    index: u64,
+    command: BorrowedBytes,
+};
+
 /// Process-owned metadata-Raft apply/projection store. Projection requests are
 /// complete control-plane reads (one list/get/stats operation), never backend
 /// cursor or record-level calls.
@@ -2395,6 +2402,11 @@ pub extern fn antfly_managed_file_acknowledge(
     owner: ?*anyopaque,
     request: *const ManagedFileAcknowledgeRequest,
     out_receipt: *OwnedBytes,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_apply_rows(
+    owner: ?*anyopaque,
+    request: *const ManagedFileApplyRowsRequest,
 ) callconv(.c) Status;
 
 pub extern fn antfly_managed_file_close(owner: ?*anyopaque) callconv(.c) void;
