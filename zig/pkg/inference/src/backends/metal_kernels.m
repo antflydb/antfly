@@ -24171,14 +24171,8 @@ int termite_metal_decode_runtime_set_concurrent_planned_dispatch(
 
 static id<MTLComputePipelineState> termite_metal_make_pipeline(id<MTLDevice> device, id<MTLLibrary> library, NSString *name);
 
-int antfly_metal_configure_grouped_flash_prefill(termite_metal_decode_runtime *runtime, int enable) {
-    if (runtime == NULL) return -1;
-    if (enable && (runtime->attention_flash_generated_pipeline == nil ||
-        termite_metal_env_flag_enabled(getenv("TERMITE_METAL_DISABLE_FLASH_PREFILL_GENERATED")) ||
-        termite_metal_env_flag_enabled(getenv("TERMITE_METAL_DISABLE_A4B_FLASH_PREFILL_HD256")))) return -1;
-    // The public long-prefill profile enables this at the request boundary.
-    // Build the grouped projection pipeline on first use so short requests pay no cost.
-    if (enable && runtime->q4_0_mm_sg_aligned_tail_pipeline != nil &&
+static void termite_metal_prepare_grouped_q4_projection(termite_metal_decode_runtime *runtime) {
+    if (runtime->q4_0_mm_sg_aligned_tail_pipeline != nil &&
         runtime->q4_0_grouped_projection_pipeline == nil) {
         const char *setting = getenv("ANTFLY_INFERENCE_METAL_GROUPED_Q4_PROJECTION");
         const bool use_grouped = setting != NULL
@@ -24189,6 +24183,14 @@ int antfly_metal_configure_grouped_flash_prefill(termite_metal_decode_runtime *r
                 runtime->device, runtime->library, @"q4_0_f32_grouped_projection_32x64");
         }
     }
+}
+
+int antfly_metal_configure_grouped_flash_prefill(termite_metal_decode_runtime *runtime, int enable) {
+    if (runtime == NULL) return -1;
+    if (enable && (runtime->attention_flash_generated_pipeline == nil ||
+        termite_metal_env_flag_enabled(getenv("TERMITE_METAL_DISABLE_FLASH_PREFILL_GENERATED")) ||
+        termite_metal_env_flag_enabled(getenv("TERMITE_METAL_DISABLE_A4B_FLASH_PREFILL_HD256")))) return -1;
+    if (enable) termite_metal_prepare_grouped_q4_projection(runtime);
     if (enable && runtime->q4_0_mm_sg_aligned_pipeline && !runtime->q4_0_mm_sg_aligned_m64_pipeline &&
         termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_DENSE_Q4_ROWS64"))) {
         id<MTLComputePipelineState> wide = termite_metal_make_pipeline(
@@ -57383,7 +57385,14 @@ int termite_metal_decode_runtime_retain_active_frame_buffer(termite_metal_decode
 // The two projection shapes share first-use expert order, tile indices, row
 // ranges and short-row descriptors. Only the projection widths differ.
 int antfly_metal_supports_grouped_q4_routed_prefill(termite_metal_decode_runtime *runtime) {
-    return runtime && runtime->grouped_flash_prefill && runtime->q4_0_grouped_projection_pipeline &&
+    if (!runtime) return 0;
+    if (!runtime->grouped_flash_prefill) {
+        // The ordinary resident request uses its original attention and RMS schedules.
+        // The caller checks the explicit device-routing switch and projection geometry.
+        if (!antfly_metal_resident_decode_request) return 0;
+        termite_metal_prepare_grouped_q4_projection(runtime);
+    }
+    return runtime->q4_0_grouped_projection_pipeline &&
         runtime->activation_pipeline && runtime->multiply_pipeline && runtime->moe_scatter_add_pipeline;
 }
 
@@ -58378,7 +58387,9 @@ static int termite_metal_decode_runtime_select_moe_routes_device_impl(
     // Each SIMD group selects the eight routes of one independent prompt
     // row. It keeps the scalar denominator and tie-breaking order.
     const char *grouped_route_override = getenv("ANTFLY_INFERENCE_METAL_GROUPED_PREFILL_ROUTE_SELECT");
-    const bool grouped_prefill_routes = runtime->grouped_flash_prefill && rows >= 128u && rows <= 896u &&
+    const bool grouped_prefill_routes = rows >= 128u && rows <= 896u &&
+        (runtime->grouped_flash_prefill || (device_only && antfly_metal_resident_decode_request &&
+            runtime->q4_0_grouped_projection_pipeline != nil)) &&
         (grouped_route_override == NULL || termite_metal_env_flag_enabled(grouped_route_override));
     const bool use_a4b_route_select_tg =
         (rows == 1u || grouped_prefill_routes) && num_experts == 128u && top_k == 8u &&
