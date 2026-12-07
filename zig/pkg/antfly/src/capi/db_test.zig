@@ -9491,6 +9491,46 @@ test "capi SQL document search projects native cells without copying unselected 
     try std.testing.expectEqualStrings("1", counted.output.rows[0][0].string);
 }
 
+test "capi SQL search pushes WHERE conjuncts into the ranked window" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("capi-sql-search-pushdown");
+    defer directory.cleanup();
+    var database = try db_mod.DB.open(a, directory.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer database.close();
+    try database.setSchemaJson(a,
+        \\{"version":1,"storage_mode":"document","default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","properties":{"body":{"type":"string"},"kind":{"type":"string"},"rank":{"type":"integer"}},"additionalProperties":false}}}}
+    );
+    try database.addIndex(.{ .name = "ft_v1", .kind = .full_text, .config_json = "{\"field\":\"body\"}" });
+    try database.batch(.{ .writes = &.{
+        .{ .key = "top", .value = "{\"body\":\"alpha alpha alpha alpha\",\"kind\":\"news\",\"rank\":1}" },
+        .{ .key = "low", .value = "{\"body\":\"alpha beta gamma delta epsilon\",\"kind\":\"blog\",\"rank\":7}" },
+    } });
+    try database.runUntilIdle();
+    const sql = @import("antfly_local_sources").capi_sql;
+    var adapter = sql.Adapter(antfly){ .db = &database, .table_name = "rows" };
+    // The one-hit window would hold only "top"; WHERE must narrow the search,
+    // not the window, so "low" still comes back.
+    for ([_][]const u8{
+        "SELECT _id FROM antfly_search('rows','body:alpha',1) s WHERE s.kind = 'blog'",
+        "SELECT _id FROM antfly_search('rows','body:alpha',1) s WHERE s.rank >= 5",
+        "SELECT _id FROM antfly_search('rows','body:alpha',1) s WHERE s.kind <> 'news'",
+    }) |text| {
+        var statement = try sql.compiler.compile(a, text, .{});
+        defer statement.deinit();
+        var rows = try sql.runtime.execute(a, adapter.backend(), &statement, &.{}, .{});
+        defer rows.deinit();
+        try std.testing.expectEqual(@as(usize, 1), rows.output.rows.len);
+        try std.testing.expectEqualStrings("low", rows.output.rows[0][0].string);
+    }
+    var scored = try sql.compiler.compile(a, "SELECT _id, _score FROM antfly_search('rows','body:alpha') s ORDER BY s._score DESC", .{});
+    defer scored.deinit();
+    var scored_rows = try sql.runtime.execute(a, adapter.backend(), &scored, &.{}, .{});
+    defer scored_rows.deinit();
+    try std.testing.expectEqual(@as(usize, 2), scored_rows.output.rows.len);
+    try std.testing.expectEqualStrings("top", scored_rows.output.rows[0][0].string);
+    try std.testing.expect(!scored_rows.output.sql_nulls.?[0][1]);
+}
+
 test "capi SQL document ranked hydration pins old primary bytes and retires each scope" {
     const Fixture = struct {
         fn run(a: std.mem.Allocator, is_lite: bool) !void {

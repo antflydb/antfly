@@ -570,7 +570,7 @@ pub const Projection = struct {
             }
             fn member(raw: *anyopaque, name: []const u8, bytes: []const u8) !void {
                 const target: *@This() = @ptrCast(@alignCast(raw));
-                if (std.mem.eql(u8, name, "score") or std.mem.eql(u8, name, "_highlights") or !target.projection.source_slots.contains(name)) return;
+                if (std.mem.eql(u8, name, "score") or std.mem.eql(u8, name, "_score") or std.mem.eql(u8, name, "_highlights") or !target.projection.source_slots.contains(name)) return;
                 const first = target.projection.source_slots.get(name).?;
                 const column = target.projection.columns[first];
                 const homogeneous = blk: {
@@ -648,7 +648,7 @@ pub const Projection = struct {
                 var fields = self.source_slots.iterator();
                 while (fields.next()) |entry| {
                     const name = entry.key_ptr.*;
-                    if (std.mem.eql(u8, name, "score") or std.mem.eql(u8, name, "_highlights")) continue;
+                    if (std.mem.eql(u8, name, "score") or std.mem.eql(u8, name, "_score") or std.mem.eql(u8, name, "_highlights")) continue;
                     if (root.object.get(name)) |value| try sink.put(name, value);
                 }
             },
@@ -661,6 +661,7 @@ pub const Projection = struct {
             },
         }
         try sink.put("score", if (metadata.score) |score| .{ .float = score } else .null);
+        try sink.put("_score", if (metadata.score) |score| .{ .float = score } else .null);
         if (metadata.highlights) |value| try sink.put("_highlights", value);
         for (self.columns, layout.names, cells, presence) |column, name, cell, present| {
             if (!std.mem.eql(u8, column.name, name) or (!present and !column.nullable) or (cell.sql_null and !column.nullable)) return error.InvalidSqlBackendResponse;

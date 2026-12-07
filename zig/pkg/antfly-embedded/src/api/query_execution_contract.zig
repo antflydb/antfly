@@ -3574,21 +3574,39 @@ pub fn encodeQueryRequestWithOptions(
         try appendEmbeddingsField(alloc, &out, &first, dense_queries, sparse_queries);
         try appendEmbeddingLimits(alloc, &out, &first, dense_queries, sparse_queries, req.limit);
     }
+    if (req.graph_retrievers_json.len > 0) {
+        try appendJsonFieldName(alloc, &out, &first, "_graph_retrievers");
+        try out.appendSlice(alloc, req.graph_retrievers_json);
+    }
     if (req.hierarchy_children != null) {
         // Child traversal is an ordered hierarchy scan rather than a relevance
         // query. Keeping the query clause out of the internal wire request also
         // lets the public parser reject accidental mixed-mode requests.
+    } else if (req.full_text_queries.len > 1 or
+        (req.full_text_queries.len == 1 and !std.mem.eql(u8, req.full_text_queries[0].name, "$full_text_results")))
+    {
+        // Several named text lists (from `retrievers`) keep their names, which
+        // fusion weights and graph references depend on.
+        if (req.full_text != null) return error.UnsupportedQueryRequest;
+        try appendJsonFieldName(alloc, &out, &first, "_full_text_queries");
+        try out.append(alloc, '[');
+        for (req.full_text_queries, 0..) |named, i| {
+            if (i > 0) try out.append(alloc, ',');
+            try out.appendSlice(alloc, "{\"name\":");
+            try appendJsonString(alloc, &out, named.name);
+            if (named.index_name.len > 0) {
+                try out.appendSlice(alloc, ",\"index\":");
+                try appendJsonString(alloc, &out, named.index_name);
+            }
+            try out.appendSlice(alloc, ",\"query\":");
+            try appendTextQueryValue(alloc, &out, named.query);
+            try out.append(alloc, '}');
+        }
+        try out.append(alloc, ']');
     } else if (req.full_text_queries.len > 0) {
         // The public selector is intentionally singular. Preserve its stable
-        // result name while forwarding coordinator requests to data shards;
-        // arbitrary internal multi-query plans cannot be represented by the
-        // public wire contract without losing result-set identity.
-        if (req.full_text != null or
-            req.full_text_queries.len != 1 or
-            !std.mem.eql(u8, req.full_text_queries[0].name, "$full_text_results"))
-        {
-            return error.UnsupportedQueryRequest;
-        }
+        // result name while forwarding coordinator requests to data shards.
+        if (req.full_text != null) return error.UnsupportedQueryRequest;
         try appendJsonFieldString(
             alloc,
             &out,

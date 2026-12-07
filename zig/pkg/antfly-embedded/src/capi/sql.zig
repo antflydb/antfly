@@ -1081,7 +1081,7 @@ pub fn Adapter(comptime native: type) type {
             for (requests, prepared) |request, *out| if (request.request.search) |search| {
                 var selected_adapter = try self.selected(request.table.physical_name);
                 if (selected_adapter.db.core.identity_namespace.table_id != request.table.id) return error.PreparedGenerationChanged;
-                out.* = try selected_adapter.prepareSearch(search_arena.allocator(), search, request.table, request.request.fields);
+                out.* = try selected_adapter.prepareSearch(search_arena.allocator(), search, request.table, request.request.fields, request.request.conditions);
                 try selected_adapter.db.waitForCurrentSyncLevel(.full_index);
             };
             var owners: [64]*DB = undefined;
@@ -1193,7 +1193,7 @@ pub fn Adapter(comptime native: type) type {
             }
         };
 
-        fn prepareSearch(self: *Self, alloc: std.mem.Allocator, search: anytype, table: catalog.Table, projection: []const []const u8) !PreparedSearch {
+        fn prepareSearch(self: *Self, alloc: std.mem.Allocator, search: anytype, table: catalog.Table, projection: []const []const u8, conditions: []const catalog.Condition) !PreparedSearch {
             if (self.transaction) |session| if (session.active) {
                 for (session.entries.items) |entry| if (std.mem.eql(u8, entry.table.physical_name, self.table_name)) return error.SqlSearchUncommittedWrites;
             };
@@ -1204,6 +1204,7 @@ pub fn Adapter(comptime native: type) type {
             var body = std.json.parseFromSliceLeaky(std.json.Value, alloc, bytes, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSqlParameters;
             if (body != .object) return error.InvalidSqlParameters;
             if (search.limit) |limit| try body.object.put(alloc, "limit", .{ .integer = limit });
+            try pushSearchConditions(alloc, &body.object, table, conditions);
             const canonical = try std.json.Stringify.valueAlloc(alloc, body, .{});
             var owned = native.public_api.query.parsePublicQueryRequest(alloc, .{ .ptr = &resolver, .vtable = &.{ .resolve_dense_query = SemanticResolver.resolveDense } }, self.table_name, canonical) catch |err| return if (native.public_api.query.isPublicQueryValidationError(err)) error.InvalidSqlParameters else err;
             errdefer owned.deinit(alloc);
@@ -1218,6 +1219,85 @@ pub fn Adapter(comptime native: type) type {
                 if (std.mem.eql(u8, field, "_highlights")) break true;
             } else false;
             return .{ .query = owned, .fields = fields, .highlights = highlights };
+        }
+
+        /// Pushes WHERE conjuncts on document columns into the search as a
+        /// filter, so the ranked window holds only rows SQL can accept. SQL
+        /// keeps the full predicate as a residual, so every pushed filter
+        /// must admit a superset of the rows the SQL comparison admits.
+        fn pushSearchConditions(alloc: std.mem.Allocator, body: *std.json.ObjectMap, table: catalog.Table, conditions: []const catalog.Condition) !void {
+            var filters = std.json.Array.init(alloc);
+            for (conditions) |condition| {
+                if (std.mem.eql(u8, condition.column, "score") or std.mem.eql(u8, condition.column, "_score") or
+                    std.mem.eql(u8, condition.column, "_highlights") or std.mem.eql(u8, condition.column, "_id")) continue;
+                const column = table.column(condition.column) catch continue;
+                const numeric = column.type == .integer or column.type == .number;
+                if (!numeric and column.type != .string and column.type != .boolean) continue;
+                const pointer = try searchColumnPointer(alloc, column);
+                const leaf: std.json.Value = switch (condition.op) {
+                    .is_not_null => try jsonObject1(alloc, "exists", try jsonObject1(alloc, "path", .{ .string = pointer })),
+                    .is_null => try mustNot(alloc, try jsonObject1(alloc, "exists", try jsonObject1(alloc, "path", .{ .string = pointer }))),
+                    .eq, .neq => blk: {
+                        const value = searchConditionValue(condition.value) orelse continue;
+                        var term = std.json.ObjectMap.empty;
+                        try term.put(alloc, "path", .{ .string = pointer });
+                        try term.put(alloc, "value", value);
+                        const leaf = try jsonObject1(alloc, "term", .{ .object = term });
+                        // SQL <> rejects NULL; must_not admits it, a superset.
+                        break :blk if (condition.op == .eq) leaf else try mustNot(alloc, leaf);
+                    },
+                    .lt, .lte, .gt, .gte => blk: {
+                        // String order follows collation in SQL; push only numbers.
+                        if (!numeric) continue;
+                        const value = searchConditionValue(condition.value) orelse continue;
+                        if (value != .integer and value != .float) continue;
+                        const bound = try jsonObject1(alloc, @tagName(condition.op), value);
+                        break :blk try jsonObject1(alloc, "range", try jsonObject1(alloc, pointer, bound));
+                    },
+                };
+                try filters.append(leaf);
+            }
+            if (filters.items.len == 0) return;
+            if (body.get("filter_query")) |existing| if (existing != .null) try filters.append(existing);
+            var bool_body = std.json.ObjectMap.empty;
+            try bool_body.put(alloc, "filter", .{ .array = filters });
+            try body.put(alloc, "filter_query", try jsonObject1(alloc, "bool", .{ .object = bool_body }));
+        }
+
+        fn searchColumnPointer(alloc: std.mem.Allocator, column: catalog.Column) ![]const u8 {
+            var out: std.Io.Writer.Allocating = .init(alloc);
+            const segments: []const []const u8 = if (column.document_path.len != 0) column.document_path else &.{column.path};
+            for (segments) |segment| {
+                try out.writer.writeByte('/');
+                for (segment) |byte| switch (byte) {
+                    '~' => try out.writer.writeAll("~0"),
+                    '/' => try out.writer.writeAll("~1"),
+                    else => try out.writer.writeByte(byte),
+                };
+            }
+            return out.toOwnedSlice();
+        }
+
+        fn searchConditionValue(value: std.json.Value) ?std.json.Value {
+            return switch (value) {
+                .integer, .float, .string, .bool => value,
+                .number_string => |text| if (std.fmt.parseInt(i64, text, 10)) |integer|
+                    .{ .integer = integer }
+                else |_| if (std.fmt.parseFloat(f64, text)) |float| .{ .float = float } else |_| null,
+                else => null,
+            };
+        }
+
+        fn jsonObject1(alloc: std.mem.Allocator, key: []const u8, value: std.json.Value) !std.json.Value {
+            var object = std.json.ObjectMap.empty;
+            try object.put(alloc, key, value);
+            return .{ .object = object };
+        }
+
+        fn mustNot(alloc: std.mem.Allocator, leaf: std.json.Value) !std.json.Value {
+            var clauses = std.json.Array.init(alloc);
+            try clauses.append(leaf);
+            return try jsonObject1(alloc, "bool", try jsonObject1(alloc, "must_not", .{ .array = clauses }));
         }
 
         pub fn waitSearchIndexes(self: *Self, alloc: std.mem.Allocator, req: types.SearchRequest, deadline_ns: u64) !u64 {
@@ -1305,6 +1385,7 @@ pub fn Adapter(comptime native: type) type {
                 if (encoded_mode) @memset(json_slots, null);
                 const layout = try self.layout.clone(a);
                 const score_slot = layout.ordinals.get("score");
+                const underscore_score_slot = layout.ordinals.get("_score");
                 const highlight_slot = layout.ordinals.get("_highlights");
                 var produced: usize = 0;
                 var bytes: usize = 0;
@@ -1328,10 +1409,10 @@ pub fn Adapter(comptime native: type) type {
                             // and exclusively owned until this method returns.
                             const values = @constCast(cells.values);
                             const presence = @constCast(cells.presence.?);
-                            if (score_slot) |slot| {
+                            inline for (.{ score_slot, underscore_score_slot }) |maybe_slot| if (maybe_slot) |slot| {
                                 values[slot] = if (hit.score) |score| catalog.Row.Cell.json(.{ .float = score }) else .{};
                                 presence[slot] = true;
-                            }
+                            };
                             if (highlight_slot) |slot| {
                                 const highlights = try highlightsValueLeaky(a, hit.highlights);
                                 values[slot] = if (highlights) |value| catalog.Row.Cell.json(value) else .{};
@@ -1469,7 +1550,7 @@ pub fn Adapter(comptime native: type) type {
             var output_names: std.StringArrayHashMapUnmanaged(void) = .empty;
             for (request.fields) |field| {
                 if (!std.mem.eql(u8, field, "_id")) try output_names.put(a, try a.dupe(u8, field), {});
-                if (!std.mem.eql(u8, field, "_id") and !std.mem.eql(u8, field, "score") and !std.mem.eql(u8, field, "_highlights")) try fields.append(a, field);
+                if (!std.mem.eql(u8, field, "_id") and !std.mem.eql(u8, field, "score") and !std.mem.eql(u8, field, "_score") and !std.mem.eql(u8, field, "_highlights")) try fields.append(a, field);
             }
             var reader: ?DB.RelationalRows.Reader = if (table.storage_mode == .relational) try lease.relationalRows(alloc, prepared.fields, table.schema_version) else null;
             errdefer if (reader) |*value| value.deinit();
@@ -1479,7 +1560,7 @@ pub fn Adapter(comptime native: type) type {
             const projection: dependencies.sql_document_row.Projection = if (reader == null) try dependencies.sql_document_row.Projection.initSearch(a, table, request.fields) else .{ .columns = &.{} };
             var source_fields: std.StringArrayHashMapUnmanaged(void) = .empty;
             for (projection.columns) |column| {
-                if (!std.mem.eql(u8, column.path, "score") and !std.mem.eql(u8, column.path, "_highlights")) try source_fields.put(a, column.path, {});
+                if (!std.mem.eql(u8, column.path, "score") and !std.mem.eql(u8, column.path, "_score") and !std.mem.eql(u8, column.path, "_highlights")) try source_fields.put(a, column.path, {});
             }
             const needs_document = source_fields.count() != 0;
             if (!needs_document) if (documents) |*document_reader| {

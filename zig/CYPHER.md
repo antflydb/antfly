@@ -771,7 +771,7 @@ variables. For example:
 ```cypher
 CALL antfly.search(
   'documents',
-  {query: $question, mode: 'hybrid', limit: 20}
+  {text: $question, mode: 'hybrid', limit: 20}
 )
 YIELD node AS seed, score
 
@@ -780,6 +780,11 @@ RETURN person.name, max(score) AS relevance
 ORDER BY relevance DESC
 LIMIT 10
 ```
+
+The map is a JSON `QueryRequest`: `text` is the search text that `mode`
+expands into retrievers, a map-valued `query` is the membership filter, and
+`retrievers`, `fusion` and `rerank` pass through unchanged. A string `query`
+remains an alias for `text`.
 
 This query deliberately starts from the top-20 search relation. It is different
 from matching the complete graph and ranking the result afterward. The existing

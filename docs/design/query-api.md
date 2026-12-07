@@ -1,7 +1,7 @@
 # Query API
 
-Status: proposed, 2026-12-07. Nothing here is implemented yet; every rename keeps the
-current spelling as an accepted alias through the v0.4 series.
+Status: accepted, 2026-12-07; implementation in progress (see "Implementation"). Every
+rename keeps the current spelling as an accepted alias through the v0.4 series.
 
 ## Decision
 
@@ -210,7 +210,7 @@ candidate-scoped results.
   "table": "docs",
   "query": {"bool": {
     "filter":   [{"term": {"field": "status", "value": "published"}},
-                 {"range": {"field": "created_at", "gte": "2026-01-01"}}],
+                 {"range": {"created_at": {"gte": "2026-01-01"}}}],
     "must_not": [{"exists": {"path": "/deleted_at"}}]
   }},
   "retrievers": {
@@ -252,7 +252,7 @@ Leaves, with their SQL and Cypher counterparts:
 | JSON | SQL | Cypher |
 |---|---|---|
 | `term` / `terms` (`value`, `values`) | `=` / `IN` | `=` / `IN` |
-| `range` (`gt`, `gte`, `lt`, `lte`; type from the field) | `<`, `BETWEEN` | `<` |
+| `range` keyed by field, as in Elasticsearch: `{"range": {"price": {"gte": 10}}}` | `<`, `BETWEEN` | `<` |
 | `exists` | `IS NOT NULL`, `?` | `IS NOT NULL` |
 | `equals`, `contains`, `matches` (`case_sensitive`) | `=`, `LIKE`, `~`/`~*` | `=`, `CONTAINS`, `=~` |
 | `prefix` on `_id` | `_id LIKE 'p%'` | `STARTS WITH` |
@@ -278,7 +278,9 @@ missing or null field is false, and `must_not` of it is true. SQL and Cypher low
 add `exists` where three-valued logic requires it, so `NOT (x = 1)` lowers to
 `must_not: term x=1` plus `filter: exists x`.
 
-`filter_prefix` (base64 `format: byte`) becomes `{"prefix": {"field": "_id", "value": ...}}`.
+`filter_prefix` becomes `{"prefix": {"field": "_id", "value": ...}}`. The spec declared it
+`format: byte`, but the server reads literal key text; the Go SDK's `[]byte` field was
+base64-encoded on the wire and matched nothing. It is now a plain string everywhere.
 
 ### `retrievers`: ranked sources
 
@@ -371,16 +373,20 @@ Each value is pre-page or post-page, decided by use, as SQL already does
 ```json
 "rerank": [{"evaluate": {"scope": "candidates", "candidate_count": 200}}],
 "computed": {
-  "relevant": {"call": "ai_decide", "args": [{"field": "body"}, {"literal": "Is this about Raft?"}]},
+  "relevant": {"call": "ai_score", "input": {"field": "body"}, "decider": "default",
+               "instructions": "How relevant is this to Raft?", "criteria": ["no", "partly", "yes"]},
   "title_lc": {"call": "lower", "args": [{"field": "title"}]}
 },
-"post_filter": {"gt": [{"ref": "relevant.score"}, {"literal": 0.7}]},
-"order_by": [{"ref": "relevant.score", "desc": true}],
-"aggregations": {"by_choice": {"type": "terms", "expression": {"ref": "relevant.choice"}}}
+"post_filter": {"gte": [{"ref": "relevant.score"}, {"literal": 0.7}]},
+"order_by": [{"field": "_computed.relevant.score", "desc": true}],
+"aggregations": {"by_level": {"type": "terms", "field": "_computed.relevant.level"}}
 ```
 
-The `ai_decide` arguments are illustrative; the SQL function's signature governs.
-Expression nodes keep the `select` grammar (`literal`, `field`, `ref`, `param`, `call`,
+Orders and aggregations name computed values by their response path,
+`_computed.<name>`, the way `_score` names the score; `SortField` and
+`AggregationRequest` need no new shapes. Until the evaluation interpreter moves onto the
+SQL scalar IR, inference calls use the `evaluate` expression grammar shown above.
+Pure expression nodes keep the `select` grammar (`literal`, `field`, `ref`, `param`, `call`,
 `case`, `cast`, binary nodes such as `{"gt": [a, b]}`). Expression `field` follows the
 same addressing rule as predicates: a declared column, with `path` for a JSON pointer;
 today's dotted logical paths in `select` are aliases.

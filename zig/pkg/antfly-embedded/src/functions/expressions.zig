@@ -18,8 +18,12 @@ const std = @import("std");
 const d = @import("decisions.zig");
 const Json = d.Json;
 pub const Scope = enum { candidates, matches };
+/// Rows aggregations count: those `where` accepts (the default), or every
+/// evaluated row, so a post filter narrows hits without narrowing facets.
+pub const AggregationScope = enum { accepted, evaluated };
 pub const Plan = struct {
     scope: Scope,
+    aggregation_scope: AggregationScope = .accepted,
     graph_query: ?[]const u8,
     candidate_count: u32,
     compute: std.json.ObjectMap,
@@ -30,7 +34,11 @@ pub const Plan = struct {
     required_fields: []const []const u8,
     pub fn parse(a: std.mem.Allocator, value: Json) !Plan {
         const root = try d.object(value);
-        try allowedKeys(root, &.{ "scope", "candidate_count", "max_rows", "compute", "where", "order_by", "aggregations", "graph_query" });
+        try allowedKeys(root, &.{ "scope", "candidate_count", "max_rows", "compute", "where", "order_by", "aggregations", "aggregation_scope", "graph_query" });
+        const aggregation_scope: AggregationScope = if (root.get("aggregation_scope")) |raw_scope|
+            std.meta.stringToEnum(AggregationScope, try d.text(raw_scope)) orelse return error.InvalidFunctionExpression
+        else
+            .accepted;
         const scope = std.meta.stringToEnum(Scope, try d.text(root.get("scope") orelse return error.InvalidFunctionExpression)) orelse return error.InvalidFunctionExpression;
         const limit = root.get(if (scope == .candidates) "candidate_count" else "max_rows") orelse return error.InvalidFunctionExpression;
         if (limit != .integer or limit.integer <= 0 or limit.integer > 10000) return error.DecisionLimitExceeded;
@@ -63,7 +71,7 @@ pub const Plan = struct {
                 try validator.expression(spec.get("expression") orelse return error.InvalidFunctionExpression, 0);
             }
         }
-        return .{ .graph_query = if (root.get("graph_query")) |name| try d.text(name) else null, .scope = scope, .candidate_count = @intCast(limit.integer), .compute = compute, .where = where, .order_by = order_by, .aggregations = aggregations, .order = validator.order.items, .required_fields = validator.fields.items };
+        return .{ .graph_query = if (root.get("graph_query")) |name| try d.text(name) else null, .scope = scope, .candidate_count = @intCast(limit.integer), .compute = compute, .where = where, .order_by = order_by, .aggregations = aggregations, .aggregation_scope = aggregation_scope, .order = validator.order.items, .required_fields = validator.fields.items };
     }
 };
 fn allowedKeys(obj: std.json.ObjectMap, allowed: []const []const u8) !void {

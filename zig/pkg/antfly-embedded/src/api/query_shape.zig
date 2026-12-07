@@ -1,0 +1,1053 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Lowers the stage-shaped public query request (docs/design/query-api.md)
+//! onto the request fields the executor consumes today. Each top-level stage
+//! key maps onto one or more existing fields:
+//!
+//! - `retrievers` -> `full_text_search`, `full_text_index`, `semantic_search`,
+//!   `embeddings`, `indexes`, `embedding_template`, `search_effort`,
+//!   `distance_under`, `distance_over`, `graph_metric`, `_embedding_limits`
+//!   (per-index `k`) and `_full_text_queries` (several text lists)
+//! - `fusion` -> `merge_config`, with weights keyed by retriever name
+//! - `rerank` -> `graph_metric_rerank`, `reranker`, `evaluate`
+//! - `computed` -> `select` (pure values) and `evaluate.compute` (inference
+//!   and values that ordering, `post_filter` or aggregations depend on)
+//! - `post_filter` -> `evaluate.where`; `order_by` and aggregations on
+//!   `_computed.<name>` -> `evaluate.order_by` and `evaluate.aggregations`
+//! - `graph` -> `graph_queries`; `$hits`, `$fused`, `$retrievers.<name>` and
+//!   `$graph.<name>` -> the executor's named result sets
+//! - `execution.timeout_ms` / `execution.profile` -> top-level fields
+//! - a `prefix` predicate on `_id` in `query` -> `filter_prefix`
+//! - `_hierarchy.*` predicates ordered by `_hierarchy.position` ->
+//!   `hierarchy.children`; `group_by.field` -> `group_by.level`
+//!
+//! With retrievers present, `query` decides membership only and is wrapped
+//! as a non-scoring filter. A request that mixes a stage key with the legacy
+//! field it replaces is invalid. Lowering runs before any other admission
+//! step and the output contains no stage keys, so it is idempotent.
+
+const std = @import("std");
+
+const Value = std.json.Value;
+const ObjectMap = std.json.ObjectMap;
+const Array = std.json.Array;
+
+pub const Error = error{ OutOfMemory, InvalidQueryRequest, UnsupportedQueryRequest };
+
+/// Internal wire field carrying several named full-text lists. Public bodies
+/// cannot set it; only lowering emits it, after the forbidden-field check.
+pub const full_text_queries_field = "_full_text_queries";
+
+/// Internal wire field carrying ranked traversals that fuse with the other
+/// retrieval lists. Like `_full_text_queries`, only lowering emits it.
+pub const graph_retrievers_field = "_graph_retrievers";
+
+const stage_markers = [_][]const u8{
+    "\"retrievers\"",
+    "\"fusion\"",
+    "\"rerank\"",
+    "\"computed\"",
+    "\"post_filter\"",
+    "\"graph\"",
+    "\"execution\"",
+    "\"$hits\"",
+    "\"$fused\"",
+    "\"$retrievers.",
+    "\"$graph.",
+    "_hierarchy.",
+    "\"_id\"",
+};
+
+/// Returns true when the body may use a stage-shaped field. A backslash may
+/// hide an escaped member name, so it always forces the full parse.
+pub fn mayUseStageShape(body: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, body, '\\') != null) return true;
+    for (stage_markers) |marker| {
+        if (std.mem.indexOf(u8, body, marker) != null) return true;
+    }
+    return false;
+}
+
+/// Returns the lowered body, or null when the request uses no stage keys.
+pub fn lowerAlloc(alloc: std.mem.Allocator, body: []const u8) Error!?[]u8 {
+    if (!mayUseStageShape(body)) return null;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var root = std.json.parseFromSliceLeaky(Value, arena, body, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // Malformed bodies keep their existing diagnostics in the parser.
+        else => return null,
+    };
+    if (root != .object) return null;
+    var lowering: Lowering = .{ .arena = arena, .root = &root.object };
+    if (!try lowering.run()) return null;
+    const out = std.json.Stringify.valueAlloc(arena, root, .{}) catch return error.OutOfMemory;
+    return try alloc.dupe(u8, out);
+}
+
+const RetrieverKind = enum { text, semantic, graph_metric, traverse };
+
+const RetrieverName = struct {
+    name: []const u8,
+    kind: RetrieverKind,
+    /// The executor's name for this list: `full_text`, a text list name, or
+    /// the embedding index.
+    list_name: []const u8,
+    /// The named result set graph operations reference.
+    result_set: ?[]const u8,
+};
+
+const Lowering = struct {
+    arena: std.mem.Allocator,
+    root: *ObjectMap,
+    changed: bool = false,
+    retrievers: std.ArrayListUnmanaged(RetrieverName) = .empty,
+    evaluate: ?ObjectMap = null,
+    /// Computed names that must run before paging inside `evaluate`.
+    pre_page: std.StringArrayHashMapUnmanaged(void) = .empty,
+
+    fn run(self: *Lowering) Error!bool {
+        try self.lowerExecution();
+        try self.lowerIdPrefix();
+        try self.collectPrePageRefs();
+        try self.lowerRerank();
+        try self.lowerComputed();
+        try self.lowerPostFilter();
+        try self.lowerOrderBy();
+        try self.lowerExpressionAggregations();
+        try self.finishEvaluate();
+        try self.lowerRetrievers();
+        try self.lowerFusion();
+        try self.lowerGraph();
+        try self.lowerHierarchy();
+        return self.changed;
+    }
+
+    fn take(self: *Lowering, key: []const u8) ?Value {
+        const value = self.root.get(key) orelse return null;
+        _ = self.root.orderedRemove(key);
+        if (value == .null) return null;
+        self.changed = true;
+        return value;
+    }
+
+    fn has(self: *Lowering, key: []const u8) bool {
+        const value = self.root.get(key) orelse return false;
+        return value != .null;
+    }
+
+    fn put(self: *Lowering, key: []const u8, value: Value) Error!void {
+        if (self.has(key)) return error.InvalidQueryRequest;
+        try self.root.put(self.arena, key, value);
+        self.changed = true;
+    }
+
+    fn rejectLegacy(self: *Lowering, legacy: []const []const u8) Error!void {
+        for (legacy) |key| if (self.has(key)) return error.InvalidQueryRequest;
+    }
+
+    // -- execution ---------------------------------------------------------
+
+    fn lowerExecution(self: *Lowering) Error!void {
+        const execution = self.root.getPtr("execution") orelse return;
+        if (execution.* != .object) return;
+        inline for (.{ "timeout_ms", "profile" }) |key| {
+            if (execution.object.get(key)) |value| {
+                _ = execution.object.orderedRemove(key);
+                if (value != .null) try self.put(key, value);
+                self.changed = true;
+            }
+        }
+        if (execution.object.count() == 0) {
+            _ = self.root.orderedRemove("execution");
+        }
+    }
+
+    // -- key prefix --------------------------------------------------------
+
+    fn lowerIdPrefix(self: *Lowering) Error!void {
+        const query = self.root.getPtr("query") orelse return;
+        if (idPrefix(query.*)) |prefix| {
+            try self.put("filter_prefix", prefix);
+            _ = self.root.orderedRemove("query");
+            return;
+        }
+        if (query.* != .object or query.object.count() != 1) return;
+        const bool_body = query.object.getPtr("bool") orelse return;
+        if (bool_body.* != .object) return;
+        inline for (.{ "filter", "must" }) |key| {
+            if (bool_body.object.getPtr(key)) |clauses| if (clauses.* == .array) {
+                var i: usize = 0;
+                while (i < clauses.array.items.len) {
+                    if (idPrefix(clauses.array.items[i])) |prefix| {
+                        try self.put("filter_prefix", prefix);
+                        _ = clauses.array.orderedRemove(i);
+                    } else i += 1;
+                }
+                if (clauses.array.items.len == 0) _ = bool_body.object.orderedRemove(key);
+            };
+        }
+        if (bool_body.object.count() == 0) _ = self.root.orderedRemove("query");
+    }
+
+    // -- computed values, rerank stages and post-ranking evaluation --------
+
+    fn collectPrePageRefs(self: *Lowering) Error!void {
+        if (self.root.get("post_filter")) |filter| try self.collectRefs(filter);
+        if (self.root.get("order_by")) |order| if (order == .array) for (order.array.items) |item| {
+            if (computedPath(item)) |path| try self.addRef(.{ .string = path });
+        };
+        if (self.root.get("aggregations")) |aggs| if (aggs == .object) for (aggs.object.values()) |agg| {
+            if (computedPath(agg)) |path| try self.addRef(.{ .string = path });
+        };
+        if (self.root.get("computed")) |computed| if (computed == .object) {
+            var it = computed.object.iterator();
+            while (it.next()) |entry| if (isInferenceExpression(entry.value_ptr.*)) {
+                try self.pre_page.put(self.arena, entry.key_ptr.*, {});
+            };
+        };
+    }
+
+    fn collectRefs(self: *Lowering, value: Value) Error!void {
+        switch (value) {
+            .object => |object| {
+                var it = object.iterator();
+                while (it.next()) |entry| {
+                    if (std.mem.eql(u8, entry.key_ptr.*, "ref")) try self.addRef(entry.value_ptr.*) else try self.collectRefs(entry.value_ptr.*);
+                }
+            },
+            .array => |array| for (array.items) |item| try self.collectRefs(item),
+            else => {},
+        }
+    }
+
+    fn addRef(self: *Lowering, ref: Value) Error!void {
+        if (ref != .string) return error.InvalidQueryRequest;
+        const name = if (std.mem.indexOfScalar(u8, ref.string, '.')) |dot| ref.string[0..dot] else ref.string;
+        try self.pre_page.put(self.arena, name, {});
+    }
+
+    fn evaluateStage(self: *Lowering) Error!*ObjectMap {
+        if (self.evaluate) |*stage| return stage;
+        return error.InvalidQueryRequest;
+    }
+
+    fn lowerRerank(self: *Lowering) Error!void {
+        const stages = self.take("rerank") orelse return;
+        try self.rejectLegacy(&.{ "reranker", "graph_metric_rerank", "evaluate" });
+        if (stages != .array or stages.array.items.len == 0) return error.InvalidQueryRequest;
+        // The executor runs the graph metric blend on shards, then either the
+        // cross-encoder or evaluation at the coordinator. Other orders need
+        // the planned rerank pipeline and are refused rather than reordered.
+        var position: u8 = 0;
+        for (stages.array.items) |stage| {
+            if (stage != .object or stage.object.count() != 1) return error.InvalidQueryRequest;
+            const kind = stage.object.keys()[0];
+            const config = stage.object.values()[0];
+            if (config != .object) return error.InvalidQueryRequest;
+            if (std.mem.eql(u8, kind, "graph_metric")) {
+                if (position > 0) return error.UnsupportedQueryRequest;
+                position = 1;
+                try self.put("graph_metric_rerank", config);
+            } else if (std.mem.eql(u8, kind, "model")) {
+                if (position > 1) return error.UnsupportedQueryRequest;
+                position = 2;
+                try self.put("reranker", config);
+            } else if (std.mem.eql(u8, kind, "evaluate")) {
+                if (position > 1) return error.UnsupportedQueryRequest;
+                position = 3;
+                var stage_object = ObjectMap.empty;
+                var it = config.object.iterator();
+                while (it.next()) |entry| try stage_object.put(self.arena, entry.key_ptr.*, entry.value_ptr.*);
+                self.evaluate = stage_object;
+            } else return error.InvalidQueryRequest;
+        }
+    }
+
+    fn lowerComputed(self: *Lowering) Error!void {
+        const computed = self.take("computed") orelse return;
+        try self.rejectLegacy(&.{"select"});
+        if (computed != .object or computed.object.count() == 0) return error.InvalidQueryRequest;
+        var projection = ObjectMap.empty;
+        var compute = ObjectMap.empty;
+        var it = computed.object.iterator();
+        while (it.next()) |entry| {
+            if (self.pre_page.contains(entry.key_ptr.*)) {
+                try compute.put(self.arena, entry.key_ptr.*, entry.value_ptr.*);
+            } else {
+                try projection.put(self.arena, entry.key_ptr.*, entry.value_ptr.*);
+            }
+        }
+        if (compute.count() > 0) {
+            const stage = try self.evaluateStage();
+            if (stage.get("compute") != null) return error.InvalidQueryRequest;
+            try stage.put(self.arena, "compute", .{ .object = compute });
+        }
+        if (projection.count() > 0) try self.put("select", .{ .object = projection });
+    }
+
+    fn lowerPostFilter(self: *Lowering) Error!void {
+        const filter = self.take("post_filter") orelse return;
+        const stage = try self.evaluateStage();
+        if (stage.get("where") != null) return error.InvalidQueryRequest;
+        try stage.put(self.arena, "where", filter);
+        // Elasticsearch semantics: aggregations count what the post filter
+        // removes. Ordinary aggregations already run before evaluation.
+        try stage.put(self.arena, "aggregation_scope", .{ .string = "evaluated" });
+    }
+
+    fn lowerOrderBy(self: *Lowering) Error!void {
+        const order_ptr = self.root.getPtr("order_by") orelse return;
+        if (order_ptr.* != .array) return;
+        var has_computed = false;
+        for (order_ptr.array.items) |item| {
+            if (computedPath(item) != null) has_computed = true;
+        }
+        if (!has_computed) return;
+        const stage = try self.evaluateStage();
+        if (stage.get("order_by") != null) return error.InvalidQueryRequest;
+        var evaluated = Array.init(self.arena);
+        for (order_ptr.array.items) |item| {
+            if (item != .object) return error.InvalidQueryRequest;
+            // Field orders cannot interleave with computed orders: the
+            // evaluation stage sorts accepted rows on its own keys.
+            const path = computedPath(item) orelse return error.UnsupportedQueryRequest;
+            var order = ObjectMap.empty;
+            var expression = ObjectMap.empty;
+            try expression.put(self.arena, "ref", .{ .string = path });
+            try order.put(self.arena, "expression", .{ .object = expression });
+            if (item.object.get("desc")) |desc| try order.put(self.arena, "descending", desc);
+            try evaluated.append(.{ .object = order });
+        }
+        try stage.put(self.arena, "order_by", .{ .array = evaluated });
+        _ = self.root.orderedRemove("order_by");
+        self.changed = true;
+    }
+
+    fn lowerExpressionAggregations(self: *Lowering) Error!void {
+        const aggs_ptr = self.root.getPtr("aggregations") orelse return;
+        if (aggs_ptr.* != .object) return;
+        var expression_aggs = ObjectMap.empty;
+        var it = aggs_ptr.object.iterator();
+        while (it.next()) |entry| {
+            const path = computedPath(entry.value_ptr.*) orelse continue;
+            if (entry.value_ptr.object.count() != 2) return error.UnsupportedQueryRequest;
+            const kind = entry.value_ptr.object.get("type") orelse return error.InvalidQueryRequest;
+            var spec = ObjectMap.empty;
+            try spec.put(self.arena, "type", kind);
+            var expression = ObjectMap.empty;
+            try expression.put(self.arena, "ref", .{ .string = path });
+            try spec.put(self.arena, "expression", .{ .object = expression });
+            try expression_aggs.put(self.arena, entry.key_ptr.*, .{ .object = spec });
+        }
+        if (expression_aggs.count() == 0) return;
+        const stage = try self.evaluateStage();
+        if (stage.get("aggregations") != null) return error.InvalidQueryRequest;
+        for (expression_aggs.keys()) |name| _ = aggs_ptr.object.orderedRemove(name);
+        if (aggs_ptr.object.count() > 0) {
+            // Field aggregations cover the whole match set and expression
+            // aggregations the evaluated window; one response cannot carry
+            // both scopes under the existing `aggregations` member.
+            return error.UnsupportedQueryRequest;
+        }
+        _ = self.root.orderedRemove("aggregations");
+        try stage.put(self.arena, "aggregations", .{ .object = expression_aggs });
+        self.changed = true;
+    }
+
+    fn finishEvaluate(self: *Lowering) Error!void {
+        const stage = self.evaluate orelse return;
+        if (stage.get("compute") == null) return error.InvalidQueryRequest;
+        try self.put("evaluate", .{ .object = stage });
+    }
+
+    // -- retrievers ----------------------------------------------------------
+
+    fn lowerRetrievers(self: *Lowering) Error!void {
+        const retrievers = self.take("retrievers") orelse return;
+        try self.rejectLegacy(&.{
+            "full_text_search", "full_text_index",    "semantic_search", "embeddings",
+            "indexes",          "embedding_template", "search_effort",   "distance_under",
+            "distance_over",    "graph_metric",
+        });
+        if (retrievers != .object or retrievers.object.count() == 0) return error.InvalidQueryRequest;
+
+        var text_lists = Array.init(self.arena);
+        var indexes = Array.init(self.arena);
+        var embeddings = ObjectMap.empty;
+        var limits = ObjectMap.empty;
+        var semantic_text: ?Value = null;
+        var shared: SharedSemantic = .{};
+        var semantic_count: usize = 0;
+        var traversals = ObjectMap.empty;
+
+        var it = retrievers.object.iterator();
+        while (it.next()) |entry| {
+            const name = entry.key_ptr.*;
+            if (name.len == 0 or std.mem.indexOfScalar(u8, name, '.') != null) return error.InvalidQueryRequest;
+            const spec = entry.value_ptr.*;
+            if (spec != .object) return error.InvalidQueryRequest;
+            const kind_name, const config = try retrieverKind(spec.object);
+            if (config != .object) return error.InvalidQueryRequest;
+            const filter = spec.object.get("filter");
+            if (std.mem.eql(u8, kind_name, "text")) {
+                var list = ObjectMap.empty;
+                const query = config.object.get("query") orelse return error.InvalidQueryRequest;
+                try list.put(self.arena, "name", .{ .string = name });
+                try list.put(self.arena, "query", if (filter) |f| try self.filtered(query, f) else query);
+                if (config.object.get("index")) |index| {
+                    if (index != .string) return error.InvalidQueryRequest;
+                    try list.put(self.arena, "index", index);
+                }
+                for (config.object.keys()) |key| {
+                    if (!std.mem.eql(u8, key, "query") and !std.mem.eql(u8, key, "index")) return error.InvalidQueryRequest;
+                }
+                try text_lists.append(.{ .object = list });
+                try self.retrievers.append(self.arena, .{ .name = name, .kind = .text, .list_name = name, .result_set = null });
+            } else if (std.mem.eql(u8, kind_name, "semantic")) {
+                // Vector retrieval filters before scoring; a filter on one list
+                // only would need per-list pre-filters in the executor.
+                if (filter != null) return error.UnsupportedQueryRequest;
+                const index = config.object.get("index") orelse return error.InvalidQueryRequest;
+                if (index != .string or index.string.len == 0) return error.InvalidQueryRequest;
+                for (indexes.items) |seen| if (std.mem.eql(u8, seen.string, index.string)) return error.InvalidQueryRequest;
+                try indexes.append(index);
+                const text = config.object.get("text");
+                const vector = config.object.get("vector");
+                if ((text == null) == (vector == null)) return error.InvalidQueryRequest;
+                if (text) |value| {
+                    if (value != .string) return error.InvalidQueryRequest;
+                    // One query text is embedded once per selected index.
+                    if (semantic_text) |previous| {
+                        if (!std.mem.eql(u8, previous.string, value.string)) return error.UnsupportedQueryRequest;
+                    } else semantic_text = value;
+                }
+                if (vector) |value| try embeddings.put(self.arena, index.string, value);
+                if (config.object.get("k")) |k| try limits.put(self.arena, index.string, k);
+                try shared.merge(config.object);
+                for (config.object.keys()) |key| {
+                    if (!isSemanticKey(key)) return error.InvalidQueryRequest;
+                }
+                semantic_count += 1;
+                try self.retrievers.append(self.arena, .{ .name = name, .kind = .semantic, .list_name = index.string, .result_set = null });
+            } else if (std.mem.eql(u8, kind_name, "graph_metric")) {
+                if (filter != null) return error.UnsupportedQueryRequest;
+                if (self.has("graph_metric")) return error.UnsupportedQueryRequest;
+                try self.put("graph_metric", config);
+                try self.retrievers.append(self.arena, .{ .name = name, .kind = .graph_metric, .list_name = name, .result_set = null });
+            } else if (std.mem.eql(u8, kind_name, "traverse")) {
+                if (filter != null) return error.UnsupportedQueryRequest;
+                try traversals.put(self.arena, name, config);
+                try self.retrievers.append(self.arena, .{ .name = name, .kind = .traverse, .list_name = name, .result_set = null });
+            } else return error.InvalidQueryRequest;
+        }
+
+        // Result sets graph operations can start from.
+        for (self.retrievers.items) |*retriever| switch (retriever.kind) {
+            .text => retriever.result_set = if (text_lists.items.len == 1)
+                "$full_text_results"
+            else
+                try std.fmt.allocPrint(self.arena, "$full_text_results.{s}", .{retriever.name}),
+            .semantic => retriever.result_set = if (semantic_count == 1)
+                "$embeddings_results"
+            else
+                try std.fmt.allocPrint(self.arena, "$aknn_results.{s}", .{retriever.list_name}),
+            .graph_metric => {},
+            .traverse => retriever.result_set = try std.fmt.allocPrint(self.arena, "$retriever_results.{s}", .{retriever.name}),
+        };
+        if (traversals.count() > 0) try self.lowerTraversals(traversals);
+
+        if (text_lists.items.len == 1 and text_lists.items[0].object.get("index") == null) {
+            // One text list keeps the public full-text path and its result name.
+            try self.put("full_text_search", text_lists.items[0].object.get("query").?);
+            self.retrievers.items[self.indexOfKind(.text).?].list_name = "full_text";
+        } else if (text_lists.items.len == 1) {
+            try self.put("full_text_search", text_lists.items[0].object.get("query").?);
+            try self.put("full_text_index", text_lists.items[0].object.get("index").?);
+            self.retrievers.items[self.indexOfKind(.text).?].list_name = "full_text";
+        } else if (text_lists.items.len > 1) {
+            try self.put(full_text_queries_field, .{ .array = text_lists });
+        }
+        if (indexes.items.len > 0) try self.put("indexes", .{ .array = indexes });
+        if (semantic_text) |text| try self.put("semantic_search", text);
+        if (embeddings.count() > 0) try self.put("embeddings", .{ .object = embeddings });
+        if (limits.count() > 0) try self.put("_embedding_limits", .{ .object = limits });
+        try shared.apply(self);
+
+        // Retrievers rank; `query` only decides membership.
+        if (self.root.get("query")) |query| if (query != .null) {
+            var filter_list = Array.init(self.arena);
+            try filter_list.append(query);
+            var bool_body = ObjectMap.empty;
+            try bool_body.put(self.arena, "filter", .{ .array = filter_list });
+            var wrapped = ObjectMap.empty;
+            try wrapped.put(self.arena, "bool", .{ .object = bool_body });
+            try self.root.put(self.arena, "query", .{ .object = wrapped });
+        };
+    }
+
+    /// A traversal starts from another retriever's list and ranks the nodes it
+    /// reaches; the executor runs it before fusion.
+    fn lowerTraversals(self: *Lowering, traversals: ObjectMap) Error!void {
+        var lowered = ObjectMap.empty;
+        var it = traversals.iterator();
+        while (it.next()) |entry| {
+            const config = entry.value_ptr.*;
+            const index = config.object.get("index") orelse return error.InvalidQueryRequest;
+            const start = config.object.get("start") orelse return error.InvalidQueryRequest;
+            if (start != .object) return error.InvalidQueryRequest;
+            const ref = start.object.get("result_ref") orelse return error.InvalidQueryRequest;
+            if (ref != .string or !std.mem.startsWith(u8, ref.string, "$retrievers.")) return error.InvalidQueryRequest;
+            const source = self.findRetriever(ref.string["$retrievers.".len..]) orelse return error.InvalidQueryRequest;
+            // Traversals start from text, vector or graph metric lists only, so
+            // the plan stays a single layer before fusion.
+            if (source.kind == .traverse) return error.UnsupportedQueryRequest;
+            const start_set = source.result_set orelse return error.UnsupportedQueryRequest;
+            var traverse = ObjectMap.empty;
+            var config_it = config.object.iterator();
+            while (config_it.next()) |field| {
+                if (std.mem.eql(u8, field.key_ptr.*, "index")) continue;
+                if (std.mem.eql(u8, field.key_ptr.*, "start")) {
+                    var selector = ObjectMap.empty;
+                    var start_it = start.object.iterator();
+                    while (start_it.next()) |member| try selector.put(self.arena, member.key_ptr.*, member.value_ptr.*);
+                    try selector.put(self.arena, "result_ref", .{ .string = start_set });
+                    try traverse.put(self.arena, "start", .{ .object = selector });
+                } else try traverse.put(self.arena, field.key_ptr.*, field.value_ptr.*);
+            }
+            var spec = ObjectMap.empty;
+            try spec.put(self.arena, "index", index);
+            try spec.put(self.arena, "traverse", .{ .object = traverse });
+            try spec.put(self.arena, "start_set", .{ .string = start_set });
+            try lowered.put(self.arena, entry.key_ptr.*, .{ .object = spec });
+        }
+        try self.put(graph_retrievers_field, .{ .object = lowered });
+    }
+
+    fn indexOfKind(self: *Lowering, kind: RetrieverKind) ?usize {
+        for (self.retrievers.items, 0..) |retriever, i| if (retriever.kind == kind) return i;
+        return null;
+    }
+
+    fn findRetriever(self: *Lowering, name: []const u8) ?RetrieverName {
+        for (self.retrievers.items) |retriever| if (std.mem.eql(u8, retriever.name, name)) return retriever;
+        return null;
+    }
+
+    fn filtered(self: *Lowering, query: Value, filter: Value) Error!Value {
+        var must = Array.init(self.arena);
+        try must.append(query);
+        var filters = Array.init(self.arena);
+        try filters.append(filter);
+        var bool_body = ObjectMap.empty;
+        try bool_body.put(self.arena, "must", .{ .array = must });
+        try bool_body.put(self.arena, "filter", .{ .array = filters });
+        var wrapped = ObjectMap.empty;
+        try wrapped.put(self.arena, "bool", .{ .object = bool_body });
+        return .{ .object = wrapped };
+    }
+
+    // -- fusion ----------------------------------------------------------------
+
+    fn lowerFusion(self: *Lowering) Error!void {
+        const fusion = self.take("fusion") orelse return;
+        try self.rejectLegacy(&.{"merge_config"});
+        if (fusion != .object) return error.InvalidQueryRequest;
+        var merge = ObjectMap.empty;
+        var it = fusion.object.iterator();
+        while (it.next()) |entry| {
+            const key = entry.key_ptr.*;
+            const value = entry.value_ptr.*;
+            if (std.mem.eql(u8, key, "method")) {
+                try merge.put(self.arena, "strategy", value);
+            } else if (std.mem.eql(u8, key, "k")) {
+                try merge.put(self.arena, "rank_constant", value);
+            } else if (std.mem.eql(u8, key, "window_size")) {
+                try merge.put(self.arena, "window_size", value);
+            } else if (std.mem.eql(u8, key, "weights")) {
+                if (value != .object) return error.InvalidQueryRequest;
+                var weights = ObjectMap.empty;
+                var weight_it = value.object.iterator();
+                while (weight_it.next()) |weight| {
+                    const list_name = if (self.retrievers.items.len == 0)
+                        weight.key_ptr.*
+                    else if (self.findRetriever(weight.key_ptr.*)) |retriever|
+                        retriever.list_name
+                    else
+                        return error.InvalidQueryRequest;
+                    try weights.put(self.arena, list_name, weight.value_ptr.*);
+                }
+                try merge.put(self.arena, "weights", .{ .object = weights });
+            } else return error.InvalidQueryRequest;
+        }
+        try self.put("merge_config", .{ .object = merge });
+    }
+
+    // -- graph -----------------------------------------------------------------
+
+    fn lowerGraph(self: *Lowering) Error!void {
+        if (self.take("graph")) |graph| {
+            try self.rejectLegacy(&.{"graph_queries"});
+            try self.put("graph_queries", graph);
+        }
+        const queries = self.root.getPtr("graph_queries") orelse return;
+        try self.rewriteResultRefs(queries);
+    }
+
+    fn rewriteResultRefs(self: *Lowering, value: *Value) Error!void {
+        switch (value.*) {
+            .object => |*object| {
+                var it = object.iterator();
+                while (it.next()) |entry| {
+                    if (std.mem.eql(u8, entry.key_ptr.*, "result_ref") and entry.value_ptr.* == .string) {
+                        if (try self.resultSetFor(entry.value_ptr.string)) |renamed| {
+                            entry.value_ptr.* = .{ .string = renamed };
+                            self.changed = true;
+                        }
+                    } else try self.rewriteResultRefs(entry.value_ptr);
+                }
+            },
+            .array => |*array| for (array.items) |*item| try self.rewriteResultRefs(item),
+            else => {},
+        }
+    }
+
+    fn resultSetFor(self: *Lowering, ref: []const u8) Error!?[]const u8 {
+        if (std.mem.eql(u8, ref, "$hits")) return "$query_results";
+        if (std.mem.eql(u8, ref, "$fused")) return "$fused_results";
+        if (std.mem.startsWith(u8, ref, "$graph.")) {
+            const name = ref["$graph.".len..];
+            if (name.len == 0) return error.InvalidQueryRequest;
+            return try std.fmt.allocPrint(self.arena, "$graph_results.{s}", .{name});
+        }
+        if (std.mem.startsWith(u8, ref, "$retrievers.")) {
+            const retriever = self.findRetriever(ref["$retrievers.".len..]) orelse return error.InvalidQueryRequest;
+            return retriever.result_set orelse error.UnsupportedQueryRequest;
+        }
+        return null;
+    }
+
+    // -- hierarchy -------------------------------------------------------------
+
+    fn lowerHierarchy(self: *Lowering) Error!void {
+        if (self.root.getPtr("hierarchy")) |hierarchy| if (hierarchy.* == .object) {
+            if (hierarchy.object.getPtr("group_by")) |group_by| if (group_by.* == .object) {
+                if (group_by.object.get("field")) |field| {
+                    if (group_by.object.get("level") != null or field != .string) return error.InvalidQueryRequest;
+                    const level: []const u8 = if (std.mem.eql(u8, field.string, "_hierarchy.source"))
+                        "source"
+                    else if (std.mem.eql(u8, field.string, "_hierarchy.unit"))
+                        "unit"
+                    else
+                        return error.UnsupportedQueryRequest;
+                    _ = group_by.object.orderedRemove("field");
+                    try group_by.object.put(self.arena, "level", .{ .string = level });
+                    self.changed = true;
+                }
+            };
+        };
+        try self.lowerHierarchyRead();
+    }
+
+    /// `_hierarchy.parent` predicates ordered by `_hierarchy.position` read a
+    /// document's units or an artifact's members in order.
+    fn lowerHierarchyRead(self: *Lowering) Error!void {
+        const order = self.root.get("order_by") orelse return;
+        if (order != .array or order.array.items.len != 1) return;
+        const first = order.array.items[0];
+        if (first != .object) return;
+        const field = first.object.get("field") orelse return;
+        if (field != .string or !std.mem.eql(u8, field.string, "_hierarchy.position")) return;
+        const query = self.root.get("query") orelse return;
+        if (first.object.get("desc")) |desc| if (desc != .bool or desc.bool) return error.UnsupportedQueryRequest;
+
+        var leaves = Array.init(self.arena);
+        if (query == .object and query.object.count() == 1 and query.object.get("bool") != null) {
+            const bool_body = query.object.get("bool").?;
+            if (bool_body != .object) return error.InvalidQueryRequest;
+            for (bool_body.object.keys(), bool_body.object.values()) |key, children| {
+                if (!std.mem.eql(u8, key, "filter") and !std.mem.eql(u8, key, "must")) return error.UnsupportedQueryRequest;
+                if (children == .array) try leaves.appendSlice(children.array.items) else try leaves.append(children);
+            }
+        } else try leaves.append(query);
+
+        var parents = Array.init(self.arena);
+        var level: ?[]const u8 = null;
+        var artifact: ?Value = null;
+        var admission = Array.init(self.arena);
+        for (leaves.items) |leaf| {
+            const column = hierarchyColumn(leaf) orelse {
+                try admission.append(leaf);
+                continue;
+            };
+            if (std.mem.eql(u8, column.name, "parent")) {
+                switch (column.value) {
+                    .string => try parents.append(column.value),
+                    .array => |values| try parents.appendSlice(values.items),
+                    else => return error.InvalidQueryRequest,
+                }
+            } else if (std.mem.eql(u8, column.name, "level")) {
+                if (column.value != .string) return error.InvalidQueryRequest;
+                level = column.value.string;
+            } else if (std.mem.eql(u8, column.name, "artifact")) {
+                if (column.value != .string) return error.InvalidQueryRequest;
+                artifact = column.value;
+            } else return error.UnsupportedQueryRequest;
+        }
+        // Ordering by position without hierarchy predicates is not a read.
+        if (parents.items.len == 0 and level == null and artifact == null) return;
+        if (parents.items.len == 0) return error.InvalidQueryRequest;
+        for (parents.items) |parent| if (parent != .string) return error.InvalidQueryRequest;
+        if (self.retrievers.items.len > 0 or self.has("full_text_search") or self.has("semantic_search")) return error.InvalidQueryRequest;
+
+        const member = artifact != null or (level != null and std.mem.eql(u8, level.?, "member"));
+        if (!member and level != null and !std.mem.eql(u8, level.?, "unit")) return error.UnsupportedQueryRequest;
+        var parent = ObjectMap.empty;
+        try parent.put(self.arena, "level", .{ .string = "source" });
+        var children = ObjectMap.empty;
+        if (member) {
+            const name = artifact orelse return error.InvalidQueryRequest;
+            try parent.put(self.arena, "ids", .{ .array = parents });
+            try children.put(self.arena, "level", .{ .string = "member" });
+            try children.put(self.arena, "artifact", name);
+            if (admission.items.len > 0) {
+                var bool_body = ObjectMap.empty;
+                try bool_body.put(self.arena, "filter", .{ .array = admission });
+                var wrapped = ObjectMap.empty;
+                try wrapped.put(self.arena, "bool", .{ .object = bool_body });
+                try self.put("filter_query", .{ .object = wrapped });
+            }
+        } else {
+            if (parents.items.len != 1 or admission.items.len > 0) return error.UnsupportedQueryRequest;
+            try parent.put(self.arena, "id", parents.items[0]);
+            try children.put(self.arena, "level", .{ .string = "unit" });
+        }
+        try children.put(self.arena, "parent", .{ .object = parent });
+
+        const hierarchy_ptr = self.root.getPtr("hierarchy");
+        if (hierarchy_ptr) |hierarchy| {
+            if (hierarchy.* != .object or hierarchy.object.count() > 0) return error.InvalidQueryRequest;
+        }
+        var hierarchy = ObjectMap.empty;
+        try hierarchy.put(self.arena, "children", .{ .object = children });
+        _ = self.root.orderedRemove("query");
+        try self.root.put(self.arena, "hierarchy", .{ .object = hierarchy });
+        self.changed = true;
+    }
+};
+
+/// The key prefix a `{"prefix":{"field":"_id","value":...}}` leaf names.
+fn idPrefix(leaf: Value) ?Value {
+    if (leaf != .object or leaf.object.count() != 1) return null;
+    const body = leaf.object.get("prefix") orelse return null;
+    if (body != .object) return null;
+    const field = body.object.get("field") orelse body.object.get("path") orelse return null;
+    if (field != .string or !(std.mem.eql(u8, field.string, "_id") or std.mem.eql(u8, field.string, "/_id"))) return null;
+    const value = body.object.get("value") orelse return null;
+    return if (value == .string) value else null;
+}
+
+/// The path under `_computed` that an order or aggregation `field` names.
+fn computedPath(item: Value) ?[]const u8 {
+    if (item != .object) return null;
+    const field = item.object.get("field") orelse return null;
+    if (field != .string or !std.mem.startsWith(u8, field.string, "_computed.")) return null;
+    const path = field.string["_computed.".len..];
+    return if (path.len == 0) null else path;
+}
+
+const HierarchyColumn = struct { name: []const u8, value: Value };
+
+fn hierarchyColumn(leaf: Value) ?HierarchyColumn {
+    if (leaf != .object or leaf.object.count() != 1) return null;
+    const kind = leaf.object.keys()[0];
+    const body = leaf.object.values()[0];
+    if (body != .object) return null;
+    const field = body.object.get("field") orelse return null;
+    if (field != .string or !std.mem.startsWith(u8, field.string, "_hierarchy.")) return null;
+    const name = field.string["_hierarchy.".len..];
+    if (std.mem.eql(u8, kind, "term")) return .{ .name = name, .value = body.object.get("value") orelse return null };
+    if (std.mem.eql(u8, kind, "terms")) return .{ .name = name, .value = body.object.get("values") orelse return null };
+    return null;
+}
+
+fn retrieverKind(spec: ObjectMap) Error!struct { []const u8, Value } {
+    var kind: ?[]const u8 = null;
+    var config: Value = .null;
+    var it = spec.iterator();
+    while (it.next()) |entry| {
+        if (std.mem.eql(u8, entry.key_ptr.*, "filter")) continue;
+        if (kind != null) return error.InvalidQueryRequest;
+        kind = entry.key_ptr.*;
+        config = entry.value_ptr.*;
+    }
+    return .{ kind orelse return error.InvalidQueryRequest, config };
+}
+
+fn isSemanticKey(key: []const u8) bool {
+    inline for (.{ "index", "text", "vector", "k", "template", "effort", "max_distance", "min_distance" }) |known| {
+        if (std.mem.eql(u8, key, known)) return true;
+    }
+    return false;
+}
+
+fn isInferenceExpression(value: Value) bool {
+    switch (value) {
+        .object => |object| {
+            if (object.get("call")) |call| if (call == .string and std.mem.startsWith(u8, call.string, "ai_")) return true;
+            for (object.values()) |child| if (isInferenceExpression(child)) return true;
+            return false;
+        },
+        .array => |array| {
+            for (array.items) |item| if (isInferenceExpression(item)) return true;
+            return false;
+        },
+        else => return false,
+    }
+}
+
+/// Semantic options the executor applies to every selected index at once.
+const SharedSemantic = struct {
+    template: ?Value = null,
+    effort: ?Value = null,
+    max_distance: ?Value = null,
+    min_distance: ?Value = null,
+
+    fn merge(self: *SharedSemantic, config: ObjectMap) Error!void {
+        inline for (.{ .{ "template", "template" }, .{ "effort", "effort" }, .{ "max_distance", "max_distance" }, .{ "min_distance", "min_distance" } }) |pair| {
+            if (config.get(pair[0])) |value| {
+                if (@field(self, pair[1])) |previous| {
+                    if (!jsonEqual(previous, value)) return error.UnsupportedQueryRequest;
+                } else @field(self, pair[1]) = value;
+            }
+        }
+    }
+
+    fn apply(self: SharedSemantic, lowering: *Lowering) Error!void {
+        if (self.template) |value| try lowering.put("embedding_template", value);
+        if (self.effort) |value| try lowering.put("search_effort", value);
+        if (self.max_distance) |value| try lowering.put("distance_under", value);
+        if (self.min_distance) |value| try lowering.put("distance_over", value);
+    }
+};
+
+fn jsonEqual(a: Value, b: Value) bool {
+    return switch (a) {
+        .null => b == .null,
+        .bool => |x| b == .bool and b.bool == x,
+        .integer => |x| switch (b) {
+            .integer => |y| x == y,
+            .float => |y| @as(f64, @floatFromInt(x)) == y,
+            else => false,
+        },
+        .float => |x| switch (b) {
+            .float => |y| x == y,
+            .integer => |y| x == @as(f64, @floatFromInt(y)),
+            else => false,
+        },
+        .number_string => |x| b == .number_string and std.mem.eql(u8, x, b.number_string),
+        .string => |x| b == .string and std.mem.eql(u8, x, b.string),
+        .array => |x| blk: {
+            if (b != .array or b.array.items.len != x.items.len) break :blk false;
+            for (x.items, b.array.items) |l, r| if (!jsonEqual(l, r)) break :blk false;
+            break :blk true;
+        },
+        .object => |x| blk: {
+            if (b != .object or b.object.count() != x.count()) break :blk false;
+            var it = x.iterator();
+            while (it.next()) |entry| {
+                const other = b.object.get(entry.key_ptr.*) orelse break :blk false;
+                if (!jsonEqual(entry.value_ptr.*, other)) break :blk false;
+            }
+            break :blk true;
+        },
+    };
+}
+
+fn expectLowered(input: []const u8, expected: []const u8) !void {
+    const alloc = std.testing.allocator;
+    const lowered = (try lowerAlloc(alloc, input)) orelse return error.TestExpectedLowering;
+    defer alloc.free(lowered);
+    const actual = try std.json.parseFromSlice(Value, alloc, lowered, .{});
+    defer actual.deinit();
+    const wanted = try std.json.parseFromSlice(Value, alloc, expected, .{});
+    defer wanted.deinit();
+    if (!jsonEqual(actual.value, wanted.value)) {
+        std.debug.print("lowered: {s}\nexpected: {s}\n", .{ lowered, expected });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "api query contract shape leaves legacy requests untouched" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect((try lowerAlloc(alloc, "{\"full_text_search\":{\"match_all\":{}},\"limit\":3}")) == null);
+    try std.testing.expect((try lowerAlloc(alloc, "{\"query\":{\"term\":{\"field\":\"status\",\"value\":\"x\"}}}")) == null);
+    try std.testing.expect((try lowerAlloc(alloc, "not json")) == null);
+}
+
+test "api query contract shape lowers retrievers and fusion" {
+    try expectLowered(
+        \\{"query":{"term":{"field":"status","value":"published"}},
+        \\ "retrievers":{
+        \\   "text":{"text":{"query":{"match":{"field":"body","text":"raft"}}}},
+        \\   "vec":{"semantic":{"index":"body_embedding","text":"raft","k":50,"effort":0.8}}},
+        \\ "fusion":{"method":"rrf","k":60,"weights":{"text":2,"vec":1}},
+        \\ "limit":10}
+    ,
+        \\{"query":{"bool":{"filter":[{"term":{"field":"status","value":"published"}}]}},
+        \\ "limit":10,
+        \\ "full_text_search":{"match":{"field":"body","text":"raft"}},
+        \\ "indexes":["body_embedding"],
+        \\ "semantic_search":"raft",
+        \\ "_embedding_limits":{"body_embedding":50},
+        \\ "search_effort":0.8,
+        \\ "merge_config":{"strategy":"rrf","rank_constant":60,"weights":{"full_text":2,"body_embedding":1}}}
+    );
+}
+
+test "api query contract shape lowers several text retrievers to named lists" {
+    try expectLowered(
+        \\{"retrievers":{
+        \\   "title":{"text":{"query":{"match":{"field":"title","text":"raft"}},"index":"titles"}},
+        \\   "body":{"text":{"query":{"match":{"field":"body","text":"raft"}}},"filter":{"term":{"field":"lang","value":"en"}}}},
+        \\ "fusion":{"weights":{"title":2,"body":1}}}
+    ,
+        \\{"_full_text_queries":[
+        \\   {"name":"title","query":{"match":{"field":"title","text":"raft"}},"index":"titles"},
+        \\   {"name":"body","query":{"bool":{"must":[{"match":{"field":"body","text":"raft"}}],"filter":[{"term":{"field":"lang","value":"en"}}]}}}],
+        \\ "merge_config":{"weights":{"title":2,"body":1}}}
+    );
+}
+
+test "api query contract shape lowers rerank stages, computed values and graph references" {
+    try expectLowered(
+        \\{"retrievers":{"text":{"text":{"query":{"match":{"field":"body","text":"raft"}}}}},
+        \\ "rerank":[{"graph_metric":{"index":"cites","metric":"pagerank"}},{"model":{"provider":"antfly","field":"body"}}],
+        \\ "computed":{"title_lc":{"call":"lower","args":[{"field":"title"}]}},
+        \\ "graph":{"near":{"index":"cites","traverse":{"start":{"result_ref":"$retrievers.text"}}},
+        \\          "after":{"index":"cites","traverse":{"start":{"result_ref":"$graph.near"}}},
+        \\          "page":{"index":"cites","traverse":{"start":{"result_ref":"$hits"}}}},
+        \\ "execution":{"timeout_ms":500}}
+    ,
+        \\{"timeout_ms":500,
+        \\ "graph_metric_rerank":{"index":"cites","metric":"pagerank"},
+        \\ "reranker":{"provider":"antfly","field":"body"},
+        \\ "select":{"title_lc":{"call":"lower","args":[{"field":"title"}]}},
+        \\ "full_text_search":{"match":{"field":"body","text":"raft"}},
+        \\ "graph_queries":{"near":{"index":"cites","traverse":{"start":{"result_ref":"$full_text_results"}}},
+        \\                  "after":{"index":"cites","traverse":{"start":{"result_ref":"$graph_results.near"}}},
+        \\                  "page":{"index":"cites","traverse":{"start":{"result_ref":"$query_results"}}}}}
+    );
+}
+
+test "api query contract shape lowers evaluation stages with post filters" {
+    try expectLowered(
+        \\{"rerank":[{"evaluate":{"scope":"candidates","candidate_count":20}}],
+        \\ "computed":{
+        \\   "relevant":{"call":"ai_decide","input":{"field":"body"},"decider":"d","questions":[{"id":"q"}]},
+        \\   "title_lc":{"call":"lower","args":[{"field":"title"}]}},
+        \\ "post_filter":{"eq":[{"ref":"relevant.q"},{"literal":true}]},
+        \\ "order_by":[{"field":"_computed.relevant.score","desc":true}],
+        \\ "aggregations":{"by":{"type":"terms","field":"_computed.relevant.q"}}}
+    ,
+        \\{"evaluate":{"scope":"candidates","candidate_count":20,
+        \\   "compute":{"relevant":{"call":"ai_decide","input":{"field":"body"},"decider":"d","questions":[{"id":"q"}]}},
+        \\   "where":{"eq":[{"ref":"relevant.q"},{"literal":true}]},
+        \\   "aggregation_scope":"evaluated",
+        \\   "order_by":[{"expression":{"ref":"relevant.score"},"descending":true}],
+        \\   "aggregations":{"by":{"type":"terms","expression":{"ref":"relevant.q"}}}},
+        \\ "select":{"title_lc":{"call":"lower","args":[{"field":"title"}]}}}
+    );
+}
+
+test "api query contract shape lowers hierarchy columns to child traversal" {
+    try expectLowered(
+        \\{"query":{"bool":{"filter":[
+        \\   {"term":{"field":"_hierarchy.parent","value":"doc-1"}},
+        \\   {"term":{"field":"_hierarchy.level","value":"unit"}}]}},
+        \\ "order_by":[{"field":"_hierarchy.position"}],"fields":["text"],"limit":50}
+    ,
+        \\{"order_by":[{"field":"_hierarchy.position"}],"fields":["text"],"limit":50,
+        \\ "hierarchy":{"children":{"level":"unit","parent":{"level":"source","id":"doc-1"}}}}
+    );
+    try expectLowered(
+        \\{"query":{"bool":{"filter":[
+        \\   {"terms":{"field":"_hierarchy.parent","values":["a","b"]}},
+        \\   {"term":{"field":"_hierarchy.artifact","value":"summary"}},
+        \\   {"term":{"field":"status","value":"published"}}]}},
+        \\ "order_by":[{"field":"_hierarchy.position"}],"limit":50}
+    ,
+        \\{"order_by":[{"field":"_hierarchy.position"}],"limit":50,
+        \\ "filter_query":{"bool":{"filter":[{"term":{"field":"status","value":"published"}}]}},
+        \\ "hierarchy":{"children":{"level":"member","artifact":"summary","parent":{"level":"source","ids":["a","b"]}}}}
+    );
+    try expectLowered(
+        \\{"hierarchy":{"group_by":{"field":"_hierarchy.unit","matches":{"fields":[]}}},"fields":[]}
+    ,
+        \\{"hierarchy":{"group_by":{"matches":{"fields":[]},"level":"unit"}},"fields":[]}
+    );
+}
+
+test "api query contract shape lowers traversal retrievers before fusion" {
+    try expectLowered(
+        \\{"retrievers":{
+        \\   "text":{"text":{"query":{"match":{"field":"body","text":"raft"}}}},
+        \\   "near":{"traverse":{"index":"cites","start":{"result_ref":"$retrievers.text","limit":20},"max_depth":2}}},
+        \\ "fusion":{"weights":{"text":1,"near":0.5}},
+        \\ "graph":{"more":{"index":"cites","traverse":{"start":{"result_ref":"$retrievers.near"}}}}}
+    ,
+        \\{"full_text_search":{"match":{"field":"body","text":"raft"}},
+        \\ "_graph_retrievers":{"near":{"index":"cites",
+        \\   "traverse":{"start":{"result_ref":"$full_text_results","limit":20},"max_depth":2},
+        \\   "start_set":"$full_text_results"}},
+        \\ "merge_config":{"weights":{"full_text":1,"near":0.5}},
+        \\ "graph_queries":{"more":{"index":"cites","traverse":{"start":{"result_ref":"$retriever_results.near"}}}}}
+    );
+}
+
+test "api query contract shape lowers key prefix predicates" {
+    try expectLowered(
+        \\{"query":{"bool":{"filter":[{"prefix":{"field":"_id","value":"tenant:acme:"}},{"term":{"field":"status","value":"x"}}]}}}
+    ,
+        \\{"query":{"bool":{"filter":[{"term":{"field":"status","value":"x"}}]}},"filter_prefix":"tenant:acme:"}
+    );
+    try expectLowered(
+        \\{"query":{"prefix":{"field":"_id","value":"user:7:"}},"limit":5}
+    ,
+        \\{"limit":5,"filter_prefix":"user:7:"}
+    );
+}
+
+test "api query contract shape rejects mixed and unsupported stages" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{
+        "{\"fusion\":{},\"merge_config\":{}}",
+        "{\"computed\":{\"x\":{\"literal\":1}},\"select\":{\"x\":{\"literal\":1}}}",
+        "{\"retrievers\":{\"t\":{\"text\":{\"query\":{\"match_all\":{}}}}},\"full_text_search\":{\"match_all\":{}}}",
+        "{\"post_filter\":{\"eq\":[{\"literal\":1},{\"literal\":1}]}}",
+        "{\"retrievers\":{\"t\":{\"text\":{\"query\":{\"match_all\":{}}},\"semantic\":{\"index\":\"x\",\"text\":\"y\"}}}}",
+        "{\"retrievers\":{\"v\":{\"semantic\":{\"index\":\"x\"}}}}",
+        "{\"retrievers\":{\"t\":{\"text\":{\"query\":{\"match_all\":{}}}}},\"fusion\":{\"weights\":{\"missing\":1}}}",
+        "{\"graph\":{\"g\":{\"index\":\"x\",\"traverse\":{\"start\":{\"result_ref\":\"$retrievers.none\"}}}}}",
+    }) |body| try std.testing.expectError(error.InvalidQueryRequest, lowerAlloc(alloc, body));
+    for ([_][]const u8{
+        "{\"rerank\":[{\"model\":{}},{\"graph_metric\":{}}]}",
+        "{\"retrievers\":{\"t\":{\"text\":{\"query\":{\"match_all\":{}}}},\"g\":{\"traverse\":{\"index\":\"x\",\"start\":{\"result_ref\":\"$retrievers.t\"}}},\"h\":{\"traverse\":{\"index\":\"x\",\"start\":{\"result_ref\":\"$retrievers.g\"}}}}}",
+        "{\"retrievers\":{\"a\":{\"semantic\":{\"index\":\"x\",\"text\":\"one\"}},\"b\":{\"semantic\":{\"index\":\"y\",\"text\":\"two\"}}}}",
+        "{\"retrievers\":{\"v\":{\"semantic\":{\"index\":\"x\",\"text\":\"y\"},\"filter\":{\"match_all\":{}}}}}",
+    }) |body| try std.testing.expectError(error.UnsupportedQueryRequest, lowerAlloc(alloc, body));
+}

@@ -232,7 +232,7 @@ pub fn isDefaultMatchAll(query: types.Query) bool {
 
 /// Whether execution fuses multiple retrieval lanes after normalization.
 pub fn searchRequestRequiresComposedSearch(req: types.SearchRequest) bool {
-    if (req.full_text_queries.len > 0 or req.dense_queries.len > 0 or req.sparse_queries.len > 0) return true;
+    if (req.full_text_queries.len > 0 or req.dense_queries.len > 0 or req.sparse_queries.len > 0 or req.graph_retrievers.len > 0) return true;
 
     var base_result_sets: u32 = 0;
     if (req.full_text != null) base_result_sets += 1;

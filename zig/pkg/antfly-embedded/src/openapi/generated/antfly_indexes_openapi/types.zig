@@ -10020,7 +10020,7 @@ pub const GraphResultNode = struct {
 
 /// Select nodes from a prior graph result. `binding` is valid only when `result_ref` names a prior MATCH result; traversal and path results select their returned or endpoint nodes and prohibit `binding`.
 pub const GraphResultRefNodeSelector = struct {
-    /// `$query_results` selects the final ranked query results. `$graph_results.<query-name>` selects a prior graph query result. Prior MATCH results require `binding`; traversal and path results prohibit it. A path result selects the endpoint node of each returned path.
+    /// `$hits` (alias `$query_results`) selects the final ranked query results. `$fused` selects the fused candidates before reranking. `$retrievers.<name>` selects one retriever's ranked list. `$graph.<query-name>` (alias `$graph_results.<query-name>`) selects a prior graph query result. Prior MATCH results require `binding`; traversal and path results prohibit it. A path result selects the endpoint node of each returned path.
     result_ref: []const u8,
     binding: ?antfly_graph_identifier_openapi.GraphIdentifier = null,
     /// Maximum referenced results to use. Omit only when the referenced result is complete.

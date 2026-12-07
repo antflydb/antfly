@@ -2558,6 +2558,10 @@ pub const SearchRequest = struct {
     dense_queries: []const NamedDenseQuery = &.{},
     sparse_queries: []const NamedSparseQuery = &.{},
     graph_queries: []const NamedGraphQuery = &.{},
+    /// Ranked traversals fused with the other retrieval lists, and their
+    /// `_graph_retrievers` wire form, forwarded verbatim to shards.
+    graph_retrievers: []const NamedGraphRetriever = &.{},
+    graph_retrievers_json: []const u8 = "",
     graph_metric_queries: []const NamedGraphMetricQuery = &.{},
     graph_metric_rerank: ?GraphMetricRerank = null,
     /// Trusted operator-owned graph admission ceilings. Public request parsing
@@ -2746,6 +2750,8 @@ const hierarchy_children_rejected_fields = [_][]const u8{
     "graph_metric_queries",
     "graph_metric_rerank",
     "graph_query_transport",
+    "graph_retrievers",
+    "graph_retrievers_json",
     "merge_config",
     "reranker",
     "reranker_query_text",
@@ -3058,6 +3064,16 @@ pub const HierarchyChildrenRequest = struct {
 
 pub const NamedGraphQuery = struct {
     name: []const u8,
+    query: graph_query_mod.GraphQuery,
+};
+
+/// A traversal that ranks: it starts from another retrieval list, and each
+/// reached node scores 1 / (1 + path distance) (hop count when unweighted),
+/// so the list fuses with text and vector lists.
+pub const NamedGraphRetriever = struct {
+    name: []const u8,
+    /// Executor name of the ranked list the traversal starts from.
+    start_set: []const u8,
     query: graph_query_mod.GraphQuery,
 };
 

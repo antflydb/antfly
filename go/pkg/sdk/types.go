@@ -469,6 +469,15 @@ type (
 	// Graph query types
 	GraphQuery = oapi.GraphQuery
 
+	// Stage-shaped query types
+	QueryRetriever       = oapi.QueryRetriever
+	TextRetriever        = oapi.TextRetriever
+	SemanticRetriever    = oapi.SemanticRetriever
+	QueryFusion          = oapi.QueryFusion
+	QueryRerankStage     = oapi.QueryRerankStage
+	QueryEvaluationStage = oapi.QueryEvaluationStage
+	QueryExecution       = oapi.QueryExecution
+
 	GraphResult               = oapi.GraphResult
 	GraphBindingsResult       = oapi.GraphBindingsResult
 	GraphBindingsResultKind   = oapi.GraphBindingsResultKind

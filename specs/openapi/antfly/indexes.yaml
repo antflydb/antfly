@@ -4796,8 +4796,11 @@ components:
           x-antfly-graph-result-name-schema:
             $ref: 'generated/graph_identifier.yaml#/components/schemas/GraphIdentifier'
           description: >-
-            `$query_results` selects the final ranked query results.
-            `$graph_results.<query-name>` selects a prior graph query result.
+            `$hits` (alias `$query_results`) selects the final ranked query
+            results. `$fused` selects the fused candidates before reranking.
+            `$retrievers.<name>` selects one retriever's ranked list.
+            `$graph.<query-name>` (alias `$graph_results.<query-name>`) selects
+            a prior graph query result.
             Prior MATCH results require `binding`; traversal and path results
             prohibit it. A path result selects the endpoint node of each
             returned path.

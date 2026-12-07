@@ -14586,7 +14586,13 @@ export interface components {
              */
             fields: string[];
         };
+        /** @description Specify exactly one of `field` or `level`. */
         HierarchyGroupBy: {
+            /**
+             * @description Collapse matches on this hierarchy column; replaces `level`.
+             * @enum {string}
+             */
+            field?: "_hierarchy.source" | "_hierarchy.unit";
             /**
              * @description Hierarchy level used to group the records matched by the targeted index.
              *     Unit groups are relevance-ranked and do not accept `order_by`, `search_after`,
@@ -14594,7 +14600,7 @@ export interface components {
              *     unit traversal.
              * @enum {string}
              */
-            level: "source" | "unit";
+            level?: "source" | "unit";
             matches?: components["schemas"]["HierarchyMatches"];
         };
         HierarchyChildParent: {
@@ -14678,6 +14684,92 @@ export interface components {
             namespace?: string;
             table: string;
         };
+        /** @description Exactly one of `text`, `semantic`, `graph_metric` or `traverse`, with an optional `filter` on text retrievers. */
+        QueryRetriever: {
+            text?: components["schemas"]["TextRetriever"];
+            semantic?: components["schemas"]["SemanticRetriever"];
+            graph_metric?: components["schemas"]["GraphMetricQuery"];
+            /**
+             * @description Ranked traversal: GraphTraversal fields plus `index`. `start` must be
+             *     `{"result_ref": "$retrievers.<name>", "limit": n}` naming a text, semantic or
+             *     graph metric retriever. Each reached node scores 1 / (1 + path distance), the hop
+             *     count for unweighted traversals, and the list fuses with the others. Nodes keep
+             *     the request's `query` membership filter; nodes in other tables are dropped.
+             *     Runs on each shard from that shard's seeds.
+             */
+            traverse?: {
+                [key: string]: unknown;
+            };
+            /** @description Predicate restricting this retriever only. Supported when the retriever is the only text list in the request; vector and graph retrievers reject it. */
+            filter?: {
+                [key: string]: unknown;
+            };
+        };
+        TextRetriever: {
+            /** @description Scoring query tree (`match`, `match_phrase`, `multi_match`, `fuzzy`, `autocomplete`, `query_string`, `bool` with `should` and boosts). BM25 scores within one list add. */
+            query: {
+                [key: string]: unknown;
+            };
+            /** @description Full-text index; defaults to the table's active full-text index. */
+            index?: string;
+        };
+        /** @description Exactly one of `text` or `vector`. Every semantic retriever in a request shares one query text and the same template, effort and distance bounds. */
+        SemanticRetriever: {
+            index: string;
+            /** @description Query text embedded with the index's embedder. */
+            text?: string;
+            /** @description Precomputed query vector. */
+            vector?: number[];
+            /** @description Nearest neighbors this list contributes; defaults to the candidate window. */
+            k?: number;
+            /** @description Handlebars template for multimodal query embedding; replaces `embedding_template`. */
+            template?: string;
+            /**
+             * Format: float
+             * @description Recall and latency tradeoff; replaces `search_effort`.
+             */
+            effort?: number;
+            /**
+             * Format: float
+             * @description Exclude results farther than this; replaces `distance_under`.
+             */
+            max_distance?: number;
+            /**
+             * Format: float
+             * @description Exclude results closer than this; replaces `distance_over`.
+             */
+            min_distance?: number;
+        };
+        /** @description Combines retriever lists; replaces `merge_config`. */
+        QueryFusion: {
+            method?: components["schemas"]["MergeStrategy"];
+            /**
+             * Format: double
+             * @description RRF rank constant (1/(k+rank)); defaults to 60.
+             */
+            k?: number;
+            /** @description RSF normalization window; defaults to `limit`. */
+            window_size?: number;
+            /** @description Weights keyed by retriever name; unspecified retrievers weigh 1.0. */
+            weights?: {
+                [key: string]: number;
+            };
+        };
+        /** @description Exactly one of `graph_metric`, `model` or `evaluate`. */
+        QueryRerankStage: {
+            graph_metric?: components["schemas"]["GraphMetricRerank"];
+            model?: components["schemas"]["RerankerConfig"];
+            evaluate?: components["schemas"]["QueryEvaluationStage"];
+        };
+        /** @description Inference over the candidates. Computed values that need it come from `computed`; `post_filter` and `_computed` orders and aggregations apply here. */
+        QueryEvaluationStage: {
+            /** @enum {string} */
+            scope: "candidates" | "matches";
+            candidate_count?: number;
+            max_rows?: number;
+            /** @description Evaluate completed bindings of this named graph MATCH instead of hits. */
+            graph_query?: string;
+        };
         /**
          * @description Evaluate expressions after global retrieval merging, before final
          *     offset/limit. Candidates require candidate_count; matches require
@@ -14693,6 +14785,11 @@ export interface components {
             graph_query?: string;
             /** @enum {string} */
             scope: "candidates" | "matches";
+            /**
+             * @description Rows evaluation aggregations count. `accepted` (default) counts rows `where` accepts; `evaluated` counts every evaluated row, so `where` narrows hits but not facets.
+             * @enum {string}
+             */
+            aggregation_scope?: "accepted" | "evaluated";
             candidate_count?: number;
             max_rows?: number;
             compute: {
@@ -14792,6 +14889,10 @@ export interface components {
         };
         /** @description Execution controls; these affect admitted work, never predicate meaning or read freshness. */
         QueryExecution: {
+            /** @description Query deadline in milliseconds; replaces top-level `timeout_ms`. */
+            timeout_ms?: number;
+            /** @description Include per-phase execution profiling; replaces top-level `profile`. */
+            profile?: boolean;
             value_verification?: components["schemas"]["ValueVerification"];
         };
         QueryRequest: {
@@ -14848,6 +14949,75 @@ export interface components {
             query?: {
                 [key: string]: unknown;
             };
+            /**
+             * @description Named ranked sources. Each retriever produces one ranked list; with several,
+             *     `fusion` combines them. When retrievers are present, `query` decides
+             *     membership only and never scores. Replaces `full_text_search`,
+             *     `full_text_index`, `semantic_search`, `embeddings`, `indexes`,
+             *     `embedding_template`, `search_effort`, `distance_under`, `distance_over`
+             *     and `graph_metric`, which remain accepted as aliases through v0.4 but may
+             *     not be combined with `retrievers`. Graph operations reference a
+             *     retriever's list as `$retrievers.<name>`.
+             * @example {
+             *       "title_and_body": {
+             *         "text": {
+             *           "query": {
+             *             "match": {
+             *               "field": "body",
+             *               "text": "raft snapshots"
+             *             }
+             *           }
+             *         }
+             *       },
+             *       "body_vectors": {
+             *         "semantic": {
+             *           "index": "body_embedding",
+             *           "text": "raft snapshots",
+             *           "k": 100
+             *         }
+             *       }
+             *     }
+             */
+            retrievers?: {
+                [key: string]: components["schemas"]["QueryRetriever"];
+            };
+            fusion?: components["schemas"]["QueryFusion"];
+            /**
+             * @description Ordered stages over the fused candidates. Supported orders are a
+             *     `graph_metric` blend followed by either a `model` cross-encoder or an
+             *     `evaluate` stage. Replaces `graph_metric_rerank`, `reranker` and the
+             *     candidate window of `evaluate`.
+             */
+            rerank?: components["schemas"]["QueryRerankStage"][];
+            /**
+             * @description Named computed values returned in `_computed`. Pure expressions use the
+             *     `select` grammar (ProjectionExpression) and run after paging. Inference
+             *     calls (`ai_decide`, `ai_choice`, `ai_score`, `ai_probability`, using the
+             *     QueryExpression grammar) and values that `post_filter`, `order_by` or an
+             *     aggregation reference run over the candidates of an `evaluate` rerank
+             *     stage before paging. Order or aggregate on a value with the field path
+             *     `_computed.<name>`. Replaces `select` and `evaluate.compute`.
+             */
+            computed?: {
+                [key: string]: {
+                    [key: string]: unknown;
+                };
+            };
+            /**
+             * @description Predicate over computed values, applied after ranking and after
+             *     aggregations, as in Elasticsearch: hits are filtered, facet counts are
+             *     not. Requires an `evaluate` rerank stage. Uses the `evaluate.where`
+             *     grammar.
+             */
+            post_filter?: {
+                [key: string]: unknown;
+            };
+            /**
+             * @description Named graph operations; replaces `graph_queries`. Start selectors may
+             *     reference `$hits` (the final page), `$fused` (fused candidates before
+             *     reranking), `$retrievers.<name>` and `$graph.<name>`.
+             */
+            graph?: components["schemas"]["GraphQueries"];
             /**
              * @description Antfly query for full-text search. Supports all Antfly query types.
              *
@@ -14931,9 +15101,10 @@ export interface components {
              */
             indexes?: string[];
             /**
-             * Format: byte
              * @description Filter results by key prefix. Only returns documents whose keys start with this string.
-             *     Applied before scoring to improve performance.
+             *     Applied before scoring to improve performance. The prefix is the literal key text,
+             *     not base64. Prefer `{"prefix": {"field": "_id", "value": "tenant:acme:"}}` inside
+             *     `query`, which lowers to this field.
              *
              *     Common use cases:
              *     - Multi-tenant filtering: `"tenant:acme:"`
@@ -15222,7 +15393,6 @@ export interface components {
             graph_metric?: components["schemas"]["GraphMetricQuery"];
             /** @description Blend a published graph metric feature into ordinary search hit scores. Requests may require either any published generation or a generation that is fresh with respect to graph writes. Supplying seed_nodes switches a pagerank metric to a query-seeded personalized PageRank blend computed at query time; that form requires metric_freshness=fresh. Retrieval-agent queries may opt in to automatic seeding with auto_seed=true, which seeds the blend from the query's literal graph-search start keys; only valid for pagerank metrics with metric_freshness=fresh. Caller-supplied seed_nodes always take precedence and are never overwritten. */
             graph_metric_rerank?: components["schemas"]["GraphMetricRerank"];
-            analyses?: components["schemas"]["Analyses"];
             /**
              * @description Declarative graph matching, traversal, and path queries. A nested node
              *     `filter` is a typed, non-scoring stored-document predicate. It shares
@@ -15235,12 +15405,6 @@ export interface components {
              *     object so they share one complete anchor scan.
              */
             graph_queries?: components["schemas"]["GraphQueries"];
-            /**
-             * @description Not supported on queries, which do not generate text; requests that
-             *     set it are rejected. Set `document_renderer` on a retrieval agent
-             *     request to control how documents appear in the generation prompt.
-             */
-            document_renderer?: string;
             /**
              * @description Optional result pruning configuration to filter low-relevance results.
              *
@@ -15497,10 +15661,6 @@ export interface components {
             /** @description Opaque composed continuation retaining per-leaf native generations or archive publications and accepted WAL cuts for the configured retention period from their creation (default five minutes; maximum one hour). Publication and restart preserve the cut. Authorization, policy, recipe, source and table incarnation changes invalidate it. Leaf search_after/search_before tuples are unsupported. */
             source_cursor?: string;
         };
-        Analyses: {
-            pca?: boolean;
-            tsne?: boolean;
-        };
         /**
          * @description Configuration for joining data from another table.
          *     Supports inner, left, and right joins with automatic strategy selection.
@@ -15583,10 +15743,7 @@ export interface components {
         JoinFilters: {
             /** @description Antfly query to filter rows before joining. */
             filter_query?: components["schemas"]["RawQuery"];
-            /**
-             * Format: byte
-             * @description Key prefix filter for the table.
-             */
+            /** @description Key prefix filter for the table, as literal key text. */
             filter_prefix?: string;
             /** @description Maximum number of rows to include from this table. */
             limit?: number;
@@ -15994,10 +16151,6 @@ export interface components {
             /** @description Average size in bytes for variable-length fields. */
             avg_size?: number;
         };
-        AnalysesResult: {
-            pca?: number[];
-            tsne?: number[];
-        };
         HierarchyArtifactSource: {
             name: string;
             /** @enum {string} */
@@ -16374,10 +16527,6 @@ export interface components {
              */
             aggregations?: {
                 [key: string]: components["schemas"]["AggregationResult"];
-            };
-            /** @description Analysis results like PCA and t-SNE per index embeddings. */
-            analyses?: {
-                [key: string]: components["schemas"]["AnalysesResult"];
             };
             /** @description Results from direct graph metric reads. */
             graph_metric_results?: {
@@ -24073,6 +24222,36 @@ export interface components {
             boost?: components["schemas"]["Boost"];
         };
         Query: components["schemas"]["EqualsQuery"] | components["schemas"]["ContainsQuery"] | components["schemas"]["MatchesQuery"] | components["schemas"]["AutocompleteQuery"] | components["schemas"]["TermQuery"] | components["schemas"]["MatchQuery"] | components["schemas"]["MultiMatchQuery"] | components["schemas"]["MatchPhraseQuery"] | components["schemas"]["PhraseQuery"] | components["schemas"]["MultiPhraseQuery"] | components["schemas"]["FuzzyQuery"] | components["schemas"]["PrefixQuery"] | components["schemas"]["RegexpQuery"] | components["schemas"]["WildcardQuery"] | components["schemas"]["QueryStringQuery"] | components["schemas"]["NumericRangeQuery"] | components["schemas"]["TermRangeQuery"] | components["schemas"]["DateRangeStringQuery"] | components["schemas"]["BoolQuery"] | components["schemas"]["BooleanQuery"] | components["schemas"]["ConjunctionQuery"] | components["schemas"]["DisjunctionQuery"] | components["schemas"]["MatchAllQuery"] | components["schemas"]["MatchNoneQuery"] | components["schemas"]["DocIdQuery"] | components["schemas"]["BoolFieldQuery"] | components["schemas"]["IPRangeQuery"] | components["schemas"]["GeoBoundingBoxQuery"] | components["schemas"]["GeoDistanceQuery"] | components["schemas"]["GeoBoundingPolygonQuery"] | components["schemas"]["GeoShapeQuery"];
+        /** @description Reads a published graph metric. Score-bearing graph metric queries on multi-shard tables require a globally coordinated metric snapshot and otherwise return graph_metric_global_materialization_required instead of merging mathematically incompatible shard-local scores. */
+        GraphMetricQuery: {
+            /** @description Direction of query-time personalized PageRank; defaults to out. Requires seed_nodes and metric_freshness=fresh. Both treats every selected relationship as undirected, allowing entity seeds to reach documents through incoming mention edges. */
+            direction?: components["schemas"]["EdgeDirection"];
+            /** @description Optional result key. Defaults to the metric name. */
+            name?: string;
+            /** @description Graph index that owns the published metric. */
+            index: string;
+            /** @description Graph metric to read. */
+            metric: string;
+            /**
+             * Format: int32
+             * @description Maximum ranked metric scores to return. Multi-shard tables require a globally coordinated metric snapshot.
+             * @default 10
+             */
+            top_k?: number;
+            /**
+             * @description Whether the latest published generation may be stale or must match the graph edge generation.
+             * @default published
+             * @enum {string}
+             */
+            metric_freshness?: "published" | "fresh";
+            /** @description Node keys receiving all teleport mass for query-seeded personalized PageRank (HippoRAG-style retrieval). Only valid for pagerank metrics and requires metric_freshness=fresh: personalized scores are computed at query time from the current edge snapshot, while published generations are global-only, so seeded reads against published freshness are rejected. Seed keys absent from the graph are skipped; if none resolve, ranking degenerates to global PageRank. */
+            seed_nodes?: string[];
+            /**
+             * Format: double
+             * @description Damping override for query-seeded personalized PageRank (typical HippoRAG-style retrieval uses 0.9). Only valid together with seed_nodes; omitted reads keep the metric's configured damping.
+             */
+            damping?: number;
+        };
         /**
          * @description Strategy for fusing the ranked lists of a query: the full-text list and one list per
          *     selected embedding index.
@@ -24082,28 +24261,55 @@ export interface components {
          * @enum {string}
          */
         MergeStrategy: "rrf" | "rsf";
-        /** @description Configuration for result fusion when combining multiple search indexes. */
-        MergeConfig: {
-            strategy?: components["schemas"]["MergeStrategy"];
+        /** @description Blends a published graph metric into hit scores. Multi-shard tables require a globally coordinated metric snapshot and otherwise return graph_metric_global_materialization_required. */
+        GraphMetricRerank: {
+            /** @description Direction of query-time personalized PageRank; defaults to out. Requires seed_nodes and metric_freshness=fresh. Both treats every selected relationship as undirected, allowing entity seeds to reach documents through incoming mention edges. */
+            direction?: components["schemas"]["EdgeDirection"];
+            /** @description Graph index that owns the published metric. */
+            index: string;
+            /** @description Graph metric name to blend into the search hit score. */
+            metric: string;
             /**
-             * @description Named weights keyed by index name. `full_text` for the full-text search index;
-             *     embedding index names for vector indexes.
-             *     Unspecified indexes default to 1.0. Applied in both RRF and RSF.
-             * @example {
-             *       "full_text": 0.3,
-             *       "title_embedding": 1
-             *     }
+             * Format: int32
+             * @description Bounded retrieval window scored by the graph metric before offset and limit are applied. When omitted, Antfly uses an adaptive four-times page window, capped at 10,000 candidates. An explicit value must cover offset plus limit. Larger windows improve promotion recall at predictable linear score-read cost.
              */
-            weights?: {
-                [key: string]: number;
-            };
-            /** @description RSF normalization window size. Defaults to `limit`. */
-            window_size?: number;
+            candidate_count?: number;
             /**
              * Format: double
-             * @description RRF k constant (1/(k+rank)). Defaults to 60.0.
+             * @description Multiplier applied to the existing hit score before adding the graph metric feature.
+             * @default 1
              */
-            rank_constant?: number;
+            base_weight?: number;
+            /**
+             * Format: double
+             * @description Multiplier applied to the graph metric score before it is added to the existing hit score.
+             * @default 1
+             */
+            weight?: number;
+            /**
+             * Format: double
+             * @description Metric feature value to use for hits that do not have a score in the published metric generation.
+             * @default 0
+             */
+            missing_score?: number;
+            /**
+             * @description Whether stale published generations are acceptable or the metric must be fresh.
+             * @default published
+             * @enum {string}
+             */
+            metric_freshness?: "published" | "fresh";
+            /** @description Node keys receiving all teleport mass for a query-seeded personalized PageRank blend (HippoRAG-style retrieval). Only valid for pagerank metrics and requires metric_freshness=fresh: the blended feature scores are computed at query time from the current edge snapshot, while published generations are global-only, so seeded blends against published freshness are rejected. Seed keys absent from the graph are skipped; if none resolve, the blend degenerates to global PageRank. */
+            seed_nodes?: string[];
+            /**
+             * Format: double
+             * @description Damping override for the query-seeded personalized PageRank blend. Only valid together with seed_nodes; omitted blends keep the metric's configured damping.
+             */
+            damping?: number;
+            /**
+             * @description Seed the personalized PageRank blend from the query's literal graph-search start keys; only valid for pagerank metrics with metric_freshness=fresh. Honored by retrieval-agent queries: caller-supplied seed_nodes always take precedence and are never overwritten, and queries without literal graph-search start keys keep their unseeded (global) blend.
+             * @default false
+             */
+            auto_seed?: boolean;
         };
         /** @description Cloudflare Workers AI reranking. Uses CLOUDFLARE_API_TOKEN or an Antfly secret reference. */
         CloudflareRerankerConfig: {
@@ -24221,86 +24427,6 @@ export interface components {
             /** @description Maximum number of globally highest-ranked retrieval candidates to send to the reranker. In distributed deployments each shard retrieves at most this many candidates, the coordinator retains the global window, and the provider is called once. Defaults to offset plus the effective final result limit and, when supplied explicitly, must be at least that page boundary. Candidates outside this window are not returned, but hits.total continues to describe the underlying retrieval match count. The ceiling bounds retrieval fan-out, memory, provider latency, and external API cost. The effective window must be at most 1000, and providers may impose a lower ceiling; Vertex currently accepts at most 200. Antfly rejects invalid or provider-specific windows before retrieval fan-out. */
             candidate_count?: number;
         } & (components["schemas"]["CloudflareRerankerConfig"] | components["schemas"]["AntflyRerankerConfig"] | components["schemas"]["CohereRerankerConfig"] | components["schemas"]["VertexRerankerConfig"]);
-        /** @description Reads a published graph metric. Score-bearing graph metric queries on multi-shard tables require a globally coordinated metric snapshot and otherwise return graph_metric_global_materialization_required instead of merging mathematically incompatible shard-local scores. */
-        GraphMetricQuery: {
-            /** @description Direction of query-time personalized PageRank; defaults to out. Requires seed_nodes and metric_freshness=fresh. Both treats every selected relationship as undirected, allowing entity seeds to reach documents through incoming mention edges. */
-            direction?: components["schemas"]["EdgeDirection"];
-            /** @description Optional result key. Defaults to the metric name. */
-            name?: string;
-            /** @description Graph index that owns the published metric. */
-            index: string;
-            /** @description Graph metric to read. */
-            metric: string;
-            /**
-             * Format: int32
-             * @description Maximum ranked metric scores to return. Multi-shard tables require a globally coordinated metric snapshot.
-             * @default 10
-             */
-            top_k?: number;
-            /**
-             * @description Whether the latest published generation may be stale or must match the graph edge generation.
-             * @default published
-             * @enum {string}
-             */
-            metric_freshness?: "published" | "fresh";
-            /** @description Node keys receiving all teleport mass for query-seeded personalized PageRank (HippoRAG-style retrieval). Only valid for pagerank metrics and requires metric_freshness=fresh: personalized scores are computed at query time from the current edge snapshot, while published generations are global-only, so seeded reads against published freshness are rejected. Seed keys absent from the graph are skipped; if none resolve, ranking degenerates to global PageRank. */
-            seed_nodes?: string[];
-            /**
-             * Format: double
-             * @description Damping override for query-seeded personalized PageRank (typical HippoRAG-style retrieval uses 0.9). Only valid together with seed_nodes; omitted reads keep the metric's configured damping.
-             */
-            damping?: number;
-        };
-        /** @description Blends a published graph metric into hit scores. Multi-shard tables require a globally coordinated metric snapshot and otherwise return graph_metric_global_materialization_required. */
-        GraphMetricRerank: {
-            /** @description Direction of query-time personalized PageRank; defaults to out. Requires seed_nodes and metric_freshness=fresh. Both treats every selected relationship as undirected, allowing entity seeds to reach documents through incoming mention edges. */
-            direction?: components["schemas"]["EdgeDirection"];
-            /** @description Graph index that owns the published metric. */
-            index: string;
-            /** @description Graph metric name to blend into the search hit score. */
-            metric: string;
-            /**
-             * Format: int32
-             * @description Bounded retrieval window scored by the graph metric before offset and limit are applied. When omitted, Antfly uses an adaptive four-times page window, capped at 10,000 candidates. An explicit value must cover offset plus limit. Larger windows improve promotion recall at predictable linear score-read cost.
-             */
-            candidate_count?: number;
-            /**
-             * Format: double
-             * @description Multiplier applied to the existing hit score before adding the graph metric feature.
-             * @default 1
-             */
-            base_weight?: number;
-            /**
-             * Format: double
-             * @description Multiplier applied to the graph metric score before it is added to the existing hit score.
-             * @default 1
-             */
-            weight?: number;
-            /**
-             * Format: double
-             * @description Metric feature value to use for hits that do not have a score in the published metric generation.
-             * @default 0
-             */
-            missing_score?: number;
-            /**
-             * @description Whether stale published generations are acceptable or the metric must be fresh.
-             * @default published
-             * @enum {string}
-             */
-            metric_freshness?: "published" | "fresh";
-            /** @description Node keys receiving all teleport mass for a query-seeded personalized PageRank blend (HippoRAG-style retrieval). Only valid for pagerank metrics and requires metric_freshness=fresh: the blended feature scores are computed at query time from the current edge snapshot, while published generations are global-only, so seeded blends against published freshness are rejected. Seed keys absent from the graph are skipped; if none resolve, the blend degenerates to global PageRank. */
-            seed_nodes?: string[];
-            /**
-             * Format: double
-             * @description Damping override for the query-seeded personalized PageRank blend. Only valid together with seed_nodes; omitted blends keep the metric's configured damping.
-             */
-            damping?: number;
-            /**
-             * @description Seed the personalized PageRank blend from the query's literal graph-search start keys; only valid for pagerank metrics with metric_freshness=fresh. Honored by retrieval-agent queries: caller-supplied seed_nodes always take precedence and are never overwritten, and queries without literal graph-search start keys keep their unseeded (global) blend.
-             * @default false
-             */
-            auto_seed?: boolean;
-        };
         /** @description User-visible graph alias or named result under Antfly graph identifier policy v1 (Unicode 15.0.0). Identifiers are exact UTF-8 strings and are not normalized. Ordinary internal ASCII spaces are allowed. The value must not equal `*`, begin with `$`, have leading or trailing spaces, contain non-ASCII Unicode White_Space, or contain Unicode Cc control or Cf format code points. UTF-8 encoding is limited to 512 bytes. */
         GraphIdentifier: string;
         GraphDocumentFuzzyFilter: {
@@ -24574,7 +24700,7 @@ export interface components {
         };
         /** @description Select nodes from a prior graph result. `binding` is valid only when `result_ref` names a prior MATCH result; traversal and path results select their returned or endpoint nodes and prohibit `binding`. */
         GraphResultRefNodeSelector: {
-            /** @description `$query_results` selects the final ranked query results. `$graph_results.<query-name>` selects a prior graph query result. Prior MATCH results require `binding`; traversal and path results prohibit it. A path result selects the endpoint node of each returned path. */
+            /** @description `$hits` (alias `$query_results`) selects the final ranked query results. `$fused` selects the fused candidates before reranking. `$retrievers.<name>` selects one retriever's ranked list. `$graph.<query-name>` (alias `$graph_results.<query-name>`) selects a prior graph query result. Prior MATCH results require `binding`; traversal and path results prohibit it. A path result selects the endpoint node of each returned path. */
             result_ref: string;
             binding?: components["schemas"]["GraphIdentifier"];
             /** @description Maximum referenced results to use. Omit only when the referenced result is complete. */
@@ -24714,6 +24840,29 @@ export interface components {
         /** @description Named canonical graph operations. When graph_queries is present it must contain at least one operation. A request may contain at most 64 operations, of which at most eight may be MATCH operations. Keys use the versioned GraphIdentifier policy. */
         GraphQueries: {
             [key: string]: components["schemas"]["GraphQuery"];
+        };
+        /** @description Configuration for result fusion when combining multiple search indexes. */
+        MergeConfig: {
+            strategy?: components["schemas"]["MergeStrategy"];
+            /**
+             * @description Named weights keyed by index name. `full_text` for the full-text search index;
+             *     embedding index names for vector indexes.
+             *     Unspecified indexes default to 1.0. Applied in both RRF and RSF.
+             * @example {
+             *       "full_text": 0.3,
+             *       "title_embedding": 1
+             *     }
+             */
+            weights?: {
+                [key: string]: number;
+            };
+            /** @description RSF normalization window size. Defaults to `limit`. */
+            window_size?: number;
+            /**
+             * Format: double
+             * @description RRF k constant (1/(k+rank)). Defaults to 60.0.
+             */
+            rank_constant?: number;
         };
         /**
          * @description Configuration for pruning search results based on score quality.

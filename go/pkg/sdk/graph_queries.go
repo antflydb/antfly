@@ -3091,11 +3091,18 @@ func validGraphTableQualifier(value string) bool {
 }
 
 func validGraphResultRef(resultRef string) bool {
-	if resultRef == "$query_results" {
+	switch resultRef {
+	case "$hits", "$fused", "$query_results":
 		return true
 	}
-	const prefix = "$graph_results."
-	return strings.HasPrefix(resultRef, prefix) && validGraphQueryName(resultRef[len(prefix):])
+	for _, prefix := range []string{"$graph.", "$graph_results."} {
+		if strings.HasPrefix(resultRef, prefix) {
+			return validGraphQueryName(resultRef[len(prefix):])
+		}
+	}
+	// The server checks retriever names against the request's retrievers.
+	const retrievers = "$retrievers."
+	return strings.HasPrefix(resultRef, retrievers) && len(resultRef) > len(retrievers)
 }
 
 func validGraphQueryName(value string) bool {

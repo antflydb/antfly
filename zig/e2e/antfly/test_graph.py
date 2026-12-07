@@ -3101,3 +3101,131 @@ def test_stateful_graph_pattern_max_results_limit(backup_api):
         "rows": {"value": "5", "exact": True},
         "neighbors": {"value": "5", "exact": True},
     }
+
+
+def test_stateful_stage_shaped_query_fuses_traversal_retrievers(backup_api):
+    """`retrievers`, `fusion` and `graph` lower onto the executor (query-api.md)."""
+    table_name = f"graph_stages_{time.time_ns()}"
+    created = _create_stateful_table(backup_api, table_name, num_shards=1)
+    assert created["name"] == table_name
+    assert_created_index(
+        _create_index(
+            backup_api,
+            table_name,
+            "graph_idx",
+            {"name": "graph_idx", "type": "graph", "edge_types": [{"name": "cites"}]},
+        ),
+        "graph_idx",
+        "graph",
+    )
+    batch = _batch_write_stateful(
+        backup_api,
+        table_name,
+        inserts={
+            "doc-a": {
+                "title": "alpha",
+                "_edges": {"graph_idx": {"cites": [{"target": "doc-b"}]}},
+            },
+            "doc-b": {
+                "title": "beta",
+                "_edges": {"graph_idx": {"cites": [{"target": "doc-c"}]}},
+            },
+            "doc-c": {"title": "gamma"},
+        },
+        sync_level="full_index",
+    )
+    assert batch["inserted"] == 3
+
+    def hit_ids(result):
+        return [hit["_id"] for hit in result["responses"][0]["hits"]["hits"]]
+
+    # A traversal retriever fuses the documents reached from the text hit.
+    fused_payload = {
+        "retrievers": {
+            "text": {"text": {"query": {"match": {"field": "title", "text": "alpha"}}}},
+            "near": {
+                "traverse": {
+                    "index": "graph_idx",
+                    "start": {"result_ref": "$retrievers.text", "limit": 1},
+                    "edge_types": ["cites"],
+                    "max_depth": 2,
+                }
+            },
+        },
+        "fusion": {"method": "rrf", "weights": {"text": 1, "near": 1}},
+        "execution": {"timeout_ms": 30000},
+        "limit": 10,
+    }
+    fused = wait_until(
+        lambda: (
+            result
+            if (result := _try_query_table(backup_api, table_name, fused_payload))
+            is not None
+            and {"doc-b", "doc-c"} <= set(hit_ids(result))
+            else None
+        ),
+        timeout_s=120.0,
+        interval_s=0.5,
+    )
+    assert fused is not None
+    ids = hit_ids(fused)
+    assert ids[0] == "doc-a", ids
+    # One hop scores 1/2 and two hops 1/3, so doc-b outranks doc-c.
+    assert ids.index("doc-b") < ids.index("doc-c"), ids
+
+    # Several text retrievers fuse as separate lists.
+    multi_payload = {
+        "retrievers": {
+            "first": {
+                "text": {"query": {"match": {"field": "title", "text": "alpha"}}}
+            },
+            "second": {
+                "text": {"query": {"match": {"field": "title", "text": "beta"}}}
+            },
+        },
+        "fusion": {"weights": {"first": 2, "second": 1}},
+        "limit": 10,
+    }
+    multi = _try_query_table(backup_api, table_name, multi_payload)
+    assert multi is not None
+    assert hit_ids(multi)[:2] == ["doc-a", "doc-b"], hit_ids(multi)
+
+    # `graph` and `$hits` are the stage spellings of `graph_queries` and
+    # `$query_results`; `query` beside retrievers only filters.
+    graph_payload = {
+        "query": {
+            "bool": {"must_not": [{"term": {"field": "title", "value": "gamma"}}]}
+        },
+        "retrievers": {
+            "text": {"text": {"query": {"match": {"field": "title", "text": "alpha"}}}}
+        },
+        "graph": {
+            "next": {
+                "index": "graph_idx",
+                "traverse": {
+                    "start": {"result_ref": "$hits", "limit": 1},
+                    "edge_types": ["cites"],
+                    "max_depth": 1,
+                },
+            }
+        },
+        "limit": 10,
+    }
+    graph_result = _wait_for_graph_result(
+        backup_api,
+        table_name,
+        graph_payload,
+        "next",
+        lambda result: [node["key"] for node in result.get("nodes", [])] == ["doc-b"],
+        timeout_s=120.0,
+        interval_s=0.5,
+    )
+    assert graph_result is not None
+
+    # Mixing a stage with the field it replaces is a 400.
+    with pytest.raises(requests.HTTPError) as mixed:
+        backup_api.query_table(
+            table_name,
+            {"fusion": {"method": "rrf"}, "merge_config": {"strategy": "rrf"}},
+        )
+    assert mixed.value.response.status_code == 400, mixed.value.response.text

@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 from attrs import define as _attrs_define
 
+from ..models.query_evaluation_aggregation_scope import QueryEvaluationAggregationScope
 from ..models.query_evaluation_scope import QueryEvaluationScope
 from ..types import UNSET, Unset
 
@@ -34,6 +35,9 @@ class QueryEvaluation:
             compute (QueryEvaluationCompute):
             graph_query (str | Unset): Evaluate completed bindings of this named graph MATCH instead of retrieval hits.
                 Fields use alias.document.path or alias.key. Existing graph aggregates cannot be combined with this stage.
+            aggregation_scope (QueryEvaluationAggregationScope | Unset): Rows evaluation aggregations count. `accepted`
+                (default) counts rows `where` accepts; `evaluated` counts every evaluated row, so `where` narrows hits but not
+                facets.
             candidate_count (int | Unset):
             max_rows (int | Unset):
             where (QueryEvaluationWhere | Unset): Exactly one of eq, neq, lt, lte, gt, gte (two expressions), is_null
@@ -45,6 +49,7 @@ class QueryEvaluation:
     scope: QueryEvaluationScope
     compute: QueryEvaluationCompute
     graph_query: str | Unset = UNSET
+    aggregation_scope: QueryEvaluationAggregationScope | Unset = UNSET
     candidate_count: int | Unset = UNSET
     max_rows: int | Unset = UNSET
     where: QueryEvaluationWhere | Unset = UNSET
@@ -57,6 +62,10 @@ class QueryEvaluation:
         compute = self.compute.to_dict()
 
         graph_query = self.graph_query
+
+        aggregation_scope: str | Unset = UNSET
+        if not isinstance(self.aggregation_scope, Unset):
+            aggregation_scope = self.aggregation_scope.value
 
         candidate_count = self.candidate_count
 
@@ -87,6 +96,8 @@ class QueryEvaluation:
         )
         if graph_query is not UNSET:
             field_dict["graph_query"] = graph_query
+        if aggregation_scope is not UNSET:
+            field_dict["aggregation_scope"] = aggregation_scope
         if candidate_count is not UNSET:
             field_dict["candidate_count"] = candidate_count
         if max_rows is not UNSET:
@@ -113,6 +124,13 @@ class QueryEvaluation:
         compute = QueryEvaluationCompute.from_dict(d.pop("compute"))
 
         graph_query = d.pop("graph_query", UNSET)
+
+        _aggregation_scope = d.pop("aggregation_scope", UNSET)
+        aggregation_scope: QueryEvaluationAggregationScope | Unset
+        if isinstance(_aggregation_scope, Unset):
+            aggregation_scope = UNSET
+        else:
+            aggregation_scope = QueryEvaluationAggregationScope(_aggregation_scope)
 
         candidate_count = d.pop("candidate_count", UNSET)
 
@@ -145,6 +163,7 @@ class QueryEvaluation:
             scope=scope,
             compute=compute,
             graph_query=graph_query,
+            aggregation_scope=aggregation_scope,
             candidate_count=candidate_count,
             max_rows=max_rows,
             where=where,

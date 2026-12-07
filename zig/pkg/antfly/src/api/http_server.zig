@@ -27254,14 +27254,18 @@ pub const ApiHttpServer = struct {
     pub fn handleAdmittedPublicTableQueryWithDelivery(
         self: *ApiHttpServer,
         table_name: []const u8,
-        body: []const u8,
+        raw_body: []const u8,
         content_type: ?[]const u8,
         borrowed_identity: ?AuthenticatedIdentity,
         cancellation: ?*const http_common.RequestCancellation,
         delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
         request_id: []const u8,
     ) !contextual_operations.OwnedResponse {
-        if (isNdjsonContentType(content_type)) return self.handlePublicTableMultiQueryWithCancellation(table_name, body, borrowed_identity, cancellation, null, null, request_id);
+        if (isNdjsonContentType(content_type)) return self.handlePublicTableMultiQueryWithCancellation(table_name, raw_body, borrowed_identity, cancellation, null, null, request_id);
+        // Lower stage keys once, before anything inspects raw request keys.
+        const shaped_body = query_contract.lowerPublicQueryShapeAlloc(self.alloc, raw_body) catch |err| return self.publicQueryOperationErrorResponse(table_name, raw_body, err);
+        defer if (shaped_body) |owned| self.alloc.free(owned);
+        const body = shaped_body orelse raw_body;
         const public_started = platform_time.monotonicNs();
         const public_active = self.lake_query_metrics.beginPublic(public_started);
         defer public_active.deinit();
@@ -27433,7 +27437,7 @@ pub const ApiHttpServer = struct {
     pub fn handleAdmittedResolvedTableQueryWithContentTypeCancellation(
         self: *ApiHttpServer,
         table_name: []const u8,
-        body: []const u8,
+        raw_body: []const u8,
         content_type: ?[]const u8,
         authenticated_identity: ?AuthenticatedIdentity,
         cancellation: ?*const http_common.RequestCancellation,
@@ -27443,8 +27447,11 @@ pub const ApiHttpServer = struct {
         bound_dispatch: ?BoundQueryDispatch,
     ) !contextual_operations.OwnedResponse {
         if (isNdjsonContentType(content_type)) {
-            return try self.handlePublicTableMultiQueryWithCancellation(table_name, body, authenticated_identity, cancellation, response_label, bound_join, if (catalog_resolver) |resolver| resolver.request_id else "");
+            return try self.handlePublicTableMultiQueryWithCancellation(table_name, raw_body, authenticated_identity, cancellation, response_label, bound_join, if (catalog_resolver) |resolver| resolver.request_id else "");
         }
+        const shaped_body = query_contract.lowerPublicQueryShapeAlloc(self.alloc, raw_body) catch |err| return self.publicQueryOperationErrorResponse(table_name, raw_body, err);
+        defer if (shaped_body) |owned| self.alloc.free(owned);
+        const body = shaped_body orelse raw_body;
         if (self.tryObjectTableQuery(table_name, body, authenticated_identity, cancellation, response_label, bound_join, catalog_resolver, bound_dispatch) catch |err| return self.publicQueryOperationErrorResponse(table_name, body, err)) |response| return response;
         return try self.handlePublicTableQueryWithCancellation(table_name, body, authenticated_identity, cancellation, response_label, bound_join, catalog_resolver);
     }
@@ -27513,11 +27520,16 @@ pub const ApiHttpServer = struct {
 
     pub fn handleAdmittedPublicGlobalMultiQueryWithCancellation(
         self: *ApiHttpServer,
-        body: []const u8,
+        raw_body: []const u8,
         authenticated_identity: ?AuthenticatedIdentity,
         cancellation: ?*const http_common.RequestCancellation,
         request_id: []const u8,
     ) !contextual_operations.OwnedResponse {
+        // A single global query lowers here; NDJSON bodies do not parse as one
+        // value and lower per line in the multi-query loop.
+        const shaped_body = query_contract.lowerPublicQueryShapeAlloc(self.alloc, raw_body) catch |err| return self.publicQueryOperationErrorResponse("", raw_body, err);
+        defer if (shaped_body) |owned| self.alloc.free(owned);
+        const body = shaped_body orelse raw_body;
         const composed = @import("composed_query.zig");
         if (composed.hasSource(self.alloc, body) catch false) {
             const composed_started = @import("antfly_platform").time.monotonicNs();
@@ -28029,8 +28041,11 @@ pub const ApiHttpServer = struct {
             ensureRequestActive(if (cancellation) |value| value.token() else null) catch |err| {
                 return try self.publicQueryOperationErrorResponse(route_table_name orelse "", raw_line, err);
             };
-            const line = std.mem.trim(u8, raw_line, " \t\r");
-            if (line.len == 0) continue;
+            const trimmed_line = std.mem.trim(u8, raw_line, " \t\r");
+            if (trimmed_line.len == 0) continue;
+            const shaped_line = query_contract.lowerPublicQueryShapeAlloc(self.alloc, trimmed_line) catch |err| return try self.publicQueryOperationErrorResponse(route_table_name orelse "", trimmed_line, err);
+            defer if (shaped_line) |owned| self.alloc.free(owned);
+            const line = shaped_line orelse trimmed_line;
 
             const logical_table_name = if (route_table_name) |name| name else blk: {
                 var parsed_table = parseGlobalQueryTable(arena, line) catch |err| {

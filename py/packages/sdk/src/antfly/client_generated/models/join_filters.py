@@ -56,7 +56,7 @@ class JoinFilters:
             MatchNoneQuery | MatchPhraseQuery | MatchQuery | MultiMatchQuery | MultiPhraseQuery | NumericRangeQuery |
             PhraseQuery | PrefixQuery | QueryStringQuery | RegexpQuery | TermQuery | TermRangeQuery | Unset |
             WildcardQuery):
-        filter_prefix (str | Unset): Key prefix filter for the table.
+        filter_prefix (str | Unset): Key prefix filter for the table, as literal key text.
         limit (int | Unset): Maximum number of rows to include from this table.
     """
 

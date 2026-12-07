@@ -6,52 +6,36 @@ from typing import Any, TypeVar
 from attrs import define as _attrs_define
 from attrs import field as _attrs_field
 
-from ..types import UNSET, Unset
-
-T = TypeVar("T", bound="Analyses")
+T = TypeVar("T", bound="QueryRetrieverTraverse")
 
 
 @_attrs_define
-class Analyses:
-    """
-    Attributes:
-        pca (bool | Unset):
-        tsne (bool | Unset):
+class QueryRetrieverTraverse:
+    """Ranked traversal: GraphTraversal fields plus `index`. `start` must be
+    `{"result_ref": "$retrievers.<name>", "limit": n}` naming a text, semantic or
+    graph metric retriever. Each reached node scores 1 / (1 + path distance), the hop
+    count for unweighted traversals, and the list fuses with the others. Nodes keep
+    the request's `query` membership filter; nodes in other tables are dropped.
+    Runs on each shard from that shard's seeds.
+
     """
 
-    pca: bool | Unset = UNSET
-    tsne: bool | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        pca = self.pca
-
-        tsne = self.tsne
 
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
-        field_dict.update({})
-        if pca is not UNSET:
-            field_dict["pca"] = pca
-        if tsne is not UNSET:
-            field_dict["tsne"] = tsne
 
         return field_dict
 
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
         d = dict(src_dict)
-        pca = d.pop("pca", UNSET)
+        query_retriever_traverse = cls()
 
-        tsne = d.pop("tsne", UNSET)
-
-        analyses = cls(
-            pca=pca,
-            tsne=tsne,
-        )
-
-        analyses.additional_properties = d
-        return analyses
+        query_retriever_traverse.additional_properties = d
+        return query_retriever_traverse
 
     @property
     def additional_keys(self) -> list[str]:

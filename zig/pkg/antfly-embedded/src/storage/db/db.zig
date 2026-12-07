@@ -55953,6 +55953,7 @@ pub const DB = struct {
             .fuse_named_sets = fuseNamedSetsCallback,
             .resolve_hits_to_doc_set = resolveSearchHitsToDocSetCallback,
             .attach_graph_results = attachGraphResultsCallback,
+            .search_graph = searchGraphRetrieverCallback,
         };
         var attempt = db_query_search.searchComposed(alloc, req, executor);
         if (hybrid.accepted_batch and !hybrid.cutMatches("fusion")) {
@@ -57278,6 +57279,17 @@ pub const DB = struct {
     ) anyerror!types.SearchResult {
         const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
         return try self.fuseNamedSets(alloc, req, named_sets);
+    }
+
+    fn searchGraphRetrieverCallback(
+        ctx: ?*anyopaque,
+        alloc: Allocator,
+        req: types.SearchRequest,
+        query: graph_query_mod.GraphQuery,
+        base_hits: []const types.SearchHit,
+    ) anyerror!types.SearchResult {
+        const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
+        return try self.searchGraph(alloc, req, query, base_hits);
     }
 
     fn attachGraphResultsCallback(

@@ -5321,7 +5321,7 @@ fn findNamedSet(named_sets: []const NamedResultSet, name: []const u8) ?NamedResu
     return null;
 }
 
-fn findNamedSetByRef(named_sets: []const NamedResultSet, ref: []const u8) ?NamedResultSet {
+pub fn findNamedSetByRef(named_sets: []const NamedResultSet, ref: []const u8) ?NamedResultSet {
     if (findNamedSet(named_sets, ref)) |set| return set;
     if (std.mem.eql(u8, ref, "$query_results")) return findNamedSet(named_sets, "$fused_results");
     if (std.mem.eql(u8, ref, "$full_text_results")) return findNamedSet(named_sets, "full_text");
@@ -5334,6 +5334,9 @@ fn findNamedSetByRef(named_sets: []const NamedResultSet, ref: []const u8) ?Named
     }
     if (std.mem.startsWith(u8, ref, "$graph_results.")) {
         return findNamedSet(named_sets, ref["$graph_results.".len..]);
+    }
+    if (std.mem.startsWith(u8, ref, "$retriever_results.")) {
+        return findNamedSet(named_sets, ref["$retriever_results.".len..]);
     }
     return null;
 }

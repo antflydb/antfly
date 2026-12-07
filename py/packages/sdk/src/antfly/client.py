@@ -1757,6 +1757,13 @@ class AntflyClient:
         table: str,
         *,
         query: dict[str, Any] | None = None,
+        retrievers: dict[str, Any] | None = None,
+        fusion: dict[str, Any] | None = None,
+        rerank: list[dict[str, Any]] | None = None,
+        computed: dict[str, Any] | None = None,
+        post_filter: dict[str, Any] | None = None,
+        graph: GraphQueriesInput | None = None,
+        execution: dict[str, Any] | None = None,
         full_text_search: dict[str, Any] | None = None,
         full_text_index: str | None = None,
         semantic_search: str | None = None,
@@ -1783,9 +1790,7 @@ class AntflyClient:
         count: bool | None = None,
         profile: bool | None = None,
         reranker: dict[str, Any] | None = None,
-        analyses: dict[str, Any] | None = None,
         graph_queries: GraphQueriesInput | None = None,
-        document_renderer: str | None = None,
         pruner: dict[str, Any] | None = None,
         join: dict[str, Any] | None = None,
         foreign_sources: dict[str, Any] | None = None,
@@ -1795,7 +1800,19 @@ class AntflyClient:
 
         Args:
             table: Table name
-            query: Canonical public query AST
+            query: Canonical public query AST. With ``retrievers`` it decides
+                membership only.
+            retrievers: Named ranked sources (``text``, ``semantic``,
+                ``graph_metric``); replaces the full-text and semantic fields.
+            fusion: Fusion of retriever lists (``method``, ``k``, ``weights``
+                keyed by retriever name); replaces ``merge_config``.
+            rerank: Ordered rerank stages (``graph_metric``, ``model``,
+                ``evaluate``); replaces ``reranker`` and ``graph_metric_rerank``.
+            computed: Named computed values returned in ``_computed``.
+            post_filter: Predicate over computed values applied after ranking.
+            graph: Named graph operations; replaces ``graph_queries``.
+            execution: Execution controls (``timeout_ms``, ``profile``,
+                ``value_verification``).
             full_text_search: Full-text query object
             full_text_index: Named full-text index used by the scoring text query
             semantic_search: Natural-language vector search query
@@ -1825,11 +1842,8 @@ class AntflyClient:
             count: Return only total count when true
             profile: Include execution profile when true
             reranker: Reranker configuration
-            analyses: Analysis configuration
             graph_queries: Named canonical graph operations. Accepts generated graph query models,
                 ``GraphQueries``, or raw mappings.
-            document_renderer: Not supported on queries; set it on a retrieval
-                agent request instead
             pruner: Result pruning configuration
             join: Join configuration
             foreign_sources: Query-time foreign source configuration
@@ -1840,12 +1854,22 @@ class AntflyClient:
         Raises:
             AntflyException: If the query fails.
         """
+        if graph is not None and graph_queries is not None:
+            raise ValueError("pass either graph or graph_queries, not both")
+        encoded_graph = _serialize_graph_queries(graph) if graph is not None else None
         encoded_graph_queries = _serialize_graph_queries(graph_queries) if graph_queries is not None else None
 
         body: dict[str, Any] = {}
 
         query_fields = {
             "query": query,
+            "retrievers": retrievers,
+            "fusion": fusion,
+            "rerank": rerank,
+            "computed": computed,
+            "post_filter": post_filter,
+            "graph": encoded_graph,
+            "execution": execution,
             "full_text_search": full_text_search,
             "full_text_index": full_text_index,
             "semantic_search": semantic_search,
@@ -1872,9 +1896,7 @@ class AntflyClient:
             "count": count,
             "profile": profile,
             "reranker": reranker,
-            "analyses": analyses,
             "graph_queries": encoded_graph_queries,
-            "document_renderer": document_renderer,
             "pruner": pruner,
             "join": join,
             "foreign_sources": foreign_sources,
@@ -1885,10 +1907,10 @@ class AntflyClient:
 
         response = self._request("POST", f"/db/v1/tables/{quote(table, safe='')}/query", json=body)
         expected_graph_queries = None
-        if encoded_graph_queries is not None:
+        if encoded_graph_queries is not None or encoded_graph is not None:
             graph_dialect = "canonical"
             expected_graph_operations = None
-            expected_graph_queries = encoded_graph_queries
+            expected_graph_queries = encoded_graph_queries if encoded_graph_queries is not None else encoded_graph
         else:
             graph_dialect = "none"
             # Absence of graph_queries means graph validation is disabled, not

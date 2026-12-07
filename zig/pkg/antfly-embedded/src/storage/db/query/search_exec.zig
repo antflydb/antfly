@@ -917,6 +917,15 @@ pub const ComposedSearchExecutor = struct {
         base: *types.SearchResult,
         named_sets: []const graph_exec.NamedResultSet,
     ) anyerror!void,
+    /// Runs one traversal seeded from `base_hits` and returns the reached
+    /// nodes as hits scored by path distance. Required by graph retrievers.
+    search_graph: ?*const fn (
+        ctx: ?*anyopaque,
+        alloc: Allocator,
+        req: types.SearchRequest,
+        query: @FieldType(types.NamedGraphRetriever, "query"),
+        base_hits: []const types.SearchHit,
+    ) anyerror!types.SearchResult = null,
 };
 
 const TextDocNumSet = union(enum) {
@@ -1318,6 +1327,10 @@ pub fn searchComposed(
                 .resolved_doc_set = resolved_doc_set,
             });
         }
+    }
+
+    if (shared_req.graph_retrievers.len > 0) {
+        try appendGraphRetrieverSets(alloc, shared_req, executor, &named_sets, &owned_results, &owned_resolved_sets, if (shared_filter) |*filter| filter else null, shared_text_filter != null);
     }
 
     const fuse_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
@@ -1724,6 +1737,77 @@ fn validateSortPageOptions(req: types.SearchRequest) !void {
         return error.UnsupportedQueryRequest;
     }
     try validateSortCursorContract(req);
+}
+
+/// Ranked traversals run before fusion: each starts from an earlier list, and
+/// a reached node scores 1 / (1 + path distance). Hits keep the request's
+/// membership filter, like every other retrieval list.
+fn appendGraphRetrieverSets(
+    alloc: Allocator,
+    shared_req: types.SearchRequest,
+    executor: anytype,
+    named_sets: *std.ArrayListUnmanaged(graph_exec.NamedResultSet),
+    owned_results: anytype,
+    owned_resolved_sets: *std.ArrayListUnmanaged(*doc_set.ResolvedDocSet),
+    filter: ?*const doc_set.ResolvedDocFilter,
+    has_text_filter: bool,
+) !void {
+    const search_graph = executor.search_graph orelse return error.UnsupportedQueryRequest;
+    if (has_text_filter) return error.UnsupportedQueryRequest;
+    if (filter) |value| {
+        if (value.hasLegacy() or value.include == .doc_keys or value.exclude == .doc_keys) return error.UnsupportedQueryRequest;
+    }
+    try owned_results.ensureUnusedCapacity(alloc, shared_req.graph_retrievers.len);
+    for (shared_req.graph_retrievers) |retriever| {
+        const start = graph_exec.findNamedSetByRef(named_sets.items, retriever.start_set) orelse return error.InvalidQueryRequest;
+        var graph_req = shared_req;
+        graph_req.graph_retrievers = &.{};
+        graph_req.clearGraphQueries();
+        var result = try search_graph(executor.ctx, alloc, graph_req, retriever.query, start.hits);
+        errdefer result.deinit();
+        var kept = std.ArrayListUnmanaged(types.SearchHit).empty;
+        errdefer {
+            for (kept.items) |*hit| hit.deinit(result.alloc);
+            kept.deinit(result.alloc);
+        }
+        try kept.ensureTotalCapacity(result.alloc, result.hits.len);
+        for (result.hits) |*hit| {
+            const admitted = hit.source_table == null and if (filter) |value| blk: {
+                const ordinal = hit.doc_ordinal orelse break :blk false;
+                break :blk value.include.containsOrdinal(ordinal) and !value.exclude.containsOrdinal(ordinal);
+            } else true;
+            if (!admitted) {
+                hit.deinit(result.alloc);
+                continue;
+            }
+            hit.score = 1.0 / (1.0 + @max(hit.score orelse 0, 0));
+            kept.appendAssumeCapacity(hit.*);
+        }
+        // Every hit moved into `kept` or was released; retire the old array.
+        if (result.hits.len > 0) result.alloc.free(result.hits);
+        result.hits = &.{};
+        result.hits = try kept.toOwnedSlice(result.alloc);
+        const kept_len = result.hits.len;
+        std.mem.sort(types.SearchHit, result.hits, {}, struct {
+            fn less(_: void, left: types.SearchHit, right: types.SearchHit) bool {
+                const l = left.score orelse 0;
+                const r = right.score orelse 0;
+                if (l != r) return l > r;
+                return std.mem.lessThan(u8, left.id, right.id);
+            }
+        }.less);
+        result.total_hits = @intCast(kept_len);
+        result.total_hits_relation = .exact;
+        owned_results.appendAssumeCapacity(result);
+        const resolved_doc_set = try resolveComposedHitsToDocSet(alloc, shared_req, executor, owned_resolved_sets, result.hits);
+        try named_sets.append(alloc, .{
+            .name = retriever.name,
+            .hits = result.hits,
+            .total_hits = result.total_hits,
+            .total_hits_relation = result.total_hits_relation,
+            .resolved_doc_set = resolved_doc_set,
+        });
+    }
 }
 
 pub fn composedDefersComponentBodies(req: types.SearchRequest) bool {

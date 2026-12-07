@@ -85,6 +85,10 @@ const graph_wire_envelope = @import("graph_wire_envelope.zig");
 const indexes_openapi = @import("antfly_indexes_openapi");
 const metadata_openapi = @import("antfly_metadata_openapi");
 const field_projection = @import("field_projection.zig");
+const query_shape = @import("query_shape.zig");
+/// Lowers stage-shaped public requests (`retrievers`, `fusion`, `rerank`, ...)
+/// onto executor fields. Ingress points call it before inspecting raw keys.
+pub const lowerPublicQueryShapeAlloc = query_shape.lowerAlloc;
 pub const ProjectionReceipt = field_projection.Receipt;
 test {
     _ = field_projection;
@@ -2818,7 +2822,12 @@ fn parseQueryTimeoutMs(alloc: std.mem.Allocator, body: []const u8) !?u64 {
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidQueryRequest;
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidQueryRequest;
-    const value = parsed.value.object.get("timeout_ms") orelse return null;
+    const value = parsed.value.object.get("timeout_ms") orelse nested: {
+        // Stage-shaped requests carry the timeout under `execution`.
+        const execution = parsed.value.object.get("execution") orelse return null;
+        if (execution != .object) return null;
+        break :nested execution.object.get("timeout_ms") orelse return null;
+    };
     return switch (value) {
         .null => null,
         .integer => |v| if (v >= 0) @as(u64, @intCast(v)) else error.InvalidQueryRequest,
@@ -2831,6 +2840,8 @@ fn parseQueryTimeoutMs(alloc: std.mem.Allocator, body: []const u8) !?u64 {
 const QueryBodyContractFields = struct {
     has_internal_shard_fields: bool,
     has_embedding_limits: bool,
+    has_full_text_queries: bool = false,
+    has_graph_retrievers: bool = false,
     has_public_doc_filter_bindings: bool,
     has_public_hierarchy_controls: bool,
     has_query_timeout: bool,
@@ -3047,6 +3058,8 @@ fn queryBodyContractFields(alloc: std.mem.Allocator, body: []const u8) !QueryBod
     return .{
         .has_internal_shard_fields = objectHasInternalShardField(parsed.value.object),
         .has_embedding_limits = objectHasNonNullField(parsed.value.object, "_embedding_limits"),
+        .has_full_text_queries = objectHasNonNullField(parsed.value.object, query_shape.full_text_queries_field),
+        .has_graph_retrievers = objectHasNonNullField(parsed.value.object, query_shape.graph_retrievers_field),
         .has_public_doc_filter_bindings = parsed.value.object.get("with") != null,
         .has_public_hierarchy_controls = objectHasNonNullField(parsed.value.object, "hierarchy"),
         .has_query_timeout = parsed.value.object.get("timeout_ms") != null,
@@ -3246,8 +3259,6 @@ fn parseQueryRequestWithDeadlineCore(
     defer if (worker_projection_fields) |*mask| mask.deinit();
     if (worker_projection_fields) |mask| request.fields = if (mask.value.include_all) null else mask.value.fields;
 
-    if (request.analyses != null) return error.UnsupportedQueryRequest;
-    if (request.document_renderer != null) return error.UnsupportedQueryRequest;
     if (request.join != null) return error.UnsupportedQueryRequest;
     if (request.foreign_sources != null) return error.UnsupportedQueryRequest;
 
@@ -3307,7 +3318,12 @@ fn parseQueryRequestWithDeadlineCore(
         req.reranker_query_text = try buildRerankerQueryText(alloc, request);
     }
 
-    if (normalized_query.full_text) |query| {
+    if (contract_fields.has_full_text_queries) {
+        // Several named text lists come from `retrievers`; `query` then only
+        // filters, so no scoring text may remain from the shared tree.
+        if (normalized_query.full_text != null or request.full_text_index != null) return error.InvalidQueryRequest;
+        req.full_text_queries = try parseNamedFullTextQueriesAlloc(alloc, effective_body, req.limit);
+    } else if (normalized_query.full_text) |query| {
         if (request.full_text_index) |index_name| {
             req.full_text_queries = try singleNamedFullTextQueryAlloc(alloc, index_name, query);
         } else {
@@ -3368,6 +3384,11 @@ fn parseQueryRequestWithDeadlineCore(
     if (req.graph_queries.len > 0) {
         req.graph_query_transport = try captureGraphQueryTransportAlloc(alloc, effective_body, req.graph_queries);
     }
+    if (contract_fields.has_graph_retrievers) {
+        const retrievers = try parseGraphRetrieversAlloc(alloc, effective_body);
+        req.graph_retrievers = retrievers.items;
+        req.graph_retrievers_json = retrievers.json;
+    }
     try validateScoreSortHasScoreBearingSource(req);
 
     if (worker_projection_fields != null) try prepareSourceOnlyProjection(alloc, &req, &projection_owner, true);
@@ -3385,7 +3406,8 @@ fn parseQueryRequestWithDeadlineCore(
 pub fn validateStoragePublicQueryRequest(alloc: std.mem.Allocator, body: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const root = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), body, .{}) catch |err| {
+    const lowered = try query_shape.lowerAlloc(arena.allocator(), body);
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), lowered orelse body, .{}) catch |err| {
         return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidQueryRequest;
     };
     try validatePublicQueryEnvelopeValueAlloc(arena.allocator(), root);
@@ -3394,6 +3416,10 @@ pub fn validateStoragePublicQueryRequest(alloc: std.mem.Allocator, body: []const
             if (stage != .null) return error.UnsupportedQueryRequest;
         }
     }
+}
+
+test {
+    _ = query_shape;
 }
 
 test "api query contract storage public consumers reject coordinator stages before execution" {
@@ -3408,6 +3434,11 @@ test "api query contract storage public consumers reject coordinator stages befo
     try validateStoragePublicQueryRequest(alloc, "{\"evaluate\":null}");
     try validateStoragePublicQueryRequest(alloc, "{\"reranker\":null,\"pruner\":null}");
     try validateStoragePublicQueryRequest(alloc, "{\"full_text_search\":{\"match_all\":{}}}");
+    for ([_][]const u8{
+        "{\"rerank\":[{\"model\":{\"provider\":\"antfly\",\"field\":\"body\"}}]}",
+        "{\"rerank\":[{\"evaluate\":{\"scope\":\"candidates\",\"candidate_count\":2}}],\"computed\":{\"x\":{\"literal\":1}},\"post_filter\":{\"eq\":[{\"ref\":\"x\"},{\"literal\":1}]}}",
+    }) |body| try std.testing.expectError(error.UnsupportedQueryRequest, validateStoragePublicQueryRequest(alloc, body));
+    try validateStoragePublicQueryRequest(alloc, "{\"rerank\":[{\"graph_metric\":{\"index\":\"g\",\"metric\":\"pagerank\"}}]}");
 }
 
 test "api query contract live read annotation is trusted and survives worker transport" {
@@ -3514,11 +3545,16 @@ pub fn parsePublicQueryRequestWithDeadline(
     try ensureQueryDeadline(execution_deadline_ns);
     if (try queryBodyHasForbiddenPublicDocIdentityControlFields(alloc, body)) return error.InvalidQueryRequest;
     try ensureQueryDeadline(execution_deadline_ns);
+    // Stage keys lower after the forbidden-field check: lowering may emit
+    // internal wire fields (`_embedding_limits`, `_full_text_queries`).
+    const lowered = try query_shape.lowerAlloc(alloc, body);
+    defer if (lowered) |owned| alloc.free(owned);
+    try validatePublicStageLoweringFieldsAlloc(alloc, lowered orelse body);
     return try parseQueryRequestWithDeadline(
         alloc,
         semantic_resolver,
         table_name,
-        body,
+        lowered orelse body,
         execution_deadline_ns,
     );
 }
@@ -4090,6 +4126,8 @@ fn fastDensePublicQueryMayApply(body: []const u8) bool {
         "\"_index_name\"",
         "\"_primary_text_index_name\"",
         "\"_embedding_limits\"",
+        "\"_full_text_queries\"",
+        "\"_graph_retrievers\"",
         "\"execution\"",
         "\"source_projection\"",
         "\"select\"",
@@ -11430,10 +11468,19 @@ const GraphNodeIdentityContext = struct {
 const GraphNodeIdentitySet = std.HashMapUnmanaged(GraphNodeIdentityKey, void, GraphNodeIdentityContext, 80);
 
 fn validateGraphResultRef(ref: []const u8) !void {
-    if (std.mem.eql(u8, ref, "$query_results")) return;
-    const prefix = "$graph_results.";
-    if (std.mem.startsWith(u8, ref, prefix) and
-        graph_query_mod.isValidIdentifier(ref[prefix.len..])) return;
+    // `$fused_results` and the per-list names are what `$fused` and
+    // `$retrievers.<name>` lower to.
+    inline for (.{ "$query_results", "$fused_results", "$full_text_results", "$embeddings_results" }) |name| {
+        if (std.mem.eql(u8, ref, name)) return;
+    }
+    inline for (.{ "$graph_results.", "$full_text_results.", "$aknn_results.", "$retriever_results." }) |prefix| {
+        if (std.mem.startsWith(u8, ref, prefix) and ref.len > prefix.len) {
+            const name = ref[prefix.len..];
+            if (comptime std.mem.eql(u8, prefix, "$graph_results.")) {
+                if (graph_query_mod.isValidIdentifier(name)) return;
+            } else return;
+        }
+    }
     return error.InvalidQueryRequest;
 }
 
@@ -11489,6 +11536,8 @@ fn freeSearchRequest(alloc: std.mem.Allocator, req: *db_mod.types.SearchRequest)
     freeNamedDenseQueries(alloc, req.dense_queries);
     freeNamedSparseQueries(alloc, req.sparse_queries);
     freeNamedGraphQueries(alloc, req.graph_queries);
+    freeNamedGraphRetrievers(alloc, req.graph_retrievers);
+    if (req.graph_retrievers_json.len > 0) alloc.free(@constCast(req.graph_retrievers_json));
     freeNamedGraphMetricQueries(alloc, req.graph_metric_queries);
     if (req.graph_metric_rerank) |rerank| {
         alloc.free(@constCast(rerank.index_name));
@@ -11544,6 +11593,112 @@ fn captureGraphQueryTransportAlloc(
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidQueryRequest,
     };
+}
+
+const max_graph_retrievers = 8;
+
+/// Parses `_graph_retrievers`: `{name: {"index", "traverse", "start_set"}}`,
+/// ranked traversals that fuse with the other retrieval lists.
+fn parseGraphRetrieversAlloc(alloc: std.mem.Allocator, body: []const u8) !struct {
+    items: []const db_mod.types.NamedGraphRetriever,
+    json: []const u8,
+} {
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    const retrievers = parsed.value.object.get(query_shape.graph_retrievers_field) orelse return error.InvalidQueryRequest;
+    if (retrievers != .object or retrievers.object.count() == 0 or retrievers.object.count() > max_graph_retrievers) return error.InvalidQueryRequest;
+    var out = std.ArrayListUnmanaged(db_mod.types.NamedGraphRetriever).empty;
+    errdefer {
+        freeNamedGraphRetrievers(alloc, out.items);
+        if (out.items.len == 0) out.deinit(alloc);
+    }
+    var it = retrievers.object.iterator();
+    while (it.next()) |entry| {
+        const spec = entry.value_ptr.*;
+        if (spec != .object) return error.InvalidQueryRequest;
+        if (!graph_query_mod.isValidQueryName(entry.key_ptr.*)) return error.InvalidQueryRequest;
+        const start_set = spec.object.get("start_set") orelse return error.InvalidQueryRequest;
+        const index = spec.object.get("index") orelse return error.InvalidQueryRequest;
+        const traverse = spec.object.get("traverse") orelse return error.InvalidQueryRequest;
+        if (start_set != .string or start_set.string.len == 0 or index != .string or traverse != .object) return error.InvalidQueryRequest;
+        try validateGraphResultRef(start_set.string);
+        var graph_object = std.json.ObjectMap.empty;
+        defer graph_object.deinit(alloc);
+        try graph_object.put(alloc, "index", index);
+        try graph_object.put(alloc, "traverse", traverse);
+        const wire = try std.json.Stringify.valueAlloc(alloc, std.json.Value{ .object = graph_object }, .{});
+        defer alloc.free(wire);
+        var typed = ant_json.parseFromSlice(indexes_openapi.GraphQuery, alloc, wire, .{ .parse_numbers = false }) catch |err|
+            return if (err == error.OutOfMemory) err else error.InvalidQueryRequest;
+        defer typed.deinit();
+        const query = try parseGraphQuery(alloc, typed.value);
+        errdefer freeGraphQuery(alloc, query);
+        if (query.query_type != .traverse) return error.InvalidQueryRequest;
+        const name = try alloc.dupe(u8, entry.key_ptr.*);
+        errdefer alloc.free(name);
+        const owned_start = try alloc.dupe(u8, start_set.string);
+        errdefer alloc.free(owned_start);
+        try out.append(alloc, .{ .name = name, .start_set = owned_start, .query = query });
+    }
+    const json = try std.json.Stringify.valueAlloc(alloc, retrievers, .{});
+    errdefer alloc.free(json);
+    return .{ .items = try out.toOwnedSlice(alloc), .json = json };
+}
+
+fn freeNamedGraphRetrievers(alloc: std.mem.Allocator, items: []const db_mod.types.NamedGraphRetriever) void {
+    for (items) |item| {
+        alloc.free(item.name);
+        alloc.free(item.start_set);
+        freeGraphQuery(alloc, item.query);
+    }
+    if (items.len > 0) alloc.free(items);
+}
+
+/// Parses `_full_text_queries`: named text lists, each with an optional
+/// full-text index, fused like any other retrieval lists.
+fn parseNamedFullTextQueriesAlloc(
+    alloc: std.mem.Allocator,
+    body: []const u8,
+    limit: u32,
+) ![]const db_mod.types.NamedFullTextQuery {
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    const lists = parsed.value.object.get(query_shape.full_text_queries_field) orelse return error.InvalidQueryRequest;
+    if (lists != .array or lists.array.items.len < 2 or lists.array.items.len > 16) return error.InvalidQueryRequest;
+    var out = std.ArrayListUnmanaged(db_mod.types.NamedFullTextQuery).empty;
+    errdefer {
+        freeNamedFullTextQueries(alloc, out.items);
+        if (out.items.len == 0) out.deinit(alloc);
+    }
+    for (lists.array.items) |item| {
+        if (item != .object) return error.InvalidQueryRequest;
+        const name = item.object.get("name") orelse return error.InvalidQueryRequest;
+        const query = item.object.get("query") orelse return error.InvalidQueryRequest;
+        const index = item.object.get("index");
+        if (name != .string or name.string.len == 0 or (index != null and (index.? != .string or index.?.string.len == 0))) return error.InvalidQueryRequest;
+        for (out.items) |seen| if (std.mem.eql(u8, seen.name, name.string)) return error.InvalidQueryRequest;
+        try validatePublicQueryTraversalBudgetAlloc(alloc, query);
+
+        var scoring = std.ArrayListUnmanaged(db_mod.types.TextQuery).empty;
+        defer deinitTextQueryArrayList(alloc, &scoring);
+        var filter_clauses = std.ArrayListUnmanaged([]u8).empty;
+        defer deinitOwnedStringArrayList(alloc, &filter_clauses);
+        var filter_text = std.ArrayListUnmanaged(db_mod.types.TextQuery).empty;
+        defer deinitTextQueryArrayList(alloc, &filter_text);
+        try appendFullTextSearchClausesAlloc(alloc, &scoring, &filter_clauses, &filter_text, query, limit);
+        // A filter inside one list would apply to every list once it reaches
+        // the shared pre-filter; per-list filters need executor support.
+        if (filter_clauses.items.len > 0 or filter_text.items.len > 0) return error.UnsupportedQueryRequest;
+        var no_should = std.ArrayListUnmanaged(db_mod.types.TextQuery).empty;
+        const text_query = (try buildScoringTextQueryAlloc(alloc, &scoring, &no_should, false, 1.0, null)) orelse return error.InvalidQueryRequest;
+        errdefer freeTextQuery(alloc, text_query);
+        const owned_name = try alloc.dupe(u8, name.string);
+        errdefer alloc.free(owned_name);
+        const owned_index = try alloc.dupe(u8, if (index) |value| value.string else "");
+        errdefer alloc.free(owned_index);
+        try out.append(alloc, .{ .name = owned_name, .index_name = owned_index, .query = text_query });
+    }
+    return try out.toOwnedSlice(alloc);
 }
 
 fn singleNamedFullTextQueryAlloc(
@@ -12531,6 +12686,8 @@ const internal_shard_field_names = [_][]const u8{
     "_index_name",
     "_primary_text_index_name",
     "_embedding_limits",
+    query_shape.full_text_queries_field,
+    query_shape.graph_retrievers_field,
     "_hierarchy_parent_admitted",
     "_defer_hierarchy_child_hydration",
     "_require_algebraic_filter_resolution",
@@ -12556,10 +12713,38 @@ fn objectHasInternalShardField(object: std.json.ObjectMap) bool {
 }
 
 fn objectHasForbiddenPublicQueryField(object: std.json.ObjectMap) bool {
-    return object.get("source_projection") != null or
+    if (object.get("source_projection") != null or
         object.get("identity_read_generation") != null or
-        object.get("allow_doc_identity_reassignment") != null or
-        objectHasInternalShardField(object);
+        object.get("allow_doc_identity_reassignment") != null) return true;
+    var it = object.iterator();
+    while (it.next()) |entry| {
+        if (isInternalShardFieldName(entry.key_ptr.*) and !isStageLoweringField(entry.key_ptr.*)) return true;
+    }
+    return false;
+}
+
+/// Wire fields that stage lowering emits for public features (`retrievers`
+/// with per-list `k`, several text lists). Ingress points lower before the
+/// public check runs, so these stay admissible under public bounds.
+fn isStageLoweringField(name: []const u8) bool {
+    return std.mem.eql(u8, name, "_embedding_limits") or
+        std.mem.eql(u8, name, query_shape.full_text_queries_field) or
+        std.mem.eql(u8, name, query_shape.graph_retrievers_field);
+}
+
+const max_public_embedding_limit: u32 = 10_000;
+
+fn validatePublicStageLoweringFieldsAlloc(alloc: std.mem.Allocator, body: []const u8) !void {
+    if (std.mem.indexOf(u8, body, "\"_embedding_limits\"") == null and std.mem.indexOfScalar(u8, body, '\\') == null) return;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidQueryRequest;
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidQueryRequest;
+    const limits = parsed.value.object.get("_embedding_limits") orelse return;
+    if (limits == .null) return;
+    if (limits != .object) return error.InvalidQueryRequest;
+    for (limits.object.values()) |k| {
+        if (k != .integer or k.integer < 1 or k.integer > max_public_embedding_limit) return error.InvalidQueryRequest;
+    }
 }
 
 const ProjectionSourceMask = struct { fields: []const []const u8, include_all: bool };
@@ -12844,6 +13029,8 @@ fn removeInternalShardFields(object: *std.json.ObjectMap) void {
         "_index_name",
         "_primary_text_index_name",
         "_embedding_limits",
+        query_shape.full_text_queries_field,
+        query_shape.graph_retrievers_field,
         "_hierarchy_parent_admitted",
         "_defer_hierarchy_child_hydration",
         "_require_algebraic_filter_resolution",

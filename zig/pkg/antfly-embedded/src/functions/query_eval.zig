@@ -101,7 +101,10 @@ fn applyBounded(a: std.mem.Allocator, req: types.SearchRequest, result: *types.S
         document.* = documents[index];
         row.* = evaluations[index];
     }
-    const aggregations = try aggregate(scratch, plan, provider, accepted_documents, accepted_rows);
+    const aggregations = switch (plan.aggregation_scope) {
+        .accepted => try aggregate(scratch, plan, provider, accepted_documents, accepted_rows),
+        .evaluated => try aggregate(scratch, plan, provider, documents, evaluations),
+    };
     if (plan.order_by) |order_by| {
         const keys = try scratch.alloc([]const Json, count);
         @memset(keys, &.{});
