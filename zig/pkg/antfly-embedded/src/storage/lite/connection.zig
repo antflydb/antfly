@@ -30,6 +30,7 @@ pub const Connection = struct {
 
     pub const Options = struct {
         file_key_provider: ?backend.native.FileKeyProvider = null,
+        create_default_full_text_index: bool = true,
         fsync: bool = true,
         writer_lock_marker: []const u8 = "",
         reclamation: backend.ReclamationOptions = .{},
@@ -64,7 +65,7 @@ pub const Connection = struct {
         });
         errdefer lite_backend.deinit();
 
-        return try openWithBackend(allocator, path, open_mode, &lite_backend, false);
+        return try openWithBackend(allocator, path, open_mode, &lite_backend, false, false);
     }
 
     /// Opens an existing Lite database or atomically creates a new one. The
@@ -102,7 +103,7 @@ pub const Connection = struct {
         });
         errdefer lite_backend.deinit();
 
-        var connection = try openWithBackend(allocator, path, .writer, &lite_backend, true);
+        var connection = try openWithBackend(allocator, path, .writer, &lite_backend, true, opts.create_default_full_text_index);
         errdefer connection.close();
         try connection.backend.markEmbeddedArtifact();
         return connection;
@@ -217,6 +218,7 @@ fn openWithBackend(
     open_mode: db_mod.OpenOptions.OpenMode,
     lite_backend: *backend.Handle,
     create: bool,
+    create_default_full_text_index: bool,
 ) !Connection {
     const identity = identityOpenOptions(create);
     var opts = db_mod.OpenOptions{
@@ -229,9 +231,7 @@ fn openWithBackend(
     var db = try db_mod.DB.open(allocator, path, opts);
     errdefer db.close();
 
-    if (create) {
-        try provisionDefaultFullTextIndex(&db);
-    }
+    if (create_default_full_text_index) try provisionDefaultFullTextIndex(&db);
 
     const moved_backend = lite_backend.*;
     lite_backend.* = undefined;

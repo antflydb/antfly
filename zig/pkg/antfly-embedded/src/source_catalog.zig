@@ -674,6 +674,7 @@ pub const storage_lite_backup_preflight = @import("storage/lite/backup_preflight
 pub const storage_lite_benchmark = @import("storage/lite/benchmark.zig");
 pub const storage_lite_bridge = @import("storage/lite/bridge.zig");
 pub const storage_lite_conformance_test = @import("storage/lite/conformance_test.zig");
+pub const storage_lite_protected_documents = @import("storage/lite/protected_documents.zig");
 pub const storage_lite_connection = @import("storage/lite/connection.zig");
 pub const storage_lite_crash_consistency_capi_test = @import("storage/lite/crash_consistency_capi_test.zig");
 pub const storage_lite_crash_consistency_test = @import("storage/lite/crash_consistency_test.zig");
