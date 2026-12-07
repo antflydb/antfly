@@ -9882,12 +9882,23 @@ pub const ApiHttpServer = struct {
             !(std.mem.startsWith(u8, identity.credential_principal, "basic:") or
                 std.mem.startsWith(u8, identity.credential_principal, "api-key:")))
             return error.RowPolicyAuthenticationRequired;
-        if (!try tablePermissionCurrentlyAllowed(identity.*, scope.table, permission)) return error.Forbidden;
+        const managed_resource = if (scope.managed_table) |managed| try (system_catalog.Target{
+            .database = scope.database,
+            .namespace = managed.namespace,
+            .table = scope.table,
+        }).resourceNameAlloc(self.alloc) else null;
+        defer if (managed_resource) |resource| self.alloc.free(resource);
+        // A reserved scope already names its logical resource and physical
+        // owner separately. Resolve ordinary catalog aliases only for RLS.
+        var checked = identity.*;
+        if (managed_resource != null) checked.catalog_aliases = &.{};
+        const resource = managed_resource orelse scope.table;
+        if (!try tablePermissionCurrentlyAllowed(checked, resource, permission)) return error.Forbidden;
         const secret = self.cfg.trusted_principal_secret orelse return error.RowPolicyAuthenticationRequired;
         const issuer = self.cfg.trusted_principal_issuer orelse return error.RowPolicyAuthenticationRequired;
-        var logical_table = scope.table;
-        for (identity.catalog_aliases) |alias| {
-            if (std.mem.eql(u8, alias.physical, scope.table)) {
+        var logical_table = resource;
+        for (checked.catalog_aliases) |alias| {
+            if (std.mem.eql(u8, alias.physical, resource)) {
                 logical_table = alias.logical;
                 break;
             }
@@ -42267,6 +42278,43 @@ test "distributed txn public commit preparation signs physical participants and 
     try std.testing.expectEqualStrings("writer", verified.value.principal);
     try auth.manager.removePermissionFromUser("writer", "docs", .table);
     try std.testing.expectError(error.Forbidden, server.preparePublicCommitWithIntegrity(a, &tables, context));
+}
+
+test "HTTP managed table principal uses the qualified logical grant and enrolled physical owner" {
+    const a = std.testing.allocator;
+    const secret = "0123456789abcdef0123456789abcdef";
+    const target: system_catalog.Target = .{ .database = "medical", .namespace = "research", .table = "records" };
+    const logical = try target.resourceNameAlloc(a);
+    defer a.free(logical);
+    var auth = try initTestAuthManager(a);
+    try bindTestAuthManager(a, &auth);
+    defer auth.manager.deinit();
+    defer auth.policy_store.deinit();
+    defer auth.store.deinit();
+    var grant = try usermgr.Permission.initOwned(a, .table, logical, .read);
+    defer grant.deinit(a);
+    var user = try auth.manager.createUser("clinician", "secret", &.{grant});
+    defer user.deinit(a);
+    var permissions = [_]usermgr.Permission{grant};
+    const identity: AuthenticatedIdentity = .{ .username = @constCast("clinician"), .credential_principal = @constCast("basic:clinician"), .user_instance_id = user.instance_id, .permissions = &permissions, .live_user_manager = &auth.manager };
+    const Fixture = struct {
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return .{ .metadata_group_id = 1, .metrics = .{} };
+        }
+    };
+    var server = ApiHttpServer.init(a, .{ .trusted_principal_secret = secret, .trusted_principal_issuer = "hospital" }, .{ .ptr = undefined, .vtable = &.{ .status = Fixture.status } }, null, null);
+    defer server.deinit();
+    var scope: usermgr.row_policy_authority.Scope = .{ .table_id = 7, .table = target.table, .database = target.database, .policy_generation = 2, .catalog_epoch = 3, .managed_table = .{ .policy_id = @splat(8), .physical_name = "table:7", .namespace = target.namespace } };
+    const signed = try server.signRowPolicyPrincipal(&identity, scope, .read);
+    defer a.free(signed);
+    var verified = try usermgr.row_policy_authority.verify(a, secret, "hospital", scope, @intCast(@divFloor(server.internalAuthRealtimeNs(), std.time.ns_per_s)), signed);
+    defer verified.deinit();
+    try std.testing.expectEqualStrings("clinician", verified.value.principal);
+    scope.managed_table.?.namespace = "elsewhere";
+    try std.testing.expectError(error.Forbidden, server.signRowPolicyPrincipal(&identity, scope, .read));
+    scope.managed_table.?.namespace = target.namespace;
+    try auth.manager.removePermissionFromUser("clinician", logical, .table);
+    try std.testing.expectError(error.Forbidden, server.signRowPolicyPrincipal(&identity, scope, .read));
 }
 
 test "api http server authenticates trusted principal" {
