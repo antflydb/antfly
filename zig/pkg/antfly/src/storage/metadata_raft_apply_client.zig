@@ -145,6 +145,14 @@ pub const RaftApplyStore = struct {
         }));
     }
 
+    pub fn applyQuePaxaEntry(self: *RaftApplyStore, group: u64, index: u64, entries: []const u8, prior: [32]u8, next: [32]u8) !void {
+        try statusToError(abi.antfly_metadata_apply_store_apply_quepaxa_entry(self.handle, &.{
+            .group_id = group,
+            .commit_index = index,
+            .entries = .fromSlice(entries),
+        }, &prior, &next));
+    }
+
     fn isApplyRetryable(_: *anyopaque, _: u64, err: anyerror) bool {
         return err == error.CatalogPublicationProofPending;
     }

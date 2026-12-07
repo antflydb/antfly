@@ -126,7 +126,7 @@ test "QuePaxa HTTP research worker publication uses the persisted group owner ge
     const Authority = antfly.metadata.quepaxa_jobs.Group(fixture.Group);
     const research = antfly.public_api.research_jobs;
     var cluster: Cluster = undefined;
-    try cluster.initWithApplication(group, antfly.metadata.quepaxa_jobs.fenced_application_id);
+    try cluster.initWithApplication(group, antfly.metadata.quepaxa_jobs.history_application_id);
     defer cluster.deinit();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -288,10 +288,10 @@ test "QuePaxa HTTP metadata equal generations in different incarnations reject a
     const jobs = antfly.metadata.quepaxa_jobs;
     const Group = jobs.Group(@import("http_cluster.zig").Group);
     var old: Cluster = undefined;
-    try old.initWithApplication(41, jobs.fenced_application_id);
+    try old.initWithApplication(41, jobs.history_application_id);
     defer old.deinit();
     var fresh: Cluster = undefined;
-    try fresh.initWithApplication(41, jobs.fenced_application_id);
+    try fresh.initWithApplication(41, jobs.history_application_id);
     defer fresh.deinit();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -308,6 +308,10 @@ test "QuePaxa HTTP metadata equal generations in different incarnations reject a
     try two.provisionIncarnation("00000000000000000000000000000002".*);
     try std.testing.expectError(error.ConflictingIncarnation, two.provisionIncarnation("00000000000000000000000000000001".*));
     try std.testing.expectEqual(try one.claim(0), try two.claim(0));
+    // Both histories reached the same index and elected the same owner.
+    // Even before a worker acquires a token, reject a cross-wired projection.
+    try std.testing.expectError(error.WrongApplicationHistory, Group.init(&old.peers[0], &fresh_store));
+    try std.testing.expectError(error.WrongApplicationHistory, Group.init(&fresh.peers[0], &old_store));
     const original = try one.workAuthority().acquire();
     const replacement = try two.workAuthority().acquire();
     const key = "documents/agents:research:same";
@@ -350,4 +354,52 @@ test "QuePaxa HTTP metadata equal generations in different incarnations reject a
     _ = try after.finish(work, reclaimed, outcome);
     try std.testing.expect((try two.persistence().get(work, chunk)) != null);
     try std.testing.expectEqualStrings(large, (try after.load(work, "same", "alice")).?.result.?);
+}
+
+test "QuePaxa HTTP metadata legacy and history checkpoints require matching application profiles" {
+    const jobs = antfly.metadata.quepaxa_jobs;
+    const Group = jobs.Group(@import("http_cluster.zig").Group);
+    const group = 41;
+    var legacy: Cluster = undefined;
+    try legacy.initWithApplication(group, jobs.fenced_application_id);
+    defer legacy.deinit();
+    var current: Cluster = undefined;
+    try current.initWithApplication(group, jobs.history_application_id);
+    defer current.deinit();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/jobs", .{legacy.dir.sub_path});
+    defer a.free(path);
+    var store = try MetadataStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    var old = try Group.init(&legacy.peers[0], &store);
+    try old.provisionIncarnation("00000000000000000000000000000001".*);
+    _ = try old.claim(0);
+    const grant = try old.workAuthority().acquire();
+    try std.testing.expectError(error.WrongApplicationHistory, Group.init(&current.peers[0], &store));
+    try std.testing.expectEqual(grant, try old.workAuthority().acquire());
+
+    const fresh_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/jobs", .{current.dir.sub_path});
+    defer a.free(fresh_path);
+    var fresh_store = try MetadataStore.init(a, .{ .root_dir = fresh_path });
+    defer fresh_store.deinit();
+    var fresh = try Group.init(&current.peers[0], &fresh_store);
+    try fresh.provisionIncarnation(grant.incarnation);
+    _ = try fresh.claim(0);
+    try std.testing.expectError(error.WrongApplicationHistory, Group.init(&legacy.peers[0], &fresh_store));
+
+    // Simulate a stale apply after another storage transaction advanced the
+    // projection. Neither the job row nor its checkpoint may be published.
+    const cp = (try fresh_store.latestCheckpoint(group)).?;
+    const key = "documents/agents:research:retry";
+    const value = "{\"owner\":\"alice\",\"state\":\"queued\"}";
+    const command = try antfly.metadata.encodeTransitionCommand(a, .{ .compare_and_set_job_state = .{ .key = key, .expected_hash = "", .value = value } });
+    defer a.free(command);
+    const batch = try sm.encodeCommittedEntries(a, &.{.{ .term = 1, .index = cp.commit_index + 1, .data = command }});
+    defer a.free(batch);
+    var stale = cp.quepaxa_prefix.?;
+    stale[0] ^= 1;
+    try std.testing.expectError(error.WrongApplicationHistory, fresh_store.applyQuePaxaEntry(group, cp.commit_index + 1, batch, stale, @splat(1)));
+    try std.testing.expectEqualDeep(cp, (try fresh_store.latestCheckpoint(group)).?);
+    try std.testing.expectEqual(null, try fresh_store.getJobState(a, group, key));
+    const authority = fresh.workAuthority();
+    try std.testing.expect(try authority.publish(try authority.acquire(), key, null, value));
 }

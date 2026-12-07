@@ -1936,6 +1936,18 @@ pub fn metadataApplyStoreApplyBatch(
     return .ok;
 }
 
+pub fn metadataApplyStoreApplyQuePaxaEntry(
+    store_ptr: ?*anyopaque,
+    request: *const kernel_owner_abi.MetadataApplyBatchRequest,
+    prior: *const [32]u8,
+    next: *const [32]u8,
+) callconv(.c) kernel_owner_abi.Status {
+    if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    const handle = asMetadataApplyStore(store_ptr) orelse return .invalid_argument;
+    handle.store.applyQuePaxaEntry(request.group_id, request.commit_index, request.entries.slice(), prior.*, next.*) catch |err| return storageOwnerStatusFromError(err);
+    return .ok;
+}
+
 pub fn metadataApplyStoreBuildSnapshot(
     store_ptr: ?*anyopaque,
     request: *const kernel_owner_abi.MetadataApplyGroupRequest,

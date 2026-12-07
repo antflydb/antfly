@@ -2252,6 +2252,12 @@ pub extern fn antfly_metadata_apply_store_apply_batch(
     store: ?*anyopaque,
     request: *const MetadataApplyBatchRequest,
 ) callconv(.c) Status;
+pub extern fn antfly_metadata_apply_store_apply_quepaxa_entry(
+    store: ?*anyopaque,
+    request: *const MetadataApplyBatchRequest,
+    prior: *const [32]u8,
+    next: *const [32]u8,
+) callconv(.c) Status;
 pub extern fn antfly_metadata_apply_store_build_snapshot(
     store: ?*anyopaque,
     request: *const MetadataApplyGroupRequest,

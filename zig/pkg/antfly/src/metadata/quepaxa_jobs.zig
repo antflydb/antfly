@@ -28,6 +28,7 @@ const A = std.mem.Allocator;
 /// deletion on every voting member of this dedicated metadata group.
 pub const application_id = std.mem.readInt(u64, "AFMJOBS1", .big);
 pub const fenced_application_id = std.mem.readInt(u64, "AFMJOBS2", .big);
+pub const history_application_id = std.mem.readInt(u64, "AFMJOBS3", .big);
 const incarnation = @import("antfly_local_sources").metadata_incarnation;
 const owner_key = "quepaxa/job-owner-v1";
 
@@ -59,23 +60,51 @@ pub fn Group(comptime Peer: type) type {
         max_attempts: usize = 16,
 
         pub fn init(peer: *Peer, store: *storage.ApplyStore) !Self {
-            if (peer.log.config.application != application_id and peer.log.config.application != fenced_application_id) return error.WrongJobApplication;
-            return .{ .peer = peer, .store = store, .machine = .{ .alloc = peer.alloc, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() } };
+            const app = peer.log.config.application;
+            if (app != application_id and app != fenced_application_id and app != history_application_id) return error.WrongJobApplication;
+            var self: Self = .{ .peer = peer, .store = store, .machine = .{ .alloc = peer.alloc, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() } };
+            try peer.mutex.lock(peer.io);
+            defer peer.mutex.unlock(peer.io);
+            _ = try self.appliedIndex(peer.log.config.group);
+            return self;
         }
 
-        fn cursor(raw: *anyopaque, id: u64) !u64 {
-            const store: *storage.ApplyStore = @ptrCast(@alignCast(raw));
-            return if (try store.latestCheckpoint(id)) |cp| cp.commit_index else 0;
+        // The peer holds its replica mutex while it checks the cursor and
+        // delivers the next entry. The log and its prefix anchors are stable.
+        pub fn appliedIndex(self: *Self, group: u64) !u64 {
+            if (group != self.peer.log.config.group) return error.WrongApplicationCheckpoint;
+            const cp = try self.store.latestCheckpoint(group) orelse return 0;
+            if (self.peer.log.config.application == history_application_id) {
+                const prefix = cp.quepaxa_prefix orelse return error.WrongApplicationHistory;
+                if (!std.meta.eql(prefix, try self.peer.log.prefixHash(cp.commit_index))) return error.WrongApplicationHistory;
+            } else if (cp.quepaxa_prefix != null) return error.WrongApplicationHistory;
+            return cp.commit_index;
         }
 
-        fn projection(self: *Self) sm.QuePaxaApply {
-            return .{ .machine = self.machine.stateMachine(), .cursor_ctx = self.store, .read_cursor = cursor };
+        pub fn applyEntry(self: *Self, entry: anytype) !void {
+            var machine = self.machine;
+            if (self.peer.log.config.application == history_application_id) {
+                machine.snapshot_builder = .{ .ptr = self, .vtable = &.{ .apply_batch = applyVerifiedBatch, .build_snapshot = buildSnapshot } };
+            }
+            try @import("../raft/state_machine/quepaxa_apply.zig").deliver(machine.stateMachine(), entry);
+        }
+
+        fn applyVerifiedBatch(raw: *anyopaque, batch: sm.ApplyBatch) !void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            const log = self.peer.log;
+            const prior = try log.prefixHash(batch.commit_index - 1);
+            const next = try log.prefixHash(batch.commit_index);
+            try self.store.applyQuePaxaEntry(batch.group_id, batch.commit_index, batch.entries_bytes, prior, next);
+        }
+
+        fn buildSnapshot(raw: *anyopaque, a: A, group: u64) ![]u8 {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            return self.store.snapshotBuilder().buildSnapshot(a, group);
         }
 
         fn readPrefix(self: *Self) !u64 {
-            var sink = self.projection();
             const source: std.Random.IoSource = .{ .io = self.peer.io };
-            return self.peer.readBarrier(&sink, source.interface(), self.max_entries, self.max_rounds);
+            return self.peer.readBarrier(self, source.interface(), self.max_entries, self.max_rounds);
         }
 
         fn readOwner(self: *Self, prefix: u64) !?Owner {
@@ -113,8 +142,7 @@ pub fn Group(comptime Peer: type) type {
                 error.PrefixChanged => return false,
                 else => return err,
             };
-            var sink = self.projection();
-            try self.peer.applyThrough(index, &sink, self.max_entries);
+            try self.peer.applyThrough(index, self, self.max_entries);
             return true;
         }
 
@@ -144,7 +172,7 @@ pub fn Group(comptime Peer: type) type {
         /// The control plane chooses a unique identity for a new history.
         /// All members read it from the same replicated metadata projection.
         pub fn provisionIncarnation(self: *Self, expected: incarnation.MetadataClusterIncarnation) !void {
-            if (self.peer.log.config.application != fenced_application_id or !incarnation.isValid(expected)) return error.InvalidConfiguration;
+            if (self.peer.log.config.application == application_id or !incarnation.isValid(expected)) return error.InvalidConfiguration;
             try self.mutex.lock(self.peer.io);
             defer self.mutex.unlock(self.peer.io);
             for (0..self.max_attempts) |_| {
@@ -163,7 +191,7 @@ pub fn Group(comptime Peer: type) type {
         }
 
         fn tokenFor(self: *Self, holder: Owner) !jobs.WorkToken {
-            if (self.peer.log.config.application != fenced_application_id) return error.WrongJobApplication;
+            if (self.peer.log.config.application == application_id) return error.WrongJobApplication;
             const group = self.peer.log.config.group;
             const id = try self.store.getMetadataIncarnation(group) orelse return error.NotLeader;
             return .{ .engine = .quepaxa, .group = group, .node = holder.node, .generation = holder.generation, .incarnation = id };
@@ -216,7 +244,7 @@ pub fn Group(comptime Peer: type) type {
 
         fn cas(raw: *anyopaque, key: []const u8, expected: ?[]const u8, value: []const u8, generation: u64) !bool {
             const self: *Self = @ptrCast(@alignCast(raw));
-            if (self.peer.log.config.application == fenced_application_id and jobs.isAgentStateKey(key)) return error.NotLeader;
+            if (self.peer.log.config.application != application_id and jobs.isAgentStateKey(key)) return error.NotLeader;
             return self.compareExchange(key, expected, value, generation, null);
         }
 

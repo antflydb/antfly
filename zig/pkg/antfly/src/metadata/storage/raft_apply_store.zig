@@ -13370,12 +13370,17 @@ fn decodeMetadataCheckpoint(bytes: []const u8) !AppliedMetadataCheckpoint {
     // Legacy rows held the full encoded batch after the applied index. Read
     // them without retaining that allocation; the next commit replaces them.
     if (!std.mem.startsWith(u8, bytes[8..], checkpoint_magic)) return AppliedMetadataCheckpoint.fromInput(index, .committed_entries, bytes[8..]);
-    if (bytes.len != checkpoint_encoded_len or bytes[16] != 1) return error.InvalidMetadataApplyBatch;
+    if (bytes.len < checkpoint_encoded_len) return error.InvalidMetadataApplyBatch;
+    const prefix: ?[32]u8 = switch (bytes[16]) {
+        1 => if (bytes.len == checkpoint_encoded_len) null else return error.InvalidMetadataApplyBatch,
+        2 => if (bytes.len == checkpoint_encoded_len + 32 and bytes[17] == 0) bytes[checkpoint_encoded_len..][0..32].* else return error.InvalidMetadataApplyBatch,
+        else => return error.InvalidMetadataApplyBatch,
+    };
     return .{ .commit_index = index, .input_kind = switch (bytes[17]) {
         0 => .committed_entries,
         1 => .snapshot,
         else => return error.InvalidMetadataApplyBatch,
-    }, .input_bytes = std.mem.readInt(u64, bytes[18..26], .little) };
+    }, .input_bytes = std.mem.readInt(u64, bytes[18..26], .little), .quepaxa_prefix = prefix };
 }
 
 pub const CatalogProjectionSnapshot = apply_contract.CatalogProjectionSnapshot;
@@ -38266,7 +38271,7 @@ pub const RaftApplyStore = struct {
     }
 
     fn writeBatch(self: *RaftApplyStore, group_id: u64, commit_index: u64, entries_bytes: []const u8) !void {
-        var outcome = try self.applyCommittedBatchInternal(group_id, commit_index, entries_bytes, false);
+        var outcome = try self.applyCommittedBatchInternal(group_id, commit_index, entries_bytes, false, null);
         defer outcome.deinit();
     }
 
@@ -38279,8 +38284,16 @@ pub const RaftApplyStore = struct {
         commit_index: u64,
         entries_bytes: []const u8,
     ) !CommittedApplyOutcome {
-        return try self.applyCommittedBatchInternal(group_id, commit_index, entries_bytes, true);
+        return try self.applyCommittedBatchInternal(group_id, commit_index, entries_bytes, true, null);
     }
+
+    /// The projection mutation and its verified log prefix share a transaction.
+    pub fn applyQuePaxaEntry(self: *RaftApplyStore, group_id: u64, index: u64, entries: []const u8, prior: [32]u8, next: [32]u8) !void {
+        var outcome = try self.applyCommittedBatchInternal(group_id, index, entries, false, .{ .prior = prior, .next = next });
+        defer outcome.deinit();
+    }
+
+    const PrefixAdvance = struct { prior: [32]u8, next: [32]u8 };
 
     fn applyCommittedBatchInternal(
         self: *RaftApplyStore,
@@ -38288,21 +38301,23 @@ pub const RaftApplyStore = struct {
         commit_index: u64,
         entries_bytes: []const u8,
         collect_transition_deltas: bool,
+        history: ?PrefixAdvance,
     ) !CommittedApplyOutcome {
-        const checkpoint = AppliedMetadataCheckpoint.fromInput(commit_index, .committed_entries, entries_bytes);
-        const value = encodeMetadataCheckpoint(checkpoint);
+        var checkpoint = AppliedMetadataCheckpoint.fromInput(commit_index, .committed_entries, entries_bytes);
+        if (history) |h| checkpoint.quepaxa_prefix = h.next;
 
-        if (commit_index <= try self.durableAppliedIndex(group_id)) return .{
+        if (history == null and commit_index <= try self.durableAppliedIndex(group_id)) return .{
             .alloc = self.alloc,
             .collect_transition_deltas = collect_transition_deltas,
         };
         // Decoding and source/schema preparation happen outside apply_mutex.
         // Retain one bounded page, not one page per entry in a large batch.
         const decoded: []const raft_state_machine.DecodedCommittedEntry = raft_state_machine.decodeCommittedEntries(self.alloc, entries_bytes) catch |err| switch (err) {
-            error.InvalidCommittedEntriesEncoding => &.{},
+            error.InvalidCommittedEntriesEncoding => if (history == null) &.{} else return err,
             else => return err,
         };
         defer self.alloc.free(decoded);
+        if (history != null and (decoded.len != 1 or decoded[0].index != commit_index or decoded[0].entry_type != .normal)) return error.InvalidMetadataApplyBatch;
         var scopes: std.ArrayList(scope_retirement_wire.Input) = .empty;
         defer {
             for (scopes.items) |*input| input.deinit();
@@ -38354,7 +38369,24 @@ pub const RaftApplyStore = struct {
         var txn = try self.store.beginWriteTxn();
         var committed = false;
         defer if (!committed) txn.abort();
-        const applied_index = try durableAppliedIndexTxn(&txn, group_id);
+        var key_buf: [128]u8 = undefined;
+        const key = try keyForGroup(&key_buf, group_id);
+        const stored = txn.get(key) catch |err| switch (err) {
+            error.NotFound => null,
+            else => return err,
+        };
+        const previous = if (stored) |bytes| try decodeMetadataCheckpoint(bytes) else null;
+        const applied_index = if (previous) |cp| cp.commit_index else 0;
+        if (history) |h| {
+            if (commit_index == 0) return error.NoncontiguousApplication;
+            if (commit_index == applied_index) {
+                if (!std.meta.eql(previous.?.quepaxa_prefix, @as(?[32]u8, h.next))) return error.WrongApplicationHistory;
+            } else {
+                if (commit_index - 1 != applied_index) return error.NoncontiguousApplication;
+                const expected = if (previous) |cp| cp.quepaxa_prefix orelse return error.WrongApplicationHistory else @as([32]u8, @splat(0));
+                if (!std.meta.eql(h.prior, expected)) return error.WrongApplicationHistory;
+            }
+        } else if (previous != null and previous.?.quepaxa_prefix != null) return error.WrongApplicationHistory;
         if (commit_index <= applied_index) return .{
             .alloc = self.alloc,
             .collect_transition_deltas = collect_transition_deltas,
@@ -38370,9 +38402,12 @@ pub const RaftApplyStore = struct {
         var outcome_guard = ApplyOutcomeGuard.init(&self.active_outcome, &outcome);
         defer outcome_guard.deinit();
 
-        var key_buf: [128]u8 = undefined;
-        const key = try keyForGroup(&key_buf, group_id);
-        try txn.put(key, &value);
+        const header = encodeMetadataCheckpoint(checkpoint);
+        if (history) |h| {
+            var encoded = header ++ h.next;
+            encoded[16] = 2;
+            try txn.put(key, &encoded);
+        } else try txn.put(key, &header);
         var proof_neutral = false;
         var authored_rejection: ?anyerror = null;
         {

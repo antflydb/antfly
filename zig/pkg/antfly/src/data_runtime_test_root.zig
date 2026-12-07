@@ -105,6 +105,40 @@ test "data runtime commit requirements prepare seeds only where a packet is safe
     try std.testing.expect(!try Server.seedPreparationEligible(std.testing.allocator, vote));
 }
 
+test "QuePaxa metadata history survives a linked owner restart" {
+    const Store = @import("storage/metadata_raft_apply_client.zig").RaftApplyStore;
+    const sm = @import("raft/state_machine/mod.zig");
+    const metadata = @import("metadata/storage/mod.zig");
+    const a = std.testing.allocator;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/jobs", .{dir.sub_path});
+    defer a.free(root);
+    const group = 41;
+    const key = "documents/agents:research:compiled";
+    const row = "{\"owner\":\"alice\",\"state\":\"queued\"}";
+    const command = try metadata.encodeTransitionCommand(a, .{ .compare_and_set_job_state = .{ .key = key, .expected_hash = "", .value = row } });
+    defer a.free(command);
+    const batch = try sm.encodeCommittedEntries(a, &.{.{ .term = 1, .index = 1, .data = command }});
+    defer a.free(batch);
+    const prefix = @import("metadata/job_state.zig").digest(batch);
+    for (0..2) |pass| {
+        var store = try Store.init(a, .{ .root_dir = root });
+        defer store.deinit();
+        if (pass == 0) try store.applyQuePaxaEntry(group, 1, batch, @splat(0), prefix);
+        const cp = (try store.latestCheckpoint(group)).?;
+        try std.testing.expectEqual(1, cp.commit_index);
+        try std.testing.expectEqual(prefix, cp.quepaxa_prefix.?);
+        try store.applyQuePaxaEntry(group, 1, batch, @splat(0), prefix);
+        var foreign = prefix;
+        foreign[0] ^= 1;
+        try std.testing.expectError(error.WrongApplicationHistory, store.applyQuePaxaEntry(group, 1, batch, @splat(0), foreign));
+        const persisted = (try store.getJobState(a, group, key)).?;
+        defer a.free(persisted);
+        try std.testing.expectEqualStrings(row, persisted);
+    }
+}
+
 test "QuePaxa routed rows survive a linked owner restart" {
     const app = @import("data/runtime_root.zig");
     const mounted = @import("data/quepaxa_table.zig");
