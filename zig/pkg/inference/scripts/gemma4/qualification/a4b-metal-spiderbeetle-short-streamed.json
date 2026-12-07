@@ -63,5 +63,35 @@
       {"pair": 1, "arm": "mapped", "mapped_layer_zero_calls": 15, "prefill_ms": 2824, "decode_ms": 2436, "fresh_s": 6.094682},
       {"pair": 1, "arm": "control", "mapped_layer_zero_calls": 0, "prefill_ms": 2240, "decode_ms": 2450, "fresh_s": 5.067720}
     ]
+  },
+  "device_route_screen": {
+    "package_sha256": "beeba89e7320cf95fae9e0d081aec5789d3099aaf15652139c529513d62e5761",
+    "prompt_tokens": 870,
+    "output_tokens": 32,
+    "budget_mib": 4096,
+    "scope": "One run per arm in the listed order. All runs reproduced the 870 prompt IDs and all 32 frozen native output IDs. The proof arm emitted an 870-row device route capture. A placement-matched llama.cpp RPC experiment overlapped this screen on Spiderbeetle. These timings need a quiet-host repeat.",
+    "prompt_ids_sha256_le_i32": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+    "output_ids_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+    "device_route_capture_sha256": "a678d123ae8bb5a79a3bae6368252e39e19044a5571c392bbcb8d209cffbff8a",
+    "runs": [
+      {
+        "arm": "control",
+        "prefill_s": 20.101,
+        "decode_s": 6.518,
+        "fresh_s": 34.951653
+      },
+      {
+        "arm": "device",
+        "prefill_s": 14.984,
+        "decode_s": 6.857,
+        "fresh_s": 22.549606
+      },
+      {
+        "arm": "device-proof",
+        "prefill_s": 15.208,
+        "decode_s": 6.906,
+        "fresh_s": 22.881373
+      }
+    ]
   }
 }
