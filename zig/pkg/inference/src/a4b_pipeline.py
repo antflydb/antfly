@@ -124,6 +124,7 @@ async def relay_stage(
     position = 0
     generated = []
     first_token = None
+    last_output = None
     prefill_frames = []
     while position < prompt_len + tokens - 1:
         rows = min(chunk, prompt_len - position) if position < prompt_len else 1
@@ -245,6 +246,7 @@ async def relay_stage(
                             time.monotonic_ns() - stop_start
                         )
                 break
+            last_output = arrived
             generated.append(struct.unpack("<I", token)[0])
             if len(generated) < tokens and len(workers) > 1:
                 if traffic is not None:
@@ -255,7 +257,7 @@ async def relay_stage(
                         time.monotonic_ns()
                     )
                 await send(workers[0], token, counts)
-    return generated, first_token, prefill_frames
+    return generated, first_token, last_output, prefill_frames
 
 
 # Native request limits use the same names on the public command and its workers.
@@ -584,7 +586,7 @@ async def benchmark(args):
             for link in links:
                 link.cancel()
             await asyncio.gather(*links, return_exceptions=True)
-        generated, first_token, _ = results[-1]
+        generated, first_token, last_output, _ = results[-1]
         finished = boundaries[-1]
         response = {}
         if text_mode:
@@ -656,7 +658,15 @@ async def benchmark(args):
             "verify_seconds": verified - started,
             "startup_seconds": ready - verified,
             "prefill_seconds": first_token - ready,
-            "prefill_frames_by_stage": [frames for _, _, frames in results],
+            "prefill_frames_by_stage": [frames for _, _, _, frames in results],
+            # Natural generation may need one more pass to detect EOS after
+            # the last output ID. Keep this distinct from generating those IDs.
+            "decode_through_last_output_seconds": (
+                last_output - first_token if last_output is not None else None
+            ),
+            "last_output_to_terminal_seconds": (
+                finished - last_output if last_output is not None else None
+            ),
             "decode_seconds": finished - first_token,
             "decode_stage_and_transport_seconds": stage_seconds,
             "decode_tok_s": (len(generated) - 1) / (finished - first_token)

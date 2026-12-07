@@ -441,6 +441,20 @@ w.flush()
                         4 * (feedback + stops),
                     )
                     self.assertEqual(result["finish_reason"], reason)
+                    output_decode = result["decode_through_last_output_seconds"]
+                    terminal = result["last_output_to_terminal_seconds"]
+                    if ids:
+                        self.assertAlmostEqual(
+                            output_decode + terminal, result["decode_seconds"]
+                        )
+                        self.assertGreaterEqual(output_decode, 0)
+                        if reason == "stop":
+                            self.assertGreater(terminal, 0)
+                        else:
+                            self.assertEqual(terminal, 0)
+                    else:
+                        self.assertIsNone(output_decode)
+                        self.assertIsNone(terminal)
                     self.assertEqual(
                         result["text_device_kv_stages"],
                         [1]
