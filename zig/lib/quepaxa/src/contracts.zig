@@ -628,6 +628,39 @@ test "a cold backup preserves an unannounced slow decision across a later round"
             return send(p, second, replicas, random);
         }
 
+        // Interrupt the recovery proposer after one recorder has saved a
+        // request. A second request from that proposer is still in flight
+        // when a fresh proposer starts with a different client value.
+        fn interrupt(active: Core.Proposer, fresh: Core.Proposer, initial: [3]BranchRecorder, chosen: u64) !void {
+            for (0..3) |first| {
+                for (0..3) |last| {
+                    if (first == last) continue;
+                    const absent = 3 - first - last;
+                    var draws = std.Random.DefaultPrng.init(active.step * 9 + first * 3 + last);
+                    const random = draws.random();
+                    var stores = initial;
+                    var interrupted = active;
+                    const saved = try interrupted.request(absent, random);
+                    _ = try Core.Recorder.record(id, saved, &stores[absent]);
+                    const delayed = try interrupted.request(last, random);
+                    var restarted = fresh;
+                    try std.testing.expectEqual(.wait, try send(&restarted, first, &stores, random));
+                    _ = try Core.Recorder.record(id, delayed, &stores[last]);
+                    var action = try send(&restarted, last, &stores, random);
+                    for (0..16) |_| {
+                        switch (action) {
+                            .decide => |value| {
+                                try std.testing.expectEqual(chosen, value);
+                                break;
+                            },
+                            .broadcast => action = try quorum(&restarted, first, last, &stores, random),
+                            .wait => return error.MajorityDidNotRespond,
+                        }
+                    } else return error.MajorityDidNotDecide;
+                }
+            }
+        }
+
         fn explore(p: Core.Proposer, recorders: [3]BranchRecorder, chosen: u64, seed: u64, decisions: *[11]usize) anyerror!void {
             try std.testing.expect(p.step <= 10);
             for (0..3) |first| {
@@ -703,8 +736,13 @@ test "a cold backup preserves an unannounced slow decision across a later round"
                     try std.testing.expectEqual(43, recovery.proposal.value);
                     // Quorum intersection prevents that value from deciding
                     // at six. Step seven carries the winner into round two.
-                    for (6..10) |step| {
+                    for (6..11) |step| {
                         try std.testing.expectEqual(step, recovery.step);
+                        var cut: [3]BranchRecorder = undefined;
+                        for (&cut, &replicas) |*copy, *replica| copy.state = try replica.load(id);
+                        const fresh = try Core.Proposer.init(id, 2, 45, &replicas[2]);
+                        try Schedule.interrupt(recovery, fresh, cut, chosen);
+                        if (step == 10) break;
                         try std.testing.expectEqual(.broadcast, try Schedule.quorum(&recovery, first, last, &replicas, lower));
                     }
                     try std.testing.expectEqual(10, recovery.step);
