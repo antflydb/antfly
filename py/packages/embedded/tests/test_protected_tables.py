@@ -196,3 +196,31 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
         db.configure_protected_tables(options, signing_secret=secret)
         with pytest.raises(af.errors.AntflyError):
             db.protected_table("reports").get(proof, "one", decrypt=True)
+
+
+@pytest.mark.parametrize("storage", [af.Storage.LITE, af.Storage.DIRECTORY])
+def test_ordinary_schema_setter_rejects_managed_declarations(require_native, tmp_path, storage):
+    path = tmp_path / ("records.aflite" if storage == af.Storage.LITE else "records")
+    ordinary = {
+        "default_type": "record",
+        "document_schemas": {
+            "record": {"schema": {"type": "object", "properties": {"managed_encryption": {"type": "string"}}}}
+        },
+    }
+    policy = {"field": "notes", "read_role": "reader", "write_role": "author", "decrypt_role": "clinician"}
+    create = af.create if storage == af.Storage.LITE else af.open
+    with create(path, storage=storage) as db:
+        initial = db.get_schema()
+        for declaration in (
+            {"storage_mode": "protected_document", "managed_encryption": policy},
+            {"storage_mode": "document", "managed_encryption": policy},
+            {"managed_encryption": policy},
+            {"schema": {"managed_encryption": policy}},
+            {"managed_encryption": None},
+        ):
+            with pytest.raises(af.errors.InvalidArgumentError):
+                db.set_schema(declaration)
+            assert db.get_schema() == initial
+        db.set_schema(ordinary)
+    with af.open(path, storage=storage) as reopened:
+        assert reopened.get_schema() == ordinary
