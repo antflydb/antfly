@@ -7694,7 +7694,7 @@ pub const IndexManager = struct {
 
     fn sparseDirectoryOptions(self: *IndexManager, name: []const u8) @FieldType(sparse_mod.SparseIndexOptions, "directory_index") {
         const owner = self.directory_text_owner orelse return null;
-        return if (owner.protect_sparse_indexes) .{ .parent = owner, .index_name = name } else null;
+        return if (owner.index_format.includes(.sparse)) .{ .parent = owner, .index_name = name } else null;
     }
 
     pub fn resetSparseIndexForArtifactRebuild(self: *IndexManager, index_name: []const u8) !void {
@@ -25777,6 +25777,7 @@ pub const IndexManager = struct {
                     // LEANN persists its graph beside the empty HBC root
                     // through the configured storage provider.
                     const leann_store = try leann_store_mod.LeannStore.open(self.alloc, self.checkpointIo(), path, .{
+                        .directory_index = if (self.directory_text_owner) |owner| if (owner.index_format.includes(.leann)) .{ .parent = owner, .name = cfg.name } else null else null,
                         .dims = dense_cfg.dims,
                         .metric = dense_cfg.metric,
                         .max_degree = leann_opts.max_degree,

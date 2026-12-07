@@ -2195,7 +2195,7 @@ test "encrypted sparse scratch compacts and cold reopens directory and named Lit
         for ([_]bool{ false, true }) |text_enrolled| {
             var opts = db_mod.OpenOptions{ .start_index_workers = false, .start_optional_runtimes = false };
             opts.primary_backend = .{ .lsm = @import("../db/config.zig").primary_lsm_options_default };
-            opts.primary_backend.lsm.directory_key = .{ .io = io, .provider = ring.provider(), .owner = "sparse-owner", .protect_text_indexes = text_enrolled };
+            opts.primary_backend.lsm.directory_key = .{ .io = io, .provider = ring.provider(), .owner = "sparse-owner", .index_format = if (text_enrolled) .text else .primary };
             var db = try db_mod.DB.open(a, if (text_enrolled) directory.path() else historical.path(), opts);
             defer db.close();
             try std.testing.expectEqual(text_enrolled, db.core.index_manager.directory_text_owner != null);

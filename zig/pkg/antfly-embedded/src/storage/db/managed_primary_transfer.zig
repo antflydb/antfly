@@ -66,14 +66,6 @@ fn checkSourceLayout(io: std.Io, source: Dir) !void {
     }
 }
 
-fn readRange(ptr: *anyopaque, offset: u64, bytes: []u8) anyerror!void {
-    const reader: *std.Io.File.Reader = @ptrCast(@alignCast(ptr));
-    try reader.seekTo(offset);
-    try reader.interface.readSliceAll(bytes);
-}
-
-fn releaseBorrowedReader(_: *anyopaque) void {}
-
 fn copyRuns(a: Allocator, io: std.Io, source: Dir, target: Dir, parsed: *const manifest.BorrowedManifest, old: *const cipher.Protection, fresh: *const cipher.Protection, cancellation: Cancellation) !void {
     try target.createDir(io, "runs", .default_dir);
     const inputs = source.openDir(io, "runs", .{ .iterate = true, .follow_symlinks = false }) catch |err| {
@@ -110,7 +102,7 @@ fn copyRuns(a: Allocator, io: std.Io, source: Dir, target: Dir, parsed: *const m
         if (stat.kind != .file or stat.size == 0) return error.InvalidNativeCheckpoint;
         try repository.validateManifestRunPhysicalSize(run.size_bytes, stat.size);
         var file_reader = input.reader(io, read_buffer);
-        var reader = try cipher.Reader.open(.{ .ranges = .{ .ptr = &file_reader, .length = stat.size, .read_into = readRange, .close = releaseBorrowedReader } }, old, run.id);
+        var reader = try cipher.Reader.open(@import("../../segment_source.zig").Source.borrowedFileReader(&file_reader, stat.size), old, run.id);
         defer reader.deinit();
         const file = try outputs.createFile(io, name, .{ .exclusive = true });
         defer file.close(io);
@@ -143,8 +135,7 @@ pub fn writeUnpublished(a: Allocator, io: std.Io, source: Dir, source_key: keys.
 
     var next = try keys.Material.create(destination_key.io);
     defer next.deinit();
-    next.protect_text_indexes = destination_key.protect_text_indexes;
-    next.protect_sparse_indexes = destination_key.protect_sparse_indexes;
+    next.index_format = destination_key.index_format;
     if (std.crypto.timing_safe.eql([32]u8, next.key, current.key) or std.mem.eql(u8, &next.store_id, &current.store_id)) return error.InvalidNativeCheckpointDestination;
     const wrapped = try next.wrap(a, destination_key.io, destination_key);
     defer a.free(wrapped);

@@ -4499,7 +4499,7 @@ pub const DB = struct {
                 else => null,
             };
             resolved_config.index_backends.directory_primary_encrypted = directory_protection != null;
-            resolved_config.index_backends.directory_text_owner = if (directory_protection) |scope| if (scope.protect_text_indexes) scope else null else null;
+            resolved_config.index_backends.directory_text_owner = if (directory_protection) |scope| if (scope.index_format.includes(.text)) scope else null else null;
             var opened_primary_owned = true;
             errdefer if (opened_primary_owned) {
                 var failed_primary = opened_primary;
@@ -101812,7 +101812,7 @@ fn verifyManagedDirectoryCheckpointRecovery(include_text: bool) !void {
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = keys.path(), .data = old_only });
     var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = keys.path() };
     var primary = db_config.primary_lsm_options_default;
-    primary.directory_key = .{ .io = io, .provider = ring.provider(), .owner = "test/table/15/shard/3", .protect_text_indexes = include_text };
+    primary.directory_key = .{ .io = io, .provider = ring.provider(), .owner = "test/table/15/shard/3", .index_format = if (include_text) .text else .primary };
     const options = OpenOptions{ .primary_backend = .{ .lsm = primary }, .start_optional_runtimes = false, .start_index_workers = false };
     const snapshot = try std.fmt.allocPrint(a, "{s}.snapshots/managed", .{source.path()});
     defer a.free(snapshot);

@@ -90,7 +90,9 @@ Each named table gets a fresh primary data key bound to its numeric catalog ID
 and the root owner. Coverage includes document and relational primary records,
 the primary WAL, runs and manifests. Fresh keyring directories also derive
 independent keys for each full-text index's catalog, WAL and immutable
-segments, and a separate key for each sparse index's WAL, manifests and sorted runs.
+segments, each sparse index's WAL, manifests and sorted runs, and every
+LEANN index's graph file. Dense posting and exact-vector stores need separate
+volume encryption.
 A directory enrolled by a primary-only build keeps its original
 format on reopen and rewrap. Its full-text segments can contain the original
 indexed values. Older primary-only and full-text-only owners can expose row IDs
