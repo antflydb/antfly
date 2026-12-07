@@ -315,3 +315,22 @@ Four matched pairs at each batch size compared Raft with the optimistic QuePaxa 
 The measured build allowed all QuePaxa voters to try a local predecessor. The process tests found that a backup could begin voting during a partition and return an ambiguous outcome where its prior read quorum would have timed out before dispatch. Limit the optimization to the preferred voter, which was the writer in every measured trial. Backup nodes keep the read-quorum preflight.
 
 A separate interleaved before/after run on QuePaxa recovered another 6,912 documents. The median matched throughput gain was 8.8% for one-row inserts, 2.7% for one-row updates, 5.5% for eight-row inserts and 6.5% for eight-row updates. Two of the 16 operation and batch-size comparisons regressed. [Before/after measurements](results/native-rows-applied-predecessor-before-after-macos-arm64.jsonl)
+
+#### Paired WAL commits
+
+The preferred proposer persists a new payload with its initial binding. A recorder receiving new content persists that payload and its vote together. Each transaction preserves two logical WAL records with consecutive LSNs. The benchmark verifies one paired append on the preferred writer for each timed write.
+
+Four interleaved trials at each batch size compared the paired WAL with its immediate QuePaxa baseline and the Raft fixture on the shared workstation. The cold majorities verified all 10,368 documents across 24 trials. A separate mixed-version run recovered paired records with the previous executable, applied another update, and reopened the data with the paired-WAL executable. The table reports median rows per second. [Per-trial results and executable digests](results/native-rows-paired-wal-macos-arm64.jsonl)
+
+| Rows per batch | Engine | Inserts/s | Updates/s |
+| ---: | --- | ---: | ---: |
+| 1 | Raft | 347.7 | 383.0 |
+| 1 | QuePaxa before pairing | 149.7 | 152.2 |
+| 1 | QuePaxa with paired WAL | 166.7 | 162.7 |
+| 8 | Raft | 2,025.4 | 2,068.2 |
+| 8 | QuePaxa before pairing | 1,154.8 | 1,217.4 |
+| 8 | QuePaxa with paired WAL | 1,429.9 | 1,483.5 |
+
+The median matched throughput gain was 13.0% for single-row inserts, 18.8% for single-row updates, 24.6% for eight-row inserts, and 20.1% for eight-row updates.
+
+A separate loopback trace of 32 sequential inserts with the paired WAL recorded a missing-predecessor response from each follower on every slot. The proposer sends the previous decision and retries the vote when a follower reports that gap.
