@@ -506,10 +506,11 @@ recipient to decrypt a nonce with the group’s transfer key. The signed grant
 binds the encrypted manifest generation, the stable voter set and current
 leader term. The receiver rechecks the grant at upload start and commit.
 A macOS ARM64 loopback test used the real Raft HTTP listener with a test
-enrollment source and a test install callback. An older peer, an incorrect
-transfer key, a replaced root,
-revocation before commit and unsigned or forged requests all failed before
-installation. The matching receiver delivered the ciphertext to the callback once.
+enrollment source and two file-backed Raft apply stores. An older peer, an
+incorrect transfer key, a replaced root, revocation before commit and unsigned
+or forged requests all failed before installation. The matching receiver
+installed the encrypted projection once. A cold reopen recovered the committed
+row under the recipient’s independent local key.
 Production resolves enrollment and placement through metadata. Full cluster
 qualification, protocol activation and managed bootstrap downloads are pending.
 [Peer negotiation](pkg/antfly/src/raft/transport/managed_snapshot_peer.zig)

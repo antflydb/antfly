@@ -3230,6 +3230,7 @@ test "http host starts listener and serves health route" {
 
 test "http host negotiates managed snapshots with enrolled peer roots before live upload" {
     const peer = @import("transport/managed_snapshot_peer.zig");
+    const apply = @import("../data/storage/raft_apply_store.zig");
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -3251,6 +3252,7 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
         roots: [2]signing.State,
         keys: []const u8,
         wrong_keys: []const u8,
+        destination: apply.RaftApplyStoreConfig = undefined,
         mode: std.atomic.Value(enum(u8) { normal, wrong_key, replaced, revoke_commit }) = .init(.normal),
         recipient_reads: std.atomic.Value(u32) = .init(0),
         installs: std.atomic.Value(u32) = .init(0),
@@ -3283,6 +3285,9 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
             var owned = input.snapshot;
             defer owned.deinit(std.testing.allocator);
             if (!peer.protected(owned.data) or owned.metadata.index != 7 or input.group_id != 31) return error.InvalidSnapshotRetention;
+            var destination = try apply.RaftApplyStore.init(std.testing.allocator, self.destination);
+            defer destination.deinit();
+            try destination.installSnapshot(std.testing.allocator, input.group_id, owned.metadata.index, owned.data);
             _ = self.installs.fetchAdd(1, .release);
         }
     };
@@ -3298,12 +3303,22 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
     const local = @import("antfly_local_sources");
     var keyring = local.common_secret_keyring.Keyring{ .alloc = a, .io = io, .path = keys };
     const transfer = @import("../data/storage/managed_apply_snapshot.zig").Authority{ .scope = @splat(19), .provider = keyring.provider() };
-    var ciphertext: std.Io.Writer.Allocating = .init(a);
-    defer ciphertext.deinit();
-    var protected = try transfer.start(a, io, 31, 7, &ciphertext.writer);
-    defer protected.stream.deinit(a);
-    try protected.stream.interface.writeAll("managed transfer test");
-    try protected.stream.finish();
+    const source_path = try std.fs.path.join(a, &.{ dir1, "projection" });
+    defer a.free(source_path);
+    const destination_path = try std.fs.path.join(a, &.{ dir2, "projection" });
+    defer a.free(destination_path);
+    var destination_ring = local.common_secret_keyring.Keyring{ .alloc = a, .io = io, .path = other };
+    var source = try apply.RaftApplyStore.init(a, .{ .root_dir = source_path, .managed_keys = .{ .node_scope = @splat(1), .provider = keyring.provider(), .io = io, .snapshot_authority = transfer } });
+    defer source.deinit();
+    authority.destination = .{ .root_dir = destination_path, .managed_keys = .{ .node_scope = @splat(2), .provider = destination_ring.provider(), .io = io, .snapshot_authority = transfer } };
+    const marker = "private-state-through-enrolled-raft-voters";
+    const entry = try @import("state_machine/mod.zig").encodeCommittedEntries(a, &.{.{ .term = 2, .index = 7, .entry_type = .normal, .data = @constCast("put:doc=" ++ marker) }});
+    defer a.free(entry);
+    try source.snapshotBuilder().applyBatch(.{ .group_id = 31, .commit_index = 7, .entries_bytes = entry });
+    const ciphertext = try source.snapshotBuilder().buildSnapshot(a, 31);
+    defer a.free(ciphertext);
+    try std.testing.expect(peer.protected(ciphertext));
+    try std.testing.expect(std.mem.indexOf(u8, ciphertext, marker) == null);
     for ([_]bool{ false, true }) |upgraded| {
         var host = try HttpHost.init(a, .{ .host = .{ .local_node_id = 2 }, .transport = .{ .driver = .{ .async_send_worker_count = 0 }, .snapshot = .{ .root_dir = path, .managed_peer_authority = configured, .async_send_worker_count = 1 } } }, .{});
         defer host.deinit();
@@ -3314,7 +3329,7 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
         defer a.free(base);
         const uri = try transport.routes.Routes.join(a, base, "/raft/v2/snapshot/upload/managed-probe-test");
         defer a.free(uri);
-        const request: raft_engine.runtime.snapshot_transport_iface.SnapshotSendRequest = .{ .group_id = 31, .from = 1, .to = 2, .term = 3, .snapshot = .{ .metadata = .{ .index = 7, .term = 2, .conf_state = .{ .voters = @constCast(&[_]u64{ 1, 2 }) } }, .data = ciphertext.written() }, .locator = .{ .snapshot_id = "managed-probe-test", .uri = uri, .format = .chunked_manifest_v2 } };
+        const request: raft_engine.runtime.snapshot_transport_iface.SnapshotSendRequest = .{ .group_id = 31, .from = 1, .to = 2, .term = 3, .snapshot = .{ .metadata = .{ .index = 7, .term = 2, .conf_state = .{ .voters = @constCast(&[_]u64{ 1, 2 }) } }, .data = ciphertext }, .locator = .{ .snapshot_id = "managed-probe-test", .uri = uri, .format = .chunked_manifest_v2 } };
         const sender = host.transport_stack.snapshot_transport;
         if (!upgraded) {
             try std.testing.expectError(error.SnapshotTransferProtocolUpgradeRequired, sender.publishSnapshotAndWait(request));
@@ -3364,6 +3379,14 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
         try sender.publishSnapshotAndWait(request);
         try std.testing.expectEqual(@as(u32, 1), authority.installs.load(.acquire));
     }
+    var reopened = try apply.RaftApplyStore.init(a, authority.destination);
+    defer reopened.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const restored = try reopened.groupState(arena.allocator(), 31);
+    try std.testing.expectEqual(@as(usize, 1), restored.len);
+    try std.testing.expectEqualStrings("doc", restored[0].key);
+    try std.testing.expectEqualStrings(marker, restored[0].value);
 }
 
 test "http host reserves service workers through its runtime and rolls back overcommit" {
