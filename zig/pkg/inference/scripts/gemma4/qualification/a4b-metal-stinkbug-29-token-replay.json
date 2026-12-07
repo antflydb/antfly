@@ -1,0 +1,227 @@
+{
+  "scope": "Warm-file fresh processes on Stinkbug. Same raw prompt, Q4_0 GGUF, F16 KV, greedy settings and output caps. Three rounds at 16 outputs alternated Antfly and fixed replay order. There was one round each at 128 and 512 outputs. The instrumented pinned completion runner logged token IDs and actual GPU offload. All fixed replays used the frozen Antfly output IDs. A separate single launch with ordinary completion used default logging and verified identical natural stdout. Its timing is outside the paired series.",
+  "host": "Stinkbug",
+  "prompt_tokens": 29,
+  "pinned_revision": "217ccb20a8",
+  "compiler": "Nix Zig 0.17.0 (d06d3fa9b871a8a9ef154cfd0076abaf81c00806)",
+  "prompt_ids_sha256_le_i32": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+  "binary_and_fixture_sha256": {
+    "antfly": "d0fb9fcb9573072c57992a5e934f43e39c36fa388b650f4695b5b3142dbf4681",
+    "llama-completion-replay": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+    "gemma-4-26B_q4_0-it.gguf": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "chat-0.txt": "b9bae79fda914d2a8df934a0b326e460057130b08e511bfb2ede8db80bd096b6"
+  },
+  "native_flags": {
+    "ANTFLY_INFERENCE_JSON_TOKEN_IDS": "1",
+    "ANTFLY_INFERENCE_METAL_RESIDENT_ORDERED_PREFILL_NORM": "1",
+    "ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS": "1",
+    "ANTFLY_INFERENCE_METAL_SHARED_PREFILL_SLOTS": "1",
+    "ANTFLY_INFERENCE_METAL_DEVICE_PREFILL_ROUTES": "1",
+    "ANTFLY_INFERENCE_METAL_PREFILL_FOUR_VALUES": "1",
+    "ANTFLY_INFERENCE_METAL_Q4_PAIR_FOUR_ROWS": "1",
+    "ANTFLY_INFERENCE_METAL_Q4_PAIR_TWO_ROWS": "1",
+    "ANTFLY_INFERENCE_METAL_Q4_PAIR_2D_GROUP": "1"
+  },
+  "median_16_outputs": {
+    "native": {
+      "prefill_ms": 184.0,
+      "decode_ms": 226.0,
+      "fresh_s": 0.7313203338999301
+    },
+    "pinned-fixed": {
+      "prefill_ms": 71.09,
+      "decode_ms": 147.93,
+      "fresh_s": 1.0699137499323115
+    },
+    "pinned-natural": {
+      "prefill_ms": 69.83,
+      "decode_ms": 147.6,
+      "fresh_s": 1.0715994170168415
+    }
+  },
+  "ordinary_pinned_16_output_control": {
+    "binary_sha256": "1501e9c7f78fbbc0c57fd554eccd0639c0d8c08f4ba78630a059fc487c40f63a",
+    "stdout_sha256": "1558b5c26a2555ebc056e7f666ac453457349665f7aeff2b647223bb9eae9a6f",
+    "same_stdout": true,
+    "fresh_s": 7.03199054102879,
+    "prefill_ms": 110.55,
+    "decode_ms": 154.11
+  },
+  "rounds": [
+    {
+      "output_tokens": 16,
+      "runs": [
+        {
+          "arm": "native",
+          "prefill_ms": 184.0,
+          "decode_ms": 226.0,
+          "fresh_s": 0.7414322920376435,
+          "reported_offload": null,
+          "frozen_prefix": 16,
+          "frozen_positions": 16,
+          "output_ids_sha256": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8"
+        },
+        {
+          "arm": "pinned-fixed",
+          "prefill_ms": 74.91,
+          "decode_ms": 147.05,
+          "fresh_s": 1.0699137499323115,
+          "reported_offload": "31/31",
+          "frozen_prefix": 16,
+          "frozen_positions": 16,
+          "output_ids_sha256": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8"
+        },
+        {
+          "arm": "pinned-natural",
+          "prefill_ms": 69.83,
+          "decode_ms": 147.43,
+          "fresh_s": 1.0964351670118049,
+          "reported_offload": "31/31",
+          "frozen_prefix": 3,
+          "frozen_positions": 3,
+          "output_ids_sha256": "929c8ac06cba738b6245aad9bf71f4627dc539c3e0f44eb3892b733900e29433"
+        }
+      ]
+    },
+    {
+      "output_tokens": 16,
+      "runs": [
+        {
+          "arm": "pinned-fixed",
+          "prefill_ms": 69.54,
+          "decode_ms": 147.93,
+          "fresh_s": 1.1911166249774396,
+          "reported_offload": "31/31",
+          "frozen_prefix": 16,
+          "frozen_positions": 16,
+          "output_ids_sha256": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8"
+        },
+        {
+          "arm": "native",
+          "prefill_ms": 187.0,
+          "decode_ms": 226.0,
+          "fresh_s": 0.7313203338999301,
+          "reported_offload": null,
+          "frozen_prefix": 16,
+          "frozen_positions": 16,
+          "output_ids_sha256": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8"
+        },
+        {
+          "arm": "pinned-natural",
+          "prefill_ms": 69.59,
+          "decode_ms": 147.6,
+          "fresh_s": 1.0715994170168415,
+          "reported_offload": "31/31",
+          "frozen_prefix": 3,
+          "frozen_positions": 3,
+          "output_ids_sha256": "929c8ac06cba738b6245aad9bf71f4627dc539c3e0f44eb3892b733900e29433"
+        }
+      ]
+    },
+    {
+      "output_tokens": 16,
+      "runs": [
+        {
+          "arm": "native",
+          "prefill_ms": 183.0,
+          "decode_ms": 226.0,
+          "fresh_s": 0.6737491249805316,
+          "reported_offload": null,
+          "frozen_prefix": 16,
+          "frozen_positions": 16,
+          "output_ids_sha256": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8"
+        },
+        {
+          "arm": "pinned-fixed",
+          "prefill_ms": 71.09,
+          "decode_ms": 148.07,
+          "fresh_s": 1.0670885830186307,
+          "reported_offload": "31/31",
+          "frozen_prefix": 16,
+          "frozen_positions": 16,
+          "output_ids_sha256": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8"
+        },
+        {
+          "arm": "pinned-natural",
+          "prefill_ms": 69.91,
+          "decode_ms": 148.43,
+          "fresh_s": 1.048470541019924,
+          "reported_offload": "31/31",
+          "frozen_prefix": 3,
+          "frozen_positions": 3,
+          "output_ids_sha256": "929c8ac06cba738b6245aad9bf71f4627dc539c3e0f44eb3892b733900e29433"
+        }
+      ]
+    },
+    {
+      "output_tokens": 128,
+      "runs": [
+        {
+          "arm": "pinned-fixed",
+          "prefill_ms": 70.47,
+          "decode_ms": 1252.18,
+          "fresh_s": 2.188610083074309,
+          "reported_offload": "31/31",
+          "frozen_prefix": 128,
+          "frozen_positions": 128,
+          "output_ids_sha256": "04edf6ba2197119c1e9445de60866867d4d7487bdfae543c2a3a92e77f311331"
+        },
+        {
+          "arm": "native",
+          "prefill_ms": 185.0,
+          "decode_ms": 1603.0,
+          "fresh_s": 2.0823498339159414,
+          "reported_offload": null,
+          "frozen_prefix": 128,
+          "frozen_positions": 128,
+          "output_ids_sha256": "04edf6ba2197119c1e9445de60866867d4d7487bdfae543c2a3a92e77f311331"
+        },
+        {
+          "arm": "pinned-natural",
+          "prefill_ms": 70.24,
+          "decode_ms": 1250.44,
+          "fresh_s": 2.203039958025329,
+          "reported_offload": "31/31",
+          "frozen_prefix": 3,
+          "frozen_positions": 10,
+          "output_ids_sha256": "4df59cd977e298a9cb5e1a9f0ce7dc32173fefc4216f1c5289a12b8553f06db1"
+        }
+      ]
+    },
+    {
+      "output_tokens": 512,
+      "runs": [
+        {
+          "arm": "native",
+          "prefill_ms": 183.0,
+          "decode_ms": 6330.0,
+          "fresh_s": 6.7861905000172555,
+          "reported_offload": null,
+          "frozen_prefix": 512,
+          "frozen_positions": 512,
+          "output_ids_sha256": "a37e23913e0179daa9b33bf3194aa794099f870c20d85edf91b039e272d06641"
+        },
+        {
+          "arm": "pinned-fixed",
+          "prefill_ms": 70.65,
+          "decode_ms": 5052.22,
+          "fresh_s": 6.053277541068383,
+          "reported_offload": "31/31",
+          "frozen_prefix": 512,
+          "frozen_positions": 512,
+          "output_ids_sha256": "a37e23913e0179daa9b33bf3194aa794099f870c20d85edf91b039e272d06641"
+        },
+        {
+          "arm": "pinned-natural",
+          "prefill_ms": 70.08,
+          "decode_ms": 5059.19,
+          "fresh_s": 6.075578832998872,
+          "reported_offload": "31/31",
+          "frozen_prefix": 3,
+          "frozen_positions": 13,
+          "output_ids_sha256": "1fc042ada0788be1a2ac4de6c8a714c6129f5b31b0462bb1c5e8130b6c8b68e7"
+        }
+      ]
+    }
+  ]
+}
