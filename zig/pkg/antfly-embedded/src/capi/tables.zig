@@ -394,6 +394,7 @@ fn finishProtected(handle: *h.Handle, reservation: catalog.Reservation) !void {
     const receipt = switch (owner) {
         inline else => |table| try table.signedEnrollment(secret),
     };
+    try reservation.reservation.confirm(receipt);
     confirmed.enrolled_file_id = receipt.file_id;
     confirmed.enrollment_tag = receipt.tag;
     try handle.protected_authority.?.verifyCatalogEnrollment(confirmed);

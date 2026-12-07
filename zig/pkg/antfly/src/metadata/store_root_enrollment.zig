@@ -18,6 +18,7 @@
 const std = @import("std");
 const incarnation = @import("antfly_local_sources").metadata_incarnation;
 const Ed25519 = std.crypto.sign.Ed25519;
+const key_policy = @import("antfly_local_sources").common_config.primary_key_policy;
 
 pub const Identity = struct {
     metadata_incarnation: incarnation.MetadataClusterIncarnation,
@@ -41,6 +42,24 @@ pub const Identity = struct {
             return if (err == error.OutOfMemory) err else error.StoreRootEnrollmentChanged;
         defer confirmed.deinit();
         if (!std.meta.eql(confirmed.value, self)) return error.StoreRootEnrollmentChanged;
+    }
+
+    /// Construct a range owner only after confirming the exact current store
+    /// enrollment against the authoritative metadata response.
+    pub fn managedTableReplica(self: Identity, a: std.mem.Allocator, observed: []const u8, group: key_policy.SnapshotBinding) !key_policy.ManagedTableReplica {
+        try self.requireEnrolled(a, observed);
+        try group.validate();
+        if (!std.mem.eql(u8, &self.metadata_incarnation, &group.metadata_incarnation)) return error.StoreRootEnrollmentChanged;
+        return .{ .group = group, .store_enrollment = try self.digest() };
+    }
+
+    /// Verify the storage acknowledgment against the catalog's reserved file,
+    /// exact immutable policy digest, current placement and store enrollment.
+    pub fn confirmManagedTableFile(self: Identity, a: std.mem.Allocator, observed: []const u8, group: key_policy.SnapshotBinding, policy_id: [16]u8, file_policy: [32]u8, expected: key_policy.ManagedFileExpectation, installed: key_policy.ManagedFileProof) ![16]u8 {
+        const replica = try self.managedTableReplica(a, observed, group);
+        const binding = try replica.bindFile(group.namespace.table_id, policy_id, file_policy);
+        try expected.confirm(binding, installed);
+        return installed.file_id;
     }
 
     pub fn digest(self: @This()) ![32]u8 {
@@ -92,6 +111,34 @@ test "store root enrollment proof binds cluster node store root and verifier" {
     const seed: [32]u8 = @splat(7);
     const pair = try Ed25519.KeyPair.generateDeterministic(seed);
     const identity: Identity = .{ .metadata_incarnation = "0123456789abcdef0123456789abcdef".*, .node_id = 3, .store_id = 5, .root_incarnation = 7, .public_key = pair.public_key.toBytes() };
+    const a = std.testing.allocator;
+    const group: key_policy.SnapshotBinding = .{ .metadata_incarnation = identity.metadata_incarnation, .metadata_group_id = 1, .group_id = 11, .namespace = .{ .table_id = 7, .shard_id = 9, .range_id = 11 } };
+    const observed = try std.json.Stringify.valueAlloc(a, identity, .{});
+    defer a.free(observed);
+    const replica = try identity.managedTableReplica(a, observed, group);
+    const bound = try replica.bindFile(7, @splat(8), @splat(9));
+    try std.testing.expectError(error.InvalidPrimaryKeyPolicyBinding, replica.bindFile(42, @splat(8), @splat(9)));
+    var changed = identity;
+    changed.root_incarnation += 1;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, changed.managedTableReplica(a, observed, group));
+    var other_group = group;
+    other_group.metadata_incarnation = "ffffffffffffffffffffffffffffffff".*;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, identity.managedTableReplica(a, observed, other_group));
+    const observed_change = try std.json.Stringify.valueAlloc(a, changed, .{});
+    defer a.free(observed_change);
+    const other_replica = try changed.managedTableReplica(a, observed_change, group);
+    try std.testing.expect(!std.mem.eql(u8, &bound, &try other_replica.bindFile(7, @splat(8), @splat(9))));
+    const file_id: [16]u8 = @splat(19);
+    const signing = "0123456789abcdef0123456789abcdef";
+    const expected = try key_policy.ManagedFileExpectation.init(signing, bound, file_id);
+    const reserved: key_policy.ManagedFileProof = .{ .file_id = file_id, .tag = key_policy.ManagedFileProof.tagFor(.reservation, signing, bound, file_id) };
+    const installed: key_policy.ManagedFileProof = .{ .file_id = file_id, .tag = key_policy.ManagedFileProof.tagFor(.installed, signing, bound, file_id) };
+    try std.testing.expectEqual(file_id, try identity.confirmManagedTableFile(a, observed, group, @splat(8), @splat(9), expected, installed));
+    try std.testing.expectError(error.Forbidden, identity.confirmManagedTableFile(a, observed, group, @splat(8), @splat(9), expected, reserved));
+    try std.testing.expectError(error.Forbidden, changed.confirmManagedTableFile(a, observed_change, group, @splat(8), @splat(9), expected, installed));
+    var other_file = installed;
+    other_file.file_id[0] ^= 1;
+    try std.testing.expectError(error.Forbidden, identity.confirmManagedTableFile(a, observed, group, @splat(8), @splat(9), expected, other_file));
     const request = try Request.sign(identity, seed);
     try request.validate();
     var forged = request;

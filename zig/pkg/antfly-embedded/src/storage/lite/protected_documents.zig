@@ -81,19 +81,44 @@ pub const Policy = struct {
     }
 };
 
+const key_policy = @import("../../common/primary_key_policy.zig");
+pub const Replica = key_policy.ManagedTableReplica;
+
 const enrollment_record = "\x00antfly/protected-table/enrollment/v1";
 /// Catalog reservation and installed receipts use independent MAC domains.
 pub const EnrollmentReservation = struct {
     file_id: [16]u8,
     tag: [32]u8,
 
+    // Optional on durable reservations made before the installed commitment.
+    installed_digest: ?[32]u8 = null,
+
+    pub fn jsonStringify(self: EnrollmentReservation, writer: anytype) !void {
+        if (self.installed_digest) |digest| return writer.write(.{ .file_id = self.file_id, .tag = self.tag, .installed_digest = digest });
+        return writer.write(.{ .file_id = self.file_id, .tag = self.tag });
+    }
+
+    pub fn confirm(self: EnrollmentReservation, receipt: EnrollmentReceipt) !void {
+        if (!std.mem.eql(u8, &self.file_id, &receipt.file_id)) return error.Forbidden;
+        if (self.installed_digest) |expected| {
+            const proof: key_policy.ManagedFileProof = .{ .file_id = receipt.file_id, .tag = receipt.tag };
+            if (!std.crypto.timing_safe.eql([32]u8, expected, proof.installedDigest())) return error.Forbidden;
+        }
+    }
+
     pub fn create(a: A, io: std.Io, policy: Policy, issuer: []const u8, schema: ?[]const u8, secret: []const u8) !EnrollmentReservation {
+        return createForOwner(a, io, policy, issuer, schema, secret, null);
+    }
+
+    pub fn createForOwner(a: A, io: std.Io, policy: Policy, issuer: []const u8, schema: ?[]const u8, secret: []const u8, replica: ?Replica) !EnrollmentReservation {
         if (secret.len < 32) return error.Forbidden;
         var file_id: [16]u8 = undefined;
         try io.randomSecure(&file_id);
         const description = try std.json.Stringify.valueAlloc(a, policy, .{});
         defer a.free(description);
-        return .{ .file_id = file_id, .tag = enrollmentTag(.reservation, secret, policyBinding(description, issuer, schema), file_id) };
+        const binding = try bindingForOwner(policy, description, issuer, schema, replica);
+        const expected = try key_policy.ManagedFileExpectation.init(secret, binding, file_id);
+        return .{ .file_id = file_id, .tag = enrollmentTag(.reservation, secret, binding, file_id), .installed_digest = expected.installed_digest };
     }
 };
 
@@ -102,15 +127,19 @@ pub const EnrollmentReceipt = struct {
     tag: [32]u8,
 
     pub fn verify(self: EnrollmentReceipt, a: A, policy: Policy, issuer: []const u8, schema: ?[]const u8, secret: []const u8) !void {
+        return self.verifyForOwner(a, policy, issuer, schema, secret, null);
+    }
+
+    pub fn verifyForOwner(self: EnrollmentReceipt, a: A, policy: Policy, issuer: []const u8, schema: ?[]const u8, secret: []const u8, replica: ?Replica) !void {
         if (secret.len < 32) return error.Forbidden;
         const description = try std.json.Stringify.valueAlloc(a, policy, .{});
         defer a.free(description);
-        try self.verifyBinding(secret, policyBinding(description, issuer, schema));
+        try self.verifyBinding(secret, try bindingForOwner(policy, description, issuer, schema, replica));
     }
 
     fn verifyBinding(self: EnrollmentReceipt, secret: []const u8, binding: [32]u8) !void {
-        const expected = signEnrollment(secret, binding, self.file_id);
-        if (!std.crypto.timing_safe.eql([32]u8, expected, self.tag)) return error.Forbidden;
+        const proof: key_policy.ManagedFileProof = .{ .file_id = self.file_id, .tag = self.tag };
+        try proof.verify(.installed, secret, binding);
     }
 };
 
@@ -118,30 +147,15 @@ fn signEnrollment(secret: []const u8, binding: [32]u8, file_id: [16]u8) [32]u8 {
     return enrollmentTag(.installed, secret, binding, file_id);
 }
 
-fn enrollmentTag(purpose: enum { reservation, installed }, secret: []const u8, binding: [32]u8, file_id: [16]u8) [32]u8 {
-    var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(secret);
-    mac.update(switch (purpose) {
-        .installed => "antfly/protected-table/file-enrollment/v1\x00",
-        .reservation => "antfly/protected-table/file-reservation/v1\x00",
-    });
-    mac.update(&binding);
-    mac.update(&file_id);
-    var tag: [32]u8 = undefined;
-    mac.final(&tag);
-    return tag;
-}
+const enrollmentTag = key_policy.ManagedFileProof.tagFor;
 
-fn policyBinding(description: []const u8, issuer: []const u8, schema: ?[]const u8) [32]u8 {
-    var hash = Sha.init(.{});
-    if (schema) |bytes| {
-        hash.update("antfly/protected-relational-policy/v1\x00");
-        var schema_hash: [32]u8 = undefined;
-        Sha.hash(bytes, &schema_hash, .{});
-        hash.update(&schema_hash);
-    } else hash.update("antfly/protected-document-policy/v1\x00");
-    hash.update(description);
-    hash.update(issuer);
-    return hash.finalResult();
+fn bindingForOwner(policy: Policy, description: []const u8, issuer: []const u8, schema: ?[]const u8, replica: ?Replica) ![32]u8 {
+    const base = key_policy.managedTablePolicyDigest(description, issuer, schema);
+    if (replica) |owner| {
+        if (policy.proof_binding == null) return error.InvalidProtectedFieldPolicy;
+        return owner.bindFile(policy.table_id, policy.id, base);
+    }
+    return base;
 }
 
 /// The host owns the providers and live principal revision for the handle's
@@ -156,6 +170,7 @@ pub const Config = struct {
     sql_catalog_epoch: ?*const std.atomic.Value(u64) = null,
     file_keys: record.KeyProvider,
     field_keys: ?record.KeyProvider,
+    replica: ?Replica = null,
     file_wrapping_key_id: ?[]const u8 = null,
     enrolled_file_id: ?[16]u8 = null,
     enrollment: union(enum) { legacy, issue, reserved: EnrollmentReservation, confirmed: [32]u8 } = .legacy,
@@ -289,12 +304,17 @@ const State = struct {
                 for (role) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.InvalidProtectedColumnPolicy;
             }
         }
-        state.file_keys.binding = policyBinding(description, cfg.issuer, schema);
+        if (cfg.replica != null and (cfg.enrollment == .legacy or cfg.enrollment == .issue)) return error.InvalidProtectedFieldPolicy;
+        state.file_keys.binding = try bindingForOwner(cfg.policy, description, cfg.issuer, schema, cfg.replica);
         if (cfg.enrollment == .reserved) {
             if (cfg.enrolled_file_id != null) return error.InvalidProtectedFieldPolicy;
             const reserved = cfg.enrollment.reserved;
             const tag = enrollmentTag(.reservation, cfg.signing_secret, state.file_keys.binding, reserved.file_id);
             if (!std.crypto.timing_safe.eql([32]u8, tag, reserved.tag)) return error.Forbidden;
+            if (reserved.installed_digest) |digest| {
+                const expected = try key_policy.ManagedFileExpectation.init(cfg.signing_secret, state.file_keys.binding, reserved.file_id);
+                if (!std.crypto.timing_safe.eql([32]u8, digest, expected.installed_digest)) return error.Forbidden;
+            } else if (cfg.replica != null) return error.InvalidProtectedFieldPolicy;
             state.file_keys.enrolled_file_id = reserved.file_id;
         }
         if (cfg.enrollment == .confirmed) {
@@ -1298,6 +1318,17 @@ test "protected Lite documents encrypt the actual document field and enforce sco
             const initialized = try Table.provision(a, io, reserved_path, reserved_cfg);
             const installed = try initialized.signedEnrollment(signing);
             initialized.close();
+            try std.testing.expect(reservation.installed_digest != null);
+            try reservation.confirm(installed);
+            var damaged = reservation;
+            damaged.installed_digest.?[0] ^= 1;
+            try std.testing.expectError(error.Forbidden, damaged.confirm(installed));
+            reserved_cfg.enrollment = .{ .reserved = damaged };
+            try std.testing.expectError(error.Forbidden, Table.provision(a, io, reserved_path, reserved_cfg));
+            // A historical embedded reservation still resumes and verifies the installed HMAC.
+            var historical = reservation;
+            historical.installed_digest = null;
+            reserved_cfg.enrollment = .{ .reserved = historical };
             try std.testing.expectEqual(reservation.file_id, installed.file_id);
             try std.testing.expect(!std.mem.eql(u8, &reservation.tag, &installed.tag));
             const resumed = try Table.provision(a, io, reserved_path, reserved_cfg);
@@ -1313,6 +1344,33 @@ test "protected Lite documents encrypt the actual document field and enforce sco
             reserved_cfg.enrollment = .{ .reserved = reservation };
             reserved_cfg.field_keys = null;
             try std.testing.expectError(error.ProtectedFieldKeyRequired, Table.provision(a, io, reserved_path, reserved_cfg));
+            var replica_cfg = cfg;
+            replica_cfg.policy.proof_binding = .{ .namespace = "medical", .physical_name = "table:7" };
+            const replica: Replica = .{ .group = .{ .metadata_incarnation = "0123456789abcdef0123456789abcdef".*, .metadata_group_id = 1, .group_id = 11, .namespace = .{ .table_id = 7, .shard_id = 9, .range_id = 11 } }, .store_enrollment = @splat(4) };
+            const plan = try EnrollmentReservation.createForOwner(a, io, replica_cfg.policy, cfg.issuer, null, signing, replica);
+            replica_cfg.enrollment = .{ .reserved = plan };
+            replica_cfg.replica = replica;
+            const path_replica = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(disk.path).?, "replica.aflite" });
+            const existing = try Table.provision(a, io, path_replica, replica_cfg);
+            const installed_replica = try existing.signedEnrollment(signing);
+            existing.close();
+            try plan.confirm(installed_replica);
+            try installed_replica.verifyForOwner(a, replica_cfg.policy, cfg.issuer, null, signing, replica);
+            try std.testing.expectError(error.Forbidden, installed_replica.verify(a, replica_cfg.policy, cfg.issuer, null, signing));
+            var replacement = replica;
+            replacement.store_enrollment = @splat(5);
+            try std.testing.expectError(error.Forbidden, installed_replica.verifyForOwner(a, replica_cfg.policy, cfg.issuer, null, signing, replacement));
+            replica_cfg.replica = replacement;
+            try std.testing.expectError(error.Forbidden, Table.provision(a, io, path_replica, replica_cfg));
+            var another = replica;
+            another.group.namespace.range_id += 1;
+            try std.testing.expectError(error.Forbidden, installed_replica.verifyForOwner(a, replica_cfg.policy, cfg.issuer, null, signing, another));
+            replica_cfg.enrollment = .{ .confirmed = installed_replica.tag };
+            replica_cfg.enrolled_file_id = installed_replica.file_id;
+            try std.testing.expectError(error.Forbidden, Table.open(a, io, path_replica, replica_cfg, true));
+            replica_cfg.replica = replica;
+            const reopened_replica = try Table.open(a, io, path_replica, replica_cfg, true);
+            reopened_replica.close();
             const snapshot = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(disk.path).?, "pinned.aflite" });
             try table.copyArchiveSnapshot(signing, snapshot);
             pinned.field_keys = null;

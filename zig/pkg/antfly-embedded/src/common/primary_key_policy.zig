@@ -131,17 +131,111 @@ pub const SnapshotBinding = struct {
     group_id: u64,
     namespace: Namespace,
 
-    pub fn scope(self: SnapshotBinding, policy: PolicyId) ![16]u8 {
-        if (!incarnation.isValid(self.metadata_incarnation) or self.metadata_group_id == 0 or self.group_id == 0 or self.group_id == self.metadata_group_id)
-            return error.InvalidPrimaryKeyPolicyBinding;
-        var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        hash.update("antfly/portable-raft-snapshot-key-policy/v1");
+    pub fn validate(self: SnapshotBinding) !void {
+        if (!incarnation.isValid(self.metadata_incarnation) or self.metadata_group_id == 0 or self.group_id == 0 or self.group_id == self.metadata_group_id or
+            self.namespace.table_id == 0 or self.namespace.shard_id == 0 or self.namespace.range_id == 0) return error.InvalidPrimaryKeyPolicyBinding;
+    }
+
+    fn bindGroup(self: SnapshotBinding, hash: *std.crypto.hash.sha2.Sha256, policy: PolicyId) !void {
+        try self.validate();
         hash.update(&self.metadata_incarnation);
         hash.update(&policy.bytes);
-        Binding.addInt(&hash, self.metadata_group_id);
-        Binding.addInt(&hash, self.group_id);
-        try Binding.addReplicaNamespace(&hash, self.namespace);
+        Binding.addInt(hash, self.metadata_group_id);
+        Binding.addInt(hash, self.group_id);
+        try Binding.addReplicaNamespace(hash, self.namespace);
+    }
+
+    pub fn scope(self: SnapshotBinding, policy: PolicyId) ![16]u8 {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly/portable-raft-snapshot-key-policy/v1");
+        try self.bindGroup(&hash, policy);
         return hash.finalResult()[0..16].*;
+    }
+};
+
+/// The catalog and file owner authenticate identical canonical definition
+/// bytes. An absent relational schema selects a distinct document domain.
+pub fn managedTablePolicyDigest(description: []const u8, issuer: []const u8, schema: ?[]const u8) [32]u8 {
+    const Sha = std.crypto.hash.sha2.Sha256;
+    var hash = Sha.init(.{});
+    if (schema) |bytes| {
+        hash.update("antfly/protected-relational-policy/v1\x00");
+        var schema_hash: [32]u8 = undefined;
+        Sha.hash(bytes, &schema_hash, .{});
+        hash.update(&schema_hash);
+    } else hash.update("antfly/protected-document-policy/v1\x00");
+    hash.update(description);
+    hash.update(issuer);
+    return hash.finalResult();
+}
+
+pub const ManagedFileProof = struct {
+    file_id: [16]u8,
+    tag: [32]u8,
+
+    pub const Purpose = enum { reservation, installed };
+
+    pub fn tagFor(purpose: Purpose, secret: []const u8, binding: [32]u8, file_id: [16]u8) [32]u8 {
+        var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(secret);
+        mac.update(switch (purpose) {
+            .installed => "antfly/protected-table/file-enrollment/v1\x00",
+            .reservation => "antfly/protected-table/file-reservation/v1\x00",
+        });
+        mac.update(&binding);
+        mac.update(&file_id);
+        var tag: [32]u8 = undefined;
+        mac.final(&tag);
+        return tag;
+    }
+
+    pub fn installedDigest(self: ManagedFileProof) [32]u8 {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly/managed-table/installed-receipt/v1\x00");
+        hash.update(&self.file_id);
+        hash.update(&self.tag);
+        return hash.finalResult();
+    }
+
+    pub fn verify(self: ManagedFileProof, purpose: Purpose, secret: []const u8, binding: [32]u8) !void {
+        if (secret.len < 32 or !std.crypto.timing_safe.eql([32]u8, self.tag, tagFor(purpose, secret, binding, self.file_id))) return error.Forbidden;
+    }
+};
+
+/// A committed plan can be verified by any metadata voter. Only the storage
+/// owner with the signing secret can produce the installed acknowledgment.
+pub const ManagedFileExpectation = struct {
+    owner_binding: [32]u8,
+    file_id: [16]u8,
+    installed_digest: [32]u8,
+
+    pub fn init(secret: []const u8, binding: [32]u8, file_id: [16]u8) !ManagedFileExpectation {
+        if (secret.len < 32) return error.Forbidden;
+        var proof: ManagedFileProof = .{ .file_id = file_id, .tag = ManagedFileProof.tagFor(.installed, secret, binding, file_id) };
+        defer std.crypto.secureZero(u8, &proof.tag);
+        return .{ .owner_binding = binding, .file_id = file_id, .installed_digest = proof.installedDigest() };
+    }
+
+    pub fn confirm(self: ManagedFileExpectation, current_binding: [32]u8, observed: ManagedFileProof) !void {
+        if (!std.crypto.timing_safe.eql([32]u8, self.owner_binding, current_binding) or
+            !std.mem.eql(u8, &self.file_id, &observed.file_id) or
+            !std.crypto.timing_safe.eql([32]u8, self.installed_digest, observed.installedDigest())) return error.Forbidden;
+    }
+};
+
+/// A metadata-confirmed physical store root and its assigned table range.
+pub const ManagedTableReplica = struct {
+    group: SnapshotBinding,
+    store_enrollment: [32]u8,
+
+    pub fn bindFile(self: ManagedTableReplica, table_id: u64, policy_id: [16]u8, file_policy: [32]u8) ![32]u8 {
+        if (self.group.namespace.table_id != table_id or std.mem.allEqual(u8, &policy_id, 0) or std.mem.allEqual(u8, &self.store_enrollment, 0))
+            return error.InvalidPrimaryKeyPolicyBinding;
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly/managed-table/replica-file/v1\x00");
+        try self.group.bindGroup(&hash, .{ .bytes = policy_id });
+        hash.update(&self.store_enrollment);
+        hash.update(&file_policy);
+        return hash.finalResult();
     }
 };
 
