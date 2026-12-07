@@ -15643,8 +15643,9 @@ pub const ApiHttpServer = struct {
         manifest: *const backups_api.TableBackupManifest,
     ) !bool {
         try self.validateRestoredManagedEmbeddingCatalog(alloc, manifest.indexes_json);
-        var attempt: usize = 0;
-        while (attempt < 3) : (attempt += 1) {
+        var interrupted_attempts: usize = 0;
+        const occupancy_deadline = platform_time.monotonicNs() +| (10 * std.time.ns_per_s);
+        while (true) {
             return self.source.restoreTable(alloc, table_name, location_uri, connection, artifact_backup_id, manifest) catch |err| {
                 if (metadata_authority.isRetryableError(err)) return err;
                 if (backups_api.isArtifactIntegrityError(err)) return err;
@@ -15673,22 +15674,32 @@ pub const ApiHttpServer = struct {
                             manifest.backup_id,
                             artifact_backup_id,
                             manifest.restore_admission_fingerprint,
-                        ) catch |state_err| blk: {
+                        ) catch |state_err| {
                             if (metadata_authority.isRetryableError(state_err)) return state_err;
-                            break :blk .missing;
+                            return error.MetadataMutationOutcomeUnknown;
                         };
                         switch (intent_state) {
                             .pending, .completed => return true,
-                            .missing, .conflicting => {},
+                            .conflicting => return error.TableAlreadyExists,
+                            .missing => {},
                         }
-                        if (attempt + 1 >= 3) return err;
-                        sleepNs(100 * std.time.ns_per_ms);
+                        if (err == error.CatalogOccupancyNotReady) {
+                            // A new metadata owner may still be building the
+                            // relation-name projection required by restore.
+                            // Retry only after checking the exact durable intent.
+                            const now = platform_time.monotonicNs();
+                            if (now >= occupancy_deadline) return err;
+                            sleepNs(@min(100 * std.time.ns_per_ms, occupancy_deadline - now));
+                        } else {
+                            interrupted_attempts += 1;
+                            if (interrupted_attempts >= 3) return err;
+                            sleepNs(100 * std.time.ns_per_ms);
+                        }
                         continue;
                     },
                 };
             };
         }
-        return false;
     }
 
     fn reconcileLocalRestorePublication(
@@ -60324,6 +60335,8 @@ test "api http server does not retry authoritative metadata table-exists conflic
 test "api http server retries interrupted metadata restore publication" {
     const RestoreSource = struct {
         attempts: usize = 0,
+        transient: anyerror,
+        refuses: usize,
 
         fn iface(self: *@This()) StatusSource {
             return .{
@@ -60355,24 +60368,29 @@ test "api http server retries interrupted metadata restore publication" {
             try std.testing.expectEqualStrings("daily", artifact_backup_id);
             try std.testing.expectEqualStrings("daily", manifest.backup_id);
             self.attempts += 1;
-            if (self.attempts == 1) return error.TestPublicationInterrupted;
+            if (self.attempts <= self.refuses) return self.transient;
         }
     };
 
-    var source = RestoreSource{};
-    var server = ApiHttpServer.init(std.testing.allocator, .{}, source.iface(), null, null);
-    defer server.deinit();
+    for ([_]RestoreSource{
+        .{ .transient = error.TestPublicationInterrupted, .refuses = 1 },
+        .{ .transient = error.CatalogOccupancyNotReady, .refuses = 4 },
+    }) |fixture| {
+        var source = fixture;
+        var server = ApiHttpServer.init(std.testing.allocator, .{}, source.iface(), null, null);
+        defer server.deinit();
 
-    const manifest = borrowedTestRestoreManifest("daily", "docs");
-    try std.testing.expect(try server.restoreMetadataTableWithRetry(
-        std.testing.allocator,
-        "docs",
-        "file:///backup",
-        "test-backups",
-        "daily",
-        &manifest,
-    ));
-    try std.testing.expectEqual(@as(usize, 2), source.attempts);
+        const manifest = borrowedTestRestoreManifest("daily", "docs");
+        try std.testing.expect(try server.restoreMetadataTableWithRetry(
+            std.testing.allocator,
+            "docs",
+            "file:///backup",
+            "test-backups",
+            "daily",
+            &manifest,
+        ));
+        try std.testing.expectEqual(source.refuses + 1, source.attempts);
+    }
 }
 
 test "api http server restore metadata spec uses range-scoped restore intent" {

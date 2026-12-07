@@ -282,9 +282,11 @@ so containers can run it with kernel keyring syscalls restricted.
 Two overlapping LinuxKit runs subsequently exercised the ARM64 ReleaseFast CLI.
 The four standalone recovery cases timed out on the initial full-index write,
 before backup or restore. One distributed run returned a committed-create
-repair status without a table ID. The other stopped during LUKS setup. These
-runs establish no successful Linux database recovery. Repeat the suite with a
-single runner and verify the committed table and rows on the replacement volume.
+repair status without a table ID. The other stopped during LUKS setup. A subsequent single-runner qualification on the pinned Linux ARM64 package
+passed all four standalone replacement-volume cases and 13 volume fixtures.
+The distributed case completed source failover and archive creation. The fresh
+cluster rejected restore during metadata admission with
+`CatalogOccupancyNotReady`, so distributed Linux recovery remains open.
 
 ### Using an AWS KMS wrapping key
 
