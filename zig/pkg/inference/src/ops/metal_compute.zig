@@ -8961,6 +8961,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             request.inter_size != 704 or request.num_experts != 128 or request.top_k != 8 or
             request.activation != .gelu_new) return null;
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        if (metal_runtime.antfly_metal_use_grouped_q4_routed_prefill(runtime, request.total) == 0) return null;
         if (metal_runtime.antfly_metal_supports_grouped_q4_routed_prefill(runtime) == 0) return null;
         const expert_scale = request.expert_scale orelse return null;
         const gate = (try self.ensurePackedMoeLinearDescriptor(request.w1, 2816, 704)) orelse return null;
@@ -8986,7 +8987,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     fn runMoeBlockOp(ctx: *anyopaque, request: *const ops.RunMoeBlockRequest) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (request.total > 1 and getenvBool("ANTFLY_INFERENCE_METAL_DEVICE_PREFILL_ROUTES"))
+        if (request.total > 1)
             return self.groupedQ4RoutedPrefill(request);
         const config = self.data.a4b_inference orelse return null;
         const mapped_layer0 = getenvBool("TERMITE_METAL_ENABLE_A4B_LAYER0_DEVICE_MAPPED_MOE");

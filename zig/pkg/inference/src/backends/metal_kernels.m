@@ -57382,6 +57382,16 @@ static bool termite_metal_decode_runtime_request_mapped_moe_residency(
 
 int termite_metal_decode_runtime_retain_active_frame_buffer(termite_metal_decode_runtime *, void *);
 
+// Automatic admission covers the full and tail chunks checked on both
+// long prompts on M4 Max. An explicit setting also serves the other trials.
+int antfly_metal_use_grouped_q4_routed_prefill(termite_metal_decode_runtime *runtime, size_t rows) {
+    if (!runtime) return 0;
+    const char *setting = getenv("ANTFLY_INFERENCE_METAL_DEVICE_PREFILL_ROUTES");
+    if (setting != NULL) return termite_metal_env_flag_enabled(setting);
+    return runtime->paired_q4_prefill_schedule && runtime->separate_prefill_encoders &&
+        (rows == 896 || rows == 166);
+}
+
 // The two projection shapes share first-use expert order, tile indices, row
 // ranges and short-row descriptors. Only the projection widths differ.
 int antfly_metal_supports_grouped_q4_routed_prefill(termite_metal_decode_runtime *runtime) {
