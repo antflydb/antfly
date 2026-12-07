@@ -618,6 +618,19 @@ and handle the old volumes, snapshots and backups under their retention policy.
 Continue to encrypt the volumes containing index types, history, generated
 artifacts and scratch outside the paths described above.
 
+The physical backup qualification compared the installed full-text segment
+with the captured ciphertext before opening the restored database. After the
+source was deleted, the recovery owner served the original term using the
+capture's wrapping key. The background merge qualification covered 2,048
+indexed documents and verified queries after each cold reopen. In five
+alternating macOS ARM64 Debug trials, 128 distinct full-text queries took
+510 ms managed and 111 ms plain on the first pass. Repeating the same 128
+queries took 187 ms managed and 86 ms plain. Writing and closing took 1.43 s
+managed and 1.18 s plain. Each trial used a fresh directory, 32-row batches
+and a seeded 512-byte value per document. The filesystem cache was warm and
+other builds were active. Reproduce with `--rows 2048 --value-bytes 512
+--lookups 64 --searches 128 --trials 5`. [Benchmark](../scripts/bench/directory_primary_encryption.py)
+
 The Python SDK test uses a signed local AWS KMS endpoint to check the root
 and named table use different encryption contexts. It denies the writer key
 after mount, serves writes and reads, and exports a portable backup under an

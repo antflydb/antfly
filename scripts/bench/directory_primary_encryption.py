@@ -58,7 +58,17 @@ def verify_lookups(db, probes):
             raise ValueError(f"lookup failed for {key}")
 
 
-def trial(root, managed, batches, probes, binary, repeat_reads):
+def verify_searches(db, probes):
+    for key, term in probes:
+        result = db.search(
+            {"full_text_search": {"match": term, "field": "term"}, "limit": 2}
+        )
+        hits = result["responses"][0]["hits"]["hits"]
+        if [hit["_id"] for hit in hits] != [key]:
+            raise ValueError(f"full-text search failed for {key}")
+
+
+def trial(root, managed, batches, probes, binary, repeat_reads, search_probes):
     db_path = root / "db"
     options = {"storage": af.Storage.DIRECTORY}
     owner = "perf-fixture-1"
@@ -70,6 +80,14 @@ def trial(root, managed, batches, probes, binary, repeat_reads):
     start = time.monotonic_ns()
     with af.open(db_path, **options) as db:
         opened = time.monotonic_ns()
+        if search_probes:
+            db.add_index(
+                {
+                    "name": "full_text_index_v0",
+                    "type": "full_text",
+                    "config_json": {"field": "term"},
+                }
+            )
         for batch in batches:
             db.batch_json({"inserts": batch})
     closed = time.monotonic_ns()
@@ -83,6 +101,12 @@ def trial(root, managed, batches, probes, binary, repeat_reads):
             for _ in range(repeat_reads):
                 verify_lookups(db, probes)
             repeat_end = time.monotonic_ns()
+        if search_probes:
+            search_start = time.monotonic_ns()
+            verify_searches(db, search_probes)
+            search_end = time.monotonic_ns()
+            verify_searches(db, search_probes)
+            search_repeat_end = time.monotonic_ns()
     result = {
         "create_ms": (opened - start) / 1e6,
         "write_close_ms": (closed - opened) / 1e6,
@@ -90,6 +114,9 @@ def trial(root, managed, batches, probes, binary, repeat_reads):
         "lookup_ms": (read_end - reader_ready) / 1e6,
         "bytes": size,
     }
+    if search_probes:
+        result["first_searches_ms"] = (search_end - search_start) / 1e6
+        result["repeat_searches_ms"] = (search_repeat_end - search_end) / 1e6
     if repeat_reads:
         result["repeat_lookup_ms_per_pass"] = (
             (repeat_end - read_end) / 1e6 / repeat_reads
@@ -130,6 +157,12 @@ def main():
     parser.add_argument("--rows", type=int, default=512)
     parser.add_argument("--value-bytes", type=int, default=512)
     parser.add_argument("--lookups", type=int, default=128)
+    parser.add_argument(
+        "--searches",
+        type=int,
+        default=0,
+        help="verify this many unique full-text queries twice after reopen",
+    )
     parser.add_argument("--trials", type=int, default=6)
     parser.add_argument(
         "--repeat-reads",
@@ -151,11 +184,20 @@ def main():
         or args.lookups > args.rows
     ):
         parser.error("sizes must be positive and lookups must fit the row count")
+    if not 0 <= args.searches <= args.rows:
+        parser.error("searches must be between zero and the row count")
     rng = random.Random(2008)
     items = [
         (f"key-{i:05}", {"value": rng.randbytes(args.value_bytes).hex()})
         for i in range(args.rows)
     ]
+    search_probes = []
+    if args.searches:
+        for i, (_, doc) in enumerate(items):
+            doc["term"] = f"uniquesearchterm{i:06d}"
+        search_probes = [
+            (key, doc["term"]) for key, doc in rng.sample(items, args.searches)
+        ]
     batches = [dict(items[i : i + 32]) for i in range(0, len(items), 32)]
     probes = [(key, doc["value"]) for key, doc in rng.sample(items, args.lookups)]
     results = {"plain": [], "managed": []}
@@ -172,6 +214,7 @@ def main():
                         probes,
                         args.binary,
                         args.repeat_reads,
+                        search_probes,
                     )
                 )
     for mode, trials in results.items():

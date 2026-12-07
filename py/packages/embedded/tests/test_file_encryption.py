@@ -28,6 +28,7 @@ import pytest
 
 import antfly_embedded as af
 from antfly_embedded import dbapi
+from antfly_embedded._sql import SQLStateError
 
 
 def write_ring(path):
@@ -300,6 +301,9 @@ def test_directory_relational_index_and_text_segment_at_rest(require_native, tmp
             result = table.search({"full_text_search": {"match": code, "field": "code"}, "limit": 4})
             assert [hit["_id"] for hit in result["responses"][0]["hits"]["hits"]] == ["first"]
         assert db.sql(f"SELECT summary FROM entries WHERE code='{code}'")["rows"] == [[summary]]
+        with pytest.raises(SQLStateError) as duplicate:
+            db.sql(f"INSERT INTO entries (_id,id,code,summary) VALUES ('second',2,'{code}','other')")
+        assert duplicate.value.sqlstate == "23505"
     segments = list(root.rglob("*.seg"))
     assert segments
     markers = [value.encode() for value in (code, summary)]
@@ -313,3 +317,24 @@ def test_directory_relational_index_and_text_segment_at_rest(require_native, tmp
         assert not exposed, exposed
     else:
         assert any(exposed.get(path.relative_to(root)) == [True, True] for path in segments)
+
+
+def test_directory_full_text_survives_background_merge_and_cold_reopen(require_native, tmp_path):
+    root = tmp_path / "merged"
+    options = dict(
+        storage=af.Storage.DIRECTORY,
+        directory_owner="merge",
+        directory_keyring=write_ring(tmp_path / "ring"),
+    )
+    with af.open(root, **options) as db:
+        db.add_index({"name": "full_text_index_v0", "type": "full_text", "config_json": {"field": "term"}})
+        for batch in range(32):
+            rows = {f"row{i}": {"term": f"confidentialterm{i}"} for i in range(batch * 32, (batch + 1) * 32)}
+            db.batch_json({"inserts": rows})
+    with af.open(root, mode=af.OpenMode.READONLY, **options) as db:
+        for i in (0, 512, 1023):
+            result = db.search({"full_text_search": {"match": f"confidentialterm{i}", "field": "term"}, "limit": 2})
+            assert [hit["_id"] for hit in result["responses"][0]["hits"]["hits"]] == [f"row{i}"]
+    segments = list(root.rglob("*.seg"))
+    assert segments
+    assert all(b"confidentialterm" not in path.read_bytes() for path in segments)

@@ -101820,6 +101820,9 @@ fn verifyManagedDirectoryCheckpointRecovery(include_text: bool) !void {
     defer a.free(sealed_path);
     const key_path = try std.fs.path.join(a, &.{ sealed_path, @import("../../common/directory_key.zig").basename });
     defer a.free(key_path);
+    var segment_install_path: ?[]u8 = null;
+    defer if (segment_install_path) |path| a.free(path);
+    var segment_digest: [32]u8 = undefined;
     const managed_version = @import("../lsm_backend/wal_checkpoint.zig").managed_directory_version;
     {
         var db = try DB.open(a, source.path(), options);
@@ -101836,7 +101839,6 @@ fn verifyManagedDirectoryCheckpointRecovery(include_text: bool) !void {
             defer a.free(raw);
             const inventory = try std.json.parseFromSlice(native_backup.Manifest, a, raw, .{});
             defer inventory.deinit();
-            var saw_segment = false;
             for (inventory.value.artifacts) |artifact| {
                 if (!std.mem.endsWith(u8, artifact.path, ".seg")) continue;
                 const artifact_path = try std.fs.path.join(a, &.{ snapshot, artifact.path });
@@ -101845,9 +101847,11 @@ fn verifyManagedDirectoryCheckpointRecovery(include_text: bool) !void {
                 defer a.free(bytes);
                 try std.testing.expectEqual(@as(u64, bytes.len), artifact.size_bytes);
                 try std.testing.expect(std.mem.indexOf(u8, bytes, "classifiedinvoiceterm") == null);
-                saw_segment = true;
+                try std.testing.expect(segment_install_path == null);
+                segment_install_path = try std.fs.path.join(a, &.{ target.path(), artifact.install_path });
+                std.crypto.hash.sha2.Sha256.hash(bytes, &segment_digest, .{});
             }
-            try std.testing.expect(saw_segment);
+            try std.testing.expect(segment_install_path != null);
         }
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = keys.path(), .data = rotated });
         try db.core.primary_store_owner.lsmBackend().?.rewrapDirectoryKey(null);
@@ -101891,6 +101895,15 @@ fn verifyManagedDirectoryCheckpointRecovery(include_text: bool) !void {
             try result;
             _ = try stage.publish();
         }
+    }
+    if (segment_install_path) |installed| {
+        // Compare the actual installed bytes before an opened owner can
+        // repair or rebuild a projection from the primary rows.
+        const bytes = try native_backup.readFileAlloc(a, io, installed, 1024 * 1024);
+        defer a.free(bytes);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+        try std.testing.expectEqualSlices(u8, &segment_digest, &digest);
     }
     {
         var recovered = try DB.open(a, target.path(), options);

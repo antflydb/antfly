@@ -107,7 +107,6 @@ pub const PersistentIndexOptions = struct {
     main_backend: MainBackend = .lsm,
     wal_backend: ?wal_mod.StorageBackend = null,
     /// Enroll immutable native text segments under the protected main LSM.
-    protect_segment_files: bool = false,
     directory_text: ?struct { parent: *const lsm_backend.WalProtection, index_name: []const u8 } = null,
     main_lsm_storage: ?lsm_backend.Storage = null,
     wal_storage: ?lsm_backend.Storage = null,
@@ -1675,14 +1674,16 @@ pub const PersistentIndex = struct {
     pub fn open(alloc: Allocator, requested: PersistentIndexOptions) !PersistentIndex {
         var opts = requested;
         const scopes = if (opts.directory_text) |owner| blk: {
-            if (opts.main_lsm_options.wal_protection != null or opts.wal_lsm_options.wal_protection != null or
+            if (opts.main_backend != .lsm or opts.resolvedWalBackend() != .lsm or
+                opts.main_lsm_storage != null or opts.wal_storage != null or
+                opts.main_lsm_options.storage != null or opts.wal_lsm_options.storage != null or
+                opts.main_lsm_options.wal_protection != null or opts.wal_lsm_options.wal_protection != null or
                 opts.main_lsm_options.directory_key != null or opts.wal_lsm_options.directory_key != null)
                 return error.InvalidProtectedSegmentConfiguration;
             const owned = try alloc.create(TextScopes);
             owned.* = .{ .main = TextScopes.derive(owner.parent, owner.index_name, "antfly/directory/text-main/v1"), .wal = TextScopes.derive(owner.parent, owner.index_name, "antfly/directory/text-wal/v1") };
             opts.main_lsm_options.wal_protection = &owned.main;
             opts.wal_lsm_options.wal_protection = &owned.wal;
-            opts.protect_segment_files = true;
             break :blk owned;
         } else null;
         errdefer if (scopes) |owned| owned.destroy(alloc);
@@ -1714,11 +1715,6 @@ pub const PersistentIndex = struct {
         const wal_path = try alloc.dupeSentinel(u8, wal_path_raw, 0);
         defer alloc.free(wal_path);
 
-        if (opts.protect_segment_files and (opts.main_backend != .lsm or opts.resolvedWalBackend() != .lsm or
-            opts.main_lsm_storage != null or opts.wal_storage != null or
-            opts.main_lsm_options.wal_protection == null or opts.main_lsm_options.wal_protection.?.runs == null or
-            opts.wal_lsm_options.wal_protection == null or opts.wal_lsm_options.wal_protection.?.runs == null))
-            return error.InvalidProtectedSegmentConfiguration;
         var segment_files: ?SegmentFileStore = null;
         // `.native_catalog` publishes small segments inline, as index-catalog
         // records in the same native transaction as their metadata (see
@@ -1741,8 +1737,8 @@ pub const PersistentIndex = struct {
         }
         errdefer if (segment_files) |*store| store.close();
 
-        if (opts.protect_segment_files) {
-            const main = opts.main_lsm_options.wal_protection.?;
+        if (scopes) |owned| {
+            const main = &owned.main;
             segment_files.?.protection = .{ .io = main.io, .key = main.controlTag("antfly/directory/text-segments/key/v1", &main.runs.?.key) };
         }
 
@@ -1877,7 +1873,7 @@ pub const PersistentIndex = struct {
                 };
                 segment_data.madviseAccessPattern();
                 writer.addSegmentWithIdData(seg_id, segment_data) catch |err| {
-                    if (!opts.protect_segment_files and isStaleActiveSegmentDataError(err)) {
+                    if (scopes == null and isStaleActiveSegmentDataError(err)) {
                         try stale_active_ids.append(alloc, seg_id);
                         continue;
                     }
@@ -1954,8 +1950,8 @@ pub const PersistentIndex = struct {
             .main_store_owner = opened_main.owner,
             .segment_files = segment_files,
             .text_scopes = scopes,
-            .scratch_dir = if (opts.protect_segment_files) segment_files.?.root_dir else if (segment_files == null) opts.scratch_dir else null,
-            .scratch_requires_encryption = opts.scratch_requires_encryption or opts.protect_segment_files,
+            .scratch_dir = if (scopes != null) segment_files.?.root_dir else if (segment_files == null) opts.scratch_dir else null,
+            .scratch_requires_encryption = opts.scratch_requires_encryption or scopes != null,
             .wal = wal,
             .committed_lsn = committed_lsn,
             .main_backend = opts.main_backend,
@@ -11421,9 +11417,7 @@ test "protected directory text index publishes searchable ciphertext and checkpo
     defer cleanupPersistDir(path);
     var main = lsm_backend.WalProtection.initForDirectory(io, &@as([32]u8, @splat(71)), @splat(42));
     defer main.deinit();
-    var wal = lsm_backend.WalProtection.initForDirectory(io, &@as([32]u8, @splat(25)), @splat(42));
-    defer wal.deinit();
-    const opts = PersistentIndexOptions{ .path = path, .io = io, .protect_segment_files = true, .main_lsm_options = .{ .wal_protection = &main }, .wal_lsm_options = .{ .wal_protection = &wal } };
+    const opts = PersistentIndexOptions{ .path = path, .io = io, .directory_text = .{ .parent = &main, .index_name = "protected" } };
     const marker = "classifieddirectorytext";
     const seg = try buildSimpleSegment(a, "doc:confidential", marker);
     defer a.free(seg);
@@ -11468,4 +11462,67 @@ test "protected directory text index publishes searchable ciphertext and checkpo
     const results = try reopened.snapshot().search(a, "body", &.{marker}, 10);
     defer a.free(results.hits);
     try std.testing.expectEqual(@as(u32, 1), results.total_count);
+}
+
+test "protected directory text compaction retains its read source after the build arena closes" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    var parent = lsm_backend.WalProtection.initForDirectory(io, &@as([32]u8, @splat(17)), @splat(4));
+    defer parent.deinit();
+    const opts = PersistentIndexOptions{
+        .path = path,
+        .io = io,
+        .directory_text = .{ .parent = &parent, .index_name = "search_notes" },
+    };
+    const marker = "mergeclassified";
+    const seg_a = try buildSimpleSegment(a, "a", marker);
+    defer a.free(seg_a);
+    const seg_b = try buildSimpleSegment(a, "b", marker);
+    defer a.free(seg_b);
+    var merged_id: u64 = undefined;
+    {
+        var index = try PersistentIndex.open(a, opts);
+        defer index.close();
+        const Builder = struct {
+            bytes: []const u8,
+            fn write(ptr: *anyopaque, sink: *segment_mod.SegmentSink) !void {
+                const self: *@This() = @ptrCast(@alignCast(ptr));
+                try sink.appendSlice(self.bytes);
+            }
+        };
+        var builder = Builder{ .bytes = seg_a };
+        try std.testing.expectEqual(seg_a.len, try index.indexSegmentFromSinkBuilder(&builder, Builder.write));
+        try index.indexSegment(seg_b);
+        const snapshot = index.acquireSnapshot();
+        defer snapshot.release();
+        const prepared = blk: {
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            var work = std.testing.FailingAllocator.init(arena.allocator(), .{});
+            const output = try index.prepareMergedSegmentToFileWithAllocatorsAndDeletes(work.allocator(), a, snapshot, &.{ 0, 1 }, null);
+            errdefer index.discardPreparedMergeSegments(output);
+            try std.testing.expectEqual(work.allocated_bytes, work.freed_bytes);
+            break :blk output;
+        };
+        merged_id = prepared[0].id;
+        try std.testing.expect(try index.replaceSegmentsIfActiveManyPrepared(&.{ snapshot.segments[0].id, snapshot.segments[1].id }, prepared));
+        try std.testing.expectEqual(@as(usize, 2), try persistentSearchHitCount(a, index.snapshot(), marker));
+    }
+    const merged_path = try std.fmt.allocPrint(a, "{s}/segments/{d}.seg", .{ std.mem.span(path), merged_id });
+    defer a.free(merged_path);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, merged_path, a, .limited(1024 * 1024));
+    defer a.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, marker) == null);
+
+    // Opening a protected active set must preserve its catalog across a lost
+    // file. Restoring that one encrypted file makes the exact rows readable.
+    try std.Io.Dir.cwd().deleteFile(io, merged_path);
+    try std.testing.expectError(error.FileNotFound, PersistentIndex.open(a, opts));
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = merged_path, .data = bytes });
+    var reopened = try PersistentIndex.open(a, opts);
+    defer reopened.close();
+    try std.testing.expectEqual(@as(usize, 2), try persistentSearchHitCount(a, reopened.snapshot(), marker));
 }
