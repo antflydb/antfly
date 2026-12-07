@@ -540,8 +540,7 @@ pub fn exportPortableToWriterWithOptions(
     };
     var scan = try store.beginReadTxn();
     defer scan.abort();
-    if (options.require_single_embedded_table and try @import("lite/embedded_catalog.zig").hasNamedTables(alloc, &scan))
-        return error.UnsupportedEmbeddedLiteTables;
+    try @import("lite/embedded_catalog.zig").requireExportCoverage(alloc, &scan, options.require_single_embedded_table);
     try @import("db/artifact_reconcile_intent.zig").requireAbsent(&scan);
     const source_summary: ?[]SourceGenerationAdmissionSummaryEntry = if (options.source_generation_summary_output) |output|
         try sourceGenerationAdmissionSummaryTxnAlloc(output.alloc, &scan, options.cohort.?)

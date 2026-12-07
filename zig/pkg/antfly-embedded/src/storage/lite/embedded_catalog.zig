@@ -16,21 +16,95 @@
 //! Durable embedded table directory, shared by API ownership and inspection.
 const std = @import("std");
 pub const key = "\x00antfly/embedded/tables/v1";
-pub const Record = struct { name: []const u8, id: u64 };
+const A = std.mem.Allocator;
+const protected_prefix = "AFTCAT2\x00";
+
+/// Provider secrets and credentials are supplied by the mounted owner. These
+/// are the immutable inputs needed to verify the child file after a restart.
+pub const Protection = struct {
+    issuer: []const u8,
+    policy: @import("protected_documents.zig").Policy,
+    relational_schema: ?[]const u8 = null,
+
+    pub fn clone(self: Protection, a: A) !std.json.Parsed(Protection) {
+        const encoded = try std.json.Stringify.valueAlloc(a, self, .{});
+        defer a.free(encoded);
+        return std.json.parseFromSlice(Protection, a, encoded, .{ .allocate = .alloc_always });
+    }
+};
+
+pub const Record = struct {
+    name: []const u8,
+    id: u64,
+    protection: ?Protection = null,
+
+    pub fn jsonStringify(self: Record, writer: anytype) !void {
+        if (self.protection) |protection| return writer.write(.{ .name = self.name, .id = self.id, .protection = protection });
+        return writer.write(.{ .name = self.name, .id = self.id });
+    }
+};
 pub const Catalog = struct { next_id: u64 = 2, tables: []const Record = &.{} };
+
+pub fn isProtectedCatalog(bytes: []const u8) bool {
+    return std.mem.startsWith(u8, bytes, protected_prefix);
+}
+
+fn hasProtection(c: Catalog) bool {
+    for (c.tables) |r| if (r.protection != null) return true;
+    return false;
+}
+
+/// Legacy readers ignore unknown JSON fields. The binary prefix is mandatory
+/// for protected records so those readers fail before admitting a namespace.
+pub fn decode(a: A, bytes: []const u8) !std.json.Parsed(Catalog) {
+    const managed = isProtectedCatalog(bytes);
+    const parsed = try std.json.parseFromSlice(Catalog, a, if (managed) bytes[protected_prefix.len..] else bytes, .{ .ignore_unknown_fields = !managed, .duplicate_field_behavior = .@"error" });
+    errdefer parsed.deinit();
+    try validate(a, parsed.value);
+    if (managed != hasProtection(parsed.value)) return error.InvalidEmbeddedTableCatalog;
+    return parsed;
+}
+
+pub fn encode(a: A, c: Catalog) ![]u8 {
+    try validate(a, c);
+    const body = try std.json.Stringify.valueAlloc(a, c, .{});
+    if (!hasProtection(c)) return body;
+    defer a.free(body);
+    return std.mem.concat(a, u8, &.{ protected_prefix, body });
+}
 
 pub fn namespaceAlloc(alloc: std.mem.Allocator, id: u64) ![]u8 {
     return std.fmt.allocPrint(alloc, "embedded/tables/{d}", .{id});
 }
 
-pub fn validate(catalog: Catalog) !void {
+pub fn validate(a: A, catalog: Catalog) !void {
     if (catalog.next_id < 2) return error.InvalidEmbeddedTableCatalog;
-    for (catalog.tables, 0..) |record, i| {
+    var ids: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer ids.deinit(a);
+    var names: std.StringHashMapUnmanaged(void) = .empty;
+    defer names.deinit(a);
+    for (catalog.tables) |record| {
         if (record.id < 2 or record.id >= catalog.next_id or record.name.len == 0 or std.mem.eql(u8, record.name, "default")) return error.InvalidEmbeddedTableCatalog;
-        for (catalog.tables[0..i]) |before| {
-            if (before.id == record.id or std.mem.eql(u8, before.name, record.name)) return error.InvalidEmbeddedTableCatalog;
+        if (record.protection) |protection| {
+            if (protection.issuer.len == 0 or protection.policy.table_id != record.id or
+                !std.mem.eql(u8, protection.policy.table, record.name) or
+                (protection.relational_schema != null and protection.relational_schema.?.len > 64 * 1024)) return error.InvalidEmbeddedTableCatalog;
         }
+        if ((try ids.getOrPut(a, record.id)).found_existing or (try names.getOrPut(a, record.name)).found_existing) return error.InvalidEmbeddedTableCatalog;
     }
+}
+
+/// Every single-store export sees only this snapshot. Protected child files
+/// require their own authenticated capture and must never be silently omitted.
+pub fn requireExportCoverage(alloc: A, txn: *@import("../docstore.zig").DocStore.Txn, require_single: bool) !void {
+    const raw = txn.get(key) catch |err| switch (err) {
+        error.NotFound => return,
+        else => return err,
+    };
+    if (isProtectedCatalog(raw)) return error.Forbidden;
+    const parsed = try decode(alloc, raw);
+    defer parsed.deinit();
+    if (require_single and parsed.value.tables.len != 0) return error.UnsupportedEmbeddedLiteTables;
 }
 
 /// A whole-file operation must examine the catalog in the root snapshot
@@ -40,8 +114,28 @@ pub fn hasNamedTables(alloc: std.mem.Allocator, txn: *@import("../docstore.zig")
         error.NotFound => return false,
         else => return err,
     };
-    const parsed = try std.json.parseFromSlice(Catalog, alloc, raw, .{});
+    const parsed = try decode(alloc, raw);
     defer parsed.deinit();
-    try validate(parsed.value);
     return parsed.value.tables.len != 0;
+}
+
+test "managed embedded catalog fences legacy readers and retains ordinary encoding" {
+    const a = std.testing.allocator;
+    const ordinary: Record = .{ .name = "ordinary", .id = 2 };
+    const ordinary_bytes = try encode(a, .{ .next_id = 3, .tables = &.{ordinary} });
+    defer a.free(ordinary_bytes);
+    try std.testing.expectEqualStrings("{\"next_id\":3,\"tables\":[{\"name\":\"ordinary\",\"id\":2}]}", ordinary_bytes);
+    const managed: Record = .{ .name = "reports", .id = 3, .protection = .{
+        .issuer = "hospital",
+        .policy = .{ .id = @splat(1), .database = "main", .table = "reports", .table_id = 3, .field = "notes", .generation = 1, .catalog_epoch = 2, .read_role = "read", .write_role = "write", .decrypt_role = "decrypt" },
+    } };
+    const bytes = try encode(a, .{ .next_id = 4, .tables = &.{ ordinary, managed } });
+    defer a.free(bytes);
+    try std.testing.expect(isProtectedCatalog(bytes));
+    const result = try decode(a, bytes);
+    defer result.deinit();
+    try std.testing.expectEqualStrings("notes", result.value.tables[1].protection.?.policy.field);
+    try std.testing.expectError(error.SyntaxError, std.json.parseFromSlice(Catalog, a, bytes, .{ .ignore_unknown_fields = true }));
+    try std.testing.expectError(error.InvalidEmbeddedTableCatalog, decode(a, bytes[protected_prefix.len..]));
+    try std.testing.expectError(error.InvalidEmbeddedTableCatalog, validate(a, .{ .next_id = 4, .tables = &.{ ordinary, ordinary } }));
 }

@@ -120,7 +120,7 @@ pub const Connection = struct {
         if (bytes) |value| {
             const parsed = try std.json.parseFromSlice(catalog.Catalog, a, value, .{ .ignore_unknown_fields = true });
             defer parsed.deinit();
-            try catalog.validate(parsed.value);
+            try catalog.validate(a, parsed.value);
             for (parsed.value.tables) |table| {
                 const namespace = try catalog.namespaceAlloc(a, table.id);
                 defer a.free(namespace);

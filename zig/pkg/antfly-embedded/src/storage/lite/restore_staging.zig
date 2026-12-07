@@ -441,7 +441,7 @@ pub fn inspectEmbeddedLite(allocator: Allocator, io: std.Io, backend: *lite_back
         if (bytes.len > stores.options.max_metadata_bytes) return error.PreflightLimitExceeded;
         catalog = try std.json.parseFromSlice(embedded_catalog.Catalog, allocator, bytes, .{});
         if (catalog.?.value.tables.len >= stores.options.max_definitions) return error.PreflightLimitExceeded;
-        try embedded_catalog.validate(catalog.?.value);
+        try embedded_catalog.validate(allocator, catalog.?.value);
     }
     try stores.inspect(&root, .{});
     if (catalog) |value| for (value.value.tables) |table| {

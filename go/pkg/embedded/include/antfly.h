@@ -708,6 +708,20 @@ antfly_error_code antfly_db_graph_write_status_json(antfly_db *db, antfly_slice 
 
 /* Logical tables have independent schemas, indexes, and document identities.
  * Dropped table IDs are never reused. The root document table is "default". */
+/* Install trusted, process-local authority on a directory database. Options
+ * carry database, issuer, file_keyring, optional field_keyring, auth_revision
+ * and catalog_epoch. Keep the signer secret outside ordinary request data.
+ * Publish credential revocations before admitting a new statement. */
+antfly_error_code antfly_db_set_protected_table_authority(antfly_db *db, antfly_slice options_json, antfly_slice signing_secret);
+antfly_error_code antfly_db_set_protected_table_revisions(antfly_db *db, uint64_t auth_revision, uint64_t catalog_epoch);
+antfly_error_code antfly_db_protected_table_policy(antfly_db *db, antfly_slice table_name, antfly_buffer *out_enrollment);
+/* For documents, JSON carries the complete document and private_bytes is
+ * empty. For relational rows, JSON carries public values and private_bytes is
+ * the binary column. Release decrypted buffers with antfly_buffer_free_zero. */
+antfly_error_code antfly_db_protected_put(antfly_db *db, antfly_slice table_name, antfly_slice proof, antfly_slice row_key, antfly_slice json, antfly_slice private_bytes);
+antfly_error_code antfly_db_protected_get(antfly_db *db, antfly_slice table_name, antfly_slice proof, antfly_slice row_key, bool decrypt, antfly_buffer *out_json, antfly_buffer *out_private_bytes);
+antfly_error_code antfly_db_protected_delete(antfly_db *db, antfly_slice table_name, antfly_slice proof, antfly_slice row_key);
+antfly_error_code antfly_db_protected_select_json(antfly_db *db, antfly_slice table_name, antfly_slice proof, antfly_slice sql, antfly_slice parameters_json, antfly_buffer *out_result);
 antfly_error_code antfly_db_create_table_json(antfly_db *db, antfly_slice table_name, antfly_slice schema_json);
 /* A table handle supports the document/schema/index/enrichment APIs. Close it
  * with antfly_db_close. Database close invalidates all its table handles. DROP

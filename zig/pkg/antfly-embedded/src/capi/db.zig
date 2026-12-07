@@ -4903,7 +4903,23 @@ fn restoreDatabaseArchiveToDirectory(
     try transition.reconcilePublished();
     switch (mode) {
         .create => if (capiPathExists(io, live_path)) return error.PathAlreadyExists,
-        .replace => try @import("directory_keys.zig").verifyReplacement(alloc, io, live_path, directory_keys),
+        .replace => {
+            try @import("directory_keys.zig").verifyReplacement(alloc, io, live_path, directory_keys);
+            if (std.Io.Dir.cwd().openDir(io, live_path, .{ .iterate = true })) |opened| {
+                var target = opened;
+                defer target.close(io);
+                var entries = target.iterate();
+                if (try entries.next(io) != null) {
+                    var options = db_mod.OpenOptions{ .open_mode = .query_readonly, .primary_only_readonly = true, .exclusive_generation = &transition, .prefer_existing_identity_namespace = true };
+                    if (directory_keys) |keys| options.primary_backend.lsm.directory_key = keys.root();
+                    var current = try db_mod.DB.open(alloc, live_path, options);
+                    defer current.close();
+                    var read = try current.core.store.beginReadTxn();
+                    defer read.abort();
+                    try @import("../storage/lite/embedded_catalog.zig").requireExportCoverage(alloc, &read, false);
+                }
+            } else |err| if (err != error.FileNotFound) return err;
+        },
         .import_into_empty => {
             // The mounted preflight released its read lease. A writer could
             // have committed and closed before we acquired the exclusive lease.
@@ -9800,7 +9816,7 @@ pub fn antfly_db_curate_entity_json(handle_ptr: ?*anyopaque, entity_table: capi.
         guard.leave();
         return waitResolverCurationResponse(handle_ptr, wait_timeout, out, wait_targets);
     }
-    tables.load(handle) catch |err| return capi.mapError(err);
+    tables.loadOrdinary(handle) catch |err| return capi.mapError(err);
     const Pending = struct { db: *db_mod.DB, source: []const u8, cfg: db_mod.ResolverConfig, request: pure.curation.Request, edit: pure.curation.Plan };
     var pending: std.ArrayListUnmanaged(Pending) = .empty;
     var sources: std.ArrayListUnmanaged(struct { db: *db_mod.DB, name: []const u8 }) = .empty;

@@ -301,6 +301,7 @@ _FUNCTIONS: list[tuple[str, list[object], object]] = [
     ("antfly_db_artifact_origin_counts_json", [_VOID_P, AntflySlice, ctypes.c_uint32, _BUF_P], _ERR),
     ("antfly_db_close", [_VOID_P], None),
     ("antfly_buffer_free", [_BUF_P], None),
+    ("antfly_buffer_free_zero", [_BUF_P], None),
     (
         "antfly_db_batch",
         [
@@ -373,6 +374,13 @@ _FUNCTIONS: list[tuple[str, list[object], object]] = [
     ("antfly_db_cypher_json", [_VOID_P, AntflySlice, AntflySlice, _BUF_P], _ERR),
     ("antfly_db_graph_write_status_json", [_VOID_P, AntflySlice, _BUF_P], _ERR),
     ("antfly_db_open_table", [_VOID_P, AntflySlice, ctypes.POINTER(_VOID_P)], _ERR),
+    ("antfly_db_set_protected_table_authority", [_VOID_P, AntflySlice, AntflySlice], _ERR),
+    ("antfly_db_set_protected_table_revisions", [_VOID_P, ctypes.c_uint64, ctypes.c_uint64], _ERR),
+    ("antfly_db_protected_table_policy", [_VOID_P, AntflySlice, _BUF_P], _ERR),
+    ("antfly_db_protected_put", [_VOID_P, AntflySlice, AntflySlice, AntflySlice, AntflySlice, AntflySlice], _ERR),
+    ("antfly_db_protected_get", [_VOID_P, AntflySlice, AntflySlice, AntflySlice, ctypes.c_bool, _BUF_P, _BUF_P], _ERR),
+    ("antfly_db_protected_delete", [_VOID_P, AntflySlice, AntflySlice, AntflySlice], _ERR),
+    ("antfly_db_protected_select_json", [_VOID_P, AntflySlice, AntflySlice, AntflySlice, AntflySlice, _BUF_P], _ERR),
     ("antfly_db_create_table_json", [_VOID_P, AntflySlice, AntflySlice], _ERR),
     ("antfly_db_drop_table", [_VOID_P, AntflySlice], _ERR),
     ("antfly_db_list_tables_json", [_VOID_P, _BUF_P], _ERR),
@@ -440,6 +448,14 @@ _FUNCTIONS: list[tuple[str, list[object], object]] = [
 # loads; the methods that need them raise UnsupportedError.
 _OPTIONAL_FUNCTIONS = frozenset(
     {
+        "antfly_buffer_free_zero",
+        "antfly_db_set_protected_table_authority",
+        "antfly_db_set_protected_table_revisions",
+        "antfly_db_protected_table_policy",
+        "antfly_db_protected_put",
+        "antfly_db_protected_get",
+        "antfly_db_protected_delete",
+        "antfly_db_protected_select_json",
         "antfly_db_backup_encrypted_file",
         "antfly_db_import_encrypted_file",
         "antfly_db_open_with_keyring",

@@ -1,0 +1,109 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Named protected tables in an embedded directory database."""
+
+from __future__ import annotations
+
+import ctypes
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any
+
+from . import _ffi, errors
+from ._json import JSONInput, decode_json_response, encode_json_input, encode_text
+
+if TYPE_CHECKING:
+    from ._database import Database
+
+
+def protected_call(root: Database, operation: str, *inputs: bytes | int | bool, outputs: int = 0) -> list[bytes | None]:
+    function = getattr(root._lib, "antfly_db_" + operation, None)
+    wipe = getattr(root._lib, "antfly_buffer_free_zero", None)
+    if function is None or wipe is None:
+        raise errors.UnsupportedError(message="This native library does not expose named protected tables")
+    handle = root._acquire()
+    buffers = []
+    owners = []
+    try:
+        args = []
+        for value in inputs:
+            if isinstance(value, bytes):
+                view, owner = _ffi.make_slice(value)
+                if owner is not None:
+                    owners.append(owner)
+                args.append(view)
+            else:
+                args.append(value)
+        buffers = [_ffi.AntflyBuffer() for _ in range(outputs)]
+        errors.raise_for_code(function(ctypes.c_void_p(handle), *args, *(ctypes.byref(buf) for buf in buffers)))
+        return [ctypes.string_at(buf.ptr, buf.len) if buf.ptr else None for buf in buffers]
+    finally:
+        for buf in buffers:
+            wipe(ctypes.byref(buf))
+        for owner in owners:
+            ctypes.memset(owner, 0, ctypes.sizeof(owner))
+        root._release()
+
+
+class ProtectedTable:
+    """A named view borrowing its database. Keep the root open while using it."""
+
+    def __init__(self, root: Database, name: str):
+        self._root = root
+        self._name = encode_text(name)
+
+    def policy(self) -> dict:
+        """Return the durable enrollment for a trusted proof issuer."""
+        (value,) = protected_call(self._root, "protected_table_policy", self._name, outputs=1)
+        return decode_json_response(value, False)
+
+    def put(self, proof: str | bytes, key: str | bytes, value: JSONInput, *, private_bytes: bytes = b"") -> None:
+        """Write document JSON, or public relational JSON with its separate binary value."""
+        if not isinstance(private_bytes, bytes):
+            raise TypeError("private_bytes must be bytes")
+        protected_call(
+            self._root,
+            "protected_put",
+            self._name,
+            encode_text(proof),
+            encode_text(key),
+            encode_json_input(value),
+            private_bytes,
+        )
+
+    def get(
+        self, proof: str | bytes, key: str | bytes, *, decrypt: bool = False, raw: bool = False
+    ) -> tuple[Any, bytes | None]:
+        """Return (document or public row, private bytes). Missing keys raise NotFoundError."""
+        value, private_bytes = protected_call(
+            self._root, "protected_get", self._name, encode_text(proof), encode_text(key), decrypt, outputs=2
+        )
+        return decode_json_response(value, raw), private_bytes
+
+    def delete(self, proof: str | bytes, key: str | bytes) -> None:
+        protected_call(self._root, "protected_delete", self._name, encode_text(proof), encode_text(key))
+
+    def select(self, proof: str | bytes, sql: str, parameters: Sequence[Any] = (), *, raw: bool = False) -> Any:
+        """Query the public relational columns using a signed read proof."""
+        (value,) = protected_call(
+            self._root,
+            "protected_select_json",
+            self._name,
+            encode_text(proof),
+            encode_text(sql),
+            encode_json_input(list(parameters)),
+            outputs=1,
+        )
+        return decode_json_response(value, raw)

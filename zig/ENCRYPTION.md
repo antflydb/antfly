@@ -385,6 +385,43 @@ The schema accepts up to 64 columns and a protected value up to 64 KiB. A `relat
 
 Embedded SQL can query public columns through `queryPublic(allocator, read_proof, sql, parameters)`. For example, `SELECT visits FROM vitals WHERE visits = $1` binds an integer parameter and reads one native statement snapshot. The SQL catalog exposes public columns and the virtual row identity. The private binary column stays inaccessible to SQL projection and predicates. This entry point accepts read-only SELECT statements, disables disk spill and requires no private-column key provider. Access through pgwire, generic file opens and logical restore staging remains closed. For recovery, use a closed physical copy and the enrolled grants. [Native protected column schema](pkg/antfly-embedded/src/storage/lite/protected_column_schema.zig)
 
+### Named managed tables in an embedded directory
+
+On an embedded directory root, call `antfly_db_set_protected_table_authority` with the trusted database name, proof issuer, live principal revision and SQL catalog epoch, the file and optional field keyring paths, and a signing secret supplied in a separate slice. Reinstall this process-local configuration after opening the database. The host calls `antfly_db_set_protected_table_revisions` when its principal or SQL grants change. Credentials for the relational owner carry the effective SQL role instance IDs admitted at that epoch.
+
+Use `antfly_db_create_table_json` with the name and schema. A document table can enroll a private string using the following schema.
+
+```json
+{
+  "storage_mode": "protected_document",
+  "managed_encryption": {
+    "field": "notes",
+    "read_role": "reviewer",
+    "write_role": "author",
+    "decrypt_role": "doctor"
+  }
+}
+```
+
+For a relational table, declare the restricted row schema described above, change its `storage_mode` to `protected_relational`, and add `managed_encryption` with the binary column name and three SQL role instance IDs. The root catalog records the name, stable table ID, issuer, schema and immutable policy. An unencrypted root exposes this metadata. The encrypted child lives at `embedded/tables/<id>.aflite`. Legacy root catalog readers reject the enrolled format.
+
+The ordinary table list includes enrolled names. Use `antfly_db_protected_table_policy` to retrieve the exact scope for the trusted issuer. `antfly_db_protected_put`, `get` and `delete` require the corresponding signed proof. The relational API carries private bytes separately from public JSON. An authorized document get can include the decrypted field in its JSON. Use `antfly_buffer_free_zero` for returned plaintext. `antfly_db_protected_select_json` admits read-only SQL over public relational columns. Generic table handles and ordinary drop operations reject enrolled names. [C API signatures](pkg/antfly-embedded/include/antfly.h)
+
+The Python embedded SDK exposes the same operations on a directory root. For an enrolled relational table, pass the binary column independently and request decryption explicitly.
+
+```python
+with af.open(path, storage=af.Storage.DIRECTORY) as db:
+    db.configure_protected_tables(options, signing_secret=issuer_secret)
+    db.create_table("vitals", relational_schema)
+    vitals = db.protected_table("vitals")
+    # The trusted issuer signs permissions for the scope in vitals.policy().
+    vitals.put(write_proof, "visit-1", {"visits": 2}, private_bytes=b"notes")
+    public, private = vitals.get(read_proof, "visit-1")  # private is None
+    result = vitals.select(read_proof, "SELECT visits FROM vitals")
+```
+
+Whole-database logical export and replacement of an enrolled directory reject the operation until the archive can preserve each child and policy. A selected logical backup can include ordinary tables. Recover the complete protected database from a consistent physical copy taken after closing the directory root, including every child file, with the matching provider configuration and historical keys. Named enrollment inside a single Lite file, migrations of existing ordinary tables, cluster enrollment, and pgwire access remain open.
+
 ### PostgreSQL compatibility
 
 PostgreSQL exposes value-level encryption through functions such as `pgp_sym_encrypt(text, password)`, which returns `bytea`, and `pgp_sym_decrypt(bytea, password)`, which returns text. The caller supplies the passphrase and chooses when to decrypt. Both the passphrase and plaintext reach the server. PostgreSQL also documents filesystem and block-device encryption for data partitions. [PostgreSQL pgcrypto](https://www.postgresql.org/docs/current/pgcrypto.html) · [PostgreSQL encryption options](https://www.postgresql.org/docs/current/encryption-options.html)
