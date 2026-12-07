@@ -57548,9 +57548,11 @@ int antfly_metal_use_grouped_q4_routed_prefill(termite_metal_decode_runtime *run
 int antfly_metal_supports_grouped_q4_routed_prefill(termite_metal_decode_runtime *runtime) {
     if (!runtime) return 0;
     if (!runtime->grouped_flash_prefill) {
-        // The ordinary resident request uses its original attention and RMS schedules.
-        // The caller checks the explicit device-routing switch and projection geometry.
-        if (!antfly_metal_resident_decode_request) return 0;
+        // The ordinary path keeps its attention and RMS schedules. Explicit
+        // opt-in also permits streamed requests to bind the current layer's
+        // packed expert banks using their no-copy mappings.
+        if (!antfly_metal_resident_decode_request &&
+            !termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_DEVICE_PREFILL_ROUTES"))) return 0;
         termite_metal_prepare_grouped_q4_projection(runtime);
     }
     return runtime->q4_0_grouped_projection_pipeline &&
