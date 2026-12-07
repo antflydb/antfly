@@ -432,6 +432,7 @@ pub fn encodeProjectedVideoWithBudget(
         // final patch rows directly into the matrix consumed by the projector.
         patch_batch: ?CT = null,
         direct_patch_batches: bool = false,
+        direct_patch_frames: usize = 0,
         pending_count: usize = 0,
         geometry: ?Geometry = null,
         capacity: usize,
@@ -640,6 +641,7 @@ pub fn encodeProjectedVideoWithBudget(
                     const destination = try self.cb.sliceRows2D(self.allocator, self.patch_batch.?, self.pending_count * rows, rows, width);
                     errdefer self.cb.free(destination);
                     try gpu_compute.preprocessResidentRgbInto(rgb, raster[0], raster[1], @intCast(g.width), @intCast(g.height), destination);
+                    self.direct_patch_frames += 1;
                     break :resized destination;
                 }
                 break :resized try gpu_compute.preprocessResidentRgb(rgb, raster[0], raster[1], @intCast(g.width), @intCast(g.height), if (self.cfg.direct_unified) .channel_planar_unit else .channel_planar_centered);
@@ -680,7 +682,7 @@ pub fn encodeProjectedVideoWithBudget(
     try state.flush();
     if (state.trace_phases) {
         const total = platform.time.monotonicNs() - begin;
-        std.log.info("gemma4_video_phases frames={d} decoded={d} batches={d} demux_decode_delivery_ns={d} prepare_pixels_ns={d} vision_and_row_copy_ns={d} total_ns={d} patch_assembly_ns={d} projection_ns={d} row_assembly_ns={d}", .{ state.count, stats.decoded_frames, state.batches, total - state.prepare_ns - state.project_ns, state.prepare_ns, state.project_ns, total, state.patch_assembly_ns, state.projection_ns, state.row_assembly_ns });
+        std.log.info("gemma4_video_phases frames={d} decoded={d} batches={d} demux_decode_delivery_ns={d} prepare_pixels_ns={d} vision_and_row_copy_ns={d} total_ns={d} patch_assembly_ns={d} projection_ns={d} row_assembly_ns={d} direct_patch_frames={d}", .{ state.count, stats.decoded_frames, state.batches, total - state.prepare_ns - state.project_ns, state.prepare_ns, state.project_ns, total, state.patch_assembly_ns, state.projection_ns, state.row_assembly_ns, state.direct_patch_frames });
     }
     if (state.count != state.planned_frames) return error.InvalidVideoGeometry;
     const embeddings = state.output orelse return error.InvalidVideoGeometry;
