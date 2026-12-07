@@ -915,7 +915,10 @@ after mount, serves writes and reads, and exports a portable backup under an
 independent archive key. A separate directory owner imports and reopens all
 rows using a recovery keyring. Cold reopen makes one decrypt request for the
 root and one for the named table. Production AWS account and IAM qualification
-remain open. [KMS recovery test](../py/packages/embedded/tests/test_kms_encryption.py)
+remain open. The rebuilt v14 macOS CLI and SDK passed the three
+local KMS recovery cases together, including a cold retry after the original
+wrapping key was removed.
+[KMS recovery test](../py/packages/embedded/tests/test_kms_encryption.py)
 
 A native same-owner checkpoint retains the wrapped key present when the
 checkpoint was pinned. The version 5 primary inventory requires both the

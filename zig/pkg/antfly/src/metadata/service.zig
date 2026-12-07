@@ -4991,24 +4991,26 @@ pub fn submitSqlSelinuxAuthority(service: anytype, context: api_operation.Reques
 
 /// The coordinator must have administrative authority to create a reservation.
 /// Installation independently requires the enrolled storage root signature.
-pub fn reserveManagedTable(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, pending: @import("managed_table_birth.zig").Pending) ![]u8 {
+pub fn reserveManagedTable(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, request: @import("managed_table_birth.zig").Request) ![]u8 {
     if (!context.setting_admin) return error.Forbidden;
     try context.ensureActive();
-    if (pending.group != service.metadata_group_id) return error.CatalogGenerationChanged;
-    const bytes = try std.json.Stringify.valueAlloc(a, pending, .{});
-    errdefer a.free(bytes);
+    try request.validate();
+    const group = service.metadata_group_id;
     try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_table_birth_version);
     try service.ensureLinearizableReadWithContext(context);
     const store = service.projectedStore() orelse return error.MissingMetadataStore;
-    const receipt = proposal: {
-        service.lockCatalogMutation();
-        defer service.unlockCatalogMutation();
-        try store.managedTableReservationControl(pending.group, bytes, false);
-        break :proposal try proposeCatalogWithContext(service, context, .{ .reserve_managed_table = bytes });
-    };
+    service.lockCatalogMutation();
+    var locked = true;
+    defer if (locked) service.unlockCatalogMutation();
+    const bytes = try store.prepareManagedTableReservation(a, group, request);
+    errdefer a.free(bytes);
+    try store.managedTableReservationControl(group, bytes, false);
+    const receipt = try proposeCatalogWithContext(service, context, .{ .reserve_managed_table = bytes });
+    service.unlockCatalogMutation();
+    locked = false;
     service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
     service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
-    store.managedTableReservationControl(pending.group, bytes, true) catch return error.MetadataMutationOutcomeUnknown;
+    store.managedTableReservationControl(group, bytes, true) catch return error.MetadataMutationOutcomeUnknown;
     return bytes;
 }
 

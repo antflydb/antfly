@@ -24788,6 +24788,68 @@ pub const RaftApplyStore = struct {
         }
     }
 
+    /// Resolve a proposed managed table against a pinned metadata read.
+    /// The apply path still checks namespace, revision and OID independently.
+    pub fn prepareManagedTableReservation(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, request: managed_birth.Request) ![]u8 {
+        try request.validate();
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        _ = try self.requireTopologyActivationTxn(&txn, group, topology_protocol.managed_table_birth_version);
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var buf: [128]u8 = undefined;
+        const incarnation = (try stagingGet(&txn, try metadataIncarnationKeyForGroup(&buf, group))) orelse return error.CatalogGenerationChanged;
+        const cluster = (try decodeMetadataIncarnationRecord(incarnation)).incarnation;
+        const meta = try system_catalog_storage.readMeta(a, &txn, group);
+        const location = try managedTableCatalogLocation(a, &txn, group, request.namespace_id);
+        const key: relation_names.Key = .{ .namespace_id = request.namespace_id, .name = request.logical_name };
+        const name_key = try key.storageKeyAlloc(a, group);
+        var revision = meta.revision;
+        var oid: u64 = undefined;
+        var previous: ?[]const u8 = null;
+        if (try stagingGet(&txn, name_key)) |stored| {
+            const entry = try relation_names.Entry.decode(stored);
+            try key.validateEntry(entry);
+            if (entry.active != null) return error.CatalogAlreadyExists;
+            if (entry.pending) |owner| {
+                const plan_key = try managed_birth.keyForTable(&buf, group, owner.table_id);
+                const saved = (try stagingGet(&txn, plan_key)) orelse return error.CatalogAlreadyExists;
+                var checked = try managed_birth.checked(a, saved);
+                defer checked.deinit();
+                if (!(try checked.value.owner(a)).eql(owner)) return error.CatalogGenerationChanged;
+                oid = checked.value.catalog_id;
+                revision = checked.value.previous_revision;
+                previous = saved;
+            }
+        }
+        if (previous == null) {
+            const reader: CatalogReader = .{ .store = self, .view = .{ .alloc = a, .txn = &txn, .group_id = group, .meta = meta } };
+            oid = try system_catalog.nextRelationOid(reader, meta.next_id);
+        }
+        const candidate = try managed_birth.Pending.prepare(a, request, group, cluster, location.database, location.namespace, oid, revision);
+        const encoded = try std.json.Stringify.valueAlloc(alloc, candidate, .{});
+        errdefer alloc.free(encoded);
+        if (previous) |saved| if (!std.mem.eql(u8, saved, encoded)) return error.CatalogAlreadyExists;
+        return encoded;
+    }
+
+    fn managedTableCatalogLocation(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, namespace_id: u64) !struct { database: []const u8, namespace: []const u8 } {
+        const nsp = if (namespace_id == system_catalog.default_namespace_id)
+            system_catalog.default_namespace
+        else namespace: {
+            const owned = (try system_catalog_storage.getById(a, txn, group, .namespace, namespace_id)) orelse return error.CatalogGenerationChanged;
+            break :namespace owned.value;
+        };
+        const database = if (nsp.parent_id == system_catalog.default_database_id)
+            system_catalog.default_database.name
+        else database: {
+            const owned = (try system_catalog_storage.getById(a, txn, group, .database, nsp.parent_id)) orelse return error.CatalogGenerationChanged;
+            break :database owned.value.name;
+        };
+        return .{ .database = database, .namespace = nsp.name };
+    }
+
     pub fn managedTableReservationControl(self: *RaftApplyStore, group: u64, bytes: []const u8, observe: bool) !void {
         var txn = try self.store.beginWriteTxn();
         defer txn.abort();
@@ -24814,21 +24876,9 @@ pub const RaftApplyStore = struct {
         const reader: CatalogReader = .{ .store = self, .view = .{ .alloc = a, .txn = txn, .group_id = group, .meta = meta } };
         const oid = try system_catalog.nextRelationOid(reader, meta.next_id);
         if (pending.catalog_id != oid or pending.previous_revision != meta.revision) return error.CatalogGenerationChanged;
-        const nsp = if (pending.namespace_id == system_catalog.default_namespace_id)
-            system_catalog.default_namespace
-        else namespace: {
-            const owned = (try system_catalog_storage.getById(a, txn, group, .namespace, pending.namespace_id)) orelse return error.CatalogGenerationChanged;
-            // The request arena owns the namespace strings until apply returns.
-            break :namespace owned.value;
-        };
-        const database = if (nsp.parent_id == system_catalog.default_database_id)
-            system_catalog.default_database.name
-        else database: {
-            const owned = (try system_catalog_storage.getById(a, txn, group, .database, nsp.parent_id)) orelse return error.CatalogGenerationChanged;
-            break :database owned.value.name;
-        };
-        if (!std.mem.eql(u8, nsp.name, pending.definition.policy.proof_binding.?.namespace) or
-            !std.mem.eql(u8, database, pending.definition.policy.database)) return error.CatalogGenerationChanged;
+        const location = try managedTableCatalogLocation(a, txn, group, pending.namespace_id);
+        if (!std.mem.eql(u8, location.namespace, pending.definition.policy.proof_binding.?.namespace) or
+            !std.mem.eql(u8, location.database, pending.definition.policy.database)) return error.CatalogGenerationChanged;
         const policy = pending.definition.policy;
         if ((try self.getTableTxn(a, txn, group, policy.table_id)) != null or
             (try system_catalog_storage.getBindingForStorage(a, txn, group, policy.proof_binding.?.physical_name)) != null or
@@ -87889,7 +87939,7 @@ test "managed hidden table staging rolls back and replays from the durable catal
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try std.fmt.allocPrint(scratch, ".zig-cache/tmp/{s}/managed-table-birth", .{tmp.sub_path});
-    const pending = try birth.Pending.prepare(scratch, .{
+    const request: birth.Request = .{
         .namespace_id = system_catalog.default_namespace_id,
         .logical_name = "reports",
         .issuer = "operator",
@@ -87898,7 +87948,8 @@ test "managed hidden table staging rolls back and replays from the durable catal
         .schema_json =
         \\{"storage_mode":"protected_document","managed_encryption":{"field":"notes","read_role":"reader","write_role":"author","decrypt_role":"clinical"}}
         ,
-    }, 1, @splat('5'), system_catalog.default_database_name, system_catalog.default_namespace_name, 3, 0);
+    };
+    const pending = try birth.Pending.prepare(scratch, request, 1, @splat('5'), system_catalog.default_database_name, system_catalog.default_namespace_name, 3, 0);
     var buf: [128]u8 = undefined;
     const plan_key = try pending.key(&buf);
     const relation: relation_names.Key = .{ .namespace_id = pending.namespace_id, .name = pending.definition.policy.table };
@@ -87937,6 +87988,7 @@ test "managed hidden table staging rolls back and replays from the durable catal
             try txn.put(feature_key, feature);
             try txn.commit();
         }
+        try std.testing.expectEqualStrings(bytes, try store.prepareManagedTableReservation(scratch, pending.group, request));
         try store.managedTableReservationControl(pending.group, bytes, false);
         try std.testing.expectError(error.MetadataMutationOutcomeUnknown, store.managedTableReservationControl(pending.group, bytes, true));
         try store.applyStandaloneCommand(pending.group, cmd);
@@ -87951,6 +88003,10 @@ test "managed hidden table staging rolls back and replays from the durable catal
     var reopened = try RaftApplyStore.init(a, .{ .root_dir = root });
     defer reopened.deinit();
     try reopened.managedTableReservationControl(pending.group, bytes, true);
+    try std.testing.expectEqualStrings(bytes, try reopened.prepareManagedTableReservation(scratch, pending.group, request));
+    var conflict = request;
+    conflict.policy_id = @splat(8);
+    try std.testing.expectError(error.CatalogAlreadyExists, reopened.prepareManagedTableReservation(scratch, pending.group, conflict));
     {
         var txn = try reopened.store.beginWriteTxn();
         errdefer txn.abort();

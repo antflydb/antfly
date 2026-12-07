@@ -3786,11 +3786,11 @@ const LocalStandaloneMetadata = struct {
                 if (!(parsed.value.isAcknowledged(request) catch return error.MetadataMutationOutcomeUnknown)) return error.MetadataMutationOutcomeUnknown;
                 return observed;
             },
-            .reserve_managed_table => |pending| {
+            .reserve_managed_table => |request| {
                 if (!context.setting_admin) return error.Forbidden;
                 const store = self.lifecycle_store orelse return error.UnsupportedOperation;
                 const group = group_ids.main_metadata_group_id;
-                const bytes = try std.json.Stringify.valueAlloc(alloc, pending, .{});
+                const bytes = try store.prepareManagedTableReservation(alloc, group, request);
                 errdefer alloc.free(bytes);
                 try store.managedTableReservationControl(group, bytes, false);
                 const prior_revision = self.durable_revision;
@@ -17234,7 +17234,7 @@ test "standalone native index owner catalog calls preserve authority and capabil
         .managed_table_file = .{ .reserve = std.mem.zeroes(@import("../metadata/managed_table_file.zig").Plan) },
     }));
     try std.testing.expectError(error.Forbidden, LocalStandaloneMetadata.systemCatalog(&metadata, alloc, .{}, .{
-        .reserve_managed_table = std.mem.zeroes(@import("../metadata/managed_table_birth.zig").Pending),
+        .reserve_managed_table = std.mem.zeroes(@import("../metadata/managed_table_birth.zig").Request),
     }));
     var corrupt_enrollment = enrollment;
     corrupt_enrollment.signature[0] ^= 1;

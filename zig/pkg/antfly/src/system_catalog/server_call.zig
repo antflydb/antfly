@@ -240,7 +240,7 @@ pub const Call = union(enum) {
     fk_initial_retirement_page: @import("../metadata/fk_initial_retirement_wire.zig").PageRequest,
     store_root_enroll: @import("../metadata/store_root_enrollment.zig").Request,
     managed_table_file: @import("../metadata/managed_table_file.zig").Command,
-    reserve_managed_table: @import("../metadata/managed_table_birth.zig").Pending,
+    reserve_managed_table: @import("../metadata/managed_table_birth.zig").Request,
     /// Exact, linearizable read used to resolve an ambiguous enrollment response.
     store_root_enrollment_status: @import("../metadata/store_root_enrollment.zig").Identity,
     fk_initial_retirement_signed_page: @import("../metadata/fk_initial_retirement_wire.zig").SignedPageRequest,

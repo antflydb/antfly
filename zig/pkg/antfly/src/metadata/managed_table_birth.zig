@@ -89,7 +89,7 @@ pub const Pending = struct {
     }
 
     pub fn key(self: Pending, buf: []u8) ![]const u8 {
-        return std.fmt.bufPrint(buf, "metadata:{x:0>16}:managed-table-birth:{x:0>16}", .{ self.group, self.definition.policy.table_id });
+        return keyForTable(buf, self.group, self.definition.policy.table_id);
     }
 };
 
@@ -125,6 +125,10 @@ fn get(txn: anytype, key: []const u8) !?[]const u8 {
         if (err == error.NotFound) return null;
         return err;
     };
+}
+
+pub fn keyForTable(buf: []u8, group: u64, table: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, "metadata:{x:0>16}:managed-table-birth:{x:0>16}", .{ group, table });
 }
 
 pub fn prefix(buf: []u8, group: u64) ![]const u8 {
