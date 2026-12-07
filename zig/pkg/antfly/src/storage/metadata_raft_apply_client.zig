@@ -2135,6 +2135,28 @@ fn consumerTests() type {
                 try std.testing.expect((try store.getSqlExtensionControl(scratch, group, "missing")) == null);
             }
         }
+        test "standalone catalog stores ordinary table settings across the production storage boundary" {
+            const a = std.testing.allocator;
+            var directory = std.testing.tmpDir(.{});
+            defer directory.cleanup();
+            const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/table-settings", .{directory.sub_path});
+            defer a.free(root);
+            const group = @import("antfly_local_sources").common_group_ids.main_metadata_group_id;
+            const table: metadata.TableRecord = .{ .table_id = 7, .name = "patients", .indexes_json = "{}", .storage = .{ .dense_embeddings = .vector_store } };
+            {
+                var store = try RaftApplyStore.init(a, .{ .root_dir = root });
+                defer store.deinit();
+                try store.updateStandaloneCatalog(group, 0, .{ .auxiliary_json = "{}" });
+                try store.updateStandaloneCatalog(group, 1, .{ .tables = &.{table} });
+            }
+            var reopened = try RaftApplyStore.init(a, .{ .root_dir = root });
+            defer reopened.deinit();
+            const stored = (try reopened.getTable(a, group, table.table_id)).?;
+            defer metadata.table_manager.freeTable(a, stored);
+            try std.testing.expectEqualStrings(table.name, stored.name);
+            try std.testing.expectEqualDeep(table.storage, stored.storage);
+        }
+
         test "native metadata job state projections preserve CAS quotas cursors and cold ownership" {
             const a = std.testing.allocator;
             var directory = std.testing.tmpDir(.{});
