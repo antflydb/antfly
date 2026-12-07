@@ -619,9 +619,12 @@ file receipt with its enrolled root. Metadata rechecks current registration,
 placement, reporter and root generation before committing the receipt. A cold
 retry uses the same reserved file and checks the committed outcome. Metadata
 snapshot recovery validates the journal address and historical root signature
-and requires topology protocol 266. Ordinary server table creation still
-needs hidden table and name allocation, placement reconciliation and
-grant-aware request routing before publication. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
+and requires topology protocol 266. Protocol 267 also supports an internal, administrator-authorized
+reservation for the hidden relation name and its catalog identity. The same
+Raft transaction stages the immutable request and advances the relation ID
+counter. An exact retry keeps the original ID. Snapshot readers check the
+retained claim and cluster incarnation. Public server creation still needs
+replica placement reconciliation, grant-aware routing and atomic publication. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
 
 Named enrollment inside a single Lite file and migration of ordinary tables into
 managed tables remain open. To support managed tables through pgwire, the server

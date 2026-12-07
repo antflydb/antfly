@@ -13560,6 +13560,7 @@ pub const TransitionCommand = union(enum) {
     apply_fk_initial_create: []const u8,
     apply_store_root_enrollment: []const u8,
     apply_managed_table_file: []const u8,
+    reserve_managed_table: []const u8,
     ack_initial_fk_retirement: []const u8,
     publish_secret_collection: []const u8,
     initialize_metadata_incarnation: metadata_incarnation.MetadataClusterIncarnation,
@@ -13737,7 +13738,7 @@ pub const TransitionCommand = union(enum) {
             .mutate_lake_index_lifecycle => |*command| command.mutation.deinitOwned(alloc),
             .apply_changefeed_control, .apply_pg_publication, .apply_source_control, .apply_restore_staging, .reserve_sql_catalog_restore, .accept_sql_catalog_progress, .update_sql_selinux_authority, .apply_relation_reconciliation => |bytes| alloc.free(bytes),
             .upsert_schema_progress_batch => |records| alloc.free(records),
-            .apply_transaction_sessions, .apply_sql_relation_boot, .apply_sql_completion_reference, .apply_table_retirement, .apply_scope_retirement, .apply_sql_graph_preparation, .apply_sql_lock_scope, .apply_sql_prepared_transaction, .apply_resolver_authority, .apply_sql_sequence_counter, .complete_relational_index_source, .accept_relational_index_delivery, .ack_relational_index_publication, .begin_relational_index_publication, .publish_secret_collection, .activate_topology_protocol, .apply_system_catalog, .apply_sql_settings, .apply_sql_policies, .apply_sql_policy_publication, .apply_fk_generation_publication, .apply_fk_initial_create, .apply_store_root_enrollment, .apply_managed_table_file, .ack_initial_fk_retirement, .apply_store_report_update, .apply_store_report_baseline => |bytes| alloc.free(bytes),
+            .apply_transaction_sessions, .apply_sql_relation_boot, .apply_sql_completion_reference, .apply_table_retirement, .apply_scope_retirement, .apply_sql_graph_preparation, .apply_sql_lock_scope, .apply_sql_prepared_transaction, .apply_resolver_authority, .apply_sql_sequence_counter, .complete_relational_index_source, .accept_relational_index_delivery, .ack_relational_index_publication, .begin_relational_index_publication, .publish_secret_collection, .activate_topology_protocol, .apply_system_catalog, .apply_sql_settings, .apply_sql_policies, .apply_sql_policy_publication, .apply_fk_generation_publication, .apply_fk_initial_create, .apply_store_root_enrollment, .apply_managed_table_file, .reserve_managed_table, .ack_initial_fk_retirement, .apply_store_report_update, .apply_store_report_baseline => |bytes| alloc.free(bytes),
             .upsert_node, .register_node => |*record| {
                 metadata_table_manager.freeNode(alloc, record.*);
             },
@@ -13916,6 +13917,7 @@ pub fn validateTransitionCommandDataGroupIds(command: TransitionCommand) !void {
         .complete_relational_index_source => |bytes| if (bytes.len == 0 or bytes.len > index_delivery.max_completion_bytes) return error.InvalidGenerationPublication,
         .apply_fk_initial_create => |bytes| if (bytes.len == 0 or bytes.len > fk_generation_publication.max_bytes) return error.InvalidGenerationPublication,
         .apply_managed_table_file => |bytes| if (bytes.len == 0 or bytes.len > managed_file.max_command_bytes) return error.CatalogCommandTooLarge,
+        .reserve_managed_table => |bytes| if (bytes.len == 0 or bytes.len > managed_birth.max_command_bytes) return error.CatalogCommandTooLarge,
         .apply_store_root_enrollment, .ack_initial_fk_retirement => |bytes| if (bytes.len == 0 or bytes.len > 8192) return error.InvalidStoreRootEnrollment,
         .upsert_store, .upsert_store_heartbeat, .register_store => |record| {
             if (!metadata_table_manager.reporterFenceValid(
@@ -20229,7 +20231,7 @@ pub const RaftApplyStore = struct {
                 .adopt, .foreign_keys => true,
             },
             .apply_changefeed_control => false,
-            .apply_transaction_sessions, .apply_sql_lock_scope, .apply_sql_graph_preparation, .apply_sql_sequence_counter, .complete_relational_index_source, .accept_relational_index_delivery, .apply_store_root_enrollment, .apply_managed_table_file, .update_sql_selinux_authority => false,
+            .apply_transaction_sessions, .apply_sql_lock_scope, .apply_sql_graph_preparation, .apply_sql_sequence_counter, .complete_relational_index_source, .accept_relational_index_delivery, .apply_store_root_enrollment, .apply_managed_table_file, .reserve_managed_table, .update_sql_selinux_authority => false,
             else => true,
         });
         try self.stageStandaloneHotStandby(&txn, &capture, group_id);
@@ -24784,6 +24786,61 @@ pub const RaftApplyStore = struct {
                 _ = try sql_relation_boots.finishDrain(self.alloc, txn, group, value, Proof{ .native_instance = request.native_instance, .clean_digest = request.clean_digest });
             },
         }
+    }
+
+    pub fn managedTableReservationControl(self: *RaftApplyStore, group: u64, bytes: []const u8, observe: bool) !void {
+        var txn = try self.store.beginWriteTxn();
+        defer txn.abort();
+        if (observe) {
+            const plan = try managed_birth.checked(self.alloc, bytes);
+            defer plan.deinit();
+            var buf: [128]u8 = undefined;
+            if (try stagingGet(&txn, try plan.value.key(&buf)) == null) return error.MetadataMutationOutcomeUnknown;
+        }
+        try self.reserveManagedTableTxn(&txn, group, bytes);
+    }
+
+    fn reserveManagedTableTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, bytes: []const u8) !void {
+        _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.managed_table_birth_version);
+        var parsed = try managed_birth.checked(self.alloc, bytes);
+        defer parsed.deinit();
+        const a = parsed.arena.allocator();
+        const pending = parsed.value;
+        if (pending.group != group or !try metadataIncarnationMatchesTxn(txn, group, pending.cluster)) return error.CatalogGenerationChanged;
+        var buf: [128]u8 = undefined;
+        if (try stagingGet(txn, try pending.key(&buf)) != null) return managed_birth.stage(a, txn, pending);
+
+        const meta = try system_catalog_storage.readMeta(a, txn, group);
+        const reader: CatalogReader = .{ .store = self, .view = .{ .alloc = a, .txn = txn, .group_id = group, .meta = meta } };
+        const oid = try system_catalog.nextRelationOid(reader, meta.next_id);
+        if (pending.catalog_id != oid or pending.previous_revision != meta.revision) return error.CatalogGenerationChanged;
+        const nsp = if (pending.namespace_id == system_catalog.default_namespace_id)
+            system_catalog.default_namespace
+        else namespace: {
+            const owned = (try system_catalog_storage.getById(a, txn, group, .namespace, pending.namespace_id)) orelse return error.CatalogGenerationChanged;
+            // The request arena owns the namespace strings until apply returns.
+            break :namespace owned.value;
+        };
+        const database = if (nsp.parent_id == system_catalog.default_database_id)
+            system_catalog.default_database.name
+        else database: {
+            const owned = (try system_catalog_storage.getById(a, txn, group, .database, nsp.parent_id)) orelse return error.CatalogGenerationChanged;
+            break :database owned.value.name;
+        };
+        if (!std.mem.eql(u8, nsp.name, pending.definition.policy.proof_binding.?.namespace) or
+            !std.mem.eql(u8, database, pending.definition.policy.database)) return error.CatalogGenerationChanged;
+        const policy = pending.definition.policy;
+        if ((try self.getTableTxn(a, txn, group, policy.table_id)) != null or
+            (try system_catalog_storage.getBindingForStorage(a, txn, group, policy.proof_binding.?.physical_name)) != null or
+            (try system_catalog_storage.findIdentity(a, txn, group, .table, pending.namespace_id, policy.table)) != null or
+            (try system_catalog_storage.findIdentity(a, txn, group, .view, pending.namespace_id, policy.table)) != null) return error.CatalogAlreadyExists;
+        try managed_birth.stage(a, txn, pending);
+        // Validation above pinned both the starting counter and the selected OID.
+        // Any failure here must abort both staged metadata writes.
+        system_catalog_storage.reserveRelationOidRange(a, txn, group, meta.next_id, oid + 1) catch |err| switch (err) {
+            error.CatalogGenerationChanged => return error.InvalidMetadataSnapshot,
+            else => return err,
+        };
     }
 
     /// Resolve each authority from the same committed transaction as the file
@@ -37865,6 +37922,7 @@ pub const RaftApplyStore = struct {
             .publish_secret_collection => metadataSnapshotProjectionBit(.secret_collection),
             .apply_store_root_enrollment => metadataSnapshotProjectionBit(.store_root_enrollment),
             .apply_managed_table_file => metadataSnapshotProjectionBit(.managed_table_file),
+            .reserve_managed_table => metadataSnapshotProjectionBit(.managed_table_birth) | metadataSnapshotProjectionBit(.system_catalog) | metadataSnapshotProjectionBit(.relation_names),
             .ack_initial_fk_retirement => metadataSnapshotProjectionBit(.fk_initial_replica) | metadataSnapshotProjectionBit(.fk_initial_retire),
             .activate_topology_protocol => metadataSnapshotProjectionBit(.topology_activation),
             .update_sql_selinux_authority => metadataSnapshotProjectionBit(.topology_activation) | metadataSnapshotProjectionBit(.system_catalog),
@@ -41068,6 +41126,10 @@ pub const RaftApplyStore = struct {
             .apply_fk_initial_create => |bytes| self.applyCommittedFkInitialCreateTxn(txn, group_id, bytes) catch |err| {
                 std.log.err("initial FK metadata apply failed group={d} err={s}", .{ group_id, @errorName(err) });
                 return err;
+            },
+            .reserve_managed_table => |bytes| self.reserveManagedTableTxn(txn, group_id, bytes) catch |err| switch (err) {
+                error.CatalogAlreadyExists, error.CatalogGenerationChanged, error.TableTopologyProtocolUpgradeRequired => {},
+                else => return err,
             },
             .apply_managed_table_file => |bytes| self.applyManagedTableFileTxn(txn, group_id, bytes) catch |err| switch (err) {
                 error.StoreRootEnrollmentChanged, error.Forbidden, error.InvalidGenerationPublication, error.TableTopologyProtocolUpgradeRequired => {},
@@ -56065,6 +56127,7 @@ const TransitionTag = enum(u8) {
     remove_fk_initial_replica_intent = 72,
     apply_store_root_enrollment = 73,
     apply_managed_table_file = 109,
+    reserve_managed_table = 110,
     ack_initial_fk_retirement = 74,
     upsert_store_heartbeat = 55,
     apply_store_report_update = 56,
@@ -56336,6 +56399,12 @@ pub fn encodeTransitionCommand(alloc: std.mem.Allocator, command: TransitionComm
         .apply_fk_initial_create => |bytes| {
             if (bytes.len > fk_generation_publication.max_bytes) return error.CatalogCommandTooLarge;
             try out.append(alloc, @backingInt(TransitionTag.apply_fk_initial_create));
+            try appendRequiredString(alloc, &out, bytes);
+        },
+        .reserve_managed_table => |bytes| {
+            const checked = try managed_birth.checked(alloc, bytes);
+            defer checked.deinit();
+            try out.append(alloc, @backingInt(TransitionTag.reserve_managed_table));
             try appendRequiredString(alloc, &out, bytes);
         },
         .apply_managed_table_file => |bytes| {
@@ -56979,6 +57048,10 @@ pub fn decodeTransitionCommand(alloc: std.mem.Allocator, encoded: []const u8) !?
         .apply_fk_initial_create => blk: {
             if (encoded.len > fk_generation_publication.max_bytes + 16) return error.CatalogCommandTooLarge;
             break :blk .{ .apply_fk_initial_create = try readRequiredString(alloc, encoded, &pos) };
+        },
+        .reserve_managed_table => blk: {
+            if (encoded.len > managed_birth.max_command_bytes + 16) return error.CatalogCommandTooLarge;
+            break :blk .{ .reserve_managed_table = try readRequiredString(alloc, encoded, &pos) };
         },
         .apply_managed_table_file => blk: {
             if (encoded.len > managed_file.max_command_bytes + 16) return error.CatalogCommandTooLarge;
@@ -87817,7 +87890,7 @@ test "managed hidden table staging rolls back and replays from the durable catal
     defer tmp.cleanup();
     const root = try std.fmt.allocPrint(scratch, ".zig-cache/tmp/{s}/managed-table-birth", .{tmp.sub_path});
     const pending = try birth.Pending.prepare(scratch, .{
-        .namespace_id = 7,
+        .namespace_id = system_catalog.default_namespace_id,
         .logical_name = "reports",
         .issuer = "operator",
         .policy_id = @splat(3),
@@ -87825,11 +87898,18 @@ test "managed hidden table staging rolls back and replays from the durable catal
         .schema_json =
         \\{"storage_mode":"protected_document","managed_encryption":{"field":"notes","read_role":"reader","write_role":"author","decrypt_role":"clinical"}}
         ,
-    }, 1, @splat('5'), "app", "public", 41, 8);
+    }, 1, @splat('5'), system_catalog.default_database_name, system_catalog.default_namespace_name, 3, 0);
     var buf: [128]u8 = undefined;
     const plan_key = try pending.key(&buf);
     const relation: relation_names.Key = .{ .namespace_id = pending.namespace_id, .name = pending.definition.policy.table };
     const name_key = try relation.storageKeyAlloc(scratch, pending.group);
+    const bytes = try std.json.Stringify.valueAlloc(scratch, pending, .{});
+    const cmd: TransitionCommand = .{ .reserve_managed_table = bytes };
+    const wire = try encodeTransitionCommand(scratch, cmd);
+    var decoded = (try decodeTransitionCommand(scratch, wire)).?;
+    defer decoded.deinit(scratch);
+    try std.testing.expectEqualStrings(bytes, decoded.reserve_managed_table);
+
     {
         var store = try RaftApplyStore.init(a, .{ .root_dir = root });
         defer store.deinit();
@@ -87838,17 +87918,39 @@ test "managed hidden table staging rolls back and replays from the durable catal
             defer txn.abort();
             try birth.stage(scratch, &txn, pending);
         }
+        var addresses: [2][192]u8 = undefined;
+        const cluster_key = try metadataIncarnationKeyForGroup(&addresses[0], pending.group);
+        const feature_key = try RaftApplyStore.topologyActivationKeyForGroup(&addresses[1], pending.group);
         {
             var txn = try store.store.beginWriteTxn();
             errdefer txn.abort();
             try std.testing.expectError(error.NotFound, txn.get(plan_key));
             try std.testing.expectError(error.NotFound, txn.get(name_key));
-            try birth.stage(scratch, &txn, pending);
+            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.reserveManagedTableTxn(&txn, pending.group, bytes));
+            try txn.put(cluster_key, &pending.cluster);
+            const feature = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{
+                .version = topology_protocol.managed_table_birth_version,
+                .incarnation = pending.cluster,
+                .member_count = 1,
+                .membership_fingerprint = @splat(7),
+            }, .{});
+            try txn.put(feature_key, feature);
             try txn.commit();
         }
+        try store.managedTableReservationControl(pending.group, bytes, false);
+        try std.testing.expectError(error.MetadataMutationOutcomeUnknown, store.managedTableReservationControl(pending.group, bytes, true));
+        try store.applyStandaloneCommand(pending.group, cmd);
+        try store.applyStandaloneCommand(pending.group, cmd);
+        try store.managedTableReservationControl(pending.group, bytes, true);
+        var txn = try store.store.beginReadTxn();
+        defer txn.abort();
+        const catalog_meta = try system_catalog_storage.readMeta(scratch, &txn, pending.group);
+        try std.testing.expectEqual(pending.catalog_id + 1, catalog_meta.next_id);
+        try std.testing.expectEqual(pending.previous_revision, catalog_meta.revision);
     }
     var reopened = try RaftApplyStore.init(a, .{ .root_dir = root });
     defer reopened.deinit();
+    try reopened.managedTableReservationControl(pending.group, bytes, true);
     {
         var txn = try reopened.store.beginWriteTxn();
         errdefer txn.abort();

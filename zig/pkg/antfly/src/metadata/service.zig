@@ -4565,6 +4565,7 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
     const requires_v11 = switch (command) {
         .apply_sql_completion_reference => return metadata_topology_protocol.sql_completion_reference_version,
         .apply_managed_table_file => return metadata_topology_protocol.managed_table_file_version,
+        .reserve_managed_table => return metadata_topology_protocol.managed_table_birth_version,
         .apply_store_root_enrollment, .ack_initial_fk_retirement => return metadata_topology_protocol.store_root_enrollment_version,
         .apply_fk_generation_publication => return metadata_topology_protocol.fk_generation_column_addition_version,
         // Initial CREATE carries the v2 reservation and retirement scope in
@@ -4990,6 +4991,27 @@ pub fn submitSqlSelinuxAuthority(service: anytype, context: api_operation.Reques
 
 /// The coordinator must have administrative authority to create a reservation.
 /// Installation independently requires the enrolled storage root signature.
+pub fn reserveManagedTable(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, pending: @import("managed_table_birth.zig").Pending) ![]u8 {
+    if (!context.setting_admin) return error.Forbidden;
+    try context.ensureActive();
+    if (pending.group != service.metadata_group_id) return error.CatalogGenerationChanged;
+    const bytes = try std.json.Stringify.valueAlloc(a, pending, .{});
+    errdefer a.free(bytes);
+    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_table_birth_version);
+    try service.ensureLinearizableReadWithContext(context);
+    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    const receipt = proposal: {
+        service.lockCatalogMutation();
+        defer service.unlockCatalogMutation();
+        try store.managedTableReservationControl(pending.group, bytes, false);
+        break :proposal try proposeCatalogWithContext(service, context, .{ .reserve_managed_table = bytes });
+    };
+    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
+    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
+    store.managedTableReservationControl(pending.group, bytes, true) catch return error.MetadataMutationOutcomeUnknown;
+    return bytes;
+}
+
 pub fn mutateManagedTableFile(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, command: @import("managed_table_file.zig").Command) ![]u8 {
     if (command == .reserve and !context.setting_admin) return error.Forbidden;
     try context.ensureActive();

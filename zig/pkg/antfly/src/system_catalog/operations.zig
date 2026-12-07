@@ -3031,6 +3031,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         // generic operation.
         .fk_initial_retirement_page => error.InitialFkRetirementNotActivated,
         .managed_table_file => |command| @import("../metadata/service.zig").mutateManagedTableFile(svc, alloc, context, command),
+        .reserve_managed_table => |pending| @import("../metadata/service.zig").reserveManagedTable(svc, alloc, context, pending),
         .store_root_enroll, .fk_initial_retirement_ack => storeRootMutation(svc, alloc, context, input),
         .store_root_enrollment_status => |identity| storeRootEnrollmentStatus(svc, alloc, context, identity),
         .fk_initial_retirement_signed_page => |request| storeRootPage(svc, alloc, context, request),
