@@ -4130,7 +4130,7 @@ test "capi directory keyring admits the root and named tables and keeps imported
     try std.testing.expect(antfly_db_open_with_keyring(source, "source-owner", key_path, &readonly, &src) != .ok);
     var owner = "source-owner".*;
     {
-        const caller_key_path = try a.dupeZ(u8, key_path);
+        const caller_key_path = try a.dupeSentinel(u8, key_path, 0);
         defer a.free(caller_key_path);
         try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_open_with_keyring(source, &owner, caller_key_path, null, &src));
         @memset(caller_key_path, 'z');
