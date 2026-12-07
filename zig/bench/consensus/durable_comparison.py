@@ -183,6 +183,13 @@ def main():
     cache = Path(".zig-cache")
     cache.mkdir(exist_ok=True)
     protocols = ["raft", "quepaxa"]
+    executable_hashes = {}
+    for protocol in protocols:
+        digest = hashlib.sha256()
+        with getattr(args, protocol).open("rb") as binary:
+            for block in iter(lambda: binary.read(1024 * 1024), b""):
+                digest.update(block)
+        executable_hashes[protocol] = digest.hexdigest()
     faults = ["kill", "pause"] if args.fault == "both" else [args.fault]
     for trial in range(1, args.trials + 1):
         for fault in faults:
@@ -198,6 +205,7 @@ def main():
                         fault,
                         args.value_bytes,
                     )
+                    result["replica_sha256"] = executable_hashes[protocol]
                     print(json.dumps({"trial": trial, **result}), flush=True)
         protocols.reverse()
         faults.reverse()
