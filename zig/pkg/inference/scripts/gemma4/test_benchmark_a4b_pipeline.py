@@ -74,7 +74,13 @@ class PipelineTest(unittest.TestCase):
             ]
             for selected, first in ((None, "local"), (1, "first")):
                 profile.write_text(
-                    json.dumps(dict(recorded, coordinator_worker=selected))
+                    json.dumps(
+                        dict(
+                            recorded,
+                            coordinator_worker=selected,
+                            coalesce_decode=selected is not None,
+                        )
+                    )
                 )
                 with (
                     self.subTest(selected=selected),
@@ -84,6 +90,7 @@ class PipelineTest(unittest.TestCase):
                 ):
                     pipeline.public_generate(argv)
                     run = sys.argv
+                    self.assertEqual("--coalesce-decode" in run, selected is not None)
                     self.assertEqual(run[run.index("--worker") + 1], first)
                     self.assertEqual(
                         run[run.index("--worker-known-hosts") + 1],

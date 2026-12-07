@@ -967,6 +967,10 @@ def public_generate(argv):
                 if known_hosts is not None and not isinstance(known_hosts, str):
                     raise ValueError("invalid known-hosts file in relay profile")
                 opts.worker_known_hosts = known_hosts
+            coalesce = profile.get("coalesce_decode", False)
+            if type(coalesce) is not bool:
+                raise ValueError("invalid coalesce_decode in relay profile")
+            opts.coalesce_decode = opts.coalesce_decode or coalesce
             opts.coordinator_worker = selected
             if caller_worker is not None:
                 opts.a4b_worker[caller_worker][0] = (

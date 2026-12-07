@@ -61,7 +61,7 @@ def echo_worker():
         w.flush()
 
 
-async def measure(hosts, local_index, known_hosts, steps, worker_code):
+async def measure(hosts, local_index, known_hosts, steps, worker_code, coalesce_decode):
     workers = []
     try:
         for idx, host in enumerate(hosts):
@@ -82,7 +82,18 @@ async def measure(hosts, local_index, known_hosts, steps, worker_code):
         boundaries = [0.0] * len(workers)
         links = [
             asyncio.create_task(
-                relay_stage(workers, i, 2816, 1, 1, steps + 1, phase, boundaries, ready)
+                relay_stage(
+                    workers,
+                    i,
+                    2816,
+                    1,
+                    1,
+                    steps + 1,
+                    phase,
+                    boundaries,
+                    ready,
+                    coalesce_decode=coalesce_decode,
+                )
             )
             for i in range(len(workers))
         ]
@@ -123,6 +134,11 @@ def main():
         type=int,
         metavar="INDEX",
         help="The caller also hosts this worker; use its local pipe when measuring the caller relay",
+    )
+    parser.add_argument(
+        "--coalesce-decode",
+        action="store_true",
+        help="Calibrate placements using whole activation rows during decode",
     )
     parser.add_argument("--steps", type=int, default=32)
     parser.add_argument("--rounds", type=int, default=5)
@@ -175,6 +191,7 @@ def main():
                     else opts.caller_known_hosts,
                     opts.steps,
                     worker_code,
+                    opts.coalesce_decode,
                     opts.timeout,
                 ]
                 proc = subprocess.run(
@@ -221,6 +238,7 @@ def main():
         hosts=opts.hosts,
         steps=opts.steps,
         rounds=opts.rounds,
+        coalesce_decode=opts.coalesce_decode,
         runs=runs,
     )
     profile["median_decode_seconds"] = [
