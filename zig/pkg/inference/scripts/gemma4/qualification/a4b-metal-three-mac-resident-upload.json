@@ -1,0 +1,71 @@
+{
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "worker_sha256": "b175bfb0cdf25a92a4178d08c5634515c4fae7e8869efb5c29e6b9b6d75ef414",
+  "prompt_tokens": 3750,
+  "prompt_ids_sha256_le_i32": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+  "output_tokens": 128,
+  "layer_counts": {
+    "Spiderbeetle": 1,
+    "Stinkbug": 14,
+    "Wolfspider": 15
+  },
+  "prefill_chunk_rows": 2048,
+  "streamed_stage_budget_mib": 6144,
+  "resident_stage_budget_mib": 14500,
+  "kv_budget_mib": 5120,
+  "device_kv_stages": [
+    1,
+    2
+  ],
+  "coordinator": "caller Mac",
+  "candidate": "Set TERMITE_METAL_UPLOAD_FLOAT32_INPUTS=1 only on the two resident workers.",
+  "scope": "One serial pilot pair with the same workers, weights, placement, budgets and frozen native output history. Each run launched fresh workers. Compilation on the caller overlapped both arms. Stage spans include compute and transport. This worker did not expose separate compute counters. The test compares native configurations.",
+  "runs": [
+    {
+      "cap": 128,
+      "arm": "control",
+      "exact_ids": 128,
+      "matching_prefix": 128,
+      "output_ids_sha256_le_i32": "b13208fe69f4e521e85d0c31172fbf610de48ea046493dedee488fcb10e1d46f",
+      "prefill_s": 35.735161334,
+      "decode_s": 51.851028208,
+      "fresh_s": 95.17978083300001,
+      "decode_stage_and_transport_s": [
+        8.33149607700014,
+        19.32855945999998,
+        24.190972670999884
+      ],
+      "resident_stage_and_transport_s": 43.51953213099986,
+      "worker_compute_s": [
+        null,
+        null,
+        null
+      ],
+      "local_cpu_compiler_count_at_start": 4,
+      "local_cpu_compiler_count_at_end": 3
+    },
+    {
+      "cap": 128,
+      "arm": "upload",
+      "exact_ids": 128,
+      "matching_prefix": 128,
+      "output_ids_sha256_le_i32": "b13208fe69f4e521e85d0c31172fbf610de48ea046493dedee488fcb10e1d46f",
+      "prefill_s": 25.806391958000006,
+      "decode_s": 25.840809459000013,
+      "fresh_s": 59.59470133299999,
+      "decode_stage_and_transport_s": [
+        5.866980081000321,
+        8.357263632999917,
+        11.616565744999775
+      ],
+      "resident_stage_and_transport_s": 19.973829377999692,
+      "worker_compute_s": [
+        null,
+        null,
+        null
+      ],
+      "local_cpu_compiler_count_at_start": 3,
+      "local_cpu_compiler_count_at_end": 4
+    }
+  ]
+}
