@@ -14,82 +14,112 @@ import urllib.request
 from pathlib import Path
 
 
-def exercise(binary, root):
-    sockets = [socket.socket() for _ in range(6)]
-    processes = {}
-    logs = {}
-    cluster = {}
-    credentials = {
-        "ANTFLY_QUEPAXA_PEER_KEY": secrets.token_hex(32),
-        "ANTFLY_INTERNAL_SERVICE_SECRET": secrets.token_hex(32),
-        "ANTFLY_INTERNAL_SERVICE_ISSUER": "quepaxa-qualification",
-    }
-    job_path = "/db/v1/agents/research/jobs/rsj_0123456789abcdef0123456789abcdef"
+class MetadataCluster:
+    def __init__(self, binary, root):
+        self.binary = binary
+        self.root = root
+        self.processes = {}
+        self.logs = {}
+        self.cluster = {}
+        self.sockets = []
+        self.credentials = {
+            "ANTFLY_QUEPAXA_PEER_KEY": secrets.token_hex(32),
+            "ANTFLY_INTERNAL_SERVICE_SECRET": secrets.token_hex(32),
+            "ANTFLY_INTERNAL_SERVICE_ISSUER": "quepaxa-qualification",
+        }
 
-    def start(node, mode, claim=None, *, incarnation="2" * 32):
-        home = root / str(node)
+    def __enter__(self):
+        try:
+            for _ in range(6):
+                sock = socket.socket()
+                self.sockets.append(sock)
+                sock.bind(("127.0.0.1", 0))
+            for idx in range(3):
+                peer, admin = self.sockets[2 * idx : 2 * idx + 2]
+                self.cluster[str(idx + 1)] = {
+                    "raft_url": f"http://127.0.0.1:{peer.getsockname()[1]}",
+                    "orchestration_url": f"http://127.0.0.1:{admin.getsockname()[1]}",
+                }
+        except BaseException:
+            self.close()
+            raise
+        return self
+
+    def close(self):
+        for sock in self.sockets:
+            sock.close()
+        for node in list(self.processes):
+            self.stop(node)
+
+    def __exit__(self, *_):
+        self.close()
+
+    def start(self, node, mode=None, claim=None, *, incarnation="2" * 32):
+        home = self.root / str(node)
         home.mkdir(exist_ok=True)
-        profile = {"group": 901, "incarnation": incarnation, "mode": mode}
-        if claim is not None:
-            profile["claim_from_generation"] = claim
-        path = home / "profile.json"
-        path.write_text(json.dumps(profile))
         command = [
-            binary,
+            self.binary,
             "--id",
             str(node),
             "--data-dir",
             str(home),
             "--cluster",
-            json.dumps(cluster),
+            json.dumps(self.cluster),
             "--raft-host",
             "127.0.0.1",
             "--raft-port",
-            cluster[str(node)]["raft_url"].rsplit(":", 1)[1],
+            self.cluster[str(node)]["raft_url"].rsplit(":", 1)[1],
             "--api-host",
             "127.0.0.1",
             "--api-port",
-            cluster[str(node)]["orchestration_url"].rsplit(":", 1)[1],
+            self.cluster[str(node)]["orchestration_url"].rsplit(":", 1)[1],
             "--health",
             "false",
             "--auth",
             "false",
-            "--quepaxa-agents",
-            str(path),
         ]
-        logs[node] = home / "process.log"
-        with logs[node].open("wb") as log:
-            processes[node] = subprocess.Popen(
+        if mode is not None:
+            profile = {"group": 901, "incarnation": incarnation, "mode": mode}
+            if claim is not None:
+                profile["claim_from_generation"] = claim
+            path = home / "profile.json"
+            path.write_text(json.dumps(profile))
+            command.extend(["--quepaxa-agents", str(path)])
+        for sock in self.sockets[2 * node - 2 : 2 * node]:
+            sock.close()
+        self.logs[node] = home / "process.log"
+        with self.logs[node].open("wb") as log:
+            self.processes[node] = subprocess.Popen(
                 command,
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
-                env={**os.environ, **credentials},
+                env={**os.environ, **self.credentials},
             )
 
-    def stop(node):
-        proc = processes.pop(node)
+    def stop(self, node):
+        proc = self.processes.pop(node)
         proc.kill()
         proc.wait(timeout=15)
 
-    def wait_for(node, text):
+    def wait_for(self, node, text):
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
-            log = logs[node].read_text(errors="replace")
+            log = self.logs[node].read_text(errors="replace")
             if text in log:
                 return
-            if processes[node].poll() is not None:
+            if self.processes[node].poll() is not None:
                 break
             time.sleep(0.1)
         raise AssertionError(f"node {node} did not report {text!r}\n{log[-6000:]}")
 
-    def create_job(node):
+    def create_job(self, node, query="durable publication"):
         jobs_url = (
-            cluster[str(node)]["orchestration_url"] + "/db/v1/agents/research/jobs"
+            self.cluster[str(node)]["orchestration_url"] + "/db/v1/agents/research/jobs"
         )
         payload = {
             "request": {
-                "query": "durable publication",
+                "query": query,
                 "queries": [{"table": "docs"}],
                 "generator": {
                     "provider": "ollama",
@@ -113,13 +143,13 @@ def exercise(binary, root):
             raise AssertionError("job receipt and Location disagree")
         return accepted, location
 
-    def check_read(node, expected, accepted=None):
-        url = cluster[str(node)]["orchestration_url"] + job_path
+    def check_read(self, node, path, expected, accepted=None):
+        url = self.cluster[str(node)]["orchestration_url"] + path
         try:
             with urllib.request.urlopen(url, timeout=15) as response:
                 status = response.status
+                row = json.load(response)
                 if accepted is not None:
-                    row = json.load(response)
                     for field in ("job_id", "created_at_ms", "query"):
                         if row[field] != accepted[field]:
                             raise AssertionError(
@@ -128,71 +158,61 @@ def exercise(binary, root):
         except urllib.error.HTTPError as err:
             status = err.code
             err.close()
+            row = None
         if status != expected:
             raise AssertionError(f"node {node}: expected HTTP {expected}, got {status}")
+        return row
 
-    try:
-        for sock in sockets:
-            sock.bind(("127.0.0.1", 0))
-        for idx in range(3):
-            peer, admin = sockets[2 * idx : 2 * idx + 2]
-            cluster[str(idx + 1)] = {
-                "raft_url": f"http://127.0.0.1:{peer.getsockname()[1]}",
-                "orchestration_url": f"http://127.0.0.1:{admin.getsockname()[1]}",
-            }
+
+def exercise(binary, root):
+    job_path = "/db/v1/agents/research/jobs/rsj_0123456789abcdef0123456789abcdef"
+    with MetadataCluster(binary, root) as host:
         for node in (1, 2, 3):
-            for sock in sockets[2 * node - 2 : 2 * node]:
-                sock.close()
-            start(node, "provision", 0 if node == 2 else None)
+            host.start(node, "provision", 0 if node == 2 else None)
             if node == 1:
-                wait_for(node, "metadata admin api listening")
-                check_read(node, 503)
-        for node in processes:
-            wait_for(node, "agent placement verified")
-            check_read(node, 404)
-        wait_for(2, "agent worker assigned group=901 node=2 generation=2")
+                host.wait_for(node, "metadata admin api listening")
+                host.check_read(node, job_path, 503)
+        for node in host.processes:
+            host.wait_for(node, "agent placement verified")
+            host.check_read(node, job_path, 404)
+        host.wait_for(2, "agent worker assigned group=901 node=2 generation=2")
         # Submit through the designated worker using the public HTTP API.
         # No inference endpoint is needed to accept a queued request.
-        accepted, job_path = create_job(2)
-        for node in processes:
-            check_read(node, 200, accepted)
-        stop(1)
-        stop(3)
-        check_read(2, 503)
-        stop(2)
+        accepted, job_path = host.create_job(2)
+        for node in host.processes:
+            host.check_read(node, job_path, 200, accepted)
+        host.stop(1)
+        host.stop(3)
+        host.check_read(2, job_path, 503)
+        host.stop(2)
         # A crossed profile must be rejected even if the old quorum is down.
-        start(1, "recover", incarnation="3" * 32)
-        wait_for(1, "ReplicaManifestMismatch")
-        if processes[1].wait(timeout=15) == 0:
+        host.start(1, "recover", incarnation="3" * 32)
+        host.wait_for(1, "ReplicaManifestMismatch")
+        if host.processes[1].wait(timeout=15) == 0:
             raise AssertionError("foreign voter manifest was accepted")
-        del processes[1]
+        del host.processes[1]
         # Boot the old follower majority first. Its first worker is still the
         # offline node. Claim exactly that generation before bringing it back.
-        start(1, "recover")
-        start(3, "recover", 2)
+        host.start(1, "recover")
+        host.start(3, "recover", 2)
         for node in (1, 3):
-            wait_for(node, "agent placement verified")
-            check_read(node, 200, accepted)
-        wait_for(3, "agent worker assigned group=901 node=3 generation=")
-        start(2, "recover", 0)
-        wait_for(2, "retained the newer committed worker assignment")
-        check_read(2, 200, accepted)
+            host.wait_for(node, "agent placement verified")
+            host.check_read(node, job_path, 200, accepted)
+        host.wait_for(3, "agent worker assigned group=901 node=3 generation=")
+        host.start(2, "recover", 0)
+        host.wait_for(2, "retained the newer committed worker assignment")
+        host.check_read(2, job_path, 200, accepted)
         try:
-            create_job(2)
+            host.create_job(2)
         except urllib.error.HTTPError as err:
             with err:
                 if err.code != 503:
                     raise
         else:
             raise AssertionError("the retired worker accepted a new job")
-        accepted, job_path = create_job(3)
+        accepted, job_path = host.create_job(3)
         for node in (1, 2, 3):
-            check_read(node, 200, accepted)
-    finally:
-        for sock in sockets:
-            sock.close()
-        for node in list(processes):
-            stop(node)
+            host.check_read(node, job_path, 200, accepted)
 
 
 if __name__ == "__main__":

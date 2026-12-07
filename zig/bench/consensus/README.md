@@ -239,3 +239,29 @@ zig build quepaxa-raft-handoff-test -Doptimize=ReleaseSafe -- --previous-raft /p
 ```
 
 The controller verifies a pre-seal abort by restarting Raft and committing another row. On the forward path it kills a source after its seal is durable and before its receipt is returned. It interrupts two destination installs, checks that each original voter refuses to restart, writes through QuePaxa, and cold-starts a majority that excludes the acknowledging writer. It compares all rows on every destination and checks retry receipts across the restart.
+
+## Public research-job lifecycle
+
+From `zig/`, run the same production metadata executable with each agent-job backend.
+
+```sh
+zig build runtime-artifact -Druntime-artifact-role=metadata -Doptimize=ReleaseSafe -Dstrip=true
+python3 bench/consensus/hosted_agent_comparison.py zig-out/bin/antfly-metadata
+```
+
+Each trial starts three metadata servers on loopback with fresh storage. In the Raft configuration the client sends requests to the elected leader. In the QuePaxa configuration the servers also run a three-voter agent group, and the client sends requests to its explicitly assigned worker. Both configurations use the production metadata and storage paths. The workload measures job control through the public API. It requests zero inference advances.
+
+Each client creates a distinct research job, follows its HTTP 202 Location, and requests cancellation. Four warm-up jobs precede 128 measured lifecycles. One and four concurrent clients run in separate trials. Four pairs alternate engine order and rotate the concurrency order. Throughput counts complete lifecycles per second. Each JSON line includes per-route HTTP latency, the longest gap between create acknowledgements, total child CPU time through the initial shutdown, and logical file bytes per replica before restart. Startup probes record explicit job-admission refusals separately. Timed operations run once.
+
+After the last cancellation, the controller kills all three servers, starting with the serving worker. It restarts only the two other servers from their own disks and times their first successful read of the last completed job and their first new HTTP 202. Raft elects its successor. The QuePaxa run supplies the successor and the expected previous assignment generation at startup. The controller rereads all 133 jobs on the surviving majority, checks their identity and cancellation flags, and compares each acknowledged terminal row in full. These recovery times include process startup, routing and job admission. The experiment covers process crashes on one filesystem. [Harness](hosted_agent_comparison.py)
+
+On a shared Apple M4 Max running macOS 27.0.1, all 16 ReleaseSafe clusters completed their timed lifecycles. All 2,048 measured cancellations returned a terminal row. The cold majorities recovered all 2,128 verified rows including the warm-ups and new post-restart jobs. Each table entry is the median of four per-cluster measurements. The latency columns report the median of the four within-trial p99s. [Per-cluster results and executable digest](results/hosted-agents-macos-arm64.jsonl)
+
+| Clients | Agent backend | Jobs/s | Create p99 | Read p99 | Cancel p99 | First cold read | First cold create |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Raft | 88.6 | 11.8 ms | 3.6 ms | 14.6 ms | 4,062 ms | 4,164 ms |
+| 1 | QuePaxa | 26.4 | 28.1 ms | 1.0 ms | 27.8 ms | 173 ms | 1,132 ms |
+| 4 | Raft | 104.8 | 37.1 ms | 40.2 ms | 45.8 ms | 4,051 ms | 4,157 ms |
+| 4 | QuePaxa | 27.0 | 163.8 ms | 155.2 ms | 165.9 ms | 168 ms | 1,118 ms |
+
+Raft had higher steady-state throughput in every matched pair. Increasing concurrency from one to four clients gave QuePaxa little additional throughput and increased tail latency on all three routes. Its preassigned successor recovered reads and job admission sooner in every matched pair. Seven Raft trials reported a startup admission refusal, and six reported one during cold recovery. Those probes are included in the cold timings when they occur after restart.

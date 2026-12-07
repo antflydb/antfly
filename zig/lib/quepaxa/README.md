@@ -119,6 +119,8 @@ The source leader binds the destination and reserves the empty agent namespace. 
 
 To exercise the shipped metadata process from `zig/`, build `zig build runtime-artifact -Druntime-artifact-role=metadata` and run `python3 bench/consensus/hosted_agent_recovery.py zig-out/bin/antfly-metadata`. The test creates a public research job, reads it on all three servers, isolates its worker and then kills it. A cold majority recovers the acknowledged job and transfers the assignment. The returning old worker reads the job, rejects a new submission and observes the successor's new job. Clients can read through any host with a quorum and submit directly to the currently assigned worker. Automatic worker discovery and forwarding remain open.
 
+The public research-job comparison uses both backends in the same metadata executable. It measures job creation, lookup and cancellation, then rereads every acknowledged job from a cold majority that excludes the original worker. [Method and measurements](../../bench/consensus/README.md#public-research-job-lifecycle)
+
 A fresh distributed agent namespace uses `quepaxa_jobs.bound_application_id` (`AFMJOBS4`). Pass `voter.metadataHostMount(.provision)` when opening each fresh metadata host. After the source metadata group has initialized its own incarnation, the provisioner runs:
 
 ```zig
