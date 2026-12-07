@@ -151,6 +151,7 @@ pub fn describe(err: anyerror) Diagnostic {
     }
     return switch (err) {
         error.InvalidPgpMessage, error.UnsupportedPgpProfile => .{ .code = "39000", .message = "Wrong key, corrupt data, or unsupported OpenPGP message." },
+        error.PgpUnsupportedDigest => .{ .code = "39000", .message = "Unsupported digest algorithm" },
         error.PgpUnsupportedCipher => .{ .code = "39000", .message = "Unsupported cipher algorithm" },
         error.PgpInvalidOption, error.PgpEmptyPassphrase => .{ .code = "39000", .message = "Illegal argument to function" },
         error.PgpBinaryData, error.InvalidPgpText => .{ .code = "39000", .message = "The encrypted value cannot be returned as text." },

@@ -116,6 +116,15 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                             ).fetchone()[0]
                             == data
                         )
+                    for option, diagnostic in (
+                        ("s2k-digest-algo=unknown", "Unsupported digest algorithm"),
+                        ("s2k-digest-algo=", "Illegal argument to function"),
+                        ("cipher-algo=unknown", "Unsupported cipher algorithm"),
+                    ):
+                        with pytest.raises(psycopg.Error) as rejected:
+                            src.execute(encrypt, (data, password, option))
+                        assert rejected.value.sqlstate == "39000"
+                        assert rejected.value.diag.message_primary == diagnostic
                     assert (
                         src.execute(encrypt, (data, password, None)).fetchone()[0]
                         is None

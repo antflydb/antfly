@@ -39,10 +39,11 @@ pub fn parseOptions(options: []const u8) !Options {
         const equals = std.mem.indexOfScalar(u8, pair, '=') orelse return error.PgpInvalidOption;
         const name = std.mem.trim(u8, pair[0..equals], spaces);
         const value = std.mem.trim(u8, pair[equals + 1 ..], spaces);
+        if (value.len == 0) return error.PgpInvalidOption;
         if (std.ascii.eqlIgnoreCase(name, "cipher-algo")) {
             result.cipher = if (std.ascii.eqlIgnoreCase(value, "aes") or std.ascii.eqlIgnoreCase(value, "aes128")) .aes128 else if (std.ascii.eqlIgnoreCase(value, "aes256")) .aes256 else return error.PgpUnsupportedCipher;
         } else if (std.ascii.eqlIgnoreCase(name, "s2k-digest-algo")) {
-            result.s2k_hash = if (std.ascii.eqlIgnoreCase(value, "sha1")) .sha1 else if (std.ascii.eqlIgnoreCase(value, "sha256")) .sha256 else return error.PgpInvalidOption;
+            result.s2k_hash = if (std.ascii.eqlIgnoreCase(value, "sha1")) .sha1 else if (std.ascii.eqlIgnoreCase(value, "sha256")) .sha256 else return error.PgpUnsupportedDigest;
         } else if (!std.ascii.eqlIgnoreCase(name, "compress-algo") or !std.mem.eql(u8, value, "0")) return error.PgpInvalidOption;
         remaining = if (comma == remaining.len) "" else remaining[comma + 1 ..];
     }
@@ -412,5 +413,7 @@ test "pgcrypto SQL cipher options accept the supported PostgreSQL spellings" {
     try std.testing.expectError(error.PgpInvalidOption, parseOptions("x=y"));
     try std.testing.expectEqual(S2kHash.sha1, (try parseOptions("s2k-digest-algo=sha1")).s2k_hash);
     try std.testing.expectEqual(S2kHash.sha256, (try parseOptions("s2k-digest-algo=SHA256")).s2k_hash);
-    try std.testing.expectError(error.PgpInvalidOption, parseOptions("s2k-digest-algo=unknown"));
+    try std.testing.expectError(error.PgpUnsupportedDigest, parseOptions("s2k-digest-algo=unknown"));
+    try std.testing.expectError(error.PgpInvalidOption, parseOptions("s2k-digest-algo="));
+    try std.testing.expectError(error.PgpInvalidOption, parseOptions("cipher-algo="));
 }
