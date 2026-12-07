@@ -34,6 +34,7 @@ const native = @import("ops/native_compute.zig");
 const tensor_store_mod = @import("models/tensor_store.zig");
 const safetensors = @import("models/safetensors.zig");
 const gguf = @import("gguf/root.zig");
+const weight_source = @import("models/weight_source.zig");
 
 const print = std.debug.print;
 
@@ -94,6 +95,25 @@ pub const Precision = enum {
         };
     }
 };
+
+/// Quantized export tensors are all linear weights (see `tensorType`), and
+/// the native linears read their rows directly, so the dense f32 copy the
+/// GGUF loader materializes beside them is dropped. Pointwise convolution
+/// weights `[out, in, 1]` are viewed as `[out, in]` matrices.
+fn keepQuantizedOnly(loaded: *weight_source.LoadedWeight) !void {
+    const storage = if (loaded.quantized_storage) |*value| value else return;
+    if (!loaded.quantized) return;
+    if (storage.shape.len == 3 and storage.shape[2] == 1) {
+        const matrix = try storage.allocator.dupe(i64, storage.shape[0..2]);
+        storage.allocator.free(storage.shape);
+        storage.shape = matrix;
+    }
+    if (storage.shape.len != 2) return;
+    const tensor = &loaded.tensor;
+    if (tensor.owns_data) tensor.allocator.rawFree(tensor.data, tensor.data_alignment, @returnAddress());
+    tensor.data = &.{};
+    tensor.owns_data = false;
+}
 
 /// Resolve the weights file for a precision: the checkpoint for f32 when
 /// present, otherwise `model.<FORMAT>.gguf`.
@@ -157,6 +177,7 @@ pub const Model = struct {
             weight_bytes += ref.byte_len;
             var loaded = try tensor_store.loadTensorRef(&ref);
             errdefer loaded.deinit();
+            try keepQuantizedOnly(&loaded);
             const key = try allocator.dupe(u8, name);
             errdefer allocator.free(key);
             try store.resident_weights.put(allocator, key, loaded);
@@ -232,6 +253,8 @@ pub const Model = struct {
             timing.decode_ns += transcript.timing.decode_ns;
             timing.encoder_frames += transcript.timing.encoder_frames;
             timing.decode_steps += transcript.timing.decode_steps;
+            timing.joint_ns += transcript.timing.joint_ns;
+            timing.predictor_ns += transcript.timing.predictor_ns;
             timing.sections.add(transcript.timing.sections);
             token_count += transcript.tokens.len;
             const ids = try self.allocator.alloc(u32, transcript.tokens.len);
