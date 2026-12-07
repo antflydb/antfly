@@ -97,22 +97,28 @@ pub const Precision = enum {
 };
 
 /// Quantized export tensors are all linear weights (see `tensorType`), and
-/// the native linears read their rows directly, so the dense f32 copy the
-/// GGUF loader materializes beside them is dropped. Pointwise convolution
-/// weights `[out, in, 1]` are viewed as `[out, in]` matrices.
-fn keepQuantizedOnly(loaded: *weight_source.LoadedWeight) !void {
-    const storage = if (loaded.quantized_storage) |*value| value else return;
-    if (!loaded.quantized) return;
+/// the native linears read their rows directly, so they load as quantized
+/// storage alone, without the dense f32 copy the generic GGUF loader would
+/// materialize. Pointwise convolution weights `[out, in, 1]` are viewed as
+/// `[out, in]` matrices. Null for tensors that are not quantized.
+fn loadQuantizedOnly(allocator: std.mem.Allocator, store: tensor_store_mod.TensorStore, ref: *const tensor_store_mod.LazyTensorRef) !?weight_source.LoadedWeight {
+    var storage = (try store.loadQuantizedStorageRef(ref)) orelse return null;
+    errdefer storage.deinit();
     if (storage.shape.len == 3 and storage.shape[2] == 1) {
         const matrix = try storage.allocator.dupe(i64, storage.shape[0..2]);
         storage.allocator.free(storage.shape);
         storage.shape = matrix;
     }
-    if (storage.shape.len != 2) return;
-    const tensor = &loaded.tensor;
-    if (tensor.owns_data) tensor.allocator.rawFree(tensor.data, tensor.data_alignment, @returnAddress());
-    tensor.data = &.{};
-    tensor.owns_data = false;
+    if (storage.shape.len != 2) {
+        storage.deinit();
+        return null;
+    }
+    const shape = try allocator.dupe(i64, storage.shape);
+    return .{
+        .tensor = .{ .data = &.{}, .dtype = .f32, .shape = shape, .name = storage.source_name orelse "", .allocator = allocator, .owns_data = false, .owns_shape = true },
+        .quantized = true,
+        .quantized_storage = storage,
+    };
 }
 
 /// Resolve the weights file for a precision: the checkpoint for f32 when
@@ -175,9 +181,8 @@ pub const Model = struct {
             var ref = try tensor_store.describeTensor(allocator, name);
             defer ref.deinit(allocator);
             weight_bytes += ref.byte_len;
-            var loaded = try tensor_store.loadTensorRef(&ref);
+            var loaded = if (try loadQuantizedOnly(allocator, tensor_store, &ref)) |value| value else try tensor_store.loadTensorRef(&ref);
             errdefer loaded.deinit();
-            try keepQuantizedOnly(&loaded);
             const key = try allocator.dupe(u8, name);
             errdefer allocator.free(key);
             try store.resident_weights.put(allocator, key, loaded);
@@ -194,6 +199,10 @@ pub const Model = struct {
         // encoder matrices are rearranged once into the panel GEMM's column
         // groups instead of on every call.
         compute.prepack_matrix_weights = true;
+        // Quantized linears run the panel GEMM over the raw GGUF rows; a
+        // prepared copy of every quantized matrix would cost several times
+        // the file size.
+        compute.prepare_native_weight_matrices = false;
         var model: Model = .{ .allocator = allocator, .config = config, .vocab = vocab, .store = store, .compute = compute, .weight_bytes = weight_bytes };
         model.warmUp();
         return model;

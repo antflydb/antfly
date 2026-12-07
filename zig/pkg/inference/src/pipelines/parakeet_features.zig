@@ -99,15 +99,28 @@ pub fn compute(allocator: std.mem.Allocator, config: parakeet.Config, samples: [
     const power = try allocator.alloc(f32, n_freq);
     defer allocator.free(power);
 
+    // Each triangular filter is zero outside one span of bins; terms outside
+    // it add exact zeros, so the dot product runs over the span alone.
+    const spans = try allocator.alloc([2]usize, n_mels);
+    defer allocator.free(spans);
+    for (spans, 0..) |*span, m| {
+        const filter = filters[m * n_freq ..][0..n_freq];
+        var lo: usize = 0;
+        while (lo < n_freq and filter[lo] == 0) lo += 1;
+        var hi: usize = n_freq;
+        while (hi > lo and filter[hi - 1] == 0) hi -= 1;
+        span.* = .{ lo, hi };
+    }
+
     const out = try allocator.alloc(f32, frames * n_mels);
     errdefer allocator.free(out);
     for (0..frames) |frame| {
         try plan.powerSpectrumWindowed(padded[frame * hop ..][0..n_fft], window, power);
         const row = out[frame * n_mels ..][0..n_mels];
-        for (row, 0..) |*value, m| {
-            const filter = filters[m * n_freq ..][0..n_freq];
+        for (row, spans, 0..) |*value, span, m| {
+            const filter = filters[m * n_freq ..][span[0]..span[1]];
             var sum: f64 = 0;
-            for (filter, power) |f, p| sum += @as(f64, f) * @as(f64, p);
+            for (filter, power[span[0]..span[1]]) |f, p| sum += @as(f64, f) * @as(f64, p);
             value.* = @log(@as(f32, @floatCast(sum)) + log_zero_guard);
         }
     }
