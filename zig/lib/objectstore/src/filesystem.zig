@@ -146,7 +146,7 @@ pub const FilesystemClient = struct {
         };
     }
 
-    fn putFile(self: *FilesystemClient, alloc: Allocator, source_io: std.Io, bucket: []const u8, key: []const u8, src_path: []const u8, opts: types.PutOptions) !types.PutResult {
+    fn putSource(self: *FilesystemClient, alloc: Allocator, bucket: []const u8, key: []const u8, source: types.UploadSource, opts: types.PutOptions) !types.PutResult {
         if (opts.cancellation) |token| try token.check();
         _ = self.cleanupStagingIfDue(std.Io.Timestamp.now(self.io, .awake).toSeconds(), stale_staging_age_ns, opts.cancellation) catch false;
         try self.makeBucket(bucket);
@@ -171,10 +171,9 @@ pub const FilesystemClient = struct {
         const etag = try writeObjectFileAtomically(
             alloc,
             self.io,
-            source_io,
             object_path,
             staging_path,
-            src_path,
+            source,
             opts.content_type orelse "",
             opts.cancellation,
         );
@@ -497,7 +496,7 @@ pub const FilesystemClient = struct {
         .bucket_exists = erasedBucketExists,
         .make_bucket = erasedMakeBucket,
         .put_object = erasedPutObject,
-        .put_file = erasedPutFile,
+        .put_source = erasedPutSource,
         .get_file = erasedGetFile,
         .get_file_with_options = erasedGetFileWithOptions,
         .get_prefix = erasedGetPrefix,
@@ -530,9 +529,9 @@ pub const FilesystemClient = struct {
         return try self.putObject(alloc, bucket, key, body, opts);
     }
 
-    fn erasedPutFile(ptr: *anyopaque, alloc: Allocator, io: std.Io, bucket: []const u8, key: []const u8, src_path: []const u8, opts: types.PutOptions) !types.PutResult {
+    fn erasedPutSource(ptr: *anyopaque, alloc: Allocator, bucket: []const u8, key: []const u8, source: types.UploadSource, opts: types.PutOptions) !types.PutResult {
         const self: *FilesystemClient = @ptrCast(@alignCast(ptr));
-        return try self.putFile(alloc, io, bucket, key, src_path, opts);
+        return self.putSource(alloc, bucket, key, source, opts);
     }
 
     fn erasedGetFile(ptr: *anyopaque, alloc: Allocator, io: std.Io, bucket: []const u8, key: []const u8, dest_path: []const u8) !void {
@@ -811,19 +810,14 @@ fn writeObjectAtomically(
 fn writeObjectFileAtomically(
     alloc: Allocator,
     io: std.Io,
-    source_io: std.Io,
     path: []const u8,
     tmp_path: []const u8,
-    src_path: []const u8,
+    source: types.UploadSource,
     content_type: []const u8,
     cancellation: ?types.CancellationToken,
 ) ![]u8 {
     if (cancellation) |token| try token.check();
     if (content_type.len > max_content_type_bytes) return error.InvalidObjectMetadata;
-    const source = try openFilePath(source_io, src_path);
-    defer source.close(source_io);
-    const source_stat = try source.stat(source_io);
-
     var output = if (std.fs.path.isAbsolute(tmp_path))
         try std.Io.Dir.createFileAbsolute(io, tmp_path, .{ .truncate = true, .exclusive = true })
     else
@@ -844,20 +838,15 @@ fn writeObjectFileAtomically(
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     var read_buf: [256 * 1024]u8 = undefined;
     var offset: u64 = 0;
-    while (offset < source_stat.size) {
+    while (offset < source.size) {
         if (cancellation) |token| try token.check();
-        const wanted: usize = @intCast(@min(source_stat.size - offset, read_buf.len));
-        const n = try source.readPositionalAll(source_io, read_buf[0..wanted], offset);
-        if (n != wanted) return error.SourceFileChanged;
-        hasher.update(read_buf[0..n]);
-        try writer.interface.writeAll(read_buf[0..n]);
-        offset += n;
+        const wanted: usize = @intCast(@min(source.size - offset, read_buf.len));
+        try source.readExact(offset, read_buf[0..wanted], cancellation);
+        hasher.update(read_buf[0..wanted]);
+        try writer.interface.writeAll(read_buf[0..wanted]);
+        offset += wanted;
     }
-    var extra: [1]u8 = undefined;
-    if (try source.readPositionalAll(source_io, &extra, offset) != 0) return error.SourceFileChanged;
-    const final_source_stat = try source.stat(source_io);
-    if (final_source_stat.size != source_stat.size or !std.meta.eql(final_source_stat.mtime, source_stat.mtime))
-        return error.SourceFileChanged;
+    try source.verifyEnd(cancellation);
     try writer.end();
     if (cancellation) |token| try token.check();
 
@@ -865,7 +854,7 @@ fn writeObjectFileAtomically(
     hasher.final(&digest);
     const etag = try digestHexAlloc(alloc, &digest);
     errdefer alloc.free(etag);
-    encodeObjectHeader(&placeholder, source_stat.size, content_type.len, etag);
+    encodeObjectHeader(&placeholder, source.size, content_type.len, etag);
     try output.writePositionalAll(io, &placeholder, 0);
     try output.sync(io);
     if (cancellation) |token| try token.check();

@@ -837,49 +837,29 @@ pub const Client = struct {
         };
     }
 
-    fn putFile(
+    fn putSourceWithThreshold(
         self: *Client,
         alloc: Allocator,
-        io: std.Io,
         bucket: []const u8,
         key: []const u8,
-        src_path: []const u8,
-        opts: types.PutOptions,
-    ) !types.PutResult {
-        return try self.putFileWithThreshold(alloc, io, bucket, key, src_path, opts, multipart_upload_threshold);
-    }
-
-    fn putFileWithThreshold(
-        self: *Client,
-        alloc: Allocator,
-        io: std.Io,
-        bucket: []const u8,
-        key: []const u8,
-        src_path: []const u8,
+        source: types.UploadSource,
         opts: types.PutOptions,
         multipart_threshold: u64,
     ) !types.PutResult {
         if (opts.cancellation) |token| try token.check();
-        const source = try openFilePath(io, src_path);
-        defer source.close(io);
-        const stat = try source.stat(io);
-        if (stat.size <= multipart_threshold) {
-            const body = try alloc.alloc(u8, @intCast(stat.size));
+        if (source.size <= multipart_threshold) {
+            const body = try alloc.alloc(u8, @intCast(source.size));
             defer alloc.free(body);
-            try client_mod.readPositionalAllWithCancellation(source, io, body, opts.cancellation);
-            var extra: [1]u8 = undefined;
-            if (try source.readPositionalAll(io, &extra, stat.size) != 0) return error.SourceFileChanged;
-            const current_stat = try source.stat(io);
-            if (current_stat.size != stat.size or !std.meta.eql(current_stat.mtime, stat.mtime)) return error.SourceFileChanged;
-            if (opts.cancellation) |token| try token.check();
+            try source.readExact(0, body, opts.cancellation);
+            try source.verifyEnd(opts.cancellation);
             return try self.putObject(alloc, bucket, key, body, opts);
         }
         if (opts.if_match_etag != null or opts.if_none_match) return error.ConditionalMultipartUnsupported;
-        const required_part_bytes = ((stat.size - 1) / max_multipart_parts) + 1;
+        const required_part_bytes = ((source.size - 1) / max_multipart_parts) + 1;
         const aligned_part_bytes = std.mem.alignForward(u64, required_part_bytes, multipart_upload_part_alignment);
         const part_bytes = @max(multipart_upload_min_part_bytes, aligned_part_bytes);
         if (part_bytes > multipart_upload_max_part_bytes) return error.ObjectTooLarge;
-        const part_count = ((stat.size - 1) / part_bytes) + 1;
+        const part_count = ((source.size - 1) / part_bytes) + 1;
         if (part_count > max_multipart_parts) return error.ObjectTooLarge;
 
         var initiate_query = std.ArrayListUnmanaged(QueryPair).empty;
@@ -927,13 +907,11 @@ pub const Client = struct {
         defer alloc.free(buffer);
         var offset: u64 = 0;
         var part_number: u32 = 1;
-        while (offset < stat.size) : (part_number += 1) {
+        while (offset < source.size) : (part_number += 1) {
             if (opts.cancellation) |token| try token.check();
-            const wanted: usize = @intCast(@min(stat.size - offset, buffer.len));
-            if (try transfer.readPositionalAllWithCancellation(source, io, buffer[0..wanted], offset, opts.cancellation) != wanted)
-                return error.SourceFileChanged;
-            const current_stat = try source.stat(io);
-            if (current_stat.size != stat.size or !std.meta.eql(current_stat.mtime, stat.mtime)) return error.SourceFileChanged;
+            const wanted: usize = @intCast(@min(source.size - offset, buffer.len));
+            try source.readExact(offset, buffer[0..wanted], opts.cancellation);
+            try source.validate(source.ptr);
             const part_number_text = try std.fmt.allocPrint(alloc, "{d}", .{part_number});
             defer alloc.free(part_number_text);
             var query = std.ArrayListUnmanaged(QueryPair).empty;
@@ -960,8 +938,7 @@ pub const Client = struct {
             try etags.append(alloc, try alloc.dupe(u8, etag));
             offset += wanted;
         }
-        var extra: [1]u8 = undefined;
-        if (try source.readPositionalAll(io, &extra, offset) != 0) return error.SourceFileChanged;
+        try source.verifyEnd(opts.cancellation);
         if (opts.cancellation) |token| try token.check();
 
         const completion_xml = try completeMultipartXmlAlloc(alloc, etags.items);
@@ -1454,7 +1431,7 @@ pub const Client = struct {
         .bucket_exists = erasedBucketExists,
         .make_bucket = erasedMakeBucket,
         .put_object = erasedPutObject,
-        .put_file = erasedPutFile,
+        .put_source = erasedPutSource,
         .get_object = erasedGetObject,
         .get_object_attributes = erasedGetObjectAttributes,
         .stat_object = erasedStatObject,
@@ -1484,9 +1461,9 @@ pub const Client = struct {
         return try self.putObject(alloc, bucket, key, body, opts);
     }
 
-    fn erasedPutFile(ptr: *anyopaque, alloc: Allocator, io: std.Io, bucket: []const u8, key: []const u8, src_path: []const u8, opts: types.PutOptions) !types.PutResult {
+    fn erasedPutSource(ptr: *anyopaque, alloc: Allocator, bucket: []const u8, key: []const u8, source: types.UploadSource, opts: types.PutOptions) !types.PutResult {
         const self: *Client = @ptrCast(@alignCast(ptr));
-        return try self.putFile(alloc, io, bucket, key, src_path, opts);
+        return self.putSourceWithThreshold(alloc, bucket, key, source, opts, multipart_upload_threshold);
     }
 
     fn erasedGetObject(ptr: *anyopaque, alloc: Allocator, bucket: []const u8, key: []const u8, opts: types.GetOptions) !types.GetResult {
@@ -2796,6 +2773,8 @@ test "s3 file upload completes a multipart lifecycle with bounded parts" {
 
     const State = struct {
         calls: usize = 0,
+        mutate: ?std.Io.File = null,
+        aborted: bool = false,
 
         fn request(ctx: ?*anyopaque, request_alloc: Allocator, method: HttpMethod, url: []const u8, headers: []const HeaderPair, body: ?[]const u8, _: ?[]const u8, _: ?usize, _: ?types.CancellationToken) !TransportResponse {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
@@ -2828,9 +2807,15 @@ test "s3 file upload completes a multipart lifecycle with bounded parts" {
                     try std.testing.expectEqual(HttpMethod.PUT, method);
                     try std.testing.expect(std.mem.indexOf(u8, url, "partNumber=1&uploadId=upload-1") != null);
                     try std.testing.expectEqualStrings("multipart-payload", body.?);
+                    if (self.mutate) |file| try file.writePositionalAll(std.testing.io, "!", body.?.len);
                     break :blk .{ .status = 200, .body = try request_alloc.alloc(u8, 0), .etag = try request_alloc.dupe(u8, "\"part-1\"") };
                 },
                 2 => blk: {
+                    if (self.mutate != null) {
+                        try std.testing.expectEqual(HttpMethod.DELETE, method);
+                        self.aborted = true;
+                        break :blk .{ .status = 204, .body = try request_alloc.alloc(u8, 0) };
+                    }
                     try std.testing.expectEqual(HttpMethod.POST, method);
                     try std.testing.expect(std.mem.endsWith(u8, url, "?uploadId=upload-1"));
                     try std.testing.expect(std.mem.indexOf(u8, body.?, "<PartNumber>1</PartNumber>") != null);
@@ -2862,12 +2847,21 @@ test "s3 file upload completes a multipart lifecycle with bounded parts" {
     var s3_client = Client.initWithRequestFn(alloc, cfg, &state, State.request);
     var client = s3_client.client();
     defer client.deinit();
-    var result = try s3_client.putFileWithThreshold(alloc, io, "bucket", "backup/segment", source_path, .{}, 0);
+    const fd = try openFilePath(io, source_path);
+    defer fd.close(io);
+    var pinned = try types.FileUploadSource.init(io, fd);
+    var result = try s3_client.putSourceWithThreshold(alloc, "bucket", "backup/segment", pinned.source(), .{}, 0);
     defer result.deinit(alloc);
     try std.testing.expectEqualStrings("final-etag", result.etag.?);
     var single = try client.putObject("bucket", "backup/manifest", "manifest", .{ .if_none_match = true });
     defer single.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 4), state.calls);
+
+    const writable = try std.Io.Dir.openFileAbsolute(io, source_path, .{ .mode = .read_write });
+    defer writable.close(io);
+    state = .{ .mutate = writable };
+    try std.testing.expectError(error.SourceFileChanged, s3_client.putSourceWithThreshold(alloc, "bucket", "backup/segment", pinned.source(), .{}, 0));
+    try std.testing.expect(state.aborted);
 }
 
 test "s3 client signs and issues object operations through request fn" {

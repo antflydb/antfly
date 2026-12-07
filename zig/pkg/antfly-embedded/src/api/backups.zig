@@ -53,6 +53,8 @@ pub const backup_integrity_read_chunk_bytes: u64 = 8 * 1024 * 1024;
 pub const backup_integrity_max_native_files: usize = 1_000_000;
 pub const backup_integrity_max_native_list_pages: usize =
     (backup_integrity_max_native_files + 999) / 1000 + 1;
+pub const UploadSource = object_storage.UploadSource;
+pub const FileUploadSource = object_storage.FileUploadSource;
 pub const BackupFormat = backup_contract.BackupFormat;
 pub const ArtifactIntegrityMode = backup_contract.ArtifactIntegrityMode;
 pub const TableBackupManifest = backup_contract.TableBackupManifest;
@@ -1440,6 +1442,18 @@ pub const RemoteBackupStore = struct {
         continuation_token: ?[]const u8,
     ) !object_storage.ListResult {
         return try self.listObjectsPage(alloc, "", false, 1000, start_after, continuation_token);
+    }
+
+    pub fn uploadSource(self: *RemoteBackupStore, alloc: std.mem.Allocator, suffix: []const u8, source: UploadSource, content_type: []const u8, cancellation: CancellationToken) !void {
+        try cancellation.check();
+        try self.ensureBucketWithCancellation(cancellation);
+        const key = try self.keyAlloc(alloc, suffix);
+        defer alloc.free(key);
+        var result = try self.client.putSource(self.bucket, key, source, .{
+            .content_type = content_type,
+            .cancellation = objectCancellationToken(cancellation),
+        });
+        defer result.deinit(self.client.allocator);
     }
 
     pub fn uploadDirectoryRecursive(
