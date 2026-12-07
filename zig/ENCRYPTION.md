@@ -631,9 +631,12 @@ durable request. Snapshot readers check the retained claim and cluster
 incarnation. Protocol 268 also retains the effective tablespace role, shard
 and replica counts, and the range generation. Raft rechecks this plan against
 the catalog and rejects collisions with existing ranges, staged restores,
-and initial foreign-key creates. The range layout is derived from the
-retained policy. Replica assignment, grant-aware routing and atomic
-publication remain open for public server creation. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
+and initial foreign-key creates. Protocol 269 owns each derived data group
+through a compact reverse record tied to the pending table and shard ordinal.
+Ordinary topology changes, restores, and replica intents cannot take those
+groups. Snapshot recovery checks for missing and orphaned range claims.
+Replica assignment, grant-aware routing and atomic publication remain open
+for public server creation. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
 
 Named enrollment inside a single Lite file and migration of ordinary tables into
 managed tables remain open. To support managed tables through pgwire, the server

@@ -19746,7 +19746,9 @@ pub const RaftApplyStore = struct {
         // Each row is decoded once into bounded owned scratch. Store writes
         // remain invisible until next(null) verifies both complete hashes.
         while (try decoder.next()) |row| {
-            if (source_tracked and try relationSourceReplayBeforeKey(descriptor.group_id, row.key) and !relation_journal.attached) try relation_journal.attach();
+            if (!relation_journal.attached and (try managed_birth.rangeFromKey(row.key, descriptor.group_id) != null or
+                try managed_birth.tableFromKey(row.key, descriptor.group_id) != null or
+                (source_tracked and try relationSourceReplayBeforeKey(descriptor.group_id, row.key)))) try relation_journal.attach();
             if (try reconciliationReplayBeforeKey(descriptor.group_id, row.key)) {
                 reconciliation_changed = true;
                 if (!relation_journal.attached) try relation_journal.attach();
@@ -19805,8 +19807,11 @@ pub const RaftApplyStore = struct {
             try verifyReconciliationEpochTxn(&txn, descriptor.group_id, &relation_journal);
             try self.verifyReconciliationSourceOwnersTxn(&txn, descriptor.group_id, &relation_journal);
         }
-        if (relation_journal.attached) try verifyRelationSourceDeltaTxn(self.alloc, &txn, descriptor.group_id, &relation_journal);
-        if (relation_journal.attached) try relation_journal.accept();
+        if (relation_journal.attached) {
+            try verifyRelationSourceDeltaTxn(self.alloc, &txn, descriptor.group_id, &relation_journal);
+            try verifyManagedRangeReplayTxn(self.alloc, &txn, descriptor.group_id, &relation_journal);
+            try relation_journal.accept();
+        }
         var sequence_bytes: [8]u8 = undefined;
         std.mem.writeInt(u64, &sequence_bytes, descriptor.sequence, .little);
         try txn.put(metadata_hot_standby.source_key, &descriptor.source);
@@ -23538,7 +23543,8 @@ pub const RaftApplyStore = struct {
         };
         for (ranges) |range| {
             var group_buf: [160]u8 = undefined;
-            if (try stagingGet(&txn, try rangeKeyForGroup(&group_buf, group_id, range.group_id)) != null or
+            if (try managedRangeReservedTxn(&txn, group_id, range.group_id) or
+                try stagingGet(&txn, try rangeKeyForGroup(&group_buf, group_id, range.group_id)) != null or
                 try stagingGet(&txn, try fk_generation_publication.initialGroupKey(&group_buf, group_id, range.group_id)) != null or
                 try stagingGet(&txn, try restore_staging.identityKey(&group_buf, group_id, .group, range.group_id)) != null)
                 return error.TableAlreadyExists;
@@ -24811,6 +24817,7 @@ pub const RaftApplyStore = struct {
         var oid: u64 = undefined;
         var previous: ?[]const u8 = null;
         var placement: ?managed_birth.Placement = null;
+        var reserve_ranges = activation.version >= topology_protocol.managed_table_range_reservation_version;
         if (try registry.getEntry(key)) |entry| {
             if (entry.active != null) return error.CatalogAlreadyExists;
             if (entry.pending) |owner| {
@@ -24821,6 +24828,7 @@ pub const RaftApplyStore = struct {
                 oid = checked.catalog_id;
                 revision = checked.previous_revision;
                 placement = checked.placement;
+                reserve_ranges = checked.reserve_ranges;
                 previous = saved;
             }
         }
@@ -24833,7 +24841,12 @@ pub const RaftApplyStore = struct {
             placement = try self.managedTablePlacementTxn(view, location.namespace, candidate.definition.policy.table_id);
         }
         candidate.placement = placement;
-        if (previous == null and placement != null) try managedTableRangePlanAvailable(view, candidate);
+        candidate.reserve_ranges = reserve_ranges;
+        if (previous == null and placement != null) {
+            if (reserve_ranges and !try relationWriterEnabledTxn(&txn, group)) return error.CatalogOccupancyNotReady;
+            var groups = try managedTableRangePlanAvailable(view, candidate);
+            groups.deinit(a);
+        }
         const encoded = try std.json.Stringify.valueAlloc(alloc, candidate, .{});
         errdefer alloc.free(encoded);
         if (previous) |saved| if (!std.mem.eql(u8, saved, encoded)) return error.CatalogAlreadyExists;
@@ -24863,27 +24876,104 @@ pub const RaftApplyStore = struct {
         };
     }
 
-    fn managedTableRangePlanAvailable(view: system_catalog_storage.View, pending: managed_birth.Pending) !void {
+    fn managedRangeGroup(pending: managed_birth.Pending, table: metadata.TableRecord, shard: u32) !u64 {
+        return @import("../../api/tables.zig").deriveInitialRangeGroupIdForGeneration(
+            table.name,
+            shard,
+            table.min_ranges,
+            pending.placement.?.transition_generation,
+        );
+    }
+
+    fn managedRangeReservedTxn(txn: *docstore.DocStore.Txn, group: u64, data_group: u64) !bool {
+        var key: [128]u8 = undefined;
+        return try stagingGet(txn, try managed_birth.rangeKey(&key, group, data_group)) != null;
+    }
+
+    fn managedTableRangePlanAvailable(view: system_catalog_storage.View, pending: managed_birth.Pending) !std.AutoHashMapUnmanaged(u64, u32) {
         const table = try pending.placementTable();
-        var groups: std.AutoHashMapUnmanaged(u64, void) = .empty;
-        defer groups.deinit(view.alloc);
+        var groups: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+        errdefer groups.deinit(view.alloc);
         try groups.ensureTotalCapacity(view.alloc, table.min_ranges);
         for (0..table.min_ranges) |shard| {
-            const group = try @import("../../api/tables.zig").deriveInitialRangeGroupIdForGeneration(
-                table.name,
-                @intCast(shard),
-                table.min_ranges,
-                pending.placement.?.transition_generation,
-            );
+            const group = try managedRangeGroup(pending, table, @intCast(shard));
             try group_ids.requireDataGroupId(group);
             const entry = groups.getOrPutAssumeCapacity(group);
             if (entry.found_existing) return error.CatalogGenerationChanged;
+            entry.value_ptr.* = @intCast(shard);
             var key: [256]u8 = undefined;
             if (try stagingGet(view.txn, try rangeKeyForGroup(&key, view.group_id, group)) != null or
                 try stagingGet(view.txn, try fk_generation_publication.initialGroupKey(&key, view.group_id, group)) != null or
-                try stagingGet(view.txn, try restore_staging.identityKey(&key, view.group_id, .group, group)) != null)
+                try stagingGet(view.txn, try restore_staging.identityKey(&key, view.group_id, .group, group)) != null or
+                try managedRangeReservedTxn(view.txn, view.group_id, group))
                 return error.CatalogGenerationChanged;
         }
+        if (pending.reserve_ranges) {
+            var buf: [128]u8 = undefined;
+            const prefix = try splitTransitionPrefixForGroup(&buf, view.group_id);
+            var cursor = try view.txn.openCursor();
+            defer cursor.close();
+            var row = try cursor.seekAtOrAfter(prefix);
+            while (row) |record| : (row = try cursor.next()) {
+                if (!std.mem.startsWith(u8, record.key, prefix)) break;
+                const split = try decodeSplitTransitionRecord(view.alloc, record.value);
+                defer metadata_table_manager.freeSplitTransitionRecord(view.alloc, split);
+                if (groups.contains(split.destination_group_id) and splitTransitionActive(split))
+                    return error.CatalogGenerationChanged;
+            }
+        }
+        return groups;
+    }
+
+    fn verifyManagedRangeClaims(reader: anytype, pending: managed_birth.Pending) !usize {
+        if (!pending.reserve_ranges) return 0;
+        const table = try pending.placementTable();
+        for (0..table.min_ranges) |index| {
+            const shard: u32 = @intCast(index);
+            const data_group = try managedRangeGroup(pending, table, shard);
+            const witness = (managed_birth.RangeReservation{ .table_id = table.table_id, .shard = shard }).encode();
+            var key: [128]u8 = undefined;
+            const stored = (try relationOptional(reader, try managed_birth.rangeKey(&key, pending.group, data_group))) orelse return error.InvalidCatalogRecord;
+            if (!std.mem.eql(u8, stored, &witness) or
+                try relationOptional(reader, try rangeKeyForGroup(&key, pending.group, data_group)) != null or
+                try relationOptional(reader, try fk_generation_publication.initialGroupKey(&key, pending.group, data_group)) != null or
+                try relationOptional(reader, try restore_staging.identityKey(&key, pending.group, .group, data_group)) != null)
+                return error.InvalidCatalogRecord;
+        }
+        return table.min_ranges;
+    }
+
+    fn verifyManagedRangeReplayTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, journal: *command_journal.Journal) !void {
+        var expected_ranges: usize = 0;
+        var received_ranges: usize = 0;
+        var changes = journal.originals.iterator();
+        while (changes.next()) |change| {
+            const key = change.key_ptr.*;
+            const data_group = try managed_birth.rangeFromKey(key, group);
+            const table = try managed_birth.tableFromKey(key, group);
+            if (data_group == null and table == null) continue;
+            const after = (try stagingGet(txn, key)) orelse return error.InvalidCatalogRecord;
+            if (change.value_ptr.*) |before| {
+                // Future retirement must provide its own lifecycle proof.
+                if (!std.mem.eql(u8, before, after)) return error.InvalidCatalogRecord;
+                continue;
+            }
+            if (table) |table_id| {
+                var parsed = try managed_birth.checked(a, after);
+                defer parsed.deinit();
+                const pending = parsed.value;
+                if (pending.group != group or pending.definition.policy.table_id != table_id or
+                    !try metadataIncarnationMatchesTxn(txn, group, pending.cluster)) return error.InvalidCatalogRecord;
+                if (pending.reserve_ranges) {
+                    _ = try requireTopologyActivationWithAllocatorTxn(a, txn, group, topology_protocol.managed_table_range_reservation_version);
+                    if (!try relationWriterEnabledTxn(txn, group)) return error.InvalidCatalogRecord;
+                }
+                expected_ranges += try verifyManagedRangeClaims(txn, pending);
+            } else received_ranges += 1;
+        }
+        // Every requested range was point-verified above. Equal counts
+        // exclude extra claims without decoding each table once per shard.
+        if (expected_ranges != received_ranges) return error.InvalidCatalogRecord;
     }
 
     pub fn managedTableReservationControl(self: *RaftApplyStore, group: u64, bytes: []const u8, observe: bool) !void {
@@ -24912,6 +25002,7 @@ pub const RaftApplyStore = struct {
         const adopted = try relationWriterEnabledTxn(txn, group);
         if (try stagingGet(txn, try pending.key(&buf)) != null) {
             _ = try managed_birth.stagePlan(a, txn, pending, current);
+            _ = try verifyManagedRangeClaims(txn, pending);
             return;
         }
         if (!current.empty()) return error.CatalogAlreadyExists;
@@ -24924,11 +25015,16 @@ pub const RaftApplyStore = struct {
         if (!std.mem.eql(u8, location.namespace.name, pending.definition.policy.proof_binding.?.namespace) or
             !std.mem.eql(u8, location.database, pending.definition.policy.database)) return error.CatalogGenerationChanged;
         const policy = pending.definition.policy;
+        if (pending.reserve_ranges != (activation.version >= topology_protocol.managed_table_range_reservation_version))
+            return error.CatalogGenerationChanged;
+        if (pending.reserve_ranges and !adopted) return error.CatalogOccupancyNotReady;
+        var groups: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+        defer groups.deinit(a);
         if (activation.version >= topology_protocol.managed_table_placement_version) {
             const planned = pending.placement orelse return error.CatalogGenerationChanged;
             if (!planned.eql(try self.managedTablePlacementTxn(reader.view, location.namespace, policy.table_id)))
                 return error.CatalogGenerationChanged;
-            try managedTableRangePlanAvailable(reader.view, pending);
+            groups = try managedTableRangePlanAvailable(reader.view, pending);
         } else if (pending.placement != null) return error.TableTopologyProtocolUpgradeRequired;
         if ((try self.getTableTxn(a, txn, group, policy.table_id)) != null or
             (try system_catalog_storage.getBindingForStorage(a, txn, group, policy.proof_binding.?.physical_name)) != null or
@@ -24938,6 +25034,13 @@ pub const RaftApplyStore = struct {
         if (adopted) {
             _ = try managed_birth.stagePlan(a, txn, pending, current);
         } else try managed_birth.stage(a, txn, pending);
+        if (pending.reserve_ranges) {
+            var ranges = groups.iterator();
+            while (ranges.next()) |range| {
+                const witness = (managed_birth.RangeReservation{ .table_id = policy.table_id, .shard = range.value_ptr.* }).encode();
+                try txn.put(try managed_birth.rangeKey(&buf, group, range.key_ptr.*), &witness);
+            }
+        }
         try relation_reconciliation.advanceTrackedSource(txn, group);
         // Validation above pinned both the starting counter and the selected OID.
         // Any failure here must abort both staged metadata writes.
@@ -25496,7 +25599,8 @@ pub const RaftApplyStore = struct {
             if (expected_ranges.len != plan.child_ranges.len) return error.GenerationPublicationChanged;
             for (expected_ranges, plan.child_ranges) |expected, supplied| {
                 if (!metadata_table_manager.rangeRecordsEqual(expected, supplied)) return error.GenerationPublicationChanged;
-                if (try stagingGet(txn, try rangeKeyForGroup(&key_buf, group_id, supplied.group_id)) != null or
+                if (try managedRangeReservedTxn(txn, group_id, supplied.group_id) or
+                    try stagingGet(txn, try rangeKeyForGroup(&key_buf, group_id, supplied.group_id)) != null or
                     try stagingGet(txn, try fk_generation_publication.initialGroupKey(&key_buf, group_id, supplied.group_id)) != null or
                     try stagingGet(txn, try restore_staging.identityKey(&key_buf, group_id, .group, supplied.group_id)) != null)
                     return error.GenerationPublicationChanged;
@@ -37893,6 +37997,7 @@ pub const RaftApplyStore = struct {
         native_snapshot_page,
         native_root_cohort,
         managed_table_birth,
+        managed_table_range,
     };
     const MetadataSnapshotKey = union(enum) {
         prefix: MetadataSnapshotKeyFn,
@@ -37993,6 +38098,7 @@ pub const RaftApplyStore = struct {
         .{ .projection = .store_root_enrollment, .key = .{ .prefix = store_root_enrollment.prefix } },
         .{ .projection = .managed_table_file, .key = .{ .prefix = managed_file.prefix } },
         .{ .projection = .managed_table_birth, .key = .{ .prefix = managed_birth.prefix } },
+        .{ .projection = .managed_table_range, .key = .{ .prefix = managed_birth.rangePrefix } },
         .{ .projection = .range, .key = .{ .prefix = rangePrefixForGroup } },
         .{ .projection = .reconcile_lease, .key = .{ .point = reconcileLeaseKeyForGroup } },
         .{ .projection = .reallocation_request, .key = .{ .point = reallocationRequestKeyForGroup } },
@@ -38038,7 +38144,8 @@ pub const RaftApplyStore = struct {
             .publish_secret_collection => metadataSnapshotProjectionBit(.secret_collection),
             .apply_store_root_enrollment => metadataSnapshotProjectionBit(.store_root_enrollment),
             .apply_managed_table_file => metadataSnapshotProjectionBit(.managed_table_file),
-            .reserve_managed_table => metadataSnapshotProjectionBit(.managed_table_birth) | metadataSnapshotProjectionBit(.system_catalog) |
+            .reserve_managed_table => metadataSnapshotProjectionBit(.managed_table_birth) | metadataSnapshotProjectionBit(.managed_table_range) |
+                metadataSnapshotProjectionBit(.system_catalog) |
                 metadataSnapshotProjectionBit(.relation_names) | metadataSnapshotProjectionBit(.relation_source) |
                 metadataSnapshotProjectionBit(.relation_live) | metadataSnapshotProjectionBit(.relation_candidates),
             .ack_initial_fk_retirement => metadataSnapshotProjectionBit(.fk_initial_replica) | metadataSnapshotProjectionBit(.fk_initial_retire),
@@ -40856,7 +40963,8 @@ pub const RaftApplyStore = struct {
     fn relationSourceReplayBeforeKey(group_id: u64, key: []const u8) !bool {
         var buffer: [160]u8 = undefined;
         const prefix = try sql_views.recordPrefix(&buffer, group_id);
-        return std.mem.startsWith(u8, key, prefix) or try reconciliationReplayBeforeKey(group_id, key) or try relationSourceKey(group_id, key);
+        return std.mem.startsWith(u8, key, prefix) or try reconciliationReplayBeforeKey(group_id, key) or
+            try managed_birth.rangeFromKey(key, group_id) != null or try relationSourceKey(group_id, key);
     }
     fn verifyReconciliationEpochTxn(txn: *docstore.DocStore.Txn, group_id: u64, journal: *command_journal.Journal) !void {
         var buf: [128]u8 = undefined;
@@ -41279,7 +41387,7 @@ pub const RaftApplyStore = struct {
                 return err;
             },
             .reserve_managed_table => |bytes| self.reserveManagedTableTxn(txn, group_id, bytes) catch |err| switch (err) {
-                error.CatalogAlreadyExists, error.CatalogGenerationChanged, error.TableTopologyProtocolUpgradeRequired => {},
+                error.CatalogAlreadyExists, error.CatalogGenerationChanged, error.CatalogOccupancyNotReady, error.TableTopologyProtocolUpgradeRequired => {},
                 else => return err,
             },
             .apply_managed_table_file => |bytes| self.applyManagedTableFileTxn(txn, group_id, bytes) catch |err| switch (err) {
@@ -41701,7 +41809,8 @@ pub const RaftApplyStore = struct {
                 };
                 if (encoded_existing == null) {
                     var reserved_buf: [256]u8 = undefined;
-                    if (try stagingGet(txn, try restore_staging.identityKey(&reserved_buf, group_id, .group, record.group_id)) != null or
+                    if (try managedRangeReservedTxn(txn, group_id, record.group_id) or
+                        try stagingGet(txn, try restore_staging.identityKey(&reserved_buf, group_id, .group, record.group_id)) != null or
                         try stagingGet(txn, try fk_generation_publication.initialGroupKey(&reserved_buf, group_id, record.group_id)) != null) return;
                 }
                 if (encoded_existing) |encoded| {
@@ -43085,6 +43194,7 @@ pub const RaftApplyStore = struct {
         intent: raft_reconciler.PlacementIntent,
     ) !bool {
         var key_buf: [192]u8 = undefined;
+        if (try managedRangeReservedTxn(txn, metadata_group_id, intent.record.group_id)) return false;
         const reserved = (try stagingGet(txn, try fk_generation_publication.initialGroupKey(
             &key_buf,
             metadata_group_id,
@@ -44527,7 +44637,8 @@ pub const RaftApplyStore = struct {
                 const fence = try self.loadTableTransitionFenceTxn(txn, group_id, target.table.table_id);
                 if (fence.generation != 0 or fence.active() or fence.range_membership.count != 0) return;
                 for (target.ranges) |range| {
-                    if (try stagingGet(txn, try rangeKeyForGroup(&key_buf, group_id, range.group_id)) != null or
+                    if (try managedRangeReservedTxn(txn, group_id, range.group_id) or
+                        try stagingGet(txn, try rangeKeyForGroup(&key_buf, group_id, range.group_id)) != null or
                         try stagingGet(txn, try fk_generation_publication.initialGroupKey(&key_buf, group_id, range.group_id)) != null or
                         try stagingGet(txn, try restore_staging.identityKey(&key_buf, group_id, .group, range.group_id)) != null) return;
                 }
@@ -45056,7 +45167,8 @@ pub const RaftApplyStore = struct {
                         for (target.ranges) |range| {
                             const group_reservation = (try stagingGet(txn, try restore_staging.identityKey(&key_buf, group_id, .group, range.group_id))) orelse return;
                             if (!std.mem.eql(u8, group_reservation, &command.id)) return;
-                            if (try stagingGet(txn, try rangeKeyForGroup(&key_buf, group_id, range.group_id)) != null) return;
+                            if (try managedRangeReservedTxn(txn, group_id, range.group_id) or
+                                try stagingGet(txn, try rangeKeyForGroup(&key_buf, group_id, range.group_id)) != null) return;
                         }
                     }
                     for (job.value.plan.external_fk_parents) |parent| {
@@ -45320,6 +45432,7 @@ pub const RaftApplyStore = struct {
                 for (create.ranges) |record| {
                     if (unique_groups.contains(record.group_id)) return false;
                     unique_groups.putAssumeCapacity(record.group_id, {});
+                    if (try managedRangeReservedTxn(txn, group_id, record.group_id)) return false;
                     if (encoded_table == null and try stagingGet(txn, try restore_staging.identityKey(&name_buf, group_id, .group, record.group_id)) != null) return false;
                     if (encoded_table == null and try stagingGet(txn, try fk_generation_publication.initialGroupKey(&name_buf, group_id, record.group_id)) != null) return false;
                     var range_key_buf: [160]u8 = undefined;
@@ -49181,6 +49294,9 @@ pub const RaftApplyStore = struct {
         policy_publication: ?sql_policies.Publication,
     ) !?PreparedTableRecordWrite {
         try input_record.storage.requireServerPrimaryAvailable();
+        var pending_key: [128]u8 = undefined;
+        if (try stagingGet(txn, try managed_birth.keyForTable(&pending_key, group_id, input_record.table_id)) != null)
+            return error.TableTransitionActive;
         if (try scope_retirement.member(txn, group_id, .table, input_record.table_id) != null) return error.TableTransitionActive;
         var resolver_arena = std.heap.ArenaAllocator.init(self.alloc);
         defer resolver_arena.deinit();
@@ -53889,6 +54005,7 @@ pub const RaftApplyStore = struct {
         )) return;
 
         var destination_key_buf: [160]u8 = undefined;
+        if (try managedRangeReservedTxn(txn, group_id, record.destination_group_id)) return;
         const destination_key = try rangeKeyForGroup(&destination_key_buf, group_id, record.destination_group_id);
         if (txn.get(destination_key)) |_| {
             return;
@@ -62811,8 +62928,19 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
     const managed_file_prefix = try managed_file.prefix(&managed_file_buf, group_id);
     var managed_birth_buf: [128]u8 = undefined;
     const managed_birth_prefix = try managed_birth.prefix(&managed_birth_buf, group_id);
+    var managed_range_buf: [128]u8 = undefined;
+    const managed_range_prefix = try managed_birth.rangePrefix(&managed_range_buf, group_id);
+    const ManagedRangeReader = struct {
+        values_by_key: *const std.StringHashMapUnmanaged([]const u8),
+        pub fn get(self: @This(), key: []const u8) anyerror![]const u8 {
+            return self.values_by_key.get(key) orelse error.NotFound;
+        }
+    };
+    var expected_managed_ranges: usize = 0;
+    var received_managed_ranges: usize = 0;
     var required_version: u16 = 0;
     for (rows) |row| {
+        if (std.mem.startsWith(u8, row.key, managed_range_prefix)) received_managed_ranges += 1;
         if (std.mem.startsWith(u8, row.key, managed_birth_prefix)) {
             const raw_cluster = values.get(try metadataIncarnationKeyForGroup(&buf, group_id)) orelse return error.InvalidMetadataSnapshot;
             const cluster = try decodeMetadataIncarnationRecord(raw_cluster);
@@ -62824,7 +62952,13 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
             const pending = stored.value;
             if (pending.group != group_id or !std.mem.eql(u8, &pending.cluster, &cluster.incarnation) or
                 !std.mem.eql(u8, row.key, try pending.key(&buf))) return error.InvalidMetadataSnapshot;
-            required_version = @max(required_version, if (pending.placement != null)
+            expected_managed_ranges += RaftApplyStore.verifyManagedRangeClaims(ManagedRangeReader{ .values_by_key = values }, pending) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.InvalidMetadataSnapshot,
+            };
+            required_version = @max(required_version, if (pending.reserve_ranges)
+                topology_protocol.managed_table_range_reservation_version
+            else if (pending.placement != null)
                 topology_protocol.managed_table_placement_version
             else
                 topology_protocol.managed_table_birth_version);
@@ -62981,6 +63115,7 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
             }
         }
     }
+    if (received_managed_ranges != expected_managed_ranges) return error.InvalidMetadataSnapshot;
     const encoded = values.get(try metadataIncarnationKeyForGroup(&buf, group_id)) orelse {
         if (required_version != 0) return error.InvalidMetadataSnapshot;
         return;
@@ -63643,11 +63778,23 @@ fn verifyRelationGroupTxn(alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn,
     }
     const managed = try managed_birth.prefix(&buf, group_id);
     entry = try cursor.seekAtOrAfter(managed);
+    var expected_managed_ranges: usize = 0;
     while (entry) |row| : (entry = try cursor.next()) {
         if (!std.mem.startsWith(u8, row.key, managed)) break;
         const id = (try managed_birth.tableFromKey(row.key, group_id)) orelse return error.InvalidCatalogRecord;
-        expected = std.math.add(usize, expected, try verifyManagedRelationCut(alloc, txn, group_id, id, &registry)) catch return error.InvalidCatalogRecord;
+        var pending = try managed_birth.checked(alloc, row.value);
+        defer pending.deinit();
+        expected_managed_ranges += try RaftApplyStore.verifyManagedRangeClaims(txn, pending.value);
+        expected += try verifyManagedRelationCut(alloc, txn, group_id, id, &registry);
     }
+    const range_claims = try managed_birth.rangePrefix(&buf, group_id);
+    var received_range_claims: usize = 0;
+    entry = try cursor.seekAtOrAfter(range_claims);
+    while (entry) |row| : (entry = try cursor.next()) {
+        if (!std.mem.startsWith(u8, row.key, range_claims)) break;
+        received_range_claims += 1;
+    }
+    if (received_range_claims != expected_managed_ranges) return error.InvalidCatalogRecord;
     const bindings = try system_catalog_storage.tableRecordPrefixForGroup(&buf, group_id);
     entry = try cursor.seekAtOrAfter(bindings);
     while (entry) |row| : (entry = try cursor.next()) {
@@ -88211,7 +88358,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = cluster });
     _ = try adoptLiveRelationWriterForTest(&store, a, group);
     const activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{
-        .version = topology_protocol.managed_table_placement_version,
+        .version = topology_protocol.managed_table_range_reservation_version,
         .incarnation = cluster,
         .member_count = 1,
         .membership_fingerprint = @splat(7),
@@ -88236,6 +88383,9 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     const provisional = try pending.value.placementTable();
     try std.testing.expectEqual(pending.value.primary_policy, provisional.storage.primary_key_policy_id.?.bytes);
     const data_group = try @import("../../api/tables.zig").deriveInitialRangeGroupIdForGeneration(provisional.name, 0, placement.ranges, placement.transition_generation);
+    try std.testing.expect(pending.value.reserve_ranges);
+    var range_buf: [128]u8 = undefined;
+    const range_claim_key = try managed_birth.rangeKey(&range_buf, group, data_group);
     {
         // The same deterministic group cannot collide with an initial
         // publication that already claimed it before this pending table.
@@ -88263,10 +88413,39 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     const command: TransitionCommand = .{ .reserve_managed_table = bytes };
     try store.managedTableReservationControl(group, bytes, false);
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, store.managedTableReservationControl(group, bytes, true));
+    try std.testing.expectError(error.NotFound, store.store.get(a, range_claim_key));
+    {
+        var writer = try store.store.beginWriteTxn();
+        defer writer.abort();
+        var replay = command_journal.Journal.init(a, &writer);
+        defer replay.deinit();
+        try replay.attach();
+        try writer.put(range_claim_key, &(managed_birth.RangeReservation{ .table_id = provisional.table_id, .shard = 0 }).encode());
+        try std.testing.expectError(error.InvalidCatalogRecord, RaftApplyStore.verifyManagedRangeReplayTxn(a, &writer, group, &replay));
+    }
     try store.applyStandaloneCommand(group, command);
     try store.applyStandaloneCommand(group, command);
     try std.testing.expectEqualStrings(bytes, try store.prepareManagedTableReservation(scratch, group, request));
     try store.managedTableReservationControl(group, bytes, true);
+    const stored_claim = try store.store.get(a, range_claim_key);
+    defer a.free(stored_claim);
+    const expected_claim = (managed_birth.RangeReservation{ .table_id = provisional.table_id, .shard = 0 }).encode();
+    try std.testing.expectEqualSlices(u8, &expected_claim, stored_claim);
+
+    const other_table: metadata.TableRecord = .{ .table_id = 8, .name = "other" };
+    const conflicting = [_]metadata.RangeRecord{.{ .group_id = data_group, .table_id = other_table.table_id, .range_id = data_group, .start_key = "" }};
+    try store.applyStandaloneCommand(group, .{ .apply_table_topology = .{ .create = .{
+        .expected_transition_generation = 0,
+        .table = other_table,
+        .ranges = &conflicting,
+    } } });
+    try std.testing.expect((try store.getTable(a, group, other_table.table_id)) == null);
+    try store.applyStandaloneCommand(group, .{ .upsert_table = other_table });
+    try store.applyStandaloneCommand(group, .{ .upsert_range = conflicting[0] });
+    {
+        var key: [128]u8 = undefined;
+        try std.testing.expectError(error.NotFound, store.store.get(a, try rangeKeyForGroup(&key, group, data_group)));
+    }
 
     {
         var read = try store.store.beginReadTxn();
@@ -88287,10 +88466,25 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     defer a.free(snapshot);
     const rows = try decodeMetadataSnapshotAlloc(a, snapshot);
     defer freeMetadataSnapshotRows(a, rows);
+    const recovered_root = try std.fmt.allocPrint(scratch, "{s}-restored", .{root});
+    {
+        var receiver = try RaftApplyStore.init(a, .{ .root_dir = recovered_root });
+        defer receiver.deinit();
+        try std.testing.expect(try receiver.snapshotBuilder().installSnapshot(a, group, 10, snapshot));
+    }
+    {
+        var recovered = try RaftApplyStore.init(a, .{ .root_dir = recovered_root });
+        defer recovered.deinit();
+        try recovered.managedTableReservationControl(group, bytes, true);
+        try std.testing.expectEqualStrings(bytes, try recovered.prepareManagedTableReservation(scratch, group, request));
+    }
     var buf: [128]u8 = undefined;
     const plan_key = try pending.value.key(&buf);
     var incomplete: std.ArrayList(docstore.OwnedKVPair) = .empty;
-    for (rows) |row| if (!std.mem.eql(u8, row.key, plan_key)) try incomplete.append(scratch, row);
-    try std.testing.expectEqual(rows.len - 1, incomplete.items.len);
-    try std.testing.expectError(error.InvalidMetadataSnapshot, validateMetadataSnapshotRows(a, group, incomplete.items));
+    for ([_][]const u8{ plan_key, range_claim_key }) |missing| {
+        incomplete.clearRetainingCapacity();
+        for (rows) |row| if (!std.mem.eql(u8, row.key, missing)) try incomplete.append(scratch, row);
+        try std.testing.expectEqual(rows.len - 1, incomplete.items.len);
+        try std.testing.expectError(error.InvalidMetadataSnapshot, validateMetadataSnapshotRows(a, group, incomplete.items));
+    }
 }

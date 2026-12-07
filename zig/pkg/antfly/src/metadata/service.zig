@@ -4565,7 +4565,7 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
     const requires_v11 = switch (command) {
         .apply_sql_completion_reference => return metadata_topology_protocol.sql_completion_reference_version,
         .apply_managed_table_file => return metadata_topology_protocol.managed_table_file_version,
-        .reserve_managed_table => return metadata_topology_protocol.managed_table_placement_version,
+        .reserve_managed_table => return metadata_topology_protocol.managed_table_range_reservation_version,
         .apply_store_root_enrollment, .ack_initial_fk_retirement => return metadata_topology_protocol.store_root_enrollment_version,
         .apply_fk_generation_publication => return metadata_topology_protocol.fk_generation_column_addition_version,
         // Initial CREATE carries the v2 reservation and retirement scope in
@@ -4996,7 +4996,7 @@ pub fn reserveManagedTable(service: anytype, a: std.mem.Allocator, context: api_
     try context.ensureActive();
     try request.validate();
     const group = service.metadata_group_id;
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_table_placement_version);
+    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_table_range_reservation_version);
     try service.ensureLinearizableReadWithContext(context);
     const store = service.projectedStore() orelse return error.MissingMetadataStore;
     service.lockCatalogMutation();

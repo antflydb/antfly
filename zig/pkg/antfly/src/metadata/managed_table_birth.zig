@@ -75,12 +75,15 @@ pub const Pending = struct {
     primary_policy: [16]u8,
     definition: definitions.Definition,
     placement: ?Placement = null,
+    reserve_ranges: bool = false,
 
     /// Preserve protocol 267 records and the exact signed retry bytes.
     pub fn jsonStringify(self: Pending, stream: anytype) @TypeOf(stream.*).Error!void {
         try stream.beginObject();
         inline for (@typeInfo(Pending).@"struct".field_names) |name| {
-            if (!std.mem.eql(u8, name, "placement") or self.placement != null) {
+            if ((!std.mem.eql(u8, name, "placement") or self.placement != null) and
+                (!std.mem.eql(u8, name, "reserve_ranges") or self.reserve_ranges))
+            {
                 try stream.objectField(name);
                 try stream.write(@field(self, name));
             }
@@ -134,6 +137,7 @@ pub const Pending = struct {
         if (!std.mem.eql(u8, physical, binding.physical_name) or policy.table_id != (if (derived == 0) @as(u64, 1) else derived))
             return error.InvalidProtectedFieldPolicy;
         _ = try self.definition.validate(a);
+        if (self.reserve_ranges and self.placement == null) return error.InvalidProtectedFieldPolicy;
         if (self.placement) |placement| try placement.validate();
     }
 
@@ -201,6 +205,37 @@ fn get(txn: anytype, key: []const u8) !?[]const u8 {
         if (err == error.NotFound) return null;
         return err;
     };
+}
+
+/// Reverse lookup from the data group to its immutable pending table and
+/// shard ordinal. The ordinal is enough to reproduce and verify the range.
+pub const RangeReservation = struct {
+    table_id: u64,
+    shard: u32,
+
+    pub const encoded_len = @sizeOf(u64) + @sizeOf(u32);
+
+    pub fn encode(self: RangeReservation) [encoded_len]u8 {
+        var bytes: [encoded_len]u8 = undefined;
+        std.mem.writeInt(u64, bytes[0..8], self.table_id, .big);
+        std.mem.writeInt(u32, bytes[8..12], self.shard, .big);
+        return bytes;
+    }
+};
+
+pub fn rangePrefix(buf: []u8, group: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, "\x00\x00__metadata__:managed_table_range:v1:{d}:", .{group});
+}
+
+pub fn rangeKey(buf: []u8, group: u64, data_group: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, "\x00\x00__metadata__:managed_table_range:v1:{d}:{x:0>16}", .{ group, data_group });
+}
+
+pub fn rangeFromKey(key: []const u8, group: u64) !?u64 {
+    var buf: [128]u8 = undefined;
+    const start = try rangePrefix(&buf, group);
+    if (!std.mem.startsWith(u8, key, start)) return null;
+    return parseId(key[start.len..]) orelse error.InvalidCatalogRecord;
 }
 
 pub fn keyForTable(buf: []u8, group: u64, table: u64) ![]const u8 {
