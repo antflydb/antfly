@@ -38,6 +38,8 @@ pub const PrimaryKeyPolicyId = struct {
         return id;
     }
 
+    pub const nativeJsonStringify = jsonStringify;
+
     pub fn jsonStringify(self: PrimaryKeyPolicyId, jw: anytype) !void {
         try jw.write(&std.fmt.bytesToHex(self.bytes, .lower));
     }
@@ -49,6 +51,11 @@ pub const Settings = struct {
     // Compatibility default for persisted records, not fresh-table admission.
     dense_embeddings: DenseEmbeddings = .primary_lsm,
     primary_key_policy_id: ?PrimaryKeyPolicyId = null,
+
+    /// Keep historical native catalog frames unchanged when the policy is absent.
+    pub fn nativeJsonSkipField(self: Settings, comptime name: []const u8) bool {
+        return std.mem.eql(u8, name, "primary_key_policy_id") and self.primary_key_policy_id == null;
+    }
 
     pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !Settings {
         // Stream common settings directly. An omitted field selects the legacy

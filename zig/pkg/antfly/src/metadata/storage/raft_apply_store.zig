@@ -67661,6 +67661,29 @@ test "system catalog schema reader table requirements preserve canonical frames 
     try std.testing.expectEqualSlices(u8, legacy_bytes, canonical_legacy);
 }
 
+test "standalone native catalog transport round-trips legacy and managed table storage settings" {
+    const a = std.testing.allocator;
+    const Update = @import("raft_apply_contract.zig").StandaloneCatalogUpdate;
+    const local = @import("antfly_local_sources");
+    const policy = try local.common_table_storage.PrimaryKeyPolicyId.parse("00112233445566778899aabbccddeeff");
+    const settings = [_]local.common_table_storage.Settings{ .{}, .{ .dense_embeddings = .vector_store }, .{ .primary_key_policy_id = policy } };
+    for (settings) |storage| {
+        const table: metadata.TableRecord = .{ .name = "patients", .table_id = 7, .storage = storage };
+        var wire: std.Io.Writer.Allocating = .init(a);
+        defer wire.deinit();
+        var stream: std.json.Stringify = .{ .writer = &wire.writer, .options = .{} };
+        try local.storage_db_relational_integrity_json.writeCompact(Update{ .tables = &.{table} }, &stream);
+        if (storage.primary_key_policy_id != null) {
+            try std.testing.expect(std.mem.indexOf(u8, wire.written(), "\"primary_key_policy_id\":\"00112233445566778899aabbccddeeff\"") != null);
+        } else {
+            try std.testing.expect(std.mem.indexOf(u8, wire.written(), "primary_key_policy_id") == null);
+        }
+        var decoded = try std.json.parseFromSlice(Update, a, wire.written(), .{});
+        defer decoded.deinit();
+        try std.testing.expectEqualDeep(storage, decoded.value.tables[0].storage);
+    }
+}
+
 test "metadata.table storage extension preserves a managed primary key policy and rejects partial records" {
     const a = std.testing.allocator;
     const plain: metadata.TableRecord = .{ .table_id = 13, .name = "orders" };
