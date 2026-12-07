@@ -250,15 +250,40 @@ def exercise_rolling(candidate, previous, root):
         host.wait_for(2, "agent worker assigned group=901 node=2 generation=2")
         receipts = [host.create_job(2, "before upgrade")]
 
-        for node in (1, 3, 2):
+        def check_receipts(node):
+            for receipt, path in receipts:
+                observed = host.check_read(node, path, 200, receipt)
+                if receipt["state"] == "cancelled" and observed != receipt:
+                    raise AssertionError(f"node {node} lost the terminal row at {path}")
+
+        for node in (1, 2, 3):
             host.stop(node)
-            if node != 2:
-                receipts.append(host.create_job(2, f"upgrading follower {node}"))
             host.start(node, "recover")
             host.wait_for(node, "agent placement verified")
-            for receipt, path in receipts:
-                host.check_read(node, path, 200, receipt)
+            check_receipts(node)
+            if node == 1:
+                # The previous writer needs a candidate voter to commit.
+                host.stop(3)
+                receipts.append(
+                    host.create_job(2, "previous writer with candidate follower")
+                )
+                host.start(3, "recover", binary=previous)
+                host.wait_for(3, "agent placement verified")
+            if node == 2:
+                # The candidate writer needs a previous voter to commit.
+                host.stop(1)
+                receipts.append(
+                    host.create_job(2, "candidate writer with previous follower")
+                )
+                host.start(1, "recover")
+                host.wait_for(1, "agent placement verified")
             receipts.append(host.create_job(2, f"upgraded node {node}"))
+
+        _, path = receipts[-1]
+        cancellation = host.cancel_job(2, path)
+        if cancellation["state"] != "cancelled" or not cancellation["cancel_requested"]:
+            raise AssertionError("candidate failed to cancel the last acknowledged job")
+        receipts[-1] = cancellation, path
 
         # Only the old executable and the two non-writers' candidate-written
         # directories are available to recover the last acknowledged job.
@@ -270,13 +295,11 @@ def exercise_rolling(candidate, previous, root):
         host.wait_for(3, "agent placement verified")
         receipts.append(host.create_job(1, "after rollback"))
         for node in (1, 3):
-            for receipt, path in receipts:
-                host.check_read(node, path, 200, receipt)
+            check_receipts(node)
         host.start(2, "recover", 0)
         host.wait_for(2, "retained the newer committed worker assignment")
         host.check_worker_unavailable(2, receipts[-1][1])
-        for receipt, path in receipts:
-            host.check_read(2, path, 200, receipt)
+        check_receipts(2)
         return len(receipts)
 
 
