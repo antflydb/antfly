@@ -79,26 +79,29 @@ pub fn sgemmTransBF16AddSliceSelected(m_start: usize, m_end: usize, n: usize, k:
 
 // Native hot entries keep their alignment as linked backend code changes.
 // WebAssembly rejects explicit function alignment and uses the same core math.
-extern fn antfly_x86_sgemm_transb_panels(encoding: u8, n_start: usize, n_end: usize, m: usize, n: usize, k: usize, alpha: f32, a: [*]const f32, b: [*]const u8, c: [*]f32) callconv(.c) void;
-extern fn antfly_x86_avx512_sgemm_transb_panels(encoding: u8, n_start: usize, n_end: usize, m: usize, n: usize, k: usize, alpha: f32, a: [*]const f32, b: [*]const u8, c: [*]f32) callconv(.c) void;
+extern fn antfly_x86_sgemm_transb_panels(encoding: u8, prepacked: bool, n_start: usize, n_end: usize, m: usize, n: usize, k: usize, alpha: f32, a: [*]const f32, b: [*]const u8, c: [*]f32) callconv(.c) void;
+extern fn antfly_x86_avx512_sgemm_transb_panels(encoding: u8, prepacked: bool, n_start: usize, n_end: usize, m: usize, n: usize, k: usize, alpha: f32, a: [*]const f32, b: [*]const u8, c: [*]f32) callconv(.c) void;
 
 /// Output columns [n_start, n_end) of C += alpha * A @ B^T with B rows in
-/// `encoding`; see `packed_gemm.transBColumns`.
-pub fn sgemmTransBPanelsSelected(encoding: PanelEncoding, n_start: usize, n_end: usize, m: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const u8, c: []f32) SelectedBody {
+/// `encoding`, or prepacked column groups when `prepacked`; see
+/// `packed_gemm.transBColumns` and `packed_gemm.transBPrepacked`.
+pub fn sgemmTransBPanelsSelected(encoding: PanelEncoding, prepacked: bool, n_start: usize, n_end: usize, m: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const u8, c: []f32) SelectedBody {
     if (comptime x86.enabled) {
         switch (x86.selected()) {
             .avx512 => {
-                antfly_x86_avx512_sgemm_transb_panels(@intFromEnum(encoding), n_start, n_end, m, n, k, alpha, a.ptr, b.ptr, c.ptr);
+                antfly_x86_avx512_sgemm_transb_panels(@intFromEnum(encoding), prepacked, n_start, n_end, m, n, k, alpha, a.ptr, b.ptr, c.ptr);
                 return .x86_avx512_transb_panels;
             },
             .avx2 => {
-                antfly_x86_sgemm_transb_panels(@intFromEnum(encoding), n_start, n_end, m, n, k, alpha, a.ptr, b.ptr, c.ptr);
+                antfly_x86_sgemm_transb_panels(@intFromEnum(encoding), prepacked, n_start, n_end, m, n, k, alpha, a.ptr, b.ptr, c.ptr);
                 return .x86_avx2_transb_panels;
             },
             .portable => {},
         }
     }
-    panels.transBColumns(encoding, n_start, n_end, m, n, k, alpha, a, b, c);
+    if (prepacked) {
+        panels.transBPrepacked(encoding, n_start, n_end, m, n, k, alpha, a, b, c);
+    } else panels.transBColumns(encoding, n_start, n_end, m, n, k, alpha, a, b, c);
     return .portable_transb_panels;
 }
 

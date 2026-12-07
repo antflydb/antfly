@@ -3859,6 +3859,7 @@ fn linearNoBiasSourceTensorWithWorkspace(
     // blocked f32 conversion below is several times faster there.
     if (tensor.dtype == .f16 and (rows < f16_direct_gemm_max_rows_with_blas or !native.useBlas())) {
         if (tensor.asFloat16IfAligned()) |weight_f16| {
+            if (prepared == null and try prepackedLinearFor(self, .f16, std.mem.sliceAsBytes(weight_f16), input, output, rows, in_dim, out_dim)) return;
             try self.dispatchSgemmTransBF16Weights(
                 rows,
                 out_dim,
@@ -3884,6 +3885,7 @@ fn linearNoBiasSourceTensorWithWorkspace(
     // writes the output in place, without staging copies or per-block
     // column partitions.
     if (prepared == null and !native.useBlas()) if (borrowed_weight) |source| {
+        if (try prepackedLinearFor(self, .f32, std.mem.sliceAsBytes(source), input, output, rows, in_dim, out_dim)) return;
         try self.dispatchSgemmTransB(rows, out_dim, in_dim, 1.0, input, source, 0.0, output);
         return;
     };
@@ -4102,6 +4104,13 @@ pub const NativeCompute = struct {
     /// sessions whose 2-D weights are consumed exclusively by linear ops
     /// (native Moondream reads its embedding table on the host).
     borrow_typed_matrix_weights: bool = false,
+    /// Rearrange each f32 or f16 matrix that reaches the column-panel GEMM
+    /// into prepacked column groups on first use, keyed by the address of
+    /// its source bytes. Only for sessions whose matrix weights are
+    /// immutable, outlive this backend, and are read only by linear ops
+    /// (native Parakeet); costs one extra copy of those matrices.
+    prepack_matrix_weights: bool = false,
+    prepacked_matrices: std.AutoHashMapUnmanaged(usize, []align(64) u8) = .empty,
     /// Granted only to immutable EmbeddingGemma2 inference sessions. The
     /// WeightStore owns admitted mirrors; request contexts only borrow them.
     cache_embeddinggemma2_bf16_weights: bool = false,
@@ -4723,6 +4732,9 @@ pub const NativeCompute = struct {
         while (handles.next()) |tensor| try validateNativeTemporaryCleanup(tensor.*, current);
         deinitWeightHandles(self);
         self.releaseLinearScratch();
+        var prepacked = self.prepacked_matrices.valueIterator();
+        while (prepacked.next()) |bytes| self.allocator.free(bytes.*);
+        self.prepacked_matrices.deinit(self.allocator);
         self.mapped_scans.deinit(self.allocator);
         self.mapped_scans = .empty;
         self.releaseMirrorSourceClaim();
@@ -9621,6 +9633,31 @@ fn validateQuantLinearPlan(plan: ops.OperatorPlan, storage: *const QuantizedStor
     }
 }
 
+/// `output = input * W^T` through the weight's prepacked column groups when
+/// the session prepacks matrices and the shape suits the panel GEMM; packs
+/// `source` (rows of `W`) on first use. False leaves the call to the caller.
+fn prepackedLinearFor(self: *NativeCompute, encoding: linalg.PanelEncoding, source: []const u8, input: []const f32, output: []f32, rows: usize, in_dim: usize, out_dim: usize) !bool {
+    if (!self.prepack_matrix_weights or !linalg.transBPanelsPreferred(rows, out_dim, in_dim)) return false;
+    const bytes = linalg.prepackedBytes(encoding, out_dim, in_dim) orelse return false;
+    const row_bytes = encoding.rowBytes(in_dim) orelse return false;
+    if (source.len != out_dim * row_bytes) return false;
+    const entry = try self.prepacked_matrices.getOrPut(self.allocator, @intFromPtr(source.ptr));
+    if (!entry.found_existing) {
+        const packed_bytes = self.allocator.alignedAlloc(u8, .@"64", bytes) catch |err| {
+            _ = self.prepacked_matrices.remove(@intFromPtr(source.ptr));
+            return err;
+        };
+        linalg.prepackColumns(encoding, out_dim, in_dim, source, packed_bytes);
+        entry.value_ptr.* = packed_bytes;
+    }
+    if (entry.value_ptr.len != bytes) return false;
+    linalg.sgemmTransBPrepacked(self.io, encoding, rows, out_dim, in_dim, 1, input, entry.value_ptr.*, 0, output[0 .. rows * out_dim]) catch |err| switch (err) {
+        error.InvalidTensorShape => return false,
+        else => |e| return e,
+    };
+    return true;
+}
+
 /// Row encodings the linalg column-panel GEMM decodes directly.
 fn panelEncoding(storage: *const QuantizedStorage, in_dim: usize, out_dim: usize) ?linalg.PanelEncoding {
     if (storage.packed_expert != null or storage.shape.len != 2) return null;
@@ -9652,6 +9689,9 @@ fn panelQuantizedLinear(request: QuantLinearRequest) !bool {
     if (!linalg.transBPanelsPreferred(request.rows, request.out_dim, request.in_dim)) return false;
     const encoding = panelEncoding(request.storage_a, request.in_dim, request.out_dim) orelse return false;
     const output = request.output_a[0 .. request.rows * request.out_dim];
+    if (request.kind == .single_no_bias and (encoding == .f32 or encoding == .f16)) {
+        if (try prepackedLinearFor(request.compute, encoding, request.storage_a.raw_bytes, request.input, output, request.rows, request.in_dim, request.out_dim)) return true;
+    }
     var beta: f32 = 0;
     if (request.kind == .single_bias) {
         const bias = request.bias_a orelse return false;

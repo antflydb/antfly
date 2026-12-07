@@ -32,9 +32,10 @@ fn antfly_x86_sgemm_prepared(start: usize, end: usize, n: usize, k: usize, count
     @import("packed_gemm.zig").rows(.{ .data = data[0..count], .n = n, .k = k }, start, end, a[0 .. end * k], c[0 .. end * n]);
 }
 
-fn antfly_x86_sgemm_transb_panels(encoding: u8, n_start: usize, n_end: usize, m: usize, n: usize, k: usize, alpha: f32, a: [*]const f32, b: [*]const u8, c: [*]f32) callconv(.c) void {
+fn antfly_x86_sgemm_transb_panels(encoding: u8, prepacked: bool, n_start: usize, n_end: usize, m: usize, n: usize, k: usize, alpha: f32, a: [*]const f32, b: [*]const u8, c: [*]f32) callconv(.c) void {
     const panels = @import("packed_gemm.zig");
     const e: panels.Encoding = @enumFromInt(encoding);
+    if (prepacked) return panels.transBPrepacked(e, n_start, n_end, m, n, k, alpha, a[0 .. m * k], b[0..panels.prepackedBytes(e, n, k).?], c[0 .. m * n]);
     panels.transBColumns(e, n_start, n_end, m, n, k, alpha, a[0 .. m * k], b[0 .. n * e.rowBytes(k).?], c[0 .. m * n]);
 }
 

@@ -169,7 +169,24 @@ pub const Model = struct {
         // (norms, biases, convolution kernels and LSTM weights stay F32), so
         // linears read F16 rows in place instead of an F32 copy per call.
         compute.borrow_typed_matrix_weights = true;
-        return .{ .allocator = allocator, .config = config, .vocab = vocab, .store = store, .compute = compute, .weight_bytes = weight_bytes };
+        // The weights outlive the backend and only linears read matrices, so
+        // encoder matrices are rearranged once into the panel GEMM's column
+        // groups instead of on every call.
+        compute.prepack_matrix_weights = true;
+        var model: Model = .{ .allocator = allocator, .config = config, .vocab = vocab, .store = store, .compute = compute, .weight_bytes = weight_bytes };
+        model.warmUp();
+        return model;
+    }
+
+    /// Run two seconds of silence through the model so every encoder matrix
+    /// is prepacked during load rather than during the first transcription.
+    /// Failures here only leave matrices to be packed on first use.
+    fn warmUp(self: *Model) void {
+        const silence = self.allocator.alloc(f32, 2 * @as(usize, self.config.sampling_rate)) catch return;
+        defer self.allocator.free(silence);
+        @memset(silence, 0);
+        var result = self.transcribePcm(silence, 30) catch return;
+        result.deinit(self.allocator);
     }
 
     pub fn deinit(self: *Model) void {
