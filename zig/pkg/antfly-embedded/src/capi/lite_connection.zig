@@ -5199,7 +5199,12 @@ pub const Owner = struct {
             foreground.allocator_verification_references -= 1;
             self.collectRetired();
         }
-        const reader = try file.captureAllocatorVerificationSnapshot(&self.verification_cancel);
+        const reader = try file.tryCaptureAllocatorVerificationSnapshot(&self.verification_cancel) orelse {
+            // Foreground admission refreshes the owner and checks capacity
+            // again. An unbounded writer can append without reusing pages.
+            if (connection != null) return;
+            return error.EnrichmentWaitCanceled;
+        };
         self.allocator_verification_started = true;
         std.debug.assert(!self.allocator_verification_active);
         self.allocator_verification_active = true;

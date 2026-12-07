@@ -18,7 +18,7 @@
 import os
 import stat
 from pathlib import Path
-from subprocess import CompletedProcess
+from subprocess import CalledProcessError, CompletedProcess
 from types import SimpleNamespace
 
 import encrypted_volumes as volumes
@@ -96,6 +96,20 @@ class SimulatedDisk:
 @pytest.fixture
 def disk(tmp_path, monkeypatch):
     return SimulatedDisk(tmp_path, monkeypatch)
+
+
+def test_volume_command_reports_stderr_without_disclosing_stdin_key():
+    key = b"test-volume-key"
+    with pytest.raises(CalledProcessError) as result:
+        volumes._volume_command(
+            "sh",
+            "-c",
+            'read -r key; printf "%s" "$key"; printf "setup failed: %s" "$key" >&2; exit 1',
+            key=key,
+        )
+    assert result.value.stdout == b"[redacted]"
+    assert result.value.stderr == b"setup failed: [redacted]"
+    assert result.value.__notes__ == ["setup failed: [redacted]"]
 
 
 def test_loopback_detach_and_reopen(disk):

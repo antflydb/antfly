@@ -33,6 +33,7 @@ from conftest import (
     AUTH_BOOTSTRAP_PASSWORD,
     DEFAULT_ANTFLY_BIN,
     StandaloneAntflyServer,
+    _bounded_failure_log_tail,
     resolve_binary_path,
 )
 from encrypted_volumes import encrypted_disk, encrypted_image, volume_skip_reason
@@ -68,6 +69,9 @@ def node_on_volume(volume, binary, monkeypatch):
         try:
             assert server.root.stat().st_dev == volume.stat().st_dev
             yield server, repository
+        except BaseException as exc:
+            exc.add_note(_bounded_failure_log_tail(server.debug_logs()))
+            raise
         finally:
             server.stop()
 

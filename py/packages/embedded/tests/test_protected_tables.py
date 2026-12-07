@@ -541,7 +541,7 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(require_native
         )
         table = db.protected_table("reports")
         policy = table.policy()["policy"]
-        for i in range(3):
+        for i in (2, 1, 0):
             if relational:
                 table.put(
                     token("write", roles[1:2]),
@@ -556,6 +556,8 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(require_native
                     {"patient": {"notes": str(i), "visits": i}},
                 )
         if not relational:
+            versions = [table.get_versioned(token("read", roles[:1]), str(i))[1] for i in range(3)]
+            assert versions[0] > versions[1] > versions[2]
             public, version = table.get_versioned(token("read", roles[:1]), "1")
             assert public == {"patient": {"visits": 1}}
         db.backup_to_file(prior_archive, keyring=archive_key, tables=["reports"])
@@ -646,4 +648,5 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(require_native
                 {"patient": {"visits": 1, "notes": "1"}},
                 version,
             )
+            assert [table.get_versioned(token("read", roles[:1]), str(i))[1] for i in range(3)] == versions
         table.delete(token("write", roles[1:2]), "1")

@@ -15,6 +15,7 @@
 
 """Fast regression tests for the standalone inference test harness."""
 
+import json
 import pytest
 import requests
 import os
@@ -627,6 +628,61 @@ def test_cluster_create_retries_only_proven_non_admission(
     assert [call["json"] for call in calls] == [definition, definition]
     assert [call["timeout"] for call in calls] == [30.0, 29.0]
     assert "admitted after 2 attempts" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("status", "outcome"),
+    [
+        ("committed_visibility_pending", "committed-visibility-pending-v1"),
+        ("committed_repair_required", "committed-repair-required-v1"),
+    ],
+)
+def test_cluster_create_observes_committed_table_id(monkeypatch, status, outcome):
+    receipt = json.dumps({"status": status}).encode()
+    cluster, session, posts = _seed_cluster(
+        monkeypatch, [(202, receipt, {"X-Antfly-Raft-Mutation-Outcome": outcome})]
+    )
+    cluster.table_ids = {}
+    absent = session.get
+    observations = iter([404, 503, 200])
+    table = {"name": "patients", "table_id": 37, "shards": {"1": {}}}
+
+    def get(url, **kwargs):
+        response = absent(url, **kwargs)
+        response.status_code = next(observations)
+        if response.status_code == 200:
+            response._content = json.dumps(table).encode()
+        return response
+
+    session.get = get
+    observed = backups._create_cluster_table_when_admitted(
+        cluster, session, "patients", {"num_shards": 1}
+    )
+    assert observed == table
+    assert cluster.table_ids == {"patients": 37}
+    assert len(posts) == 1
+
+
+@pytest.mark.parametrize(
+    "status", ["committed_repair_unavailable", "committed_visibility_pending"]
+)
+def test_cluster_create_refuses_unavailable_or_inconsistent_repair(monkeypatch, status):
+    receipt = json.dumps({"status": status}).encode()
+    cluster, session, posts = _seed_cluster(
+        monkeypatch,
+        [
+            (
+                202,
+                receipt,
+                {"X-Antfly-Raft-Mutation-Outcome": "committed-repair-required-v1"},
+            )
+        ],
+    )
+    with pytest.raises(AssertionError, match="cannot be reconciled"):
+        backups._create_cluster_table_when_admitted(
+            cluster, session, "patients", {"num_shards": 1}
+        )
+    assert len(posts) == 1
 
 
 @pytest.mark.parametrize(

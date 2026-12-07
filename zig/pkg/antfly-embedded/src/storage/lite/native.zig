@@ -782,6 +782,16 @@ test "lite allocator v4 detached proof follows local append-only commits and ena
     var file = try NativeFile.openWithIo(a, std.testing.io, path, .{ .no_sync = true });
     defer file.close();
     file.defer_allocator_verification = true;
+    {
+        // Model an owner and a newly opened reader observing different heads.
+        // Discard the test-only header before the real verification and writes.
+        const original = file.header;
+        defer file.header = original;
+        file.header.checkpoints[file.header.active_checkpoint].logical.primary[0] ^= 1;
+        try std.testing.expect(try file.tryCaptureAllocatorVerificationSnapshot(null) == null);
+        try std.testing.expectError(error.EnrichmentWaitCanceled, file.captureAllocatorVerificationSnapshot(null));
+        try std.testing.expect(!file.free_pages_verified);
+    }
     const reader = try file.captureAllocatorVerificationSnapshot(null);
     var reader_open = true;
     defer {
@@ -13004,6 +13014,12 @@ pub const NativeFile = struct {
     /// `prepareAllocatorVerification`'s own `defer`), never retains or
     /// reuses it across turns.
     pub fn captureAllocatorVerificationSnapshot(self: *NativeFile, cancel: ?*const maintenance.CancelToken) !*NativeFile {
+        return try self.tryCaptureAllocatorVerificationSnapshot(cancel) orelse error.EnrichmentWaitCanceled;
+    }
+
+    /// A peer can advance the published checkpoint before the proof reader
+    /// opens. In that case no allocator proof has started.
+    pub fn tryCaptureAllocatorVerificationSnapshot(self: *NativeFile, cancel: ?*const maintenance.CancelToken) !?*NativeFile {
         if (cancel) |token| try token.check();
         const reader = try self.allocator.create(NativeFile);
         errdefer self.allocator.destroy(reader);
@@ -13034,7 +13050,11 @@ pub const NativeFile = struct {
         errdefer reader.close();
         reader.page_cache_policy = .metadata_only;
         reader.allocator_cancel_token = cancel;
-        if (!std.meta.eql(self.header, reader.header) or !self.sameDataFile(reader)) return error.EnrichmentWaitCanceled;
+        if (!std.meta.eql(self.header, reader.header) or !self.sameDataFile(reader)) {
+            reader.close();
+            self.allocator.destroy(reader);
+            return null;
+        }
         self.allocator_verification_base = self.header;
         return reader;
     }

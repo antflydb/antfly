@@ -363,11 +363,11 @@ const State = struct {
     }
 
     fn authorized(self: *State, token: []const u8, access: roles.Access, decrypt: bool) !void {
-        if (access == .write and self.frozen.load(.acquire)) return error.FileBusy;
         _ = try self.admit(token, access, decrypt);
     }
 
     pub const Grant = struct {
+        access: roles.Access,
         revision: u64,
         epoch: u64,
         expires: i64,
@@ -377,6 +377,7 @@ const State = struct {
             if (self.revision != state.config.auth_revision.load(.acquire) or self.expires < now or self.expires > now +| roles.ttl_seconds)
                 return error.Forbidden;
             if (state.column_schema != null and self.epoch != state.config.sql_catalog_epoch.?.load(.acquire)) return error.Forbidden;
+            if (self.access == .write and state.frozen.load(.acquire)) return error.FileBusy;
         }
     };
 
@@ -395,7 +396,7 @@ const State = struct {
             return error.Forbidden;
         const grants = if (self.column_schema != null) user.sql_roles else user.roles;
         if (!hasRole(grants, if (access == .write) p.write_role else p.read_role) or (decrypt and !hasRole(grants, p.decrypt_role))) return error.Forbidden;
-        const grant: Grant = .{ .revision = user.auth_revision, .epoch = user.catalog_epoch, .expires = user.expires };
+        const grant: Grant = .{ .access = access, .revision = user.auth_revision, .epoch = user.catalog_epoch, .expires = user.expires };
         try grant.check(self);
         return grant;
     }
@@ -825,15 +826,29 @@ pub const Table = opaque {
             if ((rows == 0) != (after.len == 0)) return error.CorruptInput;
             if (bytes[40] == 1) return .{ .rows_copied = rows, .complete = true };
         }
-        var page = try source.connection.db.scan(source.alloc, after, "", .{ .resume_from_key = after.len != 0, .limit = limit });
+        // One lookahead identity avoids an empty final publication call. A
+        // target range seek locates the prefix written before an interrupted
+        // checkpoint, instead of doing a target lookup for every fresh row.
+        const options: @import("../db/types.zig").ScanOptions = .{ .resume_from_key = after.len != 0, .limit = limit + 1 };
+        var page = try source.connection.db.scan(source.alloc, after, "", options);
         defer page.deinit(source.alloc);
-        for (page.hashes) |entry| {
+        var previous = try target.connection.db.scan(source.alloc, after, "", options);
+        defer previous.deinit(source.alloc);
+        if (previous.hashes.len > page.hashes.len) return error.InvalidProtectedFieldPolicy;
+        for (previous.hashes, page.hashes[0..previous.hashes.len]) |found, wanted| {
+            if (!std.mem.eql(u8, found.id, wanted.id)) return error.InvalidProtectedFieldPolicy;
+        }
+        var pending: RekeyBatch = .{ .alloc = source.alloc, .target = target };
+        defer pending.deinit();
+        const count = @min(page.hashes.len, limit);
+        for (page.hashes[0..count], 0..) |entry, i| {
             try checkRow(entry.id);
-            try copyRekeyRow(source, target, entry.id);
+            try copyRekeyRow(source, &pending, entry.id, i < previous.hashes.len);
             after = entry.id;
         }
-        rows = try std.math.add(u64, rows, page.hashes.len);
-        const complete = page.hashes.len < limit;
+        try pending.flush();
+        rows = try std.math.add(u64, rows, count);
+        const complete = count == page.hashes.len;
         var next: [progress_header + 1024]u8 = undefined;
         next[0..16].* = source_id;
         next[16..32].* = target_id;
@@ -845,23 +860,71 @@ pub const Table = opaque {
         return .{ .rows_copied = rows, .complete = complete };
     }
 
-    fn copyRekeyRow(source: *State, target: *State, row: []const u8) !void {
+    // Keep only ciphertext between row transforms. Replay metadata lets a
+    // single storage commit restore distinct versions in any primary-key order.
+    const RekeyBatch = struct {
+        alloc: A,
+        target: *State,
+        writes: std.ArrayListUnmanaged(@import("../db/types.zig").BatchWrite) = .empty,
+        versions: std.StringHashMapUnmanaged(u64) = .empty,
+        ttl_sources: std.StringHashMapUnmanaged(i128) = .empty,
+        bytes: usize = 0,
+        const max_bytes = 2 * 1024 * 1024;
+
+        fn releaseRows(self: *RekeyBatch) void {
+            for (self.writes.items) |write| self.alloc.free(write.value);
+            self.writes.clearRetainingCapacity();
+            self.versions.clearRetainingCapacity();
+            self.ttl_sources.clearRetainingCapacity();
+            self.bytes = 0;
+        }
+
+        fn deinit(self: *RekeyBatch) void {
+            self.releaseRows();
+            self.writes.deinit(self.alloc);
+            self.versions.deinit(self.alloc);
+            self.ttl_sources.deinit(self.alloc);
+        }
+
+        fn append(self: *RekeyBatch, key: []const u8, ciphertext: []u8, version: u64, ttl_source: ?i128) !void {
+            errdefer self.alloc.free(ciphertext);
+            if (self.bytes + ciphertext.len > max_bytes) try self.flush();
+            try self.versions.putNoClobber(self.alloc, key, version);
+            if (ttl_source) |origin| try self.ttl_sources.putNoClobber(self.alloc, key, origin);
+            try self.writes.append(self.alloc, .{ .key = key, .value = ciphertext });
+            self.bytes += ciphertext.len;
+        }
+
+        fn flush(self: *RekeyBatch) !void {
+            if (self.writes.items.len == 0) return;
+            try self.target.connection.db.batchInternal(.{ .writes = self.writes.items, .sync_level = .write }, null, .{
+                .restore_timestamps = &self.versions,
+                .restore_ttl_sources = &self.ttl_sources,
+                .preserve_logical_values = true,
+            });
+            self.releaseRows();
+        }
+    };
+
+    fn copyRekeyRow(source: *State, pending: *RekeyBatch, row: []const u8, already_copied: bool) !void {
+        const target = pending.target;
         const a = source.alloc;
         const options: @import("../db/types.zig").LookupOptions = .{ .include_all_fields = true, .include_primary_digest = true };
         var saved = (try source.connection.db.lookup(a, row, options)) orelse return error.SourceFileChanged;
         defer saved.deinit(a);
         const version = saved.version orelse return error.CorruptInput;
-        if (version == 0) return error.InvalidTimestamp;
+        const ttl = @import("../ttl.zig");
+        const ttl_source = try ttl.readSourceTimestamp(source.connection.db.core.store, a, row);
         var parsed = try parseDocument(a, saved.json, 2 * max_document, source.config.policy.nested());
         defer parsed.deinit();
         const field = (locateField(&parsed.value, source.config.policy.field) orelse return error.CorruptInput).value;
         if (field.* != .string) return error.CorruptInput;
         var private = try source.unseal(a, row, field.string);
         defer private.deinit(a);
-        if (try target.connection.db.lookup(a, row, options)) |existing| {
-            var prior = existing;
+        if (already_copied) {
+            var prior = (try target.connection.db.lookup(a, row, options)) orelse return error.SourceFileChanged;
             defer prior.deinit(a);
-            if (prior.version != version) return error.InvalidProtectedFieldPolicy;
+            if (prior.version != version or ttl_source != try ttl.readSourceTimestamp(target.connection.db.core.store, a, row)) return error.InvalidProtectedFieldPolicy;
             var other = try parseDocument(a, prior.json, 2 * max_document, target.config.policy.nested());
             defer other.deinit();
             const copy = (locateField(&other.value, target.config.policy.field) orelse return error.CorruptInput).value;
@@ -877,8 +940,7 @@ pub const Table = opaque {
         defer a.free(sealed);
         field.* = .{ .string = sealed };
         const encoded = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
-        defer a.free(encoded);
-        try target.connection.db.batch(.{ .writes = &.{.{ .key = row, .value = encoded }}, .timestamp_ns = version, .sync_level = .write });
+        try pending.append(row, encoded, version, ttl_source);
     }
 
     /// Read both enrolled key envelopes and prove current control of their
@@ -1577,6 +1639,13 @@ test "protected Lite documents encrypt the actual document field and enforce sco
         try std.testing.expectError(error.Forbidden, table.batch(read, pair));
         try table.batch(put, pair);
         {
+            const unrelated_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "unrelated-rows.aflite" });
+            {
+                const unrelated = try Table.create(a, io, unrelated_path, cfg);
+                defer unrelated.close();
+                try unrelated.put(put, "not-in-source", patient);
+                try std.testing.expectError(error.InvalidProtectedFieldPolicy, table.copyFieldRekeyPage(unrelated, signing, 8));
+            }
             const next_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "field-rekey.aflite" });
             const newer = try Table.create(a, io, next_path, cfg);
             {
@@ -1584,14 +1653,22 @@ test "protected Lite documents encrypt the actual document field and enforce sco
                 try std.testing.expectError(error.Forbidden, table.copyFieldRekeyPage(newer, read, 1));
                 try std.testing.expectError(error.InvalidProtectedFieldPolicy, table.copyFieldRekeyPage(table, signing, 1));
                 // The row commit survived but the progress record did not.
-                try Table.copyRekeyRow(table.state(), newer.state(), "one");
+                var partial: Table.RekeyBatch = .{ .alloc = a, .target = newer.state() };
+                defer partial.deinit();
+                try Table.copyRekeyRow(table.state(), &partial, "one", false);
+                try partial.flush();
                 const page = try table.copyFieldRekeyPage(newer, signing, 1);
                 try std.testing.expectEqual(@as(u64, 1), page.rows_copied);
+                const successor = try newer.confirmEnrollment(signing);
+                try table.fieldRekeyFence(signing, successor, .install);
+                try std.testing.expectError(error.FileBusy, table.batch(put, pair));
+                try std.testing.expectError(error.FileBusy, table.patch(put, "one", "[{\"op\":\"$set\",\"path\":\"notes\",\"value\":\"changed\"}]", null));
+                try table.fieldRekeyFence(signing, successor, .release);
                 try std.testing.expect(!page.complete);
             }
             const resumed = try Table.open(a, io, next_path, cfg, false);
             defer resumed.close();
-            const final = try table.copyFieldRekeyPage(resumed, signing, 8);
+            const final = try table.copyFieldRekeyPage(resumed, signing, 2);
             try std.testing.expect(final.complete);
             try std.testing.expectEqual(@as(u64, 3), final.rows_copied);
             try std.testing.expectEqual(final, try table.copyFieldRekeyPage(resumed, signing, 2));

@@ -277,8 +277,14 @@ unrelated mappings. All 12 fixture tests passed on ARM64 LinuxKit 7.0.14.
 The live LUKS2 case verified wrong-key refusal, wrote an ext4 sentinel,
 detached and reopened the mapping, read the sentinel, and removed the mount
 and image. The test keeps the disposable volume key in the dm-crypt target
-so containers can run it with kernel keyring syscalls restricted. Linux
-replacement-cluster and database recovery are separate qualification steps.
+so containers can run it with kernel keyring syscalls restricted.
+
+Two overlapping LinuxKit runs subsequently exercised the ARM64 ReleaseFast CLI.
+The four standalone recovery cases timed out on the initial full-index write,
+before backup or restore. One distributed run returned a committed-create
+repair status without a table ID. The other stopped during LUKS setup. These
+runs establish no successful Linux database recovery. Repeat the suite with a
+single runner and verify the committed table and rows on the replacement volume.
 
 ### Using an AWS KMS wrapping key
 
@@ -676,6 +682,16 @@ record binds the freeze to the reserved successor. Each call processes up to
 keeps its logical version, public values and original grants. The owner decrypts
 the private value, seals it under the new field key, and rebuilds the supported
 public relational indexes through the ordinary storage write path.
+
+The copier batches up to 2 MiB of resealed values per storage commit and
+restores each row’s original version and TTL source timestamp. A document
+written later can sort earlier by primary key. The managed-table regression
+checks that each original optimistic-write version survives this ordering,
+a cold restart and an archive restore. A local Debug qualification copied
+and verified 256 private values of 32 KiB each in two 128-row calls. Copy
+time totaled 2.71 s for documents and 1.91 s for relational rows. These
+measurements exclude fixture creation and the subsequent read verification.
+[Managed table tests](../py/packages/embedded/tests/test_protected_tables.py)
 
 A cold integrity check and both wrapping-key checks precede the catalog switch.
 A completed retry returns the committed file ID and row count. Before publication,

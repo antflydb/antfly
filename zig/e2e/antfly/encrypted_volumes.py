@@ -163,9 +163,23 @@ def _mapped_device(mapper, image):
 
 
 def _volume_command(*args, key=None, check=True):
-    return subprocess.run(
-        list(map(str, args)), input=key, capture_output=True, check=check, timeout=90
-    )
+    try:
+        return subprocess.run(
+            list(map(str, args)),
+            input=key,
+            capture_output=True,
+            check=check,
+            timeout=90,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        if key:
+            if exc.stdout:
+                exc.stdout = exc.stdout.replace(key, b"[redacted]")
+            if exc.stderr:
+                exc.stderr = exc.stderr.replace(key, b"[redacted]")
+        if exc.stderr:
+            exc.add_note(exc.stderr[-4000:].decode(errors="replace"))
+        raise
 
 
 @contextmanager

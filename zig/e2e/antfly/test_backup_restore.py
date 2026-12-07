@@ -575,15 +575,28 @@ def _create_cluster_table_when_admitted(
                 timeout=remaining,
             )
             cluster.assert_processes_alive()
-            if (
+            outcome = last_response.headers.get("X-Antfly-Raft-Mutation-Outcome")
+            unknown = (
                 last_response.status_code == 409
-                and last_response.headers.get("X-Antfly-Raft-Mutation-Outcome")
-                == "unknown-v1"
+                and outcome == "unknown-v1"
                 and last_response.headers.get(
                     "X-Antfly-Metadata-Mutation-Not-Admitted", ""
                 ).lower()
                 != "true"
-            ):
+            )
+            committed_statuses = {
+                "committed-visibility-pending-v1": "committed_visibility_pending",
+                "committed-repair-required-v1": "committed_repair_required",
+            }
+            committed = (
+                last_response.status_code == 202 and outcome in committed_statuses
+            )
+            if committed:
+                receipt = _check_response(last_response)
+                assert receipt.get("status") == committed_statuses[outcome], (
+                    f"table create cannot be reconciled from this receipt: {receipt}"
+                )
+            if unknown or committed:
                 # A durable proposal may have committed. Never send another
                 # POST, even when visibility is delayed or reads are shed.
                 while True:
