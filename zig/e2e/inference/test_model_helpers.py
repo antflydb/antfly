@@ -42,7 +42,7 @@ from .models import (
     DEFAULT_TOOL_GENERATOR_MODEL,
     _env_model_specs,
     _looks_like_model_dir,
-    _model_path,
+    _model_paths,
     prefetch_test_models,
     find_local_model_path,
 )
@@ -179,12 +179,36 @@ def test_explicit_variant_uses_registry_install_path(monkeypatch, tmp_path):
     variant_hash = hashlib.sha256(spec.variant.encode()).hexdigest()[:16]
 
     # Installations live in the repository container with readable names.
-    assert _model_path(spec) == tmp_path / "owner" / "model" / "gguf%3AQ4_K_M"
+    assert _model_paths(spec)[0] == tmp_path / "owner" / "model" / "gguf%3AQ4_K_M"
 
     # A pre-container install keeps resolving until the next pull migrates it.
     legacy = tmp_path / "owner" / f"model--antfly-{variant_hash}"
     legacy.mkdir(parents=True)
-    assert _model_path(spec) == legacy
+    (legacy / "model.gguf").write_bytes(b"weights")
+    assert models.ensure_model(spec) == legacy
+
+
+def test_model_spec_checks_receipt_before_reusing_a_case_collision(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("ANTFLY_INFERENCE_MODELS_DIR", str(tmp_path))
+    spec = models.ModelSpec("model", "acme/model", "generators", variant="gguf:Q4")
+    primary, alternate, *_ = _model_paths(spec)
+    for path, variant in ((primary, "gguf:q4"), (alternate, spec.variant)):
+        path.mkdir(parents=True)
+        (path / "model.gguf").write_bytes(b"gguf")
+        (path / models.MANAGED_DOWNLOAD_COMPLETE).write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "source": {"owner": "acme", "name": "model", "variant": variant},
+                    "artifacts": [{"path": "model.gguf", "size": 4}],
+                }
+            )
+        )
+        if path == primary:
+            assert not models.model_available(spec)
+    assert models.ensure_model(spec) == alternate
 
 
 def test_install_names_match_the_registry_encoding():
@@ -557,7 +581,7 @@ def test_model_selection_returns_advertised_managed_variant(monkeypatch, tmp_pat
 
     spec = models.spec_for_name(DEFAULT_GENERATOR_MODEL, "generators")
     assert spec is not None
-    model_dir = models._model_path(spec)
+    model_dir = models._model_paths(spec)[0]
     model_dir.mkdir(parents=True)
     (model_dir / "config.json").write_text(
         json.dumps(
@@ -717,10 +741,10 @@ def test_managed_model_probe_validates_receipt_once(monkeypatch, tmp_path):
     validations = 0
     validate = models._validated_managed_artifacts
 
-    def count_validations(path):
+    def count_validations(path, spec=None):
         nonlocal validations
         validations += 1
-        return validate(path)
+        return validate(path, spec)
 
     monkeypatch.setattr(models, "_validated_managed_artifacts", count_validations)
 

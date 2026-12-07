@@ -884,9 +884,7 @@ fn resolveNamedModelDirectory(ctx: Context, requested_name: []const u8, task_typ
     ctx.allocator.free(root_path);
 
     // A repository container's default installation answers the bare name.
-    const default_path = try std.fmt.allocPrint(ctx.allocator, "{s}/{s}/{s}", .{ ctx.models_dir, name_without_variant, registry_mod.install_layout.default_install_name });
-    if (dirExists(default_path)) return default_path;
-    ctx.allocator.free(default_path);
+    if (try registry_mod.install_layout.managedDefaultDirAlloc(ctx.allocator, ctx.io, ctx.models_dir, name_without_variant)) |default_path| return default_path;
 
     const task_path = try std.fmt.allocPrint(ctx.allocator, "{s}/{s}/{s}", .{ ctx.models_dir, task_type, name_without_variant });
     if (dirExists(task_path) and !registry_mod.install_layout.isInstallContainer(ctx.io, task_path)) {

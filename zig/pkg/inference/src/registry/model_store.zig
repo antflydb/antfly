@@ -456,11 +456,27 @@ fn collectReferenced(
     defer dir.close(io);
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
-        if (entry.kind != .directory or entry.name[0] == '.') continue;
+        if (entry.kind != .directory) continue;
+        const pending = entry.name[0] == '.';
+        if (pending) {
+            // A preview leaves interrupted migrations in place. Their receipt
+            // will be published unless a newer default already occupies the target.
+            const repo = migratingRepoName(entry.name, depth) orelse continue;
+            const target = try std.fs.path.join(allocator, &.{ path, repo, install_layout.default_install_name });
+            defer allocator.free(target);
+            if (try download.pathExists(std.Io.Dir.cwd(), io, target)) continue;
+        }
         const child = try std.fs.path.join(allocator, &.{ path, entry.name });
         defer allocator.free(child);
+        if (pending and !hasManagedMarkers(io, child)) continue;
         try collectReferenced(allocator, io, child, depth + 1, digests, arena);
     }
+}
+
+fn migratingRepoName(name: []const u8, depth: usize) ?[]const u8 {
+    if (depth != 1 or name.len <= migrating_suffix.len + 1 or name[0] != '.' or !std.mem.endsWith(u8, name, migrating_suffix)) return null;
+    const repo = name[1 .. name.len - migrating_suffix.len];
+    return if (install_layout.hubRepoComponentIsSafe(repo)) repo else null;
 }
 
 fn isRemovalTombstone(name: []const u8) bool {
@@ -490,11 +506,12 @@ fn pruneSiblings(allocator: std.mem.Allocator, io: std.Io, models_dir: []const u
             try pruneSiblings(allocator, io, models_dir, child, depth + 1, dry_run, report);
             continue;
         }
-        if (entry.name.len > migrating_suffix.len + 1 and depth == 1 and std.mem.endsWith(u8, entry.name, migrating_suffix) and hasManagedMarkers(io, child)) {
+        if (migratingRepoName(entry.name, depth)) |name| {
+            if (!hasManagedMarkers(io, child)) continue;
             // `.<name>.antfly-migrating`: finish moving it into <name>/default.
             report.conversions_finished += 1;
             if (!dry_run) {
-                const repo = try std.fs.path.join(allocator, &.{ path, entry.name[1 .. entry.name.len - migrating_suffix.len] });
+                const repo = try std.fs.path.join(allocator, &.{ path, name });
                 defer allocator.free(repo);
                 var ignored: MigrationReport = .{};
                 var lock = try lockRepository(allocator, io, repo);
@@ -573,6 +590,22 @@ fn writeInstall(io: std.Io, dir: std.Io.Dir, sub_path: []const u8, variant: []co
     var receipt_path_buf: [256]u8 = undefined;
     const receipt_path = try std.fmt.bufPrint(&receipt_path_buf, "{s}/{s}", .{ sub_path, managed_receipt.complete_filename });
     try dir.writeFile(io, .{ .sub_path = receipt_path, .data = receipt });
+}
+
+test "bare model resolution requires a default receipt for that repository" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try testModelsDir(a, &tmp);
+    defer a.free(root);
+    const leaf = "models/acme/model/default";
+    try writeInstall(io, tmp.dir, leaf, "gguf", "other variant");
+    try std.testing.expect(try install_layout.managedDefaultDirAlloc(a, io, root, "acme/model") == null);
+    try writeInstall(io, tmp.dir, leaf, "auto", "default weights");
+    const resolved = (try install_layout.managedDefaultDirAlloc(a, io, root, "acme/model")).?;
+    defer a.free(resolved);
+    try std.testing.expect(std.mem.endsWith(u8, resolved, "acme/model/default"));
 }
 
 test "model store remove deletes exactly one installation and publishes a stable catalog" {
@@ -740,9 +773,17 @@ test "model store leaves hand-placed flat models in place and finishes interrupt
 
     // A conversion interrupted after its first rename.
     try writeInstall(io, tmp.dir, "models/acme/.model.antfly-migrating", "auto", "half weights");
+    const store = try blob_store.storeDirAlloc(a, models);
+    defer a.free(store);
+    const blob = try blob_store.blobPathAlloc(a, store, &sha256Hex("half weights"));
+    defer a.free(blob);
+    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(blob).?);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = blob, .data = "half weights" });
     const dry = try prune(a, io, models, true);
     try std.testing.expectEqual(@as(u64, 1), dry.conversions_finished);
-    _ = try prune(a, io, models, false);
+    try std.testing.expectEqual(@as(u64, 1), dry.blobs.blobs_kept);
+    const applied = try prune(a, io, models, false);
+    try std.testing.expectEqual(dry.blobs, applied.blobs);
     try tmp.dir.access(io, "models/acme/model/default/model.gguf", .{});
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "models/acme/.model.antfly-migrating", .{}));
 }
