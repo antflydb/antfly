@@ -908,6 +908,13 @@ fn publishAdmissionFailure(requests: []const AdmissionRequest, err: anyerror, fa
     }
 }
 
+pub const SingleRequestFloor = struct {
+    scratch_bytes: usize,
+    domain_scratch_limit_bytes: usize,
+    shared_scratch_limit_bytes: usize,
+    denial: ?AdmissionAmounts.LimitExceeded,
+};
+
 // Shared by reservation and cumulative request validation, so neither path
 // can omit required residency or confuse an impossible plan with contention.
 const AdmissionPlan = struct {
@@ -934,11 +941,16 @@ const AdmissionPlan = struct {
         return plan;
     }
 
-    fn validateDomains(self: *const AdmissionPlan, controller: *AdmissionController, requests: []const AdmissionRequest, failure: *?AdmissionAmounts.LimitExceeded) !void {
+    fn validate(self: *const AdmissionPlan, controller: *AdmissionController, requests: []const AdmissionRequest, shared: SharedAdmissionLimits, failure: *?AdmissionAmounts.LimitExceeded) !void {
+        try self.validateDomains(controller, requests, shared, failure);
+        try self.validateShared(requests, shared, failure);
+    }
+
+    fn validateDomains(self: *const AdmissionPlan, controller: *AdmissionController, requests: []const AdmissionRequest, shared: ?SharedAdmissionLimits, failure: *?AdmissionAmounts.LimitExceeded) !void {
         for (0..backend_class_count) |index| {
             if (!self.active_backends[index]) continue;
             if (self.required.by_backend[index].firstLimitExceeded(self.limits_by_backend[index]) catch return error.ResourceLimitExceeded) |exceeded| {
-                const detail = try self.domainFailureDetail(controller, exceeded);
+                const detail = try self.domainFailureDetail(shared orelse controller.sharedLimitsSnapshot(), exceeded);
                 failure.* = detail;
                 for (requests) |request| {
                     if (backendClassIndex(request.backend_class) == index) {
@@ -953,9 +965,8 @@ const AdmissionPlan = struct {
     // One operator cap can apply both to a backend and to the whole process.
     // Report all required residency for that cap even when the backend alone
     // already exceeds it. A separately configured backend cap keeps its scope.
-    fn domainFailureDetail(self: *const AdmissionPlan, controller: *AdmissionController, domain: AdmissionAmounts.LimitExceeded) !AdmissionAmounts.LimitExceeded {
+    fn domainFailureDetail(self: *const AdmissionPlan, shared: SharedAdmissionLimits, domain: AdmissionAmounts.LimitExceeded) !AdmissionAmounts.LimitExceeded {
         if (domain.limit == .backend) return domain;
-        const shared = controller.sharedLimitsSnapshot();
         const single: Limits = switch (domain.limit) {
             .host => .{ .host_limit_bytes = shared.host_limit_bytes },
             .combined => .{ .combined_limit_bytes = shared.unified_limit_bytes },
@@ -1778,6 +1789,18 @@ pub const AdmissionController = struct {
         );
     }
 
+    pub fn inspectSingleRequest(self: *AdmissionController, request: AdmissionRequest) !SingleRequestFloor {
+        const requests = [_]AdmissionRequest{request};
+        const plan = try AdmissionPlan.init(&requests);
+        const required = try plan.required.total();
+        const shared = self.sharedLimitsSnapshot();
+        var denial: ?AdmissionAmounts.LimitExceeded = null;
+        plan.validate(self, &requests, shared, &denial) catch |err| {
+            if (denial == null) return err;
+        };
+        return .{ .scratch_bytes = required.scratchTotalBytes(), .domain_scratch_limit_bytes = request.limits.scratch_limit_bytes, .shared_scratch_limit_bytes = shared.scratch_limit_bytes, .denial = denial };
+    }
+
     /// Check an operation's entire owned working set without charging it again.
     /// No live-memory probe or occupancy check belongs in intrinsic feasibility.
     pub fn validateRequests(self: *AdmissionController, requests: []const AdmissionRequest) !void {
@@ -1790,8 +1813,7 @@ pub const AdmissionController = struct {
 
     fn validateRequestPlan(self: *AdmissionController, requests: []const AdmissionRequest, failure: *?AdmissionAmounts.LimitExceeded) !void {
         const plan = try AdmissionPlan.init(requests);
-        try plan.validateDomains(self, requests, failure);
-        try plan.validateShared(requests, self.sharedLimitsSnapshot(), failure);
+        try plan.validate(self, requests, self.sharedLimitsSnapshot(), failure);
     }
 
     pub fn tryAcquireRequestsWithPressure(
@@ -1825,7 +1847,7 @@ pub const AdmissionController = struct {
     ) !AdmissionLease {
         pressure.* = null;
         const plan = try AdmissionPlan.init(requests);
-        try plan.validateDomains(self, requests, failure);
+        try plan.validateDomains(self, requests, null, failure);
         const amounts_by_backend = plan.amounts_by_backend;
         const limits_by_backend = plan.limits_by_backend;
         const active_backends = plan.active_backends;
@@ -7117,4 +7139,25 @@ test "device admission drains refills and serves ordered starts without blocking
     controller.dequeueDeviceStart(&admitted_continuation);
     var refilled = try controller.tryAcquireRequests(&.{refill}, false);
     refilled.release();
+}
+
+test "read admission preflight includes required residency and leaves occupancy unchanged" {
+    var controller: AdmissionController = .{};
+    const request = AdmissionRequest{
+        .backend_class = .gpu,
+        .amounts = .{ .backend_scratch_bytes = 8 },
+        .required_residency = .fromAmounts(.cpu, .{ .host_scratch_bytes = 3 }),
+        .limits = .{ .scratch_limit_bytes = 10 },
+    };
+    controller.configureSharedLimits(.{ .scratch_limit_bytes = 10 });
+    const refused = try controller.inspectSingleRequest(request);
+    try std.testing.expectEqual(@as(usize, 11), refused.scratch_bytes);
+    try std.testing.expectEqual(@as(usize, 10), refused.denial.?.limit_bytes);
+    try std.testing.expectEqual(@as(usize, 11), refused.denial.?.requested_bytes);
+    try std.testing.expectError(error.ResourceLimitExceeded, controller.validateRequests(&.{request}));
+    controller.configureSharedLimits(.{ .scratch_limit_bytes = 11 });
+    const accepted = try controller.inspectSingleRequest(request);
+    try std.testing.expect(accepted.denial == null);
+    try controller.validateRequests(&.{request});
+    try std.testing.expectEqual(AdmissionAmounts{}, controller.snapshot());
 }
