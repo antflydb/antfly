@@ -175,15 +175,19 @@ def test_headroom_matrix_compares_identical_workloads_at_both_queue_depths(
             "--binary",
             "antfly",
             "--headroom-experiment",
-            "--clients",
-            "40",
             "--hold",
             "long",
             "--rounds",
             "1",
         ],
     )
-    monkeypatch.setattr(turnover, "trial", lambda _, *args: {"trial": args})
+
+    def trial(args, policy, workload, hold, depth):
+        assert args.clients == 40
+        assert args.control_a_interval_ms == 1900
+        return {"trial": (policy, workload, hold, depth)}
+
+    monkeypatch.setattr(turnover, "trial", trial)
     turnover.main()
     rows = [
         tuple(json.loads(line)["trial"])

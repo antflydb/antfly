@@ -269,7 +269,7 @@ def _wait_for_pool(server, **expected):
 
 
 @pytest.mark.e2e_resource("antfly_process")
-def test_pgwire_default_waiter_headroom_is_shared_by_authenticated_principal():
+def test_pgwire_waiter_headroom_is_shared_by_authenticated_principal():
     from bench_pgwire_density import principal_clients
 
     psycopg = pytest.importorskip("psycopg")
@@ -305,7 +305,12 @@ def test_pgwire_default_waiter_headroom_is_shared_by_authenticated_principal():
                     workers.submit(client.execute, "SELECT 1") for client in bob
                 ]
                 _wait_for_pool(
-                    server, transaction_waiters=8, transaction_slots_in_use=1
+                    server,
+                    transaction_waiters=8,
+                    transaction_slots_in_use=1,
+                    transaction_principal_queue_capacity=6,
+                    transaction_principal_rejections_total=1,
+                    transaction_rejections_total=1,
                 )
             finally:
                 owner.execute("ROLLBACK")
@@ -700,6 +705,8 @@ def test_pgwire_transaction_pool_defaults():
                 connected_clients=12,
                 transaction_capacity=8,
                 transaction_slots_in_use=0,
+                transaction_queue_capacity=32,
+                transaction_principal_queue_capacity=30,
             )
             for session in sessions[:8]:
                 session.execute("BEGIN")

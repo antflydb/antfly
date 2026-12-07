@@ -87,7 +87,7 @@ Tune these fields under `pgwire`:
 | `transaction_wait_timeout_ms` | 5000 | Maximum queue time in milliseconds, also bounded by the statement timeout. |
 | `idle_transaction_timeout_ms` | 60000 | Disconnect a client paused in an open or failed transaction, including an implicit extended-query cycle holding a slot before `Sync`, after this many milliseconds. Cleanup releases its slot. The ordinary 60-second connection idle limit also applies. |
 
-A full queue returns SQLSTATE `53300`. A queue timeout returns `57014`. Both errors identify the pgwire listener transaction limit. The health listener’s `/metrics` endpoint exposes `antfly_pgwire_connected_clients`, `antfly_pgwire_transaction_slots_in_use`, `antfly_pgwire_open_transactions`, and `antfly_pgwire_transaction_waiters` alongside the configured limits and rejection and timeout counters.
+Hitting the global or per-principal queue limit returns SQLSTATE `53300`. A queue timeout returns `57014`. Both errors identify the pgwire listener transaction limit. The health listener’s `/metrics` endpoint exposes `antfly_pgwire_connected_clients`, `antfly_pgwire_transaction_slots_in_use`, `antfly_pgwire_open_transactions`, and `antfly_pgwire_transaction_waiters` alongside the configured limits and rejection and timeout counters. Rejections at the per-principal limit are included in `antfly_pgwire_transaction_rejections_total` and counted separately in `antfly_pgwire_transaction_principal_rejections_total`.
 
 A client can set a shorter SQL `statement_timeout`. A cooperative backend returns `57014` and the client can submit another query on the same connection (after `ROLLBACK` inside a failed transaction). The listener keeps a separate execution deadline for a backend or socket that stalls.
 

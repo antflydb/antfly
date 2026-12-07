@@ -356,7 +356,9 @@ missing witness or an interrupted COMMIT still requires reconciliation.
 The density harness accepts `--two-tenant` to compare one authenticated
 principal's fixed-rate queries with another principal occupying all transaction
 slots. It reports time to first success, successful offer-to-completion latency,
-and refusals with a full waiter queue and with one waiter place left free.
+and refusals at the busy principal's waiter limit and with one fewer busy
+waiter. With no per-principal cap, those cases fill the global queue and leave
+one place free, respectively.
 
 The slot-turnover experiment runs two independent open-loop producers against
 the native standalone listener. One authenticated user offers transactions from
@@ -406,15 +408,14 @@ waits and include time spent waking the next waiter. Native error names for
 Use successful p99 together with refusal and failure counts. Compare median
 total throughput against FIFO within each scenario.
 
-Use `--headroom-experiment --rounds 3 --hold long --queries 12 --clients 40
---control-a-interval-ms 1900` to compare FIFO, the scan-based half-cap, and
-the scan-based two-place headroom policy. The headroom matrix uses both eight
-and 32 waiter places by default. All 40 busy workload sockets authenticate as
-the same principal, so they share the cap. They offer 400 queries/s in the
-single-principal and overload workloads, and about 21 queries/s in the mixed
-control. Both two-principal workloads offer two queries/s from the second
-principal. Each trial reports peak native queue depth and cap refusals to
-distinguish saturation from an underloaded queue.
+Use `--headroom-experiment --rounds 3 --hold long --queries 12` to compare
+FIFO, the scan-based half-cap, and the scan-based two-place headroom policy.
+The headroom matrix uses eight and 32 waiter places by default. All 40 busy
+workload sockets authenticate as the same principal, so they share the cap.
+They offer 400 queries/s in the single-principal and overload workloads, and
+about 21 queries/s in the mixed control. Both two-principal workloads offer two
+queries/s from the second principal. Each trial reports peak native queue
+depth and cap refusals to distinguish saturation from an underloaded queue.
 
 Native results can retain an owner release hook, which runs before the portal
 arena is reclaimed. This avoids a second full row copy while charging the native

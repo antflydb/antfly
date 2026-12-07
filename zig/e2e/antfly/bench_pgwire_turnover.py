@@ -51,6 +51,9 @@ POLICIES = (
 ADMISSION_POLICIES = ("fifo", "admission", "counted")
 HEADROOM_POLICIES = ("fifo", "admission", "headroom")
 ADMISSION_WORKLOADS = ("single", "mixed", "overload")
+SERVER_ERROR = re.compile(
+    r"pgwire benchmark error sqlstate=(\w+) stage=(\w) cause=(\w+)"
+)
 
 
 def message(reader):
@@ -210,13 +213,12 @@ def trial(args, policy, workload="overload", hold_ms=None, waiters=None):
             not sections or "bench_mutex_wait_ns" not in after
         ):
             raise RuntimeError("benchmark binary lacks queue mutex timing")
-        causes = Counter(
-            ":".join(fields)
-            for fields in re.findall(
-                r"pgwire benchmark error sqlstate=(\w+) stage=(\w) cause=(\w+)",
-                server.log_path.read_text(),
+        with server.log_path.open() as log:
+            causes = Counter(
+                ":".join(match.groups())
+                for line in log
+                if (match := SERVER_ERROR.search(line))
             )
-        )
         if args.headroom_experiment and "bench_peak_waiters" not in after:
             raise RuntimeError("benchmark binary lacks headroom saturation metrics")
         return {
@@ -251,7 +253,11 @@ def main():
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--rounds", type=int, default=4)
     parser.add_argument("--slots", type=int, default=4)
-    parser.add_argument("--clients", type=int, default=16)
+    parser.add_argument(
+        "--clients",
+        type=int,
+        help="busy connections (default: 40 for headroom, 16 otherwise)",
+    )
     parser.add_argument("--sparse-clients", type=int, default=2)
     parser.add_argument("--waiters", type=int, default=8)
     parser.add_argument("--queries", type=int, default=40)
@@ -264,13 +270,21 @@ def main():
     experiment.add_argument("--headroom-experiment", action="store_true")
     parser.add_argument("--waiter-depths", type=int, nargs="+")
     parser.add_argument("--short-hold-ms", type=int, default=2)
-    parser.add_argument("--control-a-interval-ms", type=int, default=750)
+    parser.add_argument(
+        "--control-a-interval-ms",
+        type=int,
+        help="mixed workload interval per busy connection (default: 1900 for headroom, 750 otherwise)",
+    )
     parser.add_argument("--workload", choices=ADMISSION_WORKLOADS)
     parser.add_argument("--hold", choices=("short", "long"))
     args = parser.parse_args()
+    if args.clients is None:
+        args.clients = 40 if args.headroom_experiment else 16
+    if args.control_a_interval_ms is None:
+        args.control_a_interval_ms = 1900 if args.headroom_experiment else 750
     if any(type(value) is int and value < 1 for value in vars(args).values()):
         parser.error("counts and intervals must be positive")
-    if args.queries % args.sparse_clients:
+    if args.workload != "single" and args.queries % args.sparse_clients:
         parser.error("queries must be divisible by the number of sparse clients")
     matrix = args.admission_experiment or args.headroom_experiment
     if (args.workload or args.hold or args.waiter_depths) and not matrix:
