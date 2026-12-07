@@ -1034,10 +1034,21 @@ authentication.
 If compaction replaces the pinned image, the controller must clear or refresh
 the old locator before a cold restart.
 
-Registered data processes check the group’s WAL configuration or obtain a
-linearizable catalog read to select its snapshot format. A node without
-local transfer credentials still enforces that format. A managed group
-requires credentials before the transport can send its checkpoint.
+Registered data processes check the group’s WAL configuration or ask the
+metadata service for that group’s snapshot format. After a linearizable read
+barrier, the metadata owner looks up the range and its table in one storage
+transaction. The reply identifies the metadata incarnation, group and
+table. An unassigned group or unreadable record blocks the transfer.
+Earlier metadata packages use the full linearizable catalog read during
+an upgrade. A node without local transfer credentials still enforces the
+format. Signed managed grants also verify the full placement and enrollment
+before the transport can send or serve the checkpoint.
+
+In a macOS ARM64 Debug process test, the authenticated reply for the same
+group occupied 181 bytes with one table and with 16 tables. The full
+linearizable snapshot grew from 15,407 to 69,650 bytes. Five warm loopback
+requests had median response times of 2.85 and 3.33 ms for the group read,
+and 4.02 and 9.39 ms for the full read, respectively.
 
 A preserved pre-encryption macOS ARM64 package advertised data protocol 78
 and snapshot protocol 2. Its data listener returned HTTP 404 to a signed

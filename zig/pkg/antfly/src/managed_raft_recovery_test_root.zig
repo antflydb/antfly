@@ -14,6 +14,8 @@
 // limitations under the License.
 
 test {
+    _ = @import("metadata/storage/raft_apply_store.zig");
+    _ = @import("storage/metadata_raft_apply_client.zig").consumer_tests;
     _ = @import("raft/host.zig");
     _ = @import("raft/vopr_harness.zig");
     _ = @import("raft/storage/wal_replica_state.zig");

@@ -606,6 +606,7 @@ pub const MetadataProjectionKind = enum(u32) {
     /// acceptance intent. No ASVI frame is escaped into a JSON envelope.
     schema_validation_preflight = 82,
     verify_query_catalog_indexes = 83,
+    raft_snapshot_policy = 84,
 };
 
 pub const MetadataHABindRequest = extern struct {

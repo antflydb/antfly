@@ -13497,7 +13497,19 @@ pub const DataServer = struct {
             if (provider.hasManagedWal(group)) return true;
         // A fresh or misconfigured replica cannot use the absence of an open
         // keyring to opt a managed table into the legacy snapshot decoder.
-        var catalog = (try self.status_source.linearizableSnapshot(.{ .setting_admin = true, .deadline_ns = platform_time.monotonicNs() +| std.time.ns_per_s, .cancellation = .fromAtomic(&self.background_jobs_shutdown) })) orelse return error.ReadUnavailable;
+        const context: antfly.public_api.operation.RequestContext = .{ .setting_admin = true, .deadline_ns = platform_time.monotonicNs() +| std.time.ns_per_s, .cancellation = .fromAtomic(&self.background_jobs_shutdown) };
+        if (self.remote_metadata) |remote| {
+            const cut = RemoteMetadataSource.remoteAdmission(antfly.metadata_api.RaftSnapshotPolicy, remote, group, .{ .deadline_ns = context.deadline_ns, .cancellation = context.cancellation }) catch |err| switch (err) {
+                error.UnsupportedOperation => null, // Earlier metadata packages only have the full linearizable projection.
+                else => return err,
+            };
+            if (cut) |decision| return switch (decision.format) {
+                .managed => true,
+                .ordinary => false,
+                .unassigned => error.UnknownGroup,
+            };
+        }
+        var catalog = (try self.status_source.linearizableSnapshot(context)) orelse return error.ReadUnavailable;
         defer self.status_source.freeAdminSnapshot(&catalog);
         return @import("../metadata/managed_primary_placement.zig").requiresManagedSnapshot(&catalog, group);
     }
@@ -36514,6 +36526,7 @@ const RemoteMetadataSource = struct {
         const outer_budget: antfly.metadata_http_client.RequestBudget = .{ .deadline_ns = deadline_ns, .io = self.io, .cancellation = &signal };
         const first_index = try self.metadataReadApiIndexForAttemptWithBudget(0, outer_budget);
         var last_err: anyerror = error.MissingMetadataApi;
+        var unsupported: usize = 0;
         for (0..self.base_uris.len) |attempt| {
             try routing_budget.checkpoint();
             ensureBudgetActive(outer_budget) catch |err| return if (err == error.Cancelled or err == error.Canceled) error.Canceled else error.CatalogRoutingSnapshotTimeout;
@@ -36522,12 +36535,18 @@ const RemoteMetadataSource = struct {
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
             var client = self.metadataClient(arena.allocator());
-            var parsed = (if (Result == antfly.metadata_api.OwnerReadiness) client.fetchOwnerReadiness(self.base_uris[index], input, budget) else client.fetchDecisionAdmission(self.base_uris[index], input, budget)) catch |err| {
+            var parsed = (switch (Result) {
+                antfly.metadata_api.RaftSnapshotPolicy => client.fetchRaftSnapshotPolicy(self.base_uris[index], input, budget),
+                antfly.metadata_api.OwnerReadiness => client.fetchOwnerReadiness(self.base_uris[index], input, budget),
+                antfly.metadata_api.DecisionAdmission => client.fetchDecisionAdmission(self.base_uris[index], input, budget),
+                else => @compileError("unknown scoped metadata read"),
+            }) catch |err| {
                 try routing_budget.checkpoint();
                 if (err == error.Cancelled or err == error.Canceled) return error.Canceled;
-                if (comptime Result == antfly.metadata_api.DecisionAdmission) {
+                if (comptime Result == antfly.metadata_api.DecisionAdmission or Result == antfly.metadata_api.RaftSnapshotPolicy) {
                     if (err == error.UnsupportedOperation) {
-                        last_err = err;
+                        unsupported += 1;
+                        if (comptime Result == antfly.metadata_api.DecisionAdmission) last_err = err;
                         continue;
                     }
                 }
@@ -36547,6 +36566,9 @@ const RemoteMetadataSource = struct {
         }
         try routing_budget.checkpoint();
         ensureBudgetActive(outer_budget) catch |err| return if (err == error.Cancelled or err == error.Canceled) error.Canceled else error.CatalogRoutingSnapshotTimeout;
+        if (comptime Result == antfly.metadata_api.RaftSnapshotPolicy) {
+            if (unsupported == self.base_uris.len) return error.UnsupportedOperation;
+        }
         return last_err;
     }
 

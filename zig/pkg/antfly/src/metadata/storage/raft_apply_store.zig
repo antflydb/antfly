@@ -33960,6 +33960,31 @@ pub const RaftApplyStore = struct {
         try self.putLakeIndexLifecycleTxn(txn, group_id, table_id, next);
     }
 
+    /// Resolve a group's snapshot format at one native metadata cut. A missing
+    /// table for a present range is an incomplete catalog, never an ordinary group.
+    pub fn raftSnapshotPolicy(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, target: u64) !@import("../api.zig").RaftSnapshotPolicy {
+        try group_ids.requireDataGroupId(target);
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var buf: [160]u8 = undefined;
+        const incarnation = try decodeMetadataIncarnationRecord(try txn.get(try metadataIncarnationKeyForGroup(&buf, group)));
+        var result: @import("../api.zig").RaftSnapshotPolicy = .{ .metadata_group_id = group, .metadata_incarnation = incarnation.incarnation, .group_id = target, .table_id = 0, .format = .unassigned };
+        try result.validate(target);
+        const range_bytes = txn.get(try rangeKeyForGroup(&buf, group, target)) catch |err| switch (err) {
+            error.NotFound => return result,
+            else => return err,
+        };
+        const range = try decodeRangeRecord(alloc, range_bytes);
+        defer metadata_table_manager.freeRange(alloc, range);
+        if (range.group_id != target or range.table_id == 0) return error.InvalidPrimaryKeyPolicyBinding;
+        const table_bytes = try txn.get(try tableKeyForGroup(&buf, group, range.table_id));
+        const table = try borrowTableProjection(table_bytes, .snapshot_policy);
+        if (table.table_id != range.table_id) return error.InvalidPrimaryKeyPolicyBinding;
+        result.table_id = table.table_id;
+        result.format = if (table.managed_primary) .managed else .ordinary;
+        return result;
+    }
+
     pub fn getRange(
         self: *RaftApplyStore,
         alloc: std.mem.Allocator,
@@ -57784,8 +57809,9 @@ fn decodeTableQueryProjection(alloc: std.mem.Allocator, encoded: []const u8, inc
     return decodeTableProjection(alloc, encoded, if (include_definition) .query else .identity);
 }
 
-const TableProjectionMode = enum { identity, schema, query, admission };
+const TableProjectionMode = enum { identity, schema, query, admission, snapshot_policy };
 const BorrowedTableProjection = struct {
+    managed_primary: bool,
     sql_persistence: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor = null,
     sql_materialized_view_id: ?u64 = null,
     restore_pending: bool = false,
@@ -57854,8 +57880,8 @@ fn borrowTableProjection(encoded: []const u8, mode: TableProjectionMode) !Borrow
     if (count != 5 and count != 6 and count != 8) return error.InvalidMetadataTransitionEncoding;
     if (materialized_view_id == table_id) return error.InvalidMetadataTransitionEncoding;
     // Serving projections do not transport the key policy to the owner.
-    try storage.requireServerPrimaryAvailable();
-    return .{ .sql_persistence = sql_persistence, .sql_native_indexes_json = sql_native_indexes_json, .raw_indexes_json = fields[if (count == 5) 2 else 3], .sql_materialized_view_id = materialized_view_id, .restore_pending = count == 8 and fields[6].len != 0, .table_id = table_id, .name = name, .schema_reader_requirements = reader_requirements, .full_text_read_index = full_text_read_index, .query_definition = if (mode != .identity) system_catalog.QueryDefinition{
+    if (mode != .snapshot_policy) try storage.requireServerPrimaryAvailable();
+    return .{ .managed_primary = storage.primary_key_policy_id != null, .sql_persistence = sql_persistence, .sql_native_indexes_json = sql_native_indexes_json, .raw_indexes_json = fields[if (count == 5) 2 else 3], .sql_materialized_view_id = materialized_view_id, .restore_pending = count == 8 and fields[6].len != 0, .table_id = table_id, .name = name, .schema_reader_requirements = reader_requirements, .full_text_read_index = full_text_read_index, .query_definition = if (mode != .identity and mode != .snapshot_policy) system_catalog.QueryDefinition{
         .sql_persistence = sql_persistence,
         .full_text_read_index = if (mode == .query) full_text_read_index else null,
         .table_id = table_id,
@@ -67897,6 +67923,55 @@ test "standalone native catalog transport round-trips legacy and managed table s
         defer decoded.deinit();
         try std.testing.expectEqualDeep(storage, decoded.value.tables[0].storage);
     }
+}
+
+test "metadata.table storage extension resolves snapshot policy for only the selected group and table" {
+    const a = std.testing.allocator;
+    const group: u64 = 41;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(path);
+    var store = try RaftApplyStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = "11111111111111111111111111111111".* });
+    const plain: metadata.TableRecord = .{ .name = "public", .table_id = 18 };
+    var protected = plain;
+    protected.table_id = 19;
+    protected.name = "protected";
+    protected.storage.primary_key_policy_id = try @import("antfly_local_sources").common_table_storage.PrimaryKeyPolicyId.parse("00112233445566778899aabbccddeeff");
+    var buf: [160]u8 = undefined;
+    {
+        var writer = try store.store.beginWriteTxn();
+        errdefer writer.abort();
+        for ([_]metadata.TableRecord{ plain, protected }) |table| {
+            const encoded = try encodeTableRecord(a, table);
+            defer a.free(encoded);
+            try writer.put(try tableKeyForGroup(&buf, group, table.table_id), encoded);
+            const row = try encodeRangeRecord(a, .{ .table_id = table.table_id, .group_id = table.table_id + 100, .start_key = "" });
+            defer a.free(row);
+            try writer.put(try rangeKeyForGroup(&buf, group, table.table_id + 100), row);
+        }
+        try writer.put(try tableKeyForGroup(&buf, group, 20), "unrelated corrupt catalog record");
+        try writer.commit();
+    }
+    const ordinary = try store.raftSnapshotPolicy(a, group, 118);
+    try ordinary.validate(118);
+    try std.testing.expectEqual(.ordinary, ordinary.format);
+    const managed = try store.raftSnapshotPolicy(a, group, 119);
+    try managed.validate(119);
+    try std.testing.expectEqual(.managed, managed.format);
+    try std.testing.expectError(error.InvalidPrimaryKeyPolicyBinding, managed.validate(118));
+    try std.testing.expectEqual(.unassigned, (try store.raftSnapshotPolicy(a, group, 120)).format);
+    {
+        var writer = try store.store.beginWriteTxn();
+        errdefer writer.abort();
+        const wrong = try encodeTableRecord(a, plain);
+        defer a.free(wrong);
+        try writer.put(try tableKeyForGroup(&buf, group, 19), wrong);
+        try writer.commit();
+    }
+    try std.testing.expectError(error.InvalidPrimaryKeyPolicyBinding, store.raftSnapshotPolicy(a, group, 119));
 }
 
 test "metadata.table storage extension preserves a managed primary key policy and rejects partial records" {

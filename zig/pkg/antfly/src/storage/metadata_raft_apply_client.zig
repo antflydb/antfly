@@ -1623,6 +1623,10 @@ pub const RaftApplyStore = struct {
         return self.projectionWithAllocator(bool, alloc, .{ .kind = .resolver_namespace_replacement_matches, .group_id = group_id, .key = .fromSlice(bytes) });
     }
 
+    pub fn raftSnapshotPolicy(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, target: u64) !@import("../metadata/api.zig").RaftSnapshotPolicy {
+        return self.projectionWithAllocator(@import("../metadata/api.zig").RaftSnapshotPolicy, alloc, .{ .kind = .raft_snapshot_policy, .group_id = group, .arg0 = target });
+    }
+
     pub fn getRange(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, range_group_id: u64) !?metadata.RangeRecord {
         return try self.projectionWithAllocator(?metadata.RangeRecord, alloc, .{
             .kind = .range,
@@ -2159,6 +2163,31 @@ fn consumerTests() type {
             defer metadata.table_manager.freeTable(a, stored);
             try std.testing.expectEqualStrings(table.name, stored.name);
             try std.testing.expectEqualDeep(table.storage, stored.storage);
+        }
+
+        test "linked metadata owner resolves a Raft snapshot format after reopen" {
+            const a = std.testing.allocator;
+            var directory = std.testing.tmpDir(.{});
+            defer directory.cleanup();
+            const path = try directory.dir.realPathFileAlloc(std.testing.io, ".", a);
+            defer a.free(path);
+            const group = @import("antfly_local_sources").common_group_ids.main_metadata_group_id;
+            const identity = "01010101010101010101010101010101".*;
+            {
+                var store = try RaftApplyStore.init(a, .{ .root_dir = path });
+                defer store.deinit();
+                try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = identity });
+                try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 7, .name = "weather" } });
+                try store.applyStandaloneCommand(group, .{ .upsert_range = .{ .group_id = 27, .table_id = 7, .start_key = "" } });
+            }
+            var reopened = try RaftApplyStore.init(a, .{ .root_dir = path });
+            defer reopened.deinit();
+            for ([_]@FieldType(@import("../metadata/api.zig").RaftSnapshotPolicy, "format"){ .ordinary, .unassigned }, 27..) |format, target| {
+                const policy = try reopened.raftSnapshotPolicy(a, group, target);
+                try policy.validate(target);
+                try std.testing.expectEqual(format, policy.format);
+                try std.testing.expectEqual(identity, policy.metadata_incarnation);
+            }
         }
 
         test "native metadata job state projections preserve CAS quotas cursors and cold ownership" {

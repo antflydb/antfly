@@ -47,6 +47,7 @@ pub const Routes = struct {
     pub const internal_owner_readiness = "/internal/v1/catalog/owner-readiness";
     pub const internal_transaction_admission = "/internal/v1/catalog/transaction-admission";
     pub const internal_decision_admission = "/internal/v1/catalog/decision-admission";
+    pub const internal_raft_snapshot_policy = "/internal/v1/catalog/raft-snapshot-policy";
     pub const internal_privacy_policy_binding = "/internal/v1/catalog/privacy-policy-binding";
     pub const internal_table_routing_snapshot = "/internal/v2/catalog/table-routing-snapshot";
     pub const internal_linearizable_table_routing_snapshot = "/internal/v2/catalog/linearizable-table-routing-snapshot";

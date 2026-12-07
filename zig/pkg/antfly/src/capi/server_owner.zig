@@ -3221,6 +3221,10 @@ pub fn metadataApplyStoreProjection(
             defer handle.store.freeRanges(alloc, value.ranges);
             break :blk metadataProjectionJson(alloc, out_json, value);
         },
+        .raft_snapshot_policy => blk: {
+            const value = handle.store.raftSnapshotPolicy(alloc, request.group_id, request.arg0) catch |err| break :blk storageOwnerStatusFromError(err);
+            break :blk metadataProjectionJson(alloc, out_json, value);
+        },
         .resolver_catalog_read => blk: {
             const Read = @import("../metadata/resolver_catalog_read.zig").Request;
             var parsed = std.json.parseFromSlice(Read, alloc, request.key.slice(), .{}) catch |err| break :blk storageOwnerStatusFromError(err);

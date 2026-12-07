@@ -626,6 +626,15 @@ pub const MetadataHttpClient = struct {
         };
     }
 
+    pub fn fetchRaftSnapshotPolicy(self: *MetadataHttpClient, base_uri: []const u8, group: u64, budget: ?RequestBudget) !std.json.Parsed(metadata_api.RaftSnapshotPolicy) {
+        const body = try std.json.Stringify.valueAlloc(self.alloc, .{ .group_id = group }, .{});
+        defer self.alloc.free(body);
+        var parsed = try self.fetchCatalogReadAt(metadata_api.RaftSnapshotPolicy, base_uri, .POST, routes.Routes.internal_raft_snapshot_policy, body, budget);
+        errdefer parsed.deinit();
+        try parsed.value.validate(group);
+        return parsed;
+    }
+
     pub fn fetchPrivacyPolicyBinding(self: *MetadataHttpClient, base_uri: []const u8, table_name: []const u8, budget: ?RequestBudget) !std.json.Parsed(metadata_api.PrivacyPolicyBinding) {
         const body = try std.json.Stringify.valueAlloc(self.alloc, metadata_api.CatalogTableRoutingSnapshotRequest{ .table_name = table_name }, .{});
         defer self.alloc.free(body);
@@ -656,7 +665,7 @@ pub const MetadataHttpClient = struct {
             .method = method,
             .uri = uri,
             .timeout_ms = default_request_timeout_ms,
-            .max_response_bytes = if (Result == metadata_api.CatalogRoutingChangeToken or Result == metadata_api.PrivacyPolicyBinding or Result == metadata_api.OwnerReadiness or Result == metadata_api.DecisionAdmission) 4096 else null,
+            .max_response_bytes = if (Result == metadata_api.CatalogRoutingChangeToken or Result == metadata_api.RaftSnapshotPolicy or Result == metadata_api.PrivacyPolicyBinding or Result == metadata_api.OwnerReadiness or Result == metadata_api.DecisionAdmission) 4096 else null,
         };
         if (method == .POST) {
             request.body = body orelse "{}";

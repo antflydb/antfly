@@ -34,6 +34,7 @@ from conftest import (
     DEFAULT_ANTFLY_BIN,
     StatefulAntflyServer,
     _data_command,
+    internal_service_headers,
     resolve_binary_path,
 )
 
@@ -67,12 +68,69 @@ def managed_raft_driver():
     return str(ZIG_ROOT / "zig-out/bin/managed-raft-recovery-tests")
 
 
+def record_traffic(cleanup, port, capture_json_path, deny=None):
+    traffic = []
+
+    class Recorder(BaseHTTPRequestHandler):
+        def forward(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            if deny is not None and deny(self.path, body):
+                self.send_error(
+                    503, "full catalog read disabled during scoped checkpoint"
+                )
+                return
+            backend = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            try:
+                backend.request(
+                    self.command,
+                    self.path,
+                    body=body,
+                    headers={
+                        k: v
+                        for k, v in self.headers.items()
+                        if k.lower() not in ("host", "connection")
+                    },
+                )
+                response = backend.getresponse()
+                payload = response.read()
+                captured = json.loads(body) if self.path == capture_json_path else None
+                traffic.append((self.command, self.path, response.status, captured))
+                self.send_response(response.status)
+                for name, value in response.getheaders():
+                    if name.lower() not in {
+                        "connection",
+                        "content-length",
+                        "transfer-encoding",
+                    }:
+                        self.send_header(name, value)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            except ConnectionRefusedError:
+                self.send_error(503, "peer restarting")
+            except BrokenPipeError:
+                pass
+            finally:
+                backend.close()
+
+        do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = forward
+
+        def log_message(self, *args):
+            pass
+
+    recorder = ThreadingHTTPServer(("127.0.0.1", 0), Recorder)
+    cleanup.callback(recorder.server_close)
+    worker = threading.Thread(target=recorder.serve_forever, daemon=True)
+    worker.start()
+    cleanup.callback(worker.join)
+    cleanup.callback(recorder.shutdown)
+    return f"http://127.0.0.1:{recorder.server_port}", traffic
+
+
 def test_managed_upload_and_bootstrap_refuse_pre_managed_data_peer(managed_raft_driver):
     historical = resolve_binary_path(os.environ["ANTFLY_PRE_MANAGED_RAFT_BIN"])
     caps_route = "/internal/v1/capabilities"
     offer_route = "/raft/v2/snapshot-managed-capability"
-    traffic = []
-
     with ExitStack() as cleanup:
         peer = StatefulAntflyServer(historical, "127.0.0.1", 0)
         cleanup.callback(peer.stop)
@@ -84,52 +142,12 @@ def test_managed_upload_and_bootstrap_refuse_pre_managed_data_peer(managed_raft_
         assert advertised["snapshot_transfer_route_version"] == 2
         assert advertised["data_raft_batch_protocol_version"] < 79
 
-        class Recorder(BaseHTTPRequestHandler):
-            def forward(self):
-                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-                backend = http.client.HTTPConnection(
-                    "127.0.0.1", peer.data_raft_port, timeout=10
-                )
-                try:
-                    backend.request(
-                        self.command,
-                        self.path,
-                        body=body,
-                        headers={
-                            k: v
-                            for k, v in self.headers.items()
-                            if k.lower() not in ("host", "connection")
-                        },
-                    )
-                    response = backend.getresponse()
-                    payload = response.read()
-                    offer = json.loads(body) if self.path == offer_route else None
-                    traffic.append((self.command, self.path, response.status, offer))
-                    self.send_response(response.status)
-                    self.send_header(
-                        "Content-Type",
-                        response.getheader("Content-Type", "application/octet-stream"),
-                    )
-                    self.send_header("Content-Length", str(len(payload)))
-                    self.end_headers()
-                    self.wfile.write(payload)
-                finally:
-                    backend.close()
-
-            do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = forward
-
-            def log_message(self, *args):
-                pass
-
-        recorder = ThreadingHTTPServer(("127.0.0.1", 0), Recorder)
-        cleanup.callback(recorder.server_close)
-        worker = threading.Thread(target=recorder.serve_forever, daemon=True)
-        worker.start()
-        cleanup.callback(worker.join)
-        cleanup.callback(recorder.shutdown)
+        recorder_uri, traffic = record_traffic(
+            cleanup, peer.data_raft_port, offer_route
+        )
         env = {
             **os.environ,
-            "ANTFLY_TEST_LEGACY_RAFT_BASE_URI": f"http://127.0.0.1:{recorder.server_port}",
+            "ANTFLY_TEST_LEGACY_RAFT_BASE_URI": recorder_uri,
         }
         subprocess.run(
             [
@@ -202,6 +220,23 @@ def test_ordinary_raft_table_recovers_across_mixed_upgrade_and_rollback(
         created_table = observe(table)
         assert created_table["name"] == "raft_upgrade"
         (group_id,) = created_table["shards"]
+        policy_route = "/internal/v1/catalog/raft-snapshot-policy"
+        metadata_uri = peer.metadata_admin_url
+        deny_full = threading.Event()
+        full_reads = []
+
+        def full_catalog_read(path, body):
+            if path == "/internal/v1/catalog/linearizable-snapshot" or (
+                path == "/internal/v1/snapshots/read"
+                and json.loads(body).get("linearizable")
+            ):
+                full_reads.append(path)
+                return deny_full.is_set()
+            return False
+
+        recorder_uri, traffic = record_traffic(
+            cleanup, peer.metadata_admin_port, policy_route, deny=full_catalog_read
+        )
 
         for metadata, data, stage in (
             (old, old, "original"),
@@ -212,6 +247,9 @@ def test_ordinary_raft_table_recovers_across_mixed_upgrade_and_rollback(
         ):
             if recorded:
                 peer.metadata_binary = metadata
+                peer.metadata_admin_url = (
+                    recorder_uri if data == current else metadata_uri
+                )
                 peer.binary = data
                 peer.restart()
 
@@ -228,6 +266,23 @@ def test_ordinary_raft_table_recovers_across_mixed_upgrade_and_rollback(
                 else "managed snapshot negotiation unavailable"
             )
             assert probe.text.strip() == expected
+            projection = requests.post(
+                metadata_uri + policy_route,
+                json={"group_id": int(group_id)},
+                headers={
+                    **internal_service_headers(),
+                    "X-Antfly-Routing-Remaining-Ms": "3000",
+                },
+                timeout=5,
+            )
+            if metadata == old:
+                assert projection.status_code == 404
+            else:
+                projection.raise_for_status()
+                decision = projection.json()
+                assert decision["group_id"] == int(group_id)
+                assert decision["table_id"] > 0 and decision["format"] == "ordinary"
+                assert len(projection.content) < 512
             for key in recorded:
                 assert observe(f"{table}/documents/{key}") == {"marker": key}
 
@@ -240,6 +295,10 @@ def test_ordinary_raft_table_recovers_across_mixed_upgrade_and_rollback(
             assert written.json()["status"] == "committed"
             assert observe(f"{table}/documents/{stage}") == {"marker": stage}
             recorded.append(stage)
+            traffic_start = len(traffic)
+            full_start = len(full_reads)
+            if data == current and metadata == current:
+                deny_full.set()
             checkpoint = subprocess.run(
                 [
                     managed_raft_driver,
@@ -255,7 +314,21 @@ def test_ordinary_raft_table_recovers_across_mixed_upgrade_and_rollback(
                 cwd=ZIG_ROOT,
                 timeout=30,
             )
+            deny_full.clear()
             assert checkpoint.returncode == 0, f"{stage}\n{peer.debug_logs()}"
+            if data == current and metadata == old:
+                assert len(full_reads) > full_start, stage
+            if data == current:
+                observed = [
+                    status
+                    for method, path, status, body in traffic[traffic_start:]
+                    if method == "POST"
+                    and path == policy_route
+                    and body == {"group_id": int(group_id)}
+                ]
+                assert observed and set(observed) == {
+                    404 if metadata == old else 200
+                }, stage
 
 
 @pytest.mark.parametrize("managed", [False, True], ids=["plain", "encrypted"])

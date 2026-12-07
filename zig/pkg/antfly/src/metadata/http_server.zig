@@ -309,6 +309,7 @@ pub const AdminSource = struct {
         linearizable_routing_token: ?*const fn (*anyopaque, operation.RequestContext) anyerror!metadata_api.CatalogRoutingChangeToken = null,
         owner_readiness: ?*const fn (*anyopaque, metadata_api.OwnerReadinessRequest, operation.RequestContext) anyerror!metadata_api.OwnerReadiness = null,
         decision_admission: ?*const fn (*anyopaque, metadata_api.DecisionAdmissionRequest, operation.RequestContext) anyerror!metadata_api.DecisionAdmission = null,
+        raft_snapshot_policy: ?*const fn (*anyopaque, u64, operation.RequestContext) anyerror!metadata_api.RaftSnapshotPolicy = null,
         privacy_policy_binding: ?*const fn (*anyopaque, []const u8, operation.RequestContext) anyerror!metadata_api.PrivacyPolicyBinding = null,
         free_routing_snapshot: *const fn (ptr: *anyopaque, snapshot: *metadata_api.CatalogRoutingSnapshot) void = unsupportedFreeRoutingSnapshot,
         wait_for_routing_change: ?*const fn (ptr: *anyopaque, observed_token: metadata_api.CatalogRoutingChangeToken, deadline_ns: u64, confirm_absence: bool) anyerror!metadata_api.CatalogRoutingChangeResult = null,
@@ -751,6 +752,7 @@ pub const AdminSource = struct {
                 .linearizable_routing_token = metadataServiceRoutingToken,
                 .owner_readiness = metadataServiceOwnerReadiness,
                 .decision_admission = metadataServiceDecisionAdmission,
+                .raft_snapshot_policy = metadataServiceRaftSnapshotPolicy,
                 .privacy_policy_binding = metadataServicePrivacyPolicyBinding,
                 .free_routing_snapshot = metadataServiceFreeRoutingSnapshot,
                 .wait_for_routing_change = metadataServiceWaitForRoutingChange,
@@ -831,6 +833,7 @@ pub const AdminSource = struct {
                 .linearizable_routing_token = metadataHttpServiceRoutingToken,
                 .owner_readiness = metadataHttpServiceOwnerReadiness,
                 .decision_admission = metadataHttpServiceDecisionAdmission,
+                .raft_snapshot_policy = metadataHttpServiceRaftSnapshotPolicy,
                 .privacy_policy_binding = metadataHttpServicePrivacyPolicyBinding,
                 .free_routing_snapshot = metadataHttpServiceFreeRoutingSnapshot,
                 .wait_for_routing_change = metadataHttpServiceWaitForRoutingChange,
@@ -1119,6 +1122,14 @@ pub const AdminSource = struct {
         const result = try svc.decisionAdmission(input, .{ .deadline_ns = request.deadline_ns, .io = request.deadline_io, .cancellation = request.cancellation });
         try request.ensureActive();
         return result;
+    }
+
+    fn metadataServiceRaftSnapshotPolicy(ptr: *anyopaque, group_id: u64, request: operation.RequestContext) !metadata_api.RaftSnapshotPolicy {
+        const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
+        try svc.ensureLinearizableReadWithContext(request);
+        try request.ensureActive();
+        const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+        return store.raftSnapshotPolicy(svc.alloc, svc.metadata_group_id, group_id);
     }
 
     fn metadataServicePrivacyPolicyBinding(ptr: *anyopaque, table_name: []const u8, request: operation.RequestContext) !metadata_api.PrivacyPolicyBinding {
@@ -1673,6 +1684,14 @@ pub const AdminSource = struct {
         return result;
     }
 
+    fn metadataHttpServiceRaftSnapshotPolicy(ptr: *anyopaque, group_id: u64, request: operation.RequestContext) !metadata_api.RaftSnapshotPolicy {
+        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
+        try svc.ensureLinearizableReadWithContext(request);
+        try request.ensureActive();
+        const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+        return store.raftSnapshotPolicy(svc.alloc, svc.metadata_group_id, group_id);
+    }
+
     fn metadataHttpServicePrivacyPolicyBinding(ptr: *anyopaque, table_name: []const u8, request: operation.RequestContext) !metadata_api.PrivacyPolicyBinding {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
         try svc.ensureLinearizableReadWithContext(request);
@@ -2184,6 +2203,7 @@ pub const MetadataHttpServer = struct {
         try server.post(routes.Routes.internal_owner_readiness, httpx.Handler.bind(self, metadataOwnerReadiness));
         try server.post(routes.Routes.internal_decision_admission, httpx.Handler.bind(self, metadataDecisionAdmission));
         try server.post(routes.Routes.internal_transaction_admission, httpx.Handler.bind(self, metadataDecisionAdmission));
+        try server.post(routes.Routes.internal_raft_snapshot_policy, httpx.Handler.bind(self, metadataRaftSnapshotPolicy));
         try server.post(routes.Routes.internal_privacy_policy_binding, httpx.Handler.bind(self, metadataPrivacyPolicyBinding));
         try server.postWithBodyLimit(@import("../api/source_scope_metadata.zig").path, @import("../api/source_scope_metadata.zig").wire.max_request_bytes, httpx.Handler.bind(self, metadataSourceScopeCapture));
         const pg_publication = @import("pg_publication.zig");
@@ -2994,6 +3014,20 @@ pub const MetadataHttpServer = struct {
         request.ensureActive() catch |err| return metadataReadError(ctx, err);
         const capture = self.source.vtable.decision_admission orelse return ctx.status(503).text("decision admission unavailable");
         const result = capture(self.source.ptr, parsed.value, request) catch |err| return metadataReadError(ctx, err);
+        request.ensureActive() catch |err| return metadataReadError(ctx, err);
+        return ctx.json(result);
+    }
+
+    fn metadataRaftSnapshotPolicy(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
+        applyRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
+        const body = (try ctx.body()) orelse "";
+        var parsed = std.json.parseFromSlice(struct { group_id: u64 }, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid snapshot group");
+        defer parsed.deinit();
+        if (!@import("antfly_local_sources").common_group_ids.isDataGroupId(parsed.value.group_id)) return ctx.status(400).text("invalid snapshot group");
+        const read = self.source.vtable.raft_snapshot_policy orelse return ctx.status(503).text("snapshot policy unavailable");
+        const request = requestContext(ctx);
+        request.ensureActive() catch |err| return metadataReadError(ctx, err);
+        const result = read(self.source.ptr, parsed.value.group_id, request) catch |err| return metadataReadError(ctx, err);
         request.ensureActive() catch |err| return metadataReadError(ctx, err);
         return ctx.json(result);
     }

@@ -3840,6 +3840,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "managed replica WAL authenticates consensus entries",
             "managed Raft rollback fixture",
             "ordinary Raft checkpoint round trips",
+            "resolves snapshot policy for only the selected group",
+            "linked metadata owner resolves a Raft snapshot format",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
