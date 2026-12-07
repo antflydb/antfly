@@ -172,6 +172,12 @@ fn scoreProbabilities(cb: *const ops.ComputeBackend, q: CT, k: CT, padding: ?CT,
         try @import("../ops/cuda/cuda_compute.zig").sourceRowSoftmaxInPlace(cb, scores, physical);
         break :block scores;
     };
+    if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_PACKED_VISION_SOFTMAX")) {
+        defer cb.free(normalized);
+        return @import("../ops/cuda/cuda_compute.zig").packSourceBf16(cb, normalized);
+    }
+    // The value GEMM packs its F32 left operand to BF16 before multiplication.
+    if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_DEFER_VISION_PROBABILITY_ROUND")) return normalized;
     return publish(cb, normalized);
 }
 

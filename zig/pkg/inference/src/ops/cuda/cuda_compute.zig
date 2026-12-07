@@ -25231,7 +25231,6 @@ fn sourceBatchedMatmul(self: *CudaCompute, lhs_ct: CT, rhs_ct: CT, transpose_rhs
     const rhs_count = try elementCountFromShape(rhs.shape);
     _ = try sourceScalarTensor(lhs_ct, lhs_count);
     _ = try sourceScalarTensor(rhs_ct, rhs_count);
-    try ensureF32(lhs);
     try ensureF32(rhs);
     const columns = rhs.shape[if (transpose_rhs) @as(usize, 1) else 2];
     const shape = [3]i64{ lhs.shape[0], lhs.shape[1], columns };
@@ -25242,18 +25241,18 @@ fn sourceBatchedMatmul(self: *CudaCompute, lhs_ct: CT, rhs_ct: CT, transpose_rhs
         break :load &self.source_batched_blas.?;
     };
     var cursor: usize = 0;
-    const left = try appendWorkspaceRegion(&cursor, try checkedMul(lhs_count, 2));
+    const left = if (lhs.dtype == .f32) try appendWorkspaceRegion(&cursor, try checkedMul(lhs_count, 2)) else null;
     const right = try appendWorkspaceRegion(&cursor, try checkedMul(rhs_count, 2));
     const dest = try appendWorkspaceRegion(&cursor, try checkedMul(count, 2));
     var arena = try allocDeviceBuffer(self, cursor);
     defer releaseDeviceBuffer(self, &arena);
-    const x = try arena.borrowRange(left, lhs_count * 2);
+    const x = if (left) |offset| try arena.borrowRange(offset, lhs_count * 2) else lhs.buffer;
     const w = try arena.borrowRange(right, rhs_count * 2);
     const y = try arena.borrowRange(dest, count * 2);
     var output = try OwnedF32Output.alloc(self, &shape, count);
     defer output.deinit();
     const module = try self.encoderMultimodalModule();
-    try self.kernels.launchF32ToBf16(&self.ctx, x, lhs.buffer, lhs_count);
+    if (left != null) try self.kernels.launchF32ToBf16(&self.ctx, x, lhs.buffer, lhs_count);
     try self.kernels.launchF32ToBf16(&self.ctx, w, rhs.buffer, rhs_count);
     try blas.stridedBatchedBf16(self.ctx.stream, @ptrFromInt(y.ptr), @ptrFromInt(x.ptr), @ptrFromInt(w.ptr), @intCast(shape[0]), @intCast(shape[1]), @intCast(lhs.shape[2]), @intCast(columns), transpose_rhs);
     try module.launchBf16ToF32(&self.ctx, output.buffer, y, @intCast(count));
@@ -26372,6 +26371,22 @@ pub fn sampleCategoricalEntropyRows(cb: *const ops.ComputeBackend, logits: CT, u
     try copyToHostTracked(self, output, result_bytes);
     for (positions) |value| if (value.argmax >= vocab or value.sampled >= vocab or !std.math.isFinite(value.entropy)) return error.InvalidLogits;
     return signal.intoTensor();
+}
+
+/// Retain the source softmax reduction order while publishing the value
+/// GEMM's left operand directly in its physical BF16 storage type.
+pub fn packSourceBf16(cb: *const ops.ComputeBackend, input: CT) !CT {
+    if (cb.kind() != .cuda) return error.UnsupportedBackend;
+    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
+    const src = tensorFromCt(input);
+    _ = try sourceScalarTensor(input, src.elem_count);
+    try ensureF32(src);
+    const shape = try dupeShape(self.allocator, src.shape);
+    errdefer self.allocator.free(shape);
+    var dst = try allocDeviceBuffer(self, try checkedMul(src.elem_count, 2));
+    errdefer discardUnpublishedDeviceBuffer(self, &dst);
+    try self.kernels.launchF32ToBf16(&self.ctx, dst, src.buffer, src.elem_count);
+    return createTensorWithDType(self, dst, shape, src.elem_count, .bf16);
 }
 
 /// Normalize freshly produced, independently owned F32 score rows in place.

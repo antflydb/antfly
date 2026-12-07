@@ -8082,10 +8082,12 @@ fn selfAttentionBatch(
                 break :rotated try tables.rotate(cb, normed, batch, cfg.head_count);
             } else normed;
             count += 1;
+            try profile.phase(cb, name);
             if (diffusionVisionTraceLayer(layer)) try diffusionVisionTestStage(cb, allocator, store, try fmt(buf, "layer{d}_{s}_operand", .{ layer, name }), projected[count - 1]);
         }
         const mixed = try source.attend(cb, allocator, projected[0], projected[1], projected[2], batch, sequence, cfg.maxPatchCount(), cfg.head_count, head_dim);
         defer cb.free(mixed);
+        try profile.phase(cb, "attention");
         try diffusionVisionLayerStage(cb, allocator, store, layer, "attention_mixed", mixed);
         return linearNoBiasMaybeClipped(cb, allocator, store, mixed, try fmt(buf, "v.blk.{d}.attn_out", .{layer}), total, cfg.vision_hidden, cfg.vision_hidden);
     }

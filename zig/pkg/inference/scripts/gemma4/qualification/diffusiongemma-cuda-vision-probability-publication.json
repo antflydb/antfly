@@ -1,0 +1,74 @@
+{
+  "host": "Glowworm",
+  "synchronized_layer_profile": {
+    "forward": {
+      "projection_s": 2.018935013,
+      "answer": "The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue",
+      "sum_by_phase_s": {
+        "attention_post_norm_residual": 0.860497729,
+        "attention_pre_norm": 0.010630048,
+        "ffn": 0.569801412,
+        "ffn_post_norm_residual": 0.012301493
+      },
+      "layer_instances": 27,
+      "sum_download_bytes": 0
+    },
+    "invoice": {
+      "projection_s": 2.975521446,
+      "answer": "The invoice number is 12345.",
+      "sum_by_phase_s": {
+        "attention_post_norm_residual": 1.834285258,
+        "attention_pre_norm": 0.008723857,
+        "ffn": 0.634820379,
+        "ffn_post_norm_residual": 0.012520609
+      },
+      "layer_instances": 27,
+      "sum_download_bytes": 0
+    },
+    "reverse": {
+      "projection_s": 1.87006484,
+      "answer": "The four colors in order are:\n\n1. Blue\n2. Green\n3. Yellow\n4. Red",
+      "sum_by_phase_s": {
+        "attention_post_norm_residual": 0.853538457,
+        "attention_pre_norm": 0.010491732,
+        "ffn": 0.560146962,
+        "ffn_post_norm_residual": 0.012407887
+      },
+      "layer_instances": 27,
+      "sum_download_bytes": 0
+    }
+  },
+  "phase_definition": "attention_post_norm_residual includes Q/K/V projections, normalization, rotation, both attention products, output linear and residual normalization in this build.",
+  "oracle": "Upstream invoice first vision layer, actual values, 16 heads, physical dimensions unchanged. The baseline rounds probabilities to BF16 in an F32 allocation before packing them. Direct packing preserves all words. Both timings exclude softmax, the value GEMM and allocations.",
+  "direct_pack": {
+    "valid_query_rows": 2430,
+    "physical": 2520,
+    "heads": 16,
+    "all_probability_words": 101606400,
+    "valid_mixed_words": 2799360,
+    "round_then_pack_ms": [
+      5.79145622253418,
+      5.777408123016357,
+      5.848031997680664,
+      5.776224136352539,
+      5.8388800621032715
+    ],
+    "direct_pack_ms": [
+      2.5049920082092285,
+      2.5789759159088135,
+      2.4955520629882812,
+      2.5049920082092285,
+      2.5148799419403076
+    ]
+  },
+  "rejected_prefix_softmax": {
+    "valid_query_rows": 2430,
+    "physical": 2520,
+    "heads": 16,
+    "valid_probability_words": 97977600,
+    "different_probability_words": 1259,
+    "valid_mixed_words": 2799360,
+    "different_mixed_words": 63,
+    "max_abs": 0.03125
+  }
+}
