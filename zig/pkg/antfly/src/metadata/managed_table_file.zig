@@ -1,0 +1,282 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The local store signs an installed file only after its open native handle
+//! has authenticated both envelopes. Metadata compares the acknowledgment with
+//! its committed expectation and current enrolled placement.
+const std = @import("std");
+const local = @import("antfly_local_sources");
+const keys = local.common_config.primary_key_policy;
+const storage = local.storage_lite_protected_documents;
+const roots = @import("store_root_attestation.zig");
+const enrollment = @import("store_root_enrollment.zig");
+
+const RootProof = roots.ProofFor("antfly/managed-table/store-install/v1", "antfly/managed-table/accepted-install/v1");
+
+pub const Owner = union(enum) { document: *storage.Table, relational: *storage.ColumnTable };
+
+pub const Placement = struct {
+    identity: enrollment.Identity,
+    group: keys.SnapshotBinding,
+    replica_id: u64,
+    reporter_incarnation: u64,
+    root_generation: u64,
+
+    fn binding(self: Placement, a: std.mem.Allocator, observed_registration: []const u8, policy_id: [16]u8, policy_digest: [32]u8) ![32]u8 {
+        if (self.replica_id == 0 or self.reporter_incarnation == 0 or self.root_generation == 0) return error.StoreRootEnrollmentChanged;
+        const replica = try self.identity.managedTableReplica(a, observed_registration, self.group);
+        return replica.bindFile(self.group.namespace.table_id, policy_id, policy_digest);
+    }
+};
+
+pub const Acknowledgment = struct {
+    file: keys.ManagedFileProof,
+    root: RootProof,
+
+    /// Read the selected native file and field wrappers through their mounted
+    /// providers before using the enrolled local store's private signer.
+    pub fn fromOwner(a: std.mem.Allocator, owner: Owner, operator_secret: []const u8, current: Placement, observed_registration: []const u8, policy_id: [16]u8, policy_digest: [32]u8, expected: keys.ManagedFileExpectation, signing_root: local.storage_db_root_signing_identity.State) !Acknowledgment {
+        const binding_value = try current.binding(a, observed_registration, policy_id, policy_digest);
+        const receipt = switch (owner) {
+            inline else => |table| try table.signedEnrollment(operator_secret),
+        };
+        const file: keys.ManagedFileProof = .{ .file_id = receipt.file_id, .tag = receipt.tag };
+        try file.verify(.installed, operator_secret, binding_value);
+        try expected.confirm(binding_value, file);
+        const unsigned: RootProof = .{ .identity = current.identity, .reporter_incarnation = current.reporter_incarnation, .authority = .{ .raft = current.replica_id }, .root_generation = current.root_generation, .signature = undefined };
+        return .{ .file = file, .root = try unsigned.sign(signing_root, file.installedDigest()) };
+    }
+
+    pub fn verify(self: Acknowledgment, a: std.mem.Allocator, current: Placement, observed_registration: []const u8, policy_id: [16]u8, policy_digest: [32]u8, expected: keys.ManagedFileExpectation) ![16]u8 {
+        if (current.root_generation == 0 or current.reporter_incarnation == 0 or current.replica_id == 0 or
+            !std.meta.eql(current.identity, self.root.identity) or self.root.authority != .raft or
+            self.root.native_pin != null or self.root.authority.raft != current.replica_id or
+            self.root.reporter_incarnation != current.reporter_incarnation or self.root.root_generation != current.root_generation)
+            return error.StoreRootEnrollmentChanged;
+        _ = try current.identity.confirmManagedTableFile(a, observed_registration, current.group, policy_id, policy_digest, expected, self.file);
+        try self.root.verify(self.file.installedDigest());
+        return self.file.file_id;
+    }
+};
+
+/// One immutable reservation per physical replica. The store keeps one receipt
+/// per slot, so retrying an acknowledgment does not grow the catalog.
+pub const Plan = struct {
+    identity: enrollment.Identity,
+    group: keys.SnapshotBinding,
+    replica_id: u64,
+    primary_policy: [16]u8,
+    policy_id: [16]u8,
+    policy_digest: [32]u8,
+    expected: keys.ManagedFileExpectation,
+
+    fn validate(self: Plan) !void {
+        try self.identity.validate();
+        try self.group.validate();
+        if (self.replica_id == 0 or std.mem.allEqual(u8, &self.primary_policy, 0) or
+            std.mem.allEqual(u8, &self.expected.file_id, 0) or std.mem.allEqual(u8, &self.expected.installed_digest, 0) or
+            !std.mem.eql(u8, &self.identity.metadata_incarnation, &self.group.metadata_incarnation)) return error.InvalidStoreRootEnrollment;
+        const replica: keys.ManagedTableReplica = .{ .group = self.group, .store_enrollment = try self.identity.digest() };
+        const binding = try replica.bindFile(self.group.namespace.table_id, self.policy_id, self.policy_digest);
+        if (!std.crypto.timing_safe.eql([32]u8, binding, self.expected.owner_binding)) return error.InvalidStoreRootEnrollment;
+    }
+
+    fn requirePlacement(self: Plan, current: Placement, a: std.mem.Allocator, observed: []const u8) !void {
+        if (!std.meta.eql(self.identity, current.identity) or !std.meta.eql(self.group, current.group) or self.replica_id != current.replica_id)
+            return error.StoreRootEnrollmentChanged;
+        if (std.mem.allEqual(u8, &self.primary_policy, 0)) return error.Forbidden;
+        const replica = try current.identity.managedTableReplica(a, observed, current.group);
+        const binding_value = try replica.bindFile(self.group.namespace.table_id, self.policy_id, self.policy_digest);
+        if (!std.crypto.timing_safe.eql([32]u8, self.expected.owner_binding, binding_value) or std.mem.allEqual(u8, &self.expected.file_id, 0) or
+            std.mem.allEqual(u8, &self.expected.installed_digest, 0)) return error.Forbidden;
+    }
+
+    pub fn key(self: Plan, buffer: []u8) ![]const u8 {
+        return std.fmt.bufPrint(buffer, "metadata:{x:0>16}:managed-table-file:{x:0>16}:{x:0>16}:{x:0>16}", .{ self.group.metadata_group_id, self.group.namespace.table_id, self.group.group_id, self.identity.store_id });
+    }
+};
+
+pub fn prefix(buffer: []u8, group: u64) ![]const u8 {
+    return std.fmt.bufPrint(buffer, "metadata:{x:0>16}:managed-table-file:", .{group});
+}
+
+pub const Command = union(enum) {
+    reserve: Plan,
+    acknowledge: struct { plan: Plan, installed: Acknowledgment },
+
+    pub fn plan(self: Command) Plan {
+        return switch (self) {
+            .reserve => |value| value,
+            .acknowledge => |ack| ack.plan,
+        };
+    }
+};
+
+pub const Control = union(enum) { preflight: Command, observe: Command };
+pub const Status = struct { file_id: [16]u8, phase: enum { reserved, installed } };
+
+pub const max_command_bytes = 16 * 1024;
+
+pub fn validateCommand(a: std.mem.Allocator, bytes: []const u8) !void {
+    if (bytes.len == 0 or bytes.len > max_command_bytes) return error.CatalogCommandTooLarge;
+    const parsed = try std.json.parseFromSlice(Command, a, bytes, .{});
+    defer parsed.deinit();
+    const plan = parsed.value.plan();
+    try plan.validate();
+}
+
+pub const Entry = struct { plan: Plan, installed: ?Acknowledgment };
+
+/// Restore validates the row address, exact reserved owner and any retained
+/// installed signature without relying on a live store or its key providers.
+pub fn validateStored(a: std.mem.Allocator, group: u64, address: []const u8, bytes: []const u8) !enrollment.Identity {
+    if (bytes.len == 0 or bytes.len > max_command_bytes) return error.InvalidMetadataSnapshot;
+    const parsed = try std.json.parseFromSlice(Entry, a, bytes, .{});
+    defer parsed.deinit();
+    const entry = parsed.value;
+    try entry.plan.validate();
+    var buf: [192]u8 = undefined;
+    if (entry.plan.group.metadata_group_id != group or !std.mem.eql(u8, address, try entry.plan.key(&buf))) return error.InvalidMetadataSnapshot;
+    if (entry.installed) |ack| {
+        if (!std.meta.eql(ack.root.identity, entry.plan.identity) or ack.root.authority != .raft or ack.root.native_pin != null or
+            ack.root.authority.raft != entry.plan.replica_id) return error.InvalidMetadataSnapshot;
+        try entry.plan.expected.confirm(entry.plan.expected.owner_binding, ack.file);
+        try ack.root.verify(ack.file.installedDigest());
+    }
+    return entry.plan.identity;
+}
+
+pub fn read(a: std.mem.Allocator, txn: anytype, plan: Plan) !?std.json.Parsed(Entry) {
+    var buf: [192]u8 = undefined;
+    const bytes = txn.get(try plan.key(&buf)) catch |err| switch (err) {
+        error.NotFound => return null,
+        else => return err,
+    };
+    const entry = try std.json.parseFromSlice(Entry, a, bytes, .{ .allocate = .alloc_always });
+    errdefer entry.deinit();
+    if (!std.meta.eql(entry.value.plan, plan)) return error.StoreRootEnrollmentChanged;
+    return entry;
+}
+
+/// Called within the metadata write transaction that resolved current placement
+/// and enrollment. Acknowledgment may only update an existing exact plan.
+pub fn apply(a: std.mem.Allocator, txn: anytype, command: Command, current: Placement, observed_registration: []const u8) !void {
+    const plan = command.plan();
+    try plan.requirePlacement(current, a, observed_registration);
+    var previous = try read(a, txn, plan);
+    defer if (previous) |*entry| entry.deinit();
+    const installed: ?Acknowledgment = switch (command) {
+        .reserve => if (previous != null) return else null,
+        .acknowledge => |ack| blk: {
+            if (previous == null) return error.StoreRootEnrollmentChanged;
+            _ = try ack.installed.verify(a, current, observed_registration, plan.policy_id, plan.policy_digest, plan.expected);
+            if (previous.?.value.installed) |prior| if (std.meta.eql(prior, ack.installed)) return;
+            break :blk ack.installed;
+        },
+    };
+    const bytes = try std.json.Stringify.valueAlloc(a, Entry{ .plan = plan, .installed = installed }, .{});
+    defer a.free(bytes);
+    var buf: [192]u8 = undefined;
+    try txn.put(try plan.key(&buf), bytes);
+}
+
+test "managed table file acknowledgment authenticates the physical owner and current registered replica" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    try tmp.dir.writeFile(io, .{ .sub_path = "disk.json", .data =
+        \\{"active":"disk","keys":[{"id":"disk","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "fields.json", .data =
+        \\{"active":"field","keys":[{"id":"field","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    var disk: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = try tmp.dir.realPathFileAlloc(io, "disk.json", scratch) };
+    var fields: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = try tmp.dir.realPathFileAlloc(io, "fields.json", scratch) };
+    const seed: [32]u8 = @splat(7);
+    const pubkey = (try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed)).public_key.toBytes();
+    const identity: enrollment.Identity = .{ .metadata_incarnation = "0123456789abcdef0123456789abcdef".*, .node_id = 3, .store_id = 5, .root_incarnation = 7, .public_key = pubkey };
+    const placement: Placement = .{ .identity = identity, .group = .{ .metadata_incarnation = identity.metadata_incarnation, .metadata_group_id = 1, .group_id = 11, .namespace = .{ .table_id = 7, .shard_id = 9, .range_id = 11 } }, .replica_id = 23, .reporter_incarnation = 1, .root_generation = 2 };
+    const owner_root: local.storage_db_root_signing_identity.State = .{ .root_incarnation = identity.root_incarnation, .seed = seed, .public_key = pubkey };
+    const observed = try std.json.Stringify.valueAlloc(scratch, identity, .{});
+    const replica = try identity.managedTableReplica(a, observed, placement.group);
+    const policy: storage.Policy = .{ .id = @splat(11), .database = "test", .table = "patients", .table_id = 7, .field = "notes", .generation = 1, .catalog_epoch = 4, .read_role = "reader", .write_role = "writer", .decrypt_role = "clinician", .proof_binding = .{ .namespace = "medical", .physical_name = "table:7" } };
+    const issuer = "test-issuer";
+    const secret = "11111111111111111111111111111111";
+    const digest = keys.managedTablePolicyDigest(try std.json.Stringify.valueAlloc(scratch, policy, .{}), issuer, null);
+    const reserved = try storage.EnrollmentReservation.createForOwner(a, io, policy, issuer, null, secret, replica);
+    const expected: keys.ManagedFileExpectation = .{ .owner_binding = try replica.bindFile(policy.table_id, policy.id, digest), .file_id = reserved.file_id, .installed_digest = reserved.installed_digest.? };
+    var auth: std.atomic.Value(u64) = .init(8);
+    const cfg: storage.Config = .{ .policy = policy, .issuer = issuer, .signing_secret = secret, .auth_revision = &auth, .file_keys = disk.provider(), .field_keys = fields.provider(), .replica = replica, .enrollment = .{ .reserved = reserved } };
+    const path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(disk.path).?, "replica.aflite" });
+    const table = try storage.Table.provision(a, io, path, cfg);
+    defer table.close();
+    const ack = try Acknowledgment.fromOwner(a, .{ .document = table }, secret, placement, observed, policy.id, digest, expected, owner_root);
+    try std.testing.expectEqual(reserved.file_id, try ack.verify(a, placement, observed, policy.id, digest, expected));
+    var obsolete = placement;
+    obsolete.replica_id += 1;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, ack.verify(a, obsolete, observed, policy.id, digest, expected));
+    obsolete = placement;
+    obsolete.root_generation += 1;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, ack.verify(a, obsolete, observed, policy.id, digest, expected));
+    var forged = ack;
+    forged.root.signature[0] ^= 1;
+    try std.testing.expectError(error.InvalidGenerationPublication, forged.verify(a, placement, observed, policy.id, digest, expected));
+    var changed = owner_root;
+    changed.root_incarnation += 1;
+    try std.testing.expectError(error.InvalidGenerationPublication, Acknowledgment.fromOwner(a, .{ .document = table }, secret, placement, observed, policy.id, digest, expected, changed));
+    const plan: Plan = .{ .identity = identity, .group = placement.group, .replica_id = placement.replica_id, .primary_policy = @splat(17), .policy_id = policy.id, .policy_digest = digest, .expected = expected };
+    const journal_path = try std.fs.path.joinZ(scratch, &.{ std.fs.path.dirname(disk.path).?, "metadata" });
+    {
+        var journal = try local.storage_docstore.DocStore.open(a, journal_path, .{});
+        defer journal.close();
+        var txn = try journal.beginWriteTxn();
+        errdefer txn.abort();
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, apply(a, &txn, .{ .acknowledge = .{ .plan = plan, .installed = ack } }, placement, observed));
+        try apply(a, &txn, .{ .reserve = plan }, placement, observed);
+        try apply(a, &txn, .{ .reserve = plan }, placement, observed);
+        try txn.commit();
+    }
+    {
+        var journal = try local.storage_docstore.DocStore.open(a, journal_path, .{});
+        defer journal.close();
+        var txn = try journal.beginWriteTxn();
+        errdefer txn.abort();
+        var other_plan = plan;
+        other_plan.expected.file_id[0] ^= 1;
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, apply(a, &txn, .{ .reserve = other_plan }, placement, observed));
+        const pending = (try read(a, &txn, plan)).?;
+        defer pending.deinit();
+        try std.testing.expect(pending.value.installed == null);
+        try std.testing.expectError(error.InvalidGenerationPublication, apply(a, &txn, .{ .acknowledge = .{ .plan = plan, .installed = forged } }, placement, observed));
+        try apply(a, &txn, .{ .acknowledge = .{ .plan = plan, .installed = ack } }, placement, observed);
+        try apply(a, &txn, .{ .acknowledge = .{ .plan = plan, .installed = ack } }, placement, observed);
+        try txn.commit();
+    }
+    {
+        var journal = try local.storage_docstore.DocStore.open(a, journal_path, .{});
+        defer journal.close();
+        var txn = try journal.beginReadTxn();
+        defer txn.abort();
+        const restored = (try read(a, &txn, plan)).?;
+        defer restored.deinit();
+        try std.testing.expect(std.meta.eql(ack, restored.value.installed.?));
+    }
+    try tmp.dir.deleteFile(io, "fields.json");
+    try std.testing.expectError(error.Unavailable, Acknowledgment.fromOwner(a, .{ .document = table }, secret, placement, observed, policy.id, digest, expected, owner_root));
+}

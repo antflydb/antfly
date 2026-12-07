@@ -568,6 +568,7 @@ pub const CatalogProjectionRequest = union(enum) {
     pg_publication: struct { database: feed.Digest, name: []const u8 },
     fk_initial_retirement_page: @import("../fk_initial_retirement_wire.zig").PageRequest,
     store_root_control: @import("../fk_initial_retirement_wire.zig").Control,
+    managed_table_file: @import("../managed_table_file.zig").Control,
     fk_initial_parent_decision: @import("../fk_generation_publication.zig").DecisionRequest,
     // Additive owned JSON projections; no storage handles cross this boundary.
     schema_reader_floor: void,

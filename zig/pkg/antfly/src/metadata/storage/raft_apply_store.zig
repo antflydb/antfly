@@ -102,6 +102,7 @@ const fk_initial_retirement_auth = @import("../fk_initial_retirement_auth.zig");
 const fk_initial_retirement_contract = @import("../fk_initial_retirement_contract.zig");
 const fk_initial_retirement_wire = @import("../fk_initial_retirement_wire.zig");
 const store_root_enrollment = @import("../store_root_enrollment.zig");
+const managed_file = @import("../managed_table_file.zig");
 
 pub const AppliedMetadataCheckpoint = apply_contract.AppliedMetadataCheckpoint;
 /// Cleanup may outlive the apply lock after successful commit. Release this
@@ -13557,6 +13558,7 @@ pub const TransitionCommand = union(enum) {
     apply_fk_generation_publication: []const u8,
     apply_fk_initial_create: []const u8,
     apply_store_root_enrollment: []const u8,
+    apply_managed_table_file: []const u8,
     ack_initial_fk_retirement: []const u8,
     publish_secret_collection: []const u8,
     initialize_metadata_incarnation: metadata_incarnation.MetadataClusterIncarnation,
@@ -13734,7 +13736,7 @@ pub const TransitionCommand = union(enum) {
             .mutate_lake_index_lifecycle => |*command| command.mutation.deinitOwned(alloc),
             .apply_changefeed_control, .apply_pg_publication, .apply_source_control, .apply_restore_staging, .reserve_sql_catalog_restore, .accept_sql_catalog_progress, .update_sql_selinux_authority, .apply_relation_reconciliation => |bytes| alloc.free(bytes),
             .upsert_schema_progress_batch => |records| alloc.free(records),
-            .apply_transaction_sessions, .apply_sql_relation_boot, .apply_sql_completion_reference, .apply_table_retirement, .apply_scope_retirement, .apply_sql_graph_preparation, .apply_sql_lock_scope, .apply_sql_prepared_transaction, .apply_resolver_authority, .apply_sql_sequence_counter, .complete_relational_index_source, .accept_relational_index_delivery, .ack_relational_index_publication, .begin_relational_index_publication, .publish_secret_collection, .activate_topology_protocol, .apply_system_catalog, .apply_sql_settings, .apply_sql_policies, .apply_sql_policy_publication, .apply_fk_generation_publication, .apply_fk_initial_create, .apply_store_root_enrollment, .ack_initial_fk_retirement, .apply_store_report_update, .apply_store_report_baseline => |bytes| alloc.free(bytes),
+            .apply_transaction_sessions, .apply_sql_relation_boot, .apply_sql_completion_reference, .apply_table_retirement, .apply_scope_retirement, .apply_sql_graph_preparation, .apply_sql_lock_scope, .apply_sql_prepared_transaction, .apply_resolver_authority, .apply_sql_sequence_counter, .complete_relational_index_source, .accept_relational_index_delivery, .ack_relational_index_publication, .begin_relational_index_publication, .publish_secret_collection, .activate_topology_protocol, .apply_system_catalog, .apply_sql_settings, .apply_sql_policies, .apply_sql_policy_publication, .apply_fk_generation_publication, .apply_fk_initial_create, .apply_store_root_enrollment, .apply_managed_table_file, .ack_initial_fk_retirement, .apply_store_report_update, .apply_store_report_baseline => |bytes| alloc.free(bytes),
             .upsert_node, .register_node => |*record| {
                 metadata_table_manager.freeNode(alloc, record.*);
             },
@@ -13912,6 +13914,7 @@ pub fn validateTransitionCommandDataGroupIds(command: TransitionCommand) !void {
         .accept_relational_index_delivery => |bytes| if (bytes.len == 0 or bytes.len > index_delivery.max_command_bytes) return error.InvalidGenerationPublication,
         .complete_relational_index_source => |bytes| if (bytes.len == 0 or bytes.len > index_delivery.max_completion_bytes) return error.InvalidGenerationPublication,
         .apply_fk_initial_create => |bytes| if (bytes.len == 0 or bytes.len > fk_generation_publication.max_bytes) return error.InvalidGenerationPublication,
+        .apply_managed_table_file => |bytes| if (bytes.len == 0 or bytes.len > managed_file.max_command_bytes) return error.CatalogCommandTooLarge,
         .apply_store_root_enrollment, .ack_initial_fk_retirement => |bytes| if (bytes.len == 0 or bytes.len > 8192) return error.InvalidStoreRootEnrollment,
         .upsert_store, .upsert_store_heartbeat, .register_store => |record| {
             if (!metadata_table_manager.reporterFenceValid(
@@ -20225,7 +20228,7 @@ pub const RaftApplyStore = struct {
                 .adopt, .foreign_keys => true,
             },
             .apply_changefeed_control => false,
-            .apply_transaction_sessions, .apply_sql_lock_scope, .apply_sql_graph_preparation, .apply_sql_sequence_counter, .complete_relational_index_source, .accept_relational_index_delivery, .apply_store_root_enrollment, .update_sql_selinux_authority => false,
+            .apply_transaction_sessions, .apply_sql_lock_scope, .apply_sql_graph_preparation, .apply_sql_sequence_counter, .complete_relational_index_source, .accept_relational_index_delivery, .apply_store_root_enrollment, .apply_managed_table_file, .update_sql_selinux_authority => false,
             else => true,
         });
         try self.stageStandaloneHotStandby(&txn, &capture, group_id);
@@ -24780,6 +24783,79 @@ pub const RaftApplyStore = struct {
                 _ = try sql_relation_boots.finishDrain(self.alloc, txn, group, value, Proof{ .native_instance = request.native_instance, .clean_digest = request.clean_digest });
             },
         }
+    }
+
+    /// Resolve each authority from the same committed transaction as the file
+    /// journal. The request supplies selectors, never the current reporter or
+    /// storage generation. Only an encrypted primary in initial placement is
+    /// eligible until migration and relocation can transfer field ownership.
+    fn applyManagedTableFileTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, bytes: []const u8) !void {
+        _ = try self.requireTopologyActivationTxn(txn, group_id, topology_protocol.managed_table_file_version);
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const command = try std.json.parseFromSliceLeaky(managed_file.Command, a, bytes, .{});
+        const plan = command.plan();
+        if (plan.group.metadata_group_id != group_id) return error.StoreRootEnrollmentChanged;
+        var buf: [256]u8 = undefined;
+        const incarnation = (try stagingGet(txn, try metadataIncarnationKeyForGroup(&buf, group_id))) orelse return error.StoreRootEnrollmentChanged;
+        if (!std.mem.eql(u8, &(try decodeMetadataIncarnationRecord(incarnation)).incarnation, &plan.group.metadata_incarnation)) return error.StoreRootEnrollmentChanged;
+        const store = (try self.loadStoreHeaderTxn(txn, group_id, plan.identity.store_id)) orelse return error.StoreRootEnrollmentChanged;
+        defer metadata_table_manager.freeStore(self.alloc, store);
+        if (!store.live or store.drain_requested or !metadata_table_manager.storeServesTableData(store.role) or store.reporter_incarnation == 0 or
+            store.node_id != plan.identity.node_id or store.replica_root_incarnation != plan.identity.root_incarnation or
+            !std.mem.eql(u8, &store.replica_root_public_key, &plan.identity.public_key)) return error.StoreRootEnrollmentChanged;
+        const registration = (try stagingGet(txn, try store_root_enrollment.key(&buf, group_id, store.store_id, store.replica_root_incarnation))) orelse return error.StoreRootEnrollmentChanged;
+        const table_id = plan.group.namespace.table_id;
+        const table = (try self.getTableTxn(a, txn, group_id, table_id)) orelse return error.StoreRootEnrollmentChanged;
+        const primary = table.storage.primary_key_policy_id orelse return error.StoreRootEnrollmentChanged;
+        if (!std.mem.eql(u8, &primary.bytes, &plan.primary_policy) or table.storage.engine != .local or table.storage_migration != null or table.routing_storage_binding != null or
+            table.restore_backup_id.len != 0 or (try self.loadTableTransitionFenceTxn(txn, group_id, table_id)).active()) return error.StoreRootEnrollmentChanged;
+        const range_bytes = (try stagingGet(txn, try rangeKeyForGroup(&buf, group_id, plan.group.group_id))) orelse return error.StoreRootEnrollmentChanged;
+        const range = try decodeRangeRecord(a, range_bytes);
+        if (range.group_id != plan.group.group_id or range.table_id != table_id or range.restore_backup_id.len != 0 or
+            metadata_table_manager.rangeDocIdentityShardId(range) != plan.group.namespace.shard_id or
+            metadata_table_manager.rangeDocIdentityRangeId(range) != plan.group.namespace.range_id) return error.StoreRootEnrollmentChanged;
+        const placement = (try self.loadPlacementIntentTxn(txn, try placementKeyForGroup(&buf, group_id, range.group_id, store.node_id))) orelse return error.StoreRootEnrollmentChanged;
+        defer raft_reconciler.freeIntentOwned(self.alloc, placement);
+        if (placement.store_id != store.store_id or placement.record.local_node_id != store.node_id or placement.record.group_id != range.group_id or
+            placement.record.replica_id != plan.replica_id or (placement.serving_state != .planned and placement.serving_state != .bootstrapping) or
+            placement.relocation_generation != 0 or placement.record.snapshot_bootstrap != null or placement.record.backup_restore_bootstrap != null)
+            return error.StoreRootEnrollmentChanged;
+        var current: managed_file.Placement = .{ .identity = plan.identity, .group = plan.group, .replica_id = placement.record.replica_id, .reporter_incarnation = store.reporter_incarnation, .root_generation = 0 };
+        if (command == .acknowledge) {
+            const address = try ReportAddress.active(a, txn, group_id, store.store_id);
+            const report = (try readStoreGroupReportTxn(a, txn, group_id, address, range.group_id, true)) orelse return error.StoreRootEnrollmentChanged;
+            if (report.runtime_statuses.len != 1) return error.StoreRootEnrollmentChanged;
+            const runtime = report.runtime_statuses[0];
+            if (runtime.group_id != range.group_id or runtime.table_id != table_id or runtime.store_id != store.store_id or runtime.node_id != store.node_id) return error.StoreRootEnrollmentChanged;
+            current.root_generation = @import("antfly_local_sources").storage_db_root_signing_identity.attestedRootGeneration(runtime.lsm_root_generation) catch return error.StoreRootEnrollmentChanged;
+        }
+        try managed_file.apply(a, txn, command, current, registration);
+    }
+
+    /// Both controls recheck the current placement. Preflight runs the same
+    /// transaction as the log entry and aborts it. Observation first requires
+    /// the requested decision to be durable and repeats all authority checks.
+    pub fn managedTableFileControlJson(self: *RaftApplyStore, a: std.mem.Allocator, group_id: u64, control: managed_file.Control) ![]u8 {
+        const command = switch (control) {
+            inline else => |value| value,
+        };
+        const bytes = try std.json.Stringify.valueAlloc(a, command, .{});
+        defer a.free(bytes);
+        try managed_file.validateCommand(a, bytes);
+        var txn = try self.store.beginWriteTxn();
+        defer txn.abort();
+        const plan = command.plan();
+        if (plan.group.metadata_group_id != group_id) return error.StoreRootEnrollmentChanged;
+        if (control == .observe) {
+            const entry = (try managed_file.read(a, &txn, plan)) orelse return error.MetadataMutationOutcomeUnknown;
+            defer entry.deinit();
+            if (command == .acknowledge and (entry.value.installed == null or !std.meta.eql(entry.value.installed.?, command.acknowledge.installed)))
+                return error.MetadataMutationOutcomeUnknown;
+        }
+        try self.applyManagedTableFileTxn(&txn, group_id, bytes);
+        return std.json.Stringify.valueAlloc(a, managed_file.Status{ .file_id = plan.expected.file_id, .phase = if (command == .acknowledge) .installed else .reserved }, .{});
     }
 
     fn applyStoreRootEnrollmentTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, bytes: []const u8) !void {
@@ -37588,6 +37664,7 @@ pub const RaftApplyStore = struct {
         fk_initial_retire,
         fk_initial_replica_count,
         store_root_enrollment,
+        managed_table_file,
         range,
         reconcile_lease,
         reallocation_request,
@@ -37714,6 +37791,7 @@ pub const RaftApplyStore = struct {
         .{ .projection = .fk_initial_retire, .key = .{ .prefix = fk_initial_retirement.allStoresPrefix } },
         .{ .projection = .fk_initial_replica_count, .key = .{ .prefix = fk_initial_retirement.allCountsPrefix } },
         .{ .projection = .store_root_enrollment, .key = .{ .prefix = store_root_enrollment.prefix } },
+        .{ .projection = .managed_table_file, .key = .{ .prefix = managed_file.prefix } },
         .{ .projection = .range, .key = .{ .prefix = rangePrefixForGroup } },
         .{ .projection = .reconcile_lease, .key = .{ .point = reconcileLeaseKeyForGroup } },
         .{ .projection = .reallocation_request, .key = .{ .point = reallocationRequestKeyForGroup } },
@@ -37758,6 +37836,7 @@ pub const RaftApplyStore = struct {
                 (if (tag == .reserve_sql_catalog_restore or tag == .accept_sql_catalog_progress) metadataSnapshotProjectionBit(.topology_activation) else 0),
             .publish_secret_collection => metadataSnapshotProjectionBit(.secret_collection),
             .apply_store_root_enrollment => metadataSnapshotProjectionBit(.store_root_enrollment),
+            .apply_managed_table_file => metadataSnapshotProjectionBit(.managed_table_file),
             .ack_initial_fk_retirement => metadataSnapshotProjectionBit(.fk_initial_replica) | metadataSnapshotProjectionBit(.fk_initial_retire),
             .activate_topology_protocol => metadataSnapshotProjectionBit(.topology_activation),
             .update_sql_selinux_authority => metadataSnapshotProjectionBit(.topology_activation) | metadataSnapshotProjectionBit(.system_catalog),
@@ -40961,6 +41040,10 @@ pub const RaftApplyStore = struct {
             .apply_fk_initial_create => |bytes| self.applyCommittedFkInitialCreateTxn(txn, group_id, bytes) catch |err| {
                 std.log.err("initial FK metadata apply failed group={d} err={s}", .{ group_id, @errorName(err) });
                 return err;
+            },
+            .apply_managed_table_file => |bytes| self.applyManagedTableFileTxn(txn, group_id, bytes) catch |err| switch (err) {
+                error.StoreRootEnrollmentChanged, error.Forbidden, error.InvalidGenerationPublication, error.TableTopologyProtocolUpgradeRequired => {},
+                else => return err,
             },
             .apply_store_root_enrollment => |bytes| self.applyStoreRootEnrollmentTxn(txn, group_id, bytes) catch |err| switch (err) {
                 error.InvalidStoreRootEnrollment, error.StoreRootEnrollmentChanged, error.UnknownStore => {},
@@ -55953,6 +56036,7 @@ const TransitionTag = enum(u8) {
     upsert_fk_initial_replica_intent = 71,
     remove_fk_initial_replica_intent = 72,
     apply_store_root_enrollment = 73,
+    apply_managed_table_file = 109,
     ack_initial_fk_retirement = 74,
     upsert_store_heartbeat = 55,
     apply_store_report_update = 56,
@@ -56224,6 +56308,11 @@ pub fn encodeTransitionCommand(alloc: std.mem.Allocator, command: TransitionComm
         .apply_fk_initial_create => |bytes| {
             if (bytes.len > fk_generation_publication.max_bytes) return error.CatalogCommandTooLarge;
             try out.append(alloc, @backingInt(TransitionTag.apply_fk_initial_create));
+            try appendRequiredString(alloc, &out, bytes);
+        },
+        .apply_managed_table_file => |bytes| {
+            try managed_file.validateCommand(alloc, bytes);
+            try out.append(alloc, @backingInt(TransitionTag.apply_managed_table_file));
             try appendRequiredString(alloc, &out, bytes);
         },
         .apply_store_root_enrollment, .ack_initial_fk_retirement => |bytes| {
@@ -56862,6 +56951,10 @@ pub fn decodeTransitionCommand(alloc: std.mem.Allocator, encoded: []const u8) !?
         .apply_fk_initial_create => blk: {
             if (encoded.len > fk_generation_publication.max_bytes + 16) return error.CatalogCommandTooLarge;
             break :blk .{ .apply_fk_initial_create = try readRequiredString(alloc, encoded, &pos) };
+        },
+        .apply_managed_table_file => blk: {
+            if (encoded.len > managed_file.max_command_bytes + 16) return error.CatalogCommandTooLarge;
+            break :blk .{ .apply_managed_table_file = try readRequiredString(alloc, encoded, &pos) };
         },
         .apply_store_root_enrollment => blk: {
             if (encoded.len > 8208) return error.CatalogCommandTooLarge;
@@ -62461,6 +62554,8 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
     const replication_prefix = try std.fmt.bufPrint(&replication_buf, "\x00\x00__metadata__:sql_prepared:{d}:replication_", .{group_id});
     var publisher_journal_buffer: [96]u8 = undefined;
     const publisher_journal_prefix = try @import("../../system_catalog/replication/decision_journal.zig").groupPrefix(&publisher_journal_buffer, group_id);
+    var managed_file_buf: [160]u8 = undefined;
+    const managed_file_prefix = try managed_file.prefix(&managed_file_buf, group_id);
     var required_version: u16 = 0;
     for (rows) |row| {
         if (std.mem.startsWith(u8, row.key, capture_prefix))
@@ -62475,6 +62570,21 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
             (std.mem.startsWith(u8, row.key, prepared_operation_prefix) and
                 @import("../schema_reader_wire.zig").requiresSqlSubscriptionApplyState(row.value)))
             required_version = @max(required_version, topology_protocol.sql_subscription_apply_version);
+        if (std.mem.startsWith(u8, row.key, managed_file_prefix)) {
+            const identity = managed_file.validateStored(alloc, group_id, row.key, row.value) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.InvalidMetadataSnapshot,
+            };
+            const raw_cluster = values.get(try metadataIncarnationKeyForGroup(&buf, group_id)) orelse return error.InvalidMetadataSnapshot;
+            const cluster = try decodeMetadataIncarnationRecord(raw_cluster);
+            if (!std.mem.eql(u8, &identity.metadata_incarnation, &cluster.incarnation)) return error.InvalidMetadataSnapshot;
+            const registered = values.get(try store_root_enrollment.key(&buf, group_id, identity.store_id, identity.root_incarnation)) orelse return error.InvalidMetadataSnapshot;
+            identity.requireEnrolled(alloc, registered) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.InvalidMetadataSnapshot,
+            };
+            required_version = @max(required_version, topology_protocol.managed_table_file_version);
+        }
         if (std.mem.startsWith(u8, row.key, publisher_journal_prefix)) {
             const suffix = row.key[publisher_journal_prefix.len..];
             const version = if ((std.mem.indexOf(u8, suffix, ":subscription_lease/") != null or
@@ -67423,6 +67533,111 @@ test "schema validation publication committed stale guards are classified only a
         error.InvalidIndexOwnerReceipt,             error.InvalidMetadataCommandJournal, error.OutOfMemory,
         error.InjectedStorageFailure,               error.InputOutput,
     }) |err| try std.testing.expect(!RaftApplyStore.schemaValidationLosingGuard(err));
+}
+
+test "managed table file journal fences metadata voters, encrypted placements, stale reporters and cold receipt replay" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(scratch, ".zig-cache/tmp/{s}/managed-file", .{tmp.sub_path});
+    const local = @import("antfly_local_sources");
+    const keys = local.common_config.primary_key_policy;
+    const group: u64 = 21;
+    const data: u64 = 401;
+    const seed: [32]u8 = @splat(8);
+    const pubkey = (try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed)).public_key.toBytes();
+    const identity: store_root_enrollment.Identity = .{ .metadata_incarnation = "0123456789abcdef0123456789abcdef".*, .node_id = 7, .store_id = 8, .root_incarnation = 99, .public_key = pubkey };
+    const physical: keys.ManagedTableReplica = .{ .group = .{ .metadata_incarnation = identity.metadata_incarnation, .metadata_group_id = group, .group_id = data, .namespace = .{ .table_id = 17, .shard_id = 37, .range_id = 47 } }, .store_enrollment = try identity.digest() };
+    const binding = try physical.bindFile(17, @splat(2), @splat(3));
+    const secret = "0123456789abcdef0123456789abcdef";
+    const plan: managed_file.Plan = .{ .identity = identity, .group = physical.group, .replica_id = 5, .primary_policy = @splat(1), .policy_id = @splat(2), .policy_digest = @splat(3), .expected = try keys.ManagedFileExpectation.init(secret, binding, @splat(4)) };
+    const reserve: managed_file.Command = .{ .reserve = plan };
+    const reservation = try std.json.Stringify.valueAlloc(scratch, reserve, .{});
+    const encoded = try encodeTransitionCommand(scratch, .{ .apply_managed_table_file = reservation });
+    const decoded = (try decodeTransitionCommand(scratch, encoded)).?;
+    try std.testing.expectEqualStrings(reservation, decoded.apply_managed_table_file);
+    const file: keys.ManagedFileProof = .{ .file_id = plan.expected.file_id, .tag = keys.ManagedFileProof.tagFor(.installed, secret, binding, plan.expected.file_id) };
+    const root: local.storage_db_root_signing_identity.State = .{ .seed = seed, .root_incarnation = identity.root_incarnation, .public_key = pubkey };
+    var ack: managed_file.Acknowledgment = .{ .file = file, .root = .{ .identity = identity, .reporter_incarnation = 13, .authority = .{ .raft = 5 }, .root_generation = try local.storage_db_root_signing_identity.attestedRootGeneration(7), .signature = undefined } };
+    ack.root = try ack.root.sign(root, file.installedDigest());
+    const confirm: managed_file.Command = .{ .acknowledge = .{ .plan = plan, .installed = ack } };
+    const acknowledgment = try std.json.Stringify.valueAlloc(scratch, confirm, .{});
+    {
+        var store = try RaftApplyStore.init(a, .{ .root_dir = path });
+        defer store.deinit();
+        try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = identity.metadata_incarnation });
+        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.managedTableFileControlJson(a, group, .{ .preflight = reserve }));
+        try store.updateStandaloneCatalog(group, try store.standaloneRevision(), .{ .auxiliary_json = "{}" });
+        const activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{ .version = topology_protocol.managed_table_file_version, .incarnation = identity.metadata_incarnation, .member_count = 1, .membership_fingerprint = @splat(7) }, .{});
+        try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = activation });
+        const table: metadata.TableRecord = .{ .table_id = 17, .name = "private_docs", .storage = .{ .primary_key_policy_id = .{ .bytes = plan.primary_policy } } };
+        try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, store.applyStandaloneCommand(group, .{ .upsert_table = table }));
+        // Seed the durable encrypted primary format behind the ordinary CREATE
+        // guard, just as the scoped Raft policy/recovery compatibility test does.
+        {
+            var writer = try store.store.beginWriteTxn();
+            errdefer writer.abort();
+            var buf: [160]u8 = undefined;
+            try writer.put(try tableKeyForGroup(&buf, group, table.table_id), try encodeTableRecord(scratch, table));
+            try writer.commit();
+        }
+        try store.applyStandaloneCommand(group, .{ .upsert_range = .{ .group_id = data, .range_id = 47, .table_id = 17, .doc_identity_shard_id = 37, .doc_identity_range_id = 47, .start_key = "" } });
+        try store.applyStandaloneCommand(group, .{ .register_node = .{ .node_id = 7, .role = "data", .lifecycle = metadata_table_manager.node_lifecycle_active } });
+        var groups = [_]metadata.GroupStatusReport{.{ .group_id = data, .raft_applied_index = 1, .raft_term = 1 }};
+        var runtimes = [_]metadata.RuntimeGroupStatusReport{.{ .group_id = data, .table_id = 17, .store_id = 8, .node_id = 7, .lsm_root_generation = 7 }};
+        try store.applyStandaloneCommand(group, .{ .register_store = .{ .store_id = 8, .node_id = 7, .reporter_incarnation = 13, .replica_root_incarnation = 99, .replica_root_public_key = pubkey, .role = "data", .live = true, .schema_reader = .current, .group_statuses = &groups, .runtime_statuses = &runtimes } });
+        try store.applyStandaloneCommand(group, .{ .upsert_replica_intent = .{ .expected_metadata_version = null, .expected_version_fence = 0, .expected_target_drain_requested = false, .replacement = .{ .record = .{ .group_id = data, .replica_id = 5, .local_node_id = 7 }, .store_id = 8, .peer_node_ids = &.{7}, .serving_state = .planned } } });
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, store.managedTableFileControlJson(a, group, .{ .preflight = reserve }));
+        const enrolled = try std.json.Stringify.valueAlloc(scratch, try store_root_enrollment.Request.sign(identity, seed), .{});
+        try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = enrolled });
+        _ = try store.managedTableFileControlJson(scratch, group, .{ .preflight = reserve });
+        try std.testing.expectError(error.MetadataMutationOutcomeUnknown, store.managedTableFileControlJson(a, group, .{ .observe = reserve }));
+        try store.applyStandaloneCommand(group, decoded);
+        _ = try store.managedTableFileControlJson(scratch, group, .{ .observe = reserve });
+        try std.testing.expectError(error.MetadataMutationOutcomeUnknown, store.managedTableFileControlJson(a, group, .{ .observe = confirm }));
+    }
+    {
+        var store = try RaftApplyStore.init(a, .{ .root_dir = path });
+        defer store.deinit();
+        var stale = ack;
+        stale.root.reporter_incarnation += 1;
+        stale.root = try stale.root.sign(root, file.installedDigest());
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, store.managedTableFileControlJson(a, group, .{ .preflight = .{ .acknowledge = .{ .plan = plan, .installed = stale } } }));
+        _ = try store.managedTableFileControlJson(scratch, group, .{ .preflight = confirm });
+        try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = acknowledgment });
+        try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = acknowledgment });
+    }
+    var restored = try RaftApplyStore.init(a, .{ .root_dir = path });
+    defer restored.deinit();
+    const outcome = try restored.managedTableFileControlJson(scratch, group, .{ .observe = confirm });
+    const status = try std.json.parseFromSliceLeaky(managed_file.Status, scratch, outcome, .{});
+    try std.testing.expectEqual(.installed, status.phase);
+    try std.testing.expectEqual(plan.expected.file_id, status.file_id);
+    var keys_buf: [4][192]u8 = undefined;
+    const addrs = [_][]const u8{ try metadataIncarnationKeyForGroup(&keys_buf[0], group), try RaftApplyStore.topologyActivationKeyForGroup(&keys_buf[1], group), try store_root_enrollment.key(&keys_buf[2], group, identity.store_id, identity.root_incarnation), try plan.key(&keys_buf[3]) };
+    var rows: [4]docstore.OwnedKVPair = undefined;
+    var values: std.StringHashMapUnmanaged([]const u8) = .empty;
+    var txn = try restored.store.beginReadTxn();
+    defer txn.abort();
+    for (addrs, &rows) |address, *row| {
+        row.* = .{ .key = @constCast(address), .value = try scratch.dupe(u8, try txn.get(address)) };
+        try values.put(scratch, address, row.value);
+    }
+    try validateSchemaReaderSnapshotCut(a, group, &rows, &values, null);
+    _ = values.remove(addrs[1]);
+    try std.testing.expectError(error.InvalidMetadataSnapshot, validateSchemaReaderSnapshotCut(a, group, &rows, &values, null));
+    try values.put(scratch, addrs[1], rows[1].value);
+    _ = values.remove(addrs[2]);
+    try std.testing.expectError(error.InvalidMetadataSnapshot, validateSchemaReaderSnapshotCut(a, group, &rows, &values, null));
+    try values.put(scratch, addrs[2], rows[2].value);
+    var forged = ack;
+    forged.root.signature[0] ^= 1;
+    rows[3].value = try std.json.Stringify.valueAlloc(scratch, managed_file.Entry{ .plan = plan, .installed = forged }, .{});
+    try values.put(scratch, addrs[3], rows[3].value);
+    try std.testing.expectError(error.InvalidMetadataSnapshot, validateSchemaReaderSnapshotCut(a, group, &rows, &values, null));
 }
 
 test "schema validation publication command codec and snapshot registry require durable activation" {

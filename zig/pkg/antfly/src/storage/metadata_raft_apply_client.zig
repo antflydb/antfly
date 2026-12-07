@@ -1379,6 +1379,10 @@ pub const RaftApplyStore = struct {
     pub fn fkInitialRetirementTicketPageJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, request: fk_initial_retirement_wire.PageRequest) ![]u8 {
         return self.catalogProjection([]u8, alloc, group_id, .{ .fk_initial_retirement_page = request });
     }
+    pub fn managedTableFileControlJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, request: @import("../metadata/managed_table_file.zig").Control) ![]u8 {
+        return self.catalogProjection([]u8, alloc, group_id, .{ .managed_table_file = request });
+    }
+
     pub fn storeRootControlJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, request: fk_initial_retirement_wire.Control) ![]u8 {
         return self.catalogProjection([]u8, alloc, group_id, .{ .store_root_control = request });
     }

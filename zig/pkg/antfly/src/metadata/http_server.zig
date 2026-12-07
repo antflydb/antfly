@@ -2376,6 +2376,8 @@ pub const MetadataHttpServer = struct {
         // exception. A supplied token is verified by the host middleware even
         // during migration.
         const cursor_read = input == .resolve_many and input.resolve_many.cursor_bindings.len != 0;
+        if (input == .managed_table_file and ctx.header(@import("../api/internal_service_auth.zig").header_name) == null)
+            return ctx.status(403).text("managed table file enrollment requires an authenticated service");
         if ((input == .policy_publication_status or cursor_read) and
             ctx.header(@import("../api/internal_service_auth.zig").header_name) == null)
             return ctx.status(403).text("policy publication status requires an authenticated service");
@@ -6028,6 +6030,20 @@ test "sequence catalog HTTP grants bind exact bodies and keep status reads nonmu
     const request: sequence.Mutation = .{ .admission = .{ .nonce = @splat(1), .head = 0 }, .target = .{ .table = "counter" }, .namespace_id = 2, .incarnation = @splat(7), .operation = .{ .create = .{ .options = .{} } } };
     const counter: sequence.CounterRequest = .{ .target = request.target, .namespace_id = 2, .sequence_id = 41, .incarnation = request.incarnation, .request = .{ .expected = .{ .generation = 1, .revision = 1, .last_value = 1, .is_called = false }, .request_id = @splat(1), .operation = .reserve } };
     try expectCatalogAdministrativeGrants(&[_]Call{ .sql_sequence_prepare, .{ .sql_sequence_snapshot = .{ .targets = &.{request.target} } }, .{ .sql_sequence_admission_head = {} }, .{ .sql_sequence_mutate = request }, .{ .sql_sequence_outcome = request }, .{ .sql_sequence_counter_mutate = counter }, .{ .sql_sequence_counter_outcome = counter } });
+}
+
+test "managed table file reservations require exact administrative HTTP authority" {
+    const wire = @import("managed_table_file.zig");
+    const Call = @import("../system_catalog/server_call.zig").Call;
+    // This fixture tests the transport independently of storage admission.
+    var plan = std.mem.zeroes(wire.Plan);
+    plan.identity.metadata_incarnation = "11111111111111111111111111111111".*;
+    plan.group.metadata_incarnation = plan.identity.metadata_incarnation;
+    const reserve: Call = .{ .managed_table_file = .{ .reserve = plan } };
+    try std.testing.expect(reserve.requiresAdministrativeGrant() and reserve.isMutation());
+    try expectCatalogAdministrativeGrants(&.{reserve});
+    const ack: Call = .{ .managed_table_file = .{ .acknowledge = .{ .plan = plan, .installed = .{ .file = .{ .file_id = @splat(1), .tag = @splat(2) }, .root = .{ .identity = plan.identity, .authority = .{ .raft = 1 }, .reporter_incarnation = 1, .root_generation = 1, .signature = @splat(0) } } } } };
+    try std.testing.expect(ack.isMutation() and !ack.requiresAdministrativeGrant());
 }
 
 test "SQL scope retirement population preparation requires exact administrative HTTP authority" {

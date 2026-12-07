@@ -4564,6 +4564,7 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
     if (has_lake_catalog) return metadata_topology_protocol.lake_index_catalog_version;
     const requires_v11 = switch (command) {
         .apply_sql_completion_reference => return metadata_topology_protocol.sql_completion_reference_version,
+        .apply_managed_table_file => return metadata_topology_protocol.managed_table_file_version,
         .apply_store_root_enrollment, .ack_initial_fk_retirement => return metadata_topology_protocol.store_root_enrollment_version,
         .apply_fk_generation_publication => return metadata_topology_protocol.fk_generation_column_addition_version,
         // Initial CREATE carries the v2 reservation and retirement scope in
@@ -4985,6 +4986,33 @@ pub fn submitSqlSelinuxAuthority(service: anytype, context: api_operation.Reques
     if (state.epoch != update.expected_epoch + 1 or !std.meta.eql(state.active, expected))
         return error.CatalogGenerationChanged;
     return state;
+}
+
+/// The coordinator must have administrative authority to create a reservation.
+/// Installation independently requires the enrolled storage root signature.
+pub fn mutateManagedTableFile(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, command: @import("managed_table_file.zig").Command) ![]u8 {
+    if (command == .reserve and !context.setting_admin) return error.Forbidden;
+    try context.ensureActive();
+    const bytes = try std.json.Stringify.valueAlloc(a, command, .{});
+    defer a.free(bytes);
+    try @import("managed_table_file.zig").validateCommand(a, bytes);
+    if (command.plan().group.metadata_group_id != service.metadata_group_id) return error.StoreRootEnrollmentChanged;
+    // Only the administrator opening a reservation can advance the voter
+    // floor. A store acknowledgment must find that activation already durable.
+    if (command == .reserve) try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_table_file_version);
+    try service.ensureLinearizableReadWithContext(context);
+    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    service.lockCatalogMutation();
+    var locked = true;
+    defer if (locked) service.unlockCatalogMutation();
+    const checked = try store.managedTableFileControlJson(a, service.metadata_group_id, .{ .preflight = command });
+    a.free(checked);
+    const receipt = try proposeCatalogWithContext(service, context, .{ .apply_managed_table_file = bytes });
+    service.unlockCatalogMutation();
+    locked = false;
+    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
+    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
+    return store.managedTableFileControlJson(a, service.metadata_group_id, .{ .observe = command }) catch return error.MetadataMutationOutcomeUnknown;
 }
 
 pub fn ensureSqlCatalogCapabilityWithContext(service: anytype, context: api_operation.RequestContext) !void {

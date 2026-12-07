@@ -604,16 +604,18 @@ were retired. Missing or incorrect credentials, stale authorization revisions
 and a damaged final frame left the destination empty across a cold reopen.
 [Embedded recovery test](../py/packages/embedded/tests/test_protected_archives.py)
 
-For a replica-local managed table file, the native provisioning API can bind
-the reservation, wrapped file key and installed receipt to one enrolled store
-root and one table, shard and range. The metadata helper checks the current
-administrative enrollment and cluster incarnation before constructing this
-binding. The planner can record a digest of the expected acknowledgment. A
-metadata voter can then verify the storage response without holding the signing
-key. A different file, store root or range fails verification. A cluster
-still needs durable per-replica reservations,
-placement reconciliation and grant-aware request routing before it can
-publish ordinary managed tables. [Store enrollment](pkg/antfly/src/metadata/store_root_enrollment.zig) · [Replica file binding](pkg/antfly-embedded/src/common/primary_key_policy.zig)
+The managed file owner binds its reservation, wrapped keys and installed
+receipt to the enrolled store root and the table, shard and range. The
+metadata coordinator has a per-replica journal for an encrypted primary in
+planned or bootstrapping placement. Its reservation records a digest of the
+expected acknowledgment. The store reopens both key envelopes and signs the
+file receipt with its enrolled root. Metadata rechecks current registration,
+placement, reporter and root generation before committing the receipt. A cold
+retry uses the same reserved file and checks the committed outcome. Metadata
+snapshot recovery validates the journal address and historical root signature
+and requires topology protocol 266. Ordinary server table creation still
+needs hidden table and name allocation, placement reconciliation and
+grant-aware request routing before publication. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
 
 Named enrollment inside a single Lite file and migration of ordinary tables into
 managed tables remain open. To support managed tables through pgwire, the server
