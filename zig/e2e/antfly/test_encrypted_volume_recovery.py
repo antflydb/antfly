@@ -509,6 +509,52 @@ def recovery_cli(binary):
     return cli
 
 
+def test_native_unlogged_export_only_packs_the_definition(tmp_path):
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    cli = recovery_cli(binary)
+    repo = tmp_path / "repository"
+    repo.mkdir()
+    manifest = {
+        "format_version": 3,
+        "format": "native",
+        "content_policy": "schema_only",
+        "persistence_kind": "unlogged",
+        "backup_id": "daily",
+        "table_name": "events",
+        "table_id": 9,
+        "description": "",
+        "schema_json": "{}",
+        "read_schema_json": "",
+        "indexes_json": "{}",
+        "replication_sources_json": "[]",
+        "shards": [{"group_id": 9, "start_key": "", "snapshot_path": ""}],
+    }
+    (repo / "daily-metadata.json").write_text(json.dumps(manifest))
+    with (repo / "unrelated").open("wb") as other:
+        other.truncate(4 * 1024 * 1024)
+    key = keyring(tmp_path / "key.json", "recovery")
+    archive = tmp_path / "daily.afe"
+    cli(
+        tmp_path,
+        "backup",
+        "--export-existing",
+        "--backup-id",
+        "daily",
+        "--location",
+        repo.as_uri(),
+        "--out",
+        archive,
+        "--keyring",
+        key,
+    )
+    assert archive.stat().st_size < 64 * 1024
+    result = cli(tmp_path, "backup", "inspect", "--input", archive, "--keyring", key)
+    report = json.loads(result.stdout)
+    assert report["completeness"]["scan_complete"]
+    assert report["inventory"]["documents"] == 0
+    assert report["inventory"]["shards"] == 0
+
+
 @pytest.mark.e2e_resource("antfly_process")
 def test_server_recovers_encrypted_portable_table_without_scratch(
     tmp_path, monkeypatch

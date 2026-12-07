@@ -295,6 +295,7 @@ fn inspectAfb(allocator: Allocator, io: std.Io, input_path: []const u8, archive:
             try inspector.replicationSourcesJson(manifest.replication_sources_json);
             for (manifest.shards) |shard| {
                 try options.cancellation.check();
+                if (manifest.content_policy == .schema_only) continue;
                 // Backup IDs and immutable artifact generation IDs differ.
                 try backups_api.validateArtifactRelativePath(shard.snapshot_path);
                 if (indexed) |*index| {
@@ -311,6 +312,7 @@ fn inspectAfb(allocator: Allocator, io: std.Io, input_path: []const u8, archive:
                     try stores.inspectFile(file, shard.artifact_size_bytes, .{ .indexes_json = manifest.indexes_json });
                     continue;
                 }
+                try backups_api.verifyShardArtifactIntegrityWithCancellation(allocator, io, .native, path, &shard, options.cancellation);
                 var store = try @import("../docstore.zig").DocStore.open(allocator, path, .{ .read_only = true });
                 defer store.close();
                 try stores.inspect(&store, .{ .indexes_json = manifest.indexes_json });
@@ -903,6 +905,63 @@ fn publishEncryptedPortableShard(a: Allocator, io: std.Io, location: *backups_ap
     }
 }
 
+fn publishNativeShard(a: Allocator, io: std.Io, location: *backups_api.BackupLocation, backup_id: []const u8, source: []const u8, shard: *const backups_api.ShardSnapshot) ![]u8 {
+    switch (location.*) {
+        .file => |root| {
+            const relative = try backups_api.shardSnapshotRelPath(a, backup_id, shard.group_id);
+            errdefer a.free(relative);
+            const dest = try std.fs.path.join(a, &.{ root, relative });
+            defer a.free(dest);
+            try publishLocalNativeShard(a, io, source, dest, shard);
+            return relative;
+        },
+        .remote => |*store| {
+            // Object stores publish the manifest conditionally and have no
+            // directory rename. Concurrent attempts with different trees must
+            // write disjoint keys until one of their manifests is accepted.
+            const relative = try std.fmt.allocPrint(a, "{s}/groups/{d}-{s}", .{ backup_id, shard.group_id, shard.artifact_sha256 });
+            errdefer a.free(relative);
+            try store.uploadDirectoryRecursive(a, io, source, relative, .none);
+            return relative;
+        },
+    }
+}
+
+// The source is a fully verified, private extraction. Keep a concurrent or
+// previously published generation intact, including on a conflicting retry.
+fn publishLocalNativeShard(a: Allocator, io: std.Io, source: []const u8, dest: []const u8, shard: *const backups_api.ShardSnapshot) !void {
+    const parent = std.fs.path.dirname(dest) orelse ".";
+    try backups_api.ensureDirPathWithIo(io, parent);
+    try @import("../db/generation_lifecycle.zig").syncTreePortable(a, io, source);
+    renameNativeShard(a, io, source, dest, shard) catch |err| switch (err) {
+        error.CrossDevice => {
+            // Explicit scratch may be on a different volume. Only the final
+            // rename from this private sibling can make the copy visible.
+            const copy = try temporaryPreparationPathIn(a, io, ".antfly-native-", "", parent);
+            defer a.free(copy);
+            try std.Io.Dir.cwd().createDir(io, copy, .fromMode(0o700));
+            defer std.Io.Dir.cwd().deleteTree(io, copy) catch {};
+            var actual = try backups_api.copyNativeDirectoryWithIntegrityUsingIo(a, io, source, copy, .none);
+            defer actual.deinit(a);
+            if (actual.size_bytes != shard.artifact_size_bytes or !std.mem.eql(u8, actual.sha256, shard.artifact_sha256)) return error.BackupArtifactIntegrityMismatch;
+            try renameNativeShard(a, io, copy, dest, shard);
+        },
+        else => return err,
+    };
+    try backups_api.syncPathAncestorsWithIo(io, parent);
+}
+
+fn renameNativeShard(a: Allocator, io: std.Io, source: []const u8, dest: []const u8, shard: *const backups_api.ShardSnapshot) !void {
+    std.Io.Dir.cwd().renamePreserve(source, .cwd(), dest, io) catch |err| switch (err) {
+        error.PathAlreadyExists, error.DirNotEmpty => try backups_api.verifyShardArtifactIntegrity(a, io, .native, dest, shard),
+        error.AccessDenied => {
+            if (builtin.os.tag != .windows or !fileExists(io, dest)) return err;
+            try backups_api.verifyShardArtifactIntegrity(a, io, .native, dest, shard);
+        },
+        else => return err,
+    };
+}
+
 fn publishPortableShard(allocator: std.mem.Allocator, io: std.Io, location: *backups_api.BackupLocation, snapshot_path: []const u8, scratch: []const u8, shard: *const backups_api.ShardSnapshot) !void {
     switch (location.*) {
         .file => |root| {
@@ -1008,6 +1067,22 @@ fn validateBundledTable(alloc: std.mem.Allocator, root: backup_bundle.Manifest, 
     if (!std.mem.eql(u8, table.table_name, root.table_name)) return error.BackupArtifactFormatMismatch;
     if (root.representation == .native) {
         if (table.format != .native) return error.BackupArtifactFormatMismatch;
+        if (table.content_policy == .schema_only) {
+            const expected = try std.fmt.allocPrint(alloc, "{s}-metadata.json", .{root.backup_id});
+            defer alloc.free(expected);
+            if (root.objects.len != 1 or !std.mem.eql(u8, root.objects[0].logical_path, expected)) return error.InvalidBackupManifest;
+        } else if (table.shards.len > 1) {
+            // Publishing one physical shard must never move another shard's files.
+            var paths: std.StringHashMapUnmanaged(void) = .empty;
+            defer paths.deinit(alloc);
+            for (table.shards) |shard| try paths.put(alloc, shard.snapshot_path, {});
+            for (table.shards) |shard| {
+                var ancestor = std.fs.path.dirnamePosix(shard.snapshot_path);
+                while (ancestor) |path| : (ancestor = std.fs.path.dirnamePosix(path)) {
+                    if (paths.contains(path)) return error.InvalidBackupManifest;
+                }
+            }
+        }
         return;
     }
     if (root.representation != .portable_shards or table.format != .portable or
@@ -1099,6 +1174,14 @@ fn stageFileBundleRestore(
             }
         }
     }
+    if (source_manifest.format == .native and source_manifest.content_policy == .complete) {
+        // Check every tree before the first shard can enter the repository.
+        for (source_manifest.shards) |shard| {
+            const extracted = try std.fs.path.join(allocator, &.{ staging_root.?, shard.snapshot_path });
+            defer allocator.free(extracted);
+            try backups_api.verifyShardArtifactIntegrity(allocator, io, .native, extracted, &shard);
+        }
+    }
     var location = try backups_api.openBackupLocation(allocator, location_uri);
     defer location.deinit(allocator);
     // Server manifests name immutable artifact generations independently of
@@ -1111,6 +1194,7 @@ fn stageFileBundleRestore(
     );
     defer target_manifest.deinit(allocator);
     for (@constCast(target_manifest.shards)) |*shard| {
+        if (target_manifest.content_policy == .schema_only) continue;
         const extracted_shard = if (staging_root) |dir| try std.fs.path.join(allocator, &.{ dir, shard.snapshot_path }) else null;
         defer if (extracted_shard) |path| allocator.free(path);
         const staged_path = if (source_manifest.format == .portable) path: {
@@ -1123,10 +1207,7 @@ fn stageFileBundleRestore(
                 try publishEncryptedPortableShard(allocator, io, &location, relative, &view, archive.encrypted.?, shard);
             } else try publishPortableShard(allocator, io, &location, relative, extracted_shard.?, shard);
             break :path relative;
-        } else path: {
-            try backups_api.copyDirectoryToLocation(allocator, &location, source_manifest.backup_id, shard.group_id, extracted_shard.?);
-            break :path try backups_api.shardSnapshotRelPath(allocator, target_manifest.backup_id, shard.group_id);
-        };
+        } else try publishNativeShard(allocator, io, &location, target_manifest.backup_id, extracted_shard.?, shard);
         allocator.free(@constCast(shard.snapshot_path));
         shard.snapshot_path = staged_path;
     }
@@ -2062,7 +2143,7 @@ test "lite restore staging expands a self-contained native AFB2 bundle" {
     try std.testing.expectEqual(backups_api.BackupFormat.native, target.format);
     try std.testing.expectEqualStrings("restored_docs", target.table_name);
     const restore_table = try backups_api.deriveRestoreTableRecord(allocator, "restored_docs", target_location, &target);
-    defer @import("antfly_server_test_sources").local_test_sources.metadata_table_manager.freeTable(allocator, restore_table);
+    defer backups_api.metadata_table_manager.freeTable(allocator, restore_table);
     try std.testing.expectEqualStrings("restored_docs", restore_table.name);
     const canonical_path = try backups_api.shardSnapshotRelPath(allocator, backup_id, 9);
     defer allocator.free(canonical_path);
@@ -2072,6 +2153,168 @@ test "lite restore staging expands a self-contained native AFB2 bundle" {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, restored_payload, allocator, .limited(128));
     defer allocator.free(bytes);
     try std.testing.expectEqualStrings("native-generation-payload", bytes);
+    // A retry of the same package can reuse the tree, and the manifest keeps
+    // its original create-only contract. A different tree at that path must
+    // survive a retry intact.
+    try std.testing.expectError(error.BackupAlreadyExists, stageInputRestoreBackup(allocator, bundle_path, "restored_docs", "", target_location));
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = restored_payload, .data = "another generation" });
+    try std.testing.expectError(error.BackupArtifactIntegrityMismatch, stageInputRestoreBackup(allocator, bundle_path, "restored_docs", "", target_location));
+    const remaining = try std.Io.Dir.cwd().readFileAlloc(io, restored_payload, allocator, .limited(128));
+    defer allocator.free(remaining);
+    try std.testing.expectEqualStrings("another generation", remaining);
+    // A self-consistent bundle can still contain bytes that disagree with its
+    // table manifest. Authenticate the tree against the table before publishing.
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = payload_path, .data = "changed after the manifest" });
+    {
+        const output = try std.Io.Dir.cwd().createFile(io, bundle_path, .{ .truncate = true });
+        defer output.close(io);
+        var buffer: [4096]u8 = undefined;
+        var writer = output.writer(io, &buffer);
+        try backup_bundle_io.packNativePathsToWriter(allocator, io, source_root, &.{ metadata_path, snapshot_path }, &writer.interface, .{ .backup_id = backup_id, .table_name = "source_docs" });
+        try writer.end();
+    }
+    const fresh = try std.fmt.allocPrint(allocator, "{s}-unused", .{target_location});
+    defer allocator.free(fresh);
+    try std.testing.expectError(error.BackupArtifactIntegrityMismatch, stageInputRestoreBackup(allocator, bundle_path, "restored_docs", "", fresh));
+    try std.testing.expect(!fileExists(io, fresh["file://".len..]));
+}
+
+test "native shard publication moves a verified tree and safely copies across volumes" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const Across = struct {
+        fn rename(raw: ?*anyopaque, old_dir: std.Io.Dir, old: []const u8, new_dir: std.Io.Dir, new: []const u8) std.Io.Dir.RenamePreserveError!void {
+            if (std.mem.eql(u8, std.fs.path.basename(old), "source")) return error.CrossDevice;
+            return std.testing.io.vtable.dirRenamePreserve(raw, old_dir, old, new_dir, new);
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.dirRenamePreserve = Across.rename;
+    for ([_]bool{ false, true }) |cross| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDir(io, "source", .fromMode(0o700));
+        try tmp.dir.writeFile(io, .{ .sub_path = "source/row", .data = "committed row" });
+        const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(root);
+        const source = try std.fs.path.join(a, &.{ root, "source" });
+        defer a.free(source);
+        const dest = try std.fs.path.join(a, &.{ root, "repo", "group" });
+        defer a.free(dest);
+        var shard: backups_api.ShardSnapshot = .{ .group_id = 9, .start_key = "", .snapshot_path = "repo/group" };
+        try backups_api.populateShardArtifactIntegrity(a, io, .native, source, &shard);
+        defer a.free(shard.artifact_sha256);
+        const initial = try tmp.dir.statFile(io, "source/row", .{});
+        const publication_io: std.Io = if (cross) .{ .userdata = io.userdata, .vtable = &vtable } else io;
+        try publishLocalNativeShard(a, publication_io, source, dest, &shard);
+        try backups_api.verifyShardArtifactIntegrity(a, io, .native, dest, &shard);
+        const published = try tmp.dir.statFile(io, "repo/group/row", .{});
+        try std.testing.expectEqual(!cross, initial.inode == published.inode);
+        if (cross) {
+            try tmp.dir.writeFile(io, .{ .sub_path = "repo/group/row", .data = "another generation" });
+            try std.testing.expectError(error.BackupArtifactIntegrityMismatch, publishLocalNativeShard(a, publication_io, source, dest, &shard));
+            const kept = try tmp.dir.readFileAlloc(io, "repo/group/row", a, .limited(32));
+            defer a.free(kept);
+            try std.testing.expectEqualStrings("another generation", kept);
+        }
+    }
+}
+
+test "remote native shard attempts keep distinct generations readable" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var memory = backups_api.object_storage.MemoryObjectStorage.init(a);
+    defer memory.deinit();
+    var location: backups_api.BackupLocation = .{ .remote = try backups_api.RemoteBackupStore.initWithClient(a, memory.client(), "test", "backups") };
+    defer location.deinit(a);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(source);
+    const values = [_][]const u8{ "first generation", "second generation" };
+    var paths: [2][]u8 = undefined;
+    var n: usize = 0;
+    defer for (paths[0..n]) |path| a.free(path);
+    for (values, 0..) |value, i| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "row", .data = value });
+        var shard: backups_api.ShardSnapshot = .{ .group_id = 9, .start_key = "", .snapshot_path = "source" };
+        try backups_api.populateShardArtifactIntegrity(a, io, .native, source, &shard);
+        defer a.free(shard.artifact_sha256);
+        paths[i] = try publishNativeShard(a, io, &location, "shared", source, &shard);
+        n += 1;
+        const retry = try publishNativeShard(a, io, &location, "shared", source, &shard);
+        defer a.free(retry);
+        try std.testing.expectEqualStrings(paths[i], retry);
+    }
+    for (paths, values) |path, value| {
+        const key = try std.fmt.allocPrint(a, "{s}/row", .{path});
+        defer a.free(key);
+        const bytes = try location.remote.readBytesAllocLimited(a, key, 64);
+        defer a.free(bytes);
+        try std.testing.expectEqualStrings(value, bytes);
+    }
+}
+
+test "encrypted schema-only native bundle restores only the unlogged table definition" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const manifest: backups_api.TableBackupManifest = .{
+        .format_version = 3,
+        .format = .native,
+        .content_policy = .schema_only,
+        .persistence_kind = .unlogged,
+        .backup_id = "schema",
+        .table_name = "source",
+        .table_id = 9,
+        .description = "",
+        .schema_json = "{}",
+        .read_schema_json = "",
+        .indexes_json = "{}",
+        .replication_sources_json = "[]",
+        .shards = &.{.{ .group_id = 9, .start_key = "", .snapshot_path = "" }},
+    };
+    try backups_api.writeManifest(a, root, &manifest);
+    try tmp.dir.writeFile(io, .{ .sub_path = "unrelated", .data = "excluded from schema-only recovery" });
+    for ([_]bool{ false, true }) |extra| {
+        const name = if (extra) "extra.afb2" else "schema.afb2";
+        const path = try std.fs.path.join(a, &.{ root, name });
+        defer a.free(path);
+        {
+            const file = try tmp.dir.createFile(io, name, .{});
+            defer file.close(io);
+            var buf: [4096]u8 = undefined;
+            var writer = file.writer(io, &buf);
+            const selected: []const []const u8 = if (extra) &.{ "schema-metadata.json", "unrelated" } else &.{"schema-metadata.json"};
+            try backup_bundle_io.packNativePathsToWriter(a, io, root, selected, &writer.interface, .{ .backup_id = "schema", .table_name = "source" });
+            try writer.end();
+        }
+        const encrypted = try encryptPreflightFixture(a, io, root, path);
+        defer a.free(encrypted.archive);
+        defer std.Io.Dir.cwd().deleteFile(io, encrypted.archive) catch {};
+        defer a.free(encrypted.key);
+        const location = try std.fmt.allocPrint(a, "file://{s}/{s}-repository", .{ root, name });
+        defer a.free(location);
+        const opts: PreparationOptions = .{ .archive_keyring = encrypted.key, .staging_dir = root };
+        if (extra) {
+            try std.testing.expectError(error.InvalidBackupManifest, stageInputRestoreBackupWithOptions(a, encrypted.archive, "target", "", location, opts));
+            try std.testing.expect(!fileExists(io, location["file://".len..]));
+        } else {
+            var staged = try stageInputRestoreBackupWithOptions(a, encrypted.archive, "target", "", location, opts);
+            defer staged.deinit(a);
+            var stored = try backups_api.readManifest(a, location["file://".len..], "schema");
+            defer stored.deinit(a);
+            try std.testing.expectEqualStrings("target", stored.table_name);
+            try std.testing.expectEqual(.schema_only, stored.content_policy);
+            try std.testing.expectEqualStrings("", staged.snapshot_path);
+            const report = try inspectInputJsonAlloc(a, encrypted.archive, null, .{ .archive_keyring = encrypted.key, .staging_dir = root });
+            defer a.free(report);
+            try std.testing.expect(std.mem.indexOf(u8, report, "\"scan_complete\":true") != null);
+        }
+    }
 }
 
 test "lite restore staging rejects unreferenced native blob bytes before extraction" {

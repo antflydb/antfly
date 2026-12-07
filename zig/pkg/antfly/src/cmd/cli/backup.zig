@@ -389,7 +389,7 @@ fn writeBundleFromLocalBackup(
     const metadata_path = try std.fmt.allocPrint(allocator, "{s}-metadata.json", .{backup_id});
     defer allocator.free(metadata_path);
     if (manifest.format == .native) try selected.append(allocator, metadata_path);
-    const verified_trees = try allocator.alloc(backup_bundle_io.VerifiedNativeTree, if (manifest.format == .native) manifest.shards.len else 0);
+    const verified_trees = try allocator.alloc(backup_bundle_io.VerifiedNativeTree, if (manifest.format == .native and manifest.content_policy == .complete) manifest.shards.len else 0);
     defer allocator.free(verified_trees);
     const portable_files = try allocator.alloc(backup_bundle_io.PortableShardFile, if (manifest.format == .portable) manifest.shards.len else 0);
     defer allocator.free(portable_files);
@@ -398,6 +398,7 @@ fn writeBundleFromLocalBackup(
             portable_files[index] = .{ .path = shard.snapshot_path, .size = shard.artifact_size_bytes, .digest = shard.artifact_sha256 };
             continue;
         }
+        if (manifest.content_policy == .schema_only) continue;
         try selected.append(allocator, shard.snapshot_path);
         const verified = &verified_trees[index];
         const path = try std.fs.path.join(allocator, &.{ backup_root, shard.snapshot_path });

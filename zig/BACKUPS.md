@@ -233,7 +233,17 @@ footer index, then reads each logical shard directly from authenticated frames.
 Server restore validates every shard before publishing any to the repository.
 Native bundles materialize their component files under
 `--staging-dir` (the working directory by default for AFE). Put that directory
-on an encrypted volume. The embedded SDK importer streams a multi-table
+on an encrypted volume. Before publishing the restore manifest, Antfly checks
+each complete native shard against the table manifest's SHA-256 tree digest.
+For a local repository on the same filesystem, it moves the verified directory
+into place atomically. Across filesystems, it copies into a private directory
+beside the destination, verifies the copy and publishes it with the same
+no-replace rename. A remote repository stores each native shard generation
+under its tree digest so competing imports cannot overwrite each other's files.
+A native backup of an UNLOGGED table contains its definition and no shard
+payload. Encrypted export, inspection and restore preserve that distinction.
+
+The embedded SDK importer streams a multi-table
 AFE into an unpublished generation and starts index and enrichment work after
 the full archive authenticates.
 

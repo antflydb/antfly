@@ -1909,7 +1909,7 @@ fn acquirePublishedGenerationReadWithRuntimeAndIo(
     return read_lease;
 }
 
-fn syncTreePortable(alloc: Allocator, io: std.Io, root: []const u8) !void {
+pub fn syncTreePortable(alloc: Allocator, io: std.Io, root: []const u8) !void {
     if (builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .freestanding) return;
 
     var dir = if (std.fs.path.isAbsolute(root))
