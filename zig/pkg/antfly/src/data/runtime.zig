@@ -9745,6 +9745,7 @@ pub const DataServer = struct {
         lookup_context.setting_admin = true;
         var local_lookup = lookup;
         local_lookup.include_data_urls = false;
+        local_lookup.include_grant_authority = false;
         const bytes = try source.systemCatalog(a, lookup_context, .{ .managed_table_point_route = local_lookup });
         defer a.free(bytes);
         if (bytes.len > point_catalog.PointRoute.max_encoded_bytes) return error.InvalidCatalogRecord;
@@ -41913,6 +41914,7 @@ pub fn runFromIterator(
             .backup_operation_timeout_ms = if (loaded_config) |*cfg| cfg.backup.operation_timeout_ms else antfly.common.config.default_backup_operation_timeout_ms,
             .sql_preparation_secret = if (sql_preparation_authority) |authority| authority.secret else null,
             .sql_preparation_issuer = if (sql_preparation_authority) |authority| authority.issuer else null,
+            .managed_grant_secret = if (managed_range_keys) |keys| keys.grant_secret else null,
             .trusted_principal_secret = trusted_principal_secret,
             .trusted_principal_issuer = trusted_principal_issuer,
             .setting_authority_secret = setting_authority_secret,

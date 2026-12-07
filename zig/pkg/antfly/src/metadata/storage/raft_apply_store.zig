@@ -25198,6 +25198,13 @@ pub const RaftApplyStore = struct {
             .scope = scope,
             .replicas = replicas,
             .data_urls = urls,
+            .grant_authority = if (request.include_grant_authority) .{
+                .kind = if (pending.definition.relational_schema == null) .document else .relational,
+                .issuer = pending.definition.issuer,
+                .read_role = policy.read_role,
+                .write_role = policy.write_role,
+                .decrypt_role = policy.decrypt_role,
+            } else null,
         };
     }
 
@@ -90481,6 +90488,18 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     for (endpoints_route.data_urls, second_replicas) |url, member| {
         try std.testing.expectEqualStrings(try std.fmt.allocPrint(scratch, "https://store-{d}.example.test", .{member.identity.store_id}), url.?);
     }
+
+    try std.testing.expect(endpoints_route.grant_authority == null);
+    public_point.include_grant_authority = true;
+    const coordinator_json = (try store.managedTablePointRouteJson(scratch, group, public_point)).?;
+    const coordinator = try std.json.parseFromSliceLeaky(managed_birth.PointRoute, scratch, coordinator_json, .{});
+    try std.testing.expectEqualDeep(managed_birth.PointRoute.GrantAuthority{
+        .kind = .relational,
+        .issuer = second_request.issuer,
+        .read_role = "11111111111111111111111111111111",
+        .write_role = "22222222222222222222222222222222",
+        .decrypt_role = "33333333333333333333333333333333",
+    }, coordinator.grant_authority.?);
 
     var edge_point = point;
     edge_point.key_hex = "37";

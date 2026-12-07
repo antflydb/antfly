@@ -49,6 +49,7 @@ pub const PointRouteRequest = struct {
     target: catalog.Target,
     key_hex: []const u8,
     include_data_urls: bool = false,
+    include_grant_authority: bool = false,
 
     pub const max_key_bytes = 1024;
 
@@ -60,6 +61,10 @@ pub const PointRouteRequest = struct {
         try writer.write(self.key_hex);
         if (self.include_data_urls) {
             try writer.objectField("include_data_urls");
+            try writer.write(true);
+        }
+        if (self.include_grant_authority) {
+            try writer.objectField("include_grant_authority");
             try writer.write(true);
         }
         try writer.endObject();
@@ -87,6 +92,15 @@ pub const PointRoute = struct {
     /// Parallel to the enrolled voter order when the coordinator asks for
     /// the data directory. Null means this enrolled root cannot be reached.
     data_urls: []const ?[]const u8 = &.{},
+    grant_authority: ?GrantAuthority = null,
+
+    pub const GrantAuthority = struct {
+        kind: enum { document, relational },
+        issuer: []const u8,
+        read_role: []const u8,
+        write_role: []const u8,
+        decrypt_role: []const u8,
+    };
 
     pub const max_data_url_bytes = 512;
     pub const max_encoded_bytes = 256 * 1024;
@@ -94,7 +108,13 @@ pub const PointRoute = struct {
     pub fn jsonStringify(self: PointRoute, writer: anytype) !void {
         try writer.beginObject();
         inline for (@typeInfo(PointRoute).@"struct".field_names) |field| {
-            if (!std.mem.eql(u8, field, "data_urls") or self.data_urls.len != 0) {
+            const emit = if (comptime std.mem.eql(u8, field, "data_urls"))
+                self.data_urls.len != 0
+            else if (comptime std.mem.eql(u8, field, "grant_authority"))
+                self.grant_authority != null
+            else
+                true;
+            if (emit) {
                 try writer.objectField(field);
                 try writer.write(@field(self, field));
             }

@@ -760,9 +760,19 @@ point operations re-resolve the current revision and update the mounted
 verifier without reopening its encrypted file. Earlier grants fail
 under the refreshed revision, and a racing lookup cannot lower a mount's
 revision. The grant revision survives metadata snapshot and standby
-replay. The SQL name stays reserved pending public catalog publication
-and routing. Automatic revision updates from public role changes and
-public grant issuance remain open. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
+replay. With the separate grant key configured, the data API's native
+coordinator can authorize document point reads, decrypting reads, and
+writes for a locally authenticated user. It reads the issuer, role
+requirements and revision in the same metadata cut as the destination.
+The user manager checks the live credential, account incarnation,
+table permission and required role membership under its mutation lock.
+The coordinator rejects identities with row filters until managed point
+operations can enforce those filters. The sealed name stays reserved
+pending public catalog publication and routing. Relational grant issuance
+needs typed SQL role admission. A permission change blocks new grants as
+soon as the local user manager observes it. An already issued grant can
+remain valid until it expires or the table's grant revision advances.
+Automatic revision updates from role changes remain open. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
 
 Named enrollment inside a single Lite file and migration of ordinary tables into
 managed tables remain open. To support managed tables through pgwire, the server

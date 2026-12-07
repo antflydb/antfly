@@ -1206,7 +1206,7 @@ pub const UserManager = struct {
         scope: @import("row_policy_authority.zig").Scope,
         now_seconds: i64,
     ) ![]u8 {
-        return self.signRowPolicyRolesImpl(alloc, authenticated_username, credential_principal, logical_table, permission_type, secret, issuer, scope, now_seconds, null, null);
+        return self.signRowPolicyRolesImpl(alloc, authenticated_username, credential_principal, logical_table, permission_type, secret, issuer, scope, now_seconds, null, null, null);
     }
 
     /// Supplied only after the SQL owner has admitted an immutable view
@@ -1226,11 +1226,38 @@ pub const UserManager = struct {
 
     pub fn signRowPolicyViewRolesAuthorized(self: *UserManager, alloc: Allocator, caller: []const u8, credential: []const u8, logical_table: []const u8, delegation: ViewDelegation, secret: []const u8, issuer: []const u8, scope: @import("row_policy_authority.zig").Scope, now_seconds: i64) ![]u8 {
         if (scope.access != .read) return error.Forbidden;
-        return self.signRowPolicyRolesImpl(alloc, caller, credential, logical_table, .read, secret, issuer, scope, now_seconds, delegation, null);
+        return self.signRowPolicyRolesImpl(alloc, caller, credential, logical_table, .read, secret, issuer, scope, now_seconds, delegation, null, null);
     }
 
     pub fn signBoundRowPolicyRoles(self: *UserManager, alloc: Allocator, authenticated_username: []const u8, credential_principal: []const u8, logical_table: []const u8, permission_type: PermissionType, secret: []const u8, issuer: []const u8, scope: @import("row_policy_authority.zig").Scope, now_seconds: i64, expected_roles: ?[32]u8) ![]u8 {
-        return self.signRowPolicyRolesImpl(alloc, authenticated_username, credential_principal, logical_table, permission_type, secret, issuer, scope, now_seconds, null, expected_roles);
+        return self.signRowPolicyRolesImpl(alloc, authenticated_username, credential_principal, logical_table, permission_type, secret, issuer, scope, now_seconds, null, expected_roles, null);
+    }
+
+    pub const ManagedGrant = struct {
+        revision: u64,
+        user_instance: [16]u8,
+        required_role: []const u8,
+        decrypt_role: ?[]const u8 = null,
+    };
+
+    pub fn signManagedDocumentGrant(
+        self: *UserManager,
+        alloc: Allocator,
+        username: []const u8,
+        credential: []const u8,
+        logical_table: []const u8,
+        secret: []const u8,
+        issuer: []const u8,
+        scope: @import("row_policy_authority.zig").Scope,
+        now_seconds: i64,
+        expected_roles: ?[32]u8,
+        managed: ManagedGrant,
+    ) ![]u8 {
+        if (scope.managed_table == null or scope.partition != null or scope.purpose != .ordinary or
+            managed.revision == 0 or (managed.decrypt_role != null and scope.access != .read))
+            return error.Forbidden;
+        const permission: PermissionType = if (scope.access == .write) .write else .read;
+        return self.signRowPolicyRolesImpl(alloc, username, credential, logical_table, permission, secret, issuer, scope, now_seconds, null, expected_roles, managed);
     }
 
     fn requireManagedLogicalTable(scope: @import("row_policy_authority.zig").Scope, logical_table: []const u8) !void {
@@ -1253,6 +1280,7 @@ pub const UserManager = struct {
         now_seconds: i64,
         delegation: ?ViewDelegation,
         expected_roles: ?[32]u8,
+        managed: ?ManagedGrant,
     ) ![]u8 {
         try requireManagedLogicalTable(scope, logical_table);
         const authority = @import("row_policy_authority.zig");
@@ -1261,6 +1289,17 @@ pub const UserManager = struct {
         self.mutation_mutex.lockUncancelable(io);
         defer self.mutation_mutex.unlock(io);
         if (!self.users.contains(authenticated_username)) return error.Forbidden;
+        if (managed) |grant| {
+            const instance = self.user_instances.get(authenticated_username) orelse return error.Forbidden;
+            if (std.mem.allEqual(u8, &grant.user_instance, 0) or !std.mem.eql(u8, &instance, &grant.user_instance))
+                return error.Forbidden;
+            const filters = try self.getRowFilters(authenticated_username);
+            defer {
+                for (filters) |*entry| entry.deinit(self.alloc);
+                self.alloc.free(filters);
+            }
+            if (filters.len != 0) return error.Forbidden;
+        }
         if (delegation) |value| {
             if (value.intermediate.len > 63 or scope.access != .read or permission_type != .read or
                 !std.mem.eql(u8, &(self.user_instances.get(authenticated_username) orelse return error.Forbidden), &value.caller_instance) or
@@ -1275,6 +1314,7 @@ pub const UserManager = struct {
             const key_id = credential_principal["api-key:".len..];
             const record = self.api_keys.get(key_id) orelse return error.Forbidden;
             if (!std.mem.eql(u8, record.key.username, authenticated_username)) return error.Forbidden;
+            if (managed != null and record.key.row_filter.len != 0) return error.Forbidden;
             break :blk try self.effectiveApiKeyPermissionsUnlocked(key_id);
         } else return error.Forbidden;
         defer {
@@ -1371,13 +1411,24 @@ pub const UserManager = struct {
                 return std.mem.order(u8, left, right) == .lt;
             }
         }.less);
-        if (expected_roles) |digest| if (!std.meta.eql(digest, sortedRoleDigest(role_views[0..role_count]))) return error.Forbidden;
+        const admitted_roles = role_views[0..role_count];
+        if (expected_roles) |digest| if (!std.meta.eql(digest, sortedRoleDigest(admitted_roles))) return error.Forbidden;
+        if (managed) |grant| {
+            for (admitted_roles) |role| {
+                if (std.mem.eql(u8, role, grant.required_role)) break;
+            } else return error.Forbidden;
+            if (grant.decrypt_role) |required| {
+                for (admitted_roles) |role| {
+                    if (std.mem.eql(u8, role, required)) break;
+                } else return error.Forbidden;
+            }
+        }
         return authority.sign(alloc, secret, issuer, .{
             .principal = authenticated_username,
             .policy_principal = if (delegation) |value| (if (value.invoker) null else value.owner) else null,
             .setting_principal = if (delegation != null and std.mem.startsWith(u8, credential_principal, "api-key:")) credential_principal else null,
-            .roles = role_views[0..role_count],
-            .auth_revision = self.role_revision,
+            .roles = admitted_roles,
+            .auth_revision = if (managed) |grant| grant.revision else self.role_revision,
         }, scope, now_seconds);
     }
 

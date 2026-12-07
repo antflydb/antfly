@@ -1730,6 +1730,8 @@ pub const ApiHttpServerConfig = struct {
     /// Private grant authority; never enables public principal authentication.
     sql_preparation_secret: ?[]const u8 = null,
     sql_preparation_issuer: ?[]const u8 = null,
+    /// Dedicated credential for coordinator-to-owner managed row grants.
+    managed_grant_secret: ?[]const u8 = null,
     trusted_principal_secret: ?[]const u8 = null,
     trusted_principal_issuer: ?[]const u8 = null,
     setting_authority_secret: ?[]const u8 = null,
@@ -10101,6 +10103,116 @@ pub const ApiHttpServer = struct {
         );
     }
 
+    const managed_birth = @import("../metadata/managed_table_birth.zig");
+    const managed_points = @import("managed_point_operations.zig");
+    const managed_client = @import("managed_point_client.zig");
+
+    /// Called with an authoritative route and an admitted local identity.
+    /// Managed document grants use the durable per-table revision. SQL
+    /// role UUIDs must be admitted through the relational catalog.
+    fn signManagedDocumentPointGrant(
+        self: *ApiHttpServer,
+        identity: *const AuthenticatedIdentity,
+        target: system_catalog.Target,
+        route: managed_birth.PointRoute,
+        access: usermgr.row_policy_authority.Access,
+        decrypt: bool,
+    ) ![]u8 {
+        const manager = identity.live_user_manager orelse return error.RowPolicyAuthenticationRequired;
+        const instance = identity.user_instance_id orelse return error.RowPolicyAuthenticationRequired;
+        if (identity.is_internal_service or manager != self.cfg.user_manager) return error.RowPolicyAuthenticationRequired;
+        if (identity.row_filter.len != 0 or (decrypt and access == .write)) return error.Forbidden;
+        const secret = self.cfg.managed_grant_secret orelse return error.RowPolicyAuthenticationRequired;
+        const authority = route.grant_authority orelse return error.ReadUnavailable;
+        if (authority.kind != .document) return error.Forbidden;
+
+        var scope = route.scope;
+        const enrolled = scope.managed_table orelse return error.InvalidCatalogRecord;
+        if (!std.mem.eql(u8, target.database, scope.database) or
+            !std.mem.eql(u8, target.namespace, enrolled.namespace) or
+            !std.mem.eql(u8, target.table, scope.table) or
+            scope.table_id != route.publication.table_id or
+            scope.table_id != route.range.namespace.table_id or
+            scope.catalog_epoch != route.publication.catalog_epoch or
+            !std.mem.eql(u8, &enrolled.policy_id, &route.publication.policy_id))
+            return error.CatalogGenerationChanged;
+        const logical = try target.resourceNameAlloc(self.alloc);
+        defer self.alloc.free(logical);
+        const permission: usermgr.PermissionType = if (access == .write) .write else .read;
+        if (!permissionsAllow(identity.permissions, .table, logical, permission)) return error.Forbidden;
+
+        scope.access = access;
+        return manager.signManagedDocumentGrant(
+            self.alloc,
+            identity.username,
+            identity.credential_principal,
+            logical,
+            secret,
+            authority.issuer,
+            scope,
+            @intCast(@divFloor(self.internalAuthRealtimeNs(), std.time.ns_per_s)),
+            identity.bound_policy_roles,
+            .{
+                .revision = route.publication.grant_revision,
+                .user_instance = instance,
+                .required_role = if (access == .write) authority.write_role else authority.read_role,
+                .decrypt_role = if (decrypt) authority.decrypt_role else null,
+            },
+        );
+    }
+
+    pub fn readManagedDocumentPoint(
+        self: *ApiHttpServer,
+        alloc: std.mem.Allocator,
+        identity: *const AuthenticatedIdentity,
+        lookup: managed_birth.PointRouteRequest,
+        minimum_index: u64,
+        decrypt: bool,
+        context: api_operation.RequestContext,
+    ) !?managed_client.OwnedRow {
+        var parsed = try self.resolveManagedPointRoute(alloc, lookup, context);
+        defer parsed.deinit();
+        const route = parsed.value orelse return error.ReadUnavailable;
+        const grant = try self.signManagedDocumentPointGrant(identity, lookup.target, route, .read, decrypt);
+        defer {
+            std.crypto.secureZero(u8, grant);
+            self.alloc.free(grant);
+        }
+        const client = try self.managedPointClient();
+        return client.read(alloc, route, .{
+            .lookup = lookup,
+            .expected = route.range,
+            .grant = grant,
+            .minimum_index = minimum_index,
+            .decrypt = decrypt,
+        }, context);
+    }
+
+    pub fn writeManagedDocumentPoint(
+        self: *ApiHttpServer,
+        alloc: std.mem.Allocator,
+        identity: *const AuthenticatedIdentity,
+        lookup: managed_birth.PointRouteRequest,
+        row: @FieldType(managed_points.WriteRequest, "row"),
+        context: api_operation.RequestContext,
+    ) !managed_points.WriteReceipt {
+        var parsed = try self.resolveManagedPointRoute(alloc, lookup, context);
+        defer parsed.deinit();
+        const route = parsed.value orelse return error.ReadUnavailable;
+        const grant = try self.signManagedDocumentPointGrant(identity, lookup.target, route, .write, false);
+        defer {
+            std.crypto.secureZero(u8, grant);
+            self.alloc.free(grant);
+        }
+        const client = try self.managedPointClient();
+        return client.write(alloc, route, .{
+            .lookup = lookup,
+            .expected = route.range,
+            .grant = grant,
+            .row = row,
+        }, context);
+    }
+
     pub fn managedPointClient(self: *const ApiHttpServer) !@import("managed_point_client.zig").Client {
         return .{
             .executor = self.cfg.session_executor orelse return error.HttpExecutorUnavailable,
@@ -10117,6 +10229,7 @@ pub const ApiHttpServer = struct {
         context.setting_admin = true;
         var request = lookup;
         request.include_data_urls = true;
+        if (self.cfg.managed_grant_secret != null) request.include_grant_authority = true;
         const bytes = try self.source.systemCatalog(a, context, .{ .managed_table_point_route = request });
         defer a.free(bytes);
         if (bytes.len > route.max_encoded_bytes) return error.InvalidCatalogRecord;
@@ -42350,6 +42463,144 @@ test "HTTP managed table principal uses the qualified logical grant and enrolled
     scope.managed_table.?.namespace = target.namespace;
     try auth.manager.removePermissionFromUser("clinician", logical, .table);
     try std.testing.expectError(error.Forbidden, server.signRowPolicyPrincipal(&identity, scope, .read));
+}
+
+test "HTTP managed table principal issues live document point grants on the dedicated authority" {
+    const a = std.testing.allocator;
+    const birth = @import("../metadata/managed_table_birth.zig");
+    const points = @import("managed_point_operations.zig");
+    const http = @import("../raft/transport/http_common.zig");
+    const metadata_routes = @import("../metadata/http_routes.zig").Routes;
+    const authority = usermgr.row_policy_authority;
+    const Fixture = struct {
+        const secret = "0123456789abcdef0123456789abcdef";
+        const issuer = "hospital";
+        const target: system_catalog.Target = .{ .database = "medical", .namespace = "research", .table = "records" };
+        route: birth.PointRoute,
+        delivered: usize = 0,
+        now: i64 = 0,
+
+        fn catalog(raw: *anyopaque, alloc: std.mem.Allocator, context: api_operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expect(context.setting_admin);
+            const query = call.managed_table_point_route;
+            try std.testing.expect(query.include_data_urls and query.include_grant_authority);
+            try std.testing.expectEqualStrings(target.table, query.target.table);
+            return std.json.Stringify.valueAlloc(alloc, self.route, .{});
+        }
+
+        fn check(self: *@This(), alloc: std.mem.Allocator, lookup: birth.PointRouteRequest, token: []const u8, access: authority.Access) !void {
+            try std.testing.expect(!lookup.include_data_urls and !lookup.include_grant_authority);
+            try std.testing.expectEqualStrings("726f77", lookup.key_hex);
+            var scope = self.route.scope;
+            scope.access = access;
+            var verified = try authority.verify(alloc, secret, issuer, scope, self.now, token);
+            defer verified.deinit();
+            try std.testing.expectEqual(self.route.publication.grant_revision, verified.value.auth_revision);
+            try std.testing.expectEqualStrings("clinician", verified.value.principal);
+            try std.testing.expectError(error.Forbidden, authority.verify(alloc, "fedcba9876543210fedcba9876543210", issuer, scope, self.now, token));
+        }
+
+        fn execute(raw: *anyopaque, alloc: std.mem.Allocator, request: http.HttpRequest) !http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.delivered += 1;
+            if (std.mem.endsWith(u8, request.uri, points.read_path)) {
+                var parsed = try std.json.parseFromSlice(points.Request, alloc, request.body, .{});
+                defer parsed.deinit();
+                try self.check(alloc, parsed.value.lookup, parsed.value.grant, .read);
+                try std.testing.expectEqual(@as(u64, 8), parsed.value.minimum_index);
+                return .{ .status = 200, .body = try (points.Row{
+                    .json = "{}",
+                    .private_value = if (parsed.value.decrypt) "notes" else null,
+                }).encode(alloc) };
+            }
+            try std.testing.expect(std.mem.endsWith(u8, request.uri, points.write_path));
+            var parsed = try std.json.parseFromSlice(points.WriteRequest, alloc, request.body, .{});
+            defer parsed.deinit();
+            try self.check(alloc, parsed.value.lookup, parsed.value.grant, .write);
+            try std.testing.expect(parsed.value.row == null);
+            const body = try alloc.dupe(u8, "{\"term\":3,\"index\":9}");
+            errdefer alloc.free(body);
+            const headers = try alloc.alloc(http.Header, 1);
+            errdefer alloc.free(headers);
+            const name = try alloc.dupe(u8, metadata_routes.raft_mutation_outcome_header);
+            errdefer alloc.free(name);
+            headers[0] = .{ .name = name, .value = try alloc.dupe(u8, metadata_routes.raft_mutation_outcome_committed) };
+            return .{ .status = 200, .headers = headers, .body = body };
+        }
+    };
+
+    const target = Fixture.target;
+    const logical = try target.resourceNameAlloc(a);
+    defer a.free(logical);
+    var auth = try initTestAuthManager(a);
+    try bindTestAuthManager(a, &auth);
+    defer auth.manager.deinit();
+    defer auth.policy_store.deinit();
+    defer auth.store.deinit();
+    var permission = try usermgr.Permission.initOwned(a, .table, logical, .admin);
+    defer permission.deinit(a);
+    var user = try auth.manager.createUser("clinician", "secret", &.{permission});
+    defer user.deinit(a);
+    try auth.manager.addRoleToUser("clinician", "reader");
+    try auth.manager.addRoleToUser("clinician", "writer");
+    var permissions = [_]usermgr.Permission{permission};
+    var identity: AuthenticatedIdentity = .{
+        .username = @constCast("clinician"),
+        .credential_principal = @constCast("basic:clinician"),
+        .user_instance_id = user.instance_id,
+        .permissions = &permissions,
+        .live_user_manager = &auth.manager,
+    };
+    const incarnation = "01010101010101010101010101010101".*;
+    const group = @import("antfly_local_sources").common_group_ids.dataGroupIdFromHash(33);
+    const lookup: birth.PointRouteRequest = .{ .target = target, .key_hex = "726f77" };
+    var fixture: Fixture = .{ .route = .{
+        .publication = .{ .table_id = 7, .policy_id = @splat(8), .catalog_epoch = 3, .ranges = 1, .copies = 1, .installation = @splat(9), .grant_revision = 57 },
+        .range = .{ .metadata_incarnation = incarnation, .metadata_group_id = 1, .group_id = group, .namespace = .{ .table_id = 7, .shard_id = group, .range_id = group } },
+        .cohort_digest = @splat(1),
+        .primary_policy = @splat(2),
+        .policy_digest = @splat(3),
+        .scope = .{ .table_id = 7, .table = target.table, .database = target.database, .policy_generation = 2, .catalog_epoch = 3, .managed_table = .{ .policy_id = @splat(8), .physical_name = "table:7", .namespace = target.namespace } },
+        .replicas = &.{.{ .metadata_incarnation = incarnation, .node_id = 3, .store_id = 4, .root_incarnation = 10, .public_key = @splat(2) }},
+        .data_urls = &.{"https://data.invalid"},
+        .grant_authority = .{ .kind = .document, .issuer = Fixture.issuer, .read_role = "reader", .write_role = "writer", .decrypt_role = "clinical" },
+    } };
+    var server = ApiHttpServer.init(a, .{
+        .user_manager = &auth.manager,
+        .managed_grant_secret = Fixture.secret,
+        .internal_service_secret = "different-internal-service-secret",
+        .internal_service_issuer = "node",
+        .session_executor = .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } },
+    }, .{ .ptr = &fixture, .vtable = &.{ .status = undefined, .system_catalog = Fixture.catalog } }, null, null);
+    defer server.deinit();
+    fixture.now = @intCast(@divFloor(server.internalAuthRealtimeNs(), std.time.ns_per_s));
+    {
+        var row = (try server.readManagedDocumentPoint(a, &identity, lookup, 8, false, .{})).?;
+        defer row.deinit();
+        try std.testing.expect(row.row.private_value == null);
+    }
+    try std.testing.expectError(error.Forbidden, server.readManagedDocumentPoint(a, &identity, lookup, 8, true, .{}));
+    try auth.manager.addRoleToUser("clinician", "clinical");
+    fixture.route.publication.grant_revision += 1;
+    {
+        var row = (try server.readManagedDocumentPoint(a, &identity, lookup, 8, true, .{})).?;
+        defer row.deinit();
+        try std.testing.expectEqualStrings("notes", row.row.private_value.?);
+    }
+    const receipt = try server.writeManagedDocumentPoint(a, &identity, lookup, null, .{});
+    try std.testing.expectEqual(@as(u64, 9), receipt.index);
+    fixture.route.grant_authority.?.kind = .relational;
+    try std.testing.expectError(error.Forbidden, server.writeManagedDocumentPoint(a, &identity, lookup, null, .{}));
+    fixture.route.grant_authority.?.kind = .document;
+    try auth.manager.setRowFilter("clinician", logical, "{}");
+    try std.testing.expectError(error.Forbidden, server.readManagedDocumentPoint(a, &identity, lookup, 8, false, .{}));
+    try auth.manager.removeSubjectRowFilter("clinician", logical);
+    try auth.manager.removeRoleFromUser("clinician", "writer");
+    try std.testing.expectError(error.Forbidden, server.writeManagedDocumentPoint(a, &identity, lookup, null, .{}));
+    identity.user_instance_id = @splat(8);
+    try std.testing.expectError(error.Forbidden, server.readManagedDocumentPoint(a, &identity, lookup, 8, false, .{}));
+    try std.testing.expectEqual(@as(usize, 3), fixture.delivered);
 }
 
 test "api http server authenticates trusted principal" {
