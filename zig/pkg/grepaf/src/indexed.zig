@@ -1748,7 +1748,8 @@ fn canPrune(o: *const @import("options.zig").Options) bool {
     if (o.sort) |order| {
         if (std.mem.eql(u8, order, "modified") or std.mem.eql(u8, order, "created") or std.mem.eql(u8, order, "accessed")) return false;
     }
-    return o.media == .text and !((o.ask != null and (o.patterns.items.len == 0 or o.jev_mode)) or o.files or o.invert or o.files_without_match or o.include_zero or o.passthru or o.json or o.stats or o.null_data or (!std.mem.eql(u8, o.encoding, "auto") and !std.mem.eql(u8, o.encoding, "none")));
+    // Quiet searches suppress the JSON summary and per-match output.
+    return o.media == .text and !((o.ask != null and (o.patterns.items.len == 0 or o.jev_mode)) or o.files or o.invert or o.files_without_match or o.include_zero or o.passthru or (o.json and !o.quiet) or o.stats or o.null_data or (!std.mem.eql(u8, o.encoding, "auto") and !std.mem.eql(u8, o.encoding, "none")));
 }
 fn candidateQuery(a: A, search: anytype, table: Table) !?std.json.Value {
     if (table.selected_stream) |stream| if (stream.artifact != null) return null;
