@@ -251,6 +251,30 @@ test "QuePaxa HTTP conditional append binds both the application profile and pre
     try std.testing.expectEqual(@as(u64, 2), sender.log.committed);
 }
 
+test "QuePaxa HTTP old majority recovers a Raft return seal before admitting another write" {
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(group_id, 17, true, members, null, null, null);
+    defer cluster.deinit();
+    var rng = std.Random.DefaultPrng.init(83);
+    const random = rng.random();
+    const plan: Log.RaftReturn = .{ .cut = 2, .plan_digest = @splat(73) };
+    const writer = &cluster.peers[0];
+    try std.testing.expectError(error.PrefixChanged, writer.sealForRaft(plan, random, 32));
+    try std.testing.expectEqual(@as(u64, 1), try writer.submit(11, "put:retained=yes", random, 32));
+    try std.testing.expectEqual(@as(u64, 2), try writer.sealForRaft(plan, random, 32));
+    try std.testing.expectEqual(@as(u64, 2), try writer.sealForRaft(plan, random, 0));
+    // Lose the decider before announcing the seal. The only available quorum
+    // must discover the decision from votes when it tries another write.
+    cluster.stop(0);
+    try cluster.recover(2);
+    const survivor = &cluster.peers[2];
+    try std.testing.expectError(error.ConfigurationSealed, survivor.submit(12, "put:stale=yes", random, 128));
+    try std.testing.expectEqual(@as(u64, 2), try survivor.sealForRaft(plan, random, 0));
+    try std.testing.expectEqualDeep(plan, try survivor.log.raftReturn(a));
+    try std.testing.expectError(error.WrongSuccessor, survivor.sealForRaft(.{ .cut = 2, .plan_digest = @splat(74) }, random, 32));
+    try std.testing.expectError(error.WrongSuccessor, survivor.reconfigure(&members, random, 32));
+}
+
 test "QuePaxa HTTP disjoint voters inherit shard history and a restarted old majority stays fenced" {
     try checkDisjointHandoff(null);
     try checkDisjointHandoff("11111111111111111111111111111111".*);

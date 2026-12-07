@@ -25,12 +25,42 @@ pub const History = struct { group: u64, epoch: u64, application: u64, incarnati
 
 /// The caller has already verified this canonical terminal entry.
 pub fn contains(bytes: []const u8, node: u64) bool {
+    if (!std.mem.startsWith(u8, bytes, "QPS1")) return false;
     var pos: usize = 12;
     while (pos + 8 <= bytes.len) : (pos += 8) {
         if (std.mem.readInt(u64, bytes[pos..][0..8], .little) == node) return true;
     }
     return false;
 }
+
+/// A terminal record with no QuePaxa successor. The host's authorized
+/// Raft migration plan names the recipient and authenticates the image.
+pub const RaftReturn = struct {
+    cut: u64,
+    plan_digest: [32]u8,
+
+    pub fn encode(self: RaftReturn, successor_epoch: u64) ![52]u8 {
+        if (successor_epoch < 2 or self.cut == 0 or
+            std.mem.allEqual(u8, &self.plan_digest, 0)) return error.InvalidConfiguration;
+        var bytes: [52]u8 = undefined;
+        bytes[0..4].* = "QPR1".*;
+        std.mem.writeInt(u64, bytes[4..12], successor_epoch, .little);
+        std.mem.writeInt(u64, bytes[12..20], self.cut, .little);
+        bytes[20..52].* = self.plan_digest;
+        return bytes;
+    }
+
+    pub fn decode(bytes: []const u8, successor_epoch: u64) !RaftReturn {
+        if (bytes.len != 52 or !std.mem.eql(u8, bytes[0..4], "QPR1"))
+            return error.InvalidConfiguration;
+        const plan: RaftReturn = .{
+            .cut = std.mem.readInt(u64, bytes[12..20], .little),
+            .plan_digest = bytes[20..52].*,
+        };
+        if (!std.mem.eql(u8, bytes, &(try plan.encode(successor_epoch)))) return error.InvalidConfiguration;
+        return plan;
+    }
+};
 
 /// Use a separate hash function for terminal decisions. Every SHA-256
 /// client digest and every 128-bit client request ID keeps its original meaning.

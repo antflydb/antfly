@@ -249,6 +249,7 @@ pub fn Peer(comptime Log: type) type {
             defer self.unlockAfterMutation(protection);
             if (control) if (self.log.sealed) |cut| {
                 if ((try self.log.decision(try self.log.slot(cut))).? != value) return error.WrongSuccessor;
+                if (prefix) |expected| if (cut - 1 != expected) return error.PrefixChanged;
                 return .{ .committed = cut };
             };
             if (!control) {
@@ -424,13 +425,26 @@ pub fn Peer(comptime Log: type) type {
         /// Propose only at prefix + 1. A caller that authorized a command
         /// against that prefix must repeat its check if another command wins.
         pub fn submitAfter(self: *Self, prefix: u64, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize) !u64 {
-            var proposal = switch (try self.startAfter(prefix, request_id, bytes, false)) {
+            return self.submitValueAfter(prefix, request_id, bytes, random, max_rounds, false);
+        }
+
+        /// Seal only the prefix covered by the host's authorized return plan.
+        /// A competing command advances the prefix and invalidates that plan.
+        pub fn sealForRaft(self: *Self, plan: Log.RaftReturn, random: std.Random, max_rounds: usize) !u64 {
+            if (!self.log.config.ordered_membership) return error.FixedConfiguration;
+            const bytes = try plan.encode(try std.math.add(u64, self.log.config.epoch, 1));
+            return self.submitValueAfter(plan.cut - 1, 0, &bytes, random, max_rounds, true);
+        }
+
+        fn submitValueAfter(self: *Self, prefix: u64, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize, control: bool) !u64 {
+            var proposal = switch (try self.startAfter(prefix, request_id, bytes, control)) {
                 .committed => |index| return index,
                 .proposal => |p| p,
             };
             for (0..max_rounds) |_| switch (try self.round(&proposal, random)) {
                 .decide => |value| {
-                    if (value != Log.digest(request_id, bytes)) return error.PrefixChanged;
+                    const expected = if (control) Log.sealDigest(bytes) else Log.digest(request_id, bytes);
+                    if (value != expected) return error.PrefixChanged;
                     return proposal.slot.index;
                 },
                 else => {},

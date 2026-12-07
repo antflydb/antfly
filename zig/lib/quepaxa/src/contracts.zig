@@ -848,3 +848,47 @@ test "a migrated snapshot fences historical slots and anchors retained receipt h
     other.snapshot_base = null;
     try std.testing.expectError(error.ReplicaManifestMismatch, Log.recover(a, &wal, other));
 }
+
+test "a Raft return seals exactly its authorized slot and survives an ambiguous sync" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(1, TestWal);
+    const cfg: Log.Config = .{ .node = 7, .group = 41, .epoch = 1, .members = .{7}, .ordered_membership = true };
+    const return_plan: Log.RaftReturn = .{ .cut = 2, .plan_digest = @splat(73) };
+    const encoded = try return_plan.encode(2);
+    const value = Log.sealDigest(&encoded);
+    var wal: TestWal = .{ .allocator = a };
+    defer wal.deinit();
+    {
+        var log = try Log.create(a, &wal, cfg);
+        defer log.deinit();
+        try log.retain(value, 0, &encoded);
+        try std.testing.expectError(error.ParentNotSealed, log.raftReturn(a));
+        try std.testing.expectError(error.WrongSlot, log.propose(1, value));
+        const slot = try log.slot(1);
+        const vote: Log.Request = .{ .slot = slot, .step = 4, .proposal = .{ .value = value, .priority = 7, .author = 0 } };
+        try std.testing.expectError(error.WrongSlot, log.record(vote));
+        try std.testing.expectError(error.WrongSlot, log.learnFrom(7, slot, value));
+        // Client bytes with ID zero remain an ordinary application command.
+        const ordinary = Log.digest(0, &encoded);
+        try log.retain(ordinary, 0, &encoded);
+        try log.learnFrom(7, slot, ordinary);
+        try std.testing.expectEqual(@as(?u64, 1), try log.receipt(0, ordinary));
+        var p = try log.propose(2, value);
+        var rng = std.Random.DefaultPrng.init(17);
+        const reply = try log.record(try p.request(0, rng.random()));
+        wal.fail_sync = true;
+        try std.testing.expectError(error.SyncFailure, log.receive(&p, 7, reply));
+        try std.testing.expectError(error.RecoveryRequired, log.raftReturn(a));
+    }
+    wal.fail_sync = false;
+    var restarted = try Log.recover(a, &wal, cfg);
+    defer restarted.deinit();
+    try std.testing.expectEqualDeep(return_plan, try restarted.raftReturn(a));
+    try std.testing.expectEqual(@as(u64, 2), (try restarted.handoffInfo(a)).anchor.index);
+    try std.testing.expectError(error.ConfigurationSealed, restarted.propose(3, value));
+    try std.testing.expectError(error.UnknownVoter, restarted.authorizeHandoff(a, 73));
+    var successor: TestWal = .{ .allocator = a };
+    defer successor.deinit();
+    try std.testing.expectError(error.WrongSuccessor, Log.installSuccessor(a, &successor, &restarted, 7, .{7}));
+    try std.testing.expectEqual(@as(u64, 0), successor.lastLsn());
+}

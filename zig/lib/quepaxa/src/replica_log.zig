@@ -22,7 +22,7 @@ const qp = @import("root.zig");
 pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
     const Core = qp.Slot(u256, voters);
     const Store = qp.WalStore(u256, voters, Wal);
-    const Payload = struct { lsn: u64, request: u128, successor_epoch: u64 };
+    const Payload = struct { lsn: u64, request: u128, successor_epoch: u64, raft_cut: ?u64 = null };
     const content_header = 4 + 32 + 16;
 
     return struct {
@@ -152,6 +152,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         pub const History = qp.membership.History;
         pub const sealDigest = qp.membership.digest;
         pub const encodeSuccessor = qp.membership.encode;
+        pub const RaftReturn = qp.membership.RaftReturn;
         pub const SlotId = qp.SlotId;
         pub const Proposal = Core.Proposer;
         pub const Request = Core.Request;
@@ -280,19 +281,25 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             return error.PayloadDigestMismatch;
         }
 
-        fn successorEpoch(self: *const Self, control: bool, data: []const u8) !u64 {
-            if (!control) return 0;
+        fn terminalPayload(self: *const Self, control: bool, data: []const u8) !struct { epoch: u64, raft_cut: ?u64 = null } {
+            if (!control) return .{ .epoch = 0 };
             if (!self.config.ordered_membership) return error.FixedConfiguration;
             if (data.len < 12) return error.InvalidConfiguration;
             const epoch = std.mem.readInt(u64, data[4..12], .little);
-            try qp.membership.validate(data, epoch);
+            if (epoch < 2) return error.InvalidConfiguration;
             if (self.activated and epoch - 1 != self.config.epoch) return error.WrongSuccessor;
-            return epoch;
+            if (std.mem.startsWith(u8, data, "QPR1")) {
+                const plan = try RaftReturn.decode(data, epoch);
+                return .{ .epoch = epoch, .raft_cut = plan.cut };
+            }
+            try qp.membership.validate(data, epoch);
+            return .{ .epoch = epoch };
         }
 
-        fn nativePayload(self: *const Self, value: u256) !Payload {
+        fn nativePayload(self: *const Self, value: u256, index: u64) !Payload {
             const payload = self.payloads.get(value) orelse return error.MissingPayload;
             if (payload.successor_epoch != 0 and payload.successor_epoch - 1 != self.config.epoch) return error.WrongSuccessor;
+            if (payload.raft_cut) |cut| if (index != cut) return error.WrongSlot;
             return payload;
         }
 
@@ -301,7 +308,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         pub fn retain(self: *Self, expected: u256, request: u128, data: []const u8) !void {
             try self.checkReady();
             const control = try isControl(expected, request, data);
-            const successor_epoch = try self.successorEpoch(control, data);
+            const terminal = try self.terminalPayload(control, data);
             if (self.payloads.contains(expected)) return;
             const a = self.store.a;
             try self.payloads.ensureUnusedCapacity(a, 1);
@@ -312,7 +319,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             std.mem.writeInt(u128, frame[36..52], request, .little);
             @memcpy(frame[content_header..], data);
             const lsn = try self.store.appendFrame(frame);
-            self.payloads.putAssumeCapacity(expected, .{ .lsn = lsn, .request = request, .successor_epoch = successor_epoch });
+            self.payloads.putAssumeCapacity(expected, .{ .lsn = lsn, .request = request, .successor_epoch = terminal.epoch, .raft_cut = terminal.raft_cut });
         }
 
         pub fn fetch(self: *Self, a: std.mem.Allocator, value: u256) !Content {
@@ -349,7 +356,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             try self.checkReady();
             const id = try self.slot(index);
             try self.checkFrontier(index);
-            _ = try self.nativePayload(value);
+            _ = try self.nativePayload(value, index);
             return Proposal.init(id, self.local, value, &self.store);
         }
 
@@ -365,7 +372,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 if (c.value != req.proposal.value) return error.PayloadDigestMismatch;
                 try self.retain(c.value, c.request, c.bytes);
             }
-            _ = try self.nativePayload(req.proposal.value);
+            _ = try self.nativePayload(req.proposal.value, req.slot.index);
             const reply = try Core.Recorder.record(req.slot, req, &self.store);
             self.highest_observed = @max(self.highest_observed, req.slot.index);
             return reply;
@@ -403,7 +410,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 if (prior != value) return error.ConflictingDecision;
                 return;
             }
-            const payload = try self.nativePayload(value);
+            const payload = try self.nativePayload(value, id.index);
             try self.reserveDecision(payload.request);
             var frame: [44]u8 = undefined;
             @memcpy(frame[0..4], "QPD1");
@@ -575,6 +582,19 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             if (!qp.membership.contains(c.bytes(), receiver)) return error.UnknownVoter;
         }
 
+        /// Return the plan chosen by this sealed history. This evidence is
+        /// local to the verified WAL and must be authenticated for export.
+        pub fn raftReturn(self: *Self, a: std.mem.Allocator) !RaftReturn {
+            try self.checkReady();
+            const cut = self.sealed orelse return error.ParentNotSealed;
+            const value = self.decisions.get(cut).?;
+            const payload = try self.nativePayload(value, cut);
+            if (payload.raft_cut == null) return error.WrongSuccessor;
+            const content = try self.fetch(a, value);
+            defer content.deinit(a);
+            return RaftReturn.decode(content.bytes(), payload.successor_epoch);
+        }
+
         /// Import from an authenticated source of a sealed old history. A terminal
         /// decision can only name one successor, even with disjoint voter sets.
         /// The host supplies a private WAL for the new voter. Retrying resumes
@@ -636,7 +656,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             const payload = self.payloads.get(value) orelse return error.MissingPayload;
             try self.reserveDecision(payload.request);
             if (payload.successor_epoch != 0) {
-                if (payload.successor_epoch != epoch + 1) return error.InvalidConsensusRecord;
+                if (payload.raft_cut != null or payload.successor_epoch != epoch + 1) return error.InvalidConsensusRecord;
                 try self.inherited_cuts.append(self.store.a, index);
             }
             self.installDecision(index, value, payload.request, epoch);
@@ -661,8 +681,8 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             if (std.mem.startsWith(u8, frame, "QPB1") or std.mem.startsWith(u8, frame, "QPT1")) {
                 const content = try decodePayload(frame);
                 if (self.payloads.contains(content.value)) return error.InvalidConsensusRecord;
-                const successor_epoch = try self.successorEpoch(content.control, frame[content_header..]);
-                try self.payloads.put(self.store.a, content.value, .{ .lsn = lsn, .request = content.request, .successor_epoch = successor_epoch });
+                const terminal = try self.terminalPayload(content.control, frame[content_header..]);
+                try self.payloads.put(self.store.a, content.value, .{ .lsn = lsn, .request = content.request, .successor_epoch = terminal.epoch, .raft_cut = terminal.raft_cut });
             } else if (std.mem.startsWith(u8, frame, "QPH1")) {
                 try self.importDecision(frame);
             } else if (std.mem.eql(u8, frame, "QPA1")) {
@@ -674,7 +694,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 const value = std.mem.readInt(u256, frame[12..44], .big);
                 if (index == 0 or self.decisions.contains(index)) return error.InvalidConsensusRecord;
                 try self.checkFrontier(index);
-                const payload = try self.nativePayload(value);
+                const payload = try self.nativePayload(value, index);
                 try self.reserveDecision(payload.request);
                 self.installDecision(index, value, payload.request, self.config.epoch);
             } else {
@@ -682,7 +702,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 try self.checkSlot(event.slot);
                 try self.checkFrontier(event.slot.index);
                 if ((try self.store.load(event.slot)).step != 0) self.highest_observed = @max(self.highest_observed, event.slot.index);
-                _ = try self.nativePayload(event.value);
+                _ = try self.nativePayload(event.value, event.slot.index);
             }
         }
     };
