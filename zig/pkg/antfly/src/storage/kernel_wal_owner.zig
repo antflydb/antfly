@@ -90,18 +90,18 @@ pub fn append(
     if (request.mode == .positioned and request.expected_next_lsn == 0) return .invalid_argument;
     const handle = asHandle(raw) orelse return .invalid_argument;
 
-    const data = request.data.slice();
-    const first_len = if (request.mode == .synced_pair)
-        std.math.cast(usize, request.expected_next_lsn) orelse return .invalid_argument
-    else
-        0;
-    if (request.mode == .synced_pair and first_len > data.len) return .invalid_argument;
-
     const assigned_lsn = (switch (request.mode) {
-        .ordinary => handle.wal.append(data),
-        .positioned => handle.wal.appendAt(request.expected_next_lsn, data),
-        .synced => handle.wal.appendSynced(data),
-        .synced_pair => handle.wal.appendSyncedPair(data[0..first_len], data[first_len..]),
+        .ordinary => handle.wal.append(request.data.slice()),
+        .positioned => handle.wal.appendAt(request.expected_next_lsn, request.data.slice()),
+        .synced => handle.wal.appendSynced(request.data.slice()),
+        .synced_pair => pair: {
+            const len = std.math.cast(usize, request.data.len) orelse return .invalid_argument;
+            if (len != 0 and request.data.ptr == null) return .invalid_argument;
+            if (request.expected_next_lsn > len) return .invalid_argument;
+            const first_len: usize = @intCast(request.expected_next_lsn);
+            const data = request.data.slice();
+            break :pair handle.wal.appendSyncedPair(data[0..first_len], data[first_len..]);
+        },
         _ => return .invalid_argument,
     }) catch |err| {
         if (err == error.WalLsnMismatch) return .wal_lsn_mismatch;
@@ -138,6 +138,10 @@ test "storage owner synced WAL append survives loss of unsynced device state for
                 .mode = .synced_pair,
                 .expected_next_lsn = 100,
                 .data = .fromSlice("payloadvote"),
+            }, &receipt));
+            try std.testing.expectEqual(abi.Status.invalid_argument, append(&voter, &.{
+                .mode = .synced_pair,
+                .data = .{ .len = 1 },
             }, &receipt));
             try std.testing.expectEqual(@as(u64, 0), voter.wal.lastLsn());
             try std.testing.expectEqual(abi.Status.ok, append(&voter, &.{
