@@ -6981,7 +6981,7 @@ pub const DataServer = struct {
         // replicated authority, even for an empty index.
         if (owner_source.online_source_authority == .raft)
             _ = owner_source.withArtifactPublications(.{ .ptr = self, .enqueue_fn = enqueueArtifactPublication, .enqueue_tracked_fn = enqueueTrackedArtifactPublication, .applied_fn = artifactPublicationApplied });
-        owner_source.schema_snapshot_retention = .{ .ptr = self, .retain = retainSchemaSnapshot, .verify_managed = verifyManagedSchemaSnapshot, .reopen = reopenSchemaSnapshot, .release = releaseSchemaSnapshot };
+        owner_source.schema_snapshot_retention = .{ .ptr = self, .retain = retainSchemaSnapshot, .verify_managed = verifyManagedSchemaSnapshot, .verify_witness = verifyManagedSourceWitness, .reopen = reopenSchemaSnapshot, .release = releaseSchemaSnapshot };
         _ = owner_source.withSecretStore(self.api_server_cfg.secret_store);
         if (comptime linked_storage) {
             if (self.storageKernelContextHandle()) |handle|
@@ -8024,7 +8024,7 @@ pub const DataServer = struct {
         // enrollment with the metadata administrator's exact read grant.
         var retirement_context = context;
         retirement_context.setting_admin = true;
-        const location: outbox.Location = .{ .alloc = self.alloc, .io = io, .root_dir = owner_source.replica_root_dir, .root_incarnation = root.root_incarnation, .namespace = namespace, .context = retirement_context };
+        const location: outbox.Location = .{ .alloc = self.alloc, .io = io, .root_dir = owner_source.replica_root_dir, .root_incarnation = root.root_incarnation, .namespace = namespace, .context = retirement_context, .registry = self.primary_key_registry };
         const Reader = struct {
             fn read(raw: *anyopaque, alloc: std.mem.Allocator, request_context: antfly.public_api.operation.RequestContext, expected: @import("../metadata/schema_validation/receipt.zig").Request) !std.json.Parsed(@import("../metadata/schema_validation/receipt.zig").Observation) {
                 const server: *DataServer = @ptrCast(@alignCast(raw));
@@ -8139,6 +8139,110 @@ pub const DataServer = struct {
         return false;
     }
 
+    fn sourceSnapshotMetadata(self: *DataServer, a: std.mem.Allocator, group: u64) !?@import("../raft/storage/snapshot_metadata.zig").Metadata {
+        if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
+        defer self.data_raft_mutex.unlock();
+        const raft = self.data_raft orelse return null;
+        if (!raft.host.http_host.host.isLocalLeader(group)) return null;
+        const provider = raft.host.owned_wal_replica_provider orelse return null;
+        const state = provider.stateForGroup(group) orelse return null;
+        if (state.snapshot_keyring == null or state.durable_snapshot.index == 0) return null;
+        _ = try state.publishedSnapshotReceipt(state.durable_snapshot);
+        const metadata = state.store.snapshot_state.metadata;
+        if (metadata.index != state.durable_snapshot.index or metadata.term != state.durable_snapshot.term) return error.InvalidSnapshot;
+        return try metadata.clone(a);
+    }
+
+    /// A node-registered metadata client issues and persists the body-bound
+    /// grant. A crash after sending resumes only by reading its exact receipt.
+    fn dispatchManagedSourceGrant(self: *DataServer, location: SourceOutbox.Location, request: ?@import("../metadata/schema_validation/parent.zig").Request) !void {
+        const remote = self.remote_metadata orelse return error.MetadataUnavailable;
+        if (remote.base_uris.len == 0 or remote.setting_authority_secret == null or remote.internal_service_secret == null) return error.Forbidden;
+        var client = remote.metadataClient(location.alloc);
+        if (request) |body| try SourceOutbox.prepareParentAdmission(location, body, &client);
+        const index = remote.metadataApiIndexForAttempt(0);
+        var cancellation = antfly.common.http.http_common.RequestCancellation.fromToken(location.context.cancellation);
+        _ = try SourceOutbox.advanceParentAdmission(location, &client, remote.base_uris[index], 1000, &cancellation);
+    }
+
+    /// Called by the normal schema owner worker only for an active committed
+    /// job and its own physical root. Record one immutable snapshot before
+    /// asking metadata to authorize that source for a later root adoption.
+    fn maintainManagedSourceGrant(self: *DataServer, a: std.mem.Allocator, io: std.Io, table: []const u8, control: @import("../metadata/schema_validation/read.zig").ReplayControl, discovered: antfly.public_api.ProvisionedKernelOwnerSource.RootedSchemaOwnerState, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, input: antfly.public_api.operation.RequestContext) !void {
+        if (self.snapshot_key_registry.directory == null or self.remote_metadata == null) return;
+        if (control.head.phase == .succeeded or control.head.phase == .canceled) return;
+        const binding = control.owner.binding;
+        const header = discovered.state.header orelse return;
+        if (binding.authority != .raft or !std.meta.eql(header.binding, binding) or control.owner.physical_root_incarnation != discovered.state.physical_root_incarnation) return;
+        const owner = self.kernel_owner_source orelse return;
+        const source = owner.schema_snapshot_retention orelse return;
+        const group = binding.fence.owner_group_id;
+        // Avoid creating a source-outbox namespace for a clear group or a
+        // managed replica that has never durably published a native image.
+        var latest = (try self.sourceSnapshotMetadata(a, group)) orelse return;
+        defer latest.deinit(a);
+        const lookup = @import("../metadata/schema_validation/read.zig").Lookup.fromHead(control.head);
+        var context = input;
+        // This background owner job may authenticate a complete pinned image.
+        // Shutdown cancellation remains active throughout the bounded stream.
+        context.deadline_ns = @as(u64, @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds))) +| 5 * std.time.ns_per_min;
+        context.setting_admin = true;
+        const ns = @import("antfly_local_sources").storage_db_online_source_contract.namespaceBytes(binding.fence.namespace);
+        const location: SourceOutbox.Location = .{ .alloc = a, .io = io, .root_dir = owner.replica_root_dir, .root_incarnation = root.root_incarnation, .namespace = ns, .registry = self.primary_key_registry, .context = context };
+        var saved: ?std.json.Parsed(SourceOutbox.Intent) = null;
+        defer if (saved) |*value| value.deinit();
+        const phase = blk: {
+            var store = try location.openStore();
+            defer store.deinit();
+            const current = store.record() orelse break :blk SourceOutbox.Phase.reserved;
+            if (current.phase == .retired) {
+                if (std.meta.eql(current.intent.lookup, lookup)) return;
+                break :blk .reserved;
+            }
+            if (!current.intent.isManagedGrant() or !std.meta.eql(current.intent.lookup, lookup) or !std.meta.eql(current.intent.binding, binding)) return;
+            switch (current.phase) {
+                .reserved, .captured => {
+                    const encoded = try std.json.Stringify.valueAlloc(a, current.intent, .{});
+                    defer a.free(encoded);
+                    saved = try std.json.parseFromSlice(SourceOutbox.Intent, a, encoded, .{ .allocate = .alloc_always });
+                },
+                .prepared, .observing => {},
+                else => return,
+            }
+            break :blk current.phase;
+        };
+        if (phase == .prepared or phase == .observing) return self.dispatchManagedSourceGrant(location, null);
+        const metadata = if (saved) |value| value.value.snapshot else latest;
+        const scope = try self.schemaRecoveryRaftScope(binding, discovered.root_generation, discovered.state.physical_root_incarnation, lookup.metadata_incarnation, root, context);
+        const snapshot_digest = try @import("../raft/storage/snapshot_metadata.zig").digest(group, metadata);
+        var catalog = try self.write_source.catalog.adminSnapshotWithBudget(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io, .cancellation = context.cancellation });
+        defer self.write_source.catalog.freeAdminSnapshot(&catalog);
+        // Ordinary tables have no source-transfer authority. Verify physical
+        // placement separately before consuming the policy identifier.
+        const registration = self.store_registration orelse return error.StoreRegistrationRequired;
+        const placement = @import("managed_replica.zig").StoragePlacement.fromCatalog(.{ .metadata_group_id = lookup.group, .metadata_incarnation = lookup.metadata_incarnation }, &catalog, group, registration.node_id, registration.store_id) catch |err| switch (err) {
+            error.ManagedPrimaryKeyPolicyUnavailable => return,
+            else => return err,
+        };
+        if (placement.root_incarnation != root.root_incarnation or !std.meta.eql(binding.fence.namespace, .{ .table_id = placement.namespace.table_id, .shard_id = placement.namespace.shard_id, .range_id = placement.namespace.range_id })) return error.InvalidPrimaryKeyPolicyBinding;
+        const intent = try (SourceOutbox.Intent{
+            .lookup = lookup,
+            .ordinal = control.owner.ordinal,
+            .revision = control.head.revision,
+            .root_epoch = control.owner.root_epoch,
+            .owner_digest = try @import("../metadata/schema_validation/parent.zig").ownerDigest(control.owner, control.head),
+            .binding = binding,
+            .scope = scope,
+            .image = .{ .group_id = group, .index = metadata.index, .term = metadata.term, .reference = @splat(0), .metadata_digest = snapshot_digest },
+            .snapshot = metadata,
+        }).withManagedSourcePolicy(placement.policy_id.bytes);
+        var session = try owner.acquireRaftSchemaOwnerSession(group, table, binding, context);
+        defer session.deinit();
+        var produced = try SourceOutbox.captureManagedParent(@TypeOf(session), &session, location, intent, root, source);
+        defer produced.deinit(a);
+        return self.dispatchManagedSourceGrant(location, .{ .lookup = lookup, .ordinal = intent.ordinal, .root_epoch = intent.root_epoch, .revision = intent.revision, .owner_digest = intent.owner_digest, .signed = produced.signed, .source_header = produced.source_header });
+    }
+
     fn recoverSchemaOwnerAtGroup(self: *DataServer, job: *SchemaRecoveryJob) !bool {
         const local = @import("antfly_local_sources");
         const reads = @import("../metadata/schema_validation/read.zig");
@@ -8200,6 +8304,12 @@ pub const DataServer = struct {
             }
         }
         const root = try local.storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+        if (!native and self.snapshot_key_registry.directory != null) {
+            self.maintainManagedSourceGrant(a, io, table, control, discovered, root, context) catch |err| switch (err) {
+                error.Canceled, error.DeadlineExceeded => return err,
+                else => _ = self.schema_recovery_deferred.fetchAdd(1, .monotonic),
+            };
+        }
         if (control.owner.physical_root_incarnation == discovered.state.physical_root_incarnation) {
             job.pending_adoption = null;
             job.pending_state = null;
@@ -13344,6 +13454,51 @@ pub const DataServer = struct {
             .namespace = binding.namespace,
             .context = context,
         }, request, actual, self.primary_key_registry, action, expected);
+    }
+
+    const SourcePlacement = struct {
+        transfer: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotRegistry.ResolvedSnapshot,
+        start: []u8,
+        end: []u8,
+
+        fn deinit(self: *@This(), a: std.mem.Allocator) void {
+            self.transfer.deinit(a);
+            a.free(self.start);
+            a.free(self.end);
+        }
+    };
+
+    /// The node selects both directories. Rejoin the full catalog placement
+    /// and enrolled root before interpreting the range inside an image.
+    fn managedSourcePlacement(self: *DataServer, a: std.mem.Allocator, io: std.Io, group: u64, binding: Retention.ManagedBinding, context: antfly.public_api.operation.RequestContext) !SourcePlacement {
+        try context.ensureActive();
+        var snapshot = try self.write_source.catalog.adminSnapshotWithBudget(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io, .cancellation = context.cancellation });
+        defer self.write_source.catalog.freeAdminSnapshot(&snapshot);
+        const placement = try @import("managed_replica.zig").StoragePlacement.fromCatalog(.{ .metadata_group_id = binding.metadata_group_id, .metadata_incarnation = binding.enrollment.metadata_incarnation }, &snapshot, group, binding.enrollment.node_id, binding.enrollment.store_id);
+        if (placement.root_incarnation != binding.enrollment.root_incarnation or !std.mem.eql(u8, &placement.policy_id.bytes, &binding.policy_id) or
+            !std.meta.eql(placement.namespace, binding.physicalNamespace())) return error.InvalidPrimaryKeyPolicyBinding;
+        var transfer = try self.snapshot_key_registry.resolve(a, io, placement.policy_id, .{ .metadata_incarnation = placement.authority.metadata_incarnation, .metadata_group_id = placement.authority.metadata_group_id, .group_id = group, .namespace = placement.namespace });
+        errdefer transfer.deinit(a);
+        for (snapshot.ranges) |range| {
+            if (range.group_id != group) continue;
+            const range_start = try a.dupe(u8, range.start_key);
+            errdefer a.free(range_start);
+            return .{ .transfer = transfer, .start = range_start, .end = try a.dupe(u8, range.end_key orelse "") };
+        }
+        return error.InvalidPrimaryKeyPolicyBinding;
+    }
+
+    fn verifyManagedSourceWitness(ptr: *anyopaque, a: std.mem.Allocator, request: Retention.Request, retained: Retention.RetainedSnapshot, context: antfly.public_api.operation.RequestContext) !std.json.Parsed(Retention.Witness) {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const binding = request.managed orelse return error.UnsupportedSnapshotFormat;
+        if (!binding.source_grant) return error.UnsupportedSnapshotFormat;
+        var pinned = try reopenSchemaSnapshot(ptr, a, request, context);
+        defer pinned.deinit();
+        var placement = try self.managedSourcePlacement(a, pinned.io, request.group_id, binding, context);
+        defer placement.deinit(a);
+        var ring = @import("antfly_local_sources").common_secret_keyring.Keyring{ .alloc = a, .io = pinned.io, .path = placement.transfer.keyring_path };
+        const authority = @import("storage/managed_apply_snapshot.zig").Authority{ .scope = placement.transfer.scope, .provider = ring.provider() };
+        return authority.verifyRetainedWitness(a, request.group_id, .{ .start = placement.start, .end = placement.end }, .{ .expected_reference = request.reference, .expected_term = request.term, .retained = retained }, &pinned, context);
     }
 
     fn verifyManagedSchemaSnapshot(ptr: *anyopaque, a: std.mem.Allocator, request: Retention.Request, context: antfly.public_api.operation.RequestContext) !void {
@@ -32599,6 +32754,126 @@ pub const DataServer = struct {
         return server;
     }
 };
+
+test "data runtime managed source worker issues its configured grant and retires after replica removal" {
+    const outbox = @import("../metadata/schema_validation/source_outbox.zig");
+    const MetadataLedger = @import("../metadata/schema_validation/ledger.zig").ManagedSourceWorkerLedger;
+    const permissions = @import("../system_catalog/setting_authority.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const ledger_path = try std.fmt.allocPrintSentinel(a, "{s}/metadata", .{root}, 0);
+    defer a.free(ledger_path);
+    const ledger = try MetadataLedger.init(a, ledger_path);
+    const fixture = try outbox.ManagedWorkerFixture.init(a, io, root, ledger.control);
+    defer a.free(fixture.retained_dir);
+    const MetadataTransport = struct {
+        ledger: MetadataLedger,
+        location: outbox.Location,
+        enrollment: DataServer.Retention.Enrollment,
+        calls: usize = 0,
+        reads: usize = 0,
+        fn send(raw: *anyopaque, _: std.mem.Allocator, request: antfly.common.http.HttpRequest) !antfly.common.http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expect(std.mem.endsWith(u8, request.uri, @import("../metadata/http_routes.zig").Routes.internal_schema_validation));
+            var checkpoint = try self.location.openStore();
+            defer checkpoint.deinit();
+            const record = checkpoint.record().?;
+            try std.testing.expectEqual(outbox.Phase.observing, record.phase);
+            try std.testing.expectEqualStrings(record.admission.?.command, request.body);
+            try std.testing.expectEqualStrings(record.admission.?.grant, request.header(permissions.header_name).?);
+            try permissions.verify("test-node-admin", "source-node", .read, request.body, @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s)), record.admission.?.grant);
+            try self.ledger.submit(request.body);
+            self.calls += 1;
+            return error.ConnectionResetByPeer;
+        }
+        fn status(_: *anyopaque) !antfly.metadata_api.MetadataStatus {
+            return error.MetadataUnavailable;
+        }
+        fn read(raw: *anyopaque, alloc: std.mem.Allocator, request: antfly.public_api.operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expect(request.setting_admin);
+            if (call == .store_root_enrollment_status) {
+                try std.testing.expectEqualDeep(self.enrollment, call.store_root_enrollment_status);
+                return std.json.Stringify.valueAlloc(alloc, self.enrollment, .{});
+            }
+            if (call != .schema_validation_receipt_read) return error.InvalidArgument;
+            const expected = call.schema_validation_receipt_read;
+            var checkpoint = try self.location.openStore();
+            defer checkpoint.deinit();
+            try std.testing.expectEqualDeep(try checkpoint.record().?.receipt(), expected);
+            const observation = try self.ledger.observe(expected);
+            try std.testing.expect(try observation.isAcknowledged(expected));
+            self.reads += 1;
+            return std.json.Stringify.valueAlloc(alloc, observation, .{});
+        }
+    };
+    var metadata = MetadataTransport{ .ledger = ledger, .location = fixture.location, .enrollment = fixture.intent.scope.identity };
+    var server: DataServer = undefined;
+    var remote: RemoteMetadataSource = undefined;
+    var executors = [_]antfly.common.http.RequestExecutor{.{ .ptr = &metadata, .vtable = &.{ .execute = MetadataTransport.send } }};
+    var uris = [_][]u8{@constCast("http://metadata.invalid")};
+    remote.base_uris = &uris;
+    remote.cache_mutex = .unlocked;
+    remote.preferred_authority_uri_index = 0;
+    remote.next_http_executor = .init(0);
+    remote.request_executors = &executors;
+    remote.internal_service_issuer = "source-node";
+    remote.internal_service_secret = "0123456789abcdef0123456789abcdef";
+    remote.setting_authority_issuer = "source-node";
+    remote.setting_authority_secret = null;
+    remote.metadata_group_id = fixture.intent.lookup.group;
+    remote.metadata_incarnation = fixture.intent.lookup.metadata_incarnation;
+    remote.io = io;
+    server.remote_metadata = &remote;
+    try std.testing.expectError(error.Forbidden, server.dispatchManagedSourceGrant(fixture.location, fixture.request));
+    try std.testing.expectEqual(@as(usize, 0), metadata.calls);
+    remote.setting_authority_secret = "test-node-admin";
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, server.dispatchManagedSourceGrant(fixture.location, fixture.request));
+    try std.testing.expectEqual(@as(usize, 1), metadata.calls);
+    const receipt = try @import("../metadata/schema_validation/ledger.zig").commandReceipt(.{ .authorize_parent = fixture.request }, ledger.control.head);
+    try std.testing.expect(try (try ledger.observe(receipt)).isAcknowledged(receipt));
+    try ledger.cancelCohort();
+    // Cold maintenance has the original admin registration and signed debt.
+    // A live source leader, active WAL provider and metadata submit are absent.
+    var runtime = try backend_runtime_mod.BackendRuntime.init(a, .{ .backend = .manual, .borrowed_io = .{ .general = io } });
+    defer runtime.deinit();
+    server.alloc = a;
+    server.backend_runtime = &runtime;
+    server.write_source.replica_root_dir = root;
+    server.primary_key_registry = fixture.location.registry;
+    server.snapshot_key_registry = .{};
+    server.store_registration = .{ .node_id = metadata.enrollment.node_id, .store_id = metadata.enrollment.store_id };
+    server.data_raft = null;
+    server.status_source = .{ .ptr = &metadata, .vtable = &.{ .status = MetadataTransport.status, .system_catalog = MetadataTransport.read } };
+    server.schema_source_recovery_cursor = null;
+    defer if (server.schema_source_recovery_cursor) |*cursor| cursor.deinit();
+    var source: antfly.public_api.ProvisionedKernelOwnerSource = undefined;
+    source.replica_root_dir = root;
+    source.schema_snapshot_retention = .{ .ptr = &server, .retain = DataServer.retainSchemaSnapshot, .reopen = DataServer.reopenSchemaSnapshot, .release = DataServer.releaseSchemaSnapshot };
+    server.kernel_owner_source = &source;
+    try std.testing.expect(try server.recoverSchemaSourceWork(io, .{ .schema_validation_authority = true }));
+    try std.testing.expectEqual(@as(usize, 1), metadata.reads);
+    try std.testing.expectEqual(@as(usize, 1), metadata.calls);
+    var cold = try fixture.location.openStore();
+    defer cold.deinit();
+    try std.testing.expectEqual(outbox.Phase.retired, cold.record().?.phase);
+    try std.testing.expectError(error.FileNotFound, @import("../raft/storage/snapshot_payload_store.zig").openRetained(a, io, fixture.retained_dir, fixture.intent.image.reference, .{ .index = fixture.intent.image.index, .term = fixture.intent.image.term }));
+    // A new active-source pass cannot recreate that link on a retired
+    // group, even with a valid policy and the original owner facts.
+    const binding = fixture.intent.binding;
+    const physical = fixture.intent.scope.physical_root_incarnation;
+    const discovered = antfly.public_api.ProvisionedKernelOwnerSource.RootedSchemaOwnerState{ .state = .{ .namespace = binding.fence.namespace, .physical_root_incarnation = physical, .header = fixture.request.source_header }, .root_generation = fixture.intent.scope.root_generation };
+    server.snapshot_key_registry.directory = root;
+    server.data_raft_mutex = .unlocked;
+    var signer = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, root);
+    defer std.crypto.secureZero(u8, &signer.seed);
+    try server.maintainManagedSourceGrant(a, io, "items", ledger.control, discovered, signer, .{});
+    try std.testing.expectEqual(@as(usize, 1), metadata.calls);
+}
 
 // These tests inspect private apply/admission state and belong to the physical
 // implementation partition, not to both linked test inventories.

@@ -507,12 +507,25 @@ snapshot. The node authenticates its replica owner, Raft index and term before
 opening the manifest, digests and payload. Retained copies keep the ciphertext
 and require the historical wrapping key on reopen. The 53 macOS ARM64 tests
 covered retained reads, restart, asynchronous supersession, header and body
-corruption, wrong credentials and refusal to adopt plaintext. Schema snapshot
-obligations that can outlive the group require an independent node-owned key
-resolver before enrollment. Server table creation and normal distributed
-admission remain gated pending complete recovery and derivative coverage.
-Production groups still advertise protocol 78.
+corruption, wrong credentials and refusal to adopt plaintext.
 [External snapshot storage](pkg/antfly/src/raft/storage/snapshot_payload_store.zig)
+
+For schema validation, an enrolled data node can retain an encrypted snapshot
+and sign its source evidence. The node resolves the table policy locally and
+the transfer key through `storage.local.snapshot_keyring_dir`. Its signed ASPO3
+outbox encrypts the evidence, the exact metadata command and the body-bound
+grant under the node's primary keyring. A retry after an uncertain submission
+reads the exact receipt. The pin survives Raft compaction and group removal.
+
+In the macOS ARM64 worker test, the configured metadata client submitted the
+signed source grant through an in-process transport to a file-backed metadata
+ledger. After a lost reply, a fresh handle verified the committed grant.
+Both owners then acknowledged cancellation, and the worker retired the pinned
+ciphertext with the Raft group offline. The test passed with physical and
+separately compiled storage owners. Live peer negotiation, public managed-table
+creation and ordinary distributed admission remain gated. Production groups
+still advertise protocol 78.
+[Source outbox](pkg/antfly/src/metadata/schema_validation/source_outbox.zig)
 
 A dedicated local voter can run the Raft scheduler with a managed consensus WAL
 and apply projection. Its programmatic bootstrap verifies the catalog authority,

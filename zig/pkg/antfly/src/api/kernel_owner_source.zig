@@ -6474,9 +6474,9 @@ pub const ProvisionedKernelOwnerSource = struct {
         fn attestSnapshotParentMode(self: *@This(), alloc: std.mem.Allocator, request: snapshot_retention.Request, expected: SchemaAttestation.RaftScope, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, mode: SnapshotCaptureMode, observer: ?snapshot_retention.CaptureObserver) !SnapshotParent {
             try self.context.ensureActive();
             if (!self.lease.active) return error.SchemaValidationRuntimeRecoveryRequired;
-            // Managed application witnesses require authorized AFSE decoding
-            // and verification against the plaintext projection's coordinates.
-            if (request.managed != null) return error.UnsupportedSnapshotFormat;
+            // Custody records cannot be promoted to source-proof requests.
+            if (request.managed) |managed| if (!managed.source_grant or observer == null or observer.?.record_managed == null)
+                return error.UnsupportedSnapshotFormat;
             try request.validate();
             try expected.requireBinding(self.binding);
             if (request.group_id != self.binding.fence.owner_group_id) return error.SchemaValidationJobChanged;
@@ -6504,12 +6504,22 @@ pub const ProvisionedKernelOwnerSource = struct {
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
             const wire = @import("antfly_local_sources").storage_db_native_raft_snapshot_contract;
-            const witness = try std.json.parseFromSliceLeaky(wire.MaterializationWitness, arena.allocator(), retained.application_manifest, .{ .ignore_unknown_fields = false, .allocate = .alloc_always, .max_value_len = 64 * 1024 });
-            try witness.requireFor(request.group_id, request.index, request.term, retained.payload_len);
+            const witness = if (request.managed != null) verified: {
+                const verify = retention.verify_witness orelse return error.UnsupportedSnapshotFormat;
+                const parsed = try verify(retention.ptr, arena.allocator(), request, retained, self.context);
+                // This parse tree is owned by the enclosing scratch arena.
+                break :verified parsed.value;
+            } else legacy: {
+                const value = try std.json.parseFromSliceLeaky(wire.MaterializationWitness, arena.allocator(), retained.application_manifest, .{ .ignore_unknown_fields = false, .allocate = .alloc_always, .max_value_len = 64 * 1024 });
+                try value.requireFor(request.group_id, request.index, request.term, retained.payload_len);
+                break :legacy value;
+            };
             const header = witness.stream.identity.schema_header orelse return error.SchemaValidationJobRequired;
             if (!std.meta.eql(header.binding, self.binding) or witness.stream.identity.origin.?.physical_root_incarnation != expected.physical_root_incarnation)
                 return error.SchemaValidationRuntimeRecoveryRequired;
-            if (observer) |capture| try capture.record(capture.ptr, retained);
+            if (observer) |capture| {
+                if (request.managed != null) try capture.record_managed.?(capture.ptr, retained, witness) else try capture.record(capture.ptr, retained);
+            }
             const normalized = try platformDeadlineContext(self.context);
             const completed = try certify(barrier.ptr, request.group_id, expected.reported_term, @max(request.index, expected.reported_applied_index), normalized.deadline_ns, normalized.cancellation);
             if (completed.incarnation == 0 or completed.term != expected.reported_term or completed.applied_index < request.index or

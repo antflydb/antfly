@@ -3814,8 +3814,10 @@ test "relation mutation admission projects naming capability without materializi
         try std.testing.expect(carriesConstraintNameAdmission(invalid));
 }
 
-/// Allocation failure aborts admission instead of selecting another floor.
-pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata_storage.TransitionCommand) std.mem.Allocator.Error!u16 {
+const DecoderAdmissionError = std.mem.Allocator.Error || error{ManagedPrimaryKeyPolicyUnavailable};
+
+/// Unsupported primary key policies and allocation failures abort admission.
+pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata_storage.TransitionCommand) DecoderAdmissionError!u16 {
     const wire = @import("schema_reader_wire.zig");
     const index_proof_envelope = switch (command) {
         .apply_system_catalog, .apply_restore_staging, .apply_fk_initial_create, .apply_fk_generation_publication, .begin_relational_index_publication, .apply_schema_validation => |bytes| bytes,
@@ -3985,6 +3987,15 @@ test "relation mutation admission requires guarded plan decoders only for incarn
     try std.testing.expect((try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, .{ .apply_fk_initial_create = "{\"plan\":{}}" })) < metadata_topology_protocol.guarded_generation_admission_version);
 }
 
+test "table admission rejects managed primary keys in native and catalog commands" {
+    const a = std.testing.allocator;
+    const table: metadata_table_manager.TableRecord = .{ .table_id = 1, .name = "managed", .storage = .{ .primary_key_policy_id = .{ .bytes = @splat(1) } } };
+    const envelope = try std.json.Stringify.valueAlloc(a, .{ .mutation = .{ .kind = "table" }, .topology = .{ .create = .{ .table = table } } }, .{});
+    defer a.free(envelope);
+    for ([_]metadata_storage.TransitionCommand{ .{ .upsert_table = table }, .{ .apply_system_catalog = envelope } }) |command|
+        try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, transitionRequiredCoordinatedDecoderVersion(a, command));
+}
+
 test "index alias decoder floor composes with table features and preserves CAS history" {
     const aliases: metadata_table_manager.TableRecord = .{ .table_id = 1, .name = "docs", .indexes_json = "{\"_index_aliases\":{},\"_privacy\":{}}", .storage = .{ .engine = .object }, .lake_index_catalog_json = "{}" };
     const plain: metadata_table_manager.TableRecord = .{ .table_id = 1, .name = "docs" };
@@ -4043,7 +4054,7 @@ fn jobStateDecoderVersion(key: []const u8) u16 {
     return metadata_topology_protocol.job_state_version;
 }
 
-fn transitionBaseDecoderVersion(a: std.mem.Allocator, command: metadata_storage.TransitionCommand) std.mem.Allocator.Error!u16 {
+fn transitionBaseDecoderVersion(a: std.mem.Allocator, command: metadata_storage.TransitionCommand) DecoderAdmissionError!u16 {
     if (command == .promote_sql_extension_default) return metadata_topology_protocol.sql_extension_version;
     if (command == .upsert_extension_package and command.upsert_extension_package.sql != null) return metadata_topology_protocol.sql_extension_version;
     if (command == .apply_system_catalog and @import("schema_reader_wire.zig").requiresSqlExtension(command.apply_system_catalog)) return metadata_topology_protocol.sql_extension_version;
@@ -4268,7 +4279,7 @@ test "relational topology admission rejects lifecycle proposals before encoding 
     try std.testing.expectEqual(combined, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .apply_extension_lifecycle_v2 = .{ .upsert_tables = &.{table} } })));
 }
 
-fn resolverRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata_storage.TransitionCommand) std.mem.Allocator.Error!u16 {
+fn resolverRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata_storage.TransitionCommand) DecoderAdmissionError!u16 {
     const namespace_indexes = switch (command) {
         .apply_restore_staging, .apply_system_catalog => |bytes| bytes,
         .upsert_table => |table| table.indexes_json,

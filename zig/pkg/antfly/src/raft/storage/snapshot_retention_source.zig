@@ -23,9 +23,12 @@ pub const CapturedPayload = @import("snapshot_payload_store.zig").CapturedPayloa
 
 /// Synchronous durable capture barrier, before source quorum certification or
 /// signing. Implementations must release their file guard before returning.
+pub const Witness = @import("antfly_local_sources").storage_db_native_raft_snapshot_contract.MaterializationWitness;
+
 pub const CaptureObserver = struct {
     ptr: *anyopaque,
     record: *const fn (*anyopaque, RetainedSnapshot) anyerror!void,
+    record_managed: ?*const fn (*anyopaque, RetainedSnapshot, Witness) anyerror!void = null,
 };
 
 pub const Enrollment = @import("../../metadata/store_root_enrollment.zig").Identity;
@@ -38,6 +41,23 @@ pub const ManagedBinding = struct {
     metadata_group_id: u64,
     namespace: [24]u8,
     enrollment: Enrollment,
+
+    /// A source proof may be issued only from the separately encrypted grant
+    /// checkpoint. Omit this field for exact ASPO2 custody compatibility.
+    source_grant: bool = false,
+
+    pub fn jsonStringify(self: ManagedBinding, jw: anytype) !void {
+        try jw.beginObject();
+        inline for (.{ "policy_id", "metadata_group_id", "namespace", "enrollment" }) |name| {
+            try jw.objectField(name);
+            try jw.write(@field(self, name));
+        }
+        if (self.source_grant) {
+            try jw.objectField("source_grant");
+            try jw.write(true);
+        }
+        try jw.endObject();
+    }
 
     /// The bounded response comes from the administrative, linearizable
     /// store_root_enrollment_status operation, independently of this disk.
@@ -107,8 +127,9 @@ pub const Request = struct {
 pub const Source = struct {
     ptr: *anyopaque,
     retain: *const fn (*anyopaque, std.mem.Allocator, Request, operation.RequestContext) anyerror!RetainedSnapshot,
-    /// Resolve the admin policy and compare it to the current checkpoint's WAL
-    /// before the signing root persists that policy for post-removal use.
+    /// Authenticate the retained application envelope through its native footer.
+    verify_witness: ?*const fn (*anyopaque, std.mem.Allocator, Request, RetainedSnapshot, operation.RequestContext) anyerror!std.json.Parsed(Witness) = null,
+    /// Compare the node policy to the published WAL before its first reservation.
     verify_managed: ?*const fn (*anyopaque, std.mem.Allocator, Request, operation.RequestContext) anyerror!void = null,
     /// Opens only. The callback releases replica serialization before returning;
     /// its IO runtime must outlive the returned descriptor. No replica-state
