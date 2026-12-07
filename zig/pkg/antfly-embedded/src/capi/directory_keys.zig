@@ -34,9 +34,8 @@ pub fn verifyReplacement(alloc: std.mem.Allocator, io: std.Io, path: []const u8,
         defer alloc.free(encoded);
         var material = try envelope.open(alloc, mount.root(), encoded);
         defer material.deinit();
-        var protection = wal.Protection.initForDirectory(io, &material.key, material.store_id);
+        var protection = wal.Protection.initForManaged(io, &material);
         defer protection.deinit();
-        protection.managed = true;
         _ = try wal.admitForOpen(storage, alloc, path, &protection, .read);
     } else {
         if (storage.fileSize(key_path)) |_| return error.LsmDirectoryKeyRequired else |err| switch (err) {

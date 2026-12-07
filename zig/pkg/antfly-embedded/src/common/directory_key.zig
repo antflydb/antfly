@@ -14,7 +14,8 @@
 // limitations under the License.
 
 //! The AFSE v1 ciphertext contains the 16-byte store ID followed by the
-//! 32-byte directory data key. The authenticated owner survives path moves.
+//! 32-byte directory data key. New text-index owners append a format byte.
+//! The authenticated owner survives path moves.
 //! A wrapping-key change only requires replacing this small file.
 const std = @import("std");
 const record = @import("secret_record.zig");
@@ -24,7 +25,7 @@ pub const basename = "directory.key";
 const scope = "antfly/directory-primary-key/v1";
 const payload_bytes = 16 + @sizeOf(record.DataKey);
 pub const max_envelope_bytes = record.header_bytes + scope.len + 2 * contract.max_identity_bytes +
-    record.max_wrapped_key_bytes + payload_bytes + std.crypto.aead.chacha_poly.XChaCha20Poly1305.tag_length;
+    record.max_wrapped_key_bytes + payload_bytes + 1 + std.crypto.aead.chacha_poly.XChaCha20Poly1305.tag_length;
 
 pub const Managed = struct {
     io: std.Io,
@@ -32,6 +33,8 @@ pub const Managed = struct {
     /// Stable, unique owner supplied by the caller. Visible in the envelope
     /// and KMS context, so use an opaque catalog identifier for sensitive names.
     owner: []const u8,
+    /// Creation policy. Existing roots take the authenticated on-disk version.
+    protect_text_indexes: bool = false,
 
     fn identity(self: Managed) record.Identity {
         return .{ .scope = scope, .key = self.owner, .revision = 1 };
@@ -41,9 +44,10 @@ pub const Managed = struct {
 pub const Material = struct {
     key: record.DataKey,
     store_id: [16]u8,
+    protect_text_indexes: bool = false,
 
     pub fn create(io: std.Io) !Material {
-        var material: Material = undefined;
+        var material: Material = .{ .key = undefined, .store_id = undefined };
         errdefer material.deinit();
         try io.randomSecure(&material.store_id);
         try io.randomSecure(&material.key);
@@ -55,21 +59,24 @@ pub const Material = struct {
     }
 
     pub fn wrap(self: *const Material, alloc: std.mem.Allocator, io: std.Io, managed: Managed) ![]u8 {
-        var payload: [payload_bytes]u8 = undefined;
+        var payload: [payload_bytes + 1]u8 = undefined;
         defer std.crypto.secureZero(u8, &payload);
         @memcpy(payload[0..16], &self.store_id);
-        @memcpy(payload[16..], &self.key);
-        return record.seal(alloc, io, managed.provider, managed.identity(), &payload);
+        @memcpy(payload[16..payload_bytes], &self.key);
+        payload[payload_bytes] = 1;
+        return record.seal(alloc, io, managed.provider, managed.identity(), payload[0 .. payload_bytes + @as(usize, @intFromBool(self.protect_text_indexes))]);
     }
 };
 
 pub fn open(alloc: std.mem.Allocator, managed: Managed, encoded: []const u8) !Material {
     if (encoded.len > max_envelope_bytes) return error.CorruptInput;
     const view = try record.decode(encoded);
-    if (view.ciphertext.len != payload_bytes) return error.CorruptInput;
+    if (view.ciphertext.len != payload_bytes and view.ciphertext.len != payload_bytes + 1) return error.CorruptInput;
     var payload = try record.open(alloc, managed.provider, managed.identity(), encoded);
     defer payload.deinit(alloc);
-    return .{ .store_id = payload.bytes[0..16].*, .key = payload.bytes[16..][0..32].* };
+    const has_text = payload.bytes.len > payload_bytes;
+    if (has_text and payload.bytes[payload_bytes] != 1) return error.CorruptInput;
+    return .{ .protect_text_indexes = has_text, .store_id = payload.bytes[0..16].*, .key = payload.bytes[16..][0..32].* };
 }
 
 test "managed directory key binds the owner and preserves store identity across key retirement" {
@@ -110,6 +117,21 @@ test "managed directory key binds the owner and preserves store identity across 
     try std.testing.expectError(error.CorruptInput, open(alloc, old, tampered));
     var current = try open(alloc, old, envelope);
     defer current.deinit();
+    try std.testing.expect(!current.protect_text_indexes);
+    // Rewrapping cannot promote an old primary to a wider coverage claim.
+    var requested = new;
+    requested.protect_text_indexes = true;
+    const still_legacy = try current.wrap(alloc, io, requested);
+    defer alloc.free(still_legacy);
+    var legacy = try open(alloc, requested, still_legacy);
+    defer legacy.deinit();
+    try std.testing.expect(!legacy.protect_text_indexes);
+    second.protect_text_indexes = true;
+    const with_text = try second.wrap(alloc, io, new);
+    defer alloc.free(with_text);
+    var enrolled = try open(alloc, new, with_text);
+    defer enrolled.deinit();
+    try std.testing.expect(enrolled.protect_text_indexes);
     const rotated = try current.wrap(alloc, io, new);
     defer alloc.free(rotated);
     var restored = try open(alloc, new, rotated);

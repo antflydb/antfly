@@ -132,9 +132,8 @@ pub fn writeUnpublished(a: Allocator, io: std.Io, source: Dir, source_key: keys.
     defer a.free(envelope);
     var current = try keys.open(a, source_key, envelope);
     defer current.deinit();
-    var old = wal.Protection.initForDirectory(io, &current.key, current.store_id);
+    var old = wal.Protection.initForManaged(io, &current);
     defer old.deinit();
-    old.managed = true;
     var parsed = try loadManifest(a, io, source, &old);
     defer {
         std.crypto.secureZero(u8, parsed.raw);
@@ -144,15 +143,15 @@ pub fn writeUnpublished(a: Allocator, io: std.Io, source: Dir, source_key: keys.
 
     var next = try keys.Material.create(destination_key.io);
     defer next.deinit();
+    next.protect_text_indexes = destination_key.protect_text_indexes;
     if (std.crypto.timing_safe.eql([32]u8, next.key, current.key) or std.mem.eql(u8, &next.store_id, &current.store_id)) return error.InvalidNativeCheckpointDestination;
     const wrapped = try next.wrap(a, destination_key.io, destination_key);
     defer a.free(wrapped);
     var verified = try keys.open(a, destination_key, wrapped);
     defer verified.deinit();
     if (!std.crypto.timing_safe.eql([32]u8, next.key, verified.key) or !std.mem.eql(u8, &next.store_id, &verified.store_id)) return error.AuthenticationFailed;
-    var fresh = wal.Protection.initForDirectory(destination_key.io, &verified.key, verified.store_id);
+    var fresh = wal.Protection.initForManaged(destination_key.io, &verified);
     defer fresh.deinit();
-    fresh.managed = true;
     const sealed = try checkpoint.seal(a, &fresh, parsed.raw);
     defer a.free(sealed);
 

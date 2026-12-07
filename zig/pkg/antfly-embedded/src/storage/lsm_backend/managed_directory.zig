@@ -54,9 +54,8 @@ fn publish(storage: Storage, a: Allocator, path: []const u8, bytes: []const u8) 
 fn verified(alloc: Allocator, managed: envelope.Managed, encoded: []const u8, marker: [64]u8) !void {
     var check = try envelope.open(alloc, managed, encoded);
     defer check.deinit();
-    var scope = Protection.initForDirectory(managed.io, &check.key, check.store_id);
+    var scope = Protection.initForManaged(managed.io, &check);
     defer scope.deinit();
-    scope.managed = true;
     if (!std.crypto.timing_safe.eql([64]u8, scope.runMarker(), marker)) return error.AuthenticationFailed;
 }
 
@@ -86,14 +85,15 @@ pub fn mount(backend: anytype) !void {
         if (backend.options.backend.read_only or !backend.options.backend.create_if_missing) return error.LsmDirectoryKeyMissing;
         std.debug.assert(backend.root_writer_registered);
         try requireFreshRoot(storage, a, root);
-        break :blk try envelope.Material.create(managed.io);
+        var created = try envelope.Material.create(managed.io);
+        created.protect_text_indexes = managed.protect_text_indexes;
+        break :blk created;
     };
     defer material.deinit();
 
     const scope = try a.create(Protection);
     errdefer a.destroy(scope);
-    scope.* = .initForDirectory(managed.io, &material.key, material.store_id);
-    scope.managed = true;
+    scope.* = .initForManaged(managed.io, &material);
     errdefer scope.deinit();
 
     const encoded = existing orelse blk: {
@@ -135,9 +135,8 @@ pub fn replaceEnvelope(a: Allocator, storage: Storage, root: []const u8, managed
     }
     var material = try envelope.open(a, managed, disk);
     defer material.deinit();
-    var scope = Protection.initForDirectory(managed.io, &material.key, material.store_id);
+    var scope = Protection.initForManaged(managed.io, &material);
     defer scope.deinit();
-    scope.managed = true;
     if (!std.crypto.timing_safe.eql([64]u8, marker, scope.runMarker())) return error.AuthenticationFailed;
     const encoded = try material.wrap(a, managed.io, next);
     errdefer a.free(encoded);

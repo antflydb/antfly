@@ -209,6 +209,7 @@ pub const LoadedManifest = struct {
 /// occurs only after mutation admission reopens.
 pub const ExplicitPinSpec = struct {
     relative_path: []const u8,
+    expected_immutable_file: ?lsm_backend.storage_io.NativeFileIdentity = null,
     source: union(enum) {
         immutable_file: []const u8,
         committed_prefix: struct {
@@ -555,7 +556,9 @@ pub fn pinExplicitArtifacts(
             .immutable_file => |source_path| blk: {
                 const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ pin_root, relative });
                 pinned_path = path;
-                break :blk .{ .pinned_file = .{ .path = path, .stat = try pinArtifactFile(io, source_path, path) } };
+                const stat = try pinArtifactFile(io, source_path, path);
+                if (spec.expected_immutable_file) |expected| try expected.verifyLink(io, path);
+                break :blk .{ .pinned_file = .{ .path = path, .stat = stat } };
             },
             .committed_prefix => |prefix| blk: {
                 const reader = try prefix.storage.beginStableSequentialRead(alloc, prefix.path);

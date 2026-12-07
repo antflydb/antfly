@@ -4473,7 +4473,7 @@ pub const DB = struct {
                 .bind_cache_resource_manager = bind_cache_resource_manager,
                 .index_backends = effective_index_backends,
             };
-            const resolved_config = db_config.ResolvedOpenConfig.init(
+            var resolved_config = db_config.ResolvedOpenConfig.init(
                 effective_primary_backend,
                 opts.storage,
                 opts.lsm_cache,
@@ -4492,6 +4492,12 @@ pub const DB = struct {
             };
             const open_primary_started_ns = monotonicTimeNs();
             var opened_primary = try openPrimaryStore(alloc, path, core_opts);
+            // Child and shadow owners must take the key of their own mounted
+            // primary. Input options can have originated on another table.
+            resolved_config.index_backends.directory_text_owner = switch (opened_primary.owner) {
+                .lsm => |mounted| if (mounted.handle.backend.owned_directory_protection) |scope| if (scope.protect_text_indexes) scope else null else null,
+                else => null,
+            };
             var opened_primary_owned = true;
             errdefer if (opened_primary_owned) {
                 var failed_primary = opened_primary;

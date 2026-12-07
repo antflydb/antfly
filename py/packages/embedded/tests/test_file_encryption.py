@@ -279,3 +279,37 @@ def test_directory_keys_recover_root_and_table_primaries(require_native, tmp_pat
         with db.open_table("notes") as table:
             assert table.lookup("entry")["note"] == marker
         assert db.sql("SELECT note FROM vitals")["rows"] == [[marker]]
+
+
+@pytest.mark.parametrize("protected", [False, True], ids=["unprotected-control", "directory-keyring"])
+def test_directory_relational_index_and_text_segment_at_rest(require_native, tmp_path, protected):
+    root = tmp_path / "db"
+    options = {"storage": af.Storage.DIRECTORY}
+    if protected:
+        options.update(directory_owner="directory-index-test", directory_keyring=write_ring(tmp_path / "keyring"))
+    code = "code" + secrets.token_hex(25)
+    summary = "summary" + secrets.token_hex(25)
+    with af.open(root, **options) as db:
+        db.sql("CREATE TABLE entries (id BIGINT PRIMARY KEY, code TEXT, summary TEXT)")
+        db.sql(f"INSERT INTO entries (_id,id,code,summary) VALUES ('first',1,'{code}','{summary}')")
+        db.sql("CREATE INDEX by_code ON entries(code) INCLUDE (summary)")
+        db.sql("CREATE UNIQUE INDEX unique_code ON entries(code)")
+        assert db.sql(f"SELECT summary FROM entries WHERE code='{code}'")["rows"] == [[summary]]
+    with af.open(root, **options) as db:
+        with db.open_table("entries") as table:
+            result = table.search({"full_text_search": {"match": code, "field": "code"}, "limit": 4})
+            assert [hit["_id"] for hit in result["responses"][0]["hits"]["hits"]] == ["first"]
+        assert db.sql(f"SELECT summary FROM entries WHERE code='{code}'")["rows"] == [[summary]]
+    segments = list(root.rglob("*.seg"))
+    assert segments
+    markers = [value.encode() for value in (code, summary)]
+    exposed = {}
+    for path in root.rglob("*"):
+        if path.is_file():
+            data = path.read_bytes()
+            if any(marker in data for marker in markers):
+                exposed[path.relative_to(root)] = [marker in data for marker in markers]
+    if protected:
+        assert not exposed, exposed
+    else:
+        assert any(exposed.get(path.relative_to(root)) == [True, True] for path in segments)

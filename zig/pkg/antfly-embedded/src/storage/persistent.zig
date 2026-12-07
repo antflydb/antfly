@@ -51,6 +51,7 @@ const mem_backend = @import("mem_backend.zig");
 const native_catalog_backend = @import("native_catalog_backend.zig");
 const lsm_backend = @import("lsm_backend/mod.zig");
 const storage_io = lsm_backend.storage_io;
+const protected_text = @import("protected_text_segment.zig");
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const platform_time = @import("antfly_platform").time;
@@ -105,6 +106,9 @@ pub const PersistentIndexOptions = struct {
     io: ?std.Io = null,
     main_backend: MainBackend = .lsm,
     wal_backend: ?wal_mod.StorageBackend = null,
+    /// Enroll immutable native text segments under the protected main LSM.
+    protect_segment_files: bool = false,
+    directory_text: ?struct { parent: *const lsm_backend.WalProtection, index_name: []const u8 } = null,
     main_lsm_storage: ?lsm_backend.Storage = null,
     wal_storage: ?lsm_backend.Storage = null,
     main_lsm_options: lsm_backend.Options = .{ .flush_threshold = 1 },
@@ -246,9 +250,27 @@ pub const PersistentIndexMemoryStats = struct {
     segment_residency_evictions: u64 = 0,
 };
 
+const TextScopes = struct {
+    main: lsm_backend.WalProtection,
+    wal: lsm_backend.WalProtection,
+
+    fn derive(parent: *const lsm_backend.WalProtection, name: []const u8, comptime domain: []const u8) lsm_backend.WalProtection {
+        var key = parent.controlTag(domain, name);
+        defer std.crypto.secureZero(u8, &key);
+        return .initForDirectory(parent.io, &key, parent.scope_id);
+    }
+
+    fn destroy(self: *TextScopes, alloc: Allocator) void {
+        self.main.deinit();
+        self.wal.deinit();
+        alloc.destroy(self);
+    }
+};
+
 const SegmentFileStore = struct {
     allocator: Allocator,
     root_dir: []u8,
+    protection: ?protected_text.Protection = null,
     storage_owner: ?*storage_io.NativeStorage = null,
     storage: storage_io.Storage,
 
@@ -300,6 +322,7 @@ const SegmentFileStore = struct {
     }
 
     fn close(self: *SegmentFileStore) void {
+        if (self.protection) |*scope| scope.deinit();
         if (self.storage_owner) |owner| {
             owner.deinit();
             self.allocator.destroy(owner);
@@ -335,6 +358,7 @@ const SegmentFileStore = struct {
         const path = try self.pathAlloc(seg_id);
         defer self.allocator.free(path);
         errdefer if (delete_final_on_error) self.delete(seg_id);
+        if (self.protection) |*scope| return .fromNative(try protected_text.publish(self.allocator, self.storage, path, scope, seg_id, bytes));
 
         if (comptime builtin.os.tag != .freestanding) {
             if (self.storage_owner) |owner| {
@@ -372,6 +396,11 @@ const SegmentFileStore = struct {
         if (self.storage.vtable.open_leased_immutable_source != null or self.storage.vtable.map_immutable_artifact != null)
             return self.openPublishedSource(path);
         return .fromOwnedHeap(try self.allocator.dupe(u8, bytes));
+    }
+
+    fn beginWrite(self: *const SegmentFileStore, allocator: Allocator, path: []const u8, id: u64) !storage_io.AtomicWriteSink {
+        if (self.protection) |*scope| return protected_text.begin(allocator, self.allocator, self.storage, path, scope, id);
+        return self.storage.beginAtomicWrite(allocator, path);
     }
 
     fn openPublishedSource(self: *SegmentFileStore, path: []const u8) !index_mod.SegmentData {
@@ -1146,6 +1175,7 @@ pub const PersistentIndex = struct {
     writer: index_mod.IndexWriter,
     main_store: backend_erased.NamespaceStore,
     main_store_owner: MainStoreOwner,
+    text_scopes: ?*TextScopes = null,
     segment_files: ?SegmentFileStore,
     /// Set only when `segment_files == null` (the `.native_catalog` case).
     /// See `PersistentIndexOptions.scratch_dir` and `privateScratchDirectory`.
@@ -1642,7 +1672,20 @@ pub const PersistentIndex = struct {
     }
 
     /// Open or create a persistent index. Recovers existing state + replays WAL.
-    pub fn open(alloc: Allocator, opts: PersistentIndexOptions) !PersistentIndex {
+    pub fn open(alloc: Allocator, requested: PersistentIndexOptions) !PersistentIndex {
+        var opts = requested;
+        const scopes = if (opts.directory_text) |owner| blk: {
+            if (opts.main_lsm_options.wal_protection != null or opts.wal_lsm_options.wal_protection != null or
+                opts.main_lsm_options.directory_key != null or opts.wal_lsm_options.directory_key != null)
+                return error.InvalidProtectedSegmentConfiguration;
+            const owned = try alloc.create(TextScopes);
+            owned.* = .{ .main = TextScopes.derive(owner.parent, owner.index_name, "antfly/directory/text-main/v1"), .wal = TextScopes.derive(owner.parent, owner.index_name, "antfly/directory/text-wal/v1") };
+            opts.main_lsm_options.wal_protection = &owned.main;
+            opts.wal_lsm_options.wal_protection = &owned.wal;
+            opts.protect_segment_files = true;
+            break :blk owned;
+        } else null;
+        errdefer if (scopes) |owned| owned.destroy(alloc);
         // The new owner is unpublished until recovery completes.
         const storage_mu = try alloc.create(std.Io.Mutex);
         errdefer alloc.destroy(storage_mu);
@@ -1671,6 +1714,11 @@ pub const PersistentIndex = struct {
         const wal_path = try alloc.dupeSentinel(u8, wal_path_raw, 0);
         defer alloc.free(wal_path);
 
+        if (opts.protect_segment_files and (opts.main_backend != .lsm or opts.resolvedWalBackend() != .lsm or
+            opts.main_lsm_storage != null or opts.wal_storage != null or
+            opts.main_lsm_options.wal_protection == null or opts.main_lsm_options.wal_protection.?.runs == null or
+            opts.wal_lsm_options.wal_protection == null or opts.wal_lsm_options.wal_protection.?.runs == null))
+            return error.InvalidProtectedSegmentConfiguration;
         var segment_files: ?SegmentFileStore = null;
         // `.native_catalog` publishes small segments inline, as index-catalog
         // records in the same native transaction as their metadata (see
@@ -1692,6 +1740,11 @@ pub const PersistentIndex = struct {
             );
         }
         errdefer if (segment_files) |*store| store.close();
+
+        if (opts.protect_segment_files) {
+            const main = opts.main_lsm_options.wal_protection.?;
+            segment_files.?.protection = .{ .io = main.io, .key = main.controlTag("antfly/directory/text-segments/key/v1", &main.runs.?.key) };
+        }
 
         // Open WAL
         var wal = try wal_mod.WAL.open(wal_path.ptr, .{
@@ -1770,6 +1823,7 @@ pub const PersistentIndex = struct {
                 } else if (segment_files) |*store| blk: {
                     const segment_path = try store.pathAlloc(seg_id);
                     defer store.allocator.free(segment_path);
+                    if (store.protection) |*scope| break :blk .fromNative(try protected_text.open(alloc, store.storage, segment_path, scope, seg_id));
                     if (comptime builtin.os.tag != .freestanding) {
                         if (store.storage_owner != null) {
                             break :blk index_mod.SegmentData.fromMapped(store.mapFile(segment_path) catch |err| switch (err) {
@@ -1823,7 +1877,7 @@ pub const PersistentIndex = struct {
                 };
                 segment_data.madviseAccessPattern();
                 writer.addSegmentWithIdData(seg_id, segment_data) catch |err| {
-                    if (isStaleActiveSegmentDataError(err)) {
+                    if (!opts.protect_segment_files and isStaleActiveSegmentDataError(err)) {
                         try stale_active_ids.append(alloc, seg_id);
                         continue;
                     }
@@ -1899,8 +1953,9 @@ pub const PersistentIndex = struct {
             .main_store = opened_main.store,
             .main_store_owner = opened_main.owner,
             .segment_files = segment_files,
-            .scratch_dir = if (segment_files == null) opts.scratch_dir else null,
-            .scratch_requires_encryption = opts.scratch_requires_encryption,
+            .text_scopes = scopes,
+            .scratch_dir = if (opts.protect_segment_files) segment_files.?.root_dir else if (segment_files == null) opts.scratch_dir else null,
+            .scratch_requires_encryption = opts.scratch_requires_encryption or opts.protect_segment_files,
             .wal = wal,
             .committed_lsn = committed_lsn,
             .main_backend = opts.main_backend,
@@ -1960,6 +2015,7 @@ pub const PersistentIndex = struct {
         self.main_store_owner.close(self.alloc);
         if (self.retired_segment_file_deleter) |deleter| deleter.release();
         if (self.segment_files) |*store| store.close();
+        if (self.text_scopes) |owned| owned.destroy(self.alloc);
         self.unlockStorage();
         self.alloc.destroy(self.storage_mu);
         self.* = undefined;
@@ -1983,6 +2039,7 @@ pub const PersistentIndex = struct {
         self.main_store_owner.abandonAfterCrash(self.alloc);
         if (self.retired_segment_file_deleter) |deleter| deleter.release();
         if (self.segment_files) |*store| store.close();
+        if (self.text_scopes) |owned| owned.destroy(self.alloc);
         self.unlockStorage();
         self.alloc.destroy(self.storage_mu);
         self.* = undefined;
@@ -2942,6 +2999,15 @@ pub const PersistentIndex = struct {
     pub const NativeSegmentCheckpoint = struct {
         snapshot: *index_mod.IndexSnapshot,
         source_root: []const u8,
+        protected: bool = false,
+
+        fn physicalSource(self: *const NativeSegmentCheckpoint, data: index_mod.SegmentData) !index_mod.SegmentSource {
+            return if (self.protected) protected_text.ciphertext(data.source()) else data.source();
+        }
+
+        pub fn protectedFileIdentity(self: *const NativeSegmentCheckpoint, data: index_mod.SegmentData) !?storage_io.NativeFileIdentity {
+            return if (self.protected) try protected_text.fileIdentity(data.source()) else null;
+        }
 
         pub fn seal(self: *const NativeSegmentCheckpoint, alloc: Allocator, io: std.Io, destination_root: []const u8, cancellation: CancellationToken) !u64 {
             try fs_paths.createDirPathPortable(io, destination_root);
@@ -2952,8 +3018,11 @@ pub const PersistentIndex = struct {
                 defer alloc.free(source);
                 const target = try std.fmt.allocPrint(alloc, "{s}/{d}.seg", .{ destination_root, segment.id });
                 defer alloc.free(target);
+                const identity = try self.protectedFileIdentity(segment.data);
                 try std.Io.Dir.hardLink(.cwd(), source, .cwd(), target, io, .{});
-                total = std.math.add(u64, total, @intCast(segment.data.len())) catch return error.FileTooBig;
+                errdefer std.Io.Dir.cwd().deleteFile(io, target) catch {};
+                if (identity) |expected| try expected.verifyLink(io, target);
+                total = std.math.add(u64, total, (try self.physicalSource(segment.data)).len()) catch return error.FileTooBig;
             }
             try fs_paths.syncDirPortable(io, destination_root);
             return total;
@@ -2995,7 +3064,7 @@ pub const PersistentIndex = struct {
                 var hash = native_artifact_sink.Sha256.init(.{});
                 var read_buffer: [64 * 1024]u8 = undefined;
                 var offset: u64 = 0;
-                const source = segment.data.source();
+                const source = try self.physicalSource(segment.data);
                 while (offset < source.len()) {
                     try cancellation.check();
                     const bytes = read_buffer[0..@intCast(@min(read_buffer.len, source.len() - offset))];
@@ -3009,9 +3078,9 @@ pub const PersistentIndex = struct {
                 if (sink) |active| {
                     var digest: [native_artifact_sink.Sha256.digest_length]u8 = undefined;
                     hash.final(&digest);
-                    try active.record(destination, @intCast(segment.data.len()), digest);
+                    try active.record(destination, source.len(), digest);
                 }
-                total = std.math.add(u64, total, @intCast(segment.data.len())) catch
+                total = std.math.add(u64, total, source.len()) catch
                     return error.FileTooBig;
             }
             try fs_paths.syncDirPortable(io, destination_root);
@@ -3028,7 +3097,7 @@ pub const PersistentIndex = struct {
         self.lockStorage();
         defer self.unlockStorage();
         const segments = if (self.segment_files != null)
-            NativeSegmentCheckpoint{ .snapshot = self.writer.acquireSnapshot(), .source_root = self.segment_files.?.root_dir }
+            NativeSegmentCheckpoint{ .snapshot = self.writer.acquireSnapshot(), .source_root = self.segment_files.?.root_dir, .protected = self.segment_files.?.protection != null }
         else
             null;
         errdefer if (segments) |checkpoint| checkpoint.snapshot.release();
@@ -3478,7 +3547,7 @@ pub const PersistentIndex = struct {
         errdefer if (rollback_segment) self.deleteSegmentFile(seg_id);
 
         const store = &self.segment_files.?;
-        var publication_admission: ?NativeSegmentPublicationAdmission = if (store.storage_owner) |owner|
+        var publication_admission: ?NativeSegmentPublicationAdmission = if (store.protection != null) null else if (store.storage_owner) |owner|
             try NativeSegmentPublicationAdmission.init(owner)
         else
             null;
@@ -3491,7 +3560,7 @@ pub const PersistentIndex = struct {
         var writer = if (publication_admission) |*admission|
             try admission.beginAtomicWrite(self.alloc, path)
         else
-            try store.storage.beginAtomicWrite(self.alloc, path);
+            try store.beginWrite(self.alloc, path, seg_id);
         if (profile_enabled) begin_write_ns = platform_time.monotonicNs() - begin_write_start_ns;
         var writer_active = true;
         errdefer if (writer_active) writer.abort();
@@ -4309,7 +4378,7 @@ pub const PersistentIndex = struct {
         }
         const store = &(self.segment_files orelse return error.Unsupported);
         if (!self.supportsFileBackedSegmentArtifacts()) return error.Unsupported;
-        var publication_admission: ?NativeSegmentPublicationAdmission = if (store.storage_owner) |owner|
+        var publication_admission: ?NativeSegmentPublicationAdmission = if (store.protection != null) null else if (store.storage_owner) |owner|
             try NativeSegmentPublicationAdmission.init(owner)
         else
             null;
@@ -4348,7 +4417,7 @@ pub const PersistentIndex = struct {
         var writer = if (publication_admission) |*admission|
             try admission.beginAtomicWrite(work_alloc, path)
         else
-            try store.storage.beginAtomicWrite(work_alloc, path);
+            try store.beginWrite(work_alloc, path, new_seg_id);
         var writer_active = true;
         errdefer if (writer_active) writer.abort();
 
@@ -4611,6 +4680,14 @@ pub const PersistentIndex = struct {
         const segment_path = try store.pathAlloc(seg_id);
         defer store.allocator.free(segment_path);
 
+        if (store.protection) |*scope| {
+            var source = try protected_text.open(alloc, store.storage, segment_path, scope, seg_id);
+            defer source.close();
+            const bytes = try alloc.alloc(u8, std.math.cast(usize, source.len()) orelse return error.FileTooBig);
+            errdefer alloc.free(bytes);
+            try source.readInto(0, bytes);
+            return bytes;
+        }
         return store.storage.readFileAlloc(
             alloc,
             segment_path,
@@ -6015,6 +6092,13 @@ pub const PersistentIndex = struct {
                             const segment_path = try store.pathAlloc(seg_id);
                             defer self.alloc.free(segment_path);
 
+                            if (store.protection) |*scope| {
+                                var data = index_mod.SegmentData.fromNative(try protected_text.open(alloc, store.storage, segment_path, scope, seg_id));
+                                defer data.deinit(alloc);
+                                var range = try extractSegmentDataKeyRange(alloc, data);
+                                range.seg_id = seg_id;
+                                return range;
+                            }
                             if (store.storage.vtable.open_immutable_source != null) {
                                 var source = store.storage.openImmutableSource(alloc, segment_path) catch |source_err| switch (source_err) {
                                     error.FileNotFound => return error.NotFound,
@@ -11327,4 +11411,61 @@ test "persistent index applies peer level-0, merge and rebuild deltas" {
     try std.testing.expectEqual(@as(usize, 1), snapshot.segments.len);
     try std.testing.expectEqual(rebuilt_id, snapshot.segments[0].id);
     try std.testing.expectEqual(@as(u32, 1), snapshot.liveDocCount());
+}
+
+test "protected directory text index publishes searchable ciphertext and checkpoints pinned bytes" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    var main = lsm_backend.WalProtection.initForDirectory(io, &@as([32]u8, @splat(71)), @splat(42));
+    defer main.deinit();
+    var wal = lsm_backend.WalProtection.initForDirectory(io, &@as([32]u8, @splat(25)), @splat(42));
+    defer wal.deinit();
+    const opts = PersistentIndexOptions{ .path = path, .io = io, .protect_segment_files = true, .main_lsm_options = .{ .wal_protection = &main }, .wal_lsm_options = .{ .wal_protection = &wal } };
+    const marker = "classifieddirectorytext";
+    const seg = try buildSimpleSegment(a, "doc:confidential", marker);
+    defer a.free(seg);
+    {
+        var index = try PersistentIndex.open(a, opts);
+        defer index.close();
+        try index.indexSegment(seg);
+        const store = &index.segment_files.?;
+        const file = try store.pathAlloc(1);
+        defer a.free(file);
+        const raw = try store.storage.readFileAlloc(a, file, 65536);
+        defer a.free(raw);
+        try std.testing.expect(std.mem.indexOf(u8, raw, marker) == null);
+        try std.testing.expectEqualSlices(u8, raw, (try protected_text.ciphertext(index.snapshot().segments[0].data.source())).contiguous);
+        try std.testing.expectError(error.AuthenticationFailed, protected_text.open(a, store.storage, file, &store.protection.?, 2));
+        {
+            var pins = try index.pinNativeCheckpoints();
+            defer pins.deinit();
+            const dest = try std.fmt.allocPrint(a, "{s}/captured", .{std.mem.span(path)});
+            defer a.free(dest);
+            try std.testing.expectEqual(@as(u64, raw.len), try pins.segments.?.materialize(a, io, dest, CancellationToken.none));
+            const copied = try std.fmt.allocPrint(a, "{s}/1.seg", .{dest});
+            defer a.free(copied);
+            const checkpoint = try store.storage.readFileAlloc(a, copied, 65536);
+            defer a.free(checkpoint);
+            try std.testing.expectEqualSlices(u8, raw, checkpoint);
+            // The encrypted bytes can be identical while the pathname refers
+            // to a different inode. A pinned hardlink capture must detect it.
+            var replacement = try store.storage.beginAtomicWrite(a, file);
+            replacement.appendSlice(raw) catch |err| {
+                replacement.abort();
+                return err;
+            };
+            try replacement.finish();
+            const seal_dir = try std.fmt.allocPrint(a, "{s}/sealed", .{std.mem.span(path)});
+            defer a.free(seal_dir);
+            try std.testing.expectError(error.SourceFileChanged, pins.segments.?.seal(a, io, seal_dir, CancellationToken.none));
+        }
+    }
+    var reopened = try PersistentIndex.open(a, opts);
+    defer reopened.close();
+    const results = try reopened.snapshot().search(a, "body", &.{marker}, 10);
+    defer a.free(results.hits);
+    try std.testing.expectEqual(@as(u32, 1), results.total_count);
 }

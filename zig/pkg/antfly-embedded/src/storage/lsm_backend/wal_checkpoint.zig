@@ -54,6 +54,7 @@ const overhead = header_len + Aead.tag_length;
 const header_domain = "antfly/directory-wal/standalone-checkpoint-header/v1";
 
 fn checkpointKey(scope: *const Protection) [32]u8 {
+    if (scope.protect_text_indexes) return scope.controlTag("antfly/directory/standalone-checkpoint-key/text-indexes/v1", &scope.runs.?.key);
     if (scope.runs) |*runs| return scope.controlTag("antfly/directory/standalone-checkpoint-key/v1", &runs.key);
     return scope.controlTag("antfly/directory-wal/standalone-checkpoint-key/v1", "");
 }
@@ -88,9 +89,8 @@ pub fn verifyManagedControls(alloc: std.mem.Allocator, managed: directory_key.Ma
     if (version(manifest) != managed_directory_version or manifest.len > max_manifest_bytes) return error.InvalidManifest;
     var material = try directory_key.open(alloc, managed, envelope);
     defer material.deinit();
-    var scope = Protection.initForDirectory(managed.io, &material.key, material.store_id);
+    var scope = Protection.initForManaged(managed.io, &material);
     defer scope.deinit();
-    scope.managed = true;
     const plain = try open(alloc, &scope, manifest);
     defer alloc.free(plain);
     std.crypto.secureZero(u8, plain);

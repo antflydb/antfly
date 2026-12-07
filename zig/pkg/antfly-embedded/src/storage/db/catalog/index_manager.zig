@@ -1495,6 +1495,7 @@ pub const IndexManager = struct {
     /// `persistent.PersistentIndexOptions.scratch_dir`.
     native_catalog_scratch_dir: ?[]u8 = null,
     native_catalog_scratch_encrypted: bool = false,
+    directory_text_owner: ?*const lsm_backend_mod.WalProtection = null,
     /// #1216 (creation side): borrowed, set only by `addWithOptions`
     /// (never by anything reopen uses) for the duration of its one call
     /// into `openConfiguredIndexWithAuthorization`, and cleared
@@ -3739,6 +3740,7 @@ pub const IndexManager = struct {
             .base_path = try alloc.dupe(u8, base_path),
             .native_catalog_scratch_dir = native_catalog_scratch_dir,
             .native_catalog_scratch_encrypted = opts.native_catalog_scratch_encrypted,
+            .directory_text_owner = opts.directory_text_owner,
             .byte_range = .{ .start = "", .end = "" },
             .relaxed_split_durability = false,
             .leann_replication = opts.leann_replication,
@@ -10198,7 +10200,7 @@ pub const IndexManager = struct {
                     for (checkpoint.snapshot.segments) |segment| {
                         const source = try self.retainNativeBackupAllocation(&native_owned, try std.fmt.allocPrint(self.alloc, "{s}/{d}.seg", .{ checkpoint.source_root, segment.id }));
                         const relative = try self.retainNativeBackupAllocation(&native_owned, try std.fmt.allocPrint(self.alloc, "{s}/{d}.seg", .{ relative_root, segment.id }));
-                        try native_specs.append(self.alloc, .{ .relative_path = relative, .source = .{ .immutable_file = source } });
+                        try native_specs.append(self.alloc, .{ .relative_path = relative, .source = .{ .immutable_file = source }, .expected_immutable_file = try checkpoint.protectedFileIdentity(segment.data) });
                     }
                 },
             }
@@ -25412,6 +25414,7 @@ pub const IndexManager = struct {
                     .io = self.io,
                     .main_backend = self.text_main_backend,
                     .main_native_catalog_sink = self.text_main_native_catalog_sink,
+                    .directory_text = if (self.directory_text_owner) |parent| .{ .parent = parent, .index_name = cfg.name } else null,
                     .main_lsm_storage = self.effectiveTextMainStorage(),
                     .wal_storage = self.effectiveTextWalStorage(),
                     .main_lsm_options = self.text_main_lsm_options,

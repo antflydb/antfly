@@ -88,8 +88,13 @@ strings and keeps its key provider available for lazy table opens.
 
 Each named table gets a fresh primary data key bound to its numeric catalog ID
 and the root owner. Coverage includes document and relational primary records,
-the primary WAL, runs and manifests. Use encrypted volumes for secondary
-indexes, artifacts, temporary files and other storage outside that primary.
+the primary WAL, runs and manifests. Fresh keyring directories also derive
+independent keys for each full-text index's catalog, WAL and immutable
+segments. A directory enrolled by a primary-only build keeps its original
+format on reopen and rewrap. Its full-text segments can contain the original
+indexed values. Import an encrypted logical backup into a fresh enrolled
+directory to migrate. Keep encrypted volumes for other indexes, artifacts,
+history and temporary files. [Directory coverage and migration](ENCRYPTION.md#managed-directory-primaries)
 
 An operator rotating one named primary uses its path
 `embedded/tables/<id>` beneath the database and its derived owner. Compute

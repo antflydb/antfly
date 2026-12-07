@@ -312,6 +312,8 @@ pub const sparse_lsm_options_default = graph_reverse_lsm_options_default;
 pub const DenseNativeMigrationPolicySource = @import("runtime_callbacks.zig").DenseNativeMigrationPolicySource;
 
 pub const IndexBackendOptions = struct {
+    /// Borrowed from this database's mounted primary and rebound on every open.
+    directory_text_owner: ?*const lsm_backend_mod.WalProtection = null,
     text_main_backend: persistent_mod.MainBackend = .lsm,
     /// Required when `text_main_backend == .native_catalog` (Lite only). See
     /// `storage/native_catalog_backend.zig:Sink`.

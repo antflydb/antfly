@@ -3568,7 +3568,22 @@ fn closeFd(fd: std.posix.fd_t) void {
 pub const NativeFileIdentity = struct {
     device: u64,
     inode: u64,
+
+    pub fn verifyLink(self: NativeFileIdentity, io: std.Io, path: []const u8) !void {
+        if (comptime !supports_posix_fd_cache) return error.MappedArtifactUnsupported;
+        const stat = try std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
+        if (stat.kind != .file or !std.meta.eql(self, try nativePathIdentity(path))) return error.SourceFileChanged;
+    }
 };
+
+/// Identity of the descriptor that supplied the mapping, retained across
+/// rename and replacement. Only the native mapping owner carries this proof.
+pub fn mappedFileIdentity(mapping: @import("../../segment_source.zig").MappedArtifact) !NativeFileIdentity {
+    if (comptime !supports_posix_fd_cache) return error.MappedArtifactUnsupported;
+    if (mapping.release != NativeMappedArtifact.release or mapping.context == null) return error.MappedArtifactUnsupported;
+    const pinned: *NativeMappedArtifact = @ptrCast(@alignCast(mapping.context.?));
+    return pinned.identity;
+}
 
 pub fn nativeFileIdentity(fd: std.posix.fd_t) !NativeFileIdentity {
     if (comptime builtin.os.tag == .linux) {
