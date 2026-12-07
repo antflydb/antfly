@@ -932,7 +932,9 @@ fn publishNativeShard(a: Allocator, io: std.Io, location: *backups_api.BackupLoc
 fn publishLocalNativeShard(a: Allocator, io: std.Io, source: []const u8, dest: []const u8, shard: *const backups_api.ShardSnapshot) !void {
     const parent = std.fs.path.dirname(dest) orelse ".";
     try backups_api.ensureDirPathWithIo(io, parent);
-    try @import("../db/generation_lifecycle.zig").syncTreePortable(a, io, source);
+    // Extraction synced every output file before closing it. Flush the
+    // directory entries that linked those files into the final tree.
+    try @import("../db/generation_lifecycle.zig").syncTreePortable(a, io, source, .directories);
     renameNativeShard(a, io, source, dest, shard) catch |err| switch (err) {
         error.CrossDevice => {
             // Explicit scratch may be on a different volume. Only the final
@@ -2182,14 +2184,21 @@ test "lite restore staging expands a self-contained native AFB2 bundle" {
 test "native shard publication moves a verified tree and safely copies across volumes" {
     const a = std.testing.allocator;
     const io = std.testing.io;
-    const Across = struct {
+    const Probe = struct {
+        var file_syncs: usize = 0;
+        fn sync(raw: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
+            const stat = file.stat(std.testing.io) catch return error.InputOutput;
+            if (stat.kind == .file) file_syncs += 1;
+            return std.testing.io.vtable.fileSync(raw, file);
+        }
+
         fn rename(raw: ?*anyopaque, old_dir: std.Io.Dir, old: []const u8, new_dir: std.Io.Dir, new: []const u8) std.Io.Dir.RenamePreserveError!void {
             if (std.mem.eql(u8, std.fs.path.basename(old), "source")) return error.CrossDevice;
             return std.testing.io.vtable.dirRenamePreserve(raw, old_dir, old, new_dir, new);
         }
     };
     var vtable = io.vtable.*;
-    vtable.dirRenamePreserve = Across.rename;
+    vtable.fileSync = Probe.sync;
     for ([_]bool{ false, true }) |cross| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -2205,8 +2214,16 @@ test "native shard publication moves a verified tree and safely copies across vo
         try backups_api.populateShardArtifactIntegrity(a, io, .native, source, &shard);
         defer a.free(shard.artifact_sha256);
         const initial = try tmp.dir.statFile(io, "source/row", .{});
-        const publication_io: std.Io = if (cross) .{ .userdata = io.userdata, .vtable = &vtable } else io;
+        {
+            const input = try tmp.dir.openFile(io, "source/row", .{});
+            defer input.close(io);
+            try input.sync(io);
+        }
+        Probe.file_syncs = 0;
+        vtable.dirRenamePreserve = if (cross) Probe.rename else io.vtable.dirRenamePreserve;
+        const publication_io: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
         try publishLocalNativeShard(a, publication_io, source, dest, &shard);
+        try std.testing.expectEqual(@as(usize, @intFromBool(cross)), Probe.file_syncs);
         try backups_api.verifyShardArtifactIntegrity(a, io, .native, dest, &shard);
         const published = try tmp.dir.statFile(io, "repo/group/row", .{});
         try std.testing.expectEqual(!cross, initial.inode == published.inode);

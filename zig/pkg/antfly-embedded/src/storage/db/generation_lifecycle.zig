@@ -999,7 +999,7 @@ pub const StagedGeneration = struct {
         if (self.closed or self.published) return error.InvalidGenerationTransition;
         try self.manager.validateStaging(self.transition_id, self.live_path);
         if (!pathExists(io, self.staging_path)) return error.GenerationStagingMissing;
-        try syncTreePortable(self.alloc, io, self.staging_path);
+        try syncTreePortable(self.alloc, io, self.staging_path, .files_and_directories);
         const parent = std.fs.path.dirname(self.staging_path) orelse if (std.fs.path.isAbsolute(self.staging_path)) "/" else ".";
         try fs_paths.syncDirPortable(io, parent);
         self.sealed = true;
@@ -1909,7 +1909,7 @@ fn acquirePublishedGenerationReadWithRuntimeAndIo(
     return read_lease;
 }
 
-pub fn syncTreePortable(alloc: Allocator, io: std.Io, root: []const u8) !void {
+pub fn syncTreePortable(alloc: Allocator, io: std.Io, root: []const u8, mode: enum { files_and_directories, directories }) !void {
     if (builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .freestanding) return;
 
     var dir = if (std.fs.path.isAbsolute(root))
@@ -1920,10 +1920,11 @@ pub fn syncTreePortable(alloc: Allocator, io: std.Io, root: []const u8) !void {
 
     var iterator = dir.iterate();
     while (try iterator.next(io)) |entry| {
+        if (mode == .directories and entry.kind != .directory) continue;
         const child = try std.fs.path.join(alloc, &.{ root, entry.name });
         defer alloc.free(child);
         switch (entry.kind) {
-            .directory => try syncTreePortable(alloc, io, child),
+            .directory => try syncTreePortable(alloc, io, child, mode),
             .file => {
                 const file = if (std.fs.path.isAbsolute(child))
                     try std.Io.Dir.openFileAbsolute(io, child, .{})
