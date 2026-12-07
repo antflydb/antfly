@@ -102,5 +102,17 @@
         "peak_footprint_bytes": 453102904
       }
     ]
+  },
+  "spiderbeetle_sustained_mixed_prefill": {
+    "scope": "One warm-file 3750/512 request in the same package and 4096 MiB expert budget as the capped pilot. The smaller edges preserved the full frozen native history. The earlier pure 512-row schedule changed the history at output 18. The sustained mixed run had no same-cohort control.",
+    "prompt_tokens": 3750,
+    "output_tokens": 512,
+    "prefill_calls": 12,
+    "prompt_ids_sha256_le_i32": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+    "output_ids_sha256_le_i32": "724a55b067711fca73cec9c6c1bf0c16aac475d80fc72364efe80364a6e142b9",
+    "output_ids_match": true,
+    "prefill_s": 51.83,
+    "decode_s": 81.846,
+    "fresh_s": 134.295356
   }
 }
