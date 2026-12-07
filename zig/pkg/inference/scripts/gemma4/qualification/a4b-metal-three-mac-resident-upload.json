@@ -228,7 +228,7 @@
     ]
   },
   "prefix_coordinator_pilot": {
-    "method": "One serial 128-output pair with forwarded uploads on both resident workers. Both runs launched fresh workers. Prefix means Spiderbeetle relayed on two strictly host-key-verified SSH connections. Its request time includes the caller SSH connection and the return of the receipt.",
+    "method": "One serial pair at each output cap in opposite order with forwarded uploads on both resident workers. Both runs launched fresh workers. Prefix means Spiderbeetle relayed on two strictly host-key-verified SSH connections. Its request time includes the caller SSH connection and the return of the receipt.",
     "runs": [
       {
         "arm": "prefix",
@@ -254,6 +254,32 @@
           5.38890242199966,
           9.23064220400056,
           6.366067164999777
+        ]
+      },
+      {
+        "arm": "caller",
+        "cap": 512,
+        "output_ids_sha256_le_i32": "724a55b067711fca73cec9c6c1bf0c16aac475d80fc72364efe80364a6e142b9",
+        "prefill_s": 23.891801665999992,
+        "decode_s": 74.21823266699994,
+        "request_s": 105.40736604199992,
+        "decode_stage_and_transport_s": [
+          18.918009468997525,
+          29.611084758001994,
+          25.68913844000042
+        ]
+      },
+      {
+        "arm": "prefix",
+        "cap": 512,
+        "output_ids_sha256_le_i32": "724a55b067711fca73cec9c6c1bf0c16aac475d80fc72364efe80364a6e142b9",
+        "prefill_s": 24.721655458,
+        "decode_s": 54.112097167,
+        "request_s": 86.35116116699999,
+        "decode_stage_and_transport_s": [
+          7.415448378999976,
+          26.581732582000033,
+          20.114916205999997
         ]
       }
     ]

@@ -109,5 +109,124 @@
       "refinement_ns": 897265403,
       "request_ns": 1245461965
     }
+  },
+  "reverse_order_cache_replay": {
+    "method": "One further process pair per previously losing file in reverse order. mincore showed every language and vision GGUF page resident before all four launches. The final sampled storage counters show that each process still read bytes from storage. Full native token IDs matched the previously frozen requests.",
+    "runs": [
+      {
+        "engine": "fork",
+        "rep": 0,
+        "case": "invoice",
+        "fresh_s": 14.171475699,
+        "first_commit_s": 13.174019146,
+        "output_tokens": 15,
+        "passes": 2,
+        "answer": "<|channel>thought\n<channel|>The invoice number is 12345.",
+        "peak_rss_bytes": 4877058048,
+        "sampled_gpu_peak_bytes": 54016196608,
+        "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+        "cache_prelaunch": {
+          "text-bf16.gguf": [
+            12339072,
+            12339072
+          ],
+          "goal-diffusion-mmproj-bf16-verified.gguf": [
+            291706,
+            291706
+          ]
+        },
+        "max_storage_read_bytes": 3483205632,
+        "max_process_read_bytes": 53378210049
+      },
+      {
+        "engine": "native",
+        "rep": 0,
+        "case": "invoice",
+        "fresh_s": 15.45109053,
+        "first_commit_s": 14.668123662,
+        "output_tokens": 15,
+        "passes": 2,
+        "answer": "The invoice number is 12345.",
+        "peak_rss_bytes": 2070745088,
+        "sampled_gpu_peak_bytes": 53309915136,
+        "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+        "cache_prelaunch": {
+          "text-bf16.gguf": [
+            12339072,
+            12339072
+          ],
+          "goal-diffusion-mmproj-bf16-verified.gguf": [
+            291706,
+            291706
+          ]
+        },
+        "max_storage_read_bytes": 4062670848,
+        "max_process_read_bytes": 50683970528,
+        "timing_ns": {
+          "load_and_prompt_ns": 13627812794,
+          "media_projection_ns": 3120189036,
+          "prompt_prefill_ns": 386112136,
+          "refinement_ns": 649940747,
+          "request_ns": 1036142850
+        }
+      },
+      {
+        "engine": "native",
+        "rep": 0,
+        "case": "forward",
+        "fresh_s": 12.130239532,
+        "first_commit_s": 11.318225726,
+        "output_tokens": 27,
+        "passes": 3,
+        "answer": "The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue",
+        "peak_rss_bytes": 2064527360,
+        "sampled_gpu_peak_bytes": 53166981120,
+        "input_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+        "cache_prelaunch": {
+          "text-bf16.gguf": [
+            12339072,
+            12339072
+          ],
+          "goal-diffusion-mmproj-bf16-verified.gguf": [
+            291706,
+            291706
+          ]
+        },
+        "max_storage_read_bytes": 1017208832,
+        "max_process_read_bytes": 50683942696,
+        "timing_ns": {
+          "load_and_prompt_ns": 10014571973,
+          "media_projection_ns": 1955293652,
+          "prompt_prefill_ns": 356776590,
+          "refinement_ns": 934970544,
+          "request_ns": 1291847805
+        }
+      },
+      {
+        "engine": "fork",
+        "rep": 0,
+        "case": "forward",
+        "fresh_s": 9.944876428,
+        "first_commit_s": 8.987934928,
+        "output_tokens": 27,
+        "passes": 3,
+        "answer": "<|channel>thought\n<channel|>The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue",
+        "peak_rss_bytes": 4877131776,
+        "sampled_gpu_peak_bytes": 53876539392,
+        "input_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+        "cache_prelaunch": {
+          "text-bf16.gguf": [
+            12339072,
+            12339072
+          ],
+          "goal-diffusion-mmproj-bf16-verified.gguf": [
+            291706,
+            291706
+          ]
+        },
+        "max_storage_read_bytes": 207220736,
+        "max_process_read_bytes": 53379334863
+      }
+    ]
   }
 }
