@@ -50,6 +50,15 @@ the native dot-general is a single-threaded reference path.
 - The convolution module's depthwise conv runs on time-major rows through the
   threaded `depthwiseCausalConv1d`.
 - The mel filterbank projection only visits each filter's nonzero bins.
+- Relative-position projections (`relative_k_proj` over the `2T-1`
+  sinusoidal positions) depend only on the frame count. For `T` frames they
+  are the centre rows of the projection for any longer input, so the native
+  model keeps one projection per layer for the longest input seen and slices
+  it. The cache is capped at 256 MiB; 30 s chunks need about 74 MB at
+  f32. This removes about 8% of the encoder's linear FLOPs.
+- The panel GEMM broadcasts A straight from its rows instead of packing each
+  `mr`-row tile. Results are bit-identical. At 368 rows the f32 kernel runs
+  at about 520 GFLOP/s on four cores, against 470 when packing.
 - Model load runs 2 s of silence through the model, so the prepacking happens
   before the first request.
 
@@ -111,12 +120,12 @@ text normalizer on both reference and hypothesis. RTF is compute time
 
 | Runtime | Model | Weights | WER | RTF |
 | --- | --- | --- | ---: | ---: |
-| Native CPU | Parakeet TDT 0.6B v3 | f32 | 3.34% | 0.091 |
+| Native CPU | Parakeet TDT 0.6B v3 | f32 | 3.34% | 0.089 |
 | | | F16 | 3.34% | 0.088 |
-| | | Q4_0 | 3.08% | 0.092 |
-| | Parakeet CTC 0.6B | f32 | 2.57% | 0.080 |
-| | | F16 | 2.57% | 0.077 |
-| | | Q4_0 | 3.08% | 0.081 |
+| | | Q4_0 | 3.08% | 0.101 |
+| | Parakeet CTC 0.6B | f32 | 2.57% | 0.079 |
+| | | F16 | 2.57% | 0.078 |
+| | | Q4_0 | 3.08% | 0.079 |
 | | Whisper small | f32 | 6.07% | 1.08 |
 | WebAssembly (one thread) | Parakeet TDT 0.6B v3 | f32 | 3.42% | 1.44 |
 | | | F16 | 3.42% | 1.58 |
@@ -129,27 +138,39 @@ text normalizer on both reference and hypothesis. RTF is compute time
 
   | Model | PyTorch f32 | Native f32 | Native F16 | Native Q4_0 |
   | --- | ---: | ---: | ---: | ---: |
-  | TDT 0.6B v3 | 42.7 s | 43.4 s | 41.6 s | 43.9 s |
-  | CTC 0.6B | 35.4 s | 38.1 s | 36.8 s | 38.6 s |
+  | TDT 0.6B v3 | 46.9 s | 41.7 s | 40.9 s | 47.5 s |
+  | CTC 0.6B | 35.5 s | 37.1 s | 36.3 s | 36.9 s |
 
-  Repeated runs on this VM vary by about 5%. Most of the remaining time is
-  in the encoder linears, which run at about 250 GFLOP/s against about 290
-  for PyTorch's `aten::mm`.
+  The first clip is excluded on both sides, since it holds PyTorch's
+  warm-up. This VM's speed drifts by up to 40% over minutes, so only runs
+  made back to back are compared. Absolute times here come from a slow
+  phase; in a fast phase CTC f32 took 25.5 s natively against 23.8 s for
+  PyTorch. Across three alternating rounds, native CTC f32 was 6-10%
+  slower than PyTorch, and TDT f32 6-11% faster. HF's TDT decode loop runs
+  in Python.
+
+  Per clip, native CTC is faster on short inputs (under 40 encoder frames),
+  even at 40-70 frames, and 15-20% slower above 150 frames. Single-threaded,
+  the panel GEMM matches MKL at 100-368 rows (about 125 GFLOP/s each in the
+  same phase). On four cores MKL keeps 10-20% ahead at 100-230 rows. Deeper
+  k blocks, narrower column blocks, taller register tiles, and software
+  prefetch of the next weight block did not narrow this.
 - Wasm transcripts match native ones on 71 to 72 of 73 utterances; the 20 s
   chunking splits the longer clips, costing about one word.
 - Whisper small runs one file per process, so each clip pays the model load
   and first-use weight preparation, and Whisper always encodes a padded 30 s
   window. Parakeet runs warm after its first clip. Whisper's RTF is therefore
   an upper bound, but its WER is not affected.
-- The three precisions now run at about the same speed natively. F16 is
-  slightly faster because it streams half the weight bytes. Q4_0 CTC moved
+- Natively, F16 is slightly faster than f32 because it streams half the
+  weight bytes. Q4_0 matches f32 on CTC and is about 14% slower on TDT;
+  Q4_0 rows are decoded on every call rather than prepacked. Q4_0 CTC moved
   from 2.91% to 3.08% WER (two words): its linears now use f32 activations
   over decoded Q4_0 rows instead of the previous quantized-activation kernel.
   The WebAssembly rows were measured before these native changes. In wasm the
   three precisions run at about the same speed.
 
-Encoder time on the 29 s clip (native f32, 368 encoder frames): 2.07 s in
-total, of which feed-forward is 0.98 s, attention 0.58 s, convolution modules
-0.26 s and subsampling 0.26 s. Linears account for 1.40 s of that. The TDT
-decode adds 0.19 s: 0.07 s in the joint network and 0.12 s in the prediction
-network. The `transcribe` JSON reports these sections per file.
+Encoder time on the 29 s clip (native f32, 368 encoder frames, slow phase):
+1.99 s in total, of which feed-forward is 0.92 s, attention 0.60 s,
+convolution modules 0.24 s and subsampling 0.23 s. Linears account for 1.33 s
+of that. The TDT decode adds 0.17 s: 0.06 s in the joint network and 0.11 s
+in the prediction network. The `transcribe` JSON reports these sections per file.
