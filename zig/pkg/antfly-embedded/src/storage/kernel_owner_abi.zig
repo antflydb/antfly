@@ -126,9 +126,13 @@ pub const WalOpenResult = extern struct {
     next_lsn: u64 = 1,
 };
 
+/// Values 0 and 1 retain the original reposition flag encoding. Older
+/// owners reject 2 before appending, so they cannot acknowledge it unsynced.
+pub const WalAppendMode = enum(u8) { ordinary = 0, positioned = 1, synced = 2, _ };
+
 pub const WalAppendRequest = extern struct {
     version: u32 = abi_version,
-    reposition_if_empty: u8 = 0,
+    mode: WalAppendMode = .ordinary,
     _reserved0: [3]u8 = @splat(0),
     expected_next_lsn: u64 = 1,
     data: BorrowedBytes = .{},

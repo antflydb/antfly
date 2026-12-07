@@ -87,15 +87,15 @@ pub fn append(
 ) callconv(.c) abi.Status {
     out_result.* = .{};
     if (request.version != abi.abi_version) return .invalid_abi;
-    if (!validBool(request.reposition_if_empty) or
-        (request.reposition_if_empty != 0 and request.expected_next_lsn == 0))
-        return .invalid_argument;
+    if (request.mode == .positioned and request.expected_next_lsn == 0) return .invalid_argument;
     const handle = asHandle(raw) orelse return .invalid_argument;
 
-    const assigned_lsn = (if (request.reposition_if_empty != 0)
-        handle.wal.appendAt(request.expected_next_lsn, request.data.slice())
-    else
-        handle.wal.append(request.data.slice())) catch |err| {
+    const assigned_lsn = (switch (request.mode) {
+        .ordinary => handle.wal.append(request.data.slice()),
+        .positioned => handle.wal.appendAt(request.expected_next_lsn, request.data.slice()),
+        .synced => handle.wal.appendSynced(request.data.slice()),
+        _ => return .invalid_argument,
+    }) catch |err| {
         if (err == error.WalLsnMismatch) return .wal_lsn_mismatch;
         return statusFromError(err);
     };
@@ -113,6 +113,39 @@ pub fn sync(raw: ?*anyopaque, request: *const abi.WalSyncRequest) callconv(.c) a
     const handle = asHandle(raw) orelse return .invalid_argument;
     handle.wal.sync(request.force != 0) catch |err| return statusFromError(err);
     return .ok;
+}
+
+test "storage owner synced WAL append survives loss of unsynced device state" {
+    const a = std.testing.allocator;
+    const path = "/metadata/agents/voter/wal";
+    for ([_]bool{ false, true }) |no_sync| {
+        var device = @import("antfly_local_sources").storage_sim_runtime.ModeledDevice.init(a);
+        defer device.deinit();
+        const options: wal_mod.WalOptions = .{ .backend = .lsm, .no_sync = no_sync, .storage = device.storage() };
+        {
+            var voter: Handle = .{ .wal = try wal_mod.WAL.open(path, options) };
+            defer voter.wal.abandonAfterCrash();
+            var receipt: abi.WalAppendResult = .{};
+            try std.testing.expectEqual(abi.Status.ok, append(&voter, &.{ .mode = .synced, .data = .fromSlice("vote") }, &receipt));
+            try std.testing.expectEqual(@as(u64, 1), receipt.assigned_lsn);
+            try device.device().crash();
+        }
+        {
+            var voter: Handle = .{ .wal = try wal_mod.WAL.open(path, options) };
+            defer voter.wal.abandonAfterCrash();
+            try std.testing.expectEqual(@as(u64, 1), voter.wal.lastLsn());
+            var receipt: abi.WalAppendResult = .{ .assigned_lsn = 1 };
+            device.injectSyncFailure();
+            try std.testing.expect(append(&voter, &.{ .mode = .synced, .data = .fromSlice("next") }, &receipt) != .ok);
+            try std.testing.expectEqual(@as(u64, 0), receipt.assigned_lsn);
+            try device.device().crash();
+        }
+        var reopened = try wal_mod.WAL.open(path, options);
+        defer reopened.close();
+        const vote = (try reopened.readAt(a, 1)) orelse return error.LostAcknowledgedVote;
+        defer a.free(vote.data);
+        try std.testing.expectEqualStrings("vote", vote.data);
+    }
 }
 
 pub fn truncatePrefix(raw: ?*anyopaque, request: *const abi.WalPositionRequest) callconv(.c) abi.Status {

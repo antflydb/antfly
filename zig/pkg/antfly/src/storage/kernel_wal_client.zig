@@ -91,8 +91,17 @@ pub const WAL = struct {
     }
 
     pub fn append(self: *WAL, data: []const u8) !u64 {
+        return self.appendWithMode(data, .ordinary);
+    }
+
+    pub fn appendSynced(self: *WAL, data: []const u8) !u64 {
+        return self.appendWithMode(data, .synced);
+    }
+
+    fn appendWithMode(self: *WAL, data: []const u8, mode: abi.WalAppendMode) !u64 {
         var result = abi.WalAppendResult{};
         try statusToError(abi.antfly_storage_wal_append(self.handle, &.{
+            .mode = mode,
             .expected_next_lsn = 0,
             .data = .fromSlice(data),
         }, &result));
@@ -106,7 +115,7 @@ pub const WAL = struct {
         const expected_next_lsn = try std.math.add(u64, expected_lsn, 1);
         var result = abi.WalAppendResult{};
         try statusToError(abi.antfly_storage_wal_append(self.handle, &.{
-            .reposition_if_empty = 1,
+            .mode = .positioned,
             .expected_next_lsn = expected_lsn,
             .data = .fromSlice(data),
         }, &result));

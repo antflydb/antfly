@@ -17,6 +17,7 @@
 //! linked storage kernel. Keep the contract-only owner root lightweight.
 
 test {
+    _ = @import("storage/kernel_wal_owner.zig");
     _ = @import("storage/kernel_owner_handoff_reopen_test.zig");
     _ = @import("storage/kernel_owner_legacy_terminal_test.zig");
 }
