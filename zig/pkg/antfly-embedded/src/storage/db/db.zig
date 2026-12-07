@@ -101742,6 +101742,148 @@ test "db managed directory native checkpoint recovers with its captured wrapping
     try std.testing.expectError(error.NativeBackupArtifactMissing, native_backup.validateAndMaterialize(a, io, snapshot, source.path()));
 }
 
+test "db republish managed primary preserves pending intents versions and opaque namespaces across independent owners" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(base);
+    const root = try std.fs.path.join(a, &.{ base, "original" });
+    defer a.free(root);
+    const sealed = try std.fs.path.join(a, &.{ base, "snapshot" });
+    defer a.free(sealed);
+    const dest = try std.fs.path.join(a, &.{ base, "recipient" });
+    defer a.free(dest);
+    const failed = try std.fs.path.join(a, &.{ base, "failed" });
+    defer a.free(failed);
+    const Keyring = @import("../../common/secret_keyring.zig").Keyring;
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.json", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.json", .data =
+        \\{"active":"b","keys":[{"id":"b","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    const old_path = try tmp.dir.realPathFileAlloc(io, "a.json", a);
+    defer a.free(old_path);
+    const new_path = try tmp.dir.realPathFileAlloc(io, "b.json", a);
+    defer a.free(new_path);
+    var old_ring = Keyring{ .alloc = a, .io = io, .path = old_path };
+    var new_ring = Keyring{ .alloc = a, .io = io, .path = new_path };
+    const old: lsm_backend_mod.DirectoryKey = .{ .io = io, .owner = "shard-A", .provider = old_ring.provider() };
+    const new: lsm_backend_mod.DirectoryKey = .{ .io = io, .owner = "shard-B", .provider = new_ring.provider() };
+    var options = OpenOptions{ .start_optional_runtimes = false, .start_index_workers = false };
+    options.primary_backend.lsm.directory_key = old;
+    options.primary_backend.lsm.table_block_compression = .none;
+    const blob = try a.alloc(u8, 700 * 1024);
+    defer a.free(blob);
+    try io.randomSecure(blob);
+    var txn_id: types.TxnId = undefined;
+    var deleted_version: u64 = 0;
+    var live_version: u64 = 0;
+    var run_id: u64 = 0;
+    var run_count: usize = 0;
+    const receipt = OrderedApplyReceipt{ .term = 3, .index = 8 };
+    {
+        var db = try DB.open(a, root, options);
+        defer db.close();
+        try db.batch(.{ .writes = &.{ .{ .key = "live", .value = "{\"v\":1}" }, .{ .key = "gone", .value = "{}" } }, .timestamp_ns = 100 });
+        try db.batch(.{ .writes = &.{.{ .key = "live", .value = "{\"v\":2}" }}, .deletes = &.{"gone"}, .timestamp_ns = 120 });
+        live_version = try db.getTimestamp(a, "live");
+        deleted_version = try db.getTimestamp(a, "gone");
+        try db.applyOrderedCommittedMutation(.{ .writes = &.{.{ .key = "applied", .value = "{}" }} }, receipt, true);
+        try db.recordReplicationApplied(97);
+        txn_id = try db.beginTransaction(180);
+        try db.writeIntents(txn_id, &.{.{ .key = "prepared", .value = "{\"v\":3}" }}, &.{});
+        const backend = db.core.primary_store_owner.lsmBackend().?;
+        var raw = try backend.beginWrite();
+        defer raw.abort();
+        try raw.put(.{ .name = "independent" }, "\x00unrecognized", blob);
+        try raw.commit();
+        var pin = try backend.pinNativeCheckpoint();
+        defer pin.deinit();
+        _ = try pin.materialize(io, sealed, .none);
+        run_count = pin.run_ids.len;
+        var largest: u64 = 0;
+        for (pin.run_ids, pin.run_sizes) |id, size| if (size > largest) {
+            largest = size;
+            run_id = id;
+        };
+        try std.testing.expect(largest > blob.len);
+        try std.testing.expectError(error.InvalidNativeCheckpoint, native_backup.republishManagedPrimary(a, io, root, old, failed, new, .none));
+    }
+    try std.testing.expectError(error.LsmSplitRequiresDistinctStore, native_backup.republishManagedPrimary(a, io, sealed, old, failed, old, .none));
+    try native_backup.republishManagedPrimary(a, io, sealed, old, dest, new, .none);
+    try std.testing.expectError(error.PathAlreadyExists, native_backup.republishManagedPrimary(a, io, sealed, old, dest, new, .none));
+
+    const src_run = try std.fmt.allocPrint(a, "snapshot/runs/{d}.tbl", .{run_id});
+    defer a.free(src_run);
+    const dst_run = try std.fmt.allocPrint(a, "recipient/runs/{d}.tbl", .{run_id});
+    defer a.free(dst_run);
+    const input = try tmp.dir.readFileAlloc(io, src_run, a, .limited(16 * 1024 * 1024));
+    defer a.free(input);
+    const output = try tmp.dir.readFileAlloc(io, dst_run, a, .limited(16 * 1024 * 1024));
+    defer a.free(output);
+    try std.testing.expectEqual(input.len, output.len);
+    try std.testing.expect(!std.mem.eql(u8, input, output));
+    const StopDuringCopy = struct {
+        remaining: usize,
+        fn canceled(ptr: *const anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+            if (self.remaining == 0) return true;
+            self.remaining -= 1;
+            return false;
+        }
+    };
+    var stop: StopDuringCopy = .{ .remaining = 2 + run_count };
+    try std.testing.expectError(error.Canceled, native_backup.republishManagedPrimary(a, io, sealed, old, failed, new, .{ .ptr = &stop, .is_cancelled_fn = StopDuringCopy.canceled }));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "failed", .{}));
+    const CompetingCreator = struct {
+        parent: std.Io.Dir,
+        polls: usize = 0,
+        created: bool = false,
+        fn poll(ptr: *const anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+            self.polls += 1;
+            if (self.polls == 2) {
+                self.parent.createDir(std.testing.io, "failed", .default_dir) catch return true;
+                self.created = true;
+            }
+            return false;
+        }
+    };
+    var competing: CompetingCreator = .{ .parent = tmp.dir };
+    try std.testing.expectError(error.PathAlreadyExists, native_backup.republishManagedPrimary(a, io, sealed, old, failed, new, .{ .ptr = &competing, .is_cancelled_fn = CompetingCreator.poll }));
+    try std.testing.expect(competing.created);
+    // The competitor's empty directory survived intact.
+    try tmp.dir.deleteDir(io, "failed");
+    input[0] ^= 1;
+    try tmp.dir.writeFile(io, .{ .sub_path = src_run, .data = input });
+    try std.testing.expectError(error.AuthenticationFailed, native_backup.republishManagedPrimary(a, io, sealed, old, failed, new, .none));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "failed", .{}));
+    var siblings = tmp.dir.iterate();
+    while (try siblings.next(io)) |entry| try std.testing.expect(!std.mem.startsWith(u8, entry.name, "failed.restore-stage-"));
+
+    try tmp.dir.deleteFile(io, "a.json");
+    options.primary_backend.lsm.directory_key = new;
+    var copy = try DB.open(a, dest, options);
+    defer copy.close();
+    try std.testing.expect(try copy.orderedMutationAlreadyApplied(receipt));
+    try std.testing.expectEqual(@as(u64, 97), try copy.replicationAppliedSequence());
+    try std.testing.expectEqual(deleted_version, try copy.getTimestamp(a, "gone"));
+    try std.testing.expect((try copy.get(a, "gone")) == null);
+    try std.testing.expectEqual(live_version, try copy.getTimestamp(a, "live"));
+    {
+        var raw = try copy.core.primary_store_owner.lsmBackend().?.beginRead();
+        defer raw.abort();
+        try std.testing.expectEqualSlices(u8, blob, try raw.get(.{ .name = "independent" }, "\x00unrecognized"));
+    }
+    try copy.commitTransaction(txn_id, 181);
+    const prepared = (try copy.get(a, "prepared")).?;
+    defer a.free(prepared);
+    try std.testing.expectEqualStrings("{\"v\":3}", prepared);
+}
+
 test "db directory primary WAL protects document and relational values across reopen" {
     const a = std.testing.allocator;
     for ([_]bool{ false, true }) |protect_runs| {

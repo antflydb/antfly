@@ -107,7 +107,7 @@ pub fn physicalSize(logical: u64) !u64 {
 }
 
 pub const Writer = struct {
-    destination: *storage_io.AtomicWriteSink,
+    destination: Destination,
     suite: Suite,
     key: Key,
     salt: Salt,
@@ -121,7 +121,23 @@ pub const Writer = struct {
     used: usize = 0,
     sealed: bool = false,
 
+    const Destination = union(enum) {
+        atomic: *storage_io.AtomicWriteSink,
+        staged: *std.Io.Writer,
+
+        fn append(self: Destination, bytes: []const u8) !void {
+            switch (self) {
+                .atomic => |writer| try writer.appendSlice(bytes),
+                .staged => |writer| try writer.writeAll(bytes),
+            }
+        }
+    };
+
     pub fn init(self: *Writer, destination: *storage_io.AtomicWriteSink, protection: *const Protection, id: u64) !void {
+        return self.initTo(.{ .atomic = destination }, protection, id);
+    }
+
+    fn initTo(self: *Writer, destination: Destination, protection: *const Protection, id: u64) !void {
         var salt: Salt = undefined;
         try protection.io.randomSecure(&salt);
         self.* = .{ .key = protection.fileKey(id, &salt, protection.write_suite), .suite = protection.write_suite, .salt = salt, .destination = destination };
@@ -137,6 +153,25 @@ pub const Writer = struct {
         return .{ .ptr = self, .vtable = &.{ .len = len, .append_slice = append, .append_byte = appendByte, .write_at = patch } };
     }
 
+    /// Re-encrypt authenticated logical SST pages directly in the ciphertext
+    /// assembly buffer. The caller publishes the containing staged directory.
+    pub fn reencrypt(self: *Writer, source: *const Reader, destination: *std.Io.Writer, protection: *const Protection, id: u64, cancellation: @import("antfly_cancellation").CancellationToken) !void {
+        try self.initTo(.{ .staged = destination }, protection, id);
+        defer self.deinit();
+        self.length = std.math.cast(usize, source.length) orelse return error.FileTooBig;
+        self.prefix = source.prefix;
+        var offset: usize = @min(prefix_len, self.length);
+        while (offset < self.length) {
+            if (self.ready == 0) try cancellation.check();
+            const n = @min(block_len, self.length - offset);
+            try source.readInto(offset, self.buffer[self.ready..][0..n]);
+            self.used = n;
+            try self.sealPage();
+            offset += n;
+        }
+        try self.finish();
+    }
+
     fn len(raw: *anyopaque) usize {
         const self: *Writer = @ptrCast(@alignCast(raw));
         return self.length;
@@ -144,7 +179,7 @@ pub const Writer = struct {
 
     fn writeBatch(self: *Writer) !void {
         if (self.ready == 0) return;
-        try self.destination.appendSlice(self.buffer[0..self.ready]);
+        try self.destination.append(self.buffer[0..self.ready]);
         self.ready = 0;
     }
 
@@ -203,7 +238,7 @@ pub const Writer = struct {
         footer[8..40].* = self.salt;
         std.mem.writeInt(u64, footer[40..48], self.length, .little);
         self.suite.encrypt(footer[48..][0..prefix_len], footer[48 + prefix_len ..], &self.prefix, footer[0..48], nonce(footer_slot), self.key);
-        try self.destination.appendSlice(&footer);
+        try self.destination.append(&footer);
     }
 };
 

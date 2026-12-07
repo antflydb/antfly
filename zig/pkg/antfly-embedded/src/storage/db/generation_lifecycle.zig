@@ -1011,18 +1011,25 @@ pub const StagedGeneration = struct {
     /// admission. Every successful call must be followed by commitPublication
     /// or rollbackPublication.
     pub fn publishPrepared(self: *StagedGeneration) !PublicationOutcome {
-        if (self.io) |io| return try self.publishPreparedWithIo(io);
-        var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
-        defer io_impl.deinit();
-        return try self.publishPreparedWithIo(io_impl.io());
+        return self.preparePublication(.replace);
     }
 
-    fn publishPreparedWithIo(self: *StagedGeneration, io: std.Io) !PublicationOutcome {
+    const Destination = enum { replace, create };
+
+    fn preparePublication(self: *StagedGeneration, destination: Destination) !PublicationOutcome {
+        if (self.io) |io| return try self.publishPreparedWithIo(io, destination);
+        var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
+        defer io_impl.deinit();
+        return try self.publishPreparedWithIo(io_impl.io(), destination);
+    }
+
+    fn publishPreparedWithIo(self: *StagedGeneration, io: std.Io, destination: Destination) !PublicationOutcome {
         if (self.closed or self.published) return error.InvalidGenerationTransition;
         try self.manager.validateExclusive(self.transition_id, self.live_path);
         if (!pathExists(io, self.staging_path)) return error.GenerationStagingMissing;
         const parent = std.fs.path.dirname(self.live_path) orelse if (std.fs.path.isAbsolute(self.live_path)) "/" else ".";
         const had_live_generation = pathExists(io, self.live_path);
+        if (destination == .create and had_live_generation) return error.PathAlreadyExists;
         try writePublicationMarker(self.alloc, io, self.staging_path, .{
             .phase = .prepared,
             .retained_name = std.fs.path.basename(self.staging_path),
@@ -1045,7 +1052,11 @@ pub const StagedGeneration = struct {
             return outcome;
         }
 
-        try std.Io.Dir.rename(std.Io.Dir.cwd(), self.staging_path, std.Io.Dir.cwd(), self.live_path, io);
+        const cwd = std.Io.Dir.cwd();
+        switch (destination) {
+            .create => try cwd.renamePreserve(self.staging_path, cwd, self.live_path, io),
+            .replace => try cwd.rename(self.staging_path, cwd, self.live_path, io),
+        }
 
         self.published = true;
         const outcome = syncPublishedParent(io, parent);
@@ -1159,6 +1170,14 @@ pub const StagedGeneration = struct {
     /// validation step.
     pub fn publish(self: *StagedGeneration) !PublicationOutcome {
         const outcome = try self.publishPrepared();
+        try self.commitPublication();
+        return outcome;
+    }
+
+    /// Atomically admits a new generation only if the destination still does
+    /// not exist, including when a competing creator bypasses the lease.
+    pub fn publishNew(self: *StagedGeneration) !PublicationOutcome {
+        const outcome = try self.preparePublication(.create);
         try self.commitPublication();
         return outcome;
     }
