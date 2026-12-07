@@ -265,3 +265,12 @@ On a shared Apple M4 Max running macOS 27.0.1, all 16 ReleaseSafe clusters compl
 | 4 | QuePaxa | 27.0 | 163.8 ms | 155.2 ms | 165.9 ms | 168 ms | 1,118 ms |
 
 Raft had higher steady-state throughput in every matched pair. Increasing concurrency from one to four clients gave QuePaxa little additional throughput and increased tail latency on all three routes. Its preassigned successor recovered reads and job admission sooner in every matched pair. Seven Raft trials reported a startup admission refusal, and six reported one during cold recovery. Those probes are included in the cold timings when they occur after restart.
+
+To compare two QuePaxa implementations on the same workload and check rolling compatibility, keep the previous metadata executable and run both commands from `zig/`.
+
+```sh
+python3 bench/consensus/hosted_agent_comparison.py zig-out/bin/antfly-metadata --previous-quepaxa /path/to/previous/antfly-metadata
+python3 bench/consensus/hosted_agent_recovery.py zig-out/bin/antfly-metadata --previous-binary /path/to/previous/antfly-metadata
+```
+
+The rolling test starts three previous-build processes, upgrades each follower while the original worker admits jobs, then upgrades the worker on its original disk. It kills all three after the candidate accepts a job. The previous executable reopens the two non-writers, transfers ownership and accepts another job. The returning candidate reads the rollback worker's job and rejects a stale worker nomination.

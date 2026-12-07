@@ -54,11 +54,11 @@ class MetadataCluster:
     def __exit__(self, *_):
         self.close()
 
-    def start(self, node, mode=None, claim=None, *, incarnation="2" * 32):
+    def start(self, node, mode=None, claim=None, *, incarnation="2" * 32, binary=None):
         home = self.root / str(node)
         home.mkdir(exist_ok=True)
         command = [
-            self.binary,
+            binary or self.binary,
             "--id",
             str(node),
             "--data-dir",
@@ -143,6 +143,16 @@ class MetadataCluster:
             raise AssertionError("job receipt and Location disagree")
         return accepted, location
 
+    def check_retired_worker(self, node):
+        try:
+            self.create_job(node)
+        except urllib.error.HTTPError as err:
+            with err:
+                if err.code != 503:
+                    raise
+        else:
+            raise AssertionError("the retired worker accepted a new job")
+
     def check_read(self, node, path, expected, accepted=None):
         url = self.cluster[str(node)]["orchestration_url"] + path
         try:
@@ -202,25 +212,70 @@ def exercise(binary, root):
         host.start(2, "recover", 0)
         host.wait_for(2, "retained the newer committed worker assignment")
         host.check_read(2, job_path, 200, accepted)
-        try:
-            host.create_job(2)
-        except urllib.error.HTTPError as err:
-            with err:
-                if err.code != 503:
-                    raise
-        else:
-            raise AssertionError("the retired worker accepted a new job")
+        host.check_retired_worker(2)
         accepted, job_path = host.create_job(3)
         for node in (1, 2, 3):
             host.check_read(node, job_path, 200, accepted)
 
 
+def exercise_rolling(candidate, previous, root):
+    with MetadataCluster(candidate, root) as host:
+        for node in (1, 2, 3):
+            host.start(node, "provision", 0 if node == 2 else None, binary=previous)
+        for node in (1, 2, 3):
+            host.wait_for(node, "agent placement verified")
+        host.wait_for(2, "agent worker assigned group=901 node=2 generation=2")
+        receipts = [host.create_job(2, "before upgrade")]
+
+        for node in (1, 3, 2):
+            host.stop(node)
+            if node != 2:
+                receipts.append(host.create_job(2, f"upgrading follower {node}"))
+            host.start(node, "recover")
+            host.wait_for(node, "agent placement verified")
+            for receipt, path in receipts:
+                host.check_read(node, path, 200, receipt)
+            receipts.append(host.create_job(2, f"upgraded node {node}"))
+
+        # Only the old executable and the two non-writers' candidate-written
+        # directories are available to recover the last acknowledged job.
+        for node in (2, 1, 3):
+            host.stop(node)
+        host.start(1, "recover", 2, binary=previous)
+        host.start(3, "recover", binary=previous)
+        host.wait_for(1, "agent worker assigned group=901 node=1 generation=")
+        host.wait_for(3, "agent placement verified")
+        receipts.append(host.create_job(1, "after rollback"))
+        for node in (1, 3):
+            for receipt, path in receipts:
+                host.check_read(node, path, 200, receipt)
+        host.start(2, "recover", 0)
+        host.wait_for(2, "retained the newer committed worker assignment")
+        host.check_retired_worker(2)
+        for receipt, path in receipts:
+            host.check_read(2, path, 200, receipt)
+        return len(receipts)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    parser.add_argument(
+        "--previous-binary",
+        type=Path,
+        help="also exercise a rolling upgrade and cold rollback from this build",
+    )
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         exercise(args.binary.resolve(), Path(tmp))
     print(
         "Production metadata agent provisioning, quorum loss and cold worker handoff passed."
     )
+    if args.previous_binary:
+        with tempfile.TemporaryDirectory() as tmp:
+            count = exercise_rolling(
+                args.binary.resolve(), args.previous_binary.resolve(), Path(tmp)
+            )
+        print(
+            f"Rolling upgrade and cold previous-build majority recovered {count} acknowledged jobs."
+        )

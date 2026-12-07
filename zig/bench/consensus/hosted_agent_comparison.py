@@ -257,9 +257,23 @@ def trial(binary, root, engine, clients, jobs, warmups):
         }
 
 
+def fingerprint(binary):
+    digest = hashlib.sha256()
+    with binary.open("rb") as stream:
+        build = os.fstat(stream.fileno())
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    return build, digest.hexdigest()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    parser.add_argument(
+        "--previous-quepaxa",
+        type=Path,
+        help="pair the candidate with this previous QuePaxa metadata binary",
+    )
     parser.add_argument("--jobs", type=int, default=128)
     parser.add_argument("--warmups", type=int, default=4)
     parser.add_argument("--clients", type=int, nargs="+", default=[1, 4])
@@ -272,14 +286,16 @@ def main():
         parser.error(
             "positive counts and at most one client per measured job are required"
         )
-    binary = args.binary.resolve()
-    digest = hashlib.sha256()
-    with binary.open("rb") as stream:
-        build = os.fstat(stream.fileno())
-        for chunk in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(chunk)
+    candidate = args.binary.resolve()
+    profiles = [("raft", candidate), ("quepaxa", candidate)]
+    if args.previous_quepaxa:
+        profiles[0] = ("quepaxa", args.previous_quepaxa.resolve())
+    builds = {path: fingerprint(path) for path in {path for _, path in profiles}}
+    if args.previous_quepaxa and len({digest for _, digest in builds.values()}) != 2:
+        parser.error(
+            "candidate and previous QuePaxa executables have identical contents"
+        )
     environment = {
-        "binary_sha256": digest.hexdigest(),
         "os": platform.platform(),
         "cpu_count": os.cpu_count(),
     }
@@ -290,8 +306,8 @@ def main():
             + args.clients[: pair % len(args.clients)]
         )
         for clients in levels:
-            engines = ("raft", "quepaxa") if pair % 2 == 0 else ("quepaxa", "raft")
-            for engine in engines:
+            for engine, binary in profiles if pair % 2 == 0 else reversed(profiles):
+                build, digest = builds[binary]
                 with tempfile.TemporaryDirectory(
                     prefix="antfly-job-comparison-"
                 ) as root:
@@ -315,7 +331,14 @@ def main():
                             "metadata executable changed during comparison"
                         )
                     print(
-                        json.dumps({"pair": pair + 1, **environment, **result}),
+                        json.dumps(
+                            {
+                                "pair": pair + 1,
+                                "binary_sha256": digest,
+                                **environment,
+                                **result,
+                            }
+                        ),
                         flush=True,
                     )
 
