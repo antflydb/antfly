@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Drive real WAL-backed replicas over stdio and kill them at durable boundaries."""
 
+import argparse
 import json
 import os
 import select
 import shutil
 import signal
 import subprocess
-import sys
 import tempfile
 import time
 from pathlib import Path
@@ -1655,11 +1655,56 @@ def exercise_cross_shard(binary, directory):
                 peer.kill(verify=False)
 
 
+def exercise_mixed_votes(binary, previous, directory):
+    root = directory / "mixed-votes"
+    root.mkdir()
+    nodes = [Replica(previous if i == 1 else binary, root, i) for i in range(3)]
+    a, b, c = nodes
+    update = 'batch docs {"transforms":[{"key":"document","operations":[{"op":"$inc","path":"count","value":1}]}],"sync_level":"write"}'
+
+    def start(*available):
+        for node in available:
+            node.start("table-recover" if node.url else "table-create")
+        routes = " ".join(node.url for node in nodes)
+        for node in available:
+            node.check(routes, "configured")
+
+    def state(node, count):
+        expect(json.loads(node.request("lookup read_index document")), {"count": count})
+
+    try:
+        start(a, b, c)
+        c.kill()
+        # The new proposer needs the previous decoder for every quorum.
+        a.check(
+            'batch docs {"inserts":{"document":{"count":0}},"sync_level":"write"}', "ok"
+        )
+        for _ in range(10):
+            a.check(update, "ok")
+        a.kill()
+        b.kill()
+        start(b, c)
+        state(b, 10)
+        state(c, 10)
+        # The previous proposer sends legacy votes to the new decoder.
+        b.check(update, "ok")
+        state(c, 11)
+    finally:
+        for node in nodes:
+            node.kill(verify=False)
+
+
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--previous-binary", type=Path)
+    args = parser.parse_args()
+    binary = args.binary.resolve()
+    if args.previous_binary and args.previous_binary.resolve() == binary:
+        parser.error("the previous and candidate executables must differ")
     cache = Path(".zig-cache")
     cache.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="quepaxa-process-", dir=cache) as root:
-        binary = Path(sys.argv[1]).resolve()
         directory = Path(root).resolve()
         exercise(binary, directory)
         exercise_stalled_voter(binary, directory)
@@ -1672,6 +1717,9 @@ if __name__ == "__main__":
         exercise_routed_table(binary, directory)
         exercise_table_reads(binary, directory)
         exercise_cross_shard(binary, directory)
+        if args.previous_binary:
+            exercise_mixed_votes(binary, args.previous_binary.resolve(), directory)
+            print("Mixed-version native votes and cold recovery passed.")
     print(
         "Process recovery passed at reciprocal agent placement, metadata host placement, metadata and table voter enrollment, fenced metadata publication, vote, decision, application, document projection, native mutation, cross-shard decision delivery, history import and epoch activation boundaries."
     )
