@@ -401,11 +401,28 @@ frame lengths, run IDs, group and namespace IDs, and optional origin and
 frozen-cut metadata. [Raft transfer](pkg/antfly/src/raft/storage/native_snapshot.zig)
 · [Native checkpoint transfer](pkg/antfly-embedded/src/storage/db/managed_primary_transfer.zig)
 
+With trusted sender and recipient key contexts, the native follower receiver
+can stage the current primary and its relational frozen base in one private
+generation. It checks namespace, range, applied position and frozen binding
+before publication. The macOS and Linux ARM64 fixtures reopened the published follower
+under its own credentials, advanced its ordered write receipt and verified the
+frozen base still served the original value. The receiver takes a whole Raft
+payload in memory. Derived stores it rebuilds have separate storage policies.
+[Receiver](pkg/antfly/src/raft/storage/native_snapshot_receiver.zig)
+
+The native data Raft apply store can also mount under trusted local keys.
+It derives separate owners for the store sentinel and each group. A logical
+snapshot install stages a fresh encrypted candidate. A group can continue
+serving after its keyring goes offline and needs the keyring on cold reopen.
+Managed senders reject snapshot creation before they write a plaintext spool.
+The managed regression passed on macOS and Linux ARM64, and all 31 macOS
+apply-store cases passed. [Raft apply store](pkg/antfly/src/data/storage/raft_apply_store.zig)
+
 The catalog representation reserves a nonsecret 128-bit
 `storage.primary_key_policy_id`, rendered as 32 lowercase hex digits.
 Catalog read support permits inspection of the policy. Server creation
 and owner admission reject it until nodes can resolve local credentials and
-protect Raft logs, apply storage and follower installation. The group protocol
+activate all required Raft, apply, snapshot and recovery paths together. The group protocol
 advertisement still excludes NRSP4.
 
 Managed SDK mounts reuse authenticated, decoded blocks within each physical
