@@ -334,3 +334,5 @@ Four interleaved trials at each batch size compared the paired WAL with its imme
 The median matched throughput gain was 13.0% for single-row inserts, 18.8% for single-row updates, 24.6% for eight-row inserts, and 20.1% for eight-row updates.
 
 A separate loopback trace of 32 sequential inserts with the paired WAL recorded a missing-predecessor response from each follower on every slot. The proposer sends the previous decision and retries the vote when a follower reports that gap.
+
+A repeat through the build target verified another 10,368 documents. Median matched throughput gains were 9.6% and 9.1% for single-row inserts and updates, and 15.6% and 16.8% for eight-row inserts and updates. With the paired WAL, QuePaxa handled 227 single-row inserts/s and 214 single-row updates/s. Raft handled 441 and 401 respectively. For eight-row batches, QuePaxa handled 1,602 inserts/s and 1,581 updates/s. Raft handled 2,678 and 2,820 respectively. [Repeat results and executable digests](results/native-rows-paired-wal-repeat-macos-arm64.jsonl)
