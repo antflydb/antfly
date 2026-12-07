@@ -24,6 +24,7 @@
 #include <sys/stat.h>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 // Round FP32 to the nearest BF16 value, with ties to even.
 static void convert(uint16_t *d, const float *v, size_t n) {
   for (size_t i = 0; i < n; i++) {
@@ -556,6 +557,26 @@ static MPSGraphTensorData *mappedBf16Weight(id<MTLDevice> device, int fd,
   return nil;
 }
 
+// The file contents are read on every call. Only a completed projection can
+// return its staging allocation, and concurrent calls never share live storage.
+struct Bf16WeightStaging {
+  std::mutex mutex;
+  id<MTLBuffer> spare = nil;
+
+  id<MTLBuffer> take(id<MTLDevice> device, size_t bytes) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (spare.device != device || spare.length < bytes) return nil;
+    id<MTLBuffer> result = spare;
+    spare = nil;
+    return result;
+  }
+
+  void put(id<MTLBuffer> buffer) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (buffer.length >= spare.length || buffer.device != spare.device) spare = buffer;
+  }
+};
+
 static int deviceBf16Matrix(void *input, void *weight, void *output, size_t m,
                             size_t k, size_t n, int fd, uint64_t offset,
                             size_t inputOffset = 0, size_t outputOffset = 0) {
@@ -570,6 +591,18 @@ static int deviceBf16Matrix(void *input, void *weight, void *output, size_t m,
           (x.length - inputOffset) / 4 < m * k || (fd < 0 && w.length / 4 < n * k) ||
           (y.length - outputOffset) / 4 < m * n)
         return 2;
+      static Bf16WeightStaging staging;
+      static const bool reuseFileStaging = [] {
+        const char *value = std::getenv("ANTFLY_INFERENCE_METAL_REUSE_BF16_FILE_STAGING");
+        return value && std::strcmp(value, "1") == 0;
+      }();
+      const size_t weightBytes = n * k * sizeof(uint16_t);
+      const bool reuse = reuseFileStaging && fd >= 0 && weightBytes <= (8u << 20);
+      auto weightBuffer = [&]() -> id<MTLBuffer> {
+        id<MTLBuffer> buffer = reuse ? staging.take(x.device, weightBytes) : nil;
+        if (buffer) return buffer;
+        return [x.device newBufferWithLength:weightBytes options:MTLResourceStorageModeShared];
+      };
       if (m == 1) {
         if (fd < 0)
           return reference_vector(x, w, y, k, n);
@@ -579,11 +612,12 @@ static int deviceBf16Matrix(void *input, void *weight, void *output, size_t m,
           auto mapped = mappedBf16Buffer(x.device, fd, offset, n * k * sizeof(uint16_t), &prefix);
           if (mapped) return reference_vector<true>(x, mapped, y, k, n, prefix, inputOffset, outputOffset);
         }
-        auto packed = [x.device newBufferWithLength:n * k * sizeof(uint16_t)
-                                            options:MTLResourceStorageModeShared];
+        auto packed = weightBuffer();
         if (!packed) return 3;
         if (int status = readBf16Weight(packed, fd, offset, n * k * sizeof(uint16_t))) return status;
-        return reference_vector<true>(x, packed, y, k, n, 0, inputOffset, outputOffset);
+        int status = reference_vector<true>(x, packed, y, k, n, 0, inputOffset, outputOffset);
+        if (!status && reuse) staging.put(packed);
+        return status;
       }
       id<MTLDevice> device = x.device;
       static id<MTLCommandQueue> queue = [device newCommandQueue];
@@ -595,8 +629,7 @@ static int deviceBf16Matrix(void *input, void *weight, void *output, size_t m,
       const char *mapped = std::getenv("ANTFLY_DIFFUSIONGEMMA_METAL_MAP_EXPERT_MATRIX");
       if (fd >= 0 && mapped && std::strcmp(mapped, "1") == 0)
         wt = mappedBf16Weight(device, fd, offset, n, k);
-      auto b = wt ? nil : [device newBufferWithLength:n * k * 2
-                                             options:MTLResourceStorageModeShared];
+      auto b = wt ? nil : weightBuffer();
       auto c = [device newBufferWithLength:m * n * 2
                                    options:MTLResourceStorageModeShared];
       if (!a || (!wt && !b) || !c || !pack || !widen)
@@ -682,6 +715,7 @@ static int deviceBf16Matrix(void *input, void *weight, void *output, size_t m,
       if (finish.error)
         return 6;
 
+      if (reuse && b) staging.put(b);
       return 0;
     } @catch (NSException *e) {
       fprintf(stderr, "%s\n", e.reason.UTF8String);
