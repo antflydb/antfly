@@ -156,6 +156,7 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
             .storage_kernel => .all,
             .local_query => .common,
         };
+        if (unit == .distributed) role_mod.addImport("quepaxa", role_imports.quepaxa);
         switch (unit) {
             .cli => role_imports.configureCli(role_mod, link_libc),
             .inference => role_imports.configureInference(b, role_mod, link_libc),

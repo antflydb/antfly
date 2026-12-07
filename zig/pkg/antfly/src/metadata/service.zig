@@ -11233,7 +11233,12 @@ pub const MetadataHttpService = struct {
         _ = try mount.resolve(grant);
         _ = try self.ensureTableTopologyProtocolReadyWithContext(.{}, metadata_topology_protocol.bound_agent_placement_version);
         _ = try self.proposeTransitionCommandAndWaitAppliedInTerm(.{ .reserve_agent_placement = grant }, term);
-        _ = try self.confirmedAgentGroup();
+        _ = self.confirmedAgentGroup() catch |err| switch (err) {
+            // The command was applied and the source declined it. Repeated
+            // startup retries would only append more rejected reservations.
+            error.MissingAgentPlacement => return error.AgentPlacementRejected,
+            else => return err,
+        };
     }
 
     fn jobTokenLocked(self: *MetadataHttpService, node: u64, term: u64) !@import("job_state.zig").WorkToken {

@@ -2589,7 +2589,11 @@ test "Raft metadata commits one external agent placement across leader transfer 
     try exerciseRaftAgentAuthority(.external_placement);
 }
 
-fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placement }) !void {
+test "QuePaxa HTTP public metadata server co-locates three voters on the Raft peer listeners" {
+    try exerciseRaftAgentAuthority(.hosted_agents);
+}
+
+fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placement, hosted_agents }) !void {
     const runtime = @import("runtime.zig");
     const research = @import("../api/research_jobs.zig");
     const progress = @import("../raft/runtime_loop.zig").ManagedProgressDriver;
@@ -2609,6 +2613,12 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
         entry.* = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(std.testing.io, .{});
         peer.* = .{ .node_id = node, .raft_url = "", .orchestration_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{entry.*.?.socket.address.getPort()}) };
     }
+    var peer_ports: [3]?std.Io.net.Server = @splat(null);
+    defer for (&peer_ports) |*entry| if (entry.*) |*listener| listener.deinit(std.testing.io);
+    if (scenario == .hosted_agents) for (&endpoints, &peer_ports) |*peer, *entry| {
+        entry.* = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(std.testing.io, .{});
+        peer.raft_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{entry.*.?.socket.address.getPort()});
+    };
     var servers: [3]runtime.Server = undefined;
     var opened: usize = 0;
     defer for (servers[0..opened]) |*server| server.deinit();
@@ -2617,7 +2627,19 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
         entry.*.?.deinit(std.testing.io);
         entry.* = null;
         const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/authority-{d}", .{ tmp.sub_path, peer.node_id });
+        const bind_port = if (peer_ports[opened]) |*listener| blk: {
+            const port = listener.socket.address.getPort();
+            listener.deinit(std.testing.io);
+            peer_ports[opened] = null;
+            break :blk port;
+        } else 0;
         server.* = try runtime.Server.init(alloc, .{
+            .bind_port = bind_port,
+            .agent_voter = if (scenario == .hosted_agents) .{
+                .io = std.testing.io,
+                .profile = .{ .group = 901, .incarnation = @splat('2'), .mode = .provision, .claim_from_generation = if (peer.node_id == 2) 0 else null },
+                .key = @splat(37),
+            } else null,
             .local_node_id = peer.node_id,
             .metadata_group_id = group,
             .metadata_cluster_peers = &endpoints,
@@ -2664,6 +2686,42 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
             if (try server.server.svc.metadataIncarnation() != null) break;
             clock.sleepMs(10);
         } else return error.MissingMetadataIncarnation;
+    }
+    if (scenario == .hosted_agents) {
+        // A follower cannot dedicate an empty group, even with explicit
+        // permission to provision its disk and claim the first generation.
+        const worker = servers[1].agent_host.?;
+        try std.testing.expectError(error.MissingAgentPlacement, worker.activate(other));
+        try servers[0].agent_host.?.activate(first);
+        for (0..500) |_| {
+            worker.activate(other) catch |err| switch (err) {
+                error.MissingAgentPlacement => {
+                    clock.sleepMs(10);
+                    continue;
+                },
+                else => return err,
+            };
+            break;
+        } else return error.MissingAgentPlacement;
+        const api = servers[1].server.owned_public_http_server.?;
+        try std.testing.expect(api.agentJobDriverPermitted());
+        try std.testing.expect(!servers[0].server.owned_public_http_server.?.agentJobDriverPermitted());
+        const key = "rsj_0123456789abcdef0123456789abcdef";
+        _ = try api.research_job_store.create(a, key, "", "shared listener", "{}");
+        const started = (try api.research_job_store.begin(a, key, "", std.time.ms_per_day)).?.started;
+        const binding = try other.confirmedAgentGroup();
+        try std.testing.expectEqual(try binding.workAuthority().acquire(), started.lease_token.?);
+        const endpoint = try std.fmt.allocPrint(a, "{s}/db/v1/agents/research/jobs/{s}", .{ try servers[0].adminBaseUri(a), key });
+        var http = raft_transport.StdHttpExecutor.init(alloc, .{});
+        defer http.deinit();
+        var response = try http.executor().execute(alloc, .{ .method = .GET, .uri = endpoint });
+        defer response.deinit(alloc);
+        try std.testing.expectEqual(200, response.status);
+        const successor = servers[2].agent_host.?;
+        _ = try successor.voter.jobs.claim(started.lease_token.?.generation);
+        try std.testing.expectError(error.JobOwnerChanged, worker.activate(other));
+        try std.testing.expectError(error.NotLeader, binding.workAuthority().publish(started.lease_token.?, "documents/agents:research:late", null, "{}"));
+        return;
     }
     if (scenario == .external_placement) {
         const Grant = @import("agent_placement_record.zig").Grant;
@@ -2833,6 +2891,11 @@ test "QuePaxa HTTP public metadata server requires committed placement before in
         try std.testing.expectError(error.MissingAgentSource, server.server.svc.reserveAgentPlacement());
         const retired = try server.server.svc.acquireJobWork();
         try voter.jobs.provisionSource(owner);
+        const prior_key = "documents/agents:research:existing";
+        const prior_value = "{\"owner\":\"prior\",\"state\":\"succeeded\"}";
+        _ = try server.server.svc.publishJobCommand(.{ .compare_and_set_job_state = .{ .key = prior_key, .expected_hash = "", .value = prior_value } }, retired);
+        try std.testing.expectError(error.AgentPlacementRejected, server.server.svc.reserveAgentPlacement());
+        _ = try server.server.svc.publishJobCommand(.{ .remove_job_state_if_matches = .{ .key = prior_key, .expected_hash = &@import("job_state.zig").digest(prior_value) } }, retired);
         try std.testing.expectError(error.Conflict, api.attachAgentJobGroup(try voter.metadataHostMount(.recover).resolve(owner)));
         _ = try voter.jobs.claim(0);
         try std.testing.expect(!api.agentJobDriverPermitted());

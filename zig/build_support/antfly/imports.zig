@@ -75,6 +75,7 @@ pub const AntflyRootImports = struct {
     // HTTP schema serving is opt-in at the owning compilation roots.
     embedded_openapi: *std.Build.Module,
     raft_engine: *std.Build.Module,
+    quepaxa: *std.Build.Module,
     public_openapi: *std.Build.Module,
     public_server_openapi: *std.Build.Module,
     client_openapi: *std.Build.Module,
@@ -158,6 +159,7 @@ pub const AntflyRootImports = struct {
 
     const import_table = [_]struct { name: []const u8, field: []const u8 }{
         .{ .name = "raft_engine", .field = "raft_engine" },
+        .{ .name = "quepaxa", .field = "quepaxa" },
         .{ .name = "antfly_public_openapi", .field = "public_openapi" },
         .{ .name = "antfly_public_server_openapi", .field = "public_server_openapi" },
         .{ .name = "antfly_client_openapi", .field = "client_openapi" },

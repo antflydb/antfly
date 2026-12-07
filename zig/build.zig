@@ -767,11 +767,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     const raft_library_test_step = b.step("lib-raft-test", "Run standalone raft library tests");
     raft_library_test_step.dependOn(&run_raft_library_tests.step);
 
-    const quepaxa_mod = b.addModule("quepaxa", .{
-        .root_source_file = b.path("lib/quepaxa/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
+    const quepaxa_mod = antfly_imports.quepaxa;
     const owner_tests = antfly_tests_build.addTests(b, .{
         .quepaxa = quepaxa_mod,
         .native_inference = embedded.native_inference,

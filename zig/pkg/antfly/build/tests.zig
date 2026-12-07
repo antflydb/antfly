@@ -412,7 +412,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const raft_agent_filters = [_][]const u8{ "Raft metadata agent job rejects a paused worker", "Raft metadata commits one external agent placement", "Raft agent placement orders a job", "research job replicated store", "research job replicated rows", "restore jobs compound staging persistence transports" };
     const quepaxa_agent_filters = [_][]const u8{"QuePaxa HTTP public metadata server"};
     const agent_test_module = metadata_unit_baseline_mods[4];
-    agent_test_module.addImport("quepaxa", options.quepaxa);
     const raft_agent_authority = b.addTest(.{
         .root_module = agent_test_module,
         .name = "raft-agent-work-authority",
