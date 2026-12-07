@@ -819,6 +819,13 @@ pub const ManagedHttpHost = struct {
     }
 };
 
+pub fn dataApplySnapshotBuilder(store: *DataApplyStore) state_machine.SnapshotBuilder {
+    return if (comptime linked_storage)
+        (DataApplySnapshotBuilder{ .store = store }).builder()
+    else
+        store.snapshotBuilder();
+}
+
 const DataApplySnapshotBuilder = struct {
     store: *data_apply_client.RaftApplyStore,
 
@@ -1116,10 +1123,7 @@ fn prepareHostDeps(
                 });
             prepared.owned_data_store = owned_store;
             if (comptime linked_storage) owned_store.native_snapshot_delegate = native_snapshot_delegate;
-            effective_data_builder = if (comptime linked_storage)
-                (DataApplySnapshotBuilder{ .store = owned_store }).builder()
-            else
-                owned_store.snapshotBuilder();
+            effective_data_builder = dataApplySnapshotBuilder(owned_store);
         }
 
         const base_factory = prepared.host.descriptor_factory orelse return error.MissingReplicaDescriptorFactory;

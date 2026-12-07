@@ -350,9 +350,7 @@ pub fn Peer(comptime Log: type) type {
                         .applied, .result => try self.peer.applyThrough(index, self.sink, self.max_entries),
                     }
                     if (guarantee == .applied) return .{ .applied_index = index };
-                    try self.peer.mutex.lock(self.peer.io);
-                    defer self.peer.mutex.unlock(self.peer.io);
-                    return self.sink.commandResult(self.peer.log.config.group, index, Log.digest(command.request_id, command.bytes), try self.peer.log.prefixHash(index));
+                    return self.peer.commandResult(index, command.request_id, command.bytes, self.sink);
                 }
             };
         }
@@ -418,6 +416,14 @@ pub fn Peer(comptime Log: type) type {
         pub fn submitResultAfter(self: *Self, prefix: u64, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize, sink: anytype, max_entries: usize) !u64 {
             const index = try self.submitAfter(prefix, request_id, bytes, random, max_rounds);
             return self.applicationResult(index, request_id, bytes, sink, max_entries);
+        }
+
+        /// Read the journal for an exact, locally completed command under the
+        /// same lock used to publish and validate the application checkpoint.
+        pub fn commandResult(self: *Self, index: u64, request_id: u128, bytes: []const u8, sink: anytype) !replicated.CommandResult {
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            return sink.commandResult(self.log.config.group, index, Log.digest(request_id, bytes), try self.log.prefixHash(index));
         }
 
         fn applicationResult(self: *Self, index: u64, request_id: u128, bytes: []const u8, sink: anytype, max_entries: usize) !u64 {

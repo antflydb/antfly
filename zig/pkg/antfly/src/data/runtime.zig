@@ -18050,7 +18050,38 @@ pub const DataServer = struct {
         return minimum;
     }
 
-    fn raftBatchRequestForActiveProtocol(req: antfly.db.types.BatchRequest, active_protocol_version: u16, realtime_ns: u64) !antfly.db.types.BatchRequest {
+    /// Encode the admitted command once. Both engines use the same ordered
+    /// history envelope when the active protocol and storage owner require it.
+    pub fn encodeAdmittedTableBatch(
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        proposal_req: antfly.db.types.BatchRequest,
+        active_protocol_version: u16,
+        proposal_time: u64,
+        owner: ?kernel_owner_descriptor.Descriptor,
+    ) ![]u8 {
+        if (owner) |descriptor| {
+            const history = @import("history_clock_entry.zig");
+            if (active_protocol_version >= history.required_protocol_version and history.eligible(proposal_req) and
+                descriptor.restore == null and !descriptor.restore_cancel_recovery and !descriptor.restore_ha_replay and
+                descriptor.restore_bootstrap_json.len == 0 and descriptor.initial_child_bootstrap_json.len == 0 and
+                (descriptor.table_storage == null or descriptor.table_storage.?.engine == .local))
+            {
+                const body = try @import("antfly_local_sources").api_internal_batch.encodeBatchRequest(alloc, proposal_req);
+                defer alloc.free(body);
+                return try history.encode(alloc, .{
+                    .table = table_name,
+                    .storage_owner = descriptor,
+                    .history_commit_time_ns = std.math.cast(i64, proposal_time) orelse return error.InvalidBatchRequest,
+                    .row_batch_json = body,
+                }, active_protocol_version);
+            }
+            return try data_raft_batch.encodeWithStorageOwnerDescriptor(alloc, table_name, proposal_req, descriptor);
+        }
+        return data_raft_batch.encode(alloc, table_name, proposal_req);
+    }
+
+    pub fn raftBatchRequestForActiveProtocol(req: antfly.db.types.BatchRequest, active_protocol_version: u16, realtime_ns: u64) !antfly.db.types.BatchRequest {
         if (batchRequiresDagConstraintProtocol(req) and active_protocol_version < @import("../common/data_raft_protocol.zig").batch_dag_constraint_protocol_version)
             return error.Unavailable;
         if (req.transaction) |mutation| if (mutation == .prepare and mutation.prepare.completion_owner != null) {
@@ -20341,25 +20372,11 @@ pub const DataServer = struct {
                         if (source_permit == null or req.externalDecisionControlOwner() == null)
                             proposal_req.document_version_scheme = req.admittedDocumentVersionScheme(active_protocol_version >= @import("../common/data_raft_protocol.zig").batch_document_revisions_protocol_version);
                         const proposal_term = status.hard.current_term;
-                        const encoded = if (comptime linked_storage) blk: {
-                            const descriptor = if (restore_owner_descriptor) |*value| value.view() else storage_owner_descriptor.?.view();
-                            const history = @import("history_clock_entry.zig");
-                            if (active_protocol_version >= history.required_protocol_version and history.eligible(proposal_req) and
-                                descriptor.restore == null and !descriptor.restore_cancel_recovery and !descriptor.restore_ha_replay and
-                                descriptor.restore_bootstrap_json.len == 0 and descriptor.initial_child_bootstrap_json.len == 0 and
-                                (descriptor.table_storage == null or descriptor.table_storage.?.engine == .local))
-                            {
-                                const body = try @import("antfly_local_sources").api_internal_batch.encodeBatchRequest(alloc, proposal_req);
-                                defer alloc.free(body);
-                                break :blk try history.encode(alloc, .{
-                                    .table = table_name,
-                                    .storage_owner = descriptor,
-                                    .history_commit_time_ns = std.math.cast(i64, proposal_time) orelse return error.InvalidBatchRequest,
-                                    .row_batch_json = body,
-                                }, active_protocol_version);
-                            }
-                            break :blk try data_raft_batch.encodeWithStorageOwnerDescriptor(alloc, table_name, proposal_req, descriptor);
-                        } else try data_raft_batch.encode(alloc, table_name, proposal_req);
+                        const descriptor = if (comptime linked_storage)
+                            if (restore_owner_descriptor) |*value| value.view() else storage_owner_descriptor.?.view()
+                        else
+                            null;
+                        const encoded = try encodeAdmittedTableBatch(alloc, table_name, proposal_req, active_protocol_version, proposal_time, descriptor);
                         defer alloc.free(encoded);
                         const receipt = raft.host.http_host.host.proposeAccepted(group_id, encoded) catch |err| switch (err) {
                             error.ProposalNotAccepted => return error.RaftBatchWriteOutcomeUnknown,

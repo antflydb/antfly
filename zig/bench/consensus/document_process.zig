@@ -7,10 +7,11 @@ const antfly = @import("antfly");
 const raft = @import("raft_engine");
 const sm = antfly.raft.state_machine;
 const a = std.heap.c_allocator;
-var catalog_context: u8 = 0;
-
+pub const fixture_incarnation: antfly.metadata_api.MetadataClusterIncarnation = "11111111111111111111111111111111".*;
 pub const Cut = enum { projection, document };
 pub const Documents = struct {
+    catalog_replaced: std.atomic.Value(bool),
+    partitioned: bool,
     group: u64,
     table: []const u8,
     storage: antfly.public_api.ProvisionedGroupStorage,
@@ -19,7 +20,9 @@ pub const Documents = struct {
     fault: *anyopaque,
     visit: *const fn (*anyopaque, Cut) anyerror!void,
 
-    pub fn init(self: *Documents, root: []const u8, group: u64, raw: *antfly.data.RaftApplyStore, fault: *anyopaque, visit: *const fn (*anyopaque, Cut) anyerror!void) !void {
+    pub fn init(self: *Documents, root: []const u8, group: u64, partitioned: bool, raw: *antfly.data.ApplyStore, fault: *anyopaque, visit: *const fn (*anyopaque, Cut) anyerror!void) !void {
+        self.catalog_replaced = .init(false);
+        self.partitioned = partitioned;
         self.group = group;
         self.table = switch (group) {
             162 => "docs",
@@ -28,7 +31,7 @@ pub const Documents = struct {
         };
         self.storage = antfly.public_api.ProvisionedGroupStorage.init(a);
         errdefer self.storage.deinit();
-        self.delegate = try antfly.data.runtime.RaftTableApplyStateMachine.init(a, root, catalog(), null);
+        self.delegate = try antfly.data.runtime.RaftTableApplyStateMachine.init(a, root, self.catalog(), null);
         errdefer self.delegate.deinit();
         self.outcomes = .{ .table = &self.delegate };
         self.fault = fault;
@@ -61,6 +64,14 @@ pub const Documents = struct {
         return writer.db.get(a, "counter");
     }
 
+    pub fn documentVersion(self: *Documents) !?u64 {
+        var writer = (try self.delegate.write_source.leaseCachedGroupWriter(a, self.group, self.table)) orelse return error.WriterUnavailable;
+        defer writer.deinit(a);
+        var record = (try writer.db.lookup(a, "counter", .{ .include_primary_digest = true })) orelse return null;
+        defer record.deinit(a);
+        return record.version;
+    }
+
     /// Copy a single ordinary transaction's durable recovery inputs while the
     /// caller holds the peer's quorum-validated application snapshot.
     pub fn transaction(self: *Documents, id: [16]u8) ![]u8 {
@@ -86,8 +97,8 @@ pub const Documents = struct {
         return error.TxnNotFound;
     }
 
-    fn catalog() antfly.public_api.table_catalog.CatalogSource {
-        return .{ .ptr = &catalog_context, .vtable = &.{
+    fn catalog(self: *Documents) antfly.public_api.table_catalog.CatalogSource {
+        return .{ .ptr = self, .vtable = &.{
             .admin_snapshot = adminSnapshot,
             .free_admin_snapshot = freeAdmin,
             .routing_snapshot = routingSnapshot,
@@ -99,11 +110,26 @@ pub const Documents = struct {
     const tables = [_]antfly.metadata.table_manager.TableRecord{ .{ .table_id = 8, .name = "docs", .placement_role = "data" }, .{ .table_id = 9, .name = "ledger", .placement_role = "data" } };
     const ranges = [_]antfly.metadata.table_manager.RangeRecord{ .{ .group_id = 162, .table_id = 8, .start_key = "", .end_key = null }, .{ .group_id = 163, .table_id = 9, .start_key = "", .end_key = null } };
 
-    fn adminSnapshot(_: *anyopaque) !antfly.metadata_api.AdminSnapshot {
+    const partitioned_ranges = [_]antfly.metadata.table_manager.RangeRecord{
+        .{ .group_id = 162, .table_id = 8, .start_key = "", .end_key = "m" },
+        .{ .group_id = 164, .table_id = 8, .start_key = "m", .end_key = null },
+        ranges[1],
+    };
+
+    fn catalogRanges(self: *Documents) []antfly.metadata.table_manager.RangeRecord {
+        return if (self.partitioned) @constCast(&partitioned_ranges) else @constCast(&ranges);
+    }
+
+    fn catalogIncarnation(self: *Documents) antfly.metadata_api.MetadataClusterIncarnation {
+        return if (self.catalog_replaced.load(.acquire)) "22222222222222222222222222222222".* else fixture_incarnation;
+    }
+
+    fn adminSnapshot(ptr: *anyopaque) !antfly.metadata_api.AdminSnapshot {
+        const self: *Documents = @ptrCast(@alignCast(ptr));
         return .{
-            .status = .{ .metadata_group_id = 1, .metadata_epoch = 1, .metrics = .{} },
+            .status = .{ .metadata_group_id = 1, .metadata_epoch = 1, .metadata_incarnation = self.catalogIncarnation(), .metrics = .{} },
             .tables = @constCast(&tables),
-            .ranges = @constCast(&ranges),
+            .ranges = self.catalogRanges(),
             .stores = &.{},
             .placement_intents = &.{},
             .split_transitions = &.{},
@@ -111,8 +137,10 @@ pub const Documents = struct {
         };
     }
 
-    fn routingSnapshot(_: *anyopaque, _: ?u64) !antfly.metadata_api.CatalogRoutingSnapshot {
-        return .{ .metadata_group_id = 1, .change_token = .{ .metadata_group_id = 1 }, .tables = @constCast(&tables), .ranges = @constCast(&ranges) };
+    fn routingSnapshot(ptr: *anyopaque, _: ?u64) !antfly.metadata_api.CatalogRoutingSnapshot {
+        const self: *Documents = @ptrCast(@alignCast(ptr));
+        const identity = self.catalogIncarnation();
+        return .{ .metadata_group_id = 1, .metadata_incarnation = identity, .change_token = .{ .metadata_group_id = 1, .metadata_incarnation = identity }, .tables = @constCast(&tables), .ranges = self.catalogRanges() };
     }
 
     fn freeAdmin(_: *anyopaque, _: *antfly.metadata_api.AdminSnapshot) void {}

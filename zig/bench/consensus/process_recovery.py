@@ -587,6 +587,102 @@ def exercise_documents(binary, directory):
             peer.kill(verify=False)
 
 
+def exercise_routed_table(binary, directory):
+    root = directory / "routed-table"
+    root.mkdir()
+    nodes = [Replica(binary, root, i) for i in range(3)]
+    a, b, c = nodes
+    increment = 'batch docs {"transforms":[{"key":"counter","operations":[{"op":"$inc","path":"count","value":1}]}],"sync_level":"write"}'
+
+    def start(*peers):
+        for peer in peers:
+            peer.start("table-recover" if peer.url else "table-create")
+        for peer in peers:
+            peer.check(" ".join(node.url for node in nodes), "configured")
+
+    def state(peer, index, count):
+        row = json.loads(peer.request("read", retry_writer=True))
+        expect((row["cursor"], row["raw"]), (index, index))
+        expect(json.loads(row["document"])["count"], count)
+        if not row["version"]:
+            raise AssertionError(f"missing document revision at slot {index}")
+        return row["version"]
+
+    try:
+        start(*nodes)
+        a.check(
+            'batch docs {"inserts":{"counter":{"count":0}},"sync_level":"write"}', "ok"
+        )
+        # Independent clients may submit identical increments. Each invocation
+        # must get its own identity, including two concurrent proposers.
+        for _ in range(3):
+            a.send(increment)
+            b.send(increment)
+            expect(a.receive(), "ok")
+            expect(b.receive(), "ok")
+        revisions = [state(peer, 8, 6) for peer in nodes]
+        expect(len(set(revisions)), 1)
+        a.check("capture-route docs counter", "captured")
+        a.check(
+            'batch-captured docs {"inserts":{"zulu":{"count":99}}}',
+            "error TopologyChanged",
+        )
+        b.check("capture-route docs counter", "captured")
+        b.send(increment.replace("batch ", "batch-race ", 1))
+        expect(b.receive(), "cut routed payload")
+        # b has validated the old fence and retained its command. A different
+        # row wins the same slot on a+c. The losing proposer must authorize
+        # the next slot against the replacement catalog before it can publish.
+        a.check(increment, "ok")
+        b.send("replace-catalog")
+        expect(b.receive(), "error TopologyChanged")
+        b.check(
+            increment.replace("batch ", "batch-captured ", 1), "error TopologyChanged"
+        )
+        b.check(increment, "error TopologyChanged")
+        a.check(increment.replace("docs", "ledger"), "error TopologyChanged")
+        a.check(
+            'batch docs {"inserts":{"counter":{"count":99}},"commit_requires":"direct_enrichments"}',
+            "error UnsupportedTableCommand",
+        )
+        b.kill()
+        a.kill()
+        c.check(increment, "error QuorumUnavailable")
+        start(b)
+        state(c, 9, 7)
+        c.check(increment.replace('"write"', '"full_index"'), "ok")
+        c.kill()
+        b.kill()
+        wrong = subprocess.run(
+            [binary, "1", "table-recover", "0", str(b.root), "162", "new-incarnation"],
+            capture_output=True,
+            timeout=20,
+            env={**os.environ, "ANTFLY_TEST_RECOVERY_KEY": SERVICE_KEY},
+        )
+        if wrong.returncode == 0 or b"ReplicaManifestMismatch" not in wrong.stderr:
+            raise AssertionError(
+                f"reopened with the wrong table identity: {wrong.stderr!r}"
+            )
+        start(a, b)
+        expect(state(a, 10, 8), state(b, 10, 8))
+        a.check("arm applied", "armed")
+        a.check(increment, "cut applied")
+        a.kill()
+        start(c)
+        expect(state(b, 11, 9), state(c, 11, 9))
+        b.check("arm lose_decision_reply", "armed")
+        b.check(increment, "error RaftBatchWriteOutcomeUnknown")
+        b.kill()
+        start(a)
+        expect(state(c, 12, 10), state(a, 12, 10))
+        a.check('batch docs {"deletes":["counter"],"sync_level":"propose"}', "ok")
+        row = json.loads(c.request("read", retry_writer=True))
+        expect((row["cursor"], row["document"]), (13, None))
+    finally:
+        for peer in nodes:
+            peer.kill(verify=False)
+
+
 def exercise_cross_shard(binary, directory):
     # Two physical tables, each with an independent WAL and three HTTP voters.
     groups = {}
@@ -935,6 +1031,7 @@ if __name__ == "__main__":
         exercise_followers(binary, directory)
         exercise_membership(binary, directory)
         exercise_documents(binary, directory)
+        exercise_routed_table(binary, directory)
         exercise_cross_shard(binary, directory)
     print(
         "Process recovery passed at vote, decision, application, document projection, native mutation, cross-shard decision delivery, history import and epoch activation boundaries."

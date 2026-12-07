@@ -25,6 +25,8 @@ const Mode = enum {
     @"ordered-recover",
     join,
     @"successor-recover",
+    @"table-create",
+    @"table-recover",
     @"document-create",
     @"document-recover",
     @"document-join",
@@ -33,17 +35,21 @@ const Mode = enum {
 
     fn documents(self: Mode) bool {
         return switch (self) {
-            .@"document-create", .@"document-recover", .@"document-join", .@"document-join-retained", .@"document-successor-recover" => true,
+            .@"table-create", .@"table-recover", .@"document-create", .@"document-recover", .@"document-join", .@"document-join-retained", .@"document-successor-recover" => true,
             else => false,
         };
     }
 };
 
-const Cut = enum(u8) { none, raft_manifest, raft_image, vote, decision, projection, document, retry_document, applied, inherited, activation };
+const Cut = enum(u8) { none, raft_manifest, raft_image, vote, decision, lose_decision_reply, projection, document, retry_document, applied, inherited, activation };
 const Fault = struct {
     io: std.Io,
     armed: std.atomic.Value(Cut) = .init(.none),
     stopped: std.Io.Event = .unset,
+    // Arm only during a routed process-test command, after the previous
+    // prefix has applied. Pause at payload custody before voting.
+    documents: ?*doc.Documents = null,
+    routed_input: std.atomic.Value(?*std.Io.Reader) = .init(null),
 
     fn documentBoundary(ptr: *anyopaque, cut: doc.Cut) !void {
         const self: *Fault = @ptrCast(@alignCast(ptr));
@@ -67,7 +73,7 @@ const Fault = struct {
             .applied => "cut applied\n",
             .inherited => "cut inherited\n",
             .activation => "cut activation\n",
-            .none, .retry_document => unreachable,
+            .none, .retry_document, .lose_decision_reply => unreachable,
         });
         self.stopped.waitUncancelable(self.io);
     }
@@ -86,7 +92,19 @@ const CrashWal = struct {
     }
     pub fn appendSynced(self: *CrashWal, data: []const u8) !u64 {
         const lsn = try self.inner.appendSynced(data);
+        if (std.mem.startsWith(u8, data, "QPB1")) {
+            if (self.fault.routed_input.swap(null, .acq_rel)) |input| {
+                try std.Io.File.stdout().writeStreamingAll(self.fault.io, "cut routed payload\n");
+                const resume_word = try input.takeDelimiter('\n') orelse return error.EndOfStream;
+                if (!std.mem.eql(u8, resume_word, "replace-catalog")) return error.InvalidCommand;
+                self.fault.documents.?.catalog_replaced.store(true, .release);
+            }
+        }
         const cut: Cut = if (std.mem.startsWith(u8, data, "QPH1")) .inherited else if (std.mem.eql(u8, data, "QPA1")) .activation else if (std.mem.startsWith(u8, data, "QPD1")) .decision else if (data.len > 5 and std.mem.startsWith(u8, data, "QPX1") and data[5] == 2) .vote else .none;
+        // The slot is already durable. Fail the append response between the
+        // decision sync and publication of the in-memory receipt.
+        if (cut == .decision and self.fault.armed.cmpxchgStrong(.lose_decision_reply, .none, .acq_rel, .acquire) == null)
+            return error.InjectedDecisionFailure;
         try self.fault.visit(cut);
         return lsn;
     }
@@ -145,6 +163,8 @@ fn cursor(raw: *anyopaque, id: u64) !u64 {
 
 const Control = struct {
     documents: ?*doc.Documents = null,
+    table_source: ?*antfly.public_api.ProvisionedTableWriteSource = null,
+    captured: ?antfly.metadata_api.CatalogRouteFence = null,
     peer: *Peer,
     sink: *Sink,
     store: *antfly.data.ApplyStore,
@@ -157,11 +177,13 @@ const Control = struct {
         index: u64 = 0,
         raw: u64 = 0,
         value: ?[]u8 = null,
+        version: ?u64 = null,
 
         pub fn open(self: *@This(), index: u64) !void {
             self.index = index;
             self.raw = try cursor(self.control.store, self.control.peer.log.config.group);
             self.value = try self.documents.row();
+            if (self.control.table_source != null) self.version = try self.documents.documentVersion();
         }
     };
 
@@ -216,6 +238,34 @@ const Control = struct {
         var args = std.mem.tokenizeScalar(u8, line, ' ');
         const op = args.next() orelse return error.MissingCommand;
         const group = self.peer.log.config.group;
+        if (std.mem.eql(u8, op, "capture-route")) {
+            const source = self.table_source orelse return error.MissingTableMount;
+            const table = args.next() orelse return error.MissingTable;
+            var routing = (try antfly.public_api.table_catalog.authoritativeTableRoutingSnapshot(a, source.catalog, table, null)) orelse return error.TableNotFound;
+            defer routing.deinit(a);
+            self.captured = routing.fenceForRoute(routing.resolveRouteForKey(args.rest()) orelse return error.UnknownGroup);
+            return out.writeAll("captured\n");
+        }
+        if (std.mem.eql(u8, op, "batch") or std.mem.eql(u8, op, "batch-captured") or std.mem.eql(u8, op, "batch-race")) {
+            const source = self.table_source orelse return error.MissingTableMount;
+            // The WAL cut consumes a later line from the same input reader.
+            const table = try a.dupe(u8, args.next() orelse return error.MissingTable);
+            defer a.free(table);
+            const body = try a.dupe(u8, args.rest());
+            defer a.free(body);
+            const race = std.mem.eql(u8, op, "batch-race");
+            if (race) self.sink.fault.routed_input.store(input, .release);
+            defer if (race) self.sink.fault.routed_input.store(null, .release);
+            var parsed = try antfly.public_api.batch.parseBatchRequest(a, body);
+            defer parsed.deinit(a);
+            if (parsed.expected_versions.len != 0 or parsed.req.graph_writes.len != 0 or parsed.req.graph_deletes.len != 0) return error.UnsupportedTableCommand;
+            var req = antfly.db.types.fromPublicMutation(parsed.req);
+            req.source_producer = .ordinary;
+            if (std.mem.eql(u8, op, "batch-captured")) {
+                try source.raft_batcher.?.batchGroupRoutedWithCancellation(a, self.captured orelse return error.MissingRoute, table, req, .none);
+            } else _ = (try source.source().batch(a, table, req)) orelse return error.TableNotFound;
+            return out.writeAll("ok\n");
+        }
         if (std.mem.eql(u8, op, "recover")) {
             const docs = self.documents orelse return error.MissingDocuments;
             const selected = try std.fmt.parseInt(u1, args.next() orelse return error.MissingOwner, 10);
@@ -288,7 +338,7 @@ const Control = struct {
             if (read) {
                 _ = try self.peer.readSnapshot(self.sink, self.rng.random(), 128, 128, &capture);
             } else try capture.open(try self.sink.appliedIndex(group));
-            const state = .{ .cursor = capture.index, .raw = capture.raw, .document = capture.value, .applications = self.sink.calls };
+            const state = .{ .cursor = capture.index, .raw = capture.raw, .document = capture.value, .version = capture.version, .applications = self.sink.calls };
             try std.json.Stringify.value(state, .{}, out);
             return out.writeByte('\n');
         }
@@ -370,13 +420,25 @@ pub fn main(init: std.process.Init) !void {
     try http.initInPlaceFallible(a, .{ .request_timeout_ms = peer_timeout_ms });
     defer http.deinit();
     const documents_enabled = mode.documents();
+    const table_mode = mode == .@"table-create" or mode == .@"table-recover";
     const join = mode == .join or mode == .@"document-join" or mode == .@"document-join-retained";
     const installed = mode == .@"successor-recover" or mode == .@"document-successor-recover";
     const migrated = mode == .@"raft-install" or mode == .@"raft-recover";
     const voters = if (join or installed or migrated) successor else members;
     var store = try antfly.data.ApplyStore.init(a, .{ .root_dir = apply_path, .native_source_delegate = documents_enabled });
     defer store.deinit();
-    const cfg: Log.Config = .{ .node = voters[node], .group = group, .epoch = if (join or installed) 2 else 1, .members = voters, .application = if (documents_enabled) 0x444f435332 else 0, .ordered_membership = mode != .create and mode != .recover };
+    const replacement_catalog = if (table_mode) blk: {
+        const identity = args.next() orelse break :blk false;
+        if (!std.mem.eql(u8, identity, "new-incarnation") or args.next() != null) return error.InvalidTableBinding;
+        break :blk true;
+    } else false;
+    const table_binding: antfly.data.quepaxa_table.Binding = .{
+        .table = if (group == 162) "docs" else "ledger",
+        .table_id = if (group == 162) 8 else 9,
+        .metadata_group = 1,
+        .metadata_incarnation = if (replacement_catalog) "22222222222222222222222222222222".* else doc.fixture_incarnation,
+    };
+    const cfg: Log.Config = .{ .node = voters[node], .group = group, .epoch = if (join or installed) 2 else 1, .members = voters, .application = if (table_mode) try table_binding.applicationId() else if (documents_enabled) 0x444f435332 else 0, .ordered_membership = mode != .create and mode != .recover };
     var log = if (migrated) blk: {
         const package = try @import("handoff_fixture.zig").read(init.io, a, args.next() orelse return error.MissingPackage);
         defer package.deinit();
@@ -396,7 +458,7 @@ pub fn main(init: std.process.Init) !void {
         var transfer: Peer.HandoffClient = .{ .group = group, .epoch = 1, .donor = donor, .receiver = cfg.node, .key = parent.handoffKey(@splat(71), cfg.node), .endpoint = uri, .transport = http.executor(), .max_bytes = 1 << 20, .timeout_ms = 2000 };
         break :blk try Log.installSuccessor(a, &wal, &transfer, cfg.node, successor);
     } else if (installed) try Log.recoverInstalled(a, &wal, cfg) else switch (mode) {
-        .create, .@"follow-create", .@"ordered-create", .@"document-create" => try Log.create(a, &wal, cfg),
+        .create, .@"follow-create", .@"ordered-create", .@"document-create", .@"table-create" => try Log.create(a, &wal, cfg),
         else => try Log.recover(a, &wal, cfg),
     };
     defer log.deinit();
@@ -409,10 +471,11 @@ pub fn main(init: std.process.Init) !void {
     if (documents_enabled) {
         app_dir = try std.Io.Dir.cwd().openDir(init.io, root, .{});
         errdefer app_dir.close(init.io);
-        try documents.init(root, group, &store, &fault, Fault.documentBoundary);
+        try documents.init(root, group, table_mode, &store, &fault, Fault.documentBoundary);
+        fault.documents = &documents;
         errdefer documents.deinit();
         machine.delegate = documents.machine();
-        checkpoint = try sm.QuePaxaCheckpointedApply.openWithResults(init.io, app_dir, &log, machine.stateMachine(), if (mode == .@"document-create" or mode == .@"document-join") .create else .recover, documents.outcomes.observer());
+        checkpoint = try sm.QuePaxaCheckpointedApply.openWithResults(init.io, app_dir, &log, machine.stateMachine(), if (mode == .@"document-create" or mode == .@"table-create" or mode == .@"document-join") .create else .recover, documents.outcomes.observer());
         sink.checkpoint = &checkpoint;
     }
     defer if (documents_enabled) {
@@ -433,9 +496,13 @@ pub fn main(init: std.process.Init) !void {
     const service_key = init.environ_map.get("ANTFLY_TEST_RECOVERY_KEY") orelse return error.MissingServiceKey;
     var recipient: antfly.public_api.ProvisionedTableWriteSource = undefined;
     var ingress = ParticipantIngress{ .peer_routes = router.executor(), .peer = &peer, .sink = &sink, .table = if (documents_enabled) documents.table else null, .source = if (documents_enabled) &recipient else null, .service_key = service_key };
+    var mounted: antfly.data.quepaxa_table.Mount(Peer, Sink) = undefined;
     if (documents_enabled) {
         recipient = .initWithBackendRuntime(root, documents.delegate.write_source.catalog, documents.delegate.write_source.backend_runtime);
-        _ = recipient.withRaftBatcher(.{ .ptr = &ingress, .vtable = &.{ .batch_group = ParticipantIngress.submit, .batch_group_local = ParticipantIngress.submit } });
+        if (table_mode) {
+            mounted = .{ .peer = &peer, .sink = &sink, .binding = table_binding, .apply = &documents.delegate };
+            _ = recipient.withRaftBatcher(mounted.batcher());
+        } else _ = recipient.withRaftBatcher(.{ .ptr = &ingress, .vtable = &.{ .batch_group = ParticipantIngress.submit, .batch_group_local = ParticipantIngress.submit } });
     }
     defer if (documents_enabled) recipient.deinit();
     var listener = transport.StdHttpListener.init(a, antfly.raft.httpListenerConfig("127.0.0.1", port), .{ .ptr = &ingress, .vtable = &.{ .execute = ParticipantIngress.execute, .supports_concurrent_requests = ParticipantIngress.concurrent } });
@@ -467,7 +534,7 @@ pub fn main(init: std.process.Init) !void {
     defer follower.stop();
     var seed: u64 = undefined;
     try init.io.randomSecure(std.mem.asBytes(&seed));
-    var control = Control{ .service_key = service_key, .documents = if (documents_enabled) &documents else null, .peer = &peer, .sink = &sink, .store = &store, .rng = .init(seed) };
+    var control = Control{ .table_source = if (table_mode) &recipient else null, .service_key = service_key, .documents = if (documents_enabled) &documents else null, .peer = &peer, .sink = &sink, .store = &store, .rng = .init(seed) };
     try out.writeAll("configured\n");
     try out.flush();
     while (try input.interface.takeDelimiter('\n')) |line| {

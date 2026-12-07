@@ -26,6 +26,7 @@ const std = @import("std");
 const AntflyRootImports = @import("../../../build_support/antfly/imports.zig").AntflyRootImports;
 
 pub const AddBenchmarksOptions = struct {
+    quepaxa: *std.Build.Module,
     vopr: *std.Build.Module,
     api_bench_standalone: bool,
     optimize: std.lang.Optimize,
@@ -77,11 +78,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         .target = target,
         .optimize = optimize,
     });
-    const quepaxa_mod = b.addModule("quepaxa", .{
-        .root_source_file = b.path("lib/quepaxa/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
+    const quepaxa_mod = options.quepaxa;
     const quepaxa_tests = b.addRunArtifact(b.addTest(.{ .root_module = quepaxa_mod }));
     b.step("quepaxa-test", "Run QuePaxa protocol contracts").dependOn(&quepaxa_tests.step);
     shard_comparison.addImport("quepaxa", quepaxa_mod);
