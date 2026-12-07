@@ -637,6 +637,15 @@ Retain both keys through an ambiguous publication and retry after reopening. The
 
 PostgreSQL exposes value-level encryption through functions such as `pgp_sym_encrypt(text, password)`, which returns `bytea`, and `pgp_sym_decrypt(bytea, password)`, which returns text. The caller supplies the passphrase and chooses when to decrypt. Both the passphrase and plaintext reach the server. PostgreSQL also documents filesystem and block-device encryption for data partitions. [PostgreSQL pgcrypto](https://www.postgresql.org/docs/current/pgcrypto.html) · [PostgreSQL encryption options](https://www.postgresql.org/docs/current/encryption-options.html)
 
+Antfly decrypts full AES-CFB blocks in groups using the platform AES
+implementation. A macOS arm64 optimized codec benchmark decrypted and
+checked 96 values of 256 KiB in 33.3 ms median, down from 46.3 ms. For
+32 values of 1 MiB, the medians were 45.1 and 62.3 ms. Each comparison
+used nine alternating pairs after warmup, AES-256, SHA-256 and an S2K count
+of 1,024 to isolate message processing. These timings exclude SQL and disk
+I/O. Native and software AES builds each decrypted the same 18 messages
+from PostgreSQL 18.7, covering AES-128, AES-256 and partial packets.
+
 Keep two explicit interfaces. Offer PostgreSQL function names only for a documented subset with compatible argument types, return types, options and OpenPGP ciphertext. Test PostgreSQL-to-Antfly and Antfly-to-PostgreSQL decryption, including binary values, wrong passphrases and damaged input. Expose Antfly-managed keys and decrypt grants through a separate policy interface shared by SQL and document clients. Keep passphrases, keys and decrypted values out of query logs, traces and error messages.
 
 ## Keys, rotation and recovery

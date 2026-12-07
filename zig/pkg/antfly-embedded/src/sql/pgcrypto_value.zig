@@ -253,6 +253,22 @@ fn cryptCfb(comptime Aes: type, comptime decrypting: bool, bytes: []u8, key: *co
     var remaining = bytes;
     while (remaining.len > 0) {
         if ((bytes.len - remaining.len) % 4096 == 0) try work.poll();
+        // In CFB decryption every feedback block already exists in the input.
+        // Save the next group's IV before replacing its ciphertext in place.
+        if (decrypting) {
+            // A power of two preserves the 4 KiB cancellation boundaries.
+            const lanes = comptime std.math.floorPowerOfTwo(usize, std.crypto.core.aes.Block.parallel.optimal_parallel_blocks);
+            const width = 16 * lanes;
+            if (lanes > 1 and remaining.len >= width) {
+                var previous: [width]u8 = undefined;
+                previous[0..16].* = feedback;
+                @memcpy(previous[16..], remaining[0 .. width - 16]);
+                feedback = remaining[width - 16 ..][0..16].*;
+                cipher.xorWide(lanes, remaining[0..width], remaining[0..width], previous);
+                remaining = remaining[width..];
+                continue;
+            }
+        }
         cipher.encrypt(&keystream, &feedback);
         const n = @min(remaining.len, 16);
         const block = remaining[0..n];
@@ -342,6 +358,37 @@ pub fn decrypt(alloc: Allocator, requested: Kind, ciphertext: []const u8, passwo
     const data = literal.bytes[data_start..];
     if (requested == .text and (!std.unicode.utf8ValidateSlice(data) or std.mem.indexOfScalar(u8, data, 0) != null)) return error.InvalidPgpText;
     return alloc.dupe(u8, data);
+}
+
+test "pgcrypto CFB decryption preserves partial blocks and the cancellation boundary" {
+    const Cancel = struct {
+        polls: usize = 0,
+
+        fn check(ptr: ?*anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.polls += 1;
+            if (self.polls == 3) return error.QueryCanceled;
+        }
+    };
+    const Aes = std.crypto.core.aes.Aes256;
+    const key: [32]u8 = @splat(82);
+    var plain: [8193]u8 = undefined;
+    for (&plain, 0..) |*v, i| v.* = @truncate(i);
+    var work: Context = .{ .alloc = std.testing.allocator };
+    for ([_]usize{ 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 4095, 4096, 4097 }) |n| {
+        var data = plain;
+        try cryptCfb(Aes, false, data[0..n], &key, &work);
+        try cryptCfb(Aes, true, data[0..n], &key, &work);
+        try std.testing.expectEqualSlices(u8, &plain, &data);
+    }
+    var data = plain;
+    try cryptCfb(Aes, false, &data, &key, &work);
+    const ciphertext = data;
+    var cancel: Cancel = .{};
+    var limited: Context = .{ .alloc = std.testing.allocator, .ptr = &cancel, .checkpoint = Cancel.check };
+    try std.testing.expectError(error.QueryCanceled, cryptCfb(Aes, true, &data, &key, &limited));
+    try std.testing.expectEqualSlices(u8, plain[0..4096], data[0..4096]);
+    try std.testing.expectEqualSlices(u8, ciphertext[4096..], data[4096..]);
 }
 
 test "pgcrypto AES symmetric messages from PostgreSQL 18.7" {
