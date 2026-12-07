@@ -239,6 +239,7 @@ pub const MetadataServer = struct {
         }
         svc.* = try service.MetadataHttpService.init(alloc, http_config, deps.http, service_cfg);
         errdefer svc.deinit();
+        svc.agent_job_mount = deps.agent_job_group;
         // This is deliberately a runtime conditional so the production build
         // typechecks the complete adapter even for unsupported deployments.
         // The service has its final heap address, and its Raft host owns the
@@ -503,7 +504,7 @@ pub const MetadataServer = struct {
                 if (storage.connection != null and storage.bucket != null)
                     svc.installCdcLakeOwner(.{ .ptr = public_http_server, .resolve = resolveCdcLakeOptions });
             }
-            if (deps.agent_job_group) |group| try public_http_server.attachAgentJobGroup(group.binding);
+            if (deps.agent_job_group != null) try public_http_server.attachAgentJobGroup(ConfirmedAgentGroup.binding(svc));
             try public_http_server.attachReplicatedRestoreJobStore(metadataRestoreJobPersistence(svc));
             public_http_server.bindIncomingGraphRoutes(public_read_source.source());
 
@@ -2479,10 +2480,43 @@ test "metadata public api server carries auth and restore configuration" {
     try std.testing.expectError(error.NotLeader, metadataRestoreJobGet(server.svc, std.testing.allocator, logical_key));
 }
 
+// Check the source metadata decision before dispatching through the native
+// API boundary. Workers still present their original destination token.
+const ConfirmedAgentGroup = struct {
+    const jobs = @import("job_state.zig");
+    fn binding(svc: *service.MetadataHttpService) jobs.FencedAgentGroup {
+        return .{
+            .persistence = jobs.Persistence.fromLocal(svc, .{ .get = get, .scan = scan, .cas = cas }),
+            .work_methods = jobs.GroupWorkAuthority.adapt(.{ .acquire = acquire, .publish = publish }),
+        };
+    }
+
+    fn resolve(raw: *anyopaque) !jobs.FencedAgentGroup {
+        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(raw));
+        return svc.confirmedAgentGroup();
+    }
+    fn get(raw: *anyopaque, a: std.mem.Allocator, key: []const u8) !?[]u8 {
+        return (try resolve(raw)).persistence.get(a, key);
+    }
+    fn scan(raw: *anyopaque, a: std.mem.Allocator, after: ?[]const u8) ![]u8 {
+        return (try resolve(raw)).persistence.scan(a, after);
+    }
+    fn cas(raw: *anyopaque, key: []const u8, expected: ?[]const u8, value: []const u8, term: u64) !bool {
+        return (try resolve(raw)).persistence.compareExchange(key, expected, value, term);
+    }
+    fn acquire(raw: *anyopaque) !jobs.WorkToken {
+        return (try resolve(raw)).workAuthority().acquire();
+    }
+    fn publish(raw: *anyopaque, token: jobs.WorkToken, key: []const u8, expected: ?[]const u8, value: []const u8) !bool {
+        return (try resolve(raw)).workAuthority().publish(token, key, expected, value);
+    }
+};
+
 fn metadataJobStateGet(ptr: *anyopaque, a: std.mem.Allocator, key: []const u8) !?[]u8 {
     const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
     if (svc.localMetadataLeadershipTerm() == null) return error.NotLeader;
     try svc.ensureLinearizableRead();
+    if (@import("job_state.zig").isAgentStateKey(key)) try svc.requireRaftAgentNamespace();
     return (svc.projectedStore() orelse return error.MissingMetadataStore).getJobState(a, svc.metadata_group_id, key);
 }
 fn metadataJobStateScan(ptr: *anyopaque, a: std.mem.Allocator, after: ?[]const u8) ![]u8 {
@@ -2548,6 +2582,14 @@ test "metadata SQL session routing uses issuer IDs and orchestration endpoints" 
 }
 
 test "Raft metadata agent job rejects a paused worker after leadership returns" {
+    try exerciseRaftAgentAuthority(.worker_handoff);
+}
+
+test "Raft metadata commits one external agent placement across leader transfer and snapshot" {
+    try exerciseRaftAgentAuthority(.external_placement);
+}
+
+fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placement }) !void {
     const runtime = @import("runtime.zig");
     const research = @import("../api/research_jobs.zig");
     const progress = @import("../raft/runtime_loop.zig").ManagedProgressDriver;
@@ -2623,6 +2665,64 @@ test "Raft metadata agent job rejects a paused worker after leadership returns" 
             clock.sleepMs(10);
         } else return error.MissingMetadataIncarnation;
     }
+    if (scenario == .external_placement) {
+        const Grant = @import("agent_placement_record.zig").Grant;
+        const source = try first.metadataIncarnation() orelse return error.MissingMetadataIncarnation;
+        const grant: Grant = .{ .metadata_group = group, .metadata_incarnation = source, .agent_group = 901, .agent_incarnation = @splat('2') };
+        var different = grant;
+        different.agent_group += 1;
+        const old = try first.acquireJobWork();
+        _ = try first.ensureTableTopologyProtocolReadyWithContext(.{}, @import("topology_protocol.zig").agent_placement_version);
+        const initial_snapshot = try first.projectedStore().?.snapshotBuilder().buildSnapshot(a, group);
+        const key = "documents/agents:research:occupied";
+        const value = "{\"owner\":\"alice\",\"state\":\"succeeded\"}";
+        const job: metadata_storage.TransitionCommand = .{ .compare_and_set_job_state = .{ .key = key, .expected_hash = "", .value = value } };
+        _ = try first.publishJobCommand(job, old);
+        _ = try first.proposeTransitionCommandAndWaitApplied(.{ .reserve_agent_placement = grant });
+        const store = first.projectedStore().?;
+        try std.testing.expectEqual(null, try store.getJobState(a, group, Grant.key));
+        try std.testing.expectEqualStrings(value, (try store.getJobState(a, group, key)).?);
+        _ = try first.publishJobCommand(.{ .remove_job_state_if_matches = .{ .key = key, .expected_hash = &@import("job_state.zig").digest(value) } }, old);
+        var stale = grant;
+        stale.metadata_incarnation = @splat('3');
+        _ = try first.proposeTransitionCommandAndWaitApplied(.{ .reserve_agent_placement = stale });
+        try std.testing.expectEqual(null, try store.getJobState(a, group, Grant.key));
+        _ = try first.proposeTransitionCommandAndWaitApplied(.{ .reserve_agent_placement = grant });
+        try Election.transfer(first, 2);
+        const term = try Election.wait(other, first_term);
+        _ = try other.proposeTransitionCommandAndWaitApplied(.{ .reserve_agent_placement = different });
+        const encoded = try grant.encode();
+        for (&servers) |*server| {
+            const projection = server.server.svc.projectedStore().?;
+            for (0..500) |_| {
+                if (try projection.getJobState(a, group, Grant.key)) |record| {
+                    try std.testing.expectEqualSlices(u8, &encoded, record);
+                    break;
+                }
+                clock.sleepMs(10);
+            } else return error.MissingAgentPlacement;
+        }
+        try std.testing.expectError(error.NotLeader, other.acquireJobWork());
+        const api = servers[1].server.owned_public_http_server.?;
+        try api.prepareRestoreLeadership(term);
+        try std.testing.expect(!api.agentJobDriverPermitted());
+        const replayed = try other.proposeTransitionCommandAndWaitApplied(job);
+        try std.testing.expectEqual(null, try other.projectedStore().?.getJobState(a, group, key));
+        const snapshot = try other.projectedStore().?.snapshotBuilder().buildSnapshot(a, group);
+        var restored = try metadata_storage.ApplyStore.init(alloc, .{ .root_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/agent-placement-restored", .{tmp.sub_path}) });
+        defer restored.deinit();
+        try std.testing.expectEqual(@as(u8, 1), initial_snapshot["AFMS".len]);
+        try std.testing.expectEqual(@as(u8, 2), snapshot["AFMS".len]);
+        const downgraded = try a.dupe(u8, snapshot);
+        downgraded["AFMS".len] = 1;
+        try std.testing.expectError(error.InvalidMetadataSnapshot, restored.snapshotBuilder().installSnapshot(a, group, replayed.index, downgraded));
+        try std.testing.expect(try restored.snapshotBuilder().installSnapshot(a, group, replayed.index, snapshot));
+        try std.testing.expectEqualSlices(u8, &encoded, (try restored.getJobState(a, group, Grant.key)).?);
+        try std.testing.expectError(error.InvalidMetadataSnapshot, restored.snapshotBuilder().installSnapshot(a, group, replayed.index + 1, initial_snapshot));
+        try restored.applyStandaloneCommand(group, job);
+        try std.testing.expectEqual(null, try restored.getJobState(a, group, key));
+        return;
+    }
     _ = try first.ensureTableTopologyProtocolReadyWithContext(.{}, @import("topology_protocol.zig").job_state_delete_version);
     const binding = metadataRestoreJobPersistence(first);
     const authority = (try binding.workAuthority()).?;
@@ -2667,7 +2767,7 @@ test "Raft metadata agent job rejects a paused worker after leadership returns" 
     try std.testing.expectEqualStrings("\"current\"", (try worker.load(a, id, "alice")).?.result.?);
 }
 
-test "QuePaxa HTTP public metadata server uses the provisioned agent group while Raft has no leader" {
+test "QuePaxa HTTP public metadata server requires committed placement before independent agent work" {
     const a = std.testing.allocator;
     const qp = @import("quepaxa");
     const wal = @import("../storage/wal_runtime.zig");
@@ -2719,20 +2819,35 @@ test "QuePaxa HTTP public metadata server uses the provisioned agent group while
         try std.testing.expectError(error.Conflict, api.attachAgentJobGroup(voter.agentJobGroup()));
         const job_id = "rsj_0123456789abcdef0123456789abcdef";
         const uri = try std.fmt.allocPrint(scratch, "{s}/db/v1/agents/research/jobs/{s}", .{ try server.adminBaseUri(scratch), job_id });
+        _ = try voter.jobs.claim(0);
+        try std.testing.expect(!api.agentJobDriverPermitted());
+        var unavailable = try http.executor().execute(a, .{ .method = .GET, .uri = uri });
+        defer unavailable.deinit(a);
+        try std.testing.expect(unavailable.status >= 500);
+        try server.bootstrapLocal(server.server.svc.metadata_group_id, 1);
+        var driver = @import("../raft/runtime_loop.zig").ManagedProgressDriver.init(io, server.raftProgressSource(), 20 * std.time.ns_per_ms);
+        try driver.start();
+        defer driver.deinit();
+        _ = try server.server.svc.proposeTransitionCommandAndWaitApplied(.{ .initialize_metadata_incarnation = "123456789abcdef0123456789abcdef0".* });
+        const retired = try server.server.svc.acquireJobWork();
+        try server.server.svc.reserveAgentPlacement();
+        try server.server.svc.reserveAgentPlacement();
+        try std.testing.expectError(error.NotLeader, server.server.svc.acquireJobWork());
+        const late: metadata_storage.TransitionCommand = .{ .compare_and_set_job_state = .{ .key = "documents/agents:research:late", .expected_hash = "", .value = "{\"owner\":\"prior\",\"state\":\"queued\"}" } };
+        try std.testing.expectError(error.NotLeader, server.server.svc.publishJobCommand(late, retired));
+        // Model a publication admitted before the reservation but applied after it.
+        _ = try server.server.svc.proposeTransitionCommandAndWaitApplied(late);
+        const projected = server.server.svc.projectedStore().?;
+        try std.testing.expectEqual(null, try projected.getJobState(scratch, server.server.svc.metadata_group_id, late.compare_and_set_job_state.key));
         var absent = try http.executor().execute(a, .{ .method = .GET, .uri = uri });
         defer absent.deinit(a);
         try std.testing.expectEqual(404, absent.status);
-        _ = try voter.jobs.claim(0);
         try std.testing.expect(api.agentJobDriverPermitted());
         _ = try api.research_job_store.create(scratch, job_id, "", "question", "{}");
         _ = try api.retrieval_job_store.create(scratch, job_id, "", "retrieve", "{}");
         const started = (try api.research_job_store.begin(scratch, job_id, "", std.time.ms_per_day)).?.started;
         try std.testing.expectEqual(try voter.jobs.workAuthority().acquire(), started.lease_token.?);
         // A restore transition on this node must not change the agent's generation.
-        try server.bootstrapLocal(server.server.svc.metadata_group_id, 1);
-        var driver = @import("../raft/runtime_loop.zig").ManagedProgressDriver.init(io, server.raftProgressSource(), 20 * std.time.ns_per_ms);
-        try driver.start();
-        defer driver.deinit();
         const raft_term = server.server.svc.localMetadataLeadershipTerm() orelse return error.ElectionTimedOut;
         try api.prepareRestoreLeadership(raft_term);
         try std.testing.expectEqual(raft_term, api.restore_leadership_term.load(.acquire));
@@ -2764,6 +2879,38 @@ test "QuePaxa HTTP public metadata server uses the provisioned agent group while
     var reopened = try runtime.Server.init(a, host_cfg);
     defer reopened.deinit();
     try reopened.start();
+    try std.testing.expectEqual(null, reopened.server.svc.localMetadataLeadershipTerm());
     const resumed = (try reopened.server.owned_public_http_server.?.loadAgentJob(.research, scratch, "rsj_0123456789abcdef0123456789abcdef", null)).?;
     try std.testing.expectEqual(.succeeded, resumed.state);
+
+    // A different metadata host has a valid local binding to this serving
+    // voter, but its metadata quorum selected another agent incarnation.
+    // Even a terminal row present on the mounted voter must be inaccessible.
+    var mistaken_cfg = host_cfg;
+    mistaken_cfg.agent_job_group = voter.metadataHostMount(.provision);
+    mistaken_cfg.replica_root_dir = try std.fmt.allocPrint(scratch, "{s}/other/raft", .{root});
+    mistaken_cfg.replica_catalog_path = try std.fmt.allocPrint(scratch, "{s}/other/catalog", .{root});
+    mistaken_cfg.snapshot_root_dir = try std.fmt.allocPrint(scratch, "{s}/other/snapshots", .{root});
+    var mistaken = try runtime.Server.init(a, mistaken_cfg);
+    defer mistaken.deinit();
+    try mistaken.start();
+    const source = mistaken.server.svc;
+    try mistaken.bootstrapLocal(source.metadata_group_id, 1);
+    var progress = @import("../raft/runtime_loop.zig").ManagedProgressDriver.init(io, mistaken.raftProgressSource(), 20 * std.time.ns_per_ms);
+    try progress.start();
+    defer progress.deinit();
+    _ = try source.proposeTransitionCommandAndWaitApplied(.{ .initialize_metadata_incarnation = @splat('4') });
+    _ = try source.ensureTableTopologyProtocolReadyWithContext(.{}, @import("topology_protocol.zig").agent_placement_version);
+    _ = try source.proposeTransitionCommandAndWaitApplied(.{ .reserve_agent_placement = .{
+        .metadata_group = source.metadata_group_id,
+        .metadata_incarnation = (try source.metadataIncarnation()).?,
+        .agent_group = cfg.group,
+        .agent_incarnation = @splat('9'),
+    } });
+    try std.testing.expectError(error.AgentPlacementMismatch, source.reserveAgentPlacement());
+    try std.testing.expect(!mistaken.server.owned_public_http_server.?.agentJobDriverPermitted());
+    const wrong_uri = try std.fmt.allocPrint(scratch, "{s}/db/v1/agents/research/jobs/rsj_0123456789abcdef0123456789abcdef", .{try mistaken.adminBaseUri(scratch)});
+    var rejected = try http.executor().execute(a, .{ .method = .GET, .uri = wrong_uri });
+    defer rejected.deinit(a);
+    try std.testing.expect(rejected.status >= 500);
 }

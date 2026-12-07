@@ -4051,6 +4051,7 @@ fn transitionBaseDecoderVersion(a: std.mem.Allocator, command: metadata_storage.
     }
 
     if (command == .compare_and_set_job_state) return jobStateDecoderVersion(command.compare_and_set_job_state.key);
+    if (command == .reserve_agent_placement) return metadata_topology_protocol.agent_placement_version;
     if (command == .remove_job_state_if_matches) return metadata_topology_protocol.job_state_delete_version;
     const paired = switch (command) {
         .apply_system_catalog, .apply_sql_policy_publication => |bytes| @import("schema_reader_wire.zig").requiresCoupledSchemaPolicy(bytes),
@@ -4416,6 +4417,7 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
     };
     if (population) return metadata_topology_protocol.sql_population_version;
     if (command == .compare_and_set_job_state) return jobStateDecoderVersion(command.compare_and_set_job_state.key);
+    if (command == .reserve_agent_placement) return metadata_topology_protocol.agent_placement_version;
     if (command == .remove_job_state_if_matches) return metadata_topology_protocol.job_state_delete_version;
     if (command == .apply_resolver_authority or command == .advance_resolver_namespace) return metadata_topology_protocol.resolver_records_version;
     if (command == .apply_system_catalog and @import("schema_reader_wire.zig").requiresResourceComments(command.apply_system_catalog)) return metadata_topology_protocol.sql_resource_comments_version;
@@ -10311,6 +10313,8 @@ pub const MetadataService = struct {
 };
 
 pub const MetadataHttpService = struct {
+    agent_job_mount: ?@import("agent_placement.zig").Mount = null,
+
     query_population_jobs: ?@import("query_population_job.zig").Port = null,
     online_merge_runtime: ?@import("online_merge_driver.zig").Runtime = null,
     alloc: std.mem.Allocator,
@@ -11159,9 +11163,74 @@ pub const MetadataHttpService = struct {
         return receipt;
     }
 
+    const AgentGrant = @import("agent_placement_record.zig").Grant;
+
+    fn agentPlacement(self: *MetadataHttpService) !?AgentGrant {
+        const store = self.projectedStore() orelse return error.MissingMetadataStore;
+        const record = try store.getJobState(self.alloc, self.metadata_group_id, AgentGrant.key) orelse return null;
+        defer self.alloc.free(record);
+        const grant = try AgentGrant.decode(record);
+        if (grant.metadata_group != self.metadata_group_id) return error.AgentPlacementMismatch;
+        return grant;
+    }
+
+    pub fn requireRaftAgentNamespace(self: *MetadataHttpService) !void {
+        const placement = self.agentPlacement() catch |err| switch (err) {
+            // An older storage owner rejects the reserved projection key. It
+            // can serve legacy jobs only on a pre-reservation protocol floor.
+            error.InvalidDocumentCheckpoint => {
+                const store = self.projectedStore() orelse return error.MissingMetadataStore;
+                const activation = try store.topologyActivation(self.metadata_group_id) orelse return;
+                if (activation.version < metadata_topology_protocol.agent_placement_version) return;
+                return err;
+            },
+            else => return err,
+        };
+        if (placement != null) return error.NotLeader;
+    }
+
+    /// Placement is immutable. Any member may verify its locally applied
+    /// grant, including a follower during a subsequent metadata election.
+    pub fn confirmedAgentGroup(self: *MetadataHttpService) !@import("job_state.zig").FencedAgentGroup {
+        self.lockRuntime();
+        defer self.unlockRuntime();
+        const mount = self.agent_job_mount orelse return error.MissingAgentPlacement;
+        const scope = try mount.scope();
+        const grant = try self.agentPlacement() orelse return error.MissingAgentPlacement;
+        const store = self.projectedStore() orelse return error.MissingMetadataStore;
+        const id = try store.getMetadataIncarnation(self.metadata_group_id) orelse return error.MissingMetadataIncarnation;
+        if (!std.meta.eql(id, grant.metadata_incarnation) or grant.agent_group != scope.group or
+            !std.meta.eql(grant.agent_incarnation, scope.incarnation)) return error.AgentPlacementMismatch;
+        return mount.binding;
+    }
+
+    /// Only explicit provisioning can reserve an empty source namespace.
+    /// The committed projection distinguishes a winning reservation from a
+    /// competing command or a reservation rejected by existing job history.
+    pub fn reserveAgentPlacement(self: *MetadataHttpService) !void {
+        const mount = self.agent_job_mount orelse return error.MissingAgentPlacement;
+        if (mount.mode != .provision) return error.AgentPlacementProvisionRequired;
+        if (self.confirmedAgentGroup()) |_| return else |err| switch (err) {
+            error.MissingAgentPlacement => {},
+            else => return err,
+        }
+        const scope = try mount.scope();
+        const id = try self.metadataIncarnation() orelse return error.MissingMetadataIncarnation;
+        const term = self.localMetadataLeadershipTerm() orelse return error.NotLeader;
+        _ = try self.ensureTableTopologyProtocolReadyWithContext(.{}, metadata_topology_protocol.agent_placement_version);
+        _ = try self.proposeTransitionCommandAndWaitAppliedInTerm(.{ .reserve_agent_placement = .{
+            .metadata_group = self.metadata_group_id,
+            .metadata_incarnation = id,
+            .agent_group = scope.group,
+            .agent_incarnation = scope.incarnation,
+        } }, term);
+        _ = try self.confirmedAgentGroup();
+    }
+
     fn jobTokenLocked(self: *MetadataHttpService, node: u64, term: u64) !@import("job_state.zig").WorkToken {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
         const incarnation = try store.getMetadataIncarnation(self.metadata_group_id) orelse return error.NotLeader;
+        try self.requireRaftAgentNamespace();
         return .{ .engine = .raft, .group = self.metadata_group_id, .node = node, .generation = term, .incarnation = incarnation };
     }
 

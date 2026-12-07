@@ -73,6 +73,7 @@ const docstore = @import("antfly_local_sources").storage_docstore;
 const lsm_backend = @import("antfly_local_sources").storage_lsm_backend;
 const metadata = @import("../domain.zig");
 const metadata_reconciler = @import("../reconciler.zig");
+const AgentPlacement = @import("../agent_placement_record.zig").Grant;
 const metadata_incarnation = @import("antfly_local_sources").metadata_incarnation;
 const standalone_native_owner = @import("../standalone_native_owner.zig");
 const runtime_status_protocol = @import("../runtime_status_protocol.zig");
@@ -13574,6 +13575,7 @@ pub const TransitionCommand = union(enum) {
     apply_store_root_enrollment: []const u8,
     ack_initial_fk_retirement: []const u8,
     publish_secret_collection: []const u8,
+    reserve_agent_placement: AgentPlacement,
     initialize_metadata_incarnation: metadata_incarnation.MetadataClusterIncarnation,
     upsert_node: metadata.NodeRecord,
     register_node: metadata.NodeRecord,
@@ -37234,7 +37236,8 @@ pub const RaftApplyStore = struct {
 
     pub fn getJobState(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, logical_key: []const u8) !?[]u8 {
         var buf: [256]u8 = undefined;
-        return self.store.get(alloc, try jobStateKeyForGroup(&buf, group_id, logical_key)) catch |err| switch (err) {
+        const key = if (std.mem.eql(u8, logical_key, AgentPlacement.key)) try agentPlacementKey(&buf, group_id) else try jobStateKeyForGroup(&buf, group_id, logical_key);
+        return self.store.get(alloc, key) catch |err| switch (err) {
             error.NotFound => null,
             else => return err,
         };
@@ -37554,6 +37557,7 @@ pub const RaftApplyStore = struct {
 
     const metadata_snapshot_magic = "AFMS";
     const metadata_snapshot_version: u8 = 1;
+    const agent_placement_snapshot_version: u8 = 2;
 
     const MetadataSnapshotKeyFn = *const fn ([]u8, u64) anyerror![]const u8;
     const MetadataSnapshotProjection = enum {
@@ -37826,6 +37830,7 @@ pub const RaftApplyStore = struct {
             .apply_sql_completion_reference => metadataSnapshotProjectionBit(.sql_completion_reference),
             .apply_fk_generation_publication => metadataSnapshotProjectionBit(.sql_completion_reference) | metadataSnapshotProjectionBit(.fk_generation_publication) | metadataSnapshotProjectionBit(.fk_generation_work) | metadataSnapshotProjectionBit(.fk_generation_table_lock) | metadataSnapshotProjectionBit(.system_catalog) | metadataSnapshotProjectionBit(.table) | metadataSnapshotProjectionBit(.catalog_revision),
             .apply_fk_initial_create => metadataSnapshotProjectionBit(.sql_completion_reference) | metadataSnapshotProjectionBit(.fk_initial_create) | metadataSnapshotProjectionBit(.fk_initial_work) | metadataSnapshotProjectionBit(.fk_initial_name) | metadataSnapshotProjectionBit(.fk_initial_physical_name) | metadataSnapshotProjectionBit(.fk_initial_group) | metadataSnapshotProjectionBit(.fk_initial_replica) | metadataSnapshotProjectionBit(.fk_initial_replica_live) | metadataSnapshotProjectionBit(.fk_initial_replica_live_count) | metadataSnapshotProjectionBit(.fk_initial_retire) | metadataSnapshotProjectionBit(.fk_initial_replica_count) | metadataSnapshotProjectionBit(.fk_generation_table_lock) | metadataSnapshotProjectionBit(.system_catalog) | metadataSnapshotProjectionBit(.table) | metadataSnapshotProjectionBit(.range) | metadataSnapshotProjectionBit(.catalog_revision),
+            .reserve_agent_placement => metadataSnapshotProjectionBit(.job_state),
             .initialize_metadata_incarnation => metadataSnapshotProjectionBit(.metadata_incarnation) |
                 metadataSnapshotProjectionBit(.catalog_revision),
             .upsert_node, .register_node, .remove_node => metadataSnapshotProjectionBit(.node),
@@ -38014,6 +38019,11 @@ pub const RaftApplyStore = struct {
         defer freeMetadataSnapshotRows(alloc, rows);
         try validateMetadataSnapshotRows(alloc, group_id, rows);
 
+        var placement_buf: [256]u8 = undefined;
+        const placement_key = try agentPlacementKey(&placement_buf, group_id);
+        const incoming_placement: ?[]const u8 = for (rows) |row| {
+            if (std.mem.eql(u8, row.key, placement_key)) break row.value;
+        } else null;
         var reconciliation_key_buf: [128]u8 = undefined;
         const reconciliation_key = try relation_reconciliation.jobKey(&reconciliation_key_buf, group_id);
         const incoming_reconciliation: ?relation_reconciliation.State = for (rows) |row| {
@@ -38059,6 +38069,9 @@ pub const RaftApplyStore = struct {
             defer read_txn.abort();
             // Preparation ran off-lock. Another install/apply may have won.
             if (try snapshotInstallAlreadyAppliedTxn(&read_txn, group_id, install_cut, history)) return;
+            if (try stagingGet(&read_txn, placement_key)) |prior| {
+                if (!std.mem.eql(u8, prior, incoming_placement orelse return error.InvalidMetadataSnapshot)) return error.InvalidMetadataSnapshot;
+            }
             if (try stagingGet(&read_txn, source_key)) |bytes| {
                 const revision = incoming_source orelse return error.InvalidMetadataSnapshot;
                 if (revision < try relation_reconciliation.sourceRevision(bytes)) return error.InvalidMetadataSnapshot;
@@ -41113,6 +41126,26 @@ pub const RaftApplyStore = struct {
             },
             .apply_store_report_update => |bytes| try self.applyStoreReportUpdateTxn(txn, group_id, bytes),
             .apply_store_report_baseline => |bytes| try self.applyStoreReportBaselineTxn(txn, group_id, bytes),
+            .reserve_agent_placement => |grant| {
+                const encoded = try grant.encode();
+                if (group_id != grant.metadata_group) return;
+                const activation = self.requireTopologyActivationTxn(txn, group_id, topology_protocol.agent_placement_version) catch |err| switch (err) {
+                    error.TableTopologyProtocolUpgradeRequired => return,
+                    else => return err,
+                };
+                if (!std.meta.eql(activation.incarnation, grant.metadata_incarnation)) return;
+                var buffer: [256]u8 = undefined;
+                const key = try agentPlacementKey(&buffer, group_id);
+                if (try stagingGet(txn, key) != null) return;
+                var prefix_buffer: [256]u8 = undefined;
+                const prefix = try jobStateKeyForGroup(&prefix_buffer, group_id, @import("../job_state.zig").agent_key_prefix);
+                {
+                    var cursor = try txn.openCursor();
+                    defer cursor.close();
+                    if (try cursor.seekAtOrAfter(prefix)) |row| if (std.mem.startsWith(u8, row.key, prefix)) return;
+                }
+                try txn.put(key, &encoded);
+            },
             .initialize_metadata_incarnation => |incarnation| {
                 if (!metadata_incarnation.isValid(incarnation)) return error.InvalidMetadataIncarnation;
                 var key_buf: [160]u8 = undefined;
@@ -41702,6 +41735,7 @@ pub const RaftApplyStore = struct {
                 try self.applyBackupCohortTxn(txn, group_id, record);
             },
             .compare_and_set_job_state => |record| {
+                if (try agentJobWritesRetired(txn, group_id, record.key)) return;
                 var key_buf: [256]u8 = undefined;
                 const key = try jobStateKeyForGroup(&key_buf, group_id, record.key);
                 const current = txn.get(key) catch |err| switch (err) {
@@ -41769,6 +41803,7 @@ pub const RaftApplyStore = struct {
                 self.notifyProjectionListeners(.{ .kind = .restore_job, .metadata_group_id = group_id });
             },
             .remove_job_state_if_matches => |record| {
+                if (try agentJobWritesRetired(txn, group_id, record.key)) return;
                 // Only inactive rows are removable: owner quotas never change
                 // here, and a stale hash (a newer revision) is a no-op.
                 if (!std.mem.startsWith(u8, record.key, "documents/")) return;
@@ -56101,6 +56136,7 @@ const TransitionTag = enum(u8) {
     reserve_sql_catalog_restore = 101,
     accept_sql_catalog_progress = 102,
     update_sql_selinux_authority = 103,
+    reserve_agent_placement = 109,
     initialize_metadata_incarnation = 45,
     upsert_node = 1,
     remove_node = 2,
@@ -56369,6 +56405,11 @@ pub fn encodeTransitionCommand(alloc: std.mem.Allocator, command: TransitionComm
             if (bytes.len == 0 or bytes.len > 8192) return error.CatalogCommandTooLarge;
             try out.append(alloc, @backingInt(if (command == .apply_store_root_enrollment) TransitionTag.apply_store_root_enrollment else TransitionTag.ack_initial_fk_retirement));
             try appendRequiredString(alloc, &out, bytes);
+        },
+        .reserve_agent_placement => |grant| {
+            const bytes = try grant.encode();
+            try out.append(alloc, @backingInt(TransitionTag.reserve_agent_placement));
+            try out.appendSlice(alloc, &bytes);
         },
         .initialize_metadata_incarnation => |incarnation| {
             try out.append(alloc, @backingInt(TransitionTag.initialize_metadata_incarnation));
@@ -57010,6 +57051,7 @@ pub fn decodeTransitionCommand(alloc: std.mem.Allocator, encoded: []const u8) !?
             if (encoded.len > 8208) return error.CatalogCommandTooLarge;
             break :blk .{ .ack_initial_fk_retirement = try readRequiredString(alloc, encoded, &pos) };
         },
+        .reserve_agent_placement => .{ .reserve_agent_placement = try AgentPlacement.decode(encoded[pos..]) },
         .initialize_metadata_incarnation => blk: {
             if (pos + @sizeOf(metadata_incarnation.MetadataClusterIncarnation) != encoded.len) {
                 return error.InvalidMetadataTransitionEncoding;
@@ -61207,6 +61249,12 @@ fn metadataSnapshotRowLessThan(_: void, lhs: docstore.OwnedKVPair, rhs: docstore
     return std.mem.order(u8, lhs.key, rhs.key) == .lt;
 }
 
+// Job keys cannot contain '!'. Both the source format and snapshot envelope
+// must require a reader that enforces this row before admitting Raft work.
+fn isAgentPlacementSnapshotKey(key: []const u8) bool {
+    return std.mem.startsWith(u8, key, "\x00\x00__metadata__:job_state:") and std.mem.endsWith(u8, key, ":" ++ AgentPlacement.key);
+}
+
 fn encodeMetadataSnapshot(alloc: std.mem.Allocator, rows: []const docstore.OwnedKVPair) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
@@ -61214,6 +61262,7 @@ fn encodeMetadataSnapshot(alloc: std.mem.Allocator, rows: []const docstore.Owned
     try out.append(alloc, RaftApplyStore.metadata_snapshot_version);
     try appendInt(alloc, &out, u32, std.math.cast(u32, rows.len) orelse return error.MetadataSnapshotTooLarge);
     for (rows) |row| {
+        if (isAgentPlacementSnapshotKey(row.key)) out.items[RaftApplyStore.metadata_snapshot_magic.len] = RaftApplyStore.agent_placement_snapshot_version;
         try appendInt(alloc, &out, u32, std.math.cast(u32, row.key.len) orelse return error.MetadataSnapshotTooLarge);
         try out.appendSlice(alloc, row.key);
         try appendInt(alloc, &out, u32, std.math.cast(u32, row.value.len) orelse return error.MetadataSnapshotTooLarge);
@@ -61224,11 +61273,13 @@ fn encodeMetadataSnapshot(alloc: std.mem.Allocator, rows: []const docstore.Owned
 
 fn decodeMetadataSnapshotAlloc(alloc: std.mem.Allocator, encoded: []const u8) ![]docstore.OwnedKVPair {
     if (encoded.len < RaftApplyStore.metadata_snapshot_magic.len + 1 + @sizeOf(u32) or
-        !std.mem.eql(u8, encoded[0..RaftApplyStore.metadata_snapshot_magic.len], RaftApplyStore.metadata_snapshot_magic) or
-        encoded[RaftApplyStore.metadata_snapshot_magic.len] != RaftApplyStore.metadata_snapshot_version)
+        !std.mem.eql(u8, encoded[0..RaftApplyStore.metadata_snapshot_magic.len], RaftApplyStore.metadata_snapshot_magic))
     {
         return error.InvalidMetadataSnapshot;
     }
+    const version = encoded[RaftApplyStore.metadata_snapshot_magic.len];
+    if (version != RaftApplyStore.metadata_snapshot_version and version != RaftApplyStore.agent_placement_snapshot_version) return error.InvalidMetadataSnapshot;
+    var has_placement = false;
     var pos: usize = RaftApplyStore.metadata_snapshot_magic.len + 1;
     const count = readInt(encoded, &pos, u32) catch return error.InvalidMetadataSnapshot;
     if (count > (encoded.len - pos) / 8) return error.InvalidMetadataSnapshot;
@@ -61251,9 +61302,11 @@ fn decodeMetadataSnapshotAlloc(alloc: std.mem.Allocator, encoded: []const u8) ![
         if (value_len > encoded.len - pos) return error.InvalidMetadataSnapshot;
         const value = try alloc.dupe(u8, encoded[pos .. pos + value_len]);
         pos += value_len;
+        has_placement = has_placement or isAgentPlacementSnapshotKey(key);
         rows[initialized] = .{ .key = key, .value = value };
     }
     if (pos != encoded.len) return error.InvalidMetadataSnapshot;
+    if (has_placement != (version == RaftApplyStore.agent_placement_snapshot_version)) return error.InvalidMetadataSnapshot;
     return rows;
 }
 
@@ -62585,8 +62638,12 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
     const replication_prefix = try std.fmt.bufPrint(&replication_buf, "\x00\x00__metadata__:sql_prepared:{d}:replication_", .{group_id});
     var publisher_journal_buffer: [96]u8 = undefined;
     const publisher_journal_prefix = try @import("../../system_catalog/replication/decision_journal.zig").groupPrefix(&publisher_journal_buffer, group_id);
-    var required_version: u16 = 0;
+    var placement_buf: [256]u8 = undefined;
+    const placement = if (values.get(try agentPlacementKey(&placement_buf, group_id))) |raw| try AgentPlacement.decode(raw) else null;
+    const agent_prefix = try jobStateKeyForGroup(&placement_buf, group_id, @import("../job_state.zig").agent_key_prefix);
+    var required_version: u16 = if (placement != null) topology_protocol.agent_placement_version else 0;
     for (rows) |row| {
+        if (placement != null and std.mem.startsWith(u8, row.key, agent_prefix)) return error.InvalidMetadataSnapshot;
         if (std.mem.startsWith(u8, row.key, capture_prefix))
             required_version = @max(required_version, topology_protocol.sql_publication_capture_version);
         if (std.mem.startsWith(u8, row.key, prepared_operation_prefix) and @import("../schema_reader_wire.zig").requiresSqlPreparedCatalogCompletion(row.value))
@@ -62716,6 +62773,9 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
         return;
     };
     const incarnation = try decodeMetadataIncarnationRecord(encoded);
+    if (placement) |grant| {
+        if (grant.metadata_group != group_id or !std.meta.eql(grant.metadata_incarnation, incarnation.incarnation)) return error.InvalidMetadataSnapshot;
+    }
     const floor = incarnation.schema_reader_floor;
     if (!floor.active() and required_version == 0) return;
     const activation = values.get(try RaftApplyStore.topologyActivationKeyForGroup(&buf, group_id)) orelse return error.InvalidMetadataSnapshot;
@@ -76760,12 +76820,65 @@ test "resolver curation namespace propagation render fences one destination whil
 fn jobStatePrefixForGroup(buf: []u8, group_id: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, "\x00\x00__metadata__:job_state:{d}:", .{group_id});
 }
+fn agentPlacementKey(buf: []u8, group: u64) ![]const u8 {
+    const prefix = try jobStatePrefixForGroup(buf, group);
+    if (prefix.len + AgentPlacement.key.len > buf.len) return error.NoSpaceLeft;
+    @memcpy(buf[prefix.len..][0..AgentPlacement.key.len], AgentPlacement.key);
+    return buf[0 .. prefix.len + AgentPlacement.key.len];
+}
+
+fn agentJobWritesRetired(txn: *docstore.DocStore.Txn, group: u64, key: []const u8) !bool {
+    if (!@import("../job_state.zig").isAgentStateKey(key)) return false;
+    var buf: [256]u8 = undefined;
+    return try RaftApplyStore.stagingGet(txn, try agentPlacementKey(&buf, group)) != null;
+}
+
 fn jobStateKeyForGroup(buf: []u8, group_id: u64, key: []const u8) ![]const u8 {
     try @import("../job_state.zig").validateKey(key);
     const prefix = try jobStatePrefixForGroup(buf, group_id);
     if (prefix.len + key.len > buf.len) return error.NoSpaceLeft;
     @memcpy(buf[prefix.len..][0..key.len], key);
     return buf[0 .. prefix.len + key.len];
+}
+
+test "Raft agent placement orders a job and reservation in one committed batch" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const group = 41;
+    const grant: AgentPlacement = .{ .metadata_group = group, .metadata_incarnation = @splat('2'), .agent_group = 901, .agent_incarnation = @splat('3') };
+    const grant_wire = try encodeTransitionCommand(scratch, .{ .reserve_agent_placement = grant });
+    const key = "documents/agents:research:race";
+    const row = "{\"owner\":\"alice\",\"state\":\"queued\"}";
+    const job_wire = try encodeTransitionCommand(scratch, .{ .compare_and_set_job_state = .{ .key = key, .expected_hash = "", .value = row } });
+    for ([_]bool{ false, true }, 0..) |job_first, trial| {
+        var store = try RaftApplyStore.init(a, .{ .root_dir = try std.fmt.allocPrint(scratch, ".zig-cache/tmp/{s}/placement-{d}", .{ tmp.sub_path, trial }) });
+        defer store.deinit();
+        try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = grant.metadata_incarnation });
+        var activation: topology_protocol.Activation = .{ .incarnation = grant.metadata_incarnation, .version = topology_protocol.agent_placement_version - 1, .member_count = 3, .membership_fingerprint = @splat(1) };
+        try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(scratch, activation, .{}) });
+        try store.applyStandaloneCommand(group, .{ .reserve_agent_placement = grant });
+        try std.testing.expectEqual(null, try store.getJobState(scratch, group, AgentPlacement.key));
+        activation.version += 1;
+        try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(scratch, activation, .{}) });
+        const entries = try raft_state_machine.encodeCommittedEntries(scratch, &.{
+            .{ .term = 1, .index = 1, .entry_type = .normal, .data = if (job_first) job_wire else grant_wire },
+            .{ .term = 1, .index = 2, .entry_type = .normal, .data = if (job_first) grant_wire else job_wire },
+        });
+        try store.snapshotBuilder().applyBatch(.{ .group_id = group, .commit_index = 2, .entries_bytes = entries });
+        const job = try store.getJobState(scratch, group, key);
+        const placement = try store.getJobState(scratch, group, AgentPlacement.key);
+        if (job_first) {
+            try std.testing.expectEqualStrings(row, job.?);
+            try std.testing.expectEqual(null, placement);
+        } else {
+            try std.testing.expectEqual(null, job);
+            try std.testing.expectEqualSlices(u8, &try grant.encode(), placement.?);
+        }
+    }
 }
 
 test "metadata durable job state CAS rejects stale owners across replay and reopen" {

@@ -11153,6 +11153,10 @@ pub const ApiHttpServer = struct {
         inline for (.{ &self.research_job_store, &self.retrieval_job_store }) |store| {
             if (!store.agentReplicated() or store.replicated_term.load(.acquire) != term) return false;
         }
+        if (self.research_job_store.work_authority) |authority| {
+            const grant = authority.acquire() catch return false;
+            return grant.generation == term;
+        }
         return true;
     }
 
