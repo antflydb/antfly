@@ -543,7 +543,6 @@ pub const Sections = struct {
     feed_forward_ns: u64 = 0,
     attention_ns: u64 = 0,
     convolution_ns: u64 = 0,
-    norm_ns: u64 = 0,
     /// Parts of the sections above: every encoder linear, the relative
     /// position scores, the attention core, and the depthwise conv with its
     /// activation.

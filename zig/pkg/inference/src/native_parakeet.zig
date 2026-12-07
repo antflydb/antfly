@@ -399,7 +399,6 @@ fn writeJson(allocator: std.mem.Allocator, path: []const u8, weights: []const u8
             .feed_forward = ms(t.sections.feed_forward_ns),
             .attention = ms(t.sections.attention_ns),
             .convolution = ms(t.sections.convolution_ns),
-            .norm = ms(t.sections.norm_ns),
             .linear = ms(t.sections.linear_ns),
             .position_bias = ms(t.sections.position_bias_ns),
             .attention_core = ms(t.sections.attention_core_ns),

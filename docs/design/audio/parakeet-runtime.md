@@ -4,7 +4,7 @@ How the NVIDIA Parakeet transcriber (FastConformer encoder with a CTC or TDT
 head) runs natively and in WebAssembly, its precision variants, and how it
 compares with Whisper small. Measurements are from a 4-vCPU Intel Xeon
 (AVX-512) cloud container with a stripped ReleaseFast build from Nix Zig
-0.17.0, as of 2026-12-06.
+0.17.0, as of 2026-12-07.
 
 ## Models and layout
 
@@ -24,12 +24,40 @@ the greedy CTC or TDT decode through `ComputeBackend` operations only, so the
 native CPU backend and the wasm backend share it. Batch norm in each
 convolution module is folded into the depthwise kernel at run time.
 
-Self-attention uses the backend's dense attention: the content term is the
-ordinary `q k^T`, and the Transformer-XL relative-position term is passed as
-its additive bias, computed as one `[T, dh] x [2T-1, dh]^T` product per head
-and shifted on the host. Expressing the whole attention with dot-general
+Self-attention runs through `ComputeBackend.relativeShiftAttention`, a
+Transformer-XL relative-position attention op. The native backend implements
+it with `linalg.relativeShiftAttentionHost`, which splits the work into
+(head, 32-query block) items. Each item runs two small GEMMs (content and
+position scores), the relative shift as an offset add, a row softmax, and a
+GEMM with `v`. Backends without the op fall back to dense attention with the
+position term as an additive bias: one `[T, dh] x [2T-1, dh]^T` product per
+head, shifted on the host. Expressing the whole attention with dot-general
 primitives instead cost 25 s of a 29.6 s encoder pass on a 29 s clip, because
 the native dot-general is a single-threaded reference path.
+
+## Native CPU execution
+
+- Linear weights are rearranged once into the panel GEMM's 64-column groups
+  (`linalg.prepackColumns`, f32 and F16) and reused by every call. This costs
+  a second copy of the f32 matrices. F16 groups stay F16 and are widened
+  16 lanes at a time inside the kernel.
+- Q4_0 and Q8_0 tensors load as GGUF storage alone. They skip both the dense
+  f32 copy and the native prepared copy, and the panel GEMM decodes their
+  rows directly with f32 activations.
+- Each residual add and the layer norm that follows it run as one fused,
+  row-threaded `addLayerNormSum`. SiLU and scalar multiplies are threaded
+  over 4,096-element chunks.
+- The convolution module's depthwise conv runs on time-major rows through the
+  threaded `depthwiseCausalConv1d`.
+- The mel filterbank projection only visits each filter's nonzero bins.
+- Model load runs 2 s of silence through the model, so the prepacking happens
+  before the first request.
+
+| Weights | Peak memory (TDT) |
+| --- | ---: |
+| f32 | 4.9 GB |
+| F16 | 2.5 GB |
+| Q4_0 | 0.5 GB |
 
 ## Precision variants
 
@@ -83,30 +111,45 @@ text normalizer on both reference and hypothesis. RTF is compute time
 
 | Runtime | Model | Weights | WER | RTF |
 | --- | --- | --- | ---: | ---: |
-| Native CPU | Parakeet TDT 0.6B v3 | f32 | 3.34% | 0.21 |
-| | | F16 | 3.34% | 0.54 |
-| | | Q4_0 | 3.08% | 0.33 |
-| | Parakeet CTC 0.6B | f32 | 2.57% | 0.19 |
-| | | F16 | 2.57% | 0.51 |
-| | | Q4_0 | 2.91% | 0.32 |
+| Native CPU | Parakeet TDT 0.6B v3 | f32 | 3.34% | 0.091 |
+| | | F16 | 3.34% | 0.088 |
+| | | Q4_0 | 3.08% | 0.092 |
+| | Parakeet CTC 0.6B | f32 | 2.57% | 0.080 |
+| | | F16 | 2.57% | 0.077 |
+| | | Q4_0 | 3.08% | 0.081 |
 | | Whisper small | f32 | 6.07% | 1.08 |
 | WebAssembly (one thread) | Parakeet TDT 0.6B v3 | f32 | 3.42% | 1.44 |
 | | | F16 | 3.42% | 1.58 |
 | | | Q4_0 | 3.25% | 1.58 |
 
 - Native f32 transcripts are identical to Hugging Face `transformers` (PyTorch
-  CPU, four threads) on all 73 utterances for both checkpoints. PyTorch takes
-  41 s of compute for the TDT set against 103 s here.
+  CPU, four threads) on all 73 utterances for both checkpoints.
+- Encoder plus decode time, excluding features, measured back to back on the
+  same machine:
+
+  | Model | PyTorch f32 | Native f32 | Native F16 | Native Q4_0 |
+  | --- | ---: | ---: | ---: | ---: |
+  | TDT 0.6B v3 | 42.7 s | 43.4 s | 41.6 s | 43.9 s |
+  | CTC 0.6B | 35.4 s | 38.1 s | 36.8 s | 38.6 s |
+
+  Repeated runs on this VM vary by about 5%. Most of the remaining time is
+  in the encoder linears, which run at about 250 GFLOP/s against about 290
+  for PyTorch's `aten::mm`.
 - Wasm transcripts match native ones on 71 to 72 of 73 utterances; the 20 s
   chunking splits the longer clips, costing about one word.
 - Whisper small runs one file per process, so each clip pays the model load
   and first-use weight preparation, and Whisper always encodes a padded 30 s
   window. Parakeet runs warm after its first clip. Whisper's RTF is therefore
   an upper bound, but its WER is not affected.
-- F16 and Q4_0 save memory, not time, on this CPU: the native F16 and Q4_0
-  multi-row linear kernels are slower than the f32 path for encoder-sized
-  inputs. In wasm the three precisions run at about the same speed.
+- The three precisions now run at about the same speed natively. F16 is
+  slightly faster because it streams half the weight bytes. Q4_0 CTC moved
+  from 2.91% to 3.08% WER (two words): its linears now use f32 activations
+  over decoded Q4_0 rows instead of the previous quantized-activation kernel.
+  The WebAssembly rows were measured before these native changes. In wasm the
+  three precisions run at about the same speed.
 
-Encoder time on the 29 s clip (native f32, 368 encoder frames): feed-forward
-2.3 s, attention 1.1 s, convolution modules 0.6 s, subsampling 0.5 s; the TDT
-decode adds 0.4 s. The `transcribe` JSON reports these sections per file.
+Encoder time on the 29 s clip (native f32, 368 encoder frames): 2.07 s in
+total, of which feed-forward is 0.98 s, attention 0.58 s, convolution modules
+0.26 s and subsampling 0.26 s. Linears account for 1.40 s of that. The TDT
+decode adds 0.19 s: 0.07 s in the joint network and 0.12 s in the prediction
+network. The `transcribe` JSON reports these sections per file.
