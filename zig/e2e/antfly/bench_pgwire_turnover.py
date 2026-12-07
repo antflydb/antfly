@@ -19,9 +19,11 @@ import argparse
 import json
 import math
 import os
+import re
 import socket
 import struct
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
@@ -38,7 +40,9 @@ from bench_pgwire_density import (
     run_open_loop,
 )
 
-POLICIES = ("fifo", "admission", "round_robin", "admission_round_robin")
+POLICIES = ("fifo", "admission", "round_robin", "admission_round_robin", "counted")
+ADMISSION_POLICIES = ("fifo", "admission", "counted")
+ADMISSION_WORKLOADS = ("single", "mixed", "overload")
 
 
 def message(reader):
@@ -104,12 +108,17 @@ def read_counters(server, connected, policy, minimum_ns=0):
             and metrics["transaction_slots_in_use"] == 0
             and busy_ns >= minimum_ns
         ):
-            return busy_ns
+            return metrics
         time.sleep(0.1)
     raise TimeoutError("listener metrics did not reach the workload boundary")
 
 
-def trial(args, policy):
+def trial(args, policy, workload="overload", hold_ms=None):
+    hold_ms = args.hold_ms if hold_ms is None else hold_ms
+    sparse_clients = 0 if workload == "single" else args.sparse_clients
+    a_interval_ms = (
+        args.control_a_interval_ms if workload == "mixed" else args.a_interval_ms
+    )
     with ExitStack() as stack:
         with patch.dict(os.environ, ANTFLY_BENCH_QUEUE_POLICY=policy):
             server = harness.StandaloneAntflyServer(
@@ -121,7 +130,7 @@ def trial(args, policy):
                 pgwire_options={
                     "max_transactions": args.slots,
                     "max_transaction_waiters": args.waiters,
-                    "max_connections": args.clients + args.sparse_clients,
+                    "max_connections": args.clients + sparse_clients,
                     "transaction_wait_timeout_ms": 30000,
                 },
             )
@@ -139,53 +148,85 @@ def trial(args, policy):
             return result
 
         busy = channels("turnover_a", args.clients)
-        sparse = channels("turnover_b", args.sparse_clients)
+        sparse = channels("turnover_b", sparse_clients) if sparse_clients else []
         before = read_counters(server, len(busy) + len(sparse), policy)
 
         def transaction(channel):
-            held_query(channel, args.hold_ms / 1000)
+            held_query(channel, hold_ms / 1000)
 
         # Equal time holding the slot for both principals. A starts first and
         # continues offering until B's last scheduled arrival.
         a_queries = math.ceil(
-            (args.warmup_ms + args.queries * args.interval_ms) / args.a_interval_ms
+            (args.warmup_ms + args.queries * args.interval_ms) / a_interval_ms
         )
         offering = Event()
-        with ThreadPoolExecutor(args.clients + args.sparse_clients + 1) as workers:
+        with ThreadPoolExecutor(args.clients + sparse_clients + 1) as workers:
             start = time.perf_counter()
             a_result = workers.submit(
                 run_open_loop,
                 workers,
                 busy,
                 a_queries,
-                args.a_interval_ms,
+                a_interval_ms,
                 args.clients,
                 offering=offering,
                 execute=transaction,
             )
             if not offering.wait(5):
                 raise RuntimeError("busy principal did not start")
-            time.sleep(args.warmup_ms / 1000)
-            b = run_open_loop(
-                workers,
-                sparse,
-                args.queries // len(sparse),
-                args.interval_ms * len(sparse),
-                args.queries,
-                execute=transaction,
-            )
+            b = None
+            if sparse:
+                time.sleep(args.warmup_ms / 1000)
+                b = run_open_loop(
+                    workers,
+                    sparse,
+                    args.queries // len(sparse),
+                    args.interval_ms * len(sparse),
+                    args.queries,
+                    execute=transaction,
+                )
             a = a_result.result()
             elapsed = time.perf_counter() - start
         clients.close()
-        after = read_counters(server, 0, policy, before + 1)
-        occupied = (after - before) / 1e9
+        after = read_counters(server, 0, policy, before["bench_busy_ns"] + 1)
+        occupied = (after["bench_busy_ns"] - before["bench_busy_ns"]) / 1e9
+        mutex_ns = after.get("bench_mutex_ns", 0) - before.get("bench_mutex_ns", 0)
+        mutex_wait_ns = after.get("bench_mutex_wait_ns", 0) - before.get(
+            "bench_mutex_wait_ns", 0
+        )
+        sections = after.get("bench_mutex_sections", 0) - before.get(
+            "bench_mutex_sections", 0
+        )
+        if args.admission_experiment and (
+            not sections or "bench_mutex_wait_ns" not in after
+        ):
+            raise RuntimeError("benchmark binary lacks queue mutex timing")
+        causes = Counter(
+            ":".join(fields)
+            for fields in re.findall(
+                r"pgwire benchmark error sqlstate=(\w+) stage=(\w) cause=(\w+)",
+                server.log_path.read_text(),
+            )
+        )
         return {
             "policy": policy,
+            "workload": workload,
+            "hold_ms": hold_ms,
+            "busy_offer_interval_ms_per_client": a_interval_ms,
             "a": a,
             "b": b,
             "elapsed_s": elapsed,
-            "completed_per_s": (a["completed"] + b["completed"]) / elapsed,
+            "completed_per_s": (a["completed"] + (b["completed"] if b else 0))
+            / elapsed,
             "mean_idle_slots": args.slots - occupied / elapsed,
+            "queue_mutex_wait_ns": mutex_wait_ns,
+            "queue_mutex_hold_ns": mutex_ns,
+            "queue_mutex_sections": sections,
+            "queue_mutex_ns_per_section": mutex_ns / sections if sections else None,
+            "queue_mutex_wait_ns_per_section": mutex_wait_ns / sections
+            if sections
+            else None,
+            "server_error_causes": dict(causes),
         }
 
 
@@ -202,15 +243,40 @@ def main():
     parser.add_argument("--interval-ms", type=int, default=500)
     parser.add_argument("--hold-ms", type=int, default=40)
     parser.add_argument("--warmup-ms", type=int, default=750)
+    parser.add_argument("--admission-experiment", action="store_true")
+    parser.add_argument("--short-hold-ms", type=int, default=2)
+    parser.add_argument("--control-a-interval-ms", type=int, default=750)
+    parser.add_argument("--workload", choices=ADMISSION_WORKLOADS)
+    parser.add_argument("--hold", choices=("short", "long"))
     args = parser.parse_args()
-    if any(value < 1 for key, value in vars(args).items() if key != "binary"):
+    if any(type(value) is int and value < 1 for value in vars(args).values()):
         parser.error("counts and intervals must be positive")
     if args.queries % args.sparse_clients:
         parser.error("queries must be divisible by the number of sparse clients")
+    if (args.workload or args.hold) and not args.admission_experiment:
+        parser.error("--workload and --hold require --admission-experiment")
+    policies = ADMISSION_POLICIES if args.admission_experiment else POLICIES[:-1]
+    workloads = (
+        ((args.workload,) if args.workload else ADMISSION_WORKLOADS)
+        if args.admission_experiment
+        else ("overload",)
+    )
+    holds = {"short": args.short_hold_ms, "long": args.hold_ms}
+    durations = (
+        ((holds[args.hold],) if args.hold else tuple(holds.values()))
+        if args.admission_experiment
+        else (args.hold_ms,)
+    )
+    scenarios = [(workload, hold) for workload in workloads for hold in durations]
     for index in range(args.rounds):
-        for offset in range(len(POLICIES)):
-            result = trial(args, POLICIES[(index + offset) % len(POLICIES)])
-            print(json.dumps({"round": index + 1, **result}), flush=True)
+        # Rotate policy order within each scenario and reverse scenario order
+        # on alternate rounds to reduce the effect of drifting host load.
+        order = scenarios if index % 2 == 0 else reversed(scenarios)
+        for workload, hold in order:
+            for offset in range(len(policies)):
+                policy = policies[(index + offset) % len(policies)]
+                result = trial(args, policy, workload, hold)
+                print(json.dumps({"round": index + 1, **result}), flush=True)
 
 
 if __name__ == "__main__":

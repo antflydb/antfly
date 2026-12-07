@@ -387,6 +387,23 @@ git apply -R zig/e2e/antfly/fixtures/pgwire_turnover.patch
 The patch enables the experimental disciplines and slot-time instrumentation
 in the benchmark binary. A normal build uses the listener's FIFO queue.
 
+Add `--admission-experiment --rounds 3 --queries 12` to compare FIFO, the
+scan-based cap, and an equally sized cap backed by a preallocated waiter
+counter. All three grant execution slots in FIFO order. The matrix uses four
+slots and eight waiter places with 2 ms and 40 ms client holds. The single-user
+and two-user overload cases offer 160 queries/s from the busy user. The mixed
+control offers about 21 queries/s from the busy user. In both two-user cases,
+the low-rate user offers two queries/s. Each scenario runs every policy once
+per round, rotating their order. Use `--workload` and `--hold` to select an
+individual scenario.
+
+Each record includes the total and mean mutex acquisition and hold times across
+slot acquisition, wait, and release. The timed sections exclude condition
+waits and include time spent waking the next waiter. Native error names for
+40001 and XX000 are counted by SQLSTATE and frontend stage in the same record.
+Use successful p99 together with refusal and failure counts. Compare median
+total throughput against FIFO within each scenario.
+
 Native results can retain an owner release hook, which runs before the portal
 arena is reclaimed. This avoids a second full row copy while charging the native
 arena to the connection budget. The adapter joins native work before returning

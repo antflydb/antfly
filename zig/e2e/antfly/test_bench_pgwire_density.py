@@ -119,3 +119,40 @@ def test_completion_requires_overlapping_queries(monkeypatch, keep_query_in_flig
     assert result["commit_overlapping_queries"] == 1
     assert result["peer_rollback_overlapping_queries"] == 1
     assert result["arrivals"]["completed"] == result["arrivals"]["refused"] == 1
+
+
+def test_admission_matrix_runs_all_policies_in_each_scenario(monkeypatch, capsys):
+    import json
+    import sys
+
+    pytest.importorskip("psycopg")
+    import bench_pgwire_turnover as turnover
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["turnover", "--binary", "antfly", "--admission-experiment", "--rounds", "2"],
+    )
+    monkeypatch.setattr(
+        turnover,
+        "trial",
+        lambda _, policy, workload, hold: dict(
+            policy=policy, workload=workload, hold_ms=hold
+        ),
+    )
+    turnover.main()
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert len(rows) == 36
+    for round_number in (1, 2):
+        for workload in ("single", "mixed", "overload"):
+            for hold in (2, 40):
+                assert [
+                    r["policy"]
+                    for r in rows
+                    if (r["round"], r["workload"], r["hold_ms"])
+                    == (round_number, workload, hold)
+                ] == (
+                    ["fifo", "admission", "counted"]
+                    if round_number == 1
+                    else ["admission", "counted", "fifo"]
+                )
