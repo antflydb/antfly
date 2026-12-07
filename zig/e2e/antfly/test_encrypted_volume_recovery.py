@@ -911,6 +911,8 @@ def test_distributed_recovery_with_offline_leader_volume(monkeypatch):
                     verified["sha256"]
                     == hashlib.file_digest(ciphertext, "sha256").hexdigest()
                 )
+            no_scratch = target / "unavailable-staging-dir"
+            no_scratch.write_bytes(b"reserved")
             inspection = json.loads(
                 cli(
                     target,
@@ -921,7 +923,7 @@ def test_distributed_recovery_with_offline_leader_volume(monkeypatch):
                     "--keyring",
                     recovery,
                     "--staging-dir",
-                    target,
+                    no_scratch,
                 ).stdout
             )
             assert inspection["completeness"]["scan_complete"]
@@ -934,7 +936,7 @@ def test_distributed_recovery_with_offline_leader_volume(monkeypatch):
                 "--keyring",
                 recovery,
                 "--staging-dir",
-                target,
+                no_scratch,
                 "--connection",
                 backups.BACKUP_CONNECTION,
                 "--location",
@@ -948,6 +950,7 @@ def test_distributed_recovery_with_offline_leader_volume(monkeypatch):
                 "180",
                 timeout=210,
             )
+            assert no_scratch.read_bytes() == b"reserved"
             assert wait_until(
                 lambda: replacement.refresh_table_identity("recovered"), timeout_s=90
             )

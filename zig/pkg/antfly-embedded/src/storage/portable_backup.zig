@@ -3126,7 +3126,8 @@ pub fn validateEncryptedPortableWithLimits(alloc: Allocator, source: *@import("e
     try source.checkUnchanged();
 }
 
-fn inspectPortableReader(
+/// The caller holds the source generation stable through the final visitor pass.
+pub fn inspectPortableReader(
     alloc: Allocator,
     raw: *backup_codec.FileReader,
     options: FileInspectionOptions,
@@ -3134,6 +3135,8 @@ fn inspectPortableReader(
     comptime visitor: ?fn (@TypeOf(context), backup_codec.BlockType, []const u8) anyerror!void,
 ) !FileInspection {
     // AFB2 excludes the physical trailer from the reader's logical end.
+    try options.cancellation.check();
+    if (raw.size > options.max_input_bytes) return error.BackupInputLimitExceeded;
     const source_size = raw.size;
     raw.max_block_bytes = std.math.cast(usize, options.max_logical_bytes) orelse std.math.maxInt(usize);
     var reader: InspectionReader = .{

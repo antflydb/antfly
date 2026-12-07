@@ -68,7 +68,7 @@ const NativeDigestInventory = struct {
 
 const ExtractingBlob = struct {
     header: bundle.DecodedBlobHeader,
-    file: std.Io.File,
+    file: ?std.Io.File,
     hasher: Sha256,
     written: u64,
 };
@@ -139,6 +139,10 @@ pub fn readManifestFromFileLimited(alloc: std.mem.Allocator, io: std.Io, source:
 pub fn readManifestFromReaderLimited(alloc: std.mem.Allocator, source: backup_codec.FileReader, max_block_bytes: usize) !bundle.ParsedManifest {
     var reader = source;
     reader.max_block_bytes = max_block_bytes;
+    return readManifestAtCursor(alloc, &reader);
+}
+
+fn readManifestAtCursor(alloc: std.mem.Allocator, reader: *backup_codec.FileReader) !bundle.ParsedManifest {
     const header = try reader.readHeader();
     if (header.format_version != backup_codec.format_version)
         return error.BackupArtifactFormatMismatch;
@@ -808,12 +812,7 @@ pub fn extractReaderToStagingDirectory(alloc: std.mem.Allocator, io: std.Io, sou
     const trailer = try readTrailerFromReader(&reader);
     reader.size -= bundle.trailer_size;
     reader.max_block_bytes = max_block_bytes;
-    const header = try reader.readHeader();
-    if (header.format_version != backup_codec.format_version) return error.BackupArtifactFormatMismatch;
-    const manifest_block = try reader.readBlock(alloc);
-    defer alloc.free(manifest_block.payload);
-    if (manifest_block.block_type != .bundle_manifest) return error.InvalidBackupManifest;
-    var parsed_manifest = try parseFileManifest(alloc, header, manifest_block.payload);
+    var parsed_manifest = try readManifestAtCursor(alloc, &reader);
     defer parsed_manifest.deinit();
     try bundle.validateReadablePayloadFeatures(parsed_manifest.value);
     if (parsed_manifest.value.representation == .portable)
@@ -829,81 +828,7 @@ pub fn extractReaderToStagingDirectory(alloc: std.mem.Allocator, io: std.Io, sou
         },
     }
 
-    var next_blob_index = nextIncludedBlobIndex(parsed_manifest.value.blobs, 0);
-    var footer_seen = false;
-    var observed_footer = std.ArrayListUnmanaged(bundle.FooterIndexEntry).empty;
-    defer observed_footer.deinit(alloc);
-    var current: ?ExtractingBlob = null;
-    defer if (current) |*active| {
-        active.file.close(io);
-        active.header.deinit(alloc);
-    };
-
-    while (reader.hasRemaining()) {
-        try cancellation.check();
-        const block_offset = reader.pos;
-        const block = try reader.readBlock(alloc);
-        defer alloc.free(block.payload);
-        switch (block.block_type) {
-            .blob_header => {
-                try finishExtractedBlob(alloc, io, &current);
-                var blob_header = try bundle.decodeBlobHeader(alloc, block.payload);
-                errdefer blob_header.deinit(alloc);
-                const blob_index = next_blob_index orelse return error.IncompleteBackupInventory;
-                const descriptor = parsed_manifest.value.blobs[blob_index];
-                if (blob_header.ordinal != blob_index or blob_header.compression != descriptor.compression)
-                    return error.InvalidBackupManifest;
-                const expected_hex = std.fmt.bytesToHex(blob_header.sha256, .lower);
-                const expected_blob_path = try std.fmt.allocPrint(alloc, "blobs/{s}", .{expected_hex});
-                defer alloc.free(expected_blob_path);
-                if (!std.mem.eql(u8, descriptor.sha256, &expected_hex) or
-                    !std.mem.eql(u8, expected_blob_path, blob_header.logical_path) or
-                    !std.mem.eql(u8, blob_header.role, "native_blob") or
-                    descriptor.logical_size_bytes != blob_header.logical_size_bytes or
-                    descriptor.stored_size_bytes != blob_header.stored_size_bytes)
-                    return error.BackupArtifactIntegrityMismatch;
-                try observed_footer.append(alloc, .{
-                    .sha256 = blob_header.sha256,
-                    .header_offset = block_offset,
-                    .stored_size_bytes = blob_header.stored_size_bytes,
-                });
-                const destination = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ blob_root, descriptor.sha256 });
-                defer alloc.free(destination);
-                const file = try fs_paths.createFilePortable(io, destination, .{ .truncate = true, .exclusive = true });
-                current = .{ .header = blob_header, .file = file, .hasher = Sha256.init(.{}), .written = 0 };
-                next_blob_index = nextIncludedBlobIndex(parsed_manifest.value.blobs, blob_index + 1);
-            },
-            .blob_chunk => {
-                const active = if (current) |*value| value else return error.InvalidBackupManifest;
-                const chunk = try bundle.decodeBlobChunk(block.payload);
-                if (chunk.ordinal != active.header.ordinal or chunk.offset != active.written or
-                    chunk.bytes.len > active.header.stored_size_bytes -| active.written)
-                    return error.InvalidNativeFileChunk;
-                try active.file.writePositionalAll(io, chunk.bytes, active.written);
-                active.hasher.update(chunk.bytes);
-                active.written += chunk.bytes.len;
-            },
-            .footer_index => {
-                try finishExtractedBlob(alloc, io, &current);
-                if (block_offset != trailer.footer_offset or block.payload.len != trailer.footer_payload_size)
-                    return error.InvalidBundleFooter;
-                const footer = try bundle.decodeFooterIndexAlloc(alloc, block.payload);
-                defer alloc.free(footer);
-                if (footer.len != observed_footer.items.len or
-                    footer.len != includedBlobCount(parsed_manifest.value.blobs))
-                    return error.InvalidBundleFooter;
-                for (footer, observed_footer.items) |declared, observed| {
-                    if (!std.meta.eql(declared, observed)) return error.InvalidBundleFooter;
-                }
-                footer_seen = true;
-                if (reader.hasRemaining()) return error.InvalidBundleFooter;
-            },
-            else => return error.InvalidBackupManifest,
-        }
-    }
-    try finishExtractedBlob(alloc, io, &current);
-    if (!footer_seen or next_blob_index != null)
-        return error.IncompleteBackupInventory;
+    try scanIncludedBlobs(alloc, io, &reader, trailer, parsed_manifest.value, cancellation, .{ .directory = blob_root });
 
     for (parsed_manifest.value.blobs) |blob| {
         try cancellation.check();
@@ -956,6 +881,260 @@ pub fn extractReaderToStagingDirectory(alloc: std.mem.Allocator, io: std.Io, sou
             try copyFileBoundedCancellable(io, blob_path, destination, object.size_bytes, cancellation);
     }
     try fs_paths.syncDirPortable(io, staging_root);
+}
+
+/// Logical files in an authenticated portable-shard bundle. The outer
+/// descriptor and archive key stay mounted for the lifetime of the index.
+pub const PortableBundleIndex = struct {
+    const Anchor = struct { logical: u64, wire: u64, plain_bytes: u32, data_offset: u64 };
+    const Span = struct { first: usize = 0, count: usize = 0 };
+
+    alloc: std.mem.Allocator,
+    source: backup_codec.FileReader,
+    manifest: bundle.ParsedManifest,
+    spans: []Span,
+    anchors: std.ArrayList(Anchor) = .empty,
+    cancellation: @import("antfly_cancellation").CancellationToken,
+
+    pub fn init(alloc: std.mem.Allocator, source: backup_codec.FileReader, max_block_bytes: usize, cancellation: @import("antfly_cancellation").CancellationToken) !PortableBundleIndex {
+        const encrypted = source.encrypted orelse return error.InvalidBackupRequest;
+        try cancellation.check();
+        var reader = source;
+        const trailer = try readTrailerFromReader(&reader);
+        reader.size -= bundle.trailer_size;
+        reader.max_block_bytes = max_block_bytes;
+        var manifest = try readManifestAtCursor(alloc, &reader);
+        errdefer manifest.deinit();
+        if (manifest.value.mode != .full or manifest.value.representation != .portable_shards) return error.BackupArtifactFormatMismatch;
+        try bundle.validateReadablePayloadFeatures(manifest.value);
+        const spans = try alloc.alloc(Span, manifest.value.blobs.len);
+        errdefer alloc.free(spans);
+        @memset(spans, .{});
+        var self: PortableBundleIndex = .{ .alloc = alloc, .source = source, .manifest = manifest, .spans = spans, .cancellation = cancellation };
+        errdefer self.anchors.deinit(alloc);
+        try scanIncludedBlobs(alloc, source.io, &reader, trailer, manifest.value, cancellation, .{ .index = &self });
+        try encrypted.checkUnchanged();
+        return self;
+    }
+
+    pub fn deinit(self: *PortableBundleIndex) void {
+        self.manifest.deinit();
+        self.alloc.free(self.spans);
+        self.anchors.deinit(self.alloc);
+        self.* = undefined;
+    }
+
+    fn noteChunk(self: *PortableBundleIndex, ordinal: u32, logical: u64, wire: u64, payload_offset: ?u64, len: usize) !void {
+        const span = &self.spans[ordinal];
+        if (span.count == 0) {
+            span.first = self.anchors.items.len;
+        } else {
+            const last = self.anchors.items[self.anchors.items.len - 1];
+            if (wire - last.wire < bundle.native_chunk_target_bytes and logical - last.logical < bundle.native_chunk_target_bytes) return;
+        }
+        try self.anchors.append(self.alloc, .{
+            .logical = logical,
+            .wire = wire,
+            .plain_bytes = if (payload_offset != null) @intCast(len) else 0,
+            .data_offset = if (payload_offset) |at| at + bundle.blob_chunk_prefix_bytes else 0,
+        });
+        span.count += 1;
+    }
+
+    pub fn openBlob(self: *const PortableBundleIndex, digest: []const u8, size: u64) !Blob {
+        const ordinal = bundle.blobIndex(self.manifest.value.blobs, digest) orelse return error.BackupArtifactMissing;
+        if (self.manifest.value.blobs[ordinal].logical_size_bytes != size) return error.BackupArtifactIntegrityMismatch;
+        const span = self.spans[ordinal];
+        if (size != 0 and span.count == 0) return error.IncompleteBackupInventory;
+        return .{ .index = self, .anchors = self.anchors.items[span.first..][0..span.count], .ordinal = ordinal, .size = size };
+    }
+
+    pub const Blob = struct {
+        index: *const PortableBundleIndex,
+        anchors: []const Anchor,
+        ordinal: usize,
+        size: u64,
+        block: ?[]u8 = null,
+        start: u64 = 0,
+        next_wire: u64 = 0,
+
+        pub fn deinit(self: *Blob) void {
+            if (self.block) |bytes| {
+                std.crypto.secureZero(u8, bytes);
+                self.index.alloc.free(bytes);
+                self.block = null;
+            }
+        }
+
+        pub fn reader(self: *Blob) backup_codec.FileReader {
+            var result = backup_codec.FileReader.init(self.index.source.io, self.index.source.file, self.size);
+            result.view = .{ .context = self, .read = read };
+            return result;
+        }
+
+        fn read(ptr: *anyopaque, out: []u8, offset: u64) !usize {
+            const self: *Blob = @ptrCast(@alignCast(ptr));
+            const count: usize = @intCast(@min(out.len, self.size -| offset));
+            var copied: usize = 0;
+            while (copied < count) {
+                const pos = offset + copied;
+                const anchor = self.anchorAt(pos);
+                // The admission pass verified the frame CRC and the whole blob
+                // digest. The mounted AFE authenticates these exact bytes on
+                // demand, so ordinary uncompressed chunks need no decode buffer.
+                const inside = pos - anchor.logical;
+                if (inside < anchor.plain_bytes) {
+                    try self.index.cancellation.check();
+                    const n: usize = @intCast(@min(count - copied, anchor.plain_bytes - inside));
+                    if (try self.index.source.readAt(out[copied..][0..n], anchor.data_offset + inside) != n) return error.SourceFileChanged;
+                    copied += n;
+                    continue;
+                }
+                try self.load(pos, anchor);
+                const data = self.block.?[bundle.blob_chunk_prefix_bytes..];
+                const start: usize = @intCast(pos - self.start);
+                const n = @min(count - copied, data.len - start);
+                @memcpy(out[copied..][0..n], data[start..][0..n]);
+                copied += n;
+            }
+            return copied;
+        }
+
+        fn anchorAt(self: *const Blob, pos: u64) Anchor {
+            var low: usize = 0;
+            var high = self.anchors.len;
+            while (low + 1 < high) {
+                const mid = low + (high - low) / 2;
+                if (self.anchors[mid].logical <= pos) low = mid else high = mid;
+            }
+            return self.anchors[low];
+        }
+
+        fn load(self: *Blob, pos: u64, anchor: Anchor) !void {
+            if (self.block) |bytes| {
+                if (pos >= self.start and pos - self.start < bytes.len - bundle.blob_chunk_prefix_bytes) return;
+            }
+            var cursor = self.index.source;
+            cursor.pos = anchor.wire;
+            var logical = anchor.logical;
+            if (self.block) |bytes| {
+                const end = self.start + bytes.len - bundle.blob_chunk_prefix_bytes;
+                if (end >= logical and end <= pos) {
+                    logical = end;
+                    cursor.pos = self.next_wire;
+                }
+                self.deinit();
+            }
+            while (true) {
+                try self.index.cancellation.check();
+                const frame = try cursor.readBlockLimited(self.index.alloc, bundle.blob_chunk_prefix_bytes + bundle.native_chunk_target_bytes);
+                var take = false;
+                defer if (!take) {
+                    std.crypto.secureZero(u8, @constCast(frame.payload));
+                    self.index.alloc.free(frame.payload);
+                };
+                if (frame.block_type != .blob_chunk) return error.InvalidNativeFileChunk;
+                const chunk = try bundle.decodeBlobChunk(frame.payload);
+                if (chunk.ordinal != self.ordinal or chunk.offset != logical or chunk.bytes.len > self.size -| logical) return error.InvalidNativeFileChunk;
+                if (pos - logical < chunk.bytes.len) {
+                    self.start = logical;
+                    self.next_wire = cursor.pos;
+                    self.block = @constCast(frame.payload);
+                    take = true;
+                    return;
+                }
+                logical += chunk.bytes.len;
+            }
+        }
+    };
+};
+
+const BlobScanOutput = union(enum) { directory: []const u8, index: *PortableBundleIndex };
+
+fn scanIncludedBlobs(alloc: std.mem.Allocator, io: std.Io, reader: *backup_codec.FileReader, trailer: bundle.Trailer, manifest: bundle.Manifest, cancellation: @import("antfly_cancellation").CancellationToken, output: BlobScanOutput) !void {
+    var next_blob_index = nextIncludedBlobIndex(manifest.blobs, 0);
+    var footer_seen = false;
+    var observed_footer = std.ArrayListUnmanaged(bundle.FooterIndexEntry).empty;
+    defer observed_footer.deinit(alloc);
+    var current: ?ExtractingBlob = null;
+    defer if (current) |*active| {
+        if (active.file) |file| file.close(io);
+        active.header.deinit(alloc);
+    };
+
+    while (reader.hasRemaining()) {
+        try cancellation.check();
+        const block_offset = reader.pos;
+        const block = try reader.readBlock(alloc);
+        defer alloc.free(block.payload);
+        switch (block.block_type) {
+            .blob_header => {
+                try finishExtractedBlob(alloc, io, &current);
+                var blob_header = try bundle.decodeBlobHeader(alloc, block.payload);
+                errdefer blob_header.deinit(alloc);
+                const blob_index = next_blob_index orelse return error.IncompleteBackupInventory;
+                const descriptor = manifest.blobs[blob_index];
+                if (blob_header.ordinal != blob_index or blob_header.compression != descriptor.compression)
+                    return error.InvalidBackupManifest;
+                const expected_hex = std.fmt.bytesToHex(blob_header.sha256, .lower);
+                const expected_blob_path = try std.fmt.allocPrint(alloc, "blobs/{s}", .{expected_hex});
+                defer alloc.free(expected_blob_path);
+                if (!std.mem.eql(u8, descriptor.sha256, &expected_hex) or
+                    !std.mem.eql(u8, expected_blob_path, blob_header.logical_path) or
+                    !std.mem.eql(u8, blob_header.role, "native_blob") or
+                    descriptor.logical_size_bytes != blob_header.logical_size_bytes or
+                    descriptor.stored_size_bytes != blob_header.stored_size_bytes)
+                    return error.BackupArtifactIntegrityMismatch;
+                try observed_footer.append(alloc, .{
+                    .sha256 = blob_header.sha256,
+                    .header_offset = block_offset,
+                    .stored_size_bytes = blob_header.stored_size_bytes,
+                });
+                const file = switch (output) {
+                    .directory => |dir| file: {
+                        const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir, descriptor.sha256 });
+                        defer alloc.free(path);
+                        break :file try fs_paths.createFilePortable(io, path, .{ .truncate = true, .exclusive = true });
+                    },
+                    .index => null,
+                };
+                current = .{ .header = blob_header, .file = file, .hasher = Sha256.init(.{}), .written = 0 };
+                next_blob_index = nextIncludedBlobIndex(manifest.blobs, blob_index + 1);
+            },
+            .blob_chunk => {
+                const active = if (current) |*value| value else return error.InvalidBackupManifest;
+                const chunk = try bundle.decodeBlobChunk(block.payload);
+                if (chunk.ordinal != active.header.ordinal or chunk.offset != active.written or
+                    chunk.bytes.len > active.header.stored_size_bytes -| active.written)
+                    return error.InvalidNativeFileChunk;
+                switch (output) {
+                    .directory => try active.file.?.writePositionalAll(io, chunk.bytes, active.written),
+                    .index => |index| try index.noteChunk(chunk.ordinal, chunk.offset, block_offset, reader.plain_payload_offset, chunk.bytes.len),
+                }
+                active.hasher.update(chunk.bytes);
+                active.written += chunk.bytes.len;
+            },
+            .footer_index => {
+                try finishExtractedBlob(alloc, io, &current);
+                if (block_offset != trailer.footer_offset or block.payload.len != trailer.footer_payload_size)
+                    return error.InvalidBundleFooter;
+                const footer = try bundle.decodeFooterIndexAlloc(alloc, block.payload);
+                defer alloc.free(footer);
+                if (footer.len != observed_footer.items.len or
+                    footer.len != includedBlobCount(manifest.blobs))
+                    return error.InvalidBundleFooter;
+                for (footer, observed_footer.items) |declared, observed| {
+                    if (!std.meta.eql(declared, observed)) return error.InvalidBundleFooter;
+                }
+                footer_seen = true;
+                if (reader.hasRemaining()) return error.InvalidBundleFooter;
+            },
+            else => return error.InvalidBackupManifest,
+        }
+    }
+    try finishExtractedBlob(alloc, io, &current);
+    if (!footer_seen or next_blob_index != null)
+        return error.IncompleteBackupInventory;
 }
 
 fn nextIncludedBlobIndex(blobs: []const bundle.BlobDescriptor, start: usize) ?u32 {
@@ -1040,8 +1219,10 @@ fn finishExtractedBlob(
         active.hasher.final(&actual);
         if (!std.crypto.timing_safe.eql(@TypeOf(actual), actual, active.header.sha256))
             return error.BackupArtifactIntegrityMismatch;
-        try active.file.sync(io);
-        active.file.close(io);
+        if (active.file) |file| {
+            try file.sync(io);
+            file.close(io);
+        }
         active.header.deinit(alloc);
         current.* = null;
     }

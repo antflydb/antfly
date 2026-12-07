@@ -77,10 +77,11 @@ It streams authenticated plaintext frames in memory into a fresh archive with a 
 ID and data key. The original archive and any copies still use the old data key.
 Back up the keyring separately from the encrypted archive.
 
-Inspection and server input restore read single-shard portable AFBs directly
-from the authenticated archive. The server restore writes a portable shard and
-manifest to the configured backup repository. Protect that destination with
-filesystem or object-store encryption. For native or multi-shard bundles,
+Inspection and server input restore read portable AFBs directly from the
+authenticated archive. For a multi-shard bundle they verify the complete
+blob inventory and footer before reading the logical shards. Server restore
+writes the portable shards and manifest to the configured backup repository. Protect that destination with
+filesystem or object-store encryption. For native bundles,
 choose an encrypted volume for `--staging-dir` (the working directory by
 default for encrypted archives). Antfly extracts the component files there
 and removes them on normal completion or handled errors. After a crash, check

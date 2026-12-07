@@ -347,6 +347,12 @@ pub const FileReader = struct {
     io: std.Io,
     file: std.Io.File,
     encrypted: ?*@import("encrypted_backup.zig").IndexedFile = null,
+    view: ?struct {
+        context: *anyopaque,
+        read: *const fn (*anyopaque, []u8, u64) anyerror!usize,
+    } = null,
+    /// Offset of the payload after the most recent verified uncompressed frame.
+    plain_payload_offset: ?u64 = null,
     size: u64,
     pos: u64 = 0,
     hasher: Blake3 = Blake3.init(.{}),
@@ -362,7 +368,8 @@ pub const FileReader = struct {
         return .{ .io = source.io, .file = source.file, .size = source.size, .encrypted = source };
     }
 
-    pub fn readAt(self: *FileReader, out: []u8, offset: u64) !usize {
+    pub fn readAt(self: *const FileReader, out: []u8, offset: u64) !usize {
+        if (self.view) |view| return view.read(view.context, out, offset);
         if (self.encrypted) |source| return source.readAt(out, offset);
         return self.file.readPositionalAll(self.io, out, offset);
     }
@@ -487,6 +494,7 @@ pub const FileReader = struct {
     }
 
     fn readFrame(self: *FileReader, alloc: Allocator, max_bytes: usize, plain_kind: ?BlockType) !Block {
+        self.plain_payload_offset = null;
         const limit = @min(max_bytes, self.max_block_bytes);
         var env: [6]u8 = undefined;
         try self.readExact(&env);
@@ -517,6 +525,7 @@ pub const FileReader = struct {
             alloc.free(payload);
             return .{ .block_type = block_type, .payload = decompressed };
         }
+        self.plain_payload_offset = self.pos - @sizeOf(u32) - payload_len;
         return .{ .block_type = block_type, .payload = payload };
     }
 
