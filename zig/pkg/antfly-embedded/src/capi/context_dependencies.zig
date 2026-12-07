@@ -133,6 +133,7 @@ fn executeRequest(ptr: *anyopaque, alloc: std.mem.Allocator, db: *db_mod.DB, req
     const name = tableNameForDb(root, db) orelse return error.ContextSourceTableUnavailable;
     if (ctx.cypherRequest(alloc, request_json)) return executeCypher(alloc, root, db, name, request_json, k);
     if (ctx.sqlRequest(alloc, request_json)) return executeSql(alloc, root, db, request_json, k);
+    try h.query_api.validateStoragePublicQueryRequest(alloc, request_json);
     var semantic = @import("db.zig").LiteSemanticResolver{ .handle = root };
     var owned = try h.query_api.parsePublicQueryRequest(alloc, if (root.lite_profile == .native) semantic.resolver() else null, name, request_json);
     defer owned.deinit(alloc);

@@ -87,6 +87,9 @@ class GlobalStatefulQueryRequest:
             max_rows and fail if the full qualifying population exceeds that budget.
             Cursor pagination, reranking, pruning, and ordinary aggregations cannot
             be combined with evaluation. NULL inputs skip inference; errors fail.
+            Evaluation working memory is bounded at 64 MiB per request; exceeding it
+            fails with a decision limit error instead of returning partial results.
+            Embedded storage queries reject evaluation.
         table_target (CatalogTableTarget | Unset): An explicit native table target. Components are literal names; dots
             do not qualify a string table name.
         table (str | Unset): Name of the table to query; mutually exclusive with source. Example: wikipedia.

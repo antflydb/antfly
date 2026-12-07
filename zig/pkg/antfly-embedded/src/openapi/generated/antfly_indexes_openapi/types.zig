@@ -11878,7 +11878,7 @@ pub const MergeConfig = struct {
     }
 };
 
-/// Merge strategy for combining results from the semantic_search and full_text_search. rrf: Reciprocal Rank Fusion - combines scores using reciprocal rank formula rsf: Relative Score Fusion - normalizes scores by min/max within a window and combines weighted scores
+/// Strategy for fusing the ranked lists of a query: the full-text list and one list per selected embedding index. rrf: Reciprocal Rank Fusion - combines scores using reciprocal rank formula rsf: Relative Score Fusion - normalizes scores by min/max within a window and combines weighted scores
 pub const MergeStrategy = enum {
     rrf,
     rsf,

@@ -37679,6 +37679,12 @@ components:
         Cursor pagination, reranking, pruning, and ordinary aggregations cannot
 
         be combined with evaluation. NULL inputs skip inference; errors fail.
+
+        Evaluation working memory is bounded at 64 MiB per request; exceeding it
+
+        fails with a decision limit error instead of returning partial results.
+
+        Embedded storage queries reject evaluation.
       properties:
         graph_query:
           type: string
@@ -38076,6 +38082,14 @@ components:
                       - foreign_sources
                   - required:
                       - execution
+                  - required:
+                      - read_requirements
+                  - required:
+                      - table_target
+                  - required:
+                      - select
+                  - required:
+                      - params
       properties:
         execution:
           $ref: '#/components/schemas/QueryExecution'
@@ -38690,6 +38704,10 @@ components:
 
             applies pruning, offset, and limit at the coordinator.
 
+            Embedded storage queries (Antfly Lite and the C API) have no coordinator
+
+            and reject `reranker`.
+
 
             Example:
 
@@ -38761,6 +38779,8 @@ components:
             on globally merged results, after optional reranking and before the
 
             final offset/limit page is selected.
+
+            Embedded storage queries (Antfly Lite and the C API) reject `pruner`.
 
 
             **Common patterns:**
@@ -40296,9 +40316,13 @@ components:
 
         Untaken CASE branches do not load fields or evaluate erroring calls.
 
-        Supported binary nodes include eq, neq, lt, lte, gt, gte, is_distinct_from,
+        Supported binary nodes are eq, neq, lt, lte, gt, gte, is_distinct_from,
 
-        is_not_distinct_from, and, or, add, subtract, multiply, divide and concat.
+        is_not_distinct_from, and, or, add, subtract, multiply, divide, modulo,
+
+        concat, like, ilike, json_get and json_text. like and ilike follow SQL
+
+        LIKE and ILIKE; json_get and json_text follow the SQL -> and ->> operators.
 
         Expressions are limited to depth 64 including referenced aliases, and
 
@@ -40454,7 +40478,37 @@ components:
           maxItems: 2
           items:
             $ref: '#/components/schemas/ProjectionExpression'
+        modulo:
+          type: array
+          minItems: 2
+          maxItems: 2
+          items:
+            $ref: '#/components/schemas/ProjectionExpression'
         concat:
+          type: array
+          minItems: 2
+          maxItems: 2
+          items:
+            $ref: '#/components/schemas/ProjectionExpression'
+        like:
+          type: array
+          minItems: 2
+          maxItems: 2
+          items:
+            $ref: '#/components/schemas/ProjectionExpression'
+        ilike:
+          type: array
+          minItems: 2
+          maxItems: 2
+          items:
+            $ref: '#/components/schemas/ProjectionExpression'
+        json_get:
+          type: array
+          minItems: 2
+          maxItems: 2
+          items:
+            $ref: '#/components/schemas/ProjectionExpression'
+        json_text:
           type: array
           minItems: 2
           maxItems: 2
@@ -54617,7 +54671,9 @@ components:
         - rsf
       default: rrf
       description: >
-        Merge strategy for combining results from the semantic_search and full_text_search.
+        Strategy for fusing the ranked lists of a query: the full-text list and one list per
+
+        selected embedding index.
 
         rrf: Reciprocal Rank Fusion - combines scores using reciprocal rank formula
 

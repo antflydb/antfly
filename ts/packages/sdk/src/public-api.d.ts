@@ -14684,6 +14684,9 @@ export interface components {
          *     max_rows and fail if the full qualifying population exceeds that budget.
          *     Cursor pagination, reranking, pruning, and ordinary aggregations cannot
          *     be combined with evaluation. NULL inputs skip inference; errors fail.
+         *     Evaluation working memory is bounded at 64 MiB per request; exceeding it
+         *     fails with a decision limit error instead of returning partial results.
+         *     Embedded storage queries reject evaluation.
          */
         QueryEvaluation: {
             /** @description Evaluate completed bindings of this named graph MATCH instead of retrieval hits. Fields use alias.document.path or alias.key. Existing graph aggregates cannot be combined with this stage. */
@@ -15202,6 +15205,8 @@ export interface components {
              *     (often 50-100) and use the query `limit` for the final page size. Antfly
              *     retrieves and globally merges that window, calls the reranker once, then
              *     applies pruning, offset, and limit at the coordinator.
+             *     Embedded storage queries (Antfly Lite and the C API) have no coordinator
+             *     and reject `reranker`.
              *
              *     Example:
              *     ```json
@@ -15243,6 +15248,7 @@ export interface components {
              *     results that are significantly worse than top matches. It runs once
              *     on globally merged results, after optional reranking and before the
              *     final offset/limit page is selected.
+             *     Embedded storage queries (Antfly Lite and the C API) reject `pruner`.
              *
              *     **Common patterns:**
              *     - RAG queries: Use `max_score_gap_percent: 30` to stop at quality drop-offs
@@ -16161,8 +16167,10 @@ export interface components {
          *     authorization and retained source revision as value reads. Metadata may
          *     accelerate them; unsupported/old metadata falls back to ordinary reads.
          *     Untaken CASE branches do not load fields or evaluate erroring calls.
-         *     Supported binary nodes include eq, neq, lt, lte, gt, gte, is_distinct_from,
-         *     is_not_distinct_from, and, or, add, subtract, multiply, divide and concat.
+         *     Supported binary nodes are eq, neq, lt, lte, gt, gte, is_distinct_from,
+         *     is_not_distinct_from, and, or, add, subtract, multiply, divide, modulo,
+         *     concat, like, ilike, json_get and json_text. like and ilike follow SQL
+         *     LIKE and ILIKE; json_get and json_text follow the SQL -> and ->> operators.
          *     Expressions are limited to depth 64 including referenced aliases, and
          *     8192 nodes per request. Alias dependencies are acyclic; each alias is a
          *     requested output and is evaluated once per row.
@@ -16200,7 +16208,12 @@ export interface components {
             subtract?: components["schemas"]["ProjectionExpression"][];
             multiply?: components["schemas"]["ProjectionExpression"][];
             divide?: components["schemas"]["ProjectionExpression"][];
+            modulo?: components["schemas"]["ProjectionExpression"][];
             concat?: components["schemas"]["ProjectionExpression"][];
+            like?: components["schemas"]["ProjectionExpression"][];
+            ilike?: components["schemas"]["ProjectionExpression"][];
+            json_get?: components["schemas"]["ProjectionExpression"][];
+            json_text?: components["schemas"]["ProjectionExpression"][];
         };
         /** @description A single query result hit */
         QueryHit: {
@@ -24061,7 +24074,8 @@ export interface components {
         };
         Query: components["schemas"]["EqualsQuery"] | components["schemas"]["ContainsQuery"] | components["schemas"]["MatchesQuery"] | components["schemas"]["AutocompleteQuery"] | components["schemas"]["TermQuery"] | components["schemas"]["MatchQuery"] | components["schemas"]["MultiMatchQuery"] | components["schemas"]["MatchPhraseQuery"] | components["schemas"]["PhraseQuery"] | components["schemas"]["MultiPhraseQuery"] | components["schemas"]["FuzzyQuery"] | components["schemas"]["PrefixQuery"] | components["schemas"]["RegexpQuery"] | components["schemas"]["WildcardQuery"] | components["schemas"]["QueryStringQuery"] | components["schemas"]["NumericRangeQuery"] | components["schemas"]["TermRangeQuery"] | components["schemas"]["DateRangeStringQuery"] | components["schemas"]["BoolQuery"] | components["schemas"]["BooleanQuery"] | components["schemas"]["ConjunctionQuery"] | components["schemas"]["DisjunctionQuery"] | components["schemas"]["MatchAllQuery"] | components["schemas"]["MatchNoneQuery"] | components["schemas"]["DocIdQuery"] | components["schemas"]["BoolFieldQuery"] | components["schemas"]["IPRangeQuery"] | components["schemas"]["GeoBoundingBoxQuery"] | components["schemas"]["GeoDistanceQuery"] | components["schemas"]["GeoBoundingPolygonQuery"] | components["schemas"]["GeoShapeQuery"];
         /**
-         * @description Merge strategy for combining results from the semantic_search and full_text_search.
+         * @description Strategy for fusing the ranked lists of a query: the full-text list and one list per
+         *     selected embedding index.
          *     rrf: Reciprocal Rank Fusion - combines scores using reciprocal rank formula
          *     rsf: Relative Score Fusion - normalizes scores by min/max within a window and combines weighted scores
          * @default rrf

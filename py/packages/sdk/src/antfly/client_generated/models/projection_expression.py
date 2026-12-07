@@ -27,8 +27,10 @@ class ProjectionExpression:
     authorization and retained source revision as value reads. Metadata may
     accelerate them; unsupported/old metadata falls back to ordinary reads.
     Untaken CASE branches do not load fields or evaluate erroring calls.
-    Supported binary nodes include eq, neq, lt, lte, gt, gte, is_distinct_from,
-    is_not_distinct_from, and, or, add, subtract, multiply, divide and concat.
+    Supported binary nodes are eq, neq, lt, lte, gt, gte, is_distinct_from,
+    is_not_distinct_from, and, or, add, subtract, multiply, divide, modulo,
+    concat, like, ilike, json_get and json_text. like and ilike follow SQL
+    LIKE and ILIKE; json_get and json_text follow the SQL -> and ->> operators.
     Expressions are limited to depth 64 including referenced aliases, and
     8192 nodes per request. Alias dependencies are acyclic; each alias is a
     requested output and is evaluated once per row.
@@ -54,8 +56,10 @@ class ProjectionExpression:
                 authorization and retained source revision as value reads. Metadata may
                 accelerate them; unsupported/old metadata falls back to ordinary reads.
                 Untaken CASE branches do not load fields or evaluate erroring calls.
-                Supported binary nodes include eq, neq, lt, lte, gt, gte, is_distinct_from,
-                is_not_distinct_from, and, or, add, subtract, multiply, divide and concat.
+                Supported binary nodes are eq, neq, lt, lte, gt, gte, is_distinct_from,
+                is_not_distinct_from, and, or, add, subtract, multiply, divide, modulo,
+                concat, like, ilike, json_get and json_text. like and ilike follow SQL
+                LIKE and ILIKE; json_get and json_text follow the SQL -> and ->> operators.
                 Expressions are limited to depth 64 including referenced aliases, and
                 8192 nodes per request. Alias dependencies are acyclic; each alias is a
                 requested output and is evaluated once per row.
@@ -74,7 +78,12 @@ class ProjectionExpression:
             subtract (list[ProjectionExpression] | Unset):
             multiply (list[ProjectionExpression] | Unset):
             divide (list[ProjectionExpression] | Unset):
+            modulo (list[ProjectionExpression] | Unset):
             concat (list[ProjectionExpression] | Unset):
+            like (list[ProjectionExpression] | Unset):
+            ilike (list[ProjectionExpression] | Unset):
+            json_get (list[ProjectionExpression] | Unset):
+            json_text (list[ProjectionExpression] | Unset):
     """
 
     literal: Any | Unset = UNSET
@@ -100,7 +109,12 @@ class ProjectionExpression:
     subtract: list[ProjectionExpression] | Unset = UNSET
     multiply: list[ProjectionExpression] | Unset = UNSET
     divide: list[ProjectionExpression] | Unset = UNSET
+    modulo: list[ProjectionExpression] | Unset = UNSET
     concat: list[ProjectionExpression] | Unset = UNSET
+    like: list[ProjectionExpression] | Unset = UNSET
+    ilike: list[ProjectionExpression] | Unset = UNSET
+    json_get: list[ProjectionExpression] | Unset = UNSET
+    json_text: list[ProjectionExpression] | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         literal = self.literal
@@ -233,12 +247,47 @@ class ProjectionExpression:
                 divide_item = divide_item_data.to_dict()
                 divide.append(divide_item)
 
+        modulo: list[dict[str, Any]] | Unset = UNSET
+        if not isinstance(self.modulo, Unset):
+            modulo = []
+            for modulo_item_data in self.modulo:
+                modulo_item = modulo_item_data.to_dict()
+                modulo.append(modulo_item)
+
         concat: list[dict[str, Any]] | Unset = UNSET
         if not isinstance(self.concat, Unset):
             concat = []
             for concat_item_data in self.concat:
                 concat_item = concat_item_data.to_dict()
                 concat.append(concat_item)
+
+        like: list[dict[str, Any]] | Unset = UNSET
+        if not isinstance(self.like, Unset):
+            like = []
+            for like_item_data in self.like:
+                like_item = like_item_data.to_dict()
+                like.append(like_item)
+
+        ilike: list[dict[str, Any]] | Unset = UNSET
+        if not isinstance(self.ilike, Unset):
+            ilike = []
+            for ilike_item_data in self.ilike:
+                ilike_item = ilike_item_data.to_dict()
+                ilike.append(ilike_item)
+
+        json_get: list[dict[str, Any]] | Unset = UNSET
+        if not isinstance(self.json_get, Unset):
+            json_get = []
+            for json_get_item_data in self.json_get:
+                json_get_item = json_get_item_data.to_dict()
+                json_get.append(json_get_item)
+
+        json_text: list[dict[str, Any]] | Unset = UNSET
+        if not isinstance(self.json_text, Unset):
+            json_text = []
+            for json_text_item_data in self.json_text:
+                json_text_item = json_text_item_data.to_dict()
+                json_text.append(json_text_item)
 
         field_dict: dict[str, Any] = {}
 
@@ -289,8 +338,18 @@ class ProjectionExpression:
             field_dict["multiply"] = multiply
         if divide is not UNSET:
             field_dict["divide"] = divide
+        if modulo is not UNSET:
+            field_dict["modulo"] = modulo
         if concat is not UNSET:
             field_dict["concat"] = concat
+        if like is not UNSET:
+            field_dict["like"] = like
+        if ilike is not UNSET:
+            field_dict["ilike"] = ilike
+        if json_get is not UNSET:
+            field_dict["json_get"] = json_get
+        if json_text is not UNSET:
+            field_dict["json_text"] = json_text
 
         return field_dict
 
@@ -468,6 +527,15 @@ class ProjectionExpression:
 
                 divide.append(divide_item)
 
+        _modulo = d.pop("modulo", UNSET)
+        modulo: list[ProjectionExpression] | Unset = UNSET
+        if _modulo is not UNSET:
+            modulo = []
+            for modulo_item_data in _modulo:
+                modulo_item = ProjectionExpression.from_dict(modulo_item_data)
+
+                modulo.append(modulo_item)
+
         _concat = d.pop("concat", UNSET)
         concat: list[ProjectionExpression] | Unset = UNSET
         if _concat is not UNSET:
@@ -476,6 +544,42 @@ class ProjectionExpression:
                 concat_item = ProjectionExpression.from_dict(concat_item_data)
 
                 concat.append(concat_item)
+
+        _like = d.pop("like", UNSET)
+        like: list[ProjectionExpression] | Unset = UNSET
+        if _like is not UNSET:
+            like = []
+            for like_item_data in _like:
+                like_item = ProjectionExpression.from_dict(like_item_data)
+
+                like.append(like_item)
+
+        _ilike = d.pop("ilike", UNSET)
+        ilike: list[ProjectionExpression] | Unset = UNSET
+        if _ilike is not UNSET:
+            ilike = []
+            for ilike_item_data in _ilike:
+                ilike_item = ProjectionExpression.from_dict(ilike_item_data)
+
+                ilike.append(ilike_item)
+
+        _json_get = d.pop("json_get", UNSET)
+        json_get: list[ProjectionExpression] | Unset = UNSET
+        if _json_get is not UNSET:
+            json_get = []
+            for json_get_item_data in _json_get:
+                json_get_item = ProjectionExpression.from_dict(json_get_item_data)
+
+                json_get.append(json_get_item)
+
+        _json_text = d.pop("json_text", UNSET)
+        json_text: list[ProjectionExpression] | Unset = UNSET
+        if _json_text is not UNSET:
+            json_text = []
+            for json_text_item_data in _json_text:
+                json_text_item = ProjectionExpression.from_dict(json_text_item_data)
+
+                json_text.append(json_text_item)
 
         projection_expression = cls(
             literal=literal,
@@ -501,7 +605,12 @@ class ProjectionExpression:
             subtract=subtract,
             multiply=multiply,
             divide=divide,
+            modulo=modulo,
             concat=concat,
+            like=like,
+            ilike=ilike,
+            json_get=json_get,
+            json_text=json_text,
         )
 
         return projection_expression

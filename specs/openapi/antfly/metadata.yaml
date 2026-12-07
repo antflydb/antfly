@@ -10783,6 +10783,9 @@ components:
         max_rows and fail if the full qualifying population exceeds that budget.
         Cursor pagination, reranking, pruning, and ordinary aggregations cannot
         be combined with evaluation. NULL inputs skip inference; errors fail.
+        Evaluation working memory is bounded at 64 MiB per request; exceeding it
+        fails with a decision limit error instead of returning partial results.
+        Embedded storage queries reject evaluation.
       properties:
         graph_query:
           type: string
@@ -11047,6 +11050,10 @@ components:
                   - required: [join]
                   - required: [foreign_sources]
                   - required: [execution]
+                  - required: [read_requirements]
+                  - required: [table_target]
+                  - required: [select]
+                  - required: [params]
       properties:
         execution:
           $ref: "#/components/schemas/QueryExecution"
@@ -11467,6 +11474,8 @@ components:
             (often 50-100) and use the query `limit` for the final page size. Antfly
             retrieves and globally merges that window, calls the reranker once, then
             applies pruning, offset, and limit at the coordinator.
+            Embedded storage queries (Antfly Lite and the C API) have no coordinator
+            and reject `reranker`.
 
             Example:
             ```json
@@ -11528,6 +11537,7 @@ components:
             results that are significantly worse than top matches. It runs once
             on globally merged results, after optional reranking and before the
             final offset/limit page is selected.
+            Embedded storage queries (Antfly Lite and the C API) reject `pruner`.
 
             **Common patterns:**
             - RAG queries: Use `max_score_gap_percent: 30` to stop at quality drop-offs
@@ -12708,8 +12718,10 @@ components:
         authorization and retained source revision as value reads. Metadata may
         accelerate them; unsupported/old metadata falls back to ordinary reads.
         Untaken CASE branches do not load fields or evaluate erroring calls.
-        Supported binary nodes include eq, neq, lt, lte, gt, gte, is_distinct_from,
-        is_not_distinct_from, and, or, add, subtract, multiply, divide and concat.
+        Supported binary nodes are eq, neq, lt, lte, gt, gte, is_distinct_from,
+        is_not_distinct_from, and, or, add, subtract, multiply, divide, modulo,
+        concat, like, ilike, json_get and json_text. like and ilike follow SQL
+        LIKE and ILIKE; json_get and json_text follow the SQL -> and ->> operators.
         Expressions are limited to depth 64 including referenced aliases, and
         8192 nodes per request. Alias dependencies are acyclic; each alias is a
         requested output and is evaluated once per row.
@@ -12766,7 +12778,12 @@ components:
         subtract: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
         multiply: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
         divide: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
+        modulo: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
         concat: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
+        like: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
+        ilike: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
+        json_get: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
+        json_text: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
     QueryHit:
       type: object
       description: A single query result hit

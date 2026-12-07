@@ -5617,6 +5617,21 @@ test "capi search json returns stamped identity generation" {
     ));
     try std.testing.expect(rejected.ptr == null);
 
+    // Reranking and pruning also run only after a coordinator merge. Without
+    // one, storage would return the widened candidate window unranked.
+    for ([_][]const u8{
+        "{\"full_text_search\":{\"match_all\":{}},\"limit\":1,\"reranker\":{\"provider\":\"antfly\",\"field\":\"title\",\"candidate_count\":8}}",
+        "{\"full_text_search\":{\"match_all\":{}},\"limit\":1,\"pruner\":{\"min_score_ratio\":0.5}}",
+    }) |stage_query| {
+        var stage_rejected: capi.Buffer = .{};
+        try std.testing.expectEqual(capi.mapError(error.UnsupportedQueryRequest), antfly_db_search_json(
+            handle_id,
+            .{ .ptr = stage_query.ptr, .len = stage_query.len },
+            &stage_rejected,
+        ));
+        try std.testing.expect(stage_rejected.ptr == null);
+    }
+
     try handle.db.addIndex(.{
         .name = "dv_v1",
         .kind = .dense_vector,

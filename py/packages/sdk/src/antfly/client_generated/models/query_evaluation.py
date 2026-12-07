@@ -25,6 +25,9 @@ class QueryEvaluation:
     max_rows and fail if the full qualifying population exceeds that budget.
     Cursor pagination, reranking, pruning, and ordinary aggregations cannot
     be combined with evaluation. NULL inputs skip inference; errors fail.
+    Evaluation working memory is bounded at 64 MiB per request; exceeding it
+    fails with a decision limit error instead of returning partial results.
+    Embedded storage queries reject evaluation.
 
         Attributes:
             scope (QueryEvaluationScope):

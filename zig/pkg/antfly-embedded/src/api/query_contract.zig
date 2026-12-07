@@ -3378,9 +3378,10 @@ fn parseQueryRequestWithDeadlineCore(
     };
 }
 
-/// Storage-only public consumers have no coordinator expression executor.
-/// Reject evaluation before semantic resolution or storage work, rather than
-/// accepting a stage whose filters and computed output would be ignored.
+/// Storage-only public consumers have no coordinator post-processing:
+/// evaluation, cross-encoder reranking and pruning all run after the storage
+/// search returns. Reject those stages before semantic resolution or storage
+/// work, rather than returning the widened, unranked candidate window.
 pub fn validateStoragePublicQueryRequest(alloc: std.mem.Allocator, body: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -3388,18 +3389,24 @@ pub fn validateStoragePublicQueryRequest(alloc: std.mem.Allocator, body: []const
         return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidQueryRequest;
     };
     try validatePublicQueryEnvelopeValueAlloc(arena.allocator(), root);
-    if (root.object.get("evaluate")) |stage| {
-        if (stage != .null) return error.UnsupportedQueryRequest;
+    for ([_][]const u8{ "evaluate", "reranker", "pruner" }) |name| {
+        if (root.object.get(name)) |stage| {
+            if (stage != .null) return error.UnsupportedQueryRequest;
+        }
     }
 }
 
-test "api query contract storage public consumers reject evaluation before execution" {
+test "api query contract storage public consumers reject coordinator stages before execution" {
     const alloc = std.testing.allocator;
     for ([_][]const u8{
         "{\"evaluate\":{\"scope\":\"candidates\",\"candidate_count\":2,\"compute\":{\"x\":{\"literal\":1}},\"where\":{\"eq\":[{\"literal\":1},{\"literal\":0}]}}}",
         "{\"eval\\u0075ate\":{}}",
+        "{\"reranker\":{\"provider\":\"antfly\",\"field\":\"body\",\"candidate_count\":8}}",
+        "{\"rer\\u0061nker\":{}}",
+        "{\"pruner\":{\"min_score_ratio\":0.5}}",
     }) |body| try std.testing.expectError(error.UnsupportedQueryRequest, validateStoragePublicQueryRequest(alloc, body));
     try validateStoragePublicQueryRequest(alloc, "{\"evaluate\":null}");
+    try validateStoragePublicQueryRequest(alloc, "{\"reranker\":null,\"pruner\":null}");
     try validateStoragePublicQueryRequest(alloc, "{\"full_text_search\":{\"match_all\":{}}}");
 }
 
