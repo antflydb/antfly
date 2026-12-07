@@ -1136,6 +1136,8 @@ const mappings = [_]Mapping{
     .{ .status = .graph_constraint_not_validated, .err = error.GraphConstraintNotValidated },
     .{ .status = .graph_constraint_already_exists, .err = error.GraphConstraintAlreadyExists },
     .{ .status = .transaction_prepare_aborted_graph_cycle, .err = error.TransactionPrepareAbortedGraphCycle },
+    .{ .status = .wrong_application_history, .err = error.WrongApplicationHistory },
+    .{ .status = .noncontiguous_application, .err = error.NoncontiguousApplication },
 };
 
 pub fn statusFromError(err: anyerror) abi.Status {

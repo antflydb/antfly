@@ -2299,7 +2299,7 @@ pub fn resolveGroupForKeyPinnedUntil(
     };
 }
 
-fn findTableByName(
+pub fn findTableByName(
     tables: []const metadata_table_manager.TableRecord,
     table_name: []const u8,
 ) ?*const metadata_table_manager.TableRecord {

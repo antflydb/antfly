@@ -5576,12 +5576,33 @@ pub const ApiHttpServer = struct {
         try self.restore_job_store.attachRuntime(store);
     }
 
+    /// Bind a freshly provisioned agent namespace before serving requests or
+    /// starting maintenance. The host owns the serving registration until this
+    /// server has drained. Existing job namespaces require an explicit cutover.
+    pub fn attachAgentJobGroup(self: *ApiHttpServer, group: @import("../metadata/job_state.zig").FencedAgentGroup) !void {
+        if (self.cfg.deployment_mode != .distributed) return error.InvalidArgument;
+        if (!group.persistence.valid()) return error.UnsupportedVersion;
+        const stores = .{ &self.research_job_store, &self.retrieval_job_store };
+        inline for (stores) |store| {
+            if (store.replicated != null or store.jobs.count() != 0) return error.Conflict;
+            if (store.cfg.max_active_per_owner != @import("../metadata/job_state.zig").max_active_per_owner) return error.InvalidArgument;
+        }
+        inline for (stores) |store| {
+            store.replicated = group.persistence;
+            store.work_authority = group.workAuthority();
+            store.independent_work_group = true;
+        }
+    }
+
     pub fn attachReplicatedRestoreJobStore(self: *ApiHttpServer, persistence: restore_jobs.ReplicatedPersistence) !void {
+        const authority = try persistence.workAuthority();
         try self.restore_job_store.attachReplicated(persistence);
         if (persistence.job_state.valid()) {
             try self.document_job_store.attachReplicated(persistence.job_state);
-            try self.research_job_store.attachReplicated(persistence.job_state);
-            try self.retrieval_job_store.attachReplicated(persistence.job_state);
+            if (!self.research_job_store.independent_work_group) {
+                try self.research_job_store.attachReplicatedWithAuthority(persistence.job_state, authority);
+                try self.retrieval_job_store.attachReplicatedWithAuthority(persistence.job_state, authority);
+            }
         }
     }
 
@@ -11110,8 +11131,8 @@ pub const ApiHttpServer = struct {
     }
 
     /// Whether this node may run background agent passes now. A standalone
-    /// node owns its local stores. A cluster node must hold metadata
-    /// leadership and have its replicated stores prepared for that term.
+    /// node owns its local stores. A cluster node needs the assignment for
+    /// its agent group or prepared stores for the metadata leadership term.
     pub fn agentJobDriverPermitted(self: *const ApiHttpServer) bool {
         if (self.agent_jobs_closing.load(.acquire)) return false;
         return switch (self.cfg.deployment_mode) {
@@ -11122,10 +11143,18 @@ pub const ApiHttpServer = struct {
     }
 
     fn agentStoresLeading(self: *const ApiHttpServer) bool {
+        if (self.research_job_store.independent_work_group) {
+            const worker = self.research_job_store.work_authority.?.acquire() catch return false;
+            return worker.generation != 0;
+        }
         const term = self.restore_leadership_term.load(.acquire);
         if (term == 0) return false;
         inline for (.{ &self.research_job_store, &self.retrieval_job_store }) |store| {
             if (!store.agentReplicated() or store.replicated_term.load(.acquire) != term) return false;
+        }
+        if (self.research_job_store.work_authority) |authority| {
+            const grant = authority.acquire() catch return false;
+            return grant.generation == term;
         }
         return true;
     }
@@ -11142,7 +11171,7 @@ pub const ApiHttpServer = struct {
         if (self.agent_jobs_closing.load(.acquire)) return .not_needed;
         if (record.terminal()) return .not_needed;
         const now = research_jobs.nowMillis();
-        if (record.state == .running and now < record.lease_until_ms and record.lease_term == self.agentJobStore(kind).replicated_term.load(.acquire)) return .busy;
+        if (try self.agentJobStore(kind).hasActiveLease(record, now)) return .busy;
         if (record.not_before_ms > now) return .busy;
         const runtime = self.cfg.backend_runtime orelse {
             try self.runAgentJobPass(kind, record.job_id, identity, 1);
@@ -11238,9 +11267,8 @@ pub const ApiHttpServer = struct {
     /// cluster leader the replicated schedule index supplies due work and
     /// expired rows are tombstoned while sweeping it.
     pub fn scheduleAgentJobsOnce(self: *ApiHttpServer) !void {
-        if (!self.agentJobDriverPermitted()) return;
         const runtime = self.cfg.backend_runtime orelse return;
-        if (runtime.threaded_jobs == null) return;
+        if (runtime.threaded_jobs == null or !self.agentJobDriverPermitted()) return;
         var arena_impl = std.heap.ArenaAllocator.init(self.alloc);
         defer arena_impl.deinit();
         const arena = arena_impl.allocator();

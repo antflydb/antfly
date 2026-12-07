@@ -168,6 +168,8 @@ fn readInt(encoded: []const u8, pos: *usize, comptime T: type) !T {
     return value;
 }
 
+pub const QuePaxaCheckpointedApply = @import("quepaxa_checkpoint.zig").CheckpointedApply;
+pub const QuePaxaApply = @import("quepaxa_apply.zig").QuePaxaApply;
 pub const AppliedIndexSink = applied_sink.AppliedIndexSink;
 pub const noopAppliedIndexSink = applied_sink.noopAppliedIndexSink;
 pub const ReadStateObserver = read_state_observer.ReadStateObserver;

@@ -1,0 +1,125 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! One fixed-width record per completed command, including rejections. The
+//! separately synced application checkpoint determines the published prefix.
+const std = @import("std");
+const raft = @import("raft_engine");
+
+pub const Observer = struct {
+    ptr: *anyopaque,
+    // Apply the composite state machine once and return its stable semantic
+    // rejection tag, or null for success. Infrastructure errors propagate.
+    apply: *const fn (*anyopaque, raft.runtime.storage_iface.StateMachine, u64, raft.core.Entry) anyerror!?[]const u8,
+    rejection: *const fn ([]const u8) anyerror,
+};
+
+pub const Results = struct {
+    pub const filename = "quepaxa-results.v1";
+    const Frame = [256]u8;
+    const tag_max = 224 - 93;
+    io: std.Io,
+    file: std.Io.File,
+    observer: Observer,
+    group: u64,
+    application: u64,
+
+    fn offset(index: u64) !u64 {
+        if (index == 0) return error.InvalidApplicationResult;
+        return std.math.mul(u64, index - 1, @sizeOf(Frame));
+    }
+
+    pub fn recover(self: Results, log: anytype, index: u64, hash: [32]u8) !bool {
+        const end = try std.math.mul(u64, index, @sizeOf(Frame));
+        const length = try self.file.length(self.io);
+        if (length < end or length - end > @sizeOf(Frame)) return error.InvalidApplicationResultsLength;
+        if (index > 0) {
+            var frame: Frame = undefined;
+            try self.read(index, &frame);
+            if (!std.mem.eql(u8, frame[60..92], &hash)) return error.WrongApplicationHistory;
+        }
+        if (length == end) return false;
+        // Any suffix proves a later command reached application. Refuse a
+        // truncated consensus history even when only part of the result
+        // survived. A complete suffix must also match that exact history.
+        const next = try std.math.add(u64, index, 1);
+        const next_hash = try log.prefixHash(next);
+        if (length - end != @sizeOf(Frame)) return false;
+        var pending: Frame = undefined;
+        if (try self.file.readPositionalAll(self.io, &pending, end) != pending.len) return error.InvalidApplicationResultsLength;
+        if (!valid(&pending)) return false;
+        if (!self.matches(next, &pending) or !std.mem.eql(u8, pending[60..92], &next_hash)) return error.WrongApplicationHistory;
+        return true;
+    }
+
+    fn valid(frame: *const Frame) bool {
+        var sum: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(frame[0..224], &sum, .{});
+        return std.mem.eql(u8, &sum, frame[224..]) and std.mem.eql(u8, frame[0..4], "QOR1") and frame[92] <= tag_max;
+    }
+
+    fn matches(self: Results, index: u64, frame: *const Frame) bool {
+        return std.mem.readInt(u64, frame[4..12], .little) == self.group and
+            std.mem.readInt(u64, frame[12..20], .little) == self.application and
+            std.mem.readInt(u64, frame[20..28], .little) == index;
+    }
+
+    fn read(self: Results, index: u64, frame: *Frame) !void {
+        if (try self.file.readPositionalAll(self.io, frame, try offset(index)) != frame.len or
+            !valid(frame) or !self.matches(index, frame)) return error.InvalidApplicationResult;
+    }
+
+    pub fn outcome(self: Results, index: u64, value: u256, hash: [32]u8) !@import("../../common/replicated_write.zig").CommandResult {
+        var frame: Frame = undefined;
+        try self.read(index, &frame);
+        if (std.mem.readInt(u256, frame[28..60], .big) != value) return error.WrongApplicationResult;
+        if (!std.mem.eql(u8, frame[60..92], &hash)) return error.WrongApplicationHistory;
+        if (frame[92] == 0) return .{ .applied_index = index };
+        const rejection = self.observer.rejection(frame[93..][0..frame[92]]);
+        if (rejection == error.UnsupportedApplicationResult) return rejection;
+        return .{ .applied_index = index, .rejection = rejection };
+    }
+
+    // An intact record beyond the checkpoint proves that all outputs of
+    // this command completed before the process stopped. Sync it again in
+    // case the previous writer stopped between its write and file fsync.
+    pub fn recoverRecord(self: Results, index: u64, value: u256, hash: [32]u8) !bool {
+        var frame: Frame = undefined;
+        const n = try self.file.readPositionalAll(self.io, &frame, try offset(index));
+        if (n != frame.len or !valid(&frame)) return false;
+        if (!self.matches(index, &frame) or std.mem.readInt(u256, frame[28..60], .big) != value or
+            !std.mem.eql(u8, frame[60..92], &hash)) return error.WrongApplicationHistory;
+        try self.file.sync(self.io);
+        return true;
+    }
+
+    pub fn append(self: Results, index: u64, value: u256, hash: [32]u8, rejection: ?[]const u8) !void {
+        var frame: Frame = @splat(0);
+        frame[0..4].* = "QOR1".*;
+        std.mem.writeInt(u64, frame[4..12], self.group, .little);
+        std.mem.writeInt(u64, frame[12..20], self.application, .little);
+        std.mem.writeInt(u64, frame[20..28], index, .little);
+        std.mem.writeInt(u256, frame[28..60], value, .big);
+        frame[60..92].* = hash;
+        if (rejection) |tag| {
+            if (tag.len == 0 or tag.len > tag_max) return error.InvalidApplicationResult;
+            frame[92] = @intCast(tag.len);
+            @memcpy(frame[93..][0..tag.len], tag);
+        }
+        std.crypto.hash.Blake3.hash(frame[0..224], frame[224..], .{});
+        try self.file.writePositionalAll(self.io, &frame, try offset(index));
+        try self.file.sync(self.io);
+    }
+};

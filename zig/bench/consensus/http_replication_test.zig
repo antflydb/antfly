@@ -1,0 +1,714 @@
+// SPDX-License-Identifier: Apache-2.0
+
+const std = @import("std");
+const antfly = @import("antfly");
+const fixture = @import("http_cluster.zig");
+const Cluster = fixture.Cluster;
+const transport = antfly.raft.transport;
+const sm = antfly.raft.state_machine;
+const Log = fixture.Log;
+const Group = fixture.Group;
+const members = fixture.members;
+const group_id = 162;
+const a = std.testing.allocator;
+
+fn applied(ctx: *anyopaque, id: u64) !u64 {
+    const store: *antfly.data.RaftApplyStore = @ptrCast(@alignCast(ctx));
+    return if (try store.latestBatch(id)) |batch| batch.commit_index else 0;
+}
+
+fn expectRejected(http: *transport.StdHttpExecutor, endpoint: []const u8, key: [32]u8, from: u64, to: u64, status: u16) !void {
+    const wire = Log.PeerProtocol;
+    const frame = try wire.encode(a, &key, 4096, .{
+        .from = from,
+        .to = to,
+        .slot = .{ .group = group_id, .configuration = 1, .index = 1 },
+        .message = .lookup,
+    });
+    defer a.free(frame);
+    var reply = try http.executor().execute(a, .{ .method = .POST, .uri = endpoint, .body = frame });
+    defer reply.deinit(a);
+    try std.testing.expectEqual(status, reply.status);
+}
+
+test "QuePaxa HTTP first round reads the proposer payload once for all voters" {
+    const qp = @import("quepaxa");
+    const MeasuredLog = qp.ReplicaLog(3, qp.testing.MemoryWal);
+    var cluster: Cluster = undefined;
+    try cluster.init(group_id);
+    defer cluster.deinit();
+    cluster.stop(0);
+    var wal = qp.testing.MemoryWal{ .allocator = a };
+    defer wal.deinit();
+    var log = try MeasuredLog.create(a, &wal, .{ .group = group_id, .epoch = 1, .members = members, .node = members[0] });
+    defer log.deinit();
+    var peer: transport.QuePaxaPeer(MeasuredLog) = .{
+        .alloc = a,
+        .io = std.testing.io,
+        .log = &log,
+        .transport = cluster.http.executor(),
+        .config = .{
+            .key = cluster.peers[1].config.key,
+            .endpoints = cluster.peers[1].config.endpoints,
+            .max_frame_bytes = cluster.peers[1].config.max_frame_bytes,
+            .request_timeout_ms = 2000,
+        },
+    };
+    const bytes: [4096]u8 = @splat(0xa7);
+    var rng = std.Random.DefaultPrng.init(17);
+    try std.testing.expectEqual(1, try peer.submit(7, &bytes, rng.random(), 8));
+    try std.testing.expectEqual(1, wal.reads);
+    // The next majority can recover the bytes after the original proposer leaves.
+    try std.testing.expectEqual(2, try cluster.peers[1].submit(8, "a different proposal", rng.random(), 32));
+    const recovered = try cluster.logs[1].fetch(a, Log.digest(7, &bytes));
+    defer recovered.deinit(a);
+    try std.testing.expectEqualSlices(u8, &bytes, recovered.bytes());
+}
+
+test "QuePaxa HTTP cancellation finishes the current local application before the next slot" {
+    var cluster: Cluster = undefined;
+    try cluster.init(group_id);
+    defer cluster.deinit();
+    var rng = std.Random.DefaultPrng.init(42);
+    const peer = &cluster.peers[0];
+    _ = try peer.submit(1, "one", rng.random(), 8);
+    _ = try peer.submit(2, "two", rng.random(), 8);
+    const Sink = struct {
+        entered: std.Io.Event = .unset,
+        effects: u64 = 0,
+        cursor: u64 = 0,
+
+        pub fn appliedIndex(self: *@This(), group: u64) !u64 {
+            try std.testing.expectEqual(group_id, group);
+            return self.cursor;
+        }
+
+        pub fn applyEntry(self: *@This(), entry: Log.Entry) !void {
+            const io = std.testing.io;
+            self.effects += 1;
+            if (self.cursor == 0) {
+                // Deliver a real cancellation precisely between the application
+                // effect and its checkpoint, then restore the caller's policy.
+                const prior = io.swapCancelProtection(.unblocked);
+                var gate: std.Io.Event = .unset;
+                self.entered.set(io);
+                gate.wait(io) catch io.recancel();
+                _ = io.swapCancelProtection(prior);
+                try io.checkCancel();
+            }
+            self.cursor = entry.slot.index;
+        }
+
+        fn run(self: *@This(), voter: *Group) !void {
+            defer self.entered.set(std.testing.io);
+            while (try voter.applyOne(self)) {}
+        }
+    };
+    var sink: Sink = .{};
+    var task = try std.testing.io.concurrent(Sink.run, .{ &sink, peer });
+    sink.entered.waitUncancelable(std.testing.io);
+    try std.testing.expectError(error.Canceled, task.cancel(std.testing.io));
+    try std.testing.expectEqual(1, sink.cursor);
+    try std.testing.expect(try peer.applyOne(&sink));
+    try std.testing.expectEqual(2, sink.cursor);
+    try std.testing.expectEqual(2, sink.effects);
+}
+
+test "QuePaxa HTTP transports quorum writes and recovers a shard through Antfly apply" {
+    var cluster: Cluster = undefined;
+    try cluster.init(group_id);
+    defer cluster.deinit();
+    const peers = &cluster.peers;
+    try expectRejected(&cluster.http, cluster.endpoints[0], @splat(0), members[1], members[0], 403);
+    try expectRejected(&cluster.http, cluster.endpoints[0], peers[1].config.key, 99, members[0], 403);
+    try expectRejected(&cluster.http, cluster.endpoints[0], peers[1].config.key, members[1], members[2], 404);
+    var rng = std.Random.DefaultPrng.init(117);
+    const first = "put:doc:a=one";
+    const second = "put:doc:b=two";
+    try std.testing.expectEqual(@as(u64, 1), try peers[0].submit(5, first, rng.random(), 64));
+    // Lose the preferred node before decision dissemination. A backup must
+    // recover the first winner while proposing its own next command.
+    cluster.stop(0);
+    try std.testing.expectEqual(@as(u64, 2), try peers[1].submit(6, second, rng.random(), 64));
+    try std.testing.expectEqual(@as(u64, 1), try peers[1].submit(5, first, rng.random(), 64));
+    try std.testing.expectError(error.RequestConflict, peers[1].submit(5, second, rng.random(), 64));
+    try peers[1].announce(2, 2);
+    try std.testing.expectEqual(@as(u64, 0), cluster.logs[2].committed);
+    try std.testing.expect(try peers[2].catchUp(1, 1));
+    try std.testing.expect(!try peers[2].catchUp(1, 3));
+
+    cluster.stop(1);
+    try std.testing.expectError(error.QuorumUnavailable, peers[2].submit(7, "put:doc:c=three", rng.random(), 64));
+    try std.testing.expectEqual(@as(u64, 2), cluster.logs[2].committed);
+    try std.testing.expectEqual(null, try cluster.logs[2].receipt(7, Log.digest(7, "put:doc:c=three")));
+
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/shard", .{cluster.dir.sub_path});
+    defer a.free(root);
+    cluster.stop(2);
+    for (0..3) |pass| {
+        if (pass == 1) {
+            // Drop replica memory after applying the first command. Recover
+            // the consensus WAL and the application cursor independently.
+            try cluster.recover(2);
+        }
+        var store = try antfly.data.RaftApplyStore.init(a, .{ .root_dir = root });
+        defer store.deinit();
+        var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() };
+        var sink = sm.QuePaxaApply{ .machine = machine.stateMachine(), .cursor_ctx = &store, .read_cursor = applied };
+        if (pass < 2) try std.testing.expect(try peers[2].applyOne(&sink));
+        if (pass > 0) try std.testing.expect(!try peers[2].applyOne(&sink));
+        const expected_rows: usize = if (pass == 0) 1 else 2;
+        try std.testing.expectEqual(@as(u64, expected_rows), try applied(&store, group_id));
+        const rows = try store.groupState(a, group_id);
+        defer {
+            for (rows) |row| {
+                a.free(row.key);
+                a.free(row.value);
+            }
+            a.free(rows);
+        }
+        try std.testing.expectEqual(expected_rows, rows.len);
+        try std.testing.expectEqualStrings("doc:a", rows[0].key);
+        try std.testing.expectEqualStrings("one", rows[0].value);
+        if (pass > 0) {
+            try std.testing.expectEqualStrings("doc:b", rows[1].key);
+            try std.testing.expectEqualStrings("two", rows[1].value);
+        }
+    }
+}
+
+test "QuePaxa HTTP read quorum recovers an unannounced write before serving a cold shard" {
+    var cluster: Cluster = undefined;
+    try cluster.init(group_id);
+    defer cluster.deinit();
+    var rng = std.Random.DefaultPrng.init(92);
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/read-shard", .{cluster.dir.sub_path});
+    defer a.free(root);
+    var store = try antfly.data.RaftApplyStore.init(a, .{ .root_dir = root });
+    defer store.deinit();
+    var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() };
+    var sink = sm.QuePaxaApply{ .machine = machine.stateMachine(), .cursor_ctx = &store, .read_cursor = applied };
+    const reader = &cluster.peers[2];
+    try std.testing.expectEqual(@as(u64, 0), try reader.readBarrier(&sink, rng.random(), 0, 0));
+    for ([_][]const u8{ "put:r=one", "put:r=two" }, 1..) |bytes, index| {
+        try std.testing.expectEqual(@as(u64, index), try cluster.peers[0].submit(index, bytes, rng.random(), 64));
+    }
+    cluster.stop(0);
+    cluster.stop(2);
+    try cluster.recover(2);
+    try std.testing.expectEqual(@as(u64, 0), cluster.logs[2].committed);
+    // Even if this reader cast no vote on the last slot, the other
+    // survivor intersects that write's quorum. Neither learned a decision.
+    try std.testing.expectError(error.ReadApplyBudgetExhausted, reader.readBarrier(&sink, rng.random(), 1, 64));
+    try std.testing.expectEqual(@as(u64, 1), try sink.appliedIndex(group_id));
+    try std.testing.expectEqual(@as(u64, 2), try reader.readBarrier(&sink, rng.random(), 1, 64));
+    const rows = try store.groupState(a, group_id);
+    defer {
+        for (rows) |row| {
+            a.free(row.key);
+            a.free(row.value);
+        }
+        a.free(rows);
+    }
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+    try std.testing.expectEqualStrings("r", rows[0].key);
+    try std.testing.expectEqualStrings("two", rows[0].value);
+    // A later read always requires fresh evidence, including immediately
+    // after a successful read with no local writes in between.
+    cluster.stop(1);
+    try std.testing.expectError(error.QuorumUnavailable, reader.readBarrier(&sink, rng.random(), 0, 0));
+}
+
+test "QuePaxa HTTP overlapping register reads and writes admit a linearization with preferred replica down" {
+    var cluster: Cluster = undefined;
+    try cluster.init(group_id);
+    defer cluster.deinit();
+    cluster.stop(0);
+    try @import("read_history.zig").run(Group, &cluster.peers, group_id, cluster.dir);
+}
+
+test "QuePaxa HTTP conditional append binds both the application profile and predecessor" {
+    var cluster: Cluster = undefined;
+    try cluster.initWithApplication(group_id, 47);
+    defer cluster.deinit();
+    const sender = &cluster.peers[0];
+    const shared = sender.config.key;
+    const config = sender.log.config;
+    var wrong = config;
+    wrong.application = 48;
+    try expectRejected(&cluster.http, cluster.endpoints[1], shared, members[0], members[1], 403);
+    try expectRejected(&cluster.http, cluster.endpoints[1], wrong.peerKey(shared), members[0], members[1], 403);
+    try expectRejected(&cluster.http, cluster.endpoints[1], config.peerKey(shared), members[0], members[1], 200);
+    var rng = std.Random.DefaultPrng.init(889);
+    try std.testing.expectError(error.PrefixChanged, sender.submitAfter(1, 51, "first", rng.random(), 16));
+    try std.testing.expectEqual(@as(u64, 1), try sender.submitAfter(0, 51, "first", rng.random(), 16));
+    try std.testing.expectEqual(@as(u64, 2), try sender.submitAfter(1, 52, "second", rng.random(), 16));
+    // A lost acknowledgment has exactly one authorized predecessor.
+    try std.testing.expectEqual(@as(u64, 1), try sender.submitAfter(0, 51, "first", rng.random(), 0));
+    try std.testing.expectError(error.PrefixChanged, sender.submitAfter(2, 51, "first", rng.random(), 16));
+    try std.testing.expectError(error.RequestConflict, sender.submitAfter(0, 51, "changed", rng.random(), 16));
+    try std.testing.expectError(error.PrefixChanged, sender.submitAfter(0, 53, "delayed", rng.random(), 16));
+    try std.testing.expectEqual(@as(u64, 2), sender.log.committed);
+}
+
+test "QuePaxa HTTP disjoint voters inherit shard history and a restarted old majority stays fenced" {
+    try checkDisjointHandoff(null);
+    try checkDisjointHandoff("11111111111111111111111111111111".*);
+}
+
+fn checkDisjointHandoff(incarnation: ?[32]u8) !void {
+    var old: Cluster = undefined;
+    try old.initScoped(group_id, 17, true, members, null, null, incarnation);
+    defer old.deinit();
+    const successor = [3]u64{ 81, 82, 83 };
+    var rng = std.Random.DefaultPrng.init(80);
+    const random = rng.random();
+    const p = &old.peers[0];
+    try std.testing.expectEqual(@as(u64, 1), try p.submit(0, "put:doc:a=one", random, 32));
+    // One old voter misses both the second command and the terminal decision.
+    old.stop(2);
+    try std.testing.expectEqual(@as(u64, 2), try p.submit(18, "put:doc:b=two", random, 32));
+    try std.testing.expectEqual(@as(u64, 3), try p.reconfigure(&successor, random, 32));
+    try std.testing.expectEqual(@as(u64, 3), try p.reconfigure(&successor, random, 0));
+    try std.testing.expectError(error.WrongSuccessor, p.reconfigure(&members, random, 32));
+    try std.testing.expectError(error.ConfigurationSealed, p.submit(19, "put:stale=yes", random, 32));
+
+    // Kill the decider before announcing the seal. A lagging old member must
+    // recover the same successor from recorder votes with that decider offline.
+    old.stop(0);
+    try old.recover(2);
+    try std.testing.expectError(error.ConfigurationSealed, old.peers[2].submit(19, "put:stale=yes", random, 128));
+    try std.testing.expectEqual(@as(u64, 3), try old.peers[2].reconfigure(&successor, random, 0));
+    var fresh: Cluster = undefined;
+    // Only one old listener is still running. It learns the recovered seal
+    // and transfers entries to each disjoint voter under its read-only key.
+    for (1..4) |i| try old.peers[2].announce(1, i);
+    const stranger = old.source(&old.peers[1], 90);
+    try std.testing.expectError(error.HandoffUnavailable, stranger.handoffInfo(a));
+    var wrong_key = old.source(&old.peers[1], 81);
+    wrong_key.key = old.peers[1].config.key;
+    try std.testing.expectError(error.HandoffUnavailable, wrong_key.handoffInfo(a));
+    const recipient = old.source(&old.peers[1], 81);
+    var crossed = recipient;
+    crossed.expected_incarnation = "22222222222222222222222222222222".*;
+    try std.testing.expectError(error.WrongPredecessorIncarnation, crossed.handoffInfo(a));
+    try expectRejected(&old.http, old.endpoints[1], recipient.key, 81, members[1], 403);
+    try fresh.initGroups(group_id, 17, true, successor, &old.peers[1]);
+    defer fresh.deinit();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/handoff-shard", .{fresh.dir.sub_path});
+    defer a.free(root);
+    var store = try antfly.data.RaftApplyStore.init(a, .{ .root_dir = root });
+    defer store.deinit();
+    var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() };
+    var sink = sm.QuePaxaApply{ .machine = machine.stateMachine(), .cursor_ctx = &store, .read_cursor = applied };
+    try std.testing.expectEqual(@as(u64, 3), try fresh.peers[0].readBarrier(&sink, random, 8, 32));
+    try std.testing.expectEqual(@as(u64, 1), try fresh.peers[0].submit(0, "put:doc:a=one", random, 0));
+    try std.testing.expectError(error.RequestConflict, fresh.peers[0].submit(0, "put:doc:a=changed", random, 32));
+    try std.testing.expectEqual(@as(u64, 4), try fresh.peers[0].submitApplied(19, "put:doc:c=three", random, 32, &sink, 8));
+    const rows = try store.groupState(a, group_id);
+    defer {
+        for (rows) |row| {
+            a.free(row.key);
+            a.free(row.value);
+        }
+        a.free(rows);
+    }
+    try std.testing.expectEqual(@as(usize, 3), rows.len);
+    for (rows, [_][]const u8{ "one", "two", "three" }) |row, expected| try std.testing.expectEqualStrings(expected, row.value);
+
+    // The old endpoint cannot linearize a read after a successor write. Its
+    // local durable cursor belongs to the old history, so use a separate sink.
+    const old_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/old-shard", .{old.dir.sub_path});
+    defer a.free(old_root);
+    var old_store = try antfly.data.RaftApplyStore.init(a, .{ .root_dir = old_root });
+    defer old_store.deinit();
+    var old_machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = old_store.snapshotBuilder() };
+    var old_sink = sm.QuePaxaApply{ .machine = old_machine.stateMachine(), .cursor_ctx = &old_store, .read_cursor = applied };
+    try std.testing.expectError(error.ConfigurationSealed, old.peers[2].readBarrier(&old_sink, random, 8, 32));
+    fresh.stop(0);
+    var expected = fresh.configs[0];
+    try std.testing.expectEqual(incarnation, expected.incarnation);
+    expected.parent = null;
+    var recovered = try Log.recoverInstalled(a, &fresh.wal[0], expected);
+    defer recovered.deinit();
+    try std.testing.expectEqual(fresh.configs[0], recovered.config);
+    expected.incarnation = "22222222222222222222222222222222".*;
+    try std.testing.expectError(error.ReplicaManifestMismatch, Log.recoverInstalled(a, &fresh.wal[0], expected));
+    try fresh.recover(0);
+    try std.testing.expectEqual(@as(u64, 4), try fresh.peers[0].readBarrier(&sink, random, 8, 32));
+}
+
+test "QuePaxa HTTP shared listeners isolate groups and serve both epochs during handoff" {
+    var old: Cluster = undefined;
+    try old.initGroups(group_id, 17, true, members, null);
+    defer old.deinit();
+    var other: Cluster = undefined;
+    try other.initOn(group_id + 1, 17, true, members, null, &old);
+    defer other.deinit();
+
+    var rng = std.Random.DefaultPrng.init(1771);
+    const random = rng.random();
+    try std.testing.expectEqual(@as(u64, 1), try old.peers[0].submit(51, "old", random, 32));
+    try std.testing.expectEqual(@as(u64, 1), try other.peers[0].submit(51, "independent", random, 32));
+    try std.testing.expectError(error.PeerAlreadyMounted, old.routers[0].mount(&other.peers[0]));
+    try expectRejected(&other.http, other.endpoints[0], other.configs[0].peerKey(other.peers[0].config.key), members[1], members[0], 403);
+
+    // Changing voter order retains every physical node across the cut, so
+    // the old and new epochs must be addressable on the same three sockets.
+    const successor = [3]u64{ members[1], members[2], members[0] };
+    try std.testing.expectEqual(@as(u64, 2), try old.peers[0].reconfigure(&successor, random, 32));
+    var fresh: Cluster = undefined;
+    try fresh.initOn(group_id, 17, true, successor, &old.peers[0], &old);
+    defer fresh.deinit();
+    try std.testing.expectEqual(@as(u64, 3), try fresh.peers[0].submit(52, "fresh", random, 32));
+    try std.testing.expectEqual(@as(u64, 1), try fresh.peers[1].submit(51, "old", random, 32));
+    try std.testing.expectError(error.ConfigurationSealed, old.peers[0].submit(53, "stale", random, 32));
+    const donor = old.source(&old.peers[0], members[1]);
+    try std.testing.expectEqual(@as(u64, 2), (try donor.handoffInfo(a)).anchor.index);
+
+    other.stop(1);
+    other.stop(2);
+    try std.testing.expectError(error.QuorumUnavailable, other.peers[0].submit(52, "isolated", random, 32));
+    try std.testing.expectEqual(@as(u64, 4), try fresh.peers[1].submit(53, "unaffected", random, 32));
+}
+
+test "QuePaxa HTTP votes and handoff follow live metadata routes for the exact group and voter" {
+    var old: Cluster = undefined;
+    try old.initGroups(group_id, 17, true, members, null);
+    defer old.deinit();
+    var sibling: Cluster = undefined;
+    try sibling.initOn(group_id + 1, 17, true, members, null, &old);
+    defer sibling.deinit();
+    var view = antfly.raft.MetadataView.init(a);
+    defer view.deinit();
+    const directory = view.peerResolver();
+    // Both peers still have usable static addresses. With discovery enabled,
+    // a missing metadata route must leave the voter unreachable.
+    old.peers[0].config.peer_resolver = directory;
+    sibling.peers[0].config.peer_resolver = directory;
+    const base0 = try old.listeners[0].baseUri(a);
+    defer a.free(base0);
+    const base1 = try old.listeners[1].baseUri(a);
+    defer a.free(base1);
+    const base2 = try old.listeners[2].baseUri(a);
+    defer a.free(base2);
+    const publish = struct {
+        fn route(v: *antfly.raft.MetadataView, group: u64, node: u64, base: []const u8) !void {
+            try v.apply(.{ .peer_route = .{ .upsert = .{ .group_id = group, .node_id = node, .endpoints = &.{
+                .{ .protocol = .quic, .address = "unused" }, .{ .protocol = .http, .address = base },
+            } } } });
+        }
+    }.route;
+    try publish(&view, group_id + 1, members[2], base2);
+    var rng = std.Random.DefaultPrng.init(2003);
+    const random = rng.random();
+    try std.testing.expectEqual(@as(u64, 1), try sibling.peers[0].submit(10, "sibling", random, 32));
+    // A live address belonging to the wrong voter cannot provide its vote.
+    try publish(&view, group_id, members[1], base0);
+    try std.testing.expectError(error.QuorumUnavailable, old.peers[0].submit(11, "first", random, 32));
+    try publish(&view, group_id, members[1], base1);
+    try std.testing.expectEqual(@as(u64, 1), try old.peers[0].submit(11, "first", random, 32));
+
+    // Move the only reachable remote voter. The manifest, WAL and mounted
+    // peers stay live, and the old port is closed after the new listener opens.
+    var moved = transport.StdHttpListener.init(a, .{}, old.servers[1].executor());
+    defer moved.deinit();
+    try moved.start();
+    const moved_base = try moved.baseUri(a);
+    defer a.free(moved_base);
+    old.listeners[1].deinit();
+    old.listening[1] = false;
+    try publish(&view, group_id, members[1], moved_base);
+    try std.testing.expectEqual(@as(u64, 2), try old.peers[0].submit(12, "moved", random, 32));
+    try view.apply(.{ .peer_route = .{ .remove = .{ .group_id = group_id, .node_id = members[1] } } });
+    try std.testing.expectError(error.UnknownPeer, old.peers[0].announce(1, 2));
+    try std.testing.expectError(error.QuorumUnavailable, old.peers[0].submit(13, "later", random, 32));
+    try std.testing.expectEqual(@as(u64, 2), try sibling.peers[0].submit(13, "independent", random, 32));
+    try publish(&view, group_id, members[1], moved_base);
+    try std.testing.expectEqual(@as(u64, 3), try old.peers[0].submit(13, "later", random, 32));
+    const successor = [_]u64{ 81, 82, 83 };
+    try std.testing.expectEqual(@as(u64, 4), try old.peers[0].reconfigure(&successor, random, 32));
+
+    var donor = old.source(&old.peers[0], successor[0]);
+    donor.peer_resolver = directory;
+    try std.testing.expectError(error.UnknownPeer, donor.handoffInfo(a));
+    try publish(&view, group_id, members[0], base0);
+    try std.testing.expectEqual(@as(u64, 4), (try donor.handoffInfo(a)).anchor.index);
+    try publish(&view, group_id, members[0], moved_base);
+    try std.testing.expectError(error.HandoffUnavailable, donor.next(a, 0));
+    try publish(&view, group_id, members[0], base0);
+    const entry = (try donor.next(a, 0)).?;
+    defer entry.content.deinit(a);
+    try std.testing.expectEqualStrings("first", entry.content.bytes());
+}
+
+test "QuePaxa HTTP host drains one mounted peer while other groups stay available" {
+    const Fake = struct {
+        const Self = @This();
+        const Descriptor = struct { config: struct { group: u64, epoch: u64 = 1, node: u64 = members[0] } };
+        log: *Descriptor,
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+
+        pub fn executor(self: *Self) transport.RequestExecutor {
+            return .{ .ptr = self, .vtable = &.{ .execute = execute, .supports_concurrent_requests = concurrent } };
+        }
+
+        fn concurrent(_: *const anyopaque) bool {
+            return true;
+        }
+
+        fn execute(ptr: *anyopaque, _: std.mem.Allocator, req: transport.http_common.HttpRequest) !transport.http_common.HttpResponse {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            if (req.header("hold") != null) {
+                self.entered.set(std.testing.io);
+                try self.release.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } });
+            }
+            return .{ .status = 204 };
+        }
+
+        fn status(endpoint: transport.RequestExecutor, req: transport.http_common.HttpRequest) !u16 {
+            var response = try endpoint.execute(a, req);
+            defer response.deinit(a);
+            return response.status;
+        }
+    };
+    var first_desc = Fake.Descriptor{ .config = .{ .group = group_id } };
+    var other_desc = Fake.Descriptor{ .config = .{ .group = group_id + 1 } };
+    var first = Fake{ .log = &first_desc };
+    var second = Fake{ .log = &other_desc };
+    var router = fixture.Router{ .alloc = a, .io = std.testing.io };
+    defer router.deinit();
+    const first_mount = try router.mount(&first);
+    const second_mount = try router.mount(&second);
+    defer second_mount.unmount() catch unreachable;
+
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/snapshot", .{dir.sub_path});
+    defer a.free(root);
+    var host = try antfly.raft.HttpHost.init(a, .{
+        .host = .{ .local_node_id = members[0] },
+        .transport = .{ .snapshot = .{ .root_dir = root } },
+    }, .{ .quepaxa_peer = router.executor() });
+    defer host.deinit();
+    try host.start();
+    const base = try host.baseUri(a);
+    defer a.free(base);
+    const uri = try std.mem.concat(a, u8, &.{ base, transport.Routes.quepaxa_peer });
+    defer a.free(uri);
+    const health = try std.mem.concat(a, u8, &.{ base, "/raft/v1/health" });
+    defer a.free(health);
+    const wire = Log.PeerProtocol;
+    var lookup = wire.Frame{
+        .to = members[0],
+        .from = members[1],
+        .slot = .{ .group = group_id, .configuration = 1, .index = 1 },
+        .message = .lookup,
+    };
+    const frame = try wire.encode(a, &@splat(0), 1024, lookup);
+    defer a.free(frame);
+    lookup.slot.group = group_id + 1;
+    const other_frame = try wire.encode(a, &@splat(0), 1024, lookup);
+    defer a.free(other_frame);
+    const io = std.testing.io;
+    const call = host.server.executor();
+    const req = transport.http_common.HttpRequest{ .method = .POST, .uri = transport.Routes.quepaxa_peer, .body = frame };
+    var hold = req;
+    hold.headers = &.{.{ .name = "hold", .value = "1" }};
+    var active = try io.concurrent(Fake.status, .{ call, hold });
+    defer {
+        first.release.set(io);
+        _ = active.await(io) catch {};
+    }
+    try first.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    var retiring = try io.concurrent(fixture.Router.Registration.unmount, .{first_mount});
+    defer {
+        first.release.set(io);
+        retiring.await(io) catch {};
+    }
+    // Observe the retirement through the same public entry point as senders.
+    // A finite deadline makes a missed wake-up or admission regression visible.
+    const start = std.Io.Clock.now(.awake, io);
+    while (try Fake.status(call, req) != 503) {
+        if (start.durationTo(std.Io.Clock.now(.awake, io)).toMilliseconds() > 5000) return error.DrainNotStarted;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try std.testing.expectError(error.PeerAlreadyMounted, router.mount(&first));
+    try std.testing.expectError(error.PeerRetiring, first_mount.unmount());
+    try std.testing.expectEqual(@as(u16, 204), try Fake.status(host.request_executor, .{ .uri = uri, .method = .POST, .body = other_frame }));
+    try std.testing.expectEqual(@as(u16, 200), try Fake.status(host.request_executor, .{ .uri = health, .method = .GET }));
+    first.release.set(io);
+    try std.testing.expectEqual(@as(u16, 204), try active.await(io));
+    try retiring.await(io);
+    try std.testing.expectEqual(@as(u16, 404), try Fake.status(call, req));
+    const replacement = try router.mount(&first);
+    defer replacement.unmount() catch unreachable;
+    try std.testing.expectError(error.PeerNotMounted, first_mount.unmount());
+    try std.testing.expectEqual(@as(u16, 204), try Fake.status(call, req));
+    try std.testing.expectEqual(@as(u16, 400), try Fake.status(call, .{ .method = .POST, .uri = req.uri, .body = frame[0..35] }));
+    try std.testing.expectEqual(@as(u16, 405), try Fake.status(call, .{ .method = .GET, .uri = req.uri }));
+}
+
+test "QuePaxa HTTP application checkpoint verifies the recovered history and fences ambiguous publication" {
+    var cluster: Cluster = undefined;
+    try cluster.initWithApplication(group_id, 47);
+    defer cluster.deinit();
+    var foreign: Cluster = undefined;
+    try foreign.initWithApplication(group_id, 47);
+    defer foreign.deinit();
+    var rng = std.Random.DefaultPrng.init(19);
+    const p = &cluster.peers[0];
+    const io = std.testing.io;
+    const dir = cluster.dir.dir;
+    var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink() };
+    const destination = machine.stateMachine();
+    const Cursor = sm.QuePaxaCheckpointedApply;
+    var capture: struct {
+        peer: *Group,
+        index: ?u64 = null,
+
+        pub fn open(self: *@This(), index: u64) !void {
+            if (self.peer.mutex.tryLock()) {
+                self.peer.mutex.unlock(self.peer.io);
+                return error.SnapshotOutsideApplyLock;
+            }
+            self.index = index;
+        }
+    } = .{ .peer = p };
+    try std.testing.expectError(error.FileNotFound, Cursor.open(io, dir, p.log, destination, .recover));
+    {
+        var checkpoint = try Cursor.open(io, dir, p.log, destination, .create);
+        defer checkpoint.deinit();
+        try std.testing.expectError(error.ApplicationAlreadyOpen, Cursor.open(io, dir, p.log, destination, .recover));
+        try std.testing.expectError(error.WrongApplicationCheckpoint, checkpoint.appliedIndex(group_id + 1));
+        const writes = antfly.common.replicated_write;
+        var mount = Group.Writer(Cursor){ .peer = p, .sink = &checkpoint, .max_rounds = 32, .max_entries = 0 };
+        const writer = writes.GroupWriter.bind(&mount);
+        const first: writes.Command = .{ .request_id = 6, .bytes = "first" };
+        try std.testing.expectError(error.ApplicationResultsUnavailable, writer.write(.result, first));
+        try std.testing.expectEqual(0, p.log.committed);
+        try std.testing.expectEqual(1, (try writer.write(.accepted, first)).accepted_index);
+        try std.testing.expectEqual(1, (try writer.write(.committed, first)).committed_index);
+        try std.testing.expectEqual(0, try checkpoint.appliedIndex(group_id));
+        try std.testing.expectError(error.ApplyBudgetExhausted, writer.write(.applied, first));
+        mount.max_entries = 1;
+        try std.testing.expectEqual(1, (try writer.write(.applied, first)).applied_index);
+        try std.testing.expectEqual(@as(u64, 2), try p.submit(7, "second", rng.random(), 32));
+
+        try std.testing.expectError(error.ReadApplyBudgetExhausted, p.readSnapshot(&checkpoint, rng.random(), 0, 32, &capture));
+        try std.testing.expectEqual(null, capture.index);
+
+        // Inject an error at atomic replacement after the state machine ran.
+        // Even an otherwise-caught-up read must ask for recovery from here.
+        try dir.rename("quepaxa-applied.v1", dir, "saved-checkpoint", io);
+        try dir.createDir(io, "quepaxa-applied.v1", .default_dir);
+        if (p.applyOne(&checkpoint)) |_| return error.ExpectedCheckpointFailure else |_| {}
+        try std.testing.expectError(error.ApplicationRecoveryRequired, checkpoint.appliedIndex(group_id));
+        try std.testing.expectError(error.ApplicationRecoveryRequired, p.readBarrier(&checkpoint, rng.random(), 8, 32));
+        try std.testing.expectError(error.ApplicationRecoveryRequired, p.readSnapshot(&checkpoint, rng.random(), 8, 32, &capture));
+        try std.testing.expectEqual(null, capture.index);
+        try dir.deleteDir(io, "quepaxa-applied.v1");
+        try dir.rename("saved-checkpoint", dir, "quepaxa-applied.v1", io);
+    }
+    try std.testing.expectError(error.PathAlreadyExists, Cursor.open(io, dir, p.log, destination, .create));
+    try std.testing.expectError(error.AppliedIndexAheadOfLog, Cursor.open(io, dir, &foreign.logs[0], destination, .recover));
+    _ = try foreign.peers[0].submit(6, "different", rng.random(), 32);
+    try std.testing.expectError(error.WrongApplicationHistory, Cursor.open(io, dir, &foreign.logs[0], destination, .recover));
+    {
+        var checkpoint = try Cursor.open(io, dir, p.log, destination, .recover);
+        defer checkpoint.deinit();
+        try std.testing.expectEqual(@as(u64, 1), checkpoint.index);
+        try std.testing.expectEqual(@as(u64, 2), try p.readSnapshot(&checkpoint, rng.random(), 8, 32, &capture));
+        try std.testing.expectEqual(@as(?u64, 2), capture.index);
+    }
+    var bytes: [256]u8 = undefined;
+    const frame = try dir.readFile(io, "quepaxa-applied.v1", &bytes);
+    // A valid frame with trailing bytes must fail as well as a torn frame.
+    bytes[frame.len] = 0;
+    try dir.writeFile(io, .{ .sub_path = "quepaxa-applied.v1", .data = bytes[0 .. frame.len + 1] });
+    try std.testing.expectError(error.InvalidApplicationCheckpoint, Cursor.open(io, dir, p.log, destination, .recover));
+    bytes[28] ^= 1;
+    try dir.writeFile(io, .{ .sub_path = "quepaxa-applied.v1", .data = frame });
+    try std.testing.expectError(error.InvalidApplicationCheckpoint, Cursor.open(io, dir, p.log, destination, .recover));
+}
+
+test "QuePaxa HTTP typed outcome recovers an unpublished result and refuses damaged published receipts" {
+    const raft = @import("raft_engine");
+    const Cursor = sm.QuePaxaCheckpointedApply;
+    const Watch = struct {
+        applications: usize = 0,
+
+        fn apply(ptr: *anyopaque, machine: raft.runtime.storage_iface.StateMachine, group: u64, entry: raft.core.Entry) !?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try machine.applyReady(group, null, &.{entry}, &.{});
+            self.applications += 1;
+            return if (std.mem.eql(u8, entry.data, "reject")) "conflict" else null;
+        }
+
+        fn rejection(tag: []const u8) anyerror {
+            return if (std.mem.eql(u8, tag, "conflict")) error.IntentConflict else error.UnsupportedApplicationResult;
+        }
+    };
+    var watch: Watch = .{};
+    const observer: Cursor.Observer = .{ .ptr = &watch, .apply = Watch.apply, .rejection = Watch.rejection };
+    var cluster: Cluster = undefined;
+    try cluster.initWithApplication(group_id, 48);
+    defer cluster.deinit();
+    const p = &cluster.peers[0];
+    var rng = std.Random.DefaultPrng.init(22);
+    var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink() };
+    const dst = machine.stateMachine();
+    const io = std.testing.io;
+    const dir = cluster.dir.dir;
+    const cp = "quepaxa-applied.v1";
+    const journal = "quepaxa-results.v1";
+    {
+        var sink = try Cursor.openWithResults(io, dir, p.log, dst, .create, observer);
+        defer sink.deinit();
+        try std.testing.expectEqual(@as(u64, 1), try p.submitResult(1, "success", rng.random(), 32, &sink, 2));
+        try dir.rename(cp, dir, "previous", io);
+        try dir.createDir(io, cp, .default_dir);
+        if (p.submitResult(2, "reject", rng.random(), 32, &sink, 2)) |_| return error.ExpectedCheckpointFailure else |_| {}
+        try std.testing.expectEqual(2, watch.applications);
+        try std.testing.expectError(error.ApplicationRecoveryRequired, sink.checkResult(group_id, 2, Log.digest(2, "reject"), try p.log.prefixHash(2)));
+        try dir.deleteDir(io, cp);
+        try dir.rename("previous", dir, cp, io);
+    }
+    try std.testing.expectError(error.InvalidApplicationCheckpoint, Cursor.open(io, dir, p.log, dst, .recover));
+    {
+        var sink = try Cursor.openWithResults(io, dir, p.log, dst, .recover, observer);
+        defer sink.deinit();
+        try std.testing.expectError(error.ApplicationResultPending, sink.checkResult(group_id, 2, Log.digest(2, "reject"), try p.log.prefixHash(2)));
+        const writes = antfly.common.replicated_write;
+        var mount = Group.Writer(Cursor){ .peer = p, .sink = &sink, .max_rounds = 32, .max_entries = 1 };
+        const writer = writes.GroupWriter.bind(&mount);
+        const rejected: writes.Command = .{ .request_id = 2, .bytes = "reject" };
+        try std.testing.expectEqual(2, (try writer.write(.applied, rejected)).applied_index);
+        const result = try writer.write(.result, rejected);
+        try std.testing.expectEqual(2, result.applied_index);
+        try std.testing.expectEqual(@as(?anyerror, error.IntentConflict), result.rejection);
+        try std.testing.expectError(error.IntentConflict, result.requireSuccess());
+        try std.testing.expectEqual(2, watch.applications);
+        try std.testing.expectError(error.WrongApplicationHistory, sink.checkResult(group_id, 2, Log.digest(2, "reject"), try p.log.prefixHash(1)));
+        try std.testing.expectError(error.WrongApplicationResult, sink.checkResult(group_id, 2, Log.digest(1, "success"), try p.log.prefixHash(2)));
+    }
+    const file = try dir.openFile(io, journal, .{ .mode = .read_write });
+    defer file.close(io);
+    const end = try file.length(io);
+    try file.writePositionalAll(io, "torn unpublished tail", end);
+    try std.testing.expectError(error.AppliedIndexAheadOfLog, Cursor.openWithResults(io, dir, p.log, dst, .recover, observer));
+    try std.testing.expectEqual(@as(u64, 3), try p.submit(3, "later", rng.random(), 32));
+    {
+        var sink = try Cursor.openWithResults(io, dir, p.log, dst, .recover, observer);
+        defer sink.deinit();
+        try std.testing.expectEqual(@as(u64, 3), try p.submitResult(3, "later", rng.random(), 32, &sink, 1));
+        try std.testing.expectEqual(3, watch.applications);
+        try file.writePositionalAll(io, "bad", 0);
+        var mount = Group.Writer(Cursor){ .peer = p, .sink = &sink, .max_rounds = 32, .max_entries = 0 };
+        try std.testing.expectError(error.InvalidApplicationResult, antfly.common.replicated_write.GroupWriter.bind(&mount).write(.result, .{ .request_id = 1, .bytes = "success" }));
+        try std.testing.expectError(error.IntentConflict, p.submitResult(2, "reject", rng.random(), 32, &sink, 0));
+    }
+    try file.setLength(io, end);
+    try std.testing.expectError(error.InvalidApplicationResultsLength, Cursor.openWithResults(io, dir, p.log, dst, .recover, observer));
+}

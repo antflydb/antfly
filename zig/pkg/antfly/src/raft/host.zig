@@ -305,6 +305,8 @@ pub const HttpHostDeps = struct {
     snapshot_store: ?transport.http_server.SnapshotStore = null,
     snapshot_resolver: ?transport.http_snapshot.SnapshotTargetResolver = null,
     request_executor: ?transport.RequestExecutor = null,
+    /// Borrowed inbound dispatcher. Its owner must outlive the host listener.
+    quepaxa_peer: ?transport.RequestExecutor = null,
     backend_runtime: ?*backend_runtime_mod.BackendRuntime = null,
     /// Cluster simulations may publish the transport server through a
     /// caller-owned `std.Io` listener. In that case constructing the native
@@ -1236,6 +1238,20 @@ pub const Host = struct {
         self.notifyProgress();
     }
 
+    /// Call under the same group owner lock used by Raft progress. A later
+    /// send failure leaves the accepted entry available to normal Ready work.
+    pub fn proposeAccepted(self: *Host, group_id: u64, data: []const u8) !@import("../common/replicated_write.zig").AcceptedProposal {
+        if (!self.isLocalLeader(group_id)) return error.NotLeader;
+        var index: ?u64 = null;
+        self.proposeWithReceipt(group_id, data, &index) catch |err| {
+            const accepted = index orelse return err;
+            self.notifyProgress();
+            std.log.warn("Raft proposal accepted before dispatch failure group={} index={} err={s}", .{ group_id, accepted, @errorName(err) });
+            return .{ .accepted_index = accepted };
+        };
+        return .{ .accepted_index = index orelse return error.ProposalNotAccepted };
+    }
+
     pub fn proposeBatchWithReceipt(
         self: *Host,
         group_id: u64,
@@ -1628,6 +1644,7 @@ pub const HttpHost = struct {
             if (deps.snapshot_store) |snapshot_store| snapshot_store else if (owned_snapshot_store) |snapshot_store| snapshot_store.store() else null,
             batch_handler.snapshotHandler(),
         );
+        server.quepaxa_peer = deps.quepaxa_peer;
 
         const listener = if (deps.listener_disabled) null else blk: {
             const owned = try alloc.create(transport.StdHttpListener);

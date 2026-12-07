@@ -175,6 +175,11 @@ const OpaqueApiHttpServer = struct {
         try callFallible(backend_erased.Store, void, self.functions.attach_runtime_restore_store, self.opaque_handle, store, null);
     }
 
+    pub fn attachAgentJobGroup(self: *OpaqueApiHttpServer, group: @import("../metadata/job_state.zig").FencedAgentGroup) !void {
+        if (!abi.validFunctionTable(self.functions, abi.Capability.agent_job_group)) return error.UnsupportedVersion;
+        try callFallible(@TypeOf(group), void, self.functions.attach_agent_job_group, self.opaque_handle, &group, null);
+    }
+
     pub fn attachReplicatedRestoreJobStore(self: *OpaqueApiHttpServer, persistence: restore_jobs.ReplicatedPersistence) !void {
         var input = persistence;
         try callError(self.functions.attach_replicated_restore_store(abi.abi_version, self.opaque_handle, &input));

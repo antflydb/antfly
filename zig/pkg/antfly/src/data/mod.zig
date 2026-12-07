@@ -15,12 +15,16 @@
 
 pub const storage = @import("storage/mod.zig");
 pub const runtime = @import("runtime.zig");
+pub const quepaxa_table = @import("quepaxa_table.zig");
+pub const quepaxa_recovery = @import("quepaxa_recovery.zig");
 pub const raft_batch = @import("raft_batch.zig");
 pub const GroupLeadershipSource = runtime.GroupLeadershipSource;
 pub const GroupMembershipSource = runtime.GroupMembershipSource;
 
-pub const RaftApplyStore = storage.RaftApplyStore;
-pub const RaftApplyStoreConfig = storage.RaftApplyStoreConfig;
+pub const ApplyStore = storage.ApplyStore;
+pub const RaftApplyStore = ApplyStore;
+pub const ApplyStoreConfig = storage.ApplyStoreConfig;
+pub const RaftApplyStoreConfig = ApplyStoreConfig;
 pub const AppliedDataBatch = storage.AppliedDataBatch;
 pub const AppliedDataKV = storage.AppliedDataKV;
 pub const AppliedDataRange = storage.AppliedDataRange;

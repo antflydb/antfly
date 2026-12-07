@@ -73,6 +73,7 @@ const docstore = @import("antfly_local_sources").storage_docstore;
 const lsm_backend = @import("antfly_local_sources").storage_lsm_backend;
 const metadata = @import("../domain.zig");
 const metadata_reconciler = @import("../reconciler.zig");
+const AgentPlacement = @import("../agent_placement_record.zig").Grant;
 const metadata_incarnation = @import("antfly_local_sources").metadata_incarnation;
 const standalone_native_owner = @import("../standalone_native_owner.zig");
 const runtime_status_protocol = @import("../runtime_status_protocol.zig");
@@ -5661,6 +5662,12 @@ fn encodeMetadataCheckpoint(value: AppliedMetadataCheckpoint) [checkpoint_encode
     bytes[16] = 1;
     bytes[17] = @backingInt(value.input_kind);
     std.mem.writeInt(u64, bytes[18..26], value.input_bytes, .little);
+    return bytes;
+}
+
+fn encodeBoundMetadataCheckpoint(checkpoint: AppliedMetadataCheckpoint) [checkpoint_encoded_len + 32]u8 {
+    var bytes = encodeMetadataCheckpoint(checkpoint) ++ checkpoint.quepaxa_prefix.?;
+    bytes[16] = if (checkpoint.input_kind == .snapshot) 3 else 2;
     return bytes;
 }
 
@@ -13370,12 +13377,21 @@ fn decodeMetadataCheckpoint(bytes: []const u8) !AppliedMetadataCheckpoint {
     // Legacy rows held the full encoded batch after the applied index. Read
     // them without retaining that allocation; the next commit replaces them.
     if (!std.mem.startsWith(u8, bytes[8..], checkpoint_magic)) return AppliedMetadataCheckpoint.fromInput(index, .committed_entries, bytes[8..]);
-    if (bytes.len != checkpoint_encoded_len or bytes[16] != 1) return error.InvalidMetadataApplyBatch;
+    if (bytes.len < checkpoint_encoded_len) return error.InvalidMetadataApplyBatch;
+    const prefix: ?[32]u8 = switch (bytes[16]) {
+        1 => if (bytes.len == checkpoint_encoded_len) null else return error.InvalidMetadataApplyBatch,
+        2, 3 => blk: {
+            const expected_kind: @FieldType(AppliedMetadataCheckpoint, "input_kind") = if (bytes[16] == 2) .committed_entries else .snapshot;
+            if (bytes.len != checkpoint_encoded_len + 32 or bytes[17] != @backingInt(expected_kind)) return error.InvalidMetadataApplyBatch;
+            break :blk bytes[checkpoint_encoded_len..][0..32].*;
+        },
+        else => return error.InvalidMetadataApplyBatch,
+    };
     return .{ .commit_index = index, .input_kind = switch (bytes[17]) {
         0 => .committed_entries,
         1 => .snapshot,
         else => return error.InvalidMetadataApplyBatch,
-    }, .input_bytes = std.mem.readInt(u64, bytes[18..26], .little) };
+    }, .input_bytes = std.mem.readInt(u64, bytes[18..26], .little), .quepaxa_prefix = prefix };
 }
 
 pub const CatalogProjectionSnapshot = apply_contract.CatalogProjectionSnapshot;
@@ -13559,6 +13575,7 @@ pub const TransitionCommand = union(enum) {
     apply_store_root_enrollment: []const u8,
     ack_initial_fk_retirement: []const u8,
     publish_secret_collection: []const u8,
+    reserve_agent_placement: AgentPlacement,
     initialize_metadata_incarnation: metadata_incarnation.MetadataClusterIncarnation,
     upsert_node: metadata.NodeRecord,
     register_node: metadata.NodeRecord,
@@ -16763,11 +16780,23 @@ fn verifyRestorePublicationForTest(transaction_bound: bool) !void {
         var proof_buf: [256]u8 = undefined;
         const proof_key = try restoreJobKeyForGroup(&proof_buf, group_id, logical);
         try txn.put(proof_key, proof);
-        try RaftApplyStore.requireSqlPreparedCatalogOwnerAcksTxn(a, &txn, group_id, next);
+        try std.testing.expectError(error.CatalogPublicationProofPending, RaftApplyStore.requireSqlPreparedCatalogOwnerAcksTxn(a, &txn, group_id, next));
         try store.applyTransitionCommandRawTxn(&txn, group_id, .{ .remove_restore_job = .{ .key = logical } });
         try std.testing.expectEqualStrings(proof, try txn.get(proof_key));
-        // The synthetic job row is only a focused acknowledgement witness.
         try txn.delete(proof_key);
+
+        // Model the durable progress after each range owner acknowledges
+        // publication. The job row has an independent lifetime.
+        var progress = (try RaftApplyStore.PreparedTransactions.observeCatalog(a, &txn, group_id, next.identity)).progress;
+        const progress_key = try restore_staging.progressKey(&key_buf, group_id, plan.id);
+        try std.testing.expectEqual(@as(u32, 0), progress.published_owners);
+        for (targets) |_| {
+            try std.testing.expectError(error.CatalogPublicationProofPending, RaftApplyStore.requireSqlPreparedCatalogOwnerAcksTxn(a, &txn, group_id, next));
+            progress.published_owners += 1;
+            progress.revision += 1;
+            try txn.put(progress_key, try std.json.Stringify.valueAlloc(a, progress, .{}));
+        }
+        try RaftApplyStore.requireSqlPreparedCatalogOwnerAcksTxn(a, &txn, group_id, next);
     } else {
         try applyRestoreStagingForTest(&store, &txn, group_id, .{ .id = plan.id, .action = .publish, .expected_revision = 2 });
         try applyRestoreStagingForTest(&store, &txn, group_id, .{ .id = plan.id, .action = .publish, .expected_revision = 2 });
@@ -18273,6 +18302,14 @@ test "standalone metadata released JSON replay is atomic exact and checkpoint du
     {
         var store = try RaftApplyStore.init(alloc, .{ .root_dir = root });
         defer store.deinit();
+        {
+            const fenced_root = try std.fmt.allocPrint(scratch, "{s}-quepaxa", .{root});
+            var fenced = try RaftApplyStore.init(alloc, .{ .root_dir = fenced_root });
+            defer fenced.deinit();
+            try fenced.enrollQuePaxaGroup(group);
+            try std.testing.expectError(error.WrongApplicationHistory, fenced.applyHotStandbyRecord(record));
+            try std.testing.expectEqual(@as(u64, 0), try fenced.standaloneRevision());
+        }
         try store.applyHotStandbyRecord(record);
         const revision = try store.standaloneRevision();
         try std.testing.expectEqual(@as(u64, 1), revision);
@@ -18490,6 +18527,16 @@ test "standalone metadata HA preserves incremental jobs outbox recovery and full
         var first = (try primary.log.entryAt(alloc, 1)).?;
         defer first.deinit(alloc);
         try std.testing.expect(first.record.payload.len < 4096);
+        {
+            const fenced_root = try std.fs.path.join(scratch, &.{ root, "quepaxa" });
+            var fenced = try RaftApplyStore.init(alloc, .{ .root_dir = fenced_root });
+            defer fenced.deinit();
+            try fenced.enrollQuePaxaGroup(group);
+            try std.testing.expectError(error.WrongApplicationHistory, fenced.applyHotStandbyRecord(first.record));
+            try std.testing.expectError(error.WrongApplicationHistory, fenced.migrateStandaloneRestoreJobs(&.{.{ .key = @constCast(logical_key), .value = @constCast(queued) }}));
+            try std.testing.expect((try fenced.getRestoreJobValue(alloc, group, logical_key)) == null);
+            try std.testing.expectEqual(@as(u64, 0), (try fenced.latestCheckpoint(group)).?.commit_index);
+        }
         try target.applyHotStandbyRecord(first.record);
         try target.applyHotStandbyRecord(first.record);
         const actual = (try target.getRestoreJobValue(alloc, group, logical_key)).?;
@@ -19403,6 +19450,7 @@ pub const RaftApplyStore = struct {
         var txn = try self.store.beginWriteTxn();
         var committed = false;
         defer if (!committed) txn.abort();
+        _ = try unboundAppliedIndexTxn(&txn, group_ids.main_metadata_group_id);
         if (try stagingGet(&txn, metadata_hot_standby.outbox_key) != null) return error.MetadataHAOutboxPending;
         if (try stagingGet(&txn, metadata_hot_standby.replay_key)) |previous| {
             if (previous.len != 40) return error.InvalidMetadataHAEffect;
@@ -19578,6 +19626,7 @@ pub const RaftApplyStore = struct {
         defer self.standby_probe_mutex.unlock(self.io_impl.io());
         var read = try self.store.beginReadTxn();
         defer read.abort();
+        _ = try unboundAppliedIndexTxn(&read, frame.descriptor.group_id);
         // Already applied effects have no staged prefix left. The locked path
         // still checks exact source/digest and timeline before acknowledging.
         if (frame.descriptor.sequence <= try metadataReplaySequenceTxn(&read, frame.descriptor)) return null;
@@ -19657,6 +19706,7 @@ pub const RaftApplyStore = struct {
         var txn = try self.store.beginWriteTxn();
         var committed = false;
         defer if (!committed) txn.abort();
+        _ = try unboundAppliedIndexTxn(&txn, descriptor.group_id);
         const current = try metadataReplaySequenceTxn(&txn, descriptor);
         if (descriptor.sequence <= current) {
             if (descriptor.sequence == current) {
@@ -19933,6 +19983,7 @@ pub const RaftApplyStore = struct {
         var txn = try self.store.beginWriteTxn();
         var committed = false;
         defer if (!committed) txn.abort();
+        _ = try unboundAppliedIndexTxn(&txn, group_ids.main_metadata_group_id);
         if (try stagingGet(&txn, marker) != null) return;
         for (rows) |row| {
             if (std.mem.endsWith(u8, row.key, restore_inputs.suffix)) continue;
@@ -20163,6 +20214,7 @@ pub const RaftApplyStore = struct {
         var txn = try self.store.beginWriteTxn();
         var committed = false;
         defer if (!committed) txn.abort();
+        _ = try unboundAppliedIndexTxn(&txn, group_id);
         if (self.hasHotStandbyMirror()) txn.mutation_capture = &capture;
         if (scopeDefinitionCommandOwner(command)) |owner|
             if (try scope_retirement.member(&txn, group_id, .table, owner) != null) return error.TableTransitionActive;
@@ -20560,6 +20612,7 @@ pub const RaftApplyStore = struct {
         var txn = try self.store.beginWriteTxn();
         var committed = false;
         defer if (!committed) txn.abort();
+        _ = try unboundAppliedIndexTxn(&txn, group_id);
         if (self.hasHotStandbyMirror()) txn.mutation_capture = &capture;
         // Restart progress owns only point-addressed authority and bounded
         // retirement pages. Lookup-index reconciliation is a separate reader
@@ -37200,7 +37253,8 @@ pub const RaftApplyStore = struct {
 
     pub fn getJobState(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, logical_key: []const u8) !?[]u8 {
         var buf: [256]u8 = undefined;
-        return self.store.get(alloc, try jobStateKeyForGroup(&buf, group_id, logical_key)) catch |err| switch (err) {
+        const key = if (std.mem.eql(u8, logical_key, AgentPlacement.key)) try agentPlacementKey(&buf, group_id) else try jobStateKeyForGroup(&buf, group_id, logical_key);
+        return self.store.get(alloc, key) catch |err| switch (err) {
             error.NotFound => null,
             else => return err,
         };
@@ -37520,6 +37574,7 @@ pub const RaftApplyStore = struct {
 
     const metadata_snapshot_magic = "AFMS";
     const metadata_snapshot_version: u8 = 1;
+    const agent_placement_snapshot_version: u8 = 2;
 
     const MetadataSnapshotKeyFn = *const fn ([]u8, u64) anyerror![]const u8;
     const MetadataSnapshotProjection = enum {
@@ -37792,6 +37847,7 @@ pub const RaftApplyStore = struct {
             .apply_sql_completion_reference => metadataSnapshotProjectionBit(.sql_completion_reference),
             .apply_fk_generation_publication => metadataSnapshotProjectionBit(.sql_completion_reference) | metadataSnapshotProjectionBit(.fk_generation_publication) | metadataSnapshotProjectionBit(.fk_generation_work) | metadataSnapshotProjectionBit(.fk_generation_table_lock) | metadataSnapshotProjectionBit(.system_catalog) | metadataSnapshotProjectionBit(.table) | metadataSnapshotProjectionBit(.catalog_revision),
             .apply_fk_initial_create => metadataSnapshotProjectionBit(.sql_completion_reference) | metadataSnapshotProjectionBit(.fk_initial_create) | metadataSnapshotProjectionBit(.fk_initial_work) | metadataSnapshotProjectionBit(.fk_initial_name) | metadataSnapshotProjectionBit(.fk_initial_physical_name) | metadataSnapshotProjectionBit(.fk_initial_group) | metadataSnapshotProjectionBit(.fk_initial_replica) | metadataSnapshotProjectionBit(.fk_initial_replica_live) | metadataSnapshotProjectionBit(.fk_initial_replica_live_count) | metadataSnapshotProjectionBit(.fk_initial_retire) | metadataSnapshotProjectionBit(.fk_initial_replica_count) | metadataSnapshotProjectionBit(.fk_generation_table_lock) | metadataSnapshotProjectionBit(.system_catalog) | metadataSnapshotProjectionBit(.table) | metadataSnapshotProjectionBit(.range) | metadataSnapshotProjectionBit(.catalog_revision),
+            .reserve_agent_placement => metadataSnapshotProjectionBit(.job_state),
             .initialize_metadata_incarnation => metadataSnapshotProjectionBit(.metadata_incarnation) |
                 metadataSnapshotProjectionBit(.catalog_revision),
             .upsert_node, .register_node, .remove_node => metadataSnapshotProjectionBit(.node),
@@ -37946,7 +38002,26 @@ pub const RaftApplyStore = struct {
         encoded: []const u8,
     ) !void {
         const self: *RaftApplyStore = @ptrCast(@alignCast(ptr));
-        const install_cut = try MetadataSnapshotInstallCut.of(commit_index, encoded);
+        try self.installMetadataSnapshot(alloc, group_id, commit_index, encoded, null);
+    }
+
+    const SnapshotHistory = struct { prior: ?[32]u8, next: [32]u8 };
+
+    /// The host has authenticated the snapshot and checked its prefix against
+    /// the local WAL. Fence a concurrent projection change in the owner too.
+    pub fn installQuePaxaSnapshot(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, index: u64, bytes: []const u8, prior: ?[32]u8, next: [32]u8) !void {
+        return self.installMetadataSnapshot(alloc, group_id, index, bytes, .{ .prior = prior, .next = next });
+    }
+
+    fn installMetadataSnapshot(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, commit_index: u64, encoded: []const u8, history: ?SnapshotHistory) !void {
+        var install_cut = try MetadataSnapshotInstallCut.of(commit_index, encoded);
+        if (history) |h| {
+            var hash = std.crypto.hash.sha2.Sha256.init(.{});
+            hash.update("Antfly QuePaxa metadata snapshot receipt v1");
+            hash.update(&h.next);
+            hash.update(&install_cut.digest);
+            hash.final(&install_cut.digest);
+        }
         const io = self.io_impl.io();
         {
             // An exact retry needs two point reads, no decoding, source scan,
@@ -37955,12 +38030,17 @@ pub const RaftApplyStore = struct {
             defer self.apply_mutex.unlock(io);
             var read = try self.store.beginReadTxn();
             defer read.abort();
-            if (try snapshotInstallAlreadyAppliedTxn(&read, group_id, install_cut)) return;
+            if (try snapshotInstallAlreadyAppliedTxn(&read, group_id, install_cut, history)) return;
         }
         const rows = try decodeMetadataSnapshotAlloc(alloc, encoded);
         defer freeMetadataSnapshotRows(alloc, rows);
         try validateMetadataSnapshotRows(alloc, group_id, rows);
 
+        var placement_buf: [256]u8 = undefined;
+        const placement_key = try agentPlacementKey(&placement_buf, group_id);
+        const incoming_placement: ?[]const u8 = for (rows) |row| {
+            if (std.mem.eql(u8, row.key, placement_key)) break row.value;
+        } else null;
         var reconciliation_key_buf: [128]u8 = undefined;
         const reconciliation_key = try relation_reconciliation.jobKey(&reconciliation_key_buf, group_id);
         const incoming_reconciliation: ?relation_reconciliation.State = for (rows) |row| {
@@ -37994,7 +38074,8 @@ pub const RaftApplyStore = struct {
             break :blk try relationSourceCutTxn(alloc, &read, group_id, incoming_source);
         };
 
-        const checkpoint = AppliedMetadataCheckpoint.fromInput(commit_index, .snapshot, encoded);
+        var checkpoint = AppliedMetadataCheckpoint.fromInput(commit_index, .snapshot, encoded);
+        if (history) |h| checkpoint.quepaxa_prefix = h.next;
         self.apply_mutex.lockUncancelable(io);
         defer self.apply_mutex.unlock(io);
         try self.checkpoints.ensureUnusedCapacity(self.alloc, 1);
@@ -38004,7 +38085,10 @@ pub const RaftApplyStore = struct {
             var read_txn = try self.store.beginReadTxn();
             defer read_txn.abort();
             // Preparation ran off-lock. Another install/apply may have won.
-            if (try snapshotInstallAlreadyAppliedTxn(&read_txn, group_id, install_cut)) return;
+            if (try snapshotInstallAlreadyAppliedTxn(&read_txn, group_id, install_cut, history)) return;
+            if (try stagingGet(&read_txn, placement_key)) |prior| {
+                if (!std.mem.eql(u8, prior, incoming_placement orelse return error.InvalidMetadataSnapshot)) return error.InvalidMetadataSnapshot;
+            }
             if (try stagingGet(&read_txn, source_key)) |bytes| {
                 const revision = incoming_source orelse return error.InvalidMetadataSnapshot;
                 if (revision < try relation_reconciliation.sourceRevision(bytes)) return error.InvalidMetadataSnapshot;
@@ -38050,7 +38134,6 @@ pub const RaftApplyStore = struct {
         };
         defer freeMetadataSnapshotRows(alloc, derived_existing);
 
-        const watermark = encodeMetadataCheckpoint(checkpoint);
         var watermark_key_buf: [128]u8 = undefined;
         const watermark_key = try keyForGroup(&watermark_key_buf, group_id);
 
@@ -38071,7 +38154,9 @@ pub const RaftApplyStore = struct {
                 };
             }
             for (rows) |row| try txn.put(row.key, row.value);
-            try txn.put(watermark_key, &watermark);
+            if (history != null) {
+                try txn.put(watermark_key, &encodeBoundMetadataCheckpoint(checkpoint));
+            } else try txn.put(watermark_key, &encodeMetadataCheckpoint(checkpoint));
             try txn.put(receipt_key, &receipt);
             _ = try self.ensureDerivedCatalogIndexesTxn(&txn, group_id);
             try self.commitUntrackedRelationTxn(&txn);
@@ -38283,7 +38368,7 @@ pub const RaftApplyStore = struct {
     }
 
     fn writeBatch(self: *RaftApplyStore, group_id: u64, commit_index: u64, entries_bytes: []const u8) !void {
-        var outcome = try self.applyCommittedBatchInternal(group_id, commit_index, entries_bytes, false);
+        var outcome = try self.applyCommittedBatchInternal(group_id, commit_index, entries_bytes, false, null);
         defer outcome.deinit();
     }
 
@@ -38296,8 +38381,70 @@ pub const RaftApplyStore = struct {
         commit_index: u64,
         entries_bytes: []const u8,
     ) !CommittedApplyOutcome {
-        return try self.applyCommittedBatchInternal(group_id, commit_index, entries_bytes, true);
+        return try self.applyCommittedBatchInternal(group_id, commit_index, entries_bytes, true, null);
     }
+
+    /// The projection mutation and its verified log prefix share a transaction.
+    pub fn applyQuePaxaEntry(self: *RaftApplyStore, group_id: u64, index: u64, entries: []const u8, prior: [32]u8, next: [32]u8) !void {
+        var outcome = try self.applyCommittedBatchInternal(group_id, index, entries, false, .{ .prior = prior, .next = next });
+        defer outcome.deinit();
+    }
+
+    /// Claim an empty projection before interpreting any application rows.
+    /// A zero checkpoint reserves the group without consuming a consensus slot.
+    pub fn enrollQuePaxaGroup(self: *RaftApplyStore, group: u64) !void {
+        const io = self.io_impl.io();
+        self.apply_mutex.lockUncancelable(io);
+        defer self.apply_mutex.unlock(io);
+        if (try self.ensureLoaded(group)) |cp| {
+            if (cp.quepaxa_prefix == null) return error.WrongApplicationHistory;
+            return;
+        }
+        var txn = try self.store.beginWriteTxn();
+        var committed = false;
+        defer if (!committed) txn.abort();
+        if (try checkpointTxn(&txn, group)) |cp| {
+            if (cp.quepaxa_prefix == null) return error.WrongApplicationHistory;
+            return;
+        }
+        try requireEmptyProjectionTxn(&txn, group);
+        try self.checkpoints.ensureUnusedCapacity(self.alloc, 1);
+        var cp = AppliedMetadataCheckpoint.fromInput(0, .committed_entries, "");
+        cp.quepaxa_prefix = @splat(0);
+        var buf: [128]u8 = undefined;
+        try txn.put(try keyForGroup(&buf, group), &encodeBoundMetadataCheckpoint(cp));
+        try txn.commit();
+        committed = true;
+        self.checkpoints.putAssumeCapacity(group, cp);
+    }
+
+    // Use the same group-scoped registry that defines a portable metadata
+    // snapshot without materializing the group on enrollment.
+    fn requireEmptyProjectionTxn(txn: *docstore.DocStore.Txn, group: u64) !void {
+        var buf: [256]u8 = undefined;
+        for (metadata_snapshot_projections) |descriptor| {
+            const populated = switch (descriptor.key) {
+                .prefix => |key| try txn.hasPrefix(try key(&buf, group)),
+                .point => |key| try stagingGet(txn, try key(&buf, group)) != null,
+            };
+            if (populated) return error.WrongApplicationHistory;
+        }
+        if (try stagingGet(txn, try snapshotInstallKeyForGroup(&buf, group)) != null) return error.WrongApplicationHistory;
+    }
+
+    fn checkpointTxn(txn: *docstore.DocStore.Txn, group: u64) !?AppliedMetadataCheckpoint {
+        var buf: [128]u8 = undefined;
+        const bytes = (try stagingGet(txn, try keyForGroup(&buf, group))) orelse return null;
+        return try decodeMetadataCheckpoint(bytes);
+    }
+
+    fn unboundAppliedIndexTxn(txn: *docstore.DocStore.Txn, group: u64) !u64 {
+        const cp = (try checkpointTxn(txn, group)) orelse return 0;
+        if (cp.quepaxa_prefix != null) return error.WrongApplicationHistory;
+        return cp.commit_index;
+    }
+
+    const PrefixAdvance = struct { prior: [32]u8, next: [32]u8 };
 
     fn applyCommittedBatchInternal(
         self: *RaftApplyStore,
@@ -38305,21 +38452,27 @@ pub const RaftApplyStore = struct {
         commit_index: u64,
         entries_bytes: []const u8,
         collect_transition_deltas: bool,
+        history: ?PrefixAdvance,
     ) !CommittedApplyOutcome {
-        const checkpoint = AppliedMetadataCheckpoint.fromInput(commit_index, .committed_entries, entries_bytes);
-        const value = encodeMetadataCheckpoint(checkpoint);
+        var checkpoint = AppliedMetadataCheckpoint.fromInput(commit_index, .committed_entries, entries_bytes);
+        if (history) |h| checkpoint.quepaxa_prefix = h.next;
 
-        if (commit_index <= try self.durableAppliedIndex(group_id)) return .{
-            .alloc = self.alloc,
-            .collect_transition_deltas = collect_transition_deltas,
-        };
+        if (history == null) {
+            var read = try self.store.beginReadTxn();
+            defer read.abort();
+            if (commit_index <= try unboundAppliedIndexTxn(&read, group_id)) return .{
+                .alloc = self.alloc,
+                .collect_transition_deltas = collect_transition_deltas,
+            };
+        }
         // Decoding and source/schema preparation happen outside apply_mutex.
         // Retain one bounded page, not one page per entry in a large batch.
         const decoded: []const raft_state_machine.DecodedCommittedEntry = raft_state_machine.decodeCommittedEntries(self.alloc, entries_bytes) catch |err| switch (err) {
-            error.InvalidCommittedEntriesEncoding => &.{},
+            error.InvalidCommittedEntriesEncoding => if (history == null) &.{} else return err,
             else => return err,
         };
         defer self.alloc.free(decoded);
+        if (history != null and (decoded.len != 1 or decoded[0].index != commit_index or decoded[0].entry_type != .normal)) return error.InvalidMetadataApplyBatch;
         var scopes: std.ArrayList(scope_retirement_wire.Input) = .empty;
         defer {
             for (scopes.items) |*input| input.deinit();
@@ -38371,7 +38524,21 @@ pub const RaftApplyStore = struct {
         var txn = try self.store.beginWriteTxn();
         var committed = false;
         defer if (!committed) txn.abort();
-        const applied_index = try durableAppliedIndexTxn(&txn, group_id);
+        var key_buf: [128]u8 = undefined;
+        const key = try keyForGroup(&key_buf, group_id);
+        const previous = try checkpointTxn(&txn, group_id);
+        const applied_index = if (previous) |cp| cp.commit_index else 0;
+        if (history) |h| {
+            if (commit_index == 0) return error.NoncontiguousApplication;
+            if (previous == null) try requireEmptyProjectionTxn(&txn, group_id);
+            if (commit_index == applied_index) {
+                if (!std.meta.eql(previous.?.quepaxa_prefix, @as(?[32]u8, h.next))) return error.WrongApplicationHistory;
+            } else {
+                if (commit_index - 1 != applied_index) return error.NoncontiguousApplication;
+                const expected = if (previous) |cp| cp.quepaxa_prefix orelse return error.WrongApplicationHistory else @as([32]u8, @splat(0));
+                if (!std.meta.eql(h.prior, expected)) return error.WrongApplicationHistory;
+            }
+        } else if (previous != null and previous.?.quepaxa_prefix != null) return error.WrongApplicationHistory;
         if (commit_index <= applied_index) return .{
             .alloc = self.alloc,
             .collect_transition_deltas = collect_transition_deltas,
@@ -38387,9 +38554,9 @@ pub const RaftApplyStore = struct {
         var outcome_guard = ApplyOutcomeGuard.init(&self.active_outcome, &outcome);
         defer outcome_guard.deinit();
 
-        var key_buf: [128]u8 = undefined;
-        const key = try keyForGroup(&key_buf, group_id);
-        try txn.put(key, &value);
+        if (history != null) {
+            try txn.put(key, &encodeBoundMetadataCheckpoint(checkpoint));
+        } else try txn.put(key, &encodeMetadataCheckpoint(checkpoint));
         var proof_neutral = false;
         var authored_rejection: ?anyerror = null;
         {
@@ -38493,9 +38660,12 @@ pub const RaftApplyStore = struct {
         return std.fmt.bufPrint(buf, "\x00\x00__metadata__:metadata_snapshot_install:{d}", .{group_id});
     }
 
-    fn snapshotInstallAlreadyAppliedTxn(txn: *docstore.DocStore.Txn, group: u64, expected: MetadataSnapshotInstallCut) !bool {
-        const applied = try durableAppliedIndexTxn(txn, group);
+    fn snapshotInstallAlreadyAppliedTxn(txn: *docstore.DocStore.Txn, group: u64, expected: MetadataSnapshotInstallCut, history: ?SnapshotHistory) !bool {
         var buf: [128]u8 = undefined;
+        const previous = try checkpointTxn(txn, group);
+        if (previous == null and history != null) try requireEmptyProjectionTxn(txn, group);
+        const applied = if (previous) |cp| cp.commit_index else 0;
+        if (previous) |cp| if ((history != null) != (cp.quepaxa_prefix != null)) return error.WrongApplicationHistory;
         if (try stagingGet(txn, try snapshotInstallKeyForGroup(&buf, group))) |bytes| {
             const prior = try MetadataSnapshotInstallCut.decode(bytes);
             if (prior.index > applied) return error.InvalidMetadataSnapshot;
@@ -38507,6 +38677,7 @@ pub const RaftApplyStore = struct {
         // Never roll back a later committed prefix. An equal index without an
         // installation receipt cannot authenticate a different snapshot cut.
         if (applied >= expected.index) return error.InvalidMetadataSnapshot;
+        if (history) |h| if (!std.meta.eql(h.prior, if (applied == 0) null else previous.?.quepaxa_prefix)) return error.WrongApplicationHistory;
         return false;
     }
 
@@ -40972,6 +41143,26 @@ pub const RaftApplyStore = struct {
             },
             .apply_store_report_update => |bytes| try self.applyStoreReportUpdateTxn(txn, group_id, bytes),
             .apply_store_report_baseline => |bytes| try self.applyStoreReportBaselineTxn(txn, group_id, bytes),
+            .reserve_agent_placement => |grant| {
+                const encoded = try grant.encode();
+                if (group_id != grant.metadata_group) return;
+                const activation = self.requireTopologyActivationTxn(txn, group_id, topology_protocol.agent_placement_version) catch |err| switch (err) {
+                    error.TableTopologyProtocolUpgradeRequired => return,
+                    else => return err,
+                };
+                if (!std.meta.eql(activation.incarnation, grant.metadata_incarnation)) return;
+                var buffer: [256]u8 = undefined;
+                const key = try agentPlacementKey(&buffer, group_id);
+                if (try stagingGet(txn, key) != null) return;
+                var prefix_buffer: [256]u8 = undefined;
+                const prefix = try jobStateKeyForGroup(&prefix_buffer, group_id, @import("../job_state.zig").agent_key_prefix);
+                {
+                    var cursor = try txn.openCursor();
+                    defer cursor.close();
+                    if (try cursor.seekAtOrAfter(prefix)) |row| if (std.mem.startsWith(u8, row.key, prefix)) return;
+                }
+                try txn.put(key, &encoded);
+            },
             .initialize_metadata_incarnation => |incarnation| {
                 if (!metadata_incarnation.isValid(incarnation)) return error.InvalidMetadataIncarnation;
                 var key_buf: [160]u8 = undefined;
@@ -41561,6 +41752,7 @@ pub const RaftApplyStore = struct {
                 try self.applyBackupCohortTxn(txn, group_id, record);
             },
             .compare_and_set_job_state => |record| {
+                if (try agentJobWritesRetired(txn, group_id, record.key)) return;
                 var key_buf: [256]u8 = undefined;
                 const key = try jobStateKeyForGroup(&key_buf, group_id, record.key);
                 const current = txn.get(key) catch |err| switch (err) {
@@ -41628,6 +41820,7 @@ pub const RaftApplyStore = struct {
                 self.notifyProjectionListeners(.{ .kind = .restore_job, .metadata_group_id = group_id });
             },
             .remove_job_state_if_matches => |record| {
+                if (try agentJobWritesRetired(txn, group_id, record.key)) return;
                 // Only inactive rows are removable: owner quotas never change
                 // here, and a stale hash (a newer revision) is a no-op.
                 if (!std.mem.startsWith(u8, record.key, "documents/")) return;
@@ -55957,6 +56150,7 @@ const TransitionTag = enum(u8) {
     reserve_sql_catalog_restore = 101,
     accept_sql_catalog_progress = 102,
     update_sql_selinux_authority = 103,
+    reserve_agent_placement = 109,
     initialize_metadata_incarnation = 45,
     upsert_node = 1,
     remove_node = 2,
@@ -56225,6 +56419,11 @@ pub fn encodeTransitionCommand(alloc: std.mem.Allocator, command: TransitionComm
             if (bytes.len == 0 or bytes.len > 8192) return error.CatalogCommandTooLarge;
             try out.append(alloc, @backingInt(if (command == .apply_store_root_enrollment) TransitionTag.apply_store_root_enrollment else TransitionTag.ack_initial_fk_retirement));
             try appendRequiredString(alloc, &out, bytes);
+        },
+        .reserve_agent_placement => |grant| {
+            const bytes = try grant.encode();
+            try out.append(alloc, @backingInt(TransitionTag.reserve_agent_placement));
+            try out.appendSlice(alloc, &bytes);
         },
         .initialize_metadata_incarnation => |incarnation| {
             try out.append(alloc, @backingInt(TransitionTag.initialize_metadata_incarnation));
@@ -56866,6 +57065,7 @@ pub fn decodeTransitionCommand(alloc: std.mem.Allocator, encoded: []const u8) !?
             if (encoded.len > 8208) return error.CatalogCommandTooLarge;
             break :blk .{ .ack_initial_fk_retirement = try readRequiredString(alloc, encoded, &pos) };
         },
+        .reserve_agent_placement => .{ .reserve_agent_placement = try AgentPlacement.decode(encoded[pos..]) },
         .initialize_metadata_incarnation => blk: {
             if (pos + @sizeOf(metadata_incarnation.MetadataClusterIncarnation) != encoded.len) {
                 return error.InvalidMetadataTransitionEncoding;
@@ -61063,6 +61263,12 @@ fn metadataSnapshotRowLessThan(_: void, lhs: docstore.OwnedKVPair, rhs: docstore
     return std.mem.order(u8, lhs.key, rhs.key) == .lt;
 }
 
+// Job keys cannot contain '!'. Both the source format and snapshot envelope
+// must require a reader that enforces this row before admitting Raft work.
+fn isAgentPlacementSnapshotKey(key: []const u8) bool {
+    return std.mem.startsWith(u8, key, "\x00\x00__metadata__:job_state:") and std.mem.endsWith(u8, key, ":" ++ AgentPlacement.key);
+}
+
 fn encodeMetadataSnapshot(alloc: std.mem.Allocator, rows: []const docstore.OwnedKVPair) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
@@ -61070,6 +61276,7 @@ fn encodeMetadataSnapshot(alloc: std.mem.Allocator, rows: []const docstore.Owned
     try out.append(alloc, RaftApplyStore.metadata_snapshot_version);
     try appendInt(alloc, &out, u32, std.math.cast(u32, rows.len) orelse return error.MetadataSnapshotTooLarge);
     for (rows) |row| {
+        if (isAgentPlacementSnapshotKey(row.key)) out.items[RaftApplyStore.metadata_snapshot_magic.len] = RaftApplyStore.agent_placement_snapshot_version;
         try appendInt(alloc, &out, u32, std.math.cast(u32, row.key.len) orelse return error.MetadataSnapshotTooLarge);
         try out.appendSlice(alloc, row.key);
         try appendInt(alloc, &out, u32, std.math.cast(u32, row.value.len) orelse return error.MetadataSnapshotTooLarge);
@@ -61080,11 +61287,13 @@ fn encodeMetadataSnapshot(alloc: std.mem.Allocator, rows: []const docstore.Owned
 
 fn decodeMetadataSnapshotAlloc(alloc: std.mem.Allocator, encoded: []const u8) ![]docstore.OwnedKVPair {
     if (encoded.len < RaftApplyStore.metadata_snapshot_magic.len + 1 + @sizeOf(u32) or
-        !std.mem.eql(u8, encoded[0..RaftApplyStore.metadata_snapshot_magic.len], RaftApplyStore.metadata_snapshot_magic) or
-        encoded[RaftApplyStore.metadata_snapshot_magic.len] != RaftApplyStore.metadata_snapshot_version)
+        !std.mem.eql(u8, encoded[0..RaftApplyStore.metadata_snapshot_magic.len], RaftApplyStore.metadata_snapshot_magic))
     {
         return error.InvalidMetadataSnapshot;
     }
+    const version = encoded[RaftApplyStore.metadata_snapshot_magic.len];
+    if (version != RaftApplyStore.metadata_snapshot_version and version != RaftApplyStore.agent_placement_snapshot_version) return error.InvalidMetadataSnapshot;
+    var has_placement = false;
     var pos: usize = RaftApplyStore.metadata_snapshot_magic.len + 1;
     const count = readInt(encoded, &pos, u32) catch return error.InvalidMetadataSnapshot;
     if (count > (encoded.len - pos) / 8) return error.InvalidMetadataSnapshot;
@@ -61107,9 +61316,11 @@ fn decodeMetadataSnapshotAlloc(alloc: std.mem.Allocator, encoded: []const u8) ![
         if (value_len > encoded.len - pos) return error.InvalidMetadataSnapshot;
         const value = try alloc.dupe(u8, encoded[pos .. pos + value_len]);
         pos += value_len;
+        has_placement = has_placement or isAgentPlacementSnapshotKey(key);
         rows[initialized] = .{ .key = key, .value = value };
     }
     if (pos != encoded.len) return error.InvalidMetadataSnapshot;
+    if (has_placement != (version == RaftApplyStore.agent_placement_snapshot_version)) return error.InvalidMetadataSnapshot;
     return rows;
 }
 
@@ -62441,8 +62652,12 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
     const replication_prefix = try std.fmt.bufPrint(&replication_buf, "\x00\x00__metadata__:sql_prepared:{d}:replication_", .{group_id});
     var publisher_journal_buffer: [96]u8 = undefined;
     const publisher_journal_prefix = try @import("../../system_catalog/replication/decision_journal.zig").groupPrefix(&publisher_journal_buffer, group_id);
-    var required_version: u16 = 0;
+    var placement_buf: [256]u8 = undefined;
+    const placement = if (values.get(try agentPlacementKey(&placement_buf, group_id))) |raw| try AgentPlacement.decode(raw) else null;
+    const agent_prefix = try jobStateKeyForGroup(&placement_buf, group_id, @import("../job_state.zig").agent_key_prefix);
+    var required_version: u16 = if (placement != null) topology_protocol.agent_placement_version else 0;
     for (rows) |row| {
+        if (placement != null and std.mem.startsWith(u8, row.key, agent_prefix)) return error.InvalidMetadataSnapshot;
         if (std.mem.startsWith(u8, row.key, capture_prefix))
             required_version = @max(required_version, topology_protocol.sql_publication_capture_version);
         if (std.mem.startsWith(u8, row.key, prepared_operation_prefix) and @import("../schema_reader_wire.zig").requiresSqlPreparedCatalogCompletion(row.value))
@@ -62572,6 +62787,9 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
         return;
     };
     const incarnation = try decodeMetadataIncarnationRecord(encoded);
+    if (placement) |grant| {
+        if (grant.metadata_group != group_id or !std.meta.eql(grant.metadata_incarnation, incarnation.incarnation)) return error.InvalidMetadataSnapshot;
+    }
     const floor = incarnation.schema_reader_floor;
     if (!floor.active() and required_version == 0) return;
     const activation = values.get(try RaftApplyStore.topologyActivationKeyForGroup(&buf, group_id)) orelse return error.InvalidMetadataSnapshot;
@@ -76616,12 +76834,65 @@ test "resolver curation namespace propagation render fences one destination whil
 fn jobStatePrefixForGroup(buf: []u8, group_id: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, "\x00\x00__metadata__:job_state:{d}:", .{group_id});
 }
+fn agentPlacementKey(buf: []u8, group: u64) ![]const u8 {
+    const prefix = try jobStatePrefixForGroup(buf, group);
+    if (prefix.len + AgentPlacement.key.len > buf.len) return error.NoSpaceLeft;
+    @memcpy(buf[prefix.len..][0..AgentPlacement.key.len], AgentPlacement.key);
+    return buf[0 .. prefix.len + AgentPlacement.key.len];
+}
+
+fn agentJobWritesRetired(txn: *docstore.DocStore.Txn, group: u64, key: []const u8) !bool {
+    if (!@import("../job_state.zig").isAgentStateKey(key)) return false;
+    var buf: [256]u8 = undefined;
+    return try RaftApplyStore.stagingGet(txn, try agentPlacementKey(&buf, group)) != null;
+}
+
 fn jobStateKeyForGroup(buf: []u8, group_id: u64, key: []const u8) ![]const u8 {
     try @import("../job_state.zig").validateKey(key);
     const prefix = try jobStatePrefixForGroup(buf, group_id);
     if (prefix.len + key.len > buf.len) return error.NoSpaceLeft;
     @memcpy(buf[prefix.len..][0..key.len], key);
     return buf[0 .. prefix.len + key.len];
+}
+
+test "Raft agent placement orders a job and reservation in one committed batch" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const group = 41;
+    const grant: AgentPlacement = .{ .metadata_group = group, .metadata_incarnation = @splat('2'), .agent_group = 901, .agent_incarnation = @splat('3') };
+    const grant_wire = try encodeTransitionCommand(scratch, .{ .reserve_agent_placement = grant });
+    const key = "documents/agents:research:race";
+    const row = "{\"owner\":\"alice\",\"state\":\"queued\"}";
+    const job_wire = try encodeTransitionCommand(scratch, .{ .compare_and_set_job_state = .{ .key = key, .expected_hash = "", .value = row } });
+    for ([_]bool{ false, true }, 0..) |job_first, trial| {
+        var store = try RaftApplyStore.init(a, .{ .root_dir = try std.fmt.allocPrint(scratch, ".zig-cache/tmp/{s}/placement-{d}", .{ tmp.sub_path, trial }) });
+        defer store.deinit();
+        try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = grant.metadata_incarnation });
+        var activation: topology_protocol.Activation = .{ .incarnation = grant.metadata_incarnation, .version = topology_protocol.agent_placement_version - 1, .member_count = 3, .membership_fingerprint = @splat(1) };
+        try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(scratch, activation, .{}) });
+        try store.applyStandaloneCommand(group, .{ .reserve_agent_placement = grant });
+        try std.testing.expectEqual(null, try store.getJobState(scratch, group, AgentPlacement.key));
+        activation.version += 1;
+        try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(scratch, activation, .{}) });
+        const entries = try raft_state_machine.encodeCommittedEntries(scratch, &.{
+            .{ .term = 1, .index = 1, .entry_type = .normal, .data = if (job_first) job_wire else grant_wire },
+            .{ .term = 1, .index = 2, .entry_type = .normal, .data = if (job_first) grant_wire else job_wire },
+        });
+        try store.snapshotBuilder().applyBatch(.{ .group_id = group, .commit_index = 2, .entries_bytes = entries });
+        const job = try store.getJobState(scratch, group, key);
+        const placement = try store.getJobState(scratch, group, AgentPlacement.key);
+        if (job_first) {
+            try std.testing.expectEqualStrings(row, job.?);
+            try std.testing.expectEqual(null, placement);
+        } else {
+            try std.testing.expectEqual(null, job);
+            try std.testing.expectEqualSlices(u8, &try grant.encode(), placement.?);
+        }
+    }
 }
 
 test "metadata durable job state CAS rejects stale owners across replay and reopen" {

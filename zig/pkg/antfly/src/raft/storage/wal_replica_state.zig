@@ -22,6 +22,7 @@ const platform_time = @import("antfly_platform").time;
 const wal_mod = @import("../../storage/wal_runtime.zig");
 const storage_mod = @import("mod.zig");
 const snapshot_payload_store = @import("snapshot_payload_store.zig");
+const handoff = @import("quepaxa_handoff.zig");
 const storage_iface = raft_engine.runtime.storage_iface;
 
 const magic: u32 = 0x41524654; // ARFT
@@ -132,36 +133,95 @@ pub const WalReplicaState = struct {
         layout: storage_mod.ReplicaPathLayout,
         cfg: WalReplicaStateConfig,
     ) !WalReplicaState {
+        var self = try openOwner(alloc, layout, cfg);
+        errdefer self.deinit();
+        try self.recoverState();
+        return self;
+    }
+
+    pub const PreparedHandoff = struct {
+        owner: WalReplicaState,
+        record: handoff.Receipt,
+        state: enum { prepared, sealed, uncertain },
+
+        pub fn deinit(self: *PreparedHandoff) void {
+            self.owner.deinit();
+            self.* = undefined;
+        }
+
+        pub fn seal(self: *PreparedHandoff) !handoff.Receipt {
+            if (self.state == .uncertain) return error.RecoveryRequired;
+            if (self.state == .prepared) {
+                const next = try std.math.add(u64, self.owner.wal.lastLsn(), 1);
+                self.state = .uncertain;
+                if (try self.owner.wal.append(&self.record.frame()) != next) return error.InvalidReplicaState;
+                try self.owner.wal.sync(true);
+                self.state = .sealed;
+            }
+            return self.record;
+        }
+    };
+
+    /// Acquire the same exclusive writer lock as Raft. The coordinator can
+    /// hold all source preparations before publishing the first seal. Dropping
+    /// an unsealed preparation releases the owner for an ordinary Raft restart.
+    pub fn prepareQuePaxaHandoff(alloc: std.mem.Allocator, base_dir: []const u8, node: u64, plan: handoff.Plan, signing_key: [32]u8, application: anytype) !PreparedHandoff {
+        const receipt = try plan.receipt(node, signing_key);
+        var layout = try storage_mod.ReplicaPathLayout.initForLocalNode(alloc, base_dir, plan.group, node);
+        defer layout.deinit(alloc);
+        var self = try openOwner(alloc, layout, .{});
+        errdefer self.deinit();
+        const expected = receipt.frame();
+        const last = self.wal.lastLsn();
+        if (last == 0) return error.MissingSourceReplica;
+        const tail = try self.wal.readAt(alloc, last) orelse return error.InvalidReplicaState;
+        defer alloc.free(tail.data);
+        if (std.mem.startsWith(u8, tail.data, handoff.Receipt.magic)) {
+            if (!std.mem.eql(u8, tail.data, &expected)) return error.ConflictingHandoff;
+            try self.wal.sync(true);
+            return .{ .owner = self, .record = receipt, .state = .sealed };
+        }
+
+        try self.recoverState();
+        const raft_store = self.storage();
+        var state = try raft_store.initialState(alloc);
+        defer state.deinit(alloc);
+        const conf = state.conf_state;
+        if (conf.auto_leave or conf.voters_outgoing.len != 0 or conf.learners_next.len != 0 or conf.learners.len != 0 or
+            conf.voters.len != plan.source_voters.len) return error.SourceConfigurationChanged;
+        for (plan.source_voters) |voter| {
+            if (std.mem.indexOfScalar(u64, conf.voters, voter) == null) return error.SourceConfigurationChanged;
+        }
+        if (state.hard_state.commit_index != plan.index or self.completedAppliedIndex() != plan.index or
+            try raft_store.lastIndex() != plan.index or try raft_store.term(plan.index) != plan.term) return error.SourcePrefixChanged;
+
+        try application.verifySourceSnapshot(alloc, plan);
+
+        return .{ .owner = self, .record = receipt, .state = .prepared };
+    }
+
+    fn openOwner(alloc: std.mem.Allocator, layout: storage_mod.ReplicaPathLayout, cfg: WalReplicaStateConfig) !WalReplicaState {
         var io_impl = threaded_io_limits.initService(alloc);
-        var io_owned = true;
-        errdefer if (io_owned) io_impl.deinit();
+        errdefer io_impl.deinit();
 
         try fs_paths.createDirPathPortable(io_impl.io(), layout.log_dir);
         try fs_paths.createDirPathPortable(io_impl.io(), layout.snapshot_dir);
         const wal_dir = try std.fmt.allocPrint(alloc, "{s}/state-wal", .{layout.log_dir});
-        var wal_dir_owned = true;
-        errdefer if (wal_dir_owned) alloc.free(wal_dir);
+        errdefer alloc.free(wal_dir);
         try fs_paths.createDirPathPortable(io_impl.io(), wal_dir);
         const wal_dir_z = try alloc.dupeSentinel(u8, wal_dir, 0);
-        var wal_dir_z_owned = true;
-        errdefer if (wal_dir_z_owned) alloc.free(wal_dir_z);
+        errdefer alloc.free(wal_dir_z);
         const applied_watermark_path = try std.fmt.allocPrint(alloc, "{s}/applied-watermark.bin", .{layout.log_dir});
-        var applied_watermark_path_owned = true;
-        errdefer if (applied_watermark_path_owned) alloc.free(applied_watermark_path);
+        errdefer alloc.free(applied_watermark_path);
         const root_dir = try alloc.dupe(u8, layout.root_dir);
-        var root_dir_owned = true;
-        errdefer if (root_dir_owned) alloc.free(root_dir);
+        errdefer alloc.free(root_dir);
         const log_dir = try alloc.dupe(u8, layout.log_dir);
-        var log_dir_owned = true;
-        errdefer if (log_dir_owned) alloc.free(log_dir);
+        errdefer alloc.free(log_dir);
         const snapshot_dir = try alloc.dupe(u8, layout.snapshot_dir);
-        var snapshot_dir_owned = true;
-        errdefer if (snapshot_dir_owned) alloc.free(snapshot_dir);
-        var wal = try wal_mod.WAL.open(wal_dir_z.ptr, cfg.wal);
-        var wal_owned = true;
-        errdefer if (wal_owned) wal.close();
+        errdefer alloc.free(snapshot_dir);
+        const wal = try wal_mod.WAL.open(wal_dir_z.ptr, cfg.wal);
 
-        var self = WalReplicaState{
+        return .{
             .alloc = alloc,
             .cfg = cfg,
             .io_impl = io_impl,
@@ -176,22 +236,15 @@ pub const WalReplicaState = struct {
             .wal = wal,
             .store = raft_engine.core.MemoryStorage.init(alloc),
         };
-        io_owned = false;
-        wal_dir_owned = false;
-        wal_dir_z_owned = false;
-        applied_watermark_path_owned = false;
-        root_dir_owned = false;
-        log_dir_owned = false;
-        snapshot_dir_owned = false;
-        wal_owned = false;
-        errdefer self.deinit();
+    }
+
+    fn recoverState(self: *WalReplicaState) !void {
         try self.load();
         try self.store.validate();
         try self.validateDurableSnapshotPayload();
         self.durable_snapshot = snapshotIdentity(self.store.snapshot_state.metadata);
         self.durable_snapshot_receipt = self.prepared_snapshot_receipt;
         self.cleanupOrphanSnapshotPayloads();
-        return self;
     }
 
     pub fn retainPublishedSnapshot(self: *WalReplicaState, expected: snapshot_payload_store.SnapshotIdentity, reference: [32]u8) !snapshot_payload_store.RetainedSnapshot {
@@ -230,6 +283,14 @@ pub const WalReplicaState = struct {
         self.layout.deinit(self.alloc);
         self.io_impl.deinit();
         self.* = undefined;
+    }
+
+    /// Query under the mounted Raft owner's lock after Ready publication.
+    /// A commit-only Ready can advance the store's commit cursor without
+    /// another fsync when all entries through that cursor are already durable.
+    pub fn confirmsCommit(self: *WalReplicaState, index: u64, term: u64) !bool {
+        if (index == 0 or index > self.durable_last_index or index > self.store.hard_state.commit_index) return false;
+        return try self.storage().term(index) == term;
     }
 
     pub fn storage(self: *WalReplicaState) raft_engine.core.Storage {
@@ -688,6 +749,7 @@ pub const WalReplicaState = struct {
 
         var replay_from: usize = 0;
         for (entries, 0..) |entry, i| {
+            if (std.mem.startsWith(u8, entry.data, handoff.Receipt.magic)) return error.RaftReplicaSealed;
             const record_magic = peekRecordMagic(entry.data) catch continue;
             if (record_magic == magic) replay_from = i;
         }
@@ -2148,6 +2210,7 @@ test "wal replica state commit-only Ready avoids sync and recovers only proven c
             .hard_state = .{ .current_term = 3, .voted_for = 1 },
             .entries = &.{ .{ .term = 3, .index = 1 }, .{ .term = 3, .index = 2 } },
         });
+        try std.testing.expect(!try state.confirmsCommit(1, 3));
         const before = state.wal.statsSnapshot();
         var diagnostics = storage_iface.ReadyPersistenceDiagnostics{};
         try state.groupStorage().persistReadyWithDiagnostics(193, .{
@@ -2156,6 +2219,9 @@ test "wal replica state commit-only Ready avoids sync and recovers only proven c
         try std.testing.expect(diagnostics.skipped_no_durable_state);
         try std.testing.expectEqual(before.physical_commits, state.wal.statsSnapshot().physical_commits);
         try std.testing.expectEqual(@as(u64, 1), state.stats.commit_only_ready_calls);
+        try std.testing.expect(try state.confirmsCommit(1, 3));
+        try std.testing.expect(!try state.confirmsCommit(1, 2));
+        try std.testing.expect(!try state.confirmsCommit(2, 3));
         try state.setAppliedIndex(1);
         // A crash loses an un-applied commit observation, but not application
         // completion. Neither mutation invokes graceful shutdown/checkpoint.
@@ -2166,6 +2232,8 @@ test "wal replica state commit-only Ready avoids sync and recovers only proven c
     {
         var state = try WalReplicaState.init(std.testing.allocator, layout, cfg);
         defer state.deinit();
+        try std.testing.expect(try state.confirmsCommit(1, 3));
+        try std.testing.expect(!try state.confirmsCommit(2, 3));
         try std.testing.expectEqual(@as(u64, 1), state.appliedIndex());
         try std.testing.expectEqual(@as(u64, 1), state.store.hard_state.commit_index);
         try std.testing.expectEqual(@as(u64, 2), try state.storage().lastIndex());

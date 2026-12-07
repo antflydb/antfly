@@ -32,6 +32,7 @@ pub const AppliedMetadataCheckpoint = struct {
     commit_index: u64,
     input_kind: enum(u8) { committed_entries = 0, snapshot = 1 },
     input_bytes: u64,
+    quepaxa_prefix: ?[32]u8 = null,
 
     pub fn fromInput(commit_index: u64, kind: @FieldType(@This(), "input_kind"), bytes: []const u8) @This() {
         return .{ .commit_index = commit_index, .input_kind = kind, .input_bytes = bytes.len };

@@ -407,7 +407,11 @@ pub const job_state_delete_version: u16 = 264;
 /// Initial FK publication authenticates the submitting SQL command, and ordinary
 /// CREATE records backing-index name collisions before topology effects.
 pub const fenced_initial_create_version: u16 = 265;
-pub const current_version: u16 = fenced_initial_create_version;
+/// Source metadata can commit an immutable external agent placement and fence job writes.
+pub const agent_placement_version: u16 = 266;
+/// Hosts require the destination's committed source binding before dispatch.
+pub const bound_agent_placement_version: u16 = 267;
+pub const current_version: u16 = bound_agent_placement_version;
 pub const pg_publication_version: u16 = @import("pg_publication.zig").protocol_version;
 pub const changefeed_control_version: u16 = @import("changefeed_control.zig").protocol_version;
 pub const source_control_version: u16 = @import("source_control.zig").protocol_version;

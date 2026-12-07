@@ -4051,6 +4051,7 @@ fn transitionBaseDecoderVersion(a: std.mem.Allocator, command: metadata_storage.
     }
 
     if (command == .compare_and_set_job_state) return jobStateDecoderVersion(command.compare_and_set_job_state.key);
+    if (command == .reserve_agent_placement) return metadata_topology_protocol.agent_placement_version;
     if (command == .remove_job_state_if_matches) return metadata_topology_protocol.job_state_delete_version;
     const paired = switch (command) {
         .apply_system_catalog, .apply_sql_policy_publication => |bytes| @import("schema_reader_wire.zig").requiresCoupledSchemaPolicy(bytes),
@@ -4416,6 +4417,7 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
     };
     if (population) return metadata_topology_protocol.sql_population_version;
     if (command == .compare_and_set_job_state) return jobStateDecoderVersion(command.compare_and_set_job_state.key);
+    if (command == .reserve_agent_placement) return metadata_topology_protocol.agent_placement_version;
     if (command == .remove_job_state_if_matches) return metadata_topology_protocol.job_state_delete_version;
     if (command == .apply_resolver_authority or command == .advance_resolver_namespace) return metadata_topology_protocol.resolver_records_version;
     if (command == .apply_system_catalog and @import("schema_reader_wire.zig").requiresResourceComments(command.apply_system_catalog)) return metadata_topology_protocol.sql_resource_comments_version;
@@ -10319,6 +10321,8 @@ pub const MetadataService = struct {
 };
 
 pub const MetadataHttpService = struct {
+    agent_job_mount: ?@import("agent_placement.zig").Mount = null,
+
     query_population_jobs: ?@import("query_population_job.zig").Port = null,
     online_merge_runtime: ?@import("online_merge_driver.zig").Runtime = null,
     alloc: std.mem.Allocator,
@@ -10996,7 +11000,7 @@ pub const MetadataHttpService = struct {
         activation_admission: ?CoordinatedDecoderAdmission,
         submitted: ?*bool,
     ) !MetadataProposalReceipt {
-        return self.proposeTransitionCommandWithReceiptInContext(command, expected_term, activation_admission, submitted, .{}, true);
+        return self.proposeTransitionCommandWithReceiptInContext(command, expected_term, activation_admission, submitted, .{}, true, null);
     }
 
     fn proposeTransitionCommandWithReceiptInContext(
@@ -11007,6 +11011,7 @@ pub const MetadataHttpService = struct {
         submitted: ?*bool,
         request: api_operation.RequestContext,
         track_receipt: bool,
+        work_token: ?@import("job_state.zig").WorkToken,
     ) !MetadataProposalReceipt {
         try request.ensureActive();
         const decoder = activation_admission orelse try prepareCoordinatedDecoderAdmissionWithContext(self, &.{command}, request);
@@ -11024,6 +11029,10 @@ pub const MetadataHttpService = struct {
         }
         if (expected_term) |term| {
             if (raft_status.hard.current_term != term) return error.NotLeader;
+        }
+        if (work_token) |token| {
+            const current = try self.jobTokenLocked(raft_status.id, raft_status.hard.current_term);
+            if (!std.meta.eql(current, token)) return error.NotLeader;
         }
         const encoded = try metadata_storage.encodeTransitionCommand(self.alloc, safe_command);
         defer self.alloc.free(encoded);
@@ -11162,6 +11171,110 @@ pub const MetadataHttpService = struct {
         return receipt;
     }
 
+    const AgentGrant = @import("agent_placement_record.zig").Grant;
+
+    fn agentPlacement(self: *MetadataHttpService) !?AgentGrant {
+        const store = self.projectedStore() orelse return error.MissingMetadataStore;
+        const record = try store.getJobState(self.alloc, self.metadata_group_id, AgentGrant.key) orelse return null;
+        defer self.alloc.free(record);
+        const grant = try AgentGrant.decode(record);
+        if (grant.metadata_group != self.metadata_group_id) return error.AgentPlacementMismatch;
+        return grant;
+    }
+
+    pub fn requireRaftAgentNamespace(self: *MetadataHttpService) !void {
+        const placement = self.agentPlacement() catch |err| switch (err) {
+            // An older storage owner rejects the reserved projection key. It
+            // can serve legacy jobs only on a pre-reservation protocol floor.
+            error.InvalidDocumentCheckpoint => {
+                const store = self.projectedStore() orelse return error.MissingMetadataStore;
+                const activation = try store.topologyActivation(self.metadata_group_id) orelse return;
+                if (activation.version < metadata_topology_protocol.agent_placement_version) return;
+                return err;
+            },
+            else => return err,
+        };
+        if (placement != null) return error.NotLeader;
+    }
+
+    /// Placement is immutable. Any member may verify its locally applied
+    /// grant, including a follower during a subsequent metadata election.
+    pub fn confirmedAgentGroup(self: *MetadataHttpService) !@import("job_state.zig").FencedAgentGroup {
+        const mount = self.agent_job_mount orelse return error.MissingAgentPlacement;
+        const scope = try mount.scope();
+        const grant = blk: {
+            self.lockRuntime();
+            defer self.unlockRuntime();
+            const grant = try self.agentPlacement() orelse return error.MissingAgentPlacement;
+            const store = self.projectedStore() orelse return error.MissingMetadataStore;
+            const id = try store.getMetadataIncarnation(self.metadata_group_id) orelse return error.MissingMetadataIncarnation;
+            if (!std.meta.eql(id, grant.metadata_incarnation) or grant.agent_group != scope.group or
+                !std.meta.eql(grant.agent_incarnation, scope.incarnation)) return error.AgentPlacementMismatch;
+            break :blk grant;
+        };
+        // A lagging destination voter may need a quorum read. Release the
+        // source runtime lock before recovering its immutable first decision.
+        return mount.resolve(grant);
+    }
+
+    /// Supply the exact source and destination identities to the destination
+    /// provisioner. Reading the request grants no authority on either group.
+    pub fn requestedAgentPlacement(self: *MetadataHttpService) !AgentGrant {
+        const mount = self.agent_job_mount orelse return error.MissingAgentPlacement;
+        const scope = try mount.scope();
+        const id = try self.metadataIncarnation() orelse return error.MissingMetadataIncarnation;
+        return .{ .metadata_group = self.metadata_group_id, .metadata_incarnation = id, .agent_group = scope.group, .agent_incarnation = scope.incarnation };
+    }
+
+    /// Only explicit provisioning can reserve an empty source namespace.
+    /// The committed projection distinguishes a winning reservation from a
+    /// competing command or a reservation rejected by existing job history.
+    pub fn reserveAgentPlacement(self: *MetadataHttpService) !void {
+        const mount = self.agent_job_mount orelse return error.MissingAgentPlacement;
+        if (mount.mode != .provision) return error.AgentPlacementProvisionRequired;
+        if (self.confirmedAgentGroup()) |_| return else |err| switch (err) {
+            error.MissingAgentPlacement => {},
+            else => return err,
+        }
+        const term = self.localMetadataLeadershipTerm() orelse return error.NotLeader;
+        const grant = try self.requestedAgentPlacement();
+        _ = try mount.resolve(grant);
+        _ = try self.ensureTableTopologyProtocolReadyWithContext(.{}, metadata_topology_protocol.bound_agent_placement_version);
+        _ = try self.proposeTransitionCommandAndWaitAppliedInTerm(.{ .reserve_agent_placement = grant }, term);
+        _ = self.confirmedAgentGroup() catch |err| switch (err) {
+            // The command was applied and the source declined it. Repeated
+            // startup retries would only append more rejected reservations.
+            error.MissingAgentPlacement => return error.AgentPlacementRejected,
+            else => return err,
+        };
+    }
+
+    fn jobTokenLocked(self: *MetadataHttpService, node: u64, term: u64) !@import("job_state.zig").WorkToken {
+        const store = self.projectedStore() orelse return error.MissingMetadataStore;
+        const incarnation = try store.getMetadataIncarnation(self.metadata_group_id) orelse return error.NotLeader;
+        try self.requireRaftAgentNamespace();
+        return .{ .engine = .raft, .group = self.metadata_group_id, .node = node, .generation = term, .incarnation = incarnation };
+    }
+
+    pub fn acquireJobWork(self: *MetadataHttpService) !@import("job_state.zig").WorkToken {
+        self.lockRuntime();
+        defer self.unlockRuntime();
+        const term = self.localMetadataLeadershipTermLocked() orelse return error.NotLeader;
+        return self.jobTokenLocked(self.raft.host.http_host.host.cfg.local_node_id, term);
+    }
+
+    pub fn publishJobCommand(self: *MetadataHttpService, command: metadata_storage.TransitionCommand, token: @import("job_state.zig").WorkToken) !MetadataProposalReceipt {
+        const key = switch (command) {
+            .compare_and_set_job_state => |cas| cas.key,
+            .remove_job_state_if_matches => |remove| remove.key,
+            else => return error.InvalidDocumentCheckpoint,
+        };
+        if (!@import("job_state.zig").isAgentStateKey(key)) return error.InvalidDocumentCheckpoint;
+        const receipt = try self.proposeTransitionCommandWithReceiptInContext(command, token.generation, null, null, .{}, true, token);
+        try self.waitForTransitionApplied(receipt);
+        return receipt;
+    }
+
     pub fn proposeTransitionCommandAndWaitAppliedInTerm(
         self: *MetadataHttpService,
         command: metadata_storage.TransitionCommand,
@@ -11178,7 +11291,7 @@ pub const MetadataHttpService = struct {
         const controlled = hasRequestControl(context);
         const local_deadline = platform_time.monotonicNs() +| linearizable_metadata_read_timeout_ns;
         if (controlled) request.deadline_ns = @min(request.deadline_ns orelse local_deadline, local_deadline);
-        const receipt = try self.proposeTransitionCommandWithReceiptInContext(.{ .apply_transaction_sessions = bytes }, term, null, submitted, request, !controlled);
+        const receipt = try self.proposeTransitionCommandWithReceiptInContext(.{ .apply_transaction_sessions = bytes }, term, null, submitted, request, !controlled, null);
         if (!controlled) try self.waitForTransitionApplied(receipt);
         const projected = self.projectedStore() orelse return error.MissingMetadataStore;
         while (true) {
@@ -26976,7 +27089,7 @@ fn proposalWithContextResult(comptime ProposalResult: type) type {
 pub fn proposeCatalogWithContext(service: anytype, context: api_operation.RequestContext, command: metadata_storage.TransitionCommand) proposalWithContextResult(@TypeOf(service.proposeTransitionCommandWithReceipt(command))) {
     try context.ensureActive();
     if (comptime @TypeOf(service.*) == MetadataHttpService)
-        return service.proposeTransitionCommandWithReceiptInContext(command, null, null, context.sql_completion_submission, context, true);
+        return service.proposeTransitionCommandWithReceiptInContext(command, null, null, context.sql_completion_submission, context, true, null);
     if (comptime @TypeOf(service.*) == MetadataService)
         return service.proposeTransitionCommandWithReceiptInContext(command, null, null, context.sql_completion_submission, context);
     if (comptime @hasDecl(@TypeOf(service.*), "proposeTransitionCommandWithReceiptObserved"))

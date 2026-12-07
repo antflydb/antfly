@@ -16,6 +16,7 @@
 const std = @import("std");
 
 pub const Routes = struct {
+    pub const quepaxa_peer = "/quepaxa/v1/peer";
     pub const raft_batch = "/raft/v1/batch";
     pub const snapshot_upload = "/raft/v1/snapshot/upload";
     pub const snapshot_fetch = "/raft/v1/snapshot/fetch";

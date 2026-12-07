@@ -43,6 +43,7 @@ const makeStorageModule = @import("../../../build_support/embedded/storage.zig")
 const AntflyRootImports = @import("../../../build_support/antfly/imports.zig").AntflyRootImports;
 
 pub const AddTestsOptions = struct {
+    quepaxa: *std.Build.Module,
     native_inference: *std.Build.Step.Compile,
     strip: bool,
     inference_enable_cuda: bool,
@@ -408,6 +409,31 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         test_imports.configure(b, test_mod.*, true);
         test_mod.*.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     }
+    const raft_agent_filters = [_][]const u8{ "Raft metadata agent job rejects a paused worker", "Raft metadata commits one external agent placement", "Raft agent placement orders a job", "research job replicated store", "research job replicated rows", "restore jobs compound staging persistence transports" };
+    const quepaxa_agent_filters = [_][]const u8{"QuePaxa HTTP public metadata server"};
+    const agent_test_module = metadata_unit_baseline_mods[4];
+    const raft_agent_authority = b.addTest(.{
+        .root_module = agent_test_module,
+        .name = "raft-agent-work-authority",
+        .max_rss = @import("../../../build_support/antfly/test_support.zig").productionVoprCompileMaxRss(target),
+        .filters = &(raft_agent_filters ++ quepaxa_agent_filters),
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    const raft_agent_run = addFilteredTestRunArtifactWithRuntimeFilters(b, raft_agent_authority, &raft_agent_filters);
+    raft_agent_run.addArg("--require-no-skips");
+    b.step("raft-agent-work-authority-test", "Fence delayed job publications across two real Raft leadership transfers").dependOn(&raft_agent_run.step);
+    const quepaxa_agent_run = addFilteredTestRunArtifactWithRuntimeFilters(b, raft_agent_authority, &quepaxa_agent_filters);
+    quepaxa_agent_run.addArg("--require-no-skips");
+    b.step("quepaxa-public-agent-test", "Verify distributed agent jobs through the metadata public listener").dependOn(&quepaxa_agent_run.step);
+    const metadata_snapshot_compat = b.addTest(.{
+        .name = "raft-metadata-snapshot-compat",
+        .root_module = metadata_unit_baseline_mods[metadata_unit_baseline_mods.len - 1],
+        .filters = &.{ "metadata raft apply store snapshot installation receipts", "metadata raft apply store checkpoints validate format" },
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    const metadata_snapshot_compat_run = addFilteredTestRunArtifact(b, metadata_snapshot_compat);
+    metadata_snapshot_compat_run.addArg("--require-no-skips");
+    b.step("raft-metadata-snapshot-compat-test", "Verify Raft snapshot retry receipts and historic watermark decoding").dependOn(&metadata_snapshot_compat_run.step);
     const native_reporter_recovery_tests = b.addTest(.{
         .root_module = metadata_unit_baseline_mods[metadata_unit_baseline_mods.len - 1],
         .filters = &.{ "native reporter", "system catalog baseline", "system catalog schema reader baseline", "runtime status report GC" },
@@ -1269,6 +1295,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .optimize = optimize,
     });
     test_imports.configureConsumer(b, data_consumer_module);
+    data_consumer_module.addImport("quepaxa", options.quepaxa);
     // Control-plane session/lease stores also support the legacy engine. This
     // does not expose the physical DB owner to the consumer compilation unit.
     data_consumer_module.addImport("antfly_admin_openapi", antfly_imports.admin_openapi);
@@ -1294,6 +1321,24 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         auth.addImport("antfly_platform", platform_mod);
         module.addImport("usermgr_storage", auth);
     }
+    const mounted_batch_tests = @import("linked_tests.zig").add(b, .{
+        .name = "raft-mounted-batch-writer",
+        .root_module = data_consumer_module,
+        .filters = &.{"Raft mounted batch writer reports"},
+        .max_rss = @import("../../../build_support/antfly/test_support.zig").productionVoprCompileMaxRss(target),
+    });
+    const mounted_batch_run = mounted_batch_tests.run(b);
+    mounted_batch_run.addArg("--require-no-skips");
+    b.step("raft-mounted-batch-writer-test", "Verify write receipts through the native Raft data server").dependOn(&mounted_batch_run.step);
+    const quepaxa_mounted_tests = @import("linked_tests.zig").add(b, .{
+        .name = "quepaxa-mounted-table",
+        .root_module = data_consumer_module,
+        .filters = &.{ "QuePaxa routed rows survive a linked owner restart", "QuePaxa metadata history survives a linked owner restart", "QuePaxa scoped metadata voter publishes" },
+        .max_rss = @import("../../../build_support/antfly/test_support.zig").productionVoprCompileMaxRss(target),
+    });
+    const quepaxa_mounted_run = quepaxa_mounted_tests.run(b);
+    quepaxa_mounted_run.addArg("--require-no-skips");
+    b.step("quepaxa-mounted-table-test", "Verify routed QuePaxa rows through the compiled table owner").dependOn(&quepaxa_mounted_run.step);
     const publication_dispatch_tests = b.step("antfly-publication-dispatch-test", "Run exact artifact publication queue and job lifecycle regressions");
     for ([_]*std.Build.Module{ antfly_test_mod, data_implementation_module }, [_][]const u8{ "publication queue", "data runtime ordered artifact upload handoff" }) |module, filter| {
         const tests = b.addTest(.{
@@ -10178,7 +10223,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         // onward) shares one clone of antfly_test_mod, full_cluster_vopr_consumer_mod;
         // registering any one of its compiles here links the storage-kernel,
         // enrichment-compute, and inference provider archives onto that whole family.
-        .linked_consumer_tests = std.mem.concat(b.allocator, *std.Build.Step.Compile, &.{ api_tests_addTests_result.linked_consumer_tests, data_tests_addTests_result.linked_consumer_tests, &.{ lite_cmd_tests, provisioned_query_visibility_tests.consumer.executable, graph_metric_remote_wire_tests.consumer.executable, lib_standalone_runtime_tests, native_schema_submission_tests.executable, standalone_restore_tests, system_catalog_standalone_tests, vopr_cli, vopr_runtime_regression_tests } }) catch @panic("OOM"),
+        .linked_consumer_tests = std.mem.concat(b.allocator, *std.Build.Step.Compile, &.{ api_tests_addTests_result.linked_consumer_tests, data_tests_addTests_result.linked_consumer_tests, &.{ quepaxa_mounted_tests.executable, mounted_batch_tests.executable, lite_cmd_tests, provisioned_query_visibility_tests.consumer.executable, graph_metric_remote_wire_tests.consumer.executable, lib_standalone_runtime_tests, native_schema_submission_tests.executable, standalone_restore_tests, system_catalog_standalone_tests, vopr_cli, vopr_runtime_regression_tests } }) catch @panic("OOM"),
     };
 }
 

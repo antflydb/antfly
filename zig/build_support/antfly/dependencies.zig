@@ -245,6 +245,11 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .target = target,
         .optimize = optimize,
     });
+    const quepaxa_mod = b.addModule("quepaxa", .{
+        .root_source_file = b.path("lib/quepaxa/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const json_mod = b.addModule("antfly-json", .{
         .root_source_file = b.path("lib/json/src/mod.zig"),
         .target = target,
@@ -1490,6 +1495,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
             .public_spec = b.path("../openapi.yaml"),
         }),
         .raft_engine = raft_engine_mod,
+        .quepaxa = quepaxa_mod,
         .public_openapi = public_openapi_mod,
         .public_server_openapi = public_server_openapi_mod,
         .client_openapi = client_openapi_mod,

@@ -8062,138 +8062,176 @@ pub const ProvisionedTableWriteSource = struct {
     fn serverTransactionRecoveryConfig(self: *ProvisionedTableWriteSource) @import("../storage/server_transaction_recovery.zig").Config {
         const backend_runtime = self.backend_runtime orelse return .{};
         if (backend_runtime.io() == null or !self.isOpen()) return .{};
-        const replicated = self.raft_batcher != null;
-        return .{
-            .enabled = true,
-            .lease_owned = !replicated,
-            .owner_id = "provisioned-2pc",
-            .clock = backend_runtime.clock(),
-            .interval_ms = 5_000,
-            .cutoff_ns = 5 * std.time.ns_per_min,
-            .resolver_ctx = self,
-            .resolve_participant_fn = resolveRecoveryParticipant,
-            .resolve_external_participant_fn = resolveExternalRecoveryParticipant,
-            .replicated_metadata = replicated,
-            .owns_recovery_fn = if (replicated) ownsRecovery else null,
-            .acknowledge_participant_fn = if (replicated) acknowledgeRecoveryParticipant else null,
-            .acknowledge_participants_fn = if (replicated) acknowledgeRecoveryParticipants else null,
-            .cleanup_transaction_fn = if (replicated) cleanupRecoveryTransaction else null,
-        };
+        var config = ScheduledRecovery.config(self, self.raft_batcher != null);
+        config.clock = backend_runtime.clock();
+        return config;
     }
 
-    fn ownsRecovery(ptr: *anyopaque, owner_participant: []const u8) bool {
-        const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        const ref = distributed_txn.parseParticipantRef(owner_participant) orelse return false;
-        const leadership = self.promotion_leadership_source orelse return true;
-        return leadership.isLocalLeader(ref.group_id);
-    }
+    const RecoveryRoute = struct {
+        source: *ProvisionedTableWriteSource,
+        batcher: ?RaftBatcher,
+        ownership: ?PromotionLeadershipSource,
+    };
 
-    fn resolveRecoveryParticipant(
-        ptr: *anyopaque,
-        txn_id: db_mod.types.TxnId,
-        participant: []const u8,
-        status: db_mod.types.TxnStatus,
-        commit_version: u64,
-    ) !void {
-        return resolveRecoveryParticipantWithOwner(ptr, txn_id, participant, status, commit_version, null);
-    }
-
-    fn resolveExternalRecoveryParticipant(ptr: *anyopaque, txn_id: db_mod.types.TxnId, participant: []const u8, status: db_mod.types.TxnStatus, commit_version: u64, owner: @import("antfly_local_sources").storage_transactions.ExternalDecisionOwner) !void {
-        return resolveRecoveryParticipantWithOwner(ptr, txn_id, participant, status, commit_version, owner);
-    }
-
-    fn resolveRecoveryParticipantWithOwner(ptr: *anyopaque, txn_id: db_mod.types.TxnId, participant: []const u8, status: db_mod.types.TxnStatus, commit_version: u64, owner: ?@import("antfly_local_sources").storage_transactions.ExternalDecisionOwner) !void {
-        const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        const ref = distributed_txn.parseParticipantRef(participant) orelse return error.InvalidParticipant;
+    /// A consensus host drives this bounded page with a batcher and ownership
+    /// check scoped to its observed prefix. The shared source retains its normal
+    /// lifecycle, caches and callbacks during dispatch.
+    pub fn recoverReplicatedTransactionPage(self: *ProvisionedTableWriteSource, alloc: std.mem.Allocator, db: anytype, group: u64, batcher: RaftBatcher, ownership: PromotionLeadershipSource, now_ns: u64, after: ?transactions_mod.TxnId, limit: usize) !@import("../storage/server_transaction_recovery.zig").RunSummary {
         if (!self.isOpen()) return error.Canceled;
-        const alloc = std.heap.page_allocator;
-        if (self.raft_batcher) |batcher| {
-            try batcher.batchGroup(alloc, ref.group_id, ref.table_name, .{
-                .restore_staging_scope = ref.restore_staging_scope,
-                .restore_staging_plan_id = ref.restore_staging_plan_id,
-                // Recovery acknowledges immediately after this returns. Wait
-                // for Raft apply so a leader change cannot discard a merely
-                // proposed resolution after the coordinator forgets it.
-                .sync_level = .write,
-                .transaction = .{ .resolve = .{
+        if (!ownership.isLocalLeader(group)) return error.NotLeader;
+        var route = RecoveryRoute{ .source = self, .batcher = batcher, .ownership = ownership };
+        return @import("../storage/server_transaction_recovery.zig").recoverReplicatedPage(alloc, db, RecoveryCallbacks(RecoveryRoute).config(&route, true), now_ns, after, limit);
+    }
+
+    const ScheduledRecovery = RecoveryCallbacks(ProvisionedTableWriteSource);
+    const ownsRecovery = ScheduledRecovery.owns;
+    const resolveRecoveryParticipant = ScheduledRecovery.resolve;
+    const resolveExternalRecoveryParticipant = ScheduledRecovery.resolveExternal;
+    const acknowledgeRecoveryParticipant = ScheduledRecovery.ack;
+    const acknowledgeRecoveryParticipants = ScheduledRecovery.ackMany;
+    const cleanupRecoveryTransaction = ScheduledRecovery.cleanup;
+
+    fn RecoveryCallbacks(comptime Context: type) type {
+        return struct {
+            fn context(ptr: *anyopaque) RecoveryRoute {
+                const ctx: *Context = @ptrCast(@alignCast(ptr));
+                if (Context == RecoveryRoute) return ctx.*;
+                return .{ .source = ctx, .batcher = ctx.raft_batcher, .ownership = ctx.promotion_leadership_source };
+            }
+
+            fn config(ptr: *Context, replicated: bool) @import("../storage/server_transaction_recovery.zig").Config {
+                return .{
+                    .enabled = true,
+                    .lease_owned = !replicated,
+                    .owner_id = "provisioned-2pc",
+                    .interval_ms = 5_000,
+                    .cutoff_ns = 5 * std.time.ns_per_min,
+                    .resolver_ctx = ptr,
+                    .resolve_participant_fn = resolve,
+                    .resolve_external_participant_fn = resolveExternal,
+                    .replicated_metadata = replicated,
+                    .owns_recovery_fn = if (replicated) owns else null,
+                    .acknowledge_participant_fn = if (replicated) ack else null,
+                    .acknowledge_participants_fn = if (replicated) ackMany else null,
+                    .cleanup_transaction_fn = if (replicated) cleanup else null,
+                };
+            }
+
+            fn owns(ptr: *anyopaque, owner_participant: []const u8) bool {
+                const route = context(ptr);
+                const ref = distributed_txn.parseParticipantRef(owner_participant) orelse return false;
+                const leadership = route.ownership orelse return true;
+                return leadership.isLocalLeader(ref.group_id);
+            }
+
+            fn resolve(
+                ptr: *anyopaque,
+                txn_id: db_mod.types.TxnId,
+                participant: []const u8,
+                status: db_mod.types.TxnStatus,
+                commit_version: u64,
+            ) !void {
+                return resolveWithOwner(ptr, txn_id, participant, status, commit_version, null);
+            }
+
+            fn resolveExternal(ptr: *anyopaque, txn_id: db_mod.types.TxnId, participant: []const u8, status: db_mod.types.TxnStatus, commit_version: u64, owner: @import("antfly_local_sources").storage_transactions.ExternalDecisionOwner) !void {
+                return resolveWithOwner(ptr, txn_id, participant, status, commit_version, owner);
+            }
+
+            fn resolveWithOwner(ptr: *anyopaque, txn_id: db_mod.types.TxnId, participant: []const u8, status: db_mod.types.TxnStatus, commit_version: u64, owner: ?@import("antfly_local_sources").storage_transactions.ExternalDecisionOwner) !void {
+                const route = context(ptr);
+                const ref = distributed_txn.parseParticipantRef(participant) orelse return error.InvalidParticipant;
+                if (!route.source.isOpen()) return error.Canceled;
+                const alloc = std.heap.page_allocator;
+                if (route.batcher) |batcher| {
+                    try batcher.batchGroup(alloc, ref.group_id, ref.table_name, .{
+                        .restore_staging_scope = ref.restore_staging_scope,
+                        .restore_staging_plan_id = ref.restore_staging_plan_id,
+                        // Recovery acknowledges immediately after this returns. Wait
+                        // for Raft apply so a leader change cannot discard a merely
+                        // proposed resolution after the coordinator forgets it.
+                        .sync_level = .write,
+                        .transaction = .{ .resolve = .{
+                            .txn_id = txn_id,
+                            .status = status,
+                            .commit_version = commit_version,
+                            .external_decision_owner = owner,
+                        } },
+                    });
+                    return;
+                }
+                const local_source = if (comptime control_only_storage_sources)
+                    route.source.groupLocalWriteSource() orelse return error.StorageKernelOwnerUnavailable
+                else
+                    route.source.source();
+                _ = (try distributed_txn.resolveGroupLocalWithRequest(local_source, alloc, ref.group_id, ref.table_name, .{
                     .txn_id = txn_id,
                     .status = status,
                     .commit_version = commit_version,
                     .external_decision_owner = owner,
-                } },
-            });
-            return;
-        }
-        const local_source = if (comptime control_only_storage_sources)
-            self.groupLocalWriteSource() orelse return error.StorageKernelOwnerUnavailable
-        else
-            self.source();
-        _ = (try distributed_txn.resolveGroupLocalWithRequest(local_source, alloc, ref.group_id, ref.table_name, .{
-            .txn_id = txn_id,
-            .status = status,
-            .commit_version = commit_version,
-            .external_decision_owner = owner,
-            .sync_level = .write,
-            .restore_staging_scope = ref.restore_staging_scope,
-            .restore_staging_plan_id = ref.restore_staging_plan_id,
-        }, .none)) orelse return error.UnknownGroup;
-    }
+                    .sync_level = .write,
+                    .restore_staging_scope = ref.restore_staging_scope,
+                    .restore_staging_plan_id = ref.restore_staging_plan_id,
+                }, .none)) orelse return error.UnknownGroup;
+            }
 
-    fn acknowledgeRecoveryParticipant(
-        ptr: *anyopaque,
-        txn_id: db_mod.types.TxnId,
-        owner_participant: []const u8,
-        participant: []const u8,
-    ) !void {
-        const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        const owner = distributed_txn.parseParticipantRef(owner_participant) orelse return error.InvalidParticipant;
-        const batcher = self.raft_batcher orelse return error.UnsupportedOperation;
-        try batcher.batchGroup(std.heap.page_allocator, owner.group_id, owner.table_name, .{
-            .restore_staging_scope = owner.restore_staging_scope,
-            .restore_staging_plan_id = owner.restore_staging_plan_id,
-            .sync_level = .write,
-            .transaction = .{ .acknowledge = .{
-                .txn_id = txn_id,
-                .participant = participant,
-            } },
-        });
-    }
+            fn ack(
+                ptr: *anyopaque,
+                txn_id: db_mod.types.TxnId,
+                owner_participant: []const u8,
+                participant: []const u8,
+            ) !void {
+                const route = context(ptr);
+                const owner = distributed_txn.parseParticipantRef(owner_participant) orelse return error.InvalidParticipant;
+                const batcher = route.batcher orelse return error.UnsupportedOperation;
+                try batcher.batchGroup(std.heap.page_allocator, owner.group_id, owner.table_name, .{
+                    .restore_staging_scope = owner.restore_staging_scope,
+                    .restore_staging_plan_id = owner.restore_staging_plan_id,
+                    .sync_level = .write,
+                    .transaction = .{ .acknowledge = .{
+                        .txn_id = txn_id,
+                        .participant = participant,
+                    } },
+                });
+            }
 
-    fn acknowledgeRecoveryParticipants(ptr: *anyopaque, txn_id: db_mod.types.TxnId, owner_participant: []const u8, participants: []const []const u8) !void {
-        const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        if (participants.len == 0 or participants.len > 64) return error.InvalidParticipant;
-        const owner = distributed_txn.parseParticipantRef(owner_participant) orelse return error.InvalidParticipant;
-        const batcher = self.raft_batcher orelse return error.UnsupportedOperation;
-        // The Raft batcher rejects protocol-13 unavailability before ACK
-        // admission. Recovery alone decides whether singles are safe to use.
-        try batcher.batchGroup(std.heap.page_allocator, owner.group_id, owner.table_name, .{
-            .restore_staging_scope = owner.restore_staging_scope,
-            .restore_staging_plan_id = owner.restore_staging_plan_id,
-            .sync_level = .write,
-            .transaction = .{ .acknowledge_many = .{ .txn_id = txn_id, .participants = participants } },
-        });
-    }
+            fn ackMany(ptr: *anyopaque, txn_id: db_mod.types.TxnId, owner_participant: []const u8, participants: []const []const u8) !void {
+                const route = context(ptr);
+                if (participants.len == 0 or participants.len > 64) return error.InvalidParticipant;
+                const owner = distributed_txn.parseParticipantRef(owner_participant) orelse return error.InvalidParticipant;
+                const batcher = route.batcher orelse return error.UnsupportedOperation;
+                // The Raft batcher rejects protocol-13 unavailability before ACK
+                // admission. Recovery alone decides whether singles are safe to use.
+                try batcher.batchGroup(std.heap.page_allocator, owner.group_id, owner.table_name, .{
+                    .restore_staging_scope = owner.restore_staging_scope,
+                    .restore_staging_plan_id = owner.restore_staging_plan_id,
+                    .sync_level = .write,
+                    .transaction = .{ .acknowledge_many = .{ .txn_id = txn_id, .participants = participants } },
+                });
+            }
 
-    fn cleanupRecoveryTransaction(
-        ptr: *anyopaque,
-        txn_id: db_mod.types.TxnId,
-        owner_participant: []const u8,
-        cutoff_timestamp: u64,
-        retained_cutoff_timestamp: u64,
-    ) !void {
-        const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        const owner = distributed_txn.parseParticipantRef(owner_participant) orelse return error.InvalidParticipant;
-        const batcher = self.raft_batcher orelse return error.UnsupportedOperation;
-        try batcher.batchGroup(std.heap.page_allocator, owner.group_id, owner.table_name, .{
-            .restore_staging_scope = owner.restore_staging_scope,
-            .restore_staging_plan_id = owner.restore_staging_plan_id,
-            .sync_level = .write,
-            .transaction = .{ .cleanup = .{
-                .txn_id = txn_id,
-                .cutoff_timestamp = cutoff_timestamp,
-                .retained_cutoff_timestamp = retained_cutoff_timestamp,
-            } },
-        });
+            fn cleanup(
+                ptr: *anyopaque,
+                txn_id: db_mod.types.TxnId,
+                owner_participant: []const u8,
+                cutoff_timestamp: u64,
+                retained_cutoff_timestamp: u64,
+            ) !void {
+                const route = context(ptr);
+                const owner = distributed_txn.parseParticipantRef(owner_participant) orelse return error.InvalidParticipant;
+                const batcher = route.batcher orelse return error.UnsupportedOperation;
+                try batcher.batchGroup(std.heap.page_allocator, owner.group_id, owner.table_name, .{
+                    .restore_staging_scope = owner.restore_staging_scope,
+                    .restore_staging_plan_id = owner.restore_staging_plan_id,
+                    .sync_level = .write,
+                    .transaction = .{ .cleanup = .{
+                        .txn_id = txn_id,
+                        .cutoff_timestamp = cutoff_timestamp,
+                        .retained_cutoff_timestamp = retained_cutoff_timestamp,
+                    } },
+                });
+            }
+        };
     }
 
     pub fn withLocalWriteOwner(self: *ProvisionedTableWriteSource, owner: ?*ProvisionedTableWriteSource) *ProvisionedTableWriteSource {

@@ -63,6 +63,18 @@ pub const PeerResolver = struct {
         return try self.vtable.resolve_group_peer(self.ptr, alloc, group_id, node_id);
     }
 
+    /// Resolve one RPC path against the group's first advertised HTTP endpoint.
+    /// The returned URI stays valid if metadata replaces or removes this route.
+    pub fn resolveHttpUri(self: PeerResolver, alloc: std.mem.Allocator, group_id: u64, node_id: u64, path: []const u8) ![]u8 {
+        const endpoints = try self.resolveGroupPeer(alloc, group_id, node_id);
+        defer MemoryPeerResolver.freeEndpoints(alloc, endpoints);
+        for (endpoints) |endpoint| switch (endpoint.protocol) {
+            .http, .https, .http2, .http3 => if (endpoint.address.len != 0) return @import("transport/routes.zig").Routes.join(alloc, endpoint.address, path),
+            .quic => {},
+        };
+        return error.NoHttpPeerEndpoint;
+    }
+
     pub fn routeGeneration(self: PeerResolver, group_id: u64, node_id: u64) ?u64 {
         const get_generation = self.vtable.route_generation orelse return null;
         return get_generation(self.ptr, group_id, node_id);

@@ -145,6 +145,18 @@ pub const RaftApplyStore = struct {
         }));
     }
 
+    pub fn enrollQuePaxaGroup(self: *RaftApplyStore, group: u64) !void {
+        try statusToError(abi.antfly_metadata_apply_store_enroll_quepaxa_group(self.handle, &.{ .group_id = group }));
+    }
+
+    pub fn applyQuePaxaEntry(self: *RaftApplyStore, group: u64, index: u64, entries: []const u8, prior: [32]u8, next: [32]u8) !void {
+        try statusToError(abi.antfly_metadata_apply_store_apply_quepaxa_entry(self.handle, &.{
+            .group_id = group,
+            .commit_index = index,
+            .entries = .fromSlice(entries),
+        }, &prior, &next));
+    }
+
     fn isApplyRetryable(_: *anyopaque, _: u64, err: anyerror) bool {
         return err == error.CatalogPublicationProofPending;
     }
@@ -157,6 +169,14 @@ pub const RaftApplyStore = struct {
         }, &response));
         defer abi.antfly_storage_owner_buffer_destroy(&response);
         return try alloc.dupe(u8, response.slice());
+    }
+
+    pub fn installQuePaxaSnapshot(self: *RaftApplyStore, _: std.mem.Allocator, group: u64, index: u64, bytes: []const u8, prior: ?[32]u8, next: [32]u8) !void {
+        try statusToError(abi.antfly_metadata_apply_store_install_quepaxa_snapshot(self.handle, &.{
+            .group_id = group,
+            .commit_index = index,
+            .snapshot = .fromSlice(bytes),
+        }, if (prior) |*p| p else null, &next));
     }
 
     fn installSnapshot(

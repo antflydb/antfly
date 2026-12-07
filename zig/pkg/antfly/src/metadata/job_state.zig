@@ -46,6 +46,72 @@ pub fn digest(bytes: []const u8) [32]u8 {
     std.crypto.hash.sha2.Sha256.hash(bytes, &result, .{});
     return result;
 }
+/// Identifies one assignment even when a different engine or restored group
+/// repeats a node ID and term. The destination compares every field.
+pub const WorkToken = extern struct {
+    group: u64,
+    node: u64,
+    generation: u64,
+    incarnation: [32]u8,
+    engine: enum(u64) { raft = 1, quepaxa = 2, _ },
+};
+
+/// Borrowed authority for the metadata group's agent job rows. The original
+/// token travels with every publication, including intermediate result chunks.
+pub const GroupWorkAuthority = struct {
+    ptr: *anyopaque,
+    methods: *const Methods,
+    pub const Methods = extern struct {
+        acquire: *const fn (*anyopaque, *WorkToken) callconv(.c) errors.Status,
+        publish: *const fn (*anyopaque, *const WorkToken, memory.Bytes, memory.Bytes, memory.Bytes, *u8) callconv(.c) errors.Status,
+    };
+    pub const Local = struct {
+        acquire: *const fn (*anyopaque) anyerror!WorkToken,
+        publish: *const fn (*anyopaque, WorkToken, []const u8, ?[]const u8, []const u8) anyerror!bool,
+    };
+    pub fn adapt(comptime local: Local) *const Methods {
+        const Adapter = struct {
+            fn acquire(ptr: *anyopaque, out: *WorkToken) callconv(.c) errors.Status {
+                out.* = local.acquire(ptr) catch |err| return errors.statusFromErrorWithFallback(err, error.RestoreJobPersistenceUnavailable);
+                return .ok;
+            }
+            fn publish(ptr: *anyopaque, token: *const WorkToken, key: memory.Bytes, expected: memory.Bytes, value: memory.Bytes, out: *u8) callconv(.c) errors.Status {
+                out.* = @intFromBool(local.publish(ptr, token.*, key.slice(), if (expected.len == 0) null else expected.slice(), value.slice()) catch |err| return errors.statusFromErrorWithFallback(err, error.RestoreJobPersistenceUnavailable));
+                return .ok;
+            }
+        };
+        return &.{ .acquire = Adapter.acquire, .publish = Adapter.publish };
+    }
+    pub fn acquire(self: GroupWorkAuthority) !WorkToken {
+        var token: WorkToken = undefined;
+        try check(self.methods.acquire(self.ptr, &token));
+        return token;
+    }
+    pub fn publish(self: GroupWorkAuthority, token: WorkToken, key: []const u8, expected: ?[]const u8, value: []const u8) !bool {
+        try validateMutation(key, expected, value);
+        if (!isAgentStateKey(key)) return error.InvalidDocumentCheckpoint;
+        var out: u8 = 0;
+        try check(self.methods.publish(self.ptr, &token, .fromSlice(key), .fromSlice(expected orelse ""), .fromSlice(value), &out));
+        return out != 0;
+    }
+};
+
+/// A host-provisioned agent namespace. Both capabilities borrow the same
+/// serving group until the public API and its workers have drained.
+pub const FencedAgentGroup = extern struct {
+    persistence: Persistence,
+    work_methods: *const GroupWorkAuthority.Methods,
+
+    pub fn workAuthority(self: FencedAgentGroup) GroupWorkAuthority {
+        return .{ .ptr = self.persistence.context, .methods = self.work_methods };
+    }
+};
+
+fn validateMutation(key: []const u8, expected: ?[]const u8, value: []const u8) !void {
+    try validateKey(key);
+    if (value.len == 0 or value.len > max_value_bytes or (expected != null and expected.?.len != 32)) return error.InvalidDocumentCheckpoint;
+}
+
 /// No callbacks cross the native boundary with Zig allocator/error layouts.
 /// Context is borrowed until the API owner drains its maintenance registrations.
 pub const Persistence = extern struct {
@@ -115,8 +181,7 @@ pub const Persistence = extern struct {
     }
     pub fn compareExchange(self: Persistence, key: []const u8, expected: ?[]const u8, value: []const u8, term: u64) !bool {
         if (!self.valid()) return error.UnsupportedVersion;
-        try validateKey(key);
-        if (value.len == 0 or value.len > max_value_bytes or (expected != null and expected.?.len != 32)) return error.InvalidDocumentCheckpoint;
+        try validateMutation(key, expected, value);
         var out: u8 = 0;
         try check(self.cas_fn(self.context, .fromSlice(key), .fromSlice(expected orelse ""), .fromSlice(value), term, &out));
         return out != 0;

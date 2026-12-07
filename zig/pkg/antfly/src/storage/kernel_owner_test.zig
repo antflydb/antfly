@@ -1893,7 +1893,10 @@ test "opaque WAL preserves durable operations and exact failure identity" {
     try std.testing.expectEqual(abi.Status.invalid_abi, abi.antfly_storage_wal_admit_append_bytes(wal.handle, abi.abi_version - 1, 5));
     try std.testing.expectEqual(abi.Status.invalid_argument, abi.antfly_storage_wal_admit_append_bytes(null, abi.abi_version, 5));
     try std.testing.expectEqual(@as(u64, 1), try wal.append("alpha"));
-    try std.testing.expectEqual(@as(u64, 2), try wal.append("beta"));
+    var rejected: abi.WalAppendResult = .{};
+    try std.testing.expectEqual(abi.Status.invalid_argument, abi.antfly_storage_wal_append(wal.handle, &.{ .mode = @fromBackingInt(255) }, &rejected));
+    try std.testing.expectEqual(@as(u64, 0), rejected.assigned_lsn);
+    try std.testing.expectEqual(@as(u64, 2), try wal.appendSynced("beta"));
     try std.testing.expectEqual(@as(u64, 2), wal.lastLsn());
 
     const entries = try wal.iterateFrom(std.testing.allocator, 1);
@@ -1936,6 +1939,7 @@ test "opaque WAL preserves durable operations and exact failure identity" {
     defer read_only.close();
     try std.testing.expectError(error.ReadOnly, read_only.admitAppendBytes(5));
     try std.testing.expectError(error.ReadOnly, read_only.append("rejected"));
+    try std.testing.expectError(error.ReadOnly, read_only.appendSynced("rejected"));
 
     try std.testing.expectError(
         error.UnsupportedKernelWalOptions,

@@ -1936,6 +1936,25 @@ pub fn metadataApplyStoreApplyBatch(
     return .ok;
 }
 
+pub fn metadataApplyStoreEnrollQuePaxaGroup(store_ptr: ?*anyopaque, request: *const kernel_owner_abi.MetadataApplyGroupRequest) callconv(.c) kernel_owner_abi.Status {
+    if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    const handle = asMetadataApplyStore(store_ptr) orelse return .invalid_argument;
+    handle.store.enrollQuePaxaGroup(request.group_id) catch |err| return storageOwnerStatusFromError(err);
+    return .ok;
+}
+
+pub fn metadataApplyStoreApplyQuePaxaEntry(
+    store_ptr: ?*anyopaque,
+    request: *const kernel_owner_abi.MetadataApplyBatchRequest,
+    prior: *const [32]u8,
+    next: *const [32]u8,
+) callconv(.c) kernel_owner_abi.Status {
+    if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    const handle = asMetadataApplyStore(store_ptr) orelse return .invalid_argument;
+    handle.store.applyQuePaxaEntry(request.group_id, request.commit_index, request.entries.slice(), prior.*, next.*) catch |err| return storageOwnerStatusFromError(err);
+    return .ok;
+}
+
 pub fn metadataApplyStoreBuildSnapshot(
     store_ptr: ?*anyopaque,
     request: *const kernel_owner_abi.MetadataApplyGroupRequest,
@@ -1947,6 +1966,18 @@ pub fn metadataApplyStoreBuildSnapshot(
     const snapshot = handle.store.snapshotBuilder().buildSnapshot(handle.alloc, request.group_id) catch |err|
         return storageOwnerStatusFromError(err);
     out_snapshot.* = .{ .ptr = if (snapshot.len == 0) null else snapshot.ptr, .len = @intCast(snapshot.len) };
+    return .ok;
+}
+
+pub fn metadataApplyStoreInstallQuePaxaSnapshot(
+    store_ptr: ?*anyopaque,
+    request: *const kernel_owner_abi.MetadataApplySnapshotRequest,
+    prior: ?*const [32]u8,
+    next: *const [32]u8,
+) callconv(.c) kernel_owner_abi.Status {
+    if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    const handle = asMetadataApplyStore(store_ptr) orelse return .invalid_argument;
+    handle.store.installQuePaxaSnapshot(handle.alloc, request.group_id, request.commit_index, request.snapshot.slice(), if (prior) |p| p.* else null, next.*) catch |err| return storageOwnerStatusFromError(err);
     return .ok;
 }
 

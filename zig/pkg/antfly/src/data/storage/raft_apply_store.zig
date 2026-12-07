@@ -635,6 +635,7 @@ pub const RaftApplyStore = struct {
         self: *RaftApplyStore,
         group_id: u64,
         snapshot_index: u64,
+        handoff_hash: ?[32]u8,
     ) !bool {
         const io = self.runtimeIo();
         const shard = self.batchShard(group_id);
@@ -642,6 +643,21 @@ pub const RaftApplyStore = struct {
         defer shard.mutex.unlock(io);
         try self.waitForGenerationPreparationLocked(shard, group_id);
         if (try self.ensureLoaded(shard, group_id)) |current| {
+            if (handoff_hash) |expected| {
+                const group_store = (try self.readableGroupStoreLocked(shard, group_id)) orelse return error.MissingHandoffOrigin;
+                const marker = group_store.store.get(self.alloc, handoff_origin_key) catch |err| switch (err) {
+                    error.NotFound => return error.MissingHandoffOrigin,
+                    else => return err,
+                };
+                defer self.alloc.free(marker);
+                if (!std.mem.eql(u8, marker, &expected) or current.commit_index < snapshot_index) return error.ConflictingHandoff;
+                // Publication may have renamed the generation and lost the
+                // directory-sync acknowledgement on a previous install.
+                const path = try self.groupPathAlloc(group_id);
+                defer self.alloc.free(path);
+                try fs_paths.syncDirPortable(io, std.fs.path.dirname(path) orelse ".");
+                return false;
+            }
             if (current.commit_index > snapshot_index or current.last_entry_index > snapshot_index)
                 return false;
         }
@@ -786,6 +802,66 @@ pub const RaftApplyStore = struct {
         return try shard_state_store.groupState(&group_store.store, alloc, group_id);
     }
 
+    pub const handoff_application = std.mem.readInt(u64, "AFRAWS01", .big);
+    // Each GroupStore is a distinct physical generation. This marker is not
+    // part of client rows or source snapshot controls.
+    const handoff_origin_key = "\x00\x00__metadata__:quepaxa_raft_origin_v1";
+
+    pub fn verifySourceSnapshot(self: *RaftApplyStore, alloc: std.mem.Allocator, plan: raft_storage_mod.quepaxa_handoff.Plan) !void {
+        if (plan.application != handoff_application or self.native_source_delegate) return error.WrongHandoffApplication;
+        const batch = try self.latestBatch(plan.group) orelse return error.MissingSourceProjection;
+        if (batch.commit_index != plan.index) return error.SourcePrefixChanged;
+        const bytes = try self.snapshotBuilder().buildSnapshot(alloc, plan.group);
+        defer alloc.free(bytes);
+        try verifySnapshotDigest(bytes, plan.snapshot_sha256);
+    }
+
+    fn verifySnapshotDigest(bytes: []const u8, expected: [32]u8) !void {
+        var actual: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &actual, .{});
+        if (!std.mem.eql(u8, &actual, &expected)) return error.HandoffSnapshotMismatch;
+    }
+
+    /// Exclusive startup for a migrated raw shard. The controller supplies
+    /// authenticated receipts and retains the package through cold recovery.
+    /// Publish the manifest before installing the identified projection.
+    pub fn openQuePaxaFromRaft(
+        self: *RaftApplyStore,
+        comptime Log: type,
+        alloc: std.mem.Allocator,
+        wal: anytype,
+        node: u64,
+        plan: raft_storage_mod.quepaxa_handoff.Plan,
+        seals: []const raft_storage_mod.quepaxa_handoff.Receipt,
+        authorization: raft_storage_mod.quepaxa_handoff.Authorization,
+        snapshot: []const u8,
+        mode: enum { install, recover },
+    ) !Log {
+        if (plan.application != handoff_application or self.native_source_delegate) return error.WrongHandoffApplication;
+        try plan.verifySeals(seals, authorization.verification_root);
+        if (plan.target_voters.len != Log.voter_count) return error.WrongSuccessor;
+        try verifySnapshotDigest(snapshot, plan.snapshot_sha256);
+        const origin = try plan.digest();
+        if (!std.mem.eql(u8, &origin, &authorization.plan_digest)) return error.UnauthorizedHandoff;
+        const config: Log.Config = .{
+            .node = node,
+            .group = plan.group,
+            .epoch = 1,
+            .members = plan.target_voters[0..Log.voter_count].*,
+            .application = plan.application,
+            .snapshot_base = .{ .index = plan.index, .hash = origin },
+        };
+        var log = if (wal.lastLsn() == 0) blk: {
+            if (mode == .recover or try self.latestBatch(plan.group) != null) return error.MissingReplicaLog;
+            break :blk try Log.create(alloc, wal, config);
+        } else try Log.recover(alloc, wal, config);
+        errdefer log.deinit();
+        try self.installSnapshotInternal(alloc, plan.group, plan.index, snapshot, null, origin);
+        const mounted = try self.latestBatch(plan.group) orelse return error.MissingHandoffOrigin;
+        if (mounted.commit_index > log.committed) return error.AppliedIndexAheadOfLog;
+        return log;
+    }
+
     pub fn installSnapshot(
         self: *RaftApplyStore,
         alloc: std.mem.Allocator,
@@ -793,7 +869,7 @@ pub const RaftApplyStore = struct {
         commit_index: u64,
         encoded: []const u8,
     ) !void {
-        return self.installSnapshotInternal(alloc, group_id, commit_index, encoded, null);
+        return self.installSnapshotInternal(alloc, group_id, commit_index, encoded, null, null);
     }
 
     pub fn installSnapshotWithNativeSource(
@@ -804,7 +880,7 @@ pub const RaftApplyStore = struct {
         encoded: []const u8,
         native_source: *docstore.DocStore,
     ) !void {
-        return self.installSnapshotInternal(alloc, group_id, commit_index, encoded, native_source);
+        return self.installSnapshotInternal(alloc, group_id, commit_index, encoded, native_source, null);
     }
 
     fn installSnapshotInternal(
@@ -814,6 +890,7 @@ pub const RaftApplyStore = struct {
         commit_index: u64,
         encoded: []const u8,
         native_source: ?*docstore.DocStore,
+        handoff_hash: ?[32]u8,
     ) !void {
         const snapshot = try shard_state_store.GroupStateSnapshotStream.init(encoded);
         if ((snapshot.native_primary != null) != (native_source != null)) return error.NativeSnapshotRequired;
@@ -831,7 +908,7 @@ pub const RaftApplyStore = struct {
         var coverage_value: [8]u8 = undefined;
         std.mem.writeInt(u64, &coverage_value, coverage_start, .little);
 
-        if (!try self.beginSnapshotGenerationPreparation(group_id, commit_index)) return;
+        if (!try self.beginSnapshotGenerationPreparation(group_id, commit_index, handoff_hash)) return;
         var preparation_active = true;
         defer if (preparation_active) self.cancelGenerationPreparation(group_id);
         if (builtin.is_test and test_block_snapshot_staging.load(.acquire)) {
@@ -856,14 +933,17 @@ pub const RaftApplyStore = struct {
                 self.nextGroupStoreAccess(),
             );
             defer candidate.close();
-            const metadata_writes = [_]docstore.KVPair{
-                .{ .key = key, .value = value },
-                .{ .key = coverage_key, .value = &coverage_value },
-            };
+            var writes: [3]docstore.KVPair = undefined;
+            writes[0] = .{ .key = key, .value = value };
+            writes[1] = .{ .key = coverage_key, .value = &coverage_value };
+            const metadata_writes: []const docstore.KVPair = if (handoff_hash) |*hash| blk: {
+                writes[2] = .{ .key = handoff_origin_key, .value = hash };
+                break :blk &writes;
+            } else writes[0..2];
             if (native_source) |source| {
-                try shard_state_store.installNativeSnapshotStreamIntoEmptyStore(&candidate.store, alloc, group_id, snapshot, source, &metadata_writes);
+                try shard_state_store.installNativeSnapshotStreamIntoEmptyStore(&candidate.store, alloc, group_id, snapshot, source, metadata_writes);
             } else {
-                try shard_state_store.installSnapshotStreamIntoEmptyStore(&candidate.store, alloc, group_id, snapshot, &metadata_writes);
+                try shard_state_store.installSnapshotStreamIntoEmptyStore(&candidate.store, alloc, group_id, snapshot, metadata_writes);
             }
         }
         try staged.seal();

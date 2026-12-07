@@ -143,7 +143,11 @@ fn metadataWalReplicaStateConfig() antfly.raft.storage.WalReplicaStateConfig {
     return .{};
 }
 
+const agent_voter = @import("agent_voter_host.zig");
+const AgentHost = agent_voter.Host(3);
+
 const CliConfig = struct {
+    agent_profile_path: ?[]const u8 = null,
     config_path: ?[]const u8 = null,
     online_merge_enabled: bool = true,
     experimental: bool = false,
@@ -511,6 +515,11 @@ pub const ServerConfig = struct {
     backend_runtime: ?*backend_runtime_mod.BackendRuntime = null,
     secret_store: ?*antfly.common.secrets.FileStore = null,
     api_server_cfg: antfly.public_api.http_server.ApiHttpServerConfig = .{},
+    /// Open a local voter on this server's peer listener. The I/O owner
+    /// remains live through shutdown. The peer secret is supplied at startup.
+    agent_voter: ?struct { io: std.Io, profile: @import("agent_voter_host.zig").Profile, key: [32]u8 } = null,
+    /// Borrowed, already provisioned group for this host's agent namespace.
+    agent_job_group: ?@import("agent_placement.zig").Mount = null,
     storage_context: ?*anyopaque = null,
 };
 
@@ -618,6 +627,8 @@ pub const Server = struct {
     reallocation_protocol_peers: []antfly.metadata_service.ReallocationProtocolPeer,
     raft_storage_diagnostics: MetadataRaftStorageDiagnosticsCache = .{},
 
+    agent_host: ?*AgentHost,
+
     pub fn init(alloc: std.mem.Allocator, cfg: ServerConfig) !Server {
         var result: Server = undefined;
         result.alloc = alloc;
@@ -666,6 +677,13 @@ pub const Server = struct {
             .secret_store = cfg.secret_store,
             .reallocation_protocol_peers = result.reallocation_protocol_peers,
         };
+        result.agent_host = if (cfg.agent_voter) |v| blk: {
+            if (cfg.agent_job_group != null or cfg.api_server_cfg.deployment_mode != .distributed) return error.InvalidAgentPlacement;
+            const path = try std.fmt.allocPrint(alloc, "{s}.quepaxa-agents", .{result.replica_root_dir});
+            defer alloc.free(path);
+            break :blk try AgentHost.open(alloc, v.io, v.profile, cfg.local_node_id, cfg.metadata_cluster_peers, path, v.key, cfg.storage_context);
+        } else null;
+        errdefer if (result.agent_host) |v| v.deinit();
         result.server = try antfly.metadata_server.MetadataServer.init(alloc, .{
             .online_merge_enabled = cfg.online_merge_enabled,
             .http = .{
@@ -699,10 +717,12 @@ pub const Server = struct {
             .api_server_cfg = cfg.api_server_cfg,
             .reconciler_config = cfg.reconciler_config,
         }, .{
+            .agent_job_group = if (result.agent_host) |v| v.voter.metadataHostMount(v.profile.mode) else cfg.agent_job_group,
             .http = .{
                 .http = .{
                     .data_apply_storage_context = cfg.storage_context,
                     .http = .{
+                        .quepaxa_peer = if (result.agent_host) |v| v.router.executor() else null,
                         .host = .{
                             .descriptor_factory = result.factory.iface(),
                         },
@@ -726,6 +746,7 @@ pub const Server = struct {
         deadline: antfly.common.runtime_lifecycle.ShutdownDeadline,
     ) void {
         self.server.deinitWithDeadline(deadline);
+        if (self.agent_host) |v| v.deinit();
         freeReallocationProtocolPeers(self.alloc, self.reallocation_protocol_peers);
         if (comptime linked_storage) if (self.kernel_replica_root_reconciler) |reconciler|
             self.alloc.destroy(reconciler);
@@ -1166,9 +1187,28 @@ pub fn runFromIterator(
     }
     const effective_auth_enabled = auth_enabled or trusted_principal_secret != null;
 
-    try ensureDirPath(setup_io.io(), resolved.replica_root_dir);
-    try ensureParent(setup_io.io(), resolved.replica_catalog_path);
-    try ensureDirPath(setup_io.io(), resolved.snapshot_root_dir);
+    const agent_cfg: @FieldType(ServerConfig, "agent_voter") = if (cli.agent_profile_path) |path| blk: {
+        const raw = try std.Io.Dir.cwd().readFileAlloc(setup_io.io(), path, alloc, .limited(16 * 1024));
+        defer alloc.free(raw);
+        const profile = try std.json.parseFromSlice(agent_voter.Profile, alloc, raw, .{});
+        defer profile.deinit();
+        const encoded = try resolveMetadataRuntimeSecretValue(alloc, if (secret_store_initialized) &secret_store else null, "antfly.quepaxa.peer_key") orelse return error.MissingQuePaxaPeerKey;
+        defer {
+            @memset(encoded, 0);
+            alloc.free(encoded);
+        }
+        if (encoded.len != 64) return error.InvalidQuePaxaPeerKey;
+        var key: [32]u8 = undefined;
+        _ = std.fmt.hexToBytes(&key, encoded) catch return error.InvalidQuePaxaPeerKey;
+        break :blk .{ .io = setup_io.io(), .profile = profile.value, .key = key };
+    } else null;
+    // A new external namespace needs to publish its sealed source root
+    // before a catalog or snapshot directory creates that root implicitly.
+    if (agent_cfg == null) {
+        try ensureDirPath(setup_io.io(), resolved.replica_root_dir);
+        try ensureParent(setup_io.io(), resolved.replica_catalog_path);
+        try ensureDirPath(setup_io.io(), resolved.snapshot_root_dir);
+    }
     try fs_paths.createDirPathPortable(setup_io.io(), resolved.auth_store_root_dir);
 
     var active_audio_runtime = try antfly.common.audio_runtime.ActiveRuntime.initWithOptions(
@@ -1274,6 +1314,7 @@ pub fn runFromIterator(
         .local_node_id = local_node_id,
         .metadata_group_id = metadata_group_id,
         .metadata_cluster_peers = cluster_peers,
+        .agent_voter = agent_cfg,
         .replica_root_dir = resolved.replica_root_dir,
         .replica_catalog_path = resolved.replica_catalog_path,
         .snapshot_root_dir = resolved.snapshot_root_dir,
@@ -1352,6 +1393,11 @@ pub fn runFromIterator(
     defer raft_progress.deinit();
     try raft_progress.start();
 
+    var activation: AgentActivation = .{ .source = server.server.svc };
+    var activation_tasks: std.Io.Group = .init;
+    defer activation_tasks.cancel(setup_io.io());
+    if (server.agent_host) |v| try activation_tasks.concurrent(setup_io.io(), AgentActivation.run, .{ &activation, v });
+
     var metadata_health = HealthSource{
         .server = &server,
         .raft_progress = &raft_progress,
@@ -1382,6 +1428,8 @@ pub fn runFromIterator(
     var last_bootstrap_campaign_retry_ns = platform_time.monotonicNs();
     try supervisor.publishReady();
     while (!supervisor.shouldStop(termination_signals.cancellationRequested())) {
+        const agent_failure = activation.failure.load(.acquire);
+        if (agent_failure != 0) return supervisor.fail("metadata", "agent-voter", @errorFromInt(agent_failure));
         if (server.adminListenerFailure()) |err| return supervisor.fail("metadata", "admin-http", err);
         if (health_server) |hs| if (hs.runtimeFailure()) |err| return supervisor.fail("health", "http", err);
         raft_progress.checkFailure() catch |err| return supervisor.fail("metadata", "raft-progress", err);
@@ -1429,12 +1477,64 @@ pub fn runFromIterator(
     server.server.drainSqlConnections(supervisor.deadline());
 }
 
+const AgentActivation = struct {
+    source: *antfly.metadata_service.MetadataHttpService,
+    failure: std.atomic.Value(u16) = .init(0),
+
+    fn run(self: *@This(), host: *AgentHost) void {
+        var last: ?anyerror = null;
+        while (true) {
+            host.activate(self.source) catch |err| {
+                if (err == error.Canceled) return;
+                if (err == error.AgentPlacementRejected) {
+                    std.log.err("metadata declined external agent placement group={d}. Inspect the source job namespace before retrying provisioning", .{host.profile.group});
+                    return;
+                }
+                if (err == error.JobOwnerChanged) {
+                    std.log.info("agent voter retained the newer committed worker assignment group={d}", .{host.profile.group});
+                    return;
+                }
+                if (!isExpectedControlRoundError(err)) switch (err) {
+                    // Both decisions and the worker's expected generation are
+                    // retry-safe, including after a lost source apply receipt.
+                    error.MissingAgentPlacement,
+                    error.MissingMetadataStore,
+                    error.MissingMetadataIncarnation,
+                    error.MetadataProposalApplyTimeout,
+                    error.QuorumUnavailable,
+                    error.ProposalBudgetExhausted,
+                    error.ReadSlotUnavailable,
+                    error.PayloadUnavailable,
+                    error.ApplyBudgetExhausted,
+                    error.ReadApplyBudgetExhausted,
+                    => {},
+                    else => {
+                        self.failure.store(@intFromError(err), .release);
+                        return;
+                    },
+                };
+                if (last == null or last.? != err) std.log.info("agent placement pending group={d} err={s}", .{ host.profile.group, @errorName(err) });
+                last = err;
+                std.Io.sleep(host.genesis.io, .fromSeconds(1), .awake) catch return;
+                continue;
+            };
+            std.log.info("agent placement verified group={d} local_node={d}", .{ host.profile.group, host.log.config.node });
+            return;
+        }
+    }
+};
+
 fn parseCli(alloc: std.mem.Allocator, args: *std.process.Args.Iterator) !CliConfig {
     var cfg = CliConfig{};
     errdefer cfg.deinit(alloc);
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             cfg.help = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--quepaxa-agents")) {
+            if (cfg.agent_profile_path != null) return error.InvalidArguments;
+            cfg.agent_profile_path = args.next() orelse return error.InvalidArguments;
             continue;
         }
         if (std.mem.eql(u8, arg, "--experimental")) {
@@ -1941,6 +2041,7 @@ fn printUsage(argv0: []const u8) void {
         \\  --control-tick-ms <ms>         Control scheduling interval, 1-60000 (default: 100)
         \\  --online-merge-enabled <bool>  Prefer online copying for eligible new merges (default: true; requires authenticated native storage)
         \\                                 False stops new admission, but completes in-flight online merges
+        \\  --quepaxa-agents <file>        Co-locate a three-voter agent group using a placement profile
         \\  --data-dir <path>              Local storage root for metadata data
         \\  --replica-root-dir <path>      Replica root directory
         \\  --replica-catalog-path <path>  Replica catalog file path

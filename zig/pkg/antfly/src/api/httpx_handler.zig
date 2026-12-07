@@ -10250,6 +10250,7 @@ pub const AntflyApiHandler = struct {
             error.TableNotFound => jsonErrorResponse(ctx, 404, "not found"),
             error.TooManyActiveJobs => jsonErrorResponse(ctx, 429, "too many active research jobs"),
             error.NotLeader => metadataNotLeaderResponse(ctx),
+            error.ReadUnavailable, error.TopologyChanged, error.RestoreJobPersistenceUnavailable => jsonErrorResponse(ctx, 503, "agent job metadata temporarily unavailable"),
             error.TableTopologyProtocolUpgradeRequired => jsonErrorResponse(ctx, 503, "agent job storage requires a cluster upgrade"),
             error.AgentJobStateTooLarge, error.AgentJobResultTooLarge => jsonErrorResponse(ctx, 422, "research job state exceeds the durable job size limit"),
             error.RateLimit => jsonErrorResponse(ctx, 429, "agent generation rate limited"),
@@ -10280,10 +10281,10 @@ pub const AntflyApiHandler = struct {
         };
     }
 
-    fn researchJobResponse(ctx: *httpx.Context, status: u16, record: research_jobs.Record) !httpx.Response {
-        const encoded = try research_jobs.jobJson(ctx.allocator, record);
+    fn researchJobResponse(ctx: *httpx.Context, arena: std.mem.Allocator, status: u16, record: research_jobs.Record) !httpx.Response {
+        const encoded = try research_jobs.jobJson(arena, record);
         if (status == 202) {
-            try ctx.setHeader("Location", try std.fmt.allocPrint(ctx.allocator, "/db/v1/agents/research/jobs/{s}", .{record.job_id}));
+            try ctx.setHeader("Location", try std.fmt.allocPrint(arena, "/db/v1/agents/research/jobs/{s}", .{record.job_id}));
             try ctx.setHeader("Retry-After", "1");
         }
         try ctx.setHeader("content-type", "application/json");
@@ -10380,7 +10381,7 @@ pub const AntflyApiHandler = struct {
             self.advanceStoredResearchJob(ctx, arena, &runners, job_id, owner, phases) catch |err| return researchErrorResponse(ctx, err)
         else
             (self.api_server.research_job_store.load(arena, job_id, owner) catch |err| return researchErrorResponse(ctx, err)) orelse return jsonErrorResponse(ctx, 404, "not found");
-        return researchJobResponse(ctx, 202, record);
+        return researchJobResponse(ctx, arena, 202, record);
     }
 
     /// Claim, run and checkpoint up to `phases` phases. The lease covers the
@@ -10413,7 +10414,7 @@ pub const AntflyApiHandler = struct {
         defer arena_impl.deinit();
         const record = (self.api_server.loadAgentJob(.research, arena_impl.allocator(), job_id, authenticated_identity) catch |err| return researchErrorResponse(ctx, err)) orelse
             return jsonErrorResponse(ctx, 404, "not found");
-        return researchJobResponse(ctx, 200, record);
+        return researchJobResponse(ctx, arena_impl.allocator(), 200, record);
     }
 
     pub fn advanceResearchJob(self: *AntflyApiHandler, ctx: *httpx.Context, job_id: []const u8) !httpx.Response {
@@ -10436,14 +10437,14 @@ pub const AntflyApiHandler = struct {
         };
         const owner = researchOwner(authenticated_identity);
         const existing = (self.api_server.loadAgentJob(.research, arena, job_id, authenticated_identity) catch |err| return researchErrorResponse(ctx, err)) orelse return jsonErrorResponse(ctx, 404, "not found");
-        if (existing.terminal()) return researchJobResponse(ctx, 200, existing);
-        if (existing.state == .running and existing.lease_term == self.api_server.research_job_store.replicated_term.load(.acquire) and research_jobs.nowMillis() < existing.lease_until_ms) return researchJobResponse(ctx, 409, existing);
+        if (existing.terminal()) return researchJobResponse(ctx, arena, 200, existing);
+        if (self.api_server.research_job_store.hasActiveLease(existing, research_jobs.nowMillis()) catch |err| return researchErrorResponse(ctx, err)) return researchJobResponse(ctx, arena, 409, existing);
         if (existing.delegation != null) {
             // MCP and REST address the same job. Every delegated advance must
             // reconstitute its stored credential and admitted table scope.
             self.api_server.runAgentJobPass(.research, job_id, authenticated_identity, phases) catch |err| return researchErrorResponse(ctx, err);
             const current = (try self.api_server.research_job_store.load(arena, job_id, owner)) orelse return jsonErrorResponse(ctx, 404, "not found");
-            return researchJobResponse(ctx, if (current.terminal()) 200 else if (current.state == .running) 409 else 202, current);
+            return researchJobResponse(ctx, arena, if (current.terminal()) 200 else if (current.state == .running) 409 else 202, current);
         }
         if (try self.acquirePublicOperation(ctx, "advanceResearchJob")) |response| return response;
         defer self.releasePublicOperation("advanceResearchJob");
@@ -10454,8 +10455,8 @@ pub const AntflyApiHandler = struct {
             else => return err,
         };
         // Lost a race with another advance that holds the lease.
-        if (record.state == .running) return researchJobResponse(ctx, 409, record);
-        return researchJobResponse(ctx, if (record.terminal()) 200 else 202, record);
+        if (record.state == .running) return researchJobResponse(ctx, arena, 409, record);
+        return researchJobResponse(ctx, arena, if (record.terminal()) 200 else 202, record);
     }
 
     pub fn cancelResearchJob(self: *AntflyApiHandler, ctx: *httpx.Context, job_id: []const u8) !httpx.Response {
@@ -10467,7 +10468,7 @@ pub const AntflyApiHandler = struct {
         defer arena_impl.deinit();
         const record = (self.api_server.cancelAgentJob(.research, arena_impl.allocator(), job_id, authenticated_identity) catch |err| return researchErrorResponse(ctx, err)) orelse
             return jsonErrorResponse(ctx, 404, "not found");
-        return researchJobResponse(ctx, 200, record);
+        return researchJobResponse(ctx, arena_impl.allocator(), 200, record);
     }
 
     fn catalogResource(self: *AntflyApiHandler, ctx: *httpx.Context, action: ?system_catalog.Action) !httpx.Response {

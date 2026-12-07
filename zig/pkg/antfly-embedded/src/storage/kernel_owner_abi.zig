@@ -126,9 +126,13 @@ pub const WalOpenResult = extern struct {
     next_lsn: u64 = 1,
 };
 
+/// Values 0 and 1 retain the original reposition flag encoding. Older
+/// owners reject 2 before appending, so they cannot acknowledge it unsynced.
+pub const WalAppendMode = enum(u8) { ordinary = 0, positioned = 1, synced = 2, _ };
+
 pub const WalAppendRequest = extern struct {
     version: u32 = abi_version,
-    reposition_if_empty: u8 = 0,
+    mode: WalAppendMode = .ordinary,
     _reserved0: [3]u8 = @splat(0),
     expected_next_lsn: u64 = 1,
     data: BorrowedBytes = .{},
@@ -2252,10 +2256,26 @@ pub extern fn antfly_metadata_apply_store_apply_batch(
     store: ?*anyopaque,
     request: *const MetadataApplyBatchRequest,
 ) callconv(.c) Status;
+pub extern fn antfly_metadata_apply_store_enroll_quepaxa_group(
+    store: ?*anyopaque,
+    request: *const MetadataApplyGroupRequest,
+) callconv(.c) Status;
+pub extern fn antfly_metadata_apply_store_apply_quepaxa_entry(
+    store: ?*anyopaque,
+    request: *const MetadataApplyBatchRequest,
+    prior: *const [32]u8,
+    next: *const [32]u8,
+) callconv(.c) Status;
 pub extern fn antfly_metadata_apply_store_build_snapshot(
     store: ?*anyopaque,
     request: *const MetadataApplyGroupRequest,
     out_snapshot: *OwnedBytes,
+) callconv(.c) Status;
+pub extern fn antfly_metadata_apply_store_install_quepaxa_snapshot(
+    store: ?*anyopaque,
+    request: *const MetadataApplySnapshotRequest,
+    prior: ?*const [32]u8,
+    next: *const [32]u8,
 ) callconv(.c) Status;
 pub extern fn antfly_metadata_apply_store_install_snapshot(
     store: ?*anyopaque,
