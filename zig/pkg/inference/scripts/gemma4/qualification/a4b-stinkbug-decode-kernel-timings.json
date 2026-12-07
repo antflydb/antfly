@@ -1,0 +1,49 @@
+{
+  "host": "Stinkbug M4 Max",
+  "package_sha256": "861076bcb130054a43348395db2a9b1df2483a2784a81454945603de4893f964",
+  "measurement": "16 command buffers per prompt containing resident token generation including terminal vocabulary reduction, top 15 encoder families by median per-step summed GPU time; encoder coalescing disabled for attribution.",
+  "input_tokens": {
+    "29": {
+      "measured_decode_steps": 16,
+      "encoder_ms_per_step": {
+        "termite_q4_0_linear_id_a4b_gate_up,termite_moe_merged_gate_up_activation,termite_q4_0_linear_id_a4b_down,termite_moe_slot_reduce": 2.7313965,
+        "termite_q4_0_linear_1x_reduce_small": 2.4359159999999997,
+        "termite_apply_rms_norm_1x_reduce,termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1,termite_argmax_logits_partials,termite_argmax_logits_reduce_tg": 1.596771,
+        "termite_paged_attention_kv_decode_gqa_split_stage,termite_paged_attention_kv_decode_gqa_split_reduce": 0.895624,
+        "termite_q4_0_pair_activation_1x_reduce_nr4_nsg4": 0.8364795000000002,
+        "termite_apply_linear_1x_reduce": 0.8227270000000002,
+        "termite_moe_route_select_tg_register": 0.6484155,
+        "termite_q4_0_linear_1x_reduce": 0.49606249999999996,
+        "termite_apply_head_rms_rope": 0.3443555,
+        "termite_apply_parallel_ffn_post_residual_simd4": 0.25456249999999997,
+        "termite_apply_rms_norm_1x_reduce": 0.23962449999999996,
+        "termite_apply_rms_norm_add_scale_simd4": 0.18568650000000003,
+        "termite_apply_rms_norm_rows_triple_simd4_reduce": 0.17001950000000005,
+        "termite_paged_f16_kv_seed": 0.10560400000000006,
+        "termite_apply_rms_norm_rows_simd4_reduce": 0.09024900000000005
+      },
+      "median_buffer_ms": 14.657208346761763
+    },
+    "870": {
+      "measured_decode_steps": 16,
+      "encoder_ms_per_step": {
+        "termite_q4_0_linear_id_a4b_gate_up,termite_moe_merged_gate_up_activation,termite_q4_0_linear_id_a4b_down,termite_moe_slot_reduce": 2.7285615,
+        "termite_q4_0_linear_1x_reduce_small": 2.482140000000002,
+        "termite_paged_attention_kv_decode_gqa_split_stage,termite_paged_attention_kv_decode_gqa_split_reduce": 1.6019770000000002,
+        "termite_apply_rms_norm_1x_reduce,termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1,termite_argmax_logits_partials,termite_argmax_logits_reduce_tg": 1.6008545,
+        "termite_q4_0_pair_activation_1x_reduce_nr4_nsg4": 0.8395645000000002,
+        "termite_apply_linear_1x_reduce": 0.823418,
+        "termite_moe_route_select_tg_register": 0.6456265,
+        "termite_q4_0_linear_1x_reduce": 0.49981299999999995,
+        "termite_apply_head_rms_rope": 0.341812,
+        "termite_apply_parallel_ffn_post_residual_simd4": 0.254605,
+        "termite_apply_rms_norm_1x_reduce": 0.239456,
+        "termite_apply_rms_norm_add_scale_simd4": 0.23208250000000002,
+        "termite_apply_rms_norm_rows_triple_simd4_reduce": 0.17010200000000003,
+        "termite_paged_f16_kv_seed": 0.10708450000000005,
+        "termite_apply_rms_norm_rows_simd4_reduce": 0.09037700000000004
+      },
+      "median_buffer_ms": 15.388145809993148
+    }
+  }
+}

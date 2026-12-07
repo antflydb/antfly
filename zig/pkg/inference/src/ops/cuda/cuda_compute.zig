@@ -26400,6 +26400,22 @@ pub fn sourceRowSoftmaxInPlace(cb: *const ops.ComputeBackend, scores: CT, width:
     _ = try self.kernels.launchRowSoftmaxF32WithWideSchedule(&self.ctx, tensor.buffer, tensor.buffer, tensor.elem_count / width, width, if (width <= 1024) .warp_32 else .register_block_1024);
 }
 
+/// Fill just the padded suffix of each score row before persistent softmax.
+pub fn tryFillSourceScorePadding(cb: *const ops.ComputeBackend, scores: CT, valid: usize, width: usize) !bool {
+    if (cb.kind() != .cuda or valid == 0 or valid >= width or width > 1024) return false;
+    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
+    const fill = self.ctx.driver.fns.cuMemsetD2D32Async orelse return false;
+    const tensor = tensorFromCt(scores);
+    try ensureF32(tensor);
+    if (!canMutateOwnedSourceF32(self, tensor) or tensor.elem_count == 0 or tensor.elem_count % width != 0 or
+        tensor.buffer.len < try checkedMul(tensor.elem_count, @sizeOf(f32))) return error.InvalidShape;
+    try self.ctx.makeCurrent();
+    const begin = tensor.buffer.ptr + valid * @sizeOf(f32);
+    const neg_inf: u32 = @bitCast(-std.math.inf(f32));
+    try self.ctx.driver.check(fill(begin, width * @sizeOf(f32), neg_inf, width - valid, tensor.elem_count / width, self.ctx.stream));
+    return true;
+}
+
 /// All planes share the same logical prefix. The caller discards padded
 /// queries after the value product, so their zero rows never reach a token.
 pub fn sourceMaskedSquareSoftmaxInPlace(cb: *const ops.ComputeBackend, scores: CT, valid: usize, width: usize) !void {

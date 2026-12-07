@@ -15,6 +15,7 @@
 
 const std = @import("std");
 
+const Memset2D32Async = *const fn (dst: CUdeviceptr, pitch_bytes: usize, bits: c_uint, columns: usize, rows: usize, stream: CUstream) callconv(.c) CUresult;
 pub const CUresult = c_int;
 pub const CUdevice = c_int;
 pub const CUdeviceptr = u64;
@@ -169,6 +170,7 @@ pub const CudaDriver = struct {
         cuMemcpyHtoDAsync: *const fn (dstDevice: CUdeviceptr, srcHost: ?*const anyopaque, ByteCount: usize, hStream: CUstream) callconv(.c) CUresult,
         cuMemcpyDtoHAsync: *const fn (dstHost: ?*anyopaque, srcDevice: CUdeviceptr, ByteCount: usize, hStream: CUstream) callconv(.c) CUresult,
         cuMemcpyDtoDAsync: *const fn (dstDevice: CUdeviceptr, srcDevice: CUdeviceptr, ByteCount: usize, hStream: CUstream) callconv(.c) CUresult,
+        cuMemsetD2D32Async: ?Memset2D32Async = null,
         // Only v2 has this argument list. Earlier drivers keep the ordinary copy path.
         cuMemcpyBatchAsync: ?MemcpyBatchAsync = null,
         cuModuleLoadDataEx: *const fn (module: *CUmodule, image: ?*const anyopaque, numOptions: c_uint, options: ?[*]CUjit_option, optionValues: ?[*]?*anyopaque) callconv(.c) CUresult,
@@ -247,6 +249,7 @@ pub const CudaDriver = struct {
                 .cuMemcpyHtoDAsync = lookup(&lib, @TypeOf(@as(Table, undefined).cuMemcpyHtoDAsync), "cuMemcpyHtoDAsync_v2") catch return error.CudaSymbolMissing,
                 .cuMemcpyDtoHAsync = lookup(&lib, @TypeOf(@as(Table, undefined).cuMemcpyDtoHAsync), "cuMemcpyDtoHAsync_v2") catch return error.CudaSymbolMissing,
                 .cuMemcpyDtoDAsync = lookup(&lib, @TypeOf(@as(Table, undefined).cuMemcpyDtoDAsync), "cuMemcpyDtoDAsync_v2") catch return error.CudaSymbolMissing,
+                .cuMemsetD2D32Async = lookupOptional(&lib, Memset2D32Async, "cuMemsetD2D32Async"),
                 .cuMemcpyBatchAsync = lookupOptional(&lib, MemcpyBatchAsync, "cuMemcpyBatchAsync_v2"),
                 .cuModuleLoadDataEx = lookup(&lib, @TypeOf(@as(Table, undefined).cuModuleLoadDataEx), "cuModuleLoadDataEx") catch return error.CudaSymbolMissing,
                 .cuModuleUnload = lookup(&lib, @TypeOf(@as(Table, undefined).cuModuleUnload), "cuModuleUnload") catch return error.CudaSymbolMissing,

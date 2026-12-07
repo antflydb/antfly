@@ -169,10 +169,13 @@ fn scoreProbabilities(cb: *const ops.ComputeBackend, a: std.mem.Allocator, q: CT
         var scores = (try cb.tryBf16SourceOperation(&.{ .batched_matmul = .{ .lhs = q, .rhs = k, .transpose_rhs = true } })) orelse return error.SourceArithmeticUnavailable;
         errdefer cb.free(scores);
         const cuda = @import("../ops/cuda/cuda_compute.zig");
-        if (sequence < physical and physical > 1024 and physical <= 3072 and rows / physical <= 65535 and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_MASKED_VISION_SOFTMAX")) {
+        const masked = sequence < physical and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_MASKED_VISION_SOFTMAX");
+        if (masked and physical > 1024 and physical <= 3072 and rows / physical <= 65535) {
             try cuda.sourceMaskedSquareSoftmaxInPlace(cb, scores, sequence, physical);
         } else {
-            if (try keyPadding(cb, a, sequence, physical)) |bias| {
+            const filled = masked and try cuda.tryFillSourceScorePadding(cb, scores, sequence, physical);
+            const padding = if (filled) null else try keyPadding(cb, a, sequence, physical);
+            if (padding) |bias| {
                 defer cb.free(bias);
                 scores = (try cb.addBiasRowsConsume(scores, bias, rows, physical)) orelse return error.SourceArithmeticUnavailable;
             }
