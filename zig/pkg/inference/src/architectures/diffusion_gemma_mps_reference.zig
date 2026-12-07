@@ -62,6 +62,7 @@ pub const Provider = struct {
     norms_staged: usize = 0,
     resident_calls: usize = 0,
     file_matrix_calls: usize = 0,
+    file_vector_calls: usize = 0,
     staged_calls: usize = 0,
     pub fn open(allocator: std.mem.Allocator, path: []const u8) !Provider {
         if (std.mem.eql(u8, path, "builtin")) {
@@ -119,7 +120,7 @@ pub const Provider = struct {
         if (session == self) {
             session = null;
             if (self.device_softmax != null or self.device_bmm != null) std.debug.print("reference resident softmax={d} bmm={d}\n", .{ self.resident_softmax_calls, self.resident_bmm_calls });
-            if (self.file_matrix != null) std.debug.print("reference compact expert matrices={d}\n", .{self.file_matrix_calls});
+            if (self.file_matrix != null) std.debug.print("reference compact expert matrices={d} vectors={d}\n", .{ self.file_matrix_calls, self.file_vector_calls });
             std.debug.print("reference linear resident={d} staged={d} RMS resident={d} staged={d}\n", .{ self.resident_calls, self.staged_calls, self.norms_direct, self.norms_staged });
         }
         if (self.lib) |*lib| lib.close();
@@ -171,10 +172,14 @@ const MatrixWeight = union(enum) {
 /// Stream an immutable GGUF matrix into the same BF16 buffer consumed by MPS.
 pub fn linearFile(cb: *const ops.ComputeBackend, input: CT, fd: std.posix.fd_t, offset: u64, rows: usize, width: usize, columns: usize) !?CT {
     if (comptime !@import("build_options").enable_metal) return null;
-    if (cb.kind() != .metal or !active() or rows < 2) return null;
+    if (cb.kind() != .metal or !active() or rows == 0) return null;
+    // Older external providers implement the file ABI only for matrices.
+    if (rows == 1 and (session.?.lib != null or width % 8 != 0 or !@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_METAL_COMPACT_EXPERT_VECTOR"))) return null;
     const run = session.?.file_matrix orelse return null;
     const result = try runDeviceMatrix(cb, input, .{ .file = .{ .fd = fd, .offset = offset, .run = run } }, rows, width, columns);
-    if (result != null) session.?.file_matrix_calls += 1;
+    if (result != null) {
+        if (rows == 1) session.?.file_vector_calls += 1 else session.?.file_matrix_calls += 1;
+    }
     return result;
 }
 

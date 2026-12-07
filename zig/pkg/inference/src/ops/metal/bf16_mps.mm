@@ -264,19 +264,24 @@ extern "C" int antfly_reference_device_softmax(void *input, void *output,
   }
 }
 
+template<bool PackedWeight = false>
 static int reference_vector(id<MTLBuffer> a, id<MTLBuffer> b, id<MTLBuffer> c,
                             size_t k, size_t n) {
   @autoreleasepool {
     @try {
       id<MTLDevice> dev = a.device;
       static id<MTLCommandQueue> queue = [dev newCommandQueue];
-      static id<MTLComputePipelineState> pso;
-      if (!pso) {
+      static id<MTLComputePipelineState> pso = [&]() -> id<MTLComputePipelineState> {
         NSString *shader = @R"MSL(
 #include <metal_stdlib>
 using namespace metal;
+#if PACKED_WEIGHT
+typedef bfloat weight_element;
+#else
+typedef float weight_element;
+#endif
 kernel void bf16_gemv_simd32_vec8(device const float *x [[buffer(0)]],
-                                  device const float *w [[buffer(1)]],
+                                  device const weight_element *w [[buffer(1)]],
                                   device float *y [[buffer(2)]],
                                   constant uint2 &dims [[buffer(3)]],
                                   uint group [[threadgroup_position_in_grid]],
@@ -309,24 +314,24 @@ kernel void bf16_gemv_simd32_vec8(device const float *x [[buffer(0)]],
         MTLCompileOptions *opts = [MTLCompileOptions new];
         opts.languageVersion = MTLLanguageVersion3_1;
         opts.mathMode = MTLMathModeSafe;
+        opts.preprocessorMacros = @{@"PACKED_WEIGHT": @(PackedWeight ? 1 : 0)};
         NSError *err = nil;
         id<MTLLibrary> lib = [dev newLibraryWithSource:shader
                                                options:opts
                                                  error:&err];
         if (!lib) {
           fprintf(stderr, "%s\n", err.localizedDescription.UTF8String);
-          return 2;
+          return nil;
         }
-        pso = [dev newComputePipelineStateWithFunction:
+        auto pipeline = [dev newComputePipelineStateWithFunction:
                        [lib newFunctionWithName:@"bf16_gemv_simd32_vec8"]
-                                                 error:&err];
-        if (!pso) {
+                                                   error:&err];
+        if (!pipeline)
           fprintf(stderr, "%s\n", err.localizedDescription.UTF8String);
-          return 3;
-        }
-      }
-      if (!queue || queue.device != dev || !a || !b || !c || k % 8 ||
-          pso.threadExecutionWidth != 32)
+        return pipeline;
+      }();
+      if (!queue || queue.device != dev || !a || !b || !c || !k || k % 8 ||
+          !n || n > UINT32_MAX / k || pso.threadExecutionWidth != 32)
         return 4;
       id<MTLCommandBuffer> cb = [queue commandBuffer];
       id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
@@ -484,6 +489,22 @@ extern "C" int antfly_reference_device_bf16_bmm(void *input, void *weights,
   }
 }
 
+static int readBf16Weight(id<MTLBuffer> b, int fd, uint64_t offset, size_t bytes) {
+  if (bytes > b.length || offset > INT64_MAX || bytes > INT64_MAX - offset)
+    return 2;
+  size_t done = 0;
+  while (done < bytes) {
+    const ssize_t count = pread(fd, (uint8_t *)b.contents + done,
+                                bytes - done, (off_t)(offset + done));
+    if (count < 0 && errno == EINTR)
+      continue;
+    if (count <= 0)
+      return 8;
+    done += (size_t)count;
+  }
+  return 0;
+}
+
 static int deviceBf16Matrix(void *input, void *weight, void *output, size_t m,
                             size_t k, size_t n, int fd, uint64_t offset) {
   @autoreleasepool {
@@ -495,8 +516,15 @@ static int deviceBf16Matrix(void *input, void *weight, void *output, size_t m,
         return 1;
       if (x.length / 4 < m * k || (fd < 0 && w.length / 4 < n * k) || y.length / 4 < m * n)
         return 2;
-      if (m == 1)
-        return fd < 0 ? reference_vector(x, w, y, k, n) : 2;
+      if (m == 1) {
+        if (fd < 0)
+          return reference_vector(x, w, y, k, n);
+        auto packed = [x.device newBufferWithLength:n * k * sizeof(uint16_t)
+                                            options:MTLResourceStorageModeShared];
+        if (!packed) return 3;
+        if (int status = readBf16Weight(packed, fd, offset, n * k * sizeof(uint16_t))) return status;
+        return reference_vector<true>(x, packed, y, k, n);
+      }
       id<MTLDevice> device = x.device;
       static id<MTLCommandQueue> queue = [device newCommandQueue];
       static auto pack = conversion(device, @"pack_bf16");
@@ -510,19 +538,8 @@ static int deviceBf16Matrix(void *input, void *weight, void *output, size_t m,
       if (!a || !b || !c || !pack || !widen)
         return 3;
       if (fd >= 0) {
-        const size_t bytes = n * k * sizeof(uint16_t);
-        if (offset > INT64_MAX || bytes > INT64_MAX - offset)
-          return 2;
-        size_t done = 0;
-        while (done < bytes) {
-          const ssize_t count = pread(fd, (uint8_t *)b.contents + done,
-                                      bytes - done, (off_t)(offset + done));
-          if (count < 0 && errno == EINTR)
-            continue;
-          if (count <= 0)
-            return 8;
-          done += (size_t)count;
-        }
+        if (int status = readBf16Weight(b, fd, offset, n * k * sizeof(uint16_t)))
+          return status;
       }
       static const bool bound_result = [] {
         const char *value = std::getenv("ANTFLY_DIFFUSIONGEMMA_MPS_BOUND_RESULT");
