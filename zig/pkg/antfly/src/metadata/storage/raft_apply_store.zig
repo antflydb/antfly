@@ -89394,6 +89394,27 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     }
     tap.capture_uri = try std.fmt.allocPrint(scratch, "{s}{s}", .{ endpoints[2].base_uri, cohort_transport.batch_path });
     tap.slow_uri = try std.fmt.allocPrint(scratch, "{s}{s}", .{ endpoints[1].base_uri, cohort_transport.batch_path });
+    const route_stores = try store.listStores(scratch, group);
+    const route_catalog: @import("../../metadata/api.zig").AdminSnapshot = .{
+        .status = .{ .metadata_group_id = group, .metadata_incarnation = cluster, .metrics = .{} },
+        .tables = &.{},
+        .ranges = &.{},
+        .stores = route_stores,
+        .placement_intents = &.{},
+        .split_transitions = &.{},
+        .merge_transitions = &.{},
+    };
+    var captured_peer_index: ?usize = null;
+    for (route_stores, 0..) |*route, index| {
+        for (endpoints) |endpoint| {
+            if (route.node_id == endpoint.node_id) route.raft_url = endpoint.base_uri;
+        }
+        if (route.node_id == voter_ids[1]) {
+            route.live = false;
+            captured_peer_index = index;
+        }
+    }
+    const peer_index = captured_peer_index orelse return error.TestUnexpectedResult;
     var peer_routes: [3][2]cohort_transport.Endpoint = undefined;
     var cfgs: [3]DataRuntime.DataServerConfig = undefined;
     var requests: [3]managed_file.TicketRequest = undefined;
@@ -89432,12 +89453,29 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         }
         // The listener and transport addresses are stable before the Raft
         // runtime borrows them. Requests begin once all three hosts are installed.
+        if (i == 0) {
+            var unauthorized = route_catalog;
+            unauthorized.status.metadata_incarnation.?[0] ^= 1;
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &unauthorized, &routers[i], tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }));
+            unauthorized = route_catalog;
+            unauthorized.peer_view = true;
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &unauthorized, &routers[i], tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }));
+            // A healthy endpoint name cannot substitute a different root.
+            route_stores[peer_index].replica_root_incarnation ^= 1;
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &route_catalog, &routers[i], tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }));
+            route_stores[peer_index].replica_root_incarnation ^= 1;
+            const actual_address = route_stores[peer_index].raft_url;
+            route_stores[peer_index].raft_url = "https://user:secret@wrong.invalid";
+            try std.testing.expectError(error.MissingPeerEndpoint, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &route_catalog, &routers[i], tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }));
+            route_stores[peer_index].raft_url = actual_address;
+        }
         // A catalog view only lends its route addresses during startup.
-        var startup_routes = routes.*;
-        const temporary_uri = try a.dupe(u8, routes[0].base_uri);
+        const original = route_stores[peer_index].raft_url;
+        const temporary_uri = try a.dupe(u8, original);
         defer a.free(temporary_uri);
-        startup_routes[0].base_uri = temporary_uri;
-        mount.* = try DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &startup_routes, &routers[i], tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 });
+        route_stores[peer_index].raft_url = temporary_uri;
+        mount.* = try DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &route_catalog, &routers[i], tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 });
+        route_stores[peer_index].raft_url = original;
         @memset(temporary_uri, 0);
         owner.* = mount.*.?.host;
         try std.testing.expectEqualSlices(u64, &voter_ids, owner.*.?.replica.wal.store.conf_state.voters);
@@ -89498,7 +89536,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     mounts[2].?.deinit();
     mounts[2] = null;
     hosts[2] = null;
-    mounts[2] = try DataRuntime.ManagedCohortMount.open(a, io, cfgs[2], tickets[2], requests[2], &peer_routes[2], &routers[2], tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 });
+    mounts[2] = try DataRuntime.ManagedCohortMount.open(a, io, cfgs[2], tickets[2], requests[2], &route_catalog, &routers[2], tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 });
     hosts[2] = mounts[2].?.host;
     try std.testing.expect(!routers[2].unregister(retired_registration));
     var stale_delivery = try tap.base.execute(a, .{ .method = .POST, .uri = tap.capture_uri, .body = captured, .content_type = "application/octet-stream" });

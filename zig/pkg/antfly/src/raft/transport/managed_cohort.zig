@@ -32,7 +32,7 @@ const open_prefix_size = 24 + @sizeOf(Token);
 const batch_prefix_size = open_prefix_size + 8;
 const envelope_size = batch_prefix_size + @sizeOf(Signature);
 
-/// Endpoint addresses are borrowed for the lifetime of the link.
+/// Link initialization copies each endpoint address.
 pub const Endpoint = struct { node_id: u64, base_uri: []const u8 };
 
 pub const Receiver = struct {

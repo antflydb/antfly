@@ -4842,8 +4842,13 @@ pub const ManagedCohortMount = struct {
         return error.ReadUnavailable;
     }
 
-    pub fn open(a: std.mem.Allocator, io: std.Io, cfg: DataServerConfig, ticket: wire.BootstrapTicket, request: wire.TicketRequest, destinations: []const cohort.Endpoint, router: *cohort.Router, executor: antfly.raft.transport.http_common.RequestExecutor, max_bytes: usize, delivery: http_driver.HttpDriverConfig) !*ManagedCohortMount {
+    /// The catalog must come from a linearizable metadata read. Its store
+    /// directory supplies addresses for the ticket's original voters,
+    /// including voters temporarily marked offline.
+    pub fn open(a: std.mem.Allocator, io: std.Io, cfg: DataServerConfig, ticket: wire.BootstrapTicket, request: wire.TicketRequest, catalog: *const antfly.metadata_api.AdminSnapshot, router: *cohort.Router, executor: antfly.raft.transport.http_common.RequestExecutor, max_bytes: usize, delivery: http_driver.HttpDriverConfig) !*ManagedCohortMount {
         if (router.local_node != request.identity.node_id) return error.Forbidden;
+        const destinations = try resolveEndpoints(a, ticket, request, catalog);
+        defer a.free(destinations);
         const mount = try a.create(ManagedCohortMount);
         errdefer a.destroy(mount);
         mount.alloc = a;
@@ -4858,6 +4863,47 @@ pub const ManagedCohortMount = struct {
         mount.link.receiver = mount.host.cohortReceiver();
         mount.registration = try router.register(&mount.link);
         return mount;
+    }
+
+    fn resolveEndpoints(a: std.mem.Allocator, ticket: wire.BootstrapTicket, request: wire.TicketRequest, catalog: *const antfly.metadata_api.AdminSnapshot) ![]cohort.Endpoint {
+        const incarnation = catalog.status.metadata_incarnation orelse return error.StoreRootEnrollmentChanged;
+        if (catalog.peer_view or catalog.planning_view or catalog.status.metadata_group_id != request.metadata_group or
+            !std.mem.eql(u8, &incarnation, &request.identity.metadata_incarnation))
+            return error.StoreRootEnrollmentChanged;
+        const members = try ticket.verifiedCohort(a, request);
+        defer members.deinit();
+        const endpoints = try a.alloc(cohort.Endpoint, members.value.replicas.len - 1);
+        errdefer a.free(endpoints);
+        var next: usize = 0;
+        for (members.value.replicas) |member| {
+            const identity = member.identity;
+            const store = try enrolledStore(catalog.stores, identity);
+            if (identity.node_id == request.identity.node_id) {
+                if (store.reporter_incarnation != request.reporter) return error.StoreRootEnrollmentChanged;
+                continue;
+            }
+            const uri = std.Uri.parse(store.raft_url) catch return error.MissingPeerEndpoint;
+            const http = std.mem.eql(u8, uri.scheme, "http") or std.mem.eql(u8, uri.scheme, "https");
+            if (!http or uri.host == null or uri.user != null or uri.password != null or uri.query != null or uri.fragment != null)
+                return error.MissingPeerEndpoint;
+            endpoints[next] = .{ .node_id = identity.node_id, .base_uri = store.raft_url };
+            next += 1;
+        }
+        std.debug.assert(next == endpoints.len);
+        return endpoints;
+    }
+
+    fn enrolledStore(stores: []const antfly.metadata.table_manager.StoreRecord, identity: @import("../metadata/store_root_enrollment.zig").Identity) !*const antfly.metadata.table_manager.StoreRecord {
+        var found: ?*const antfly.metadata.table_manager.StoreRecord = null;
+        for (stores) |*store| {
+            if (store.node_id != identity.node_id and store.store_id != identity.store_id) continue;
+            if (found != null or store.node_id != identity.node_id or store.store_id != identity.store_id or
+                store.replica_root_incarnation != identity.root_incarnation or
+                !std.mem.eql(u8, &store.replica_root_public_key, &identity.public_key) or !std.mem.eql(u8, store.role, "data"))
+                return error.StoreRootEnrollmentChanged;
+            found = store;
+        }
+        return found orelse error.StoreRootEnrollmentChanged;
     }
 
     pub fn deinit(self: *ManagedCohortMount) void {
