@@ -11699,6 +11699,30 @@ static NSString *termite_metal_shader_source(void) {
            "    const uint lane = cooperative ? gid.x : 0u;\n"
            "    if (row >= p.rows || p.hidden_size == 0u) return;\n"
            "    const uint row_base = row * p.hidden_size;\n"
+           "#if defined(ANTFLY_PACKED_ROW_RMS)\n"
+           "    if (p.hidden_size == 2816u && p.rows > 32u && p.rows <= 896u) {\n"
+           "        device const packed_float4 *values = (device const packed_float4 *)(input + row_base);\n"
+           "        device const packed_float4 *weights = (device const packed_float4 *)weight;\n"
+           "        device packed_float4 *results = (device packed_float4 *)(output + row_base);\n"
+           "        const uint vectors = p.hidden_size / 4u;\n"
+           "        float inv_rms = 0.0f;\n"
+           "        if (lane == 0u) {\n"
+           "            float sum = 0.0f;\n"
+           "            for (uint i = 0; i < vectors; ++i) {\n"
+           "                float4 x = values[i];\n"
+           "                sum += x.x * x.x;\n"
+           "                sum += x.y * x.y;\n"
+           "                sum += x.z * x.z;\n"
+           "                sum += x.w * x.w;\n"
+           "            }\n"
+           "            inv_rms = rsqrt(sum / float(p.hidden_size) + p.eps);\n"
+           "        }\n"
+           "        if (cooperative) inv_rms = simd_broadcast_first(inv_rms);\n"
+           "        for (uint i = lane; i < vectors; i += cooperative ? grid.x : 1u)\n"
+           "            results[i] = float4(values[i]) * inv_rms * float4(weights[i]);\n"
+           "        return;\n"
+           "    }\n"
+           "#endif\n"
            "    float inv_rms = 0.0f;\n"
            "    if (lane == 0u) {\n"
            "    float mean_square = 0.0f;\n"
@@ -26150,6 +26174,9 @@ static id<MTLLibrary> termite_metal_make_library(id<MTLDevice> device, BOOL prec
     }
     if (precise_math && termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_PREFILL_FOUR_VALUES"))) {
         options.preprocessorMacros = @{ @"ANTFLY_PAGED_PREFILL_FOUR_VALUES": @1 };
+    }
+    if (!precise_math && termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_PREFILL_PACKED_RMS"))) {
+        options.preprocessorMacros = @{ @"ANTFLY_PACKED_ROW_RMS": @1 };
     }
     id<MTLLibrary> library = [device newLibraryWithSource:termite_metal_shader_source() options:options error:&error];
     if (library == nil && error != nil) {

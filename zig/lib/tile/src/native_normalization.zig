@@ -57,7 +57,36 @@ pub fn metalSerialRms(comptime name: []const u8, comptime rows: bool, comptime p
         "    const bool cooperative = grid.y > 1u;\n    const uint row = cooperative ? gid.y : gid.x;\n    const uint lane = cooperative ? gid.x : 0u;\n    if (row >= p.rows || p.hidden_size == 0u) return;\n    const uint row_base = row * p.hidden_size;\n"
     else
         "    if (gid != 0) return;\n    if (p.hidden_size == 0) return;\n";
-    const body = setup ++ (if (rows) "    float inv_rms = 0.0f;\n    if (lane == 0u) {\n" else "") ++ sum ++
+    // Packed loads preserve scalar accumulation order and accept four-byte buffer offsets.
+    const packed_rows = if (rows)
+        \\#if defined(ANTFLY_PACKED_ROW_RMS)
+        \\    if (p.hidden_size == 2816u && p.rows > 32u && p.rows <= 896u) {
+        \\        device const packed_float4 *values = (device const packed_float4 *)(input + row_base);
+        \\        device const packed_float4 *weights = (device const packed_float4 *)weight;
+        \\        device packed_float4 *results = (device packed_float4 *)(output + row_base);
+        \\        const uint vectors = p.hidden_size / 4u;
+        \\        float inv_rms = 0.0f;
+        \\        if (lane == 0u) {
+        \\            float sum = 0.0f;
+        \\            for (uint i = 0; i < vectors; ++i) {
+        \\                float4 x = values[i];
+        \\                sum += x.x * x.x;
+        \\                sum += x.y * x.y;
+        \\                sum += x.z * x.z;
+        \\                sum += x.w * x.w;
+        \\            }
+        \\            inv_rms = rsqrt(sum / float(p.hidden_size) + p.eps);
+        \\        }
+        \\        if (cooperative) inv_rms = simd_broadcast_first(inv_rms);
+        \\        for (uint i = lane; i < vectors; i += cooperative ? grid.x : 1u)
+        \\            results[i] = float4(values[i]) * inv_rms * float4(weights[i]);
+        \\        return;
+        \\    }
+        \\#endif
+        \\
+    else
+        "";
+    const body = setup ++ packed_rows ++ (if (rows) "    float inv_rms = 0.0f;\n    if (lane == 0u) {\n" else "") ++ sum ++
         (if (rows) "    inv_rms = rsqrt(mean_square + p.eps);\n    }\n    if (cooperative) inv_rms = simd_broadcast_first(inv_rms);\n    for (uint i = lane; i < p.hidden_size; i += cooperative ? grid.x : 1u) " else "    float inv_rms = rsqrt(mean_square + p.eps);\n    for (uint i = 0; i < p.hidden_size; ++i) ") ++ "output[" ++ base ++ "] = " ++ normalized ++ ";\n";
     return gpu.nativeMetalExport(name, &.{ .{ .name = "input" }, .{ .name = "weight" }, .{ .name = "output", .writable = true } }, params_type, attrs, body);
 }

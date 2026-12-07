@@ -1,0 +1,235 @@
+{
+  "host": "Stinkbug, M4 Max",
+  "screen": "870 prompt tokens, Q4_0 resident, four-row expert projections and device routing. Original CLI versus ad-hoc-signed copies with the embedded runtime Metal shader source replaced. Model, native instructions and invocation were held fixed. One native pair per individual candidate, then a combined pair and a reversed-order 32-token confirmation. Only prefill was screened.",
+  "first_token_screen": [
+    {
+      "candidate": "attention",
+      "original_sha256": "18bbf2bac4327e200be5b07ebe04b62f45ce9698dfd0f6635868011b6aab9481",
+      "candidate_sha256": "61b843208928f3dfe616d580941abe10b9edb30e003b4869b4730abbb3903fa4",
+      "control_prefill_ms": 1509,
+      "candidate_prefill_ms": 1449,
+      "token_id": 236798
+    },
+    {
+      "candidate": "normalization",
+      "original_sha256": "18bbf2bac4327e200be5b07ebe04b62f45ce9698dfd0f6635868011b6aab9481",
+      "candidate_sha256": "f3324c2665938d21ed7800081944bc3d35441dbbc309e2f1012536c3604e721c",
+      "control_prefill_ms": 1511,
+      "candidate_prefill_ms": 1314,
+      "token_id": 236798
+    },
+    {
+      "candidate": "both",
+      "original_sha256": "18bbf2bac4327e200be5b07ebe04b62f45ce9698dfd0f6635868011b6aab9481",
+      "candidate_sha256": "27dc557efbee1e9a5c1c7dadb455368e3e765ab3bfe351d541db2a930ead1a22",
+      "control_prefill_ms": 1509,
+      "candidate_prefill_ms": 1252,
+      "token_id": 236798
+    }
+  ],
+  "confirmation": [
+    {
+      "arm": "combined",
+      "matched_prefix": 32,
+      "prefill_ms": 1253,
+      "token_ids": [
+        236798,
+        13215,
+        7146,
+        659,
+        7436,
+        573,
+        4903,
+        236772,
+        53767,
+        112168,
+        1547,
+        901,
+        4959,
+        4940,
+        19874,
+        1131,
+        8143,
+        236764,
+        48835,
+        564,
+        236786,
+        236806,
+        684,
+        173739,
+        12496,
+        528,
+        6571,
+        236761,
+        1174,
+        4313,
+        86050,
+        13403
+      ],
+      "timing_sha256": "643113dfee4e10822a1d1b79bd0bfd3426251ab7559be9dba0eb68d707ff2483",
+      "decode_ms": 454
+    },
+    {
+      "arm": "control",
+      "matched_prefix": 32,
+      "prefill_ms": 1507,
+      "token_ids": [
+        236798,
+        13215,
+        7146,
+        659,
+        7436,
+        573,
+        4903,
+        236772,
+        53767,
+        112168,
+        1547,
+        901,
+        4959,
+        4940,
+        19874,
+        1131,
+        8143,
+        236764,
+        48835,
+        564,
+        236786,
+        236806,
+        684,
+        173739,
+        12496,
+        528,
+        6571,
+        236761,
+        1174,
+        4313,
+        86050,
+        13403
+      ],
+      "timing_sha256": "d1d0dd5fdec1036ee9323efb4c8ffc54d18c7f162fbf096a541772d4f574cd3f",
+      "decode_ms": 456
+    },
+    {
+      "arm": "pinned",
+      "prefill_ms": 699.19,
+      "binary_sha256": "1501e9c7f78fbbc0c57fd554eccd0639c0d8c08f4ba78630a059fc487c40f63a",
+      "decode_ms": 330.28
+    }
+  ],
+  "native_prompt_ids_sha256_le_i32": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+  "decision": "Stop before 512-token repetitions. The combined 32-output trial matched the frozen prefix and exceeded the 15% native prefill screen. Pinned prefill was still faster.",
+  "wolfspider_integrated_shader_oracle": {
+    "comparison": "Each case compares all FP32 words with the original serial Metal RMS, checks output guard bytes and samples three rows against FP64. Offsets in bytes.",
+    "cases": [
+      {
+        "rows": 166,
+        "width": 2816,
+        "offset": 4,
+        "cooperative": false,
+        "exact_words": 467456,
+        "max_sampled_fp64_error": 8.676861058543039e-07,
+        "output_sha256": "b3da4aab1b9b02f52501a5d9bf4e74b43d7cb935d3cbe4bbc70ea6de18b49fb6"
+      },
+      {
+        "rows": 166,
+        "width": 2816,
+        "offset": 4,
+        "cooperative": true,
+        "exact_words": 467456,
+        "max_sampled_fp64_error": 8.676861058543039e-07,
+        "output_sha256": "b3da4aab1b9b02f52501a5d9bf4e74b43d7cb935d3cbe4bbc70ea6de18b49fb6"
+      },
+      {
+        "rows": 870,
+        "width": 2816,
+        "offset": 0,
+        "cooperative": false,
+        "exact_words": 2449920,
+        "max_sampled_fp64_error": 9.833493626043577e-07,
+        "output_sha256": "a272b1d0b00c28ad3625377594bb3679f6c76cf0e578e9df7a125c78c55f3f63"
+      },
+      {
+        "rows": 870,
+        "width": 2816,
+        "offset": 0,
+        "cooperative": true,
+        "exact_words": 2449920,
+        "max_sampled_fp64_error": 9.833493626043577e-07,
+        "output_sha256": "a272b1d0b00c28ad3625377594bb3679f6c76cf0e578e9df7a125c78c55f3f63"
+      },
+      {
+        "rows": 896,
+        "width": 2816,
+        "offset": 4,
+        "cooperative": false,
+        "exact_words": 2523136,
+        "max_sampled_fp64_error": 2.593136556594544e-07,
+        "output_sha256": "20847330883350838fa6e2e9c3ba310f6ecd5b592c09b5d18d5a56741adf7013"
+      },
+      {
+        "rows": 896,
+        "width": 2816,
+        "offset": 4,
+        "cooperative": true,
+        "exact_words": 2523136,
+        "max_sampled_fp64_error": 2.593136556594544e-07,
+        "output_sha256": "20847330883350838fa6e2e9c3ba310f6ecd5b592c09b5d18d5a56741adf7013"
+      },
+      {
+        "rows": 33,
+        "width": 377,
+        "offset": 4,
+        "cooperative": false,
+        "exact_words": 12441,
+        "max_sampled_fp64_error": 3.059916064973578e-07,
+        "output_sha256": "4e94abf5315423bd59487810957ed92647d35ccfc379f26492162eac15c7bb09"
+      },
+      {
+        "rows": 33,
+        "width": 377,
+        "offset": 4,
+        "cooperative": true,
+        "exact_words": 12441,
+        "max_sampled_fp64_error": 3.059916064973578e-07,
+        "output_sha256": "4e94abf5315423bd59487810957ed92647d35ccfc379f26492162eac15c7bb09"
+      },
+      {
+        "rows": 32,
+        "width": 2816,
+        "offset": 4,
+        "cooperative": false,
+        "exact_words": 90112,
+        "max_sampled_fp64_error": 5.043537034676859e-07,
+        "output_sha256": "627cec527f7e2530e0f34f21f281aaaf3184ba90aa395af927252f92953a6e22"
+      },
+      {
+        "rows": 32,
+        "width": 2816,
+        "offset": 4,
+        "cooperative": true,
+        "exact_words": 90112,
+        "max_sampled_fp64_error": 5.043537034676859e-07,
+        "output_sha256": "627cec527f7e2530e0f34f21f281aaaf3184ba90aa395af927252f92953a6e22"
+      },
+      {
+        "rows": 897,
+        "width": 2816,
+        "offset": 0,
+        "cooperative": false,
+        "exact_words": 2525952,
+        "max_sampled_fp64_error": 1.1071482908242558e-06,
+        "output_sha256": "6b2f910f39f42856a93fed74479d980c988c56503de1a9137976e574f33eb85a"
+      },
+      {
+        "rows": 897,
+        "width": 2816,
+        "offset": 0,
+        "cooperative": true,
+        "exact_words": 2525952,
+        "max_sampled_fp64_error": 1.1071482908242558e-06,
+        "output_sha256": "6b2f910f39f42856a93fed74479d980c988c56503de1a9137976e574f33eb85a"
+      }
+    ]
+  }
+}
