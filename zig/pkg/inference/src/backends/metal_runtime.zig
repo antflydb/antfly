@@ -14186,8 +14186,11 @@ test "metal prefill direct KV is selected-only, bounded, rollback-safe, and coun
 
     // The checked-in renderer output and embedded hd256 source both start at
     // the first 32-token tile that can intersect the live sliding window.
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "uint kc_start = 0u; if (p.swa_scan_clamp != 0u && p.sliding_window != 0u)"));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "for (uint kc = kc_start; kc < p.kv_tokens; kc += 32u)"));
+    const hd256_start = std.mem.indexOf(u8, source, "kernel void antfly_paged_attention_prefill_flash_generated_msl_v1(") orelse return error.TestUnexpectedResult;
+    const hd256_end = std.mem.indexOf(u8, source[hd256_start..], "kernel void antfly_paged_attention_prefill_flash_hd512_generated_msl_v1(") orelse return error.TestUnexpectedResult;
+    const hd256 = source[hd256_start..][0..hd256_end];
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, hd256, "uint kc_start = 0u; if (p.swa_scan_clamp != 0u && p.sliding_window != 0u)"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, hd256, "for (uint kc = kc_start; kc < p.kv_tokens; kc += 32u)"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, generated, "uint kc_start = 0u; if (p.swa_scan_clamp != 0u && p.sliding_window != 0u)"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, generated, "for (uint kc = kc_start; kc < p.kv_tokens; kc += 32u)"));
 
@@ -14198,11 +14201,16 @@ test "metal prefill direct KV is selected-only, bounded, rollback-safe, and coun
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "runtime.swa_scan_clamp_enabled = source_runtime->swa_scan_clamp_enabled"));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, source, "termite_metal_swa_scan_clamp_disabled"));
 
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "(uint64_t)base + (uint64_t)(kv_tokens - 1u) > UINT32_MAX"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "bool contiguous = tokens - 1u <= UINT32_MAX - offsets[0];"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "contiguous &= start == expected;"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, source, ".block_count = (uint32_t)needed_blocks"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, source, "const size_t block_table_bytes = needed_blocks * sizeof(uint32_t)"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, source, "const bool use_prefill_direct_kv = (use_prefill_hd512 || use_prefill_sg)"));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, source, "params.contiguous_blocks = 1u"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(
+        u8,
+        source,
+        "if (use_prefill_direct_kv) {\n        params.contiguous_base_token = block_table[0];\n        params.contiguous_blocks = 1u;",
+    ));
     try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, source, "termite_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv)"));
 
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "[device supportsFamily:MTLGPUFamilyApple7]"));
