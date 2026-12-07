@@ -34,6 +34,19 @@
       {"arm": "antfly", "budget_mib": 4096, "prefill_ms": 9962, "decode_ms": 5044, "fresh_s": 15.721593},
       {"arm": "antfly", "budget_mib": 6144, "prefill_ms": 10028, "decode_ms": 4900, "fresh_s": 15.654896},
       {"arm": "pinned", "prefill_ms": 22833.08, "decode_ms": 5676.58, "fresh_s": 58.019094}
+    ],
+    "reverse_order_runs": [
+      {"arm": "pinned", "prefill_ms": 15651.24, "decode_ms": 3130.33, "fresh_s": 48.036688},
+      {"arm": "antfly", "budget_mib": 6144, "prefill_ms": 11292, "decode_ms": 5285, "fresh_s": 17.552379},
+      {"arm": "antfly", "budget_mib": 4096, "prefill_ms": 10791, "decode_ms": 4901, "fresh_s": 16.488439}
+    ]
+  },
+  "pinned_fixed_history": {
+    "binary_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+    "scope": "One separate automatic-fit pinned replay per workload. Prompt IDs matched the natural pairs. Pinned consumed and emitted the complete frozen native continuation in both cases.",
+    "runs": [
+      {"prompt_tokens": 29, "output_tokens": 16, "prefill_ms": 6771.31, "decode_ms": 1580.04, "fresh_s": 43.781357, "matching_ids": 16},
+      {"prompt_tokens": 870, "output_tokens": 32, "prefill_ms": 24058.63, "decode_ms": 6114.82, "fresh_s": 51.774493, "matching_ids": 32}
     ]
   },
   "earlier_package": {
