@@ -1,0 +1,32 @@
+--- a/zig/pkg/inference/src/graph/templates/metal_paged_decode_native.metal
++++ b/zig/pkg/inference/src/graph/templates/metal_paged_decode_native.metal
+@@ -25,7 +25,14 @@
+         uint(min(ulong(p.kv_tokens), ulong(oldest_delta) + 1ul));
+     const uint begin = !clip || oldest_delta < p.sliding_window ? 0u : min(end, oldest_delta - p.sliding_window + 1u);
+     const uint aligned = (begin / NT) * NT;
+-    for (uint base = aligned; base < end; base += NSG) { uint ki = base + uint(sgitg); bool allowed = ki < end && all_tokens_allowed; if (ki < end && !allowed) { uint key_pos = p.kv_position_offset + ki; allowed = key_pos <= query_pos; if (p.sliding_window != 0u && allowed) allowed = (query_pos - key_pos) < p.sliding_window; } uint physical_token = allowed ? antfly_paged_attention_1x_page_token(block_table, p, ki) : 0xffffffffu; if (physical_token == 0xffffffffu) allowed = false; float acc = 0.0f; if (allowed) { const device half *k_half = reinterpret_cast<const device half *>(encoded_key + physical_token * p.key_row_bytes); for (uint d = uint(lane); d < p.head_dim; d += NW) acc += q[q_base + d] * float(k_half[kv_head_base + d]); } float score = allowed ? simd_sum(acc) * scale : -3.402823466e+38f; if (!isfinite(score)) score = -3.402823466e+38f; if (lane == 0u && ki < end) { scores[ki] = score; phys_tokens[ki] = as_type<float>(allowed ? physical_token : 0u); } }
++    const bool affine = clip && p.contiguous_blocks != 0u;
++    float query_lane[8];
++    if (clip) {
++        for (uint k = 0; k < 8; ++k) query_lane[k] = q[q_base + uint(lane) + 32u * k];
++    }
++    for (uint base = aligned; base < end; base += NSG) { uint ki = base + uint(sgitg); bool allowed = ki < end && all_tokens_allowed; if (ki < end && !allowed) { uint key_pos = p.kv_position_offset + ki; allowed = key_pos <= query_pos; if (p.sliding_window != 0u && allowed) allowed = (query_pos - key_pos) < p.sliding_window; } uint physical_token = allowed ? antfly_paged_attention_1x_page_token(block_table, p, ki) : 0xffffffffu; if (physical_token == 0xffffffffu) allowed = false; float acc = 0.0f; if (allowed) { const device half *k_half = reinterpret_cast<const device half *>(encoded_key + physical_token * p.key_row_bytes); if (clip) {
++        for (uint k = 0; k < 8; ++k) acc += query_lane[k] * float(k_half[kv_head_base + uint(lane) + 32u*k]);
++    } else for (uint d = uint(lane); d < p.head_dim; d += NW) acc += q[q_base + d] * float(k_half[kv_head_base + d]); } float score = allowed ? simd_sum(acc) * scale : -3.402823466e+38f; if (!isfinite(score)) score = -3.402823466e+38f; if (lane == 0u && ki < end) { scores[ki] = score; phys_tokens[ki] = as_type<float>(allowed ? physical_token : 0u); } }
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+     float local_best = -3.402823466e+38f;
+     for (uint ki = aligned + uint(tid); ki < end; ki += NT) {
+@@ -45,6 +52,13 @@
+         const device half *v_col = v_half + kv_head_base + d;
+         float value = 0.0f;
+         uint ki = begin;
++        if (affine) {
++            const device half *v = v_col + (p.contiguous_base_token + begin) * p.v_row_stride;
++            for (; ki < end; ++ki, v += p.v_row_stride) {
++                float weight = scores[ki];
++                value += weight * select(float(*v), 0.0f, weight == 0.0f);
++            }
++        }
+ #if defined(ANTFLY_PAGED_PREFILL_FOUR_VALUES)
+         if (clip) {
+             // Load four independent values, then accumulate in the original key order.

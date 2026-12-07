@@ -3,7 +3,10 @@
   "scope": "One warm-file fresh process per native arm. Split precision arms used separately signed copies of the same Wolfspider package with the embedded shader replaced. The 709.48 ms pinned 870-token result was measured previously. Long-prompt results cover the first 32 output tokens only.",
   "controls": {
     "870 precision": "Ordered resident normalization, device routing, four-row paired Q4 and four-value scalar attention. Flash arms request width-256 flash. FP32 query also moves scaling after the dot. FP32 probability widens V and retains probabilities in FP32 for the value product.",
-    "3750 packed-four": "Both arms request the named long profile, ordered normalization, separate encoders and device routing. Packed-four adds packed normalization and four-value attention. The Wolfspider pair also explicitly requests four-row paired Q4 in both arms."
+    "3750 packed-four": "Both arms request the named long profile, ordered normalization, separate encoders and device routing. Packed-four adds packed normalization and four-value attention. The Wolfspider pair also explicitly requests four-row paired Q4 in both arms.",
+    "direct-contiguous-kv-cap32": "Same ordered-four settings in both arms. The separately signed candidate caches eight FP32 query elements per SIMD lane. When the page table supplies one contiguous span, its value loop advances a pointer by the KV row stride and preserves chronological accumulation.",
+    "direct-contiguous-kv-shuffle-cap32": "Also reduces the last 32 softmax denominator partials inside one SIMD group with descending shuffle distances 16, 8, 4, 2, 1. Control uses the ordered-four scalar attention path.",
+    "paired-query-heads-cap32": "With contiguous KV, one group computes both query heads associated with a KV head. K/V loads are shared, each query retains separate FP32 dot products, softmax and chronological value sums. The pilot measures the complete request; branch hit counts were not recorded."
   },
   "screens": {
     "scalar32": {
@@ -136,6 +139,75 @@
           "decode_ms": 430,
           "prefill_ms": 4097,
           "output_ids_sha256_le_i32": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c"
+        }
+      ]
+    },
+    "direct-contiguous-kv-cap32": {
+      "host": "Stinkbug",
+      "package_sha256": "96eae4af93c5c2125649f3922bccf9fc0e4e69fb694231d6cc47bb99d2784d14",
+      "candidate_sha256": "57360cba4db52bb7b01f7c8a23c4007ad24bf75e2b33301bc603fc3a14d9a85f",
+      "prompt_tokens": 870,
+      "output_tokens": 32,
+      "runs": [
+        {
+          "arm": "control",
+          "matched_prefix": 32,
+          "decode_ms": 456,
+          "prefill_ms": 1156,
+          "output_ids_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+        },
+        {
+          "arm": "affine",
+          "matched_prefix": 32,
+          "decode_ms": 459,
+          "prefill_ms": 1110,
+          "output_ids_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+        }
+      ]
+    },
+    "direct-contiguous-kv-shuffle-cap32": {
+      "host": "Stinkbug",
+      "package_sha256": "96eae4af93c5c2125649f3922bccf9fc0e4e69fb694231d6cc47bb99d2784d14",
+      "candidate_sha256": "7011f4e3a0e513c492c97ba8c293678a28d28bb3a763688da6cfc186037927cc",
+      "prompt_tokens": 870,
+      "output_tokens": 32,
+      "runs": [
+        {
+          "arm": "control",
+          "matched_prefix": 32,
+          "decode_ms": 452,
+          "prefill_ms": 1149,
+          "output_ids_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+        },
+        {
+          "arm": "affine",
+          "matched_prefix": 32,
+          "decode_ms": 456,
+          "prefill_ms": 1108,
+          "output_ids_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+        }
+      ]
+    },
+    "paired-query-heads-cap32": {
+      "host": "Stinkbug",
+      "package_sha256": "96eae4af93c5c2125649f3922bccf9fc0e4e69fb694231d6cc47bb99d2784d14",
+      "candidate_sha256": "e97835e04c7aa81737d1bdd3397f8438211bb1ea585c0ae717353d39dc0cb7ad",
+      "prompt_tokens": 870,
+      "output_tokens": 32,
+      "runs": [
+        {
+          "arm": "control",
+          "matched_prefix": 32,
+          "decode_ms": 454,
+          "prefill_ms": 1152,
+          "output_ids_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+        },
+        {
+          "arm": "paired-query-heads",
+          "matched_prefix": 32,
+          "decode_ms": 453,
+          "prefill_ms": 1151,
+          "output_ids_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
         }
       ]
     }
