@@ -20,6 +20,7 @@ import hashlib
 import os
 from pathlib import Path
 import json
+import socket
 import subprocess
 import sys
 import tempfile
@@ -40,6 +41,68 @@ class PipelineTest(unittest.TestCase):
             digests = asyncio.run(file_digests("local", list(map(str, paths))))
             expected = [hashlib.sha256(data).hexdigest() for data in contents]
             self.assertEqual(digests, expected)
+
+    def test_public_generation_applies_profile_to_the_correct_workers(self):
+        import a4b_pipeline as pipeline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "placement.json"
+            recorded = dict(
+                version=1,
+                caller=socket.gethostname(),
+                hosts=["first", "second"],
+                caller_worker=0,
+                worker_known_hosts="/trusted/worker-hosts",
+            )
+            argv = [
+                "model",
+                "prompt",
+                "--a4b-worker",
+                "local",
+                "binary",
+                "-",
+                "15",
+                "--a4b-worker",
+                "second",
+                "binary",
+                "-",
+                "30",
+                "--a4b-sha256",
+                "0" * 64,
+                "--coordinator-profile",
+                str(profile),
+            ]
+            for selected, first in ((None, "local"), (1, "first")):
+                profile.write_text(
+                    json.dumps(dict(recorded, coordinator_worker=selected))
+                )
+                with (
+                    self.subTest(selected=selected),
+                    patch.object(sys, "argv", ["antfly"]),
+                    patch.object(pipeline, "main", return_value={"text": ""}),
+                    patch("builtins.print"),
+                ):
+                    pipeline.public_generate(argv)
+                    run = sys.argv
+                    self.assertEqual(run[run.index("--worker") + 1], first)
+                    self.assertEqual(
+                        run[run.index("--worker-known-hosts") + 1],
+                        "/trusted/worker-hosts",
+                    )
+                    self.assertEqual(
+                        "--coordinator-worker" in run, selected is not None
+                    )
+                    if selected is not None:
+                        self.assertEqual(
+                            run[run.index("--coordinator-worker") + 1], "1"
+                        )
+            profile.write_text(
+                json.dumps(
+                    dict(recorded, coordinator_worker=0, hosts=["second", "first"])
+                )
+            )
+            with patch("sys.stderr"), self.assertRaises(SystemExit):
+                pipeline.public_generate(argv)
 
     def test_raw_read_ahead_fetches_the_entire_frame_before_forwarding(self):
         data = bytes(64 * 1024 + 16)
