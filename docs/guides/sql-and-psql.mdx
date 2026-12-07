@@ -248,7 +248,8 @@ For example, execute `SELECT pgp_sym_encrypt($1::text, $2::text)` with the
 message and passphrase as parameters. To read the result, bind the returned
 bytes and the same passphrase to `SELECT pgp_sym_decrypt($1::bytea, $2::text)`.
 Use the binary overloads for arbitrary bytes. A SQL NULL in either argument
-produces NULL. A wrong passphrase or damaged ciphertext produces an error.
+produces NULL. An empty passphrase, a wrong passphrase or damaged ciphertext
+raises SQLSTATE `39000`. Whitespace is part of the passphrase.
 
 These built-in functions support PostgreSQL pgcrypto's default uncompressed
 symmetric OpenPGP profile with AES-128, an iterated salted SHA-1 key derivation

@@ -91,6 +91,27 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                     assert failure.value.sqlstate == "39000"
                     assert password not in str(failure.value)
                     assert text not in str(failure.value)
+            for src, dst in ((antfly, reference), (reference, antfly)):
+                for suffix, data in (("", text), ("_bytea", text.encode())):
+                    kind = "bytea" if suffix else "text"
+                    encrypt = f"SELECT pgp_sym_encrypt{suffix}(%s::{kind}, %s::text)"
+                    decrypt = f"SELECT pgp_sym_decrypt{suffix}(%s::bytea, %s::text)"
+                    message = src.execute(encrypt, (data, " ")).fetchone()[0]
+                    assert dst.execute(decrypt, (message, " ")).fetchone()[0] == data
+                    for sql, arg in (
+                        (encrypt, data),
+                        (decrypt, message),
+                        (decrypt, b""),
+                    ):
+                        with pytest.raises(psycopg.Error) as failure:
+                            dst.execute(sql, (arg, ""))
+                        assert failure.value.sqlstate == "39000"
+                        assert (
+                            failure.value.diag.message_primary
+                            == "Illegal argument to function"
+                        )
+                    for sql in (encrypt, decrypt):
+                        assert dst.execute(sql, (None, "")).fetchone()[0] is None
             antfly.execute("CREATE TABLE vault (id BIGINT PRIMARY KEY, secret bytea)")
             antfly.execute(
                 "INSERT INTO vault (id, secret) VALUES (1, pgp_sym_encrypt(%s, %s))",

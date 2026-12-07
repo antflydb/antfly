@@ -190,6 +190,7 @@ fn crypt(comptime decrypting: bool, bytes: []u8, key: [16]u8, work: *Context) !v
 
 pub fn encrypt(alloc: Allocator, kind: Kind, data: []const u8, password: []const u8, entropy: *const [entropy_size]u8, max_bytes: usize, work: *Context) ![]u8 {
     try work.charge(0);
+    if (password.len == 0) return error.PgpEmptyPassphrase;
     if (data.len > std.math.maxInt(u32) - 128 or data.len > max_bytes or password.len > max_bytes) return error.PgpValueTooLarge;
     const literal_len = data.len + 6;
     const encrypted_len = 1 + 18 + 1 + lengthBytes(literal_len) + literal_len + 22;
@@ -229,6 +230,7 @@ pub fn encrypt(alloc: Allocator, kind: Kind, data: []const u8, password: []const
 
 pub fn decrypt(alloc: Allocator, requested: Kind, ciphertext: []const u8, password: []const u8, max_bytes: usize, work: *Context) ![]u8 {
     try work.charge(0);
+    if (password.len == 0) return error.PgpEmptyPassphrase;
     if (ciphertext.len > max_bytes or password.len > max_bytes) return error.PgpValueTooLarge;
     var input = ciphertext;
     const session = try Packet.read(alloc, &input, 3, 13);
@@ -284,6 +286,15 @@ test "pgcrypto default symmetric messages from PostgreSQL 18.7" {
         if (case.kind == .binary) try std.testing.expectError(error.PgpBinaryData, decrypt(std.testing.allocator, .text, encrypted, "pgcrypto-fixture", 1024, &work));
         encrypted[encrypted.len - 1] ^= 1;
         try std.testing.expectError(error.InvalidPgpMessage, decrypt(std.testing.allocator, case.kind, encrypted, "pgcrypto-fixture", 1024, &work));
+    }
+}
+
+test "pgcrypto rejects an empty passphrase before processing a value" {
+    var work: Context = .{ .alloc = std.testing.allocator };
+    const entropy: [entropy_size]u8 = @splat(0);
+    for ([_]Kind{ .text, .binary }) |kind| {
+        try std.testing.expectError(error.PgpEmptyPassphrase, encrypt(std.testing.failing_allocator, kind, "", "", &entropy, 1024, &work));
+        try std.testing.expectError(error.PgpEmptyPassphrase, decrypt(std.testing.failing_allocator, kind, "", "", 1024, &work));
     }
 }
 

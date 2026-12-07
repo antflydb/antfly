@@ -151,6 +151,7 @@ pub fn describe(err: anyerror) Diagnostic {
     }
     return switch (err) {
         error.InvalidPgpMessage, error.UnsupportedPgpProfile => .{ .code = "39000", .message = "Wrong key, corrupt data, or unsupported OpenPGP message." },
+        error.PgpEmptyPassphrase => .{ .code = "39000", .message = "Illegal argument to function" },
         error.PgpBinaryData, error.InvalidPgpText => .{ .code = "39000", .message = "The encrypted value cannot be returned as text." },
         error.PgpValueTooLarge => .{ .code = "54000", .message = "The encrypted value exceeds the SQL value limit." },
         error.InvalidSqlRelationPersistence => .{ .code = "22023", .message = "The relation persistence binding is invalid.", .retryable = false },
