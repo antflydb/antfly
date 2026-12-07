@@ -65,6 +65,20 @@ test "QuePaxa HTTP first round reads the proposer payload once for all voters" {
     try std.testing.expectEqualSlices(u8, &bytes, recovered.bytes());
 }
 
+test "QuePaxa HTTP a zero-round submission binds without recording a vote" {
+    var cluster: Cluster = undefined;
+    try cluster.initGroups(group_id, 0, true, members, null);
+    defer cluster.deinit();
+    var rng = std.Random.DefaultPrng.init(20);
+    const preferred = &cluster.peers[0];
+    try std.testing.expectError(error.ProposalBudgetExhausted, preferred.submitAfter(0, 11, "insert", rng.random(), 0));
+    const slot = try cluster.logs[0].slot(1);
+    try std.testing.expect((try cluster.logs[0].recordedValue(slot)) == null);
+    try std.testing.expectEqual(@as(u64, 0), try cluster.logs[0].readUpperBound());
+    try std.testing.expectEqual(1, try preferred.submitAfter(0, 11, "insert", rng.random(), 8));
+    try std.testing.expectEqual(Log.digest(11, "insert"), (try cluster.logs[0].decision(slot)).?);
+}
+
 test "QuePaxa HTTP records the next vote with its predecessor and falls back for older peers" {
     const Wire = Log.PeerProtocol;
     const Http = @import("antfly").raft.transport.http_common;

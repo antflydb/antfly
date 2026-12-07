@@ -157,6 +157,57 @@ test "QuePaxa persists payload and initial consensus transition together" {
     }
 }
 
+test "QuePaxa commits the preferred binding and local vote together" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(3, WAL);
+    const config: Log.Config = .{ .node = 1, .group = 6, .epoch = 1, .members = .{ 1, 2, 3 }, .ordered_membership = true };
+    const path = "/quepaxa/preferred-votes";
+    const value = Log.digest(1, "insert");
+    const later = Log.digest(2, "update");
+    var rng = std.Random.DefaultPrng.init(43);
+    for ([_]bool{ false, true }) |no_sync| {
+        var device = @import("wal").storage_sim.ModeledDevice.init(a);
+        defer device.deinit();
+        const options: @import("wal").WalOptions = .{ .backend = .lsm, .storage = device.storage(), .no_sync = no_sync, .lsm_options = .{ .wal_segment_bytes = 32 } };
+        {
+            var wal = try WAL.open(path, options);
+            defer wal.abandonAfterCrash();
+            var log = try Log.create(a, &wal, config);
+            defer log.deinit();
+            const commits = wal.statsSnapshot().physical_commits;
+            var proposal = try log.proposeAndVoteWithPayload(1, value, 1, "insert");
+            try std.testing.expectEqual(@as(u64, 4), wal.lastLsn());
+            try std.testing.expectEqual(@as(u64, 1), try log.readUpperBound());
+            try std.testing.expectEqual(@as(u64, 0), log.committed);
+            const req = try proposal.request(0, rng.random());
+            const vote = try log.record(req);
+            try std.testing.expectEqualDeep(req.proposal, vote.first);
+            try std.testing.expectEqual(commits + 1, wal.statsSnapshot().physical_commits);
+            try log.learnFrom(2, try log.slot(1), value);
+            device.injectSyncFailure();
+            try std.testing.expectError(error.InjectedSyncFault, log.proposeAndVoteWithPayload(2, later, 2, "update"));
+            try std.testing.expectError(error.RecoveryRequired, log.readUpperBound());
+            try device.device().crash();
+        }
+        var wal = try WAL.open(path, options);
+        defer wal.close();
+        try std.testing.expect(wal.lastLsn() == 5 or wal.lastLsn() == 8);
+        var log = try Log.recover(a, &wal, config);
+        defer log.deinit();
+        try std.testing.expectEqual(value, (try log.decision(try log.slot(1))).?);
+        try std.testing.expectEqual(value, (try log.recordedValue(try log.slot(1))).?);
+        if (wal.lastLsn() == 8) {
+            const other = Log.digest(3, "retry");
+            var proposal = try log.proposeAndVoteWithPayload(2, other, 3, "retry");
+            const req = try proposal.request(0, rng.random());
+            try std.testing.expectEqual(later, req.proposal.value);
+            try std.testing.expectEqualDeep(req.proposal, (try log.record(req)).first);
+        } else {
+            try std.testing.expect((try log.recordedValue(try log.slot(2))) == null);
+        }
+    }
+}
+
 test "QuePaxa commits the predecessor decision and next vote in one transaction" {
     const a = std.testing.allocator;
     const Log = qp.ReplicaLog(3, WAL);

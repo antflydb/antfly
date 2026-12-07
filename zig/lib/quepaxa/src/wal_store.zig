@@ -85,10 +85,21 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
             _ = try self.append(image, .{ .slot = slot, .kind = .record, .step = req.step, .proposal = req.proposal }, &.{});
         }
 
-        pub fn bindAfterPayload(self: *Self, slot: SlotId, value: Value, frame: []const u8) !u64 {
+        pub fn bindAfterPayload(self: *Self, slot: SlotId, value: Value, frame: []const u8, record_vote: bool) !struct { lsn: u64, voted: bool } {
             const image = try self.get(slot);
-            if (image.initial != null) return self.appendFrame(frame);
-            return self.append(image, .{ .slot = slot, .kind = .bind, .step = 0, .proposal = .{ .value = value } }, &.{frame});
+            if (image.initial != null) return .{ .lsn = try self.appendFrame(frame), .voted = false };
+            const binding: Event = .{ .slot = slot, .kind = .bind, .step = 0, .proposal = .{ .value = value } };
+            if (record_vote and @hasDecl(Wal, "appendSyncedTriple")) {
+                const req = Q.Proposer.preferredInitialRequest(slot, value);
+                const next = try image.recorder.after(req);
+                if (!std.meta.eql(next, image.recorder)) {
+                    const encoded_binding = self.encode(binding);
+                    const vote: Event = .{ .slot = slot, .kind = .record, .step = req.step, .proposal = req.proposal };
+                    const lsn = try self.append(.{ .initial = value, .recorder = image.recorder }, vote, &.{ frame, &encoded_binding });
+                    return .{ .lsn = lsn, .voted = true };
+                }
+            }
+            return .{ .lsn = try self.append(image, binding, &.{frame}), .voted = false };
         }
 
         pub fn recordWithFrames(self: *Self, req: Q.Request, prefix: []const []const u8) !struct { lsn: u64, reply: Q.Reply } {
@@ -118,6 +129,16 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
         fn append(self: *Self, image: Image, event: Event, prefix: []const []const u8) !u64 {
             const next = try apply(image, event);
             if (!self.images.contains(event.slot)) try self.images.ensureUnusedCapacity(self.a, 1);
+            const frame = self.encode(event);
+            var frames: [3][]const u8 = undefined;
+            @memcpy(frames[0..prefix.len], prefix);
+            frames[prefix.len] = &frame;
+            const lsn = try self.appendFrames(frames[0 .. prefix.len + 1]);
+            self.images.putAssumeCapacity(event.slot, next);
+            return lsn;
+        }
+
+        fn encode(self: *const Self, event: Event) Frame {
             var frame: Frame = undefined;
             @memcpy(frame[0..4], "QPX1");
             frame[4] = voters;
@@ -131,12 +152,7 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
             std.mem.writeInt(u32, frame[48..52], event.proposal.priority, .little);
             frame[52] = event.proposal.author;
             std.mem.writeInt(Value, frame[53..], event.proposal.value, .little);
-            var frames: [3][]const u8 = undefined;
-            @memcpy(frames[0..prefix.len], prefix);
-            frames[prefix.len] = &frame;
-            const lsn = try self.appendFrames(frames[0 .. prefix.len + 1]);
-            self.images.putAssumeCapacity(event.slot, next);
-            return lsn;
+            return frame;
         }
 
         // Consecutive logical frames retain their original replay order.
