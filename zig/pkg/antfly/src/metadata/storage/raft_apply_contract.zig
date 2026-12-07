@@ -395,6 +395,7 @@ pub fn transitionMutatesRelationSource(command: anytype) bool {
         .decide_relational_index_publication,
         .ack_relational_index_publication,
         .apply_fk_initial_create,
+        .reserve_managed_table,
         .upsert_table,
         .compare_and_replace_table,
         .remove_table,

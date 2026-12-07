@@ -232,7 +232,8 @@ fn publishLiveRelationRootWithCoverageForTest(store: *RaftApplyStore, a: std.mem
     var txn = try store.store.beginWriteTxn();
     errdefer txn.abort();
     try std.testing.expect(try proof.matchesTxn(&txn));
-    _ = try relation_reconciliation.publishVerifiedRoot(&txn, ready, epoch, null);
+    const previous = try relation_reconciliation.LiveStore(docstore.DocStore.Txn).open(&txn, group);
+    _ = try relation_reconciliation.publishVerifiedRoot(&txn, ready, epoch, if (previous) |live| live.root else null);
     try verifyRelationCheckpointTxn(a, &txn);
     try txn.commit();
     return ready;
@@ -24804,13 +24805,11 @@ pub const RaftApplyStore = struct {
         const meta = try system_catalog_storage.readMeta(a, &txn, group);
         const location = try managedTableCatalogLocation(a, &txn, group, request.namespace_id);
         const key: relation_names.Key = .{ .namespace_id = request.namespace_id, .name = request.logical_name };
-        const name_key = try key.storageKeyAlloc(a, group);
+        var registry = try RelationRegistry(docstore.DocStore.Txn).init(a, &txn, group);
         var revision = meta.revision;
         var oid: u64 = undefined;
         var previous: ?[]const u8 = null;
-        if (try stagingGet(&txn, name_key)) |stored| {
-            const entry = try relation_names.Entry.decode(stored);
-            try key.validateEntry(entry);
+        if (try registry.getEntry(key)) |entry| {
             if (entry.active != null) return error.CatalogAlreadyExists;
             if (entry.pending) |owner| {
                 const plan_key = try managed_birth.keyForTable(&buf, group, owner.table_id);
@@ -24870,7 +24869,15 @@ pub const RaftApplyStore = struct {
         const pending = parsed.value;
         if (pending.group != group or !try metadataIncarnationMatchesTxn(txn, group, pending.cluster)) return error.CatalogGenerationChanged;
         var buf: [128]u8 = undefined;
-        if (try stagingGet(txn, try pending.key(&buf)) != null) return managed_birth.stage(a, txn, pending);
+        const claim = try pending.claim(a);
+        var registry = try RelationRegistry(docstore.DocStore.Txn).init(a, txn, group);
+        const current = (try registry.getEntry(claim.key)) orelse relation_names.Entry{};
+        const adopted = try relationWriterEnabledTxn(txn, group);
+        if (try stagingGet(txn, try pending.key(&buf)) != null) {
+            _ = try managed_birth.stagePlan(a, txn, pending, current);
+            return;
+        }
+        if (!current.empty()) return error.CatalogAlreadyExists;
 
         const meta = try system_catalog_storage.readMeta(a, txn, group);
         const reader: CatalogReader = .{ .store = self, .view = .{ .alloc = a, .txn = txn, .group_id = group, .meta = meta } };
@@ -24883,8 +24890,12 @@ pub const RaftApplyStore = struct {
         if ((try self.getTableTxn(a, txn, group, policy.table_id)) != null or
             (try system_catalog_storage.getBindingForStorage(a, txn, group, policy.proof_binding.?.physical_name)) != null or
             (try system_catalog_storage.findIdentity(a, txn, group, .table, pending.namespace_id, policy.table)) != null or
-            (try system_catalog_storage.findIdentity(a, txn, group, .view, pending.namespace_id, policy.table)) != null) return error.CatalogAlreadyExists;
-        try managed_birth.stage(a, txn, pending);
+            (try system_catalog_storage.findIdentity(a, txn, group, .view, pending.namespace_id, policy.table)) != null or
+            (try system_catalog_storage.findIdentity(a, txn, group, .sequence, pending.namespace_id, policy.table)) != null) return error.CatalogAlreadyExists;
+        if (adopted) {
+            _ = try managed_birth.stagePlan(a, txn, pending, current);
+        } else try managed_birth.stage(a, txn, pending);
+        try relation_reconciliation.advanceTrackedSource(txn, group);
         // Validation above pinned both the starting counter and the selected OID.
         // Any failure here must abort both staged metadata writes.
         system_catalog_storage.reserveRelationOidRange(a, txn, group, meta.next_id, oid + 1) catch |err| switch (err) {
@@ -37984,7 +37995,9 @@ pub const RaftApplyStore = struct {
             .publish_secret_collection => metadataSnapshotProjectionBit(.secret_collection),
             .apply_store_root_enrollment => metadataSnapshotProjectionBit(.store_root_enrollment),
             .apply_managed_table_file => metadataSnapshotProjectionBit(.managed_table_file),
-            .reserve_managed_table => metadataSnapshotProjectionBit(.managed_table_birth) | metadataSnapshotProjectionBit(.system_catalog) | metadataSnapshotProjectionBit(.relation_names),
+            .reserve_managed_table => metadataSnapshotProjectionBit(.managed_table_birth) | metadataSnapshotProjectionBit(.system_catalog) |
+                metadataSnapshotProjectionBit(.relation_names) | metadataSnapshotProjectionBit(.relation_source) |
+                metadataSnapshotProjectionBit(.relation_live) | metadataSnapshotProjectionBit(.relation_candidates),
             .ack_initial_fk_retirement => metadataSnapshotProjectionBit(.fk_initial_replica) | metadataSnapshotProjectionBit(.fk_initial_retire),
             .activate_topology_protocol => metadataSnapshotProjectionBit(.topology_activation),
             .update_sql_selinux_authority => metadataSnapshotProjectionBit(.topology_activation) | metadataSnapshotProjectionBit(.system_catalog),
@@ -39632,6 +39645,7 @@ pub const RaftApplyStore = struct {
         tables: [relation_reconciliation.max_cursor_bytes]u8,
         initial: [160]u8,
         restore: [160]u8,
+        managed: [128]u8,
     };
     fn relationTableSource(a: std.mem.Allocator, read: *docstore.DocStore.Txn, group: u64, buffers: *RelationSourceBuffers, coverage: relation_reconciliation.Coverage) !RelationTableSource {
         var source: RelationTableSource = .{
@@ -39644,6 +39658,7 @@ pub const RaftApplyStore = struct {
         errdefer source.deinit();
         source.initial = .{ .cursor = try read.openCursor(), .prefix = try fk_generation_publication.initialWorkPrefixForGroup(&buffers.initial, group) };
         source.restore = .{ .a = a, .txn = read, .group_id = group, .coverage = coverage, .raw = .{ .cursor = try read.openCursor(), .prefix = try restore_staging.activePrefix(&buffers.restore, group) } };
+        source.managed = .{ .cursor = try read.openCursor(), .prefix = try managed_birth.prefix(&buffers.managed, group) };
         return source;
     }
     fn prepareRelationReconciliationPageTxn(a: std.mem.Allocator, read: *docstore.DocStore.Txn, expected: relation_reconciliation.State) !relation_reconciliation.Page {
@@ -39727,11 +39742,13 @@ pub const RaftApplyStore = struct {
         raw: RelationCursor,
         initial: ?RelationCursor = null,
         restore: ?RelationRestoreSource = null,
+        managed: ?RelationCursor = null,
         cut: ?RelationSnapshot = null,
         fn deinit(self: *@This()) void {
             if (self.cut) |*cut| cut.deinit();
             if (self.initial) |*source| source.cursor.close();
             if (self.restore) |*source| source.deinit();
+            if (self.managed) |*source| source.cursor.close();
             self.raw.cursor.close();
         }
         pub fn nextAfter(self: *@This(), after: []const u8) !?relation_reconciliation.SourceRow {
@@ -39748,14 +39765,25 @@ pub const RaftApplyStore = struct {
                     return .{ .key = row.key, .table_id = id, .claims = self.cut.?.claims() };
                 }
             };
-            if (self.restore) |*source| if (std.mem.order(u8, after, source.raw.prefix) != .lt) return source.nextAfter(after);
+            if (self.restore) |*source| if (std.mem.order(u8, after, source.raw.prefix) != .lt) {
+                if (try source.nextAfter(after)) |row| return row;
+                return self.nextManagedAfter(after);
+            };
             if (try self.raw.nextAfter(after)) |row| {
                 const id = (try capturedRelationTableId(row.key, self.group_id)) orelse return error.InvalidCatalogRecord;
                 self.cut = try relationWriterSnapshotWithCoverage(self.a, self.txn, self.group_id, id, true, self.coverage);
                 return .{ .key = row.key, .table_id = id, .claims = self.cut.?.claims() };
             }
-            if (self.restore) |*source| return source.nextAfter(after);
-            return null;
+            if (self.restore) |*source| if (try source.nextAfter(after)) |row| return row;
+            return self.nextManagedAfter(after);
+        }
+        fn nextManagedAfter(self: *@This(), after: []const u8) !?relation_reconciliation.SourceRow {
+            const source = if (self.managed) |*value| value else return null;
+            const row = (try source.nextAfter(after)) orelse return null;
+            const id = (try managed_birth.tableFromKey(row.key, self.group_id)) orelse return error.InvalidCatalogRecord;
+            self.cut = try managedRelationSnapshot(self.a, self.txn, self.group_id, id);
+            if (self.cut.?.claims().len != 1) return error.InvalidCatalogRecord;
+            return .{ .key = row.key, .table_id = id, .claims = self.cut.?.claims() };
         }
     };
 
@@ -40112,8 +40140,23 @@ pub const RaftApplyStore = struct {
     fn relationWriterSnapshotWithCoverage(a: std.mem.Allocator, reader: anytype, group_id: u64, table_id: u64, allow_legacy: bool, coverage: relation_reconciliation.Coverage) !RelationSnapshot {
         const active = try relationSnapshotMode(a, reader, group_id, table_id, allow_legacy, true, coverage);
         if (active.cut != null) return active;
+        const managed = try managedRelationSnapshot(a, reader, group_id, table_id);
+        if (managed.cut != null) return managed;
         return relationInitialSnapshotWithCoverage(a, reader, group_id, table_id, coverage);
     }
+    fn managedRelationSnapshot(a: std.mem.Allocator, reader: anytype, group: u64, table: u64) !RelationSnapshot {
+        var buf: [128]u8 = undefined;
+        const stored = (try relationOptional(reader, try managed_birth.keyForTable(&buf, group, table))) orelse return .{};
+        var arena = std.heap.ArenaAllocator.init(a);
+        errdefer arena.deinit();
+        const owned = arena.allocator();
+        const pending = try managed_birth.decode(owned, stored);
+        if (pending.group != group or pending.definition.policy.table_id != table) return error.InvalidCatalogRecord;
+        const claims = try owned.alloc(relation_names.Claim, 1);
+        claims[0] = try pending.claim(owned);
+        return .{ .cut = .{ .arena = arena, .claims = claims }, .bound = true };
+    }
+
     /// Project namespace inputs, not potentially large artifact/receipt DOMs.
     /// These records are already admitted by the complete restore validator.
     const RelationRestoreProjection = struct {
@@ -40584,6 +40627,7 @@ pub const RaftApplyStore = struct {
             try relationFkSourceTableId(key, group_id) != null or
             try relationInitialSourceTableId(key, group_id) != null or
             try relationInitialWorkTableId(key, group_id) != null or
+            try managed_birth.tableFromKey(key, group_id) != null or
             try relationInitialNameSourceKey(key, group_id) or
             try relationRestoreSourceKey(key, group_id) != null or
             (std.mem.startsWith(u8, key, prefix) and std.mem.startsWith(u8, key[prefix.len..], "record:"));
@@ -40740,11 +40784,12 @@ pub const RaftApplyStore = struct {
         var restore_buf: [160]u8 = undefined;
         var index_plan_buf: [160]u8 = undefined;
         var index_active_buf: [160]u8 = undefined;
+        var managed_buf: [128]u8 = undefined;
         const tables = try tablePrefixForGroup(&table_buf, group_id);
         const records = try std.fmt.bufPrint(&record_buf, "{s}record:", .{try system_catalog_storage.prefixForGroup(&catalog_buf, group_id)});
         var cursor = try txn.openCursor();
         defer cursor.close();
-        for ([_][]const u8{ tables, records, try index_publication.planPrefix(&index_plan_buf, group_id), try index_publication.activePrefix(&index_active_buf, group_id), try fk_generation_publication.prefixForGroup(&fk_buf, group_id), try fk_generation_publication.initialPrefixForGroup(&initial_buf, group_id), try fk_generation_publication.initialWorkPrefixForGroup(&initial_work_buf, group_id), try fk_generation_publication.initialNamePrefixForGroup(&initial_name_buf, group_id), try fk_generation_publication.initialPhysicalNamePrefixForGroup(&initial_physical_buf, group_id) }) |prefix| {
+        for ([_][]const u8{ tables, records, try index_publication.planPrefix(&index_plan_buf, group_id), try index_publication.activePrefix(&index_active_buf, group_id), try fk_generation_publication.prefixForGroup(&fk_buf, group_id), try fk_generation_publication.initialPrefixForGroup(&initial_buf, group_id), try fk_generation_publication.initialWorkPrefixForGroup(&initial_work_buf, group_id), try fk_generation_publication.initialNamePrefixForGroup(&initial_name_buf, group_id), try fk_generation_publication.initialPhysicalNamePrefixForGroup(&initial_physical_buf, group_id), try managed_birth.prefix(&managed_buf, group_id) }) |prefix| {
             var entry = try cursor.seekAtOrAfter(prefix);
             while (entry) |row| : (entry = try cursor.next()) {
                 if (!std.mem.startsWith(u8, row.key, prefix)) break;
@@ -40930,7 +40975,8 @@ pub const RaftApplyStore = struct {
                     .plan, .active => |id| id,
                 } else null) orelse
                 (try relationInitialSourceTableId(key.*, group_id)) orelse
-                (try relationInitialWorkTableId(key.*, group_id));
+                (try relationInitialWorkTableId(key.*, group_id)) orelse
+                (try managed_birth.tableFromKey(key.*, group_id));
             if (publication_id) |id| {
                 if (source_changed == null) {
                     const prior = try relation_reconciliation.readSourceRevision(&before_reader, group_id);
@@ -62727,10 +62773,14 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
         if (std.mem.startsWith(u8, row.key, managed_birth_prefix)) {
             const raw_cluster = values.get(try metadataIncarnationKeyForGroup(&buf, group_id)) orelse return error.InvalidMetadataSnapshot;
             const cluster = try decodeMetadataIncarnationRecord(raw_cluster);
-            managed_birth.validateStored(alloc, group_id, cluster.incarnation, row.key, row.value, values) catch |err| switch (err) {
+            var stored = managed_birth.checked(alloc, row.value) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return error.InvalidMetadataSnapshot,
             };
+            defer stored.deinit();
+            const pending = stored.value;
+            if (pending.group != group_id or !std.mem.eql(u8, &pending.cluster, &cluster.incarnation) or
+                !std.mem.eql(u8, row.key, try pending.key(&buf))) return error.InvalidMetadataSnapshot;
             required_version = @max(required_version, topology_protocol.managed_table_birth_version);
         }
         if (std.mem.startsWith(u8, row.key, capture_prefix))
@@ -63217,13 +63267,19 @@ fn validateRelationSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows: []
         }
     }
     try index_jobs.finish();
+    var registry = try RaftApplyStore.RelationRegistry(Reader).init(alloc, &reader, group_id);
+    var managed_count: usize = 0;
+    for (rows) |row| {
+        if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
+        if (try managed_birth.tableFromKey(row.key, group_id)) |table| {
+            managed_count += try verifyManagedRelationCut(alloc, &reader, group_id, table, &registry);
+        }
+    }
     if (writer == null) {
-        if (index_jobs.has_records) return error.InvalidMetadataSnapshot;
-        if (received != 0) return error.InvalidMetadataSnapshot;
+        if (index_jobs.has_records or received != managed_count) return error.InvalidMetadataSnapshot;
         return;
     }
     if (!std.mem.eql(u8, writer.?, "AFRW01")) return error.InvalidMetadataSnapshot;
-    var registry = try RaftApplyStore.RelationRegistry(Reader).init(alloc, &reader, group_id);
     var restores: RaftApplyStore.RelationRestoreOwnerCache(Reader) = .{ .a = alloc, .txn = &reader, .group_id = group_id };
     defer restores.deinit();
     var restored: std.AutoHashMapUnmanaged(u64, void) = .empty;
@@ -63236,7 +63292,7 @@ fn validateRelationSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows: []
             else => {},
         }
     }
-    var expected: usize = 0;
+    var expected = managed_count;
     for (rows) |row| {
         if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
         if (try system_catalog_storage.tableIdFromRecordKey(row.key, group_id)) |id| {
@@ -63293,6 +63349,14 @@ fn verifyRelationRestoreRemainder(alloc: std.mem.Allocator, reader: anytype, gro
         count = std.math.add(usize, count, try verifyRelationRestoreTarget(alloc, reader, group, job.value.plan.id, target, seen, registry)) catch return error.InvalidCatalogRecord;
     };
     return count;
+}
+fn verifyManagedRelationCut(alloc: std.mem.Allocator, reader: anytype, group: u64, table: u64, registry: anytype) !usize {
+    var buf: [160]u8 = undefined;
+    if (try RaftApplyStore.relationOptional(reader, try tableKeyForGroup(&buf, group, table)) != null) return error.InvalidCatalogRecord;
+    var cut = try RaftApplyStore.managedRelationSnapshot(alloc, reader, group, table);
+    defer cut.deinit();
+    if (cut.claims().len != 1) return error.InvalidCatalogRecord;
+    return verifyRelationClaims(registry, cut.claims());
 }
 fn verifyRelationInitialCut(alloc: std.mem.Allocator, reader: anytype, group_id: u64, table_id: u64, registry: anytype) !usize {
     var hidden = try RaftApplyStore.relationInitialSnapshotWithCoverage(alloc, reader, group_id, table_id, registry.coverage());
@@ -63530,6 +63594,13 @@ fn verifyRelationGroupTxn(alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn,
         // A hidden work row may never double-count a public table. Its exact
         // reservation pointers and absence of public identity are dependencies.
         expected = std.math.add(usize, expected, try verifyRelationInitialCut(scratch.allocator(), txn, group_id, id, &registry)) catch return error.InvalidCatalogRecord;
+    }
+    const managed = try managed_birth.prefix(&buf, group_id);
+    entry = try cursor.seekAtOrAfter(managed);
+    while (entry) |row| : (entry = try cursor.next()) {
+        if (!std.mem.startsWith(u8, row.key, managed)) break;
+        const id = (try managed_birth.tableFromKey(row.key, group_id)) orelse return error.InvalidCatalogRecord;
+        expected = std.math.add(usize, expected, try verifyManagedRelationCut(alloc, txn, group_id, id, &registry)) catch return error.InvalidCatalogRecord;
     }
     const bindings = try system_catalog_storage.tableRecordPrefixForGroup(&buf, group_id);
     entry = try cursor.seekAtOrAfter(bindings);
@@ -88067,7 +88138,7 @@ test "managed hidden table staging rolls back and replays from the durable catal
     try std.testing.expectError(error.InvalidMetadataSnapshot, validateSchemaReaderSnapshotCut(a, pending.group, &rows, &values, null));
     try values.put(scratch, activation_key, activation);
     _ = values.remove(name_key);
-    try std.testing.expectError(error.InvalidMetadataSnapshot, validateSchemaReaderSnapshotCut(a, pending.group, &rows, &values, null));
+    try std.testing.expectError(error.InvalidCatalogRecord, validateRelationSnapshotCut(a, pending.group, rows[0..1], &values, null));
 
     // A partial catalog restore must never make either record authoritative.
     for ([_][]const u8{ name_key, plan_key }) |missing| {
@@ -88077,4 +88148,74 @@ test "managed hidden table staging rolls back and replays from the durable catal
         try std.testing.expectError(error.CatalogGenerationChanged, birth.stage(scratch, &damaged, pending));
         try std.testing.expectError(error.NotFound, damaged.get(missing));
     }
+}
+
+test "managed hidden table staging rolls back with live occupancy and rebuilds from its source" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const group: u64 = 41;
+    const cluster = "01010101010101010101010101010101".*;
+    const root = try std.fmt.allocPrint(scratch, ".zig-cache/tmp/{s}/managed-live", .{tmp.sub_path});
+    var store = try RaftApplyStore.init(a, .{ .root_dir = root });
+    defer store.deinit();
+    try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = cluster });
+    _ = try adoptLiveRelationWriterForTest(&store, a, group);
+    const activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{
+        .version = topology_protocol.managed_table_birth_version,
+        .incarnation = cluster,
+        .member_count = 1,
+        .membership_fingerprint = @splat(7),
+    }, .{});
+    try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = activation });
+    const request: managed_birth.Request = .{
+        .namespace_id = system_catalog.default_namespace_id,
+        .logical_name = "reports",
+        .issuer = "operator",
+        .policy_id = @splat(3),
+        .primary_policy = @splat(4),
+        .schema_json =
+        \\{"storage_mode":"protected_document","managed_encryption":{"field":"notes","read_role":"reader","write_role":"author","decrypt_role":"clinical"}}
+        ,
+    };
+    const bytes = try store.prepareManagedTableReservation(scratch, group, request);
+    const pending = try managed_birth.checked(a, bytes);
+    defer pending.deinit();
+    const claim = try pending.value.claim(scratch);
+    const command: TransitionCommand = .{ .reserve_managed_table = bytes };
+    try store.managedTableReservationControl(group, bytes, false);
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, store.managedTableReservationControl(group, bytes, true));
+    try store.applyStandaloneCommand(group, command);
+    try store.applyStandaloneCommand(group, command);
+    try std.testing.expectEqualStrings(bytes, try store.prepareManagedTableReservation(scratch, group, request));
+    try store.managedTableReservationControl(group, bytes, true);
+
+    {
+        var read = try store.store.beginReadTxn();
+        defer read.abort();
+        var registry = try RaftApplyStore.RelationRegistry(docstore.DocStore.Txn).init(a, &read, group);
+        const entry = (try registry.getEntry(claim.key)).?;
+        try std.testing.expect(entry.eql(try claim.entry()));
+        try std.testing.expect((try registry.legacy.getEntry(claim.key)) == null);
+        try std.testing.expect((try registry.getClaim(claim.key)) == null);
+    }
+    try std.testing.expectError(error.CatalogAlreadyExists, store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 7, .name = request.logical_name } }));
+    try verifyRelationRecoveryForTest(&store, a, group);
+    _ = try publishLiveRelationRootForTest(&store, a, group);
+    try verifyRelationRecoveryForTest(&store, a, group);
+    try store.managedTableReservationControl(group, bytes, true);
+
+    const snapshot = try store.snapshotBuilder().buildSnapshot(a, group);
+    defer a.free(snapshot);
+    const rows = try decodeMetadataSnapshotAlloc(a, snapshot);
+    defer freeMetadataSnapshotRows(a, rows);
+    var buf: [128]u8 = undefined;
+    const plan_key = try pending.value.key(&buf);
+    var incomplete: std.ArrayList(docstore.OwnedKVPair) = .empty;
+    for (rows) |row| if (!std.mem.eql(u8, row.key, plan_key)) try incomplete.append(scratch, row);
+    try std.testing.expectEqual(rows.len - 1, incomplete.items.len);
+    try std.testing.expectError(error.InvalidMetadataSnapshot, validateMetadataSnapshotRows(a, group, incomplete.items));
 }

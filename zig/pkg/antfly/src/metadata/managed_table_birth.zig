@@ -97,6 +97,13 @@ pub const Pending = struct {
         return .{ .table_id = self.definition.policy.table_id, .schema_version = 1, .schema_digest = try self.definition.digest(a), .publication_id = self.definition.policy.id, .kind = .table, .phase = .reserved };
     }
 
+    pub fn claim(self: Pending, a: A) !names.Claim {
+        return .{
+            .key = .{ .namespace_id = self.namespace_id, .name = self.definition.policy.table },
+            .owner = try self.owner(a),
+        };
+    }
+
     pub fn key(self: Pending, buf: []u8) ![]const u8 {
         return keyForTable(buf, self.group, self.definition.policy.table_id);
     }
@@ -105,28 +112,35 @@ pub const Pending = struct {
 /// Stage the hidden name and its immutable request in the caller's metadata
 /// transaction. Only an exact retry of both durable records can succeed.
 pub fn stage(a: A, txn: anytype, pending: Pending) !void {
-    try pending.validate(a);
-    const name: names.Key = .{ .namespace_id = pending.namespace_id, .name = pending.definition.policy.table };
+    const claim = try pending.claim(a);
+    const name = claim.key;
     const name_key = try name.storageKeyAlloc(a, pending.group);
     defer a.free(name_key);
+    const current = if (try get(txn, name_key)) |raw| try names.Entry.decode(raw) else names.Entry{};
+    if (try stagePlan(a, txn, pending, current)) try txn.put(name_key, &(try (try claim.entry()).encode()));
+}
+
+/// Stage the source row. The caller publishes the occupancy from this row
+/// through the same journal that tracks all other namespace producers.
+pub fn stagePlan(a: A, txn: anytype, pending: Pending, current: names.Entry) !bool {
+    try pending.validate(a);
+    const name: names.Key = .{ .namespace_id = pending.namespace_id, .name = pending.definition.policy.table };
     var buf: [128]u8 = undefined;
     const record_key = try pending.key(&buf);
     const encoded = try std.json.Stringify.valueAlloc(a, pending, .{});
     defer a.free(encoded);
     if (encoded.len > max_command_bytes) return error.CatalogCommandTooLarge;
 
-    const current = if (try get(txn, name_key)) |raw| try names.Entry.decode(raw) else names.Entry{};
     try name.validateEntry(current);
     const successor = try pending.owner(a);
     const reserved = try current.reserve(.{ .successor = successor });
     if (try get(txn, record_key)) |previous| {
         if (!std.mem.eql(u8, previous, encoded) or !current.eql(reserved)) return error.CatalogGenerationChanged;
-        return;
+        return false;
     }
     if (!current.empty()) return error.CatalogGenerationChanged;
     try txn.put(record_key, encoded);
-    const entry = try reserved.encode();
-    try txn.put(name_key, &entry);
+    return true;
 }
 
 fn get(txn: anytype, key: []const u8) !?[]const u8 {
@@ -142,6 +156,39 @@ pub fn keyForTable(buf: []u8, group: u64, table: u64) ![]const u8 {
 
 pub fn prefix(buf: []u8, group: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, "metadata:{x:0>16}:managed-table-birth:", .{group});
+}
+
+/// Only this exact metadata key family may enter a metadata command journal.
+pub fn isRecordKey(key: []const u8) bool {
+    const start = "metadata:";
+    const separator = ":managed-table-birth:";
+    if (key.len != start.len + 16 + separator.len + 16 or !std.mem.startsWith(u8, key, start)) return false;
+    const group_end = start.len + 16;
+    if (!std.mem.eql(u8, key[group_end..][0..separator.len], separator)) return false;
+    return parseId(key[start.len..group_end]) != null and parseId(key[group_end + separator.len ..]) != null;
+}
+
+fn parseId(hex: []const u8) ?u64 {
+    if (hex.len != 16) return null;
+    for (hex) |byte| if (!std.ascii.isDigit(byte) and !(byte >= 'a' and byte <= 'f')) return null;
+    const id = std.fmt.parseInt(u64, hex, 16) catch return null;
+    return if (id == 0) null else id;
+}
+
+pub fn tableFromKey(key: []const u8, group: u64) !?u64 {
+    var buf: [128]u8 = undefined;
+    const start = try prefix(&buf, group);
+    if (!std.mem.startsWith(u8, key, start)) return null;
+    return parseId(key[start.len..]) orelse error.InvalidCatalogRecord;
+}
+
+/// Decode into a caller-owned arena when the declaration and derived claim
+/// must outlive a borrowed metadata cursor row.
+pub fn decode(a: A, bytes: []const u8) !Pending {
+    if (bytes.len == 0 or bytes.len > max_command_bytes) return error.CatalogCommandTooLarge;
+    const value = try std.json.parseFromSliceLeaky(Pending, a, bytes, .{ .allocate = .alloc_always });
+    try value.validate(a);
+    return value;
 }
 
 pub fn checked(a: A, bytes: []const u8) !std.json.Parsed(Pending) {

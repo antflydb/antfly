@@ -624,8 +624,11 @@ snapshot recovery validates the journal address and historical root signature
 and requires topology protocol 266. Protocol 267 also supports an internal, administrator-authorized
 reservation for the hidden relation name and its catalog identity. The same
 Raft transaction stages the immutable request and advances the relation ID
-counter. An exact retry keeps the original ID. Snapshot readers check the
-retained claim and cluster incarnation. Public server creation still needs
+counter. An exact retry keeps the original ID. The live namespace registry
+records the managed name as pending, so ordinary DDL cannot claim it while
+provisioning is in progress. Reconciliation derives that claim from the
+durable request. Snapshot readers check the retained claim and cluster
+incarnation. Public server creation still needs
 replica placement reconciliation, grant-aware routing and atomic publication. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
 
 Named enrollment inside a single Lite file and migration of ordinary tables into
