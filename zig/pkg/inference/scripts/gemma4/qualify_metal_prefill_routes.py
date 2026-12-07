@@ -63,28 +63,40 @@ def trace_summary(path, required):
     buffers = sorted(trace["buffers"], key=lambda b: b["gpu_start"])
     c0, g0, c1, g1, _, _ = trace["calibration"]
     seconds_per_tick = (c1 - c0) / (g1 - g0) * 1e-9
-    # The CLI evaluates the vocabulary projection at the end of every chunk.
-    # A 3,750-token profile has four 896-row chunks and a 166-row tail.
-    markers = []
+    # The package only evaluates the vocabulary for the last prompt chunk.
+    # Decode uses the same vocabulary kernel; identify the prompt by its
+    # embedding and selector widths before accepting the end marker.
+    chunks = []
+    selector_rows = Counter()
+    last = None
     for i, b in enumerate(buffers):
         for j, e in enumerate(b["encoders"]):
-            if any(
-                d[0] == "termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1" and d[1] == 65536
-                for d in e["dispatches"]
-            ):
-                markers.append((i, j))
-    if len(markers) < 5:
-        raise ValueError("missing prefill vocabulary projections")
-    first_buffer = next(
-        i
-        for i, b in enumerate(buffers)
-        if any(
-            d[0] == "termite_q6_k_get_rows"
-            for e in b["encoders"]
-            for d in e["dispatches"]
+            for name, width, *_ in e["dispatches"]:
+                if name == "termite_q6_k_get_rows":
+                    chunks.append((i, width))
+                if "moe_route_select" in name:
+                    selector_rows[width] += 1
+                if (
+                    name == "termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1"
+                    and width == 65536
+                    and selector_rows[166] == 30
+                ):
+                    last = (i, j)
+                    break
+            if last is not None:
+                break
+        if last is not None:
+            break
+    if (
+        last is None
+        or [width for _, width in chunks] != [896 * 2816] * 4 + [166 * 2816]
+        or selector_rows != {896: 120, 166: 30}
+    ):
+        raise ValueError(
+            "missing expected five prompt chunks or final prefill vocabulary projection"
         )
-    )
-    last_buffer, last_encoder = markers[4]
+    first_buffer = chunks[0][0]
+    last_buffer, last_encoder = last
     buffers = buffers[first_buffer : last_buffer + 1]
     buffers[-1] = dict(
         buffers[-1], encoders=buffers[-1]["encoders"][: last_encoder + 1]
@@ -98,6 +110,7 @@ def trace_summary(path, required):
     selectors = 0
     families = Counter()
     measured = Counter()
+    missing = Counter()
     for buffer in buffers:
         encoders = buffer["encoders"]
         names = [
@@ -139,13 +152,19 @@ def trace_summary(path, required):
                 }
                 for n in names
             ):
-                group = "expert_projection"
+                group = names[0] if len(set(names)) == 1 else "mixed_expert_projection"
             elif set(names) == {"termite_moe_scatter_add"}:
                 group = "expert_scatter"
             else:
                 continue
             begin, end = encoder.get("start_tick", 0), encoder.get("end_tick", 0)
             if not 0 < begin < end < 2**64 - 1:
+                if (
+                    group in {"q4_0_routed_short_projection", "q4_0_routed_short_pair"}
+                    and begin == end == 0
+                ):
+                    missing[group] += 1
+                    continue
                 raise ValueError(f"missing {group} encoder timestamps")
             families[group] += end - begin
             measured[group] += 1
@@ -166,6 +185,7 @@ def trace_summary(path, required):
             k: v * seconds_per_tick * 1000 for k, v in families.items()
         },
         "single_family_encoder_counts": measured,
+        "short_encoders_without_timestamps": missing,
     }
 
 
