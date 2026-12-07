@@ -141,8 +141,25 @@ fn select(root: *h.Handle, name: []const u8, proof: []const u8, sql: []const u8,
     out.* = try api.stringifyJson(result.output);
 }
 
+pub fn antfly_db_protected_rewrap_key(ptr: ?*anyopaque, name: Slice, operator_secret: Slice, request: Slice, out_ptr: ?*Buffer) callconv(.c) Code {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_rewrap_key), .{ .name = "antfly_db_protected_rewrap_key" }), .{ ptr, name, operator_secret, request, out_ptr });
+    const out = out_ptr orelse return h.capi.mapError(error.InvalidArgument);
+    out.* = .{};
+    return call(ptr, true, .{ name.bytes(), operator_secret.bytes(), request.bytes(), out }, rewrap);
+}
+
+fn rewrap(root: *h.Handle, name: []const u8, secret: []const u8, request: []const u8, out: *Buffer) !void {
+    if (request.len > 4096) return error.InvalidArgument;
+    const Request = struct { scope: catalog.RotationScope, key_id: []const u8 };
+    const parsed = try std.json.parseFromSlice(Request, root.alloc, request, .{});
+    defer parsed.deinit();
+    const changed = try catalog.rewrapProtected(root, name, secret, parsed.value.scope, parsed.value.key_id);
+    out.* = try api.stringifyJson(changed);
+}
+
 comptime {
-    @import("exports.zig").publish(@This(), &.{ "antfly_db_set_protected_table_authority", "antfly_db_set_protected_table_revisions", "antfly_db_protected_table_policy", "antfly_db_protected_put", "antfly_db_protected_get", "antfly_db_protected_delete", "antfly_db_protected_select_json" });
+    @import("exports.zig").publish(@This(), &.{ "antfly_db_set_protected_table_authority", "antfly_db_set_protected_table_revisions", "antfly_db_protected_table_policy", "antfly_db_protected_put", "antfly_db_protected_get", "antfly_db_protected_delete", "antfly_db_protected_select_json", "antfly_db_protected_rewrap_key" });
 }
 
 test "capi named protected table enrollment guards ordinary access and database backups across reopen" {

@@ -71,7 +71,7 @@ pub const Mount = struct {
 
     pub fn config(self: *Mount, desc: catalog.Protection) !values.Config {
         if (!std.mem.eql(u8, desc.issuer, self.options.issuer) or !std.mem.eql(u8, desc.policy.database, self.options.database)) return error.Forbidden;
-        return .{ .policy = desc.policy, .issuer = desc.issuer, .signing_secret = self.secret, .auth_revision = &self.revision, .sql_catalog_epoch = &self.epoch, .file_keys = self.disk.provider(), .field_keys = if (self.field) |*k| k.provider() else null };
+        return .{ .policy = desc.policy, .issuer = desc.issuer, .signing_secret = self.secret, .auth_revision = &self.revision, .sql_catalog_epoch = &self.epoch, .file_keys = self.disk.provider(), .file_wrapping_key_id = if (desc.file_rotation) |v| v.wrapping_key_id else null, .field_keys = if (self.field) |*k| k.provider() else null };
     }
 };
 
@@ -86,19 +86,20 @@ pub const Owner = union(enum) {
     }
 };
 
-pub fn pathAlloc(a: A, base: []const u8, id: u64) ![]u8 {
-    return std.fmt.allocPrint(a, "{s}/embedded/tables/{d}.aflite", .{ base, id });
+pub fn pathAlloc(a: A, base: []const u8, record: catalog.Record) ![]u8 {
+    if (record.protection.?.file_rotation) |v| return std.fmt.allocPrint(a, "{s}/embedded/tables/{d}-{x}.aflite", .{ base, record.id, &v.version });
+    return std.fmt.allocPrint(a, "{s}/embedded/tables/{d}.aflite", .{ base, record.id });
 }
 
-pub fn mountNamed(handle: *h.Handle, record: catalog.Record, create: bool) !Owner {
+pub fn mountNamed(handle: *h.Handle, record: catalog.Record, mode: enum { create, open }) !Owner {
     if (handle.owned_lite_backend != null) return error.UnsupportedSqlExecution;
     const authority = handle.protected_authority orelse return error.Forbidden;
     const protection = record.protection orelse return error.InvalidEmbeddedTableCatalog;
     const cfg = try authority.config(protection);
     const io = authority.io.io();
-    const path = try pathAlloc(handle.alloc, handle.embedded_path orelse return error.InvalidArgument, record.id);
+    const path = try pathAlloc(handle.alloc, handle.embedded_path orelse return error.InvalidArgument, record);
     defer handle.alloc.free(path);
-    if (create) {
+    if (mode == .create) {
         const dir = std.fs.path.dirname(path).?;
         const embedded = std.fs.path.dirname(dir).?;
         const fs = @import("antfly_runtime_fs").fs_paths;

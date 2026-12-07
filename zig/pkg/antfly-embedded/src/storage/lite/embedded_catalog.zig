@@ -21,10 +21,18 @@ const protected_prefix = "AFTCAT2\x00";
 
 /// Provider secrets and credentials are supplied by the mounted owner. These
 /// are the immutable inputs needed to verify the child file after a restart.
+pub const FileRotation = struct { version: [16]u8, wrapping_key_id: []const u8 };
+
 pub const Protection = struct {
     issuer: []const u8,
     policy: @import("protected_documents.zig").Policy,
     relational_schema: ?[]const u8 = null,
+    file_rotation: ?FileRotation = null,
+
+    pub fn jsonStringify(self: Protection, writer: anytype) !void {
+        if (self.file_rotation) |rotation| return writer.write(.{ .issuer = self.issuer, .policy = self.policy, .relational_schema = self.relational_schema, .file_rotation = rotation });
+        return writer.write(.{ .issuer = self.issuer, .policy = self.policy, .relational_schema = self.relational_schema });
+    }
 
     pub fn clone(self: Protection, a: A) !std.json.Parsed(Protection) {
         const encoded = try std.json.Stringify.valueAlloc(a, self, .{});
@@ -86,6 +94,10 @@ pub fn validate(a: A, catalog: Catalog) !void {
     for (catalog.tables) |record| {
         if (record.id < 2 or record.id >= catalog.next_id or record.name.len == 0 or std.mem.eql(u8, record.name, "default")) return error.InvalidEmbeddedTableCatalog;
         if (record.protection) |protection| {
+            if (protection.file_rotation) |rotation| {
+                if (std.mem.allEqual(u8, &rotation.version, 0)) return error.InvalidEmbeddedTableCatalog;
+                @import("../../common/secret_contract.zig").validateName(rotation.wrapping_key_id) catch return error.InvalidEmbeddedTableCatalog;
+            }
             if (protection.issuer.len == 0 or protection.policy.table_id != record.id or
                 !std.mem.eql(u8, protection.policy.table, record.name) or
                 (protection.relational_schema != null and protection.relational_schema.?.len > 64 * 1024)) return error.InvalidEmbeddedTableCatalog;

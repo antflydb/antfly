@@ -352,7 +352,7 @@ fn createProtected(handle: *h.Handle, description: catalog.Protection) !void {
     // create can leave an unreferenced encrypted file, never a reusable ID.
     try persist(handle);
     const record: Record = .{ .id = id, .name = description.policy.table, .protection = description };
-    const owner = try protected.mountNamed(handle, record, true);
+    const owner = try protected.mountNamed(handle, record, .create);
     errdefer owner.close();
     const owned = try description.clone(handle.alloc);
     errdefer owned.deinit();
@@ -376,10 +376,54 @@ pub fn getProtected(handle: *h.Handle, name: []const u8) !protected.Owner {
     const id = handle.embedded_table_records.get(name) orelse return error.UndefinedTable;
     const record = handle.protected_records.get(id) orelse return error.InvalidProtectedFieldPolicy;
     if (handle.protected_owners.get(id)) |owner| return owner;
-    const owner = try protected.mountNamed(handle, .{ .id = id, .name = name, .protection = record.value }, false);
+    const owner = try protected.mountNamed(handle, .{ .id = id, .name = name, .protection = record.value }, .open);
     errdefer owner.close();
     try handle.protected_owners.putNoClobber(handle.alloc, id, owner);
     return owner;
+}
+
+pub const RotationScope = enum { file, field };
+
+/// The caller holds the root mutation guard. The destination stays private
+/// until its wrapping key has been checked on a cold open and the catalog
+/// transaction has committed. Retain the predecessor for pinned readers.
+pub fn rewrapProtected(handle: *h.Handle, name: []const u8, secret: []const u8, scope: RotationScope, key_id: []const u8) !bool {
+    if (!h.liteOpenModeCanWrite(handle.open_mode)) return error.ReadOnly;
+    const authority = handle.protected_authority orelse return error.Forbidden;
+    try @import("../storage/lite/protected_documents.zig").requireOperator(authority.secret, secret);
+    const owner = try getProtected(handle, name);
+    if (scope == .field) return switch (owner) {
+        inline else => |t| t.rewrapFieldKey(secret, key_id),
+    };
+    const id = handle.embedded_table_records.get(name).?;
+    const record = handle.protected_records.getPtr(id).?;
+    var next = record.value;
+    const already = switch (owner) {
+        inline else => |t| try t.fileUsesWrappingKey(secret, key_id),
+    };
+    if (already) return false;
+    var version: [16]u8 = undefined;
+    try authority.io.io().randomSecure(&version);
+    if (std.mem.allEqual(u8, &version, 0)) return error.InvalidArgument;
+    next.file_rotation = .{ .version = version, .wrapping_key_id = key_id };
+    const destination: Record = .{ .id = id, .name = name, .protection = next };
+    const path = try protected.pathAlloc(handle.alloc, handle.embedded_path.?, destination);
+    defer handle.alloc.free(path);
+    switch (owner) {
+        inline else => |t| _ = try t.copyRewrappedFile(secret, path, authority.disk.provider(), key_id),
+    }
+    const opened = try protected.mountNamed(handle, destination, .open);
+    errdefer opened.close();
+    const replacement = try next.clone(handle.alloc);
+    errdefer replacement.deinit();
+    const previous = record.*;
+    record.* = replacement;
+    errdefer record.* = previous;
+    try persist(handle);
+    handle.protected_owners.getPtr(id).?.* = opened;
+    owner.close();
+    previous.deinit();
+    return true;
 }
 
 /// An admitted initial publication owns this reserved namespace even before

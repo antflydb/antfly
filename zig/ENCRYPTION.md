@@ -417,7 +417,7 @@ Embedded SQL can query public columns through `queryPublic(allocator, read_proof
 
 ### Named managed tables in an embedded directory
 
-On an embedded directory root, call `antfly_db_set_protected_table_authority` with the trusted database name, proof issuer, live principal revision and SQL catalog epoch, the file and optional field keyring paths, and a signing secret supplied in a separate slice. Reinstall this process-local configuration after opening the database. The host calls `antfly_db_set_protected_table_revisions` when its principal or SQL grants change. Credentials for the relational owner carry the effective SQL role instance IDs admitted at that epoch.
+On an embedded directory root, call `antfly_db_set_protected_table_authority` with the trusted database name, proof issuer, live principal revision and SQL catalog epoch, the file and optional field keyring paths, and a signing secret supplied in a separate slice. Reinstall this process-local configuration after opening the database. The host calls `antfly_db_set_protected_table_revisions` when its principal or SQL grants change. A refreshed relational proof carries the current principal revision and the SQL catalog epoch that admitted its effective role instance IDs. Document proofs carry the refreshed principal revision and the policy’s enrolled catalog epoch.
 
 Use `antfly_db_create_table_json` with the name and schema. A document table can enroll a private string using the following schema.
 
@@ -451,6 +451,19 @@ with af.open(path, storage=af.Storage.DIRECTORY) as db:
 ```
 
 Whole-database logical export and replacement of an enrolled directory reject the operation until the archive can preserve each child and policy. A selected logical backup can include ordinary tables. Recover the complete protected database from a consistent physical copy taken after closing the directory root, including every child file, with the matching provider configuration and historical keys. Named enrollment inside a single Lite file, migrations of existing ordinary tables, cluster enrollment, and pgwire access remain open.
+
+#### Rotating a named table’s wrapping keys
+
+Deploy an active successor wrapping key in the mounted file or field keyring while retaining the predecessor. Call `antfly_db_protected_rewrap_key` on the writer root or use the corresponding Python method. The trusted host supplies its operator signing secret and the intended wrapping key ID. A row grant cannot authorize this operation.
+
+```python
+vitals.rewrap_key("field", "clinical-field-2027", operator_secret=issuer_secret)
+vitals.rewrap_key("file", "clinical-disk-2027", operator_secret=issuer_secret)
+```
+
+Field rotation authenticates the current key envelope, rewraps the same private data key, checks the successor can unwrap it, and commits one metadata record. The operation leaves existing row ciphertext and public index entries in place. File rotation uses the stable-snapshot copier to write a consistent encrypted image under the successor wrapping key to a new `embedded/tables/<id>-<generation>.aflite` file. The writer root serializes table operations during this copy and cutover. A cold open verifies the recipient file before an atomic root catalog update switches the named table to it. Rotation preserves the table identity, grants and data keys. A retry authenticates the current wrapping key and returns `false` if the requested key already owns the committed generation.
+
+Retain both keys through an ambiguous publication and retry after reopening. The database retains preceding encrypted file generations on disk. An interruption before catalog publication can leave an unreferenced encrypted candidate. Provision space for a complete successor copy and keep the credentials needed by existing readers and backups. Automatic reclamation of predecessor files and rotation of the data keys used to encrypt private values remain open. The embedded Zig owner also supports writing a new standalone physical snapshot with `copyRewrappedFile`. [Protected table rotation](pkg/antfly-embedded/src/storage/lite/protected_documents.zig)
 
 ### PostgreSQL compatibility
 

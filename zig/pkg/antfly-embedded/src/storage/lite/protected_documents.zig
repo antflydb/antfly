@@ -74,6 +74,7 @@ pub const Config = struct {
     sql_catalog_epoch: ?*const std.atomic.Value(u64) = null,
     file_keys: record.KeyProvider,
     field_keys: ?record.KeyProvider,
+    file_wrapping_key_id: ?[]const u8 = null,
 
     /// Statement admission takes the catalog epoch from the SQL ACL snapshot
     /// that supplied the roles. Recheck it against the live catalog at use.
@@ -92,6 +93,7 @@ const FileKeys = struct {
     io: std.Io,
     binding: [32]u8,
     relational: bool,
+    rotation_key_id: ?[]const u8 = null,
 
     fn label(self: *FileKeys) []const u8 {
         return if (self.relational) "protected-column" else "protected-document";
@@ -105,8 +107,15 @@ const FileKeys = struct {
     fn wrap(ptr: *anyopaque, a: A, id: record.Identity, key: *const record.DataKey) !record.WrappedKey {
         const self: *FileKeys = @ptrCast(@alignCast(ptr));
         var buf: [97]u8 = undefined;
-        const encoded = try record.seal(a, self.io, self.provider, try self.expected(id, &buf), key);
+        const owner = try self.expected(id, &buf);
+        const encoded = try record.seal(a, self.io, self.provider, owner, key);
         errdefer a.free(encoded);
+        if (self.rotation_key_id) |target| {
+            if (!std.mem.eql(u8, (try record.decode(encoded)).key_id, target)) return error.InvalidArgument;
+            var verified = try record.open(a, self.provider, owner, encoded);
+            defer verified.deinit(a);
+            if (verified.bytes.len != key.len or !std.crypto.timing_safe.eql(record.DataKey, verified.bytes[0..32].*, key.*)) return error.CorruptInput;
+        }
         return .{ .key_id = try std.fmt.allocPrint(a, "{s}/{x}", .{ self.label(), &self.binding }), .bytes = encoded };
     }
 
@@ -116,6 +125,7 @@ const FileKeys = struct {
         var id_buf: [96]u8 = undefined;
         const expected_id = try std.fmt.bufPrint(&id_buf, "{s}/{x}", .{ self.label(), &self.binding });
         if (!std.mem.eql(u8, key_id, expected_id)) return error.InvalidProtectedFieldPolicy;
+        if (self.rotation_key_id) |target| if (!std.mem.eql(u8, (try record.decode(wrapped)).key_id, target)) return error.InvalidProtectedFieldPolicy;
         var opened = try record.open(self.alloc, self.provider, try self.expected(id, &buf), wrapped);
         defer opened.deinit(self.alloc);
         if (opened.bytes.len != key.len) return error.CorruptInput;
@@ -127,6 +137,19 @@ const FileKeys = struct {
     }
 };
 
+/// Maintenance can transfer key custody. A row-level read, write, or
+/// decrypt credential cannot authorize it.
+pub fn requireOperator(secret: []const u8, supplied: []const u8) !void {
+    if (supplied.len < 32 or supplied.len > 4096) return error.Forbidden;
+    var expected: [32]u8 = undefined;
+    var actual: [32]u8 = undefined;
+    defer std.crypto.secureZero(u8, &expected);
+    defer std.crypto.secureZero(u8, &actual);
+    Sha.hash(secret, &expected, .{});
+    Sha.hash(supplied, &actual, .{});
+    if (!std.crypto.timing_safe.eql([32]u8, expected, actual)) return error.Forbidden;
+}
+
 const State = struct {
     alloc: A,
     io: std.Io,
@@ -135,7 +158,7 @@ const State = struct {
     file_keys: FileKeys,
     connection: db.Connection = undefined,
     field_id: [64]u8 = undefined,
-    wrapped: []u8 = undefined,
+    wrapped: []u8 = &.{},
     mutex: std.Io.Mutex = .init,
     field_key: ?record.DataKey = null,
     column_schema: ?ColumnSchema.Schema = null,
@@ -149,6 +172,10 @@ const State = struct {
         state.* = .{ .alloc = a, .io = io, .arena = .init(a), .config = cfg, .file_keys = .{ .provider = cfg.file_keys, .alloc = a, .io = io, .binding = undefined, .relational = schema != null } };
         errdefer state.arena.deinit();
         const scratch = state.arena.allocator();
+        if (cfg.file_wrapping_key_id) |id| {
+            state.config.file_wrapping_key_id = try scratch.dupe(u8, id);
+            state.file_keys.rotation_key_id = state.config.file_wrapping_key_id;
+        }
         const description = try std.json.Stringify.valueAlloc(scratch, cfg.policy, .{});
         state.config.policy = try std.json.parseFromSliceLeaky(Policy, scratch, description, .{ .allocate = .alloc_always });
         state.config.issuer = try scratch.dupe(u8, cfg.issuer);
@@ -175,6 +202,7 @@ const State = struct {
     }
 
     fn destroy(self: *State) void {
+        self.alloc.free(self.wrapped);
         if (self.field_key) |*key| std.crypto.secureZero(u8, key);
         std.crypto.secureZero(u8, @constCast(self.config.signing_secret));
         self.arena.deinit();
@@ -251,6 +279,43 @@ const State = struct {
             self.field_key = value.bytes[0..32].*;
         }
         return &self.field_key.?;
+    }
+
+    /// Re-read the committed envelope even if this owner has a cached data
+    /// key. This makes a retry after an uncertain publication authenticate
+    /// the surviving credential before acknowledging the rotation.
+    fn rewrapField(self: *State, destination: record.KeyProvider, target_id: []const u8) !bool {
+        try contract.validateName(target_id);
+        if (!db.openModeCanWrite(self.connection.open_mode)) return error.ReadOnly;
+        const source = self.config.field_keys orelse return error.ProtectedFieldKeyRequired;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const store = self.connection.backend.native_docstore.?;
+        const existing = try store.getCatalogRecordAlloc(self.alloc, self.catalogKey()) orelse return error.ProtectedFieldKeyRequired;
+        var retained = false;
+        defer if (!retained) self.alloc.free(existing);
+        const current = try record.decode(existing);
+        const already = std.mem.eql(u8, current.key_id, target_id);
+        var plain = try record.open(self.alloc, if (already) destination else source, self.keyIdentity(), existing);
+        defer plain.deinit(self.alloc);
+        if (plain.bytes.len != 32) return error.CorruptInput;
+        if (already) {
+            self.alloc.free(self.wrapped);
+            self.wrapped = existing;
+            retained = true;
+            return false;
+        }
+        const next = try record.seal(self.alloc, self.io, destination, self.keyIdentity(), plain.bytes);
+        errdefer self.alloc.free(next);
+        if (!std.mem.eql(u8, (try record.decode(next)).key_id, target_id)) return error.InvalidArgument;
+        var verified = try record.open(self.alloc, destination, self.keyIdentity(), next);
+        defer verified.deinit(self.alloc);
+        if (verified.bytes.len != 32 or !std.crypto.timing_safe.eql([32]u8, verified.bytes[0..32].*, plain.bytes[0..32].*)) return error.CorruptInput;
+        try store.putCatalogRecord(self.catalogKey(), next);
+        try self.connection.db.sync(true);
+        self.alloc.free(self.wrapped);
+        self.wrapped = next;
+        return true;
     }
 
     fn associated(self: *State, row: []const u8) [32]u8 {
@@ -393,7 +458,7 @@ pub const Table = opaque {
             if (!std.mem.eql(u8, expected, stored) or !s.connection.db.usesRelationalStorage()) return error.InvalidProtectedColumnPolicy;
         }
         try s.setFileIdentity();
-        s.wrapped = try s.connection.backend.native_docstore.?.getCatalogRecordAlloc(s.arena.allocator(), s.catalogKey()) orelse return error.ProtectedFieldKeyRequired;
+        s.wrapped = try s.connection.backend.native_docstore.?.getCatalogRecordAlloc(s.alloc, s.catalogKey()) orelse return error.ProtectedFieldKeyRequired;
         const encoded = try record.decode(s.wrapped);
         if (!encoded.identity.eql(s.keyIdentity())) return error.CorruptInput;
         return @ptrCast(s);
@@ -403,6 +468,43 @@ pub const Table = opaque {
         const s = self.state();
         s.connection.close();
         s.destroy();
+    }
+
+    /// Rewrap the existing private data key under the operator-selected active
+    /// wrapping key in the mounted field provider. Row keys, ciphertext, and
+    /// index pages remain valid. A verified completed retry returns false.
+    pub fn rewrapFieldKey(self: *Table, operator_secret: []const u8, target_id: []const u8) !bool {
+        const s = self.state();
+        try requireOperator(s.config.signing_secret, operator_secret);
+        return s.rewrapField(s.config.field_keys orelse return error.ProtectedFieldKeyRequired, target_id);
+    }
+
+    /// Compare the authenticated disk envelope and prove the provider can
+    /// unlock it now. A mounted page key alone cannot acknowledge a retry.
+    pub fn fileUsesWrappingKey(self: *Table, operator_secret: []const u8, target_id: []const u8) !bool {
+        const s = self.state();
+        try requireOperator(s.config.signing_secret, operator_secret);
+        try contract.validateName(target_id);
+        var generation = try s.connection.backend.native_docstore.?.file.captureGenerationKey(s.alloc) orelse return error.LiteFileKeyRequired;
+        defer generation.deinit(s.alloc);
+        const file_cipher = @import("file_cipher.zig").FileCipher;
+        var recovered = try file_cipher.unlock(s.alloc, s.file_keys.scoped(), generation.cipher.file_id, generation.envelope);
+        defer recovered.deinit();
+        if (!std.crypto.timing_safe.eql(record.DataKey, recovered.key, generation.cipher.key)) return error.CorruptInput;
+        const outer = try record.decode(generation.envelope);
+        return std.mem.eql(u8, (try record.decode(outer.wrapped_key)).key_id, target_id);
+    }
+
+    /// Produce a complete standalone physical snapshot under the destination
+    /// wrapping key. The file identity and field-record AAD are preserved.
+    pub fn copyRewrappedFile(self: *Table, operator_secret: []const u8, destination: []const u8, provider: record.KeyProvider, target_id: []const u8) !@import("backend.zig").StableSnapshotReport {
+        const s = self.state();
+        try requireOperator(s.config.signing_secret, operator_secret);
+        try contract.validateName(target_id);
+        var keys = s.file_keys;
+        keys.provider = provider;
+        keys.rotation_key_id = target_id;
+        return s.connection.backend.copyStableSnapshotWithKeys(destination, false, .{ .rotation = .{ .mode = .rewrap, .provider = keys.scoped() } });
     }
 
     pub fn put(self: *Table, token: []const u8, row: []const u8, json: []const u8) !void {
@@ -475,6 +577,18 @@ pub const ColumnTable = opaque {
 
     pub fn close(self: *ColumnTable) void {
         self.table().close();
+    }
+
+    pub fn rewrapFieldKey(self: *ColumnTable, operator_secret: []const u8, target_id: []const u8) !bool {
+        return self.table().rewrapFieldKey(operator_secret, target_id);
+    }
+
+    pub fn fileUsesWrappingKey(self: *ColumnTable, operator_secret: []const u8, target_id: []const u8) !bool {
+        return self.table().fileUsesWrappingKey(operator_secret, target_id);
+    }
+
+    pub fn copyRewrappedFile(self: *ColumnTable, operator_secret: []const u8, destination: []const u8, provider: record.KeyProvider, target_id: []const u8) !@import("backend.zig").StableSnapshotReport {
+        return self.table().copyRewrappedFile(operator_secret, destination, provider, target_id);
     }
 
     pub fn put(self: *ColumnTable, token: []const u8, row: []const u8, public_json: []const u8, private: []const u8) !void {
@@ -697,18 +811,59 @@ test "protected Lite documents encrypt the actual document field and enforce sco
         try std.testing.expectError(error.ProtectedFieldKeyRequired, restored.get(a, token, "one", true));
         try std.testing.expectError(error.ReadOnly, restored.delete(author, "one"));
     }
-    const resumed = try Table.open(a, io, copy, cfg, false);
-    defer resumed.close();
-    var cold = (try resumed.get(a, token, "one", true)).?;
-    defer cold.deinit(a);
-    try std.testing.expectEqualStrings(patient, cold.bytes);
-    try resumed.delete(author, "one");
-    try std.testing.expect((try resumed.get(a, token, "one", true)) == null);
     const next = "{\"name\":\"New patient\",\"notes\":\"unrelated\"}";
-    try resumed.put(author, "one", next);
-    var reinserted = (try resumed.get(a, token, "one", true)).?;
-    defer reinserted.deinit(a);
-    try std.testing.expectEqualStrings(next, reinserted.bytes);
+    {
+        const resumed = try Table.open(a, io, copy, cfg, false);
+        defer resumed.close();
+        var cold = (try resumed.get(a, token, "one", true)).?;
+        defer cold.deinit(a);
+        try std.testing.expectEqualStrings(patient, cold.bytes);
+        try resumed.delete(author, "one");
+        try std.testing.expect((try resumed.get(a, token, "one", true)) == null);
+        try resumed.put(author, "one", next);
+        var reinserted = (try resumed.get(a, token, "one", true)).?;
+        defer reinserted.deinit(a);
+        try std.testing.expectEqualStrings(next, reinserted.bytes);
+        const raw_before = (try resumed.state().connection.db.get(scratch, "one")).?;
+        try tmp.dir.writeFile(io, .{ .sub_path = "value.json", .data =
+            \\{"active":"field2","keys":[{"id":"field","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},{"id":"field2","key":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]}
+        });
+        try std.testing.expectError(error.InvalidArgument, resumed.rewrapFieldKey(signing, "not-active"));
+        try std.testing.expect(try resumed.rewrapFieldKey(signing, "field2"));
+        const raw_after = (try resumed.state().connection.db.get(scratch, "one")).?;
+        try std.testing.expectEqualSlices(u8, raw_before, raw_after);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "value.json", .data =
+        \\{"active":"field2","keys":[{"id":"field2","key":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]}
+    });
+    const rotated = try Table.open(a, io, copy, cfg, false);
+    defer rotated.close();
+    try std.testing.expect(!try rotated.rewrapFieldKey(signing, "field2"));
+    var recovered = (try rotated.get(a, token, "one", true)).?;
+    defer recovered.deinit(a);
+    try std.testing.expectEqualStrings(next, recovered.bytes);
+    const rotated_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "isolated.aflite" });
+    try std.testing.expect(try rotated.fileUsesWrappingKey(signing, "disk"));
+    try std.testing.expect(!try rotated.fileUsesWrappingKey(signing, "different"));
+    try std.testing.expectError(error.Forbidden, rotated.fileUsesWrappingKey(token, "disk"));
+    try tmp.dir.writeFile(io, .{ .sub_path = "recovery.json", .data =
+        \\{"active":"recovery","keys":[{"id":"recovery","key":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}]}
+    });
+    var recovery_disk = Keyring{ .alloc = a, .io = io, .path = try tmp.dir.realPathFileAlloc(io, "recovery.json", scratch) };
+    try std.testing.expectError(error.Forbidden, rotated.copyRewrappedFile(token, rotated_path, recovery_disk.provider(), "recovery"));
+    try std.testing.expectError(error.InvalidArgument, rotated.copyRewrappedFile(signing, rotated_path, recovery_disk.provider(), "wrong"));
+    const report = try rotated.copyRewrappedFile(signing, rotated_path, recovery_disk.provider(), "recovery");
+    try std.testing.expect(report.page_count > 0);
+    try std.testing.expectError(error.PathAlreadyExists, rotated.copyRewrappedFile(signing, rotated_path, recovery_disk.provider(), "recovery"));
+    try std.testing.expectError(error.Unavailable, Table.open(a, io, rotated_path, cfg, true));
+    var copied_cfg = cfg;
+    copied_cfg.file_keys = recovery_disk.provider();
+    const recopy = try Table.open(a, io, rotated_path, copied_cfg, true);
+    defer recopy.close();
+    try std.testing.expect(try recopy.fileUsesWrappingKey(signing, "recovery"));
+    var after_copy = (try recopy.get(a, token, "one", true)).?;
+    defer after_copy.deinit(a);
+    try std.testing.expectEqualStrings(next, after_copy.bytes);
 }
 
 test "protected Lite relational columns and public indexes enforce live SQL grants" {

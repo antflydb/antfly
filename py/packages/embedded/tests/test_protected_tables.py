@@ -26,19 +26,19 @@ import pytest
 import antfly_embedded as af
 
 
-def _proof(secret, policy, grants, access, *, relational):
+def _proof(secret, policy, grants, access, *, relational, auth_revision=7, catalog_epoch=None):
     payload = {
         "principal": "test-user",
         "roles": ["$antfly.sql.role:" + role if relational else role for role in grants],
         "sql_roles": grants if relational else [],
-        "auth_revision": 7,
+        "auth_revision": auth_revision,
         "table_id": policy["table_id"],
         "table": policy["table"],
         "database": policy["database"],
         "policy_generation": policy["generation"],
-        "catalog_epoch": policy["catalog_epoch"],
+        "catalog_epoch": policy["catalog_epoch"] if catalog_epoch is None else catalog_epoch,
         "access": access,
-        "expires": int(time.time()) + 10,
+        "expires": int(time.time()) + 25,
     }
     body = base64.urlsafe_b64encode(json.dumps(payload).encode()).rstrip(b"=")
     derived = hmac.digest(secret, b"antfly/row-policy-principal/key/v1", "sha256")
@@ -112,3 +112,78 @@ def test_named_protected_tables_with_signed_grants(require_native, tmp_path, rel
         db.set_protected_table_revisions(8, 5)
         with pytest.raises(af.errors.InvalidArgumentError):
             table.delete(author, "key")
+        renewed = _proof(
+            secret,
+            policy,
+            roles[1:2],
+            "write",
+            relational=relational,
+            auth_revision=8,
+            catalog_epoch=5 if relational else policy["catalog_epoch"],
+        )
+        if relational:
+            table.put(renewed, "after-revision", public, private_bytes=value)
+        else:
+            table.put(renewed, "after-revision", {**public, "notes": value})
+
+
+def test_named_protected_key_rotation_retries_from_durable_credentials(require_native, tmp_path):
+    path = tmp_path / "main"
+    secret = secrets.token_bytes(32)
+    options = {"database": "main", "issuer": "hospital", "auth_revision": 7, "catalog_epoch": 4}
+    keys = {scope: {version: secrets.token_hex(32) for version in ("old", "new")} for scope in ("field", "file")}
+
+    def deploy(scope, active, ids):
+        location = tmp_path / (scope + ".json")
+        temporary = tmp_path / (scope + ".next")
+        with os.fdopen(os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
+            json.dump({"active": active, "keys": [{"id": i, "key": keys[scope][i]} for i in ids]}, stream)
+        temporary.replace(location)
+        options[scope + "_keyring"] = str(location)
+
+    for scope in keys:
+        deploy(scope, "old", ["old"])
+    schema = {
+        "storage_mode": "protected_document",
+        "managed_encryption": {
+            "field": "notes",
+            "read_role": "reader",
+            "write_role": "writer",
+            "decrypt_role": "doctor",
+        },
+    }
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        db.create_table("reports", schema)
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        table.put(_proof(secret, policy, ["writer"], "write", relational=False), "one", {"notes": "secret", "v": 9})
+        for scope in keys:
+            assert not table.rewrap_key(scope, "old", operator_secret=secret)
+            with pytest.raises(af.errors.InvalidArgumentError):
+                table.rewrap_key(scope, "new", operator_secret=b"not the operator")
+            with pytest.raises(af.errors.InvalidArgumentError):
+                table.rewrap_key(scope, "new", operator_secret=secret)
+            deploy(scope, "new", ["old", "new"])
+            assert table.rewrap_key(scope, "new", operator_secret=secret)
+            deploy(scope, "new", ["new"])
+            assert not table.rewrap_key(scope, "new", operator_secret=secret)
+        enrollment = table.policy()
+        assert enrollment["policy"] == policy
+        assert enrollment["file_rotation"]["wrapping_key_id"] == "new"
+        prefix = str(policy["table_id"])
+        files = path / "embedded" / "tables"
+        assert (files / (prefix + ".aflite")).exists()
+        assert len(list(files.glob(prefix + "-*.aflite"))) == 1
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        assert table.policy() == enrollment
+        assert all(not table.rewrap_key(scope, "new", operator_secret=secret) for scope in keys)
+        proof = _proof(secret, policy, ["reader", "doctor"], "read", relational=False)
+        assert table.get(proof, "one", decrypt=True) == ({"v": 9, "notes": "secret"}, None)
+    deploy("file", "old", ["old"])
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        with pytest.raises(af.errors.AntflyError):
+            db.protected_table("reports").get(proof, "one", decrypt=True)

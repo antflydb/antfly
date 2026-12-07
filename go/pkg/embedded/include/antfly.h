@@ -722,6 +722,10 @@ antfly_error_code antfly_db_protected_put(antfly_db *db, antfly_slice table_name
 antfly_error_code antfly_db_protected_get(antfly_db *db, antfly_slice table_name, antfly_slice proof, antfly_slice row_key, bool decrypt, antfly_buffer *out_json, antfly_buffer *out_private_bytes);
 antfly_error_code antfly_db_protected_delete(antfly_db *db, antfly_slice table_name, antfly_slice proof, antfly_slice row_key);
 antfly_error_code antfly_db_protected_select_json(antfly_db *db, antfly_slice table_name, antfly_slice proof, antfly_slice sql, antfly_slice parameters_json, antfly_buffer *out_result);
+/* Operator-only rotation. request_json specifies scope "file" or "field"
+ * and the active key_id in the corresponding mounted keyring. Returns a
+ * JSON boolean. A verified, already completed rotation returns false. */
+antfly_error_code antfly_db_protected_rewrap_key(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice request_json, antfly_buffer *out_changed_json);
 antfly_error_code antfly_db_create_table_json(antfly_db *db, antfly_slice table_name, antfly_slice schema_json);
 /* A table handle supports the document/schema/index/enrichment APIs. Close it
  * with antfly_db_close. Database close invalidates all its table handles. DROP

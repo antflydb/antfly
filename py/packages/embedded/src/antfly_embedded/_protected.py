@@ -92,6 +92,20 @@ class ProtectedTable:
         )
         return decode_json_response(value, raw), private_bytes
 
+    def rewrap_key(self, scope: str, key_id: str, *, operator_secret: bytes) -> bool:
+        """Rotate the mounted file or field wrapping key. A verified completed retry returns False."""
+        if scope not in {"file", "field"} or not isinstance(operator_secret, bytes):
+            raise ValueError("specify a file or field scope and an operator secret in bytes")
+        (result,) = protected_call(
+            self._root,
+            "protected_rewrap_key",
+            self._name,
+            operator_secret,
+            encode_json_input({"scope": scope, "key_id": key_id}),
+            outputs=1,
+        )
+        return decode_json_response(result, False)
+
     def delete(self, proof: str | bytes, key: str | bytes) -> None:
         protected_call(self._root, "protected_delete", self._name, encode_text(proof), encode_text(key))
 
