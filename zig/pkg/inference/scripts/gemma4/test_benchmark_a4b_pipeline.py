@@ -207,6 +207,7 @@ w.flush()
                 command += ["--a4b-worker", "local", str(worker), "-", end]
             for name, limit, extra, ids, reason, response in [
                 ("normal", 9, [], [0, 1, 2], "stop", "猫"),
+                ("coalesced", 9, ["--coalesce-decode"], [0, 1, 2], "stop", "猫"),
                 (
                     "deadline",
                     9,
@@ -328,7 +329,12 @@ w.flush()
                                 ("write_ns", 5),
                             ):
                                 self.assertEqual(phase[key], cost * phase["frames"])
+                    self.assertEqual(result["coalesce_decode"], name == "coalesced")
                     for stage in traffic[:-1]:
+                        self.assertEqual(
+                            stage["decode"]["coordinator_packet_wait_ns"] > 0,
+                            name == "coalesced",
+                        )
                         phase = stage["prefill"]
                         self.assertGreater(phase["coordinator_header_wait_ns"], 0)
                         self.assertGreater(phase["coordinator_send_ns"], 0)

@@ -117,6 +117,7 @@ async def relay_stage(
     stopped=None,
     traffic=None,
     decode_frames=None,
+    coalesce_decode=False,
 ):
     proc = workers[idx]
     following = workers[idx + 1] if idx + 1 < len(workers) else None
@@ -131,8 +132,13 @@ async def relay_stage(
         if traffic is not None:
             counts = traffic["prefill" if position <= prompt_len else "decode"]
             header_start = time.monotonic_ns()
+        whole_row = coalesce_decode and following is not None and position > prompt_len
         try:
-            header = await proc.stdout.readexactly(8)
+            if whole_row:
+                packet = await proc.stdout.readexactly(8 + width * 4)
+                header = packet[:8]
+            else:
+                header = await proc.stdout.readexactly(8)
         except asyncio.IncompleteReadError as exc:
             if (
                 following is not None
@@ -146,7 +152,10 @@ async def relay_stage(
             raise ValueError(f"stage {idx} returned an invalid KV position")
         if counts is not None:
             header_received = time.monotonic_ns()
-            counts["coordinator_header_wait_ns"] += header_received - header_start
+            if whole_row:
+                counts["coordinator_packet_wait_ns"] += header_received - header_start
+            else:
+                counts["coordinator_header_wait_ns"] += header_received - header_start
             counts["worker_to_coordinator_bytes"] += len(header)
             counts["frames"] += 1
         if position <= prompt_len:
@@ -160,37 +169,44 @@ async def relay_stage(
             prefill = position <= prompt_len
             compressed = compress_prefill and prefill and rows > 1
             read_ahead = prefill and prefill_read_ahead
-            blocks = activation_blocks(
-                proc.stdout, rows * width * 4, compressed, read_ahead
-            )
             wire_bytes = 0
-            if read_ahead and compressed:
-                buffered = [block async for block in blocks]
-                following.stdin.write(header)
-                for block in buffered:
-                    wire_bytes += len(block)
-                    await send(following, block, counts)
-                del buffered
+            if not prefill:
+                # Gemma 4 sends one activation row per intermediate decode hop.
+                payload = (
+                    packet if whole_row else await proc.stdout.readexactly(width * 4)
+                )
+                arrived = time.monotonic()
+                stage_seconds[idx] += arrived - boundaries[idx - 1]
+                boundaries[idx] = arrived
+                if decode_frames is not None:
+                    decode_frames[idx].setdefault(position, {})["received_ns"] = (
+                        time.monotonic_ns()
+                    )
+                    decode_frames[idx + 1].setdefault(position, {})["sent_ns"] = (
+                        time.monotonic_ns()
+                    )
+                if not whole_row:
+                    following.stdin.write(header)
+                await send(following, payload, counts)
+                wire_bytes = width * 4
             else:
-                async for block in blocks:
-                    wire_bytes += len(block)
-                    if not prefill:
-                        # A single decoded activation row fits one block.
-                        arrived = time.monotonic()
-                        stage_seconds[idx] += arrived - boundaries[idx - 1]
-                        boundaries[idx] = arrived
-                        if decode_frames is not None:
-                            decode_frames[idx].setdefault(position, {})[
-                                "received_ns"
-                            ] = time.monotonic_ns()
-                    if header:
-                        if decode_frames is not None and not prefill:
-                            decode_frames[idx + 1].setdefault(position, {})[
-                                "sent_ns"
-                            ] = time.monotonic_ns()
-                        following.stdin.write(header)
-                        header = b""
-                    await send(following, block, counts)
+                blocks = activation_blocks(
+                    proc.stdout, rows * width * 4, compressed, read_ahead
+                )
+                if read_ahead and compressed:
+                    buffered = [block async for block in blocks]
+                    following.stdin.write(header)
+                    for block in buffered:
+                        wire_bytes += len(block)
+                        await send(following, block, counts)
+                    del buffered
+                else:
+                    async for block in blocks:
+                        wire_bytes += len(block)
+                        if header:
+                            following.stdin.write(header)
+                            header = b""
+                        await send(following, block, counts)
             if counts is not None:
                 # Includes reading the upstream payload and any downstream pipe backpressure.
                 counts["activation_forward_ns"] += time.monotonic_ns() - header_received
@@ -475,6 +491,7 @@ async def benchmark(args):
                         worker_to_coordinator_bytes=0,
                         coordinator_to_next_bytes=0,
                         coordinator_header_wait_ns=0,
+                        coordinator_packet_wait_ns=0,
                         activation_forward_ns=0,
                         coordinator_send_ns=0,
                         token_feedback_messages=0,
@@ -502,6 +519,7 @@ async def benchmark(args):
                     stopped,
                     traffic[idx] if traffic is not None else None,
                     decode_frames,
+                    getattr(args, "coalesce_decode", False),
                 )
             )
             for idx in range(len(workers))
@@ -575,6 +593,7 @@ async def benchmark(args):
             "last_token_to_worker_exit_seconds": workers_exited - finished,
             "prefill_chunk": chunk,
             "prefill_read_ahead": args.prefill_read_ahead,
+            "coalesce_decode": getattr(args, "coalesce_decode", False),
             "compress_prefill": compress_prefill,
             "token_ids": generated,
             "verify_seconds": verified - started,
@@ -735,6 +754,11 @@ def main():
         "--prefill-chunk-size", type=int, help="Prompt rows per stage submission"
     )
     parser.add_argument(
+        "--coalesce-decode",
+        action="store_true",
+        help="Read and forward each intermediate decode activation and its header in one packet",
+    )
+    parser.add_argument(
         "--prefill-read-ahead",
         action="store_true",
         help="Buffer one activation frame per link during prefill",
@@ -886,6 +910,11 @@ def public_generate(argv):
         help="Use a lossless codec for multi-row worker activations",
     )
     parser.add_argument(
+        "--coalesce-decode",
+        action="store_true",
+        help="Read and forward each intermediate decode activation and its header in one packet",
+    )
+    parser.add_argument(
         "--prefill-read-ahead",
         action="store_true",
         help="Buffer one prefill activation frame per relay link",
@@ -995,6 +1024,7 @@ def public_generate(argv):
         "trace_shard_boundaries",
         "reuse_decode_readback",
         "compress_prefill",
+        "coalesce_decode",
         "prefill_read_ahead",
         "share_media_prompt",
         "suffix_device_kv",
