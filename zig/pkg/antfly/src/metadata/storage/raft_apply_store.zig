@@ -11770,7 +11770,7 @@ test "system catalog relation namespace transaction FK generation publication in
     try std.testing.expectEqual(@as(usize, 2), provisioning.tables.len);
     try std.testing.expectEqual(@as(usize, 2), provisioning.ranges.len);
     try std.testing.expectEqual(candidate.child_ranges.len, provisioning.initial_fk_owners.len);
-    var private = try store.captureProvisioningCatalogWithScope(alloc, group_id, .private);
+    var private = try store.capturePrivateProvisioningCatalog(alloc, group_id);
     defer private.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), private.tables.len);
     try std.testing.expectEqual(candidate.child.table_id, private.tables[0].table_id);
@@ -42451,6 +42451,10 @@ pub const RaftApplyStore = struct {
     /// catalog and routing projections remain strictly publication-only.
     pub fn captureProvisioningCatalog(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) !restore_staging.ProvisioningProjection {
         return self.captureProvisioningCatalogWithScope(alloc, group_id, .all);
+    }
+
+    pub fn capturePrivateProvisioningCatalog(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) !restore_staging.ProvisioningProjection {
+        return self.captureProvisioningCatalogWithScope(alloc, group_id, .private);
     }
 
     pub fn captureProvisioningCatalogWithScope(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, scope: enum { all, private }) !restore_staging.ProvisioningProjection {
