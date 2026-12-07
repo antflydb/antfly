@@ -577,12 +577,58 @@ fn a4bPackedProjectionLayout(
 
 const RoutedQ8Workspace = @import("routed_block_scaled_projection.zig").Q8FfnLayout;
 
+const MappedA4bExperts = struct {
+    bytes: []align(std.heap.page_size_min) u8,
+    charged_bytes: usize,
+
+    const Budget = @import("allocation_budget.zig").Budget;
+
+    fn open(length: usize, charged_bytes: usize, fd: ?std.posix.fd_t, device: *Budget, process: *Budget) !MappedA4bExperts {
+        try device.reserve(charged_bytes);
+        errdefer device.release(charged_bytes);
+        try process.reserve(charged_bytes);
+        errdefer process.release(charged_bytes);
+        const bytes = if (fd) |file|
+            try std.posix.mmap(null, length, .{ .READ = true }, .{ .TYPE = .SHARED }, file, 0)
+        else
+            try std.posix.mmap(null, length, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        device.allocatedWithPurpose(charged_bytes, .model_cache);
+        process.allocatedWithPurpose(charged_bytes, .model_cache);
+        return .{ .bytes = bytes, .charged_bytes = charged_bytes };
+    }
+
+    fn close(self: MappedA4bExperts, device: *Budget, process: *Budget) void {
+        std.posix.munmap(self.bytes);
+        process.freedWithPurpose(self.charged_bytes, .model_cache);
+        device.freedWithPurpose(self.charged_bytes, .model_cache);
+    }
+};
+
+test "CUDA mapped A4B experts honor process capacity until retirement" {
+    if (comptime @import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    var device: MappedA4bExperts.Budget = .{};
+    var process: MappedA4bExperts.Budget = .{};
+    const bytes = std.heap.pageSize();
+    try process.setLimit(bytes - 1);
+    try std.testing.expectError(error.CudaMemoryLimitExceeded, MappedA4bExperts.open(bytes, bytes, null, &device, &process));
+    try std.testing.expectEqual(@as(usize, 0), device.snapshot().live);
+    try process.setLimit(bytes);
+    const map = try MappedA4bExperts.open(bytes, bytes, null, &device, &process);
+    {
+        defer map.close(&device, &process);
+        try std.testing.expectEqual(bytes, device.snapshot().physical_live);
+        try std.testing.expectEqual(bytes, process.snapshot().physical_live);
+    }
+    try std.testing.expectEqual(@as(usize, 0), device.snapshot().live);
+    try std.testing.expectEqual(@as(usize, 0), process.snapshot().live);
+}
+
 const CudaA4bRuntime = struct {
     packed_gate_up_min_rows: usize = 0,
     config: backend_contracts.A4bInferenceConfig,
     sources: std.ArrayListUnmanaged(CudaA4bSource) = .empty,
     /// Owns the GPU-readable backing after the model loader releases its store.
-    mapped_experts: ?struct { bytes: []align(std.heap.page_size_min) u8, charge: usize } = null,
+    mapped_experts: ?MappedA4bExperts = null,
     packed_markers: std.StringHashMapUnmanaged(CudaTensor) = .empty,
     layers: [max_a4b_layers]?CudaA4bLayer = @as([max_a4b_layers]?CudaA4bLayer, @splat(null)),
     workspace: buffer_mod.DeviceBuffer = .{},
@@ -594,6 +640,8 @@ const CudaA4bRuntime = struct {
 
     pub fn deinit(self: *CudaA4bRuntime, compute: *CudaCompute) void {
         const drained = if (compute.ctx.synchronize()) true else |_| false;
+        // The driver cannot retire a borrowed host mapping on our behalf.
+        if (!drained and self.mapped_experts != null) platform.inference_process_supervisor.restartWorker();
         self.workspace.free(&compute.ctx);
         for (&self.layers) |*slot| {
             if (slot.*) |*layer| {
@@ -611,8 +659,7 @@ const CudaA4bRuntime = struct {
         }
         self.sources.deinit(compute.allocator);
         if (self.mapped_experts) |mapping| {
-            std.posix.munmap(mapping.bytes);
-            compute.ctx.device_allocations.release(mapping.charge);
+            mapping.close(&compute.ctx.device_allocations, &@import("allocation_budget.zig").process_device_allocations);
         }
         var marker_it = self.packed_markers.iterator();
         while (marker_it.next()) |entry| {
@@ -11316,13 +11363,16 @@ pub const CudaCompute = struct {
 
         try runtime.sources.ensureTotalCapacity(self.allocator, plan.sources.items.len);
         const charge = if (copy) compact_bytes else plan.total_bytes;
-        try self.ctx.device_allocations.reserve(charge);
-        errdefer self.ctx.device_allocations.release(charge);
-        const mapping = if (copy)
-            try std.posix.mmap(null, compact_bytes, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0)
-        else
-            try std.posix.mmap(null, model.bytes.len, .{ .READ = true }, .{ .TYPE = .SHARED }, model.fd, 0);
-        errdefer std.posix.munmap(mapping);
+        const process_budget = &@import("allocation_budget.zig").process_device_allocations;
+        const mapped = try MappedA4bExperts.open(
+            if (copy) compact_bytes else model.bytes.len,
+            charge,
+            if (copy) null else model.fd,
+            &self.ctx.device_allocations,
+            process_budget,
+        );
+        errdefer mapped.close(&self.ctx.device_allocations, process_budget);
+        const mapping = mapped.bytes;
         var next_offset: usize = 0;
         for (plan.sources.items) |source| {
             const name = try self.allocator.dupe(u8, source.name);
@@ -11349,7 +11399,7 @@ pub const CudaCompute = struct {
                 return error.InvalidCudaState;
         }
         runtime.loaded_source_bytes = plan.total_bytes;
-        runtime.mapped_experts = .{ .bytes = mapping, .charge = charge };
+        runtime.mapped_experts = mapped;
         std.log.info("cuda_a4b: mapped expert weights sources={d} bytes={d} backing={s}", .{ runtime.sources.items.len, plan.total_bytes, if (copy) "anonymous" else "file" });
         return true;
     }
