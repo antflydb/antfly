@@ -103,6 +103,7 @@ const fk_initial_retirement_contract = @import("../fk_initial_retirement_contrac
 const fk_initial_retirement_wire = @import("../fk_initial_retirement_wire.zig");
 const store_root_enrollment = @import("../store_root_enrollment.zig");
 const managed_file = @import("../managed_table_file.zig");
+const managed_birth = @import("../managed_table_birth.zig");
 
 pub const AppliedMetadataCheckpoint = apply_contract.AppliedMetadataCheckpoint;
 /// Cleanup may outlive the apply lock after successful commit. Release this
@@ -37718,6 +37719,7 @@ pub const RaftApplyStore = struct {
         changefeeds,
         native_snapshot_page,
         native_root_cohort,
+        managed_table_birth,
     };
     const MetadataSnapshotKey = union(enum) {
         prefix: MetadataSnapshotKeyFn,
@@ -37817,6 +37819,7 @@ pub const RaftApplyStore = struct {
         .{ .projection = .fk_initial_replica_count, .key = .{ .prefix = fk_initial_retirement.allCountsPrefix } },
         .{ .projection = .store_root_enrollment, .key = .{ .prefix = store_root_enrollment.prefix } },
         .{ .projection = .managed_table_file, .key = .{ .prefix = managed_file.prefix } },
+        .{ .projection = .managed_table_birth, .key = .{ .prefix = managed_birth.prefix } },
         .{ .projection = .range, .key = .{ .prefix = rangePrefixForGroup } },
         .{ .projection = .reconcile_lease, .key = .{ .point = reconcileLeaseKeyForGroup } },
         .{ .projection = .reallocation_request, .key = .{ .point = reallocationRequestKeyForGroup } },
@@ -62582,8 +62585,19 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
     const publisher_journal_prefix = try @import("../../system_catalog/replication/decision_journal.zig").groupPrefix(&publisher_journal_buffer, group_id);
     var managed_file_buf: [160]u8 = undefined;
     const managed_file_prefix = try managed_file.prefix(&managed_file_buf, group_id);
+    var managed_birth_buf: [128]u8 = undefined;
+    const managed_birth_prefix = try managed_birth.prefix(&managed_birth_buf, group_id);
     var required_version: u16 = 0;
     for (rows) |row| {
+        if (std.mem.startsWith(u8, row.key, managed_birth_prefix)) {
+            const raw_cluster = values.get(try metadataIncarnationKeyForGroup(&buf, group_id)) orelse return error.InvalidMetadataSnapshot;
+            const cluster = try decodeMetadataIncarnationRecord(raw_cluster);
+            managed_birth.validateStored(alloc, group_id, cluster.incarnation, row.key, row.value, values) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.InvalidMetadataSnapshot,
+            };
+            required_version = @max(required_version, topology_protocol.managed_table_birth_version);
+        }
         if (std.mem.startsWith(u8, row.key, capture_prefix))
             required_version = @max(required_version, topology_protocol.sql_publication_capture_version);
         if (std.mem.startsWith(u8, row.key, prepared_operation_prefix) and @import("../schema_reader_wire.zig").requiresSqlPreparedCatalogCompletion(row.value))
@@ -87791,4 +87805,88 @@ test "metadata job state removal deletes only inactive documents rows that still
     try std.testing.expectEqualStrings(key, decoded.remove_job_state_if_matches.key);
     try std.testing.expectError(error.InvalidDocumentCheckpoint, encodeTransitionCommand(a, .{ .remove_job_state_if_matches = .{ .key = "privacy/m/x", .expected_hash = &done_hash } }));
     try std.testing.expectError(error.InvalidDocumentCheckpoint, encodeTransitionCommand(a, .{ .remove_job_state_if_matches = .{ .key = key, .expected_hash = "short" } }));
+}
+
+test "managed hidden table staging rolls back and replays from the durable catalog" {
+    const a = std.testing.allocator;
+    const birth = @import("../managed_table_birth.zig");
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(scratch, ".zig-cache/tmp/{s}/managed-table-birth", .{tmp.sub_path});
+    const pending = try birth.Pending.prepare(scratch, .{
+        .namespace_id = 7,
+        .logical_name = "reports",
+        .issuer = "operator",
+        .policy_id = @splat(3),
+        .primary_policy = @splat(4),
+        .schema_json =
+        \\{"storage_mode":"protected_document","managed_encryption":{"field":"notes","read_role":"reader","write_role":"author","decrypt_role":"clinical"}}
+        ,
+    }, 1, @splat('5'), "app", "public", 41, 8);
+    var buf: [128]u8 = undefined;
+    const plan_key = try pending.key(&buf);
+    const relation: relation_names.Key = .{ .namespace_id = pending.namespace_id, .name = pending.definition.policy.table };
+    const name_key = try relation.storageKeyAlloc(scratch, pending.group);
+    {
+        var store = try RaftApplyStore.init(a, .{ .root_dir = root });
+        defer store.deinit();
+        {
+            var txn = try store.store.beginWriteTxn();
+            defer txn.abort();
+            try birth.stage(scratch, &txn, pending);
+        }
+        {
+            var txn = try store.store.beginWriteTxn();
+            errdefer txn.abort();
+            try std.testing.expectError(error.NotFound, txn.get(plan_key));
+            try std.testing.expectError(error.NotFound, txn.get(name_key));
+            try birth.stage(scratch, &txn, pending);
+            try txn.commit();
+        }
+    }
+    var reopened = try RaftApplyStore.init(a, .{ .root_dir = root });
+    defer reopened.deinit();
+    {
+        var txn = try reopened.store.beginWriteTxn();
+        errdefer txn.abort();
+        try birth.stage(scratch, &txn, pending);
+        const entry = try relation_names.Entry.decode(try txn.get(name_key));
+        try std.testing.expect(entry.active == null);
+        try std.testing.expect((try pending.owner(scratch)).eql(entry.pending.?));
+        try txn.commit();
+    }
+
+    var keys_buf: [2][192]u8 = undefined;
+    const incarnation_key = try metadataIncarnationKeyForGroup(&keys_buf[0], pending.group);
+    const activation_key = try RaftApplyStore.topologyActivationKeyForGroup(&keys_buf[1], pending.group);
+    var snapshot = try reopened.store.beginReadTxn();
+    defer snapshot.abort();
+    const cluster = try scratch.dupe(u8, &pending.cluster);
+    const activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{ .version = topology_protocol.managed_table_birth_version, .incarnation = pending.cluster, .member_count = 1, .membership_fingerprint = @splat(7) }, .{});
+    const rows = [_]docstore.OwnedKVPair{
+        .{ .key = @constCast(plan_key), .value = @constCast(try snapshot.get(plan_key)) },
+        .{ .key = name_key, .value = @constCast(try snapshot.get(name_key)) },
+        .{ .key = @constCast(incarnation_key), .value = cluster },
+        .{ .key = @constCast(activation_key), .value = activation },
+    };
+    var values: std.StringHashMapUnmanaged([]const u8) = .empty;
+    for (rows) |row| try values.put(scratch, row.key, row.value);
+    try validateSchemaReaderSnapshotCut(a, pending.group, &rows, &values, null);
+    _ = values.remove(activation_key);
+    try std.testing.expectError(error.InvalidMetadataSnapshot, validateSchemaReaderSnapshotCut(a, pending.group, &rows, &values, null));
+    try values.put(scratch, activation_key, activation);
+    _ = values.remove(name_key);
+    try std.testing.expectError(error.InvalidMetadataSnapshot, validateSchemaReaderSnapshotCut(a, pending.group, &rows, &values, null));
+
+    // A partial catalog restore must never make either record authoritative.
+    for ([_][]const u8{ name_key, plan_key }) |missing| {
+        var damaged = try reopened.store.beginWriteTxn();
+        defer damaged.abort();
+        try damaged.delete(missing);
+        try std.testing.expectError(error.CatalogGenerationChanged, birth.stage(scratch, &damaged, pending));
+        try std.testing.expectError(error.NotFound, damaged.get(missing));
+    }
 }

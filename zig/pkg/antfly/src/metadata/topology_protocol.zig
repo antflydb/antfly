@@ -409,7 +409,8 @@ pub const job_state_delete_version: u16 = 264;
 pub const fenced_initial_create_version: u16 = 265;
 /// Per-replica file reservations and root-attested installed receipts.
 pub const managed_table_file_version: u16 = 266;
-pub const current_version: u16 = managed_table_file_version;
+pub const managed_table_birth_version: u16 = 267;
+pub const current_version: u16 = managed_table_birth_version;
 pub const pg_publication_version: u16 = @import("pg_publication.zig").protocol_version;
 pub const changefeed_control_version: u16 = @import("changefeed_control.zig").protocol_version;
 pub const source_control_version: u16 = @import("source_control.zig").protocol_version;

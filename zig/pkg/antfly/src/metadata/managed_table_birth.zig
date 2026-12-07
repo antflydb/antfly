@@ -1,0 +1,223 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Hidden logical name and catalog identity for a managed table in preparation.
+//! The table has no public catalog resource until storage publication succeeds.
+const std = @import("std");
+const local = @import("antfly_local_sources");
+const definitions = local.storage_lite_protected_documents.definition;
+const catalog = local.system_catalog_domain;
+const names = local.system_catalog_relation_names;
+const incarnation = local.metadata_incarnation;
+const A = std.mem.Allocator;
+
+pub const max_command_bytes = 256 * 1024;
+
+pub const Request = struct {
+    namespace_id: u64,
+    logical_name: []const u8,
+    issuer: []const u8,
+    /// Fresh unpredictable identity selected by the authorized coordinator.
+    policy_id: [16]u8,
+    /// Operator-provisioned key policy for the table's primary and Raft data.
+    primary_policy: [16]u8,
+    schema_json: []const u8,
+
+    pub fn validate(self: Request) !void {
+        if (self.namespace_id == 0 or self.logical_name.len == 0 or self.logical_name.len > names.max_name_bytes or
+            self.issuer.len == 0 or self.issuer.len > 256 or self.schema_json.len == 0 or self.schema_json.len > 64 * 1024 or
+            std.mem.allEqual(u8, &self.policy_id, 0) or std.mem.allEqual(u8, &self.primary_policy, 0)) return error.InvalidProtectedFieldPolicy;
+    }
+};
+
+pub const Pending = struct {
+    group: u64,
+    cluster: incarnation.MetadataClusterIncarnation,
+    namespace_id: u64,
+    catalog_id: u64,
+    previous_revision: u64,
+    primary_policy: [16]u8,
+    definition: definitions.Definition,
+
+    /// Both the planner and Raft apply use these canonical storage names and
+    /// typed grants. All allocated slices belong to the caller's arena.
+    pub fn prepare(a: A, request: Request, group: u64, cluster: incarnation.MetadataClusterIncarnation, database: []const u8, namespace: []const u8, oid: u64, revision: u64) !Pending {
+        try request.validate();
+        try catalog.requireRelationOid(oid);
+        const epoch = try std.math.add(u64, revision, 1);
+        const physical_name = try std.fmt.allocPrint(a, "table:{d}", .{oid});
+        const physical_id = std.hash.Wyhash.hash(0x54424c45, physical_name);
+        var input = (try definitions.Input.parse(a, request.schema_json)) orelse return error.InvalidProtectedFieldPolicy;
+        const decl = try input.declaration(a);
+        const pending: Pending = .{ .group = group, .cluster = cluster, .namespace_id = request.namespace_id, .catalog_id = oid, .previous_revision = revision, .primary_policy = request.primary_policy, .definition = .{
+            .issuer = request.issuer,
+            .policy = .{ .id = request.policy_id, .database = database, .table = request.logical_name, .table_id = if (physical_id == 0) 1 else physical_id, .field = decl.grants.field, .generation = 1, .catalog_epoch = epoch, .read_role = decl.grants.read_role, .write_role = decl.grants.write_role, .decrypt_role = decl.grants.decrypt_role, .proof_binding = .{ .namespace = namespace, .physical_name = physical_name } },
+            .relational_schema = decl.relational_schema,
+        } };
+        try pending.validate(a);
+        return pending;
+    }
+
+    pub fn validate(self: Pending, a: A) !void {
+        const policy = self.definition.policy;
+        const binding = policy.proof_binding orelse return error.InvalidProtectedFieldPolicy;
+        if (self.group == 0 or !incarnation.isValid(self.cluster) or self.namespace_id == 0 or self.catalog_id < 3 or self.previous_revision == std.math.maxInt(u64) or
+            policy.generation != 1 or policy.catalog_epoch != self.previous_revision + 1 or std.mem.allEqual(u8, &self.primary_policy, 0)) return error.InvalidProtectedFieldPolicy;
+        try catalog.requireRelationOid(self.catalog_id);
+        var buf: [32]u8 = undefined;
+        const physical = try std.fmt.bufPrint(&buf, "table:{d}", .{self.catalog_id});
+        const derived = std.hash.Wyhash.hash(0x54424c45, physical);
+        if (!std.mem.eql(u8, physical, binding.physical_name) or policy.table_id != (if (derived == 0) @as(u64, 1) else derived))
+            return error.InvalidProtectedFieldPolicy;
+        _ = try self.definition.validate(a);
+    }
+
+    pub fn owner(self: Pending, a: A) !names.Owner {
+        return .{ .table_id = self.definition.policy.table_id, .schema_version = 1, .schema_digest = try self.definition.digest(a), .publication_id = self.definition.policy.id, .kind = .table, .phase = .reserved };
+    }
+
+    pub fn key(self: Pending, buf: []u8) ![]const u8 {
+        return std.fmt.bufPrint(buf, "metadata:{x:0>16}:managed-table-birth:{x:0>16}", .{ self.group, self.definition.policy.table_id });
+    }
+};
+
+/// Stage the hidden name and its immutable request in the caller's metadata
+/// transaction. Only an exact retry of both durable records can succeed.
+pub fn stage(a: A, txn: anytype, pending: Pending) !void {
+    try pending.validate(a);
+    const name: names.Key = .{ .namespace_id = pending.namespace_id, .name = pending.definition.policy.table };
+    const name_key = try name.storageKeyAlloc(a, pending.group);
+    defer a.free(name_key);
+    var buf: [128]u8 = undefined;
+    const record_key = try pending.key(&buf);
+    const encoded = try std.json.Stringify.valueAlloc(a, pending, .{});
+    defer a.free(encoded);
+    if (encoded.len > max_command_bytes) return error.CatalogCommandTooLarge;
+
+    const current = if (try get(txn, name_key)) |raw| try names.Entry.decode(raw) else names.Entry{};
+    try name.validateEntry(current);
+    const successor = try pending.owner(a);
+    const reserved = try current.reserve(.{ .successor = successor });
+    if (try get(txn, record_key)) |previous| {
+        if (!std.mem.eql(u8, previous, encoded) or !current.eql(reserved)) return error.CatalogGenerationChanged;
+        return;
+    }
+    if (!current.empty()) return error.CatalogGenerationChanged;
+    try txn.put(record_key, encoded);
+    const entry = try reserved.encode();
+    try txn.put(name_key, &entry);
+}
+
+fn get(txn: anytype, key: []const u8) !?[]const u8 {
+    return txn.get(key) catch |err| {
+        if (err == error.NotFound) return null;
+        return err;
+    };
+}
+
+pub fn prefix(buf: []u8, group: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, "metadata:{x:0>16}:managed-table-birth:", .{group});
+}
+
+pub fn checked(a: A, bytes: []const u8) !std.json.Parsed(Pending) {
+    if (bytes.len == 0 or bytes.len > max_command_bytes) return error.CatalogCommandTooLarge;
+    var parsed = try std.json.parseFromSlice(Pending, a, bytes, .{ .allocate = .alloc_always });
+    errdefer parsed.deinit();
+    try parsed.value.validate(parsed.arena.allocator());
+    return parsed;
+}
+
+/// Verify that a retained request and its hidden relation claim agree.
+pub fn validateStored(a: A, group: u64, cluster: incarnation.MetadataClusterIncarnation, key: []const u8, bytes: []const u8, values: anytype) !void {
+    var parsed = try checked(a, bytes);
+    defer parsed.deinit();
+    const pending = parsed.value;
+    var buf: [128]u8 = undefined;
+    if (pending.group != group or !std.mem.eql(u8, &pending.cluster, &cluster) or
+        !std.mem.eql(u8, key, try pending.key(&buf))) return error.InvalidMetadataSnapshot;
+    const relation: names.Key = .{ .namespace_id = pending.namespace_id, .name = pending.definition.policy.table };
+    const name_key = try relation.storageKeyAlloc(a, group);
+    defer a.free(name_key);
+    const stored = values.get(name_key) orelse return error.InvalidMetadataSnapshot;
+    const entry = try names.Entry.decode(stored);
+    try relation.validateEntry(entry);
+    if (entry.active != null or entry.pending == null or
+        !entry.pending.?.eql(try pending.owner(a))) return error.InvalidMetadataSnapshot;
+}
+
+test "managed table birth binds hidden owner to catalog identity and policy epoch" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const request: Request = .{
+        .namespace_id = 7,
+        .logical_name = "reports",
+        .issuer = "operator",
+        .policy_id = @splat(3),
+        .primary_policy = @splat(4),
+        .schema_json =
+        \\{"storage_mode":"protected_document","managed_encryption":{"field":"patient.notes","read_role":"reader","write_role":"author","decrypt_role":"clinical"}}
+        ,
+    };
+    const pending = try Pending.prepare(a, request, 1, @splat('5'), "app", "public", 41, 8);
+    const owner = try pending.owner(a);
+    try std.testing.expectEqual(names.Phase.reserved, owner.phase);
+    try std.testing.expectEqual(request.policy_id, owner.publication_id);
+    try std.testing.expectEqual(@as(u64, 9), pending.definition.policy.catalog_epoch);
+    try std.testing.expectEqualStrings("table:41", pending.definition.policy.proof_binding.?.physical_name);
+    const bytes = try std.json.Stringify.valueAlloc(a, pending, .{});
+    var restored = try checked(a, bytes);
+    defer restored.deinit();
+    try std.testing.expect(owner.eql(try restored.value.owner(a)));
+    const Txn = struct {
+        allocator: A,
+        records: std.StringHashMapUnmanaged([]const u8) = .empty,
+
+        fn get(self: *@This(), key: []const u8) ![]const u8 {
+            return self.records.get(key) orelse error.NotFound;
+        }
+
+        fn put(self: *@This(), key: []const u8, value: []const u8) !void {
+            try self.records.put(self.allocator, try self.allocator.dupe(u8, key), try self.allocator.dupe(u8, value));
+        }
+    };
+    var txn: Txn = .{ .allocator = a };
+    try stage(a, &txn, pending);
+    try stage(a, &txn, pending);
+    try std.testing.expectEqual(@as(u32, 2), txn.records.count());
+    const key: names.Key = .{ .namespace_id = request.namespace_id, .name = request.logical_name };
+    const name_key = try key.storageKeyAlloc(a, pending.group);
+    const entry = try names.Entry.decode(try txn.get(name_key));
+    var buffer: [128]u8 = undefined;
+    const plan_key = try pending.key(&buffer);
+    try validateStored(a, pending.group, pending.cluster, plan_key, bytes, txn.records);
+    try std.testing.expectError(error.InvalidMetadataSnapshot, validateStored(a, pending.group, @splat('6'), plan_key, bytes, txn.records));
+    var superseded = entry;
+    superseded.pending.?.publication_id = @splat(7);
+    try txn.put(name_key, &(try superseded.encode()));
+    try std.testing.expectError(error.InvalidMetadataSnapshot, validateStored(a, pending.group, pending.cluster, plan_key, bytes, txn.records));
+    try txn.put(name_key, &(try entry.encode()));
+    try std.testing.expect(entry.active == null);
+    try std.testing.expect(owner.eql(entry.pending.?));
+    var conflict = request;
+    conflict.policy_id = @splat(8);
+    const another = try Pending.prepare(a, conflict, 1, @splat('5'), "app", "public", 42, 8);
+    try std.testing.expectError(error.CatalogAlreadyExists, stage(a, &txn, another));
+    restored.value.catalog_id += 1;
+    try std.testing.expectError(error.InvalidProtectedFieldPolicy, restored.value.validate(a));
+    restored.value = pending;
+    restored.value.previous_revision += 1;
+    try std.testing.expectError(error.InvalidProtectedFieldPolicy, restored.value.validate(a));
+}
