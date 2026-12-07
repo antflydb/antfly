@@ -358,3 +358,26 @@ Relation models may advertise `untyped_entities` in their model capabilities.
 These models emit generic `ENTITY` nodes and accept relation names without typed
 endpoints. Antfarm uses this capability for REBEL artifacts, including renamed
 installations, while preserving typed schemas for other relation models.
+
+### Qualify a LightOnOCR GPU reader before indexing
+
+Load the pinned reader on the intended inference worker with
+`POST /ai/v1/models/instances`. Then send one representative full-page PNG
+or JPEG to the same worker. Set the output allowance used by the extraction
+recipe. The response describes the continuous GPU reader's full-image
+singleton admission floor, before sparse-form splitting. Supply the same optional `cache_dtype` and `prompt` as the planned read.
+
+```sh
+base64 < page.png | tr -d '\n' | jq -Rs --arg model "$MODEL" \
+  '{model: $model, image_base64: ., max_tokens: 8192}' | \
+  curl -fsS -H 'Content-Type: application/json' --data-binary @- \
+    "$INFERENCE_URL/_placement/read"
+```
+
+`INFERENCE_URL` includes `/ai/v1`. Compare `floor.required_scratch_bytes`
+with the configured limits. A zero limit means that scope imposes no cap.
+A false `fits_single_page_floor` includes the first limiting resource and
+its required and allowed byte counts. A true result still depends on current
+free memory and scheduler capacity at execution time. Qualification does
+prompt preparation without decoding any output tokens or reserving a reader
+epoch. A cold model returns 409. Unsupported execution routes return 422 `PLACEMENT_UNAVAILABLE`. A limit reached during preparation, before the reader can compute its complete floor, returns 422 `PLACEMENT_PLAN_LIMIT`.
