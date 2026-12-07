@@ -49,15 +49,22 @@ const Fault = struct {
     // Arm only during a routed process-test command, after the previous
     // prefix has applied. Pause at payload custody before voting.
     documents: ?*doc.Documents = null,
-    read_canceled: std.atomic.Value(bool) = .init(false),
+    request_canceled: std.atomic.Value(bool) = .init(false),
     routed_input: std.atomic.Value(?*std.Io.Reader) = .init(null),
+
+    fn checkWriteAdmission(ptr: *const anyopaque) anyerror!void {
+        const self: *const Fault = @ptrCast(@alignCast(ptr));
+        // A revocable admission callback can return a normally retryable
+        // error even if this invocation has already started voting.
+        if (self.request_canceled.load(.acquire)) return error.PreDispatchDecisionAdmissionUnavailable;
+    }
 
     fn documentBoundary(ptr: *anyopaque, cut: doc.Cut) !void {
         const self: *Fault = @ptrCast(@alignCast(ptr));
         if (cut == .document and self.armed.cmpxchgStrong(.cancel_read_at_document, .none, .acq_rel, .acquire) == null) {
             // Cancel the waiting lookup between the native mutation and the
             // durable checkpoint. The local apply must finish this entry.
-            self.read_canceled.store(true, .release);
+            self.request_canceled.store(true, .release);
             try self.io.sleep(.fromMilliseconds(120), .awake);
         }
         if (cut == .document and self.armed.cmpxchgStrong(.retry_document, .none, .acq_rel, .acquire) == null)
@@ -103,8 +110,11 @@ const CrashWal = struct {
             if (self.fault.routed_input.swap(null, .acq_rel)) |input| {
                 try std.Io.File.stdout().writeStreamingAll(self.fault.io, "cut routed payload\n");
                 const resume_word = try input.takeDelimiter('\n') orelse return error.EndOfStream;
-                if (!std.mem.eql(u8, resume_word, "replace-catalog")) return error.InvalidCommand;
-                self.fault.documents.?.catalog_replaced.store(true, .release);
+                if (std.mem.eql(u8, resume_word, "replace-catalog")) {
+                    self.fault.documents.?.catalog_replaced.store(true, .release);
+                } else if (std.mem.eql(u8, resume_word, "cancel")) {
+                    self.fault.request_canceled.store(true, .release);
+                } else if (!std.mem.eql(u8, resume_word, "continue")) return error.InvalidCommand;
             }
         }
         const cut: Cut = if (std.mem.startsWith(u8, data, "QPH1")) .inherited else if (std.mem.eql(u8, data, "QPA1")) .activation else if (std.mem.startsWith(u8, data, "QPD1")) .decision else if (data.len > 5 and std.mem.startsWith(u8, data, "QPX1") and data[5] == 2) .vote else .none;
@@ -251,8 +261,8 @@ const Control = struct {
             const consistency = std.meta.stringToEnum(antfly.raft.ReadConsistency, args.next() orelse return error.InvalidCommand) orelse return error.InvalidCommand;
             const key = args.next() orelse return error.InvalidCommand;
             var opts: antfly.db.types.LookupOptions = .{};
-            self.sink.fault.read_canceled.store(false, .release);
-            opts.cancellation = .fromAtomic(&self.sink.fault.read_canceled);
+            self.sink.fault.request_canceled.store(false, .release);
+            opts.cancellation = .fromAtomic(&self.sink.fault.request_canceled);
             if (args.next()) |ms| opts.execution_deadline_ns = opts.executionNowNs() +| try std.fmt.parseInt(u32, ms, 10) * @as(u64, std.time.ns_per_ms);
             var row = (try reads.source().lookup(a, "docs", key, opts, consistency)) orelse return out.writeAll("null\n");
             defer row.deinit(a);
@@ -276,14 +286,16 @@ const Control = struct {
             self.captured = routing.fenceForRoute(routing.resolveRouteForKey(args.rest()) orelse return error.UnknownGroup);
             return out.writeAll("captured\n");
         }
-        if (std.mem.eql(u8, op, "batch") or std.mem.eql(u8, op, "batch-captured") or std.mem.eql(u8, op, "batch-race")) {
+        const timed_batch = std.mem.eql(u8, op, "batch-timed") or std.mem.eql(u8, op, "batch-timed-race");
+        if (timed_batch or std.mem.eql(u8, op, "batch") or std.mem.eql(u8, op, "batch-captured") or std.mem.eql(u8, op, "batch-race")) {
             const source = self.table_source orelse return error.MissingTableMount;
+            const timeout_ms = if (timed_batch) try std.fmt.parseInt(u32, args.next() orelse return error.InvalidCommand, 10) else 0;
             // The WAL cut consumes a later line from the same input reader.
             const table = try a.dupe(u8, args.next() orelse return error.MissingTable);
             defer a.free(table);
             const body = try a.dupe(u8, args.rest());
             defer a.free(body);
-            const race = std.mem.eql(u8, op, "batch-race");
+            const race = std.mem.eql(u8, op, "batch-race") or std.mem.eql(u8, op, "batch-timed-race");
             if (race) self.sink.fault.routed_input.store(input, .release);
             defer if (race) self.sink.fault.routed_input.store(null, .release);
             var parsed = try antfly.public_api.batch.parseBatchRequest(a, body);
@@ -291,8 +303,17 @@ const Control = struct {
             if (parsed.expected_versions.len != 0 or parsed.req.graph_writes.len != 0 or parsed.req.graph_deletes.len != 0) return error.UnsupportedTableCommand;
             var req = antfly.db.types.fromPublicMutation(parsed.req);
             req.source_producer = .ordinary;
-            if (std.mem.eql(u8, op, "batch-captured")) {
-                try source.raft_batcher.?.batchGroupRoutedWithCancellation(a, self.captured orelse return error.MissingRoute, table, req, .none);
+            if (timed_batch or std.mem.eql(u8, op, "batch-captured")) {
+                var fence = self.captured orelse return error.MissingRoute;
+                if (timed_batch) {
+                    fence.admission_deadline_ns = source.catalog.budget(null).nowNs() +| @as(u64, timeout_ms) * std.time.ns_per_ms;
+                    fence.admission_deadline_io = source.catalog.io;
+                }
+                if (timed_batch and race) {
+                    self.sink.fault.request_canceled.store(false, .release);
+                    fence.admission_cancellation = .{ .ptr = self.sink.fault, .check_fn = Fault.checkWriteAdmission };
+                }
+                try source.raft_batcher.?.batchGroupRoutedWithCancellation(a, fence, table, req, .none);
             } else _ = (try source.source().batch(a, table, req)) orelse return error.TableNotFound;
             return out.writeAll("ok\n");
         }

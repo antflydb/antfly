@@ -331,6 +331,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
 
             const source = &self.apply.write_source;
             const deadline = source.catalog.routeFenceDeadline(fence) orelse source.catalog.budget(null).nowNs() +| 5 * std.time.ns_per_s;
+            var clock = catalog.RoutingBudget.initIo(null, self.peer.io);
+            clock.deadline_ns = clock.deadlineFrom(source.catalog.budget(deadline));
+            clock.cancellation = fence.admission_cancellation;
+            const quorum = ConsensusWait{ .io = self.peer.io, .clock = clock, .cancellation = cancellation };
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
             var id: u128 = undefined;
@@ -342,7 +346,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             defer a.free(barrier);
             while (true) {
                 try checkActive(source, fence, cancellation, deadline);
-                const prefix = self.peer.readBarrier(self.sink, random, self.max_entries, self.max_rounds) catch |err| switch (err) {
+                const prefix = quorum.run(.admission, Peer.readBarrier, .{ self.peer, self.sink, random, self.max_entries, self.max_rounds }) catch |err| switch (err) {
                     error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => {
                         try self.peer.io.sleep(.fromMilliseconds(1), .awake);
                         continue;
@@ -362,7 +366,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         // profile. Persist the shared projection floor first so a
                         // cold follower enforces it before executing a producer row.
                         try checkActive(source, fence, cancellation, deadline);
-                        _ = self.peer.submitAfter(0, 0, barrier, random, self.max_rounds) catch |err| {
+                        _ = quorum.run(.admission, Peer.submitAfter, .{ self.peer, @as(u64, 0), @as(u128, 0), barrier, random, self.max_rounds }) catch |err| {
                             if (err == error.PrefixChanged) continue;
                             return err;
                         };
@@ -391,11 +395,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         a.free(encoded);
                         return err;
                     };
-                    break :blk self.peer.submitAfter(prefix, id, encoded, random, self.max_rounds) catch |err| {
+                    break :blk quorum.run(.row, Peer.submitAfter, .{ self.peer, prefix, id, encoded, random, self.max_rounds }) catch |err| {
                         a.free(encoded);
                         switch (err) {
                             error.PrefixChanged => continue,
-                            error.FrameTooLarge, error.ConfigurationSealed => return err,
+                            error.FrameTooLarge, error.ConfigurationSealed, error.PreDispatchDecisionAdmissionUnavailable => return err,
                             else => return error.RaftBatchWriteOutcomeUnknown,
                         }
                     };
@@ -465,6 +469,51 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         }
     };
 }
+
+const ConsensusWait = struct {
+    io: std.Io,
+    clock: catalog.RoutingBudget,
+    cancellation: types.CancellationToken,
+
+    /// Peer RPC timeouts are independent of the caller's routing budget.
+    /// Wait on that budget and join the peer task before releasing its
+    /// borrowed command bytes or the structural admission held by routed.
+    fn run(self: ConsensusWait, comptime phase: enum { admission, row }, comptime call: anytype, args: anytype) !u64 {
+        const Task = struct {
+            fn run(io: std.Io, arguments: @TypeOf(args), done: *std.Io.Event) anyerror!u64 {
+                defer done.set(io);
+                return @call(.auto, call, arguments);
+            }
+        };
+        const io = self.io;
+        var done: std.Io.Event = .unset;
+        var task = io.concurrent(Task.run, .{ io, args, &done }) catch return error.PreDispatchDecisionAdmissionUnavailable;
+        defer _ = task.cancel(io) catch {};
+        self.wait(&done) catch |err| {
+            // Only a reply from the peer can prove another row won the
+            // slot. A caller-owned checkpoint may return any error.
+            return if (phase == .row) error.RaftBatchWriteOutcomeUnknown else err;
+        };
+        return task.await(io);
+    }
+
+    fn wait(self: ConsensusWait, done: *std.Io.Event) !void {
+        while (!done.isSet()) {
+            try self.cancellation.check();
+            try self.clock.cancellation.check();
+            const remaining = self.clock.deadline_ns.? -| self.clock.nowNs();
+            if (remaining == 0) return error.CatalogRoutingSnapshotTimeout;
+            const wait_ns = if (self.cancellation.ptr != null or self.clock.cancellation.ptr != null)
+                @min(remaining, 10 * std.time.ns_per_ms)
+            else
+                remaining;
+            done.waitTimeout(self.io, .{ .duration = .{ .clock = .awake, .raw = .fromNanoseconds(wait_ns) } }) catch |err| switch (err) {
+                error.Timeout => continue,
+                error.Canceled => return err,
+            };
+        }
+    }
+};
 
 fn visibilityError(err: anyerror) anyerror {
     return switch (err) {

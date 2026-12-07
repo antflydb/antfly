@@ -732,19 +732,65 @@ def exercise_table_reads(binary, directory):
 
         # A queued request on a live but stopped socket cannot return a
         # cached value or inherit the ten-second peer timeout.
+        c.check("capture-route docs counter", "captured")
         os.kill(b.process.pid, signal.SIGSTOP)
         started = time.monotonic()
         c.check("lookup read_index counter 150", "error Timeout")
         if time.monotonic() - started > 3:
             raise AssertionError("read deadline waited for the stalled peer timeout")
         expect(json.loads(c.request("lookup stale counter")), {"count": 1})
+        started = time.monotonic()
+        blocked = put.replace("batch docs", "batch-timed 150 docs").replace(
+            "counter", "blocked"
+        )
+        c.check(blocked, "error CatalogRoutingSnapshotTimeout")
+        if time.monotonic() - started > 3:
+            raise AssertionError(
+                "pre-dispatch write deadline waited for the stalled peer timeout"
+            )
         os.kill(b.process.pid, signal.SIGCONT)
 
+        c.check("lookup read_index blocked", "null")
         b.check(put.replace('":1}', '":2}'), "ok")
         c.check("arm cancel_read_at_document", "armed")
         c.check("lookup read_index counter", "error Canceled")
         expect(json.loads(c.request("lookup read_index counter")), {"count": 2})
         expect(json.loads(c.request("inspect"))["cursor"], 3)
+        # Pause the remaining remote voter after the local replica retains
+        # the payload. Recovery may complete this command after the deadline.
+        c.check(
+            'batch docs {"inserts":{"deadline":{"count":0},"canceled":{"count":0}},"sync_level":"write"}',
+            "ok",
+        )
+        for key, resume, deadline_ms in (
+            ("deadline", "continue", 1000),
+            ("canceled", "cancel", 8000),
+        ):
+            batch = {
+                "transforms": [
+                    {
+                        "key": key,
+                        "operations": [{"op": "$inc", "path": "count", "value": 1}],
+                    }
+                ],
+                "sync_level": "write",
+            }
+            c.send(f"batch-timed-race {deadline_ms} docs {json.dumps(batch)}")
+            expect(c.receive(), "cut routed payload")
+            os.kill(b.process.pid, signal.SIGSTOP)
+            started = time.monotonic()
+            c.send(resume)
+            expect(c.receive(), "error RaftBatchWriteOutcomeUnknown")
+            if time.monotonic() - started > 3:
+                raise AssertionError(
+                    f"dispatched write waited for the peer timeout on {resume}"
+                )
+            os.kill(b.process.pid, signal.SIGCONT)
+            recovered = json.loads(c.request(f"lookup read_index {key}"))
+            if recovered not in ({"count": 0}, {"count": 1}):
+                raise AssertionError(
+                    f"unexpected value after uncertain write: {recovered!r}"
+                )
         b.kill()
         c.check("lookup read_index counter", "error ReadUnavailable")
         c.check("lookup read_index absent", "error ReadUnavailable")
