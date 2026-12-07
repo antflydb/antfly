@@ -16907,13 +16907,17 @@ fn flushDeferredDecodeScalarUpload(self: *CudaCompute) !void {
     try uploadCachedDecodeScalars(self);
 }
 
-fn copyToHostTracked(self: *CudaCompute, device: buffer_mod.DeviceBuffer, bytes: []u8) !void {
+fn checkHostDownloadCapture(self: *CudaCompute, bytes: usize) !void {
     if (self.execution_scope) |scope| if (scope.isBound()) return error.CudaGraphCaptureUnsafeHostCopy;
-    if (self.debug_cuda_graph_capture_active) {
+    if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) {
         self.debug_cuda_graph_capture_disabled = true;
-        std.log.warn("cuda_graph_capture_probe: unsafe_d2h_copy bytes={d} disabled=1", .{bytes.len});
+        std.log.warn("cuda_graph_capture_probe: unsafe_d2h_copy bytes={d} disabled=1", .{bytes});
         return error.CudaGraphCaptureUnsafeHostCopy;
     }
+}
+
+fn copyToHostTracked(self: *CudaCompute, device: buffer_mod.DeviceBuffer, bytes: []u8) !void {
+    try checkHostDownloadCapture(self, bytes.len);
     try device.copyToHost(&self.ctx, bytes);
     self.stats.d2h_bytes += bytes.len;
 }
@@ -16984,7 +16988,7 @@ fn copyToHostTrackedAndSync(self: *CudaCompute, device: buffer_mod.DeviceBuffer,
     if (bytes.len == 0) return;
     // Admission precedes every optional staging allocation and driver call.
     try @import("../../execution/transfer_audit.zig").checkDeviceHostAccess();
-    if (self.execution_scope) |scope| if (scope.isBound()) return error.CudaGraphCaptureUnsafeHostCopy;
+    try checkHostDownloadCapture(self, bytes.len);
     // A failed event or stream wait can follow an accepted DMA into caller
     // memory. Its owner may free the destination as soon as this call returns.
     errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
@@ -46659,6 +46663,11 @@ test "CUDA planned transfers reject host copies during capture before device sub
     compute.debug_cuda_graph_capture_disabled = false;
     try std.testing.expectError(error.InvalidPhysicalTransferSize, writePhysicalFloat32Op(&compute, &tensor, &.{ 1, 2 }));
     try std.testing.expect(!compute.debug_cuda_graph_capture_disabled);
+    compute.debug_cuda_graph_capture_active = false;
+    compute.ctx.debug_graph_capture_active = true;
+    try std.testing.expectError(error.CudaGraphCaptureUnsafeHostCopy, readFloat32IntoOp(&compute, &tensor, null, &output));
+    try std.testing.expect(compute.debug_cuda_graph_capture_disabled);
+    try std.testing.expectEqual(@as(f32, 99), output[0]);
 }
 
 test "CUDA physical capture scopes reject nesting and retain operand addresses" {
