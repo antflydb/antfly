@@ -147,5 +147,44 @@
       ],
       "timing_sha256": "1caf51fea036d1e51c3ee0cd45f96c984642abe9ab766d9c95ce82029f5e5592"
     }
+  },
+  "repaired_worker_roundtrip": {
+    "host": "Stinkbug",
+    "package_sha256": "96eae4af93c5c2125649f3922bccf9fc0e4e69fb694231d6cc47bb99d2784d14",
+    "scope": "One intermediate layer, forwarded invoice prompt descriptor, 294 rows of 2816 little-endian float32 values set to 0.125. One output token cap terminates the stage after prefill. The compressed modes received encoded input and their responses were independently inflated and unshuffled before hashing. Output byte counts include the 8-byte stage frame header.",
+    "modes": [
+      {
+        "mode": "GEN1",
+        "returncode": 0,
+        "output_bytes": 3311624,
+        "input_payload_bytes": 3311616,
+        "valid_frame": true,
+        "activation_sha256": "0199834b00dc73399e6d4909fbccce8f328bdd2bf130d74e066aa5c65d0d4b37"
+      },
+      {
+        "mode": "GEZ1",
+        "returncode": 0,
+        "output_bytes": 2803962,
+        "input_payload_bytes": 2485948,
+        "valid_frame": true,
+        "activation_sha256": "0199834b00dc73399e6d4909fbccce8f328bdd2bf130d74e066aa5c65d0d4b37"
+      },
+      {
+        "mode": "RUNZ",
+        "returncode": 0,
+        "output_bytes": 2803962,
+        "input_payload_bytes": 2485948,
+        "valid_frame": true,
+        "activation_sha256": "0199834b00dc73399e6d4909fbccce8f328bdd2bf130d74e066aa5c65d0d4b37"
+      },
+      {
+        "mode": "GEZF",
+        "returncode": 0,
+        "output_bytes": 2803962,
+        "input_payload_bytes": 2485948,
+        "valid_frame": true,
+        "activation_sha256": "0199834b00dc73399e6d4909fbccce8f328bdd2bf130d74e066aa5c65d0d4b37"
+      }
+    ]
   }
 }

@@ -36953,7 +36953,10 @@ termite_metal_decode_runtime *termite_metal_decode_runtime_create_for_quant_form
         runtime->routed_gate_four_simdgroups = termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_ROUTED_GATE_FOUR_SIMDGROUPS"));
         runtime->routed_down_four_simdgroups = termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_ROUTED_DOWN_FOUR_SIMDGROUPS"));
         runtime->resident_ordered_prefill_norm = termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_RESIDENT_ORDERED_PREFILL_NORM"));
-        runtime->resident_scalar_norm_simdgroup = termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_SCALAR_NORM_SIMDGROUP"));
+        const char *scalar_norm_group = getenv("ANTFLY_INFERENCE_METAL_SCALAR_NORM_SIMDGROUP");
+        runtime->resident_scalar_norm_simdgroup = scalar_norm_group != NULL
+            ? termite_metal_env_flag_enabled(scalar_norm_group)
+            : [device.name isEqualToString:@"Apple M4 Max"];
         runtime->q4_0_mmv_portfolio_disabled =
             termite_metal_env_flag_enabled(getenv("TERMITE_METAL_DISABLE_Q4_0_MMV_PORTFOLIO"));
         runtime->q4_0_small_reduce_disabled =
