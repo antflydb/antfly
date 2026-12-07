@@ -8778,7 +8778,6 @@ pub const Node = struct {
             if (result.native_execution_id != 0) {
                 execution.native_items += 1;
                 try native_ids.put(allocator, result.native_execution_id, {});
-                if (result.grid) |grid| for (grid.execution_ids[0..grid.execution_count]) |id| try native_ids.put(allocator, id, {});
             } else execution.serial_items += 1;
         }
         execution.native_batches = native_ids.count();
@@ -10449,11 +10448,10 @@ pub const Node = struct {
                     a.free(results);
                 }
                 const item = results[0];
-                if (item.native_execution_id != 0) {
-                    native_id = item.native_execution_id;
-                    grid.execution_ids[grid.execution_count] = native_id;
-                    grid.execution_count += 1;
-                }
+                // The wire report counts requested pages. Only a single-crop
+                // page is itself one native batch item. Multi-crop pages run
+                // serially and still report the measured decoder step width.
+                if (prepared.count == 1) native_id = item.native_execution_id;
                 max_step = @max(max_step, item.max_native_step_items);
                 completion += item.completion_tokens;
                 prompt_tokens += item.prompt_tokens;
@@ -10472,7 +10470,8 @@ pub const Node = struct {
             if (truncated and !read.allow_incomplete) return readTruncation(completion);
             try read.control.check();
             const owned_text = try text.toOwnedSlice(a);
-            return .{ .text = owned_text, .truncated = truncated, .prompt_tokens = prompt_tokens, .completion_tokens = completion, .grid = grid, .native_execution_id = native_id, .max_native_step_items = max_step };
+            if (truncated) a.destroy(grid);
+            return .{ .text = owned_text, .truncated = truncated, .prompt_tokens = prompt_tokens, .completion_tokens = completion, .grid = if (truncated) null else grid, .native_execution_id = native_id, .max_native_step_items = max_step };
         }
     };
 
@@ -55521,7 +55520,7 @@ test "dense ruled form shares one output budget across cell and footer and requi
             errdefer self.allocator.free(result);
             const literal: []const u8 = if (self.empty) "" else if (self.calls == 0) "27.50" else "footer";
             self.calls += 1;
-            result[0] = .{ .text = try self.allocator.dupe(u8, literal), .prompt_tokens = 4, .completion_tokens = if (self.calls == 1) 2 else 1, .truncated = self.truncate_footer and self.calls == 2, .native_execution_id = self.calls };
+            result[0] = .{ .text = try self.allocator.dupe(u8, literal), .prompt_tokens = 4, .completion_tokens = if (self.calls == 1) 2 else 1, .truncated = self.truncate_footer and self.calls == 2, .native_execution_id = self.calls, .max_native_step_items = 4 };
             return result;
         }
     };
@@ -55539,7 +55538,9 @@ test "dense ruled form shares one output budget across cell and footer and requi
     try std.testing.expectEqual(@as(usize, 3), result.completion_tokens);
     try std.testing.expectEqual(@as(usize, 8), result.prompt_tokens);
     const execution = try Node.qwenReadExecution(read.allocator, &.{result});
-    try std.testing.expectEqual(@as(usize, 2), execution.native_batches);
+    try execution.validate(1);
+    try std.testing.expectEqual(@as(usize, 1), execution.serial_items);
+    try std.testing.expectEqual(@as(usize, 4), execution.max_native_step_items);
     read = .{ .max_tokens = 2 };
     try std.testing.expectError(error.ReadOutputTruncated, Node.GenerativeRead.form(&read, &prepared));
     try std.testing.expectEqual(@as(usize, 1), read.calls);
@@ -55555,11 +55556,20 @@ test "dense ruled form shares one output budget across cell and footer and requi
     defer limited.deinit(read.allocator);
     try std.testing.expect(limited.truncated);
     try std.testing.expectEqualStrings("27.50\nfooter", limited.text);
-    try std.testing.expectEqual(@as(usize, 2), (try Node.qwenReadExecution(read.allocator, &.{limited})).native_batches);
+    const partial_execution = try Node.qwenReadExecution(read.allocator, &.{limited});
+    try partial_execution.validate(1);
+    try std.testing.expectEqual(@as(usize, 1), partial_execution.serial_items);
     read = .{ .truncate_footer = true };
     try std.testing.expectError(error.ReadOutputTruncated, Node.GenerativeRead.form(&read, &prepared));
     read = .{ .empty = true };
     try std.testing.expectError(error.DocumentUnresolved, Node.GenerativeRead.form(&read, &prepared));
+    read = .{};
+    prepared.count = 1;
+    var single = try Node.GenerativeRead.form(&read, &prepared);
+    defer single.deinit(read.allocator);
+    const single_execution = try Node.qwenReadExecution(read.allocator, &.{single});
+    try single_execution.validate(1);
+    try std.testing.expectEqual(@as(usize, 1), single_execution.native_batches);
 }
 
 test "read admission preflight empty request cannot activate the model" {

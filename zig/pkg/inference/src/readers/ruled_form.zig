@@ -96,8 +96,6 @@ pub const Result = struct {
     columns: usize,
     cells: [rules.max_cells]TextSpan = undefined,
     count: usize = 0,
-    execution_ids: [rules.max_cells + 1]u64 = undefined,
-    execution_count: usize = 0,
 };
 
 test "dense ruled form preserves grid topology, isolated ink, and footer" {
