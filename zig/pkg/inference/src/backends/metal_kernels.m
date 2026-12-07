@@ -10024,7 +10024,32 @@ static NSString *termite_metal_shader_source(void) {
            "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "    float local_sum = 0.0f; for (uint ki = aligned + uint(tid); ki < end; ki += NT) { float score = scores[ki]; float e = (best > -3.0e+38f && score > -3.0e+38f) ? exp(score - best) : 0.0f; e = isfinite(e) ? e : 0.0f; scores[ki] = e; local_sum += e; } partials[tid] = local_sum; threadgroup_barrier(mem_flags::mem_threadgroup); for (uint stride = NT >> 1u; stride > 0u; stride >>= 1u) { if (uint(tid) < stride) partials[tid] += partials[tid + stride]; threadgroup_barrier(mem_flags::mem_threadgroup); } const float inv_sum = partials[0] > 0.0f ? 1.0f / partials[0] : 0.0f;\n"
            "    for (uint ki = aligned + uint(tid); ki < end; ki += NT) scores[ki] *= inv_sum; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-           "    for (uint d = uint(tid); d < p.head_dim; d += NT) { const device half *v_col = v_half + kv_head_base + d; float value = 0.0f; for (uint ki = begin; ki < end; ++ki) { float weight = scores[ki]; value += weight * select(float(v_col[as_type<uint>(phys_tokens[ki]) * p.v_row_stride]), 0.0f, weight == 0.0f); } output[out_base + d] = value; }\n"
+           "    for (uint d = uint(tid); d < p.head_dim; d += NT) {\n"
+           "        const device half *v_col = v_half + kv_head_base + d;\n"
+           "        float value = 0.0f;\n"
+           "        uint ki = begin;\n"
+           "#if defined(ANTFLY_PAGED_PREFILL_FOUR_VALUES)\n"
+           "        if (clip) {\n"
+           "            // Load four independent values, then accumulate in the original key order.\n"
+           "            for (; end - ki >= 4u; ki += 4u) {\n"
+           "                float4 weights, values;\n"
+           "                #pragma clang loop unroll(full)\n"
+           "                for (uint j = 0; j < 4u; ++j) {\n"
+           "                    weights[j] = scores[ki + j];\n"
+           "                    values[j] = float(v_col[as_type<uint>(phys_tokens[ki + j]) * p.v_row_stride]);\n"
+           "                }\n"
+           "                #pragma clang loop unroll(full)\n"
+           "                for (uint j = 0; j < 4u; ++j)\n"
+           "                    value += weights[j] * select(values[j], 0.0f, weights[j] == 0.0f);\n"
+           "            }\n"
+           "        }\n"
+           "#endif\n"
+           "        for (; ki < end; ++ki) {\n"
+           "            float weight = scores[ki];\n"
+           "            value += weight * select(float(v_col[as_type<uint>(phys_tokens[ki]) * p.v_row_stride]), 0.0f, weight == 0.0f);\n"
+           "        }\n"
+           "        output[out_base + d] = value;\n"
+           "    }\n"
            "}\n"
            "// Copyright 2026 Antfly, Inc.\n"
            "// SPDX-License-Identifier: Apache-2.0\n"
@@ -26122,6 +26147,9 @@ static id<MTLLibrary> termite_metal_make_library(id<MTLDevice> device, BOOL prec
         if (options == nil || ![options respondsToSelector:@selector(setMathMode:)]) return nil;
         options.mathMode = MTLMathModeSafe;
         if (options.mathMode != MTLMathModeSafe) return nil;
+    }
+    if (precise_math && termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_PREFILL_FOUR_VALUES"))) {
+        options.preprocessorMacros = @{ @"ANTFLY_PAGED_PREFILL_FOUR_VALUES": @1 };
     }
     id<MTLLibrary> library = [device newLibraryWithSource:termite_metal_shader_source() options:options error:&error];
     if (library == nil && error != nil) {

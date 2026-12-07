@@ -41,5 +41,30 @@ __attribute__((always_inline)) inline void antfly_paged_decode_body(device const
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float local_sum = 0.0f; for (uint ki = aligned + uint(tid); ki < end; ki += NT) { float score = scores[ki]; float e = (best > -3.0e+38f && score > -3.0e+38f) ? exp(score - best) : 0.0f; e = isfinite(e) ? e : 0.0f; scores[ki] = e; local_sum += e; } partials[tid] = local_sum; threadgroup_barrier(mem_flags::mem_threadgroup); for (uint stride = NT >> 1u; stride > 0u; stride >>= 1u) { if (uint(tid) < stride) partials[tid] += partials[tid + stride]; threadgroup_barrier(mem_flags::mem_threadgroup); } const float inv_sum = partials[0] > 0.0f ? 1.0f / partials[0] : 0.0f;
     for (uint ki = aligned + uint(tid); ki < end; ki += NT) scores[ki] *= inv_sum; threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint d = uint(tid); d < p.head_dim; d += NT) { const device half *v_col = v_half + kv_head_base + d; float value = 0.0f; for (uint ki = begin; ki < end; ++ki) { float weight = scores[ki]; value += weight * select(float(v_col[as_type<uint>(phys_tokens[ki]) * p.v_row_stride]), 0.0f, weight == 0.0f); } output[out_base + d] = value; }
+    for (uint d = uint(tid); d < p.head_dim; d += NT) {
+        const device half *v_col = v_half + kv_head_base + d;
+        float value = 0.0f;
+        uint ki = begin;
+#if defined(ANTFLY_PAGED_PREFILL_FOUR_VALUES)
+        if (clip) {
+            // Load four independent values, then accumulate in the original key order.
+            for (; end - ki >= 4u; ki += 4u) {
+                float4 weights, values;
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < 4u; ++j) {
+                    weights[j] = scores[ki + j];
+                    values[j] = float(v_col[as_type<uint>(phys_tokens[ki + j]) * p.v_row_stride]);
+                }
+                #pragma clang loop unroll(full)
+                for (uint j = 0; j < 4u; ++j)
+                    value += weights[j] * select(values[j], 0.0f, weights[j] == 0.0f);
+            }
+        }
+#endif
+        for (; ki < end; ++ki) {
+            float weight = scores[ki];
+            value += weight * select(float(v_col[as_type<uint>(phys_tokens[ki]) * p.v_row_stride]), 0.0f, weight == 0.0f);
+        }
+        output[out_base + d] = value;
+    }
 }
