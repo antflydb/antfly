@@ -527,13 +527,19 @@ pub fn main(init: std.process.Init) !void {
     var recipient: antfly.public_api.ProvisionedTableWriteSource = undefined;
     var ingress = ParticipantIngress{ .peer_routes = router.executor(), .peer = &peer, .sink = &sink, .table = if (documents_enabled) documents.table else null, .source = if (documents_enabled) &recipient else null, .service_key = service_key };
     var table_reads: antfly.public_api.ProvisionedTableReadSource = undefined;
+    const TableHost = antfly.data.quepaxa_table.TableHost;
+    var table_host = TableHost{ .alloc = a, .io = init.io, .node = cfg.node, .metadata_group = table_binding.metadata_group, .metadata_incarnation = table_binding.metadata_incarnation };
+    defer table_host.deinit();
+    var registration: ?TableHost.Registration = null;
+    defer if (registration) |reg| reg.unmount() catch unreachable;
     var mounted: antfly.data.quepaxa_table.Mount(Peer, Sink) = undefined;
     if (documents_enabled) {
         recipient = .initWithBackendRuntime(root, documents.delegate.write_source.catalog, documents.delegate.write_source.backend_runtime);
         if (table_mode) {
             mounted = .{ .peer = &peer, .sink = &sink, .binding = table_binding, .apply = &documents.delegate };
-            _ = recipient.withRaftBatcher(mounted.batcher());
-            table_reads = .init(root, recipient.catalog, mounted.readSafetyBarrier());
+            registration = try table_host.mount(&mounted);
+            _ = recipient.withRaftBatcher(table_host.batcher());
+            table_reads = .init(root, recipient.catalog, table_host.readSafetyBarrier());
             table_reads.resident_db = documents.delegate.write_source.residentDbSource();
             table_reads.prepare_for_read = documents.delegate.write_source.readPreparation();
         } else _ = recipient.withRaftBatcher(.{ .ptr = &ingress, .vtable = &.{ .batch_group = ParticipantIngress.submit, .batch_group_local = ParticipantIngress.submit } });

@@ -20,6 +20,9 @@
 const std = @import("std");
 const writes = @import("../api/table_writes.zig");
 const catalog = @import("../api/table_catalog.zig");
+const group_ops = @import("../api/internal_group_operations.zig");
+const operation = @import("antfly_local_sources").api_operation;
+const forwarding = @import("../api/internal_batch_forwarding.zig");
 const metadata = @import("../metadata/api.zig");
 const ReadSafetyBarrier = @import("../raft/read_gate.zig").ReadSafetyBarrier;
 const types = @import("antfly_local_sources").storage_db_types;
@@ -64,6 +67,161 @@ pub const Binding = struct {
             .incarnation = @as([]const u8, &self.metadata_incarnation),
             .table_id = self.table_id,
         } }, .{});
+    }
+};
+
+fn missingFence(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: types.BatchRequest) anyerror!void {
+    return error.CatalogRouteFenceRequired;
+}
+
+/// Local application dispatch for one storage node in one metadata incarnation.
+/// Keep the application mount, its peer and its sink alive until unmount returns.
+/// Peer RPCs and background replication have their own shutdown lifetimes.
+pub const TableHost = struct {
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    node: u64,
+    metadata_group: u64,
+    metadata_incarnation: metadata.MetadataClusterIncarnation,
+    mutex: std.Io.Mutex = .init,
+    groups: std.AutoHashMapUnmanaged(u64, Slot) = .empty,
+
+    // ReadSafetyBarrier carries a group number. Keep a compact identity for
+    // every admitted group so a delayed read cannot borrow another table's
+    // quorum proof if a numeric group ID is recycled during this host's life.
+    const Slot = struct { table_id: u64, application: u64, generation: u64 = 0, entry: ?*Entry = null };
+    const Entry = struct {
+        reads: ReadSafetyBarrier,
+        writes: writes.RaftBatcher,
+        active: usize = 0,
+        retiring: bool = false,
+        drained: std.Io.Condition = .init,
+    };
+    pub const Registration = struct {
+        host: *TableHost,
+        group: u64,
+        generation: u64,
+
+        /// Stop admitting new calls, then join any call that borrowed the mount.
+        pub fn unmount(reg: Registration) !void {
+            const host = reg.host;
+            host.mutex.lockUncancelable(host.io);
+            defer host.mutex.unlock(host.io);
+            const slot = host.groups.get(reg.group) orelse return error.TableNotMounted;
+            if (slot.generation != reg.generation) return error.TableNotMounted;
+            const entry = slot.entry orelse return error.TableNotMounted;
+            if (entry.retiring) return error.TableMountRetiring;
+            entry.retiring = true;
+            while (entry.active != 0) entry.drained.waitUncancelable(host.io, &host.mutex);
+            // The map can grow while this group drains.
+            host.groups.getPtr(reg.group).?.entry = null;
+            host.alloc.destroy(entry);
+        }
+    };
+
+    pub fn mount(self: *TableHost, table: anytype) !Registration {
+        const cfg = table.peer.log.config;
+        const binding = table.binding;
+        const application = try binding.applicationId();
+        if (cfg.application != application) return error.WrongTableApplication;
+        if (cfg.node != self.node or binding.metadata_group != self.metadata_group or
+            !std.meta.eql(binding.metadata_incarnation, self.metadata_incarnation)) return error.WrongTableHost;
+
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        const entry = try self.alloc.create(Entry);
+        errdefer self.alloc.destroy(entry);
+        const slot = try self.groups.getOrPut(self.alloc, cfg.group);
+        if (!slot.found_existing) slot.value_ptr.* = .{ .application = application, .table_id = binding.table_id };
+        if (slot.value_ptr.application != application or slot.value_ptr.table_id != binding.table_id) return error.WrongTableApplication;
+        if (slot.value_ptr.entry != null) return error.TableAlreadyMounted;
+        const generation = try std.math.add(u64, slot.value_ptr.generation, 1);
+        entry.* = .{ .reads = table.readSafetyBarrier(), .writes = table.batcher() };
+        slot.value_ptr.generation = generation;
+        slot.value_ptr.entry = entry;
+        return .{ .host = self, .group = cfg.group, .generation = generation };
+    }
+
+    /// Call after stopping application callers and unregistering the mounts.
+    pub fn deinit(self: *TableHost) void {
+        var it = self.groups.valueIterator();
+        while (it.next()) |slot| std.debug.assert(slot.entry == null);
+        self.groups.deinit(self.alloc);
+        self.* = undefined;
+    }
+
+    fn acquire(self: *TableHost, group: u64) !?*Entry {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        const slot = self.groups.get(group) orelse return null;
+        const entry = slot.entry orelse return null;
+        if (entry.retiring) return null;
+        entry.active += 1;
+        return entry;
+    }
+
+    fn release(self: *TableHost, entry: *Entry) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        entry.active -= 1;
+        if (entry.retiring and entry.active == 0) entry.drained.signal(self.io);
+    }
+
+    pub fn readSafetyBarrier(self: *TableHost) ReadSafetyBarrier {
+        return .{ .ptr = self, .vtable = &.{ .wait_read_safe = wait, .wait_read_safe_controlled = waitControlled } };
+    }
+
+    fn wait(ptr: *anyopaque, group: u64, context: []const u8) anyerror!void {
+        return waitControlled(ptr, group, context, .{});
+    }
+
+    fn waitControlled(ptr: *anyopaque, group: u64, context: []const u8, controls: ReadSafetyBarrier.Controls) anyerror!void {
+        const self: *TableHost = @ptrCast(@alignCast(ptr));
+        const entry = (try self.acquire(group)) orelse return error.ReadUnavailable;
+        defer self.release(entry);
+        try entry.reads.waitReadSafeControlled(group, context, controls);
+    }
+
+    pub fn batcher(self: *TableHost) writes.RaftBatcher {
+        return .{ .ptr = self, .vtable = &.{ .batch_group = missingFence, .batch_group_local = missingFence, .batch_group_routed_with_cancellation = routed } };
+    }
+
+    /// Receiver for Antfly's authenticated group batch transport. Any mounted
+    /// voter can propose locally, including on the last allowed forwarding hop.
+    pub fn forwardedWriter(self: *TableHost) group_ops.RoutedRaftBatchWriter {
+        return .{ .ptr = self, .write_fn = forwarded };
+    }
+
+    fn forwarded(ptr: *anyopaque, a: std.mem.Allocator, authority: group_ops.RoutedBatchAuthority, group: u64, table: []const u8, req: types.BatchRequest, hop: forwarding.Context, request: operation.RequestContext) anyerror!?void {
+        const self: *TableHost = @ptrCast(@alignCast(ptr));
+        const context = try request.platformDeadline();
+        var fence = switch (authority) {
+            .catalog => |route| route,
+            else => return error.InvalidBatchRequest,
+        };
+        if (fence.route.group_id != group or fence.route.execution != .raft or fence.protocol == metadata.CatalogRouteFence.decision_protocol) return error.TopologyChanged;
+        if (hop.remaining_ms == 0) return error.DeadlineExceeded;
+        const admission = try (operation.RequestContext{ .deadline_ns = fence.admission_deadline_ns, .deadline_io = fence.admission_deadline_io, .cancellation = fence.admission_cancellation }).platformDeadline();
+        const hop_deadline = @import("antfly_platform").time.monotonicNs() +| @as(u64, hop.remaining_ms) * std.time.ns_per_ms;
+        fence.admission_deadline_ns = @min(hop_deadline, admission.deadline_ns orelse hop_deadline, context.deadline_ns orelse hop_deadline);
+        fence.admission_deadline_io = null;
+        self.batcher().batchGroupRoutedWithCancellation(a, fence, table, req, context.cancellation) catch |err| return switch (err) {
+            // Read repair and profile activation precede the caller's row.
+            // The mount wraps uncertainty from the row proposal separately.
+            error.PreDispatchDecisionAdmissionUnavailable, error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted => error.StorageReadTemporarilyUnavailable,
+            error.ConfigurationSealed => error.TopologyChanged,
+            error.UnsupportedTableCommand, error.UnsupportedRaftBatchProtocolVersion => error.InvalidBatchRequest,
+            else => err,
+        };
+        return {};
+    }
+
+    fn routed(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken) anyerror!void {
+        const self: *TableHost = @ptrCast(@alignCast(ptr));
+        try cancellation.check();
+        const entry = (try self.acquire(fence.route.group_id)) orelse return error.PreDispatchDecisionAdmissionUnavailable;
+        defer self.release(entry);
+        try entry.writes.batchGroupRoutedWithCancellation(a, fence, table, req, cancellation);
     }
 };
 
@@ -153,10 +311,6 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 !std.meta.eql(snapshot.metadata_incarnation, @as(?metadata.MetadataClusterIncarnation, self.binding.metadata_incarnation))) return error.TopologyChanged;
             for (routing.ranges) |range| if (range.group_id == group and routing.execution == .raft) return;
             return error.TopologyChanged;
-        }
-
-        fn missingFence(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: types.BatchRequest) anyerror!void {
-            return error.CatalogRouteFenceRequired;
         }
 
         fn routed(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken) anyerror!void {
@@ -334,10 +488,13 @@ fn requireRows(req: types.BatchRequest) !void {
     if (req.source_producer != .unlabelled and req.source_producer != .ordinary) return error.UnsupportedTableCommand;
     if (req.commit_requires == .direct_enrichments or (req.writes.len == 0 and req.transforms.len == 0 and req.deletes.len == 0))
         return error.UnsupportedTableCommand;
+    // Internal row forwarding decodes an unmarked revision scheme as legacy.
+    // encodeRows preserves that decision through the shared Raft row encoder.
     const defaults: types.BatchRequest = .{};
     inline for (@typeInfo(types.BatchRequest).@"struct".field_names) |field| {
         if (comptime std.mem.eql(u8, field, "writes") or std.mem.eql(u8, field, "transforms") or std.mem.eql(u8, field, "deletes") or
-            std.mem.eql(u8, field, "source_producer") or std.mem.eql(u8, field, "sync_level") or std.mem.eql(u8, field, "timestamp_ns") or std.mem.eql(u8, field, "commit_requires")) continue;
+            std.mem.eql(u8, field, "source_producer") or std.mem.eql(u8, field, "sync_level") or std.mem.eql(u8, field, "timestamp_ns") or
+            std.mem.eql(u8, field, "document_version_scheme") or std.mem.eql(u8, field, "commit_requires")) continue;
         const v = @field(req, field);
         if (comptime @typeInfo(@TypeOf(v)) == .pointer and @typeInfo(@TypeOf(v)).pointer.size == .slice) {
             if (v.len != 0) return error.UnsupportedTableCommand;

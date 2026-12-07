@@ -641,7 +641,16 @@ def exercise_routed_table(binary, directory):
         )
         b.check(increment, "error TopologyChanged")
         b.check("lookup read_index counter", "error TopologyChanged")
-        a.check(increment.replace("docs", "ledger"), "error TopologyChanged")
+        # Ledger has a valid catalog route to group 163. This host only mounts
+        # group 162, so no ledger proposal should reach consensus.
+        a.check(
+            increment.replace("docs", "ledger"),
+            "error PreDispatchDecisionAdmissionUnavailable",
+        )
+        a.check(
+            increment.replace("batch docs", "batch-captured ledger"),
+            "error TopologyChanged",
+        )
         a.check(
             'batch docs {"inserts":{"counter":{"count":99}},"commit_requires":"direct_enrichments"}',
             "error UnsupportedTableCommand",
