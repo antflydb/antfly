@@ -3492,6 +3492,56 @@ test "managed http host simulations elect and replicate over real HTTP" {
     try std.testing.expect(found_payload);
 }
 
+test "managed bootstrap placement checks the local storage owner before opening replica files" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const peer = @import("transport/managed_snapshot_peer.zig");
+    const id = peer.artifactId(@splat(1));
+    const uri = "http://127.0.0.1:18080/raft/v2/snapshot/fetch/".* ++ id;
+    const pin: catalog.ReplicaRecord = .{
+        .group_id = 3023,
+        .local_node_id = 2,
+        .replica_id = 2,
+        .bootstrap_mode = .fetch_snapshot,
+        .snapshot_bootstrap = .{ .from_node_id = 1, .term = 3, .snapshot_id = &id, .uri = &uri, .format = .chunked_manifest_v2 },
+    };
+    try peer.requireBootstrapStorage(pin, true);
+    var invalid = pin;
+    invalid.snapshot_bootstrap.?.from_node_id = 2;
+    try std.testing.expectError(error.ManagedSnapshotPeerRejected, peer.requireBootstrapStorage(invalid, true));
+    invalid = pin;
+    invalid.snapshot_bootstrap.?.uri = "https://donor/raft/v2/snapshot/fetch/other";
+    try std.testing.expectError(error.ManagedSnapshotPeerRejected, peer.requireBootstrapStorage(invalid, true));
+    invalid = pin;
+    invalid.snapshot_bootstrap.?.snapshot_id = "managed-79-truncated";
+    try std.testing.expectError(error.ManagedSnapshotPeerRejected, peer.requireBootstrapStorage(invalid, false));
+    invalid = pin;
+    invalid.snapshot_bootstrap.?.snapshot_id = "legacy-checkpoint";
+    try peer.requireBootstrapStorage(invalid, false);
+
+    for ([_]host.ReplicaStateBackend{ .wal, .file_image }) |backend| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(path);
+        const catalog_path = try std.fs.path.join(a, &.{ path, "catalog" });
+        defer a.free(catalog_path);
+        var base = raft_engine.core.MemoryStorage.init(a);
+        defer base.deinit();
+        var factory: SimulationDescriptorFactory = .{ .alloc = a, .store = &base, .peers = &.{ 1, 2 } };
+        var sim = try ManagedHostSimulation.init(a, .{ .host = .{ .host = .{ .local_node_id = 2, .replica_root_dir = path, .replica_catalog_path = catalog_path, .replica_state_backend = backend } } }, .{ .host = .{ .host = .{ .descriptor_factory = factory.iface() } } });
+        defer sim.deinit();
+        const service_host = sim.runtime.svc.host.host;
+        try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, service_host.ensureReplica(pin));
+        try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, service_host.prepareReplicaAdmissionValidation(pin));
+        try std.testing.expect(!service_host.hasReplica(pin.group_id));
+        try std.testing.expect(!service_host.deps.replica_catalog.?.containsReplica(pin.group_id));
+        var layout = try @import("storage/mod.zig").ReplicaPathLayout.initForLocalNode(a, path, pin.group_id, 2);
+        defer layout.deinit(a);
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, layout.root_dir, .{}));
+    }
+}
+
 test "three voter encrypted Raft quorum commits over HTTP and cold reopens each replica" {
     const local = @import("antfly_local_sources");
     const physical = @import("../data/storage/raft_apply_store.zig");

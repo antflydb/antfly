@@ -44,6 +44,28 @@ pub fn isArtifactId(id: []const u8) bool {
     return true;
 }
 
+/// The prefix is reserved even for malformed operator input. A broken pin
+/// cannot fall through to the legacy reader or initialize a plaintext WAL.
+pub fn requireBootstrapStorage(rec: @import("../storage/catalog.zig").ReplicaRecord, encrypted_wal: bool) !void {
+    const locator = rec.snapshot_bootstrap orelse return;
+    if (!std.mem.startsWith(u8, locator.snapshot_id, artifact_prefix)) return;
+    const id = try artifactGeneration(locator.snapshot_id);
+    if (std.mem.allEqual(u8, &id, 0) or rec.bootstrap_mode != .fetch_snapshot or rec.backup_restore_bootstrap != null or
+        rec.initial_fk_root_generation != 0 or !local.common_group_ids.isDataGroupId(rec.group_id) or
+        rec.local_node_id == 0 or rec.replica_id == 0 or locator.term == 0 or locator.from_node_id == 0 or locator.from_node_id == rec.local_node_id or
+        locator.effectiveFormat() != .chunked_manifest_v2) return error.ManagedSnapshotPeerRejected;
+    const uri = std.Uri.parse(locator.uri) catch return error.ManagedSnapshotPeerRejected;
+    if ((!std.mem.eql(u8, uri.scheme, "http") and !std.mem.eql(u8, uri.scheme, "https")) or uri.host == null or
+        uri.user != null or uri.password != null or uri.query != null or uri.fragment != null) return error.ManagedSnapshotPeerRejected;
+    const fetch_path = switch (uri.path) {
+        .raw => |bytes| bytes,
+        .percent_encoded => |bytes| bytes,
+    };
+    const expected = "/raft/v2/snapshot/fetch/".* ++ artifactId(id);
+    if (!std.mem.eql(u8, fetch_path, &expected)) return error.ManagedSnapshotPeerRejected;
+    if (!encrypted_wal) return error.ManagedPrimaryKeyPolicyUnavailable;
+}
+
 pub fn artifactGeneration(id: []const u8) !generation.Generation {
     if (!isArtifactId(id)) return error.ManagedSnapshotPeerRejected;
     return generation.decodeGeneration(id[artifact_prefix.len..]) catch error.ManagedSnapshotPeerRejected;

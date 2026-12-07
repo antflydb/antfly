@@ -98,6 +98,7 @@ pub const WalReplicaProvider = struct {
 
     pub fn descriptorFactory(self: *WalReplicaProvider) host.ReplicaDescriptorFactory {
         return .{
+            .encrypted_wal = if (self.cfg.controlled) |controlled| controlled.state.managed_wal else self.cfg.state.wal.directory_keyring != null,
             .ptr = self,
             .vtable = &.{
                 .build_descriptor = buildDescriptor,

@@ -624,6 +624,10 @@ matching voter assignments and a countersignature from the current enrolled
 leader with a durable v79 marker. The listener checks the table policy even
 before the managed WAL opens. Loopback qualification rejected an old donor,
 a changed leadership term, a changed assignment and a nonempty recipient.
+Before creating local replica files, the host checks the pinned generation,
+donor, term and v2 fetch URI and requires an encrypted WAL provider. Tests
+with both a plaintext WAL and the file-image provider confirmed that rejected
+placements created no group directory or local catalog entry.
 
 A separate three-voter macOS ARM64 test used the Raft scheduler and HTTP
 listeners with independent local keys for each voter's consensus WAL and

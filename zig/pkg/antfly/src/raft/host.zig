@@ -69,6 +69,7 @@ pub const ResumeQuarantineOptions = raft_engine.runtime.multi_raft.ResumeQuarant
 pub const QuarantineReason = raft_engine.runtime.QuarantineReason;
 
 pub const ReplicaDescriptorFactory = struct {
+    encrypted_wal: bool = false,
     ptr: *anyopaque,
     vtable: *const VTable,
 
@@ -567,6 +568,8 @@ pub const Host = struct {
         persist_catalog: bool,
     ) !PreparedReplica {
         if (!self.acceptsReplicaRecord(record)) return error.ReplicaAdmissionRejected;
+        const factory = self.deps.descriptor_factory orelse return error.MissingReplicaDescriptorFactory;
+        try @import("transport/managed_snapshot_peer.zig").requireBootstrapStorage(record, factory.encrypted_wal);
         const should_prepare_bootstrap = prepare_bootstrap and record.backup_restore_bootstrap != null;
         if (should_prepare_bootstrap) {
             try record.backup_restore_bootstrap.?.validate();
@@ -577,7 +580,6 @@ pub const Host = struct {
             }
         }
 
-        const factory = self.deps.descriptor_factory orelse return error.MissingReplicaDescriptorFactory;
         var descriptor = try factory.buildDescriptor(record);
         errdefer factory.freeDescriptor(self.alloc, &descriptor);
         if (self.cfg.metadata_group_id == null or record.group_id != self.cfg.metadata_group_id.?) {
@@ -648,6 +650,7 @@ pub const Host = struct {
         record: catalog.ReplicaRecord,
     ) !PreparedAdmissionValidation {
         const factory = self.deps.descriptor_factory orelse return error.MissingReplicaDescriptorFactory;
+        try @import("transport/managed_snapshot_peer.zig").requireBootstrapStorage(record, factory.encrypted_wal);
         var descriptor = try factory.buildDescriptor(record);
         errdefer factory.freeDescriptor(self.alloc, &descriptor);
         if (self.cfg.metadata_group_id == null or record.group_id != self.cfg.metadata_group_id.?) {
