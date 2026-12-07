@@ -43477,6 +43477,15 @@ int termite_metal_decode_runtime_apply_layer_norm(
     }
 }
 
+// Resident prefill can keep the owned F32 snapshots directly in unified
+// memory. Each private upload otherwise ends in a synchronous command buffer.
+static bool antfly_metal_shared_resident_prefill_slot(termite_metal_decode_runtime *runtime) {
+    return antfly_metal_resident_decode_request &&
+        runtime->active_frame_regime == TERMITE_METAL_FRAME_REGIME_PREFILL &&
+        runtime->device.hasUnifiedMemory &&
+        termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_SHARED_PREFILL_SLOTS"));
+}
+
 static int termite_metal_decode_runtime_prepare_rms_norm_storage(
     termite_metal_decode_runtime *runtime,
     size_t slot,
@@ -43490,7 +43499,8 @@ static int termite_metal_decode_runtime_prepare_rms_norm_storage(
     size_t bytes = 0;
     if (!termite_metal_size_mul(hidden_size, sizeof(float), &bytes) || bytes > runtime->device.maxBufferLength) return -3;
     @autoreleasepool {
-        const bool use_shared = owned_shared_if_unified && runtime->device.hasUnifiedMemory;
+        const bool use_shared = (owned_shared_if_unified && runtime->device.hasUnifiedMemory) ||
+            (bytes <= 11264u && antfly_metal_shared_resident_prefill_slot(runtime));
         // Always take an owned snapshot. Shared storage avoids a synchronous
         // upload for small encoder constants without borrowing caller memory.
         id<MTLBuffer> weight_buffer = use_shared
@@ -45256,7 +45266,8 @@ static int termite_metal_decode_runtime_prepare_linear_storage(
         weight_bytes > runtime->device.maxBufferLength || bias_bytes > runtime->device.maxBufferLength) return -3;
     if (bf16_weight != NULL && (widen_bf16 == NULL || bf16_bytes < weight_bytes / 2)) return -3;
     @autoreleasepool {
-        const bool use_shared = owned_shared_if_unified && runtime->device.hasUnifiedMemory;
+        const bool use_shared = (owned_shared_if_unified && runtime->device.hasUnifiedMemory) ||
+            (in_dim == 2816u && out_dim == 128u && antfly_metal_shared_resident_prefill_slot(runtime));
         if (bf16_weight != NULL && !use_shared) return -2;
         // Both representations own a snapshot of the caller's bytes. Shared
         // storage avoids two upload command buffers for short-lived slots on
