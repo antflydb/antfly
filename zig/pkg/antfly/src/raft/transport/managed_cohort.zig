@@ -40,6 +40,100 @@ pub const Receiver = struct {
     accept: *const fn (*anyopaque, Identity, raft.runtime.transport_iface.PeerBatch) anyerror!void,
 };
 
+/// Dispatches the two private cohort operations on a shared node listener.
+/// The group ID in the frame selects a candidate only. The link verifies the
+/// destination, group, cohort and signature before accepting that frame.
+pub const Router = struct {
+    pub const Registration = struct { group: u64, serial: u64 };
+
+    const Entry = struct {
+        link: *Link,
+        serial: u64,
+        in_flight: usize = 0,
+        retiring: bool = false,
+    };
+
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    local_node: u64,
+    mutex: std.Io.Mutex = .init,
+    drained: std.Io.Condition = .init,
+    routes: std.AutoHashMapUnmanaged(u64, Entry) = .empty,
+    latest_serial: u64 = 0,
+
+    pub fn init(a: std.mem.Allocator, io: std.Io, local_node: u64) Router {
+        return .{ .alloc = a, .io = io, .local_node = local_node };
+    }
+
+    pub fn deinit(self: *Router) void {
+        std.debug.assert(self.routes.count() == 0);
+        self.routes.deinit(self.alloc);
+        self.* = undefined;
+    }
+
+    pub fn register(self: *Router, link: *Link) !Registration {
+        if (link.local_node != self.local_node) return error.Forbidden;
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.routes.contains(link.group)) return error.ManagedCohortAlreadyRegistered;
+        const serial = try std.math.add(u64, self.latest_serial, 1);
+        try self.routes.put(self.alloc, link.group, .{ .link = link, .serial = serial });
+        self.latest_serial = serial;
+        return .{ .group = link.group, .serial = serial };
+    }
+
+    /// Stop admission and drain borrowers before the caller closes its link.
+    /// A retired registration cannot remove a replacement for the same group.
+    pub fn unregister(self: *Router, registration: Registration) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const entry = self.routes.getPtr(registration.group) orelse return false;
+        if (entry.serial != registration.serial or entry.retiring) return false;
+        entry.retiring = true;
+        while (self.routes.get(registration.group).?.in_flight != 0)
+            self.drained.waitUncancelable(self.io, &self.mutex);
+        return self.routes.remove(registration.group);
+    }
+
+    fn acquire(self: *Router, group: u64) !?*Link {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        const entry = self.routes.getPtr(group) orelse return null;
+        if (entry.retiring) return null;
+        entry.in_flight += 1;
+        return entry.link;
+    }
+
+    fn release(self: *Router, group: u64) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const entry = self.routes.getPtr(group).?;
+        entry.in_flight -= 1;
+        if (entry.retiring and entry.in_flight == 0) self.drained.broadcast(self.io);
+    }
+
+    pub fn handle(self: *Router, a: std.mem.Allocator, req: http.HttpRequest) !http.HttpResponse {
+        if (req.method != .POST) return response(a, 405, "");
+        const min_size: usize = if (std.mem.eql(u8, req.uri, open_path))
+            open_prefix_size + @sizeOf(Signature)
+        else if (std.mem.eql(u8, req.uri, batch_path))
+            envelope_size + 1
+        else
+            return response(a, 404, "");
+        if (req.body.len < min_size) return response(a, 403, "");
+        const group = std.mem.readInt(u64, req.body[0..8], .big);
+        const link = (try self.acquire(group)) orelse return response(a, 403, "");
+        defer self.release(group);
+        return link.handle(a, req);
+    }
+};
+
+fn response(a: std.mem.Allocator, status: u16, body: []const u8) !http.HttpResponse {
+    const content_type = try a.dupe(u8, media_type);
+    errdefer a.free(content_type);
+    return .{ .status = status, .content_type = content_type, .body = try a.dupe(u8, body) };
+}
+
 pub const Link = struct {
     const Peer = struct {
         identity: Identity,
@@ -217,29 +311,23 @@ pub const Link = struct {
     }
 
     pub fn handle(self: *Link, a: std.mem.Allocator, req: http.HttpRequest) !http.HttpResponse {
-        if (req.method != .POST) return self.response(a, 405, "");
-        if (req.body.len > self.max_bytes) return self.response(a, 413, "");
+        if (req.method != .POST) return response(a, 405, "");
+        if (req.body.len > self.max_bytes) return response(a, 413, "");
         if (std.mem.eql(u8, req.uri, open_path)) {
             const result = self.acceptOpen(req.body) catch |err| switch (err) {
-                error.Forbidden => return self.response(a, 403, ""),
+                error.Forbidden => return response(a, 403, ""),
                 else => return err,
             };
-            return self.response(a, 200, &result);
+            return response(a, 200, &result);
         }
-        if (!std.mem.eql(u8, req.uri, batch_path)) return self.response(a, 404, "");
+        if (!std.mem.eql(u8, req.uri, batch_path)) return response(a, 404, "");
         self.acceptBatch(req.body) catch |err| switch (err) {
-            error.StaleCohortChannel => return self.response(a, 409, "stale channel"),
-            error.ReplayedCohortBatch => return self.response(a, 403, "replayed batch"),
+            error.StaleCohortChannel => return response(a, 409, "stale channel"),
+            error.ReplayedCohortBatch => return response(a, 403, "replayed batch"),
             error.OutOfMemory, error.Canceled, error.Cancelled => return err,
-            else => return self.response(a, 403, ""),
+            else => return response(a, 403, ""),
         };
-        return self.response(a, 202, "");
-    }
-
-    fn response(_: *Link, a: std.mem.Allocator, status: u16, body: []const u8) !http.HttpResponse {
-        const content_type = try a.dupe(u8, media_type);
-        errdefer a.free(content_type);
-        return .{ .status = status, .content_type = content_type, .body = try a.dupe(u8, body) };
+        return response(a, 202, "");
     }
 
     fn sendRequest(self: *Link, executor: http.RequestExecutor, timeout_ms: u32, base: []const u8, path: []const u8, body: []const u8, max_response: usize) !http.HttpResponse {
@@ -349,3 +437,59 @@ pub const Link = struct {
         return .{ .ptr = self, .vtable = &.{ .send_messages = sendMessages, .send_peer_batches = sendPeerBatches } };
     }
 };
+
+test "managed cohort router drains one registration while another stays available" {
+    const io = std.testing.io;
+    var router = Router.init(std.testing.allocator, io, 5);
+    defer router.deinit();
+    var first: Link = undefined;
+    first.group = 101;
+    first.local_node = 5;
+    var second: Link = undefined;
+    second.group = 102;
+    second.local_node = 5;
+    const first_registration = try router.register(&first);
+    defer _ = router.unregister(first_registration);
+    const second_registration = try router.register(&second);
+    defer _ = router.unregister(second_registration);
+    try std.testing.expectError(error.ManagedCohortAlreadyRegistered, router.register(&first));
+
+    var borrowed = false;
+    const Retire = struct {
+        fn run(routes: *Router, registration: Router.Registration, finished: *std.atomic.Value(bool)) bool {
+            const removed = routes.unregister(registration);
+            finished.store(true, .release);
+            return removed;
+        }
+    };
+    var finished: std.atomic.Value(bool) = .init(false);
+    var retirement: ?std.Io.Future(bool) = null;
+    defer {
+        if (borrowed) router.release(first.group);
+        if (retirement) |*pending| _ = pending.await(io);
+    }
+
+    const first_link = (try router.acquire(first.group)) orelse return error.TestUnexpectedResult;
+    borrowed = true;
+    try std.testing.expectEqual(&first, first_link);
+    retirement = try io.concurrent(Retire.run, .{ &router, first_registration, &finished });
+    for (0..1000) |_| {
+        if ((try router.acquire(first.group)) == null) break;
+        router.release(first.group);
+        try io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.TestUnexpectedResult;
+    try std.testing.expect(!finished.load(.acquire));
+    const second_link = (try router.acquire(second.group)) orelse return error.TestUnexpectedResult;
+    router.release(second.group);
+    try std.testing.expectEqual(&second, second_link);
+    router.release(first.group);
+    borrowed = false;
+    const removed = retirement.?.await(io);
+    retirement = null;
+    try std.testing.expect(removed);
+
+    const replacement = try router.register(&first);
+    defer _ = router.unregister(replacement);
+    try std.testing.expect(!router.unregister(first_registration));
+    try std.testing.expect(router.unregister(replacement));
+}

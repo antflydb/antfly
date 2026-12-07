@@ -26,7 +26,7 @@ const managed_peer = @import("managed_snapshot_peer.zig");
 const managed_cohort = @import("managed_cohort.zig");
 
 pub const HttpServerConfig = struct {
-    managed_cohort_link: ?*managed_cohort.Link = null,
+    managed_cohort_router: ?*managed_cohort.Router = null,
     managed_peer_authority: ?managed_peer.Authority = null,
     max_managed_checkpoint_bytes: usize = http_snapshot.default_max_snapshot_bytes,
     max_request_bytes: usize = common_http.default_max_request_bytes,
@@ -243,8 +243,9 @@ pub const HttpServer = struct {
 
     pub fn handle(self: *HttpServer, req: common.HttpRequest) !common.HttpResponse {
         if (std.mem.eql(u8, req.uri, managed_cohort.open_path) or std.mem.eql(u8, req.uri, managed_cohort.batch_path)) {
-            const link = self.cfg.managed_cohort_link orelse return self.textResponse(404, "managed cohort unavailable");
-            return link.handle(self.alloc, req);
+            const router = self.cfg.managed_cohort_router orelse return self.textResponse(404, "managed cohort unavailable");
+            if (req.body.len > self.cfg.max_request_bytes) return self.textResponse(413, "request too large");
+            return router.handle(self.alloc, req);
         }
         if (req.method == .POST and std.mem.eql(u8, req.uri, managed_peer.path)) {
             const authority = managed_peer.Authority.withCredentials(self.cfg.managed_peer_authority) orelse return self.textResponse(404, "managed snapshot negotiation unavailable");

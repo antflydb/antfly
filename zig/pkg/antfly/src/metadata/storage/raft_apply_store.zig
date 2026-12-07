@@ -89374,15 +89374,22 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     var listeners: [3]?Listener = @splat(null);
     var applications: [3]raft_http.HttpServer = undefined;
     var endpoints: [3]cohort_transport.Endpoint = undefined;
+    var routers: [3]cohort_transport.Router = undefined;
+    var registrations: [3]?cohort_transport.Router.Registration = @splat(null);
+    for (&routers, voter_ids) |*router, voter| router.* = .init(a, io, voter);
     defer {
         tap.release_slow.set(io);
         for (&links) |*entry| if (entry.*) |*link| link.beginDeliveryShutdown();
         for (&listeners) |*entry| if (entry.*) |*listener| listener.deinit();
+        for (&routers, registrations) |*router, registration| {
+            if (registration) |live| _ = router.unregister(live);
+            router.deinit();
+        }
         for (hosts) |entry| if (entry) |host| host.deinit();
         for (&links) |*entry| if (entry.*) |*link| link.deinit();
     }
-    for (&applications, &listeners, &endpoints, voter_ids) |*app, *bound, *endpoint, member| {
-        app.* = raft_http.HttpServer.init(a, .{}, raft_engine.runtime.BinaryCodec.codec(), .{ .ptr = &tap, .vtable = &.{ .handle_peer_batch = Tap.rejectOrdinary } }, null, null);
+    for (&applications, &listeners, &endpoints, &routers, voter_ids) |*app, *bound, *endpoint, *router, member| {
+        app.* = raft_http.HttpServer.init(a, .{ .managed_cohort_router = router }, raft_engine.runtime.BinaryCodec.codec(), .{ .ptr = &tap, .vtable = &.{ .handle_peer_batch = Tap.rejectOrdinary } }, null, null);
         bound.* = Listener.init(a, .{}, app.executor());
         try bound.*.?.start();
         endpoint.* = .{ .node_id = member, .base_uri = try bound.*.?.baseUri(scratch) };
@@ -89430,7 +89437,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         link.* = try cohort_transport.Link.init(a, io, directory, boot_ticket.*, boot_request.*, routes, tap.executor(), .{ .ptr = &tap, .accept = pendingCohortReceiver }, 1024 * 1024);
         owner.* = try cfg.openManagedCohortHost(a, io, boot_ticket.*, boot_request.*, link.*.?.transport());
         link.*.?.receiver = owner.*.?.cohortReceiver();
-        applications[i].cfg.managed_cohort_link = &link.*.?;
+        registrations[i] = try routers[i].register(&link.*.?);
         try link.*.?.startAsyncDelivery(.{ .async_send_worker_count = 2 });
         try std.testing.expectEqualSlices(u64, &voter_ids, owner.*.?.replica.wal.store.conf_state.voters);
     }
@@ -89485,10 +89492,11 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         defer rejected.deinit(a);
         try std.testing.expectEqual(@as(u16, 403), rejected.status);
     }
-    // Retire the listener before replacing the Link. A stale authenticated
-    // frame from the old process must fail against the new channel.
+    // Retire one range while the node's listener stays available.
     links[2].?.beginDeliveryShutdown();
-    listeners[2].?.stop();
+    const retired_registration = registrations[2].?;
+    try std.testing.expect(routers[2].unregister(retired_registration));
+    registrations[2] = null;
     hosts[2].?.deinit();
     hosts[2] = null;
     links[2].?.deinit();
@@ -89496,11 +89504,9 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     links[2] = try cohort_transport.Link.init(a, io, cfgs[2].replica_root_dir, tickets[2], requests[2], &peer_routes[2], tap.executor(), .{ .ptr = &tap, .accept = pendingCohortReceiver }, 1024 * 1024);
     hosts[2] = try cfgs[2].openManagedCohortHost(a, io, tickets[2], requests[2], links[2].?.transport());
     links[2].?.receiver = hosts[2].?.cohortReceiver();
-    applications[2].cfg.managed_cohort_link = &links[2].?;
+    registrations[2] = try routers[2].register(&links[2].?);
+    try std.testing.expect(!routers[2].unregister(retired_registration));
     try links[2].?.startAsyncDelivery(.{ .async_send_worker_count = 2 });
-    const old_port = (try std.Io.net.IpAddress.parseLiteral(endpoints[2].base_uri["http://".len..])).getPort();
-    listeners[2].?.cfg.bind_port = old_port;
-    try listeners[2].?.start();
     var stale_delivery = try tap.base.execute(a, .{ .method = .POST, .uri = tap.capture_uri, .body = captured, .content_type = "application/octet-stream" });
     defer stale_delivery.deinit(a);
     try std.testing.expectEqual(@as(u16, 409), stale_delivery.status);
@@ -89514,6 +89520,63 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         try tap.tick(hosts);
     }
     try std.testing.expectEqual(after_restart.?, hosts[2].?.replica.wal.completedAppliedIndex());
+
+    // A second authenticated group can share the same node listener even
+    // while the first group still owns its open Raft host.
+    var other_file = file_plan;
+    other_file.identity = other.identity;
+    other_file.replica_id = 2;
+    const other_owner: local.common_config.primary_key_policy.ManagedTableReplica = .{
+        .group = file_plan.group,
+        .store_enrollment = try other.identity.digest(),
+    };
+    const other_binding = try other_owner.bindFile(provisional.table_id, other_file.policy_id, other_file.policy_digest);
+    other_file.expected = try local.common_config.primary_key_policy.ManagedFileExpectation.init(secret, other_binding, @splat(13));
+    const other_reservation = try std.json.Stringify.valueAlloc(scratch, managed_file.Command{ .reserve = other_file }, .{});
+    try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = other_reservation });
+    const other_boot_json = try store.managedRaftBootstrapTicketJson(scratch, group, other_boot);
+    const other_ticket = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, other_boot_json, .{});
+
+    const ExtraReceiver = struct {
+        group_id: u64,
+        expected: @import("../store_root_enrollment.zig").Identity,
+        deliveries: std.atomic.Value(usize) = .init(0),
+
+        fn accept(ptr: *anyopaque, sender: @import("../store_root_enrollment.zig").Identity, batch: raft_engine.runtime.transport_iface.PeerBatch) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (!std.meta.eql(self.expected, sender) or batch.groups.len != 1 or batch.groups[0].group_id != self.group_id) return error.Forbidden;
+            _ = self.deliveries.fetchAdd(1, .release);
+        }
+    };
+    var extra_receiver: ExtraReceiver = .{ .group_id = data_group, .expected = other.identity };
+    var extra_tap: Tap = .{ .allocator = a, .base = tap.base, .io = io };
+    defer if (extra_tap.batch) |body| a.free(body);
+    extra_tap.capture_uri = try std.fmt.allocPrint(scratch, "{s}{s}", .{ endpoints[0].base_uri, cohort_transport.batch_path });
+    var extra_link = try cohort_transport.Link.init(a, io, replica_path, boot_after_restart, resumed_boot, &peer_routes[0], tap.base, .{ .ptr = &extra_receiver, .accept = ExtraReceiver.accept }, 1024 * 1024);
+    defer extra_link.deinit();
+    const extra_registration = try routers[0].register(&extra_link);
+    defer _ = routers[0].unregister(extra_registration);
+    var alternate_peer = try cohort_transport.Link.init(a, io, other_node.replica_root_dir, other_ticket, other_boot, &peer_routes[1], extra_tap.executor(), .{ .ptr = &extra_tap, .accept = pendingCohortReceiver }, 1024 * 1024);
+    defer alternate_peer.deinit();
+    try alternate_peer.transport().sendPeerBatches(&.{.{
+        .peer_id = voter_ids[0],
+        .groups = &.{.{ .group_id = data_group, .messages = &.{heartbeat} }},
+    }});
+    try std.testing.expectEqual(@as(usize, 1), extra_receiver.deliveries.load(.acquire));
+    const rerouted = try extra_tap.capture(scratch);
+    std.mem.writeInt(u64, rerouted[0..8], second_group, .big);
+    var denied = try tap.base.execute(a, .{ .method = .POST, .uri = extra_tap.capture_uri, .body = rerouted, .content_type = "application/octet-stream" });
+    defer denied.deinit(a);
+    try std.testing.expectEqual(@as(u16, 403), denied.status);
+
+    var after_reroute: ?u64 = null;
+    try first_host.raft.host.proposeWithReceipt(second_group, "put:cohort=shared-listener", &after_reroute);
+    for (0..240) |_| {
+        if (hosts[2].?.replica.wal.completedAppliedIndex() >= after_reroute.?) break;
+        try tap.tick(hosts);
+    }
+    try std.testing.expectEqual(after_reroute.?, hosts[2].?.replica.wal.completedAppliedIndex());
+    try std.testing.expectEqual(@as(usize, 1), extra_receiver.deliveries.load(.acquire));
 }
 
 fn pendingCohortReceiver(_: *anyopaque, _: @import("../store_root_enrollment.zig").Identity, _: raft_engine.runtime.transport_iface.PeerBatch) anyerror!void {
