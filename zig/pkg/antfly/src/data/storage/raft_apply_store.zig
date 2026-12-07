@@ -932,21 +932,30 @@ pub const RaftApplyStore = struct {
 
     /// Return an owned replay result for the original command. The returned
     /// record must be released with the same allocator.
-    pub fn raftReturnReceipt(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, request: u128, value: u256) !?ReturnReceipt {
+    pub fn raftReturnReceipt(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, plan: [32]u8, request: u128, value: u256) !?ReturnReceipt {
         const io = self.runtimeIo();
         const shard = self.batchShard(group_id);
         shard.mutex.lockUncancelable(io);
         defer shard.mutex.unlock(io);
         try self.waitForGenerationPreparationLocked(shard, group_id);
-        const owner = (try self.readableGroupStoreLocked(shard, group_id)) orelse return null;
-        const bytes = owner.store.get(alloc, &return_receipts.keyFor(request)) catch |err| switch (err) {
+        const owner = (try self.readableGroupStoreLocked(shard, group_id)) orelse return error.MissingHandoffOrigin;
+        var txn = try owner.store.beginReadTxn();
+        defer txn.abort();
+        const raw_manifest = txn.get(return_receipts.manifest_key) catch |err| switch (err) {
+            error.NotFound => return error.MissingHandoffOrigin,
+            else => return err,
+        };
+        const manifest = try return_receipts.Manifest.decode(raw_manifest);
+        if (!std.mem.eql(u8, &manifest.plan, &plan)) return error.ConflictingHandoff;
+        const record = txn.get(&return_receipts.keyFor(request)) catch |err| switch (err) {
             error.NotFound => return null,
             else => return err,
         };
-        errdefer alloc.free(bytes);
-        if (bytes.len < return_receipts.receipt_header_len) return error.ConflictingHandoff;
-        if (std.mem.readInt(u256, bytes[8..40], .big) != value) return error.RequestConflict;
-        return .{ .index = std.mem.readInt(u64, bytes[0..8], .little), .encoded = bytes };
+        if (record.len < return_receipts.receipt_header_len) return error.ConflictingHandoff;
+        if (std.mem.readInt(u256, record[8..40], .big) != value) return error.RequestConflict;
+        const index = std.mem.readInt(u64, record[0..8], .little);
+        if (index == 0 or index >= manifest.cut) return error.ConflictingHandoff;
+        return .{ .index = index, .encoded = try alloc.dupe(u8, record) };
     }
 
     pub const ReturnReceipt = struct {

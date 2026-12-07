@@ -260,16 +260,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             if (!std.meta.eql(try self.slot(id.index), id)) return error.WrongSlot;
         }
 
-        pub fn digest(request: u128, data: []const u8) u256 {
-            var id: [16]u8 = undefined;
-            std.mem.writeInt(u128, &id, request, .little);
-            var hash = std.crypto.hash.sha2.Sha256.init(.{});
-            hash.update(&id);
-            hash.update(data);
-            var result: [32]u8 = undefined;
-            hash.final(&result);
-            return std.mem.readInt(u256, &result, .big);
-        }
+        pub const digest = qp.commandDigest;
 
         fn checkReady(self: *const Self) !void {
             if (self.store.poisoned) return error.RecoveryRequired;

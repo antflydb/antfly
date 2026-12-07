@@ -77,7 +77,9 @@ test "Raft return stages the raw image and replay receipts behind a durable star
     const source_id = "11111111111111111111111111111111".*;
     const destination_id = "22222222222222222222222222222222".*;
     const value = Log.digest(7, "increment");
-    const receipts = [_]handoff.ReplayReceipt{.{ .index = 1, .request = 7, .value = value, .outcome = "ok" }};
+    const returned_write = antfly.data.raft_return_writer;
+    const original_outcome = try returned_write.encodeOutcome(error.TransactionPrepareAbortedGraphCycle);
+    const receipts = [_]handoff.ReplayReceipt{.{ .index = 1, .request = 7, .value = value, .outcome = &original_outcome }};
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
     const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/return", .{dir.sub_path});
@@ -150,10 +152,10 @@ test "Raft return stages the raw image and replay receipts behind a durable star
         try std.testing.expectEqual(@as(usize, 1), rows.len);
         try std.testing.expectEqualStrings("counter", rows[0].key);
         try std.testing.expectEqualStrings("1", rows[0].value);
-        const receipt = (try store.raftReturnReceipt(a, group, 7, value)).?;
+        const receipt = (try store.raftReturnReceipt(a, group, auth.plan_digest, 7, value)).?;
         defer receipt.deinit(a);
-        try std.testing.expectEqualStrings("ok", receipt.outcome());
-        try std.testing.expectError(error.RequestConflict, store.raftReturnReceipt(a, group, 7, Log.digest(7, "different")));
+        try std.testing.expectEqualSlices(u8, &original_outcome, receipt.outcome());
+        try std.testing.expectError(error.RequestConflict, store.raftReturnReceipt(a, group, auth.plan_digest, 7, Log.digest(7, "different")));
         try std.testing.expectError(error.RaftReplicaSealed, State.init(a, layout, .{}));
     }
 
@@ -206,8 +208,90 @@ test "Raft return stages the raw image and replay receipts behind a durable star
     }
     var follower = try Store.init(a, .{ .root_dir = follower_root });
     defer follower.deinit();
-    const receipt = (try follower.raftReturnReceipt(a, group, 7, value)).?;
+    const receipt = (try follower.raftReturnReceipt(a, group, auth.plan_digest, 7, value)).?;
     defer receipt.deinit(a);
     try std.testing.expectEqual(@as(u64, 1), receipt.index);
-    try std.testing.expectEqualStrings("ok", receipt.outcome());
+    try std.testing.expectEqualSlices(u8, &original_outcome, receipt.outcome());
+    const write_contract = antfly.common.replicated_write;
+    const engine = @import("raft_engine");
+    var state = try State.initReturning(a, root, 2, .{}, plan, auth.plan_digest, &follower);
+    defer state.deinit();
+    var node = try engine.core.RawNode.init(a, .{
+        .id = 2,
+        .group_id = group,
+        .peers = plan.target_voters,
+        .applied = plan.cut,
+        .election_tick = 10,
+        .heartbeat_tick = 1,
+    }, state.storage());
+    defer node.deinit();
+    var machine = antfly.raft.state_machine.DataStateMachine{
+        .alloc = a,
+        .applied_sink = antfly.raft.state_machine.noopAppliedIndexSink(),
+        .snapshot_builder = follower.snapshotBuilder(),
+    };
+    const LocalRaft = struct {
+        raw: *engine.core.RawNode,
+        durable: *State,
+        machine: *antfly.raft.state_machine.DataStateMachine,
+        calls: usize = 0,
+
+        fn drain(self: *@This()) !void {
+            for (0..12) |_| {
+                if (!self.raw.hasReady()) return;
+                const ready = self.raw.ready();
+                try self.durable.groupStorage().persistReady(group, ready);
+                try self.machine.stateMachine().applyReady(group, ready.snapshot, ready.committed_entries, ready.read_states);
+                if (ready.committed_entries.len != 0) try self.durable.setAppliedIndex(ready.committed_entries[ready.committed_entries.len - 1].index);
+                self.raw.advance(ready);
+            }
+            return error.ReadyDidNotDrain;
+        }
+
+        pub fn write(self: *@This(), comptime guarantee: write_contract.Guarantee, command: write_contract.Command) !write_contract.Receipt(guarantee) {
+            if (guarantee != .accepted) return error.UnsupportedGuarantee;
+            self.calls += 1;
+            var accepted: ?u64 = null;
+            try self.raw.proposeWithReceipt(command.bytes, &accepted);
+            return .{ .accepted_index = accepted orelse return error.MissingProposalIndex };
+        }
+    };
+    var fresh: LocalRaft = .{ .raw = &node, .durable = &state, .machine = &machine };
+    try node.campaign();
+    try fresh.drain();
+    const prior_index = try state.storage().lastIndex();
+    var admission: returned_write.Writer(Store) = .{
+        .alloc = a,
+        .store = &follower,
+        .group = group,
+        .plan = auth.plan_digest,
+        .next = write_contract.GroupWriter.bind(&fresh),
+    };
+    const writer = write_contract.GroupWriter.bind(&admission);
+    const replay: write_contract.Command = .{ .request_id = 7, .bytes = "increment" };
+    try std.testing.expectEqual(@as(u64, 1), (try writer.write(.accepted, replay)).accepted_index);
+    try std.testing.expectEqual(@as(u64, 1), (try writer.write(.committed, replay)).committed_index);
+    try std.testing.expectEqual(@as(u64, 1), (try writer.write(.applied, replay)).applied_index);
+    try std.testing.expectError(error.TransactionPrepareAbortedGraphCycle, (try writer.write(.result, replay)).requireSuccess());
+    try std.testing.expectError(error.RequestConflict, writer.write(.accepted, .{ .request_id = 7, .bytes = "changed" }));
+    try std.testing.expectEqual(@as(usize, 0), fresh.calls);
+    try std.testing.expectEqual(prior_index, try state.storage().lastIndex());
+    try std.testing.expectEqual(prior_index + 1, (try writer.write(.accepted, .{ .request_id = 8, .bytes = "put:counter=2" })).accepted_index);
+    try fresh.drain();
+    try state.flushForShutdown();
+    try std.testing.expectEqual(prior_index + 1, state.completedAppliedIndex());
+    const current = try follower.groupState(a, group);
+    defer {
+        for (current) |row| {
+            a.free(row.key);
+            a.free(row.value);
+        }
+        a.free(current);
+    }
+    try std.testing.expectEqual(@as(usize, 1), current.len);
+    try std.testing.expectEqualStrings("2", current[0].value);
+    try std.testing.expectEqual(@as(usize, 1), fresh.calls);
+    admission.plan = @splat(91);
+    try std.testing.expectError(error.ConflictingHandoff, writer.write(.accepted, .{ .request_id = 8, .bytes = "new" }));
+    try std.testing.expectEqual(@as(usize, 1), fresh.calls);
 }

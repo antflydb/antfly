@@ -387,6 +387,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     });
     source_tests.addImport("antfly", antfly_mod);
     source_tests.addImport("quepaxa", quepaxa_mod);
+    source_tests.addImport("raft_engine", raft_engine_mod);
     const source_storage_tests = b.addRunArtifact(b.addTest(.{ .root_module = source_tests }));
     handoff_step.dependOn(&source_storage_tests.step);
     b.step("quepaxa-raft-handoff-storage-test", "Verify cold handoff storage fences and staging").dependOn(&source_storage_tests.step);

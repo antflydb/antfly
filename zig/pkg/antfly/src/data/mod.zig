@@ -21,6 +21,7 @@ pub const raft_batch = @import("raft_batch.zig");
 pub const GroupLeadershipSource = runtime.GroupLeadershipSource;
 pub const GroupMembershipSource = runtime.GroupMembershipSource;
 
+pub const raft_return_writer = @import("raft_return_writer.zig");
 pub const ApplyStore = storage.ApplyStore;
 pub const RaftApplyStore = ApplyStore;
 pub const ApplyStoreConfig = storage.ApplyStoreConfig;

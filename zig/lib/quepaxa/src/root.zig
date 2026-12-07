@@ -26,6 +26,17 @@ pub const testing = @import("testing.zig");
 pub const ReplicaLog = @import("replica_log.zig").ReplicaLog;
 pub const WalStore = @import("wal_store.zig").WalStore;
 
+pub fn commandDigest(request: u128, data: []const u8) u256 {
+    var id: [16]u8 = undefined;
+    std.mem.writeInt(u128, &id, request, .little);
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update(&id);
+    hash.update(data);
+    var result: [32]u8 = undefined;
+    hash.final(&result);
+    return std.mem.readInt(u256, &result, .big);
+}
+
 pub const SlotId = struct {
     group: u64,
     configuration: u64,

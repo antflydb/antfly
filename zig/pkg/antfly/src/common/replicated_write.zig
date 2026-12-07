@@ -18,7 +18,7 @@
 //! command after failover. Replay identity is provided by the mounted engine.
 pub const Guarantee = enum { accepted, committed, applied, result };
 pub const Command = struct {
-    /// QuePaxa binds this ID to the exact bytes. Raft submits a fresh proposal.
+    /// QuePaxa binds this ID to the exact bytes. Raft may recognize an imported receipt.
     request_id: u128,
     bytes: []const u8,
 };
