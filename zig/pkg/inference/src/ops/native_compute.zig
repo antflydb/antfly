@@ -4111,6 +4111,11 @@ pub const NativeCompute = struct {
     /// (native Parakeet); costs one extra copy of those matrices.
     prepack_matrix_weights: bool = false,
     prepacked_matrices: std.AutoHashMapUnmanaged(usize, []align(64) u8) = .empty,
+    /// A read-only checkpoint mapping whose clean pages a matrix's source
+    /// rows are released from right after they are prepacked, so the weights
+    /// are never resident twice. The mapping stays valid: a later reader
+    /// faults the bytes back from the file. Rows outside it are kept.
+    prepack_release_mapping: ?[]const u8 = null,
     /// Granted only to immutable EmbeddingGemma2 inference sessions. The
     /// WeightStore owns admitted mirrors; request contexts only borrow them.
     cache_embeddinggemma2_bf16_weights: bool = false,
@@ -9657,6 +9662,10 @@ fn prepackedLinearBiasFor(self: *NativeCompute, encoding: linalg.PanelEncoding, 
         };
         linalg.prepackColumns(encoding, out_dim, in_dim, source, packed_bytes);
         entry.value_ptr.* = packed_bytes;
+        if (self.prepack_release_mapping) |mapping| {
+            const c_file = @import("../util/c_file.zig");
+            if (c_file.mappedSliceOffset(mapping, source) != null) c_file.MmapRegion.adviseBytesDontNeed(source);
+        }
     }
     if (entry.value_ptr.len != bytes) return false;
     const out = output[0 .. rows * out_dim];

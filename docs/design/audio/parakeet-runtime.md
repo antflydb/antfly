@@ -38,9 +38,12 @@ the native dot-general is a single-threaded reference path.
 ## Native CPU execution
 
 - Linear weights are rearranged once into the panel GEMM's 64-column groups
-  (`linalg.prepackColumns`, f32 and F16) and reused by every call. This costs
-  a second copy of the f32 matrices. F16 groups stay F16 and are widened
-  16 lanes at a time inside the kernel.
+  (`linalg.prepackColumns`, f32 and F16) and reused by every call. F16 groups
+  stay F16 and are widened 16 lanes at a time inside the kernel. The
+  checkpoint rows of each packed matrix are clean pages of a read-only file
+  mapping. They are released as soon as that matrix is packed
+  (`NativeCompute.prepack_release_mapping`), so the weights are never
+  resident twice; any later reader faults them back from the file.
 - Q4_0 and Q8_0 tensors load as GGUF storage alone. They skip both the dense
   f32 copy and the native prepared copy, and the panel GEMM decodes their
   rows directly with f32 activations.
@@ -64,9 +67,13 @@ the native dot-general is a single-threaded reference path.
 
 | Weights | Peak memory (TDT) |
 | --- | ---: |
-| f32 | 4.9 GB |
-| F16 | 2.5 GB |
-| Q4_0 | 0.5 GB |
+| f32 | 2.6 GB |
+| F16 | 1.4 GB |
+| Q4_0 | 0.6 GB |
+
+Peak and serving memory are now the same. Before the checkpoint rows were
+released, f32 peaked at 4.9 GB and F16 at 2.5 GB: 2.4 and 1.2 GB of that were
+clean file pages duplicating the prepacked matrices.
 
 ## Precision variants
 

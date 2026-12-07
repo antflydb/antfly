@@ -140,6 +140,24 @@ pub fn weightsPath(allocator: std.mem.Allocator, model_dir: []const u8, precisio
 }
 
 
+/// The read-only file mapping the resident weights borrow from, or null when
+/// they span several mappings. Weights held as private copies are skipped:
+/// they lie outside the mapping and are never released.
+fn checkpointMapping(store: *const native.WeightStore) ?[]const u8 {
+    var mapping: ?[]const u8 = null;
+    var entries = store.resident_weights.valueIterator();
+    while (entries.next()) |loaded| {
+        const full = if (loaded.quantized_storage) |storage| storage.raw_mmap_source_bytes else loaded.tensor.mmap_source_bytes;
+        const bytes = if (loaded.quantized_storage) |storage| storage.raw_bytes else loaded.tensor.data;
+        if (bytes.len == 0) continue;
+        const region = full orelse continue;
+        if (mapping) |seen| {
+            if (seen.ptr != region.ptr or seen.len != region.len) return null;
+        } else mapping = region;
+    }
+    return mapping;
+}
+
 /// A loaded model on the native CPU backend.
 pub const Model = struct {
     allocator: std.mem.Allocator,
@@ -205,6 +223,9 @@ pub const Model = struct {
         // prepared copy of every quantized matrix would cost several times
         // the file size.
         compute.prepare_native_weight_matrices = false;
+        // Prepacked matrices are the only copy linears read, so their
+        // checkpoint rows leave memory as each one is packed.
+        compute.prepack_release_mapping = checkpointMapping(store);
         var model: Model = .{ .allocator = allocator, .config = config, .vocab = vocab, .store = store, .compute = compute, .weight_bytes = weight_bytes, .positions = .{ .allocator = allocator } };
         model.warmUp();
         return model;
