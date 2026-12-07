@@ -401,6 +401,11 @@ pub const ManagedFileOwner = struct {
         return mounted;
     }
 
+    pub fn advanceGrantRevision(self: *ManagedFileOwner, revision: u64) !void {
+        if (revision == 0 or self.auth_revision.fetchMax(revision, .acq_rel) > revision)
+            return error.RowPolicyCatalogChanged;
+    }
+
     const RowOperation = union(enum) {
         authorize: []const u8,
         apply: local.storage_lite_protected_documents.CommittedPosition,
@@ -506,6 +511,11 @@ pub const ManagedFileOwnerRef = struct {
             abi.antfly_managed_file_open(&request, &handle);
         try @import("kernel_error_identity").statusToError(status);
         return .{ .native = handle orelse return error.BackendRuntimeUnavailable };
+    }
+
+    pub fn advanceGrantRevision(self: ManagedFileOwnerRef, revision: u64) !void {
+        if (!linked) return self.native.advanceGrantRevision(revision);
+        return @import("kernel_error_identity").statusToError(@import("kernel_owner_abi").antfly_managed_file_advance_grant(self.native, revision));
     }
 
     pub fn readRow(self: ManagedFileOwnerRef, a: std.mem.Allocator, token: []const u8, key: []const u8, decrypt: bool) !?ManagedReadRow {

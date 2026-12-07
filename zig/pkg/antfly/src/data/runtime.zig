@@ -4844,6 +4844,7 @@ pub const ManagedCohortMount = struct {
     reporter: u64,
     physical_file: ?FileOwner = null,
     readers: usize = 0,
+    grant_revision: u64 = 1,
 
     fn pending(_: *anyopaque, _: @import("../metadata/store_root_enrollment.zig").Identity, _: raft_engine.runtime.transport_iface.PeerBatch) anyerror!void {
         return error.ReadUnavailable;
@@ -4867,6 +4868,7 @@ pub const ManagedCohortMount = struct {
         mount.reporter = request.reporter;
         mount.physical_file = file;
         mount.readers = 0;
+        mount.grant_revision = 1;
         mount.link = try cohort.Link.init(a, io, cfg.replica_root_dir, ticket, request, destinations, executor, .{ .ptr = mount, .accept = pending }, max_bytes);
         errdefer mount.link.deinit();
         // Init can queue initial traffic. Run all network delivery off the
@@ -5134,7 +5136,7 @@ pub const ManagedRaftRanges = struct {
 
     const PointRoute = @import("../metadata/managed_table_birth.zig").PointRoute;
 
-    fn requirePointMount(mount: *const ManagedCohortMount, route: PointRoute) !void {
+    fn requirePointMount(mount: *ManagedCohortMount, route: PointRoute) !void {
         const plan = mount.plan;
         const mounted = mount.host.replica.cohort orelse return error.InvalidManagedApplyIdentity;
         const policy = route.scope.managed_table orelse return error.InvalidManagedApplyIdentity;
@@ -5150,6 +5152,13 @@ pub const ManagedRaftRanges = struct {
             route.replicas.len != mounted.members.len) return error.InvalidManagedApplyIdentity;
         for (route.replicas, mounted.members) |candidate, member| {
             if (!std.meta.eql(candidate, member.identity)) return error.InvalidManagedApplyIdentity;
+        }
+        const revision = route.publication.grant_revision;
+        if (revision < mount.grant_revision) return error.RowPolicyCatalogChanged;
+        if (revision > mount.grant_revision) {
+            const owner = mount.physical_file orelse return error.ManagedPrimaryKeyPolicyUnavailable;
+            try owner.advanceGrantRevision(revision);
+            mount.grant_revision = revision;
         }
     }
 

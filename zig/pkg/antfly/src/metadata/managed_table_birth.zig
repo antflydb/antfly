@@ -156,9 +156,34 @@ pub const Publication = struct {
     ranges: u32,
     copies: u32,
     installation: [32]u8,
+    grant_revision: u64 = 1,
+
+    pub fn sameInstallation(self: Publication, other: Publication) bool {
+        var left = self;
+        var right = other;
+        left.grant_revision = 1;
+        right.grant_revision = 1;
+        return std.meta.eql(left, right);
+    }
+
+    pub fn protocolVersion(self: Publication) u16 {
+        const protocol = @import("topology_protocol.zig");
+        return if (self.grant_revision == 1) protocol.managed_table_seal_version else protocol.managed_table_grant_revision_version;
+    }
+
+    pub fn jsonStringify(self: Publication, writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(Publication).@"struct".field_names) |field| {
+            if (!std.mem.eql(u8, field, "grant_revision") or self.grant_revision != 1) {
+                try writer.objectField(field);
+                try writer.write(@field(self, field));
+            }
+        }
+        try writer.endObject();
+    }
 
     fn validate(self: Publication) !void {
-        if (self.table_id == 0 or self.catalog_epoch == 0 or self.ranges == 0 or self.copies < self.ranges or
+        if (self.table_id == 0 or self.catalog_epoch == 0 or self.grant_revision == 0 or self.ranges == 0 or self.copies < self.ranges or
             std.mem.allEqual(u8, &self.policy_id, 0) or std.mem.allEqual(u8, &self.installation, 0)) return error.InvalidCatalogRecord;
     }
 
@@ -183,6 +208,28 @@ pub const Publication = struct {
         const start = try Publication.prefix(&buf, group);
         if (!std.mem.startsWith(u8, address, start)) return null;
         return parseId(address[start.len..]) orelse error.InvalidCatalogRecord;
+    }
+};
+
+pub const GrantRevisionUpdate = struct {
+    table_id: u64,
+    policy_id: [16]u8,
+    installation: [32]u8,
+    expected_revision: u64,
+
+    pub const max_bytes = 512;
+
+    pub fn validate(self: GrantRevisionUpdate) !void {
+        if (self.table_id == 0 or self.expected_revision == 0 or self.expected_revision == std.math.maxInt(u64) or
+            std.mem.allEqual(u8, &self.policy_id, 0) or std.mem.allEqual(u8, &self.installation, 0)) return error.InvalidCatalogRecord;
+    }
+
+    pub fn decode(a: A, bytes: []const u8) !GrantRevisionUpdate {
+        if (bytes.len == 0 or bytes.len > max_bytes) return error.CatalogCommandTooLarge;
+        const parsed = try std.json.parseFromSlice(GrantRevisionUpdate, a, bytes, .{});
+        defer parsed.deinit();
+        try parsed.value.validate();
+        return parsed.value;
     }
 };
 

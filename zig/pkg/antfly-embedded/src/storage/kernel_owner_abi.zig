@@ -2430,6 +2430,8 @@ pub extern fn antfly_managed_file_acknowledge(
     out_receipt: *OwnedBytes,
 ) callconv(.c) Status;
 
+pub extern fn antfly_managed_file_advance_grant(owner: ?*anyopaque, revision: u64) callconv(.c) Status;
+
 pub extern fn antfly_managed_file_authorize_rows(
     owner: ?*anyopaque,
     request: *const ManagedFileAuthorizeRowsRequest,

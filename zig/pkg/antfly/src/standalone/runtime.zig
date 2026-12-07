@@ -3803,6 +3803,22 @@ const LocalStandaloneMetadata = struct {
                 store.managedTableReservationControl(group, bytes, true) catch return error.MetadataMutationOutcomeUnknown;
                 return bytes;
             },
+            .advance_managed_table_grants => |update| {
+                if (!context.setting_admin) return error.Forbidden;
+                try update.validate();
+                const store = self.lifecycle_store orelse return error.UnsupportedOperation;
+                const group = group_ids.main_metadata_group_id;
+                try store.managedTableGrantControl(group, update, false);
+                const prior_revision = self.durable_revision;
+                try context.ensureActive();
+                store.applyStandaloneCommand(group, .{ .advance_managed_table_grants = update }) catch return error.MetadataMutationOutcomeUnknown;
+                const revision = store.standaloneRevision() catch return error.MetadataMutationOutcomeUnknown;
+                if (prior_revision != 0 and prior_revision != std.math.maxInt(u64) and revision == prior_revision + 1) {
+                    self.certifyProjectionRevisionLocked(revision) catch return error.MetadataMutationOutcomeUnknown;
+                } else self.reloadLifecycleProjectionLocked() catch return error.MetadataMutationOutcomeUnknown;
+                store.managedTableGrantControl(group, update, true) catch return error.MetadataMutationOutcomeUnknown;
+                return std.json.Stringify.valueAlloc(alloc, .{ .grant_revision = update.expected_revision + 1 }, .{});
+            },
             .seal_managed_table => |ready| {
                 if (!context.setting_admin) return error.Forbidden;
                 try ready.validate();

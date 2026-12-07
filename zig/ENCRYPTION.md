@@ -754,8 +754,15 @@ local append reports an unknown outcome. The coordinator can request
 the active data endpoints for the exact enrolled roots in the same
 catalog lookup. It retries a write on another voter only when the
 transport proves it was never sent or the peer confirms it was never
-proposed. The SQL name stays reserved pending public catalog publication
-and routing. Live authority updates remain open. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
+proposed. Metadata topology protocol 276 lets an administrator advance
+the installed table's grant revision with a compare-and-swap. Managed
+point operations re-resolve the current revision and update the mounted
+verifier without reopening its encrypted file. Earlier grants fail
+under the refreshed revision, and a racing lookup cannot lower a mount's
+revision. The grant revision survives metadata snapshot and standby
+replay. The SQL name stays reserved pending public catalog publication
+and routing. Automatic revision updates from public role changes and
+public grant issuance remain open. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
 
 Named enrollment inside a single Lite file and migration of ordinary tables into
 managed tables remain open. To support managed tables through pgwire, the server

@@ -426,7 +426,9 @@ pub const managed_file_work_page_version: u16 = 273;
 pub const managed_cohort_row_bounds_version: u16 = 274;
 /// Commit the verified initial file enrollments as one managed catalog decision.
 pub const managed_table_seal_version: u16 = 275;
-pub const current_version: u16 = managed_table_seal_version;
+/// Allow an installed managed table to advance its row-grant revision.
+pub const managed_table_grant_revision_version: u16 = 276;
+pub const current_version: u16 = managed_table_grant_revision_version;
 pub const pg_publication_version: u16 = @import("pg_publication.zig").protocol_version;
 pub const changefeed_control_version: u16 = @import("changefeed_control.zig").protocol_version;
 pub const source_control_version: u16 = @import("source_control.zig").protocol_version;

@@ -3123,6 +3123,10 @@ pub fn metadataApplyStoreProjection(
                     const value = handle.store.managedTablePointRouteJson(a, group_id, input) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
+                .managed_table_grant_control => |input| {
+                    handle.store.managedTableGrantControl(group_id, input.update, input.observe) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, true);
+                },
                 .managed_table_seal_control => |input| {
                     handle.store.managedTableSealControl(group_id, input.ready, input.observe) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, true);
@@ -3971,6 +3975,12 @@ pub fn managedFileAcknowledge(owner: ?*anyopaque, request: *const kernel_owner_a
     defer ticket.deinit();
     const receipt = handle.owner.acknowledgment(handle.node, ticket.value, request.operator_secret.slice(), request.selection_generation) catch |err| return storageOwnerStatusFromError(err);
     return metadataProjectionJson(a, out_receipt, receipt);
+}
+
+pub fn managedFileAdvanceGrant(owner: ?*anyopaque, revision: u64) callconv(.c) kernel_owner_abi.Status {
+    const handle: *ManagedFileHandle = @ptrCast(@alignCast(owner orelse return .invalid_argument));
+    handle.owner.advanceGrantRevision(revision) catch |err| return storageOwnerStatusFromError(err);
+    return .ok;
 }
 
 pub fn managedFileAuthorizeRows(owner: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileAuthorizeRowsRequest) callconv(.c) kernel_owner_abi.Status {
