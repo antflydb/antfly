@@ -81,6 +81,18 @@ pub const Plan = struct {
     policy_id: [16]u8,
     policy_digest: [32]u8,
     expected: keys.ManagedFileExpectation,
+    cohort_digest: ?[32]u8 = null,
+
+    pub fn jsonStringify(self: Plan, stream: anytype) @TypeOf(stream.*).Error!void {
+        try stream.beginObject();
+        inline for (@typeInfo(Plan).@"struct".field_names) |name| {
+            if (!std.mem.eql(u8, name, "cohort_digest") or self.cohort_digest != null) {
+                try stream.objectField(name);
+                try stream.write(@field(self, name));
+            }
+        }
+        try stream.endObject();
+    }
 
     fn validate(self: Plan) !void {
         try self.identity.validate();
@@ -88,6 +100,7 @@ pub const Plan = struct {
         if (self.replica_id == 0 or std.mem.allEqual(u8, &self.primary_policy, 0) or
             std.mem.allEqual(u8, &self.expected.file_id, 0) or std.mem.allEqual(u8, &self.expected.installed_digest, 0) or
             !std.mem.eql(u8, &self.identity.metadata_incarnation, &self.group.metadata_incarnation)) return error.InvalidStoreRootEnrollment;
+        if (self.cohort_digest) |digest| if (std.mem.allEqual(u8, &digest, 0)) return error.InvalidStoreRootEnrollment;
         const replica: keys.ManagedTableReplica = .{ .group = self.group, .store_enrollment = try self.identity.digest() };
         const binding = try replica.bindFile(self.group.namespace.table_id, self.policy_id, self.policy_digest);
         if (!std.crypto.timing_safe.eql([32]u8, binding, self.expected.owner_binding)) return error.InvalidStoreRootEnrollment;
@@ -110,6 +123,26 @@ pub const Plan = struct {
 
 pub fn prefix(buffer: []u8, group: u64) ![]const u8 {
     return std.fmt.bufPrint(buffer, "metadata:{x:0>16}:managed-table-file:", .{group});
+}
+
+/// Match only canonical file-journal addresses in the metadata command log.
+pub fn isRecordKey(key: []const u8) bool {
+    const start = "metadata:";
+    const kind = ":managed-table-file:";
+    if (!std.mem.startsWith(u8, key, start) or key.len != start.len + 16 + kind.len + 16 * 3 + 2)
+        return false;
+    const group_end = start.len + 16;
+    if (!std.mem.eql(u8, key[group_end..][0..kind.len], kind)) return false;
+    if (!validKeyId(key[start.len..group_end])) return false;
+    var segments = std.mem.splitScalar(u8, key[group_end + kind.len ..], ':');
+    while (segments.next()) |id| if (!validKeyId(id)) return false;
+    return true;
+}
+
+fn validKeyId(id: []const u8) bool {
+    if (id.len != 16 or std.mem.allEqual(u8, id, '0')) return false;
+    for (id) |digit| if (!std.ascii.isDigit(digit) and (digit < 'a' or digit > 'f')) return false;
+    return true;
 }
 
 pub const Command = union(enum) {
@@ -141,7 +174,7 @@ pub const Entry = struct { plan: Plan, installed: ?Acknowledgment };
 
 /// Restore validates the row address, exact reserved owner and any retained
 /// installed signature without relying on a live store or its key providers.
-pub fn validateStored(a: std.mem.Allocator, group: u64, address: []const u8, bytes: []const u8) !Plan {
+pub fn validateStored(a: std.mem.Allocator, group: u64, address: []const u8, bytes: []const u8) !Entry {
     if (bytes.len == 0 or bytes.len > max_command_bytes) return error.InvalidMetadataSnapshot;
     const parsed = try std.json.parseFromSlice(Entry, a, bytes, .{});
     defer parsed.deinit();
@@ -155,7 +188,7 @@ pub fn validateStored(a: std.mem.Allocator, group: u64, address: []const u8, byt
         try entry.plan.expected.confirm(entry.plan.expected.owner_binding, ack.file);
         try ack.root.verify(ack.file.installedDigest());
     }
-    return entry.plan;
+    return entry;
 }
 
 pub fn read(a: std.mem.Allocator, txn: anytype, plan: Plan) !?std.json.Parsed(Entry) {

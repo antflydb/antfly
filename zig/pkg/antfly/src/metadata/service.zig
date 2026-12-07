@@ -4564,7 +4564,17 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
     if (has_lake_catalog) return metadata_topology_protocol.lake_index_catalog_version;
     const requires_v11 = switch (command) {
         .apply_sql_completion_reference => return metadata_topology_protocol.sql_completion_reference_version,
-        .apply_managed_table_file => return metadata_topology_protocol.managed_table_file_version,
+        .apply_managed_table_file => |bytes| {
+            const parsed = std.json.parseFromSlice(@import("managed_table_file.zig").Command, a, bytes, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return metadata_topology_protocol.managed_cohort_file_version,
+            };
+            defer parsed.deinit();
+            return if (parsed.value.plan().cohort_digest != null)
+                metadata_topology_protocol.managed_cohort_file_version
+            else
+                metadata_topology_protocol.managed_table_file_version;
+        },
         .apply_managed_replica_cohort => return metadata_topology_protocol.managed_replica_cohort_version,
         .reserve_managed_table => return metadata_topology_protocol.managed_table_range_reservation_version,
         .apply_store_root_enrollment, .ack_initial_fk_retirement => return metadata_topology_protocol.store_root_enrollment_version,
@@ -5048,7 +5058,10 @@ pub fn mutateManagedTableFile(service: anytype, a: std.mem.Allocator, context: a
     if (command.plan().group.metadata_group_id != service.metadata_group_id) return error.StoreRootEnrollmentChanged;
     // Only the administrator opening a reservation can advance the voter
     // floor. A store acknowledgment must find that activation already durable.
-    if (command == .reserve) try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_table_file_version);
+    if (command == .reserve) try ensureDurableDecoderActivation(service, context, if (command.plan().cohort_digest != null)
+        metadata_topology_protocol.managed_cohort_file_version
+    else
+        metadata_topology_protocol.managed_table_file_version);
     try service.ensureLinearizableReadWithContext(context);
     const store = service.projectedStore() orelse return error.MissingMetadataStore;
     service.lockCatalogMutation();

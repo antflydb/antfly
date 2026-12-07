@@ -86,7 +86,8 @@ pub const Journal = struct {
         const self: *Journal = @ptrCast(@alignCast(ptr));
         if (!std.mem.startsWith(u8, key, "\x00\x00__metadata__:") and
             !std.mem.startsWith(u8, key, "\x00\x00__metadata_derived__:") and
-            !@import("../managed_table_birth.zig").isRecordKey(key)) return error.MetadataCommandMutationScope;
+            !@import("../managed_table_birth.zig").isRecordKey(key) and
+            !@import("../managed_table_file.zig").isRecordKey(key)) return error.MetadataCommandMutationScope;
         if (self.verification_filter) |filter| if (!try filter.call(filter.group_id, key)) return;
         if (self.originals.contains(key)) return;
         if (self.originals.count() == max_keys) return error.MetadataCommandTooLarge;

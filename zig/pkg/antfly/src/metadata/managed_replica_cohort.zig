@@ -134,6 +134,17 @@ pub const Cohort = struct {
     }
 };
 
+/// The durable row is canonically encoded at admission. Bind any later
+/// file reservation to the full signed membership, including its order.
+pub fn durableDigest(bytes: []const u8) [32]u8 {
+    var hash = std.crypto.hash.Blake3.init(.{});
+    hash.update("antfly/managed-durable-replica-cohort/v1");
+    hash.update(bytes);
+    var result: [32]u8 = undefined;
+    hash.final(&result);
+    return result;
+}
+
 pub fn prefix(buf: []u8, group: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, "\x00\x00__metadata__:managed_replica_cohort:v1:{d}:", .{group});
 }

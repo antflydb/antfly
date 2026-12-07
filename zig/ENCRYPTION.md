@@ -642,8 +642,11 @@ Protocol 270 admits an initial replica cohort through an administrative grant
 bound to the request. Each selected store signs readiness after validating
 its local primary keyring. Metadata checks the current reporter, root
 enrollment, placement role and replica count before recording the cohort.
-Replica startup, field-key installation, grant-aware routing and atomic
-publication remain open for public server creation. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
+Protocol 271 binds each file reservation to the committed cohort and its
+assigned replica slot. Metadata can record a root-signed installation
+receipt for a hidden range once the same store reports its runtime generation.
+Automatic replica startup, grant-aware routing and atomic publication
+remain open for public server creation. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
 
 Named enrollment inside a single Lite file and migration of ordinary tables into
 managed tables remain open. To support managed tables through pgwire, the server
