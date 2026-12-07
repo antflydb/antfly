@@ -83,7 +83,10 @@ if '--a4b-stage-forwarded-prompt' in args:
 w.write(struct.pack('<4s7I32s', b'AFS1', lo, hi, 30, 2816, 1, 1, limit, bytes(32)))
 w.flush()
 mode = r.read(4)
-assert mode in (b'GEN1', b'GENF')
+assert mode in (b'GEN1', b'GENF', b'GEZ1', b'GEZF')
+if mode.startswith(b'GEZ'):
+    import os
+    assert os.environ['ANTFLY_A4B_REUSE_DECODE_READBACK'] == '1'
 out = []
 for step in range(limit):
     h = struct.pack('<II', step + 1, 1)
@@ -100,7 +103,7 @@ for step in range(limit):
     if hi < 30:
         w.write(bytes(11264))
     else:
-        if mode == b'GEN1' and step == (0 if raw else 3):
+        if mode in (b'GEN1', b'GEZ1') and step == (0 if raw else 3):
             w.write(b'\\xff'*4)
             break
         out.append(step)
@@ -186,6 +189,22 @@ w.flush()
                 ("first-eos", 9, ["--raw-prompt"], [], "stop", ""),
                 ("eos-at-limit", 4, [], [0, 1, 2], "stop", "猫"),
                 ("one-token", 1, [], [0], "length", "\ufffd"),
+                (
+                    "compressed",
+                    9,
+                    ["--compress-prefill", "--reuse-decode-readback"],
+                    [0, 1, 2],
+                    "stop",
+                    "猫",
+                ),
+                (
+                    "compressed-fixed",
+                    4,
+                    ["--compress-prefill", "--reuse-decode-readback", "--ignore-eos"],
+                    [0, 1, 2, 3],
+                    "length",
+                    "猫!",
+                ),
                 ("fixed", 4, ["--ignore-eos"], [0, 1, 2, 3], "length", "猫!"),
             ]:
                 with self.subTest(name=name):
@@ -220,6 +239,21 @@ w.flush()
                         + result["ready_to_last_token_seconds"]
                         + result["last_token_to_worker_exit_seconds"],
                     )
+                    self.assertEqual(
+                        result["compress_prefill"], "--compress-prefill" in extra
+                    )
+                    self.assertEqual(
+                        result["reuse_decode_readback"],
+                        "--reuse-decode-readback" in extra,
+                    )
+                    if name == "compressed-fixed":
+                        for worker in result["shard_decode_frames"]:
+                            self.assertEqual(
+                                [frame["position"] for frame in worker], [2, 3, 4]
+                            )
+                            for frame in worker:
+                                self.assertGreater(frame["round_trip_ns"], 0)
+                                self.assertEqual(frame["compute_readback_ns"], 3)
                     traffic = result["shard_boundary_traffic"]
                     self.assertEqual(len(traffic), 3)
                     for stage in result["shard_worker_timings"]:
