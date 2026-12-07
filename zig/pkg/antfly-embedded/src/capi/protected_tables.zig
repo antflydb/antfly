@@ -71,6 +71,11 @@ pub const Mount = struct {
 
     pub fn verifyCatalogEnrollment(self: *Mount, desc: catalog.Protection) !void {
         if (!std.mem.eql(u8, desc.issuer, self.options.issuer) or !std.mem.eql(u8, desc.policy.database, self.options.database)) return error.Forbidden;
+        if (desc.policy.proof_binding) |binding| {
+            var name: [64]u8 = undefined;
+            const physical = try std.fmt.bufPrint(&name, catalog.namespace_format, .{desc.policy.table_id});
+            if (!std.mem.eql(u8, binding.namespace, "public") or !std.mem.eql(u8, binding.physical_name, physical)) return error.Forbidden;
+        }
         if (desc.enrollment_tag) |tag| {
             const receipt: values.EnrollmentReceipt = .{ .tag = tag, .file_id = desc.enrolled_file_id orelse return error.InvalidEmbeddedTableCatalog };
             try receipt.verify(self.disk.alloc, desc.policy, desc.issuer, desc.relational_schema, self.secret);
@@ -153,7 +158,7 @@ pub fn declaration(a: A, handle: *h.Handle, name: []const u8, id: u64, bytes: []
     var policy_id: [16]u8 = undefined;
     try authority.io.io().randomSecure(&policy_id);
     const generation = authority.epoch.load(.acquire);
-    const policy: values.Policy = .{ .id = policy_id, .table = name, .table_id = id, .database = authority.options.database, .field = grants.field, .generation = 1, .catalog_epoch = generation, .read_role = grants.read_role, .write_role = grants.write_role, .decrypt_role = grants.decrypt_role };
+    const policy: values.Policy = .{ .id = policy_id, .proof_binding = .{ .namespace = "public", .physical_name = try catalog.namespaceAlloc(a, id) }, .table = name, .table_id = id, .database = authority.options.database, .field = grants.field, .generation = 1, .catalog_epoch = generation, .read_role = grants.read_role, .write_role = grants.write_role, .decrypt_role = grants.decrypt_role };
     value.object.getPtr("storage_mode").?.* = .{ .string = if (relational) "relational" else "document" };
     return .{ .issuer = authority.options.issuer, .policy = policy, .relational_schema = if (relational) try std.json.Stringify.valueAlloc(a, value, .{}) else null };
 }

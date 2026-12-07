@@ -545,6 +545,17 @@ declaration or an unrelated encrypted file cannot claim the reservation.
 While it is pending, whole-database export and replacement refuse to proceed.
 [Cold recovery test](../py/packages/embedded/tests/test_protected_tables.py)
 
+New named tables record the SQL namespace and immutable physical storage name
+in `policy.proof_binding`. Their statement grants authenticate both names and
+the 128-bit policy ID together with the database, logical table, generation,
+epoch and access. The trusted signer reads the stored
+policy and passes `policy.principalScope(access)` to the role signer. A grant
+for a separately initialized table cannot authorize a read or write here,
+even if both databases use the same names, table IDs, issuer and roles.
+Older enrollments and their recovered archives retain their original proof
+format. To obtain this binding for historical data, copy the authorized rows
+into a fresh managed table and issue grants for its policy. [Principal proof](pkg/antfly-embedded/src/usermgr/row_policy_authority.zig)
+
 On a fresh named CREATE the storage owner reopens both key envelopes and
 returns the authenticated 128-bit Lite file ID. The catalog records this ID
 with the verified policy before acknowledging creation. The SQL CREATE result

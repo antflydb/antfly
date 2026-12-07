@@ -46,6 +46,19 @@ pub const Policy = struct {
     read_role: []const u8,
     write_role: []const u8,
     decrypt_role: []const u8,
+    /// Older enrollments used ordinary logical table role proofs.
+    proof_binding: ?struct { namespace: []const u8, physical_name: []const u8 } = null,
+
+    pub fn jsonStringify(self: Policy, writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(Policy).@"struct".field_names) |name| {
+            if (!std.mem.eql(u8, name, "proof_binding") or self.proof_binding != null) {
+                try writer.objectField(name);
+                try writer.write(@field(self, name));
+            }
+        }
+        try writer.endObject();
+    }
 
     fn validate(p: Policy, relational: bool) !void {
         if (std.mem.allEqual(u8, &p.id, 0) or p.table_id == 0 or p.generation == 0 or p.catalog_epoch == 0) return error.InvalidProtectedFieldPolicy;
@@ -53,6 +66,7 @@ pub const Policy = struct {
             if (name.len == 0 or name.len > roles.maximum_name_bytes) return error.InvalidProtectedFieldPolicy;
             try contract.validateName(name);
         }
+        if (p.principalScope(.read).managed_table) |managed| if (!managed.valid()) return error.InvalidProtectedFieldPolicy;
         if (std.ascii.eqlIgnoreCase(p.read_role, p.decrypt_role) or std.ascii.eqlIgnoreCase(p.decrypt_role, "PUBLIC") or !validPath(p.field, !relational)) return error.InvalidProtectedFieldPolicy;
     }
 
@@ -62,7 +76,8 @@ pub const Policy = struct {
 
     /// Use this scope when the authenticated user manager signs a statement.
     pub fn principalScope(p: Policy, access: roles.Access) roles.Scope {
-        return .{ .database = p.database, .table = p.table, .table_id = p.table_id, .policy_generation = p.generation, .catalog_epoch = p.catalog_epoch, .access = access };
+        const managed: ?roles.ManagedTable = if (p.proof_binding) |b| .{ .policy_id = p.id, .namespace = b.namespace, .physical_name = b.physical_name } else null;
+        return .{ .managed_table = managed, .database = p.database, .table = p.table, .table_id = p.table_id, .policy_generation = p.generation, .catalog_epoch = p.catalog_epoch, .access = access };
     }
 };
 

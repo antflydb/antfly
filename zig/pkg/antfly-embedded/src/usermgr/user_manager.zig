@@ -1233,6 +1233,13 @@ pub const UserManager = struct {
         return self.signRowPolicyRolesImpl(alloc, authenticated_username, credential_principal, logical_table, permission_type, secret, issuer, scope, now_seconds, null, expected_roles);
     }
 
+    fn requireManagedLogicalTable(scope: @import("row_policy_authority.zig").Scope, logical_table: []const u8) !void {
+        const managed = scope.managed_table orelse return;
+        const target = catalog_names.Target.parse(logical_table) catch return error.Forbidden;
+        if (!std.mem.eql(u8, scope.database, target.database) or !std.mem.eql(u8, managed.namespace, target.namespace) or
+            !std.mem.eql(u8, scope.table, target.table)) return error.Forbidden;
+    }
+
     fn signRowPolicyRolesImpl(
         self: *UserManager,
         alloc: Allocator,
@@ -1247,6 +1254,7 @@ pub const UserManager = struct {
         delegation: ?ViewDelegation,
         expected_roles: ?[32]u8,
     ) ![]u8 {
+        try requireManagedLogicalTable(scope, logical_table);
         const authority = @import("row_policy_authority.zig");
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
@@ -1766,6 +1774,7 @@ pub const UserManager = struct {
     /// cut. Rechecks credential incarnation and caps under the native lock;
     /// only metadata-verified SQL UUIDs can mint reserved policy role aliases.
     pub fn signRowPolicySqlRolesAuthorized(self: *UserManager, alloc: Allocator, username: []const u8, credential: []const u8, logical_table: []const u8, delegation: SqlDelegation, secret: []const u8, issuer: []const u8, scope: @import("row_policy_authority.zig").Scope, now_seconds: i64) ![]u8 {
+        try requireManagedLogicalTable(scope, logical_table);
         const sql = @import("../system_catalog/privileges.zig");
         const authority = @import("row_policy_authority.zig");
         const mutation_mask = sql.Access.bit(.insert) | sql.Access.bit(.update) | sql.Access.bit(.delete);
@@ -3007,6 +3016,17 @@ test "SQL privileges credential caps and policy aliases preserve native permissi
     try std.testing.expectEqual(@as(usize, 2), verified.value.roles.len);
     for (verified.value.roles) |name| try std.testing.expect(!std.mem.eql(u8, name, fake_alias));
     try std.testing.expect(std.mem.eql(u8, verified.value.roles[0], role_alias));
+    var managed = scope;
+    managed.table = "docs";
+    managed.database = "default";
+    managed.managed_table = .{ .namespace = "public", .physical_name = scope.table, .policy_id = @splat(17) };
+    const managed_token = try manager.signRowPolicySqlRolesAuthorized(a, "alice", read_credential, "docs", delegation, secret, "cluster", managed, 100);
+    defer a.free(managed_token);
+    var managed_claims = try authority.verify(a, secret, "cluster", managed, 100, managed_token);
+    defer managed_claims.deinit();
+    try std.testing.expectEqual(@as(usize, 1), managed_claims.value.sql_roles.len);
+    try std.testing.expectError(error.Forbidden, manager.signRowPolicySqlRolesAuthorized(a, "alice", read_credential, "another", delegation, secret, "cluster", managed, 100));
+    try std.testing.expectError(error.Forbidden, manager.signRowPolicyRolesAuthorized(a, "alice", read_credential, "another", .read, secret, "cluster", managed, 100));
     var mutation = delegation;
     mutation.required = sql.Access.bit(.insert);
     var normalization = scope;

@@ -130,8 +130,9 @@ pub fn encode(a: A, c: Catalog) ![]u8 {
     return std.mem.concat(a, u8, &.{ protected_prefix, body });
 }
 
+pub const namespace_format = "embedded/tables/{d}";
 pub fn namespaceAlloc(alloc: std.mem.Allocator, id: u64) ![]u8 {
-    return std.fmt.allocPrint(alloc, "embedded/tables/{d}", .{id});
+    return std.fmt.allocPrint(alloc, namespace_format, .{id});
 }
 
 pub fn validate(a: A, catalog: Catalog) !void {

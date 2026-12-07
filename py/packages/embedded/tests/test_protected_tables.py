@@ -47,8 +47,21 @@ def _proof(secret, policy, grants, access, *, relational, auth_revision=7, catal
     }
     body = base64.urlsafe_b64encode(json.dumps(payload).encode()).rstrip(b"=")
     derived = hmac.digest(secret, b"antfly/row-policy-principal/key/v1", "sha256")
-    tag = hmac.new(derived, b"antfly/row-policy-principal/v1hospital\x00" + body, hashlib.sha256)
-    return b"v1:" + body + b":" + tag.hexdigest().encode()
+    if binding := policy.get("proof_binding"):
+        prefix = b"m1:"
+        domain = (
+            b"antfly/managed-policy-principal/v1\x00"
+            + bytes(policy["id"])
+            + binding["namespace"].encode()
+            + b"\x00"
+            + binding["physical_name"].encode()
+            + b"\x00"
+        )
+    else:
+        prefix = b"v1:"
+        domain = b"antfly/row-policy-principal/v1"
+    tag = hmac.new(derived, domain + b"hospital\x00" + body, hashlib.sha256)
+    return prefix + body + b":" + tag.hexdigest().encode()
 
 
 @pytest.mark.parametrize("relational", [False, True], ids=["document", "relational"])
@@ -114,6 +127,18 @@ def test_named_protected_tables_with_signed_grants(require_native, tmp_path, rel
             assert int(receipt["table_id"]) == policy["table_id"]
             assert receipt["enrolled_file_id"] == bytes(enrollment["enrolled_file_id"]).hex()
             assert receipt["schema_version"] == (1 if relational else 0)
+        assert policy["proof_binding"] == {
+            "namespace": "public",
+            "physical_name": f"embedded/tables/{policy['table_id']}",
+        }
+        separate = {**policy, "id": list(secrets.token_bytes(16))}
+        historical = dict(policy)
+        del historical["proof_binding"]
+        wrong_owner = {**policy, "proof_binding": {**policy["proof_binding"], "physical_name": "embedded/tables/99"}}
+        for scope in (historical, separate, wrong_owner):
+            wrong_scope = _proof(secret, scope, roles[:1], "read", relational=relational)
+            with pytest.raises(af.errors.InvalidArgumentError):
+                table.get(wrong_scope, "unreadable")
         author = _proof(secret, policy, roles[1:2], "write", relational=relational)
         read = _proof(secret, policy, roles[:1], "read", relational=relational)
         decrypt = _proof(secret, policy, [roles[0], roles[2]], "read", relational=relational)
