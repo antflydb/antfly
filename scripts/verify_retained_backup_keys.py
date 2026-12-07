@@ -20,6 +20,7 @@ import argparse
 import hashlib
 import json
 import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -63,9 +64,14 @@ def inventory(raw):
     return copies
 
 
+def file_generation(info):
+    """Identify the file generation through verification, ignoring access time."""
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def verify(copy, args):
     fmt = copy["format"]
-    source_path = str(args.inventory.parent / copy["path"])
+    source_path = args.inventory.parent / copy["path"]
     command = [args.antfly, "--no-agent"]
     if fmt == "directory_key":
         if args.directory_keyring is None:
@@ -98,6 +104,11 @@ def verify(copy, args):
         if args.max_expanded_bytes is not None:
             command.extend(("--max-expanded-bytes", str(args.max_expanded_bytes)))
     try:
+        initial = source_path.stat()
+        if not stat.S_ISREG(initial.st_mode):
+            return {"status": "unverified", "reason": "invalid_source_type"}
+        if args.max_input_bytes is not None and initial.st_size > args.max_input_bytes:
+            return {"status": "unverified", "reason": "input_limit_exceeded"}
         run = subprocess.run(
             command,
             stdin=subprocess.DEVNULL,
@@ -106,15 +117,12 @@ def verify(copy, args):
             timeout=args.timeout,
             check=True,
         )
+        if file_generation(source_path.stat()) != file_generation(initial):
+            return {"status": "unverified", "reason": "source_changed"}
         report = json.loads(run.stdout)
         if fmt == "directory_key":
             if report["format"] != fmt:
                 return {"status": "unverified", "reason": "unexpected_format"}
-            if (
-                args.max_input_bytes is not None
-                and report["size_bytes"] > args.max_input_bytes
-            ):
-                return {"status": "unverified", "reason": "input_limit_exceeded"}
             source = report
             object_id, key = source["store_id"], source["wrapping_key_id"]
         elif fmt == "aflite":

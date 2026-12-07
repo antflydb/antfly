@@ -29,6 +29,16 @@ pub const Verification = struct {
     sha256: [64]u8,
 };
 
+fn verifySourcePath(io: std.Io, path: []const u8, initial: std.Io.File.Stat) !void {
+    // Backup rotation can replace the name while an open reader still has a
+    // complete authenticated old inode. Bind evidence to the selected path.
+    const current = Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return error.SourceFileChanged,
+        else => return err,
+    };
+    if (!@import("../api/backups.zig").localArtifactStatsEqual(initial, current)) return error.SourceFileChanged;
+}
+
 pub fn verify(alloc: Allocator, io: std.Io, path: []const u8, keyring: []const u8, max_input: u64, max_expanded: u64) !Verification {
     var source = try Dir.cwd().openFile(io, path, .{});
     defer source.close(io);
@@ -47,6 +57,7 @@ pub fn verify(alloc: Allocator, io: std.Io, path: []const u8, keyring: []const u
     errdefer archive.deinit(alloc);
     var extra: [1]u8 = undefined;
     if (limited.remaining != .nothing or try reader.interface.readSliceShort(&extra) != 0) return error.SourceFileChanged;
+    try verifySourcePath(io, path, stat);
     return .{ .archive = archive, .size_bytes = stat.size, .sha256 = std.fmt.bytesToHex(hash.finalResult(), .lower) };
 }
 
@@ -62,9 +73,7 @@ pub fn verifyDirectoryKey(alloc: Allocator, io: std.Io, path: []const u8, owner:
     var keys: Keyring = .{ .alloc = alloc, .io = io, .path = keyring_path };
     const json = try directory.verifyRetainedEnvelopeJson(alloc, .{ .io = io, .provider = keys.provider(), .owner = owner }, bytes);
     errdefer alloc.free(json);
-    // Rotation replaces a directory envelope by rename. The authenticated
-    // generation must still occupy the path from the retention inventory.
-    if (!@import("../api/backups.zig").localArtifactStatsEqual(initial, try Dir.cwd().statFile(io, path, .{}))) return error.SourceFileChanged;
+    try verifySourcePath(io, path, initial);
     return json;
 }
 
@@ -148,6 +157,7 @@ fn writeArchive(alloc: Allocator, io: std.Io, input: []const u8, output: []const
     }
     if (limited.remaining != .nothing or try reader.interface.readSliceShort(&extra) != 0) return error.SourceFileChanged;
     try writer.end();
+    try verifySourcePath(io, input, stat);
     try staged.publish(io);
 }
 
@@ -243,6 +253,7 @@ pub fn prepare(alloc: Allocator, io: std.Io, input: []const u8, keyring_path: ?[
         defer sidecar.close(io);
         try sidecar.writePositionalAll(io, manifest.bytes, 0);
     }
+    try verifySourcePath(io, input, stat);
     return .{ .path = path, .directory = tmp };
 }
 
@@ -265,4 +276,64 @@ pub fn deleteFile(io: std.Io, path: []const u8) !void {
         try std.Io.Dir.deleteFileAbsolute(io, path)
     else
         try std.Io.Dir.cwd().deleteFile(io, path);
+}
+
+test "retained archive verification rejects replacement during key lookup" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "keyring", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const keyring = try tmp.dir.realPathFileAlloc(io, "keyring", alloc);
+    defer alloc.free(keyring);
+    try tmp.dir.writeFile(io, .{ .sub_path = "input", .data = &backup_codec.magic });
+    const input = try tmp.dir.realPathFileAlloc(io, "input", alloc);
+    defer alloc.free(input);
+    const path = try std.fmt.allocPrint(alloc, "{s}.afe", .{input});
+    defer alloc.free(path);
+    try encrypt(alloc, io, input, path, keyring);
+    const expected = try verify(alloc, io, path, keyring, 4096, 4096);
+    defer expected.archive.deinit(alloc);
+    // Even a byte-for-byte copy represents another inventory generation.
+    const copy = try Dir.cwd().readFileAlloc(io, path, alloc, .limited(4096));
+    defer alloc.free(copy);
+    try tmp.dir.writeFile(io, .{ .sub_path = "replacement", .data = copy });
+
+    const Swap = struct {
+        threadlocal var directory: ?Dir = null;
+        fn open(raw: ?*anyopaque, dir: Dir, file: []const u8, opts: Dir.OpenFileOptions) std.Io.File.OpenError!std.Io.File {
+            if (directory) |root| if (std.mem.eql(u8, std.fs.path.basename(file), "keyring")) {
+                root.rename("replacement", root, "input.afe", std.testing.io) catch unreachable;
+                directory = null;
+            };
+            return std.testing.io.vtable.dirOpenFile(raw, dir, file, opts);
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.dirOpenFile = Swap.open;
+    const hooked: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
+    Swap.directory = tmp.dir;
+    defer Swap.directory = null;
+    try std.testing.expectError(error.SourceFileChanged, verify(alloc, hooked, path, keyring, 4096, 4096));
+    try std.testing.expect(Swap.directory == null);
+    const output = try std.fmt.allocPrint(alloc, "{s}.rotated", .{path});
+    defer alloc.free(output);
+    const scratch = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(scratch);
+    for ([_]enum { rewrap_key, rekey_data, restore }{ .rewrap_key, .rekey_data, .restore }) |operation| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "replacement", .data = copy });
+        Swap.directory = tmp.dir;
+        switch (operation) {
+            .rewrap_key => try std.testing.expectError(error.SourceFileChanged, rewrap(alloc, hooked, path, output, keyring, keyring)),
+            .rekey_data => try std.testing.expectError(error.SourceFileChanged, rekey(alloc, hooked, path, output, keyring, keyring)),
+            .restore => try std.testing.expectError(error.SourceFileChanged, prepare(alloc, hooked, path, keyring, scratch, 4096, 4096)),
+        }
+        try std.testing.expect(Swap.directory == null);
+        try std.testing.expectError(error.FileNotFound, Dir.cwd().access(io, output, .{}));
+    }
+    const current = try verify(alloc, io, path, keyring, 4096, 4096);
+    defer current.archive.deinit(alloc);
+    try std.testing.expectEqualSlices(u8, &expected.sha256, &current.sha256);
 }
