@@ -40,8 +40,16 @@ from bench_pgwire_density import (
     run_open_loop,
 )
 
-POLICIES = ("fifo", "admission", "round_robin", "admission_round_robin", "counted")
+POLICIES = (
+    "fifo",
+    "admission",
+    "round_robin",
+    "admission_round_robin",
+    "counted",
+    "headroom",
+)
 ADMISSION_POLICIES = ("fifo", "admission", "counted")
+HEADROOM_POLICIES = ("fifo", "admission", "headroom")
 ADMISSION_WORKLOADS = ("single", "mixed", "overload")
 
 
@@ -113,7 +121,8 @@ def read_counters(server, connected, policy, minimum_ns=0):
     raise TimeoutError("listener metrics did not reach the workload boundary")
 
 
-def trial(args, policy, workload="overload", hold_ms=None):
+def trial(args, policy, workload="overload", hold_ms=None, waiters=None):
+    waiters = args.waiters if waiters is None else waiters
     hold_ms = args.hold_ms if hold_ms is None else hold_ms
     sparse_clients = 0 if workload == "single" else args.sparse_clients
     a_interval_ms = (
@@ -129,7 +138,7 @@ def trial(args, policy, workload="overload", hold_ms=None):
                 api_root=harness.ANTFLY_PUBLIC_API_ROOT,
                 pgwire_options={
                     "max_transactions": args.slots,
-                    "max_transaction_waiters": args.waiters,
+                    "max_transaction_waiters": waiters,
                     "max_connections": args.clients + sparse_clients,
                     "transaction_wait_timeout_ms": 30000,
                 },
@@ -197,7 +206,7 @@ def trial(args, policy, workload="overload", hold_ms=None):
         sections = after.get("bench_mutex_sections", 0) - before.get(
             "bench_mutex_sections", 0
         )
-        if args.admission_experiment and (
+        if (args.admission_experiment or args.headroom_experiment) and (
             not sections or "bench_mutex_wait_ns" not in after
         ):
             raise RuntimeError("benchmark binary lacks queue mutex timing")
@@ -208,8 +217,15 @@ def trial(args, policy, workload="overload", hold_ms=None):
                 server.log_path.read_text(),
             )
         )
+        if args.headroom_experiment and "bench_peak_waiters" not in after:
+            raise RuntimeError("benchmark binary lacks headroom saturation metrics")
         return {
             "policy": policy,
+            "waiter_capacity": waiters,
+            "peak_native_waiters": after.get("bench_peak_waiters"),
+            "principal_refusals": after.get("bench_principal_rejections"),
+            "busy_clients": len(busy),
+            "low_rate_clients": len(sparse),
             "workload": workload,
             "hold_ms": hold_ms,
             "busy_offer_interval_ms_per_client": a_interval_ms,
@@ -243,7 +259,10 @@ def main():
     parser.add_argument("--interval-ms", type=int, default=500)
     parser.add_argument("--hold-ms", type=int, default=40)
     parser.add_argument("--warmup-ms", type=int, default=750)
-    parser.add_argument("--admission-experiment", action="store_true")
+    experiment = parser.add_mutually_exclusive_group()
+    experiment.add_argument("--admission-experiment", action="store_true")
+    experiment.add_argument("--headroom-experiment", action="store_true")
+    parser.add_argument("--waiter-depths", type=int, nargs="+")
     parser.add_argument("--short-hold-ms", type=int, default=2)
     parser.add_argument("--control-a-interval-ms", type=int, default=750)
     parser.add_argument("--workload", choices=ADMISSION_WORKLOADS)
@@ -253,29 +272,51 @@ def main():
         parser.error("counts and intervals must be positive")
     if args.queries % args.sparse_clients:
         parser.error("queries must be divisible by the number of sparse clients")
-    if (args.workload or args.hold) and not args.admission_experiment:
-        parser.error("--workload and --hold require --admission-experiment")
-    policies = ADMISSION_POLICIES if args.admission_experiment else POLICIES[:-1]
+    matrix = args.admission_experiment or args.headroom_experiment
+    if (args.workload or args.hold or args.waiter_depths) and not matrix:
+        parser.error(
+            "scenario selectors require --admission-experiment or --headroom-experiment"
+        )
+    depths = args.waiter_depths or (
+        [8, 32] if args.headroom_experiment else [args.waiters]
+    )
+    if min(depths) <= 0 or max(depths) > 65535 or len(set(depths)) != len(depths):
+        parser.error("waiter depths must be unique and fit in 16 bits")
+    if args.headroom_experiment and args.clients <= args.slots + max(depths):
+        parser.error(
+            "headroom requires enough busy clients to fill all slots and waiters"
+        )
+    if args.headroom_experiment:
+        policies = HEADROOM_POLICIES
+    elif args.admission_experiment:
+        policies = ADMISSION_POLICIES
+    else:
+        policies = POLICIES[:4]
     workloads = (
         ((args.workload,) if args.workload else ADMISSION_WORKLOADS)
-        if args.admission_experiment
+        if matrix
         else ("overload",)
     )
     holds = {"short": args.short_hold_ms, "long": args.hold_ms}
     durations = (
         ((holds[args.hold],) if args.hold else tuple(holds.values()))
-        if args.admission_experiment
+        if matrix
         else (args.hold_ms,)
     )
-    scenarios = [(workload, hold) for workload in workloads for hold in durations]
+    scenarios = [
+        (depth, workload, hold)
+        for depth in depths
+        for workload in workloads
+        for hold in durations
+    ]
     for index in range(args.rounds):
         # Rotate policy order within each scenario and reverse scenario order
         # on alternate rounds to reduce the effect of drifting host load.
         order = scenarios if index % 2 == 0 else reversed(scenarios)
-        for workload, hold in order:
+        for depth, workload, hold in order:
             for offset in range(len(policies)):
                 policy = policies[(index + offset) % len(policies)]
-                result = trial(args, policy, workload, hold)
+                result = trial(args, policy, workload, hold, depth)
                 print(json.dumps({"round": index + 1, **result}), flush=True)
 
 

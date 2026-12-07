@@ -136,8 +136,8 @@ def test_admission_matrix_runs_all_policies_in_each_scenario(monkeypatch, capsys
     monkeypatch.setattr(
         turnover,
         "trial",
-        lambda _, policy, workload, hold: dict(
-            policy=policy, workload=workload, hold_ms=hold
+        lambda _, policy, workload, hold, depth: dict(
+            policy=policy, workload=workload, hold_ms=hold, waiter_capacity=depth
         ),
     )
     turnover.main()
@@ -156,3 +156,43 @@ def test_admission_matrix_runs_all_policies_in_each_scenario(monkeypatch, capsys
                     if round_number == 1
                     else ["admission", "counted", "fifo"]
                 )
+
+
+def test_headroom_matrix_compares_identical_workloads_at_both_queue_depths(
+    monkeypatch, capsys
+):
+    import json
+    import sys
+
+    pytest.importorskip("psycopg")
+    import bench_pgwire_turnover as turnover
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "turnover",
+            "--binary",
+            "antfly",
+            "--headroom-experiment",
+            "--clients",
+            "40",
+            "--hold",
+            "long",
+            "--rounds",
+            "1",
+        ],
+    )
+    monkeypatch.setattr(turnover, "trial", lambda _, *args: {"trial": args})
+    turnover.main()
+    rows = [
+        tuple(json.loads(line)["trial"])
+        for line in capsys.readouterr().out.splitlines()
+    ]
+    assert len(rows) == 18
+    assert set(rows) == {
+        (policy, workload, 40, depth)
+        for policy in ("fifo", "admission", "headroom")
+        for workload in ("single", "mixed", "overload")
+        for depth in (8, 32)
+    }
