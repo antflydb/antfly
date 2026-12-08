@@ -3350,7 +3350,11 @@ def test_stateful_stage_shaped_query_fuses_traversal_retrievers_across_shards(
             "cross-shard traversal retriever never fused every reached "
             f"document: {detail}"
         )
-    assert hit_ids(fused)[0] == "seed", hit_ids(fused)
+    # The seed leads the text list and the first leaf (by id) leads the
+    # traversal list; under RRF they tie for the top score, and ties order by id.
+    top = fused["responses"][0]["hits"]["hits"]
+    assert top[0]["_score"] == top[1]["_score"], top[:2]
+    assert {top[0]["_id"], top[1]["_id"]} == {"seed", "blocked-leaf"}, hit_ids(fused)
 
     # A `query` filter excludes a reached document across shards exactly as
     # it does within one shard: the blocked leaf never appears, while every
