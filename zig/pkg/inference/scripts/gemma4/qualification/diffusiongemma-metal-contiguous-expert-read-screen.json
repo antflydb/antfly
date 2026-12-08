@@ -1,0 +1,582 @@
+{
+  "host": "Wolfspider",
+  "source": "BF16 checkpoint on external T9; the replay opened a dedicated F_NOCACHE file descriptor.",
+  "method": "Six regions per projection. Each run projected 61 activation rows over eight slots with one empty slot. Each region rotated the serial, four-reader parallel, and contiguous-read arms. The timing includes file reads and Metal command completion.",
+  "candidate": "Read consecutive expert matrices into one shared Metal buffer and consume each through its original shape and offset. Use individual reads for gaps or if the buffer cannot be created.",
+  "provider_sha256": "cc209a800539aad02c203506a4636f1eb0ca837228032f38f34dcba2b8a091f4",
+  "harness_sha256": "1d77702ba8c42a10f30cdbeb08f85fc5c00a84aac623c7015eee12d261167c9b",
+  "projections": {
+    "gate_up": {
+      "shape": [
+        2816,
+        1408
+      ],
+      "file_offsets": [
+        2245558656,
+        2316927360,
+        27070646624,
+        27142015328,
+        50179548960,
+        50250917664
+      ],
+      "medians_ms": {
+        "serial": 85.499375,
+        "parallel": 65.2238545,
+        "contiguous": 77.2524375
+      },
+      "samples": [
+        {
+          "region": 0,
+          "order": 0,
+          "arm": "serial",
+          "ms": 177.308458,
+          "exact_words": 85888
+        },
+        {
+          "region": 0,
+          "order": 1,
+          "arm": "parallel",
+          "ms": 64.408,
+          "exact_words": 85888
+        },
+        {
+          "region": 0,
+          "order": 2,
+          "arm": "contiguous",
+          "ms": 77.59825,
+          "exact_words": 85888
+        },
+        {
+          "region": 1,
+          "order": 0,
+          "arm": "parallel",
+          "ms": 66.039709,
+          "exact_words": 85888
+        },
+        {
+          "region": 1,
+          "order": 1,
+          "arm": "contiguous",
+          "ms": 82.690208,
+          "exact_words": 85888
+        },
+        {
+          "region": 1,
+          "order": 2,
+          "arm": "serial",
+          "ms": 85.397334,
+          "exact_words": 85888
+        },
+        {
+          "region": 2,
+          "order": 0,
+          "arm": "contiguous",
+          "ms": 76.906625,
+          "exact_words": 85888
+        },
+        {
+          "region": 2,
+          "order": 1,
+          "arm": "serial",
+          "ms": 85.601416,
+          "exact_words": 85888
+        },
+        {
+          "region": 2,
+          "order": 2,
+          "arm": "parallel",
+          "ms": 69.213791,
+          "exact_words": 85888
+        },
+        {
+          "region": 3,
+          "order": 0,
+          "arm": "serial",
+          "ms": 86.925083,
+          "exact_words": 85888
+        },
+        {
+          "region": 3,
+          "order": 1,
+          "arm": "parallel",
+          "ms": 69.759125,
+          "exact_words": 85888
+        },
+        {
+          "region": 3,
+          "order": 2,
+          "arm": "contiguous",
+          "ms": 78.8265,
+          "exact_words": 85888
+        },
+        {
+          "region": 4,
+          "order": 0,
+          "arm": "parallel",
+          "ms": 21.548125,
+          "exact_words": 85888
+        },
+        {
+          "region": 4,
+          "order": 1,
+          "arm": "contiguous",
+          "ms": 30.051917,
+          "exact_words": 85888
+        },
+        {
+          "region": 4,
+          "order": 2,
+          "arm": "serial",
+          "ms": 22.58225,
+          "exact_words": 85888
+        },
+        {
+          "region": 5,
+          "order": 0,
+          "arm": "contiguous",
+          "ms": 38.930708,
+          "exact_words": 85888
+        },
+        {
+          "region": 5,
+          "order": 1,
+          "arm": "serial",
+          "ms": 37.276334,
+          "exact_words": 85888
+        },
+        {
+          "region": 5,
+          "order": 2,
+          "arm": "parallel",
+          "ms": 30.36675,
+          "exact_words": 85888
+        }
+      ]
+    },
+    "down": {
+      "shape": [
+        704,
+        2816
+      ],
+      "file_offsets": [
+        1615135104,
+        1650819456,
+        26273696096,
+        26309380448,
+        49259685664,
+        49295370016
+      ],
+      "medians_ms": {
+        "serial": 40.850209,
+        "parallel": 31.220667,
+        "contiguous": 34.0874585
+      },
+      "samples": [
+        {
+          "region": 0,
+          "order": 0,
+          "arm": "serial",
+          "ms": 59.489541,
+          "exact_words": 171776
+        },
+        {
+          "region": 0,
+          "order": 1,
+          "arm": "parallel",
+          "ms": 31.307,
+          "exact_words": 171776
+        },
+        {
+          "region": 0,
+          "order": 2,
+          "arm": "contiguous",
+          "ms": 33.56325,
+          "exact_words": 171776
+        },
+        {
+          "region": 1,
+          "order": 0,
+          "arm": "parallel",
+          "ms": 31.134334,
+          "exact_words": 171776
+        },
+        {
+          "region": 1,
+          "order": 1,
+          "arm": "contiguous",
+          "ms": 34.611667,
+          "exact_words": 171776
+        },
+        {
+          "region": 1,
+          "order": 2,
+          "arm": "serial",
+          "ms": 37.659959,
+          "exact_words": 171776
+        },
+        {
+          "region": 2,
+          "order": 0,
+          "arm": "contiguous",
+          "ms": 37.546458,
+          "exact_words": 171776
+        },
+        {
+          "region": 2,
+          "order": 1,
+          "arm": "serial",
+          "ms": 44.040459,
+          "exact_words": 171776
+        },
+        {
+          "region": 2,
+          "order": 2,
+          "arm": "parallel",
+          "ms": 33.085292,
+          "exact_words": 171776
+        },
+        {
+          "region": 3,
+          "order": 0,
+          "arm": "serial",
+          "ms": 48.141083,
+          "exact_words": 171776
+        },
+        {
+          "region": 3,
+          "order": 1,
+          "arm": "parallel",
+          "ms": 36.213083,
+          "exact_words": 171776
+        },
+        {
+          "region": 3,
+          "order": 2,
+          "arm": "contiguous",
+          "ms": 42.684458,
+          "exact_words": 171776
+        },
+        {
+          "region": 4,
+          "order": 0,
+          "arm": "parallel",
+          "ms": 13.571208,
+          "exact_words": 171776
+        },
+        {
+          "region": 4,
+          "order": 1,
+          "arm": "contiguous",
+          "ms": 19.834625,
+          "exact_words": 171776
+        },
+        {
+          "region": 4,
+          "order": 2,
+          "arm": "serial",
+          "ms": 16.011792,
+          "exact_words": 171776
+        },
+        {
+          "region": 5,
+          "order": 0,
+          "arm": "contiguous",
+          "ms": 22.0025,
+          "exact_words": 171776
+        },
+        {
+          "region": 5,
+          "order": 1,
+          "arm": "serial",
+          "ms": 25.45025,
+          "exact_words": 171776
+        },
+        {
+          "region": 5,
+          "order": 2,
+          "arm": "parallel",
+          "ms": 18.590083,
+          "exact_words": 171776
+        }
+      ]
+    }
+  },
+  "decision": "Coalescing adjacent reads preserved every FP32 word but slowed both projection shapes relative to four-reader parallel reads. No product build was warranted.",
+  "reader_count": {
+    "provider_sha256": "41155567fa81047c4c8a2e450275a90ac3e89ed7cb660eac97cc9de77960e6e8",
+    "harness_sha256": "47724a81e8ff04b459c5ba8cb3f03d5c2f0db5700fb59bfe63c9865d9b3aa8c2",
+    "scope": "Same offsets and projection shapes as the contiguous read experiment, with another six rotations per shape comparing two, four, and eight resident reader workers.",
+    "projections": {
+      "gate_up": {
+        "samples": [
+          {
+            "region": 0,
+            "order": 0,
+            "reader_count": "two",
+            "ms": 135.681209,
+            "exact_words": 85888
+          },
+          {
+            "region": 0,
+            "order": 1,
+            "reader_count": "four",
+            "ms": 60.360417,
+            "exact_words": 85888
+          },
+          {
+            "region": 0,
+            "order": 2,
+            "reader_count": "eight",
+            "ms": 61.561542,
+            "exact_words": 85888
+          },
+          {
+            "region": 1,
+            "order": 0,
+            "reader_count": "four",
+            "ms": 66.572375,
+            "exact_words": 85888
+          },
+          {
+            "region": 1,
+            "order": 1,
+            "reader_count": "eight",
+            "ms": 64.176125,
+            "exact_words": 85888
+          },
+          {
+            "region": 1,
+            "order": 2,
+            "reader_count": "two",
+            "ms": 67.610708,
+            "exact_words": 85888
+          },
+          {
+            "region": 2,
+            "order": 0,
+            "reader_count": "eight",
+            "ms": 69.041292,
+            "exact_words": 85888
+          },
+          {
+            "region": 2,
+            "order": 1,
+            "reader_count": "two",
+            "ms": 73.767084,
+            "exact_words": 85888
+          },
+          {
+            "region": 2,
+            "order": 2,
+            "reader_count": "four",
+            "ms": 68.818417,
+            "exact_words": 85888
+          },
+          {
+            "region": 3,
+            "order": 0,
+            "reader_count": "two",
+            "ms": 67.762458,
+            "exact_words": 85888
+          },
+          {
+            "region": 3,
+            "order": 1,
+            "reader_count": "four",
+            "ms": 65.205292,
+            "exact_words": 85888
+          },
+          {
+            "region": 3,
+            "order": 2,
+            "reader_count": "eight",
+            "ms": 67.69975,
+            "exact_words": 85888
+          },
+          {
+            "region": 4,
+            "order": 0,
+            "reader_count": "four",
+            "ms": 18.520125,
+            "exact_words": 85888
+          },
+          {
+            "region": 4,
+            "order": 1,
+            "reader_count": "eight",
+            "ms": 17.118792,
+            "exact_words": 85888
+          },
+          {
+            "region": 4,
+            "order": 2,
+            "reader_count": "two",
+            "ms": 18.6005,
+            "exact_words": 85888
+          },
+          {
+            "region": 5,
+            "order": 0,
+            "reader_count": "eight",
+            "ms": 32.11825,
+            "exact_words": 85888
+          },
+          {
+            "region": 5,
+            "order": 1,
+            "reader_count": "two",
+            "ms": 34.965458,
+            "exact_words": 85888
+          },
+          {
+            "region": 5,
+            "order": 2,
+            "reader_count": "four",
+            "ms": 30.525,
+            "exact_words": 85888
+          }
+        ],
+        "medians_ms": {
+          "two": 67.686583,
+          "four": 62.7828545,
+          "eight": 62.8688335
+        }
+      },
+      "down": {
+        "samples": [
+          {
+            "region": 0,
+            "order": 0,
+            "reader_count": "two",
+            "ms": 54.199583,
+            "exact_words": 171776
+          },
+          {
+            "region": 0,
+            "order": 1,
+            "reader_count": "four",
+            "ms": 30.988834,
+            "exact_words": 171776
+          },
+          {
+            "region": 0,
+            "order": 2,
+            "reader_count": "eight",
+            "ms": 32.509,
+            "exact_words": 171776
+          },
+          {
+            "region": 1,
+            "order": 0,
+            "reader_count": "four",
+            "ms": 31.775125,
+            "exact_words": 171776
+          },
+          {
+            "region": 1,
+            "order": 1,
+            "reader_count": "eight",
+            "ms": 31.709084,
+            "exact_words": 171776
+          },
+          {
+            "region": 1,
+            "order": 2,
+            "reader_count": "two",
+            "ms": 32.592708,
+            "exact_words": 171776
+          },
+          {
+            "region": 2,
+            "order": 0,
+            "reader_count": "eight",
+            "ms": 32.25525,
+            "exact_words": 171776
+          },
+          {
+            "region": 2,
+            "order": 1,
+            "reader_count": "two",
+            "ms": 34.65925,
+            "exact_words": 171776
+          },
+          {
+            "region": 2,
+            "order": 2,
+            "reader_count": "four",
+            "ms": 37.058,
+            "exact_words": 171776
+          },
+          {
+            "region": 3,
+            "order": 0,
+            "reader_count": "two",
+            "ms": 35.566917,
+            "exact_words": 171776
+          },
+          {
+            "region": 3,
+            "order": 1,
+            "reader_count": "four",
+            "ms": 36.448375,
+            "exact_words": 171776
+          },
+          {
+            "region": 3,
+            "order": 2,
+            "reader_count": "eight",
+            "ms": 35.821417,
+            "exact_words": 171776
+          },
+          {
+            "region": 4,
+            "order": 0,
+            "reader_count": "four",
+            "ms": 10.46675,
+            "exact_words": 171776
+          },
+          {
+            "region": 4,
+            "order": 1,
+            "reader_count": "eight",
+            "ms": 9.006,
+            "exact_words": 171776
+          },
+          {
+            "region": 4,
+            "order": 2,
+            "reader_count": "two",
+            "ms": 12.363084,
+            "exact_words": 171776
+          },
+          {
+            "region": 5,
+            "order": 0,
+            "reader_count": "eight",
+            "ms": 21.87475,
+            "exact_words": 171776
+          },
+          {
+            "region": 5,
+            "order": 1,
+            "reader_count": "two",
+            "ms": 21.285083,
+            "exact_words": 171776
+          },
+          {
+            "region": 5,
+            "order": 2,
+            "reader_count": "four",
+            "ms": 17.714125,
+            "exact_words": 171776
+          }
+        ],
+        "medians_ms": {
+          "two": 33.625979,
+          "four": 31.3819795,
+          "eight": 31.982166999999997
+        }
+      }
+    }
+  }
+}
