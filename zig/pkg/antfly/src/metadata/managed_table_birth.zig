@@ -25,6 +25,7 @@ const incarnation = local.metadata_incarnation;
 const topology = local.common_topology_records;
 const keys = local.common_config.primary_key_policy;
 const A = std.mem.Allocator;
+const sql = local.system_catalog_privileges;
 
 pub const max_command_bytes = 256 * 1024;
 
@@ -51,6 +52,7 @@ pub const PointRouteRequest = struct {
     include_data_urls: bool = false,
     include_grant_authority: bool = false,
     require_serving: bool = false,
+    sql_principal: ?sql.Principal = null,
 
     pub const max_key_bytes = 1024;
 
@@ -71,6 +73,10 @@ pub const PointRouteRequest = struct {
         if (self.require_serving) {
             try writer.objectField("require_serving");
             try writer.write(true);
+        }
+        if (self.sql_principal) |principal| {
+            try writer.objectField("sql_principal");
+            try writer.write(principal);
         }
         try writer.endObject();
     }
@@ -106,6 +112,7 @@ pub const PointRoute = struct {
     /// the data directory. Null means this enrolled root cannot be reached.
     data_urls: []const ?[]const u8 = &.{},
     grant_authority: ?GrantAuthority = null,
+    sql_authority: ?sql.Authority = null,
 
     pub const GrantAuthority = struct {
         kind: enum { document, relational },
@@ -125,6 +132,8 @@ pub const PointRoute = struct {
                 self.data_urls.len != 0
             else if (comptime std.mem.eql(u8, field, "grant_authority"))
                 self.grant_authority != null
+            else if (comptime std.mem.eql(u8, field, "sql_authority"))
+                self.sql_authority != null
             else
                 true;
             if (emit) {

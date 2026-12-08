@@ -104,6 +104,7 @@ pub const WritePort = struct {
 
 fn validateBinding(lookup: birth.PointRouteRequest, expected: Binding, grant: []const u8) !void {
     try lookup.target.validate();
+    if (lookup.sql_principal != null) return error.InvalidCatalogMutation;
     if (grant.len == 0 or grant.len > maximum_token_bytes) return error.Forbidden;
     expected.validate() catch return error.InvalidCatalogMutation;
     if (!local.common_group_ids.isDataGroupId(expected.group_id)) return error.InvalidCatalogMutation;

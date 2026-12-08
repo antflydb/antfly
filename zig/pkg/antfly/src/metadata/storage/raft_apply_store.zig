@@ -25134,6 +25134,11 @@ pub const RaftApplyStore = struct {
 
     pub fn managedTablePointRouteJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, request: managed_birth.PointRouteRequest) !?[]u8 {
         try request.target.validate();
+        if (request.sql_principal) |principal| {
+            try principal.validate();
+            if (principal.kind != .user or !request.include_grant_authority or !request.require_serving)
+                return error.InvalidCatalogMutation;
+        }
         var key_storage: [managed_birth.PointRouteRequest.max_key_bytes]u8 = undefined;
         const row_key = try request.key(&key_storage);
         var txn = try self.store.beginReadTxn();
@@ -25178,6 +25183,19 @@ pub const RaftApplyStore = struct {
         const policy_digest = reservation.schema_digest;
         if (publication.ranges != table.min_ranges or publication.copies != table.min_ranges * table.desired_replica_count)
             return error.InvalidCatalogRecord;
+        const sql_authority: ?Authorization.records.Authority = if (request.sql_principal) |principal| cut: {
+            if (pending.definition.relational_schema == null) return null;
+            const inherited = try AuthorizationRows.closure(a, txn, group, principal, .inherit);
+            var selected: std.ArrayList(Authorization.Role) = .empty;
+            for (inherited) |role| {
+                const instance = std.fmt.bytesToHex(role.instance, .lower);
+                if (std.mem.eql(u8, &instance, policy.read_role) or
+                    std.mem.eql(u8, &instance, policy.write_role) or
+                    std.mem.eql(u8, &instance, policy.decrypt_role))
+                    try selected.append(a, role);
+            }
+            break :cut .{ .principal = principal, .roles = selected.items };
+        } else null;
         const ordinal = try @import("../../api/tables.zig").initialShardForKey(table.min_ranges, row_key);
         const data_group = try managedRangeGroup(pending, table, ordinal);
         const witness = (try stagingGet(txn, try managed_birth.rangeKey(&key, group, data_group))) orelse return error.InvalidCatalogRecord;
@@ -25211,6 +25229,7 @@ pub const RaftApplyStore = struct {
             .scope = scope,
             .replicas = replicas,
             .data_urls = urls,
+            .sql_authority = sql_authority,
             .grant_authority = if (request.include_grant_authority) .{
                 .kind = if (pending.definition.relational_schema == null) .document else .relational,
                 .issuer = pending.definition.issuer,
@@ -91021,6 +91040,44 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         try std.testing.expectError(error.TableTransitionActive, RaftApplyStore.validateSqlDropNameMutation(catalog_reader, rename));
     }
     try std.testing.expectEqualStrings(fresh_json, (try store.managedTablePointRouteJson(scratch, group, serving_point)).?);
+    {
+        const sql = @import("../../system_catalog/authorization.zig");
+        const sql_rows = @import("../../system_catalog/authorization_storage.zig");
+        const user: sql.Principal = .{ .kind = .user, .instance = @splat(4) };
+        const reader: sql.Role = .{ .id = 9001, .instance = @splat(17), .name = "encrypted_reader", .creator = .bootstrap };
+        var query = serving_point;
+        query.include_grant_authority = true;
+        query.sql_principal = user;
+        var unbound = query;
+        unbound.require_serving = false;
+        try std.testing.expectError(error.InvalidCatalogMutation, store.managedTablePointRouteJson(scratch, group, unbound));
+
+        var txn = try store.store.beginWriteTxn();
+        defer txn.abort();
+        var membership_key: [managed_birth.PointRouteRequest.max_key_bytes]u8 = undefined;
+        const row_key = try query.key(&membership_key);
+        const meta = try system_catalog_storage.readMeta(scratch, &txn, group);
+        var roles = [_]system_catalog.Resource{.{
+            .id = reader.id,
+            .parent_id = 0,
+            .kind = .role,
+            .name = reader.name,
+            .source_json = try std.json.Stringify.valueAlloc(scratch, reader, .{}),
+        }};
+        try system_catalog_storage.applyDelta(scratch, &txn, group, .{ .upserts = &roles, .removes = &.{}, .next_id = meta.next_id }, meta, @splat(1));
+        var record: sql.Record = .{ .scope = .{ .role = reader.id }, .generation = 1, .owner = .bootstrap, .grants = &.{.{ .grantor = .bootstrap, .grantee = user, .privilege = .membership, .inherit = true }} };
+        try sql_rows.write(scratch, &txn, group, record);
+        const routed = (try store.managedTablePointRouteTxn(scratch, &txn, group, query, row_key)).?;
+        try std.testing.expect(routed.sql_authority.?.principal.eql(user));
+        try std.testing.expectEqual(@as(usize, 1), routed.sql_authority.?.roles.len);
+        try std.testing.expectEqual(reader.instance, routed.sql_authority.?.roles[0].instance);
+        try std.testing.expectEqual(revision_update.expected_revision + 1, routed.publication.grant_revision);
+        record.generation += 1;
+        record.grants = &.{};
+        try sql_rows.write(scratch, &txn, group, record);
+        const revoked = (try store.managedTablePointRouteTxn(scratch, &txn, group, query, row_key)).?;
+        try std.testing.expectEqual(@as(usize, 0), revoked.sql_authority.?.roles.len);
+    }
     {
         var progress = try io.concurrent(RaftProgress.run, .{ &tap, &mounted_ranges });
         defer progress.cancel(io);

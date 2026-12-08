@@ -77,6 +77,7 @@ pub const Client = struct {
         var outgoing = request;
         outgoing.lookup.include_data_urls = false;
         outgoing.lookup.include_grant_authority = false;
+        outgoing.lookup.sql_principal = null;
         const body = try std.json.Stringify.valueAlloc(a, outgoing, .{});
         defer {
             std.crypto.secureZero(u8, body);
