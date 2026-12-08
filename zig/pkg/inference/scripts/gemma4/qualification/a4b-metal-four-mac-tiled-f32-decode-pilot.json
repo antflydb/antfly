@@ -1,0 +1,317 @@
+{
+  "placement": [
+    "Spiderbeetle:0\u20131",
+    "local:1\u201311",
+    "Stinkbug:11\u201321",
+    "Wolfspider:21\u201330"
+  ],
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "package": {
+    "sha256": "8063eb518199e37a474159052705f11c43b044d98fa90889135ce92cffb8396a",
+    "revision": "5407cc70652afa333c73461c8698cdfdfee2cd7c",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+    "baseline_focused_test": {
+      "revision": "dbf9786acbc80607f64c72b7e75ab2e262af16b9",
+      "returncode": 1,
+      "signal_bus": true
+    },
+    "candidate_focused_test": "SIGBUS"
+  },
+  "model_budget_resident_mib": 13440,
+  "model_kv_resident_mib": 64,
+  "host_kv_compact": true,
+  "runs": [
+    {
+      "arm": "control",
+      "cap": 16,
+      "returncode": 0,
+      "exact": true,
+      "output_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "prompt_tokens": 3750,
+      "prefill_s": 57.369841666999996,
+      "decode_s": 67.941847958,
+      "fresh_s": 141.773325042,
+      "boundary_traffic": [
+        {
+          "prefill": {
+            "frames": 2,
+            "worker_to_coordinator_bytes": 42240016,
+            "coordinator_to_next_bytes": 42240016,
+            "coordinator_header_wait_ns": 3293268584,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 20032213208,
+            "coordinator_send_ns": 17415995291,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          },
+          "decode": {
+            "frames": 15,
+            "worker_to_coordinator_bytes": 169080,
+            "coordinator_to_next_bytes": 169080,
+            "coordinator_header_wait_ns": 0,
+            "coordinator_packet_wait_ns": 97886079708,
+            "activation_forward_ns": 1247000,
+            "coordinator_send_ns": 1097790,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          }
+        },
+        {
+          "prefill": {
+            "frames": 2,
+            "worker_to_coordinator_bytes": 42240016,
+            "coordinator_to_next_bytes": 42240016,
+            "coordinator_header_wait_ns": 32926325667,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 5168133792,
+            "coordinator_send_ns": 5148212441,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          },
+          "decode": {
+            "frames": 15,
+            "worker_to_coordinator_bytes": 169080,
+            "coordinator_to_next_bytes": 169080,
+            "coordinator_header_wait_ns": 0,
+            "coordinator_packet_wait_ns": 84265541374,
+            "activation_forward_ns": 1231792,
+            "coordinator_send_ns": 1063997,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          }
+        },
+        {
+          "prefill": {
+            "frames": 2,
+            "worker_to_coordinator_bytes": 42240016,
+            "coordinator_to_next_bytes": 42240016,
+            "coordinator_header_wait_ns": 43307060208,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 5716559833,
+            "coordinator_send_ns": 1360957719,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          },
+          "decode": {
+            "frames": 15,
+            "worker_to_coordinator_bytes": 169080,
+            "coordinator_to_next_bytes": 169080,
+            "coordinator_header_wait_ns": 0,
+            "coordinator_packet_wait_ns": 74859664877,
+            "activation_forward_ns": 1099749,
+            "coordinator_send_ns": 940834,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          }
+        },
+        {
+          "prefill": {
+            "frames": 2,
+            "worker_to_coordinator_bytes": 20,
+            "coordinator_to_next_bytes": 4,
+            "coordinator_header_wait_ns": 57369199833,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 0,
+            "coordinator_send_ns": 61208,
+            "token_feedback_messages": 1,
+            "stop_messages": 0
+          },
+          "decode": {
+            "frames": 15,
+            "worker_to_coordinator_bytes": 180,
+            "coordinator_to_next_bytes": 56,
+            "coordinator_header_wait_ns": 67941322418,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 0,
+            "coordinator_send_ns": 213624,
+            "token_feedback_messages": 14,
+            "stop_messages": 0
+          }
+        }
+      ],
+      "resident_input_stages": [
+        2,
+        3
+      ],
+      "compact_stages": [
+        1,
+        2,
+        3
+      ],
+      "worker_decode": [
+        {
+          "stage": "stage-0",
+          "frames": 15,
+          "median_compute_readback_ms": 50.524,
+          "sum_compute_readback_ms": 745.276
+        },
+        {
+          "stage": "stage-1",
+          "frames": 15,
+          "median_compute_readback_ms": 1343.797,
+          "sum_compute_readback_ms": 21003.465
+        },
+        {
+          "stage": "stage-2",
+          "frames": 15,
+          "median_compute_readback_ms": 1468.233,
+          "sum_compute_readback_ms": 21987.116
+        },
+        {
+          "stage": "stage-3",
+          "frames": 15,
+          "median_compute_readback_ms": 1407.274,
+          "sum_compute_readback_ms": 21276.201
+        }
+      ]
+    },
+    {
+      "arm": "tiled",
+      "cap": 16,
+      "returncode": 0,
+      "exact": true,
+      "output_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "prompt_tokens": 3750,
+      "prefill_s": 59.445486792,
+      "decode_s": 34.845485999999994,
+      "fresh_s": 104.740491541,
+      "boundary_traffic": [
+        {
+          "prefill": {
+            "frames": 2,
+            "worker_to_coordinator_bytes": 42240016,
+            "coordinator_to_next_bytes": 42240016,
+            "coordinator_header_wait_ns": 3524320124,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 21782153917,
+            "coordinator_send_ns": 12783523256,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          },
+          "decode": {
+            "frames": 15,
+            "worker_to_coordinator_bytes": 169080,
+            "coordinator_to_next_bytes": 169080,
+            "coordinator_header_wait_ns": 0,
+            "coordinator_packet_wait_ns": 67051267418,
+            "activation_forward_ns": 1960083,
+            "coordinator_send_ns": 1764793,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          }
+        },
+        {
+          "prefill": {
+            "frames": 2,
+            "worker_to_coordinator_bytes": 42240016,
+            "coordinator_to_next_bytes": 42240016,
+            "coordinator_header_wait_ns": 37567546626,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 2568925417,
+            "coordinator_send_ns": 2545489306,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          },
+          "decode": {
+            "frames": 15,
+            "worker_to_coordinator_bytes": 169080,
+            "coordinator_to_next_bytes": 169080,
+            "coordinator_header_wait_ns": 0,
+            "coordinator_packet_wait_ns": 52948512419,
+            "activation_forward_ns": 2245956,
+            "coordinator_send_ns": 2077791,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          }
+        },
+        {
+          "prefill": {
+            "frames": 2,
+            "worker_to_coordinator_bytes": 42240016,
+            "coordinator_to_next_bytes": 42240016,
+            "coordinator_header_wait_ns": 44861033833,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 5997925876,
+            "coordinator_send_ns": 1209377498,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          },
+          "decode": {
+            "frames": 15,
+            "worker_to_coordinator_bytes": 169080,
+            "coordinator_to_next_bytes": 169080,
+            "coordinator_header_wait_ns": 0,
+            "coordinator_packet_wait_ns": 42896998707,
+            "activation_forward_ns": 1952211,
+            "coordinator_send_ns": 1735292,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          }
+        },
+        {
+          "prefill": {
+            "frames": 2,
+            "worker_to_coordinator_bytes": 20,
+            "coordinator_to_next_bytes": 4,
+            "coordinator_header_wait_ns": 59445164250,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 0,
+            "coordinator_send_ns": 52125,
+            "token_feedback_messages": 1,
+            "stop_messages": 0
+          },
+          "decode": {
+            "frames": 15,
+            "worker_to_coordinator_bytes": 180,
+            "coordinator_to_next_bytes": 56,
+            "coordinator_header_wait_ns": 34844811126,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 0,
+            "coordinator_send_ns": 245250,
+            "token_feedback_messages": 14,
+            "stop_messages": 0
+          }
+        }
+      ],
+      "resident_input_stages": [
+        2,
+        3
+      ],
+      "compact_stages": [
+        1,
+        2,
+        3
+      ],
+      "worker_decode": [
+        {
+          "stage": "stage-0",
+          "frames": 15,
+          "median_compute_readback_ms": 46.051,
+          "sum_compute_readback_ms": 699.358
+        },
+        {
+          "stage": "stage-1",
+          "frames": 15,
+          "median_compute_readback_ms": 745.971,
+          "sum_compute_readback_ms": 13619.304
+        },
+        {
+          "stage": "stage-2",
+          "frames": 15,
+          "median_compute_readback_ms": 634.703,
+          "sum_compute_readback_ms": 9477.611
+        },
+        {
+          "stage": "stage-3",
+          "frames": 15,
+          "median_compute_readback_ms": 472.038,
+          "sum_compute_readback_ms": 7264.275
+        }
+      ]
+    }
+  ],
+  "scope": "One native control/candidate pair with the same compact host KV and the same resident-upload placement. The model-load envelope was 13,440 MiB on the two resident workers with 64 MiB model-level KV. The rollout gate begins with 16 frozen outputs. Worker compute/readback timings include a full shard boundary."
+}
