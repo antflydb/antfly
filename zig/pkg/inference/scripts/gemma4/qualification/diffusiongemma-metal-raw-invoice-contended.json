@@ -1,0 +1,83 @@
+{
+  "host": "local Apple M4 Max",
+  "input": "raw invoice PNG",
+  "qualifying_timing_pairs": 0,
+  "runs": [
+    {
+      "case": "invoice",
+      "engine": "native",
+      "rep": 0,
+      "answer": "The invoice number is 12345.",
+      "tokens": 15,
+      "first_published_s": 84.60499466600231,
+      "fresh_s": 85.03600279100283,
+      "peak_process_rss_bytes": 9978789888,
+      "binary_sha256": "18bbf2bac4327e200be5b07ebe04b62f45ce9698dfd0f6635868011b6aab9481",
+      "native_timing": {
+        "peak_cuda_owned_device_buffer_bytes": null,
+        "peak_metal_owned_tensor_bytes": 10332590320,
+        "peak_process_rss_bytes": 9978789888,
+        "architecture": "diffusion-gemma",
+        "prompt_tokens": 287,
+        "output_tokens": 15,
+        "committed_blocks": 1,
+        "decoder_passes": 2,
+        "finish_reason": "eos",
+        "load_and_prompt_ns": 12561923000,
+        "media_projection_ns": 3979609000,
+        "prompt_prefill_ns": 28334701000,
+        "refinement_ns": 43651855000,
+        "committed_block_encode_ns": 0,
+        "request_ns": 71989204000,
+        "total_ns": 84551127000,
+        "first_commit_ns": 84549542000,
+        "first_visible_ns": 84550957000
+      },
+      "peak_process_footprint_bytes": 14182442968,
+      "concurrent_processes": [
+        "zig"
+      ],
+      "timing_qualified": false
+    },
+    {
+      "case": "invoice",
+      "engine": "fork",
+      "rep": 0,
+      "answer": "<|channel>thought\n<channel|>The invoice number is 12345.",
+      "tokens": 15,
+      "first_published_s": 539.7069484159983,
+      "fresh_s": 564.4454404999997,
+      "peak_process_rss_bytes": 19565920256,
+      "binary_sha256": "3e6f295ad2e80d14fc44be1686eec606cdb26ba8bf288bbc1429124889541ed6",
+      "fork_stats": {
+        "prompt_n": "287",
+        "predicted_n": "15",
+        "prompt_prepare_ms": "1.564",
+        "wall_ms": "203278.497",
+        "decode_ms": "203275.326",
+        "blocks": "1",
+        "steps": "2",
+        "canvas": "256",
+        "n_ctx": "1024"
+      },
+      "peak_process_footprint_bytes": 4632599864,
+      "concurrent_processes": [
+        "antfly",
+        "zig"
+      ],
+      "timing_qualified": false
+    }
+  ],
+  "policy": {
+    "mapped": 0,
+    "mapped_invoice_pilot_gain": -10.249380956535843,
+    "native_sha256": "18bbf2bac4327e200be5b07ebe04b62f45ce9698dfd0f6635868011b6aab9481",
+    "fork_sha256": "3e6f295ad2e80d14fc44be1686eec606cdb26ba8bf288bbc1429124889541ed6",
+    "decoder_sha256": "e7f31d2c3be95fab113bbf7ee6b42241e21e457403de19b84f4efb11f835a066",
+    "native_projector_sha256": "9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e",
+    "fork_projector_sha256": "9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e"
+  },
+  "media_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+  "fork_layers_offloaded": "31/31",
+  "blocked_by_overlap": "Both processes overlapped with compiler work. The fork also overlapped with a separate Antfly process."
+}
