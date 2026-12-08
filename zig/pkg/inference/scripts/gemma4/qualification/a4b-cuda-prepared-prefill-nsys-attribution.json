@@ -1,0 +1,280 @@
+{
+  "host": "Glowworm",
+  "native_sha256": "452c70481bfd5668ec6dc28bcdb9746cbdbfe7be0fe7cb4de5e16fc7b31f5b0b",
+  "pinned_sha256": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa",
+  "scope": "3750 input, one output, same raw Q4_0 and F16 KV. CUDA kernel sums include initialization and prefill. Untraced comparisons are separate. The hardware collector omitted prepared and pinned kernel records. Kernel sums between arms cannot be compared. The control captured all 700 original dense Q4 tensor-core calls reported by the runtime. Prepared kernel timings describe the captured subset.",
+  "runs": [
+    {
+      "arm": "control",
+      "prefill_ms": 4877,
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "first_output": 236798,
+      "cuda_kernel_ms": 4655.30528,
+      "cuda_kernel_launches": 4311,
+      "report_sha256": "15682b439f7459a96d46a1d64be2d276bb591543a2949a1f5768ed3b5ab4a4f9",
+      "kernels": [
+        {
+          "name": "termite_linear_q4_0_f32_tc_hmma_bf16",
+          "launches": 700,
+          "ms": 2404.611744
+        },
+        {
+          "name": "antfly_routed_gate_up_q4_0_q8_1_mma16x8_f32",
+          "launches": 120,
+          "ms": 487.411904
+        },
+        {
+          "name": "termite_linear_q4_0_q8_1_f32_tile4_w8_rows4",
+          "launches": 120,
+          "ms": 404.48
+        },
+        {
+          "name": "antfly_paged_weights_f16_hd256_page16_q2_f32",
+          "launches": 500,
+          "ms": 323.757632
+        },
+        {
+          "name": "antfly_paged_values_f16_q4_c256_f32",
+          "launches": 480,
+          "ms": 314.955392
+        },
+        {
+          "name": "antfly_routed_down_q4_0_q8_1_mma16x8_f32",
+          "launches": 120,
+          "ms": 242.208992
+        },
+        {
+          "name": "antfly_paged_weights_f16_q2_f32",
+          "launches": 100,
+          "ms": 197.9496
+        },
+        {
+          "name": "antfly_paged_values_f16_q8_c128_f32",
+          "launches": 120,
+          "ms": 55.763552
+        },
+        {
+          "name": "termite_gemma4_a4b_combine_rows_f32",
+          "launches": 120,
+          "ms": 51.55584
+        },
+        {
+          "name": "termite_rms_norm_heads_rope_f32",
+          "launches": 240,
+          "ms": 30.412768
+        },
+        {
+          "name": "void cutlass::Kernel2<cutlass_80_simt_sgemm_64x64_8x5_tn_align1>(T1::Params)",
+          "launches": 120,
+          "ms": 22.482688
+        },
+        {
+          "name": "termite_gemma4_a4b_rms_norm_triple_f32",
+          "launches": 120,
+          "ms": 20.731488
+        },
+        {
+          "name": "termite_gemma4_a4b_parallel_ffn_post_residual_f32",
+          "launches": 120,
+          "ms": 20.718976
+        },
+        {
+          "name": "termite_quantize_f32_q8_1_rows",
+          "launches": 361,
+          "ms": 20.317408
+        },
+        {
+          "name": "termite_rms_norm_add_f32",
+          "launches": 120,
+          "ms": 13.367008
+        },
+        {
+          "name": "termite_kv_write_suffix_turboquant_f32",
+          "launches": 120,
+          "ms": 11.938144
+        },
+        {
+          "name": "termite_rms_norm_f32",
+          "launches": 124,
+          "ms": 7.253824
+        },
+        {
+          "name": "termite_activation_multiply_f32",
+          "launches": 120,
+          "ms": 7.16384
+        },
+        {
+          "name": "termite_binary_scalar_f32",
+          "launches": 120,
+          "ms": 6.00416
+        },
+        {
+          "name": "termite_rms_norm_bare_f32",
+          "launches": 120,
+          "ms": 4.55424
+        },
+        {
+          "name": "termite_gemma4_a4b_topk_rows_f32",
+          "launches": 120,
+          "ms": 3.373216
+        },
+        {
+          "name": "termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b",
+          "launches": 1,
+          "ms": 3.025184
+        },
+        {
+          "name": "antfly_group_routes_u32_tile4096_pad16",
+          "launches": 120,
+          "ms": 1.017952
+        },
+        {
+          "name": "termite_embedding_lookup_q6_k_f32",
+          "launches": 4,
+          "ms": 0.193504
+        },
+        {
+          "name": "termite_argmax_reduce_rows_pairs_f32_w16",
+          "launches": 1,
+          "ms": 0.056224
+        }
+      ]
+    },
+    {
+      "arm": "prepared",
+      "prefill_ms": 4347,
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "first_output": 236798,
+      "cuda_kernel_ms": 2340.708864,
+      "cuda_kernel_launches": 3090,
+      "report_sha256": "d0053333412ea02c961151b502b42752d712963e4ffe2f533342e554e585366c",
+      "kernels": [
+        {
+          "name": "antfly_linear_prepared_bf16_wmma_k16_f32",
+          "launches": 391,
+          "ms": 893.249536
+        },
+        {
+          "name": "antfly_routed_gate_up_q4_0_q8_1_mma16x8_f32",
+          "launches": 66,
+          "ms": 297.131648
+        },
+        {
+          "name": "termite_linear_q4_0_q8_1_f32_tile4_w8_rows4",
+          "launches": 67,
+          "ms": 245.22352
+        },
+        {
+          "name": "antfly_pack_q4_hmma_bf16_rows",
+          "launches": 391,
+          "ms": 185.08816
+        },
+        {
+          "name": "antfly_paged_weights_f16_hd256_page16_q2_f32",
+          "launches": 242,
+          "ms": 174.655456
+        },
+        {
+          "name": "antfly_routed_down_q4_0_q8_1_mma16x8_f32",
+          "launches": 66,
+          "ms": 146.87616
+        },
+        {
+          "name": "antfly_paged_values_f16_q4_c256_f32",
+          "launches": 222,
+          "ms": 134.955968
+        },
+        {
+          "name": "antfly_paged_weights_f16_q2_f32",
+          "launches": 47,
+          "ms": 72.108832
+        },
+        {
+          "name": "antfly_pack_padded_f32_bf16_rows",
+          "launches": 391,
+          "ms": 34.566688
+        },
+        {
+          "name": "termite_gemma4_a4b_combine_rows_f32",
+          "launches": 66,
+          "ms": 31.101152
+        },
+        {
+          "name": "antfly_paged_values_f16_q8_c128_f32",
+          "launches": 67,
+          "ms": 22.26544
+        },
+        {
+          "name": "termite_rms_norm_heads_rope_f32",
+          "launches": 134,
+          "ms": 18.350496
+        },
+        {
+          "name": "termite_gemma4_a4b_rms_norm_triple_f32",
+          "launches": 67,
+          "ms": 13.038432
+        },
+        {
+          "name": "void cutlass::Kernel2<cutlass_80_simt_sgemm_64x64_8x5_tn_align1>(T1::Params)",
+          "launches": 67,
+          "ms": 12.880512
+        },
+        {
+          "name": "termite_gemma4_a4b_parallel_ffn_post_residual_f32",
+          "launches": 66,
+          "ms": 12.874656
+        },
+        {
+          "name": "termite_quantize_f32_q8_1_rows",
+          "launches": 200,
+          "ms": 12.222624
+        },
+        {
+          "name": "termite_rms_norm_add_f32",
+          "launches": 67,
+          "ms": 8.497376
+        },
+        {
+          "name": "termite_kv_write_suffix_turboquant_f32",
+          "launches": 67,
+          "ms": 7.252096
+        },
+        {
+          "name": "termite_activation_multiply_f32",
+          "launches": 67,
+          "ms": 4.956192
+        },
+        {
+          "name": "termite_rms_norm_f32",
+          "launches": 69,
+          "ms": 4.420736
+        },
+        {
+          "name": "termite_binary_scalar_f32",
+          "launches": 66,
+          "ms": 3.372448
+        },
+        {
+          "name": "termite_rms_norm_bare_f32",
+          "launches": 67,
+          "ms": 2.914016
+        },
+        {
+          "name": "termite_gemma4_a4b_topk_rows_f32",
+          "launches": 67,
+          "ms": 2.001024
+        },
+        {
+          "name": "antfly_group_routes_u32_tile4096_pad16",
+          "launches": 67,
+          "ms": 0.553888
+        },
+        {
+          "name": "termite_embedding_lookup_q6_k_f32",
+          "launches": 3,
+          "ms": 0.151808
+        }
+      ]
+    }
+  ]
+}
