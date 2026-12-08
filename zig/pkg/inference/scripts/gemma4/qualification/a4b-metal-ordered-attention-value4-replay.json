@@ -1,0 +1,232 @@
+{
+  "capture": {
+    "physical_rows": 870,
+    "scratch": 7984,
+    "function": "termite_paged_attention_kv_1x",
+    "rows": 870,
+    "position": 0,
+    "kv_rows": 870
+  },
+  "replays": [
+    {
+      "gpu_ms": [
+        9.706874960102141,
+        9.70654166303575,
+        9.688875055871904,
+        9.698333335109055,
+        9.696374996565282,
+        9.696000022813678,
+        9.704999974928796
+      ],
+      "total_words": 3563520,
+      "function": "termite_paged_attention_kv_1x",
+      "max_absolute": 0,
+      "relative_l2": 0,
+      "scratch": 7984,
+      "exact_words": 3563520
+    },
+    {
+      "gpu_ms": [
+        9.700583294034004,
+        9.694125037640333,
+        9.691083338111639,
+        9.702124982140958,
+        9.698791662231088,
+        9.713249979540706,
+        9.698166628368199
+      ],
+      "total_words": 3563520,
+      "function": "termite_paged_attention_kv_1x",
+      "max_absolute": 0,
+      "relative_l2": 0,
+      "scratch": 7984,
+      "exact_words": 3563520
+    },
+    {
+      "gpu_ms": [
+        9.979250025935471,
+        9.965333389118314,
+        9.966625017113984,
+        9.96345840394497,
+        9.971583378501236,
+        9.977833367884159,
+        9.965374949388206
+      ],
+      "total_words": 3563520,
+      "function": "paged_attention_f16_compact_window",
+      "max_absolute": 0,
+      "relative_l2": 0,
+      "scratch": 7984,
+      "exact_words": 3563520
+    },
+    {
+      "gpu_ms": [
+        2.3014165926724672,
+        2.290374948643148,
+        2.295625046826899,
+        2.292625023983419,
+        2.2980000358074903,
+        2.2994582541286945,
+        2.298999927006662
+      ],
+      "total_words": 3563520,
+      "function": "antfly_paged_attention_prefill_flash_generated_msl_v1",
+      "max_absolute": 0.0062656402587890625,
+      "relative_l2": 0.00010436638548269268,
+      "scratch": 8160,
+      "exact_words": 14659
+    },
+    {
+      "gpu_ms": [
+        2.315875026397407,
+        2.308750059455633,
+        2.308374969288707,
+        2.312083379365504,
+        2.3256249260157347,
+        2.310000010766089,
+        2.3196249967440963
+      ],
+      "total_words": 3563520,
+      "function": "paged_attention_f16kv_hd256_q8_k64",
+      "max_absolute": 0.006267547607421875,
+      "relative_l2": 0.0001046853923315758,
+      "scratch": 9824,
+      "exact_words": 14360
+    },
+    {
+      "gpu_ms": [
+        2.6939166709780693,
+        2.6932916371151805,
+        2.6912500616163015,
+        2.695124945603311,
+        2.693708287551999,
+        2.695708302780986,
+        2.7034583035856485
+      ],
+      "total_words": 3563520,
+      "function": "replay_k64_query_residual",
+      "max_absolute": 0.0021142959594726562,
+      "relative_l2": 4.461644817239196e-05,
+      "scratch": 13920,
+      "exact_words": 28645
+    },
+    {
+      "gpu_ms": [
+        2.4238750338554382,
+        2.4240833008661866,
+        2.4220000486820936,
+        2.4276250042021275,
+        2.4227499961853027,
+        2.4238749174401164,
+        2.4238750338554382
+      ],
+      "total_words": 3563520,
+      "function": "replay_k64_probability_residual",
+      "max_absolute": 0.006595134735107422,
+      "relative_l2": 9.481986779972428e-05,
+      "scratch": 10848,
+      "exact_words": 16510
+    },
+    {
+      "gpu_ms": [
+        2.791374921798706,
+        2.7924999594688416,
+        2.7953332755714655,
+        2.7868750039488077,
+        2.7912500081583858,
+        2.7905417373403907,
+        2.7910833014175296
+      ],
+      "total_words": 3563520,
+      "function": "replay_k64_query_probability_residual",
+      "max_absolute": 5.2809715270996094e-05,
+      "relative_l2": 1.2344648416043608e-06,
+      "scratch": 14944,
+      "exact_words": 164704
+    },
+    {
+      "gpu_ms": [
+        6.648583221249282,
+        6.577500025741756,
+        6.595833343453705,
+        6.559500005096197,
+        6.612249999307096,
+        6.557083339430392,
+        6.553374929353595
+      ],
+      "total_words": 3563520,
+      "function": "paged_attention_f16_gqa2_fp32_ordered",
+      "max_absolute": 0,
+      "relative_l2": 0,
+      "scratch": 12496,
+      "exact_words": 3563520,
+      "median_gpu_ms": 6.577500025741756
+    },
+    {
+      "gpu_ms": [
+        6.484166719019413,
+        6.486125057563186,
+        6.4845416927710176,
+        6.504416698589921,
+        6.541499984450638,
+        6.474416586570442,
+        6.495958426967263
+      ],
+      "total_words": 3563520,
+      "function": "replay_gqa2_shuffle",
+      "max_absolute": 0,
+      "relative_l2": 0,
+      "scratch": 12496,
+      "exact_words": 3563520,
+      "median_gpu_ms": 6.486125057563186
+    },
+    {
+      "gpu_ms": [
+        3.253250033594668,
+        3.2573334174230695,
+        3.2500417437404394,
+        3.254166687838733,
+        3.273374983109534,
+        3.256749943830073,
+        3.2564583234488964
+      ],
+      "total_words": 3563520,
+      "function": "replay_gqa2_value4",
+      "max_absolute": 0,
+      "relative_l2": 0,
+      "scratch": 12496,
+      "exact_words": 3563520,
+      "median_gpu_ms": 3.2564583234488964
+    },
+    {
+      "gpu_ms": [
+        3.2096250215545297,
+        3.2138749957084656,
+        3.2132082851603627,
+        3.2226250041276217,
+        3.211374976672232,
+        3.2102082623168826,
+        3.2152916537597775
+      ],
+      "total_words": 3563520,
+      "function": "replay_gqa2_shuffle_value4",
+      "max_absolute": 0,
+      "relative_l2": 0,
+      "scratch": 12496,
+      "exact_words": 3563520,
+      "median_gpu_ms": 3.2132082851603627
+    }
+  ],
+  "host": "Stinkbug",
+  "package_sha256": "f0bfdf04561fdfa17137b6cc4eaba0c6d0f98fcc09a530f402625d7ebaac6535",
+  "capture_hashes": {
+    "q.f32": "9167ef1a9ec0914b47387a8a4efa83d6ba44da2de2a4a54f37b91ea46b395541",
+    "k.f16": "3661ac78711481d5030a52c60b6366e806881893cdf4cf1d176e7fc492cb9456",
+    "v.f16": "39f2d0a4eada8d389365643398406a23d0fbbe996cab61a36d95d9900ad35c65",
+    "output.f32": "af79dcb69bc61387737296dae5fd096c9ee6b64b3ec5cb5c5694113fcb86db07",
+    "pages.u32": "a0e97e38ec446337ce71bb1e78fe84881c5b80fb162b64b76cd12e7725ba0fcb",
+    "params.bin": "cdf814af1afeb9e0c878a7c6290f0a2d8401b1b429dec34e067092b9f6300834",
+    "precise.metal": "b66f01e60c5783136b1875930c162f05565884562f86ef5139354c1e3b51e452"
+  },
+  "scope": "One production FP32 paged-attention dispatch captured at 870 tokens. Each shader had one warmup and seven consecutive GPU command-buffer measurements. All variants use identical physical pages, inputs and output strides."
+}
