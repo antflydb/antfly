@@ -25,6 +25,7 @@ The agent-facing rules are in `zig/pkg/inference/src/ops/AGENTS.md`.
 | MPP projection | `antfly_mpp_affine`, `antfly_mpp_split_projection`, `TERMITE_MSL_MPP_GATE_PROGRAM` in `metal_kernels.m` | Rows/columns, SIMD groups, split-K, projection planes, F32/BF16 storage and finite-gate epilogue |
 | Gated delta recurrence | `metal_gdn_source.h`, `prototypes/gated_delta_recurrent.cu` | Register/shared staging, history ownership, epsilon placement and state-update schedule |
 | Dense decoder tile attention | `ANTFLY_MSL_DENSE_Q16_*` and causal-score phases in `metal_kernels.m` | One/two-head ownership, direct half-device loads, staged tails and diagonal publication |
+| Paged F16 attention with two query heads per KV head | `src/backends/metal_paged_gqa2_ordered_source.h` | Width 256, shared K/V loads, separate FP32 dot and softmax reductions, chronological per-head V accumulation and compact visible-key scratch |
 | Eight-query scalar SIMD attention | `ANTFLY_MSL_Q8_*` in `metal_kernels.m` | Fixed-256 versus tail tiles, token/head-major layout, mask and zero-denominator policies; identical staged shader phases |
 | Vision tile attention | `ANTFLY_MSL_VISION64_*` phases in `metal_kernels.m` | Q16/Q32 geometry, half/full staging and Q-storage tail reuse |
 | Segmented inference tile attention | `ANTFLY_MSL_SEGMENT_*` phases in `metal_kernels.m` | Wide/blocked row ownership, 8/16-key MMA and softmax schedules, explicit scales and GQA storage |
