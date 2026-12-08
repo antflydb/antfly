@@ -196,6 +196,20 @@ pub const StagedBlock = struct {
     score_precision: vector_manifest.ScorePrecision,
 };
 
+/// A durable block awaiting readback. Only verified receipts may be published.
+pub const SealedBlock = struct {
+    receipt: StagedBlock,
+    expected_hash: u64,
+
+    pub fn verify(self: SealedBlock, store: *const Store, cancellation: CancellationToken) !StagedBlock {
+        return store.verifyStagedReceipt(self.receipt, self.expected_hash, cancellation);
+    }
+
+    pub fn discard(self: SealedBlock, store: *const Store) void {
+        store.discardStagedBlocks(&.{self.receipt});
+    }
+};
+
 /// A projection consumes one vector space within an artifact family. Names
 /// alone are insufficient after dimension changes, or when consumers share a
 /// family with different dimensions. Coverage hashes are opaque manifest keys;
@@ -811,6 +825,12 @@ pub const Store = struct {
         try self.publishStagedGeneration(generation, covered_source_sequence, receipts, replace_base);
     }
 
+    fn checkNewGeneration(self: *const Store, generation: u64) !void {
+        if (self.manifest) |manifest| {
+            if (generation <= manifest.latest_generation) return error.OutOfOrderVectorBlockGeneration;
+        }
+    }
+
     /// Makes one immutable block durable without publishing it. Callers can
     /// build, stage, and release one shard at a time, keeping a 3+ GiB corpus
     /// out of process heap during base construction.
@@ -822,6 +842,7 @@ pub const Store = struct {
         bytes: []const u8,
     ) !StagedBlock {
         if (self.poisoned) return error.VectorBlockStoreRequiresReopen;
+        try self.checkNewGeneration(generation);
         const reader = try vector_block.Reader.init(bytes);
         if (reader.generation != generation or reader.shard_id != shard_id or
             reader.covered_source_sequence != covered_source_sequence)
@@ -881,6 +902,13 @@ pub const Store = struct {
                 break :blk buf;
             };
             hash.update(bytes);
+            // The fresh mapping has no readers. Keep verification from
+            // accumulating resident pages across a large shard on Linux.
+            if (comptime builtin.os.tag == .linux) {
+                if (mapped != null and offset + len < size) {
+                    std.posix.madvise(@alignCast(bytes.ptr), len, std.posix.MADV.DONTNEED) catch {};
+                }
+            }
             offset += len;
         }
         if (hash.final() != expected_hash) {
@@ -915,20 +943,27 @@ pub const Store = struct {
         }
         fn finishWithCancellation(self: *StreamingBlock, cancellation: CancellationToken) !StagedBlock {
             try cancellation.check();
+            return (try self.seal()).verify(self.store, cancellation);
+        }
+
+        pub fn seal(self: *StreamingBlock) !SealedBlock {
             const result = try self.writer.finish(&self.sink);
             self.active = false; // finish consumes the sink on failure as well
             try self.sink.finish();
             const page = &self.writer.page;
-            return self.store.verifyStagedReceipt(.{
-                .generation = page.generation,
-                .covered_source_sequence = page.covered_source_sequence,
-                .shard_id = page.shard_id,
-                .shard_count = page.shard_count,
-                .bytes = result.bytes,
-                .admission_checksum = result.admission_checksum,
-                .encoding = page.encoding,
-                .score_precision = if (page.encoding == .artifact_reference) .artifact_reference else if (page.encoding == .float32) .authoritative_float32 else if (result.exact_residuals) .authoritative_float32_with_bounded_float16 else .bounded_float16,
-            }, self.writer.file_hash.final(), cancellation);
+            return .{
+                .receipt = .{
+                    .generation = page.generation,
+                    .covered_source_sequence = page.covered_source_sequence,
+                    .shard_id = page.shard_id,
+                    .shard_count = page.shard_count,
+                    .bytes = result.bytes,
+                    .admission_checksum = result.admission_checksum,
+                    .encoding = page.encoding,
+                    .score_precision = if (page.encoding == .artifact_reference) .artifact_reference else if (page.encoding == .float32) .authoritative_float32 else if (result.exact_residuals) .authoritative_float32_with_bounded_float16 else .bounded_float16,
+                },
+                .expected_hash = self.writer.file_hash.final(),
+            };
         }
     };
 
@@ -946,6 +981,7 @@ pub const Store = struct {
         cache_intent: lsm_backend.storage_io.AtomicWriteCacheIntent,
     ) !StreamingBlock {
         if (self.poisoned) return error.VectorBlockStoreRequiresReopen;
+        try self.checkNewGeneration(generation);
         const path = try self.blockPathAlloc(generation, shard);
         defer self.alloc.free(path);
         var sink = try self.storage.beginAtomicWrite(self.alloc, path);
@@ -1265,8 +1301,8 @@ pub const Store = struct {
             scorePrecisionForEncoding(empty_base_layout.?.encoding);
         if (replace_base and staged.len != 0 and staged.len != shard_count) return error.IncompleteVectorBlockBase;
         if (!replace_base and self.manifest == null) return error.MissingVectorBlockManifest;
+        try self.checkNewGeneration(generation);
         if (self.manifest) |manifest| {
-            if (generation <= manifest.latest_generation) return error.OutOfOrderVectorBlockGeneration;
             // A complete snapshot with no committed WAL tail represents every
             // key at one pinned source boundary, so it may also replace the
             // physical shard layout atomically. Deltas and WAL-backed
@@ -7443,7 +7479,14 @@ test "vector block streaming rejects damaged payload before replacing the commit
     const root = "/stream-integrity";
     var store = try Store.open(alloc, memory.storage(), root);
     defer store.deinit();
-    try store.publishEmptyBase(1, 0, .{ .shard_count = 1, .encoding = .float32 });
+    var base_writer = try vector_block.Writer.init(alloc, 1, 0, 1, 0);
+    defer base_writer.deinit();
+    try base_writer.appendVector("base", 0, 1, &.{2.0});
+    const base = try base_writer.build();
+    defer alloc.free(base);
+    try store.publishGeneration(1, 0, &.{.{ .shard_id = 0, .bytes = base }}, true);
+    try std.testing.expectError(error.OutOfOrderVectorBlockGeneration, store.stageBlock(1, 0, 0, base));
+    try std.testing.expectError(error.OutOfOrderVectorBlockGeneration, store.beginStreamingBlock(1, 0, 0, 1, .float32));
     try store.appendBatch(1, &.{.{ .kind = .upsert, .key = "a", .source_sequence = 1, .revision = 1, .vector = &.{3.0} }}, 1, .{});
 
     var output = try store.beginStreamingBlock(2, 1, 0, 1, .float32);
@@ -7457,6 +7500,7 @@ test "vector block streaming rejects damaged payload before replacing the commit
     try std.testing.expectEqual(@as(u64, 1), reopened.store.manifest.?.latest_generation);
     var scratch: [1]f32 = undefined;
     try std.testing.expectEqualSlices(f32, &.{3.0}, try (try reopened.get("a", 1, 1)).vector.decodeInto(&scratch));
+    try std.testing.expectEqualSlices(f32, &.{2.0}, try (try reopened.get("base", 1, 1)).vector.decodeInto(&scratch));
 }
 
 test "vector block readback yields and bounds memory without a mapping" {
