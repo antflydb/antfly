@@ -66795,8 +66795,10 @@ fn hierarchyNavigationArtifactBlockUnitsAlloc(
             alloc.free(out);
         }
         for (legacy[block_start .. block_start + expected_len], 0..) |descriptor, i| {
+            const key = try alloc.dupe(u8, descriptor.key);
+            errdefer alloc.free(key);
             out[i] = .{
-                .key = try alloc.dupe(u8, descriptor.key),
+                .key = key,
                 .fingerprint = try alloc.dupe(u8, descriptor.fingerprint),
             };
             initialized += 1;
@@ -101651,6 +101653,16 @@ test "db _hierarchy graph traverses _contains edges in position order with edge 
     defer graph_mod.GraphIndex.freeEdges(alloc, none);
     try std.testing.expectEqual(@as(usize, 0), none.len);
     try std.testing.expectError(error.GraphExploredEdgesBudgetExceeded, source.edgesAlloc(alloc, "doc:h", &.{}, .out, 2, 1 << 20));
+
+    var stream = try source.readers().traversal.openEdgeStream(alloc, "doc:h", &.{}, .out);
+    defer stream.deinit();
+    for (out_edges) |expected| {
+        const batch = (try stream.next(1, 1 << 20)).?;
+        defer graph_mod.GraphIndex.freeEdges(alloc, batch);
+        try std.testing.expectEqual(@as(usize, 1), batch.len);
+        try std.testing.expectEqualStrings(expected.target, batch[0].target);
+    }
+    try std.testing.expect((try stream.next(1, 1 << 20)) == null);
 
     // Cypher pages continue from an offset cursor.
     try std.testing.expectError(error.GraphExploredEdgeBytesBudgetExceeded, source.cypherPage(alloc, "doc:h", &.{"_contains"}, .out, null, .{ .max_edges = 2, .max_owned_bytes = 1 }));

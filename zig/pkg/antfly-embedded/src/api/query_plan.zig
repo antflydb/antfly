@@ -32,13 +32,14 @@
 const std = @import("std");
 const db_mod = @import("../storage/db/selected_root.zig").db;
 const types = db_mod.types;
+const search_exec = @import("../storage/db/query/search_exec.zig");
 const predicate_mod = @import("../storage/db/query/predicate.zig");
 
 pub const RetrieveKind = enum { text, dense, sparse, graph_metric, traverse };
 
 pub const Operator = union(enum) {
     source: struct { table: []const u8 },
-    filter: struct { predicate: []const u8, exclusion: []const u8 },
+    filter: struct { predicate: []const u8, exclusion: []const u8, prefix: []const u8 = "" },
     retrieve: struct { name: []const u8, kind: RetrieveKind, index: []const u8, start: []const u8 = "", filter: []const u8 = "" },
     fuse: struct { method: []const u8, k: f64, lists: usize },
     rerank_graph_metric: struct { index: []const u8, metric: []const u8 },
@@ -72,6 +73,7 @@ pub fn fromRequest(arena: std.mem.Allocator, table: []const u8, req: types.Searc
 
     if (req.filter_query_json.len > 0 or req.exclusion_query_json.len > 0 or req.filter_prefix.len > 0) {
         try ops.append(arena, .{ .filter = .{
+            .prefix = req.filter_prefix,
             .predicate = try canonicalParsed(arena, req.parsed_filter, req.filter_query_json),
             .exclusion = try canonicalParsed(arena, req.parsed_exclusion, req.exclusion_query_json),
         } });
@@ -83,7 +85,7 @@ pub fn fromRequest(arena: std.mem.Allocator, table: []const u8, req: types.Searc
             try ops.append(arena, .{ .retrieve = .{ .name = named.name, .kind = .text, .index = named.index_name, .filter = try listFilter(arena, req, named.name) } });
             lists += 1;
         }
-    } else if (req.full_text != null) {
+    } else if (req.full_text != null or (search_exec.isTextQuery(req.query) and !search_exec.isDefaultMatchAll(req.query))) {
         try ops.append(arena, .{ .retrieve = .{ .name = "$full_text_results", .kind = .text, .index = req.index_name orelse "", .filter = try listFilter(arena, req, "$full_text_results") } });
         lists += 1;
     }
@@ -92,7 +94,7 @@ pub fn fromRequest(arena: std.mem.Allocator, table: []const u8, req: types.Searc
         lists += 1;
     }
     if (req.dense_queries.len == 0 and req.dense != null) {
-        try ops.append(arena, .{ .retrieve = .{ .name = "$embeddings_results", .kind = .dense, .index = req.index_name orelse "" } });
+        try ops.append(arena, .{ .retrieve = .{ .name = if (req.sparse == null) "$embeddings_results" else "dense", .kind = .dense, .index = req.index_name orelse "", .filter = try listFilter(arena, req, req.index_name orelse "") } });
         lists += 1;
     }
     for (req.sparse_queries) |named| {
@@ -100,7 +102,7 @@ pub fn fromRequest(arena: std.mem.Allocator, table: []const u8, req: types.Searc
         lists += 1;
     }
     if (req.sparse_queries.len == 0 and req.sparse != null) {
-        try ops.append(arena, .{ .retrieve = .{ .name = "sparse", .kind = .sparse, .index = req.index_name orelse "" } });
+        try ops.append(arena, .{ .retrieve = .{ .name = if (req.dense == null) "$embeddings_results" else "sparse", .kind = .sparse, .index = req.index_name orelse "" } });
         lists += 1;
     }
     for (req.graph_metric_queries) |named| {
@@ -131,7 +133,10 @@ pub fn fromRequest(arena: std.mem.Allocator, table: []const u8, req: types.Searc
     };
     if (req.pruner != null) try ops.append(arena, .prune);
     if (req.aggregations_json.len > 0) try ops.append(arena, .aggregate);
-    if (req.evaluation_json.len > 0 and std.mem.indexOf(u8, req.evaluation_json, "\"where\"") != null) try ops.append(arena, .post_filter);
+    if (req.evaluation_json.len != 0) {
+        const stage = try std.json.parseFromSliceLeaky(std.json.Value, arena, req.evaluation_json, .{});
+        if (stage == .object and stage.object.contains("where")) try ops.append(arena, .post_filter);
+    }
 
     if (req.order_by.len > 0) {
         const fields = try arena.alloc([]const u8, req.order_by.len);

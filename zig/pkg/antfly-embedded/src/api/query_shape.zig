@@ -226,8 +226,9 @@ const Lowering = struct {
         };
         if (self.root.get("computed")) |computed| if (computed == .object) {
             var it = computed.object.iterator();
-            while (it.next()) |entry| if (isInferenceExpression(entry.value_ptr.*)) {
+            while (it.next()) |entry| if (try isInferenceExpression(entry.value_ptr.*, 0)) {
                 try self.pre_page.put(self.arena, entry.key_ptr.*, {});
+                if (entry.value_ptr.* != .object) return error.InvalidQueryRequest;
                 const call = entry.value_ptr.object;
                 if (call.get("input")) |input| try self.collectRefs(input, 0);
                 if (call.get("args")) |args| if (args == .array and args.array.items.len > 0) try self.collectRefs(args.array.items[0], 0);
@@ -308,7 +309,7 @@ const Lowering = struct {
         var compute = ObjectMap.empty;
         var it = computed.object.iterator();
         while (it.next()) |entry| {
-            if (isInferenceExpression(entry.value_ptr.*)) {
+            if (try isInferenceExpression(entry.value_ptr.*, 0)) {
                 try compute.put(self.arena, entry.key_ptr.*, try self.decisionCall(entry.value_ptr.*));
             } else if (self.pre_page.contains(entry.key_ptr.*)) {
                 // Pure values that evaluation needs run on the SQL scalar
@@ -889,12 +890,13 @@ fn isSemanticKey(key: []const u8) bool {
     return false;
 }
 
-fn isInferenceExpression(value: Value) bool {
+fn isInferenceExpression(value: Value, depth: usize) Error!bool {
+    if (depth > 128) return error.InvalidQueryRequest;
     switch (value) {
         .object => |object| {
             if (object.contains("literal")) return false;
             if (object.get("call")) |call| if (call == .string and std.mem.startsWith(u8, call.string, "ai_")) return true;
-            for (object.values()) |child| if (isInferenceExpression(child)) return true;
+            for (object.values()) |child| if (try isInferenceExpression(child, depth + 1)) return true;
             return false;
         },
         .array => |array| {

@@ -284,7 +284,7 @@ pub fn Source(comptime DB: type) type {
         fn appendBounded(a: Allocator, out: *std.ArrayListUnmanaged(Edge), bytes: *usize, edge: Edge, max_edges: usize, max_bytes: usize) !void {
             errdefer graph_mod.GraphIndex.freeEdge(a, edge);
             if (out.items.len + 1 > max_edges) return error.GraphExploredEdgesBudgetExceeded;
-            bytes.* +|= edge.source.len + edge.target.len + edge.edge_type.len + edge.metadata.len;
+            bytes.* +|= edge.source.len + edge.target.len + edge.edge_type.len + edge.metadata.len + edge.edge_id.len;
             if (bytes.* > max_bytes) return error.GraphExploredEdgeBytesBudgetExceeded;
             try out.append(a, edge);
         }
@@ -363,10 +363,36 @@ pub fn Source(comptime DB: type) type {
         const unbounded_edges: usize = max_children_per_node + 1;
         const unbounded_bytes: usize = std.math.maxInt(usize);
 
+        fn openStream(self: *Self, a: Allocator, key: []const u8, kinds: []const []const u8, direction: EdgeDirection) !edge_stream.Stream {
+            return edge_stream.Stream.init(a, Stream{ .source = self, .key = key, .kinds = kinds, .direction = direction });
+        }
+
+        const Stream = struct {
+            source: *Self,
+            key: []const u8,
+            kinds: []const []const u8,
+            direction: EdgeDirection,
+            cursor: ?graph_mod.CypherEdgeScanCursor = null,
+            done: bool = false,
+
+            pub fn nextPage(self: *@This(), a: Allocator, count: usize, bytes: usize) !?[]Edge {
+                if (self.done) return null;
+                const page = try self.source.cypherPage(a, self.key, self.kinds, self.direction, self.cursor, .{ .max_edges = count, .max_owned_bytes = bytes });
+                if (self.cursor) |*cursor| cursor.deinit(a);
+                self.cursor = page.next_cursor;
+                self.done = self.cursor == null;
+                return page.edges;
+            }
+
+            pub fn deinit(self: *@This(), a: Allocator) void {
+                if (self.cursor) |*cursor| cursor.deinit(a);
+            }
+        };
+
         pub const TraversalReader = struct {
             source: *Self,
             pub fn openEdgeStream(self: @This(), a: Allocator, key: []const u8, kinds: []const []const u8, direction: EdgeDirection) !edge_stream.Stream {
-                return edge_stream.Stream.fromOwned(a, self, try self.source.edgesAlloc(a, key, kinds, direction, unbounded_edges, unbounded_bytes));
+                return self.source.openStream(a, key, kinds, direction);
             }
             pub fn getEdges(self: @This(), a: Allocator, key: []const u8, direction: EdgeDirection) ![]Edge {
                 return try self.source.edgesAlloc(a, key, &.{}, direction, unbounded_edges, unbounded_bytes);
@@ -382,7 +408,7 @@ pub fn Source(comptime DB: type) type {
         pub const PathReader = struct {
             source: *Self,
             pub fn openEdgeStream(self: @This(), a: Allocator, key: []const u8, kinds: []const []const u8, direction: EdgeDirection) !edge_stream.Stream {
-                return edge_stream.Stream.fromOwned(a, self, try self.source.edgesAlloc(a, key, kinds, direction, unbounded_edges, unbounded_bytes));
+                return self.source.openStream(a, key, kinds, direction);
             }
             pub fn getEdges(self: @This(), a: Allocator, key: []const u8, direction: EdgeDirection) ![]Edge {
                 return try self.source.edgesAlloc(a, key, &.{}, direction, unbounded_edges, unbounded_bytes);
@@ -409,7 +435,7 @@ pub fn Source(comptime DB: type) type {
             }
             pub fn openPatternEdgeStream(self: @This(), a: Allocator, table: ?[]const u8, key: []const u8, kinds: []const []const u8, direction: EdgeDirection, _: bool) !edge_stream.Stream {
                 if (table != null) return edge_stream.Stream.empty(a);
-                return edge_stream.Stream.fromOwned(a, self, try self.source.edgesAlloc(a, key, kinds, direction, unbounded_edges, unbounded_bytes));
+                return self.source.openStream(a, key, kinds, direction);
             }
             pub fn getEdges(self: @This(), a: Allocator, table: ?[]const u8, key: []const u8, edge_types: []const []const u8, direction: EdgeDirection) ![]Edge {
                 if (table != null) return try a.alloc(Edge, 0);

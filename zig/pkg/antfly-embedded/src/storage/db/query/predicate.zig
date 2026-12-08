@@ -741,6 +741,16 @@ const Decoder = struct {
     arena: std.mem.Allocator,
     bytes: []const u8,
     at: usize = 0,
+    // A valid tree uses at least one input byte per child. Charge declared
+    // sizes across the whole frame before reserving container memory.
+    remaining_children: usize,
+
+    fn childCount(self: *Decoder) Error!usize {
+        const count = try self.length();
+        if (count > self.remaining_children) return error.InvalidQueryRequest;
+        self.remaining_children -= count;
+        return count;
+    }
 
     fn byte(self: *Decoder) Error!u8 {
         if (self.at >= self.bytes.len) return error.InvalidQueryRequest;
@@ -753,6 +763,7 @@ const Decoder = struct {
         var shift: u6 = 0;
         while (true) {
             const b = try self.byte();
+            if (shift == 63 and b > 1) return error.InvalidQueryRequest;
             out |= @as(u64, b & 0x7f) << shift;
             if (b & 0x80 == 0) break;
             shift = std.math.add(u6, shift, 7) catch return error.InvalidQueryRequest;
@@ -768,7 +779,9 @@ const Decoder = struct {
         const len = try self.length();
         if (len > self.bytes.len - self.at) return error.InvalidQueryRequest;
         defer self.at += len;
-        return try self.arena.dupe(u8, self.bytes[self.at..][0..len]);
+        const data = self.bytes[self.at..][0..len];
+        if (!std.unicode.utf8ValidateSlice(data)) return error.InvalidQueryRequest;
+        return try self.arena.dupe(u8, data);
     }
 
     fn node(self: *Decoder, depth: usize) Error!Value {
@@ -791,14 +804,14 @@ const Decoder = struct {
             },
             .string => .{ .string = try self.slice() },
             .array => blk: {
-                const len = try self.length();
+                const len = try self.childCount();
                 var array = Array.init(self.arena);
                 try array.ensureTotalCapacity(len);
                 for (0..len) |_| array.appendAssumeCapacity(try self.node(depth + 1));
                 break :blk .{ .array = array };
             },
             .object => blk: {
-                const len = try self.length();
+                const len = try self.childCount();
                 var object = ObjectMap.empty;
                 try object.ensureTotalCapacity(self.arena, len);
                 for (0..len) |_| {
@@ -815,7 +828,7 @@ const Decoder = struct {
 
 /// Decodes an exact tree (numbers as `number_string`).
 pub fn decodeTree(arena: std.mem.Allocator, bytes: []const u8) Error!Value {
-    var decoder: Decoder = .{ .arena = arena, .bytes = bytes };
+    var decoder: Decoder = .{ .arena = arena, .bytes = bytes, .remaining_children = bytes.len };
     const value = try decoder.node(0);
     if (decoder.at != bytes.len) return error.InvalidQueryRequest;
     return value;
