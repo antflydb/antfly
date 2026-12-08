@@ -1,0 +1,103 @@
+{
+  "host": "Stinkbug",
+  "package_sha256": "f9c5e9d7223488787a7cdcd56319528c29804009cd8abe405aeeafc8c0c67fa5",
+  "runs": [
+    {
+      "arm": "control",
+      "cap": 64,
+      "phase": "start",
+      "exact": true,
+      "wall_s": 6.430886249989271,
+      "options": {},
+      "prefill_ms": 1255,
+      "decode_ms": 872,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "5f699443161c2f5faab1b6c01e07276369fcf06099604fd40242a2f70d9424ec"
+    },
+    {
+      "arm": "attention-nr4-nsg2",
+      "cap": 64,
+      "phase": "screen",
+      "exact": true,
+      "wall_s": 2.3758922499837354,
+      "options": {
+        "TERMITE_METAL_Q4_0_MMV_ATTENTION_VARIANT": "nr4-nsg2"
+      },
+      "prefill_ms": 1254,
+      "decode_ms": 865,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "5f699443161c2f5faab1b6c01e07276369fcf06099604fd40242a2f70d9424ec"
+    },
+    {
+      "arm": "attention-nr8-nsg2",
+      "cap": 64,
+      "phase": "screen",
+      "exact": true,
+      "wall_s": 2.4686944999266416,
+      "options": {
+        "TERMITE_METAL_Q4_0_MMV_ATTENTION_VARIANT": "nr8-nsg2"
+      },
+      "prefill_ms": 1253,
+      "decode_ms": 926,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "5f699443161c2f5faab1b6c01e07276369fcf06099604fd40242a2f70d9424ec"
+    },
+    {
+      "arm": "ffn-down-nr8-nsg2",
+      "cap": 64,
+      "phase": "screen",
+      "exact": true,
+      "wall_s": 2.3955599589971825,
+      "options": {
+        "TERMITE_METAL_Q4_0_MMV_FFN_DOWN_VARIANT": "nr8-nsg2"
+      },
+      "prefill_ms": 1256,
+      "decode_ms": 884,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "5f699443161c2f5faab1b6c01e07276369fcf06099604fd40242a2f70d9424ec"
+    },
+    {
+      "arm": "q6-head-nr6-nsg1",
+      "cap": 64,
+      "phase": "screen",
+      "exact": true,
+      "wall_s": 2.518744333065115,
+      "options": {
+        "TERMITE_METAL_ENABLE_A4B_LM_HEAD_NR6_NSG1": "1"
+      },
+      "prefill_ms": 1259,
+      "decode_ms": 874,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "5f699443161c2f5faab1b6c01e07276369fcf06099604fd40242a2f70d9424ec"
+    },
+    {
+      "arm": "q6-head-nr4-nsg2",
+      "cap": 64,
+      "phase": "screen",
+      "exact": true,
+      "wall_s": 2.401356833986938,
+      "options": {
+        "TERMITE_METAL_DISABLE_A4B_LM_HEAD_NR4_NSG1": "1",
+        "TERMITE_METAL_ENABLE_A4B_LM_HEAD_NR4_NSG2": "1"
+      },
+      "prefill_ms": 1255,
+      "decode_ms": 873,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "5f699443161c2f5faab1b6c01e07276369fcf06099604fd40242a2f70d9424ec"
+    },
+    {
+      "arm": "control",
+      "cap": 64,
+      "phase": "end",
+      "exact": true,
+      "wall_s": 2.5575635839486495,
+      "options": {},
+      "prefill_ms": 1252,
+      "decode_ms": 871,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "5f699443161c2f5faab1b6c01e07276369fcf06099604fd40242a2f70d9424ec"
+    }
+  ],
+  "eligible_arms": [],
+  "scope": "Seven fresh CLI launches on Stinkbug, warm Q4_0 checkpoint, F16 KV and automatically admitted resident Metal with default memory. Controls bracketed five single-candidate launches. The arithmetic check used all 64 frozen native IDs."
+}
