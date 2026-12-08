@@ -25408,6 +25408,33 @@ pub const RaftApplyStore = struct {
         return publication;
     }
 
+    /// A root can ask for the exact scope it is eligible to attest. The
+    /// signature only authorizes this read. Cohort admission rechecks the
+    /// same placement, reporter and enrollment in the committing transaction.
+    pub fn managedCohortAttestationScope(self: *RaftApplyStore, group: u64, request: managed_file.TicketRequest) !managed_cohort.Scope {
+        try request.verify(.attest_cohort);
+        if (request.metadata_group != group) return error.StoreRootEnrollmentChanged;
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var scratch = std.heap.ArenaAllocator.init(self.alloc);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const authority = (try self.managedRangeAuthorityTxn(a, &txn, group, request.range_group)) orelse return error.StoreRootEnrollmentChanged;
+        if (!std.mem.eql(u8, &authority.pending.cluster, &request.identity.metadata_incarnation)) return error.StoreRootEnrollmentChanged;
+        const scope = try managed_cohort.Scope.fromAuthority(a, authority);
+        _ = try requireTopologyActivationWithAllocatorTxn(a, &txn, group, scope.requiredVersion());
+        try self.requireManagedCohortCandidateTxn(&txn, group, authority.pending.placement.?.role, request.identity, request.reporter);
+        return scope;
+    }
+
+    fn requireManagedCohortCandidateTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, role: []const u8, identity: store_root_enrollment.Identity, reporter: u64) !void {
+        const store = try self.requireManagedFileStoreTxn(txn, group, identity);
+        defer metadata_table_manager.freeStore(self.alloc, store);
+        if (store.reporter_incarnation != reporter) return error.StoreRootEnrollmentChanged;
+        try self.requireManagedFileServingRoleTxn(txn, group, role, store);
+        try self.requireStoreRootEnrollmentTxn(txn, group, identity);
+    }
+
     pub fn managedReplicaCohortControl(self: *RaftApplyStore, group: u64, bytes: []const u8, observe: bool) !void {
         var txn = try self.store.beginWriteTxn();
         defer txn.abort();
@@ -25436,21 +25463,8 @@ pub const RaftApplyStore = struct {
         const placement = authority.pending.placement.?;
         if (activation.version >= topology_protocol.managed_cohort_row_bounds_version and placement.ranges > 1 and plan.scope.range_count == null)
             return error.StoreRootEnrollmentChanged;
-        const role = placement.role;
-        for (plan.replicas) |replica| {
-            const identity = replica.identity;
-            const store = (try self.loadStoreHeaderTxn(txn, group, identity.store_id)) orelse return error.StoreRootEnrollmentChanged;
-            defer metadata_table_manager.freeStore(self.alloc, store);
-            if (!store.live or store.drain_requested or !metadata_table_manager.storeServesTableData(store.role) or
-                !metadata_table_manager.placementRoleCompatible(role, store.role) or store.node_id != identity.node_id or
-                store.reporter_incarnation != replica.reporter_incarnation or store.replica_root_incarnation != identity.root_incarnation or
-                !std.mem.eql(u8, &store.replica_root_public_key, &identity.public_key)) return error.StoreRootEnrollmentChanged;
-            const node = (try self.loadNodeRecordTxn(txn, group, identity.node_id)) orelse return error.StoreRootEnrollmentChanged;
-            defer metadata_table_manager.freeNode(self.alloc, node);
-            if (!metadata_table_manager.nodeLifecycleActive(node.lifecycle) or !metadata_table_manager.placementRoleCompatible(role, node.role))
-                return error.StoreRootEnrollmentChanged;
-            try self.requireStoreRootEnrollmentTxn(txn, group, identity);
-        }
+        for (plan.replicas) |replica|
+            try self.requireManagedCohortCandidateTxn(txn, group, placement.role, replica.identity, replica.reporter_incarnation);
         try txn.put(key, canonical);
     }
 
@@ -25802,6 +25816,7 @@ pub const RaftApplyStore = struct {
         };
         return switch (purpose) {
             .provision => std.json.Stringify.valueAlloc(alloc, ticket, .{}),
+            .attest_cohort => error.InvalidCatalogMutation,
             .bootstrap => std.json.Stringify.valueAlloc(alloc, managed_file.BootstrapTicket{ .file = ticket, .cohort_json = cohort_bytes }, .{}),
         };
     }
@@ -89503,6 +89518,21 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     const key_filename = std.fmt.bytesToHex(request.primary_policy, .lower) ++ ".json";
     var replicas: [3]managed_cohort.Replica = undefined;
     var stale_first: managed_cohort.Replica = undefined;
+    const attesting = @import("../../data/managed_replica.zig");
+    const catalog_authority: attesting.Authority = .{ .metadata_group_id = group, .metadata_incarnation = cluster };
+    const ScopeCatalog = struct {
+        store: *RaftApplyStore,
+        group: u64,
+
+        fn call(ptr: *anyopaque, alloc: std.mem.Allocator, context: local.api_operation.RequestContext, input: @import("../../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try context.ensureActive();
+            try std.testing.expect(input == .managed_cohort_attestation_scope);
+            return std.json.Stringify.valueAlloc(alloc, try self.store.managedCohortAttestationScope(self.group, input.managed_cohort_attestation_scope), .{});
+        }
+    };
+    var scope_catalog: ScopeCatalog = .{ .store = &store, .group = group };
+    const scope_source: attesting.ManagedFileCatalog = .{ .ptr = &scope_catalog, .call = ScopeCatalog.call };
     for (&replicas, 0..) |*replica, index| {
         const node: u64 = 8 + index;
         const store_id: u64 = 31 + index;
@@ -89536,10 +89566,17 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         try store.applyStandaloneCommand(group, .{ .register_store = report });
         const enrollment = try std.json.Stringify.valueAlloc(scratch, try store_root_enrollment.Request.sign(identity, signer.seed), .{});
         try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = enrollment });
+        const candidate: attesting.Node = .{ .node_id = node, .store_id = store_id, .replica_root_dir = replica_root, .registry = .{ .directory = replica_root } };
         if (index == 0) {
             stale_first = replica.*;
-            replica.* = try managed_cohort.Replica.attest(scratch, io, .{ .directory = replica_root }, replica_root, scope, identity, 12);
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, candidate.attestManagedCohort(a, io, catalog_authority, 11, scope, scope_source, .{}));
+            var altered_scope = scope;
+            altered_scope.primary_policy[0] ^= 1;
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, candidate.attestManagedCohort(a, io, catalog_authority, 12, altered_scope, scope_source, .{}));
+            const wrong_purpose = try candidate.managedRaftBootstrapRequest(a, io, catalog_authority, data_group, 12);
+            try std.testing.expectError(error.Forbidden, store.managedCohortAttestationScope(group, wrong_purpose));
         }
+        replica.* = try candidate.attestManagedCohort(a, io, catalog_authority, report.reporter_incarnation, scope, scope_source, .{});
     }
     const cohort: managed_cohort.Cohort = .{ .scope = scope, .replicas = &replicas };
     const stale = try std.json.Stringify.valueAlloc(scratch, managed_cohort.Cohort{

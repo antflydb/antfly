@@ -2397,7 +2397,7 @@ pub const MetadataHttpServer = struct {
         // during migration.
         const cursor_read = input == .resolve_many and input.resolve_many.cursor_bindings.len != 0;
         if ((input == .managed_table_file or input == .managed_file_work_page or
-            input == .managed_file_provision_ticket or input == .managed_raft_bootstrap_ticket) and
+            input == .managed_file_provision_ticket or input == .managed_raft_bootstrap_ticket or input == .managed_cohort_attestation_scope) and
             ctx.header(@import("../api/internal_service_auth.zig").header_name) == null)
             return ctx.status(403).text("managed table file enrollment requires an authenticated service");
         if ((input == .policy_publication_status or cursor_read) and

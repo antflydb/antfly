@@ -23,6 +23,13 @@ const birth = @import("managed_table_birth.zig");
 const protocol = @import("topology_protocol.zig");
 const A = std.mem.Allocator;
 
+pub const max_attestation_bytes = 2048;
+
+pub const AttestationPort = struct {
+    ptr: *anyopaque,
+    attest_fn: *const fn (*anyopaque, A, Scope, local.api_operation.RequestContext) anyerror!Replica,
+};
+
 pub const max_bytes = 256 * 1024;
 const max_replicas = 255;
 
@@ -103,7 +110,8 @@ pub const Replica = struct {
     /// Opening the local keyring precedes signing. Field-key installation is
     /// attested by the later file receipt with its own authority and file ID.
     pub fn attest(a: A, io: std.Io, registry: keys.Registry, root_path: []const u8, scope: Scope, identity: enrollment.Identity, reporter: u64) !Replica {
-        const root = try signing.load(a, io, root_path);
+        var root = try signing.load(a, io, root_path);
+        defer std.crypto.secureZero(u8, &root.seed);
         const path = try registry.keyringPath(a, io, .{ .bytes = scope.primary_policy });
         defer a.free(path);
         return sign(scope, identity, reporter, root);

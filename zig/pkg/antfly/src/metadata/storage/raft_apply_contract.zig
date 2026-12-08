@@ -580,6 +580,7 @@ pub const CatalogProjectionRequest = union(enum) {
     managed_table_publish_control: struct { publish: @import("../managed_table_birth.zig").Publish, observe: bool },
     managed_table_grant_control: struct { update: @import("../managed_table_birth.zig").GrantRevisionUpdate, observe: bool },
     managed_table_seal_control: struct { ready: @import("../managed_table_birth.zig").Ready, observe: bool },
+    managed_cohort_attestation_scope: @import("../managed_table_file.zig").TicketRequest,
     managed_file_provision_ticket: @import("../managed_table_file.zig").TicketRequest,
     managed_file_work_page: @import("../managed_table_file.zig").WorkRequest,
     managed_replica_cohort_control: struct { bytes: []const u8, observe: bool },

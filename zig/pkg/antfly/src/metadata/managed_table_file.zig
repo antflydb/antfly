@@ -129,7 +129,7 @@ pub fn keyFor(buffer: []u8, group: u64, table: u64, range: u64, store: u64) ![]c
     return std.fmt.bufPrint(buffer, "metadata:{x:0>16}:managed-table-file:{x:0>16}:{x:0>16}:{x:0>16}", .{ group, table, range, store });
 }
 
-pub const TicketPurpose = enum { provision, bootstrap };
+pub const TicketPurpose = enum { provision, bootstrap, attest_cohort };
 
 /// Store possession authorizes a read of the exact enrolled root's ticket.
 /// Replays are read-only and still have to match the current reporter.
@@ -146,6 +146,7 @@ pub const TicketRequest = struct {
         var hash = std.crypto.hash.Blake3.init(.{});
         hash.update(switch (purpose) {
             .provision => "antfly/managed-table/provision-ticket/v1",
+            .attest_cohort => "antfly/managed-table/replica-cohort-attestation/v1",
             .bootstrap => "antfly/managed-table/raft-bootstrap-ticket/v1",
         });
         hash.update(&try self.identity.digest());

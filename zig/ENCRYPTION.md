@@ -651,6 +651,11 @@ Protocol 270 admits an initial replica cohort through an administrative grant
 bound to the request. Each selected store signs readiness after validating
 its local primary keyring. Metadata checks the current reporter, root
 enrollment, placement role and replica count before recording the cohort.
+A configured data node can attest through the private managed cohort endpoint.
+It signs a request for the authoritative range scope with its enrolled root.
+Metadata checks the node and store role, liveness and reporter before returning
+the scope. The data node verifies the coordinator requested that exact scope
+and validates its local primary keyring before signing the replica attestation.
 Protocol 271 binds each file reservation to the committed cohort and its
 assigned replica slot. Metadata can record a root-signed installation
 receipt for a hidden range once the same store reports its runtime generation.

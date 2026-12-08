@@ -3139,6 +3139,10 @@ pub fn metadataApplyStoreProjection(
                     handle.store.managedTableSealControl(group_id, input.ready, input.observe) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, true);
                 },
+                .managed_cohort_attestation_scope => |input| {
+                    const value = handle.store.managedCohortAttestationScope(group_id, input) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, value);
+                },
                 .managed_file_work_page => |input| {
                     const value = handle.store.managedFileWorkPageJson(a, group_id, input) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);

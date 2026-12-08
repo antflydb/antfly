@@ -3891,6 +3891,11 @@ const LocalStandaloneMetadata = struct {
                 const store = self.lifecycle_store orelse return error.UnsupportedOperation;
                 return store.managedFileWorkPageJson(alloc, group_ids.main_metadata_group_id, request);
             },
+            .managed_cohort_attestation_scope => |request| {
+                try context.ensureActive();
+                const store = self.lifecycle_store orelse return error.UnsupportedOperation;
+                return std.json.Stringify.valueAlloc(alloc, try store.managedCohortAttestationScope(group_ids.main_metadata_group_id, request), .{});
+            },
             .managed_file_provision_ticket => |request| {
                 try context.ensureActive();
                 const store = self.lifecycle_store orelse return error.UnsupportedOperation;

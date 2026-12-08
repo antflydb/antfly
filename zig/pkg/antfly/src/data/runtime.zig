@@ -9698,6 +9698,24 @@ pub const DataServer = struct {
         return true;
     }
 
+    fn managedCohortAttestOperation(ptr: *anyopaque, a: std.mem.Allocator, scope: @import("../metadata/managed_replica_cohort.zig").Scope, context: antfly.public_api.operation.RequestContext) !@import("../metadata/managed_replica_cohort.zig").Replica {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        if (!self.store_registration_confirmed) return error.MetadataUnavailable;
+        const registration = self.store_registration orelse return error.MetadataUnavailable;
+        const identity = try self.schemaRecoveryIdentity();
+        const io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
+        const node: @import("managed_replica.zig").Node = .{
+            .node_id = registration.node_id,
+            .store_id = registration.store_id,
+            .replica_root_dir = self.write_source.replica_root_dir,
+            .registry = self.primary_key_registry,
+        };
+        return node.attestManagedCohort(a, io, .{
+            .metadata_group_id = identity.metadata_group_id,
+            .metadata_incarnation = identity.metadata_incarnation,
+        }, try self.reporterIncarnation(), scope, .{ .ptr = self, .call = callManagedFileCatalog }, context);
+    }
+
     fn managedPointReadOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../api/managed_point_operations.zig").Request, context: antfly.public_api.operation.RequestContext) !?[]u8 {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
@@ -9806,6 +9824,11 @@ pub const DataServer = struct {
         return .{ .retained = null };
     }
 
+    fn callManagedFileCatalog(ptr: *anyopaque, a: std.mem.Allocator, context: antfly.public_api.operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        return self.status_source.systemCatalog(a, context, input);
+    }
+
     fn runManagedFileRound(self: *DataServer) !void {
         const provisioning = self.managed_file_provisioning orelse blk: {
             const keys = self.managed_range_keys orelse return;
@@ -9837,13 +9860,7 @@ pub const DataServer = struct {
             .metadata_group_id = identity.metadata_group_id,
             .metadata_incarnation = identity.metadata_incarnation,
         };
-        const Catalog = struct {
-            fn call(ptr: *anyopaque, a: std.mem.Allocator, context: antfly.public_api.operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
-                const server: *DataServer = @ptrCast(@alignCast(ptr));
-                return server.status_source.systemCatalog(a, context, input);
-            }
-        };
-        try self.managed_file_sweep.run(self.alloc, io, node, authority, try self.reporterIncarnation(), provisioning, .{ .ptr = self, .call = Catalog.call }, .{
+        try self.managed_file_sweep.run(self.alloc, io, node, authority, try self.reporterIncarnation(), provisioning, .{ .ptr = self, .call = callManagedFileCatalog }, .{
             .deadline_ns = now +| std.time.ns_per_s,
             .deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&io),
             .cancellation = .fromAtomic(&self.background_jobs_shutdown),
@@ -10111,6 +10128,10 @@ pub const DataServer = struct {
         api_server_cfg.native_split_cut = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = splitHistoryCutLocalOperation } else null;
         api_server_cfg.native_merge_cut = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = mergeHistoryCutLocalOperation } else null;
         api_server_cfg.native_history_page = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = historyPageOperation } else null;
+        api_server_cfg.managed_cohort_attest = if (self.data_raft != null and (self.managed_range_keys != null or self.managed_file_provisioning != null))
+            .{ .ptr = self, .attest_fn = managedCohortAttestOperation }
+        else
+            null;
         api_server_cfg.managed_point_read = if (self.data_raft != null) .{ .ptr = self, .read_fn = managedPointReadOperation } else null;
         api_server_cfg.managed_point_write = if (self.data_raft != null) .{ .ptr = self, .write_fn = managedPointWriteOperation } else null;
         api_server_cfg.native_history_grant = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = historyGrantOperation } else null;

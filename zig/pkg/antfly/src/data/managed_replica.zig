@@ -50,8 +50,25 @@ pub const Node = struct {
         return self.ticketRequest(a, io, authority, group, reporter, .bootstrap);
     }
 
+    pub fn attestManagedCohort(self: Node, a: std.mem.Allocator, io: std.Io, authority: Authority, reporter: u64, expected: @import("../metadata/managed_replica_cohort.zig").Scope, catalog: ManagedFileCatalog, context: RequestContext) !@import("../metadata/managed_replica_cohort.zig").Replica {
+        const cohort = @import("../metadata/managed_replica_cohort.zig");
+        try context.ensureActive();
+        if (expected.range.metadata_group_id != authority.metadata_group_id or
+            !std.mem.eql(u8, &expected.range.metadata_incarnation, &authority.metadata_incarnation)) return error.StoreRootEnrollmentChanged;
+        const request = try self.ticketRequest(a, io, authority, expected.range.group_id, reporter, .attest_cohort);
+        const bytes = try catalog.call(catalog.ptr, a, context, .{ .managed_cohort_attestation_scope = request });
+        defer a.free(bytes);
+        if (bytes.len > cohort.max_attestation_bytes) return error.CatalogCommandTooLarge;
+        const parsed = try std.json.parseFromSlice(cohort.Scope, a, bytes, .{});
+        defer parsed.deinit();
+        if (!std.meta.eql(expected, parsed.value)) return error.StoreRootEnrollmentChanged;
+        try context.ensureActive();
+        return cohort.Replica.attest(a, io, self.registry, self.replica_root_dir, parsed.value, request.identity, reporter);
+    }
+
     fn ticketRequest(self: Node, a: std.mem.Allocator, io: std.Io, authority: Authority, group: u64, reporter: u64, purpose: managed_file.TicketPurpose) !managed_file.TicketRequest {
-        const root = try local.storage_db_root_signing_identity.load(a, io, self.replica_root_dir);
+        var root = try local.storage_db_root_signing_identity.load(a, io, self.replica_root_dir);
+        defer std.crypto.secureZero(u8, &root.seed);
         const request: managed_file.TicketRequest = .{
             .identity = self.managedFileIdentity(authority, root),
             .metadata_group = authority.metadata_group_id,
