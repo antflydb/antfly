@@ -3842,6 +3842,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "ordinary Raft checkpoint round trips",
             "resolves snapshot policy for only the selected group",
             "linked metadata owner resolves a Raft snapshot format",
+            "managed hidden table staging rolls back",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });

@@ -10170,7 +10170,9 @@ pub const ApiHttpServer = struct {
         decrypt: bool,
         context: api_operation.RequestContext,
     ) !?managed_client.OwnedRow {
-        var parsed = try self.resolveManagedPointRoute(alloc, lookup, context);
+        var serving_lookup = lookup;
+        serving_lookup.require_serving = true;
+        var parsed = try self.resolveManagedPointRoute(alloc, serving_lookup, context);
         defer parsed.deinit();
         const route = parsed.value orelse return error.ReadUnavailable;
         const grant = try self.signManagedDocumentPointGrant(identity, lookup.target, route, .read, decrypt);
@@ -10180,7 +10182,7 @@ pub const ApiHttpServer = struct {
         }
         const client = try self.managedPointClient();
         return client.read(alloc, route, .{
-            .lookup = lookup,
+            .lookup = serving_lookup,
             .expected = route.range,
             .grant = grant,
             .minimum_index = minimum_index,
@@ -10196,7 +10198,9 @@ pub const ApiHttpServer = struct {
         row: @FieldType(managed_points.WriteRequest, "row"),
         context: api_operation.RequestContext,
     ) !managed_points.WriteReceipt {
-        var parsed = try self.resolveManagedPointRoute(alloc, lookup, context);
+        var serving_lookup = lookup;
+        serving_lookup.require_serving = true;
+        var parsed = try self.resolveManagedPointRoute(alloc, serving_lookup, context);
         defer parsed.deinit();
         const route = parsed.value orelse return error.ReadUnavailable;
         const grant = try self.signManagedDocumentPointGrant(identity, lookup.target, route, .write, false);
@@ -10206,7 +10210,7 @@ pub const ApiHttpServer = struct {
         }
         const client = try self.managedPointClient();
         return client.write(alloc, route, .{
-            .lookup = lookup,
+            .lookup = serving_lookup,
             .expected = route.range,
             .grant = grant,
             .row = row,
@@ -42484,13 +42488,13 @@ test "HTTP managed table principal issues live document point grants on the dedi
             const self: *@This() = @ptrCast(@alignCast(raw));
             try std.testing.expect(context.setting_admin);
             const query = call.managed_table_point_route;
-            try std.testing.expect(query.include_data_urls and query.include_grant_authority);
+            try std.testing.expect(query.include_data_urls and query.include_grant_authority and query.require_serving);
             try std.testing.expectEqualStrings(target.table, query.target.table);
             return std.json.Stringify.valueAlloc(alloc, self.route, .{});
         }
 
         fn check(self: *@This(), alloc: std.mem.Allocator, lookup: birth.PointRouteRequest, token: []const u8, access: authority.Access) !void {
-            try std.testing.expect(!lookup.include_data_urls and !lookup.include_grant_authority);
+            try std.testing.expect(!lookup.include_data_urls and !lookup.include_grant_authority and lookup.require_serving);
             try std.testing.expectEqualStrings("726f77", lookup.key_hex);
             var scope = self.route.scope;
             scope.access = access;

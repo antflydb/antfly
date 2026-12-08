@@ -245,6 +245,7 @@ pub const Call = union(enum) {
     managed_table_readiness: @import("../metadata/managed_table_birth.zig").ReadyRequest,
     managed_table_point_route: @import("../metadata/managed_table_birth.zig").PointRouteRequest,
     seal_managed_table: @import("../metadata/managed_table_birth.zig").Ready,
+    publish_managed_table: @import("../metadata/managed_table_birth.zig").Publish,
     advance_managed_table_grants: @import("../metadata/managed_table_birth.zig").GrantRevisionUpdate,
     reserve_managed_table: @import("../metadata/managed_table_birth.zig").Request,
     admit_managed_replica_cohort: @import("../metadata/managed_replica_cohort.zig").Cohort,
@@ -423,7 +424,7 @@ pub const Call = union(enum) {
     pub fn requiresAdministrativeGrant(self: @This()) bool {
         return switch (self) {
             .managed_table_file => |command| command == .reserve,
-            .reserve_managed_table, .admit_managed_replica_cohort, .managed_table_readiness, .seal_managed_table, .managed_table_point_route, .advance_managed_table_grants => true,
+            .reserve_managed_table, .admit_managed_replica_cohort, .managed_table_readiness, .seal_managed_table, .managed_table_point_route, .advance_managed_table_grants, .publish_managed_table => true,
             .restore_coordinator_read, .restore_coordinator_progress, .restore_coordinator_receipt, .restore_coordinator_apply, .restore_coordinator_ack => true,
             .backup_cohort_read, .backup_cohort_first, .backup_cohort_write => true,
             .sql_publication_advance, .sql_publication_collection_ack, .sql_publication_slot_control, .sql_publication_capture_work, .sql_graph_preparation_read, .sql_graph_preparation_admit, .sql_graph_preparation_outcome => true,

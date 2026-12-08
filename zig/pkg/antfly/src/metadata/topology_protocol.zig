@@ -428,7 +428,8 @@ pub const managed_cohort_row_bounds_version: u16 = 274;
 pub const managed_table_seal_version: u16 = 275;
 /// Allow an installed managed table to advance its row-grant revision.
 pub const managed_table_grant_revision_version: u16 = 276;
-pub const current_version: u16 = managed_table_grant_revision_version;
+pub const managed_table_publish_version: u16 = 277;
+pub const current_version: u16 = managed_table_publish_version;
 pub const pg_publication_version: u16 = @import("pg_publication.zig").protocol_version;
 pub const changefeed_control_version: u16 = @import("changefeed_control.zig").protocol_version;
 pub const source_control_version: u16 = @import("source_control.zig").protocol_version;

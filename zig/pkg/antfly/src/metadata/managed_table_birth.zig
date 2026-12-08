@@ -50,6 +50,7 @@ pub const PointRouteRequest = struct {
     key_hex: []const u8,
     include_data_urls: bool = false,
     include_grant_authority: bool = false,
+    require_serving: bool = false,
 
     pub const max_key_bytes = 1024;
 
@@ -65,6 +66,10 @@ pub const PointRouteRequest = struct {
         }
         if (self.include_grant_authority) {
             try writer.objectField("include_grant_authority");
+            try writer.write(true);
+        }
+        if (self.require_serving) {
+            try writer.objectField("require_serving");
             try writer.write(true);
         }
         try writer.endObject();
@@ -231,6 +236,33 @@ pub const Publication = struct {
     }
 };
 
+/// Promote this exact sealed installation into the live relation namespace.
+pub const Publish = struct {
+    table_id: u64,
+    policy_id: [16]u8,
+    installation: [32]u8,
+
+    pub const max_bytes = 512;
+
+    pub fn validate(self: Publish) !void {
+        if (self.table_id == 0 or std.mem.allEqual(u8, &self.policy_id, 0) or
+            std.mem.allEqual(u8, &self.installation, 0)) return error.InvalidCatalogRecord;
+    }
+
+    pub fn decode(a: A, bytes: []const u8) !Publish {
+        if (bytes.len == 0 or bytes.len > max_bytes) return error.CatalogCommandTooLarge;
+        const parsed = try std.json.parseFromSlice(Publish, a, bytes, .{});
+        defer parsed.deinit();
+        try parsed.value.validate();
+        return parsed.value;
+    }
+
+    pub fn matches(self: Publish, publication: Publication) bool {
+        return self.table_id == publication.table_id and std.mem.eql(u8, &self.policy_id, &publication.policy_id) and
+            std.mem.eql(u8, &self.installation, &publication.installation);
+    }
+};
+
 pub const GrantRevisionUpdate = struct {
     table_id: u64,
     policy_id: [16]u8,
@@ -286,13 +318,15 @@ pub const Pending = struct {
     definition: definitions.Definition,
     placement: ?Placement = null,
     reserve_ranges: bool = false,
+    serving_installation: ?[32]u8 = null,
 
     /// Preserve protocol 267 records and the exact signed retry bytes.
     pub fn jsonStringify(self: Pending, stream: anytype) @TypeOf(stream.*).Error!void {
         try stream.beginObject();
         inline for (@typeInfo(Pending).@"struct".field_names) |name| {
             if ((!std.mem.eql(u8, name, "placement") or self.placement != null) and
-                (!std.mem.eql(u8, name, "reserve_ranges") or self.reserve_ranges))
+                (!std.mem.eql(u8, name, "reserve_ranges") or self.reserve_ranges) and
+                (!std.mem.eql(u8, name, "serving_installation") or self.serving_installation != null))
             {
                 try stream.objectField(name);
                 try stream.write(@field(self, name));
@@ -350,6 +384,9 @@ pub const Pending = struct {
         defer schema_validation.deinit();
         _ = try self.definition.validate(schema_validation.allocator());
         if (self.reserve_ranges and self.placement == null) return error.InvalidProtectedFieldPolicy;
+        if (self.serving_installation) |seal| {
+            if (!self.reserve_ranges or std.mem.allEqual(u8, &seal, 0)) return error.InvalidProtectedFieldPolicy;
+        }
         if (self.placement) |placement| try placement.validate();
     }
 
@@ -363,7 +400,7 @@ pub const Pending = struct {
     }
 
     pub fn owner(self: Pending, a: A) !names.Owner {
-        return .{ .table_id = self.definition.policy.table_id, .schema_version = 1, .schema_digest = try self.definition.digest(a), .publication_id = self.definition.policy.id, .kind = .table, .phase = .reserved };
+        return .{ .table_id = self.definition.policy.table_id, .schema_version = 1, .schema_digest = try self.definition.digest(a), .publication_id = self.definition.policy.id, .kind = .table, .phase = if (self.serving_installation == null) .reserved else .active };
     }
 
     pub fn claim(self: Pending, a: A) !names.Claim {
@@ -402,6 +439,7 @@ pub fn stagePlan(a: A, txn: anytype, pending: Pending, current: names.Entry) !bo
 
     try name.validateEntry(current);
     const successor = try pending.owner(a);
+    if (successor.phase != .reserved) return error.InvalidCatalogRecord;
     const reserved = try current.reserve(.{ .successor = successor });
     if (try get(txn, record_key)) |previous| {
         if (!std.mem.eql(u8, previous, encoded) or !current.eql(reserved)) return error.CatalogGenerationChanged;
@@ -542,7 +580,7 @@ pub fn checked(a: A, bytes: []const u8) !std.json.Parsed(Pending) {
     return parsed;
 }
 
-/// Verify that a retained request and its hidden relation claim agree.
+/// Verify that a retained request and its relation claim agree.
 pub fn validateStored(a: A, group: u64, cluster: incarnation.MetadataClusterIncarnation, key: []const u8, bytes: []const u8, values: anytype) !void {
     var parsed = try checked(a, bytes);
     defer parsed.deinit();
@@ -556,8 +594,7 @@ pub fn validateStored(a: A, group: u64, cluster: incarnation.MetadataClusterInca
     const stored = values.get(name_key) orelse return error.InvalidMetadataSnapshot;
     const entry = try names.Entry.decode(stored);
     try relation.validateEntry(entry);
-    if (entry.active != null or entry.pending == null or
-        !entry.pending.?.eql(try pending.owner(a))) return error.InvalidMetadataSnapshot;
+    if (!entry.eql(try (try pending.claim(a)).entry())) return error.InvalidMetadataSnapshot;
 }
 
 test "managed table birth binds hidden owner to catalog identity and policy epoch" {

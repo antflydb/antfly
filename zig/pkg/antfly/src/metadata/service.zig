@@ -4585,6 +4585,7 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
         },
         .reserve_managed_table => return metadata_topology_protocol.managed_table_range_reservation_version,
         .seal_managed_table => return metadata_topology_protocol.managed_table_seal_version,
+        .publish_managed_table => return metadata_topology_protocol.managed_table_publish_version,
         .advance_managed_table_grants => return metadata_topology_protocol.managed_table_grant_revision_version,
         .apply_store_root_enrollment, .ack_initial_fk_retirement => return metadata_topology_protocol.store_root_enrollment_version,
         .apply_fk_generation_publication => return metadata_topology_protocol.fk_generation_column_addition_version,
@@ -5032,6 +5033,27 @@ pub fn reserveManagedTable(service: anytype, a: std.mem.Allocator, context: api_
     service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
     store.managedTableReservationControl(group, bytes, true) catch return error.MetadataMutationOutcomeUnknown;
     return bytes;
+}
+
+pub fn publishManagedTable(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, publish: @import("managed_table_birth.zig").Publish) ![]u8 {
+    if (!context.setting_admin) return error.Forbidden;
+    try context.ensureActive();
+    try publish.validate();
+    const group = service.metadata_group_id;
+    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_table_publish_version);
+    try service.ensureLinearizableReadWithContext(context);
+    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    service.lockCatalogMutation();
+    var locked = true;
+    defer if (locked) service.unlockCatalogMutation();
+    try store.managedTablePublishControl(group, publish, false);
+    const receipt = try proposeCatalogWithContext(service, context, .{ .publish_managed_table = publish });
+    service.unlockCatalogMutation();
+    locked = false;
+    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
+    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
+    store.managedTablePublishControl(group, publish, true) catch return error.MetadataMutationOutcomeUnknown;
+    return std.json.Stringify.valueAlloc(a, publish, .{});
 }
 
 pub fn advanceManagedTableGrants(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, update: @import("managed_table_birth.zig").GrantRevisionUpdate) ![]u8 {

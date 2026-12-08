@@ -1400,6 +1400,11 @@ pub const RaftApplyStore = struct {
         return self.catalogProjection(?[]u8, alloc, group, .{ .managed_table_point_route = request });
     }
 
+    pub fn managedTablePublishControl(self: *RaftApplyStore, group: u64, publish: @import("../metadata/managed_table_birth.zig").Publish, observe: bool) !void {
+        const ok = try self.catalogProjection(bool, self.alloc, group, .{ .managed_table_publish_control = .{ .publish = publish, .observe = observe } });
+        if (!ok) return error.MetadataMutationOutcomeUnknown;
+    }
+
     pub fn managedTableGrantControl(self: *RaftApplyStore, group: u64, update: @import("../metadata/managed_table_birth.zig").GrantRevisionUpdate, observe: bool) !void {
         const ok = try self.catalogProjection(bool, self.alloc, group, .{ .managed_table_grant_control = .{ .update = update, .observe = observe } });
         if (!ok) return error.MetadataMutationOutcomeUnknown;

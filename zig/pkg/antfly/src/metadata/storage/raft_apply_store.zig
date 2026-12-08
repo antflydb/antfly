@@ -13565,6 +13565,7 @@ pub const TransitionCommand = union(enum) {
     reserve_managed_table: []const u8,
     apply_managed_replica_cohort: []const u8,
     seal_managed_table: managed_birth.Ready,
+    publish_managed_table: managed_birth.Publish,
     advance_managed_table_grants: managed_birth.GrantRevisionUpdate,
     ack_initial_fk_retirement: []const u8,
     publish_secret_collection: []const u8,
@@ -13924,6 +13925,7 @@ pub fn validateTransitionCommandDataGroupIds(command: TransitionCommand) !void {
         .apply_managed_table_file => |bytes| if (bytes.len == 0 or bytes.len > managed_file.max_command_bytes) return error.CatalogCommandTooLarge,
         .reserve_managed_table => |bytes| if (bytes.len == 0 or bytes.len > managed_birth.max_command_bytes) return error.CatalogCommandTooLarge,
         .apply_managed_replica_cohort => |bytes| if (bytes.len == 0 or bytes.len > managed_cohort.max_bytes) return error.CatalogCommandTooLarge,
+        .publish_managed_table => |publish| try publish.validate(),
         .seal_managed_table => |ready| try ready.validate(),
         .advance_managed_table_grants => |update| try update.validate(),
         .apply_store_root_enrollment, .ack_initial_fk_retirement => |bytes| if (bytes.len == 0 or bytes.len > 8192) return error.InvalidStoreRootEnrollment,
@@ -20253,7 +20255,7 @@ pub const RaftApplyStore = struct {
                 .adopt, .foreign_keys => true,
             },
             .apply_changefeed_control => false,
-            .apply_transaction_sessions, .apply_sql_lock_scope, .apply_sql_graph_preparation, .apply_sql_sequence_counter, .complete_relational_index_source, .accept_relational_index_delivery, .apply_store_root_enrollment, .apply_managed_table_file, .reserve_managed_table, .apply_managed_replica_cohort, .seal_managed_table, .advance_managed_table_grants, .update_sql_selinux_authority => false,
+            .apply_transaction_sessions, .apply_sql_lock_scope, .apply_sql_graph_preparation, .apply_sql_sequence_counter, .complete_relational_index_source, .accept_relational_index_delivery, .apply_store_root_enrollment, .apply_managed_table_file, .reserve_managed_table, .apply_managed_replica_cohort, .seal_managed_table, .advance_managed_table_grants, .publish_managed_table, .update_sql_selinux_authority => false,
             else => true,
         });
         try self.stageStandaloneHotStandby(&txn, &capture, group_id);
@@ -24835,18 +24837,20 @@ pub const RaftApplyStore = struct {
         var placement: ?managed_birth.Placement = null;
         var reserve_ranges = activation.version >= topology_protocol.managed_table_range_reservation_version;
         if (try registry.getEntry(key)) |entry| {
-            if (entry.active != null) return error.CatalogAlreadyExists;
-            if (entry.pending) |owner| {
-                const plan_key = try managed_birth.keyForTable(&buf, group, owner.table_id);
-                const saved = (try stagingGet(&txn, plan_key)) orelse return error.CatalogAlreadyExists;
-                const checked = try managed_birth.decode(a, saved);
-                if (!(try checked.owner(a)).eql(owner)) return error.CatalogGenerationChanged;
-                oid = checked.catalog_id;
-                revision = checked.previous_revision;
-                placement = checked.placement;
-                reserve_ranges = checked.reserve_ranges;
-                previous = saved;
-            }
+            const owner = entry.active orelse entry.pending orelse return error.InvalidCatalogRecord;
+            const plan_key = try managed_birth.keyForTable(&buf, group, owner.table_id);
+            const saved = (try stagingGet(&txn, plan_key)) orelse return error.CatalogAlreadyExists;
+            var checked = try managed_birth.decode(a, saved);
+            if (!entry.eql(try (try checked.claim(a)).entry())) return error.CatalogGenerationChanged;
+            if (checked.serving_installation != null) {
+                _ = try managedTableSealRecord(a, &txn, checked);
+                checked.serving_installation = null;
+                previous = try std.json.Stringify.valueAlloc(a, checked, .{});
+            } else previous = saved;
+            oid = checked.catalog_id;
+            revision = checked.previous_revision;
+            placement = checked.placement;
+            reserve_ranges = checked.reserve_ranges;
         }
         if (previous == null) {
             const reader: CatalogReader = .{ .store = self, .view = .{ .alloc = a, .txn = &txn, .group_id = group, .meta = meta } };
@@ -24963,16 +24967,20 @@ pub const RaftApplyStore = struct {
         const pending = try managed_birth.decode(a, raw);
         if (!pending.reserve_ranges or pending.definition.policy.table_id != selected.table_id or pending.group != group or
             !std.mem.eql(u8, &pending.cluster, &activation.incarnation)) return error.InvalidCatalogRecord;
-        const table = try self.requireHiddenManagedTableTxn(a, txn, pending);
-        return try requireHiddenManagedRangeTxn(a, txn, pending, table, data_group, selected.shard);
+        const table = try self.requireManagedTableTxn(a, txn, pending);
+        return try requireManagedReservedRangeTxn(a, txn, pending, table, data_group, selected.shard);
     }
 
-    fn requireHiddenManagedTableTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, pending: managed_birth.Pending) !metadata.TableRecord {
+    fn requireManagedTableTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, pending: managed_birth.Pending) !metadata.TableRecord {
         const group = pending.group;
         const claim = try pending.claim(a);
         var registry = try RelationRegistry(docstore.DocStore.Txn).init(a, txn, group);
         const name = (try registry.getEntry(claim.key)) orelse return error.InvalidCatalogRecord;
         if (!name.eql(try claim.entry())) return error.InvalidCatalogRecord;
+        if (pending.serving_installation != null) {
+            _ = try requireTopologyActivationWithAllocatorTxn(a, txn, group, topology_protocol.managed_table_publish_version);
+            _ = try managedTableSealRecord(a, txn, pending);
+        }
         const table = try pending.placementTable();
         const fence = try self.loadTableTransitionFenceTxn(txn, group, table.table_id);
         var key: [256]u8 = undefined;
@@ -24981,7 +24989,7 @@ pub const RaftApplyStore = struct {
         return table;
     }
 
-    fn requireHiddenManagedRangeTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, pending: managed_birth.Pending, table: metadata.TableRecord, data_group: u64, ordinal: u32) !managed_birth.RangeAuthority {
+    fn requireManagedReservedRangeTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, pending: managed_birth.Pending, table: metadata.TableRecord, data_group: u64, ordinal: u32) !managed_birth.RangeAuthority {
         const group = pending.group;
         var key: [256]u8 = undefined;
         if (ordinal >= table.min_ranges or
@@ -24991,7 +24999,9 @@ pub const RaftApplyStore = struct {
             return error.InvalidCatalogRecord;
         const range = try @import("../../api/tables.zig").deriveInitialRangeForShard(a, table, pending.placement.?.transition_generation, ordinal);
         if (range.group_id != data_group) return error.InvalidCatalogRecord;
-        return .{ .pending = pending, .range = range, .ordinal = ordinal };
+        var enrollment = pending;
+        enrollment.serving_installation = null;
+        return .{ .pending = enrollment, .range = range, .ordinal = ordinal };
     }
 
     /// Inspect the hidden table against one committed catalog cut. The caller
@@ -25019,7 +25029,7 @@ pub const RaftApplyStore = struct {
 
         const activation = try requireTopologyActivationWithAllocatorTxn(a, txn, group, topology_protocol.managed_table_range_reservation_version);
         if (!std.mem.eql(u8, &pending.cluster, &activation.incarnation) or !try relationWriterEnabledTxn(txn, group)) return error.InvalidCatalogRecord;
-        const table = try self.requireHiddenManagedTableTxn(a, txn, pending);
+        const table = try self.requireManagedTableTxn(a, txn, pending);
         return verifyManagedEnrollment(a, txn, pending, table, .{ .store = self, .txn = txn, .activation = activation.version });
     }
 
@@ -25050,7 +25060,7 @@ pub const RaftApplyStore = struct {
             const selected = try managed_birth.RangeReservation.decode(witness);
             if (selected.table_id != table.table_id or selected.shard != ordinal) return error.InvalidCatalogRecord;
             const authority = if (live) |current|
-                try requireHiddenManagedRangeTxn(scratch, current.txn, pending, table, data_group, ordinal)
+                try requireManagedReservedRangeTxn(scratch, current.txn, pending, table, data_group, ordinal)
             else authority: {
                 const range = try @import("../../api/tables.zig").deriveInitialRangeForShard(scratch, table, pending.placement.?.transition_generation, ordinal);
                 break :authority managed_birth.RangeAuthority{ .pending = pending, .range = range, .ordinal = ordinal };
@@ -25143,16 +25153,19 @@ pub const RaftApplyStore = struct {
         if (namespace.sql_temporary_owner != null) return null;
         var registry = try RelationRegistry(docstore.DocStore.Txn).init(a, txn, group);
         const name = (try registry.getEntry(.{ .namespace_id = namespace.id, .name = target.table })) orelse return null;
-        const reservation = name.pending orelse return null;
-        if (name.active != null or reservation.kind != .table) return null;
+        const reservation = name.active orelse name.pending orelse return null;
+        if (reservation.kind != .table or (request.require_serving and name.active == null)) return null;
 
         var key: [256]u8 = undefined;
-        const published = (try stagingGet(txn, try managed_birth.Publication.key(&key, group, reservation.table_id))) orelse return null;
-        const publication = try managed_birth.Publication.decode(a, published);
+        const source = (try stagingGet(txn, try managed_birth.keyForTable(&key, group, reservation.table_id))) orelse return null;
+        const pending = try managed_birth.decode(a, source);
+        if (pending.group != group or pending.definition.policy.table_id != reservation.table_id)
+            return error.InvalidCatalogRecord;
+        const publication = (try managedTableSealRecord(a, txn, pending)) orelse return null;
         const activation = try requireTopologyActivationWithAllocatorTxn(a, txn, group, topology_protocol.managed_table_seal_version);
         if (!try relationWriterEnabledTxn(txn, group)) return error.InvalidCatalogRecord;
-        const source = (try stagingGet(txn, try managed_birth.keyForTable(&key, group, reservation.table_id))) orelse return error.InvalidCatalogRecord;
-        const pending = try managed_birth.decode(a, source);
+        if (pending.serving_installation != null and activation.version < topology_protocol.managed_table_publish_version)
+            return error.InvalidCatalogRecord;
         const policy = pending.definition.policy;
         const scope = policy.principalScope(.read);
         const managed = scope.managed_table orelse return error.InvalidCatalogRecord;
@@ -25161,7 +25174,7 @@ pub const RaftApplyStore = struct {
             !std.mem.eql(u8, managed.namespace, target.namespace) or !std.mem.eql(u8, policy.table, target.table) or
             policy.table_id != reservation.table_id or publication.table_id != policy.table_id or publication.catalog_epoch != policy.catalog_epoch or
             !std.mem.eql(u8, &policy.id, &publication.policy_id)) return error.InvalidCatalogRecord;
-        const table = try self.requireHiddenManagedTableTxn(a, txn, pending);
+        const table = try self.requireManagedTableTxn(a, txn, pending);
         const policy_digest = reservation.schema_digest;
         if (publication.ranges != table.min_ranges or publication.copies != table.min_ranges * table.desired_replica_count)
             return error.InvalidCatalogRecord;
@@ -25170,7 +25183,7 @@ pub const RaftApplyStore = struct {
         const witness = (try stagingGet(txn, try managed_birth.rangeKey(&key, group, data_group))) orelse return error.InvalidCatalogRecord;
         const selected = try managed_birth.RangeReservation.decode(witness);
         if (selected.table_id != table.table_id or selected.shard != ordinal) return error.InvalidCatalogRecord;
-        const authority = try requireHiddenManagedRangeTxn(a, txn, pending, table, data_group, ordinal);
+        const authority = try requireManagedReservedRangeTxn(a, txn, pending, table, data_group, ordinal);
         const cohort_bytes = (try stagingGet(txn, try managed_cohort.key(&key, group, data_group))) orelse return error.InvalidCatalogRecord;
         if (cohort_bytes.len == 0 or cohort_bytes.len > managed_cohort.max_bytes) return error.InvalidCatalogRecord;
         // Seal, snapshot installation and standby replay verify the signatures.
@@ -25241,6 +25254,58 @@ pub const RaftApplyStore = struct {
         const bytes = try std.json.Stringify.valueAlloc(self.alloc, publication, .{});
         defer self.alloc.free(bytes);
         try txn.put(address, bytes);
+    }
+
+    pub fn managedTablePublishControl(self: *RaftApplyStore, group: u64, publish: managed_birth.Publish, observe: bool) !void {
+        var txn = try self.store.beginWriteTxn();
+        defer txn.abort();
+        try self.publishManagedTableTxn(&txn, group, publish, observe);
+    }
+
+    fn publishManagedTableTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, publish: managed_birth.Publish, observe: bool) !void {
+        try publish.validate();
+        _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.managed_table_publish_version);
+        if (!try relationWriterEnabledTxn(txn, group)) return error.CatalogOccupancyNotReady;
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var key: [128]u8 = undefined;
+        const address = try managed_birth.keyForTable(&key, group, publish.table_id);
+        const raw = (try stagingGet(txn, address)) orelse return error.CatalogGenerationChanged;
+        var pending = try managed_birth.decode(a, raw);
+        if (pending.group != group or pending.definition.policy.table_id != publish.table_id or
+            !try metadataIncarnationMatchesTxn(txn, group, pending.cluster)) return error.InvalidCatalogRecord;
+        _ = try self.requireManagedTableTxn(a, txn, pending);
+        const seal = (try managedTableSealRecord(a, txn, pending)) orelse return error.CatalogGenerationChanged;
+        if (!publish.matches(seal)) return error.CatalogGenerationChanged;
+        if (pending.serving_installation != null) return;
+        if (observe) return error.MetadataMutationOutcomeUnknown;
+        const view: system_catalog_storage.View = .{ .alloc = a, .txn = txn, .group_id = group, .meta = try system_catalog_storage.readMeta(a, txn, group) };
+        const location = try managedTableCatalogLocation(view, pending.namespace_id);
+        const policy = pending.definition.policy;
+        if (!std.mem.eql(u8, location.database, policy.database) or
+            !std.mem.eql(u8, location.namespace.name, policy.proof_binding.?.namespace)) return error.CatalogGenerationChanged;
+        pending.serving_installation = publish.installation;
+        const promoted = try std.json.Stringify.valueAlloc(a, pending, .{});
+        if (promoted.len > managed_birth.max_command_bytes) return error.CatalogCommandTooLarge;
+        // The relation journal derives the active name from this source in
+        // the same native commit. No ordinary table or range row is created.
+        try txn.put(address, promoted);
+        try relation_reconciliation.advanceTrackedSource(txn, group);
+    }
+
+    fn managedTableSealRecord(a: std.mem.Allocator, reader: anytype, pending: managed_birth.Pending) !?managed_birth.Publication {
+        var key: [128]u8 = undefined;
+        const policy = pending.definition.policy;
+        const raw = (try relationOptional(reader, try managed_birth.Publication.key(&key, pending.group, policy.table_id))) orelse {
+            if (pending.serving_installation != null) return error.InvalidCatalogRecord;
+            return null;
+        };
+        const seal = try managed_birth.Publication.decode(a, raw);
+        if (seal.table_id != policy.table_id or seal.catalog_epoch != policy.catalog_epoch or
+            !std.mem.eql(u8, &seal.policy_id, &policy.id)) return error.InvalidCatalogRecord;
+        if (pending.serving_installation) |expected| if (!std.mem.eql(u8, &expected, &seal.installation)) return error.InvalidCatalogRecord;
+        return seal;
     }
 
     pub fn managedTableGrantControl(self: *RaftApplyStore, group: u64, update: managed_birth.GrantRevisionUpdate, observe: bool) !void {
@@ -25422,15 +25487,31 @@ pub const RaftApplyStore = struct {
                 continue;
             }
             if (change.value_ptr.*) |before| {
-                // Future retirement must provide its own lifecycle proof.
-                if (!std.mem.eql(u8, before, after)) return error.InvalidCatalogRecord;
+                if (std.mem.eql(u8, before, after)) continue;
+                if (table == null) return error.InvalidCatalogRecord;
+                var parsed = try managed_birth.checked(a, after);
+                defer parsed.deinit();
+                var pending = parsed.value;
+                if (pending.serving_installation == null or pending.group != group or
+                    pending.definition.policy.table_id != table.?) return error.InvalidCatalogRecord;
+                _ = try requireTopologyActivationWithAllocatorTxn(a, txn, group, topology_protocol.managed_table_publish_version);
+                _ = try managedTableSealRecord(a, txn, pending);
+                // The seal predates promotion. The source may change only its
+                // namespace phase in this effect.
+                var before_reader = journal.beforeReader();
+                const prior_seal = (try managedTableSealRecord(a, &before_reader, pending)) orelse return error.InvalidCatalogRecord;
+                if (!std.mem.eql(u8, &prior_seal.installation, &pending.serving_installation.?)) return error.InvalidCatalogRecord;
+                pending.serving_installation = null;
+                const reservation = try std.json.Stringify.valueAlloc(a, pending, .{});
+                defer a.free(reservation);
+                if (!std.mem.eql(u8, reservation, before)) return error.InvalidCatalogRecord;
                 continue;
             }
             if (table) |table_id| {
                 var parsed = try managed_birth.checked(a, after);
                 defer parsed.deinit();
                 const pending = parsed.value;
-                if (pending.group != group or pending.definition.policy.table_id != table_id or
+                if (pending.serving_installation != null or pending.group != group or pending.definition.policy.table_id != table_id or
                     !try metadataIncarnationMatchesTxn(txn, group, pending.cluster)) return error.InvalidCatalogRecord;
                 if (pending.reserve_ranges) {
                     _ = try requireTopologyActivationWithAllocatorTxn(a, txn, group, topology_protocol.managed_table_range_reservation_version);
@@ -25466,14 +25547,22 @@ pub const RaftApplyStore = struct {
         defer parsed.deinit();
         const a = parsed.arena.allocator();
         const pending = parsed.value;
-        if (pending.group != group or !try metadataIncarnationMatchesTxn(txn, group, pending.cluster)) return error.CatalogGenerationChanged;
+        if (pending.serving_installation != null or pending.group != group or
+            !try metadataIncarnationMatchesTxn(txn, group, pending.cluster)) return error.CatalogGenerationChanged;
         var buf: [128]u8 = undefined;
         const claim = try pending.claim(a);
         var registry = try RelationRegistry(docstore.DocStore.Txn).init(a, txn, group);
         const current = (try registry.getEntry(claim.key)) orelse relation_names.Entry{};
         const adopted = try relationWriterEnabledTxn(txn, group);
-        if (try stagingGet(txn, try pending.key(&buf)) != null) {
-            _ = try managed_birth.stagePlan(a, txn, pending, current);
+        if (try stagingGet(txn, try pending.key(&buf))) |raw| {
+            var previous = try managed_birth.decode(a, raw);
+            if (previous.serving_installation != null) {
+                if (!current.eql(try (try previous.claim(a)).entry())) return error.InvalidCatalogRecord;
+                _ = try managedTableSealRecord(a, txn, previous);
+                previous.serving_installation = null;
+                const canonical = try std.json.Stringify.valueAlloc(a, previous, .{});
+                if (!std.mem.eql(u8, canonical, bytes)) return error.CatalogGenerationChanged;
+            } else _ = try managed_birth.stagePlan(a, txn, pending, current);
             _ = try verifyManagedRangeClaims(txn, pending);
             return;
         }
@@ -31289,6 +31378,7 @@ pub const RaftApplyStore = struct {
             const database = (try reader.lookup(.database, 0, mutation.database)) orelse return;
             break :block (try reader.lookup(.namespace, database.id, mutation.name)) orelse return;
         };
+        if (try managedCatalogContainerInUse(reader.view, target)) return error.TableTransitionActive;
         if (mutation.kind == .database and
             try PreparedTransactions.databaseCount(reader.view.alloc, reader.view.txn, reader.view.group_id, target.id) != 0) return error.TableTransitionActive;
         if (mutation.kind == .database) {
@@ -31325,6 +31415,33 @@ pub const RaftApplyStore = struct {
                 if (database_id == target.id) return error.TableTransitionActive;
             }
         }
+    }
+
+    /// Managed relations occupy the relation registry without ordinary catalog
+    /// table bindings. Fence ancestor DDL while either a reservation or an
+    /// active managed relation still binds the qualified name.
+    fn managedCatalogContainerInUse(view: system_catalog_storage.View, target: system_catalog.Resource) !bool {
+        var buf: [128]u8 = undefined;
+        const prefix = try managed_birth.prefix(&buf, view.group_id);
+        var cursor = try view.txn.openCursor();
+        defer cursor.close();
+        const Identity = struct { namespace_id: u64 };
+        var arena = std.heap.ArenaAllocator.init(view.alloc);
+        defer arena.deinit();
+        var scoped = view;
+        scoped.alloc = arena.allocator();
+        var row = try cursor.seekAtOrAfter(prefix);
+        while (row) |record| : (row = try cursor.next()) {
+            if (!std.mem.startsWith(u8, record.key, prefix)) break;
+            _ = arena.reset(.retain_capacity);
+            const relation = try std.json.parseFromSliceLeaky(Identity, scoped.alloc, record.value, .{ .ignore_unknown_fields = true });
+            if (target.kind == .namespace) {
+                if (relation.namespace_id == target.id) return true;
+            } else if (try scoped.byId(.namespace, relation.namespace_id)) |namespace| {
+                if (namespace.parent_id == target.id) return true;
+            }
+        }
+        return false;
     }
 
     /// Bind placement to the logical target and derive the ONLY permitted
@@ -38856,6 +38973,8 @@ pub const RaftApplyStore = struct {
             .apply_managed_table_file => metadataSnapshotProjectionBit(.managed_table_file),
             .apply_managed_replica_cohort => metadataSnapshotProjectionBit(.managed_replica_cohort),
             .seal_managed_table, .advance_managed_table_grants => metadataSnapshotProjectionBit(.managed_table_publication),
+            .publish_managed_table => metadataSnapshotProjectionBit(.managed_table_birth) | metadataSnapshotProjectionBit(.relation_names) |
+                metadataSnapshotProjectionBit(.relation_source) | metadataSnapshotProjectionBit(.relation_live) | metadataSnapshotProjectionBit(.relation_candidates),
             .reserve_managed_table => metadataSnapshotProjectionBit(.managed_table_birth) | metadataSnapshotProjectionBit(.managed_table_range) |
                 metadataSnapshotProjectionBit(.system_catalog) |
                 metadataSnapshotProjectionBit(.relation_names) | metadataSnapshotProjectionBit(.relation_source) |
@@ -41015,9 +41134,35 @@ pub const RaftApplyStore = struct {
         const owned = arena.allocator();
         const pending = try managed_birth.decode(owned, stored);
         if (pending.group != group or pending.definition.policy.table_id != table) return error.InvalidCatalogRecord;
+        if (pending.serving_installation != null) {
+            _ = try managedTableSealRecord(owned, reader, pending);
+            try verifyManagedCatalogAncestors(owned, reader, pending);
+        }
         const claims = try owned.alloc(relation_names.Claim, 1);
         claims[0] = try pending.claim(owned);
         return .{ .cut = .{ .arena = arena, .claims = claims }, .bound = true };
+    }
+
+    fn verifyManagedCatalogAncestors(a: std.mem.Allocator, reader: anytype, pending: managed_birth.Pending) !void {
+        const namespace_key = try system_catalog_storage.recordKeyAlloc(a, pending.group, .namespace, pending.namespace_id);
+        const namespace = if (try relationOptional(reader, namespace_key)) |raw|
+            try std.json.parseFromSliceLeaky(system_catalog.Resource, a, raw, .{})
+        else if (pending.namespace_id == system_catalog.default_namespace_id)
+            system_catalog.default_namespace
+        else
+            return error.InvalidCatalogRecord;
+        const database_key = try system_catalog_storage.recordKeyAlloc(a, pending.group, .database, namespace.parent_id);
+        const database = if (try relationOptional(reader, database_key)) |raw|
+            try std.json.parseFromSliceLeaky(system_catalog.Resource, a, raw, .{})
+        else if (namespace.parent_id == system_catalog.default_database_id)
+            system_catalog.default_database
+        else
+            return error.InvalidCatalogRecord;
+        const policy = pending.definition.policy;
+        if (namespace.kind != .namespace or namespace.id != pending.namespace_id or namespace.sql_temporary_owner != null or
+            database.kind != .database or database.id != namespace.parent_id or
+            !std.mem.eql(u8, namespace.name, policy.proof_binding.?.namespace) or
+            !std.mem.eql(u8, database.name, policy.database)) return error.InvalidCatalogRecord;
     }
 
     /// Project namespace inputs, not potentially large artifact/receipt DOMs.
@@ -42108,6 +42253,10 @@ pub const RaftApplyStore = struct {
             },
             .advance_managed_table_grants => |update| self.advanceManagedTableGrantsTxn(txn, group_id, update, false) catch |err| switch (err) {
                 error.CatalogGenerationChanged, error.TableTopologyProtocolUpgradeRequired => {},
+                else => return err,
+            },
+            .publish_managed_table => |publish| self.publishManagedTableTxn(txn, group_id, publish, false) catch |err| switch (err) {
+                error.CatalogGenerationChanged, error.CatalogOccupancyNotReady, error.TableTopologyProtocolUpgradeRequired => {},
                 else => return err,
             },
             .seal_managed_table => |ready| self.sealManagedTableTxn(txn, group_id, ready, false) catch |err| switch (err) {
@@ -57126,6 +57275,7 @@ const TransitionTag = enum(u8) {
     reserve_managed_table = 110,
     apply_managed_replica_cohort = 111,
     seal_managed_table = 112,
+    publish_managed_table = 114,
     advance_managed_table_grants = 113,
     ack_initial_fk_retirement = 74,
     upsert_store_heartbeat = 55,
@@ -57411,6 +57561,13 @@ pub fn encodeTransitionCommand(alloc: std.mem.Allocator, command: TransitionComm
             const bytes = try std.json.Stringify.valueAlloc(alloc, update, .{});
             defer alloc.free(bytes);
             try out.append(alloc, @backingInt(TransitionTag.advance_managed_table_grants));
+            try appendRequiredString(alloc, &out, bytes);
+        },
+        .publish_managed_table => |publish| {
+            try publish.validate();
+            const bytes = try std.json.Stringify.valueAlloc(alloc, publish, .{});
+            defer alloc.free(bytes);
+            try out.append(alloc, @backingInt(TransitionTag.publish_managed_table));
             try appendRequiredString(alloc, &out, bytes);
         },
         .seal_managed_table => |ready| {
@@ -58077,6 +58234,12 @@ pub fn decodeTransitionCommand(alloc: std.mem.Allocator, encoded: []const u8) !?
             const bytes = try readRequiredString(alloc, encoded, &pos);
             defer alloc.free(bytes);
             break :blk .{ .advance_managed_table_grants = try managed_birth.GrantRevisionUpdate.decode(alloc, bytes) };
+        },
+        .publish_managed_table => blk: {
+            if (encoded.len > managed_birth.Publish.max_bytes + 16) return error.CatalogCommandTooLarge;
+            const bytes = try readRequiredString(alloc, encoded, &pos);
+            defer alloc.free(bytes);
+            break :blk .{ .publish_managed_table = try managed_birth.Publish.decode(alloc, bytes) };
         },
         .seal_managed_table => blk: {
             if (encoded.len > managed_birth.Ready.max_bytes + 16) return error.CatalogCommandTooLarge;
@@ -63742,7 +63905,14 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
                 error.OutOfMemory => return err,
                 else => return error.InvalidMetadataSnapshot,
             };
-            required_version = @max(required_version, if (pending.reserve_ranges)
+            if (pending.serving_installation != null) {
+                const writer_key = try RaftApplyStore.relationWriterKeyForGroup(&buf, group_id);
+                if (!std.mem.eql(u8, values.get(writer_key) orelse return error.InvalidMetadataSnapshot, "AFRW01"))
+                    return error.InvalidMetadataSnapshot;
+            }
+            required_version = @max(required_version, if (pending.serving_installation != null)
+                topology_protocol.managed_table_publish_version
+            else if (pending.reserve_ranges)
                 topology_protocol.managed_table_range_reservation_version
             else if (pending.placement != null)
                 topology_protocol.managed_table_placement_version
@@ -64550,6 +64720,8 @@ fn verifyRelationGroupTxn(alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn,
         var pending = try managed_birth.checked(alloc, row.value);
         defer pending.deinit();
         expected_managed_ranges += try RaftApplyStore.verifyManagedRangeClaims(txn, pending.value);
+        if (pending.value.serving_installation != null)
+            _ = try RaftApplyStore.requireTopologyActivationWithAllocatorTxn(alloc, txn, group_id, topology_protocol.managed_table_publish_version);
         expected += try verifyManagedRelationCut(alloc, txn, group_id, id, &registry);
     }
     const range_claims = try managed_birth.rangePrefix(&buf, group_id);
@@ -90726,6 +90898,111 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         try std.testing.expectEqualStrings(fresh_json, (try receiver.managedTablePointRouteJson(scratch, group, point)).?);
     }
     try std.testing.expect((try store.getTable(a, group, second_table.table_id)) == null);
+
+    var serving_point = point;
+    serving_point.require_serving = true;
+    const publish: managed_birth.Publish = .{ .table_id = ready.table_id, .policy_id = ready.policy_id, .installation = ready.installation };
+    try std.testing.expect((try store.managedTablePointRouteJson(scratch, group, serving_point)) == null);
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.managedTablePublishControl(group, publish, false));
+    const publish_activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{
+        .version = topology_protocol.managed_table_publish_version,
+        .incarnation = cluster,
+        .member_count = 1,
+        .membership_fingerprint = @splat(7),
+    }, .{});
+    try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = publish_activation });
+    {
+        var unsealed = publish;
+        unsealed.table_id = pending.value.definition.policy.table_id;
+        unsealed.policy_id = pending.value.definition.policy.id;
+        try std.testing.expectError(error.CatalogGenerationChanged, store.managedTablePublishControl(group, unsealed, false));
+        var wrong_installation = publish;
+        wrong_installation.installation[0] ^= 1;
+        try std.testing.expectError(error.CatalogGenerationChanged, store.managedTablePublishControl(group, wrong_installation, false));
+    }
+    const name_key: relation_names.Key = .{ .namespace_id = second_pending.namespace_id, .name = second_request.logical_name };
+    const before_source = blk: {
+        var txn = try store.store.beginReadTxn();
+        defer txn.abort();
+        var registry = try RaftApplyStore.RelationRegistry(docstore.DocStore.Txn).init(scratch, &txn, group);
+        const occupied = (try registry.getEntry(name_key)).?;
+        try std.testing.expect(occupied.active == null and occupied.pending != null);
+        break :blk try relation_reconciliation.readSourceRevision(&txn, group);
+    };
+    try store.managedTablePublishControl(group, publish, false);
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, store.managedTablePublishControl(group, publish, true));
+    try std.testing.expect((try store.managedTablePointRouteJson(scratch, group, serving_point)) == null);
+    const packed_publish = try encodeTransitionCommand(scratch, .{ .publish_managed_table = publish });
+    const publish_command = (try decodeTransitionCommand(scratch, packed_publish)).?;
+    try std.testing.expectEqualDeep(publish, publish_command.publish_managed_table);
+    {
+        var txn = try store.store.beginWriteTxn();
+        defer txn.abort();
+        var journal = command_journal.Journal.init(scratch, &txn);
+        defer journal.deinit();
+        try journal.attach();
+        try store.publishManagedTableTxn(&txn, group, publish, false);
+        try RaftApplyStore.verifyManagedRangeReplayTxn(scratch, &txn, group, &journal);
+        var key: [128]u8 = undefined;
+        const address = try second_pending.key(&key);
+        var forged_serving = try managed_birth.decode(scratch, try txn.get(address));
+        forged_serving.previous_revision += 1;
+        forged_serving.definition.policy.catalog_epoch += 1;
+        try txn.put(address, try std.json.Stringify.valueAlloc(scratch, forged_serving, .{}));
+        try std.testing.expectError(error.InvalidCatalogRecord, RaftApplyStore.verifyManagedRangeReplayTxn(scratch, &txn, group, &journal));
+    }
+    try store.applyStandaloneCommand(group, publish_command);
+    try store.applyStandaloneCommand(group, publish_command);
+    try store.managedTablePublishControl(group, publish, true);
+    try store.managedTableSealControl(group, ready, true);
+    try store.managedTableGrantControl(group, revision_update, true);
+    try std.testing.expectEqualStrings(second_bytes, try store.prepareManagedTableReservation(scratch, group, second_request));
+    try store.managedTableReservationControl(group, second_bytes, true);
+    {
+        var txn = try store.store.beginReadTxn();
+        defer txn.abort();
+        var registry = try RaftApplyStore.RelationRegistry(docstore.DocStore.Txn).init(scratch, &txn, group);
+        const occupied = (try registry.getEntry(name_key)).?;
+        var expected = try second_pending.owner(scratch);
+        expected.phase = .active;
+        try std.testing.expect(occupied.pending == null and occupied.active.?.eql(expected));
+        try std.testing.expectEqual(before_source + 1, try relation_reconciliation.readSourceRevision(&txn, group));
+        const catalog_reader: RaftApplyStore.CatalogReader = .{ .store = &store, .view = .{
+            .alloc = scratch,
+            .txn = &txn,
+            .group_id = group,
+            .meta = try system_catalog_storage.readMeta(scratch, &txn, group),
+        } };
+        const rename: SystemCatalogCommand = .{
+            .expected_revision = catalog_reader.view.meta.revision,
+            .mutation = .{ .kind = .namespace, .action = .rename, .name = system_catalog.default_namespace_name, .new_name = "other" },
+        };
+        try std.testing.expectError(error.TableTransitionActive, RaftApplyStore.validateSqlDropNameMutation(catalog_reader, rename));
+    }
+    try std.testing.expectEqualStrings(fresh_json, (try store.managedTablePointRouteJson(scratch, group, serving_point)).?);
+    {
+        var progress = try io.concurrent(RaftProgress.run, .{ &tap, &mounted_ranges });
+        defer progress.cancel(io);
+        var serving_read = read_request;
+        serving_read.lookup = serving_point;
+        const live_read = (try DataRuntime.DataServer.readManagedPoint(&mounted_ranges[0], source, a, serving_read, .{})).?;
+        defer {
+            std.crypto.secureZero(u8, live_read);
+            a.free(live_read);
+        }
+        try std.testing.expectEqualStrings(private_value, (try point_ops.Row.decode(live_read)).private_value.?);
+    }
+    try std.testing.expect((try store.getTable(a, group, second_table.table_id)) == null);
+    const serving_snapshot = try store.snapshotBuilder().buildSnapshot(a, group);
+    defer a.free(serving_snapshot);
+    {
+        var receiver = try RaftApplyStore.init(a, .{ .root_dir = sealed_root });
+        defer receiver.deinit();
+        try std.testing.expect(try receiver.snapshotBuilder().installSnapshot(a, group, 31, serving_snapshot));
+        try receiver.managedTablePublishControl(group, publish, true);
+        try std.testing.expectEqualStrings(fresh_json, (try receiver.managedTablePointRouteJson(scratch, group, serving_point)).?);
+        try std.testing.expect((try receiver.getTable(a, group, second_table.table_id)) == null);
+    }
 }
 
 fn pendingCohortReceiver(_: *anyopaque, _: @import("../store_root_enrollment.zig").Identity, _: raft_engine.runtime.transport_iface.PeerBatch) anyerror!void {

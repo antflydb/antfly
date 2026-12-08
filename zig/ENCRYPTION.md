@@ -767,9 +767,14 @@ requirements and revision in the same metadata cut as the destination.
 The user manager checks the live credential, account incarnation,
 table permission and required role membership under its mutation lock.
 The coordinator rejects identities with row filters until managed point
-operations can enforce those filters. The sealed name stays reserved
-pending public catalog publication and routing. Relational grant issuance
-needs typed SQL role admission. A permission change blocks new grants as
+operations can enforce those filters. Metadata topology protocol 277
+lets an administrator promote the exact sealed installation from a
+reserved name to an active managed relation. The installation digest
+and namespace claim commit together. Managed coordinator operations
+require that active claim. The existing ordinary catalog and range
+paths cannot route it through a different storage owner. Public HTTP
+and pgwire routing still need to resolve the active managed relation.
+Relational grant issuance needs typed SQL role admission. A permission change blocks new grants as
 soon as the local user manager observes it. An already issued grant can
 remain valid until it expires or the table's grant revision advances.
 Automatic revision updates from role changes remain open. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
