@@ -266,12 +266,12 @@ TRACE_MODEL_CONFORMANCE ?= TraceAntflyDistributedTransactionRecovery
 TLA_CONFORMANCE_DIR ?= .tla-conformance
 
 .PHONY: tla-conformance
-tla-conformance: tla-tools ## Record VOPR histories, export, and validate each with TLC: SCENARIO=distributed-transaction HISTORIES=200 [VOPR=<prebuilt vopr>] [JOBS=n]. Results in .tla-conformance/<run>/.
+tla-conformance: tla-tools ## Record VOPR histories, export, and validate each with TLC: SCENARIO=distributed-transaction HISTORIES=200 [DOMAIN=derived] [VOPR=<prebuilt vopr>] [JOBS=n]. Results in .tla-conformance/<run>/.
 	@if [ -z "$(VOPR)" ]; then python3 tools/run_bounded_zig_build.py --zig "$(ZIG)" -- build vopr-build $(ZIG_BUILD_FLAGS); fi
 	@run="$(TLA_CONFORMANCE_DIR)/$$(date +%Y%m%d-%H%M%S)-$(SCENARIO)"; \
 	python3 ../scripts/tla-conformance.py --vopr "$(or $(VOPR),zig-out/bin/vopr)" \
 	  --scenario "$(SCENARIO)" --histories "$(HISTORIES)" --trace-model "$(TRACE_MODEL_CONFORMANCE)" \
-	  $(if $(JOBS),--jobs $(JOBS)) --out "$$run"
+	  $(if $(DOMAIN),--domain $(DOMAIN)) $(if $(JOBS),--jobs $(JOBS)) --out "$$run"
 
 # Zig watch uses fanotify; Docker's default seccomp policy blocks it.
 .PHONY: watch-linux

@@ -145,6 +145,8 @@ fn runCommand(alloc: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
     } else if (antfly.domain_vopr.kindFromCliName(scenario)) |kind| blk: {
         if (transition_budget != kind.transitionBudget()) return error.ScenarioRequiresFixedTransitionBudget;
         break :blk try antfly.domain_vopr.recordNamed(alloc, scenario, seed);
+    } else if (antfly.derived_trace_vopr.isCliName(scenario)) blk: {
+        break :blk try antfly.derived_trace_vopr.record(seed);
     } else blk: {
         if (transition_budget != 3) return error.TransactionScenarioRequiresThreeTransitions;
         break :blk try antfly.transaction_vopr.record(alloc, seed);
@@ -739,6 +741,7 @@ fn replayKnownScenario(alloc: std.mem.Allocator, recorded: *const vopr.trace.Tra
         return vopr.replay.exact(StandbyScaling, alloc, recorded);
     if (antfly.domain_vopr.kindFromArtifact(recorded) != null)
         return antfly.domain_vopr.replayKnown(alloc, recorded);
+    if (antfly.derived_trace_vopr.matches(recorded)) return antfly.derived_trace_vopr.replay(recorded);
     return error.UnsupportedScenario;
 }
 
@@ -1023,6 +1026,7 @@ fn tlaCommand(alloc: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
         } else return error.UnknownArgument;
         index += 1;
     }
+    if (std.mem.eql(u8, domain, "derived")) return antfly.derived_trace_vopr.tlaCommand(alloc, io, trace_path orelse return error.TracePathRequired, output_path orelse return error.TraceOutputRequired);
     if (!std.mem.eql(u8, domain, "raft") and !std.mem.eql(u8, domain, "transaction")) return error.UnsupportedTlaDomain;
     const input = trace_path orelse return error.TracePathRequired;
     const output = output_path orelse return error.TraceOutputRequired;

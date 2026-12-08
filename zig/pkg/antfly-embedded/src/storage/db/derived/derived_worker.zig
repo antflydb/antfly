@@ -1187,6 +1187,7 @@ fn replayChunkConsumeRecord(ctx: *anyopaque, sequence: u64, payload: []const u8)
         if (!builder.has_accepted_work) builder.has_accepted_work = builder.hasOutput();
         builder.accepted_records += 1;
         builder.noteWork(sequence, record);
+        @import("../../../tracing/antfly_trace_writer.zig").protocolEvent("derived.record", &.{ .text("index", builder.index_ref.name), .int("seq", sequence) });
         return;
     }
 
@@ -1198,6 +1199,7 @@ fn replayChunkConsumeRecord(ctx: *anyopaque, sequence: u64, payload: []const u8)
     if (!builder.has_accepted_work) builder.has_accepted_work = builder.hasOutput();
     builder.accepted_records += 1;
     builder.noteWork(sequence, record.record);
+    @import("../../../tracing/antfly_trace_writer.zig").protocolEvent("derived.record", &.{ .text("index", builder.index_ref.name), .int("seq", sequence) });
 }
 
 fn recordEstimatedBytesForIndex(record: change_journal_mod.Record, kind: db_types.IndexKind, estimated_dense_vector_bytes: u64) u64 {
