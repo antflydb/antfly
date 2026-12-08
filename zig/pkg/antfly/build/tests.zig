@@ -1848,6 +1848,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "portable restore validates historical rows with their public schema epoch",
             "portable archive accepts long history with a bounded decoded working set",
             "ordinary portable restore rejects private source graph artifacts",
+            "portable merge source copy preserves recorded context audiences",
             "ordinal rows bind layout support projection checksum and canonical bytes",
             "relational restore plans",
             "export and import chunk artifacts round trip with public artifact ids",

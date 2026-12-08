@@ -81,6 +81,7 @@ pub const debounce_family: u8 = 0x03;
 pub const pivot_family: u8 = 0x06;
 /// Cumulative source identities of successfully published context assets.
 pub const publication_audience_family: u8 = 0x0b;
+pub const publication_audience_prefix = familyPrefix(publication_audience_family);
 
 pub const max_reasons: usize = 8;
 pub const default_retain_versions: u32 = 16;
@@ -1797,9 +1798,16 @@ test "document-scoped kinds follow the escaped document key" {
 fn publicationAudiencePrefixAlloc(alloc: Allocator, artifact: []const u8) ![]u8 {
     var key: std.ArrayListUnmanaged(u8) = .empty;
     errdefer key.deinit(alloc);
-    try key.appendSlice(alloc, &familyPrefix(publication_audience_family));
+    try key.appendSlice(alloc, &publication_audience_prefix);
     try appendComponent(&key, alloc, artifact);
     return key.toOwnedSlice(alloc);
+}
+
+pub fn validatePublicationAudienceEntry(alloc: Allocator, key: []const u8, value: []const u8) !void {
+    if (value.len != 0 or !std.mem.startsWith(u8, key, &publication_audience_prefix)) return error.InvalidDependencyState;
+    const artifact = (try decodeComponentAlloc(alloc, key, publication_audience_prefix.len)) orelse return error.InvalidDependencyState;
+    defer alloc.free(artifact.bytes);
+    if (artifact.bytes.len == 0) return error.InvalidDependencyState;
 }
 
 /// The frontier includes every declared source, even an empty result.

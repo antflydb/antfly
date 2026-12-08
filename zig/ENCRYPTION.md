@@ -467,6 +467,12 @@ each child because an index can retain effects of earlier publications.
 Older Raft entries replay without adding audience entries. Upgrade
 standby readers before enabling protocol 81 on writers.
 
+A certified online merge copy also carries the donor's recorded audience
+at the pinned snapshot. This private AFB2 stream stays within the same
+table and requires reader version 10 when it contains audience records.
+An ordinary portable backup may be restored into a catalog with different
+table identities. Its restore requires independent source qualification.
+
 The owner can return the union of recorded source identities for selected
 artifact names in one storage snapshot. A missing entry provides no
 evidence about outputs produced before audience recording began. Native

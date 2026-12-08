@@ -37,6 +37,7 @@ const public_table_schema = @import("../schema/mod.zig");
 const source_snapshot = @import("source_snapshot.zig");
 const db_types = @import("db/types.zig");
 const artifact_ids = @import("db/artifact_ids.zig");
+const context_dependency = @import("db/enrichment/context_dependency_store.zig");
 const producer_provenance = @import("db/artifact_producer_provenance.zig");
 const source_proof_batch = @import("db/source_proof_batch.zig");
 const enrichment_artifact_codec = @import("db/enrichment/artifact_codec.zig");
@@ -1197,7 +1198,10 @@ fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableO
     try flushMetadataBatch(alloc, out, &metadata_batch);
     metadata_batch_bytes = 0;
 
-    if (source_copy) |proof| try exportSourceProofs(alloc, scan, out, source_range.?, proof.scope.namespace());
+    if (source_copy) |proof| {
+        if (proof.scope.fence.role == .merge_source) try exportSourceContextAudience(alloc, scan, out);
+        try exportSourceProofs(alloc, scan, out, source_range.?, proof.scope.namespace());
+    }
 
     // These owner-routed records are excluded from general metadata/data
     // traversal. Only the certified source-copy format may carry them; cohort
@@ -1782,6 +1786,36 @@ fn deinitKeyValueBatch(alloc: Allocator, batch: *std.ArrayListUnmanaged(backup_c
         alloc.free(entry.value);
     }
     batch.deinit(alloc);
+}
+
+/// A merge rebuilds indexes over the donor's copied records in the same
+/// catalog. The entire audience can affect those indexes after the transfer,
+/// even when a source no longer appears in the donor's retained rows.
+fn exportSourceContextAudience(alloc: Allocator, scan: anytype, out: *PortableOutput) !void {
+    var cursor = try scan.openCursor();
+    defer cursor.close();
+    var batch: std.ArrayListUnmanaged(backup_codec.KeyValueEntry) = .empty;
+    defer deinitKeyValueBatch(alloc, &batch);
+    var batch_bytes: usize = 0;
+    const prefix = &context_dependency.publication_audience_prefix;
+    var next = try cursor.seekAtOrAfter(prefix);
+    while (next) |entry| : (next = try cursor.next()) {
+        if (!std.mem.startsWith(u8, entry.key, prefix)) break;
+        try out.cancellation.check();
+        try context_dependency.validatePublicationAudienceEntry(alloc, entry.key, entry.value);
+        {
+            const key = try alloc.dupe(u8, entry.key);
+            errdefer alloc.free(key);
+            try batch.append(alloc, .{ .key = key, .value = &.{} });
+        }
+        out.min_reader_version = @max(out.min_reader_version, backup_bundle.context_audience_source_copy_reader_version);
+        batch_bytes += entry.key.len + 8;
+        if (batch_bytes >= batch_target_bytes) {
+            try flushMetadataBatch(alloc, out, &batch);
+            batch_bytes = 0;
+        }
+    }
+    try flushMetadataBatch(alloc, out, &batch);
 }
 
 fn isPortableRuntimeSchemaVersionKey(key: []const u8) bool {
@@ -4491,6 +4525,85 @@ test "ordered artifact inventory source proof export restores inert selected evi
     try std.testing.expect((try empty_reader.next()) == null);
 }
 
+test "portable merge source copy preserves recorded context audiences" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var donor_tmp = std.testing.tmpDir(.{});
+    defer donor_tmp.cleanup();
+    var decoder_tmp = std.testing.tmpDir(.{});
+    defer decoder_tmp.cleanup();
+    var donor = try openTestStore(alloc, &donor_tmp);
+    defer donor.close();
+    var decoder = try openTestStore(alloc, &decoder_tmp);
+    defer decoder.close();
+    const donor_identity: doc_identity.Namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 };
+    _ = try doc_identity.loadOrInitNamespace(&donor, donor_identity, true);
+    const proof: SourceCopyProof = .{
+        .scope = .{
+            .fence = .{ .role = .merge_source, .transition_id = 1, .attempt = 1, .peer_group_id = 4, .owner_group_id = 2, .namespace = donor_identity, .catalog_digest = @splat(7) },
+            .receiver_namespace = .{ .table_id = 1, .shard_id = 4, .range_id = 5 },
+            .consumer_epoch = 1,
+            .copy_attempt = .{ .donor_term = 1, .sequence = 1 },
+        },
+        .applied_index = 1,
+        .retained_start = 0,
+    };
+    const source_pin_state = @import("source_pin_state.zig");
+    const pin = proof.scope.pin();
+    const prepared: source_pin_state.Prepared = .{
+        .namespace = proof.scope.namespace(),
+        .pin = pin,
+        .applied_index = proof.applied_index,
+        .retained_start = proof.retained_start,
+        .scope_bytes = try proof.scope.encode(),
+    };
+    const key = context_dependency.publication_audience_prefix ++ "summary\x00\x00srv:123";
+    try donor.put(key, "");
+    {
+        const retained = @import("retained_effects.zig");
+        var txn = try donor.beginWriteTxn();
+        errdefer txn.abort();
+        try std.testing.expectEqual(proof.retained_start, try retained.admit(&txn, prepared.namespace, proof.scope.consumer_epoch, pin, retained.default_limit));
+        try txn.put(source_pin_state.key, &prepared.encode());
+        try txn.commit();
+    }
+
+    var ordinary = std.Io.Writer.Allocating.init(alloc);
+    defer ordinary.deinit();
+    try exportPortableToWriter(alloc, &donor, &ordinary.writer);
+    try importPortable(alloc, &decoder, ordinary.written());
+    try std.testing.expectError(error.NotFound, decoder.get(alloc, key));
+
+    var legacy: PortableArchiveValidation = .{ .format_version = 2, .min_afb_reader = backup_bundle.portable_shards_reader_version, .source_copy = proof, .saw_source_copy = true };
+    defer legacy.deinit(alloc);
+    try std.testing.expectError(error.SourceCopyRestoreUnsupported, validateMetadataEntries(alloc, &.{.{ .key = key, .value = "" }}, &legacy));
+
+    var output = std.Io.Writer.Allocating.init(alloc);
+    defer output.deinit();
+    var certificate: ?source_snapshot.Certificate = null;
+    try exportPortableToWriterWithOptions(alloc, &donor, &output.writer, .{
+        .source_copy = proof,
+        .source_certificate = .{
+            .cut = .{ .namespace = donor_identity, .applied_index = proof.applied_index, .retained_start = proof.retained_start },
+            .output = &certificate,
+        },
+    });
+    try std.testing.expectError(error.SourceCopyRestoreUnsupported, importPortable(alloc, &decoder, output.written()));
+    const file = try decoder_tmp.dir.createFile(io, "source-copy.afb", .{ .read = true });
+    defer file.close(io);
+    try file.writePositionalAll(io, output.written(), 0);
+    try verifySourceCertificateFile(alloc, io, file, output.written().len, certificate.?, .none);
+    var complete = false;
+    for (0..32) |_| {
+        complete = try importSourceCopyFilePage(alloc, &decoder, io, file, output.written().len, proof, @splat(43), 1, .none);
+        if (complete) break;
+    }
+    try std.testing.expect(complete);
+    const restored = try decoder.get(alloc, key);
+    defer alloc.free(restored);
+    try std.testing.expectEqualStrings("", restored);
+}
+
 test "ordinary portable restore rejects private source graph artifacts" {
     var archive: PortableArchiveValidation = .{ .format_version = backup_codec.format_version };
     try std.testing.expectError(error.SourceCopyRestoreUnsupported, validatePortableImportBlockPayload(
@@ -4990,6 +5103,14 @@ fn validateMetadataEntries(
     archive: *PortableArchiveValidation,
 ) !void {
     for (entries) |entry| {
+        if (std.mem.startsWith(u8, entry.key, &context_dependency.publication_audience_prefix)) {
+            const proof = archive.source_copy orelse return error.SourceCopyRestoreUnsupported;
+            if (!archive.saw_source_copy or proof.scope.fence.role != .merge_source or
+                archive.min_afb_reader < backup_bundle.context_audience_source_copy_reader_version)
+                return error.SourceCopyRestoreUnsupported;
+            try context_dependency.validatePublicationAudienceEntry(alloc, entry.key, entry.value);
+            continue;
+        }
         if (!isPortableMetadataKey(entry.key)) return error.InvalidMetadataBatch;
         if (std.mem.eql(u8, entry.key, @import("ttl.zig").document_version_watermark_key)) {
             if (entry.value.len != 8 or std.mem.readInt(u64, entry.value[0..8], .little) == 0) return error.InvalidMetadataBatch;

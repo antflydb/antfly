@@ -25,7 +25,8 @@ const Crc32 = @import("antfly_hash").Crc32;
 
 pub const manifest_schema_version: u32 = 1;
 pub const portable_shards_reader_version: u32 = 9;
-pub const afb_reader_version = portable_shards_reader_version;
+pub const context_audience_source_copy_reader_version: u32 = 10;
+pub const afb_reader_version = context_audience_source_copy_reader_version;
 pub const base_afb_reader_version: u32 = 2;
 pub const source_generation_admission_reader_version: u32 = 3;
 pub const source_proof_reader_version: u32 = 5;
