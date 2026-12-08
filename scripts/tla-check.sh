@@ -25,8 +25,11 @@ usage() {
 usage: tla-check.sh [options] <command> [args]
 
 commands:
-  gate                  audit + SANY smoke + core + fast + every Bad* mutant
-                        not tagged tier=heavy
+  gate                  the full run: audit + SANY smoke + core + fast + heavy
+                        + every Bad* mutant (tens of minutes); only the
+                        manual tier is left out
+  quick                 audit + SANY smoke + core + fast + every Bad* mutant
+                        not tagged tier=heavy (about a minute)
   tier <name>           every check in a tier (core|fast|heavy|manual); heavy
                         includes Bad* mutants tagged tier=heavy
   run <check-id>...     run the named checks (positive or mutant)
@@ -522,8 +525,15 @@ gate)
     run_audit || exit 1
     run_smoke || exit 1
     new_session
-    run_tier core; run_tier fast; run_negative
+    run_tier core; run_tier fast; run_negative; run_tier heavy
     summary "tla-check gate"
+    ;;
+quick)
+    run_audit || exit 1
+    run_smoke || exit 1
+    new_session
+    run_tier core; run_tier fast; run_negative
+    summary "tla-check quick"
     ;;
 tier)
     run_tier "${ARGS[0]:?usage: tla-check.sh tier <core|fast|heavy|manual>}"

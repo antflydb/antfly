@@ -155,11 +155,13 @@ tla-tools: ## Download tla2tools.jar and CommunityModules into ~/.tla-tools.
 # number of concurrent TLC runs for fast checks and mutants.
 TLA_CHECK_OPTS = $(if $(JSON),--json "$(JSON)") $(if $(JOBS),--jobs $(JOBS))
 
-tla-check: tla-tools ## TLA+ gate (audit, parse, core, fast, mutants); TIER=<core|fast|heavy|manual> or CHECK=<id> runs a subset.
+tla-check: tla-tools ## Full TLA+ run (audit, parse, core, fast, heavy, every mutant; tens of minutes). QUICK=1 skips heavy; TIER=<core|fast|heavy|manual> or CHECK=<id> runs a subset.
 ifdef CHECK
 	@bash ../scripts/tla-check.sh $(TLA_CHECK_OPTS) run $(CHECK)
 else ifdef TIER
 	@bash ../scripts/tla-check.sh $(TLA_CHECK_OPTS) tier $(TIER)
+else ifdef QUICK
+	@bash ../scripts/tla-check.sh $(TLA_CHECK_OPTS) quick
 else
 	@bash ../scripts/tla-check.sh $(TLA_CHECK_OPTS) gate
 endif

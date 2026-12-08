@@ -14,7 +14,8 @@ From `zig/` (TLC and CommunityModules are downloaded to `~/.tla-tools` on first
 use by `scripts/tla-tools.sh`; Java 11+ is required):
 
 ```bash
-make tla-check                      # the gate: audit, SANY parse, core, fast, mutants (except tier=heavy)
+make tla-check                      # the full run: audit, SANY parse, core, fast, heavy, every mutant (tens of minutes)
+make tla-check QUICK=1              # the quick run: the same without the heavy tier (about a minute)
 make tla-check TIER=heavy           # one tier: core | fast | heavy | manual
 make tla-check CHECK=AntflyTransaction
 make tla-check CHECK=AntflyTransactionBadSkipIntentConflict
@@ -109,18 +110,19 @@ INVARIANT SomeSafetyProperty
 ```
 
 Header annotations: `tier=` (required on non-mutant sections; on a `Bad*`
-section only `tier=heavy` is allowed, which moves it out of the gate and into
-`TIER=heavy`), `spec=<Module>` (run TLC on a wrapper such as `MC` instead of
+section only `tier=heavy` is allowed, which moves it out of the quick run and
+into the heavy tier), `spec=<Module>` (run TLC on a wrapper such as `MC` instead of
 the model), and `expect=<Name>` (the mutant must violate exactly this
 property). Check ids are `<Model>` for
 the `positive` section, `<Model><BadX>` for mutants, and `<Model>-<section>`
 otherwise. `Trace*` modules use the same format; their `positive` section is
 the trace-validation config. The etcd raft family keeps plain `.cfg` files.
 
-Tiers: `core`, `fast`, and untagged mutants run in the gate (CI); `heavy` and
-`manual` run only on request. Keep each gate check under about 10 s with
-`-workers 1` (the whole gate is under 2 minutes on a 15-core laptop): when a
-section grows past that, run it at smaller bounds in the gate and keep the
+Tiers: the gate (`make tla-check`, and CI) runs `core`, `fast`, `heavy` and
+every mutant; only `manual` runs on request. The quick run (`QUICK=1`) leaves
+out `heavy`. Keep each quick-run check under about 10 s with `-workers 1` (the
+quick run is under 2 minutes on a 15-core laptop): when a section grows past
+that, run it at smaller bounds in the quick run and keep the
 original bounds in a `heavy-*` section, or tag a mutant whose counterexample
 needs large bounds `tier=heavy`. Every model keeps at least one fast positive
 section.
