@@ -480,8 +480,8 @@ pub fn Peer(comptime Log: type) type {
             return self.submitValueAfter(plan.cut - 1, 0, &bytes, random, max_rounds, true);
         }
 
-        /// Verify the sealed log and local receipts under the same lock as
-        /// ordered application. The image must come from this terminal cut.
+        /// Verify the sealed log, application image and local receipts under
+        /// the same lock as ordered application.
         pub fn attestRaftReturn(self: *Self, plan: raft_handoff.ReturnPlan, application: anytype, snapshot: []const u8, rows: []const raft_handoff.ReplayReceipt, key: [32]u8) !raft_handoff.Receipt {
             try self.mutex.lock(self.io);
             defer self.mutex.unlock(self.io);

@@ -422,8 +422,18 @@ test "QuePaxa HTTP an optimistic predecessor cannot skip an intervening decision
 }
 
 test "QuePaxa HTTP old majority recovers a Raft return seal before admitting another write" {
+    try checkRaftReturn(false);
+}
+
+test "QuePaxa HTTP a sealed Raft return plan cannot attest a different application image" {
+    try checkRaftReturn(true);
+}
+
+fn checkRaftReturn(crossed_image: bool) !void {
     const raft = @import("raft_engine");
-    const Handoff = @import("antfly").raft.storage.quepaxa_handoff;
+    const storage = antfly.raft.storage;
+    const Handoff = storage.quepaxa_handoff;
+    const Store = antfly.data.RaftApplyStore;
     const Cursor = sm.QuePaxaCheckpointedApply;
     const Observer = struct {
         fn apply(_: *anyopaque, machine: raft.runtime.storage_iface.StateMachine, group: u64, entry: raft.core.Entry) !Cursor.Observation {
@@ -436,16 +446,34 @@ test "QuePaxa HTTP old majority recovers a Raft return seal before admitting ano
         }
     };
     const incarnation = "11111111111111111111111111111111".*;
-    const snapshot = "retained=yes";
+    const verification_root: [32]u8 = @splat(92);
     var cluster: Cluster = undefined;
-    try cluster.initScoped(group_id, 17, true, members, null, null, incarnation);
+    try cluster.initScoped(group_id, Store.handoff_application, true, members, null, null, incarnation);
     defer cluster.deinit();
+    const io = std.testing.io;
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{cluster.dir.sub_path});
+    defer a.free(root);
     var rng = std.Random.DefaultPrng.init(83);
     const random = rng.random();
     const writer = &cluster.peers[0];
     try std.testing.expectError(error.PrefixChanged, writer.sealForRaft(.{ .cut = 2, .plan_digest = @splat(73) }, random, 32));
     const command = "put:retained=yes";
     try std.testing.expectEqual(@as(u64, 1), try writer.submit(11, command, random, 32));
+    const source_root = try std.fmt.allocPrint(a, "{s}/writer", .{root});
+    defer a.free(source_root);
+    const snapshot = blk: {
+        var store = try Store.init(a, .{ .root_dir = source_root });
+        defer store.deinit();
+        var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() };
+        var application = sm.QuePaxaApply{ .machine = machine.stateMachine(), .cursor_ctx = &store, .read_cursor = applied };
+        try writer.applyThrough(1, &application, 1);
+        break :blk try machine.stateMachine().buildSnapshot(a, group_id) orelse return error.HandoffSnapshotUnavailable;
+    };
+    defer a.free(snapshot);
+    if (crossed_image) {
+        const value = std.mem.indexOf(u8, snapshot, "yes") orelse return error.MissingSnapshotValue;
+        @memcpy(snapshot[value..][0..3], "bad");
+    }
     const success = try @import("antfly").data.raft_return_writer.encodeOutcome(null);
     const receipts = [_]Handoff.ReplayReceipt{.{ .index = 1, .request = 11, .value = Log.digest(11, command), .outcome = &success }};
     var image_hash: [32]u8 = undefined;
@@ -454,7 +482,7 @@ test "QuePaxa HTTP old majority recovers a Raft return seal before admitting ano
         .migration = 64,
         .source_group = group_id,
         .source_epoch = 1,
-        .source_application = 17,
+        .source_application = Store.handoff_application,
         .source_incarnation = incarnation,
         .cut = 2,
         .prefix_hash = try writer.log.prefixHash(1),
@@ -480,25 +508,91 @@ test "QuePaxa HTTP old majority recovers a Raft return seal before admitting ano
     try std.testing.expectError(error.WrongSuccessor, survivor.sealForRaft(.{ .cut = 2, .plan_digest = @splat(74) }, random, 32));
     try std.testing.expectError(error.WrongSuccessor, survivor.reconfigure(&members, random, 32));
 
-    var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink() };
-    const dir = cluster.dir.dir;
-    const io = std.testing.io;
-    const observer: Cursor.Observer = .{ .ptr = &machine, .apply = Observer.apply, .rejection = Observer.rejection };
-    const key = Handoff.voterKey(@splat(92), group_id, survivor.log.config.node);
-    {
-        var application = try Cursor.openWithResults(io, dir, survivor.log, machine.stateMachine(), .create, observer);
-        defer application.deinit();
-        try std.testing.expectError(error.ConflictingHandoff, survivor.attestRaftReturn(migration, &application, snapshot, &receipts, key));
-        try survivor.applyThrough(migration.cut, &application, 2);
+    var seals: [2]Handoff.Receipt = undefined;
+    for ([_]usize{ 2, 1 }, &seals) |index, *seal| {
+        const peer = &cluster.peers[index];
+        if (index == 1) {
+            try survivor.announce(index, 1);
+            try survivor.announce(index, 2);
+        }
+        const projection = try std.fmt.allocPrint(a, "{s}/applied-{d}", .{ root, index });
+        defer a.free(projection);
+        const name = std.fs.path.basename(projection);
+        try cluster.dir.dir.createDir(io, name, .default_dir);
+        const dir = try cluster.dir.dir.openDir(io, name, .{});
+        defer dir.close(io);
+        const key = Handoff.voterKey(verification_root, group_id, peer.log.config.node);
+        {
+            var store = try Store.init(a, .{ .root_dir = projection });
+            defer store.deinit();
+            var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() };
+            const observer: Cursor.Observer = .{ .ptr = &machine, .apply = Observer.apply, .rejection = Observer.rejection };
+            var application = try Cursor.openWithResults(io, dir, peer.log, machine.stateMachine(), .create, observer);
+            defer application.deinit();
+            try std.testing.expectError(error.ConflictingHandoff, peer.attestRaftReturn(migration, &application, snapshot, &receipts, key));
+            try peer.applyThrough(migration.cut, &application, 2);
+        }
+        var store = try Store.init(a, .{ .root_dir = projection });
+        defer store.deinit();
+        var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() };
+        const observer: Cursor.Observer = .{ .ptr = &machine, .apply = Observer.apply, .rejection = Observer.rejection };
+        var recovered = try Cursor.openWithResults(io, dir, peer.log, machine.stateMachine(), .recover, observer);
+        defer recovered.deinit();
+        if (crossed_image) {
+            try std.testing.expectError(error.ConflictingHandoff, peer.attestRaftReturn(migration, &recovered, snapshot, &receipts, key));
+            continue;
+        }
+        seal.* = try peer.attestRaftReturn(migration, &recovered, snapshot, &receipts, key);
+        try std.testing.expectEqual(peer.log.config.node, seal.node);
+        const result_file = try dir.openFile(io, "quepaxa-results.v1", .{ .mode = .read_write });
+        defer result_file.close(io);
+        try result_file.writePositionalAll(io, "bad", 0);
+        try std.testing.expectError(error.InvalidApplicationResult, peer.attestRaftReturn(migration, &recovered, snapshot, &receipts, key));
     }
-    var recovered = try Cursor.openWithResults(io, dir, survivor.log, machine.stateMachine(), .recover, observer);
-    defer recovered.deinit();
-    const seal = try survivor.attestRaftReturn(migration, &recovered, snapshot, &receipts, key);
-    try std.testing.expectEqual(survivor.log.config.node, seal.node);
-    const result_file = try dir.openFile(io, "quepaxa-results.v1", .{ .mode = .read_write });
-    defer result_file.close(io);
-    try result_file.writePositionalAll(io, "bad", 0);
-    try std.testing.expectError(error.InvalidApplicationResult, survivor.attestRaftReturn(migration, &recovered, snapshot, &receipts, key));
+    if (crossed_image) return;
+
+    const authorization: Handoff.Authorization = .{ .verification_root = verification_root, .plan_digest = plan.plan_digest };
+    const target_root = try std.fmt.allocPrint(a, "{s}/returned", .{root});
+    defer a.free(target_root);
+    const target_node = migration.target_voters[0];
+    {
+        var returned = try Store.init(a, .{ .root_dir = target_root });
+        defer returned.deinit();
+        try storage.WalReplicaState.stageRaftReturn(a, root, target_node, migration, authorization, &seals, snapshot, &receipts, &returned);
+    }
+    var returned = try Store.init(a, .{ .root_dir = target_root });
+    defer returned.deinit();
+    var durable = try storage.WalReplicaState.initReturning(a, root, target_node, .{}, migration, authorization.plan_digest, &returned);
+    defer durable.deinit();
+    try std.testing.expectEqual(migration.cut, durable.completedAppliedIndex());
+    const writes = antfly.common.replicated_write;
+    const RejectProposal = struct {
+        pub fn write(_: *@This(), comptime guarantee: writes.Guarantee, _: writes.Command) !writes.Receipt(guarantee) {
+            return error.ReproposedImportedRequest;
+        }
+    };
+    var next = RejectProposal{};
+    var admission: antfly.data.raft_return_writer.Writer(Store) = .{
+        .alloc = a,
+        .store = &returned,
+        .group = group_id,
+        .plan = authorization.plan_digest,
+        .next = writes.GroupWriter.bind(&next),
+    };
+    const replay = try admission.write(.result, .{ .request_id = 11, .bytes = command });
+    try std.testing.expectEqual(1, try replay.requireSuccess());
+    try std.testing.expectError(error.RequestConflict, admission.write(.accepted, .{ .request_id = 11, .bytes = "put:retained=bad" }));
+    const rows = try returned.groupState(a, group_id);
+    defer {
+        for (rows) |row| {
+            a.free(row.key);
+            a.free(row.value);
+        }
+        a.free(rows);
+    }
+    try std.testing.expectEqual(1, rows.len);
+    try std.testing.expectEqualStrings("retained", rows[0].key);
+    try std.testing.expectEqualStrings("yes", rows[0].value);
 }
 
 test "QuePaxa HTTP disjoint voters inherit shard history and a restarted old majority stays fenced" {

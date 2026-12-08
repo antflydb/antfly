@@ -117,8 +117,16 @@ pub const Receipt = struct {
     authenticator: [32]u8,
 
     fn sign(node: u64, plan_hash: [32]u8, key: [32]u8) Receipt {
+        return signInDomain(node, plan_hash, key, "Antfly durable Raft source seal v1");
+    }
+
+    fn signVerifiedReturn(node: u64, plan_hash: [32]u8, key: [32]u8) Receipt {
+        return signInDomain(node, plan_hash, key, "Antfly QuePaxa verified return image seal v1");
+    }
+
+    fn signInDomain(node: u64, plan_hash: [32]u8, key: [32]u8, domain: []const u8) Receipt {
         var mac = Mac.init(&key);
-        mac.update("Antfly durable Raft source seal v1");
+        mac.update(domain);
         var id: [8]u8 = undefined;
         std.mem.writeInt(u64, &id, node, .little);
         mac.update(&id);
@@ -218,9 +226,9 @@ pub const ReturnPlan = struct {
         return hash.finalResult();
     }
 
-    /// The caller pins the local application and committed history while
-    /// capturing the image. Every signer checks the supplied rows against
-    /// its own durable results before attesting the terminal decision.
+    /// The caller pins the local application and committed history. Every
+    /// signer checks the image at that applied cut and its own durable results
+    /// before attesting the terminal decision.
     pub fn attest(self: ReturnPlan, a: std.mem.Allocator, log: anytype, application: anytype, snapshot: []const u8, rows: []const ReplayReceipt, key: [32]u8) !Receipt {
         const hash = try self.verifyImage(snapshot, rows);
         const history = try log.handoffInfo(a);
@@ -255,7 +263,9 @@ pub const ReturnPlan = struct {
             matched += 1;
         }
         if (matched != rows.len) return error.ConflictingHandoff;
-        return Receipt.sign(log.config.node, hash, key);
+        const image_hash = try application.raftReturnSnapshotHash(a, self.source_group, self.cut);
+        if (!std.mem.eql(u8, &image_hash, &self.snapshot_sha256)) return error.ConflictingHandoff;
+        return Receipt.signVerifiedReturn(log.config.node, hash, key);
     }
 
     /// Verify against separately provisioned authorization. The receiver also
@@ -268,7 +278,7 @@ pub const ReturnPlan = struct {
         for (seals) |record| {
             const i = std.mem.indexOfScalar(u64, self.source_voters, record.node) orelse return error.UnknownSourceVoter;
             if (seen[i] or !std.mem.eql(u8, &hash, &record.plan)) return error.ConflictingHandoff;
-            const expected = Receipt.sign(record.node, hash, voterKey(authorization.verification_root, self.source_group, record.node));
+            const expected = Receipt.signVerifiedReturn(record.node, hash, voterKey(authorization.verification_root, self.source_group, record.node));
             if (!std.crypto.timing_safe.eql([32]u8, expected.authenticator, record.authenticator)) return error.InvalidHandoffReceipt;
             seen[i] = true;
         }
@@ -348,6 +358,7 @@ test "QuePaxa return authenticates the target, snapshot and complete original co
         value: u256,
         prefix: [32]u8,
         outcome: [4]u8,
+        snapshot_hash: [32]u8,
 
         pub fn raftReturnAppliedCut(self: @This(), group: u64, application: u64) !AppliedCut {
             try std.testing.expectEqual(41, group);
@@ -361,6 +372,12 @@ test "QuePaxa return authenticates the target, snapshot and complete original co
             try std.testing.expectEqual(self.value, digest);
             try std.testing.expectEqual(self.prefix, prefix);
             return self.outcome;
+        }
+
+        pub fn raftReturnSnapshotHash(self: @This(), _: std.mem.Allocator, group: u64, index: u64) ![32]u8 {
+            try std.testing.expectEqual(41, group);
+            try std.testing.expectEqual(self.cut.index, index);
+            return self.snapshot_hash;
         }
     };
     var wals: [3]qp.testing.MemoryWal = @splat(.{ .allocator = a });
@@ -406,6 +423,7 @@ test "QuePaxa return authenticates the target, snapshot and complete original co
             .value = value,
             .prefix = try log.prefixHash(1),
             .outcome = success,
+            .snapshot_hash = plan.snapshot_sha256,
         };
         try std.testing.expectError(error.ConflictingHandoff, plan.attest(a, log, application, snapshot, &rows, key));
         application.cut.index = 3;
@@ -414,6 +432,9 @@ test "QuePaxa return authenticates the target, snapshot and complete original co
         // The application journal, independently of that decision, must agree.
         application.outcome[0] ^= 1;
         try std.testing.expectError(error.ConflictingHandoff, plan.attest(a, log, application, snapshot, &rows, key));
+        application.outcome = success;
+        application.snapshot_hash[0] ^= 1;
+        try std.testing.expectError(error.ConflictingHandoff, plan.attest(a, log, application, snapshot, &rows, key));
     }
     try plan.verify(auth, &seals, snapshot, &rows);
     try std.testing.expectError(error.IncompleteHandoff, plan.verify(auth, seals[0..1], snapshot, &rows));
@@ -421,6 +442,8 @@ test "QuePaxa return authenticates the target, snapshot and complete original co
     var corrupted = seals;
     corrupted[1].authenticator[0] ^= 1;
     try std.testing.expectError(error.InvalidHandoffReceipt, plan.verify(auth, &corrupted, snapshot, &rows));
+    const legacy = Receipt.sign(seals[1].node, auth.plan_digest, voterKey(root, plan.source_group, seals[1].node));
+    try std.testing.expectError(error.InvalidHandoffReceipt, plan.verify(auth, &.{ seals[0], legacy }, snapshot, &rows));
     try std.testing.expectError(error.ConflictingHandoff, plan.verify(auth, &seals, "counter=0", &rows));
     try std.testing.expectError(error.ConflictingHandoff, plan.verify(auth, &seals, snapshot, &.{}));
     var altered = rows;
@@ -442,6 +465,7 @@ test "QuePaxa return authenticates the target, snapshot and complete original co
         .value = value,
         .prefix = try logs[2].prefixHash(1),
         .outcome = success,
+        .snapshot_hash = plan.snapshot_sha256,
     };
     try std.testing.expectError(error.IncompleteHandoff, plan.attest(a, &logs[2], application, snapshot, &.{}, voterKey(root, plan.source_group, 2)));
 }

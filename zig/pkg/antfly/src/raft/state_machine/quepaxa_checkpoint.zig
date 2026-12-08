@@ -269,6 +269,21 @@ pub const CheckpointedApply = struct {
         return return_outcome.encode(result.rejection);
     }
 
+    pub fn raftReturnSnapshotHash(self: *const CheckpointedApply, alloc: std.mem.Allocator, group: u64, index: u64) ![32]u8 {
+        if (index != try self.appliedIndex(group)) return error.ConflictingHandoff;
+        const source = (try self.machine.prepareSnapshot(group, index)) orelse return error.HandoffSnapshotUnavailable;
+        defer source.deinit();
+        var image = try source.materialize(alloc);
+        defer image.deinit(alloc);
+        var hashing: std.Io.Writer.Hashing(std.crypto.hash.sha2.Sha256) = .init(&.{});
+        switch (image) {
+            .bytes => |bytes| try hashing.writer.writeAll(bytes),
+            .artifact => |artifact| try artifact.writeTo(&hashing.writer),
+        }
+        try hashing.writer.flush();
+        return hashing.hasher.finalResult();
+    }
+
     fn publish(self: *CheckpointedApply, index: u64, hash: [32]u8, replace: bool) !void {
         var buffer: [snapshot_size]u8 = undefined;
         const bytes = buffer[0..if (self.snapshot_state == .none) size else snapshot_size];

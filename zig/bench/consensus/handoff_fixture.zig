@@ -138,6 +138,7 @@ test "Raft return stages guarded voters and preserves replay receipts after losi
     const Source = struct {
         cut: handoff.AppliedCut,
         outcome: [4]u8,
+        image_hash: [32]u8,
 
         pub fn raftReturnAppliedCut(self: @This(), _: u64, _: u64) !handoff.AppliedCut {
             return self.cut;
@@ -146,8 +147,12 @@ test "Raft return stages guarded voters and preserves replay receipts after losi
         pub fn raftReturnOutcome(self: @This(), _: u64, _: u64, _: u256, _: [32]u8) ![4]u8 {
             return self.outcome;
         }
+
+        pub fn raftReturnSnapshotHash(self: @This(), _: std.mem.Allocator, _: u64, _: u64) ![32]u8 {
+            return self.image_hash;
+        }
     };
-    const source: Source = .{ .cut = .{ .index = 2, .hash = try log.prefixHash(2) }, .outcome = original_outcome };
+    const source: Source = .{ .cut = .{ .index = 2, .hash = try log.prefixHash(2) }, .outcome = original_outcome, .image_hash = image_hash };
     const seals = [_]handoff.Receipt{try plan.attest(a, &log, source, snapshot, &receipts, handoff.voterKey(auth.verification_root, group, 1))};
 
     const Interrupted = struct {
