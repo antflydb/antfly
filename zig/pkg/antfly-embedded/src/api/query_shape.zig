@@ -199,17 +199,31 @@ const Lowering = struct {
         if (query.* != .object or query.object.count() != 1) return;
         const bool_body = query.object.getPtr("bool") orelse return;
         if (bool_body.* != .object) return;
-        inline for (.{ "filter", "must" }) |key| {
-            if (bool_body.object.getPtr(key)) |clauses| if (clauses.* == .array) {
-                var i: usize = 0;
-                while (i < clauses.array.items.len) {
-                    if (idPrefix(clauses.array.items[i])) |prefix| {
+        var extracted = false;
+        for ([_][]const u8{ "filter", "must" }) |key| {
+            const clauses = bool_body.object.getPtr(key) orelse continue;
+            if (idPrefix(clauses.*)) |prefix| {
+                try self.put("filter_prefix", prefix);
+                _ = bool_body.object.orderedRemove(key);
+                extracted = true;
+            } else if (clauses.* == .array) {
+                for (clauses.array.items, 0..) |item, i| {
+                    if (idPrefix(item)) |prefix| {
                         try self.put("filter_prefix", prefix);
                         _ = clauses.array.orderedRemove(i);
-                    } else i += 1;
+                        if (clauses.array.items.len == 0) _ = bool_body.object.orderedRemove(key);
+                        extracted = true;
+                        break;
+                    }
                 }
-                if (clauses.array.items.len == 0) _ = bool_body.object.orderedRemove(key);
-            };
+            }
+        }
+        if (!extracted) return;
+        // Moving the only required clause out of the bool must leave should optional.
+        if (!bool_body.object.contains("must") and !bool_body.object.contains("filter") and
+            bool_body.object.contains("should") and !bool_body.object.contains("minimum_should_match"))
+        {
+            try bool_body.object.put(self.arena, "minimum_should_match", .{ .integer = 0 });
         }
         if (bool_body.object.count() == 0) _ = self.root.orderedRemove("query");
     }
@@ -1201,6 +1215,11 @@ test "api query contract shape orders chained traversals and rejects cycles" {
 }
 
 test "api query contract shape lowers key prefix predicates" {
+    try expectLowered(
+        \\{"query":{"bool":{"filter":{"prefix":{"field":"_id","value":"user:"}},"should":[{"contains":"Ada","field":"name"}]}}}
+    ,
+        \\{"query":{"bool":{"should":[{"contains":"Ada","field":"name"}],"minimum_should_match":0}},"filter_prefix":"user:"}
+    );
     try expectLowered(
         \\{"query":{"bool":{"filter":[{"prefix":{"field":"_id","value":"tenant:acme:"}},{"term":{"field":"status","value":"x"}}]}}}
     ,
