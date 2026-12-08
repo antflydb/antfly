@@ -122983,8 +122983,13 @@ test "db dense checksum failure on reopen preserves primary reads and journal de
         damaged = true;
     }
     try std.testing.expect(damaged);
-    var reopened = try DB.open(a, path, opts);
+    // The service opens the table with backfill deferred and then drains the
+    // journal. Keep catalog backfill from consuming the fault before replay.
+    var reopen_opts = opts;
+    reopen_opts.defer_index_backfill_on_open = true;
+    var reopened = try DB.open(a, path, reopen_opts);
     defer reopened.close();
+    try std.testing.expectError(error.ArtifactRepairRequired, reopened.catchUpPendingDerivedReplay());
     const primary = try reopened.core.store.get(a, doc);
     defer a.free(primary);
     try std.testing.expectEqualStrings("{}", primary);
