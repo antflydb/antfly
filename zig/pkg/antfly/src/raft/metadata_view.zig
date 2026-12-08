@@ -15,7 +15,7 @@
 
 const std = @import("std");
 const metadata = @import("../metadata/domain.zig");
-const peer_resolver = @import("peer_resolver.zig");
+const peer_resolver = @import("../replication/peer_resolver.zig");
 const reconciler = @import("reconciler.zig");
 
 pub const ReplicaIntentUpdate = union(enum) {

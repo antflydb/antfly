@@ -24,7 +24,7 @@ const routes = @import("http_server.zig");
 const lifecycle = @import("../common/runtime_lifecycle.zig");
 const hosted = @import("quepaxa_catalog_host.zig");
 const catalog_http = @import("quepaxa_catalog_http.zig");
-const genesis = @import("../raft/storage/quepaxa_genesis.zig");
+const replica_root = @import("../replication/replica_root.zig");
 
 /// Both metadata process modes hold the same lock for the configured root.
 /// Keep the lock beside the root so an empty QuePaxa directory can enroll.
@@ -53,7 +53,7 @@ pub fn lockMetadataRoot(a: std.mem.Allocator, io: std.Io, root: []const u8, engi
             else => return err,
         };
         defer replica_dir.close(io);
-        if (try genesis.hasEnrollment(io, replica_dir)) return error.QuePaxaCatalogRoot;
+        if (try replica_root.hasEnrollment(io, replica_dir)) return error.QuePaxaCatalogRoot;
     }
     return lock;
 }

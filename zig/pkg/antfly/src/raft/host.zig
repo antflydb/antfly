@@ -20,7 +20,7 @@ const tracing = @import("../tracing/mod.zig");
 pub const catalog = @import("storage/catalog.zig");
 const backup_restore = @import("storage/backup_restore.zig");
 const backend_runtime_mod = @import("antfly_local_sources").storage_background_runtime;
-const peer_resolver = @import("peer_resolver.zig");
+const peer_resolver = @import("../replication/peer_resolver.zig");
 const transport = @import("transport/mod.zig");
 const snapshot_transfer = @import("transport/snapshot_transfer.zig");
 

@@ -177,10 +177,10 @@ const CrashWal = struct {
 };
 
 const Log = qp.ReplicaLog(3, CrashWal);
-const Peer = transport.QuePaxaPeer(Log);
+const Peer = antfly.quepaxa.Peer(Log);
 const Sink = struct {
-    machine: sm.QuePaxaApply,
-    checkpoint: ?*sm.QuePaxaCheckpointedApply = null,
+    machine: antfly.quepaxa.Apply,
+    checkpoint: ?*antfly.quepaxa.CheckpointedApply = null,
     fault: *Fault,
     calls: usize = 0,
 
@@ -604,7 +604,7 @@ pub fn main(init: std.process.Init) !void {
         .native_first = table_mode and std.mem.eql(u8, init.environ_map.get("ANTFLY_TEST_QUEPAXA_NATIVE_FIRST") orelse "", "1"),
     };
     const cfg: Log.Config = .{ .node = voters[node], .group = group, .epoch = if (join or installed) 2 else 1, .members = voters, .incarnation = if (metadata_mode) (if (replacement_catalog) "22222222222222222222222222222222".* else "0123456789abcdef0123456789abcdef".*) else null, .application = if (bound_metadata) antfly.metadata.quepaxa_jobs.bound_application_id else if (metadata_mode) antfly.metadata.quepaxa_jobs.history_application_id else if (table_mode) try table_binding.applicationId() else if (documents_enabled) 0x444f435332 else 0, .ordered_membership = mode != .create and mode != .recover };
-    const Genesis = antfly.raft.storage.QuePaxaGenesis(Log);
+    const Genesis = antfly.quepaxa.Genesis(Log);
     var genesis: ?Genesis = if (table_mode or metadata_mode) blk: {
         const parent = try std.Io.Dir.cwd().openDir(init.io, std.fs.path.dirname(root) orelse ".", .{});
         defer parent.close(init.io);
@@ -648,7 +648,7 @@ pub fn main(init: std.process.Init) !void {
     var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() };
     var sink = Sink{ .machine = .{ .machine = machine.stateMachine(), .cursor_ctx = &store, .read_cursor = cursor }, .fault = &fault };
     var documents: doc.Documents = undefined;
-    var checkpoint: sm.QuePaxaCheckpointedApply = undefined;
+    var checkpoint: antfly.quepaxa.CheckpointedApply = undefined;
     var app_dir: std.Io.Dir = undefined;
     if (documents_enabled) {
         app_dir = try std.Io.Dir.cwd().openDir(init.io, root, .{});
@@ -665,7 +665,7 @@ pub fn main(init: std.process.Init) !void {
         checkpoint = if (genesis) |*claim|
             try claim.openApplication(&log, machine.stateMachine(), documents.outcomes.observer())
         else
-            try sm.QuePaxaCheckpointedApply.openWithResults(init.io, app_dir, &log, machine.stateMachine(), if (mode == .@"document-create" or mode == .@"document-join") .create else .recover, documents.outcomes.observer());
+            try antfly.quepaxa.CheckpointedApply.openWithResults(init.io, app_dir, &log, machine.stateMachine(), if (mode == .@"document-create" or mode == .@"document-join") .create else .recover, documents.outcomes.observer());
         errdefer checkpoint.deinit();
         if (genesis) |*claim| {
             try fault.visit(.genesis_checkpoint);
@@ -688,7 +688,7 @@ pub fn main(init: std.process.Init) !void {
         .transport = http.executor(),
         .config = .{ .key = @splat(71), .peer_resolver = view.peerResolver(), .max_frame_bytes = 1 << 20, .request_timeout_ms = peer_timeout_ms },
     };
-    const Router = transport.QuePaxaRouter(qp.wire);
+    const Router = antfly.quepaxa.Router(qp.wire);
     var router = Router{ .alloc = a, .io = init.io };
     defer router.deinit();
     const peer_route = if (table_mode) null else try router.mount(&peer);
@@ -728,7 +728,7 @@ pub fn main(init: std.process.Init) !void {
     var output = std.Io.File.stdout().writerStreaming(init.io, &out_buf);
     const out = &output.interface;
     try configure(&listener, &view, cfg, &input.interface, out);
-    var follower = transport.QuePaxaFollower(Peer, Sink){ .peer = &peer, .sink = &sink, .idle_ms = 10, .entry_budget = 32 };
+    var follower = antfly.quepaxa.Follower(Peer, Sink){ .peer = &peer, .sink = &sink, .idle_ms = 10, .entry_budget = 32 };
     if (migrated or mode == .@"follow-create" or mode == .@"follow-recover") try follower.start();
     defer follower.stop();
     var seed: u64 = undefined;
@@ -771,7 +771,7 @@ fn unavailableMetadataStatus(_: *anyopaque) !antfly.metadata.MetadataStatus {
     return error.ReadUnavailable;
 }
 
-fn runMetadata(io: std.Io, root: []const u8, port: u16, genesis: *antfly.raft.storage.QuePaxaGenesis(Log), wal: *CrashWal, fault: *Fault, executor: transport.RequestExecutor, timeout: u32) !void {
+fn runMetadata(io: std.Io, root: []const u8, port: u16, genesis: *antfly.quepaxa.Genesis(Log), wal: *CrashWal, fault: *Fault, executor: transport.RequestExecutor, timeout: u32) !void {
     var log = try genesis.openLog(a, wal);
     defer log.deinit();
     try fault.visit(.genesis_manifest);
@@ -784,7 +784,7 @@ fn runMetadata(io: std.Io, root: []const u8, port: u16, genesis: *antfly.raft.st
     var voter: MetadataVoter = undefined;
     try voter.init(a, genesis, &log, &store, executor, .{ .key = @splat(71), .peer_resolver = view.peerResolver(), .max_frame_bytes = 1 << 20, .request_timeout_ms = timeout });
     try fault.visit(.genesis_checkpoint);
-    var router = transport.QuePaxaRouter(qp.wire){ .alloc = a, .io = io };
+    var router = antfly.quepaxa.Router(qp.wire){ .alloc = a, .io = io };
     defer router.deinit();
     const registration = try voter.mount(genesis, &router);
     defer registration.unmount() catch unreachable;

@@ -29,6 +29,7 @@ const build_options = @import("build_options");
 const storage_source_options = @import("storage_source_options");
 const control_only_storage_sources = storage_source_options.control_only;
 const antfly = @import("runtime_root.zig");
+const QuePaxaCheckpoint = @import("../quepaxa/checkpoint.zig").CheckpointedApply;
 const indexes_api = @import("../api/indexes.zig");
 const json_helpers = @import("antfly_local_sources").api_json_helpers;
 const internal_service_auth = @import("../api/internal_service_auth.zig");
@@ -2676,7 +2677,7 @@ pub const RaftTableApplyStateMachine = struct {
             }
         };
 
-        pub fn observer(self: *@This()) antfly.raft.state_machine.QuePaxaCheckpointedApply.Observer {
+        pub fn observer(self: *@This()) QuePaxaCheckpoint.Observer {
             return .{
                 .ptr = self,
                 .native_first_application = if (self.native_first) |profile| profile.application else null,
@@ -2690,7 +2691,7 @@ pub const RaftTableApplyStateMachine = struct {
             self.* = undefined;
         }
 
-        fn observe(ptr: *anyopaque, composite: raft_engine.runtime.storage_iface.StateMachine, group_id: u64, entry: raft_engine.core.Entry) !antfly.raft.state_machine.QuePaxaCheckpointedApply.Observation {
+        fn observe(ptr: *anyopaque, composite: raft_engine.runtime.storage_iface.StateMachine, group_id: u64, entry: raft_engine.core.Entry) !QuePaxaCheckpoint.Observation {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (self.native_first) |profile| {
                 if (comptime linked_storage) return error.StorageKernelOwnerUnavailable;
@@ -2728,7 +2729,7 @@ pub const RaftTableApplyStateMachine = struct {
             };
         }
 
-        fn applyNativeThenProjection(self: *@This(), profile: NativeFirst, group_id: u64, entry: raft_engine.core.Entry, req: antfly.db.types.BatchRequest) !antfly.raft.state_machine.QuePaxaCheckpointedApply.Observation {
+        fn applyNativeThenProjection(self: *@This(), profile: NativeFirst, group_id: u64, entry: raft_engine.core.Entry, req: antfly.db.types.BatchRequest) !QuePaxaCheckpoint.Observation {
             const RowProjectionOutcome = @import("storage/raft_apply_store.zig").RowProjectionOutcome;
             const table = self.table;
             const projection = table.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;

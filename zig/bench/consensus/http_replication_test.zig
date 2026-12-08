@@ -128,7 +128,7 @@ test "QuePaxa HTTP first round reads the proposer payload once for all voters" {
     defer wal.deinit();
     var log = try MeasuredLog.create(a, &wal, .{ .group = group_id, .epoch = 1, .members = members, .node = members[0] });
     defer log.deinit();
-    var peer: transport.QuePaxaPeer(MeasuredLog) = .{
+    var peer: antfly.quepaxa.Peer(MeasuredLog) = .{
         .alloc = a,
         .io = std.testing.io,
         .log = &log,
@@ -299,7 +299,7 @@ test "QuePaxa HTTP transports quorum writes and recovers a shard through Antfly 
         var store = try antfly.data.RaftApplyStore.init(a, .{ .root_dir = root });
         defer store.deinit();
         var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() };
-        var sink = sm.QuePaxaApply{ .machine = machine.stateMachine(), .cursor_ctx = &store, .read_cursor = applied };
+        var sink = antfly.quepaxa.Apply{ .machine = machine.stateMachine(), .cursor_ctx = &store, .read_cursor = applied };
         if (pass < 2) try std.testing.expect(try peers[2].applyOne(&sink));
         if (pass > 0) try std.testing.expect(!try peers[2].applyOne(&sink));
         const expected_rows: usize = if (pass == 0) 1 else 2;
@@ -332,7 +332,7 @@ test "QuePaxa HTTP read quorum recovers an unannounced write before serving a co
     var store = try antfly.data.RaftApplyStore.init(a, .{ .root_dir = root });
     defer store.deinit();
     var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() };
-    var sink = sm.QuePaxaApply{ .machine = machine.stateMachine(), .cursor_ctx = &store, .read_cursor = applied };
+    var sink = antfly.quepaxa.Apply{ .machine = machine.stateMachine(), .cursor_ctx = &store, .read_cursor = applied };
     const reader = &cluster.peers[2];
     try std.testing.expectEqual(@as(u64, 0), try reader.readBarrier(&sink, rng.random(), 0, 0));
     for ([_][]const u8{ "put:r=one", "put:r=two" }, 1..) |bytes, index| {
@@ -432,9 +432,9 @@ test "QuePaxa HTTP a sealed Raft return plan cannot attest a different applicati
 fn checkRaftReturn(crossed_image: bool) !void {
     const raft = @import("raft_engine");
     const storage = antfly.raft.storage;
-    const Handoff = storage.quepaxa_handoff;
+    const Handoff = antfly.replication.handoff;
     const Store = antfly.data.RaftApplyStore;
-    const Cursor = sm.QuePaxaCheckpointedApply;
+    const Cursor = antfly.quepaxa.CheckpointedApply;
     const Observer = struct {
         fn apply(_: *anyopaque, machine: raft.runtime.storage_iface.StateMachine, group: u64, entry: raft.core.Entry) !Cursor.Observation {
             try machine.applyReady(group, null, &.{entry}, &.{});
@@ -465,7 +465,7 @@ fn checkRaftReturn(crossed_image: bool) !void {
         var store = try Store.init(a, .{ .root_dir = source_root });
         defer store.deinit();
         var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() };
-        var application = sm.QuePaxaApply{ .machine = machine.stateMachine(), .cursor_ctx = &store, .read_cursor = applied };
+        var application = antfly.quepaxa.Apply{ .machine = machine.stateMachine(), .cursor_ctx = &store, .read_cursor = applied };
         try writer.applyThrough(1, &application, 1);
         break :blk try machine.stateMachine().buildSnapshot(a, group_id) orelse return error.HandoffSnapshotUnavailable;
     };
@@ -644,7 +644,7 @@ fn checkDisjointHandoff(incarnation: ?[32]u8) !void {
     var store = try antfly.data.RaftApplyStore.init(a, .{ .root_dir = root });
     defer store.deinit();
     var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() };
-    var sink = sm.QuePaxaApply{ .machine = machine.stateMachine(), .cursor_ctx = &store, .read_cursor = applied };
+    var sink = antfly.quepaxa.Apply{ .machine = machine.stateMachine(), .cursor_ctx = &store, .read_cursor = applied };
     try std.testing.expectEqual(@as(u64, 3), try fresh.peers[0].readBarrier(&sink, random, 8, 32));
     try std.testing.expectEqual(@as(u64, 1), try fresh.peers[0].submit(0, "put:doc:a=one", random, 0));
     try std.testing.expectError(error.RequestConflict, fresh.peers[0].submit(0, "put:doc:a=changed", random, 32));
@@ -667,7 +667,7 @@ fn checkDisjointHandoff(incarnation: ?[32]u8) !void {
     var old_store = try antfly.data.RaftApplyStore.init(a, .{ .root_dir = old_root });
     defer old_store.deinit();
     var old_machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = old_store.snapshotBuilder() };
-    var old_sink = sm.QuePaxaApply{ .machine = old_machine.stateMachine(), .cursor_ctx = &old_store, .read_cursor = applied };
+    var old_sink = antfly.quepaxa.Apply{ .machine = old_machine.stateMachine(), .cursor_ctx = &old_store, .read_cursor = applied };
     try std.testing.expectError(error.ConfigurationSealed, old.peers[2].readBarrier(&old_sink, random, 8, 32));
     fresh.stop(0);
     var expected = fresh.configs[0];
@@ -907,7 +907,7 @@ test "QuePaxa HTTP application checkpoint verifies the recovered history and fen
     const dir = cluster.dir.dir;
     var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink() };
     const destination = machine.stateMachine();
-    const Cursor = sm.QuePaxaCheckpointedApply;
+    const Cursor = antfly.quepaxa.CheckpointedApply;
     var capture: struct {
         peer: *Group,
         index: ?u64 = null,
@@ -979,7 +979,7 @@ test "QuePaxa HTTP application checkpoint verifies the recovered history and fen
 
 test "QuePaxa HTTP typed outcome recovers an unpublished result and refuses damaged published receipts" {
     const raft = @import("raft_engine");
-    const Cursor = sm.QuePaxaCheckpointedApply;
+    const Cursor = antfly.quepaxa.CheckpointedApply;
     const Watch = struct {
         applications: usize = 0,
 
@@ -1072,7 +1072,7 @@ test "QuePaxa HTTP typed outcome recovers an unpublished result and refuses dama
 
 test "QuePaxa HTTP table snapshot restores one authenticated cut and original command outcomes" {
     const raft = @import("raft_engine");
-    const Cursor = sm.QuePaxaCheckpointedApply;
+    const Cursor = antfly.quepaxa.CheckpointedApply;
     const App = struct {
         const io = std.testing.io;
         const checkpoint = "quepaxa-applied.v1";

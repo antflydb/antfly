@@ -853,7 +853,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
             }, .none);
             const decided = (try second_replica.log.next(a, 3)) orelse return error.MissingDecision;
             defer decided.content.deinit(a);
-            const entry = @import("raft/state_machine/quepaxa_apply.zig").committedEntry(decided);
+            const entry = @import("quepaxa/apply.zig").committedEntry(decided);
             const payload = try sm.encodeCommittedEntries(a, &.{entry});
             defer a.free(payload);
             try projection.applyBatch(second_cfg.group, entry.index, payload);

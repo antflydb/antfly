@@ -30,7 +30,8 @@ const resource_manager_mod = @import("antfly_local_sources").storage_resource_ma
 const raft_storage_mod = @import("../../raft/storage/mod.zig");
 const wal_replica_state_mod = @import("../../raft/storage/wal_replica_state.zig");
 const shard_mod = @import("antfly_local_sources").storage_shard;
-const raft_state_machine = @import("../../raft/state_machine/mod.zig");
+const replication_apply = @import("../../replication/application.zig");
+const consensus_handoff = @import("../../replication/handoff.zig");
 const shard_state_store = @import("shard_state_store.zig");
 const data_raft_batch = @import("../raft_batch.zig");
 const shard_work = @import("../quepaxa_work.zig");
@@ -722,7 +723,7 @@ pub const RaftApplyStore = struct {
         self.finishGenerationPreparationLocked(shard, group_id);
     }
 
-    pub fn snapshotBuilder(self: *RaftApplyStore) raft_state_machine.SnapshotBuilder {
+    pub fn snapshotBuilder(self: *RaftApplyStore) replication_apply.SnapshotBuilder {
         return .{
             .ptr = self,
             .vtable = &.{
@@ -859,7 +860,7 @@ pub const RaftApplyStore = struct {
     // part of client rows or source snapshot controls.
     const handoff_origin_key = "\x00\x00__metadata__:quepaxa_raft_origin_v1";
 
-    pub fn verifySourceSnapshot(self: *RaftApplyStore, alloc: std.mem.Allocator, plan: raft_storage_mod.quepaxa_handoff.Plan) !void {
+    pub fn verifySourceSnapshot(self: *RaftApplyStore, alloc: std.mem.Allocator, plan: consensus_handoff.Plan) !void {
         if (plan.application != handoff_application or self.native_source_delegate) return error.WrongHandoffApplication;
         const batch = try self.latestBatch(plan.group) orelse return error.MissingSourceProjection;
         if (batch.commit_index != plan.index) return error.SourcePrefixChanged;
@@ -883,9 +884,9 @@ pub const RaftApplyStore = struct {
         alloc: std.mem.Allocator,
         wal: anytype,
         node: u64,
-        plan: raft_storage_mod.quepaxa_handoff.Plan,
-        seals: []const raft_storage_mod.quepaxa_handoff.Receipt,
-        authorization: raft_storage_mod.quepaxa_handoff.Authorization,
+        plan: consensus_handoff.Plan,
+        seals: []const consensus_handoff.Receipt,
+        authorization: consensus_handoff.Authorization,
         snapshot: []const u8,
         mode: enum { install, recover },
     ) !Log {
@@ -935,7 +936,6 @@ pub const RaftApplyStore = struct {
         return self.installSnapshotInternal(alloc, group_id, commit_index, encoded, native_source, null, null);
     }
 
-    const consensus_handoff = raft_storage_mod.quepaxa_handoff;
     const return_receipts = @import("raft_return_receipts.zig");
 
     /// Install the authenticated raw image and original receipts as one
@@ -1034,7 +1034,7 @@ pub const RaftApplyStore = struct {
                 break;
             }
         }
-        const empty_batch = try raft_state_machine.encodeCommittedEntries(alloc, &.{});
+        const empty_batch = try replication_apply.encodeCommittedEntries(alloc, &.{});
         defer alloc.free(empty_batch);
         var key_buf: [128]u8 = undefined;
         const key = try keyForGroup(&key_buf, group_id);
@@ -1162,7 +1162,7 @@ pub const RaftApplyStore = struct {
         byte_range: AppliedDataRange,
         entries: []const AppliedDataKV,
     ) !bool {
-        const encoded = try raft_state_machine.encodeCommittedEntries(alloc, &.{.{
+        const encoded = try replication_apply.encodeCommittedEntries(alloc, &.{.{
             .term = 0,
             .index = 0,
             .entry_type = .normal,
@@ -1219,7 +1219,7 @@ pub const RaftApplyStore = struct {
         max_page_bytes: usize,
     ) !bool {
         if (root_incarnation == 0) return error.DurableRootIncarnationUnavailable;
-        const encoded = try raft_state_machine.encodeCommittedEntries(alloc, &.{.{
+        const encoded = try replication_apply.encodeCommittedEntries(alloc, &.{.{
             .term = 0,
             .index = 0,
             .entry_type = .normal,
@@ -2013,7 +2013,7 @@ pub const RaftApplyStore = struct {
         try self.installSnapshot(alloc, group_id, commit_index, encoded);
     }
 
-    fn applyBatch(ptr: *anyopaque, batch: raft_state_machine.ApplyBatch) !void {
+    fn applyBatch(ptr: *anyopaque, batch: replication_apply.ApplyBatch) !void {
         const self: *RaftApplyStore = @ptrCast(@alignCast(ptr));
         try self.writeBatch(batch.group_id, batch.commit_index, batch.entries_bytes);
     }
@@ -2025,7 +2025,7 @@ pub const RaftApplyStore = struct {
         if (group_id == 0 or entry.index == 0 or entry.term == 0 or entry.entry_type != .normal or !self.native_source_delegate or self.no_sync)
             return error.InvalidResolvedRowProjection;
         if (outcome.bytes[0] == 0 or outcome.bytes[0] > outcome.bytes.len) return error.InvalidResolvedRowProjection;
-        const bytes = try raft_state_machine.encodeCommittedEntries(self.alloc, &.{entry});
+        const bytes = try replication_apply.encodeCommittedEntries(self.alloc, &.{entry});
         defer self.alloc.free(bytes);
         try self.writeBatchWithRowOutcome(group_id, entry.index, bytes, outcome);
     }
@@ -2081,7 +2081,7 @@ pub const RaftApplyStore = struct {
         });
     }
 
-    fn readResolvedRowOutcome(self: *RaftApplyStore, store: *docstore.DocStore, group_id: u64, entry: raft_state_machine.DecodedCommittedEntry) !RowProjectionOutcome {
+    fn readResolvedRowOutcome(self: *RaftApplyStore, store: *docstore.DocStore, group_id: u64, entry: replication_apply.DecodedCommittedEntry) !RowProjectionOutcome {
         var buf: [176]u8 = undefined;
         const key = try resolvedRowOutcomeKey(&buf, group_id, entry.index);
         const value = store.get(self.alloc, key) catch |err| switch (err) {
@@ -2142,7 +2142,7 @@ pub const RaftApplyStore = struct {
     }
 
     fn logBatchIdentities(self: *RaftApplyStore, group_id: u64, source: []const u8, bytes: []const u8) void {
-        const entries = raft_state_machine.decodeCommittedEntries(self.alloc, bytes) catch return;
+        const entries = replication_apply.decodeCommittedEntries(self.alloc, bytes) catch return;
         defer self.alloc.free(entries);
         for (entries, 0..) |entry, i| {
             // Bound fatal diagnostics without logging document payloads.
@@ -2161,7 +2161,7 @@ pub const RaftApplyStore = struct {
         entries_bytes: []const u8,
         row_outcome: ?RowProjectionOutcome,
     ) !void {
-        const decoded_entries = raft_state_machine.decodeCommittedEntries(self.alloc, entries_bytes) catch |err| switch (err) {
+        const decoded_entries = replication_apply.decodeCommittedEntries(self.alloc, entries_bytes) catch |err| switch (err) {
             error.InvalidCommittedEntriesEncoding => return error.ConflictingDataApplyBatch,
             else => return err,
         };
@@ -2302,7 +2302,7 @@ pub const RaftApplyStore = struct {
         group_id: u64,
         commit_index: u64,
         entries_bytes: []const u8,
-        replay_entries: []const raft_state_machine.DecodedCommittedEntry,
+        replay_entries: []const replication_apply.DecodedCommittedEntry,
     ) !void {
         const shard = self.batchShard(group_id);
         const group_store = (try self.groupStoreLocked(shard, group_id, false)) orelse return error.InvalidDataApplyBatch;
@@ -2327,7 +2327,7 @@ pub const RaftApplyStore = struct {
         const persisted_bytes = encoded[8..];
         if (persisted_commit_index == commit_index and std.mem.eql(u8, persisted_bytes, entries_bytes)) return;
 
-        const persisted_entries = raft_state_machine.decodeCommittedEntries(self.alloc, persisted_bytes) catch |err| switch (err) {
+        const persisted_entries = replication_apply.decodeCommittedEntries(self.alloc, persisted_bytes) catch |err| switch (err) {
             error.InvalidCommittedEntriesEncoding => return error.ConflictingDataApplyBatch,
             else => return err,
         };
@@ -2359,7 +2359,7 @@ pub const RaftApplyStore = struct {
         alloc: std.mem.Allocator,
         group_id: u64,
         coverage_start: u64,
-        replay: raft_state_machine.DecodedCommittedEntry,
+        replay: replication_apply.DecodedCommittedEntry,
     ) !bool {
         var identity_key_buf: [176]u8 = undefined;
         const identity_key = try entryIdentityKeyForGroup(&identity_key_buf, group_id, replay.index);
@@ -2395,7 +2395,7 @@ pub const RaftApplyStore = struct {
         store: *docstore.DocStore,
         alloc: std.mem.Allocator,
         group_id: u64,
-        replay: raft_state_machine.DecodedCommittedEntry,
+        replay: replication_apply.DecodedCommittedEntry,
     ) !PersistedNormalEntryDataMatch {
         if (replay.entry_type != .normal) return .mismatch;
         var normal_key_buf: [160]u8 = undefined;
@@ -2408,7 +2408,7 @@ pub const RaftApplyStore = struct {
         return if (std.mem.eql(u8, normal_data, replay.data)) .match else .mismatch;
     }
 
-    fn entriesAreContiguous(entries: []const raft_state_machine.DecodedCommittedEntry) bool {
+    fn entriesAreContiguous(entries: []const replication_apply.DecodedCommittedEntry) bool {
         if (entries.len == 0) return true;
         for (entries[1..], 1..) |entry, i| {
             const previous_index = entries[i - 1].index;
@@ -2418,8 +2418,8 @@ pub const RaftApplyStore = struct {
     }
 
     fn committedEntriesEqual(
-        left: raft_state_machine.DecodedCommittedEntry,
-        right: raft_state_machine.DecodedCommittedEntry,
+        left: replication_apply.DecodedCommittedEntry,
+        right: replication_apply.DecodedCommittedEntry,
     ) bool {
         return left.term == right.term and
             left.index == right.index and
@@ -2453,7 +2453,7 @@ pub const RaftApplyStore = struct {
     }
 
     fn summarizeEntries(alloc: std.mem.Allocator, entries_bytes: []const u8) !AppliedDataBatch {
-        const decoded = try raft_state_machine.decodeCommittedEntries(alloc, entries_bytes);
+        const decoded = try replication_apply.decodeCommittedEntries(alloc, entries_bytes);
         defer alloc.free(decoded);
         var normal_entry_count: usize = 0;
         var admin_entry_count: usize = 0;
@@ -2522,14 +2522,14 @@ pub const RaftApplyStore = struct {
     }
 
     fn describeEntries(alloc: std.mem.Allocator, entries_bytes: []const u8, after_index: u64) !EntryMetadata {
-        const decoded = try raft_state_machine.decodeCommittedEntries(alloc, entries_bytes);
+        const decoded = try replication_apply.decodeCommittedEntries(alloc, entries_bytes);
         defer alloc.free(decoded);
         return try describeDecodedEntries(alloc, decoded, after_index, false, null);
     }
 
     fn describeDecodedEntries(
         alloc: std.mem.Allocator,
-        decoded: []const raft_state_machine.DecodedCommittedEntry,
+        decoded: []const replication_apply.DecodedCommittedEntry,
         after_index: u64,
         native_source_delegate: bool,
         row_outcome: ?RowProjectionOutcome,
@@ -2627,7 +2627,7 @@ pub const RaftApplyStore = struct {
         alloc: std.mem.Allocator,
         group_id: u64,
         applied: u64,
-        entries: []const raft_state_machine.DecodedCommittedEntry,
+        entries: []const replication_apply.DecodedCommittedEntry,
         writes: *std.ArrayListUnmanaged(docstore.OwnedKVPair),
     ) !void {
         var key_buf: [128]u8 = undefined;
@@ -3185,7 +3185,7 @@ test "data raft schema controls cannot advance projection state before native de
     defer a.free(command);
     const frame = try schema.encode(a, "rows", 11, command);
     defer a.free(frame);
-    const entries = try raft_state_machine.encodeCommittedEntries(a, &.{.{ .term = 1, .index = 1, .entry_type = .normal, .data = frame }});
+    const entries = try replication_apply.encodeCommittedEntries(a, &.{.{ .term = 1, .index = 1, .entry_type = .normal, .data = frame }});
     defer a.free(entries);
     for ([_]bool{ false, true }) |native| {
         var tmp = std.testing.tmpDir(.{});
@@ -3194,7 +3194,7 @@ test "data raft schema controls cannot advance projection state before native de
         defer a.free(path);
         var store = try RaftApplyStore.init(a, .{ .root_dir = path, .native_source_delegate = native });
         defer store.deinit();
-        const request: raft_state_machine.ApplyBatch = .{ .group_id = 72, .commit_index = 1, .entries_bytes = entries };
+        const request: replication_apply.ApplyBatch = .{ .group_id = 72, .commit_index = 1, .entries_bytes = entries };
         try std.testing.expectError(if (native) error.UnsupportedBatchProtocolVersion else error.StorageKernelOwnerUnavailable, store.snapshotBuilder().applyBatch(request));
         try std.testing.expect(try store.latestBatch(72) == null);
         const retained = try store.appliedNormalEntries(a, 72);
@@ -3265,7 +3265,7 @@ test "data raft history control projection requires a native delegate and the du
     try std.testing.expect(try store.seedGroupSnapshotIfAbsent(a, 601, 1, .{ .start = "", .end = "z" }, &.{}));
     const Apply = struct {
         fn run(owner: *RaftApplyStore, index: u64, bytes: []const u8) !void {
-            const entries = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{ .term = 1, .index = index, .entry_type = .normal, .data = @constCast(bytes) }});
+            const entries = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{ .term = 1, .index = index, .entry_type = .normal, .data = @constCast(bytes) }});
             defer std.testing.allocator.free(entries);
             try owner.snapshotBuilder().applyBatch(.{ .group_id = 601, .commit_index = index, .entries_bytes = entries });
         }
@@ -3300,7 +3300,7 @@ test "data raft online topology arbitration persists exact rejection and scopes 
     const group: u64 = 601;
     const Apply = struct {
         fn bytes(owner: *RaftApplyStore, index: u64, payload: []const u8) !void {
-            const encoded = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{ .term = 1, .index = index, .entry_type = .normal, .data = @constCast(payload) }});
+            const encoded = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{ .term = 1, .index = index, .entry_type = .normal, .data = @constCast(payload) }});
             defer std.testing.allocator.free(encoded);
             try owner.snapshotBuilder().applyBatch(.{ .group_id = 601, .commit_index = index, .entries_bytes = encoded });
         }
@@ -3398,7 +3398,7 @@ test "data raft online topology arbitration persists exact rejection and scopes 
     defer alloc.free(rejected_command);
     const later_write = try data_raft_batch.encode(alloc, "docs", .{ .writes = &.{.{ .key = "doc:a", .value = "{}" }} });
     defer alloc.free(later_write);
-    const mixed = try raft_state_machine.encodeCommittedEntries(alloc, &.{
+    const mixed = try replication_apply.encodeCommittedEntries(alloc, &.{
         .{ .term = 1, .index = 13, .entry_type = .normal, .data = rejected_command },
         .{ .term = 1, .index = 14, .entry_type = .normal, .data = later_write },
     });
@@ -3477,7 +3477,7 @@ test "data raft resolved row projection records rejects with the original positi
     try std.testing.expectEqualStrings("retained", rows[0].key);
 
     const legacy_group = group + 1;
-    const ordinary = try raft_state_machine.encodeCommittedEntries(a, &.{first});
+    const ordinary = try replication_apply.encodeCommittedEntries(a, &.{first});
     defer a.free(ordinary);
     try store.writeBatch(legacy_group, first.index, ordinary);
     try std.testing.expectError(error.ConflictingDataApplyBatch, store.resolvedRowOutcome(legacy_group, first));
@@ -3505,7 +3505,7 @@ test "data raft apply store persists batches across reopen" {
     {
         var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
         defer store.deinit();
-        const encoded = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+        const encoded = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
             .{ .term = 3, .index = 14, .entry_type = .normal, .data = @constCast("put:a=") },
             .{ .term = 3, .index = 15, .entry_type = .normal, .data = @constCast("put:b=") },
         });
@@ -3565,7 +3565,7 @@ test "data raft protocol barrier persists and transfers in snapshots" {
         data_raft_batch.merge_transition_protocol_version,
     );
     defer std.testing.allocator.free(barrier);
-    const entries = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+    const entries = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
         .term = 1,
         .index = 1,
         .entry_type = .normal,
@@ -3635,7 +3635,7 @@ test "data raft apply store accepts equivalent restart replay with different bat
     {
         var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
         defer store.deinit();
-        const first = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+        const first = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
             .{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("put:a=1") },
         });
         defer std.testing.allocator.free(first);
@@ -3645,7 +3645,7 @@ test "data raft apply store accepts equivalent restart replay with different bat
             .entries_bytes = first,
         });
 
-        const second = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+        const second = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
             .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:b=2") },
             .{ .term = 1, .index = 3, .entry_type = .normal, .data = @constCast("put:c=3") },
         });
@@ -3660,7 +3660,7 @@ test "data raft apply store accepts equivalent restart replay with different bat
     {
         var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
         defer store.deinit();
-        const replay = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+        const replay = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
             .{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("put:a=1") },
             .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:b=2") },
             .{ .term = 1, .index = 3, .entry_type = .normal, .data = @constCast("put:c=3") },
@@ -3672,7 +3672,7 @@ test "data raft apply store accepts equivalent restart replay with different bat
             .entries_bytes = replay,
         });
 
-        const suffix = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+        const suffix = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
             .{ .term = 1, .index = 3, .entry_type = .normal, .data = @constCast("put:c=3") },
         });
         defer std.testing.allocator.free(suffix);
@@ -3682,7 +3682,7 @@ test "data raft apply store accepts equivalent restart replay with different bat
             .entries_bytes = suffix,
         });
 
-        const conflicting_overlap = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+        const conflicting_overlap = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
             .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:b=wrong") },
             .{ .term = 1, .index = 3, .entry_type = .normal, .data = @constCast("put:c=3") },
         });
@@ -3693,7 +3693,7 @@ test "data raft apply store accepts equivalent restart replay with different bat
             .entries_bytes = conflicting_overlap,
         }));
 
-        const conflicting = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+        const conflicting = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
             .{ .term = 1, .index = 3, .entry_type = .normal, .data = @constCast("put:c=wrong") },
         });
         defer std.testing.allocator.free(conflicting);
@@ -3703,7 +3703,7 @@ test "data raft apply store accepts equivalent restart replay with different bat
             .entries_bytes = conflicting,
         }));
 
-        const conflicting_term = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+        const conflicting_term = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
             .{ .term = 2, .index = 3, .entry_type = .normal, .data = @constCast("put:c=3") },
         });
         defer std.testing.allocator.free(conflicting_term);
@@ -3713,7 +3713,7 @@ test "data raft apply store accepts equivalent restart replay with different bat
             .entries_bytes = conflicting_term,
         }));
 
-        const conflicting_type = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+        const conflicting_type = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
             .{ .term = 1, .index = 3, .entry_type = .conf_change, .data = @constCast("put:c=3") },
         });
         defer std.testing.allocator.free(conflicting_type);
@@ -3759,7 +3759,7 @@ test "data raft apply store rejects conflicting and malformed advancing overlap"
     var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
     defer store.deinit();
 
-    const initial = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const initial = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("put:a=1") },
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:b=2") },
     });
@@ -3770,7 +3770,7 @@ test "data raft apply store rejects conflicting and malformed advancing overlap"
         .entries_bytes = initial,
     });
 
-    const conflicting_overlap = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const conflicting_overlap = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 2, .index = 2, .entry_type = .normal, .data = @constCast("put:b=wrong") },
         .{ .term = 2, .index = 3, .entry_type = .normal, .data = @constCast("put:c=3") },
     });
@@ -3781,7 +3781,7 @@ test "data raft apply store rejects conflicting and malformed advancing overlap"
         .entries_bytes = conflicting_overlap,
     }));
 
-    const discontinuous_overlap = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const discontinuous_overlap = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:b=2") },
         .{ .term = 2, .index = 4, .entry_type = .normal, .data = @constCast("put:d=4") },
     });
@@ -3792,7 +3792,7 @@ test "data raft apply store rejects conflicting and malformed advancing overlap"
         .entries_bytes = discontinuous_overlap,
     }));
 
-    const wrong_commit = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+    const wrong_commit = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
         .term = 2,
         .index = 3,
         .entry_type = .normal,
@@ -3805,7 +3805,7 @@ test "data raft apply store rejects conflicting and malformed advancing overlap"
         .entries_bytes = wrong_commit,
     }));
 
-    const valid_overlap = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const valid_overlap = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:b=2") },
         .{ .term = 2, .index = 3, .entry_type = .normal, .data = @constCast("put:c=3") },
     });
@@ -3842,7 +3842,7 @@ test "data raft apply store accepts restart replay split below the durable water
     {
         var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
         defer store.deinit();
-        const entries = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+        const entries = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
             .{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("put:a=1") },
             .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:b=2") },
         });
@@ -3852,7 +3852,7 @@ test "data raft apply store accepts restart replay split below the durable water
             .commit_index = 2,
             .entries_bytes = entries,
         });
-        const later = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+        const later = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
             .term = 1,
             .index = 3,
             .entry_type = .normal,
@@ -3894,7 +3894,7 @@ test "data raft apply store accepts restart replay split below the durable water
     {
         var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
         defer store.deinit();
-        const first = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+        const first = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
             .term = 1,
             .index = 1,
             .entry_type = .normal,
@@ -3907,7 +3907,7 @@ test "data raft apply store accepts restart replay split below the durable water
             .entries_bytes = first,
         });
 
-        const conflicting_data = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+        const conflicting_data = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
             .term = 1,
             .index = 1,
             .entry_type = .normal,
@@ -3920,7 +3920,7 @@ test "data raft apply store accepts restart replay split below the durable water
             .entries_bytes = conflicting_data,
         }));
 
-        const conflicting_term = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+        const conflicting_term = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
             .term = 2,
             .index = 1,
             .entry_type = .normal,
@@ -3933,7 +3933,7 @@ test "data raft apply store accepts restart replay split below the durable water
             .entries_bytes = conflicting_term,
         }));
 
-        const conflicting_type = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+        const conflicting_type = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
             .term = 1,
             .index = 1,
             .entry_type = .conf_change,
@@ -3946,7 +3946,7 @@ test "data raft apply store accepts restart replay split below the durable water
             .entries_bytes = conflicting_type,
         }));
 
-        const second = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+        const second = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
             .term = 1,
             .index = 2,
             .entry_type = .normal,
@@ -3978,7 +3978,7 @@ test "data raft apply store accepts restart replay split below the durable water
     {
         var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
         defer store.deinit();
-        const legacy = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+        const legacy = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
             .term = 2,
             .index = 1,
             .entry_type = .conf_change,
@@ -3986,7 +3986,7 @@ test "data raft apply store accepts restart replay split below the durable water
         }});
         defer std.testing.allocator.free(legacy);
         try store.snapshotBuilder().applyBatch(.{ .group_id = 34, .commit_index = 1, .entries_bytes = legacy });
-        const later = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+        const later = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
             .term = 2,
             .index = 2,
             .entry_type = .normal,
@@ -4010,7 +4010,7 @@ test "data raft apply store accepts restart replay split below the durable water
     {
         var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
         defer store.deinit();
-        const legacy = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+        const legacy = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
             .term = 2,
             .index = 1,
             .entry_type = .conf_change,
@@ -4032,7 +4032,7 @@ test "data raft apply store accepts restart replay split below the durable water
             try std.testing.expectEqual(@as(u64, 3), std.mem.readInt(u64, coverage[0..8], .little));
         }
 
-        const covered = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+        const covered = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
             .term = 3,
             .index = 3,
             .entry_type = .conf_change_v2,
@@ -4040,7 +4040,7 @@ test "data raft apply store accepts restart replay split below the durable water
         }});
         defer std.testing.allocator.free(covered);
         try store.snapshotBuilder().applyBatch(.{ .group_id = 34, .commit_index = 3, .entries_bytes = covered });
-        const suffix = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+        const suffix = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
             .term = 3,
             .index = 4,
             .entry_type = .normal,
@@ -4053,7 +4053,7 @@ test "data raft apply store accepts restart replay split below the durable water
     {
         var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
         defer store.deinit();
-        const conflicting = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+        const conflicting = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
             .term = 3,
             .index = 3,
             .entry_type = .conf_change_v2,
@@ -4077,13 +4077,13 @@ test "data raft apply store accepts restart replay split below the durable water
     var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
     defer store.deinit();
 
-    const prefix = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const prefix = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 4, .index = 1, .entry_type = .conf_change, .data = @constCast("admin-1") },
         .{ .term = 4, .index = 2, .entry_type = .conf_change_v2, .data = @constCast("admin-2") },
     });
     defer std.testing.allocator.free(prefix);
     try store.snapshotBuilder().applyBatch(.{ .group_id = 35, .commit_index = 2, .entries_bytes = prefix });
-    const third = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+    const third = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
         .term = 4,
         .index = 3,
         .entry_type = .normal,
@@ -4123,7 +4123,7 @@ test "data raft apply store accepts restart replay split below the durable water
         try std.testing.expectEqual(@as(u64, 4), std.mem.readInt(u64, coverage[0..8], .little));
     }
 
-    const missing_below_coverage = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+    const missing_below_coverage = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
         .term = 99,
         .index = 1,
         .entry_type = .conf_change,
@@ -4136,7 +4136,7 @@ test "data raft apply store accepts restart replay split below the durable water
         .entries_bytes = missing_below_coverage,
     });
 
-    const covered = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+    const covered = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
         .term = 5,
         .index = 4,
         .entry_type = .conf_change,
@@ -4144,7 +4144,7 @@ test "data raft apply store accepts restart replay split below the durable water
     }});
     defer std.testing.allocator.free(covered);
     try store.snapshotBuilder().applyBatch(.{ .group_id = 35, .commit_index = 4, .entries_bytes = covered });
-    const suffix = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+    const suffix = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
         .term = 5,
         .index = 5,
         .entry_type = .normal,
@@ -4153,7 +4153,7 @@ test "data raft apply store accepts restart replay split below the durable water
     defer std.testing.allocator.free(suffix);
     try store.snapshotBuilder().applyBatch(.{ .group_id = 35, .commit_index = 5, .entries_bytes = suffix });
 
-    const covered_mismatch = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+    const covered_mismatch = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
         .term = 5,
         .index = 4,
         .entry_type = .conf_change,
@@ -4185,7 +4185,7 @@ test "data raft apply store accepts restart replay split below the durable water
 test "data raft apply store accepts equivalent restart replay with different batch boundaries under allocation failure" {
     const Runner = struct {
         fn run(alloc: std.mem.Allocator) !void {
-            const encoded = try raft_state_machine.encodeCommittedEntries(alloc, &.{
+            const encoded = try replication_apply.encodeCommittedEntries(alloc, &.{
                 .{ .term = 6, .index = 1, .entry_type = .normal, .data = @constCast("put:a=one") },
                 .{ .term = 6, .index = 2, .entry_type = .conf_change, .data = @constCast("admin") },
                 .{ .term = 6, .index = 3, .entry_type = .normal, .data = @constCast("put:b=two") },
@@ -4231,7 +4231,7 @@ test "data raft apply store separates normal and admin entries" {
     var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
     defer store.deinit();
 
-    const encoded = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const encoded = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 8, .index = 40, .entry_type = .normal, .data = @constCast("put:x=1") },
         .{ .term = 8, .index = 41, .entry_type = .conf_change, .data = @constCast("admin-1") },
         .{ .term = 8, .index = 42, .entry_type = .conf_change_v2, .data = @constCast("admin-2") },
@@ -4288,7 +4288,7 @@ test "data raft apply store applies delete operations into group state" {
     var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
     defer store.deinit();
 
-    const first = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const first = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("put:k=1") },
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:z=9") },
     });
@@ -4300,7 +4300,7 @@ test "data raft apply store applies delete operations into group state" {
     });
     const first_snapshot = (try store.latestBatch(77)) orelse return error.MissingDataBatch;
 
-    const second = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const second = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 2, .index = 3, .entry_type = .normal, .data = @constCast("del:k") },
     });
     defer std.testing.allocator.free(second);
@@ -4317,7 +4317,7 @@ test "data raft apply store applies delete operations into group state" {
         .commit_index = 3,
         .entries_bytes = second,
     });
-    const conflicting = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const conflicting = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 2, .index = 3, .entry_type = .normal, .data = @constCast("put:z=10") },
     });
     defer std.testing.allocator.free(conflicting);
@@ -4353,7 +4353,7 @@ test "data raft apply store prepared snapshot retains its MVCC view across later
 
     var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
     defer store.deinit();
-    const first = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+    const first = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
         .term = 1,
         .index = 1,
         .entry_type = .normal,
@@ -4363,7 +4363,7 @@ test "data raft apply store prepared snapshot retains its MVCC view across later
     try store.snapshotBuilder().applyBatch(.{ .group_id = 78, .commit_index = 1, .entries_bytes = first });
     const source = (try store.snapshotBuilder().prepareSnapshot(78, 1)) orelse return error.MissingDataSnapshotSource;
 
-    const second = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const second = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:k=new") },
         .{ .term = 1, .index = 3, .entry_type = .normal, .data = @constCast("put:z=later") },
     });
@@ -4423,7 +4423,7 @@ test "data raft apply store orders independent groups through separate shards" {
         result: ?anyerror = null,
 
         fn run(self: *@This()) void {
-            const entry = raft_state_machine.encodeCommittedEntries(std.heap.page_allocator, &.{.{
+            const entry = replication_apply.encodeCommittedEntries(std.heap.page_allocator, &.{.{
                 .term = 1,
                 .index = 1,
                 .entry_type = .normal,
@@ -4467,7 +4467,7 @@ test "data raft apply store persists and enforces group range" {
         var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
         defer store.deinit();
 
-        const set_range = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+        const set_range = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
             .{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("range:b:d") },
             .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:c=3") },
         });
@@ -4486,7 +4486,7 @@ test "data raft apply store persists and enforces group range" {
         try std.testing.expectEqualStrings("b", byte_range.start);
         try std.testing.expectEqualStrings("d", byte_range.end);
 
-        const out_of_range = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+        const out_of_range = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
             .{ .term = 1, .index = 3, .entry_type = .normal, .data = @constCast("put:a=1") },
         });
         defer std.testing.allocator.free(out_of_range);
@@ -4533,7 +4533,7 @@ test "data raft apply store parses empty-start colon range" {
     var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
     defer store.deinit();
 
-    const set_range = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const set_range = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("range::doc:024") },
     });
     defer std.testing.allocator.free(set_range);
@@ -4567,7 +4567,7 @@ test "data raft apply store captures split handoff and replays destination delta
     var dst = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = dst_root });
     defer dst.deinit();
 
-    const setup = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const setup = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("range:doc:a:doc:z") },
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:doc:b=left-0") },
         .{ .term = 1, .index = 3, .entry_type = .normal, .data = @constCast("put:doc:t=right-0") },
@@ -4587,7 +4587,7 @@ test "data raft apply store captures split handoff and replays destination delta
     try std.testing.expectEqual(setup_commit_index, handoff.base_delta_sequence);
     try dst.applySplitHandoff(std.testing.allocator, 92, handoff);
 
-    const catchup_batch = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const catchup_batch = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 7, .entry_type = .normal, .data = @constCast("put:doc:c=left-1") },
         .{ .term = 1, .index = 8, .entry_type = .normal, .data = @constCast("put:doc:x=right-2") },
         .{ .term = 1, .index = 9, .entry_type = .normal, .data = @constCast("del:doc:t") },
@@ -4636,7 +4636,7 @@ test "data raft apply store parses colon-delimited range keys correctly" {
     var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
     defer store.deinit();
 
-    const encoded = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const encoded = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("range:doc:a:doc:z") },
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:doc:m={\"v\":1}") },
         .{ .term = 1, .index = 3, .entry_type = .normal, .data = @constCast("split_prepare:192:1:192:doc:n") },
@@ -4671,7 +4671,7 @@ test "data raft apply store persists split destination acknowledgements" {
     var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
     defer store.deinit();
 
-    const setup = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const setup = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("range:doc:a:doc:z") },
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("split_prepare:201:1:202:doc:m") },
         .{ .term = 1, .index = 3, .entry_type = .normal, .data = @constCast("split_start:201:1:202:doc:m") },
@@ -4707,7 +4707,7 @@ test "data raft apply store persists split destination acknowledgements" {
         },
     });
     defer std.testing.allocator.free(stale_batch);
-    const entries = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const entries = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 6, .entry_type = .normal, .data = batch },
         .{ .term = 1, .index = 7, .entry_type = .normal, .data = stale_batch },
     });
@@ -4784,7 +4784,7 @@ test "data raft apply store projects split destination checkpoint range" {
         },
     });
     defer std.testing.allocator.free(complete);
-    const entries = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const entries = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 1, .entry_type = .normal, .data = begin },
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = complete },
     });
@@ -4824,7 +4824,7 @@ test "data raft merge source fence persists and transfers in snapshots" {
                 data_raft_batch.merge_transition_protocol_version,
             );
             defer allocator.free(payload);
-            const entries = try raft_state_machine.encodeCommittedEntries(allocator, &.{.{
+            const entries = try replication_apply.encodeCommittedEntries(allocator, &.{.{
                 .term = 1,
                 .index = index,
                 .entry_type = .normal,
@@ -4847,7 +4847,7 @@ test "data raft merge source fence persists and transfers in snapshots" {
         ) !void {
             const batch = try data_raft_batch.encode(allocator, "docs", req);
             defer allocator.free(batch);
-            const entries = try raft_state_machine.encodeCommittedEntries(allocator, &.{.{
+            const entries = try replication_apply.encodeCommittedEntries(allocator, &.{.{
                 .term = 1,
                 .index = index,
                 .entry_type = .normal,
@@ -4991,7 +4991,7 @@ test "data raft merge receiver checkpoint expands monotonically and snapshots" {
                 data_raft_batch.merge_copy_attempt_protocol_version,
             );
             defer allocator.free(payload);
-            const entries = try raft_state_machine.encodeCommittedEntries(allocator, &.{.{
+            const entries = try replication_apply.encodeCommittedEntries(allocator, &.{.{
                 .term = 1,
                 .index = index,
                 .entry_type = .normal,
@@ -5014,7 +5014,7 @@ test "data raft merge receiver checkpoint expands monotonically and snapshots" {
         ) !void {
             const batch = try data_raft_batch.encode(allocator, "docs", req);
             defer allocator.free(batch);
-            const entries = try raft_state_machine.encodeCommittedEntries(allocator, &.{.{
+            const entries = try replication_apply.encodeCommittedEntries(allocator, &.{.{
                 .term = 1,
                 .index = index,
                 .entry_type = .normal,
@@ -5247,7 +5247,7 @@ test "data raft merge accept initializes a pristine replica projection" {
         .merged_end = "",
     } });
     defer alloc.free(checkpoint);
-    const entries = try raft_state_machine.encodeCommittedEntries(alloc, &.{
+    const entries = try replication_apply.encodeCommittedEntries(alloc, &.{
         .{ .term = 1, .index = 1, .entry_type = .normal, .data = barrier },
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = checkpoint },
     });
@@ -5316,7 +5316,7 @@ test "data raft merge controls converge across three replicas" {
                 data_raft_batch.merge_transition_protocol_version,
             );
             defer allocator.free(payload);
-            const entries = try raft_state_machine.encodeCommittedEntries(allocator, &.{.{
+            const entries = try replication_apply.encodeCommittedEntries(allocator, &.{.{
                 .term = 2,
                 .index = index,
                 .entry_type = .normal,
@@ -5339,7 +5339,7 @@ test "data raft merge controls converge across three replicas" {
         ) !void {
             const batch = try data_raft_batch.encode(allocator, "docs", req);
             defer allocator.free(batch);
-            const entries = try raft_state_machine.encodeCommittedEntries(allocator, &.{.{
+            const entries = try replication_apply.encodeCommittedEntries(allocator, &.{.{
                 .term = 2,
                 .index = index,
                 .entry_type = .normal,
@@ -5450,7 +5450,7 @@ test "data raft apply store skips persisted split commands in overlapping replay
     });
     defer std.testing.allocator.free(start);
 
-    const initial = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const initial = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("range:doc:a:doc:z") },
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = prepare },
     });
@@ -5461,7 +5461,7 @@ test "data raft apply store skips persisted split commands in overlapping replay
         .entries_bytes = initial,
     });
 
-    const overlapping = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const overlapping = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = prepare },
         .{ .term = 1, .index = 3, .entry_type = .normal, .data = start },
     });
@@ -5489,7 +5489,7 @@ test "data raft apply store recovers committed split start after projection gene
     var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
     defer store.deinit();
 
-    const initial = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const initial = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("range:doc:a:doc:z") },
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:doc:t={}") },
     });
@@ -5510,7 +5510,7 @@ test "data raft apply store recovers committed split start after projection gene
         },
     });
     defer std.testing.allocator.free(start);
-    const suffix = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+    const suffix = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
         .term = 1,
         .index = 4,
         .entry_type = .normal,
@@ -5591,19 +5591,19 @@ test "data raft split cursors are stable across apply batching and acknowledge s
 
     var combined = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = combined_root });
     defer combined.deinit();
-    const combined_batch = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &entries);
+    const combined_batch = try replication_apply.encodeCommittedEntries(std.testing.allocator, &entries);
     defer std.testing.allocator.free(combined_batch);
     try combined.snapshotBuilder().applyBatch(.{ .group_id = 401, .commit_index = 5, .entries_bytes = combined_batch });
 
     var partitioned = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = partitioned_root });
     defer partitioned.deinit();
-    const prefix = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, entries[0..3]);
+    const prefix = try replication_apply.encodeCommittedEntries(std.testing.allocator, entries[0..3]);
     defer std.testing.allocator.free(prefix);
     try partitioned.snapshotBuilder().applyBatch(.{ .group_id = 401, .commit_index = 3, .entries_bytes = prefix });
-    const write_batch = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, entries[3..4]);
+    const write_batch = try replication_apply.encodeCommittedEntries(std.testing.allocator, entries[3..4]);
     defer std.testing.allocator.free(write_batch);
     try partitioned.snapshotBuilder().applyBatch(.{ .group_id = 401, .commit_index = 4, .entries_bytes = write_batch });
-    const acknowledgement_batch = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, entries[4..5]);
+    const acknowledgement_batch = try replication_apply.encodeCommittedEntries(std.testing.allocator, entries[4..5]);
     defer std.testing.allocator.free(acknowledgement_batch);
     try partitioned.snapshotBuilder().applyBatch(.{ .group_id = 401, .commit_index = 5, .entries_bytes = acknowledgement_batch });
 
@@ -5653,7 +5653,7 @@ test "data raft apply store recovers exact split replay after injected projectio
         var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
         defer store.deinit();
 
-        const applied = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{ range_entry, prepare_entry });
+        const applied = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{ range_entry, prepare_entry });
         defer std.testing.allocator.free(applied);
         try store.snapshotBuilder().applyBatch(.{
             .group_id = 221,
@@ -5664,7 +5664,7 @@ test "data raft apply store recovers exact split replay after injected projectio
         // Fault-inject a marker regression that the atomic putBatch path cannot
         // produce. Split operations remain exactly idempotent as a final line
         // of defense if storage is externally corrupted or restored unevenly.
-        const lagging = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{range_entry});
+        const lagging = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{range_entry});
         defer std.testing.allocator.free(lagging);
         var key_buf: [128]u8 = undefined;
         const key = try RaftApplyStore.keyForGroup(&key_buf, 221);
@@ -5682,7 +5682,7 @@ test "data raft apply store recovers exact split replay after injected projectio
 
     var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
     defer store.deinit();
-    const replay = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{prepare_entry});
+    const replay = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{prepare_entry});
     defer std.testing.allocator.free(replay);
     try store.snapshotBuilder().applyBatch(.{
         .group_id = 221,
@@ -5718,7 +5718,7 @@ test "data raft apply store rejects mismatched terminal split identity" {
         .split_transition = .{ .kind = .start, .transition_id = 221, .attempt_epoch = 1, .destination_group_id = 222, .split_key = "doc:m" },
     });
     defer std.testing.allocator.free(start);
-    const setup = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const setup = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("range:doc:a:doc:z") },
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = prepare },
         .{ .term = 1, .index = 3, .entry_type = .normal, .data = start },
@@ -5734,7 +5734,7 @@ test "data raft apply store rejects mismatched terminal split identity" {
         .split_transition = .{ .kind = .rollback, .transition_id = 221, .attempt_epoch = 1, .destination_group_id = 223, .split_key = "doc:m" },
     });
     defer std.testing.allocator.free(wrong_rollback);
-    const wrong_rollback_entry = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const wrong_rollback_entry = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 4, .entry_type = .normal, .data = wrong_rollback },
     });
     defer std.testing.allocator.free(wrong_rollback_entry);
@@ -5755,7 +5755,7 @@ test "data raft apply store rejects mismatched terminal split identity" {
         },
     });
     defer std.testing.allocator.free(wrong_ack);
-    const wrong_ack_entry = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const wrong_ack_entry = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 4, .entry_type = .normal, .data = wrong_ack },
     });
     defer std.testing.allocator.free(wrong_ack_entry);
@@ -5807,7 +5807,7 @@ test "data raft apply store seeds pre-raft snapshots once at reserved index zero
     try std.testing.expectEqual(@as(u64, 0), restored_baseline.commit_index);
     try std.testing.expectEqual(@as(u64, 0), restored_baseline.last_entry_index);
 
-    const real = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+    const real = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
         .term = 1,
         .index = 1,
         .entry_type = .normal,
@@ -5836,7 +5836,7 @@ test "data raft apply store reconciles an inherited document root at an exact wa
     var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
     defer store.deinit();
 
-    const bootstrap = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+    const bootstrap = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
         .term = 1,
         .index = 1,
         .entry_type = .normal,
@@ -5875,7 +5875,7 @@ test "data raft apply store reconciles an inherited document root at an exact wa
     try std.testing.expectEqualStrings("doc:t", reconciled[1].key);
     try std.testing.expectEqual(bootstrap_watermark, (try store.latestBatch(312)).?);
 
-    const advanced = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+    const advanced = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
         .term = 1,
         .index = 2,
         .entry_type = .normal,
@@ -5910,7 +5910,7 @@ test "data raft apply store reconciles inherited documents while preserving acti
     var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
     defer store.deinit();
 
-    const setup = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const setup = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("range::") },
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("split_prepare:314:1:315:doc:024") },
         .{ .term = 1, .index = 3, .entry_type = .normal, .data = @constCast("split_start:314:1:315:doc:024") },
@@ -5977,7 +5977,7 @@ test "data raft apply store rejects a regressing source generation during active
     var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
     defer store.deinit();
 
-    const setup = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const setup = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("range::") },
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:doc:000=left") },
         .{ .term = 1, .index = 3, .entry_type = .normal, .data = @constCast("put:doc:024=boundary") },
@@ -6017,7 +6017,7 @@ test "data raft apply store transition reads fail fast during generation staging
     var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
     defer store.deinit();
 
-    const bootstrap = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+    const bootstrap = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
         .term = 1,
         .index = 1,
         .entry_type = .normal,
@@ -6031,14 +6031,14 @@ test "data raft apply store transition reads fail fast during generation staging
     });
     const watermark = (try store.latestBatch(313)) orelse return error.MissingDataBatch;
 
-    const committed = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+    const committed = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
         .term = 1,
         .index = 2,
         .entry_type = .normal,
         .data = @constCast(""),
     }});
     defer std.testing.allocator.free(committed);
-    const next: raft_state_machine.ApplyBatch = .{ .group_id = 313, .commit_index = 2, .entries_bytes = committed };
+    const next: replication_apply.ApplyBatch = .{ .group_id = 313, .commit_index = 2, .entries_bytes = committed };
 
     try store.beginGenerationPreparation(313);
     var preparation_active = true;
@@ -6127,7 +6127,7 @@ test "data raft apply store installs snapshot watermark atomically" {
         try std.testing.expectEqual(@as(u64, 50), restored.commit_index);
         try std.testing.expectEqual(@as(u64, 50), restored.last_entry_index);
 
-        const replay_at_snapshot = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+        const replay_at_snapshot = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
             .term = 7,
             .index = 50,
             .entry_type = .normal,
@@ -6143,7 +6143,7 @@ test "data raft apply store installs snapshot watermark atomically" {
         defer shard_state_store.freeGroupStateEntries(std.testing.allocator, unchanged);
         try std.testing.expectEqual(@as(usize, entry_count), unchanged.len);
 
-        const suffix = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+        const suffix = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
             .term = 7,
             .index = 51,
             .entry_type = .normal,
@@ -6171,7 +6171,7 @@ test "data raft apply store refuses stale snapshot projection regression" {
     const target_root = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/stale-snapshot-target", .{target_tmp.sub_path});
     defer std.testing.allocator.free(target_root);
 
-    const initial = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{
+    const initial = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{
         .{ .term = 1, .index = 1, .entry_type = .normal, .data = @constCast("range:doc:a:doc:z") },
         .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:doc:t={}") },
     });
@@ -6195,7 +6195,7 @@ test "data raft apply store refuses stale snapshot projection regression" {
         },
     });
     defer std.testing.allocator.free(prepare);
-    const prepare_entry = try raft_state_machine.encodeCommittedEntries(std.testing.allocator, &.{.{
+    const prepare_entry = try replication_apply.encodeCommittedEntries(std.testing.allocator, &.{.{
         .term = 1,
         .index = 3,
         .entry_type = .normal,
@@ -6511,9 +6511,9 @@ test "data apply store replay is idempotent when applied watermark lags WAL stat
         var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
         defer store.deinit();
 
-        var sm = raft_state_machine.DataStateMachine{
+        var sm = replication_apply.DataStateMachine{
             .alloc = std.testing.allocator,
-            .applied_sink = raft_state_machine.noopAppliedIndexSink(),
+            .applied_sink = replication_apply.noopAppliedIndexSink(),
             .snapshot_builder = store.snapshotBuilder(),
         };
 
@@ -6555,9 +6555,9 @@ test "data apply store replay is idempotent when applied watermark lags WAL stat
         var store = try RaftApplyStore.init(std.testing.allocator, .{ .root_dir = root });
         defer store.deinit();
 
-        var sm = raft_state_machine.DataStateMachine{
+        var sm = replication_apply.DataStateMachine{
             .alloc = std.testing.allocator,
-            .applied_sink = raft_state_machine.noopAppliedIndexSink(),
+            .applied_sink = replication_apply.noopAppliedIndexSink(),
             .snapshot_builder = store.snapshotBuilder(),
         };
         try sm.stateMachine().applyReady(201, rd.snapshot, rd.committed_entries, &.{});
@@ -6602,7 +6602,7 @@ test "privacy data raft apply batches WAL-durable commands without one SST per e
         var store = try RaftApplyStore.init(alloc, .{ .root_dir = root, .backend_runtime = runtime.ptr() });
         defer store.deinit();
         for (1..41) |index| {
-            const encoded = try raft_state_machine.encodeCommittedEntries(alloc, &.{.{ .term = 1, .index = index, .entry_type = .normal, .data = payload }});
+            const encoded = try replication_apply.encodeCommittedEntries(alloc, &.{.{ .term = 1, .index = index, .entry_type = .normal, .data = payload }});
             defer alloc.free(encoded);
             try store.snapshotBuilder().applyBatch(.{ .group_id = 91, .commit_index = index, .entries_bytes = encoded });
         }
@@ -6632,11 +6632,11 @@ test "privacy data raft apply batches WAL-durable commands without one SST per e
     }
     var reopened = try RaftApplyStore.init(alloc, .{ .root_dir = root, .backend_runtime = runtime.ptr() });
     defer reopened.deinit();
-    const replay = try raft_state_machine.encodeCommittedEntries(alloc, &.{.{ .term = 1, .index = 1, .entry_type = .normal, .data = payload }});
+    const replay = try replication_apply.encodeCommittedEntries(alloc, &.{.{ .term = 1, .index = 1, .entry_type = .normal, .data = payload }});
     defer alloc.free(replay);
     try reopened.snapshotBuilder().applyBatch(.{ .group_id = 91, .commit_index = 1, .entries_bytes = replay });
     payload[payload.len - 1] = 'y';
-    const conflict = try raft_state_machine.encodeCommittedEntries(alloc, &.{.{ .term = 1, .index = 1, .entry_type = .normal, .data = payload }});
+    const conflict = try replication_apply.encodeCommittedEntries(alloc, &.{.{ .term = 1, .index = 1, .entry_type = .normal, .data = payload }});
     defer alloc.free(conflict);
     try std.testing.expectError(error.ConflictingDataApplyBatch, reopened.snapshotBuilder().applyBatch(.{ .group_id = 91, .commit_index = 1, .entries_bytes = conflict }));
 }

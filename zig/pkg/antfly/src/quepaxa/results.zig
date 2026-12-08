@@ -112,7 +112,7 @@ pub const Results = struct {
         if (!std.mem.eql(u8, &hash, &try log.prefixHash(index))) return error.WrongApplicationHistory;
     }
 
-    pub fn outcome(self: Results, index: u64, value: u256, hash: [32]u8) !@import("../../common/replicated_write.zig").CommandResult {
+    pub fn outcome(self: Results, index: u64, value: u256, hash: [32]u8) !@import("../common/replicated_write.zig").CommandResult {
         var frame: Frame = undefined;
         try self.read(index, &frame);
         if (std.mem.readInt(u256, frame[28..60], .big) != value) return error.WrongApplicationResult;

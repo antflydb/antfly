@@ -14,8 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
-const http = @import("http_common.zig");
-const route = @import("routes.zig").Routes.quepaxa_peer;
+const http = @import("antfly_local_sources").common_http_http_common;
+pub const peer_route = "/quepaxa/v1/peer";
 
 /// Routes a single host's inbound requests to borrowed QuePaxa peers. Each
 /// peer owns its own serialization and authenticates the original request.
@@ -101,7 +101,7 @@ pub fn Router(comptime wire: type) type {
 
         fn execute(ptr: *anyopaque, a: std.mem.Allocator, req: http.HttpRequest) !http.HttpResponse {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            if (!std.mem.eql(u8, req.uri, route)) return .{ .status = 404 };
+            if (!std.mem.eql(u8, req.uri, peer_route)) return .{ .status = 404 };
             if (req.method != .POST) return .{ .status = 405 };
             const id = wire.routeHint(req.body) catch return .{ .status = 400 };
             const entry = blk: {

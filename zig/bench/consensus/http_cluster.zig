@@ -7,8 +7,8 @@ const qp = @import("quepaxa");
 const Wal = antfly.wal.WAL;
 const transport = antfly.raft.transport;
 pub const Log = qp.ReplicaLog(3, Wal);
-pub const Router = transport.QuePaxaRouter(qp.wire);
-pub const Group = transport.QuePaxaPeer(Log);
+pub const Router = antfly.quepaxa.Router(qp.wire);
+pub const Group = antfly.quepaxa.Peer(Log);
 pub const members = [3]u64{ 11, 12, 13 };
 const a = std.testing.allocator;
 

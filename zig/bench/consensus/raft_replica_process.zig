@@ -12,6 +12,20 @@ const a = std.heap.c_allocator;
 const document = @import("document_process.zig");
 const row_protocol = antfly.data.quepaxa_table.row_protocol;
 
+const HandoffSource = struct {
+    projection: []const u8,
+    store: ?antfly.data.ApplyStore = null,
+
+    pub fn verifySourceSnapshot(self: *@This(), alloc: std.mem.Allocator, plan: antfly.replication.handoff.Plan) !void {
+        self.store = try antfly.data.ApplyStore.init(alloc, .{ .root_dir = self.projection });
+        try self.store.?.verifySourceSnapshot(alloc, plan);
+    }
+
+    fn deinit(self: *@This()) void {
+        if (self.store) |*store| store.deinit();
+    }
+};
+
 fn noDocumentFault(_: *anyopaque, _: document.Cut) !void {}
 
 fn descriptor(ptr: *anyopaque, record: raft.ReplicaRecord) !engine.runtime.ReplicaDescriptor {
@@ -284,14 +298,16 @@ pub fn main(init: std.process.Init) !void {
     const projection = try std.fmt.allocPrint(a, "{s}/shard", .{root});
     defer a.free(projection);
     const native = std.mem.eql(u8, mode, "table-create") or std.mem.eql(u8, mode, "table-recover");
-    var store = try antfly.data.ApplyStore.init(a, .{ .root_dir = projection, .native_source_delegate = native });
-    defer store.deinit();
     if (std.mem.eql(u8, mode, "seal") or std.mem.eql(u8, mode, "prepare")) {
         const package = try @import("handoff_fixture.zig").read(init.io, a, args.next() orelse return error.MissingPackage);
         defer package.deinit();
         if (package.value.plan.group != group) return error.WrongGroup;
-        const key = raft.storage.quepaxa_handoff.voterKey(try @import("handoff_fixture.zig").rootKey(init.environ_map), group, node_id);
-        var held = try raft.storage.WalReplicaState.prepareQuePaxaHandoff(a, root, node_id, package.value.plan, key, &store);
+        const key = antfly.replication.handoff.voterKey(try @import("handoff_fixture.zig").rootKey(init.environ_map), group, node_id);
+        // A live Raft replica must fail the WAL ownership check before we
+        // open its application projection. Keep both owners through sealing.
+        var source: HandoffSource = .{ .projection = projection };
+        defer source.deinit();
+        var held = try raft.storage.WalReplicaState.prepareQuePaxaHandoff(a, root, node_id, package.value.plan, key, &source);
         defer held.deinit();
         var stop_after_seal = false;
         if (std.mem.eql(u8, mode, "prepare")) {
@@ -314,6 +330,8 @@ pub fn main(init: std.process.Init) !void {
         return std.Io.File.stdout().writeStreamingAll(init.io, json);
     }
     if (!native and !std.mem.eql(u8, mode, "create") and !std.mem.eql(u8, mode, "recover")) return error.InvalidMode;
+    var store = try antfly.data.ApplyStore.init(a, .{ .root_dir = projection, .native_source_delegate = native });
+    defer store.deinit();
     var documents: document.Documents = undefined;
     if (native) try documents.init(root, group, true, &store, &store, noDocumentFault);
     defer if (native) documents.deinit();

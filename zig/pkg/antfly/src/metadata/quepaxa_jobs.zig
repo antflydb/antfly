@@ -135,7 +135,7 @@ pub fn Group(comptime Peer: type) type {
             if (verifiedHistory(self.peer.log.config.application)) {
                 machine.snapshot_builder = .{ .ptr = self, .vtable = &.{ .apply_batch = applyVerifiedBatch, .build_snapshot = buildSnapshot } };
             }
-            const adapter = @import("../raft/state_machine/quepaxa_apply.zig");
+            const adapter = @import("../quepaxa/apply.zig");
             if (self.peer.log.config.application == bound_application_id and entry.slot.index == 1) {
                 const grant = try self.decodeSourceEntry(entry);
                 // The first decision establishes the destination incarnation
@@ -495,7 +495,7 @@ pub fn Voter(comptime Peer: type) type {
     return struct {
         const Self = @This();
         const Log = @typeInfo(@FieldType(Peer, "log")).pointer.child;
-        pub const Genesis = @import("../raft/storage/quepaxa_genesis.zig").Genesis(Log);
+        pub const Genesis = @import("../quepaxa/genesis.zig").Genesis(Log);
         peer: Peer,
         jobs: Group(Peer),
 

@@ -19,7 +19,7 @@ const std = @import("std");
 const replica = @import("quepaxa_replica.zig");
 const table = @import("quepaxa_table.zig");
 const transport = @import("../raft/transport/mod.zig");
-const resolver = @import("../raft/peer_resolver.zig");
+const resolver = @import("../replication/peer_resolver.zig");
 const CatalogIdentity = @import("../metadata/api.zig").CatalogIdentity;
 
 pub const Host = struct {

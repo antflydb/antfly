@@ -69,7 +69,7 @@ pub const PeerResolver = struct {
         const endpoints = try self.resolveGroupPeer(alloc, group_id, node_id);
         defer MemoryPeerResolver.freeEndpoints(alloc, endpoints);
         for (endpoints) |endpoint| switch (endpoint.protocol) {
-            .http, .https, .http2, .http3 => if (endpoint.address.len != 0) return @import("transport/routes.zig").Routes.join(alloc, endpoint.address, path),
+            .http, .https, .http2, .http3 => if (endpoint.address.len != 0) return @import("../common/http/url_path.zig").join(alloc, endpoint.address, path),
             .quic => {},
         };
         return error.NoHttpPeerEndpoint;

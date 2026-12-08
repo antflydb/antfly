@@ -22,7 +22,7 @@ const platform_time = @import("antfly_platform").time;
 const wal_mod = @import("../../storage/wal_runtime.zig");
 const storage_mod = @import("mod.zig");
 const snapshot_payload_store = @import("snapshot_payload_store.zig");
-const handoff = @import("quepaxa_handoff.zig");
+const handoff = @import("../../replication/handoff.zig");
 const storage_iface = raft_engine.runtime.storage_iface;
 
 const magic: u32 = 0x41524654; // ARFT
@@ -306,7 +306,7 @@ pub const WalReplicaState = struct {
         var io_impl = threaded_io_limits.initService(alloc);
         errdefer io_impl.deinit();
 
-        const root_lock = @import("quepaxa_genesis.zig").lockRaftRoot(io_impl.io(), layout.root_dir) catch |err| {
+        const root_lock = @import("../../replication/replica_root.zig").lockRaftRoot(io_impl.io(), layout.root_dir) catch |err| {
             // Keep the persistent WAL contention contract used by the
             // handoff controller and ordinary Raft recovery.
             if (err == error.ReplicaAlreadyOpen and cfg.wal.resolvedBackend() == .lsm)

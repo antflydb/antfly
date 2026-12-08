@@ -383,7 +383,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     const handoff_step = b.step("quepaxa-raft-handoff-test", "Seal a durable Raft shard and cold-start QuePaxa from its verified snapshot");
     handoff_step.dependOn(&cold_handoff.step);
     const receipt_module = b.createModule(.{
-        .root_source_file = b.path("pkg/antfly/src/raft/storage/quepaxa_handoff.zig"),
+        .root_source_file = b.path("pkg/antfly/src/replication/handoff.zig"),
         .target = target,
         .optimize = optimize,
     });

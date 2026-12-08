@@ -76,7 +76,7 @@ pub const PersistentReplicaState = struct {
         var snapshot_dir_owned = true;
         errdefer if (snapshot_dir_owned) alloc.free(snapshot_dir);
 
-        const root_lock = try @import("quepaxa_genesis.zig").lockRaftRoot(io_impl.io(), layout.root_dir);
+        const root_lock = try @import("../../replication/replica_root.zig").lockRaftRoot(io_impl.io(), layout.root_dir);
         var self = PersistentReplicaState{
             .alloc = alloc,
             .io_impl = io_impl,

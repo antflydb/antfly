@@ -19,7 +19,7 @@ const storage = @import("storage/mod.zig");
 const incarnation = @import("antfly_local_sources").metadata_incarnation;
 const replicated = @import("../common/replicated_write.zig");
 const sm = @import("../raft/state_machine/mod.zig");
-const adapter = @import("../raft/state_machine/quepaxa_apply.zig");
+const adapter = @import("../quepaxa/apply.zig");
 const jobs = @import("job_state.zig");
 const Owner = @import("quepaxa_owner.zig").Owner;
 const topology_protocol = @import("topology_protocol.zig");
@@ -398,7 +398,7 @@ pub fn Voter(comptime Peer: type) type {
     return struct {
         const Self = @This();
         const Log = @typeInfo(@FieldType(Peer, "log")).pointer.child;
-        pub const Genesis = @import("../raft/storage/quepaxa_genesis.zig").Genesis(Log);
+        pub const Genesis = @import("../quepaxa/genesis.zig").Genesis(Log);
 
         peer: Peer,
         catalog: Group(Peer),

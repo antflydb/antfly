@@ -48,7 +48,7 @@ pub fn run(comptime Group: type, peers: *[3]Group, group: u64, dir: std.testing.
             var store = try antfly.data.RaftApplyStore.init(a, .{ .root_dir = root });
             defer store.deinit();
             var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() };
-            var sink = sm.QuePaxaApply{ .machine = machine.stateMachine(), .cursor_ctx = &store, .read_cursor = cursor };
+            var sink = antfly.quepaxa.Apply{ .machine = machine.stateMachine(), .cursor_ctx = &store, .read_cursor = cursor };
             var rng = std.Random.DefaultPrng.init(212 + reader_index);
             try self.start.wait(std.testing.io);
             for (&self.reads[reader_index], 0..) |*op, i| {

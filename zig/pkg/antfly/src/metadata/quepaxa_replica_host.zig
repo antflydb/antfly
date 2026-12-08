@@ -16,6 +16,7 @@
 //! Owns the storage and peer registration of one QuePaxa metadata replica.
 const std = @import("std");
 const qp = @import("quepaxa");
+const quepaxa = @import("../quepaxa/mod.zig");
 const transport = @import("../raft/transport/mod.zig");
 const wal = @import("../storage/wal_runtime.zig");
 const storage = @import("storage/mod.zig");
@@ -24,11 +25,11 @@ const incarnation = @import("antfly_local_sources").metadata_incarnation;
 
 pub fn Host(comptime voters: usize, comptime Application: type) type {
     const Log = qp.ReplicaLog(voters, wal.WAL);
-    const Peer = transport.QuePaxaPeer(Log);
+    const Peer = quepaxa.Peer(Log);
     const Voter = Application.Voter(Peer);
     const Profile = Application.Profile;
-    const Genesis = @import("../raft/storage/quepaxa_genesis.zig").Genesis(Log);
-    const Router = transport.QuePaxaRouter(qp.wire);
+    const Genesis = quepaxa.Genesis(Log);
+    const Router = quepaxa.Router(qp.wire);
     return struct {
         const Self = @This();
         pub const activate = Application.activate;
@@ -39,7 +40,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
         log: Log,
         store: storage.ApplyStore,
         http: transport.StdHttpExecutor,
-        resolver: @import("../raft/peer_resolver.zig").MemoryPeerResolver,
+        resolver: @import("../replication/peer_resolver.zig").MemoryPeerResolver,
         voter: Voter,
         router: *Router,
         owns_router: bool,

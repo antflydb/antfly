@@ -19,11 +19,11 @@
 const std = @import("std");
 const fs = @import("antfly_runtime_fs").fs_paths;
 const raft = @import("raft_engine");
-const application_entry = @import("quepaxa_apply.zig");
-const results_mod = @import("quepaxa_results.zig");
-const Snapshot = @import("quepaxa_application_snapshot.zig").Snapshot;
-const handoff = @import("../storage/quepaxa_handoff.zig");
-const return_outcome = @import("../storage/quepaxa_return_outcome.zig");
+const application_entry = @import("apply.zig");
+const results_mod = @import("results.zig");
+const Snapshot = @import("application_snapshot.zig").Snapshot;
+const handoff = @import("../replication/handoff.zig");
+const return_outcome = @import("../replication/return_outcome.zig");
 
 pub const CheckpointedApply = struct {
     pub const Observer = results_mod.Observer;
@@ -248,7 +248,7 @@ pub const CheckpointedApply = struct {
         return if (self.results) |results| results.observer.native_first_application else null;
     }
 
-    pub fn commandResult(self: *const CheckpointedApply, group: u64, index: u64, value: u256, hash: [32]u8) !@import("../../common/replicated_write.zig").CommandResult {
+    pub fn commandResult(self: *const CheckpointedApply, group: u64, index: u64, value: u256, hash: [32]u8) !@import("../common/replicated_write.zig").CommandResult {
         if (index > try self.appliedIndex(group)) return error.ApplicationResultPending;
         const results = self.results orelse return error.ApplicationResultsUnavailable;
         return results.outcome(index, value, hash);

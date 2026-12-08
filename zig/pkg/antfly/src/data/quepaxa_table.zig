@@ -39,7 +39,7 @@ const InitialChildMutation = struct {
 };
 pub const WorkToken = shard_work.Token;
 
-pub const Genesis = @import("../raft/storage/quepaxa_genesis.zig").Genesis;
+pub const Genesis = @import("../quepaxa/mod.zig").Genesis;
 
 const linked_storage = @import("storage_source_options").control_only;
 // This profile supports revisioned rows on both physical and linked owners.

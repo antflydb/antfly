@@ -17,10 +17,10 @@
 //! recorder mutations share a serialization boundary. Outbound socket work
 //! runs after releasing it, including when a peer calls back concurrently.
 const std = @import("std");
-const http = @import("http_common.zig");
-const replicated = @import("../../common/replicated_write.zig");
-const route = @import("routes.zig").Routes.quepaxa_peer;
-const raft_handoff = @import("../storage/quepaxa_handoff.zig");
+const http = @import("antfly_local_sources").common_http_http_common;
+const replicated = @import("../common/replicated_write.zig");
+const route = @import("router.zig").peer_route;
+const raft_handoff = @import("../replication/handoff.zig");
 
 pub fn Peer(comptime Log: type) type {
     const Wire = Log.PeerProtocol;
@@ -32,7 +32,7 @@ pub fn Peer(comptime Log: type) type {
             response: http.HttpResponse,
             message: Wire.Message,
         };
-        pub const HandoffClient = @import("quepaxa_handoff.zig").Client(Log);
+        pub const HandoffClient = @import("handoff_client.zig").Client(Log);
         pub const Config = struct {
             // Dedicated cluster peer key, supplied through the host's secret
             // configuration. All members are trusted under the crash model.
@@ -41,7 +41,7 @@ pub fn Peer(comptime Log: type) type {
             endpoints: [n][]const u8 = @splat(""),
             /// When supplied, resolve every remote RPC through the live host
             /// view. Membership and frame authentication come from the WAL.
-            peer_resolver: ?@import("../peer_resolver.zig").PeerResolver = null,
+            peer_resolver: ?@import("../replication/peer_resolver.zig").PeerResolver = null,
             max_frame_bytes: usize,
             request_timeout_ms: u32,
             max_prefix_entries_per_vote: usize = 32,

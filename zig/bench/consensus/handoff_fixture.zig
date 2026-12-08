@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 const std = @import("std");
-const handoff = @import("antfly").raft.storage.quepaxa_handoff;
+const handoff = @import("antfly").replication.handoff;
 
 pub const Package = struct {
     plan: handoff.Plan,

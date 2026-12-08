@@ -210,9 +210,9 @@ test "QuePaxa HTTP catalog voter requires its enrolled projection before mountin
     const Wal = antfly.wal.WAL;
     const Log = @import("quepaxa").ReplicaLog(1, Wal);
     const transport = antfly.raft.transport;
-    const Peer = transport.QuePaxaPeer(Log);
+    const Peer = antfly.quepaxa.Peer(Log);
     const Voter = catalog.Voter(Peer);
-    const Router = transport.QuePaxaRouter(@import("quepaxa").wire);
+    const Router = antfly.quepaxa.Router(@import("quepaxa").wire);
     const io = std.testing.io;
     const group = 41;
     const cfg: Log.Config = .{
@@ -976,7 +976,7 @@ test "QuePaxa HTTP metadata job handoff fences delayed publications through reop
             const JobGroup = antfly.metadata.quepaxa_jobs.Group(@import("http_cluster.zig").Group);
             try std.testing.expectError(error.WrongJobApplication, JobGroup.init(&cluster.peers[i], &store));
             var machine = sm.MetadataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() };
-            var sink = sm.QuePaxaApply{ .machine = machine.stateMachine(), .cursor_ctx = &store, .read_cursor = metadataApplied };
+            var sink = antfly.quepaxa.Apply{ .machine = machine.stateMachine(), .cursor_ctx = &store, .read_cursor = metadataApplied };
             const start: usize = switch (pass) {
                 0 => 0,
                 1 => 2,

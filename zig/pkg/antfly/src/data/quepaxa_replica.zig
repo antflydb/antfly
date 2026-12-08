@@ -17,6 +17,7 @@
 //! placement authority, and the shared application and storage owners.
 const std = @import("std");
 const qp = @import("quepaxa");
+const quepaxa = @import("../quepaxa/mod.zig");
 const transport = @import("../raft/transport/mod.zig");
 const managed_host = @import("../raft/managed_host.zig");
 const wal = @import("../storage/wal_runtime.zig");
@@ -25,11 +26,11 @@ const placement = @import("../metadata/initial_placement.zig");
 const metadata = @import("../metadata/api.zig");
 const table = @import("quepaxa_table.zig");
 const TableApply = @import("runtime.zig").RaftTableApplyStateMachine;
-const Checkpoint = state_machine.QuePaxaCheckpointedApply;
-const committedEntry = @import("../raft/state_machine/quepaxa_apply.zig").committedEntry;
+const Checkpoint = quepaxa.CheckpointedApply;
+const committedEntry = @import("../quepaxa/apply.zig").committedEntry;
 const linked_storage = @import("storage_source_options").control_only;
 
-pub const Router = transport.QuePaxaRouter(qp.wire);
+pub const Router = quepaxa.Router(qp.wire);
 
 pub const PlacementAuthority = struct {
     catalog: metadata.CatalogIdentity,
@@ -49,12 +50,12 @@ pub const PlacementAuthority = struct {
 
 pub fn Replica(comptime voters: usize) type {
     const Log = qp.ReplicaLog(voters, wal.WAL);
-    const Peer = transport.QuePaxaPeer(Log);
+    const Peer = quepaxa.Peer(Log);
     const Genesis = table.Genesis(Log);
     const Mount = table.Mount(Peer, Checkpoint);
     return struct {
         const Self = @This();
-        const Follower = transport.QuePaxaFollower(Peer, Checkpoint);
+        const Follower = quepaxa.Follower(Peer, Checkpoint);
 
         pub const Options = struct {
             root: []const u8,

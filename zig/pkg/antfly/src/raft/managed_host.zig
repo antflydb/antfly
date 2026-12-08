@@ -2065,7 +2065,7 @@ test "managed host default compiled projection preserves its delegate requiremen
     try std.testing.expect(builder.requiresApplyDelegate());
     var machine: state_machine.DataStateMachine = .{
         .alloc = std.testing.allocator,
-        .applied_sink = @import("state_machine/applied_sink.zig").noopAppliedIndexSink(),
+        .applied_sink = @import("../replication/applied_sink.zig").noopAppliedIndexSink(),
         .snapshot_builder = builder,
     };
     try std.testing.expectError(error.StorageKernelOwnerUnavailable, machine.stateMachine().applyReady(11, null, &.{.{ .term = 1, .index = 1, .entry_type = .normal, .data = &.{} }}, &.{}));

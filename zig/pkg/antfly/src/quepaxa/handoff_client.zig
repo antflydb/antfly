@@ -15,7 +15,7 @@
 
 //! Read a sealed predecessor from an old replica using a receiver-specific key.
 const std = @import("std");
-const http = @import("http_common.zig");
+const http = @import("antfly_local_sources").common_http_http_common;
 
 pub fn Client(comptime Log: type) type {
     const Wire = Log.PeerProtocol;
@@ -31,7 +31,7 @@ pub fn Client(comptime Log: type) type {
         key: [32]u8,
         endpoint: []const u8 = "",
         /// Resolve the predecessor donor, including when it is outside the successor roster.
-        peer_resolver: ?@import("../peer_resolver.zig").PeerResolver = null,
+        peer_resolver: ?@import("../replication/peer_resolver.zig").PeerResolver = null,
         transport: http.RequestExecutor,
         max_bytes: usize,
         timeout_ms: u32,
@@ -41,7 +41,7 @@ pub fn Client(comptime Log: type) type {
             const request: Wire.Frame = .{ .from = self.receiver, .to = self.donor, .slot = .{ .group = self.group, .configuration = self.epoch, .index = index }, .message = message };
             const frame = try Wire.encode(a, &self.key, self.max_bytes, request);
             defer a.free(frame);
-            const resolved = if (self.peer_resolver) |resolver| try resolver.resolveHttpUri(a, self.group, self.donor, @import("routes.zig").Routes.quepaxa_peer) else null;
+            const resolved = if (self.peer_resolver) |resolver| try resolver.resolveHttpUri(a, self.group, self.donor, @import("router.zig").peer_route) else null;
             defer if (resolved) |uri| a.free(uri);
             const uri = resolved orelse self.endpoint;
             if (uri.len == 0) return error.UnknownPeer;

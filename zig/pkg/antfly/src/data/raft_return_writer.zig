@@ -18,7 +18,7 @@
 const std = @import("std");
 const qp = @import("quepaxa");
 const write_contract = @import("../common/replicated_write.zig");
-const outcome_codec = @import("../raft/storage/quepaxa_return_outcome.zig");
+const outcome_codec = @import("../replication/return_outcome.zig");
 
 pub const encodeOutcome = outcome_codec.encode;
 

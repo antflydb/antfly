@@ -14,9 +14,10 @@
 // limitations under the License.
 
 const std = @import("std");
+const url_path = @import("../../common/http/url_path.zig");
 
 pub const Routes = struct {
-    pub const quepaxa_peer = "/quepaxa/v1/peer";
+    pub const quepaxa_peer = @import("../../quepaxa/router.zig").peer_route;
     pub const raft_batch = "/raft/v1/batch";
     pub const snapshot_upload = "/raft/v1/snapshot/upload";
     pub const snapshot_fetch = "/raft/v1/snapshot/fetch";
@@ -25,40 +26,8 @@ pub const Routes = struct {
     pub const health = "/raft/v1/health";
     pub const capabilities = "/internal/v1/capabilities";
 
-    pub fn join(alloc: std.mem.Allocator, base: []const u8, path: []const u8) ![]u8 {
-        const total_len, const trimmed_base, const needs_separator = joinParts(base, path);
-        const joined = try alloc.alloc(u8, total_len);
-        errdefer alloc.free(joined);
-        writeJoined(joined, trimmed_base, path, needs_separator);
-        return joined;
-    }
-
-    pub fn joinInto(buf: []u8, base: []const u8, path: []const u8) error{NoSpace}![]u8 {
-        const total_len, const trimmed_base, const needs_separator = joinParts(base, path);
-        if (total_len > buf.len) return error.NoSpace;
-        writeJoined(buf[0..total_len], trimmed_base, path, needs_separator);
-        return buf[0..total_len];
-    }
-
-    fn joinParts(base: []const u8, path: []const u8) struct { usize, []const u8, bool } {
-        const trimmed_base = if (std.mem.endsWith(u8, base, "/") and std.mem.startsWith(u8, path, "/"))
-            base[0 .. base.len - 1]
-        else
-            base;
-        const needs_separator = !std.mem.endsWith(u8, trimmed_base, "/") and !std.mem.startsWith(u8, path, "/");
-        const total_len = trimmed_base.len + @intFromBool(needs_separator) + path.len;
-        return .{ total_len, trimmed_base, needs_separator };
-    }
-
-    fn writeJoined(joined: []u8, trimmed_base: []const u8, path: []const u8, needs_separator: bool) void {
-        @memcpy(joined[0..trimmed_base.len], trimmed_base);
-        var offset = trimmed_base.len;
-        if (needs_separator) {
-            joined[offset] = '/';
-            offset += 1;
-        }
-        @memcpy(joined[offset .. offset + path.len], path);
-    }
+    pub const join = url_path.join;
+    pub const joinInto = url_path.joinInto;
 
     fn appendSuffix(alloc: std.mem.Allocator, prefix: []const u8, suffix: []const u8) ![]u8 {
         const out = try alloc.alloc(u8, prefix.len + 1 + suffix.len);
