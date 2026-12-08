@@ -693,7 +693,7 @@ pub fn appendJsonFieldName(
     try out.append(alloc, ':');
 }
 
-pub fn appendFilterWireField(
+fn appendFilterWireField(
     alloc: std.mem.Allocator,
     out: *std.ArrayListUnmanaged(u8),
     first: *bool,
@@ -717,7 +717,7 @@ pub fn appendFilterWireField(
     try appendJsonFieldString(alloc, out, first, binary_name, text);
 }
 
-fn appendJsonFieldString(
+pub fn appendJsonFieldString(
     alloc: std.mem.Allocator,
     out: *std.ArrayListUnmanaged(u8),
     first: *bool,
