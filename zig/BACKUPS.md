@@ -324,6 +324,13 @@ SHA-256 when the archive carries a companion manifest. With an empty
 manifest it still authenticates every frame and the terminal marker and
 pins each sparse group before rereading it.
 
+On macOS arm64, six alternating trials per path measured the positional
+reader opening an AFE archive with an empty manifest, seeking to its
+trailer, then reading the body. In ReleaseFast, the median fell from 5.99
+to 2.34 ms for 1,409,024 bytes and from 185.08 to 169.13 ms for 44,933,120
+bytes. These trials measured archive reading before database import and
+index finalization.
+
 Five interleaved native Debug inspection trials on the same 1,414,206-byte
 archive returned identical 64-document inventories.
 Median inspection time was 0.856 s with sparse reads and 0.528 s with the
