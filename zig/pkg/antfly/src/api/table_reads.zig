@@ -87,6 +87,7 @@ const query_api = @import("antfly_local_sources").api_query;
 const query_contract = @import("antfly_local_sources").api_query_contract;
 const public_limits = @import("antfly_public_limits");
 const distributed_graph = @import("distributed_graph.zig");
+const distributed_graph_retrievers = @import("distributed_graph_retrievers.zig");
 const runtime_status = @import("antfly_local_sources").api_runtime_status;
 const table_read_source = @import("antfly_local_sources").api_table_read_source;
 const linked_storage = control_only_storage_sources;
@@ -5605,6 +5606,51 @@ pub const ProvisionedTableReadSource = struct {
             }
         }
 
+        if (distributed_graph_retrievers.requiresDistributedGraphRetrieverCoordinator(group_ids.len, req)) {
+            // Distributed graph execution can cross table boundaries (see the
+            // identical comment on the graph_queries coordinator branch
+            // below). Release admission before the cross-range traversal
+            // fanout and reacquire it once every target-table worker has
+            // completed.
+            prepared.releaseActivity();
+            var worker_ctx = ProvisionedGraphWorkerContext.init(routed);
+            const worker = worker_ctx.worker();
+            var merged = distributed_graph_retrievers.executeDistributedGraphRetrievers(
+                alloc,
+                .{ .ctx = routed, .func = provisionedAcrossGroupsFanoutCallback },
+                routed.catalog,
+                worker,
+                group_ids,
+                table_name,
+                req,
+                .stale,
+            ) catch |err| {
+                try routed.reacquirePinnedSpanRead(alloc, table_name, readPreparationKindForQuery(req), &prepared);
+                return normalizeDistributedQueryOperationalError(err);
+            };
+            try routed.reacquirePinnedSpanRead(alloc, table_name, readPreparationKindForQuery(req), &prepared);
+            try checkQueryDeadline(req);
+            defer merged.deinit();
+            const stamped_req = requestWithResultIdentityGeneration(req, merged);
+            var meta: query_api.QueryResponseMeta = .{
+                .took_ms = @intCast(@divTrunc(self.monotonicNs() - start_ns, std.time.ns_per_ms)),
+                .shard_count = logical_shard_count,
+                .merged = true,
+            };
+            defer meta.deinit(alloc);
+            applyProvisionedQueryAggregations(routed, alloc, group_ids, table_name, stamped_req, &merged, &meta, null, null, .stale) catch |err| switch (err) {
+                error.ResidentDbRetryRequired => {
+                    prepared.releaseActivity();
+                    try routed.prepareResidentGroupsForReadRetry(alloc, table_name, group_ids);
+                    return err;
+                },
+                else => return err,
+            };
+            try checkQueryDeadline(stamped_req);
+            try applyQueryPostProcessing(alloc, stamped_req, &merged, &meta, routed.managedReadRuntimeConfig().forTable(table_name));
+            return try query_api.encodeQueryResponsesWithDelivery(alloc, table_name, stamped_req, meta, merged, delivery);
+        }
+
         if (requiresDistributedGraphCoordinator(group_ids.len, req)) {
             const base_req = graphCoordinatorBaseRequest(req);
             var merged = queryProvisionedAcrossGroups(routed, alloc, group_ids, base_req, table_name, .stale) catch |err| switch (err) {
@@ -8365,6 +8411,33 @@ pub const HostedProvisionedTableReadSource = struct {
                 return try queryResponseRemote(self.internalExecutor(), alloc, route.remote.base_uri, group_ids[0], table_name, graphScopedSearchRequest(req, group_ids.len, table_name, self.io_impl));
         }
 
+        if (distributed_graph_retrievers.requiresDistributedGraphRetrieverCoordinator(group_ids.len, req)) {
+            const worker = hostedGraphWorker(self);
+            var merged = distributed_graph_retrievers.executeDistributedGraphRetrievers(
+                alloc,
+                .{ .ctx = self, .func = hostedAcrossGroupsFanoutCallback },
+                self.catalog,
+                worker,
+                group_ids,
+                table_name,
+                req,
+                consistency,
+            ) catch |err| return normalizeDistributedQueryOperationalError(err);
+            try checkQueryDeadline(req);
+            defer merged.deinit();
+            const stamped_req = requestWithResultIdentityGeneration(req, merged);
+            var meta: query_api.QueryResponseMeta = .{
+                .took_ms = @intCast(@divTrunc(self.monotonicNs() - start_ns, std.time.ns_per_ms)),
+                .shard_count = logical_shard_count,
+                .merged = true,
+            };
+            defer meta.deinit(alloc);
+            try applyHostedProvisionedQueryAggregations(self, alloc, group_ids, table_name, stamped_req, &merged, &meta, null, null, consistency);
+            try checkQueryDeadline(stamped_req);
+            try applyQueryPostProcessing(alloc, stamped_req, &merged, &meta, self.managedReadRuntimeConfig().forTable(table_name));
+            return try query_api.encodeQueryResponsesWithDelivery(alloc, table_name, stamped_req, meta, merged, delivery);
+        }
+
         if (requiresDistributedGraphCoordinator(group_ids.len, req)) {
             const base_req = graphCoordinatorBaseRequest(req);
             var merged = try queryHostedAcrossGroups(self, alloc, group_ids, base_req, table_name, consistency);
@@ -10731,6 +10804,35 @@ fn graphScopedSearchRequest(
     scoped.graph_index_complete_snapshot = true;
     if (scoped.graph_ttl_now_ns == 0) scoped.graph_ttl_now_ns = graphDeadlineRealtimeNs(io_impl);
     return scoped;
+}
+
+/// Type-erases `queryProvisionedAcrossGroups` for
+/// `distributed_graph_retrievers.AcrossGroupsFanout`, which runs several
+/// internal single-list fanouts without knowing which table-read source
+/// owns the request.
+fn provisionedAcrossGroupsFanoutCallback(
+    ctx: ?*anyopaque,
+    alloc: std.mem.Allocator,
+    group_ids: []const u64,
+    req: db_mod.types.SearchRequest,
+    table_name: []const u8,
+    consistency: raft_mod.ReadConsistency,
+) anyerror!db_mod.types.SearchResult {
+    const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ctx.?));
+    return queryProvisionedAcrossGroups(self, alloc, group_ids, req, table_name, consistency);
+}
+
+/// Hosted counterpart of `provisionedAcrossGroupsFanoutCallback`.
+fn hostedAcrossGroupsFanoutCallback(
+    ctx: ?*anyopaque,
+    alloc: std.mem.Allocator,
+    group_ids: []const u64,
+    req: db_mod.types.SearchRequest,
+    table_name: []const u8,
+    consistency: raft_mod.ReadConsistency,
+) anyerror!db_mod.types.SearchResult {
+    const self: *HostedProvisionedTableReadSource = @ptrCast(@alignCast(ctx.?));
+    return queryHostedAcrossGroups(self, alloc, group_ids, req, table_name, consistency);
 }
 
 fn requiresDistributedGraphCoordinator(
@@ -28790,6 +28892,26 @@ fn consumerTests() type {
             req.graph_table_read_authorizer = null;
             try std.testing.expect(!requiresDistributedGraphCoordinator(1, req));
             try std.testing.expect(requiresDistributedGraphCoordinator(2, req));
+        }
+
+        test "graph retrievers require the distributed coordinator only past one group" {
+            const retrievers = [_]db_mod.types.NamedGraphRetriever{.{
+                .name = "near",
+                .start_set = "$full_text_results",
+                .query = .{
+                    .query_type = .traverse,
+                    .index_name = "graph_idx",
+                    .start_nodes = .{ .result_ref = .{ .ref = "$query_results" } },
+                },
+            }};
+            const req = db_mod.types.SearchRequest{ .graph_retrievers = &retrievers };
+
+            try std.testing.expect(!distributed_graph_retrievers.requiresDistributedGraphRetrieverCoordinator(1, req));
+            try std.testing.expect(distributed_graph_retrievers.requiresDistributedGraphRetrieverCoordinator(2, req));
+            try std.testing.expect(distributed_graph_retrievers.requiresDistributedGraphRetrieverCoordinator(3, req));
+
+            const no_retrievers = db_mod.types.SearchRequest{};
+            try std.testing.expect(!distributed_graph_retrievers.requiresDistributedGraphRetrieverCoordinator(3, no_retrievers));
         }
 
         test "single-group graph requests carry the complete-snapshot execution scope" {

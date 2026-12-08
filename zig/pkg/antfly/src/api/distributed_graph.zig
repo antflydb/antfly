@@ -1846,6 +1846,88 @@ pub fn executeCrossRange(
     }
 }
 
+/// Executes one `traverse` retriever's graph query across every shard,
+/// seeded from an already globally-merged start list rather than a
+/// shard-local one, and returns the reached nodes as a ranked hit list
+/// scored `1 / (1 + distance)` -- the same convention the shard-local graph
+/// retriever applies (`search_exec.appendGraphRetrieverSets`), built from
+/// the reached nodes (the traversal hydrates no documents). Callers read
+/// `result.hits`/`.total_hits` only; everything else on the returned
+/// `GraphSearchResult` (paths, metrics, matches) is unused here and may be
+/// ignored, but the whole value must still be `deinit`ed.
+///
+/// The request's membership filter applies to the returned nodes only; the
+/// caller admits them (`distributed_graph_retrievers.admitReachedMembers`).
+pub fn executeCrossRangeGraphRetriever(
+    alloc: std.mem.Allocator,
+    catalog: table_catalog.CatalogSource,
+    worker: Worker,
+    table_name: []const u8,
+    req: db_mod.types.SearchRequest,
+    base_result: db_mod.types.SearchResult,
+    retriever_query: graph_query_mod.GraphQuery,
+    retriever_name: []const u8,
+    start_hits: []const db_mod.types.SearchHit,
+    consistency: raft_mod.ReadConsistency,
+) !db_mod.types.GraphSearchResult {
+    if (retriever_query.query_type != .traverse) return error.UnsupportedQueryRequest;
+
+    var query = retriever_query;
+    const selector_limit: usize = switch (query.start_nodes) {
+        .result_ref => |ref| if (ref.limit == 0) start_hits.len else @min(@as(usize, ref.limit), start_hits.len),
+        .keys, .identities => start_hits.len,
+    };
+    const seeds = start_hits[0..selector_limit];
+    const identities = try alloc.alloc(graph_query_mod.NodeIdentity, seeds.len);
+    defer alloc.free(identities);
+    for (seeds, identities) |hit, *identity| identity.* = .{ .key = hit.id, .table = hit.source_table };
+    query.start_nodes = .{ .identities = identities };
+
+    var graph_req = req;
+    graph_req.graph_retrievers = &.{};
+    graph_req.graph_retrievers_json = "";
+    graph_req.resolved_doc_filter = null;
+    graph_req.resolved_doc_filter_owned = false;
+    graph_req.resolved_doc_filter_wire_context = null;
+    const named = [_]db_mod.types.NamedGraphQuery{.{ .name = retriever_name, .query = query }};
+    graph_req.graph_queries = &named;
+
+    const results = try executeCrossRange(alloc, catalog, worker, table_name, graph_req, base_result, consistency);
+    defer alloc.free(results);
+    std.debug.assert(results.len == 1);
+    var result = results[0];
+    errdefer result.deinit(alloc);
+
+    // Traversal results carry reached nodes; hits exist only when documents
+    // were hydrated. Rank the nodes: same-table only, as on the shard path.
+    var ranked = std.ArrayListUnmanaged(db_mod.types.SearchHit).empty;
+    errdefer {
+        for (ranked.items) |*hit| hit.deinit(alloc);
+        ranked.deinit(alloc);
+    }
+    try ranked.ensureTotalCapacity(alloc, result.nodes.len);
+    for (result.nodes) |node| {
+        if (node.table) |node_table| if (!std.mem.eql(u8, node_table, table_name)) continue;
+        ranked.appendAssumeCapacity(.{
+            .id = try alloc.dupe(u8, node.key),
+            .score = @floatCast(1.0 / (1.0 + @max(node.distance, 0))),
+        });
+    }
+    for (result.hits) |*hit| hit.deinit(alloc);
+    if (result.hits.len > 0) alloc.free(result.hits);
+    result.hits = try ranked.toOwnedSlice(alloc);
+    std.mem.sort(db_mod.types.SearchHit, result.hits, {}, struct {
+        fn less(_: void, left: db_mod.types.SearchHit, right: db_mod.types.SearchHit) bool {
+            const l = left.score orelse 0;
+            const r = right.score orelse 0;
+            if (l != r) return l > r;
+            return std.mem.lessThan(u8, left.id, right.id);
+        }
+    }.less);
+    result.total_hits = @intCast(result.hits.len);
+    return result;
+}
+
 pub fn executeCrossRangeWithMatchAnchors(
     alloc: std.mem.Allocator,
     catalog: table_catalog.CatalogSource,
