@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const server_group_metadata = @import("../storage/server_group_metadata.zig");
+const topology_trace = @import("../topology_trace.zig");
 const server_coordinated_ttl = @import("../storage/server_coordinated_ttl.zig");
 const hot_standby_publisher_adapter = @import("../storage/hot_standby/db_commit.zig");
 const std = @import("std");
@@ -22096,6 +22097,7 @@ pub const DataServer = struct {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         try op.table_contract.validateForSplit();
         if (self.data_raft != null) {
+            errdefer topology_trace.emit("split.exec", .{ .tid = op.transition_id, .epoch = op.attempt_epoch, .action = "prepare", .result = "error", .err = "" });
             try self.requireLocalDataRaftLeader(op.source_group_id);
             var lane = self.replicated_transition_action_lanes.tryAcquire(op.source_group_id) orelse
                 return error.TransitionOperationBusy;
@@ -22138,6 +22140,7 @@ pub const DataServer = struct {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         try op.table_contract.validateForSplit();
         if (self.data_raft != null) {
+            errdefer topology_trace.emit("split.exec", .{ .tid = op.transition_id, .epoch = op.attempt_epoch, .action = "start", .result = "error", .err = "" });
             try self.requireLocalDataRaftLeader(op.source_group_id);
             var lane = self.replicated_transition_action_lanes.tryAcquire(op.source_group_id) orelse
                 return error.TransitionOperationBusy;
@@ -22180,6 +22183,7 @@ pub const DataServer = struct {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         try op.table_contract.validateForSplit();
         if (self.data_raft != null) {
+            errdefer topology_trace.emit("split.exec", .{ .tid = op.transition_id, .epoch = op.attempt_epoch, .action = "bootstrap", .result = "error", .err = "" });
             try self.requireLocalDataRaftLeader(op.source_group_id);
             try self.enqueueReplicatedSplitAction(.bootstrap, op.transition_id, op.attempt_epoch, op.source_group_id, op.destination_group_id, op.table_contract);
             return;
@@ -22220,6 +22224,7 @@ pub const DataServer = struct {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         try op.table_contract.validateForSplit();
         if (self.data_raft != null) {
+            errdefer topology_trace.emit("split.exec", .{ .tid = op.transition_id, .epoch = op.attempt_epoch, .action = "catch_up", .result = "error", .err = "" });
             try self.requireLocalDataRaftLeader(op.source_group_id);
             try self.enqueueReplicatedSplitAction(.catch_up, op.transition_id, op.attempt_epoch, op.source_group_id, op.destination_group_id, op.table_contract);
             return;
@@ -22275,6 +22280,7 @@ pub const DataServer = struct {
             defer self.server.invalidateLocalGroupStatusCache();
             defer self.releaseLane();
             self.runAction() catch |err| {
+                topology_trace.emit("split.lane_end", .{ .tid = self.transition_id, .epoch = self.attempt_epoch, .kind = @tagName(self.kind), .ok = false, .err = @errorName(err) });
                 std.log.warn("replicated split action failed kind={s} transition_id={} attempt_epoch={} source_group_id={} destination_group_id={} err={s}", .{
                     @tagName(self.kind),
                     self.transition_id,
@@ -22285,6 +22291,7 @@ pub const DataServer = struct {
                 });
                 return err;
             };
+            topology_trace.emit("split.lane_end", .{ .tid = self.transition_id, .epoch = self.attempt_epoch, .kind = @tagName(self.kind), .ok = true, .err = "" });
             // Release the per-source transition owner before a scheduler hook
             // can suspend this durable job.
             self.releaseLane();
@@ -22370,6 +22377,7 @@ pub const DataServer = struct {
             .table_contract = owned_table_contract,
         };
         caller_owns_lane = false;
+        topology_trace.emit("split.exec", .{ .tid = transition_id, .epoch = attempt_epoch, .action = @tagName(kind), .result = "queued", .err = "" });
         // Manual runtimes execute durable jobs inline. If run() fails it has
         // already released the lane, whereas a submission failure before
         // run() leaves the lane attached to the job. Inspect the transferred
@@ -22595,6 +22603,7 @@ pub const DataServer = struct {
         defer freeDataRaftHandoffMetadata(work_alloc, handoff);
         try self.requireReplicatedTransitionActionActive(source_group_id);
         try validateReplicatedSplitTransfer(handoff.split_state, transition_id, attempt_epoch, destination_group_id);
+        topology_trace.emit("split.lane_begin", .{ .tid = transition_id, .epoch = attempt_epoch, .kind = "bootstrap", .cursor = handoff.base_delta_sequence, .target = handoff.base_delta_sequence });
         std.log.info("split bootstrap captured transition_id={} source_group_id={} destination_group_id={} watermark={}", .{
             transition_id,
             source_group_id,
@@ -22761,6 +22770,7 @@ pub const DataServer = struct {
         else
             split_key;
         if (try planReplicatedSplitTransition(observation.state, observation.terminal, transition_id, attempt_epoch, destination_group_id, kind, effective_split_key) == .idempotent) {
+            topology_trace.emit("split.exec", .{ .tid = transition_id, .epoch = attempt_epoch, .action = @tagName(kind), .result = "idempotent", .err = "" });
             if (kind == .finalize and try transitionHasCoordinatedConstraints(self.alloc, table_contract))
                 try self.releaseRelationalSplitDestination(destination_group_id, source_group_id, transition_id, attempt_epoch, table_contract);
             if (kind == .rollback and try transitionHasCoordinatedConstraints(self.alloc, table_contract))
@@ -22782,6 +22792,7 @@ pub const DataServer = struct {
                 .split_key = effective_split_key,
             },
         }, .{ .discovery = .cached });
+        topology_trace.emit("split.exec", .{ .tid = transition_id, .epoch = attempt_epoch, .action = @tagName(kind), .result = "proposed", .err = "" });
         if (kind == .finalize and try transitionHasCoordinatedConstraints(self.alloc, table_contract))
             try self.releaseRelationalSplitDestination(destination_group_id, source_group_id, transition_id, attempt_epoch, table_contract);
         if (kind == .rollback and try transitionHasCoordinatedConstraints(self.alloc, table_contract))
@@ -22878,6 +22889,7 @@ pub const DataServer = struct {
         const source_seq = try source_store.currentSplitDeltaSequence(self.alloc, source_group_id);
         const source_ack = try self.splitProgressForSource(transition_id, attempt_epoch, source_group_id, destination_group_id);
         const after_seq = if (source_ack) |ack| ack else 0;
+        topology_trace.emit("split.lane_begin", .{ .tid = transition_id, .epoch = attempt_epoch, .kind = "catch_up", .cursor = after_seq, .target = source_seq });
         if (try transitionHasCoordinatedConstraints(work_alloc, table_contract)) {
             _ = try self.ensureRelationalSplitFence(source_group_id, destination_group_id, transition_id, attempt_epoch, .split_source, table_contract);
             if (source_ack == null or after_seq != source_seq) return error.IntegrityHandoffSequenceChanged;
@@ -22937,6 +22949,7 @@ pub const DataServer = struct {
                     .deletes = deletes.items,
                     .sync_level = .write,
                 }, destination_discovery);
+                topology_trace.emit("split.delta_push", .{ .tid = transition_id, .epoch = attempt_epoch, .seq = delta.sequence, .prev = cursor });
                 destination_discovery = .cached;
                 cursor = delta.sequence;
             }
@@ -23119,6 +23132,7 @@ pub const DataServer = struct {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         try op.table_contract.validateForSplit();
         if (self.data_raft != null) {
+            errdefer topology_trace.emit("split.exec", .{ .tid = op.transition_id, .epoch = op.attempt_epoch, .action = "finalize", .result = "error", .err = "" });
             try self.requireLocalDataRaftLeader(op.source_group_id);
             var lane = self.replicated_transition_action_lanes.tryAcquire(op.source_group_id) orelse
                 return error.TransitionOperationBusy;
@@ -23177,6 +23191,7 @@ pub const DataServer = struct {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         try op.table_contract.validateForSplit();
         if (self.data_raft != null) {
+            errdefer topology_trace.emit("split.exec", .{ .tid = op.transition_id, .epoch = op.attempt_epoch, .action = "rollback", .result = "error", .err = "" });
             try self.requireLocalDataRaftLeader(op.source_group_id);
             var lane = self.replicated_transition_action_lanes.tryAcquire(op.source_group_id) orelse
                 return error.TransitionOperationBusy;
@@ -24671,6 +24686,8 @@ pub const DataServer = struct {
             op.allow_doc_identity_reassignment,
         );
         if (self.data_raft != null) {
+            topology_trace.emit("merge.exec", .{ .tid = op.transition_id, .action = "accept", .result = "begin", .err = "" });
+            errdefer topology_trace.emit("merge.exec", .{ .tid = op.transition_id, .action = "accept", .result = "error", .err = "" });
             try self.requireLocalDataRaftLeader(op.donor_group_id);
             var lane = self.replicated_transition_action_lanes.tryAcquire(op.donor_group_id) orelse
                 return error.TransitionOperationBusy;
@@ -24786,6 +24803,8 @@ pub const DataServer = struct {
             op.allow_doc_identity_reassignment,
         );
         if (self.data_raft != null) {
+            topology_trace.emit("merge.exec", .{ .tid = op.transition_id, .action = "catch_up", .result = "begin", .err = "" });
+            errdefer topology_trace.emit("merge.exec", .{ .tid = op.transition_id, .action = "catch_up", .result = "error", .err = "" });
             try self.requireLocalDataRaftLeader(op.donor_group_id);
             var lane = self.replicated_transition_action_lanes.tryAcquire(op.donor_group_id) orelse
                 return error.TransitionOperationBusy;
@@ -24943,6 +24962,8 @@ pub const DataServer = struct {
             op.allow_doc_identity_reassignment,
         );
         if (self.data_raft != null) {
+            topology_trace.emit("merge.exec", .{ .tid = op.transition_id, .action = "finalize", .result = "begin", .err = "" });
+            errdefer topology_trace.emit("merge.exec", .{ .tid = op.transition_id, .action = "finalize", .result = "error", .err = "" });
             try self.requireLocalDataRaftLeader(op.donor_group_id);
             var lane: ?TransitionActionLanes.Lease = self.replicated_transition_action_lanes.tryAcquire(op.donor_group_id) orelse
                 return error.TransitionOperationBusy;
@@ -25088,6 +25109,8 @@ pub const DataServer = struct {
             op.allow_doc_identity_reassignment,
         );
         if (self.data_raft != null) {
+            topology_trace.emit("merge.exec", .{ .tid = op.transition_id, .action = "rollback", .result = "begin", .err = "" });
+            errdefer topology_trace.emit("merge.exec", .{ .tid = op.transition_id, .action = "rollback", .result = "error", .err = "" });
             try self.requireLocalDataRaftLeader(op.donor_group_id);
             var lane = self.replicated_transition_action_lanes.tryAcquire(op.donor_group_id) orelse
                 return error.TransitionOperationBusy;

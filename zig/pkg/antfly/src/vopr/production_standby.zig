@@ -29,6 +29,8 @@ const metadata_api = @import("../metadata/api.zig");
 const table_manager = @import("../metadata/table_manager.zig");
 const api_client = @import("../api/http_client.zig");
 const background = @import("antfly_local_sources").storage_background_runtime;
+const system_catalog = @import("antfly_local_sources").system_catalog_domain;
+const api_operation = @import("antfly_local_sources").api_operation;
 
 pub const Owners = struct {
     pub const token = "vopr-standby-scaling-admin";
@@ -120,11 +122,70 @@ pub const Owners = struct {
         return .{ .metadata_group_id = 6849, .tables = @constCast(&tables), .ranges = @constCast(&ranges) };
     }
     fn freeRouting(_: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {}
+    /// Public reads and writes fence on the table's privacy policy version.
+    /// `standby_docs` declares no privacy policy, which production reports as
+    /// the all-zero version.
+    fn privacyBinding(_: *anyopaque, _: []const u8, _: ?u64) !metadata_api.PrivacyPolicyBinding {
+        return .{ .metadata_group_id = 6849, .metadata_incarnation = null, .catalog_revision = 0, .policy_version = @splat(0) };
+    }
     fn catalogSource(self: *Owners) catalog.CatalogSource {
-        return .{ .ptr = self, .io = @import("antfly_runtime_abi").io_abi.Borrow.init(&self.io), .vtable = &.{ .admin_snapshot = snapshot, .free_admin_snapshot = freeSnapshot, .routing_snapshot = routing, .linearizable_routing_snapshot = routing, .free_routing_snapshot = freeRouting } };
+        return .{ .ptr = self, .io = @import("antfly_runtime_abi").io_abi.Borrow.init(&self.io), .vtable = &.{ .admin_snapshot = snapshot, .free_admin_snapshot = freeSnapshot, .routing_snapshot = routing, .linearizable_routing_snapshot = routing, .free_routing_snapshot = freeRouting, .privacy_policy_binding = privacyBinding } };
+    }
+    fn resolvedStandbyTable(include_query_definition: bool) system_catalog.ResolvedTable {
+        var resolved = system_catalog.ResolvedTable.fromTable(tables[0]);
+        if (include_query_definition) resolved.query_definition = system_catalog.QueryDefinition.fromTable(tables[0]);
+        return resolved;
+    }
+    fn isStandbyTarget(target: system_catalog.Target) bool {
+        return std.mem.eql(u8, target.table, tables[0].name) and
+            std.mem.eql(u8, target.database, system_catalog.default_database_name) and
+            std.mem.eql(u8, target.namespace, system_catalog.default_namespace_name);
+    }
+    /// With a system-catalog capability the public API resolves bindings,
+    /// write validation and query definitions through catalog Calls instead
+    /// of the admin snapshot. Batch commits require `resolve_many` (trigger
+    /// and integrity preparation); without any callback they fail with
+    /// UnsupportedOperation, reported as 405. Answer the read Calls for the
+    /// single fixture table in the shapes production metadata returns; every
+    /// other Call stays unsupported.
+    fn systemCatalog(_: *anyopaque, a: std.mem.Allocator, _: api_operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+        const table = tables[0];
+        switch (input) {
+            .resolve_many => |request| {
+                const by_target = try a.alloc(?system_catalog.ResolvedTable, request.targets.len);
+                defer a.free(by_target);
+                for (request.targets, by_target) |target, *entry|
+                    entry.* = if (isStandbyTarget(target)) resolvedStandbyTable(request.include_query_definitions) else null;
+                const by_storage = try a.alloc(?system_catalog.ResolvedTable, request.storage_names.len);
+                defer a.free(by_storage);
+                // Unbound default.public tables keep their literal storage name.
+                const logical = try a.alloc(?[]const u8, request.storage_names.len);
+                defer a.free(logical);
+                for (request.storage_names, by_storage, logical) |name, *entry, *logical_name| {
+                    entry.* = if (std.mem.eql(u8, name, table.name)) resolvedStandbyTable(request.include_query_definitions) else null;
+                    logical_name.* = null;
+                }
+                return std.json.Stringify.valueAlloc(a, system_catalog.ResolvedMany{
+                    .revision = 1,
+                    .tables = by_target,
+                    .logical_names = logical,
+                    .storage_tables = if (request.include_storage_bindings) by_storage else &.{},
+                }, .{});
+            },
+            .resolve => |target| return std.json.Stringify.valueAlloc(a, if (isStandbyTarget(target)) resolvedStandbyTable(false) else null, .{}),
+            .query_definition => |name| return std.json.Stringify.valueAlloc(a, if (std.mem.eql(u8, name, table.name)) system_catalog.QueryDefinition.fromTable(table) else null, .{}),
+            .table_record_read => |name| return std.json.Stringify.valueAlloc(a, if (std.mem.eql(u8, name, table.name)) table else null, .{}),
+            .write_validation => |name| {
+                if (!std.mem.eql(u8, name, table.name)) return error.TableNotFound;
+                return std.json.Stringify.valueAlloc(a, @import("../system_catalog/projection.zig").WriteValidation{ .schema_json = table.schema_json }, .{});
+            },
+            // No row policy is published for the fixture table.
+            .policy_publication_status => return a.dupe(u8, "null"),
+            else => return error.UnsupportedOperation,
+        }
     }
     fn statusSource(self: *Owners) api.StatusSource {
-        return .{ .ptr = self, .vtable = &.{ .status = status, .admin_snapshot = snapshot, .free_admin_snapshot = freeSnapshot, .routing_snapshot = routing, .linearizable_routing_snapshot = routing, .free_routing_snapshot = freeRouting } };
+        return .{ .ptr = self, .vtable = &.{ .status = status, .admin_snapshot = snapshot, .free_admin_snapshot = freeSnapshot, .routing_snapshot = routing, .linearizable_routing_snapshot = routing, .free_routing_snapshot = freeRouting, .system_catalog = systemCatalog } };
     }
     pub fn startPrimary(self: *Owners, backend: *background.BackendRuntime) !void {
         self.primary_server = runtime.DataServer.initFromLocalMetadataSources(self.alloc, .{
@@ -140,7 +201,10 @@ pub const Owners = struct {
         var client = api_client.ApiHttpClient.init(self.alloc, executor);
         var response = try client.fetchBatchResponse(uri, "standby_docs", body);
         defer response.deinit(self.alloc);
-        if (response.status != 201 and response.status != 202) return error.ProductionStandbyPublicWriteRejected;
+        if (response.status != 201 and response.status != 202) {
+            std.debug.print("standby write status={d} body={s}\n", .{ response.status, response.body });
+            return error.ProductionStandbyPublicWriteRejected;
+        }
     }
     pub fn verify(self: *Owners, executor: http.RequestExecutor, uri: []const u8, key: []const u8, value: []const u8) !void {
         // Standby reads explicitly request the supported stale-read policy;

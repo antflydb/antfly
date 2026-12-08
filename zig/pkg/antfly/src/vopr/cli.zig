@@ -22,6 +22,7 @@ const StandbyScaling = antfly.full_cluster_vopr.StandbyScalingScenario;
 // Production histories retain hundreds of thousands of IO choices and
 // property evaluations. The CLI must be able to reload its own artifacts.
 const max_trace_bytes = 2 * 1024 * 1024 * 1024;
+const topology_tla = @import("topology_tla.zig");
 
 pub fn main(init: std.process.Init) !void {
     const alloc = init.gpa;
@@ -55,12 +56,15 @@ fn runCommand(alloc: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
     var scenario: []const u8 = "metadata";
     var workload: antfly.metadata_vopr_harness.MetadataVoprWorkload = .smoke;
     var trace_out: ?[]const u8 = null;
+    var topology_out: ?[]const u8 = null;
     var index: usize = 0;
     while (index < args.len) {
         const arg = args[index];
         if (std.mem.eql(u8, arg, "--scenario")) {
             scenario = try nextValue(args, &index);
             _ = try defaultCampaignTransitions(scenario);
+        } else if (std.mem.eql(u8, arg, "--topology-out")) {
+            topology_out = try nextValue(args, &index);
         } else if (std.mem.eql(u8, arg, "--seed")) {
             seed = try std.fmt.parseInt(u64, try nextValue(args, &index), 0);
         } else if (std.mem.eql(u8, arg, "--transitions")) {
@@ -99,6 +103,12 @@ fn runCommand(alloc: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
     else
         3;
     if (transition_budget == 0) return error.InvalidTransitionBudget;
+    // Optional: capture split/merge trace events while recording, for
+    // histories whose exact replay is not available to `vopr tla`.
+    var topology_raw: std.Io.Writer.Allocating = .init(alloc);
+    defer topology_raw.deinit();
+    if (topology_out != null) antfly.topology_trace.install(&topology_raw.writer);
+    defer antfly.topology_trace.install(null);
     var artifact = if (std.mem.eql(u8, scenario, "metadata")) blk: {
         const base_id = 10_000 + seed % 1_000_000;
         break :blk try antfly.metadata_vopr_harness.recordMetadataVoprCampaign(alloc, .{
@@ -158,6 +168,14 @@ fn runCommand(alloc: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
         if (!std.fs.path.isAbsolute(parent)) try std.Io.Dir.cwd().createDirPath(io, parent);
     }
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = output_path, .data = encoded });
+    if (topology_out) |path| {
+        antfly.topology_trace.install(null);
+        var filtered: std.Io.Writer.Allocating = .init(alloc);
+        defer filtered.deinit();
+        const count = try topology_tla.filter(topology_raw.written(), "topology", &filtered.writer);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = filtered.written() });
+        std.debug.print("VOPR topology events recorded count={d} out={s}\n", .{ count, path });
+    }
     report("recorded", output_path, &artifact);
 }
 
@@ -1027,6 +1045,7 @@ fn tlaCommand(alloc: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
         } else return error.UnknownArgument;
         index += 1;
     }
+    if (topology_tla.isDomain(domain)) return topologyTlaCommand(alloc, io, trace_path, output_path, domain);
     const parsed_domain = try TlaDomain.parse(domain);
     const input = trace_path orelse return error.TracePathRequired;
     const output = output_path orelse return error.TraceOutputRequired;
@@ -1141,6 +1160,26 @@ fn replayToTlaTrace(
             });
         },
     }
+}
+
+fn topologyTlaCommand(alloc: std.mem.Allocator, io: std.Io, trace_path: ?[]const u8, output_path: ?[]const u8, domain: []const u8) !void {
+    const input = trace_path orelse return error.TracePathRequired;
+    const output = output_path orelse return error.TraceOutputRequired;
+    const encoded = try std.Io.Dir.cwd().readFileAlloc(io, input, alloc, .limited(max_trace_bytes));
+    defer alloc.free(encoded);
+    var recorded = try vopr.trace.parseAlloc(alloc, encoded);
+    defer recorded.deinit();
+    var ndjson: std.Io.Writer.Allocating = .init(alloc);
+    defer ndjson.deinit();
+    const events = try topology_tla.export_(alloc, &recorded, domain, &replayKnownScenarioAny, &ndjson.writer);
+    try validateTransactionTraceNdjson(alloc, ndjson.written());
+    if (std.fs.path.dirname(output)) |parent| try ensureDir(io, parent);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = output, .data = ndjson.written() });
+    std.debug.print("VOPR TLA export domain={s} events={d} trace={s} out={s}\n", .{ domain, events, input, output });
+}
+
+fn replayKnownScenarioAny(alloc: std.mem.Allocator, recorded: *const vopr.trace.Trace) anyerror!vopr.trace.Trace {
+    return replayKnownScenario(alloc, recorded);
 }
 
 fn validateRaftTraceNdjson(alloc: std.mem.Allocator, encoded: []const u8) !void {
@@ -2702,12 +2741,12 @@ fn report(action: []const u8, path: []const u8, artifact: *const vopr.trace.Trac
 fn usage() error{InvalidUsage} {
     std.debug.print(
         \\usage:
-        \\  vopr run --scenario metadata|transaction|distributed-data|distributed-transaction|transaction-occ|data-plane|derived-workflow|backup-restore|clock-fault|node-drain|placement-evidence|ha-handoff|ha-handoff-colony-wait|serverless-publication|managed-index-readiness|wal|persistent|index-manager|db-split|raft|lsm|standby|standby-scaling --seed <u64> [--transitions <n>] [--workload smoke|expanded] --trace-out <path>
+        \\  vopr run --scenario metadata|transaction|distributed-data|distributed-transaction|transaction-occ|data-plane|derived-workflow|backup-restore|clock-fault|node-drain|placement-evidence|ha-handoff|ha-handoff-colony-wait|serverless-publication|managed-index-readiness|wal|persistent|index-manager|db-split|raft|lsm|standby|standby-scaling --seed <u64> [--transitions <n>] [--workload smoke|expanded] --trace-out <path> [--topology-out <path.ndjson>]
         \\  vopr replay --trace <path>
         \\  vopr campaign --scenario metadata|transaction|distributed-data|distributed-transaction|transaction-occ|data-plane|derived-workflow|backup-restore|clock-fault|node-drain|placement-evidence|ha-handoff|ha-handoff-colony-wait|serverless-publication|wal|persistent|index-manager|db-split|raft|lsm|standby|standby-scaling --histories <n> [--transitions <n>] --workers <n> --artifact-dir <path> [--fail-on-findings] [--defer-diagnostics] [--exploration-policy cooperative|bounded-fair|adversarial]
         \\  vopr reduce --trace <path> --out <path> [--attempts <n>]
         \\  vopr promote --trace <path> --name <fixture-name> [--force]
-        \\  vopr tla --trace <path> --domain raft|transaction|ha-handoff|serverless|placement|drain|derived|raft-ready[-n<node>|-all]|host-lifecycle[-n<node>|-all] --out <path.ndjson>
+        \\  vopr tla --trace <path> --domain raft|transaction|ha-handoff|serverless|placement|drain|derived|split|merge|topology|raft-ready[-n<node>|-all]|host-lifecycle[-n<node>|-all] --out <path.ndjson>
         \\  vopr explain --trace <path> [--failure <ordinal>] --out <path.json>
         \\  vopr debug --trace <path> [--prefix <choice-index>] [--out <path.json>] [--commands <path>] [--interactive]
         \\  vopr results --trace <path> [--run-id <id>] [--history-id <id>] [--json-out <path>] [--html-out <path>]

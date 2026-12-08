@@ -273,6 +273,13 @@ Wired today:
 | `placement-evidence` (production `mergeHealthyGroupStatuses` over generated store reports), `metadata` | `SCENARIO=placement-evidence DOMAIN=placement TRACE_MODEL_CONFORMANCE=TraceAntflyPlacementReadiness` | `metadata/TraceAntflyPlacementReadiness.tla` |
 | `node-drain` (commands through the production `RaftApplyStore`) | `SCENARIO=node-drain DOMAIN=drain TRACE_MODEL_CONFORMANCE=TraceAntflyNodeDrainLifecycle` | `metadata/TraceAntflyNodeDrainLifecycle.tla` |
 | `serverless-publication` (production publishers, retention and a reader over a simulated object store) | `SCENARIO=serverless-publication DOMAIN=serverless TRACE_MODEL_CONFORMANCE=TraceAntflyServerlessPublication` | `serverless/TraceAntflyServerlessPublication.tla` |
+| `standby-scaling` (split and merge through the production control loop and transition service) | `SCENARIO=standby-scaling DOMAIN=split\|merge TRACE_MODEL_CONFORMANCE=TraceAntflyShardSplit\|TraceAntflyShardMerge` | `metadata/TraceAntflyShardSplit.tla`, `metadata/TraceAntflyShardMerge.tla` |
+
+`standby-scaling` histories do not replay exactly (a real-clock read on the
+routing deadline path), so record them with `vopr run --topology-out
+<x.ndjson>`, which captures the same events (from
+`pkg/antfly/src/topology_trace.zig`) during recording, and check the exports
+with `scripts/tla-conformance.py --validate`.
 
 Raft TLC runs take minutes per history, not seconds; keep `HISTORIES` small.
 The run directory `zig/.tla-conformance/<timestamp>-<scenario>/`

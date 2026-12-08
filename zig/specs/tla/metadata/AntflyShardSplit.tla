@@ -53,7 +53,8 @@ Code anchors (zig/pkg/...):
     atomic FinalizeApply step: none of it reads split delta progress.
   - antfly/src/metadata/reconciler.zig (terminal observation -> record upsert),
     table_manager.zig applyProjectedTerminalTransitions /
-    materializeFinalizedSplit / removeSplitIntent, state.zig
+    materializeFinalizedSplit / removeSplitIntent, control_loop.zig
+    applyObservedTransitionOutcomes (fold from observation), state.zig
     seedDesiredFromProjected (terminal fold on leader seed).
   - antfly/src/api/table_writes.zig acquireRoutedWriteAdmission (route fence is
     validated at admission, not at apply).
@@ -430,6 +431,17 @@ MetaFold ==
     /\ intent' = FALSE
     /\ UNCHANGED <<srcVars, dstVars, lane, metaRec, inflight, clientVars, queryVars, ghostVars>>
 
+\* MetadataControlLoop.applyObservedTransitionOutcomes (control_loop.zig): the
+\* control loop folds a terminal source observation into the topology
+\* (applyFinalizedSplit / applyRolledBackSplit) while the transition record is
+\* still pre-terminal; the record catches up at the next CtrlPlan.
+MetaFoldObserved ==
+    /\ intent /\ metaRec.phase = "active"
+    /\ srcTerminal.epoch = metaRec.epoch /\ srcTerminal.outcome # "none"
+    /\ route' = IF srcTerminal.outcome = "finalized" THEN "child" ELSE route
+    /\ intent' = FALSE
+    /\ UNCHANGED <<srcVars, dstVars, lane, metaRec, inflight, clientVars, queryVars, ghostVars>>
+
 OperatorAbort ==
     /\ aborts < MaxAborts
     /\ metaRec.phase = "active" /\ ~metaRec.rollback
@@ -563,7 +575,7 @@ Progress ==
 
 Next ==
     \/ Progress
-    \/ OperatorAbort \/ MetaRetry
+    \/ OperatorAbort \/ MetaRetry \/ MetaFoldObserved
     \/ SourceLeaderCrash \/ DestinationCrash \/ MetaLeaderChange \/ RpcDrop
     \/ \E k \in RightKeys : ClientRoute(k)
     \/ ClientApplySource \/ ClientApplyDestination
