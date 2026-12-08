@@ -2353,6 +2353,10 @@ from .query_table_privacy_findings_response_428 import QueryTablePrivacyFindings
 from .query_temporarily_unavailable_error import QueryTemporarilyUnavailableError
 from .query_temporarily_unavailable_error_code import QueryTemporarilyUnavailableErrorCode
 from .rate_limit_config import RateLimitConfig
+from .reachable_query import ReachableQuery
+from .reachable_query_reachable import ReachableQueryReachable
+from .reachable_query_reachable_direction import ReachableQueryReachableDirection
+from .reachable_start import ReachableStart
 from .read_receipt import ReadReceipt
 from .read_requirements import ReadRequirements
 from .read_requirements_visibility import ReadRequirementsVisibility
@@ -2578,6 +2582,8 @@ from .set_subject_row_filter_body import SetSubjectRowFilterBody
 from .shard_config import ShardConfig
 from .shards_profile import ShardsProfile
 from .significance_algorithm import SignificanceAlgorithm
+from .similar_query import SimilarQuery
+from .similar_query_similar import SimilarQuerySimilar
 from .sort_field import SortField
 from .sort_profile import SortProfile
 from .sort_profile_candidate_source import SortProfileCandidateSource
@@ -4981,6 +4987,10 @@ __all__ = (
     "QueryTemporarilyUnavailableError",
     "QueryTemporarilyUnavailableErrorCode",
     "RateLimitConfig",
+    "ReachableQuery",
+    "ReachableQueryReachable",
+    "ReachableQueryReachableDirection",
+    "ReachableStart",
     "ReadReceipt",
     "ReadRequirements",
     "ReadRequirementsVisibility",
@@ -5206,6 +5216,8 @@ __all__ = (
     "ShardConfig",
     "ShardsProfile",
     "SignificanceAlgorithm",
+    "SimilarQuery",
+    "SimilarQuerySimilar",
     "SortField",
     "SortProfile",
     "SortProfileCandidateSource",

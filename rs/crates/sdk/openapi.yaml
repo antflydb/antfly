@@ -54871,6 +54871,96 @@ components:
           $ref: '#/components/schemas/Boost'
       required:
         - geometry
+    ReachableStart:
+      type: object
+      properties:
+        keys:
+          type: array
+          items:
+            type: string
+          minItems: 1
+          description: Document keys the traversal starts from, in the same table.
+      required:
+        - keys
+    ReachableQuery:
+      type: object
+      description: >
+        Membership predicate: a document matches iff a breadth-first traversal of a graph index reaches
+        it within `max_depth` hops from `start.keys`, same table only. This is an exact test, not a ranked
+        list; a ranked traversal belongs in `retrievers.traverse` instead.
+      properties:
+        reachable:
+          type: object
+          properties:
+            index:
+              type: string
+              description: Graph index to traverse.
+            start:
+              $ref: '#/components/schemas/ReachableStart'
+            edge_types:
+              type: array
+              items:
+                type: string
+              description: Edge types to follow. Omit to follow every type.
+            direction:
+              type: string
+              enum:
+                - out
+                - in
+                - both
+              default: out
+            max_depth:
+              type: integer
+              format: uint8
+              minimum: 1
+              maximum: 8
+              default: 1
+            include_start:
+              type: boolean
+              default: false
+              description: Whether `start.keys` themselves count as matches.
+          required:
+            - index
+            - start
+        boost:
+          $ref: '#/components/schemas/Boost'
+      required:
+        - reachable
+    SimilarQuery:
+      type: object
+      description: >
+        Membership predicate: a document matches iff its embedding in `index` is strictly closer than
+        `max_distance` to the query vector (exact range semantics, not top-k). `text` is embedded with
+        the index's own embedder at admission; storage only ever sees `vector`.
+      properties:
+        similar:
+          type: object
+          properties:
+            index:
+              type: string
+              description: Dense vector index to compare against.
+            vector:
+              type: array
+              items:
+                type: number
+                format: float
+              description: Query vector. Exactly one of `vector`/`text` is required.
+            text:
+              type: string
+              description: Query text, embedded with the index's embedder. Exactly one of `vector`/`text`
+                is required.
+            max_distance:
+              type: number
+              format: double
+              minimum: 0
+              description: Exclusive distance bound in the index's own metric space.
+          required:
+            - index
+            - max_distance
+        boost:
+          $ref: '#/components/schemas/Boost'
+      required:
+        - similar
     Query:
       oneOf:
         - $ref: '#/components/schemas/EqualsQuery'
@@ -54904,6 +54994,8 @@ components:
         - $ref: '#/components/schemas/GeoDistanceQuery'
         - $ref: '#/components/schemas/GeoBoundingPolygonQuery'
         - $ref: '#/components/schemas/GeoShapeQuery'
+        - $ref: '#/components/schemas/ReachableQuery'
+        - $ref: '#/components/schemas/SimilarQuery'
     GraphMetricQuery:
       type: object
       description: Reads a published graph metric. Score-bearing graph metric queries on multi-shard tables

@@ -13932,6 +13932,14 @@ fn validateStructuredFilterGrammar(
         try validateStandardRangeGrammar(range_query);
         return;
     }
+    if (value.object.get("reachable")) |reachable| {
+        try validateReachableGrammar(reachable);
+        return;
+    }
+    if (value.object.get("similar")) |similar| {
+        try validateSimilarGrammar(similar);
+        return;
+    }
     inline for ([_][]const u8{ "conjuncts", "disjuncts" }) |compound| {
         if (value.object.get(compound)) |children| {
             try validateStructuredFilterChildren(
@@ -14039,6 +14047,80 @@ fn validateStructuredMatchGrammar(value: std.json.Value) !void {
     }
     var recognized: usize = 2;
     if (value.object.get("analyzer") != null) recognized += 1;
+    if (recognized != value.object.count()) return error.InvalidArgument;
+}
+
+const reachable_grammar_max_depth: u8 = 8;
+const reachable_grammar_max_leaf_values: usize = 16_384;
+
+/// Structural admission for `{"reachable": {...}}`. Resolution against a
+/// live graph index happens later, under the DB lock
+/// (`db.rewriteMembershipPredicatesLocked`); admission only bounds shape so
+/// malformed requests fail before any traversal work is scheduled.
+fn validateReachableGrammar(value: std.json.Value) !void {
+    if (value != .object) return error.InvalidArgument;
+    const index = value.object.get("index") orelse return error.InvalidArgument;
+    if (index != .string or index.string.len == 0) return error.InvalidArgument;
+    const start = value.object.get("start") orelse return error.InvalidArgument;
+    if (start != .object or start.object.count() != 1) return error.InvalidArgument;
+    const keys = start.object.get("keys") orelse return error.InvalidArgument;
+    if (keys != .array or keys.array.items.len == 0 or keys.array.items.len > reachable_grammar_max_leaf_values) {
+        return error.InvalidArgument;
+    }
+    for (keys.array.items) |key| if (key != .string or key.string.len == 0) return error.InvalidArgument;
+    if (value.object.get("edge_types")) |edge_types| {
+        if (edge_types != .array or edge_types.array.items.len > reachable_grammar_max_leaf_values) {
+            return error.InvalidArgument;
+        }
+        for (edge_types.array.items) |edge_type| {
+            if (edge_type != .string or edge_type.string.len == 0) return error.InvalidArgument;
+        }
+    }
+    if (value.object.get("direction")) |direction| {
+        if (direction != .string) return error.InvalidArgument;
+        if (!std.mem.eql(u8, direction.string, "out") and
+            !std.mem.eql(u8, direction.string, "in") and
+            !std.mem.eql(u8, direction.string, "both"))
+        {
+            return error.InvalidArgument;
+        }
+    }
+    if (value.object.get("max_depth")) |max_depth| {
+        const depth = jsonU8(max_depth) orelse return error.InvalidArgument;
+        if (depth < 1 or depth > reachable_grammar_max_depth) return error.InvalidArgument;
+    }
+    if (value.object.get("include_start")) |include_start| {
+        if (include_start != .bool) return error.InvalidArgument;
+    }
+    var recognized: usize = 2; // index, start
+    if (value.object.get("edge_types") != null) recognized += 1;
+    if (value.object.get("direction") != null) recognized += 1;
+    if (value.object.get("max_depth") != null) recognized += 1;
+    if (value.object.get("include_start") != null) recognized += 1;
+    if (recognized != value.object.count()) return error.InvalidArgument;
+}
+
+/// Structural admission for `{"similar": {...}}`. `vector` or `text` must be
+/// present (never both); dense resolution happens later, under the DB lock.
+fn validateSimilarGrammar(value: std.json.Value) !void {
+    if (value != .object) return error.InvalidArgument;
+    const index = value.object.get("index") orelse return error.InvalidArgument;
+    if (index != .string or index.string.len == 0) return error.InvalidArgument;
+    const vector = value.object.get("vector");
+    const text = value.object.get("text");
+    if ((vector == null) == (text == null)) return error.InvalidArgument;
+    if (vector) |v| {
+        if (v != .array or v.array.items.len == 0 or v.array.items.len > reachable_grammar_max_leaf_values) {
+            return error.InvalidArgument;
+        }
+        for (v.array.items) |item| _ = try jsonOptionalF64Strict(item) orelse return error.InvalidArgument;
+    }
+    if (text) |t| {
+        if (t != .string or t.string.len == 0) return error.InvalidArgument;
+    }
+    const max_distance = try jsonOptionalF64Strict(value.object.get("max_distance") orelse return error.InvalidArgument) orelse return error.InvalidArgument;
+    if (max_distance < 0) return error.InvalidArgument;
+    const recognized: usize = 3; // index, vector|text, max_distance
     if (recognized != value.object.count()) return error.InvalidArgument;
 }
 
@@ -15215,6 +15297,7 @@ fn jsonU8(value: std.json.Value) ?u8 {
             const parsed: i64 = @intFromFloat(number);
             break :blk std.math.cast(u8, parsed);
         },
+        .number_string => |text| std.fmt.parseInt(u8, text, 10) catch null,
         else => null,
     };
 }

@@ -60,9 +60,11 @@ if TYPE_CHECKING:
     from ..models.query_request_select import QueryRequestSelect
     from ..models.query_rerank_stage import QueryRerankStage
     from ..models.query_string_query import QueryStringQuery
+    from ..models.reachable_query import ReachableQuery
     from ..models.read_requirements import ReadRequirements
     from ..models.regexp_query import RegexpQuery
     from ..models.reranker_config import RerankerConfig
+    from ..models.similar_query import SimilarQuery
     from ..models.sort_field import SortField
     from ..models.term_query import TermQuery
     from ..models.term_range_query import TermRangeQuery
@@ -146,8 +148,8 @@ class GlobalStatefulQueryRequest:
             ContainsQuery | DateRangeStringQuery | DisjunctionQuery | DocIdQuery | EqualsQuery | FuzzyQuery |
             GeoBoundingBoxQuery | GeoBoundingPolygonQuery | GeoDistanceQuery | GeoShapeQuery | IPRangeQuery | MatchAllQuery
             | MatchesQuery | MatchNoneQuery | MatchPhraseQuery | MatchQuery | MultiMatchQuery | MultiPhraseQuery |
-            NumericRangeQuery | PhraseQuery | PrefixQuery | QueryStringQuery | RegexpQuery | TermQuery | TermRangeQuery |
-            Unset | WildcardQuery):
+            NumericRangeQuery | PhraseQuery | PrefixQuery | QueryStringQuery | ReachableQuery | RegexpQuery | SimilarQuery |
+            TermQuery | TermRangeQuery | Unset | WildcardQuery):
         full_text_index (str | Unset): Full-text index used by `full_text_search` and by scoring text clauses in
             `query`.
             Use this to query a named document- or artifact-backed full-text index. The selected
@@ -215,14 +217,14 @@ class GlobalStatefulQueryRequest:
             DateRangeStringQuery | DisjunctionQuery | DocIdQuery | EqualsQuery | FuzzyQuery | GeoBoundingBoxQuery |
             GeoBoundingPolygonQuery | GeoDistanceQuery | GeoShapeQuery | IPRangeQuery | MatchAllQuery | MatchesQuery |
             MatchNoneQuery | MatchPhraseQuery | MatchQuery | MultiMatchQuery | MultiPhraseQuery | NumericRangeQuery |
-            PhraseQuery | PrefixQuery | QueryStringQuery | RegexpQuery | TermQuery | TermRangeQuery | Unset |
-            WildcardQuery):
+            PhraseQuery | PrefixQuery | QueryStringQuery | ReachableQuery | RegexpQuery | SimilarQuery | TermQuery |
+            TermRangeQuery | Unset | WildcardQuery):
         exclusion_query (AutocompleteQuery | BooleanQuery | BoolFieldQuery | BoolQuery | ConjunctionQuery |
             ContainsQuery | DateRangeStringQuery | DisjunctionQuery | DocIdQuery | EqualsQuery | FuzzyQuery |
             GeoBoundingBoxQuery | GeoBoundingPolygonQuery | GeoDistanceQuery | GeoShapeQuery | IPRangeQuery | MatchAllQuery
             | MatchesQuery | MatchNoneQuery | MatchPhraseQuery | MatchQuery | MultiMatchQuery | MultiPhraseQuery |
-            NumericRangeQuery | PhraseQuery | PrefixQuery | QueryStringQuery | RegexpQuery | TermQuery | TermRangeQuery |
-            Unset | WildcardQuery):
+            NumericRangeQuery | PhraseQuery | PrefixQuery | QueryStringQuery | ReachableQuery | RegexpQuery | SimilarQuery |
+            TermQuery | TermRangeQuery | Unset | WildcardQuery):
         aggregations (QueryRequestAggregations | Unset): Aggregation requests for computing metrics and bucketing
             results.
             Each key is a user-defined name for the aggregation, and the value specifies the aggregation configuration.
@@ -498,7 +500,9 @@ class GlobalStatefulQueryRequest:
         | PhraseQuery
         | PrefixQuery
         | QueryStringQuery
+        | ReachableQuery
         | RegexpQuery
+        | SimilarQuery
         | TermQuery
         | TermRangeQuery
         | Unset
@@ -537,7 +541,9 @@ class GlobalStatefulQueryRequest:
         | PhraseQuery
         | PrefixQuery
         | QueryStringQuery
+        | ReachableQuery
         | RegexpQuery
+        | SimilarQuery
         | TermQuery
         | TermRangeQuery
         | Unset
@@ -571,7 +577,9 @@ class GlobalStatefulQueryRequest:
         | PhraseQuery
         | PrefixQuery
         | QueryStringQuery
+        | ReachableQuery
         | RegexpQuery
+        | SimilarQuery
         | TermQuery
         | TermRangeQuery
         | Unset
@@ -623,6 +631,7 @@ class GlobalStatefulQueryRequest:
         from ..models.geo_bounding_box_query import GeoBoundingBoxQuery
         from ..models.geo_bounding_polygon_query import GeoBoundingPolygonQuery
         from ..models.geo_distance_query import GeoDistanceQuery
+        from ..models.geo_shape_query import GeoShapeQuery
         from ..models.ip_range_query import IPRangeQuery
         from ..models.match_all_query import MatchAllQuery
         from ..models.match_none_query import MatchNoneQuery
@@ -635,6 +644,7 @@ class GlobalStatefulQueryRequest:
         from ..models.phrase_query import PhraseQuery
         from ..models.prefix_query import PrefixQuery
         from ..models.query_string_query import QueryStringQuery
+        from ..models.reachable_query import ReachableQuery
         from ..models.regexp_query import RegexpQuery
         from ..models.term_query import TermQuery
         from ..models.term_range_query import TermRangeQuery
@@ -754,6 +764,10 @@ class GlobalStatefulQueryRequest:
             full_text_search = self.full_text_search.to_dict()
         elif isinstance(self.full_text_search, GeoBoundingPolygonQuery):
             full_text_search = self.full_text_search.to_dict()
+        elif isinstance(self.full_text_search, GeoShapeQuery):
+            full_text_search = self.full_text_search.to_dict()
+        elif isinstance(self.full_text_search, ReachableQuery):
+            full_text_search = self.full_text_search.to_dict()
         else:
             full_text_search = self.full_text_search.to_dict()
 
@@ -832,6 +846,10 @@ class GlobalStatefulQueryRequest:
             filter_query = self.filter_query.to_dict()
         elif isinstance(self.filter_query, GeoBoundingPolygonQuery):
             filter_query = self.filter_query.to_dict()
+        elif isinstance(self.filter_query, GeoShapeQuery):
+            filter_query = self.filter_query.to_dict()
+        elif isinstance(self.filter_query, ReachableQuery):
+            filter_query = self.filter_query.to_dict()
         else:
             filter_query = self.filter_query.to_dict()
 
@@ -897,6 +915,10 @@ class GlobalStatefulQueryRequest:
         elif isinstance(self.exclusion_query, GeoDistanceQuery):
             exclusion_query = self.exclusion_query.to_dict()
         elif isinstance(self.exclusion_query, GeoBoundingPolygonQuery):
+            exclusion_query = self.exclusion_query.to_dict()
+        elif isinstance(self.exclusion_query, GeoShapeQuery):
+            exclusion_query = self.exclusion_query.to_dict()
+        elif isinstance(self.exclusion_query, ReachableQuery):
             exclusion_query = self.exclusion_query.to_dict()
         else:
             exclusion_query = self.exclusion_query.to_dict()
@@ -1160,9 +1182,11 @@ class GlobalStatefulQueryRequest:
         from ..models.query_request_select import QueryRequestSelect
         from ..models.query_rerank_stage import QueryRerankStage
         from ..models.query_string_query import QueryStringQuery
+        from ..models.reachable_query import ReachableQuery
         from ..models.read_requirements import ReadRequirements
         from ..models.regexp_query import RegexpQuery
         from ..models.reranker_config import RerankerConfig
+        from ..models.similar_query import SimilarQuery
         from ..models.sort_field import SortField
         from ..models.term_query import TermQuery
         from ..models.term_range_query import TermRangeQuery
@@ -1282,7 +1306,9 @@ class GlobalStatefulQueryRequest:
             | PhraseQuery
             | PrefixQuery
             | QueryStringQuery
+            | ReachableQuery
             | RegexpQuery
+            | SimilarQuery
             | TermQuery
             | TermRangeQuery
             | Unset
@@ -1530,11 +1556,27 @@ class GlobalStatefulQueryRequest:
                 return componentsschemas_query_type_29
             except (TypeError, ValueError, AttributeError, KeyError):
                 pass
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                componentsschemas_query_type_30 = GeoShapeQuery.from_dict(data)
+
+                return componentsschemas_query_type_30
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                componentsschemas_query_type_31 = ReachableQuery.from_dict(data)
+
+                return componentsschemas_query_type_31
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
             if not isinstance(data, dict):
                 raise TypeError()
-            componentsschemas_query_type_30 = GeoShapeQuery.from_dict(data)
+            componentsschemas_query_type_32 = SimilarQuery.from_dict(data)
 
-            return componentsschemas_query_type_30
+            return componentsschemas_query_type_32
 
         full_text_search = _parse_full_text_search(d.pop("full_text_search", UNSET))
 
@@ -1578,7 +1620,9 @@ class GlobalStatefulQueryRequest:
             | PhraseQuery
             | PrefixQuery
             | QueryStringQuery
+            | ReachableQuery
             | RegexpQuery
+            | SimilarQuery
             | TermQuery
             | TermRangeQuery
             | Unset
@@ -1826,11 +1870,27 @@ class GlobalStatefulQueryRequest:
                 return componentsschemas_query_type_29
             except (TypeError, ValueError, AttributeError, KeyError):
                 pass
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                componentsschemas_query_type_30 = GeoShapeQuery.from_dict(data)
+
+                return componentsschemas_query_type_30
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                componentsschemas_query_type_31 = ReachableQuery.from_dict(data)
+
+                return componentsschemas_query_type_31
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
             if not isinstance(data, dict):
                 raise TypeError()
-            componentsschemas_query_type_30 = GeoShapeQuery.from_dict(data)
+            componentsschemas_query_type_32 = SimilarQuery.from_dict(data)
 
-            return componentsschemas_query_type_30
+            return componentsschemas_query_type_32
 
         filter_query = _parse_filter_query(d.pop("filter_query", UNSET))
 
@@ -1864,7 +1924,9 @@ class GlobalStatefulQueryRequest:
             | PhraseQuery
             | PrefixQuery
             | QueryStringQuery
+            | ReachableQuery
             | RegexpQuery
+            | SimilarQuery
             | TermQuery
             | TermRangeQuery
             | Unset
@@ -2112,11 +2174,27 @@ class GlobalStatefulQueryRequest:
                 return componentsschemas_query_type_29
             except (TypeError, ValueError, AttributeError, KeyError):
                 pass
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                componentsschemas_query_type_30 = GeoShapeQuery.from_dict(data)
+
+                return componentsschemas_query_type_30
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                componentsschemas_query_type_31 = ReachableQuery.from_dict(data)
+
+                return componentsschemas_query_type_31
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
             if not isinstance(data, dict):
                 raise TypeError()
-            componentsschemas_query_type_30 = GeoShapeQuery.from_dict(data)
+            componentsschemas_query_type_32 = SimilarQuery.from_dict(data)
 
-            return componentsschemas_query_type_30
+            return componentsschemas_query_type_32
 
         exclusion_query = _parse_exclusion_query(d.pop("exclusion_query", UNSET))
 

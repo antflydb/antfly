@@ -258,7 +258,7 @@ Leaves, with their SQL and Cypher counterparts:
 | `prefix` on `_id` | `_id LIKE 'p%'` | `STARTS WITH` |
 | `ids` | `_id IN (...)` | `id(n) IN` |
 | `match`, `match_phrase` (membership only) | `@@` | none |
-| `similar` (`threshold`) | `emb <=> v < t` | none |
+| `similar` (`max_distance`) | `emb <=> v < t` | none |
 | `geo_*` | none | none |
 | `reachable` (from `start` within `max_depth` over `edge_types`) | `GRAPH_TABLE` semijoin | `MATCH` |
 
@@ -644,6 +644,23 @@ Implemented:
   `$graph.<name>`, `execution.timeout_ms`/`profile`, `_id` prefix predicates.
 - `_hierarchy.parent`/`level`/`artifact` predicates ordered by `_hierarchy.position`
   read units and members; `group_by.field` collapses on `_hierarchy.source|unit`.
+- `reachable` and `similar` membership predicates in `query` (and anywhere else a
+  structured filter is accepted: `filter_query`, `exclusion_query`, retriever `filter`,
+  `_list_filters`). Both lower to a `doc_id` leaf (or `match_none`) under the request's
+  apply-shared lock, before any filter-compilation code runs, so every existing filter
+  resolver keeps working under disjuncts, `must_not`, and per-retriever filters without
+  a new leaf kind: `reachable` is same-table BFS reachability from `start.keys` within
+  `max_depth` hops (cross-table edge endpoints never match); `similar` is an exact
+  range scan of a dense index (`search_effort: 1.0`, every active vector), not top-k.
+  `similar.text` is embedded into `vector` at public admission with the index's own
+  embedder; storage has none of its own and rejects a bare `text` leaf. Exceeding the
+  traversal or range-scan work budget fails the request rather than truncating the
+  matched set. A single group (and Lite) resolves both under its own lock. On several
+  groups a shard holds only the edges whose source it owns, so the coordinator runs
+  every `reachable` leaf of the request as one batch of cross-range traversals
+  (`distributed_reachable.zig` over `distributed_graph.executeCrossRange`) and rewrites
+  the leaves to `doc_id` before fanout; `similar` stays shard-local, since each shard's
+  dense index holds exactly its own documents.
 - SQL pushes `WHERE` conjuncts on document columns into `antfly_search` and exposes
   `_score`; Cypher pushes `WHERE` conjuncts on the yielded node into `antfly.search` and
   takes `text` for its search text.
@@ -656,8 +673,8 @@ Remaining:
   (`functions/expressions.zig`); executing them through `sql/decision_eval.zig`
   removes it. Inference nested inside another expression is rejected until then.
 - Rerank stage orders other than graph metric, then model, then evaluate.
-- Traversals that cross shards: each shard traverses from its own seeds.
-- `reachable` membership predicates and `similar` thresholds in `query`.
+- Traversals that cross shards: each shard traverses `retrievers.<name>.traverse` from
+  its own seeds.
 - The typed search plan of "Shared IR": filters still travel as JSON strings and the
   stage order is still per path; `$hits` on a single-group fast path is the fused,
   pre-rerank page.

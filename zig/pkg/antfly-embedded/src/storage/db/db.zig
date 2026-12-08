@@ -481,6 +481,7 @@ const paths_mod = @import("../../graph/paths.zig");
 const graph_query_mod = @import("../../graph/query.zig");
 const graph_pattern_mod = @import("../../graph/pattern.zig");
 const graph_node_identity = @import("../../graph/node_identity.zig");
+const graph_work_budget_mod = @import("../../graph/work_budget.zig");
 const mapper = @import("document_mapper.zig");
 const relational_store = @import("relational/rows/store.zig");
 const lookup_key_scratch = @import("lookup_key_scratch.zig");
@@ -54706,7 +54707,10 @@ pub const DB = struct {
         externalize_artifact_ids: bool,
         dense_profile_sink: ?*db_query_search.DenseSearchProfile,
     ) !types.SearchResult {
-        const execution_req = directSingleVectorRequest(req) orelse req;
+        var membership_rewritten_req = req;
+        var membership_ownership = try self.rewriteMembershipPredicatesLocked(alloc, &membership_rewritten_req);
+        defer membership_ownership.deinit(alloc);
+        const execution_req = directSingleVectorRequest(membership_rewritten_req) orelse membership_rewritten_req;
         if (execution_req.hierarchy_children != null) {
             var children = try self.navigateHierarchyChildren(alloc, execution_req);
             errdefer children.deinit();
@@ -54782,6 +54786,333 @@ pub const DB = struct {
         base.graph_results = try self.executeGraphQueries(alloc, execution_req, execution_req.graph_queries, base.hits, base.total_hits);
         if (externalize_artifact_ids) try externalizeSearchResultArtifactIds(alloc, &base);
         return base;
+    }
+
+    const MembershipPredicateContext = struct {
+        graph_execution_limits: graph_work_budget_mod.Limits,
+        identity_read_generation: ?u64,
+        execution_deadline_ns: ?u64,
+        cancellation: ?types.CancellationToken,
+    };
+
+    /// Everything `rewriteMembershipPredicatesLocked` allocates. `req` only
+    /// ever borrows `filter_query_json`/`exclusion_query_json`/
+    /// `doc_filter_bindings`/`list_filters` from its caller (DB never frees
+    /// parts of an incoming request), so a rewrite must track its own new
+    /// allocations separately and free exactly those, once, after the
+    /// caller is done reading the rewritten request - never the original
+    /// buffers, which the true owner (the public parser, or a shard's
+    /// deserialized request) frees on its own schedule.
+    const MembershipRewriteOwnership = struct {
+        new_strings: std.ArrayListUnmanaged([]const u8) = .empty,
+        new_doc_filter_bindings: ?[]const types.NamedDocFilterBinding = null,
+        new_list_filters: ?[]const types.ListFilter = null,
+
+        fn deinit(self: *MembershipRewriteOwnership, alloc: Allocator) void {
+            for (self.new_strings.items) |value| alloc.free(value);
+            self.new_strings.deinit(alloc);
+            if (self.new_doc_filter_bindings) |value| alloc.free(value);
+            if (self.new_list_filters) |value| alloc.free(value);
+            self.* = undefined;
+        }
+    };
+
+    /// Rewrites every `reachable`/`similar` leaf inside a request's raw
+    /// filter JSON (`filter_query_json`, `exclusion_query_json`, each
+    /// doc-filter binding, and each per-list filter) into an exact `doc_id`
+    /// leaf, before any filter machinery - text, dense, sparse, algebraic,
+    /// or stored-document pattern matching - resolves the request. Every
+    /// one of those resolvers already accepts `doc_id`
+    /// (`patternFilterValueToSearchQuery`, `compilePatternFilter`, the
+    /// algebraic index, `exactStructuredFilterDocIdsAlloc`), so lowering
+    /// once here keeps `reachable`/`similar` correct under disjuncts,
+    /// `must_not`, and per-retriever filters without teaching every
+    /// resolver a new leaf kind. A predicate with no matches lowers to
+    /// `match_none`, never an empty `doc_id` array.
+    ///
+    /// Must run under the same apply-shared lock search already holds, so
+    /// the traversal and the dense range scan observe the same snapshot as
+    /// retrieval; it must never itself acquire that lock, so it calls
+    /// `self.core.*` entry points directly instead of the public
+    /// `DB.traverseEdges`/`getNeighbors`/`searchDense`, which re-lock.
+    fn rewriteMembershipPredicatesLocked(self: *DB, alloc: Allocator, req: *types.SearchRequest) !MembershipRewriteOwnership {
+        var owned: MembershipRewriteOwnership = .{};
+        errdefer owned.deinit(alloc);
+        if (!membershipPredicateMayBePresent(req.*)) return owned;
+        const ctx = MembershipPredicateContext{
+            .graph_execution_limits = req.graph_execution_limits,
+            .identity_read_generation = req.identity_read_generation,
+            .execution_deadline_ns = req.execution_deadline_ns,
+            .cancellation = req.cancellation,
+        };
+        req.filter_query_json = try self.lowerMembershipFilterJsonTrackedAlloc(alloc, req.filter_query_json, ctx, &owned.new_strings);
+        req.exclusion_query_json = try self.lowerMembershipFilterJsonTrackedAlloc(alloc, req.exclusion_query_json, ctx, &owned.new_strings);
+        if (req.doc_filter_bindings.len > 0) {
+            var any_changed = false;
+            const rewritten = try alloc.alloc(types.NamedDocFilterBinding, req.doc_filter_bindings.len);
+            errdefer alloc.free(rewritten);
+            for (req.doc_filter_bindings, rewritten) |binding, *out| {
+                const rewritten_json = try self.lowerMembershipFilterJsonTrackedAlloc(alloc, binding.filter_query_json, ctx, &owned.new_strings);
+                if (rewritten_json.ptr != binding.filter_query_json.ptr) any_changed = true;
+                out.* = .{ .name = binding.name, .filter_query_json = rewritten_json };
+            }
+            if (any_changed) {
+                owned.new_doc_filter_bindings = rewritten;
+                req.doc_filter_bindings = rewritten;
+            } else {
+                alloc.free(rewritten);
+            }
+        }
+        if (req.list_filters.len > 0) {
+            var any_changed = false;
+            const rewritten = try alloc.alloc(types.ListFilter, req.list_filters.len);
+            errdefer alloc.free(rewritten);
+            for (req.list_filters, rewritten) |entry, *out| {
+                const rewritten_json = try self.lowerMembershipFilterJsonTrackedAlloc(alloc, entry.filter_query_json, ctx, &owned.new_strings);
+                if (rewritten_json.ptr != entry.filter_query_json.ptr) any_changed = true;
+                out.* = .{ .list = entry.list, .filter_query_json = rewritten_json };
+            }
+            if (any_changed) {
+                owned.new_list_filters = rewritten;
+                req.list_filters = rewritten;
+            } else {
+                alloc.free(rewritten);
+            }
+        }
+        return owned;
+    }
+
+    fn membershipPredicateLeafPresent(json: []const u8) bool {
+        return std.mem.indexOf(u8, json, "\"reachable\"") != null or std.mem.indexOf(u8, json, "\"similar\"") != null;
+    }
+
+    fn membershipPredicateMayBePresent(req: types.SearchRequest) bool {
+        if (membershipPredicateLeafPresent(req.filter_query_json)) return true;
+        if (membershipPredicateLeafPresent(req.exclusion_query_json)) return true;
+        for (req.doc_filter_bindings) |binding| if (membershipPredicateLeafPresent(binding.filter_query_json)) return true;
+        for (req.list_filters) |entry| if (membershipPredicateLeafPresent(entry.filter_query_json)) return true;
+        return false;
+    }
+
+    /// Returns `filter_query_json` unchanged (and never allocates) when it
+    /// carries no `reachable`/`similar` leaf, which keeps the common case
+    /// free of an extra JSON parse. A replaced string is never freed here:
+    /// the input is borrowed from the caller, so a rewrite only records the
+    /// new string it allocated in `new_strings` for `rewriteMembershipPredicatesLocked`'s
+    /// caller to free once it is done with the rewritten request.
+    fn lowerMembershipFilterJsonTrackedAlloc(
+        self: *DB,
+        alloc: Allocator,
+        filter_query_json: []const u8,
+        ctx: MembershipPredicateContext,
+        new_strings: *std.ArrayListUnmanaged([]const u8),
+    ) ![]const u8 {
+        if (!membershipPredicateLeafPresent(filter_query_json)) return filter_query_json;
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        var root = std.json.parseFromSliceLeaky(std.json.Value, scratch, filter_query_json, .{}) catch |err| {
+            return if (err == error.OutOfMemory) err else error.InvalidArgument;
+        };
+        var changed = false;
+        try self.lowerMembershipPredicateNode(scratch, &root, &changed, ctx);
+        if (!changed) return filter_query_json;
+        const encoded = try std.json.Stringify.valueAlloc(alloc, root, .{});
+        errdefer alloc.free(encoded);
+        try new_strings.append(alloc, encoded);
+        return encoded;
+    }
+
+    fn lowerMembershipPredicateNode(
+        self: *DB,
+        alloc: Allocator,
+        value: *std.json.Value,
+        changed: *bool,
+        ctx: MembershipPredicateContext,
+    ) anyerror!void {
+        switch (value.*) {
+            .array => |*array| for (array.items) |*item| {
+                try self.lowerMembershipPredicateNode(alloc, item, changed, ctx);
+            },
+            .object => |*object| {
+                if (object.getPtr("reachable")) |spec| {
+                    const ids = try self.resolveReachableFilterDocIdsAlloc(alloc, spec.*, ctx);
+                    value.* = try membershipDocIdLeafValue(alloc, ids);
+                    changed.* = true;
+                    return;
+                }
+                if (object.getPtr("similar")) |spec| {
+                    const ids = try self.resolveSimilarFilterDocIdsAlloc(alloc, spec.*, ctx);
+                    value.* = try membershipDocIdLeafValue(alloc, ids);
+                    changed.* = true;
+                    return;
+                }
+                inline for ([_][]const u8{ "conjuncts", "disjuncts" }) |key| {
+                    if (object.getPtr(key)) |children| {
+                        try self.lowerMembershipPredicateNode(alloc, children, changed, ctx);
+                    }
+                }
+                if (object.getPtr("bool")) |bool_query| {
+                    if (bool_query.* == .object) {
+                        inline for ([_][]const u8{ "filter", "must", "should", "must_not" }) |branch| {
+                            if (bool_query.object.getPtr(branch)) |children| {
+                                try self.lowerMembershipPredicateNode(alloc, children, changed, ctx);
+                            }
+                        }
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn membershipDocIdLeafValue(alloc: Allocator, ids: []const []const u8) !std.json.Value {
+        if (ids.len == 0) {
+            var root = std.json.ObjectMap.empty;
+            try root.put(alloc, "match_none", .{ .object = std.json.ObjectMap.empty });
+            return .{ .object = root };
+        }
+        var array = std.json.Array.init(alloc);
+        try array.ensureTotalCapacity(ids.len);
+        for (ids) |id| array.appendAssumeCapacity(.{ .string = try alloc.dupe(u8, id) });
+        var root = std.json.ObjectMap.empty;
+        try root.put(alloc, "doc_id", .{ .array = array });
+        return .{ .object = root };
+    }
+
+    const MembershipReachableSpec = struct {
+        index: []const u8,
+        start: struct { keys: []const []const u8 },
+        edge_types: []const []const u8 = &.{},
+        direction: enum { out, in, both } = .out,
+        max_depth: u8 = 1,
+        include_start: bool = false,
+    };
+
+    /// Exact (not approximate) traversal membership: a document matches iff
+    /// the BFS reaches it within `max_depth` hops, same-table only (nodes
+    /// reached through a cross-table edge are dropped, matching `reachable`'s
+    /// "same table" contract). Exceeding the traversal's work budget - or
+    /// the capped result count that guards against a silently truncated,
+    /// and therefore wrong, membership set - fails the whole request rather
+    /// than returning a partial answer.
+    fn resolveReachableFilterDocIdsAlloc(
+        self: *DB,
+        alloc: Allocator,
+        raw: std.json.Value,
+        ctx: MembershipPredicateContext,
+    ) ![]const []const u8 {
+        const spec = std.json.parseFromValueLeaky(MembershipReachableSpec, alloc, raw, .{}) catch |err| {
+            return if (err == error.OutOfMemory) err else error.InvalidArgument;
+        };
+        if (spec.index.len == 0 or spec.start.keys.len == 0) return error.InvalidArgument;
+        if (spec.max_depth == 0 or spec.max_depth > 8) return error.InvalidArgument;
+        const direction: graph_mod.EdgeDirection = switch (spec.direction) {
+            .out => .out,
+            .in => .in,
+            .both => .both,
+        };
+
+        var ids = std.StringHashMapUnmanaged(void).empty;
+        defer ids.deinit(alloc);
+        var work_budget = graph_work_budget_mod.WorkBudget.initWithLimits(ctx.graph_execution_limits);
+        for (spec.start.keys) |start_key| {
+            if (start_key.len == 0) return error.InvalidArgument;
+            if (spec.include_start and !ids.contains(start_key)) {
+                try ids.put(alloc, try alloc.dupe(u8, start_key), {});
+            }
+            // One more than the candidate cap: exceeding it means the BFS
+            // was truncated rather than exhausted, so the membership set
+            // below would otherwise be silently incomplete.
+            const results = try self.core.graphTraverseEdges(alloc, spec.index, start_key, .{
+                .edge_types = spec.edge_types,
+                .direction = direction,
+                .max_depth = spec.max_depth,
+                .max_results = graph_query_mod.graph_metric_candidate_limit + 1,
+                .work_budget = &work_budget,
+            });
+            defer traversal_mod.freeOwnedResults(alloc, results);
+            if (results.len > graph_query_mod.graph_metric_candidate_limit) return error.GraphWorkBudgetExceeded;
+            for (results) |result| {
+                // Cross-table endpoints are routed to their own table's
+                // index by the distributed executor; `reachable` is a
+                // same-table predicate, so a node only reachable through
+                // one never matches here.
+                if (result.target_table != null) continue;
+                if (!ids.contains(result.key)) try ids.put(alloc, try alloc.dupe(u8, result.key), {});
+            }
+        }
+
+        const out = try alloc.alloc([]const u8, ids.count());
+        var i: usize = 0;
+        var it = ids.keyIterator();
+        while (it.next()) |key_ptr| {
+            out[i] = key_ptr.*;
+            i += 1;
+        }
+        return out;
+    }
+
+    const MembershipSimilarSpec = struct {
+        index: []const u8,
+        vector: ?[]const f32 = null,
+        text: ?[]const u8 = null,
+        max_distance: f64,
+    };
+
+    /// Exact (not top-k) range membership: a document matches iff its
+    /// embedding in `index` is strictly within `max_distance` of the query
+    /// vector. The vector index itself only answers top-k queries, so this
+    /// asks for every active vector (`k` = the index's active count), which
+    /// also bounds the work: a truncated response would again be silently
+    /// wrong membership, so a short result is a budget failure, not a
+    /// smaller match set.
+    fn resolveSimilarFilterDocIdsAlloc(
+        self: *DB,
+        alloc: Allocator,
+        raw: std.json.Value,
+        ctx: MembershipPredicateContext,
+    ) ![]const []const u8 {
+        const spec = std.json.parseFromValueLeaky(MembershipSimilarSpec, alloc, raw, .{}) catch |err| {
+            return if (err == error.OutOfMemory) err else error.InvalidArgument;
+        };
+        if (spec.index.len == 0) return error.InvalidArgument;
+        if (!std.math.isFinite(spec.max_distance) or spec.max_distance < 0) return error.InvalidArgument;
+        if (spec.text != null) {
+            // `similar.text` is only legal at the public admission boundary,
+            // which embeds it into `vector` with the index's own embedder
+            // before the request ever reaches storage. A caller that
+            // reaches storage directly with `text` has no embedder here.
+            return error.UnsupportedQueryRequest;
+        }
+        const vector = spec.vector orelse return error.InvalidArgument;
+        if (vector.len == 0) return error.InvalidArgument;
+
+        const entry = self.core.denseIndex(spec.index) orelse return error.IndexNotFound;
+        const active_count = entry.index.stats().active_count;
+        const requested = std.math.add(u64, active_count, 1) catch std.math.maxInt(u32);
+        const limit = std.math.cast(u32, requested) orelse std.math.maxInt(u32);
+
+        const sub_req: types.SearchRequest = .{
+            .index_name = spec.index,
+            .distance_under = @floatCast(spec.max_distance),
+            .search_effort = 1.0,
+            .limit = limit,
+            .include_stored = false,
+            .identity_read_generation = ctx.identity_read_generation,
+            .execution_deadline_ns = ctx.execution_deadline_ns,
+            .cancellation = ctx.cancellation,
+        };
+        var result = try self.searchDenseInternal(alloc, sub_req, .{ .vector = vector, .k = limit }, false);
+        defer result.deinit();
+        // Strictly more hits than the index's own active-vector count can
+        // only mean the count moved under an inconsistent read, not that the
+        // exact range scan needs a larger window; growth during the same
+        // read is impossible under the lock this runs behind.
+        if (result.hits.len > active_count) return error.GraphWorkBudgetExceeded;
+        const out = try alloc.alloc([]const u8, result.hits.len);
+        for (result.hits, 0..) |hit, i| out[i] = try alloc.dupe(u8, hit.id);
+        return out;
     }
 
     /// Attach `_highlights` to hits that carry stored source when the request
@@ -94893,6 +95224,165 @@ test "db member-mode chunk hits apply query.bool.filter/must_not doc_id against 
     defer excluded.deinit();
     try std.testing.expectEqual(@as(u32, 3), excluded.total_hits);
     for (excluded.hits) |hit| try std.testing.expectEqualStrings("doc:drop", hit.artifact_ref.?.document_id);
+}
+
+test "db query.bool.filter reachable and similar membership predicates lower to doc_id" {
+    const alloc = std.testing.allocator;
+
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+
+    var db = try DB.open(alloc, std.mem.span(path), .{});
+    defer db.close();
+
+    try db.addIndex(.{ .name = "cites", .kind = .graph, .config_json = "{}" });
+    try db.addIndex(.{
+        .name = "dv_v1",
+        .kind = .dense_vector,
+        .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"l2_squared\"}",
+    });
+    try db.batch(.{
+        .writes = &.{
+            .{ .key = "doc:a", .value = "{\"embedding\":[1,0]}" },
+            .{ .key = "doc:b", .value = "{\"embedding\":[1,0.1]}" },
+            .{ .key = "doc:c", .value = "{\"embedding\":[1,0]}" },
+            .{ .key = "doc:d", .value = "{\"embedding\":[5,5]}" },
+        },
+        .graph_writes = &.{
+            .{ .index_name = "cites", .source = "doc:a", .target = "doc:b", .edge_type = "cites", .edge_id = "ab", .owner_document = "doc:a", .weight = 1, .metadata_json = "{}" },
+            .{ .index_name = "cites", .source = "doc:b", .target = "doc:c", .edge_type = "cites", .edge_id = "bc", .owner_document = "doc:b", .weight = 1, .metadata_json = "{}" },
+        },
+        .sync_level = .full_index,
+    });
+    try db.runUntilIdle();
+
+    // reachable: out, depth 1 from a reaches only b.
+    {
+        var result = try db.search(alloc, .{
+            .filter_query_json =
+            \\{"reachable":{"index":"cites","start":{"keys":["doc:a"]},"edge_types":["cites"],"max_depth":1}}
+            ,
+        });
+        defer result.deinit();
+        try std.testing.expectEqual(@as(u32, 1), result.total_hits);
+        try std.testing.expectEqualStrings("doc:b", result.hits[0].id);
+    }
+
+    // reachable: out, depth 2 reaches b and c, but not a (start excluded by
+    // default) and not d (unconnected).
+    {
+        var result = try db.search(alloc, .{
+            .filter_query_json =
+            \\{"reachable":{"index":"cites","start":{"keys":["doc:a"]},"edge_types":["cites"],"max_depth":2}}
+            ,
+        });
+        defer result.deinit();
+        try std.testing.expectEqual(@as(u32, 2), result.total_hits);
+        var seen_b = false;
+        var seen_c = false;
+        for (result.hits) |hit| {
+            if (std.mem.eql(u8, hit.id, "doc:b")) seen_b = true;
+            if (std.mem.eql(u8, hit.id, "doc:c")) seen_c = true;
+        }
+        try std.testing.expect(seen_b and seen_c);
+    }
+
+    // include_start folds the start key itself into the match set.
+    {
+        var result = try db.search(alloc, .{
+            .filter_query_json =
+            \\{"reachable":{"index":"cites","start":{"keys":["doc:a"]},"edge_types":["cites"],"max_depth":1,"include_start":true}}
+            ,
+        });
+        defer result.deinit();
+        try std.testing.expectEqual(@as(u32, 2), result.total_hits);
+    }
+
+    // reachable: in-direction from c reaches b at depth 1, a at depth 2.
+    {
+        var result = try db.search(alloc, .{
+            .filter_query_json =
+            \\{"reachable":{"index":"cites","start":{"keys":["doc:c"]},"direction":"in","max_depth":2}}
+            ,
+        });
+        defer result.deinit();
+        try std.testing.expectEqual(@as(u32, 2), result.total_hits);
+    }
+
+    // reachable: an unreachable start lowers to match_none, not an error.
+    {
+        var result = try db.search(alloc, .{
+            .filter_query_json =
+            \\{"reachable":{"index":"cites","start":{"keys":["doc:d"]},"edge_types":["cites"],"max_depth":2}}
+            ,
+        });
+        defer result.deinit();
+        try std.testing.expectEqual(@as(u32, 0), result.total_hits);
+    }
+
+    // similar: strict range around [1,0] in l2_squared space catches a and
+    // c (distance 0) and b (distance 0.01) under max_distance 0.05, but
+    // never d (distance 41).
+    {
+        var result = try db.search(alloc, .{
+            .filter_query_json =
+            \\{"similar":{"index":"dv_v1","vector":[1,0],"max_distance":0.05}}
+            ,
+        });
+        defer result.deinit();
+        try std.testing.expectEqual(@as(u32, 3), result.total_hits);
+        for (result.hits) |hit| try std.testing.expect(!std.mem.eql(u8, hit.id, "doc:d"));
+    }
+
+    // similar: a tighter bound excludes b too, keeping only the exact
+    // matches (strict `<`, so a value exactly equal to max_distance would
+    // also be excluded, but none of these fixtures hit that edge exactly).
+    {
+        var result = try db.search(alloc, .{
+            .filter_query_json =
+            \\{"similar":{"index":"dv_v1","vector":[1,0],"max_distance":0.005}}
+            ,
+        });
+        defer result.deinit();
+        try std.testing.expectEqual(@as(u32, 2), result.total_hits);
+        for (result.hits) |hit| try std.testing.expect(!std.mem.eql(u8, hit.id, "doc:b") and !std.mem.eql(u8, hit.id, "doc:d"));
+    }
+
+    // similar: a vanishing bound matches nothing, lowering to match_none.
+    {
+        var result = try db.search(alloc, .{
+            .filter_query_json =
+            \\{"similar":{"index":"dv_v1","vector":[100,100],"max_distance":0.0001}}
+            ,
+        });
+        defer result.deinit();
+        try std.testing.expectEqual(@as(u32, 0), result.total_hits);
+    }
+
+    // similar: storage never resolves `text`; without an admission-time
+    // embedder it fails closed instead of matching nothing.
+    {
+        try std.testing.expectError(error.UnsupportedQueryRequest, db.search(alloc, .{
+            .filter_query_json =
+            \\{"similar":{"index":"dv_v1","text":"irrelevant","max_distance":0.05}}
+            ,
+        }));
+    }
+
+    // Both predicates compose under query.bool via conjuncts/must_not: must
+    // be similar to [1,0] AND reachable from a within depth 2.
+    {
+        var result = try db.search(alloc, .{
+            .filter_query_json =
+            \\{"conjuncts":[{"similar":{"index":"dv_v1","vector":[1,0],"max_distance":0.05}},{"reachable":{"index":"cites","start":{"keys":["doc:a"]},"edge_types":["cites"],"max_depth":2}}]}
+            ,
+        });
+        defer result.deinit();
+        try std.testing.expectEqual(@as(u32, 2), result.total_hits);
+        for (result.hits) |hit| try std.testing.expect(!std.mem.eql(u8, hit.id, "doc:d") and !std.mem.eql(u8, hit.id, "doc:a"));
+    }
 }
 
 test "db member-mode chunk hits apply filter_query/exclusion_query against the parent row on the dense arm (issue #931)" {
