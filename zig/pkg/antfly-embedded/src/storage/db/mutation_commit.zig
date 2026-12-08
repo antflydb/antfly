@@ -3763,7 +3763,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             );
             try write_buffers.store_writes.appendSlice(S.ownerField(self, "alloc").*, opts.extra_store_writes);
             try write_buffers.store_writes.appendSlice(S.ownerField(self, "alloc").*, native_atomic_effects.writes);
-            if (opts.outcome_marker_write) |marker| try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, marker);
+            try write_buffers.store_writes.appendSlice(S.ownerField(self, "alloc").*, opts.outcome_marker_writes);
             if (req.merge_page) |page| if (page.integrity.len != 0) {
                 // Private page shape, exact generation/ownership and replay cursor
                 // have been checked under this same apply fence. The physical

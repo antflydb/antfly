@@ -534,6 +534,8 @@ pub const ManagedFileOwner = struct {
             .applied => .applied,
             .version_conflict => .version_conflict,
             .duplicate_key => .duplicate_key,
+            .operation_id_conflict => .operation_id_conflict,
+            .operation_id_expired => .operation_id_expired,
         } };
     }
 

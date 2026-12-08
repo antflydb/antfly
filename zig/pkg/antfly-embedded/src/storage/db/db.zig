@@ -9182,7 +9182,7 @@ pub const DB = struct {
         const opts: BatchExecutionOptions = .{
             .primary_committed = primary_committed,
             .integrity_authority = .local_decision,
-            .outcome_marker_write = marker_write,
+            .outcome_marker_writes = if (marker_write) |write| &.{write} else &.{},
             .relational_child_existence_check = child_exists,
         };
         self.batchInternal(req, null, opts) catch |err| {
@@ -9211,7 +9211,7 @@ pub const DB = struct {
     ) anyerror!void {
         const opts: BatchExecutionOptions = .{
             .primary_committed = primary_committed,
-            .outcome_marker_write = marker_write,
+            .outcome_marker_writes = if (marker_write) |write| &.{write} else &.{},
             .writer_lane_release_before_wait = writer_lane_release_before_wait,
             .seed_report = seed_report,
         };
@@ -36645,7 +36645,7 @@ pub const DB = struct {
             if (!opts.bypass_replication_write_gate and self.local_execution.replication_async_batch_mirror != null)
                 payload = if (req.artifact_catalog != null) try replication_effects_mod.encodeArtifactCatalogMutationRequestAlloc(self.alloc, req, opts.ordered_apply_receipt orelse return error.InvalidArtifactCatalogCommand) else try replication_effects_mod.encodeOnlineSourceMutationRequestAlloc(self.alloc, req, applied_index);
             for (opts.extra_store_writes) |write| try txn.put(write.key, write.value);
-            if (opts.outcome_marker_write) |write| try txn.put(write.key, write.value);
+            for (opts.outcome_marker_writes) |write| try txn.put(write.key, write.value);
             if (opts.ordered_apply_receipt) |entry| {
                 var bytes: [ordered_apply_receipt_value_len]u8 = undefined;
                 const marker = orderedApplyReceiptWrite(entry, &bytes);
@@ -37033,7 +37033,7 @@ pub const DB = struct {
             return;
         };
         if (entry.term == 0 or entry.index == 0 or opts.artifact_upload_finalize != null or
-            opts.extra_store_writes.len != 0 or opts.extra_store_deletes.len != 0 or opts.outcome_marker_write != null) return error.InvalidBatchRequest;
+            opts.extra_store_writes.len != 0 or opts.extra_store_deletes.len != 0 or opts.outcome_marker_writes.len != 0) return error.InvalidBatchRequest;
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
 
         var replication_mutation = if (opts.bypass_replication_write_gate) null else self.acquireReplicationMutationShared();
@@ -37090,7 +37090,7 @@ pub const DB = struct {
         const command = req.leann_record orelse return error.InvalidBatchRequest;
         const entry = opts.ordered_apply_receipt orelse return error.InvalidBatchRequest;
         if (entry.term == 0 or entry.index == 0 or opts.artifact_upload_finalize != null or
-            opts.extra_store_writes.len != 0 or opts.extra_store_deletes.len != 0 or opts.outcome_marker_write != null) return error.InvalidBatchRequest;
+            opts.extra_store_writes.len != 0 or opts.extra_store_deletes.len != 0 or opts.outcome_marker_writes.len != 0) return error.InvalidBatchRequest;
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
         // Hot-standby mirrors run standalone, where LEANN stays replica-local.
         if (self.local_execution.replication_async_batch_mirror != null) return error.UnsupportedLeannReplication;
@@ -37270,7 +37270,7 @@ pub const DB = struct {
         const command = req.merge_proof_adoption orelse return error.InvalidBatchRequest;
         const entry = opts.ordered_apply_receipt orelse return error.InvalidBatchRequest;
         if (entry.term == 0 or entry.index == 0 or opts.artifact_upload_finalize != null or
-            opts.extra_store_writes.len != 0 or opts.extra_store_deletes.len != 0 or opts.outcome_marker_write != null) return error.InvalidBatchRequest;
+            opts.extra_store_writes.len != 0 or opts.extra_store_deletes.len != 0 or opts.outcome_marker_writes.len != 0) return error.InvalidBatchRequest;
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
 
         var replication_mutation = if (opts.bypass_replication_write_gate) null else self.acquireReplicationMutationShared();
@@ -37485,7 +37485,7 @@ pub const DB = struct {
             try txn.put(standby.key, standby.value);
         }
         for (opts.extra_store_writes) |write| try txn.put(write.key, write.value);
-        if (opts.outcome_marker_write) |write| try txn.put(write.key, write.value);
+        for (opts.outcome_marker_writes) |write| try txn.put(write.key, write.value);
         for (opts.extra_store_deletes) |key| try txn.delete(key);
         try self.stageRestoreStagingReplicationOutbox(&txn, replication_payload);
         try txn.commit();
@@ -37519,7 +37519,7 @@ pub const DB = struct {
             try txn.put(standby.key, standby.value);
         }
         for (opts.extra_store_writes) |write| try txn.put(write.key, write.value);
-        if (opts.outcome_marker_write) |write| try txn.put(write.key, write.value);
+        for (opts.outcome_marker_writes) |write| try txn.put(write.key, write.value);
         for (opts.extra_store_deletes) |key| try txn.delete(key);
         try self.stageRestoreStagingReplicationOutbox(&txn, replication_payload);
         try txn.commit();
@@ -37890,7 +37890,7 @@ pub const DB = struct {
                 try txn.put(standby.key, standby.value);
             }
             for (opts.extra_store_writes) |write| try txn.put(write.key, write.value);
-            if (opts.outcome_marker_write) |write| try txn.put(write.key, write.value);
+            for (opts.outcome_marker_writes) |write| try txn.put(write.key, write.value);
             for (opts.extra_store_deletes) |key| try txn.delete(key);
             try self.stageRestoreStagingReplicationOutbox(&txn, replication_payload);
             try txn.commit();
@@ -37941,7 +37941,7 @@ pub const DB = struct {
                     try txn.put(standby.key, standby.value);
                 }
                 for (opts.extra_store_writes) |write| try txn.put(write.key, write.value);
-                if (opts.outcome_marker_write) |write| try txn.put(write.key, write.value);
+                for (opts.outcome_marker_writes) |write| try txn.put(write.key, write.value);
                 for (opts.extra_store_deletes) |key| try txn.delete(key);
                 try self.stageRestoreStagingReplicationOutbox(&txn, replication_payload);
                 try txn.commit();
@@ -38192,7 +38192,7 @@ pub const DB = struct {
         }
         for (opts.extra_store_writes) |write| try txn.put(write.key, write.value);
         for (opts.extra_store_deletes) |key| try txn.delete(key);
-        if (opts.outcome_marker_write) |write| try txn.put(write.key, write.value);
+        for (opts.outcome_marker_writes) |write| try txn.put(write.key, write.value);
         var marker_bytes: [ordered_apply_receipt_value_len]u8 = undefined;
         const marker = orderedApplyReceiptWrite(entry, &marker_bytes);
         try txn.put(marker.key, marker.value);
@@ -38257,7 +38257,7 @@ pub const DB = struct {
             try @import("relational/integrity/topology.zig").requireUnfenced(&txn);
             try inventory.stageOrdered(self.alloc, &txn, command, entry.index);
             for (opts.extra_store_writes) |write| try txn.put(write.key, write.value);
-            if (opts.outcome_marker_write) |write| try txn.put(write.key, write.value);
+            for (opts.outcome_marker_writes) |write| try txn.put(write.key, write.value);
             var marker_bytes: [ordered_apply_receipt_value_len]u8 = undefined;
             const marker = orderedApplyReceiptWrite(entry, &marker_bytes);
             try txn.put(marker.key, marker.value);

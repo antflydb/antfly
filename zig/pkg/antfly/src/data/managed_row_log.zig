@@ -129,7 +129,13 @@ pub const Activation = struct {
     }
 };
 
-pub const Outcome = enum(u8) { applied = 1, version_conflict = 2, duplicate_key = 3 };
+pub const Outcome = enum(u8) {
+    applied = 1,
+    version_conflict = 2,
+    duplicate_key = 3,
+    operation_id_conflict = 4,
+    operation_id_expired = 5,
+};
 pub const Projection = struct {
     digest: [32]u8,
     outcome: ?Outcome = null,

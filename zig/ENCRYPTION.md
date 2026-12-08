@@ -938,6 +938,14 @@ was never submitted. If receipts expire, fence identifiers outside the
 retained window before reclaiming them so a delayed retry cannot apply the
 mutation again.
 
+The protected relational primary can record an operation receipt alongside
+its Raft-position receipt. The key uses the caller's observed Raft position,
+principal instance and operation ID. The value records the logical intent
+digest, original committed position and terminal outcome. The owner retains
+the result for up to 65,536 ordered positions and reclaims expired records
+in bounded batches. SQL admission, quorum outcome lookup and the Raft
+wire format still need to carry this identity.
+
 Cluster pgwire supports autocommit managed
 `CREATE TABLE` when durable SQL sessions and the managed grant key are
 configured. Set `antfly.primary_key_policy` to the 32-digit hexadecimal

@@ -5290,6 +5290,8 @@ pub const ManagedRaftRanges = struct {
                 .applied => .{ .term = pending.term, .index = pending.index },
                 .version_conflict => error.VersionConflict,
                 .duplicate_key => error.UniqueConstraintViolation,
+                .operation_id_conflict => error.ManagedOperationIdConflict,
+                .operation_id_expired => error.ManagedOperationIdExpired,
             };
             self.io.sleep(.fromMilliseconds(2), .awake) catch return error.ManagedWriteOutcomeUnknown;
         }
