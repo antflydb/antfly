@@ -1849,6 +1849,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "portable archive accepts long history with a bounded decoded working set",
             "ordinary portable restore rejects private source graph artifacts",
             "portable merge source copy preserves recorded context audiences",
+            "direct portable restore fences context outputs with missing archived audiences",
             "ordinal rows bind layout support projection checksum and canonical bytes",
             "relational restore plans",
             "export and import chunk artifacts round trip with public artifact ids",
@@ -8975,6 +8976,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .filters = &.{
             "native backup origin",
             "db native snapshot exports self-contained generation",
+            "db restore snapshot recreates logical store for durable lsm primary backend",
             "db restore snapshot replays managed chunked dense embeddings",
             "db restore staged pages preserve publication audiences",
             "native restore backend configuration is resolved exactly once",

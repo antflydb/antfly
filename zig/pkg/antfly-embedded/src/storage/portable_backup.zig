@@ -2532,6 +2532,8 @@ pub const default_schema_cache_bytes: usize = 16 * 1024 * 1024;
 pub const RestoreImportOptions = struct {
     identity_namespace: ?doc_identity.Namespace = null,
     embedding_source_fields: []const ImportOptions.EmbeddingSourceField = &.{},
+    /// Producer declarations from the authenticated repository companion.
+    context_producers: []const []const u8 = &.{},
     cancellation: @import("db/types.zig").CancellationToken = .none,
 };
 
@@ -2552,6 +2554,7 @@ pub const ImportOptions = struct {
     prefer_existing_identity_namespace: bool = false,
     import_derived_indexes: bool = true,
     embedding_source_fields: []const EmbeddingSourceField = &.{},
+    context_producers: []const []const u8 = &.{},
     bundle_base: ?PortableBaseBlobSource = null,
     /// The destination is disposable and cannot become visible until this
     /// function succeeds. This enables validate-and-apply in one streaming
@@ -3766,6 +3769,68 @@ fn finishPortableIdentityImport(alloc: Allocator, store: *DocStore, opts: Import
         try doc_identity.upgradeImportedLiveDirectoryAlloc(alloc, store, opts.cancellation);
         try doc_identity.validateStoreAlloc(alloc, store);
         try validateImportedIdentityNamespace(store, opts);
+    }
+    if (opts.unpublished_staging and opts.cohort == null and opts.source_copy == null)
+        try fenceMissingRestoredContextAudiences(alloc, store, opts.context_producers, opts.cancellation);
+}
+
+/// Protect cached outputs in a disposable restored generation before any
+/// regenerated publication can add new memberships. The durable archive
+/// catalog and authenticated repository declarations are both evidence of
+/// which context producers may already have contributed to its indexes.
+pub fn fenceMissingRestoredContextAudiences(alloc: Allocator, store: *DocStore, declared: []const []const u8, cancellation: @import("antfly_cancellation").CancellationToken) !void {
+    const raw = store.get(alloc, @import("db/artifact_inventory.zig").enrichment_key) catch |err| switch (err) {
+        error.NotFound => null,
+        else => return err,
+    };
+    defer if (raw) |bytes| alloc.free(bytes);
+    if (raw == null and declared.len == 0) return;
+
+    var names: std.StringArrayHashMapUnmanaged(void) = .empty;
+    defer names.deinit(alloc);
+    const configs: []enrichment_catalog.EnrichmentConfig = if (raw) |bytes| try enrichment_catalog.deserializeCatalog(alloc, bytes) else &.{};
+    defer if (raw != null) {
+        for (configs) |*cfg| cfg.deinit(alloc);
+        alloc.free(configs);
+    };
+    for (configs) |cfg| {
+        if (cfg.context_sources_json.len != 0) try names.put(alloc, cfg.name, {});
+    }
+    for (declared) |name| try names.put(alloc, name, {});
+    if (names.count() == 0) return;
+    {
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        var cursor = try read.openCursor();
+        defer cursor.close();
+        const first = try cursor.seekAtOrAfter(&.{internal_keys.user_namespace}) orelse return;
+        if (first.key.len == 0 or first.key[0] != internal_keys.user_namespace) return;
+    }
+    // Limit each primary transaction to 16 MiB even at the largest key size.
+    var pages = std.mem.window([]const u8, names.keys(), 16, 16);
+    while (pages.next()) |page| {
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        var writes: std.ArrayList(KVPair) = .empty;
+        {
+            var read = try store.beginReadTxn();
+            defer read.abort();
+            var cursor = try read.openCursor();
+            defer cursor.close();
+            for (page) |name| {
+                try cancellation.check();
+                const prefix = try context_dependency.publicationAudiencePrefixAlloc(a, name);
+                if (prefix.len + context_dependency.missing_restored_audience.len > 1024 * 1024) return error.TransactionTooLarge;
+                const first = try cursor.seekAtOrAfter(prefix);
+                if (first != null and std.mem.startsWith(u8, first.?.key, prefix)) continue;
+                try writes.append(a, .{
+                    .key = try std.mem.concat(a, u8, &.{ prefix, context_dependency.missing_restored_audience }),
+                    .value = "",
+                });
+            }
+        }
+        if (writes.items.len != 0) try store.putBatch(writes.items, &.{});
     }
 }
 
@@ -6940,6 +7005,65 @@ test "exportPortable empty store" {
     // Should produce a valid AFB file
     try std.testing.expect(backup_codec.isAfbFormat(out.items));
     try std.testing.expect(out.items.len > backup_codec.header_size);
+}
+
+test "direct portable restore fences context outputs with missing archived audiences" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var source_tmp = std.testing.tmpDir(.{});
+    defer source_tmp.cleanup();
+    var source = try openTestStore(alloc, &source_tmp);
+    defer source.close();
+    const doc_key = try internal_keys.documentKeyAlloc(alloc, "doc");
+    defer alloc.free(doc_key);
+    try source.put(doc_key, "{\"body\":\"old input\"}");
+
+    const sources_json = "{\"organization\":{\"document\":{\"key_from\":\"/org\"},\"fields\":[\"voice\"]}}";
+    var sources = try std.json.parseFromSlice(std.json.Value, alloc, sources_json, .{});
+    defer sources.deinit();
+    const context = try @import("db/enrichment/context_sources.zig").canonicalFromPublicAlloc(alloc, sources.value, null, null, null);
+    defer alloc.free(context);
+    const generator = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}";
+    const catalog = try enrichment_catalog.serializeCatalog(alloc, &.{
+        .{ .name = "old", .kind = .asset, .source_field = "body", .producer_json = generator, .context_sources_json = context },
+        .{ .name = "recorded", .kind = .asset, .source_field = "body", .producer_json = generator, .context_sources_json = context },
+        .{ .name = "plain", .kind = .asset, .source_field = "body", .producer_json = generator },
+    });
+    defer alloc.free(catalog);
+    try source.put(@import("db/artifact_inventory.zig").enrichment_key, catalog);
+    try source.put(context_dependency.publication_audience_prefix ++ "recorded\x00\x00srv:7", "");
+
+    var archive = std.Io.Writer.Allocating.init(alloc);
+    defer archive.deinit();
+    try exportPortableToWriter(alloc, &source, &archive.writer);
+    const file = try source_tmp.dir.createFile(io, "legacy.afb", .{ .read = true });
+    defer file.close(io);
+    try file.writePositionalAll(io, archive.written(), 0);
+    for ([_]bool{ false, true }) |from_file| {
+        var destination_tmp = std.testing.tmpDir(.{});
+        defer destination_tmp.cleanup();
+        var destination = try openTestStore(alloc, &destination_tmp);
+        defer destination.close();
+        const options: ImportOptions = .{ .unpublished_staging = true, .context_producers = &.{"companion"} };
+        if (from_file) {
+            try importPortableFileWithOptions(alloc, &destination, io, file, archive.written().len, options);
+        } else try importPortableWithOptions(alloc, &destination, archive.written(), options);
+
+        const old = context_dependency.publication_audience_prefix ++ "old\x00\x00" ++ context_dependency.missing_restored_audience;
+        const companion = context_dependency.publication_audience_prefix ++ "companion\x00\x00" ++ context_dependency.missing_restored_audience;
+        for ([_][]const u8{ old, companion }) |key| {
+            const value = try destination.get(alloc, key);
+            defer alloc.free(value);
+            try std.testing.expectEqualStrings("", value);
+        }
+        try std.testing.expectError(error.NotFound, destination.get(alloc, context_dependency.publication_audience_prefix ++ "recorded\x00\x00" ++ context_dependency.missing_restored_audience));
+        try std.testing.expectError(error.NotFound, destination.get(alloc, context_dependency.publication_audience_prefix ++ "plain\x00\x00" ++ context_dependency.missing_restored_audience));
+        try destination.put(context_dependency.publication_audience_prefix ++ "old\x00\x00srv:7", "");
+        var snapshot = try destination.beginReadTxn();
+        defer snapshot.abort();
+        var reader: context_dependency.TxnReader(@TypeOf(snapshot)) = .{ .txn = &snapshot };
+        try std.testing.expectError(error.Forbidden, context_dependency.requirePublicationAudience(alloc, reader.reader(), &.{"old"}, &.{"srv:7"}));
+    }
 }
 
 test "export and import documents round trip" {

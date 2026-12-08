@@ -29477,6 +29477,8 @@ pub const DB = struct {
         // active/historical constraints and integrity records remain rejected.
         if (detach_backup_fence)
             try opened_primary.store.delete(@import("relational/integrity/topology.zig").fence_key);
+        if (purpose == .historical_table)
+            try portable_backup.fenceMissingRestoredContextAudiences(alloc, &opened_primary.store, &.{}, cancellation);
         if (!streaming_store)
             try db_core.importChangeJournalSnapshot(alloc, &opened_primary.store, snapshot_root);
         // The candidate root owns its identity. Creating it while the staged
@@ -50527,6 +50529,7 @@ pub const DB = struct {
         // before the restored runtime can create its first document.
         const namespace = try doc_identity.loadOrInitNamespace(store, target_identity, true);
         if (!namespace.eql(target_identity)) return error.IdentityNamespaceMismatch;
+        try portable_backup.fenceMissingRestoredContextAudiences(alloc, store, &.{}, .none);
     }
 
     /// Only install the restored schema and indexes after the complete archive
@@ -51774,6 +51777,7 @@ pub const DB = struct {
             .prefer_existing_identity_namespace = true,
             .import_derived_indexes = true,
             .embedding_source_fields = options.embedding_source_fields,
+            .context_producers = options.context_producers,
             .unpublished_staging = true,
             .detach_uncoordinated_cohort = true,
             .cancellation = options.cancellation,
@@ -51793,7 +51797,7 @@ pub const DB = struct {
         target_identity: doc_identity.Namespace,
     ) !void {
         if (comptime storage_engine.enabled) return storage_engine.call("importPortableFileIntoUnpublishedEmpty", .{ self, alloc, io, file, file_size, target_identity });
-        return self.importPortableLogicalSourceFile(alloc, io, file, file_size, target_identity, null, .none, null);
+        return self.importPortableLogicalSourceFile(alloc, io, file, file_size, target_identity, null, .none, null, &.{});
     }
 
     pub fn importEncryptedPortableFileIntoUnpublishedEmpty(self: *DB, alloc: Allocator, io: Io, file: std.Io.File, keyring_path: []const u8, max_wire: u64, max_plain: u64, target_identity: doc_identity.Namespace) !void {
@@ -51801,23 +51805,26 @@ pub const DB = struct {
         var keys: @import("../../common/secret_keyring.zig").Keyring = .{ .alloc = alloc, .io = io, .path = keyring_path };
         var source = try @import("../encrypted_backup.zig").IndexedFile.initForPortableImport(alloc, io, file, keys.provider(), max_wire, max_plain);
         defer source.deinit();
-        if (source.manifest.bytes.len != 0) {
+        var companion_arena = std.heap.ArenaAllocator.init(alloc);
+        defer companion_arena.deinit();
+        const context_producers = if (source.manifest.bytes.len != 0) names: {
             const backups = @import("../../api/backups.zig");
             var companion = try backups.parsePortableCompanion(alloc, source.manifest.bytes);
             defer companion.deinit(alloc);
             try backups.verifyPortableCompanion(&companion, source.size, &std.fmt.bytesToHex(source.sha256.?, .lower));
             if (companion.read_schema_json.len != 0) return error.UnsupportedBackupMigrationState;
-        }
-        try self.importPortableLogicalSourceFile(alloc, io, file, source.size, target_identity, null, .none, &source);
+            break :names try @import("../../api/indexes.zig").contextProducerNamesFromIndexesJson(companion_arena.allocator(), companion.indexes_json);
+        } else &.{};
+        try self.importPortableLogicalSourceFile(alloc, io, file, source.size, target_identity, null, .none, &source, context_producers);
         try source.checkUnchanged();
     }
 
     pub fn importCohortPortableFileIntoUnpublishedEmpty(self: *DB, alloc: Allocator, io: Io, file: std.Io.File, file_size: u64, proof: portable_backup.CohortProof, cancellation: types.CancellationToken) !void {
         if (comptime storage_engine.enabled) return storage_engine.call("importCohortPortableFileIntoUnpublishedEmpty", .{ self, alloc, io, file, file_size, proof, cancellation });
-        return self.importPortableLogicalSourceFile(alloc, io, file, file_size, proof.namespace, proof, cancellation, null);
+        return self.importPortableLogicalSourceFile(alloc, io, file, file_size, proof.namespace, proof, cancellation, null, &.{});
     }
 
-    fn importPortableLogicalSourceFile(self: *DB, alloc: Allocator, io: Io, file: std.Io.File, file_size: u64, target_identity: doc_identity.Namespace, cohort: ?portable_backup.CohortProof, cancellation: types.CancellationToken, encrypted: ?*@import("../encrypted_backup.zig").IndexedFile) !void {
+    fn importPortableLogicalSourceFile(self: *DB, alloc: Allocator, io: Io, file: std.Io.File, file_size: u64, target_identity: doc_identity.Namespace, cohort: ?portable_backup.CohortProof, cancellation: types.CancellationToken, encrypted: ?*@import("../encrypted_backup.zig").IndexedFile, context_producers: []const []const u8) !void {
         if (self.open_mode == .status_only or self.open_mode == .query_readonly) return error.UnsupportedOperation;
 
         lockApply(self);
@@ -51830,6 +51837,7 @@ pub const DB = struct {
             .identity_namespace = target_identity,
             .prefer_existing_identity_namespace = true,
             .unpublished_staging = true,
+            .context_producers = context_producers,
         };
         if (encrypted) |source| {
             var reader = @import("../backup_codec.zig").FileReader.initEncrypted(source);
@@ -155973,6 +155981,12 @@ test "db restore snapshot recreates logical store for durable lsm primary backen
         try db.batch(.{
             .writes = &.{.{ .key = "doc:snap", .value = "{\"title\":\"snap\"}" }},
         });
+        const sources = try contextSourcesTestDeclarationAlloc(alloc, "{\"organization\":{\"document\":{\"key_from\":\"/org\"},\"fields\":[\"voice\"]}}");
+        defer alloc.free(sources);
+        const enrichments = @import("catalog/enrichment_catalog.zig");
+        const catalog = try enrichments.serializeCatalog(alloc, &.{.{ .name = "legacy_native", .kind = .asset, .source_field = "title", .context_sources_json = sources, .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}" }});
+        defer alloc.free(catalog);
+        try db.core.store.put(@import("artifact_inventory.zig").enrichment_key, catalog);
         _ = try db.snapshot("snap1");
     }
 
@@ -155989,16 +156003,23 @@ test "db restore snapshot recreates logical store for durable lsm primary backen
 
     try DB.restoreSnapshotTo(alloc, snapshot_root, std.mem.span(restore_path), .{
         .primary_backend = primary_backend,
+        .start_optional_runtimes = false,
     });
 
     var restored = try DB.open(alloc, std.mem.span(restore_path), .{
         .primary_backend = primary_backend,
+        .start_optional_runtimes = false,
     });
     defer restored.close();
 
     const snap_doc = (try restored.get(alloc, "doc:snap")) orelse return error.TestExpectedEqual;
     defer alloc.free(snap_doc);
     try std.testing.expectEqualStrings("{\"title\":\"snap\"}", snap_doc);
+    const audience = @import("enrichment/context_dependency_store.zig");
+    const key = audience.publication_audience_prefix ++ "legacy_native\x00\x00" ++ audience.missing_restored_audience;
+    const fence = try restored.core.store.get(alloc, key);
+    defer alloc.free(fence);
+    try std.testing.expectEqualStrings("", fence);
 
     var result = try restored.search(alloc, .{
         .index_name = "ft_v1",

@@ -912,6 +912,11 @@ fn applyPortableRestore(
 ) !void {
     const embedding_source_fields = try portableEmbeddingSourceFieldsFromIndexesJson(alloc, manifest.indexes_json);
     defer freePortableEmbeddingSourceFields(alloc, embedding_source_fields);
+    const context_producers = try @import("../api/indexes.zig").contextProducerNamesFromIndexesJson(alloc, manifest.indexes_json);
+    defer {
+        for (context_producers) |name| alloc.free(name);
+        alloc.free(context_producers);
+    }
     const afb_path = try stageRestoreFile(alloc, io, path, location, shard.snapshot_path);
     defer {
         if (std.fs.path.dirname(afb_path)) |staging_dir| destroyPathIfExistsWithIo(io, staging_dir);
@@ -936,6 +941,7 @@ fn applyPortableRestore(
     try db.importPortableRestoreFileIntoUnpublishedEmpty(alloc, io, afb_file, afb_stat.size, .{
         .identity_namespace = options.expected_identity_namespace,
         .embedding_source_fields = embedding_source_fields,
+        .context_producers = context_producers,
         .cancellation = restore.cancellation,
     });
     // Go portable AFBs may contain portable logical artifacts (for example

@@ -440,18 +440,31 @@ uv run --project zig/e2e/antfly pytest -q \
   zig/e2e/antfly/test_post_quantum_ingress.py
 ```
 
-Deployment qualification also covers SDK TLS support, other internal
-API links and certificate chains. Hybrid key establishment protects
-session confidentiality. The server certificate and handshake
-signature have their own migration requirements.
-The separate store-root migration adds an ML-DSA-87 verifier
-for initial foreign-key retirement proofs. Schema and audit attestations,
-deployment PKI and externally issued signatures need their own migration
-and recovery checks. [S3 TLS policy](../docs/reference/s3-storage.md#tls-key-exchange) · [CLI TLS policy](../docs/reference/cli-packaging.md#connecting-to-the-antfly-api) · [TLS hybrid groups](https://www.rfc-editor.org/rfc/rfc10024.html) · [Store-root migration](https://github.com/antflydb/antfly/pull/2007)
+Go applications can use `sdk.NewHybridTLSHTTPClient` to require
+X25519MLKEM768 or SecP384r1MLKEM1024 on HTTP API links. This includes
+both database and inference endpoints when the consolidated SDK shares
+the transport. Qualification of each deployment includes its other
+SDK runtimes, internal API links, and certificate chains. Record the
+actual group on each endpoint and require a classical-only handshake
+to fail before enabling the policy in production.
+[Go SDK](../go/pkg/sdk/README.md#require-hybrid-post-quantum-tls) · [S3 TLS policy](../docs/reference/s3-storage.md#tls-key-exchange) · [CLI TLS policy](../docs/reference/cli-packaging.md#connecting-to-the-antfly-api) · [TLS hybrid groups](https://www.rfc-editor.org/rfc/rfc10024.html) · [NIST ML-KEM](https://csrc.nist.gov/pubs/fips/203/final)
 
-CNSA 2.0 specifies AES-256 for symmetric encryption. That deployment
-profile also requires qualification of the Lite and archive cipher
-implementations and every relevant key and signature policy.
+Hybrid key establishment protects session confidentiality. The server
+certificate and handshake signature have their own migration
+requirements. The separate store-root migration adds an ML-DSA-87
+verifier for initial foreign-key retirement proofs. Schema and audit
+attestations, deployment PKI and externally issued signatures need
+their own migration and recovery checks. For each durable signature
+format, track the signer, verification key, and oldest supported
+verification version through rotation and restore.
+[Store-root migration](https://github.com/antflydb/antfly/pull/2007) · [NIST ML-DSA](https://csrc.nist.gov/pubs/fips/204/final)
+
+CNSA 2.0 specifies AES-256 for symmetric encryption. Current Lite
+pages, Lite redo and portable backup frames use XChaCha20-Poly1305.
+Encrypted LSM run blocks use AES-256-GCM and LSM WAL records use
+XChaCha20-Poly1305. A CNSA 2.0 deployment needs an AES-256 storage
+profile across the required paths, plus qualification of the deployed
+implementations and key and signature policies.
 [NSA CNSA 2.0 guidance](https://www.nsa.gov/Portals/75/documents/CNSA%20Suite%20documents%2009-2026/CSI_CNSA_2.0_FAQ_.pdf)
 
 ### Use independent Lite database and backup keys
@@ -592,6 +605,14 @@ before starting these restores. Restart unfinished staged restores
 that began on older writers. Rebuilding and qualifying derived data
 from older archives remains open for removed producers and for partial
 histories that span the introduction of audience recording.
+
+Direct portable restore and embedded database archive import also check
+the stored producer catalog before replaying generated values. Repository
+and encrypted portable manifests provide any additional producer names
+omitted by older payloads. The unresolved entry is written into the
+unpublished generation and retained under the destination file or volume
+key. A historical native restore checks the stored catalog before repair.
+An identity-preserving replica seed retains its existing access records.
 
 The owner can return the union of recorded source identities for selected
 artifact names in one storage snapshot. A missing entry provides no
