@@ -1913,9 +1913,10 @@ pub fn executeCrossRangeGraphRetriever(
             .score = @floatCast(1.0 / (1.0 + @max(node.distance, 0))),
         });
     }
+    const ranked_hits = try ranked.toOwnedSlice(alloc);
     for (result.hits) |*hit| hit.deinit(alloc);
     if (result.hits.len > 0) alloc.free(result.hits);
-    result.hits = try ranked.toOwnedSlice(alloc);
+    result.hits = ranked_hits;
     std.mem.sort(db_mod.types.SearchHit, result.hits, {}, struct {
         fn less(_: void, left: db_mod.types.SearchHit, right: db_mod.types.SearchHit) bool {
             const l = left.score orelse 0;

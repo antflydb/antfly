@@ -15293,6 +15293,15 @@ pub const DB = struct {
         try self.maybeFinalizePendingRowPolicyPublication();
         var row_policy_lease = try self.local_execution.row_policy_gate.enterRawRead();
         defer row_policy_lease.release();
+        var read = try self.core.store.beginReadTxn();
+        defer read.abort();
+        var artifact = (try readArtifactAt(alloc, artifact_id, &read)) orelse return null;
+        errdefer artifact.deinit(alloc);
+        try row_policy_lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
+        return artifact;
+    }
+
+    fn readArtifactAt(alloc: Allocator, artifact_id: []const u8, read: *docstore_mod.DocStore.Txn) !?types.ArtifactRecord {
         var artifact_ref = (try artifact_ids.decodeArtifactPublicIdAlloc(alloc, artifact_id)) orelse return error.InvalidArgument;
         errdefer artifact_ref.deinit(alloc);
 
@@ -15300,9 +15309,7 @@ pub const DB = struct {
         defer alloc.free(internal_key);
 
         const value = blk: {
-            var read = try self.core.store.beginReadTxn();
-            defer read.abort();
-            var input = try @import("artifact_extraction_generation.zig").captureInput(alloc, &read, internal_key);
+            var input = try @import("artifact_extraction_generation.zig").captureInput(alloc, read, internal_key);
             defer input.deinit();
             const raw = input.value orelse {
                 artifact_ref.deinit(alloc);
@@ -15314,7 +15321,6 @@ pub const DB = struct {
 
         const id = try alloc.dupe(u8, artifact_id);
         errdefer alloc.free(id);
-        try row_policy_lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
         return .{
             .id = id,
             .value = value,
@@ -15327,10 +15333,16 @@ pub const DB = struct {
     /// storage metadata, while public lookup must never expose hierarchy
     /// revision fingerprints or coordinator envelopes.
     pub fn getPublicArtifact(self: *DB, alloc: Allocator, artifact_id: []const u8) !?types.ArtifactRecord {
+        return self.getPublicArtifactAt(alloc, artifact_id, null);
+    }
+
+    fn getPublicArtifactAt(self: *DB, alloc: Allocator, artifact_id: []const u8, pinned: ?*CypherPinnedSnapshot) !?types.ArtifactRecord {
         try self.maybeFinalizePendingRowPolicyPublication();
         var row_policy_lease = try self.local_execution.row_policy_gate.enterRawRead();
         defer row_policy_lease.release();
-        var artifact = (try self.getArtifact(alloc, artifact_id)) orelse return null;
+        var read = if (pinned) |cut| try cut.primary.forkRead() else try self.core.store.beginReadTxn();
+        defer read.abort();
+        var artifact = (try readArtifactAt(alloc, artifact_id, &read)) orelse return null;
         errdefer artifact.deinit(alloc);
         if (@import("../../privacy/document.zig").isManagedArtifactName(artifact.artifact_ref.name)) {
             artifact.deinit(alloc);
@@ -15341,8 +15353,6 @@ pub const DB = struct {
         const privacy = @import("privacy_read.zig");
         const policy = try privacy.capture(self, privacy_arena.allocator());
         const safe = if (policy != null and policy.?.prepared.policy.mode != .monitor) blk: {
-            var read = try self.core.store.beginReadTxn();
-            defer read.abort();
             const physical = try artifact_ids.internalKeyForArtifactRefAlloc(privacy_arena.allocator(), artifact.artifact_ref);
             break :blk try privacy.projectArtifact(privacy_arena.allocator(), policy.?, physical, &read);
         } else artifact.value;
@@ -39147,7 +39157,7 @@ pub const DB = struct {
         try self.requireGraphEndpointCleanupReady();
         if (!self.core.index_manager.graphRetirementAdmissionOpen()) return error.IntegrityTopologyBusy;
         if (hierarchy_graph.isIndex(index_name)) {
-            var page = try self.hierarchyCypherEdgePageLocked(alloc, key, edge_types, direction, cursor, limits);
+            var page = try self.hierarchyCypherEdgePageLocked(alloc, key, edge_types, direction, cursor, limits, null);
             errdefer page.deinit(alloc);
             try row_policy_lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
             return page;
@@ -39162,8 +39172,9 @@ pub const DB = struct {
     /// `_hierarchy` adjacency for Cypher (`hierarchy_graph.zig`). Caller holds
     /// the apply-shared lock. The edges come from the published hierarchy, so
     /// a statement that sees a newer publication sees its new children.
-    pub fn hierarchyCypherEdgePageLocked(self: *DB, alloc: Allocator, key: []const u8, edge_types: []const []const u8, direction: graph_mod.EdgeDirection, cursor: ?graph_mod.CypherEdgeScanCursor, limits: graph_mod.EdgePageLimits) !graph_mod.CypherEdgePage {
+    pub fn hierarchyCypherEdgePageLocked(self: *DB, alloc: Allocator, key: []const u8, edge_types: []const []const u8, direction: graph_mod.EdgeDirection, cursor: ?graph_mod.CypherEdgeScanCursor, limits: graph_mod.EdgePageLimits, cut: ?*CypherPinnedSnapshot) !graph_mod.CypherEdgePage {
         var source = HierarchyGraphSource.init(self, alloc, .{});
+        source.pinned = cut;
         defer source.deinit();
         return try source.cypherPage(alloc, key, edge_types, direction, cursor, limits);
     }
@@ -39180,16 +39191,20 @@ pub const DB = struct {
         defer ref.deinit(alloc);
         var source = (try self.getDocument(alloc, ref.document_id, opts)) orelse return null;
         source.deinit(alloc);
-        return try self.cypherArtifactPayload(alloc, key);
+        return try self.cypherArtifactPayload(alloc, key, null);
     }
 
     /// The node body of an artifact the caller has already authorized.
-    pub fn cypherArtifactPayload(self: *DB, alloc: Allocator, key: []const u8) !?types.LookupResult {
-        var artifact = (try self.getPublicArtifact(alloc, key)) orelse return null;
+    pub fn cypherArtifactPayload(self: *DB, alloc: Allocator, key: []const u8, cut: ?*CypherPinnedSnapshot) !?types.LookupResult {
+        if (comptime storage_engine.enabled) return storage_engine.call("cypherArtifactPayload", .{ self, alloc, key, cut });
+        var artifact = (try self.getPublicArtifactAt(alloc, key, cut)) orelse return null;
         defer artifact.deinit(alloc);
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
-        const value = std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), artifact.value, .{}) catch std.json.Value{ .string = artifact.value };
+        const value = std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), artifact.value, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => std.json.Value{ .string = artifact.value },
+        };
         // Scalar artifacts project under the reserved "$" field, as in search.
         const json = if (value == .object) try alloc.dupe(u8, artifact.value) else try std.json.Stringify.valueAlloc(alloc, .{ .@"$" = value }, .{});
         return .{ .json = json };
@@ -55039,7 +55054,8 @@ pub const DB = struct {
     }
 
     fn membershipPredicateLeafPresent(json: []const u8) bool {
-        return std.mem.indexOf(u8, json, "\"reachable\"") != null or std.mem.indexOf(u8, json, "\"similar\"") != null;
+        // A Unicode escape can encode any letter of a JSON object key.
+        return std.mem.indexOf(u8, json, "\\u") != null or std.mem.indexOf(u8, json, "\"reachable\"") != null or std.mem.indexOf(u8, json, "\"similar\"") != null;
     }
 
     fn membershipPredicateMayBePresent(req: types.SearchRequest) bool {
@@ -55541,11 +55557,17 @@ pub const DB = struct {
     /// Selected immutable chunk heads shadow legacy rows, including absent
     /// ordinals; staging rows never enter this logical namespace. Publication
     /// admission owns that visibility, independently of producer completeness.
-    fn artifactMemberKeysPage(self: *DB, alloc: Allocator, req: types.SearchRequest, parent: []const u8, artifact: []const u8, kind: types.ArtifactKind, prefix: []const u8, after: ?[]const u8, limit: usize) ![][]u8 {
-        if (kind == .asset) return self.core.store.scanPrefixKeysPage(alloc, prefix, after, limit);
+    pub const HierarchyChunkStream = struct { unit_id: ?[]const u8 };
+    fn artifactMemberKeysPage(self: *DB, alloc: Allocator, req: types.SearchRequest, parent: []const u8, artifact: []const u8, kind: types.ArtifactKind, prefix: []const u8, after: ?[]const u8, limit: usize, stream: ?HierarchyChunkStream) ![][]u8 {
         var txn = try self.core.store.beginReadTxn();
         defer txn.abort();
-        var members = try @import("artifact_chunk_cursor.zig").Cursor(docstore_mod.DocStore.Txn).openNamed(alloc, &txn, parent, artifact);
+        return artifactMemberKeysPageAt(alloc, req, parent, artifact, kind, prefix, after, limit, &txn, stream);
+    }
+
+    fn artifactMemberKeysPageAt(alloc: Allocator, req: types.SearchRequest, parent: []const u8, artifact: []const u8, kind: types.ArtifactKind, prefix: []const u8, after: ?[]const u8, limit: usize, txn: *docstore_mod.DocStore.Txn, stream: ?HierarchyChunkStream) ![][]u8 {
+        if (kind == .asset) return docstore_mod.DocStore.scanPrefixKeysPageTxn(alloc, txn, prefix, after, limit);
+        const Cursor = @import("artifact_chunk_cursor.zig").Cursor(docstore_mod.DocStore.Txn);
+        var members = if (stream) |scope| try Cursor.openStream(alloc, txn, parent, artifact, scope.unit_id) else try Cursor.openNamed(alloc, txn, parent, artifact);
         defer members.close();
         if (after) |key| if (std.mem.startsWith(u8, key, prefix)) {
             members.seekAfter(key) catch |err| return if (err == error.InvalidBatchRequest) error.InvalidQueryRequest else err;
@@ -55760,20 +55782,24 @@ pub const DB = struct {
     }
 
     fn navigateArtifactMemberPage(self: *DB, alloc: Allocator, req: types.SearchRequest, artifact_name: []const u8, candidates: ?[]const []const u8) !types.SearchResult {
+        return self.navigateArtifactMemberPageAt(alloc, req, artifact_name, candidates, null, null);
+    }
+
+    fn navigateArtifactMemberPageAt(self: *DB, alloc: Allocator, req: types.SearchRequest, artifact_name: []const u8, candidates: ?[]const []const u8, cut: ?*CypherPinnedSnapshot, stream: ?HierarchyChunkStream) !types.SearchResult {
         const navigation = req.hierarchy_children.?;
         const single = [_][]const u8{navigation.parent_id};
         const parents = if (navigation.parent_ids.len != 0) navigation.parent_ids else &single;
         // A local owner consumes transport capabilities when it opens the
         // authenticated immutable cut. Validate retention against that DB too,
         // rather than requiring a token that execution intentionally removed.
-        if (req.search_after.len != 0 and req.remote_snapshot == null and req.native_query_cut == null and self.retained_value_scope == null) return error.InvalidQueryRequest;
+        if (req.search_after.len != 0 and !req.hierarchy_lease_continuation and req.remote_snapshot == null and req.native_query_cut == null and self.retained_value_scope == null) return error.InvalidQueryRequest;
         // Enumerating published members does not certify that all sources
         // finished extraction. Coverage belongs to readiness, not read admission.
         // The caller's retained cut and ordinary publication visibility remain
         // authoritative even while a sibling producer is pending or failed.
         var kind: ?types.ArtifactKind = null;
         var extraction = false;
-        for (self.core.index_manager.enrichments.items) |entry| {
+        for (if (cut) |pinned| pinned.hierarchy_enrichments else self.core.index_manager.enrichments.items) |entry| {
             if (!std.mem.eql(u8, entry.name, artifact_name)) continue;
             if (entry.kind != .asset and entry.kind != .chunk) return error.UnsupportedQueryRequest;
             kind = if (entry.kind == .asset) .asset else .chunk;
@@ -55833,8 +55859,10 @@ pub const DB = struct {
                 const remaining = @as(usize, req.limit) - hits.items.len;
                 const keys = if (candidates) |matches|
                     try self.candidateMemberKeysPage(alloc, req, matches, prefix, cursor, remaining)
+                else if (cut) |pinned|
+                    try artifactMemberKeysPageAt(alloc, req, scope.parent, artifact_name, member_kind, prefix, cursor, remaining, &pinned.primary, stream)
                 else
-                    try self.artifactMemberKeysPage(alloc, req, scope.parent, artifact_name, member_kind, prefix, cursor, remaining);
+                    try self.artifactMemberKeysPage(alloc, req, scope.parent, artifact_name, member_kind, prefix, cursor, remaining, stream);
                 defer freeOwnedKeySlice(alloc, keys);
                 if (keys.len == 0) break;
                 for (keys) |key| {
@@ -55860,6 +55888,8 @@ pub const DB = struct {
             }
         }
         const page = try hits.toOwnedSlice(alloc);
+        // Adjacency consumes only identities and positions from the retained primary.
+        if (cut != null) return .{ .alloc = alloc, .hits = page, .total_hits = @intCast(page.len), .total_hits_relation = .gte };
         var full = req;
         full.include_stored = true;
         var result = try reshapeChunkBackedResult(self, alloc, full, .{ .alloc = alloc, .hits = page, .total_hits = @intCast(page.len), .total_hits_relation = .gte });
@@ -55990,6 +56020,49 @@ pub const DB = struct {
             return try hierarchyChildrenInaccessibleParentResult(alloc, req);
         }
 
+        return self.navigateHierarchyUnitPageAt(alloc, req, null);
+    }
+
+    pub fn hierarchyGraphNavigation(self: *DB, alloc: Allocator, req: types.SearchRequest, snapshot_cut: ?*CypherPinnedSnapshot, stream: ?HierarchyChunkStream) !types.SearchResult {
+        const navigation = req.hierarchy_children.?;
+        const parent = navigation.parent_id;
+        const empty: types.SearchResult = .{ .alloc = alloc, .hits = &.{}, .total_hits = 0 };
+        const cut = snapshot_cut orelse {
+            if (stream == null) return self.navigateHierarchyChildren(alloc, req);
+            if (!try self.artifactMemberParentVisible(alloc, req, parent)) return empty;
+            return self.navigateArtifactMemberPageAt(alloc, req, navigation.artifact_name.?, null, null, stream);
+        };
+        if (!cut.byte_range.contains(parent)) return empty;
+        const key = try encodeStoreLookupKeyAlloc(self, alloc, parent);
+        defer alloc.free(key);
+        if (!try cut.primary.contains(key)) return empty;
+        if (cut.ttl_duration_ns != 0) {
+            const timestamp = try internal_keys.ttlKeyAlloc(alloc, parent);
+            defer alloc.free(timestamp);
+            const raw = cut.primary.get(timestamp) catch |err| switch (err) {
+                error.NotFound => null,
+                else => return err,
+            };
+            if (raw) |bytes| {
+                const metadata = @import("../ttl.zig").decodeTimestamp(bytes) orelse return error.InvalidData;
+                if (@import("../ttl.zig").isExpired(metadata.source, cut.ttl_duration_ns, cut.now)) return empty;
+            }
+        }
+        if (navigation.artifact_name) |artifact| return self.navigateArtifactMemberPageAt(alloc, req, artifact, null, cut, stream);
+        return self.navigateHierarchyUnitPageAt(alloc, req, cut);
+    }
+
+    fn hierarchyStoreValue(self: *DB, alloc: Allocator, key: []const u8, cut: ?*CypherPinnedSnapshot) !?[]u8 {
+        const pinned = cut orelse return self.core.getStoreValue(alloc, key);
+        const value = pinned.primary.get(key) catch |err| switch (err) {
+            error.NotFound => return null,
+            else => return err,
+        };
+        return try alloc.dupe(u8, value);
+    }
+
+    fn navigateHierarchyUnitPageAt(self: *DB, alloc: Allocator, req: types.SearchRequest, cut: ?*CypherPinnedSnapshot) !types.SearchResult {
+        const navigation = req.hierarchy_children.?;
         var artifacts = std.ArrayListUnmanaged(HierarchyNavigationArtifact).empty;
         defer {
             for (artifacts.items) |*artifact| artifact.deinit(alloc);
@@ -56000,7 +56073,7 @@ pub const DB = struct {
         // every traversal request. The enrichment catalog is the authoritative
         // namespace list, so probe only configured document-extraction
         // manifests and read unit payloads later for the selected page.
-        for (self.core.index_manager.enrichments.items, 0..) |entry, entry_index| {
+        for (if (cut) |pinned| pinned.hierarchy_enrichments else self.core.index_manager.enrichments.items, 0..) |entry, entry_index| {
             if (entry_index % hierarchy_navigation_cancel_stride == 0) try checkHierarchyNavigationCancelled(req);
             if (entry.kind != .asset) continue;
             var producer_cfg = try asset_producer_mod.parseProducerConfig(alloc, entry.producer_json);
@@ -56009,7 +56082,7 @@ pub const DB = struct {
 
             const manifest_key = try internal_keys.artifactNamedPrefixAlloc(alloc, navigation.parent_id, "asset", entry.name);
             defer alloc.free(manifest_key);
-            const manifest = try self.core.getStoreValue(alloc, manifest_key) orelse continue;
+            const manifest = try self.hierarchyStoreValue(alloc, manifest_key, cut) orelse continue;
             defer alloc.free(manifest);
             const manifest_info = try documentUnitHierarchyManifestInfo(alloc, manifest);
             if (manifest_info.failed) return error.DocumentArtifactPublicationFailed;
@@ -56019,9 +56092,10 @@ pub const DB = struct {
             defer alloc.free(state_key);
             const summary_key = try internal_keys.documentUnitNavigationSummaryKeyAlloc(alloc, navigation.parent_id, entry.name);
             defer alloc.free(summary_key);
-            const summary_raw = try self.core.getStoreValue(alloc, summary_key);
+            const summary_raw = try self.hierarchyStoreValue(alloc, summary_key, cut);
             defer if (summary_raw) |value| alloc.free(value);
             var legacy_units: ?[]DocumentExtractionUnitDescriptor = null;
+            errdefer if (legacy_units) |units| freeDocumentExtractionUnitDescriptors(alloc, units);
             var digest: []u8 = undefined;
             var unit_count: u32 = 0;
             var block_count: u32 = 0;
@@ -56040,7 +56114,7 @@ pub const DB = struct {
                 block_count = summary.block_count;
                 block_size = summary.block_size;
             } else {
-                const state = try self.core.getStoreValue(alloc, state_key) orelse return error.InvalidDocumentExtractionState;
+                const state = try self.hierarchyStoreValue(alloc, state_key, cut) orelse return error.InvalidDocumentExtractionState;
                 defer alloc.free(state);
                 // Only state records with no navigation-era markers are
                 // provably legacy. A current-format record without its summary
@@ -56054,17 +56128,17 @@ pub const DB = struct {
                 // compact summary and blocks; until then, preserve correctness
                 // with the legacy state representation.
                 const units = try documentExtractionStateUnitDescriptorsAlloc(alloc, state);
-                errdefer freeDocumentExtractionUnitDescriptors(alloc, units);
+                legacy_units = units;
                 for (units) |unit| {
                     try validateHierarchyNavigationUnitDescriptor(alloc, navigation.parent_id, entry.name, unit);
                 }
-                legacy_units = units;
-                digest = try hierarchyNavigationArtifactDigestAlloc(alloc, units);
                 unit_count = std.math.cast(u32, units.len) orelse return error.QueryCandidateBudgetExceeded;
+                digest = try hierarchyNavigationArtifactDigestAlloc(alloc, units);
                 block_count = hierarchyNavigationBlockCount(unit_count);
             }
             errdefer alloc.free(digest);
-            try artifacts.append(alloc, .{
+            try artifacts.ensureUnusedCapacity(alloc, 1);
+            artifacts.appendAssumeCapacity(.{
                 .name = try alloc.dupe(u8, entry.name),
                 .generation = generation,
                 .digest = digest,
@@ -56147,6 +56221,7 @@ pub const DB = struct {
                     navigation.parent_id,
                     artifact,
                     block_index,
+                    cut,
                 );
                 defer freeDocumentExtractionUnitDescriptors(alloc, block_units);
                 var block_offset: usize = @intCast(ordinal - block_start);
@@ -56202,14 +56277,12 @@ pub const DB = struct {
 
         const page = try units.toOwnedSlice(alloc);
         units_owns_hits = false;
-        var page_initialized: usize = 0;
         errdefer {
-            for (page[0..page_initialized]) |*hit| hit.deinit(alloc);
+            for (page) |*hit| hit.deinit(alloc);
             if (page.len > 0) alloc.free(page);
         }
         if (!req.include_stored) {
-            page_initialized = page.len;
-            try self.ensureHierarchyNavigationArtifactsStillPublished(
+            if (cut == null) try self.ensureHierarchyNavigationArtifactsStillPublished(
                 alloc,
                 navigation.parent_id,
                 artifacts.items,
@@ -56224,12 +56297,11 @@ pub const DB = struct {
             };
         }
         for (page) |*hit| {
-            page_initialized += 1;
             const artifact_ref = hit.artifact_ref orelse return error.InvalidDocumentExtractionState;
             const unit_id = artifact_ref.unit_id orelse return error.InvalidDocumentExtractionState;
             const unit_key = try internal_keys.documentUnitArtifactKeyAlloc(alloc, artifact_ref.document_id, artifact_ref.name, unit_id);
             defer alloc.free(unit_key);
-            const stored = try self.core.getStoreValue(alloc, unit_key) orelse {
+            const stored = try self.hierarchyStoreValue(alloc, unit_key, cut) orelse {
                 if (req.defer_hierarchy_child_hydration) continue;
                 return error.InvalidDocumentExtractionState;
             };
@@ -65464,26 +65536,36 @@ test "db artifact member navigation reads selected logical chunks without whole-
         try std.testing.expectEqualStrings(if (preserve) "{\"n\":1.2500}" else "{\"n\":1.25}", members.hits[0].stored_data.?);
         try std.testing.expectEqualStrings(if (preserve) "{\"$\":9007199254740993.0}" else "{\"$\":9007199254740992}", members.hits[1].stored_data.?);
     }
-    const page1 = try db.artifactMemberKeysPage(a, .{}, "parent", "chunks", .chunk, prefix, null, 1);
+    const page1 = try db.artifactMemberKeysPage(a, .{}, "parent", "chunks", .chunk, prefix, null, 1, null);
     defer freeOwnedKeySlice(a, page1);
     try std.testing.expectEqual(@as(usize, 1), page1.len);
     try std.testing.expectEqualStrings(first, page1[0]);
-    const page2 = try db.artifactMemberKeysPage(a, .{}, "parent", "chunks", .chunk, prefix, page1[0], 1);
+    const page2 = try db.artifactMemberKeysPage(a, .{}, "parent", "chunks", .chunk, prefix, page1[0], 1, null);
     defer freeOwnedKeySlice(a, page2);
     try std.testing.expectEqual(@as(usize, 1), page2.len);
     try std.testing.expectEqualStrings(second, page2[0]);
-    const page3 = try db.artifactMemberKeysPage(a, .{}, "parent", "chunks", .chunk, prefix, page2[0], 1);
+    const page3 = try db.artifactMemberKeysPage(a, .{}, "parent", "chunks", .chunk, prefix, page2[0], 1, null);
     defer freeOwnedKeySlice(a, page3);
     try std.testing.expectEqual(@as(usize, 1), page3.len);
     try std.testing.expectEqualStrings(third, page3[0]);
-    const end = try db.artifactMemberKeysPage(a, .{}, "parent", "chunks", .chunk, prefix, page3[0], 1);
+    const end = try db.artifactMemberKeysPage(a, .{}, "parent", "chunks", .chunk, prefix, page3[0], 1, null);
     defer freeOwnedKeySlice(a, end);
     try std.testing.expectEqual(@as(usize, 0), end.len);
-    const empty = try db.artifactMemberKeysPage(a, .{}, "pending", "chunks", .chunk, prefix, null, 1);
+    const empty = try db.artifactMemberKeysPage(a, .{}, "pending", "chunks", .chunk, prefix, null, 1, null);
     defer freeOwnedKeySlice(a, empty);
     try std.testing.expectEqual(@as(usize, 0), empty.len);
-    try std.testing.expectError(error.Timeout, db.artifactMemberKeysPage(a, .{ .execution_deadline_ns = 0 }, "parent", "chunks", .chunk, prefix, null, 1));
-    try std.testing.expectError(error.InvalidQueryRequest, db.artifactMemberKeysPage(a, .{}, "parent", "chunks", .chunk, prefix, prefix, 1));
+    try std.testing.expectError(error.Timeout, db.artifactMemberKeysPage(a, .{ .execution_deadline_ns = 0 }, "parent", "chunks", .chunk, prefix, null, 1, null));
+    try std.testing.expectError(error.InvalidQueryRequest, db.artifactMemberKeysPage(a, .{}, "parent", "chunks", .chunk, prefix, prefix, 1, null));
+    const unit_key = try internal_keys.documentUnitChunkArtifactKeyAlloc(a, "parent", "chunks", "p2", 0);
+    defer a.free(unit_key);
+    try db.core.store.put(unit_key, "unit");
+    const direct = try db.artifactMemberKeysPage(a, .{}, "parent", "chunks", .chunk, prefix, null, 10, .{ .unit_id = null });
+    defer freeOwnedKeySlice(a, direct);
+    try std.testing.expectEqual(@as(usize, 3), direct.len);
+    const scoped = try db.artifactMemberKeysPage(a, .{}, "parent", "chunks", .chunk, prefix, null, 10, .{ .unit_id = "p2" });
+    defer freeOwnedKeySlice(a, scoped);
+    try std.testing.expectEqual(@as(usize, 1), scoped.len);
+    try std.testing.expectEqualStrings(unit_key, scoped[0]);
 }
 
 test "db member literal uses a sealed substring generation and declines a stale source frontier" {
@@ -66692,6 +66774,7 @@ fn hierarchyNavigationArtifactBlockUnitsAlloc(
     parent_id: []const u8,
     artifact: HierarchyNavigationArtifact,
     block_index: u32,
+    cut: ?*DB.CypherPinnedSnapshot,
 ) ![]DocumentExtractionUnitDescriptor {
     if (block_index >= artifact.block_count or artifact.block_size != hierarchy_navigation_block_size) {
         return error.InvalidDocumentExtractionState;
@@ -66727,7 +66810,7 @@ fn hierarchyNavigationArtifactBlockUnitsAlloc(
             block_index,
         );
         defer alloc.free(block_key);
-        const raw = try self.core.getStoreValue(alloc, block_key) orelse
+        const raw = try self.hierarchyStoreValue(alloc, block_key, cut) orelse
             return error.InvalidDocumentExtractionState;
         defer alloc.free(raw);
         break :blk try hierarchyNavigationBlockUnitsAlloc(alloc, raw, block_index, expected_len);
@@ -95463,7 +95546,7 @@ test "db query.bool.filter reachable and similar membership predicates lower to 
     {
         var result = try db.search(alloc, .{
             .filter_query_json =
-            \\{"reachable":{"index":"cites","start":{"keys":["doc:a"]},"edge_types":["cites"],"max_depth":1}}
+            \\{"re\u0061chable":{"index":"cites","start":{"keys":["doc:a"]},"edge_types":["cites"],"max_depth":1}}
             ,
         });
         defer result.deinit();
@@ -95529,7 +95612,7 @@ test "db query.bool.filter reachable and similar membership predicates lower to 
     {
         var result = try db.search(alloc, .{
             .filter_query_json =
-            \\{"similar":{"index":"dv_v1","vector":[1,0],"max_distance":0.05}}
+            \\{"simil\u0061r":{"index":"dv_v1","vector":[1,0],"max_distance":0.05}}
             ,
         });
         defer result.deinit();
@@ -101516,6 +101599,21 @@ test "db _hierarchy graph traverses _contains edges in position order with edge 
     try std.testing.expectEqual(@as(usize, 1), up.graph_results[0].nodes.len);
     try std.testing.expectEqualStrings("doc:h", up.graph_results[0].nodes[0].key);
 
+    // Republish between capture and traversal. Each reader sees its own revision.
+    var fence = (try db.tryStatementReadFence()) orelse return error.CypherSnapshotNotReady;
+    defer fence.release();
+    var cut = try db.captureCypherSelectedSnapshot(alloc, &fence, &.{"_hierarchy"}, 1, .{});
+    defer cut.deinit();
+    fence.release();
+    try testing_fixtures.installDocumentUnits(&db, alloc, "doc:h", "document_units_v1", 1);
+    var pinned = try db.graphEdgesForCypherPinnedSnapshot(alloc, &cut, "_hierarchy", "doc:h", &.{}, .out, null, .{ .max_edges = 10, .max_owned_bytes = 1 << 20 });
+    defer pinned.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 3), pinned.edges.len);
+    var current = try db.search(alloc, .{ .graph_queries = &children, .limit = 0 });
+    defer current.deinit();
+    try std.testing.expectEqual(@as(usize, 1), current.graph_results[0].nodes.len);
+    try testing_fixtures.installDocumentUnits(&db, alloc, "doc:h", "document_units_v1", 3);
+
     // Edges carry the child's navigation position and source revision, and
     // the same edge is seen from either end.
     db.core.lockApplyShared();
@@ -101549,6 +101647,11 @@ test "db _hierarchy graph traverses _contains edges in position order with edge 
     try std.testing.expectError(error.GraphExploredEdgesBudgetExceeded, source.edgesAlloc(alloc, "doc:h", &.{}, .out, 2, 1 << 20));
 
     // Cypher pages continue from an offset cursor.
+    try std.testing.expectError(error.GraphExploredEdgeBytesBudgetExceeded, source.cypherPage(alloc, "doc:h", &.{"_contains"}, .out, null, .{ .max_edges = 2, .max_owned_bytes = 1 }));
+    var scanned = try source.cypherPage(alloc, "doc:h", &.{"_contains"}, .out, null, .{ .max_edges = 2, .max_owned_bytes = 1 << 20, .max_scanned_rows = 1, .peer_key = "missing" });
+    defer scanned.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), scanned.scanned_rows);
+    try std.testing.expect(scanned.next_cursor != null);
     var first = try source.cypherPage(alloc, "doc:h", &.{"_contains"}, .out, null, .{ .max_edges = 2, .max_owned_bytes = 1 << 20 });
     defer first.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 2), first.edges.len);

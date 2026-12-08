@@ -24,6 +24,8 @@ const docstore = @import("../docstore.zig");
 const collectors = @import("result_collectors.zig");
 const engine = @import("../engine_selection.zig");
 const A = std.mem.Allocator;
+const Enrichment = @import("catalog/enrichment_catalog.zig").EnrichmentConfig;
+
 pub const Snapshot = struct {
     a: A,
     primary: docstore.DocStore.Txn,
@@ -36,6 +38,8 @@ pub const Snapshot = struct {
     row_policy_catalog_epoch: u64,
     now: u64,
     graphs: []Graph,
+    hierarchy_enrichments: []Enrichment = &.{},
+    ttl_duration_ns: u64 = 0,
     pub const Graph = struct { name: []const u8, identity: cypher.catalog.IndexIdentity, context: graph.GraphIndex.EdgeReadContext, owner: *@import("catalog/index_manager.zig").IndexManager.GraphReadOwner };
     pub fn deinit(self: *Snapshot) void {
         if (comptime engine.enabled) return @import("../engine.zig").call("cypherPinnedSnapshotDeinit", .{self}) catch @panic("incompatible storage owner");
@@ -45,6 +49,8 @@ pub const Snapshot = struct {
             self.a.free(entry.name);
         }
         self.a.free(self.graphs);
+        for (self.hierarchy_enrichments) |*entry| entry.deinit(self.a);
+        self.a.free(self.hierarchy_enrichments);
         if (self.indexes) |*indexes| indexes.deinit();
         self.primary.abort();
         self.byte_range.deinit(self.a);
@@ -81,6 +87,18 @@ pub fn captureSelected(db: anytype, a: A, fence: anytype, names: []const []const
     const population = if (try @import("doc_identity.zig").readVisibilitySummaryTxn(&primary)) |summary| summary.live_ordinals else null;
     var indexes = db.core.relational_indexes.acquire();
     errdefer if (indexes) |*pinned| pinned.deinit();
+    var enrichments: std.ArrayList(Enrichment) = .empty;
+    errdefer {
+        for (enrichments.items) |*entry| entry.deinit(a);
+        enrichments.deinit(a);
+    }
+    if (cypher.dependencies.contains(names, @import("hierarchy_graph.zig").index_name)) {
+        for (db.core.index_manager.enrichments.items) |entry| {
+            if (entry.kind != .asset and entry.kind != .chunk) continue;
+            try enrichments.ensureUnusedCapacity(a, 1);
+            enrichments.appendAssumeCapacity(try Enrichment.clone(a, entry));
+        }
+    }
     db.core.unlockApplyShared();
     locked = false;
     var graphs: std.ArrayList(Snapshot.Graph) = .empty;
@@ -113,7 +131,12 @@ pub fn captureSelected(db: anytype, a: A, fence: anytype, names: []const []const
         errdefer a.free(name);
         try graphs.append(a, .{ .name = name, .identity = identity, .context = context, .owner = owner });
     }
-    return .{ .byte_range = byte_range, .row_policy_phase = phase, .row_policy_generation = policy_generation, .row_policy_catalog_epoch = policy_epoch, .a = a, .primary = primary, .indexes = indexes, .population_upper_bound = population, .schema_version = if (schema) |view| view.version() else 0, .now = now, .graphs = try graphs.toOwnedSlice(a) };
+    const retained_enrichments = try enrichments.toOwnedSlice(a);
+    errdefer {
+        for (retained_enrichments) |*entry| entry.deinit(a);
+        a.free(retained_enrichments);
+    }
+    return .{ .hierarchy_enrichments = retained_enrichments, .ttl_duration_ns = if (schema) |view| view.visibilityTtlDurationNs() else 0, .byte_range = byte_range, .row_policy_phase = phase, .row_policy_generation = policy_generation, .row_policy_catalog_epoch = policy_epoch, .a = a, .primary = primary, .indexes = indexes, .population_upper_bound = population, .schema_version = if (schema) |view| view.version() else 0, .now = now, .graphs = try graphs.toOwnedSlice(a) };
 }
 /// Synchronous projection over the same retained primary/index/policy cut as
 /// scan(). Relational readers enforce policy and TTL before exposing a borrow.
@@ -308,7 +331,10 @@ pub fn edges(db: anytype, a: A, cut: *Snapshot, name: []const u8, key: []const u
     if (std.mem.eql(u8, name, @import("hierarchy_graph.zig").index_name)) {
         db.core.lockApplyShared();
         defer db.core.unlockApplyShared();
-        return db.hierarchyCypherEdgePageLocked(a, key, edge_types, direction, cursor, limits);
+        var page_cut = cut.*;
+        page_cut.primary = try cut.primary.forkRead();
+        defer page_cut.primary.abort();
+        return db.hierarchyCypherEdgePageLocked(a, key, edge_types, direction, cursor, limits, &page_cut);
     }
     const pinned = for (cut.graphs) |*entry| {
         if (std.mem.eql(u8, entry.name, name)) break entry;
@@ -429,7 +455,7 @@ pub fn Database(comptime DB: type) type {
             defer ref.deinit(a);
             var source = (try self.getDocument(a, ref.document_id, opts)) orelse return null;
             source.deinit(a);
-            return try self.source.cypherArtifactPayload(a, key);
+            return try self.source.cypherArtifactPayload(a, key, &self.cut);
         }
         /// Authenticate every adjacency read while retaining its captured roots.
         /// Producer/end-point projection remains the adapter's authoritative

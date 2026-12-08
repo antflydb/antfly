@@ -49,7 +49,8 @@ pub const Rewrite = struct {
 };
 
 pub fn leafPresent(json: []const u8) bool {
-    return std.mem.indexOf(u8, json, "\"reachable\"") != null;
+    // A Unicode escape can encode any letter of a JSON object key.
+    return std.mem.indexOf(u8, json, "\\u") != null or std.mem.indexOf(u8, json, "\"reachable\"") != null;
 }
 
 pub fn requestHasLeaf(req: types.SearchRequest) bool {

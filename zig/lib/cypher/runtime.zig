@@ -18420,7 +18420,10 @@ const Engine = struct {
                     }
                     const name = property orelse return;
                     if (expressionUses(other, alias)) return;
-                    const value = self.eval(other, row, null) catch return;
+                    const value = self.eval(other, row, null) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => return,
+                    };
                     const pointer = try searchPointer(self.a, name);
                     const leaf: v.Value = switch (op) {
                         .eq, .neq => blk: {
@@ -18428,10 +18431,16 @@ const Engine = struct {
                                 .boolean, .integer, .number, .string => {},
                                 else => return,
                             }
+                            // A search term also matches any element of a list.
+                            // Cypher compares the entire value, so negating a term
+                            // would exclude lists containing the compared scalar.
+                            if (op == .neq) break :blk try searchMap(self.a, "exists", try searchMap(self.a, "path", .{ .string = pointer }));
+                            if (value == .integer or value == .number) {
+                                const bounds = try searchMap2(self.a, "gte", value, "lte", value);
+                                break :blk try searchMap(self.a, "range", try searchMap(self.a, pointer, bounds));
+                            }
                             const term = try searchMap2(self.a, "path", .{ .string = pointer }, "value", value);
-                            const leaf = try searchMap(self.a, "term", term);
-                            // Cypher <> rejects a missing property; must_not keeps it.
-                            break :blk if (op == .eq) leaf else try searchMustNot(self.a, leaf);
+                            break :blk try searchMap(self.a, "term", term);
                         },
                         else => blk: {
                             // String order differs between engines; push numbers only.
@@ -18447,8 +18456,16 @@ const Engine = struct {
             .unary => |unary| {
                 if (unary.op != .is_null and unary.op != .is_not_null) return;
                 const name = nodeProperty(unary.operand, alias) orelse return;
-                const exists = try searchMap(self.a, "exists", try searchMap(self.a, "path", .{ .string = try searchPointer(self.a, name) }));
-                try leaves.append(self.a, if (unary.op == .is_not_null) exists else try searchMustNot(self.a, exists));
+                const path: v.Value = .{ .string = try searchPointer(self.a, name) };
+                const exists = try searchMap(self.a, "exists", try searchMap(self.a, "path", path));
+                if (unary.op == .is_not_null) {
+                    try leaves.append(self.a, exists);
+                } else {
+                    const missing = try searchMustNot(self.a, exists);
+                    const explicit_null = try searchMap(self.a, "term", try searchMap2(self.a, "path", path, "value", .null));
+                    const either = try self.a.dupe(v.Value, &.{ missing, explicit_null });
+                    try leaves.append(self.a, try searchMap(self.a, "disjuncts", .{ .list = either }));
+                }
             },
             else => {},
         }

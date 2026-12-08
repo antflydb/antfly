@@ -9264,6 +9264,6 @@ test "antfly.search pushes node predicates into the search filter" {
     try std.testing.expectEqual(@as(usize, 1), result.rows.len);
     // `n.rank <> score` depends on another yield and stays residual.
     try std.testing.expectEqualStrings(
-        \\{"bool":{"filter":[{"term":{"path":"/title","value":"Alpha"}},{"range":{"/rank":{"gt":0}}},{"bool":{"must_not":[{"exists":{"path":"/missing"}}]}}]}}
+        \\{"bool":{"filter":[{"term":{"path":"/title","value":"Alpha"}},{"range":{"/rank":{"gt":0}}},{"disjuncts":[{"bool":{"must_not":[{"exists":{"path":"/missing"}}]}},{"term":{"path":"/missing","value":null}}]}]}}
     , capture.filter_json orelse return error.TestExpectedEqual);
 }

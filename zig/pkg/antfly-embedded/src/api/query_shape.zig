@@ -170,17 +170,20 @@ const Lowering = struct {
     // -- execution ---------------------------------------------------------
 
     fn lowerExecution(self: *Lowering) Error!void {
-        const execution = self.root.getPtr("execution") orelse return;
-        if (execution.* != .object) return;
+        const value = self.root.get("execution") orelse return;
+        if (value != .object) return;
+        var execution = value.object;
         inline for (.{ "timeout_ms", "profile" }) |key| {
-            if (execution.object.get(key)) |value| {
-                _ = execution.object.orderedRemove(key);
-                if (value != .null) try self.put(key, value);
+            if (execution.get(key)) |control| {
+                _ = execution.orderedRemove(key);
+                if (control != .null) try self.put(key, control);
                 self.changed = true;
             }
         }
-        if (execution.object.count() == 0) {
+        if (execution.count() == 0) {
             _ = self.root.orderedRemove("execution");
+        } else {
+            self.root.getPtr("execution").?.* = .{ .object = execution };
         }
     }
 
@@ -679,24 +682,19 @@ const Lowering = struct {
             try self.put("graph_queries", graph);
         }
         const queries = self.root.getPtr("graph_queries") orelse return;
-        try self.rewriteResultRefs(queries);
-    }
-
-    fn rewriteResultRefs(self: *Lowering, value: *Value) Error!void {
-        switch (value.*) {
-            .object => |*object| {
-                var it = object.iterator();
-                while (it.next()) |entry| {
-                    if (std.mem.eql(u8, entry.key_ptr.*, "result_ref") and entry.value_ptr.* == .string) {
-                        if (try self.resultSetFor(entry.value_ptr.string)) |renamed| {
-                            entry.value_ptr.* = .{ .string = renamed };
-                            self.changed = true;
-                        }
-                    } else try self.rewriteResultRefs(entry.value_ptr);
-                }
-            },
-            .array => |*array| for (array.items) |*item| try self.rewriteResultRefs(item),
-            else => {},
+        if (queries.* != .object) return;
+        for (queries.object.values()) |*operation| {
+            if (operation.* != .object) continue;
+            const traverse = operation.object.getPtr("traverse") orelse continue;
+            if (traverse.* != .object) continue;
+            const start = traverse.object.getPtr("start") orelse continue;
+            if (start.* != .object) continue;
+            const ref = start.object.getPtr("result_ref") orelse continue;
+            if (ref.* != .string) continue;
+            if (try self.resultSetFor(ref.string)) |renamed| {
+                ref.* = .{ .string = renamed };
+                self.changed = true;
+            }
         }
     }
 
@@ -769,16 +767,22 @@ const Lowering = struct {
                 continue;
             };
             if (std.mem.eql(u8, column.name, "parent")) {
+                if (parents.items.len > 0) return error.UnsupportedQueryRequest;
                 switch (column.value) {
                     .string => try parents.append(column.value),
-                    .array => |values| try parents.appendSlice(values.items),
+                    .array => |values| {
+                        if (values.items.len == 0) return error.InvalidQueryRequest;
+                        try parents.appendSlice(values.items);
+                    },
                     else => return error.InvalidQueryRequest,
                 }
             } else if (std.mem.eql(u8, column.name, "level")) {
                 if (column.value != .string) return error.InvalidQueryRequest;
+                if (level) |previous| if (!std.mem.eql(u8, previous, column.value.string)) return error.UnsupportedQueryRequest;
                 level = column.value.string;
             } else if (std.mem.eql(u8, column.name, "artifact")) {
                 if (column.value != .string) return error.InvalidQueryRequest;
+                if (artifact) |previous| if (!std.mem.eql(u8, previous.string, column.value.string)) return error.UnsupportedQueryRequest;
                 artifact = column.value;
             } else return error.UnsupportedQueryRequest;
         }
@@ -788,6 +792,7 @@ const Lowering = struct {
         for (parents.items) |parent| if (parent != .string) return error.InvalidQueryRequest;
         if (self.retrievers.items.len > 0 or self.has("full_text_search") or self.has("semantic_search")) return error.InvalidQueryRequest;
 
+        if (artifact != null and level != null and !std.mem.eql(u8, level.?, "member")) return error.UnsupportedQueryRequest;
         const member = artifact != null or (level != null and std.mem.eql(u8, level.?, "member"));
         if (!member and level != null and !std.mem.eql(u8, level.?, "unit")) return error.UnsupportedQueryRequest;
         var parent = ObjectMap.empty;
@@ -971,6 +976,14 @@ test "api query contract shape leaves legacy requests untouched" {
     try std.testing.expect((try lowerAlloc(alloc, "{\"full_text_search\":{\"match_all\":{}},\"limit\":3}")) == null);
     try std.testing.expect((try lowerAlloc(alloc, "{\"query\":{\"term\":{\"field\":\"status\",\"value\":\"x\"}}}")) == null);
     try std.testing.expect((try lowerAlloc(alloc, "not json")) == null);
+}
+
+test "api query contract shape preserves graph literals and nested execution settings" {
+    try expectLowered(
+        \\{"graph":{"g":{"match":{"nodes":{"n":{"filter":{"term":{"result_ref":"$hits"}}}}}}},"execution":{"timeout_ms":5,"profile":true,"value_verification":{}}}
+    ,
+        \\{"graph_queries":{"g":{"match":{"nodes":{"n":{"filter":{"term":{"result_ref":"$hits"}}}}}}},"timeout_ms":5,"profile":true,"execution":{"value_verification":{}}}
+    );
 }
 
 test "api query contract shape lowers retrievers and fusion" {

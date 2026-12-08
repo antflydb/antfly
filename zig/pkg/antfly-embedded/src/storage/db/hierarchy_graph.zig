@@ -79,6 +79,7 @@ pub fn Source(comptime DB: type) type {
 
         db: *DB,
         context: ReadContext,
+        pinned: ?*DB.CypherPinnedSnapshot = null,
         arena: std.heap.ArenaAllocator,
         children: std.StringHashMapUnmanaged([]const Child) = .empty,
 
@@ -115,16 +116,16 @@ pub fn Source(comptime DB: type) type {
             out: *std.ArrayListUnmanaged(Child),
             parent: []const u8,
             artifact_name: ?[]const u8,
-            keep: anytype,
+            stream: ?DB.HierarchyChunkStream,
         ) !void {
             const arena = self.arena.allocator();
             // An absent or hidden parent reads as no children.
-            var result = try self.db.navigateHierarchyChildren(arena, self.navigationRequest(parent, artifact_name));
+            const request = self.navigationRequest(parent, artifact_name);
+            var result = try self.db.hierarchyGraphNavigation(self.arena.child_allocator, request, self.pinned, stream);
             defer result.deinit();
             if (result.hits.len > max_children_per_node) return error.QueryCandidateBudgetExceeded;
             for (result.hits) |hit| {
                 const ref = hit.artifact_ref orelse continue;
-                if (!keep.admit(ref)) continue;
                 if (hit.sort_values.len != 2 or hit.sort_values[0] != .string or hit.sort_values[1] != .string) continue;
                 const position = hit.sort_values[0].string;
                 const revision: ?[]const u8 = if (hierarchy_navigation.parsePositionForArtifact(ref.name, position)) |parsed|
@@ -141,51 +142,33 @@ pub fn Source(comptime DB: type) type {
             }
         }
 
-        const KeepAll = struct {
-            fn admit(_: @This(), _: types.ArtifactRef) bool {
-                return true;
-            }
-        };
-        const KeepSourceChunks = struct {
-            fn admit(_: @This(), ref: types.ArtifactRef) bool {
-                return ref.unit_id == null;
-            }
-        };
-        const KeepUnitChunks = struct {
-            unit_id: []const u8,
-            fn admit(self: @This(), ref: types.ArtifactRef) bool {
-                const id = ref.unit_id orelse return false;
-                return std.mem.eql(u8, id, self.unit_id);
-            }
-        };
-
         /// Children of `key`, read once per query.
         pub fn childrenOf(self: *Self, key: []const u8) ![]const Child {
             if (self.children.get(key)) |cached| return cached;
             const arena = self.arena.allocator();
             var out = std.ArrayListUnmanaged(Child).empty;
             const ref = try artifact_ids.decodeArtifactPublicIdAlloc(arena, key);
-            const enrichments = self.db.core.index_manager.enrichments.items;
+            const enrichments = if (self.pinned) |cut| cut.hierarchy_enrichments else self.db.core.index_manager.enrichments.items;
             if (ref) |artifact| {
                 // Units contain the chunks derived from them; other
                 // artifacts are leaves.
                 if (artifact.kind == .asset) if (artifact.unit_id) |unit_id| {
                     for (enrichments) |entry| {
-                        if (entry.kind != .chunk) continue;
-                        try self.appendNavigation(&out, artifact.document_id, entry.name, KeepUnitChunks{ .unit_id = unit_id });
+                        if (entry.kind != .chunk or !std.mem.eql(u8, entry.source_artifact_name, artifact.name)) continue;
+                        try self.appendNavigation(&out, artifact.document_id, entry.name, .{ .unit_id = unit_id });
                     }
                 };
             } else {
-                try self.appendNavigation(&out, key, null, KeepAll{});
+                try self.appendNavigation(&out, key, null, null);
                 for (enrichments) |entry| {
                     switch (entry.kind) {
-                        .chunk => try self.appendNavigation(&out, key, entry.name, KeepSourceChunks{}),
+                        .chunk => try self.appendNavigation(&out, key, entry.name, .{ .unit_id = null }),
                         .asset => {
                             var config = try asset_producer_mod.parseProducerConfig(arena, entry.producer_json);
                             defer config.deinit(arena);
                             // Extraction members are the units read above.
                             if (config.type == .document_extraction) continue;
-                            try self.appendNavigation(&out, key, entry.name, KeepAll{});
+                            try self.appendNavigation(&out, key, entry.name, null);
                         },
                         else => {},
                     }
@@ -210,12 +193,10 @@ pub fn Source(comptime DB: type) type {
                         .unit_id = source.unit_id orelse unit_id,
                     });
                 };
-                // No recorded extraction: find the unit among the source's children.
-                for (try self.childrenOf(artifact.document_id)) |child| {
-                    const unit = (try artifact_ids.decodeArtifactPublicIdAlloc(arena, child.target)) orelse continue;
-                    if (unit.kind != .asset) continue;
-                    const id = unit.unit_id orelse continue;
-                    if (std.mem.eql(u8, id, unit_id)) return child.target;
+                const enrichments = if (self.pinned) |cut| cut.hierarchy_enrichments else self.db.core.index_manager.enrichments.items;
+                for (enrichments) |entry| {
+                    if (entry.kind != .chunk or !std.mem.eql(u8, entry.name, artifact.name) or entry.source_artifact_name.len == 0) continue;
+                    return try artifact_ids.artifactPublicIdAlloc(arena, .{ .document_id = artifact.document_id, .name = try arena.dupe(u8, entry.source_artifact_name), .kind = .asset, .unit_id = unit_id });
                 }
                 return null;
             };
@@ -319,43 +300,56 @@ pub fn Source(comptime DB: type) type {
             cursor: ?graph_mod.CypherEdgeScanCursor,
             limits: graph_mod.EdgePageLimits,
         ) !graph_mod.CypherEdgePage {
-            const all = try self.edgesAlloc(a, key, edge_types, direction, unbounded_edges, unbounded_bytes);
-            defer graph_mod.GraphIndex.freeEdges(a, all);
+            if (limits.max_edges == 0 or limits.max_scanned_rows == 0) return error.GraphExploredEdgesBudgetExceeded;
+            if (limits.max_owned_bytes == 0) return error.GraphExploredEdgeBytesBudgetExceeded;
             const start: usize = if (cursor) |value| std.fmt.parseInt(usize, value.resume_hex, 16) catch return error.InvalidQueryRequest else 0;
+            var incoming: ?Child = null;
+            var parent_key: []const u8 = "";
+            var outgoing: []const Child = &.{};
+            if (typeSelected(edge_types)) {
+                if (direction != .out) {
+                    if (try self.parentOf(key)) |parent| {
+                        parent_key = parent;
+                        for (try self.childrenOf(parent)) |child| {
+                            if (std.mem.eql(u8, child.target, key)) {
+                                incoming = child;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (direction != .in) outgoing = try self.childrenOf(key);
+            }
+            const incoming_count: usize = @intFromBool(incoming != null);
+            const count = incoming_count + outgoing.len;
             var out = std.ArrayListUnmanaged(Edge).empty;
             errdefer {
                 for (out.items) |edge| graph_mod.GraphIndex.freeEdge(a, edge);
                 out.deinit(a);
             }
             var owned_bytes: usize = 0;
-            var index = @min(start, all.len);
-            while (index < all.len) : (index += 1) {
-                const edge = all[index];
+            var index = @min(start, count);
+            while (index < count and index - start < limits.max_scanned_rows and out.items.len < limits.max_edges) : (index += 1) {
+                const inbound = index < incoming_count;
+                const child = if (inbound) incoming.? else outgoing[index - incoming_count];
+                const source = if (inbound) parent_key else key;
                 if (limits.peer_key) |peer| {
-                    const other = if (std.mem.eql(u8, edge.source, key)) edge.target else edge.source;
-                    if (!std.mem.eql(u8, other, peer)) continue;
+                    if (!std.mem.eql(u8, if (inbound) source else child.target, peer)) continue;
                 }
+                try out.ensureUnusedCapacity(a, 1);
+                const edge = try edgeAlloc(a, source, child);
                 const size = edge.source.len + edge.target.len + edge.edge_type.len + edge.metadata.len + edge.edge_id.len;
-                if (out.items.len == limits.max_edges or (out.items.len != 0 and owned_bytes + size > limits.max_owned_bytes)) break;
-                try out.append(a, try cloneEdge(a, edge));
+                if (size > limits.max_owned_bytes - owned_bytes) {
+                    graph_mod.GraphIndex.freeEdge(a, edge);
+                    if (out.items.len == 0) return error.GraphExploredEdgeBytesBudgetExceeded;
+                    break;
+                }
+                out.appendAssumeCapacity(edge);
                 owned_bytes += size;
             }
-            const next: ?graph_mod.CypherEdgeScanCursor = if (index < all.len) .{ .resume_hex = try std.fmt.allocPrint(a, "{x}", .{index}) } else null;
-            return .{ .edges = try out.toOwnedSlice(a), .next_cursor = next, .owned_bytes = owned_bytes, .scanned_rows = index - @min(start, all.len) };
-        }
-
-        fn cloneEdge(a: Allocator, edge: Edge) !Edge {
-            var copy = edge;
-            copy.source = try a.dupe(u8, edge.source);
-            errdefer a.free(copy.source);
-            copy.target = try a.dupe(u8, edge.target);
-            errdefer a.free(copy.target);
-            copy.edge_type = try a.dupe(u8, edge.edge_type);
-            errdefer a.free(copy.edge_type);
-            copy.edge_id = try a.dupe(u8, edge.edge_id);
-            errdefer a.free(copy.edge_id);
-            copy.metadata = try a.dupe(u8, edge.metadata);
-            return copy;
+            const next: ?graph_mod.CypherEdgeScanCursor = if (index < count) .{ .resume_hex = try std.fmt.allocPrint(a, "{x}", .{index}) } else null;
+            errdefer if (next) |value| a.free(value.resume_hex);
+            return .{ .edges = try out.toOwnedSlice(a), .next_cursor = next, .owned_bytes = owned_bytes, .scanned_rows = index - @min(start, count) };
         }
 
         // -- reader adapters ------------------------------------------------

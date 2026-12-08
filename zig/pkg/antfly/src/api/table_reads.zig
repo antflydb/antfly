@@ -5581,9 +5581,9 @@ pub const ProvisionedTableReadSource = struct {
                     else => return err,
                 };
                 defer execution.releaseDb();
-                try checkQueryDeadline(execution.request);
                 var result = execution.result;
                 defer result.deinit();
+                try checkQueryDeadline(execution.request);
                 var response_req = req;
                 response_req.identity_read_generation = execution.request.identity_read_generation;
                 var meta: query_api.QueryResponseMeta = .{
@@ -5630,9 +5630,9 @@ pub const ProvisionedTableReadSource = struct {
                 try routed.reacquirePinnedSpanRead(alloc, table_name, readPreparationKindForQuery(req), &prepared);
                 return normalizeDistributedQueryOperationalError(err);
             };
+            defer merged.deinit();
             try routed.reacquirePinnedSpanRead(alloc, table_name, readPreparationKindForQuery(req), &prepared);
             try checkQueryDeadline(req);
-            defer merged.deinit();
             const stamped_req = requestWithResultIdentityGeneration(req, merged);
             var meta: query_api.QueryResponseMeta = .{
                 .took_ms = @intCast(@divTrunc(self.monotonicNs() - start_ns, std.time.ns_per_ms)),
@@ -8427,8 +8427,8 @@ pub const HostedProvisionedTableReadSource = struct {
                 req,
                 consistency,
             ) catch |err| return normalizeDistributedQueryOperationalError(err);
-            try checkQueryDeadline(req);
             defer merged.deinit();
+            try checkQueryDeadline(req);
             const stamped_req = requestWithResultIdentityGeneration(req, merged);
             var meta: query_api.QueryResponseMeta = .{
                 .took_ms = @intCast(@divTrunc(self.monotonicNs() - start_ns, std.time.ns_per_ms)),
@@ -10959,7 +10959,7 @@ fn selectorHasQualifiedIdentity(selector: graph_query_mod.NodeSelector) bool {
 /// positive costs one authoritative capture, while a false negative could mix
 /// table generations across a distributed join.
 fn requiresAuthoritativeRoutingSession(req: db_mod.types.SearchRequest) bool {
-    if (req.graph_queries.len != 0) return true;
+    if (req.graph_queries.len != 0 or req.graph_retrievers.len != 0 or distributed_reachable.requestHasLeaf(req)) return true;
     return std.mem.indexOf(u8, req.aggregations_json, "\"algebraic_join\"") != null;
 }
 

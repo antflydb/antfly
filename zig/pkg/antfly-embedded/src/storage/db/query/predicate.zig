@@ -577,15 +577,8 @@ pub const Parsed = struct {
 /// the typed grammar keeps its JSON tree and becomes an opaque leaf.
 pub fn parseInto(arena: std.mem.Allocator, json: []const u8, out: *Parsed) !void {
     const source = try arena.dupe(u8, json);
-    const value = try std.json.parseFromSliceLeaky(Value, arena, source, .{ .allocate = .alloc_always });
-    const exact = try std.json.parseFromSliceLeaky(Value, arena, source, .{ .allocate = .alloc_always, .parse_numbers = false });
-    const typed = parse(arena, exact) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidQueryRequest => Predicate{ .opaque_leaf = exact },
-    };
-    var pattern = try std.json.parseFromSliceLeaky(Value, arena, source, .{ .allocate = .alloc_always, .parse_numbers = false });
-    try @import("graph_exec.zig").normalizePatternNumbers(&pattern);
-    out.* = .{ .source = source, .value = value, .exact = exact, .pattern = pattern, .predicate = typed };
+    const exact = try std.json.parseFromSliceLeaky(Value, arena, source, .{ .allocate = .alloc_if_needed, .parse_numbers = false });
+    out.* = try parsedFromExact(arena, source, exact);
 }
 
 pub fn parseOnce(arena: std.mem.Allocator, json: []const u8) !*Parsed {
@@ -654,7 +647,7 @@ pub fn treeFor(arena: std.mem.Allocator, cached: ?*const Parsed, json: []const u
     return try std.json.parseFromSliceLeaky(Value, arena, json, .{});
 }
 
-test "parsed filters serve only the string they were parsed from" {
+test "api query contract parsed filters serve only the string they were parsed from" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -790,7 +783,10 @@ const Decoder = struct {
             .number => blk: {
                 const text = try self.slice();
                 // Reject anything the JSON scanner would not accept as a number.
-                _ = std.fmt.parseFloat(f64, text) catch return error.InvalidQueryRequest;
+                var scanner = std.json.Scanner.initCompleteInput(self.arena, text);
+                defer scanner.deinit();
+                const token = scanner.next() catch return error.InvalidQueryRequest;
+                if (token != .number or token.number.len != text.len) return error.InvalidQueryRequest;
                 break :blk .{ .number_string = text };
             },
             .string => .{ .string = try self.slice() },
@@ -825,51 +821,37 @@ pub fn decodeTree(arena: std.mem.Allocator, bytes: []const u8) Error!Value {
     return value;
 }
 
-/// The default-parse tree from an exact one: numbers become integers when
-/// they fit and floats otherwise, as `std.json` parses them.
-fn defaultTree(arena: std.mem.Allocator, exact: Value) Error!Value {
-    return switch (exact) {
-        .number_string => |text| if (std.fmt.parseInt(i64, text, 10)) |n|
-            .{ .integer = n }
-        else |_| if (std.mem.indexOfAny(u8, text, ".eE") == null)
-            .{ .number_string = text }
-        else
-            .{ .float = std.fmt.parseFloat(f64, text) catch return error.InvalidQueryRequest },
-        .array => |array| blk: {
-            var out = Array.init(arena);
-            try out.ensureTotalCapacity(array.items.len);
-            for (array.items) |item| out.appendAssumeCapacity(try defaultTree(arena, item));
-            break :blk .{ .array = out };
-        },
-        .object => |object| blk: {
-            var out = ObjectMap.empty;
-            try out.ensureTotalCapacity(arena, object.count());
-            var it = object.iterator();
-            while (it.next()) |entry| out.putAssumeCapacity(entry.key_ptr.*, try defaultTree(arena, entry.value_ptr.*));
-            break :blk .{ .object = out };
-        },
-        else => exact,
-    };
-}
-
-/// Deep copy, so a tree that is normalized in place does not alias another.
-fn copyTree(arena: std.mem.Allocator, value: Value) Error!Value {
+/// Containers are independent so the pattern resolver can normalize its
+/// numbers in place. Strings borrow from the exact tree in the same arena.
+fn cloneTree(arena: std.mem.Allocator, value: Value, comptime parse_numbers: bool, depth: usize) Error!Value {
+    if (depth > 128) return error.InvalidQueryRequest;
     return switch (value) {
+        .number_string => |raw| if (parse_numbers) Value.parseFromNumberSlice(raw) else value,
         .array => |array| blk: {
             var out = Array.init(arena);
             try out.ensureTotalCapacity(array.items.len);
-            for (array.items) |item| out.appendAssumeCapacity(try copyTree(arena, item));
+            for (array.items) |item| out.appendAssumeCapacity(try cloneTree(arena, item, parse_numbers, depth + 1));
             break :blk .{ .array = out };
         },
         .object => |object| blk: {
             var out = ObjectMap.empty;
             try out.ensureTotalCapacity(arena, object.count());
             var it = object.iterator();
-            while (it.next()) |entry| out.putAssumeCapacity(entry.key_ptr.*, try copyTree(arena, entry.value_ptr.*));
+            while (it.next()) |entry| out.putAssumeCapacity(entry.key_ptr.*, try cloneTree(arena, entry.value_ptr.*, parse_numbers, depth + 1));
             break :blk .{ .object = out };
         },
         else => value,
     };
+}
+
+fn parsedFromExact(arena: std.mem.Allocator, source: []const u8, exact: Value) !Parsed {
+    var pattern = try cloneTree(arena, exact, false, 0);
+    try @import("graph_exec.zig").normalizePatternNumbers(&pattern);
+    const typed = parse(arena, exact) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidQueryRequest => Predicate{ .opaque_leaf = exact },
+    };
+    return .{ .source = source, .value = try cloneTree(arena, exact, true, 0), .exact = exact, .pattern = pattern, .predicate = typed };
 }
 
 /// Builds an owned parsed filter from its binary wire form.
@@ -883,13 +865,7 @@ pub fn parseOwnedBinary(alloc: std.mem.Allocator, bytes: []const u8) !*const Par
     const arena = owned.arena.allocator();
     const exact = try decodeTree(arena, bytes);
     const source = std.json.Stringify.valueAlloc(arena, exact, .{}) catch return error.OutOfMemory;
-    var pattern = try copyTree(arena, exact);
-    try @import("graph_exec.zig").normalizePatternNumbers(&pattern);
-    const typed = parse(arena, exact) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidQueryRequest => Predicate{ .opaque_leaf = exact },
-    };
-    owned.parsed = .{ .source = source, .value = try defaultTree(arena, exact), .exact = exact, .pattern = pattern, .predicate = typed };
+    owned.parsed = try parsedFromExact(arena, source, exact);
     return &owned.parsed;
 }
 
@@ -903,7 +879,7 @@ pub fn reuseOrParseOwned(alloc: std.mem.Allocator, pending: ?*const Parsed, json
     return parseOwnedOptional(alloc, json);
 }
 
-test "binary filters rebuild the same parsed filter as JSON" {
+test "api query contract binary filters rebuild the same parsed filter as JSON" {
     const alloc = std.testing.allocator;
     const json =
         \\{"bool":{"filter":[{"term":{"path":"/n","value":9007199254740993}},{"range":{"price":{"gte":1.5,"lt":20}}},{"match":{"field":"body","text":"raft"}}],"must_not":[{"doc_id":["a","b"]}]}}
@@ -923,6 +899,10 @@ test "binary filters rebuild the same parsed filter as JSON" {
     const reparsed = try parseOwned(alloc, from_wire.source);
     defer destroyOwned(alloc, reparsed);
     try std.testing.expect(reparsed.predicate.eql(from_json.predicate));
+    const large = try parseOwned(alloc, "{\"term\":{\"field\":\"x\",\"value\":1e999}}");
+    defer destroyOwned(alloc, large);
+    try std.testing.expect(large.value.object.get("term").?.object.get("value").? == .number_string);
+    try std.testing.expectError(error.InvalidQueryRequest, parseOwnedBinary(alloc, &.{ @backingInt(Tag.number), 3, 'n', 'a', 'n' }));
     // Truncated and forged inputs are rejected.
     try std.testing.expectError(error.InvalidQueryRequest, parseOwnedBinary(alloc, bytes[0 .. bytes.len - 1]));
     try std.testing.expectError(error.InvalidQueryRequest, parseOwnedBinary(alloc, &.{ 5, 0xff, 0xff, 0xff, 0x7f }));
@@ -983,7 +963,7 @@ pub fn lookup(set: ?*const ParsedSet, json: []const u8) ?*const Parsed {
     return value.get(json);
 }
 
-test "parsed sets find each filter by content" {
+test "api query contract parsed sets find each filter by content" {
     const alloc = std.testing.allocator;
     const set = (try parseOwnedSet(alloc, &.{ "{\"term\":{\"path\":\"/a\",\"value\":1}}", "title:raft", "{\"exists\":{\"path\":\"/b\"}}" })).?;
     defer destroyOwnedSet(alloc, set);
@@ -1009,7 +989,7 @@ pub fn composeAllOwned(alloc: std.mem.Allocator, source: []const u8, parts: []co
         for (parts) |part| try filter.append(@field(part, field));
         trees[slot] = try single(arena, "bool", try single(arena, "filter", .{ .array = filter }));
     }
-    trees[2] = try copyTree(arena, trees[1]);
+    trees[2] = try cloneTree(arena, trees[1], false, 0);
     try @import("graph_exec.zig").normalizePatternNumbers(&trees[2]);
     const predicates = try arena.alloc(Predicate, parts.len);
     for (parts, predicates) |part, *out| out.* = part.predicate;
@@ -1023,7 +1003,7 @@ pub fn composeAllOwned(alloc: std.mem.Allocator, source: []const u8, parts: []co
     return &owned.parsed;
 }
 
-test "composed filters equal parsing the combined string" {
+test "api query contract composed filters equal parsing the combined string" {
     const alloc = std.testing.allocator;
     const a = try parseOwned(alloc, "{\"term\":{\"path\":\"/a\",\"value\":1}}");
     defer destroyOwned(alloc, a);

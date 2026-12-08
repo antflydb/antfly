@@ -1209,6 +1209,11 @@ pub fn Adapter(comptime native: type) type {
             var body = std.json.parseFromSliceLeaky(std.json.Value, alloc, bytes, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSqlParameters;
             if (body != .object) return error.InvalidSqlParameters;
             if (search.limit) |limit| try body.object.put(alloc, "limit", .{ .integer = limit });
+            const requested_window: ?u32 = if (body.object.get("limit")) |value| blk: {
+                if (value == .null) break :blk null;
+                if (value != .integer) return error.InvalidSqlParameters;
+                break :blk std.math.cast(u32, value.integer) orelse return error.InvalidSqlParameters;
+            } else null;
             try pushSearchConditions(alloc, &body.object, table, conditions);
             const canonical = try std.json.Stringify.valueAlloc(alloc, body, .{});
             var owned = native.public_api.query.parsePublicQueryRequest(alloc, .{ .ptr = &resolver, .vtable = &.{ .resolve_dense_query = SemanticResolver.resolveDense } }, self.table_name, canonical) catch |err| return if (native.public_api.query.isPublicQueryValidationError(err)) error.InvalidSqlParameters else err;
@@ -1223,7 +1228,8 @@ pub fn Adapter(comptime native: type) type {
             const highlights = for (projection) |field| {
                 if (std.mem.eql(u8, field, "_highlights")) break true;
             } else false;
-            const hierarchy_window: u32 = if (owned.req.hierarchy_children != null) @min(search.limit orelse 10_000, 10_000) else 0;
+            const hierarchy_window: u32 = if (owned.req.hierarchy_children != null) requested_window orelse 10_000 else 0;
+            if (owned.req.hierarchy_children != null and (hierarchy_window == 0 or hierarchy_window > 10_000)) return error.SqlProgramLimitExceeded;
             return .{ .query = owned, .fields = fields, .highlights = highlights, .hierarchy_window = hierarchy_window };
         }
 
@@ -1254,7 +1260,10 @@ pub fn Adapter(comptime native: type) type {
                 const target: ir.Target = .{ .path = try searchColumnPointer(alloc, column) };
                 const leaf: ir.Predicate = switch (condition.op) {
                     .is_not_null => .{ .exists = target },
-                    .is_null => try ir.not(alloc, .{ .exists = target }),
+                    .is_null => .{ .boolean = .{
+                        .should = try alloc.dupe(ir.Predicate, &.{ try ir.not(alloc, .{ .exists = target }), .{ .term = .{ .target = target, .value = .null } } }),
+                        .minimum = 1,
+                    } },
                     .eq, .neq => blk: {
                         const value = searchConditionValue(condition.value) orelse continue;
                         const term: ir.Predicate = .{ .term = .{ .target = target, .value = value } };
@@ -1629,25 +1638,28 @@ pub fn Adapter(comptime native: type) type {
         /// Continues a hierarchy read from each page's last navigation
         /// position until a short page or the window, under the same lease.
         fn readHierarchyPages(alloc: std.mem.Allocator, lease: anytype, first: types.SearchRequest, result: *types.SearchResult, window: u32) !void {
+            if (result.hits.len != first.limit or result.hits.len >= window) return;
+            var hits = std.ArrayList(types.SearchHit).fromOwnedSlice(result.hits);
+            result.hits = &.{};
+            errdefer {
+                for (hits.items) |*hit| hit.deinit(result.alloc);
+                hits.deinit(result.alloc);
+            }
             var page_req = first;
-            var last_page = result.hits.len;
-            while (last_page == page_req.limit and result.hits.len < window) {
-                page_req.search_after = result.hits[result.hits.len - 1].sort_values;
-                page_req.limit = @intCast(@min(@as(usize, hierarchy_page_size), window - result.hits.len));
+            page_req.hierarchy_lease_continuation = true;
+            while (hits.items.len < window) {
+                page_req.search_after = hits.items[hits.items.len - 1].sort_values;
+                page_req.limit = @intCast(@min(@as(usize, hierarchy_page_size), window - hits.items.len));
                 var next = try lease.search(alloc, page_req);
                 defer next.result.deinit();
-                last_page = next.result.hits.len;
-                if (last_page == 0) break;
-                const merged = try result.alloc.alloc(types.SearchHit, result.hits.len + last_page);
-                @memcpy(merged[0..result.hits.len], result.hits);
-                @memcpy(merged[result.hits.len..], next.result.hits);
-                result.alloc.free(result.hits);
-                // The moved hits now belong to `result`; the page keeps none.
+                const count = next.result.hits.len;
+                try hits.appendSlice(result.alloc, next.result.hits);
                 next.result.alloc.free(next.result.hits);
                 next.result.hits = &.{};
-                result.hits = merged;
-                result.total_hits = @intCast(merged.len);
+                if (count < page_req.limit) break;
             }
+            result.hits = try hits.toOwnedSlice(result.alloc);
+            result.total_hits = @intCast(result.hits.len);
         }
 
         fn openSearch(self: *Self, alloc: std.mem.Allocator, table: catalog.Table, request: catalog.Scan, prepared: PreparedSearch) !catalog.Cursor {

@@ -2610,6 +2610,8 @@ pub const SearchRequest = struct {
     /// Private coordinator proof: source predicates were evaluated on the
     /// same retained table cut before fanout to independent member owners.
     hierarchy_parent_admitted: bool = false,
+    /// Process-local continuation within a SQL cursor's still-held QueryReadLease.
+    hierarchy_lease_continuation: bool = false,
     defer_hierarchy_child_hydration: bool = false,
     hierarchy_source_fields: []const []const u8 = &.{},
     hierarchy_source_include_all_fields: bool = true,
@@ -2723,6 +2725,7 @@ const hierarchy_children_supported_internal_fields = [_][]const u8{
     "parsed_filters",
     "authorization_filter_query_json",
     "hierarchy_parent_admitted",
+    "hierarchy_lease_continuation",
     "defer_hierarchy_child_hydration",
     "defer_stored_projection",
     "filter_doc_ids",

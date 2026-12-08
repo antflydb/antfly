@@ -32,6 +32,7 @@
 const std = @import("std");
 const db_mod = @import("antfly_local_sources").api_local_graph.db_mod;
 const graph_query_mod = @import("antfly_local_sources").graph_query;
+const member_identity = @import("antfly_local_sources").storage_db_query_member_identity;
 const graph_exec = @import("antfly_local_sources").storage_db_query_graph_exec;
 const table_catalog = @import("table_catalog.zig");
 const distributed_graph = @import("distributed_graph.zig");
@@ -79,7 +80,8 @@ pub fn requiresCoordinatorFusion(group_count: usize, req: db_mod.types.SearchReq
 /// Request shapes the union fusion reproduces exactly. Anything else keeps
 /// the per-shard fusion path, unchanged.
 fn unionFusionSupported(req: db_mod.types.SearchRequest) bool {
-    return req.graph_queries.len == 0 and req.hierarchy_children == null and
+    return req.graph_queries.len == 0 and req.graph_metric_queries.len == 0 and req.graph_metric_rerank == null and
+        !req.hierarchy_grouped_matches and req.hierarchy_children == null and
         !req.hasHitEvaluation() and req.highlight == null and
         req.filter_text == null and req.exclusion_text == null and
         req.order_by.len == 0 and req.search_after.len == 0 and req.search_before.len == 0 and
@@ -96,6 +98,17 @@ fn baseComponentRequest(req: db_mod.types.SearchRequest, window: u32) db_mod.typ
     return .{
         .query = req.query,
         .index_name = req.index_name,
+        .index_alias_fences = req.index_alias_fences,
+        .privacy_policy_version = req.privacy_policy_version,
+        .prepared_read_table_id = req.prepared_read_table_id,
+        .remote_snapshot = req.remote_snapshot,
+        .native_query_cut = req.native_query_cut,
+        .identity_read_generation = req.identity_read_generation,
+        .lake_read = req.lake_read,
+        .doc_filter_bindings = req.doc_filter_bindings,
+        .parsed_filters = req.parsed_filters,
+        .parsed_filter = req.parsed_filter,
+        .parsed_exclusion = req.parsed_exclusion,
         .filter_query_json = req.filter_query_json,
         .exclusion_query_json = req.exclusion_query_json,
         .filter_prefix = req.filter_prefix,
@@ -135,11 +148,15 @@ fn admitReachedMembers(
     if (result.hits.len == 0 or !requestHasMembershipFilter(req)) return;
     var candidates = std.ArrayListUnmanaged([]const u8).empty;
     defer candidates.deinit(alloc);
+    var allowed = std.StringHashMapUnmanaged(void).empty;
+    defer allowed.deinit(alloc);
+    for (req.filter_doc_ids) |key| try allowed.put(alloc, key, {});
+    var excluded = std.StringHashMapUnmanaged(void).empty;
+    defer excluded.deinit(alloc);
+    for (req.exclude_doc_ids) |key| try excluded.put(alloc, key, {});
     for (result.hits) |hit| {
-        if (req.filter_doc_ids_positive or req.filter_doc_ids.len > 0) {
-            if (!containsKey(req.filter_doc_ids, hit.id)) continue;
-        }
-        if (containsKey(req.exclude_doc_ids, hit.id)) continue;
+        if ((req.filter_doc_ids_positive or allowed.count() > 0) and !allowed.contains(hit.id)) continue;
+        if (excluded.contains(hit.id)) continue;
         try candidates.append(alloc, hit.id);
     }
     var admitted = std.StringHashMapUnmanaged(void).empty;
@@ -156,24 +173,25 @@ fn admitReachedMembers(
         for (lookup.?.hits) |hit| try admitted.put(alloc, hit.id, {});
     }
     var kept: usize = 0;
-    for (result.hits) |*hit| {
-        if (admitted.contains(hit.id)) {
-            result.hits[kept] = hit.*;
-            kept += 1;
-        } else {
-            hit.deinit(alloc);
-        }
+    for (result.hits) |hit| {
+        if (admitted.contains(hit.id)) kept += 1;
     }
-    result.hits = if (kept == 0) blk: {
+    if (kept < result.hits.len) {
+        // Allocate before moving ownership so failure leaves the result intact.
+        const retained = try alloc.alloc(db_mod.types.SearchHit, kept);
+        var next: usize = 0;
+        for (result.hits) |*hit| {
+            if (admitted.contains(hit.id)) {
+                retained[next] = hit.*;
+                next += 1;
+            } else {
+                hit.deinit(alloc);
+            }
+        }
         alloc.free(result.hits);
-        break :blk &.{};
-    } else try alloc.realloc(result.hits, kept);
+        result.hits = retained;
+    }
     result.total_hits = @intCast(kept);
-}
-
-fn containsKey(keys: []const []const u8, key: []const u8) bool {
-    for (keys) |candidate| if (std.mem.eql(u8, candidate, key)) return true;
-    return false;
 }
 
 fn unusedLoadProjectedDocument(ctx: ?*anyopaque, alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, key: []const u8) anyerror!?[]u8 {
@@ -224,25 +242,29 @@ fn hydrateFinalPage(
 
     var hydrate_req = baseComponentRequest(req, @intCast(ids.len));
     hydrate_req.query = .match_all;
-    hydrate_req.filter_query_json = "";
-    hydrate_req.exclusion_query_json = "";
     hydrate_req.filter_doc_ids = ids;
     hydrate_req.filter_doc_ids_positive = true;
     hydrate_req.exclude_doc_ids = &.{};
     hydrate_req.limit = @intCast(ids.len);
     hydrate_req.include_stored = req.include_stored;
     hydrate_req.fields = req.fields;
+    hydrate_req.field_projection_json = req.field_projection_json;
+    hydrate_req.field_projection_plan = req.field_projection_plan;
+    hydrate_req.field_projection_transport = req.field_projection_transport;
+    hydrate_req.defer_stored_projection = req.defer_stored_projection;
     hydrate_req.include_all_fields = req.include_all_fields;
 
     var hydrated = try fanout.call(alloc, group_ids, hydrate_req, table_name, consistency);
     defer hydrated.deinit();
 
+    var bodies = std.StringHashMapUnmanaged([]const u8).empty;
+    defer bodies.deinit(alloc);
+    for (hydrated.hits) |candidate| {
+        if (candidate.stored_data) |body| try bodies.put(alloc, candidate.id, body);
+    }
     for (base.hits) |*hit| {
-        if (hit.stored_data != null) continue;
-        for (hydrated.hits) |candidate| {
-            if (!std.mem.eql(u8, candidate.id, hit.id)) continue;
-            if (candidate.stored_data) |body| hit.stored_data = try alloc.dupe(u8, body);
-            break;
+        if (hit.stored_data == null) {
+            if (bodies.get(hit.id)) |body| hit.stored_data = try alloc.dupe(u8, body);
         }
     }
 }
@@ -255,7 +277,7 @@ fn singleListName(req: db_mod.types.SearchRequest) []const u8 {
     if (req.sparse_queries.len == 1) return req.sparse_queries[0].name;
     if (req.dense != null) return "$embeddings_results";
     if (req.sparse != null) return "$embeddings_results";
-    return "$full_text_results";
+    return "full_text";
 }
 
 /// How many candidates one node keeps for a list: the component window of
@@ -293,13 +315,25 @@ fn globalListsAlloc(
     union_hits: []const db_mod.types.SearchHit,
 ) ![]graph_exec.NamedResultSet {
     var lists: std.ArrayListUnmanaged(ListBuilder) = .empty;
+    // Empty arms still participate in weight validation and can seed a
+    // traversal. Shard index_scores only identify arms with hits.
+    for (req.full_text_queries) |query| try lists.append(arena, .{ .name = query.name });
+    if (req.full_text_queries.len == 0 and (req.full_text != null or
+        (!search_exec.isDefaultMatchAll(req.query) and search_exec.isTextQuery(req.query))))
+        try lists.append(arena, .{ .name = "full_text" });
+    for (req.dense_queries) |query| try lists.append(arena, .{ .name = query.name });
+    if (req.dense_queries.len == 0 and req.dense != null)
+        try lists.append(arena, .{ .name = if (req.sparse == null) "$embeddings_results" else "dense" });
+    for (req.sparse_queries) |query| try lists.append(arena, .{ .name = query.name });
+    if (req.sparse_queries.len == 0 and req.sparse != null)
+        try lists.append(arena, .{ .name = if (req.dense == null) "$embeddings_results" else "sparse" });
     const single = search_exec.composedListCount(req) == 1;
     for (union_hits) |hit| {
         if (single or hit.index_scores.len == 0) {
-            try appendListHit(arena, &lists, singleListName(req), hit.id, hit.score orelse 0);
+            try appendListHit(arena, &lists, singleListName(req), hit, hit.score orelse 0);
             continue;
         }
-        for (hit.index_scores) |entry| try appendListHit(arena, &lists, entry.index_name, hit.id, @floatCast(entry.score));
+        for (hit.index_scores) |entry| try appendListHit(arena, &lists, entry.index_name, hit, @floatCast(entry.score));
     }
     const sets = try arena.alloc(graph_exec.NamedResultSet, lists.items.len);
     for (lists.items, sets) |*list, *set| {
@@ -316,14 +350,19 @@ fn globalListsAlloc(
     return sets;
 }
 
-fn appendListHit(arena: std.mem.Allocator, lists: *std.ArrayListUnmanaged(ListBuilder), name: []const u8, id: []const u8, score: f32) !void {
+fn appendListHit(arena: std.mem.Allocator, lists: *std.ArrayListUnmanaged(ListBuilder), name: []const u8, hit: db_mod.types.SearchHit, score: f32) !void {
     const list = for (lists.items) |*list| {
         if (std.mem.eql(u8, list.name, name)) break list;
     } else blk: {
         try lists.append(arena, .{ .name = try arena.dupe(u8, name) });
         break :blk &lists.items[lists.items.len - 1];
     };
-    try list.hits.append(arena, .{ .id = try arena.dupe(u8, id), .score = score });
+    // The merged result owns the payload until global fusion finishes.
+    var candidate = hit;
+    candidate.score = score;
+    // Ordinals belong to individual shards. Global document fusion uses ids.
+    candidate.doc_ordinal = null;
+    try list.hits.append(arena, candidate);
 }
 
 /// Fusion at the coordinator for a multi-group table: one fanout in which
@@ -349,19 +388,15 @@ pub fn executeCoordinatorFusion(
     req: db_mod.types.SearchRequest,
     consistency: raft_mod.ReadConsistency,
 ) !db_mod.types.SearchResult {
-    if (req.graph_retrievers.len > 0) {
-        if (req.graph_queries.len > 0) return error.UnsupportedQueryRequest;
-        if (req.filter_text != null or req.exclusion_text != null) return error.UnsupportedQueryRequest;
-        if (req.highlight != null) return error.UnsupportedQueryRequest;
-        if (req.hasHitEvaluation()) return error.UnsupportedQueryRequest;
-        if (req.hierarchy_children != null) return error.UnsupportedQueryRequest;
-    }
+    if (req.graph_retrievers.len > 0 and !unionFusionSupported(req)) return error.UnsupportedQueryRequest;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     var union_req = req;
     union_req.fusion_union = true;
+    // Weights may reference traversal lists that only the coordinator builds.
+    if (union_req.merge_config) |*config| config.weights = &.{};
     union_req.graph_retrievers = &.{};
     union_req.graph_retrievers_json = "";
     // Aggregations run in the ordinary tail over the final result.
@@ -384,8 +419,9 @@ pub fn executeCoordinatorFusion(
         .identity_read_generation = merged.identity_read_generation,
         .shard_identity_read_generations = merged.shard_identity_read_generations,
     };
+    try owned_graph_results.ensureTotalCapacity(alloc, req.graph_retrievers.len);
     for (req.graph_retrievers) |retriever| {
-        const start = graph_exec.findNamedSetByRef(named_sets.items, retriever.start_set) orelse return error.InvalidQueryRequest;
+        const start = search_exec.graphRetrieverSeedSet(req, named_sets.items, retriever.start_set) orelse return error.InvalidQueryRequest;
         const graph_result = try distributed_graph.executeCrossRangeGraphRetriever(
             alloc,
             catalog,
@@ -398,7 +434,7 @@ pub fn executeCoordinatorFusion(
             start.hits,
             consistency,
         );
-        try owned_graph_results.append(alloc, graph_result);
+        owned_graph_results.appendAssumeCapacity(graph_result);
         const stored = &owned_graph_results.items[owned_graph_results.items.len - 1];
         try admitReachedMembers(alloc, fanout, group_ids, table_name, req, consistency, stored);
         try named_sets.append(arena, .{
@@ -418,11 +454,11 @@ pub fn executeCoordinatorFusion(
     base.shard_identity_read_generations = try alloc.dupe(db_mod.types.ShardIdentityReadGeneration, merged.shard_identity_read_generations);
 
     if (req.include_stored or req.fields.len > 0) {
-        var by_id: std.StringHashMapUnmanaged(*const db_mod.types.SearchHit) = .empty;
-        for (merged.hits) |*hit| try by_id.put(arena, hit.id, hit);
+        var by_member: std.HashMapUnmanaged(member_identity.Identity, *const db_mod.types.SearchHit, member_identity.Context, std.hash_map.default_max_load_percentage) = .empty;
+        for (merged.hits) |*hit| try by_member.put(arena, member_identity.Identity.fromHit(hit.*), hit);
         var missing = false;
         for (base.hits) |*hit| {
-            const source = by_id.get(hit.id) orelse {
+            const source = by_member.get(member_identity.Identity.fromHit(hit.*)) orelse {
                 missing = true;
                 continue;
             };
@@ -465,8 +501,8 @@ test "global lists rebuild each list's ranking from shard unions" {
         .dense = .{ .vector = &.{ 1, 0 }, .k = 2 },
         .limit = 2,
     };
-    var a_scores = [_]IndexScore{ .{ .index_name = "$full_text_results", .score = 3 }, .{ .index_name = "$embeddings_results", .score = 0.9 } };
-    var b_scores = [_]IndexScore{.{ .index_name = "$full_text_results", .score = 5 }};
+    var a_scores = [_]IndexScore{ .{ .index_name = "full_text", .score = 3 }, .{ .index_name = "$embeddings_results", .score = 0.9 } };
+    var b_scores = [_]IndexScore{.{ .index_name = "full_text", .score = 5 }};
     var c_scores = [_]IndexScore{.{ .index_name = "$embeddings_results", .score = 0.4 }};
     var d_scores = [_]IndexScore{.{ .index_name = "$embeddings_results", .score = 0.95 }};
     const hits = [_]db_mod.types.SearchHit{
@@ -475,10 +511,13 @@ test "global lists rebuild each list's ranking from shard unions" {
         .{ .id = @constCast("c"), .score = 1, .index_scores = &c_scores },
         .{ .id = @constCast("d"), .score = 1, .index_scores = &d_scores },
     };
+    const empty = try globalListsAlloc(arena, req, &.{});
+    try std.testing.expectEqual(@as(usize, 2), empty.len);
+    try std.testing.expect(graph_exec.findNamedSetByRef(empty, "$full_text_results") != null);
     const sets = try globalListsAlloc(arena, req, &hits);
     try std.testing.expectEqual(@as(usize, 2), sets.len);
     for (sets) |set| {
-        if (std.mem.eql(u8, set.name, "$full_text_results")) {
+        if (std.mem.eql(u8, set.name, "full_text")) {
             try std.testing.expectEqualStrings("b", set.hits[0].id);
             try std.testing.expectEqualStrings("a", set.hits[1].id);
         } else {

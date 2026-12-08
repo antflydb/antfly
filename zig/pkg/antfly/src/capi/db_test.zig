@@ -3767,6 +3767,15 @@ test "capi SQL hierarchy columns read a document's units in position order" {
     defer window_rows.deinit();
     try std.testing.expectEqual(@as(usize, 120), window_rows.output.rows.len);
 
+    var json_window = try sql.compiler.compile(a,
+        \\SELECT s._id FROM antfly_search('docs', '{"limit":7}') s
+        \\WHERE s._hierarchy_parent = 'doc:h' ORDER BY s._hierarchy_position LIMIT 200
+    , .{});
+    defer json_window.deinit();
+    var json_rows = try sql.runtime.execute(a, adapter.backend(), &json_window, &.{}, .{ .result_rows = 512 });
+    defer json_rows.deinit();
+    try std.testing.expectEqual(@as(usize, 7), json_rows.output.rows.len);
+
     // LIMIT stops the navigation scan early, still in position order.
     var limited = try sql.compiler.compile(a,
         \\SELECT s._id FROM antfly_search('docs', '{}') s

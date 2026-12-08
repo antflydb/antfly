@@ -1822,6 +1822,15 @@ const ListFilterSet = struct {
     }
 };
 
+/// A single named semantic arm also owns the public embeddings result alias.
+pub fn graphRetrieverSeedSet(req: types.SearchRequest, sets: []const graph_exec.NamedResultSet, ref: []const u8) ?graph_exec.NamedResultSet {
+    if (graph_exec.findNamedSetByRef(sets, ref)) |set| return set;
+    if (!std.mem.eql(u8, ref, "$embeddings_results") or composedEmbeddingSourceCount(req) != 1) return null;
+    if (req.dense_queries.len == 1) return findComposedNamedSet(sets, req.dense_queries[0].name);
+    if (req.sparse_queries.len == 1) return findComposedNamedSet(sets, req.sparse_queries[0].name);
+    return null;
+}
+
 /// Ranked traversals run before fusion: each starts from an earlier list, and
 /// a reached node scores 1 / (1 + path distance). Hits keep the request's
 /// membership filter, like every other retrieval list.
@@ -1842,7 +1851,7 @@ fn appendGraphRetrieverSets(
     }
     try owned_results.ensureUnusedCapacity(alloc, shared_req.graph_retrievers.len);
     for (shared_req.graph_retrievers) |retriever| {
-        const start = graph_exec.findNamedSetByRef(named_sets.items, retriever.start_set) orelse return error.InvalidQueryRequest;
+        const start = graphRetrieverSeedSet(shared_req, named_sets.items, retriever.start_set) orelse return error.InvalidQueryRequest;
         var graph_req = shared_req;
         graph_req.graph_retrievers = &.{};
         graph_req.clearGraphQueries();
@@ -1892,7 +1901,6 @@ fn appendGraphRetrieverSets(
         }.less);
         result.total_hits = @intCast(kept_len);
         result.total_hits_relation = .exact;
-        owned_results.appendAssumeCapacity(result);
         const resolved_doc_set = try resolveComposedHitsToDocSet(alloc, shared_req, executor, owned_resolved_sets, result.hits);
         try named_sets.append(alloc, .{
             .name = retriever.name,
@@ -1901,6 +1909,7 @@ fn appendGraphRetrieverSets(
             .total_hits_relation = result.total_hits_relation,
             .resolved_doc_set = resolved_doc_set,
         });
+        owned_results.appendAssumeCapacity(result);
     }
 }
 
