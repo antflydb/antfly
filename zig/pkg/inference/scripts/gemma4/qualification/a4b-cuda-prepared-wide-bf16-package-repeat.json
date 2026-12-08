@@ -1,0 +1,460 @@
+{
+  "package": {
+    "revision": "6eaebe74d4918fcb7462f93f78a5fc81047bda6a",
+    "artifact_sha256": "3192d3d80e7feb1eae84746cfad0249d4f47c8cb7af82a7f8b7cebe9c40fc5b2",
+    "wide_tile_symbol": true,
+    "package_sha256": "fbbe1f1f79d672674b07ca5bc754eb3375b8487d05ca596ba66dafd4ebdf0d53",
+    "compiler": "0.17.0"
+  },
+  "host": "Glowworm",
+  "native_package_sha256": "fbbe1f1f79d672674b07ca5bc754eb3375b8487d05ca596ba66dafd4ebdf0d53",
+  "pinned_binary_sha256": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa",
+  "reference_observer_sha256": "1a967ae443edae4aa947269f7a54d448c5e27072102ec3cac4d104b6c96995bc",
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "cache_dtype": "f16",
+  "protocol": "Two more rotated 512-output runs for the three successful wide-tile pilots after verified CUDA dispatch and initial frozen histories. Native uses automatic CUDA graph replay. Pinned replays the same output IDs.",
+  "runs": [
+    {
+      "case": 870,
+      "input_tokens": 870,
+      "output_cap": 512,
+      "arm": "control-graph",
+      "run": 1,
+      "code": 0,
+      "fresh_s": 11.137424462940544,
+      "prefill_ms": 672,
+      "decode_ms": 7939,
+      "load_ms": 2125,
+      "graph": {
+        "graph_capture_begins": 1,
+        "graph_capture_replays": 508,
+        "graph_capture_instantiates": 1,
+        "graph_capture_scalar_updates": 5,
+        "graph_capture_persistent_replays": 507
+      },
+      "prefill_calls": 30,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "d7a355ec76e6de9b9bb197b30e55ca043503b9446460d1e5b88bbd93eaab5fb5",
+      "output_tokens": 512,
+      "history_prefix": 512
+    },
+    {
+      "case": 870,
+      "input_tokens": 870,
+      "output_cap": 512,
+      "arm": "pinned-fixed",
+      "run": 1,
+      "code": 0,
+      "fresh_s": 10.266209352761507,
+      "placement": "31/31",
+      "prefill_ms": 432.31,
+      "decode_ms": 6803.13,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "d7a355ec76e6de9b9bb197b30e55ca043503b9446460d1e5b88bbd93eaab5fb5",
+      "output_tokens": 512,
+      "history_prefix": 512
+    },
+    {
+      "case": 870,
+      "input_tokens": 870,
+      "output_cap": 512,
+      "arm": "wide-graph",
+      "run": 1,
+      "code": 0,
+      "fresh_s": 11.248218093067408,
+      "prefill_ms": 577,
+      "decode_ms": 7947,
+      "load_ms": 2308,
+      "graph": {
+        "graph_capture_begins": 1,
+        "graph_capture_replays": 508,
+        "graph_capture_instantiates": 1,
+        "graph_capture_scalar_updates": 5,
+        "graph_capture_persistent_replays": 507
+      },
+      "prefill_calls": 30,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "d7a355ec76e6de9b9bb197b30e55ca043503b9446460d1e5b88bbd93eaab5fb5",
+      "output_tokens": 512,
+      "history_prefix": 512
+    },
+    {
+      "case": 3750,
+      "input_tokens": 3750,
+      "output_cap": 512,
+      "arm": "pinned-fixed",
+      "run": 1,
+      "code": 0,
+      "fresh_s": 11.3523859991692,
+      "placement": "31/31",
+      "prefill_ms": 1226.36,
+      "decode_ms": 7072.18,
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "abfe3bc460dd024d86fcaf852ea51642a2132ebe2cdbce36582b47527f31d25a",
+      "output_tokens": 512,
+      "history_prefix": 512
+    },
+    {
+      "case": 3750,
+      "input_tokens": 3750,
+      "output_cap": 512,
+      "arm": "wide-graph",
+      "run": 1,
+      "code": 0,
+      "fresh_s": 14.118386359885335,
+      "prefill_ms": 2579,
+      "decode_ms": 8858,
+      "load_ms": 2234,
+      "graph": {
+        "graph_capture_begins": 2,
+        "graph_capture_replays": 508,
+        "graph_capture_instantiates": 2,
+        "graph_capture_scalar_updates": 7,
+        "graph_capture_persistent_replays": 506
+      },
+      "prefill_calls": 120,
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "abfe3bc460dd024d86fcaf852ea51642a2132ebe2cdbce36582b47527f31d25a",
+      "output_tokens": 512,
+      "history_prefix": 512
+    },
+    {
+      "case": 3750,
+      "input_tokens": 3750,
+      "output_cap": 512,
+      "arm": "control-graph",
+      "run": 1,
+      "code": 0,
+      "fresh_s": 14.500974581576884,
+      "prefill_ms": 2948,
+      "decode_ms": 8866,
+      "load_ms": 2237,
+      "graph": {
+        "graph_capture_begins": 2,
+        "graph_capture_replays": 508,
+        "graph_capture_instantiates": 2,
+        "graph_capture_scalar_updates": 7,
+        "graph_capture_persistent_replays": 506
+      },
+      "prefill_calls": 120,
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "abfe3bc460dd024d86fcaf852ea51642a2132ebe2cdbce36582b47527f31d25a",
+      "output_tokens": 512,
+      "history_prefix": 512
+    },
+    {
+      "case": "alternate",
+      "input_tokens": 3750,
+      "output_cap": 512,
+      "arm": "wide-graph",
+      "run": 1,
+      "code": 0,
+      "fresh_s": 14.139695409219712,
+      "prefill_ms": 2564,
+      "decode_ms": 8873,
+      "load_ms": 2263,
+      "graph": {
+        "graph_capture_begins": 2,
+        "graph_capture_replays": 508,
+        "graph_capture_instantiates": 2,
+        "graph_capture_scalar_updates": 7,
+        "graph_capture_persistent_replays": 506
+      },
+      "prefill_calls": 120,
+      "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_sha256": "44a5351c9e815fbc33fedb1d4668da809bc6e5c77029e9e325aabff658535ef2",
+      "output_tokens": 512,
+      "history_prefix": 512
+    },
+    {
+      "case": "alternate",
+      "input_tokens": 3750,
+      "output_cap": 512,
+      "arm": "control-graph",
+      "run": 1,
+      "code": 0,
+      "fresh_s": 14.431992855388671,
+      "prefill_ms": 2949,
+      "decode_ms": 8901,
+      "load_ms": 2152,
+      "graph": {
+        "graph_capture_begins": 2,
+        "graph_capture_replays": 508,
+        "graph_capture_instantiates": 2,
+        "graph_capture_scalar_updates": 7,
+        "graph_capture_persistent_replays": 506
+      },
+      "prefill_calls": 120,
+      "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_sha256": "44a5351c9e815fbc33fedb1d4668da809bc6e5c77029e9e325aabff658535ef2",
+      "output_tokens": 512,
+      "history_prefix": 512
+    },
+    {
+      "case": "alternate",
+      "input_tokens": 3750,
+      "output_cap": 512,
+      "arm": "pinned-fixed",
+      "run": 1,
+      "code": 0,
+      "fresh_s": 11.377818589098752,
+      "placement": "31/31",
+      "prefill_ms": 1214.82,
+      "decode_ms": 7106.19,
+      "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_sha256": "44a5351c9e815fbc33fedb1d4668da809bc6e5c77029e9e325aabff658535ef2",
+      "output_tokens": 512,
+      "history_prefix": 512
+    },
+    {
+      "case": 870,
+      "input_tokens": 870,
+      "output_cap": 512,
+      "arm": "pinned-fixed",
+      "run": 2,
+      "code": 0,
+      "fresh_s": 10.26571836695075,
+      "placement": "31/31",
+      "prefill_ms": 431.61,
+      "decode_ms": 6808.91,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "d7a355ec76e6de9b9bb197b30e55ca043503b9446460d1e5b88bbd93eaab5fb5",
+      "output_tokens": 512,
+      "history_prefix": 512
+    },
+    {
+      "case": 870,
+      "input_tokens": 870,
+      "output_cap": 512,
+      "arm": "wide-graph",
+      "run": 2,
+      "code": 0,
+      "fresh_s": 11.166860957164317,
+      "prefill_ms": 577,
+      "decode_ms": 7941,
+      "load_ms": 2215,
+      "graph": {
+        "graph_capture_begins": 1,
+        "graph_capture_replays": 508,
+        "graph_capture_instantiates": 1,
+        "graph_capture_scalar_updates": 5,
+        "graph_capture_persistent_replays": 507
+      },
+      "prefill_calls": 30,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "d7a355ec76e6de9b9bb197b30e55ca043503b9446460d1e5b88bbd93eaab5fb5",
+      "output_tokens": 512,
+      "history_prefix": 512
+    },
+    {
+      "case": 870,
+      "input_tokens": 870,
+      "output_cap": 512,
+      "arm": "control-graph",
+      "run": 2,
+      "code": 0,
+      "fresh_s": 11.206318869255483,
+      "prefill_ms": 665,
+      "decode_ms": 7965,
+      "load_ms": 2171,
+      "graph": {
+        "graph_capture_begins": 1,
+        "graph_capture_replays": 508,
+        "graph_capture_instantiates": 1,
+        "graph_capture_scalar_updates": 5,
+        "graph_capture_persistent_replays": 507
+      },
+      "prefill_calls": 30,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "d7a355ec76e6de9b9bb197b30e55ca043503b9446460d1e5b88bbd93eaab5fb5",
+      "output_tokens": 512,
+      "history_prefix": 512
+    },
+    {
+      "case": 3750,
+      "input_tokens": 3750,
+      "output_cap": 512,
+      "arm": "wide-graph",
+      "run": 2,
+      "code": 0,
+      "fresh_s": 14.187834151089191,
+      "prefill_ms": 2583,
+      "decode_ms": 8869,
+      "load_ms": 2329,
+      "graph": {
+        "graph_capture_begins": 2,
+        "graph_capture_replays": 508,
+        "graph_capture_instantiates": 2,
+        "graph_capture_scalar_updates": 7,
+        "graph_capture_persistent_replays": 506
+      },
+      "prefill_calls": 120,
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "abfe3bc460dd024d86fcaf852ea51642a2132ebe2cdbce36582b47527f31d25a",
+      "output_tokens": 512,
+      "history_prefix": 512
+    },
+    {
+      "case": 3750,
+      "input_tokens": 3750,
+      "output_cap": 512,
+      "arm": "control-graph",
+      "run": 2,
+      "code": 0,
+      "fresh_s": 14.51090559270233,
+      "prefill_ms": 2950,
+      "decode_ms": 8873,
+      "load_ms": 2248,
+      "graph": {
+        "graph_capture_begins": 2,
+        "graph_capture_replays": 508,
+        "graph_capture_instantiates": 2,
+        "graph_capture_scalar_updates": 7,
+        "graph_capture_persistent_replays": 506
+      },
+      "prefill_calls": 120,
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "abfe3bc460dd024d86fcaf852ea51642a2132ebe2cdbce36582b47527f31d25a",
+      "output_tokens": 512,
+      "history_prefix": 512
+    },
+    {
+      "case": 3750,
+      "input_tokens": 3750,
+      "output_cap": 512,
+      "arm": "pinned-fixed",
+      "run": 2,
+      "code": 0,
+      "fresh_s": 11.378359945956618,
+      "placement": "31/31",
+      "prefill_ms": 1223.14,
+      "decode_ms": 7087.85,
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "abfe3bc460dd024d86fcaf852ea51642a2132ebe2cdbce36582b47527f31d25a",
+      "output_tokens": 512,
+      "history_prefix": 512
+    },
+    {
+      "case": "alternate",
+      "input_tokens": 3750,
+      "output_cap": 512,
+      "arm": "control-graph",
+      "run": 2,
+      "code": 0,
+      "fresh_s": 14.484365741722286,
+      "prefill_ms": 2964,
+      "decode_ms": 8894,
+      "load_ms": 2229,
+      "graph": {
+        "graph_capture_begins": 2,
+        "graph_capture_replays": 508,
+        "graph_capture_instantiates": 2,
+        "graph_capture_scalar_updates": 7,
+        "graph_capture_persistent_replays": 506
+      },
+      "prefill_calls": 120,
+      "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_sha256": "44a5351c9e815fbc33fedb1d4668da809bc6e5c77029e9e325aabff658535ef2",
+      "output_tokens": 512,
+      "history_prefix": 512
+    },
+    {
+      "case": "alternate",
+      "input_tokens": 3750,
+      "output_cap": 512,
+      "arm": "pinned-fixed",
+      "run": 2,
+      "code": 0,
+      "fresh_s": 11.374948889017105,
+      "placement": "31/31",
+      "prefill_ms": 1210.0,
+      "decode_ms": 7115.49,
+      "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_sha256": "44a5351c9e815fbc33fedb1d4668da809bc6e5c77029e9e325aabff658535ef2",
+      "output_tokens": 512,
+      "history_prefix": 512
+    },
+    {
+      "case": "alternate",
+      "input_tokens": 3750,
+      "output_cap": 512,
+      "arm": "wide-graph",
+      "run": 2,
+      "code": 0,
+      "fresh_s": 14.014899445697665,
+      "prefill_ms": 2556,
+      "decode_ms": 8871,
+      "load_ms": 2169,
+      "graph": {
+        "graph_capture_begins": 2,
+        "graph_capture_replays": 508,
+        "graph_capture_instantiates": 2,
+        "graph_capture_scalar_updates": 7,
+        "graph_capture_persistent_replays": 506
+      },
+      "prefill_calls": 120,
+      "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_sha256": "44a5351c9e815fbc33fedb1d4668da809bc6e5c77029e9e325aabff658535ef2",
+      "output_tokens": 512,
+      "history_prefix": 512
+    }
+  ],
+  "initial_trace": {
+    "shape": 3750,
+    "operator_dispatches": 318,
+    "report_sha256": "d80b02c8fe767e3b55fdd805c8e1c2dcb0a52521b35760ecef43d7bac4100b3f"
+  },
+  "median_512_including_first_pair": {
+    "870": {
+      "prefill_ms": {
+        "control-graph": 665,
+        "wide-graph": 577,
+        "pinned-fixed": 432.26
+      },
+      "decode_ms": {
+        "control-graph": 7939,
+        "wide-graph": 7941,
+        "pinned-fixed": 6803.13
+      },
+      "fresh_s": {
+        "control-graph": 11.206318869255483,
+        "wide-graph": 11.166860957164317,
+        "pinned-fixed": 10.26571836695075
+      }
+    },
+    "3750": {
+      "prefill_ms": {
+        "control-graph": 2950,
+        "wide-graph": 2581,
+        "pinned-fixed": 1223.14
+      },
+      "decode_ms": {
+        "control-graph": 8866,
+        "wide-graph": 8858,
+        "pinned-fixed": 7072.18
+      },
+      "fresh_s": {
+        "control-graph": 14.500974581576884,
+        "wide-graph": 14.118386359885335,
+        "pinned-fixed": 11.3523859991692
+      }
+    },
+    "alternate": {
+      "prefill_ms": {
+        "control-graph": 2950,
+        "wide-graph": 2564,
+        "pinned-fixed": 1210.0
+      },
+      "decode_ms": {
+        "control-graph": 8894,
+        "wide-graph": 8871,
+        "pinned-fixed": 7106.19
+      },
+      "fresh_s": {
+        "control-graph": 14.431992855388671,
+        "wide-graph": 14.014899445697665,
+        "pinned-fixed": 11.374948889017105
+      }
+    }
+  }
+}

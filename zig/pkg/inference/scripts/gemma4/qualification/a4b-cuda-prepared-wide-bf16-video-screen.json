@@ -1,0 +1,81 @@
+{
+  "package": {
+    "revision": "6eaebe74d4918fcb7462f93f78a5fc81047bda6a",
+    "artifact_sha256": "3192d3d80e7feb1eae84746cfad0249d4f47c8cb7af82a7f8b7cebe9c40fc5b2",
+    "wide_tile_symbol": true,
+    "package_sha256": "fbbe1f1f79d672674b07ca5bc754eb3375b8487d05ca596ba66dafd4ebdf0d53",
+    "compiler": "0.17.0"
+  },
+  "host": "Glowworm",
+  "scope": "Raw 24-frame distinct clip, two matched native arms with ordinary memory and runtime settings. The wide arm independently enables the wider prepared BF16 tile. The same pinned video adapter is used as earlier. Pinned uses its own natural continuation. The short native pair gates sustained runs on 5% improvement in vision plus language prefill.",
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "projector_sha256": "a359953a076b877db30c31dbbb4c6d93b4a6e017ee5db5784247e4d4c0dd4f3b",
+  "video_sha256": "04695044a4767b1b409b75a222d549a9b6f6936350fffe817b06ebc0195055d6",
+  "runs": [
+    {
+      "arm": "control",
+      "cap": 16,
+      "repeat": 0,
+      "fresh_s": 7.621944003272802,
+      "code": 0,
+      "input_positions": 21,
+      "prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+      "timing_ms": {
+        "load_model": 2178,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 4798,
+        "total": 6977,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 2593,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 1898,
+        "decode_inner": 307,
+        "text_decode_inner": 0,
+        "total_inner": 4798
+      },
+      "vision_prefill_ms": 4491,
+      "decode_ms": 307,
+      "history_prefix": null,
+      "output_sha256": "b2e18f9a3200b539ce73269cda7eefd7f48bddb3629f6420881781a281f9e381"
+    },
+    {
+      "arm": "wide",
+      "cap": 16,
+      "repeat": 0,
+      "fresh_s": 7.317051647696644,
+      "code": 0,
+      "input_positions": 21,
+      "prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+      "timing_ms": {
+        "load_model": 2125,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 4701,
+        "total": 6827,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 2523,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 1876,
+        "decode_inner": 302,
+        "text_decode_inner": 0,
+        "total_inner": 4701
+      },
+      "vision_prefill_ms": 4399,
+      "decode_ms": 302,
+      "history_prefix": 16,
+      "output_sha256": "b2e18f9a3200b539ce73269cda7eefd7f48bddb3629f6420881781a281f9e381"
+    }
+  ],
+  "gate": {
+    "passed": false,
+    "minimum_relative_gain": 0.05,
+    "measured_relative_gain": 0.02048541527499448
+  }
+}
