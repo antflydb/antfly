@@ -313,5 +313,151 @@
       ]
     }
   ],
-  "scope": "One native control/candidate pair with the same compact host KV and the same resident-upload placement. The model-load envelope was 13,440 MiB on the two resident workers with 64 MiB model-level KV. The rollout gate begins with 16 frozen outputs. Worker compute/readback timings include a full shard boundary."
+  "scope": "One native control/candidate pair with the same compact host KV and the same resident-upload placement. The model-load envelope was 13,440 MiB on the two resident workers with 64 MiB model-level KV. The rollout gate begins with 16 frozen outputs. Worker compute/readback timings include a full shard boundary.",
+  "continuation_128": {
+    "arm": "tiled",
+    "cap": 128,
+    "returncode": 0,
+    "exact": true,
+    "output_sha256": "b13208fe69f4e521e85d0c31172fbf610de48ea046493dedee488fcb10e1d46f",
+    "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+    "prompt_tokens": 3750,
+    "prefill_s": 48.604957166,
+    "decode_s": 266.474183417,
+    "fresh_s": 325.781468917,
+    "boundary_traffic": [
+      {
+        "prefill": {
+          "frames": 2,
+          "worker_to_coordinator_bytes": 42240016,
+          "coordinator_to_next_bytes": 42240016,
+          "coordinator_header_wait_ns": 3311966959,
+          "coordinator_packet_wait_ns": 0,
+          "activation_forward_ns": 15075075750,
+          "coordinator_send_ns": 13758386388,
+          "token_feedback_messages": 0,
+          "stop_messages": 0
+        },
+        "decode": {
+          "frames": 127,
+          "worker_to_coordinator_bytes": 1431544,
+          "coordinator_to_next_bytes": 1431544,
+          "coordinator_header_wait_ns": 0,
+          "coordinator_packet_wait_ns": 294744253409,
+          "activation_forward_ns": 8102305,
+          "coordinator_send_ns": 6711203,
+          "token_feedback_messages": 0,
+          "stop_messages": 0
+        }
+      },
+      {
+        "prefill": {
+          "frames": 2,
+          "worker_to_coordinator_bytes": 42240016,
+          "coordinator_to_next_bytes": 42240016,
+          "coordinator_header_wait_ns": 25084597584,
+          "coordinator_packet_wait_ns": 0,
+          "activation_forward_ns": 5172024208,
+          "coordinator_send_ns": 5147392635,
+          "token_feedback_messages": 0,
+          "stop_messages": 0
+        },
+        "decode": {
+          "frames": 127,
+          "worker_to_coordinator_bytes": 1431544,
+          "coordinator_to_next_bytes": 1431544,
+          "coordinator_header_wait_ns": 0,
+          "coordinator_packet_wait_ns": 283522970330,
+          "activation_forward_ns": 7825088,
+          "coordinator_send_ns": 6761628,
+          "token_feedback_messages": 0,
+          "stop_messages": 0
+        }
+      },
+      {
+        "prefill": {
+          "frames": 2,
+          "worker_to_coordinator_bytes": 42240016,
+          "coordinator_to_next_bytes": 42240016,
+          "coordinator_header_wait_ns": 36933540667,
+          "coordinator_packet_wait_ns": 0,
+          "activation_forward_ns": 3258349833,
+          "coordinator_send_ns": 2033455913,
+          "token_feedback_messages": 0,
+          "stop_messages": 0
+        },
+        "decode": {
+          "frames": 127,
+          "worker_to_coordinator_bytes": 1431544,
+          "coordinator_to_next_bytes": 1431544,
+          "coordinator_header_wait_ns": 0,
+          "coordinator_packet_wait_ns": 274365942747,
+          "activation_forward_ns": 7710295,
+          "coordinator_send_ns": 6592292,
+          "token_feedback_messages": 0,
+          "stop_messages": 0
+        }
+      },
+      {
+        "prefill": {
+          "frames": 2,
+          "worker_to_coordinator_bytes": 20,
+          "coordinator_to_next_bytes": 4,
+          "coordinator_header_wait_ns": 48604587375,
+          "coordinator_packet_wait_ns": 0,
+          "activation_forward_ns": 0,
+          "coordinator_send_ns": 10625,
+          "token_feedback_messages": 1,
+          "stop_messages": 0
+        },
+        "decode": {
+          "frames": 127,
+          "worker_to_coordinator_bytes": 1524,
+          "coordinator_to_next_bytes": 504,
+          "coordinator_header_wait_ns": 266464013203,
+          "coordinator_packet_wait_ns": 0,
+          "activation_forward_ns": 0,
+          "coordinator_send_ns": 1773953,
+          "token_feedback_messages": 126,
+          "stop_messages": 0
+        }
+      }
+    ],
+    "resident_input_stages": [
+      2,
+      3
+    ],
+    "compact_stages": [
+      1,
+      2,
+      3
+    ],
+    "worker_decode": [
+      {
+        "stage": "stage-0",
+        "frames": 127,
+        "median_compute_readback_ms": 46.579,
+        "sum_compute_readback_ms": 5874.113
+      },
+      {
+        "stage": "stage-1",
+        "frames": 127,
+        "median_compute_readback_ms": 710.547,
+        "sum_compute_readback_ms": 92465.86
+      },
+      {
+        "stage": "stage-2",
+        "frames": 127,
+        "median_compute_readback_ms": 626.391,
+        "sum_compute_readback_ms": 79247.659
+      },
+      {
+        "stage": "stage-3",
+        "frames": 127,
+        "median_compute_readback_ms": 486.787,
+        "sum_compute_readback_ms": 61967.856
+      }
+    ]
+  },
+  "continuation_control": "Queued with a longer timeout after the older 420-second control wrapper was stopped"
 }
