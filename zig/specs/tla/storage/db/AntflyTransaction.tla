@@ -450,9 +450,12 @@ TickClock ==
   error, context timeout) and the orchestrator gives up, but the txn record
   stays Pending forever because the recovery loop only processes status != 0.
   Maps to: api/distributed_txn.zig error exits before a durable decision.
+  "aborting" included: a client can also give up after a failed vote
+  (WriteIntentFails) before persisting the abort; seen in VOPR
+  transaction-occ-recovery histories.
 *)
 OrchestratorCrashPrepare(t) ==
-    /\ txnStatus[t] \in {"preparing", "predicatesChecked"}
+    /\ txnStatus[t] \in {"preparing", "predicatesChecked", "aborting"}
     /\ txnRecords[t] = "pending"
     /\ txnStatus' = [txnStatus EXCEPT ![t] = "done"]
     /\ UNCHANGED <<clock, txnTimestamp, txnRecords, resolvedParts,
