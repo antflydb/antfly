@@ -32559,9 +32559,13 @@ static id<MTLComputePipelineState> antfly_metal_ordered_gqa2_prefill_pipeline(
         !p->contiguous_blocks && [runtime->device.name isEqualToString:@"Apple M4 Max"];
     if (!enabled) return nil;
     const size_t scratch_keys = MIN(p->kv_tokens, (size_t)p->sliding_window + TERMITE_METAL_GENERATED_DECODE_THREADS - 1u);
+    const char *adjacent_override = medium ? getenv("ANTFLY_INFERENCE_METAL_ADJACENT_ROWS_PREFILL") : NULL;
+    const bool adjacent_enabled = adjacent_override != NULL
+        ? termite_metal_env_flag_enabled(adjacent_override)
+        : runtime->short_resident_prefill;
     if (medium && !p->contiguous_blocks && runtime->precise_library_safe &&
         antfly_metal_resident_decode_request && [runtime->device.name isEqualToString:@"Apple M4 Max"] &&
-        termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_ADJACENT_ROWS_PREFILL"))) {
+        adjacent_enabled) {
         // Each key stores four ordered weights and one value offset.
         const size_t bytes = termite_metal_threadgroup_memory_16(
             (5u * scratch_keys + 4u * TERMITE_METAL_GENERATED_DECODE_THREADS) * sizeof(float));
@@ -57736,10 +57740,13 @@ static bool termite_metal_decode_runtime_request_mapped_moe_residency(
 int termite_metal_decode_runtime_retain_active_frame_buffer(termite_metal_decode_runtime *, void *);
 
 bool antfly_metal_short_resident_prefill_available(termite_metal_decode_runtime *runtime, size_t rows) {
-    if (!runtime || rows != 29 || !antfly_metal_resident_decode_request ||
+    // The 870-row profile uses the same eight-layer frame and shared upload
+    // scope as the short profile, plus adjacent-row F16 paged attention.
+    if (!runtime || (rows != 29 && rows != 870) || !antfly_metal_resident_decode_request ||
         runtime->grouped_flash_prefill || !runtime->device.hasUnifiedMemory ||
         ![runtime->device.name isEqualToString:@"Apple M4 Max"]) return false;
-    const char *schedule = getenv("ANTFLY_INFERENCE_METAL_SHORT_RESIDENT_PREFILL");
+    const char *schedule = getenv(rows == 29 ? "ANTFLY_INFERENCE_METAL_SHORT_RESIDENT_PREFILL"
+                                            : "ANTFLY_INFERENCE_METAL_MEDIUM_RESIDENT_PREFILL");
     const char *routes = getenv("ANTFLY_INFERENCE_METAL_DEVICE_PREFILL_ROUTES");
     return (schedule == NULL || termite_metal_env_flag_enabled(schedule)) &&
         (routes == NULL || termite_metal_env_flag_enabled(routes)) &&
