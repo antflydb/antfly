@@ -842,6 +842,14 @@ decrypt roles. Literal and parameterized prepared statements recheck those
 roles on each execution. Protected reads disable SQL spill, close their
 pgwire stream at exhaustion, and exclude SQL cursors that can materialize
 results to disk. A wildcard projection returns the public columns.
+
+The six-process pgwire recovery test passed after a catalog peer TLS
+failure became retryable within the original read deadline. It reads the
+committed protected value while the original writer is offline, restarts
+that voter, and verifies that a live decrypt-role revocation blocks both
+literal and prepared private reads while public reads still succeed.
+[Relational enrollment test](e2e/antfly/test_managed_enrollment.py)
+
 Protected predicates and expressions, range and multi-source snapshots, and
 SQL row mutations remain open. SQL writes need to carry the expected row
 version or an absence condition to the enrolled Raft owner. The committed
