@@ -1,0 +1,61 @@
+{
+  "package_sha256": "cfcfbb06c5b2893d1c13183fecf11472d6971a5b30159e7cc22f40e89fc87de6",
+  "rows": [
+    {
+      "case": "public",
+      "code": 0,
+      "cap": 512,
+      "wall_s": 12.929520500008948,
+      "settings": {},
+      "phase": "control",
+      "exact": true,
+      "prefill_ms": 1255,
+      "decode_ms": 6761,
+      "dispatch": []
+    },
+    {
+      "case": "pinned",
+      "code": 0,
+      "cap": 512,
+      "wall_s": 7.075426666997373,
+      "settings": {},
+      "phase": "pair-1",
+      "exact": true,
+      "prefill_ms": 704.49,
+      "decode_ms": 5283.76,
+      "fixed_history": true
+    },
+    {
+      "case": "paired-ordered",
+      "code": 0,
+      "cap": 512,
+      "wall_s": 8.11696554091759,
+      "settings": {
+        "ANTFLY_INFERENCE_METAL_ORDERED_GQA2_PREFILL": "1",
+        "ANTFLY_INFERENCE_METAL_SHARED_PREFILL_SLOTS": "1",
+        "ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS": "1"
+      },
+      "phase": "pair-1",
+      "exact": true,
+      "prefill_ms": 1071,
+      "decode_ms": 6766,
+      "dispatch": [
+        "metal_ordered_gqa2_prefill: rows=870 kv_rows=870 scratch_bytes=12496"
+      ]
+    }
+  ],
+  "host": "Stinkbug",
+  "package": {
+    "sha256": "cfcfbb06c5b2893d1c13183fecf11472d6971a5b30159e7cc22f40e89fc87de6",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+    "patch_sha256": [
+      "fdbae749e2cf19ffab44eb9cbbd17f40ccfc701ea9595344ddebc01b48c131ba"
+    ]
+  },
+  "prompt_tokens": 870,
+  "frozen_native_output_sha256_le_i32": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+  "prompt_file_sha256": "8e9a8c74c14a5f3a5ba2684207b5c1324058c3b6683b184ba2ea61aa47525052",
+  "comparator_revision": "217ccb20a8",
+  "scope": "One warm-checkpoint run per arm in public, pinned, candidate order. Native used the development CLI and default memory settings. The candidate used three reported environment switches without the diagnostic interposer. Pinned forced the frozen native history. The candidate trailed pinned prefill, so the runner omitted a second pinned pair."
+}
