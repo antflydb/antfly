@@ -1,4 +1,43 @@
 ==== positive tier=fast
+\* MaxAttempt = 2 keeps this in the fast tier; heavy runs MaxAttempt = 4.
+\* Ordinary controller-driven merge: copy attempts, finalize fence, rollback,
+\* fresh retry under a new transition id, one coordinator crash, one donor leader change.
+CONSTANTS
+    Mode = "ordinary"
+    NWrites = 2
+    MaxTerm = 2
+    MaxAttempt = 2
+    MaxTid = 2
+    MaxCrash = 1
+    PriorTermEntriesMayLand = FALSE
+    LateRollback = FALSE
+    EarlyRollback = FALSE
+    BuggyNoWriteGate = FALSE
+    BuggyIgnoreCopyAttempt = FALSE
+    BuggyFinalizeWithoutTermCheck = FALSE
+    BuggyDonorAcceptsAfterFinalize = FALSE
+    BuggyRouteOnCutoverReady = FALSE
+    BuggyRollbackKeepsReceiverData = FALSE
+    BuggyResurrectRolledBack = FALSE
+    BuggyOnlineSkipFreeze = FALSE
+    BuggyTailReplay = FALSE
+    BuggyNoArbitration = FALSE
+    BuggyLateAdmitAfterCancel = FALSE
+    BuggyCancelSkipsReceiver = FALSE
+    BuggyCancelKeepsFence = FALSE
+SPECIFICATION Spec
+CONSTRAINT StateBound
+INVARIANTS
+    TypeOK
+    NoAckedWriteLost
+    NoDoubleServe
+    RolledBackLeavesDonorAuthoritative
+    AcceptingOnlyCurrentTransition
+    ArbitrationExclusive
+    TerminalReleasesReservation
+
+==== heavy tier=heavy
+\* The positive section at MaxAttempt = 4.
 \* Ordinary controller-driven merge: copy attempts, finalize fence, rollback,
 \* fresh retry under a new transition id, one coordinator crash, one donor leader change.
 CONSTANTS
@@ -72,6 +111,44 @@ INVARIANTS
     TerminalReleasesReservation
 
 ==== race tier=fast
+\* MaxAttempt = 2 keeps this in the fast tier; heavy-race runs MaxAttempt = 4.
+\* Ordinary dispatch and online admission race on the same record (arbitration).
+CONSTANTS
+    Mode = "race"
+    NWrites = 2
+    MaxTerm = 2
+    MaxAttempt = 2
+    MaxTid = 1
+    MaxCrash = 1
+    PriorTermEntriesMayLand = FALSE
+    LateRollback = FALSE
+    EarlyRollback = FALSE
+    BuggyNoWriteGate = FALSE
+    BuggyIgnoreCopyAttempt = FALSE
+    BuggyFinalizeWithoutTermCheck = FALSE
+    BuggyDonorAcceptsAfterFinalize = FALSE
+    BuggyRouteOnCutoverReady = FALSE
+    BuggyRollbackKeepsReceiverData = FALSE
+    BuggyResurrectRolledBack = FALSE
+    BuggyOnlineSkipFreeze = FALSE
+    BuggyTailReplay = FALSE
+    BuggyNoArbitration = FALSE
+    BuggyLateAdmitAfterCancel = FALSE
+    BuggyCancelSkipsReceiver = FALSE
+    BuggyCancelKeepsFence = FALSE
+SPECIFICATION Spec
+CONSTRAINT StateBound
+INVARIANTS
+    TypeOK
+    NoAckedWriteLost
+    NoDoubleServe
+    RolledBackLeavesDonorAuthoritative
+    AcceptingOnlyCurrentTransition
+    ArbitrationExclusive
+    TerminalReleasesReservation
+
+==== heavy-race tier=heavy
+\* The race section at MaxAttempt = 4.
 \* Ordinary dispatch and online admission race on the same record (arbitration).
 CONSTANTS
     Mode = "race"
@@ -108,6 +185,40 @@ INVARIANTS
     TerminalReleasesReservation
 
 ==== liveness tier=fast
+\* MaxAttempt = 2, MaxTid = 1 keeps this in the fast tier; heavy-liveness-w1 runs 4 and 2.
+\* Progress under weak fairness of protocol steps (one client write).
+CONSTANTS
+    Mode = "ordinary"
+    NWrites = 1
+    MaxTerm = 2
+    MaxAttempt = 2
+    MaxTid = 1
+    MaxCrash = 1
+    PriorTermEntriesMayLand = FALSE
+    LateRollback = FALSE
+    EarlyRollback = FALSE
+    BuggyNoWriteGate = FALSE
+    BuggyIgnoreCopyAttempt = FALSE
+    BuggyFinalizeWithoutTermCheck = FALSE
+    BuggyDonorAcceptsAfterFinalize = FALSE
+    BuggyRouteOnCutoverReady = FALSE
+    BuggyRollbackKeepsReceiverData = FALSE
+    BuggyResurrectRolledBack = FALSE
+    BuggyOnlineSkipFreeze = FALSE
+    BuggyTailReplay = FALSE
+    BuggyNoArbitration = FALSE
+    BuggyLateAdmitAfterCancel = FALSE
+    BuggyCancelSkipsReceiver = FALSE
+    BuggyCancelKeepsFence = FALSE
+SPECIFICATION FairSpec
+CONSTRAINT StateBound
+PROPERTIES
+    EventuallyTerminal
+    RouteFollowsFinalize
+    FenceResolves
+
+==== heavy-liveness-w1 tier=heavy
+\* The fast liveness section at MaxAttempt = 4, MaxTid = 2.
 \* Progress under weak fairness of protocol steps (one client write).
 CONSTANTS
     Mode = "ordinary"

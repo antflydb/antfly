@@ -14,7 +14,7 @@ From `zig/` (TLC and CommunityModules are downloaded to `~/.tla-tools` on first
 use by `scripts/tla-tools.sh`; Java 11+ is required):
 
 ```bash
-make tla-check                      # the gate: audit, SANY parse, core, fast, every mutant
+make tla-check                      # the gate: audit, SANY parse, core, fast, mutants (except tier=heavy)
 make tla-check TIER=heavy           # one tier: core | fast | heavy | manual
 make tla-check CHECK=AntflyTransaction
 make tla-check CHECK=AntflyTransactionBadSkipIntentConflict
@@ -50,7 +50,7 @@ dispatcher writes one JSON object per check (JSON Lines):
 | Field | Meaning |
 |---|---|
 | `id`, `model`, `section` | check id, model (the `.cfgs` owner), and section name |
-| `tier` | `core`, `fast`, `heavy`, `manual`, `negative` (mutants), or `trace` |
+| `tier` | `core`, `fast`, `heavy`, `manual`, `negative` (mutants in the gate), or `trace`; a mutant tagged `tier=heavy` reports `heavy` |
 | `kind` | `positive`, `mutant`, or `trace` |
 | `spec`, `cfgs` | module TLC ran (after `spec=`) and the `.cfgs` path, relative to `zig/` |
 | `expected` | `pass`, or `violation` for mutants |
@@ -73,14 +73,20 @@ specs. `make tla-clean` removes `.generated/` and any stray TLC artifacts.
 
 ## Layout and check format
 
-Specs are organized by the code they model: `metadata/` for
-`pkg/antfly/src/metadata`, `raft/` for `pkg/antfly/src/raft`, `storage/db/`
-for the transaction and derived-index code in
-`pkg/antfly-embedded/src/storage`, and so on (`INVENTORY.md` has each model's
-path). The root keeps the vendored etcd raft family (`etcdraft`,
-`MCetcdraft`, `Traceetcdraft`) and the older `AntflySnapshotTransfer` and
-`AntflyLsmLifecycle` models. Module names must be unique across the tree,
-because checks resolve modules by name.
+Specs are organized by the code they model (`INVENTORY.md` has each model's
+anchors):
+
+| Directory | Code | Models |
+|---|---|---|
+| `metadata/` | `pkg/antfly/src/metadata` and the data-group transition paths it drives | `AntflyPlacementRepair`, `AntflyPlacementReadiness` (+ `TraceAntflyPlacementReadiness`), `AntflyNodeDrainLifecycle`, `AntflyShardSplit` (+ `ShardSplitMC`), `AntflyShardMerge` |
+| `raft/` | `pkg/antfly/src/raft`, `lib/raft/src/runtime` | `AntflyManagedHostLifecycle`, `AntflyRaftReadyPipeline` |
+| `serverless/` | `pkg/antfly/src/serverless` | `AntflyServerlessPublication` |
+| `storage/db/` | `pkg/antfly-embedded/src/storage` (transactions, derived indexes, enrichment) and distributed-transaction recovery | `AntflyTransaction` (+ `MC`, `TraceAntflyTransaction`), `AntflyDistributedTransactionRecovery` (+ `TraceAntflyDistributedTransactionRecovery`), `AntflyDerivedReplay`, `AntflyIndexLifecycle`, `AntflyEnrichmentLease` |
+| `storage/hot_standby/` | `pkg/antfly/src/storage/hot_standby` | `AntflyHAFailoverHandoff` |
+| root | | vendored etcd raft family (`etcdraft`, `MCetcdraft`, `Traceetcdraft`), `AntflySnapshotTransfer` (+ `SnapshotTransferMC`), `AntflyLsmLifecycle` |
+
+Module names must be unique across the tree, because checks resolve modules
+by name.
 
 Each model `<Model>.tla` has a sibling `<Model>.cfgs` with all of its checks as
 sections of verbatim TLC config:
@@ -102,22 +108,29 @@ SPECIFICATION Spec
 INVARIANT SomeSafetyProperty
 ```
 
-Header annotations: `tier=` (required on non-mutant sections), `spec=<Module>`
-(run TLC on a wrapper such as `MC` instead of the model), and `expect=<Name>`
-(the mutant must violate exactly this property). Check ids are `<Model>` for
+Header annotations: `tier=` (required on non-mutant sections; on a `Bad*`
+section only `tier=heavy` is allowed, which moves it out of the gate and into
+`TIER=heavy`), `spec=<Module>` (run TLC on a wrapper such as `MC` instead of
+the model), and `expect=<Name>` (the mutant must violate exactly this
+property). Check ids are `<Model>` for
 the `positive` section, `<Model><BadX>` for mutants, and `<Model>-<section>`
 otherwise. `Trace*` modules use the same format; their `positive` section is
 the trace-validation config. The etcd raft family keeps plain `.cfg` files.
 
-Tiers: `core` and `fast` run in the gate (CI); `heavy` and `manual` run only on
-request. Keep `fast` checks well under a minute; put larger bounds in a
-`heavy-*` section.
+Tiers: `core`, `fast`, and untagged mutants run in the gate (CI); `heavy` and
+`manual` run only on request. Keep each gate check under about 10 s with
+`-workers 1` (the whole gate is under 2 minutes on a 15-core laptop): when a
+section grows past that, run it at smaller bounds in the gate and keep the
+original bounds in a `heavy-*` section, or tag a mutant whose counterexample
+needs large bounds `tier=heavy`. Every model keeps at least one fast positive
+section.
 
 `make tla-audit` (also the first gate step) fails on duplicate module names,
 `.cfgs` without a module, unknown `spec=` modules, sections without a known
-tier, leftover TLC artifacts next to specs, and `Buggy*` constants that no
-section enables. It warns about mutants that do not pin one named property
-(`INVARIANT Safety` or a list), which should be narrowed or given `expect=`.
+tier (or a mutant with a tier other than `heavy`), leftover TLC artifacts
+next to specs, and `Buggy*` constants that no section enables. It warns about
+mutants that do not pin one named property (`INVARIANT Safety` or a list),
+which should be narrowed or given `expect=`.
 
 ## Evidence layers
 
@@ -128,7 +141,10 @@ section enables. It warns about mutants that do not pin one named property
    on a named invariant or temporal property. A mutant that passes, or fails for
    another reason (parse error, deadlock, wrong property), fails the gate. This
    is the check that invariants are not vacuous; it only means something when
-   the invariant is reachable without the mutant's own ghost state.
+   the invariant is reachable without the mutant's own ghost state. Some
+   `Bad*` sections instead model today's code where the positive sections
+   assume a guard the code lacks; `INVENTORY.md` lists them under "Checks that
+   encode current behavior as a failing variant".
 3. **Live implementation traces (raft and local transactions only).** CI builds
    `antfly-raft-test` and `antfly-storage-db-txn-test` with `-Dwith_tla=true`,
    collects per-process NDJSON from `ANTFLY_TRACE_DIR`, and replays it through

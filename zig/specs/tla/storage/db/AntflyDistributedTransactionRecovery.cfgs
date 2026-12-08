@@ -52,6 +52,38 @@ INVARIANTS
     DecisionOutlivesPrepared
 
 ==== live tier=fast
+\* Two participants keep this in the fast tier; heavy-live runs three.
+\* Liveness under recovery/decider fairness; the driver is unfair.
+SPECIFICATION LiveSpec
+
+CONSTANTS
+    Participants = {p1, p2}
+    Coord = p1
+    Lanes = {"coord", "meta"}
+    RetainedModes = {FALSE, TRUE}
+    CoordinatorWrites = TRUE
+    FollowerPresumeAbort = TRUE
+    MaxEpoch = 2
+    MaxRetry = 1
+    BuggyFollowerPresumesAbort = FALSE
+    BuggyAutoAbortExternal = FALSE
+    BuggyCleanupDuringRetryWindow = FALSE
+    BuggyNoApplyEpochFence = FALSE
+    BuggyFailOnPendingProbe = FALSE
+    BuggyMetaFailOnLostPrepare = FALSE
+    BuggyEarlyLockRelease = FALSE
+    BuggyCleanupBeforeAcks = FALSE
+    BuggyNoAbortTombstone = FALSE
+    BuggyCoordNeverPresumesAbort = FALSE
+    BuggyHandoffSkipsLocks = FALSE
+    BuggyUnfencedMissingAbortAck = FALSE
+
+PROPERTIES
+    PreparedEventuallyResolves
+    LocksEventuallyRetired
+
+==== heavy-live tier=heavy
+\* The live section with three participants.
 \* Liveness under recovery/decider fairness; the driver is unfair.
 SPECIFICATION LiveSpec
 

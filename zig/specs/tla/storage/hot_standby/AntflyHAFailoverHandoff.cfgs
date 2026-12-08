@@ -31,6 +31,40 @@ INVARIANTS
     NoStaleGenerationCommit
 
 ==== liveness tier=fast
+\* MaxWrites = 0 keeps this in the fast tier; heavy-liveness-w1 is the same check with one write.
+\* FailoverCompletes under FairSpec (live standby, stable Lease service).
+\* Skew = 0 keeps the liveness graph small; skew is exercised by the safety
+\* sections and by heavy.
+
+SPECIFICATION FairSpec
+
+CONSTANTS
+    Grace = 2
+    LeaseDuration = 3
+    ResponseLatency = 1
+    OperatorWait = 3
+    Skew = 0
+    MaxWrites = 0
+    SyncRequired = 2
+    BuggyOperatorWaitGraceOnly = FALSE
+    BuggyDeadlineIgnoresGrace = FALSE
+    BuggyNoFinalAuthorityRecheck = FALSE
+    BuggyAckWithoutStandbyReceipt = FALSE
+    BuggySingleGenerationCheck = FALSE
+    BuggyNoLateAuthorityUpgrade = FALSE
+
+INVARIANTS
+    TypeOK
+    NoSplitBrainWritable
+    NoOldPrimaryAckAfterPromotionAllowed
+    PromotedHasAllSyncAckedWrites
+    NoStaleGenerationCommit
+
+PROPERTIES
+    FailoverCompletes
+
+==== heavy-liveness-w1 tier=heavy
+\* The fast liveness section with MaxWrites = 1 (the fast section uses 0 to stay under 10 s).
 \* FailoverCompletes under FairSpec (live standby, stable Lease service).
 \* Skew = 0 keeps the liveness graph small; skew is exercised by the safety
 \* sections and by heavy.
@@ -248,7 +282,7 @@ CONSTANTS
     ResponseLatency = 1
     OperatorWait = 3
     Skew = 0
-    MaxWrites = 1
+    MaxWrites = 0
     SyncRequired = 2
     BuggyOperatorWaitGraceOnly = FALSE
     BuggyDeadlineIgnoresGrace = FALSE

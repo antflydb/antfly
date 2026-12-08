@@ -26,10 +26,12 @@ usage: tla-check.sh [options] <command> [args]
 
 commands:
   gate                  audit + SANY smoke + core + fast + every Bad* mutant
-  tier <name>           every positive check in a tier (core|fast|heavy|manual)
+                        not tagged tier=heavy
+  tier <name>           every check in a tier (core|fast|heavy|manual); heavy
+                        includes Bad* mutants tagged tier=heavy
   run <check-id>...     run the named checks (positive or mutant)
-  negative              every Bad* mutant; each must fail on a named
-                        invariant or temporal property
+  negative              every Bad* mutant not tagged tier=heavy; each must
+                        fail on a named invariant or temporal property
   smoke                 SANY-parse every spec, no model checking
   audit                 static hygiene audit of specs/tla
   list [--tsv]          list checks (tier and id; --tsv adds model, section,
@@ -50,7 +52,8 @@ Check ids: <Model> (positive section), <Model><BadX> (mutant section), and
 <Model>-<section> (other sections such as heavy-liveness). Each model
 <Model>.tla has a sibling <Model>.cfgs whose sections start with
 `==== <section> [tier=<core|fast|heavy|manual>] [spec=<Module>] [expect=<Name>]`
-and contain verbatim TLC config.
+and contain verbatim TLC config. Bad* sections take no tier, or tier=heavy to
+run only with `tier heavy` instead of in the gate.
 EOF
 }
 
@@ -107,7 +110,8 @@ all_modules() { find "$SPEC_ROOT" -name '*.tla' -not -path '*/.generated/*' -not
 count_lines() { printf '%s\n' "$1" | grep -c .; } # non-empty lines in $1
 
 # Prints: id, model, section, tier, kind, spec-module, expect, cfgs-path (TSV).
-# Mutants (Bad*) get tier "negative"; Trace* models get tier "trace".
+# Mutants (Bad*) get tier "negative" unless tagged tier=heavy; Trace* models
+# get tier "trace".
 enumerate() {
     local cfgs model
     while IFS= read -r cfgs; do
@@ -122,7 +126,7 @@ enumerate() {
                 }
                 id = model; kind = "positive"
                 if (model ~ /^Trace/) { kind = "trace"; tier = "trace"; if (sec != "positive") id = model "-" sec }
-                else if (sec ~ /^Bad/) { id = model sec; tier = "negative"; kind = "mutant" }
+                else if (sec ~ /^Bad/) { id = model sec; kind = "mutant"; if (tier == "-") tier = "negative" }
                 else if (sec != "positive") id = model "-" sec
                 printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", id, model, sec, tier, kind, spec, expect, cfgs
             }' "$cfgs"
@@ -341,7 +345,7 @@ run_tier() {
 }
 
 run_negative() {
-    local ids; ids="$(ids_where '$5 == "mutant"')"
+    local ids; ids="$(ids_where '$5 == "mutant" && $4 == "negative"')"
     echo "== mutants (each must fail on a named invariant or property)"
     # shellcheck disable=SC2086
     run_batch 1 $ids
@@ -428,16 +432,24 @@ run_audit() {
         [ -n "$(find_module "$spec")" ] || { echo "FAIL: ${model}:${sec} names spec=${spec}, which does not exist"; fail=1; }
     done < <(enumerate)
 
-    # 3. Non-mutant sections need a known tier, or they never run.
+    # 3. Non-mutant sections need a known tier, or they never run; mutants
+    #    may only opt into heavy.
     local untiered=0
     while IFS=$'\t' read -r _ model sec tier kind _; do
-        [ "$kind" = positive ] || continue
-        case " $TIERS " in
-        *" $tier "*) ;;
-        *) echo "FAIL: ${model}:${sec} has tier '${tier}' (expected one of: ${TIERS})"; untiered=$((untiered + 1)); fail=1 ;;
+        case "$kind" in
+        positive)
+            case " $TIERS " in
+            *" $tier "*) ;;
+            *) echo "FAIL: ${model}:${sec} has tier '${tier}' (expected one of: ${TIERS})"; untiered=$((untiered + 1)); fail=1 ;;
+            esac ;;
+        mutant)
+            case "$tier" in
+            negative|heavy) ;;
+            *) echo "FAIL: ${model}:${sec} is a mutant with tier '${tier}' (only tier=heavy is allowed)"; untiered=$((untiered + 1)); fail=1 ;;
+            esac ;;
         esac
     done < <(enumerate)
-    [ "$untiered" -eq 0 ] && echo "-- every non-mutant section has a known tier"
+    [ "$untiered" -eq 0 ] && echo "-- every section has a valid tier"
 
     # 4. Mutants should pin one named invariant or property (warning only).
     local broad=()

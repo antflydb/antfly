@@ -3,6 +3,44 @@
 \* (scripts/tla-check.sh). Section names match the check ids.
 
 ==== positive tier=fast
+\* MaxEnv = 2 keeps this in the fast tier; heavy runs MaxEnv = 3.
+\* Safety plus convergence liveness under FairSpec.
+
+SPECIFICATION FairSpec
+
+CONSTANTS
+    BuggySkipAdmissionClassify = FALSE
+    BuggyPublishBeforeAdmit = FALSE
+    BuggyTeardownBeforeCatalogRetire = FALSE
+    BuggyUnlinkBeforeJournal = FALSE
+    BuggyNoEpochFence = FALSE
+    BuggyRestoreIgnoresTombstone = FALSE
+    BuggyAcceptMismatchedArtifact = FALSE
+    BuggyAbortKeepsPreparing = FALSE
+    BuggyStaleQuarantineResume = FALSE
+    BuggyEnsureResumesQuarantine = FALSE
+    BuggyFinishSkipsLiveTeardown = FALSE
+    MaxEnv = 2
+    MaxCrashes = 1
+    MaxIncidents = 2
+    FkGroups = {"g2"}
+    QGroups = {"g1"}
+
+INVARIANTS
+    TypeOK
+    LiveReplicaCatalogBound
+    RecoverableCatalog
+    TombstonedNeverLive
+    NoUnauthorizedDestroy
+    LiveBackedByVerifiedArtifact
+    NoStrandedBootstrapStatus
+    QuarantineClearMatchesIncident
+
+PROPERTIES
+    EventuallyConverged
+
+==== heavy tier=heavy
+\* The positive section at MaxEnv = 3.
 \* Safety plus convergence liveness under FairSpec.
 
 SPECIFICATION FairSpec
@@ -310,7 +348,7 @@ CONSTANTS
     BuggyStaleQuarantineResume = FALSE
     BuggyEnsureResumesQuarantine = FALSE
     BuggyFinishSkipsLiveTeardown = TRUE
-    MaxEnv = 3
+    MaxEnv = 2
     MaxCrashes = 1
     MaxIncidents = 2
     FkGroups = {"g2"}

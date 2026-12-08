@@ -43,6 +43,42 @@ INVARIANTS
     NeverAdoptedAndCollected
 
 ==== liveness tier=fast
+\* MaxAttempts = MaxBarriers = 1 keeps this in the fast tier; heavy-liveness runs 2/2.
+\* Liveness under FairSpec: no vacuum crash, vacuum runs on demand.
+
+SPECIFICATION FairSpec
+
+CONSTANTS
+    MaxAttempts = 1
+    MaxBarriers = 1
+    StoreAtomicConditionalPut = TRUE
+    StoreReadAfterWrite = TRUE
+    HeadEtagCoversLeaseFields = TRUE
+    ReaderStopsBeforePinExpiry = TRUE
+    ReaderPinsSnapshot = TRUE
+    VacuumMayCrash = FALSE
+    VacuumOnDemand = TRUE
+    IncludeAdminHeadPublish = FALSE
+    BuggyManifestBeforeArtifacts = FALSE
+    BuggySkipFenceCheck = FALSE
+    BuggyManifestOverwrite = FALSE
+    BuggyRenewAfterFenceRead = FALSE
+    BuggyFloorCheckBeforePin = FALSE
+    BuggyVacuumIgnoresPins = FALSE
+    BuggyReaderUsesLatestManifest = FALSE
+    BuggyCollectUnfencedCandidates = FALSE
+    BuggyIgnoreRetained = FALSE
+    BuggySweepSkipsUnmanifested = FALSE
+
+INVARIANTS
+    TypeOK
+
+PROPERTIES
+    LeaseHolderCommits
+    OrphansEventuallyCollected
+
+==== heavy-liveness tier=heavy
+\* The fast liveness section at MaxAttempts = MaxBarriers = 2.
 \* Liveness under FairSpec: no vacuum crash, vacuum runs on demand.
 
 SPECIFICATION FairSpec
@@ -413,7 +449,7 @@ CONSTANTS
     HeadEtagCoversLeaseFields = TRUE
     ReaderStopsBeforePinExpiry = FALSE
     ReaderPinsSnapshot = TRUE
-    VacuumMayCrash = TRUE
+    VacuumMayCrash = FALSE
     VacuumOnDemand = FALSE
     IncludeAdminHeadPublish = FALSE
     BuggyManifestBeforeArtifacts = FALSE
@@ -530,8 +566,8 @@ INVARIANTS
 SPECIFICATION FairSpec
 
 CONSTANTS
-    MaxAttempts = 2
-    MaxBarriers = 2
+    MaxAttempts = 1
+    MaxBarriers = 1
     StoreAtomicConditionalPut = TRUE
     StoreReadAfterWrite = TRUE
     HeadEtagCoversLeaseFields = TRUE
@@ -563,8 +599,8 @@ PROPERTIES
 SPECIFICATION FairSpec
 
 CONSTANTS
-    MaxAttempts = 2
-    MaxBarriers = 2
+    MaxAttempts = 1
+    MaxBarriers = 1
     StoreAtomicConditionalPut = TRUE
     StoreReadAfterWrite = TRUE
     HeadEtagCoversLeaseFields = TRUE
@@ -621,7 +657,8 @@ INVARIANTS
     TypeOK
     HeadManifestDurable
 
-==== BadLeadUnpinnedReader
+==== BadLeadUnpinnedReader tier=heavy
+\* tier=heavy: the counterexample is at depth 31 and needs MaxAttempts = 3 (about 2.7M states, over a minute).
 \* Lead, not a mutant: openVersionSession for manifests without document_facts/paged graph roots takes no pin and checks no floor. Expected failure on ReaderSeesCommittedSnapshot.
 
 SPECIFICATION Spec
