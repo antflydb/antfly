@@ -22159,6 +22159,116 @@ pub const ApiHttpServer = struct {
         return std.json.parseFromSliceLeaky(ArtifactDependencyRead, a, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
     }
 
+    const ArtifactLineage = struct {
+        const Tables = std.AutoHashMapUnmanaged(u64, []const u8);
+        const Source = struct {
+            keys: std.StringHashMapUnmanaged(void) = .empty,
+            has_unscoped_reason: bool = false,
+        };
+        const Sources = std.StringArrayHashMapUnmanaged(Source);
+
+        tables: Tables = .empty,
+        sources: Sources = .empty,
+        incomplete_reasons: bool = false,
+
+        fn add(self: *ArtifactLineage, a: std.mem.Allocator, identity: []const u8, key: ?[]const u8) !void {
+            const id = @import("context_host.zig").parseIdentity(identity) orelse return error.InvalidDependencyState;
+            const physical = self.tables.get(id) orelse return error.NotFound;
+            const source = try self.sources.getOrPut(a, physical);
+            if (!source.found_existing) source.value_ptr.* = .{};
+            if (key) |row| {
+                if (row.len == 0) {
+                    source.value_ptr.has_unscoped_reason = true;
+                } else try source.value_ptr.keys.put(a, row, {});
+            }
+        }
+
+        fn addEntries(self: *ArtifactLineage, a: std.mem.Allocator, object: std.json.ObjectMap, name: []const u8, row_keys: bool) !void {
+            const items = object.get(name) orelse return error.InvalidDependencyState;
+            if (items != .array) return error.InvalidDependencyState;
+            for (items.array.items) |item| {
+                if (item != .object) return error.InvalidDependencyState;
+                const table = item.object.get("table_id") orelse return error.InvalidDependencyState;
+                if (table != .string) return error.InvalidDependencyState;
+                const key = if (row_keys) item.object.get("key") orelse return error.InvalidDependencyState else null;
+                if (key) |value| if (value != .string) return error.InvalidDependencyState;
+                try self.add(a, table.string, if (key) |value| value.string else null);
+            }
+        }
+
+        fn addFrontier(self: *ArtifactLineage, a: std.mem.Allocator, object: std.json.ObjectMap, name: []const u8) !void {
+            const value = object.get(name) orelse return;
+            if (value != .string) return error.InvalidDependencyState;
+            if (value.string.len == 0) return;
+            const frontier = try std.json.parseFromSliceLeaky(std.json.Value, a, value.string, .{});
+            if (frontier != .object) return error.InvalidDependencyState;
+            for (frontier.object.keys()) |table| try self.add(a, table, null);
+        }
+
+        fn addReport(self: *ArtifactLineage, a: std.mem.Allocator, report: std.json.Value) !void {
+            if (report != .object) return error.InvalidDependencyState;
+            const versions = report.object.get("versions") orelse return error.InvalidDependencyState;
+            if (versions != .array) return error.InvalidDependencyState;
+            for (versions.array.items) |version| {
+                if (version != .object) return error.InvalidDependencyState;
+                const format = version.object.get("format") orelse return error.InvalidDependencyState;
+                const expected = @import("antfly_local_sources").storage_db_enrichment_context_dependency_store.manifest_format;
+                if (format != .integer or format.integer != expected) return error.InvalidDependencyState;
+                try self.addEntries(a, version.object, "inputs", true);
+                try self.addEntries(a, version.object, "absent", true);
+                try self.addEntries(a, version.object, "queries", false);
+                try self.addFrontier(a, version.object, "frontier");
+            }
+            const freshness = report.object.get("freshness") orelse return error.InvalidDependencyState;
+            if (freshness == .null) return;
+            if (freshness != .object) return error.InvalidDependencyState;
+            try self.addEntries(a, freshness.object, "reasons", true);
+            try self.addFrontier(a, freshness.object, "validated_through");
+            if (freshness.object.get("reasons_truncated")) |count| {
+                if (count != .integer or count.integer < 0) return error.InvalidDependencyState;
+                self.incomplete_reasons = count.integer != 0;
+            }
+        }
+    };
+
+    fn requireArtifactLineageReads(
+        self: *ApiHttpServer,
+        a: std.mem.Allocator,
+        request: api_operation.RequestContext,
+        tables: []const @import("context_host.zig").TableInfo,
+        sources: []const []const u8,
+        report: std.json.Value,
+    ) !void {
+        if (!self.cfg.auth_enabled and request.principal == null) return;
+        const authority = request.table_read_authorization orelse return error.Forbidden;
+        const admitted: *const ?AuthenticatedIdentity = @ptrCast(@alignCast(request.row_policy_credential orelse return error.Forbidden));
+        var caller = admitted.* orelse return error.Forbidden;
+        // The source names below are already logical. Do not apply the
+        // destination's storage alias to one of them a second time.
+        caller.catalog_aliases = &.{};
+        var lineage: ArtifactLineage = .{};
+        for (tables) |table| try lineage.tables.put(a, table.table_id, table.name);
+        for (sources) |source| try lineage.sources.put(a, source, .{});
+        try lineage.addReport(a, report);
+        const names = lineage.sources.keys();
+        const logical = try self.logicalTableNamesInArena(a, request, names);
+        for (logical) |name| if (!authority.allows(authority.ptr, name)) return error.Forbidden;
+        for (names, logical, lineage.sources.values()) |physical, name, source| {
+            try request.ensureActive();
+            const filter = (try resolveEffectiveRowFilterJson(a, caller, name)) orelse continue;
+            if (lineage.incomplete_reasons or source.has_unscoped_reason) return error.NotFound;
+            if (source.keys.count() == 0) continue;
+            const reads = self.table_reads orelse return error.StorageReadTemporarilyUnavailable;
+            var prepared = try search_pattern_filter.PreparedPatternFilter.init(a, filter);
+            defer prepared.deinit();
+            var rows = source.keys.keyIterator();
+            while (rows.next()) |key| {
+                try request.ensureActive();
+                if (!try self.docMatchesPreparedRowFilter(reads, physical, key.*, &prepared)) return error.NotFound;
+            }
+        }
+    }
+
     /// What still keeps `artifact` of `key` from being current: every group
     /// of every source table first (an empty outbox for this table means all
     /// committed changes reached this table's inboxes, since acknowledgement
@@ -22199,20 +22309,36 @@ pub const ApiHttpServer = struct {
         defer arena.deinit();
         const a = arena.allocator();
         const context_host = @import("context_host.zig");
-        if (!require_current) {
-            const read = try self.readArtifactDependencies(a, table, key, artifact);
-            return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, read.report, .{}), .json = true };
+        const enforce_sources = self.cfg.auth_enabled or request.principal != null;
+        const tables = if (require_current or enforce_sources) try self.contextTablesAlloc(a) else &.{};
+        const sources = if (require_current or enforce_sources)
+            context_host.sourceTablesAlloc(a, tables, .{ .collect_fn = collectContextEnrichments }, table, artifact) catch |err| switch (err) {
+                error.NotFound => if (require_current) return err else &.{},
+                else => return err,
+            }
+        else
+            &.{};
+        if (!require_current or enforce_sources) {
+            var initial = std.heap.ArenaAllocator.init(alloc);
+            defer initial.deinit();
+            const scratch = initial.allocator();
+            const read = try self.readArtifactDependencies(scratch, table, key, artifact);
+            try self.requireArtifactLineageReads(scratch, request, tables, sources, read.report);
+            if (!require_current) return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, read.report, .{}), .json = true };
         }
-        const tables = try self.contextTablesAlloc(a);
         const owner = context_host.findByName(tables, table) orelse return error.TableNotFound;
-        const sources = try context_host.sourceTablesAlloc(a, tables, .{ .collect_fn = collectContextEnrichments }, table, artifact);
         const dependent_identity = try context_host.identityAlloc(a, owner.table_id);
         const deadline = platform_time.monotonicNs() +| @as(u64, @min(wait_timeout_ms, 30_000)) * std.time.ns_per_ms;
         while (true) {
-            const outcome = try self.artifactPendingAlloc(a, table, sources, dependent_identity, key, artifact);
+            try request.ensureActive();
+            var poll = std.heap.ArenaAllocator.init(alloc);
+            defer poll.deinit();
+            const scratch = poll.allocator();
+            const outcome = try self.artifactPendingAlloc(scratch, table, sources, dependent_identity, key, artifact);
+            try self.requireArtifactLineageReads(scratch, request, tables, sources, outcome.read.report);
             if (outcome.pending.len == 0) {
                 var report = outcome.read.report;
-                if (report == .object) try report.object.put(a, "current", .{ .bool = true });
+                if (report == .object) try report.object.put(scratch, "current", .{ .bool = true });
                 return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, report, .{}), .json = true };
             }
             if (platform_time.monotonicNs() >= deadline) {

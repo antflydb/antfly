@@ -253,6 +253,77 @@ def test_context_sources_honor_auth_and_row_policies(
 
     deps = _wait_until(current_deps, timeout=60)
     assert deps is not None and deps["current"] is True, deps
+    assert any(
+        item["key"] == "org:gold"
+        for version in deps["versions"]
+        for item in version["inputs"]
+    ), deps
+    path = "/tables/people/documents/person%3A1/artifacts/brief/dependencies"
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    _create_user(api, "outputreader", [("people", "read")])
+    _create_user(api, "scopedreader", [("people", "read"), ("orgs", "read")])
+    _as(api, "scopedreader", "scopedreader")
+    assert api.get(path)["versions"], deps
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.put(
+        "/auth/v1/users/scopedreader/row-filters/orgs", {"term": {"tier": "silver"}}
+    )
+
+    # Both dependency modes require access to the sources. Changing the
+    # reader's row policy also restricts retained versions created earlier.
+    for username, expected in (("outputreader", 403), ("scopedreader", 404)):
+        _as(api, username, username)
+        for query in ("", "?freshness=require_current&wait_timeout_ms=0"):
+            rejected = api.request_raw("GET", path + query)
+            assert rejected.status_code == expected, rejected.text
+            assert "org:gold" not in rejected.text
+            assert "versions" not in rejected.text
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.put(
+        "/tables/people/artifacts/missing_card/enrichment",
+        _enrichment(
+            echo_generator,
+            {
+                "org": {
+                    "document": {"table": "orgs", "key_from": "/org_key"},
+                    "fields": ["title"],
+                    "required": False,
+                },
+            },
+        ),
+    )
+    api.batch_write(
+        "people",
+        {
+            "inserts": {
+                "person:absent": {
+                    "org": "acme",
+                    "org_key": "org:absent",
+                    "body": "missing reference",
+                }
+            },
+            "sync_level": "enrichments",
+        },
+    )
+    missing_path = (
+        "/tables/people/documents/person%3Aabsent/artifacts/missing_card/dependencies"
+    )
+    visible_absence = _wait_until(
+        lambda: api.get(missing_path)["versions"] or None,
+        timeout=60,
+    )
+    assert visible_absence is not None
+    assert any(
+        item["key"] == "org:absent"
+        for version in visible_absence
+        for item in version["absent"]
+    ), visible_absence
+    _as(api, "scopedreader", "scopedreader")
+    hidden_absence = api.request_raw("GET", missing_path)
+    assert hidden_absence.status_code == 404, hidden_absence.text
+    assert "org:absent" not in hidden_absence.text
+
+    _as(api, "writer", "writer")
     impact = api.post(
         "/tables/orgs/dependencies/impact", {"key": "org:gold", "limit": 20}
     )

@@ -426,6 +426,16 @@ Suppose `patients.notes` requires a decrypt grant. A user who can search for “
 
 Exclude protected fields from indexing, enrichment and external model calls by default. An owner who authorizes a use must specify which producer can read the plaintext and which principals may query or retrieve the output. Carry the policy through chunks, embeddings, graph edges, snippets, caches and indexes built from multiple artifact streams. Enforce it before returning matches, counts or highlights. A rebuild or alias swap must enforce the same policy as the original index. [Artifact-backed indexes](../docs/guides/artifact-indexes.mdx)
 
+Forward artifact dependency reports require read access to the configured
+source tables and the sources in retained manifests. They also check the
+current row filters of the requesting identity against consumed rows,
+missing references, and rows named by freshness changes. A request whose
+row policy excludes an input receives a not-found response. The freshness
+wait checks the same lineage before returning a result, including a
+timeout report. This covers dependency metadata for context artifacts.
+Inherited field grants for artifact payloads, search and enrichment
+producers still need their own enforcement.
+
 Randomized ciphertext does not support ordinary equality, range, sort or vector operations on the original value. An optional keyed equality index could support exact lookup of a normalized email address. Use a separate lookup key and explicitly disclose equality and frequency leakage. Range queries, uniqueness checks, foreign keys and joins over protected values each need an explicit supported policy. Reject unsupported definitions before accepting writes. For nested documents, define path and array semantics across whole-document writes, patches and bulk imports so a different write path cannot bypass protection.
 
 #### Protected document point operations in embedded Zig
