@@ -32495,14 +32495,18 @@ static id<MTLComputePipelineState> antfly_metal_flash_prefill_pair_pipeline(
     const termite_metal_paged_attention_params *p,
     size_t *scratch_bytes
 ) {
+    // Sliding-window prefill can drop leading pages before choosing the
+    // shader. Compare absolute endpoints so the trimmed span stays eligible.
+    const size_t kv_end = (size_t)p->kv_position_offset + p->kv_tokens;
     if (!runtime->precise_library_safe || ![runtime->device.name isEqualToString:@"Apple M4 Max"] ||
         !termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_FLASH_PREFILL_PAIR_HEADS")) ||
         (p->q_len != 896u && p->q_len != 166u) || p->num_heads != 16u ||
         p->page_size != 16u || p->format != 3u || p->v_element_bytes != 2u ||
         p->has_sinks || p->has_explicit_positions || p->contiguous_blocks ||
-        p->softcap != 0.0f || p->kv_position_offset != 0u || p->kv_tokens > 3750u ||
-        p->kv_tokens != (size_t)p->query_position_offset + p->q_len) return nil;
+        p->softcap != 0.0f || p->kv_position_offset > p->query_position_offset ||
+        kv_end > 3750u || kv_end != (size_t)p->query_position_offset + p->q_len) return nil;
     const bool global = p->head_dim == 512u && p->num_kv_heads == 2u && p->sliding_window == 0u;
+    if (global && p->kv_position_offset != 0u) return nil;
     if (!global && !termite_metal_a4b_flash_prefill_hd256_shape(
             p->num_heads, p->num_kv_heads, p->head_dim, p->sliding_window)) return nil;
     const size_t bytes = global ? 23040u : 11648u;

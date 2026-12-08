@@ -453,5 +453,286 @@
         "prefill_calls": 120
       }
     ]
+  },
+  "matched_budget_prefill_ablation": {
+    "a4b_resident_mib": 36864,
+    "a4b_scratch_reserve_mib": 512,
+    "prefill_rows": 1024,
+    "pilot": [
+      {
+        "case": "original",
+        "cap": 16,
+        "arm": "graph",
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+        "options": {
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "4352",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC": "1",
+          "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY": "required",
+          "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN": "1"
+        },
+        "current_matching_prefix": 16,
+        "earlier_matching_prefix": 16,
+        "graph_counters": {
+          "graph_capture_begins": 1,
+          "graph_capture_replays": 12,
+          "graph_capture_instantiates": 1,
+          "graph_capture_scalar_updates": 5,
+          "graph_capture_persistent_replays": 11
+        },
+        "prefill_ms": 4778,
+        "decode_ms": 296,
+        "fresh_s": 7.552577123045921,
+        "flash_calls": 0,
+        "prefill_calls": 120
+      },
+      {
+        "case": "original",
+        "cap": 16,
+        "arm": "dense",
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+        "options": {
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "4352",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC": "1",
+          "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY": "required",
+          "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+          "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256"
+        },
+        "current_matching_prefix": 16,
+        "earlier_matching_prefix": 16,
+        "graph_counters": {
+          "graph_capture_begins": 1,
+          "graph_capture_replays": 12,
+          "graph_capture_instantiates": 1,
+          "graph_capture_scalar_updates": 5,
+          "graph_capture_persistent_replays": 11
+        },
+        "prefill_ms": 2168,
+        "decode_ms": 298,
+        "fresh_s": 4.999436623882502,
+        "flash_calls": 0,
+        "prefill_calls": 120
+      },
+      {
+        "case": "original",
+        "cap": 16,
+        "arm": "routed",
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+        "options": {
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "4352",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC": "1",
+          "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY": "required",
+          "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN": "1",
+          "ANTFLY_INFERENCE_CUDA_MAPPED_EXPERT_WEIGHTS": "0",
+          "ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_PLANES": "both",
+          "ANTFLY_INFERENCE_CUDA_ROUTED_Q4_GATE_UP_MIN_ROWS": "1024",
+          "ANTFLY_INFERENCE_CUDA_PAGEABLE_EXPERT_PLANES": "1"
+        },
+        "current_matching_prefix": 16,
+        "earlier_matching_prefix": 16,
+        "graph_counters": {
+          "graph_capture_begins": 1,
+          "graph_capture_replays": 12,
+          "graph_capture_instantiates": 1,
+          "graph_capture_scalar_updates": 5,
+          "graph_capture_persistent_replays": 11
+        },
+        "prefill_ms": 4465,
+        "decode_ms": 301,
+        "fresh_s": 7.453844147734344,
+        "flash_calls": 0,
+        "prefill_calls": 120
+      },
+      {
+        "case": "original",
+        "cap": 16,
+        "arm": "dense-routed",
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+        "options": {
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "4352",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC": "1",
+          "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY": "required",
+          "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+          "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256",
+          "ANTFLY_INFERENCE_CUDA_MAPPED_EXPERT_WEIGHTS": "0",
+          "ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_PLANES": "both",
+          "ANTFLY_INFERENCE_CUDA_ROUTED_Q4_GATE_UP_MIN_ROWS": "1024",
+          "ANTFLY_INFERENCE_CUDA_PAGEABLE_EXPERT_PLANES": "1"
+        },
+        "current_matching_prefix": 16,
+        "earlier_matching_prefix": 16,
+        "graph_counters": {
+          "graph_capture_begins": 1,
+          "graph_capture_replays": 12,
+          "graph_capture_instantiates": 1,
+          "graph_capture_scalar_updates": 5,
+          "graph_capture_persistent_replays": 11
+        },
+        "prefill_ms": 1874,
+        "decode_ms": 301,
+        "fresh_s": 5.097238698974252,
+        "flash_calls": 0,
+        "prefill_calls": 120
+      }
+    ],
+    "sustained": [
+      {
+        "case": "alternate",
+        "cap": 512,
+        "arm": "dense",
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "output_sha256": "aa99a2108edd60de4b8384a4a217c718d860548c02be02c38054e9ce751ce7de",
+        "options": {
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "4352",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC": "1",
+          "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY": "required",
+          "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+          "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256"
+        },
+        "current_matching_prefix": 4,
+        "earlier_matching_prefix": 16,
+        "graph_counters": {
+          "graph_capture_begins": 2,
+          "graph_capture_replays": 508,
+          "graph_capture_instantiates": 2,
+          "graph_capture_scalar_updates": 7,
+          "graph_capture_persistent_replays": 506
+        },
+        "prefill_ms": 2164,
+        "decode_ms": 9760,
+        "fresh_s": 14.485352969262749,
+        "flash_calls": 0,
+        "prefill_calls": 120
+      },
+      {
+        "case": "alternate",
+        "cap": 512,
+        "arm": "dense-routed",
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "output_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa",
+        "options": {
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "4352",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC": "1",
+          "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY": "required",
+          "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+          "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256",
+          "ANTFLY_INFERENCE_CUDA_MAPPED_EXPERT_WEIGHTS": "0",
+          "ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_PLANES": "both",
+          "ANTFLY_INFERENCE_CUDA_ROUTED_Q4_GATE_UP_MIN_ROWS": "1024",
+          "ANTFLY_INFERENCE_CUDA_PAGEABLE_EXPERT_PLANES": "1"
+        },
+        "current_matching_prefix": 4,
+        "earlier_matching_prefix": 16,
+        "graph_counters": {
+          "graph_capture_begins": 2,
+          "graph_capture_replays": 508,
+          "graph_capture_instantiates": 2,
+          "graph_capture_scalar_updates": 7,
+          "graph_capture_persistent_replays": 506
+        },
+        "prefill_ms": 1884,
+        "decode_ms": 9750,
+        "fresh_s": 14.631156070157886,
+        "flash_calls": 0,
+        "prefill_calls": 120
+      },
+      {
+        "case": "original",
+        "cap": 512,
+        "arm": "dense",
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+        "options": {
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "4352",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC": "1",
+          "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY": "required",
+          "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+          "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256"
+        },
+        "current_matching_prefix": 52,
+        "earlier_matching_prefix": 43,
+        "graph_counters": {
+          "graph_capture_begins": 2,
+          "graph_capture_replays": 508,
+          "graph_capture_instantiates": 2,
+          "graph_capture_scalar_updates": 7,
+          "graph_capture_persistent_replays": 506
+        },
+        "prefill_ms": 2173,
+        "decode_ms": 9767,
+        "fresh_s": 14.56773085379973,
+        "flash_calls": 0,
+        "prefill_calls": 120
+      },
+      {
+        "case": "original",
+        "cap": 512,
+        "arm": "dense-routed",
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "ff41534d9344890545ce89b8a99d87870724e98f6dfcc6ab45afde53dd2fe76a",
+        "options": {
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "4352",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC": "1",
+          "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY": "required",
+          "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+          "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256",
+          "ANTFLY_INFERENCE_CUDA_MAPPED_EXPERT_WEIGHTS": "0",
+          "ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_PLANES": "both",
+          "ANTFLY_INFERENCE_CUDA_ROUTED_Q4_GATE_UP_MIN_ROWS": "1024",
+          "ANTFLY_INFERENCE_CUDA_PAGEABLE_EXPERT_PLANES": "1"
+        },
+        "current_matching_prefix": 43,
+        "earlier_matching_prefix": 512,
+        "graph_counters": {
+          "graph_capture_begins": 2,
+          "graph_capture_replays": 508,
+          "graph_capture_instantiates": 2,
+          "graph_capture_scalar_updates": 7,
+          "graph_capture_persistent_replays": 506
+        },
+        "prefill_ms": 1883,
+        "decode_ms": 9771,
+        "fresh_s": 14.604810619726777,
+        "flash_calls": 0,
+        "prefill_calls": 120
+      }
+    ]
   }
 }
