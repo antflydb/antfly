@@ -1826,6 +1826,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = portable_backup_test_mod,
         .filters = &.{
             "encrypted backup stream",
+            "inspection retains small authenticated frames and leaves larger bodies sparse",
             "export and import documents round trip",
             "portable AFB2 delta resolves exact base and deduplicates physical blobs",
             "file import restores Go cross-backend portable fixture",

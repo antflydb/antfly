@@ -389,7 +389,6 @@ pub const IndexedFile = struct {
     size: u64 = 0,
     sha256: [32]u8 = undefined,
     groups: std.ArrayList(Group) = .empty,
-    frame_buffer: []u8,
     cache: []u8 = &.{},
     cached_group: ?usize = null,
     resident: ?record.SecretBytes = null,
@@ -420,6 +419,11 @@ pub const IndexedFile = struct {
         errdefer header.key.deinit(alloc);
         var manifest = try readManifest(alloc, &header, &reader.interface, null, max_plain);
         errdefer manifest.deinit(alloc);
+        const frame_buffer = try alloc.alloc(u8, chunk_bytes);
+        defer {
+            std.crypto.secureZero(u8, frame_buffer);
+            alloc.free(frame_buffer);
+        }
         var self: IndexedFile = .{
             .alloc = alloc,
             .io = io,
@@ -427,11 +431,8 @@ pub const IndexedFile = struct {
             .initial_stat = stat,
             .header = header,
             .manifest = manifest,
-            .frame_buffer = try alloc.alloc(u8, chunk_bytes),
         };
         errdefer {
-            std.crypto.secureZero(u8, self.frame_buffer);
-            alloc.free(self.frame_buffer);
             self.groups.deinit(alloc);
             if (self.resident) |*body| body.deinit(alloc);
         }
@@ -447,7 +448,7 @@ pub const IndexedFile = struct {
             const ordinal = cursor.index;
             var len: u32 = 0;
             var group_hash = Sha256.init(.{});
-            while (try cursor.next(&self.header, &reader.interface, self.frame_buffer, .verify)) |frame| {
+            while (try cursor.next(&self.header, &reader.interface, frame_buffer, .verify)) |frame| {
                 if (self.resident) |body| {
                     const at: usize = @intCast(self.size + len);
                     if (frame.len > body.bytes.len - at) return error.SourceFileChanged;
@@ -473,13 +474,7 @@ pub const IndexedFile = struct {
         if (reader.logicalPos() != stat.size) return error.SourceFileChanged;
         try self.checkUnchanged();
         self.sha256 = body_hash.finalResult();
-        if (self.resident == null) {
-            self.cache = try alloc.alloc(u8, max_group);
-        } else {
-            std.crypto.secureZero(u8, self.frame_buffer);
-            alloc.free(self.frame_buffer);
-            self.frame_buffer = &.{};
-        }
+        if (self.resident == null) self.cache = try alloc.alloc(u8, max_group);
         return self;
     }
 
@@ -488,10 +483,8 @@ pub const IndexedFile = struct {
         self.header.key.deinit(self.alloc);
         self.manifest.deinit(self.alloc);
         if (self.resident) |*body| body.deinit(self.alloc);
-        for ([_][]u8{ self.frame_buffer, self.cache }) |bytes| {
-            std.crypto.secureZero(u8, bytes);
-            self.alloc.free(bytes);
-        }
+        std.crypto.secureZero(u8, self.cache);
+        self.alloc.free(self.cache);
         self.groups.deinit(self.alloc);
         self.* = undefined;
     }
@@ -514,9 +507,9 @@ pub const IndexedFile = struct {
         var hash = Sha256.init(.{});
         while (cursor.remaining > 0) {
             const at: usize = @intCast(group.len - cursor.remaining);
-            const frame = (try cursor.next(&self.header, &reader.interface, self.frame_buffer, .verify)) orelse return error.SourceFileChanged;
+            const capacity: usize = @intCast(@min(cursor.remaining, chunk_bytes));
+            const frame = (try cursor.next(&self.header, &reader.interface, self.cache[at..][0..capacity], .verify)) orelse return error.SourceFileChanged;
             hash.update(frame);
-            @memcpy(self.cache[at..][0..frame.len], frame);
         }
         if (!std.mem.eql(u8, &group.digest, &hash.finalResult())) return error.SourceFileChanged;
         self.cached_group = idx;
@@ -568,10 +561,14 @@ test "inspection retains small authenticated frames and leaves larger bodies spa
         for (payload, 0..) |*byte, i| byte.* = @truncate(i);
         const file = try tmp.dir.createFile(io, "input", .{ .read = true });
         defer file.close(io);
-        var input: std.Io.Reader = .fixed(payload);
         var buf: [8192]u8 = undefined;
         var writer = file.writer(io, &buf);
-        try seal(a, io, keys.provider(), "", &input, &writer.interface);
+        var sealer = try Sealer.init(a, io, keys.provider(), "", &writer.interface);
+        defer sealer.deinit(a);
+        try sealer.interface.writeAll(payload[0..64]);
+        try sealer.interface.flush();
+        try sealer.interface.writeAll(payload[64..]);
+        try sealer.finish();
         try writer.end();
         try std.testing.expect(try file.tryLock(io, .shared));
         defer file.unlock(io);
@@ -582,8 +579,11 @@ test "inspection retains small authenticated frames and leaves larger bodies spa
         try std.testing.expectEqual(small, view.resident != null);
         try std.testing.expectEqual(small, view.groups.items.len == 0);
         var out: [32]u8 = undefined;
-        try std.testing.expectEqual(out.len, try view.readAt(&out, chunk_bytes - 16));
-        try std.testing.expectEqualSlices(u8, payload[chunk_bytes - 16 ..][0..out.len], &out);
+        for ([_]usize{ 48, chunk_bytes + 48 }) |offset| {
+            if (offset + out.len > payload.len) continue;
+            try std.testing.expectEqual(out.len, try view.readAt(&out, offset));
+            try std.testing.expectEqualSlices(u8, payload[offset..][0..out.len], &out);
+        }
         if (small) {
             var last: [1]u8 = undefined;
             try std.testing.expectEqual(1, try file.readPositionalAll(io, &last, wire_size - 1));
@@ -595,6 +595,18 @@ test "inspection retains small authenticated frames and leaves larger bodies spa
             try std.testing.expectError(error.InvalidEncryptedBackup, IndexedFile.initWithCachePolicy(a, io, file, keys.provider(), wire_size + 1, len, .none, .retain_small_body));
             try file.setLength(io, wire_size - 1);
             try std.testing.expectError(error.EndOfStream, IndexedFile.initWithCachePolicy(a, io, file, keys.provider(), wire_size, len, .none, .retain_small_body));
+        } else {
+            const first = view.groups.items[0];
+            const ciphertext_offset = first.wire + 64 + 2 * (4 + Aead.tag_length);
+            var original: [1]u8 = undefined;
+            try std.testing.expectEqual(1, try file.readPositionalAll(io, &original, ciphertext_offset));
+            try file.writePositionalAll(io, &.{original[0] ^ 1}, ciphertext_offset);
+            @memset(&out, 0xa5);
+            try std.testing.expectError(error.InvalidEncryptedBackup, view.readAt(&out, 0));
+            try std.testing.expectEqualSlices(u8, &(@as([out.len]u8, @splat(0xa5))), &out);
+            try file.writePositionalAll(io, &original, ciphertext_offset);
+            try std.testing.expectEqual(out.len, try view.readAt(&out, 0));
+            try std.testing.expectEqualSlices(u8, payload[0..out.len], &out);
         }
     }
 }
