@@ -9374,6 +9374,23 @@ fn rebuildOversizedLeafAsSubtree(
     );
 }
 
+// Persisted non-root scoring rows contain RaBit codes. Materializing those
+// rows (including their row chunks) cannot supply exact split vectors.
+fn copyExactSplitVectors(self: anytype, txn: anytype, leaf: *const types.Node, out: []f32, options: anytype) !bool {
+    if (try loadAppendedLeafVectorsFromNonQuantizedPayload(self, txn, leaf, out, options)) return true;
+    if (!usesNonQuantizedPayload(leaf)) return false;
+    var exact = (try loadQuantizedReadHandle(self, txn, leaf.id, true, leaf.members.len, isNotFoundGeneric)) orelse return false;
+    defer exact.deinit(self.alloc);
+    switch (exact.ptr().*) {
+        .nonquant => |*set| {
+            if (set.vectors.dims != self.config.dims or set.vectors.count != leaf.members.len or set.vectors.data.len != out.len) return false;
+            @memcpy(out, set.vectors.data);
+            return true;
+        },
+        .rabit => return false,
+    }
+}
+
 pub fn splitLeafWithOptions(
     self: anytype,
     txn: anytype,
@@ -9408,31 +9425,7 @@ pub fn splitLeafWithOptions(
     const vec_data = try self.alloc.alloc(f32, matrix_floats);
     defer self.alloc.free(vec_data);
     const vector_load_start = now_fn();
-    var used_cached_nonquant = try loadAppendedLeafVectorsFromNonQuantizedPayload(self, txn, leaf, vec_data, options);
-    var quantized_handle = if (!used_cached_nonquant)
-        try loadQuantizedReadHandle(
-            self,
-            txn,
-            leaf.id,
-            usesNonQuantizedPayload(leaf),
-            count,
-            isNotFoundGeneric,
-        )
-    else
-        null;
-    defer if (quantized_handle) |*handle| handle.deinit(self.alloc);
-    if (quantized_handle) |*handle| {
-        switch (handle.ptr().*) {
-            .nonquant => |*set| {
-                if (set.vectors.dims == dims and set.vectors.count == count and set.vectors.data.len >= count * dims) {
-                    @memcpy(vec_data, set.vectors.data[0 .. count * dims]);
-                    used_cached_nonquant = true;
-                }
-            },
-            .rabit => {},
-        }
-    }
-    if (!used_cached_nonquant) {
+    if (!try copyExactSplitVectors(self, txn, leaf, vec_data, options)) {
         try loadTransformedVectorIdsIntoMatrix(self, txn, leaf.members, vec_data, options);
     }
     self.write_profile.split_leaf_vector_load_ns += elapsed_fn(vector_load_start);
@@ -9626,42 +9619,15 @@ pub fn rebuildOversizedLeafKmeansWithOptions(
     defer self.alloc.free(points);
     const inputs = try self.alloc.alloc(bulk_build.PreparedBulkBuildInput, leaf.members.len);
     defer self.alloc.free(inputs);
-    const vector_scratch = try self.alloc.alloc(f32, dims);
-    defer self.alloc.free(vector_scratch);
-    const transformed_scratch = try self.alloc.alloc(f32, dims);
-    defer self.alloc.free(transformed_scratch);
-
     const vector_load_start = now_fn();
-    var used_cached_nonquant = try loadAppendedLeafVectorsFromNonQuantizedPayload(self, txn, leaf, dense_vectors, options);
-    var quantized_handle = if (!used_cached_nonquant)
-        try loadQuantizedReadHandle(
-            self,
-            txn,
-            leaf.id,
-            usesNonQuantizedPayload(leaf),
-            leaf.members.len,
-            isNotFoundGeneric,
-        )
-    else
-        null;
-    defer if (quantized_handle) |*handle| handle.deinit(self.alloc);
-    if (quantized_handle) |*handle| {
-        switch (handle.ptr().*) {
-            .nonquant => |*set| {
-                if (set.vectors.dims == dims and set.vectors.count == leaf.members.len and set.vectors.data.len >= leaf.members.len * dims) {
-                    @memcpy(dense_vectors, set.vectors.data[0 .. leaf.members.len * dims]);
-                    used_cached_nonquant = true;
-                }
-            },
-            .rabit => {},
-        }
-    }
-    if (!used_cached_nonquant) {
-        for (leaf.members, 0..) |member_id, i| {
-            const vector_slot = dense_vectors[i * dims ..][0..dims];
-            const raw = try self.getVectorViewOrScratch(txn, member_id, vector_scratch);
-            const transformed = self.transformVector(raw, transformed_scratch);
-            @memcpy(vector_slot, transformed);
+    if (!try copyExactSplitVectors(self, txn, leaf, dense_vectors, options)) {
+        // Bound temporary lookup and raw-vector storage for large rebuilds.
+        // The output matrix retains leaf order across the batch boundaries.
+        var first: usize = 0;
+        while (first < leaf.members.len) {
+            const end = first + @min(128, leaf.members.len - first);
+            try loadTransformedVectorIdsIntoMatrix(self, txn, leaf.members[first..end], dense_vectors[first * dims .. end * dims], options);
+            first = end;
         }
     }
     for (leaf.members, 0..) |member_id, i| {

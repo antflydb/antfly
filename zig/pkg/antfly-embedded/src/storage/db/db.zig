@@ -1308,6 +1308,8 @@ fn addBatchProfile(total: *BatchProfile, delta: BatchProfile) void {
     total.identity_upsert_keys += delta.identity_upsert_keys;
     total.identity_delete_keys += delta.identity_delete_keys;
     total.store_write_ns += delta.store_write_ns;
+    total.store_prepare_ns += delta.store_prepare_ns;
+    total.primary_submit_ns += delta.primary_submit_ns;
     total.store_write_count += delta.store_write_count;
     total.store_delete_count += delta.store_delete_count;
     total.split_delta_ns += delta.split_delta_ns;
@@ -1501,7 +1503,7 @@ fn logBatchProfile(req: types.BatchRequest, profile: BatchProfile) void {
         },
     );
     std.log.info(
-        "antfly_bench_batch sequence={d} writes={d} deletes={d} graph_writes={d} graph_deletes={d} transforms={d} sync={s} total_ms={d} resolve_ms={d} merge_ms={d} predicates_ms={d} range_ms={d} extract_ms={d} delete_artifacts_ms={d} precompute_ms={d} identity_capacity_ms={d} identity_metadata_ms={d} identity_metadata_writes={d} store_ms={d} split_delta_ms={d} build_derived_ms={d} shadow_ms={d} collect_sync_ms={d} backlog_admission_ms={d} append_replay_journal_ms={d} backlog_pressure_ms={d} executor_notify_ms={d} sync_wait_ms={d} wait_sync_ms={d} notify_enrichment_ms={d}",
+        "antfly_bench_batch sequence={d} writes={d} deletes={d} graph_writes={d} graph_deletes={d} transforms={d} sync={s} total_ms={d} resolve_ms={d} merge_ms={d} predicates_ms={d} range_ms={d} extract_ms={d} delete_artifacts_ms={d} precompute_ms={d} identity_capacity_ms={d} identity_metadata_ms={d} identity_metadata_writes={d} store_ms={d} store_prepare_ms={d} primary_submit_ms={d} split_delta_ms={d} build_derived_ms={d} shadow_ms={d} collect_sync_ms={d} backlog_admission_ms={d} append_replay_journal_ms={d} backlog_pressure_ms={d} executor_notify_ms={d} sync_wait_ms={d} wait_sync_ms={d} notify_enrichment_ms={d}",
         .{
             profile.source_sequence,
             req.writes.len,
@@ -1522,6 +1524,8 @@ fn logBatchProfile(req: types.BatchRequest, profile: BatchProfile) void {
             nsToMs(profile.identity_metadata_ns),
             profile.identity_metadata_writes,
             nsToMs(profile.store_write_ns),
+            nsToMs(profile.store_prepare_ns),
+            nsToMs(profile.primary_submit_ns),
             nsToMs(profile.split_delta_ns),
             nsToMs(profile.build_derived_ns),
             nsToMs(profile.apply_shadow_ns),
