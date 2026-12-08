@@ -28,6 +28,7 @@ const tracing = @import("antfly_local_sources").tracing_antfly_trace_writer;
 const background_runtime = @import("antfly_local_sources").storage_background_runtime;
 const durable_job_lane = @import("../storage/vopr_durable_job_lane.zig");
 const backup_manifest = @import("../storage/hot_standby/backup_manifest.zig");
+pub const ha_lease_handoff = @import("ha_lease_handoff.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -1020,6 +1021,10 @@ pub fn replayKnown(allocator: Allocator, artifact: *const vopr.trace.Trace) !vop
         return vopr.replay.exact(BackupRestoreScenario, allocator, artifact);
     if (std.mem.eql(u8, artifact.header.scenario, ClockLeaseTtlScenario.name))
         return vopr.replay.exact(ClockLeaseTtlScenario, allocator, artifact);
+    if (std.mem.eql(u8, artifact.header.scenario, ha_lease_handoff.Scenario.name))
+        return vopr.replay.exact(ha_lease_handoff.Scenario, allocator, artifact);
+    if (std.mem.eql(u8, artifact.header.scenario, ha_lease_handoff.ColonyWaitScenario.name))
+        return vopr.replay.exact(ha_lease_handoff.ColonyWaitScenario, allocator, artifact);
     return error.UnsupportedDomainScenario;
 }
 
@@ -1032,6 +1037,8 @@ pub const Kind = enum {
     derived_workflow,
     backup_restore,
     clock_fault,
+    ha_handoff,
+    ha_handoff_colony_wait,
 
     pub fn cliName(self: Kind) []const u8 {
         return switch (self) {
@@ -1040,6 +1047,8 @@ pub const Kind = enum {
             .derived_workflow => "derived-workflow",
             .backup_restore => "backup-restore",
             .clock_fault => "clock-fault",
+            .ha_handoff => "ha-handoff",
+            .ha_handoff_colony_wait => "ha-handoff-colony-wait",
             .index_maintenance => "index-maintenance",
             .index_ownership => "index-ownership",
             .secrets => "secrets",
@@ -1053,6 +1062,8 @@ pub const Kind = enum {
             .derived_workflow => DerivedWorkflowScenario,
             .backup_restore => BackupRestoreScenario,
             .clock_fault => ClockLeaseTtlScenario,
+            .ha_handoff => ha_lease_handoff.Scenario,
+            .ha_handoff_colony_wait => ha_lease_handoff.ColonyWaitScenario,
             .index_maintenance => @import("index_maintenance.zig").Scenario,
             .index_ownership => @import("index_maintenance.zig").OwnerScenario,
             .secrets => @import("secrets.zig").Scenario,
@@ -1076,6 +1087,7 @@ pub const Kind = enum {
             .distributed_transaction => 20,
             .data_plane, .derived_workflow, .backup_restore => 16,
             .clock_fault => 8,
+            .ha_handoff, .ha_handoff_colony_wait => ha_lease_handoff.transition_budget,
             .index_maintenance => 256,
             .index_ownership => 8,
             .secrets => 32,
@@ -1104,6 +1116,8 @@ pub fn recordNamed(allocator: Allocator, cli_name: []const u8, seed: u64) !vopr.
         .derived_workflow => recordDerivedWorkflow(allocator, seed),
         .backup_restore => recordBackupRestore(allocator, seed),
         .clock_fault => recordClockLeaseTtl(allocator, seed),
+        .ha_handoff => record(ha_lease_handoff.Scenario, allocator, seed, ha_lease_handoff.transition_budget),
+        .ha_handoff_colony_wait => record(ha_lease_handoff.ColonyWaitScenario, allocator, seed, ha_lease_handoff.transition_budget),
         .index_maintenance => record(@import("index_maintenance.zig").Scenario, allocator, seed, 256),
         .index_ownership => record(@import("index_maintenance.zig").OwnerScenario, allocator, seed, 8),
         .secrets => record(@import("secrets.zig").Scenario, allocator, seed, 32),
@@ -1154,6 +1168,8 @@ pub fn runKnownWithChoicesAndRecorder(
         .derived_workflow => runWithChoices(DerivedWorkflowScenario, allocator, artifact, source, recorder),
         .backup_restore => runWithChoices(BackupRestoreScenario, allocator, artifact, source, recorder),
         .clock_fault => runWithChoices(ClockLeaseTtlScenario, allocator, artifact, source, recorder),
+        .ha_handoff => runWithChoices(ha_lease_handoff.Scenario, allocator, artifact, source, recorder),
+        .ha_handoff_colony_wait => runWithChoices(ha_lease_handoff.ColonyWaitScenario, allocator, artifact, source, recorder),
         .index_maintenance => runWithChoices(@import("index_maintenance.zig").Scenario, allocator, artifact, source, recorder),
         .index_ownership => runWithChoices(@import("index_maintenance.zig").OwnerScenario, allocator, artifact, source, recorder),
         .secrets => runWithChoices(@import("secrets.zig").Scenario, allocator, artifact, source, recorder),
@@ -1167,6 +1183,8 @@ pub fn reduceKnown(allocator: Allocator, artifact: *const vopr.trace.Trace, targ
         .derived_workflow => vopr.reducer.reduce(DerivedWorkflowScenario, allocator, artifact, target, config),
         .backup_restore => vopr.reducer.reduce(BackupRestoreScenario, allocator, artifact, target, config),
         .clock_fault => vopr.reducer.reduce(ClockLeaseTtlScenario, allocator, artifact, target, config),
+        .ha_handoff => vopr.reducer.reduce(ha_lease_handoff.Scenario, allocator, artifact, target, config),
+        .ha_handoff_colony_wait => vopr.reducer.reduce(ha_lease_handoff.ColonyWaitScenario, allocator, artifact, target, config),
         .index_maintenance => vopr.reducer.reduce(@import("index_maintenance.zig").Scenario, allocator, artifact, target, config),
         .index_ownership => vopr.reducer.reduce(@import("index_maintenance.zig").OwnerScenario, allocator, artifact, target, config),
         .secrets => vopr.reducer.reduce(@import("secrets.zig").Scenario, allocator, artifact, target, config),

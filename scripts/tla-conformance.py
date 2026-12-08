@@ -123,6 +123,8 @@ def main():
     ap.add_argument("--scenario", default="distributed-transaction",
                     help="vopr run --scenario name (distributed-transaction-lifecycle is accepted)")
     ap.add_argument("--domain", default="transaction")
+    ap.add_argument("--section", default="witness",
+                    help="Trace module .cfgs section to run (must add INVARIANT TraceNotFinished)")
     ap.add_argument("--vopr", default="zig-out/bin/vopr")
     ap.add_argument("--histories", type=int, default=200)
     ap.add_argument("--seed-base", type=int, default=1)
@@ -140,7 +142,7 @@ def main():
     for sub in ("histories", "ndjson", "tlc"):
         (out / sub).mkdir(parents=True, exist_ok=True)
     tla_check = ["bash", str(SCRIPT_DIR / "tla-check.sh")]
-    cfg = Path(run(tla_check + ["config", f"{args.trace_model}-witness"], cwd=ZIG_DIR, check=True).stdout.strip())
+    cfg = Path(run(tla_check + ["config", f"{args.trace_model}-{args.section}"], cwd=ZIG_DIR, check=True).stdout.strip())
     spec = next((ZIG_DIR / "specs" / "tla").rglob(f"{args.trace_model}.tla"))
     actions = module_actions(spec)
 
@@ -193,7 +195,7 @@ def main():
     with open(out / "results.jsonl", "w") as fh:
         for it in items:
             rec = {"id": f"{args.trace_model}:h{it['history']:05d}", "model": args.trace_model,
-                   "section": "witness", "tier": "trace", "kind": "trace", "scenario": args.scenario,
+                   "section": args.section, "tier": "trace", "kind": "trace", "scenario": args.scenario,
                    "history": it["history"], "seed": it["seed"], "trace_file": it["trace_file"],
                    "expected": "pass"}
             if "error" in it:

@@ -80,3 +80,71 @@ INVARIANTS
     NoStaleGenerationCommit
 
 POSTCONDITION TraceAccepted
+
+\* Scenario ha-lease-handoff-colony-wait (vopr --scenario ha-handoff-colony-wait):
+\* the operator promotes exactly Grace ticks after the transfer, as Colony's
+\* haPhysicalIsolationWatchdogBarrierElapsed does (BuggyOperatorWaitGraceOnly).
+\* colony-wait: all invariants; a history that reaches the split-brain window
+\*   fails NoSplitBrainWritable / NoOldPrimaryAckAfterPromotionAllowed at the
+\*   event that opens it.
+\* colony-wait-witness: conformance only (the two timing-dependent invariants
+\*   are left out), for scripts/tla-conformance.py --section colony-wait-witness.
+
+==== colony-wait
+CONSTANTS
+    Grace = 2
+    LeaseDuration = 3
+    ResponseLatency = 1
+    OperatorWait = 3
+    Skew = 1
+    MaxWrites = 3
+    SyncRequired = 2
+    BuggyOperatorWaitGraceOnly = TRUE
+    BuggyDeadlineIgnoresGrace = FALSE
+    BuggyNoFinalAuthorityRecheck = FALSE
+    BuggyAckWithoutStandbyReceipt = FALSE
+    BuggySingleGenerationCheck = FALSE
+    BuggyNoLateAuthorityUpgrade = FALSE
+
+SPECIFICATION TraceSpec
+VIEW TraceView
+CHECK_DEADLOCK FALSE
+
+INVARIANTS
+    MarkAccepted
+    TypeOK
+    NoSplitBrainWritable
+    NoOldPrimaryAckAfterPromotionAllowed
+    PromotedHasAllSyncAckedWrites
+    NoStaleGenerationCommit
+
+POSTCONDITION TraceAccepted
+
+==== colony-wait-witness
+CONSTANTS
+    Grace = 2
+    LeaseDuration = 3
+    ResponseLatency = 1
+    OperatorWait = 3
+    Skew = 1
+    MaxWrites = 3
+    SyncRequired = 2
+    BuggyOperatorWaitGraceOnly = TRUE
+    BuggyDeadlineIgnoresGrace = FALSE
+    BuggyNoFinalAuthorityRecheck = FALSE
+    BuggyAckWithoutStandbyReceipt = FALSE
+    BuggySingleGenerationCheck = FALSE
+    BuggyNoLateAuthorityUpgrade = FALSE
+
+SPECIFICATION TraceSpec
+VIEW TraceView
+CHECK_DEADLOCK FALSE
+
+INVARIANTS
+    MarkAccepted
+    TraceNotFinished
+    TypeOK
+    PromotedHasAllSyncAckedWrites
+    NoStaleGenerationCommit
+
+POSTCONDITION TraceAccepted
