@@ -3709,11 +3709,9 @@ pub const CudaCompute = struct {
             const readback_start = if (self.profile) platform.time.monotonicNs() else 0;
             const readback_backing = copyBoundedGraphReceipt(self.compute, source, std.mem.sliceAsBytes(readback_words)) catch |err| {
                 // A driver error can surface after earlier stream work was
-                // queued. Drain before returning this stack-backed receipt.
-                if (err == error.CudaDriverError) {
-                    self.compute.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
-                    burst_value.drained = true;
-                }
+                // queued. The copy drained the stream before returning, so
+                // this stack-backed receipt is no longer a DMA target.
+                if (err == error.CudaDriverError) burst_value.drained = true;
                 return err;
             };
             burst_value.drained = true;
@@ -13581,11 +13579,15 @@ fn copyToPinnedScalarDownloadAndSync(self: *CudaCompute, device: buffer_mod.Devi
 
 const GraphReadbackBacking = @import("../../execution/runtime_observation.zig").CudaDecoderWorkspace.ReadbackBacking;
 
+/// Drains the stream before returning an error, so the caller may release
+/// `bytes` as soon as this returns.
 pub fn copyBoundedGraphReceipt(self: *CudaCompute, device: buffer_mod.DeviceBuffer, bytes: []u8) !GraphReadbackBacking {
     if (self.ctx.video_cache_budget.admission == null) {
         try copyToHostTrackedAndSync(self, device, bytes);
         return .legacy_policy;
     }
+    // A failed copy or wait can follow an accepted DMA into `bytes`.
+    errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
 
     if (!cudaPinnedScalarDownloadsDisabled() and bytes.len <= @import("burst_readback.zig").capacity) {
         if (try self.acquireBurstReadbackSlot()) |slot| {
