@@ -397,8 +397,53 @@ Metadata peers use `metadata.raft_urls`. Test
 elections, snapshots and standby catch-up through those addresses before
 enforcing the policy. Keep each backend listener on its private network.
 
-Deployment qualification must also cover public HTTPS, PostgreSQL,
-other internal API links, SDK transports, and their certificate chains.
+For public HTTPS and PostgreSQL, the
+[HAProxy configuration](../devops/haproxy/antfly-pq.cfg) is an example
+for a proxy on the same host as Antfly. Use a build linked to OpenSSL
+3.5 or later with `X25519MLKEM768` enabled. The example requires that
+group and TLS 1.3 with AES-256-GCM on both public listeners. Keep the
+Antfly HTTP listener and `pgwire.bind_host` on `127.0.0.1` and point
+the proxy's backend ports at those listeners. Enable Antfly
+authentication and provision a certificate whose names cover both
+public endpoints. Protect the PEM containing the certificate chain
+and private key.
+
+```sh
+export ANTFLY_PQ_API_BIND=0.0.0.0:8443
+export ANTFLY_PQ_PGWIRE_BIND=0.0.0.0:6432
+export ANTFLY_PQ_API_BACKEND_PORT=8080
+export ANTFLY_PQ_PGWIRE_BACKEND_PORT=5432
+export ANTFLY_PQ_CERT_PEM=/run/secrets/antfly-ingress.pem
+haproxy -c -f devops/haproxy/antfly-pq.cfg
+haproxy -db -f devops/haproxy/antfly-pq.cfg
+```
+
+Use libpq 17 or later built against a TLS library that supports the
+required group. The proxy expects a direct TLS handshake with the
+`postgresql` ALPN protocol. A verified connection uses
+`psql 'host=sql.example.com port=6432 dbname=default user=admin
+sslnegotiation=direct sslmode=verify-full sslrootcert=/path/to/ca.pem
+gssencmode=disable'`. Supply the user's credential separately. The
+HTTP listener advertises HTTP/1.1. The proxy decrypts traffic before
+forwarding it over loopback. Deployments with a network hop to the
+backend need cryptographic protection for that hop as well.
+[HAProxy TLS configuration](https://docs.haproxy.org/3.2/configuration.html#5.1-curves) · [libpq connection parameters](https://www.postgresql.org/docs/17/libpq-connect.html)
+
+The ingress qualification test connects to Antfly's HTTP and SQL
+listeners through the proxy, verifies the certificate, runs a SQL
+query, and requires a handshake failure from a classical-only client
+on both ports. Set `ANTFLY_HAPROXY`, `ANTFLY_PQ_OPENSSL` and
+`ANTFLY_PSQL` to the respective binaries as needed.
+
+```sh
+uv run --project zig/e2e/antfly pytest -q \
+  zig/e2e/antfly/test_post_quantum_ingress.py
+```
+
+Deployment qualification also covers SDK TLS support, other internal
+API links and certificate chains. Hybrid key establishment protects
+session confidentiality. The server certificate and handshake
+signature have their own migration requirements.
 The separate store-root migration adds an ML-DSA-87 verifier
 for initial foreign-key retirement proofs. Schema and audit attestations,
 deployment PKI and externally issued signatures need their own migration
