@@ -1,0 +1,400 @@
+{
+  "stinkbug": {
+    "host": "Stinkbug",
+    "package": {
+      "sha256": "c80bb77048d0fcf98d8ccaf91ce2da0ebff24170441917fb829f4d4b72e7d528",
+      "revision": "99e75b86f51690b1f4dbdc560afa8004fe089ac8",
+      "compiler": "0.17.0"
+    },
+    "runs": [
+      {
+        "case": "medium",
+        "arm": "pinned-fixed",
+        "cap": 32,
+        "exact": true,
+        "fresh_s": 1.9797130830120295,
+        "prefill_ms": 680.05,
+        "decode_ms": 316.4,
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+      },
+      {
+        "case": "medium",
+        "arm": "default",
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 6.512692083022557,
+        "diagnostics": [
+          "gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128",
+          "metal_a4b_resident_decode: enabled"
+        ],
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "exact": true,
+        "timings": {
+          "load_model": 4140,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 1,
+          "decode_setup": 0,
+          "generate": 1562,
+          "total": 5704,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 1,
+          "prefill_inner": 1104,
+          "decode_inner": 458,
+          "text_decode_inner": 0,
+          "total_inner": 5704
+        },
+        "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+      },
+      {
+        "case": "medium",
+        "arm": "paired-frames",
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 1.9262495830189437,
+        "diagnostics": [
+          "gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128",
+          "metal_a4b_resident_decode: enabled"
+        ],
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "exact": true,
+        "timings": {
+          "load_model": 168,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 1,
+          "decode_setup": 0,
+          "generate": 1492,
+          "total": 1662,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 1,
+          "prefill_inner": 1033,
+          "decode_inner": 459,
+          "text_decode_inner": 0,
+          "total_inner": 1662
+        },
+        "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+      },
+      {
+        "case": "medium",
+        "arm": "four-frames",
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 1.918639332987368,
+        "diagnostics": [
+          "gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128",
+          "metal_a4b_resident_decode: enabled"
+        ],
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "exact": true,
+        "timings": {
+          "load_model": 172,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 1,
+          "decode_setup": 0,
+          "generate": 1477,
+          "total": 1651,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 1,
+          "prefill_inner": 1017,
+          "decode_inner": 459,
+          "text_decode_inner": 0,
+          "total_inner": 1651
+        },
+        "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+      },
+      {
+        "case": "medium",
+        "arm": "eight-frames",
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 1.7955413329182193,
+        "diagnostics": [
+          "gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128",
+          "metal_a4b_resident_decode: enabled"
+        ],
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "exact": true,
+        "timings": {
+          "load_model": 169,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 1,
+          "decode_setup": 0,
+          "generate": 1466,
+          "total": 1637,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 1,
+          "prefill_inner": 1006,
+          "decode_inner": 459,
+          "text_decode_inner": 0,
+          "total_inner": 1637
+        },
+        "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+      },
+      {
+        "case": "medium",
+        "arm": "default-end",
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 1.8234132080106065,
+        "diagnostics": [
+          "gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128",
+          "metal_a4b_resident_decode: enabled"
+        ],
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "exact": true,
+        "timings": {
+          "load_model": 171,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 1,
+          "decode_setup": 0,
+          "generate": 1552,
+          "total": 1725,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 1,
+          "prefill_inner": 1096,
+          "decode_inner": 456,
+          "text_decode_inner": 0,
+          "total_inner": 1725
+        },
+        "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+      }
+    ],
+    "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+    "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d"
+  },
+  "wolfspider": {
+    "host": "Wolfspider",
+    "package": {
+      "sha256": "c80bb77048d0fcf98d8ccaf91ce2da0ebff24170441917fb829f4d4b72e7d528",
+      "revision": "99e75b86f51690b1f4dbdc560afa8004fe089ac8",
+      "compiler": "0.17.0"
+    },
+    "runs": [
+      {
+        "case": "medium",
+        "arm": "pinned-fixed",
+        "cap": 32,
+        "exact": true,
+        "fresh_s": 1.991574333049357,
+        "prefill_ms": 711.07,
+        "decode_ms": 336.81,
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+      },
+      {
+        "case": "medium",
+        "arm": "default",
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 2.0409161248244345,
+        "diagnostics": [
+          "gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128",
+          "metal_a4b_resident_decode: enabled"
+        ],
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "exact": true,
+        "timings": {
+          "load_model": 208,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 1,
+          "decode_setup": 0,
+          "generate": 1692,
+          "total": 1902,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 1,
+          "prefill_inner": 1231,
+          "decode_inner": 461,
+          "text_decode_inner": 0,
+          "total_inner": 1902
+        },
+        "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+      },
+      {
+        "case": "medium",
+        "arm": "paired-frames",
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 2.046688959002495,
+        "diagnostics": [
+          "gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128",
+          "metal_a4b_resident_decode: enabled"
+        ],
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "exact": true,
+        "timings": {
+          "load_model": 180,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 1,
+          "decode_setup": 0,
+          "generate": 1608,
+          "total": 1790,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 1,
+          "prefill_inner": 1141,
+          "decode_inner": 467,
+          "text_decode_inner": 0,
+          "total_inner": 1790
+        },
+        "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+      },
+      {
+        "case": "medium",
+        "arm": "four-frames",
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 1.9238674170337617,
+        "diagnostics": [
+          "gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128",
+          "metal_a4b_resident_decode: enabled"
+        ],
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "exact": true,
+        "timings": {
+          "load_model": 179,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 1,
+          "decode_setup": 0,
+          "generate": 1569,
+          "total": 1750,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 1,
+          "prefill_inner": 1106,
+          "decode_inner": 463,
+          "text_decode_inner": 0,
+          "total_inner": 1750
+        },
+        "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+      },
+      {
+        "case": "medium",
+        "arm": "eight-frames",
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 2.001378040993586,
+        "diagnostics": [
+          "gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128",
+          "metal_a4b_resident_decode: enabled"
+        ],
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "exact": true,
+        "timings": {
+          "load_model": 180,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 1,
+          "decode_setup": 0,
+          "generate": 1530,
+          "total": 1711,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 1,
+          "prefill_inner": 1064,
+          "decode_inner": 465,
+          "text_decode_inner": 0,
+          "total_inner": 1711
+        },
+        "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+      },
+      {
+        "case": "medium",
+        "arm": "default-end",
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 2.0605882501695305,
+        "diagnostics": [
+          "gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128",
+          "metal_a4b_resident_decode: enabled"
+        ],
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "exact": true,
+        "timings": {
+          "load_model": 180,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 1,
+          "decode_setup": 0,
+          "generate": 1690,
+          "total": 1872,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 1,
+          "prefill_inner": 1229,
+          "decode_inner": 461,
+          "text_decode_inner": 0,
+          "total_inner": 1872
+        },
+        "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+      },
+      {
+        "case": "medium",
+        "arm": "eight-frames",
+        "cap": 512,
+        "code": 0,
+        "fresh_s": 7.651047250023112,
+        "diagnostics": [
+          "gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128",
+          "metal_a4b_resident_decode: enabled"
+        ],
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "exact": true,
+        "timings": {
+          "load_model": 182,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 1,
+          "decode_setup": 0,
+          "generate": 7321,
+          "total": 7505,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 1,
+          "prefill_inner": 1068,
+          "decode_inner": 6252,
+          "text_decode_inner": 0,
+          "total_inner": 7505
+        },
+        "output_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65"
+      },
+      {
+        "case": "medium",
+        "arm": "pinned-fixed",
+        "cap": 512,
+        "exact": true,
+        "fresh_s": 7.0036069171037525,
+        "prefill_ms": 705.9,
+        "decode_ms": 5257.35,
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "output_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65"
+      }
+    ],
+    "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+    "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d"
+  }
+}
