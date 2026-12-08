@@ -5098,6 +5098,36 @@ pub fn sealManagedTable(service: anytype, a: std.mem.Allocator, context: api_ope
     return std.json.Stringify.valueAlloc(a, ready.publication(), .{});
 }
 
+pub fn assembleManagedReplicaCohort(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, request: @import("managed_replica_cohort.zig").AssemblyRequest) ![]u8 {
+    if (!context.setting_admin) return error.Forbidden;
+    const cohort = @import("managed_replica_cohort.zig");
+    const Catalog = struct {
+        fn read(ptr: *anyopaque, alloc: std.mem.Allocator, input: api_operation.RequestContext, query: cohort.CandidateQuery) ![]u8 {
+            const svc: @TypeOf(service) = @ptrCast(@alignCast(ptr));
+            try svc.ensureLinearizableReadWithContext(input);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            return store.managedCohortAssemblyPageJson(alloc, svc.metadata_group_id, query);
+        }
+
+        fn prepare(ptr: *anyopaque, input: api_operation.RequestContext, version: u16) !void {
+            const svc: @TypeOf(service) = @ptrCast(@alignCast(ptr));
+            try ensureDurableDecoderActivation(svc, input, version);
+        }
+
+        fn admit(ptr: *anyopaque, alloc: std.mem.Allocator, input: api_operation.RequestContext, assembled: cohort.Cohort) ![]u8 {
+            const svc: @TypeOf(service) = @ptrCast(@alignCast(ptr));
+            return admitManagedReplicaCohort(svc, alloc, input, assembled);
+        }
+    };
+    const coordinator: @import("managed_cohort_coordinator.zig").Coordinator = .{
+        .catalog = .{ .ptr = service, .read_page = Catalog.read, .prepare = Catalog.prepare, .admit = Catalog.admit },
+        .executor = service.raft.host.http_host.request_executor,
+        .secret = service.internal_service_secret,
+        .issuer = service.internal_service_issuer,
+    };
+    return coordinator.run(a, context, request);
+}
+
 pub fn admitManagedReplicaCohort(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, cohort: @import("managed_replica_cohort.zig").Cohort) ![]u8 {
     if (!context.setting_admin) return error.Forbidden;
     try context.ensureActive();

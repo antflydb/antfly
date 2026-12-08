@@ -1423,6 +1423,10 @@ pub const RaftApplyStore = struct {
         return self.catalogProjection([]u8, alloc, group, .{ .managed_file_work_page = request });
     }
 
+    pub fn managedCohortAssemblyPageJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, query: @import("../metadata/managed_replica_cohort.zig").CandidateQuery) ![]u8 {
+        return self.catalogProjection([]u8, alloc, group, .{ .managed_cohort_assembly_page = query });
+    }
+
     pub fn managedCohortAttestationScope(self: *RaftApplyStore, group: u64, request: @import("../metadata/managed_table_file.zig").TicketRequest) !@import("../metadata/managed_replica_cohort.zig").Scope {
         return self.catalogProjection(@import("../metadata/managed_replica_cohort.zig").Scope, self.alloc, group, .{ .managed_cohort_attestation_scope = request });
     }

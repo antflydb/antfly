@@ -6081,6 +6081,8 @@ test "managed table file reservations require exact administrative HTTP authorit
     try std.testing.expect(birth.requiresAdministrativeGrant() and birth.isMutation());
     const cohort: Call = .{ .admit_managed_replica_cohort = std.mem.zeroes(@import("managed_replica_cohort.zig").Cohort) };
     try std.testing.expect(cohort.requiresAdministrativeGrant() and cohort.isMutation());
+    const assemble: Call = .{ .assemble_managed_replica_cohort = .{ .range_group = 7, .policy_id = @splat(1) } };
+    try std.testing.expect(assemble.requiresAdministrativeGrant() and assemble.isMutation());
     const readiness: Call = .{ .managed_table_readiness = .{ .table_id = 7, .policy_id = @splat(1) } };
     try std.testing.expect(readiness.requiresAdministrativeGrant() and !readiness.isMutation());
     const enrollment: Call = .{ .managed_table_enrollment_status = .{ .target = .{ .table = "records" }, .policy_id = @splat(1) } };
@@ -6093,7 +6095,7 @@ test "managed table file reservations require exact administrative HTTP authorit
     try std.testing.expect(advance.requiresAdministrativeGrant() and advance.isMutation());
     const publish: Call = .{ .publish_managed_table = .{ .table_id = 7, .policy_id = @splat(1), .installation = @splat(2) } };
     try std.testing.expect(publish.requiresAdministrativeGrant() and publish.isMutation());
-    try expectCatalogAdministrativeGrants(&.{ reserve, birth, cohort, readiness, enrollment, seal, point, advance, publish });
+    try expectCatalogAdministrativeGrants(&.{ reserve, birth, cohort, assemble, readiness, enrollment, seal, point, advance, publish });
     const ack: Call = .{ .managed_table_file = .{ .acknowledge = .{ .plan = plan, .installed = .{ .file = .{ .file_id = @splat(1), .tag = @splat(2) }, .root = .{ .identity = plan.identity, .authority = .{ .raft = 1 }, .reporter_incarnation = 1, .root_generation = 1, .signature = @splat(0) } } } } };
     try std.testing.expect(ack.isMutation() and !ack.requiresAdministrativeGrant());
     const bootstrap: Call = .{ .managed_raft_bootstrap_ticket = std.mem.zeroes(wire.TicketRequest) };

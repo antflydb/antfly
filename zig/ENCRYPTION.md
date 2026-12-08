@@ -656,6 +656,11 @@ It signs a request for the authoritative range scope with its enrolled root.
 Metadata checks the node and store role, liveness and reporter before returning
 the scope. The data node verifies the coordinator requested that exact scope
 and validates its local primary keyring before signing the replica attestation.
+An administrative coordinator can assemble a reserved range's cohort by
+reading eligible enrolled roots in bounded pages and requesting their
+attestations. It admits the exact configured voter count in canonical node
+order. A lost admission response can be recovered from the committed cohort
+without asking data nodes to sign again.
 Protocol 271 binds each file reservation to the committed cohort and its
 assigned replica slot. Metadata can record a root-signed installation
 receipt for a hidden range once the same store reports its runtime generation.

@@ -25435,6 +25435,74 @@ pub const RaftApplyStore = struct {
         try self.requireStoreRootEnrollmentTxn(txn, group, identity);
     }
 
+    /// Read one bounded page of eligible roots for the exact pending range,
+    /// or the already committed cohort when recovering an uncertain proposal.
+    pub fn managedCohortAssemblyPageJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, query: managed_cohort.CandidateQuery) ![]u8 {
+        try group_ids.requireDataGroupId(query.request.range_group);
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const range_group = query.request.range_group;
+        const authority = (try self.managedRangeAuthorityTxn(a, &txn, group, range_group)) orelse return error.CatalogNotFound;
+        const scope = try managed_cohort.Scope.fromAuthority(a, authority);
+        if (!std.mem.eql(u8, &scope.field_policy, &query.request.policy_id)) return error.CatalogGenerationChanged;
+        const placement = authority.pending.placement.?;
+        var key: [128]u8 = undefined;
+        if (try stagingGet(&txn, try managed_cohort.key(&key, group, range_group))) |bytes| {
+            var parsed = try managed_cohort.checked(a, bytes);
+            defer parsed.deinit();
+            try parsed.value.requireScope(scope, placement.replicas);
+            return std.json.Stringify.valueAlloc(alloc, managed_cohort.AssemblyPage{ .admitted = parsed.value }, .{});
+        }
+
+        const prefix = try listingStorePrefix(a, group);
+        const seek = if (query.after_store) |id| try storeKeyForGroup(&key, group, id) else prefix;
+        var cursor = try txn.openCursor();
+        defer cursor.close();
+        var row = try cursor.seekAtOrAfter(seek);
+        if (query.after_store != null) if (row) |current| {
+            if (std.mem.eql(u8, current.key, seek)) row = try cursor.next();
+        };
+        var candidates: [managed_cohort.AssemblyPage.store_page_size]managed_cohort.Candidate = undefined;
+        var count: usize = 0;
+        var visited: usize = 0;
+        var last: ?u64 = null;
+        while (row) |entry| : (row = try cursor.next()) {
+            if (!std.mem.startsWith(u8, entry.key, prefix)) break;
+            if (visited == candidates.len) break;
+            visited += 1;
+            const store = try decodeStoredHeader(self.alloc, entry.value);
+            defer metadata_table_manager.freeStore(self.alloc, store);
+            last = store.store_id;
+            if (!store.live or store.drain_requested or !metadata_table_manager.storeServesTableData(store.role) or
+                store.reporter_incarnation == 0 or store.replica_root_incarnation == 0 or
+                std.mem.allEqual(u8, &store.replica_root_public_key, 0) or !managed_cohort.Candidate.validUrl(store.api_url)) continue;
+            self.requireManagedFileServingRoleTxn(&txn, group, placement.role, store) catch |err| switch (err) {
+                error.StoreRootEnrollmentChanged => continue,
+                else => return err,
+            };
+            const identity: store_root_enrollment.Identity = .{
+                .metadata_incarnation = scope.range.metadata_incarnation,
+                .node_id = store.node_id,
+                .store_id = store.store_id,
+                .root_incarnation = store.replica_root_incarnation,
+                .public_key = store.replica_root_public_key,
+            };
+            if (!try self.storeRootEnrollmentPresentTxn(&txn, group, identity)) continue;
+            candidates[count] = .{ .identity = identity, .reporter = store.reporter_incarnation, .api_url = try a.dupe(u8, store.api_url) };
+            count += 1;
+        }
+        const more = if (row) |entry| std.mem.startsWith(u8, entry.key, prefix) else false;
+        return std.json.Stringify.valueAlloc(alloc, managed_cohort.AssemblyPage{ .candidates = .{
+            .scope = scope,
+            .replicas = placement.replicas,
+            .stores = candidates[0..count],
+            .after_store = if (more) last else null,
+        } }, .{});
+    }
+
     pub fn managedReplicaCohortControl(self: *RaftApplyStore, group: u64, bytes: []const u8, observe: bool) !void {
         var txn = try self.store.beginWriteTxn();
         defer txn.abort();
@@ -89518,6 +89586,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     const key_filename = std.fmt.bytesToHex(request.primary_policy, .lower) ++ ".json";
     var replicas: [3]managed_cohort.Replica = undefined;
     var stale_first: managed_cohort.Replica = undefined;
+    var candidate_nodes: [3]@import("../../data/managed_replica.zig").Node = undefined;
     const attesting = @import("../../data/managed_replica.zig");
     const catalog_authority: attesting.Authority = .{ .metadata_group_id = group, .metadata_incarnation = cluster };
     const ScopeCatalog = struct {
@@ -89562,11 +89631,13 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
             .replica_root_public_key = signer.public_key,
             .relational_topology_protocol_version = metadata_table_manager.relational_topology_protocol_version,
             .schema_reader = .current,
+            .api_url = try std.fmt.allocPrint(scratch, "https://store-{d}.example.test", .{store_id}),
         };
         try store.applyStandaloneCommand(group, .{ .register_store = report });
         const enrollment = try std.json.Stringify.valueAlloc(scratch, try store_root_enrollment.Request.sign(identity, signer.seed), .{});
         try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = enrollment });
         const candidate: attesting.Node = .{ .node_id = node, .store_id = store_id, .replica_root_dir = replica_root, .registry = .{ .directory = replica_root } };
+        candidate_nodes[index] = candidate;
         if (index == 0) {
             stale_first = replica.*;
             try std.testing.expectError(error.StoreRootEnrollmentChanged, candidate.attestManagedCohort(a, io, catalog_authority, 11, scope, scope_source, .{}));
@@ -89596,6 +89667,86 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     const cohort_command: TransitionCommand = .{ .apply_managed_replica_cohort = cohort_bytes };
     const cohort_wire = try encodeTransitionCommand(scratch, cohort_command);
     const decoded_cohort = (try decodeTransitionCommand(scratch, cohort_wire)).?;
+    const Assembly = struct {
+        const http = @import("../../raft/transport/http_common.zig");
+        const authenticator = @import("../../api/internal_service_auth.zig");
+        const endpoint = @import("../../internal/routes.zig").managed_cohort_attest;
+        const config: authenticator.Config = .{ .secret = "0123456789abcdef0123456789abcdef", .issuer = "assembly-test" };
+
+        store: *RaftApplyStore,
+        authority: attesting.Authority,
+        scope_source: attesting.ManagedFileCatalog,
+        nodes: []const attesting.Node,
+        evidence: []const managed_cohort.Replica,
+        io: std.Io,
+        blocked: bool = true,
+        calls: usize = 0,
+        proposals: usize = 0,
+
+        fn read(raw: *anyopaque, alloc: std.mem.Allocator, _: local.api_operation.RequestContext, query: managed_cohort.CandidateQuery) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.store.managedCohortAssemblyPageJson(alloc, self.authority.metadata_group_id, query);
+        }
+
+        fn prepare(_: *anyopaque, context: local.api_operation.RequestContext, version: u16) !void {
+            try context.ensureActive();
+            try std.testing.expectEqual(topology_protocol.managed_replica_cohort_version, version);
+        }
+
+        fn submit(raw: *anyopaque, alloc: std.mem.Allocator, _: local.api_operation.RequestContext, assembled: managed_cohort.Cohort) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.proposals += 1;
+            const encoded = try std.json.Stringify.valueAlloc(alloc, assembled, .{});
+            defer alloc.free(encoded);
+            const group_id = self.authority.metadata_group_id;
+            try self.store.managedReplicaCohortControl(group_id, encoded, false);
+            try self.store.applyStandaloneCommand(group_id, .{ .apply_managed_replica_cohort = encoded });
+            return error.MetadataMutationOutcomeUnknown;
+        }
+
+        fn send(raw: *anyopaque, alloc: std.mem.Allocator, outgoing: http.HttpRequest) !http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            try std.testing.expectEqual(.POST, outgoing.method);
+            try authenticator.verifyToken(alloc, outgoing.header(authenticator.header_name).?, config, 41);
+            const parsed = try std.json.parseFromSlice(managed_cohort.Scope, alloc, outgoing.body, .{});
+            defer parsed.deinit();
+            for (self.nodes, self.evidence, 0..) |replica_node, proof, position| {
+                const url = try std.fmt.allocPrint(alloc, "https://store-{d}.example.test{s}", .{ replica_node.store_id, endpoint });
+                defer alloc.free(url);
+                if (!std.mem.eql(u8, outgoing.uri, url)) continue;
+                if (self.blocked and position == 0) return .{ .status = 503 };
+                const fresh = try replica_node.attestManagedCohort(alloc, self.io, self.authority, proof.reporter_incarnation, parsed.value, self.scope_source, .{});
+                return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, fresh, .{}) };
+            }
+            return error.TestUnexpectedResult;
+        }
+
+        fn wall(_: *anyopaque) i128 {
+            return 41 * std.time.ns_per_s;
+        }
+    };
+    var assembly: Assembly = .{ .store = &store, .authority = catalog_authority, .scope_source = scope_source, .nodes = &candidate_nodes, .evidence = &replicas, .io = io };
+    const cohort_coordinator: @import("../managed_cohort_coordinator.zig").Coordinator = .{
+        .catalog = .{ .ptr = &assembly, .read_page = Assembly.read, .prepare = Assembly.prepare, .admit = Assembly.submit },
+        .executor = .{ .ptr = &assembly, .vtable = &.{ .execute = Assembly.send }, .realtime_ns_fn = Assembly.wall },
+        .secret = Assembly.config.secret,
+        .issuer = Assembly.config.issuer,
+    };
+    const assembly_request: managed_cohort.AssemblyRequest = .{ .range_group = data_group, .policy_id = scope.field_policy };
+    var wrong_assembly = assembly_request;
+    wrong_assembly.policy_id[0] ^= 1;
+    try std.testing.expectError(error.CatalogGenerationChanged, cohort_coordinator.run(scratch, .{}, wrong_assembly));
+    try std.testing.expectError(error.CatalogPublicationProofPending, cohort_coordinator.run(scratch, .{}, assembly_request));
+    try std.testing.expectEqual(@as(usize, 3), assembly.calls);
+    try std.testing.expectEqual(@as(usize, 0), assembly.proposals);
+    assembly.blocked = false;
+    try std.testing.expectEqualStrings(cohort_bytes, try cohort_coordinator.run(scratch, .{}, assembly_request));
+    try std.testing.expectEqual(@as(usize, 6), assembly.calls);
+    try std.testing.expectEqual(@as(usize, 1), assembly.proposals);
+    try std.testing.expectEqualStrings(cohort_bytes, try cohort_coordinator.run(scratch, .{}, assembly_request));
+    try std.testing.expectEqual(@as(usize, 6), assembly.calls);
+    try std.testing.expectEqual(@as(usize, 1), assembly.proposals);
     try store.applyStandaloneCommand(group, decoded_cohort);
     try store.applyStandaloneCommand(group, cohort_command);
     try store.managedReplicaCohortControl(group, cohort_bytes, true);

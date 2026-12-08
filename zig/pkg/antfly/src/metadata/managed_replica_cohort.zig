@@ -33,6 +33,43 @@ pub const AttestationPort = struct {
 pub const max_bytes = 256 * 1024;
 const max_replicas = 255;
 
+pub const AssemblyRequest = struct {
+    range_group: u64,
+    policy_id: [16]u8,
+};
+
+pub const CandidateQuery = struct {
+    request: AssemblyRequest,
+    after_store: ?u64 = null,
+};
+
+pub const Candidate = struct {
+    identity: enrollment.Identity,
+    reporter: u64,
+    api_url: []const u8,
+
+    pub fn validUrl(url: []const u8) bool {
+        if (url.len == 0 or url.len > birth.PointRoute.max_data_url_bytes) return false;
+        const uri = std.Uri.parse(url) catch return false;
+        return (std.ascii.eqlIgnoreCase(uri.scheme, "http") or std.ascii.eqlIgnoreCase(uri.scheme, "https")) and
+            uri.host != null and uri.user == null and uri.password == null and uri.query == null and uri.fragment == null;
+    }
+};
+
+pub const AssemblyPage = union(enum) {
+    admitted: Cohort,
+    candidates: struct {
+        scope: Scope,
+        replicas: u16,
+        stores: []const Candidate,
+        after_store: ?u64,
+    },
+
+    /// Bounds decoded candidates and scan work per metadata read.
+    pub const store_page_size = 32;
+    pub const max_encoded_bytes = max_bytes + 64 * 1024;
+};
+
 pub const Scope = struct {
     range: keys.SnapshotBinding,
     primary_policy: [16]u8,
@@ -117,6 +154,17 @@ pub const Replica = struct {
         return sign(scope, identity, reporter, root);
     }
 
+    pub fn requireCandidate(self: Replica, scope: Scope, candidate: Candidate) !void {
+        if (!std.meta.eql(self.identity, candidate.identity) or self.reporter_incarnation != candidate.reporter)
+            return error.StoreRootEnrollmentChanged;
+        try self.verify(try scope.digest(), scope.range.metadata_incarnation);
+    }
+
+    fn verify(self: Replica, scoped: [32]u8, cluster: [32]u8) !void {
+        const message = try messageFor(scoped, cluster, self.identity, self.reporter_incarnation);
+        signing.verify(self.identity.public_key, &message, self.signature) catch return error.StoreRootEnrollmentChanged;
+    }
+
     fn sign(scope: Scope, identity: enrollment.Identity, reporter: u64, root: signing.State) !Replica {
         if (root.root_incarnation != identity.root_incarnation or !std.mem.eql(u8, &root.public_key, &identity.public_key))
             return error.StoreRootEnrollmentChanged;
@@ -159,8 +207,7 @@ pub const Cohort = struct {
                 roots.getOrPutAssumeCapacity(identity.root_incarnation).found_existing or
                 verifiers.getOrPutAssumeCapacity(identity.public_key).found_existing) return error.StoreRootEnrollmentChanged;
             last = identity.node_id;
-            const message = try Replica.messageFor(scoped, self.scope.range.metadata_incarnation, identity, replica.reporter_incarnation);
-            signing.verify(identity.public_key, &message, replica.signature) catch return error.StoreRootEnrollmentChanged;
+            try replica.verify(scoped, self.scope.range.metadata_incarnation);
         }
     }
 
