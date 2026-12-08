@@ -39211,7 +39211,12 @@ pub const DB = struct {
         try self.enforcePortableRuntimeGate();
         if (names.len != 0) if (self.enrichment_runtime) |runtime| try runtime.requireHealthyForQueryCapture(true);
         const target = self.currentMaintenanceTargetSequence();
-        for (names) |name| if (try self.core.loadAppliedSequence(alloc, name) < target) return error.CypherSnapshotNotReady;
+        for (names) |name| {
+            // The built-in graph reads the published hierarchy; it has no
+            // applied sequence of its own.
+            if (hierarchy_graph.isIndex(name)) continue;
+            if (try self.core.loadAppliedSequence(alloc, name) < target) return error.CypherSnapshotNotReady;
+        }
         if (self.loadIndexRepairState(alloc)) |value| {
             var repairs = value;
             defer repairs.deinit(alloc);
