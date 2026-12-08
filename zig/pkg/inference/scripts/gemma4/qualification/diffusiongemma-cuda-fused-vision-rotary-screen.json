@@ -1,0 +1,112 @@
+{
+  "screen": {
+    "invoice": {
+      "default": {
+        "arm": "default",
+        "engine": "native",
+        "rep": 0,
+        "case": "invoice",
+        "fresh_s": 15.618007738,
+        "first_commit_s": 14.772102902,
+        "output_tokens": 15,
+        "passes": 2,
+        "answer": "The invoice number is 12345.",
+        "peak_rss_bytes": 2062020608,
+        "sampled_gpu_peak_bytes": 53195489280,
+        "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+        "media_projection_s": 2.126488484,
+        "loaded_text_s": 0.965227445,
+        "matching_output_ids": 15,
+        "exact_first_pass_words": null
+      },
+      "fused": {
+        "arm": "fused",
+        "engine": "native",
+        "rep": 0,
+        "case": "invoice",
+        "fresh_s": 10.371013657,
+        "first_commit_s": 9.563919752,
+        "output_tokens": 15,
+        "passes": 2,
+        "answer": "The invoice number is 12345.",
+        "peak_rss_bytes": 2064179200,
+        "sampled_gpu_peak_bytes": 53160361984,
+        "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+        "media_projection_s": 1.901988846,
+        "loaded_text_s": 0.937597648,
+        "matching_output_ids": 15,
+        "exact_first_pass_words": null
+      }
+    }
+  },
+  "advanced": false,
+  "oracle": {},
+  "binary_and_projector_hashes": {
+    "antfly": "5ce387e76a9098341e3867bebd3138e57e6730295a7f08e3d563f1adc26ffc36",
+    "generate": "bef826d15ec9769d205116c52863ca2d431ee5a6129c02bf50dcc4d049c4a481",
+    "goal-diffusion-mmproj-bf16-verified.gguf": "9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e",
+    "mmproj.gguf": "9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e"
+  },
+  "host_layout_oracle": {
+    "implementation": "CPU emulation of the source and CUDA index/rounding policies",
+    "seed": 20261207,
+    "synthetic_inputs": true,
+    "cases": [
+      {
+        "batch": 1,
+        "grid": [
+          54,
+          45
+        ],
+        "heads": 16,
+        "head_dim": 72,
+        "exact_words": 2799360,
+        "sha256": "6410a2b74fac37446c3bfb0f4eca08eee4b28e7160707e011a3c151ec48cf4ec"
+      },
+      {
+        "batch": 4,
+        "grid": [
+          24,
+          24
+        ],
+        "heads": 16,
+        "head_dim": 72,
+        "exact_words": 2654208,
+        "sha256": "6f3ad561e28adb74d03e3c477242395f857bb89cf69fcd59100b43861a3d9e69"
+      },
+      {
+        "batch": 3,
+        "grid": [
+          7,
+          5
+        ],
+        "heads": 3,
+        "head_dim": 16,
+        "exact_words": 5040,
+        "sha256": "faf57721cf02b0924eec5b570271f2fb9e26ed20d1690b52fcf2a366c08b5441"
+      }
+    ],
+    "exact_words": 5458608
+  },
+  "requested_projection_reduction": 0.15,
+  "actual_projection_reduction": 0.10557293852713845,
+  "compiler": {
+    "version": "0.17.0",
+    "nix_revision": "d06d3fa9b871a8a9ef154cfd0076abaf81c00806"
+  },
+  "patch_sha256": "31e373db652ef1a81e72ec259bb3960c7b6fa04ecb9e754b8c7580a67c60f05d",
+  "native_cli_budget_overrides": {
+    "host_mib": 65536,
+    "backend_mib": 81920,
+    "combined_mib": 98304,
+    "scratch_mib": 16384
+  },
+  "flags_by_arm": {
+    "default": {
+      "ANTFLY_DIFFUSIONGEMMA_CUDA_FUSED_VISION_ROTARY": "0"
+    },
+    "fused": {
+      "ANTFLY_DIFFUSIONGEMMA_CUDA_FUSED_VISION_ROTARY": "1"
+    }
+  }
+}
