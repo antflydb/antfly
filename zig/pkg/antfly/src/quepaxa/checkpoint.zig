@@ -279,16 +279,7 @@ pub const CheckpointedApply = struct {
         defer source.deinit();
         var image = try source.materialize(alloc);
         defer image.deinit(alloc);
-        var hashing: std.Io.Writer.Hashing(std.crypto.hash.sha2.Sha256) = .init(&.{});
-        switch (image) {
-            .bytes => |bytes| try hashing.writer.writeAll(bytes),
-            .artifact => |artifact| {
-                if (artifact.applicationManifest().len != 0) return error.UnsupportedHandoffSnapshot;
-                try artifact.writeTo(&hashing.writer);
-            },
-        }
-        try hashing.writer.flush();
-        return hashing.hasher.finalResult();
+        return @import("../replication/return_image.zig").digestMaterialization(image);
     }
 
     fn publish(self: *CheckpointedApply, index: u64, hash: [32]u8, replace: bool) !void {

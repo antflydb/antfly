@@ -397,6 +397,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
         var projection = try host.DataApplyStore.init(a, .{ .root_dir = root, .native_source_delegate = true, .context = bound.context.handle });
         defer projection.deinit();
         apply.topology_apply_store = &projection;
+        projection.native_snapshot_delegate = apply.nativeSnapshotDelegate();
         var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = host.dataApplySnapshotBuilder(&projection), .delegate = apply.stateMachine() };
         var results = runtime.RaftTableApplyStateMachine.QuePaxaResults{ .table = &apply };
         defer results.deinit();
@@ -919,6 +920,43 @@ test "QuePaxa routed rows survive a linked owner restart" {
             defer published.deinit(a);
             try std.testing.expectEqual(@as(u16, 200), published.status);
             try std.testing.expectEqualStrings("{\"count\":25}", published.body);
+
+            // Export both native and projection state at the last command
+            // before the terminal decision. Do not advance this signer while
+            // it independently verifies the approved pre-seal image.
+            second_replica.follower.stop();
+            const applied = try second_replica.appliedIndex();
+            const returns = @import("replication/return_export.zig");
+            const migration: returns.Destination = .{
+                .migration = 420,
+                .group = second_cfg.group,
+                .incarnation = "22222222222222222222222222222222".*,
+                .voters = &.{cfg.node},
+            };
+            const limits: returns.Limits = .{ .entries = 64, .snapshot_bytes = 1024 * 1024 };
+            var draft = try second_replica.peer.draftRaftReturn(&second_replica.checkpoint, migration, limits);
+            defer draft.deinit();
+            try std.testing.expect(@import("raft/native_snapshot_delegate.zig").isNative(draft.snapshot));
+            try std.testing.expectEqual(applied + 1, draft.plan.cut);
+            const Handoff = @import("replication/handoff.zig");
+            const authorization: Handoff.Authorization = .{
+                .verification_root = @splat(41),
+                .plan_digest = try draft.plan.digest(),
+            };
+            const key = Handoff.voterKey(authorization.verification_root, second_cfg.group, cfg.node);
+            try std.testing.expectError(error.ParentNotSealed, second_replica.peer.attestRaftReturnImage(draft.plan, &second_replica.checkpoint, draft.image(), draft.receipts, key));
+            const entropy: std.Random.IoSource = .{ .io = std.testing.io };
+            try std.testing.expectEqual(draft.plan.cut, try second_replica.peer.sealForRaft(.{
+                .cut = draft.plan.cut,
+                .plan_digest = authorization.plan_digest,
+            }, entropy.interface(), 32));
+            try std.testing.expectEqual(applied, try second_replica.appliedIndex());
+            const seal = try second_replica.peer.attestRaftReturnImage(draft.plan, &second_replica.checkpoint, draft.image(), draft.receipts, key);
+            try draft.plan.verifyImage(authorization, &.{seal}, draft.image(), draft.receipts);
+            var crossed_manifest = draft.image();
+            crossed_manifest.manifest = "different application provenance";
+            try std.testing.expectError(error.ConflictingHandoff, draft.plan.verifyImage(authorization, &.{seal}, crossed_manifest, draft.receipts));
+            try std.testing.expectError(error.ConfigurationSealed, second_replica.peer.submit(999, "put:stale=yes", entropy.interface(), 32));
         }
     }
 }

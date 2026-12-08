@@ -18,6 +18,7 @@ const std = @import("std");
 const SnapshotSource = @import("raft_engine").runtime.storage_iface.SnapshotSource;
 const handoff = @import("handoff.zig");
 const request_identity = @import("request_identity.zig");
+const return_image = @import("return_image.zig");
 
 pub const Destination = struct {
     migration: u128,
@@ -37,7 +38,12 @@ pub const Draft = struct {
     arena: std.heap.ArenaAllocator,
     plan: handoff.ReturnPlan,
     snapshot: []const u8 = &.{},
+    application_manifest: []const u8 = &.{},
     receipts: []const handoff.ReplayReceipt,
+
+    pub fn image(self: *const Draft) return_image.Image {
+        return .{ .bytes = self.snapshot, .manifest = self.application_manifest };
+    }
 
     pub fn deinit(self: *Draft) void {
         self.arena.deinit();
@@ -66,12 +72,15 @@ pub const Capture = struct {
                 image = .{ .bytes = &.{} };
             },
             .artifact => |artifact| {
-                if (artifact.applicationManifest().len != 0) return error.UnsupportedHandoffSnapshot;
+                const manifest = artifact.applicationManifest();
+                if (manifest.len > return_image.max_manifest_bytes or manifest.len > snapshot_limit - artifact.len())
+                    return error.HandoffSnapshotTooLarge;
+                draft.application_manifest = try alloc.dupe(u8, manifest);
                 draft.snapshot = try artifact.readAll(alloc);
                 if (draft.snapshot.len != artifact.len()) return error.ConflictingHandoff;
             },
         }
-        std.crypto.hash.sha2.Sha256.hash(draft.snapshot, &draft.plan.snapshot_sha256, .{});
+        draft.plan.snapshot_sha256 = try draft.image().digest();
         return draft;
     }
 };

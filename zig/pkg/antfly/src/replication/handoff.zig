@@ -17,6 +17,7 @@
 //! incarnation and application snapshot and authenticates receipt provenance.
 const std = @import("std");
 const request_identity = @import("request_identity.zig");
+const return_image = @import("return_image.zig");
 const Mac = std.crypto.auth.hmac.sha2.HmacSha256;
 
 /// The control plane provisions the derived key to its source storage
@@ -196,6 +197,7 @@ pub const ReturnPlan = struct {
     target_incarnation: [32]u8,
     source_voters: []const u64,
     target_voters: []const u64,
+    /// Includes any application manifest using the return image hash contract.
     snapshot_sha256: [32]u8,
     receipts_sha256: [32]u8,
 
@@ -231,15 +233,22 @@ pub const ReturnPlan = struct {
     /// signer checks the image at that applied cut and its own durable results
     /// before attesting the terminal decision.
     pub fn attest(self: ReturnPlan, a: std.mem.Allocator, log: anytype, application: anytype, snapshot: []const u8, rows: []const ReplayReceipt, key: [32]u8) !Receipt {
-        const hash = try self.verifyImage(snapshot, rows);
+        return self.attestImage(a, log, application, .{ .bytes = snapshot }, rows, key);
+    }
+
+    pub fn attestImage(self: ReturnPlan, a: std.mem.Allocator, log: anytype, application: anytype, snapshot: return_image.Image, rows: []const ReplayReceipt, key: [32]u8) !Receipt {
+        const hash = try self.verifyImageDigest(snapshot, rows);
+        // digest() already checks cut > 0. A native image embeds its applied
+        // index, so signers must verify it before applying the terminal seal.
+        const before_seal = self.cut - 1;
         const history = try log.handoffInfo(a);
         const terminal = try log.raftReturn(a);
         const applied = try application.raftReturnAppliedCut(self.source_group, self.source_application);
         const incarnation = history.incarnation orelse return error.ConflictingHandoff;
         if (history.group != self.source_group or history.epoch != self.source_epoch or
             history.application != self.source_application or history.anchor.index != self.cut or
-            applied.index != self.cut or terminal.cut != self.cut or
-            !std.mem.eql(u8, &history.anchor.hash, &applied.hash) or
+            (applied.index != self.cut and applied.index != before_seal) or terminal.cut != self.cut or
+            !std.mem.eql(u8, &try log.prefixHash(applied.index), &applied.hash) or
             !std.mem.eql(u8, &incarnation, &self.source_incarnation) or
             !std.mem.eql(u8, &terminal.plan_digest, &hash) or
             !std.mem.eql(u64, &log.config.members, self.source_voters) or
@@ -265,7 +274,7 @@ pub const ReturnPlan = struct {
             matched += 1;
         }
         if (matched != rows.len) return error.ConflictingHandoff;
-        const image_hash = try application.raftReturnSnapshotHash(a, self.source_group, self.cut);
+        const image_hash = try application.raftReturnSnapshotHash(a, self.source_group, applied.index);
         if (!std.mem.eql(u8, &image_hash, &self.snapshot_sha256)) return error.ConflictingHandoff;
         return Receipt.signVerifiedReturn(log.config.node, hash, key);
     }
@@ -273,7 +282,11 @@ pub const ReturnPlan = struct {
     /// Verify against separately provisioned authorization. The receiver also
     /// checks that it is opening a fresh root with this plan's target identity.
     pub fn verify(self: ReturnPlan, authorization: Authorization, seals: []const Receipt, snapshot: []const u8, rows: []const ReplayReceipt) !void {
-        const hash = try self.verifyImage(snapshot, rows);
+        return self.verifyImage(authorization, seals, .{ .bytes = snapshot }, rows);
+    }
+
+    pub fn verifyImage(self: ReturnPlan, authorization: Authorization, seals: []const Receipt, snapshot: return_image.Image, rows: []const ReplayReceipt) !void {
+        const hash = try self.verifyImageDigest(snapshot, rows);
         if (!std.mem.eql(u8, &hash, &authorization.plan_digest)) return error.ConflictingHandoff;
         if (seals.len <= self.source_voters.len / 2 or seals.len > self.source_voters.len) return error.IncompleteHandoff;
         var seen: [255]bool = @splat(false);
@@ -286,10 +299,9 @@ pub const ReturnPlan = struct {
         }
     }
 
-    fn verifyImage(self: ReturnPlan, snapshot: []const u8, rows: []const ReplayReceipt) ![32]u8 {
+    fn verifyImageDigest(self: ReturnPlan, snapshot: return_image.Image, rows: []const ReplayReceipt) ![32]u8 {
         const hash = try self.digest();
-        var image_hash: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(snapshot, &image_hash, .{});
+        const image_hash = try snapshot.digest();
         if (!std.mem.eql(u8, &image_hash, &self.snapshot_sha256) or
             !std.mem.eql(u8, &try replayReceiptHash(rows, self.cut), &self.receipts_sha256))
             return error.ConflictingHandoff;

@@ -1814,7 +1814,7 @@ pub const RaftTableApplyStateMachine = struct {
         _ = self.write_source.withStorageMaintenanceSource(owner_source.maintenanceSource());
     }
 
-    fn nativeSnapshotDelegate(self: *RaftTableApplyStateMachine) @import("../raft/native_snapshot_delegate.zig").Delegate {
+    pub fn nativeSnapshotDelegate(self: *RaftTableApplyStateMachine) @import("../raft/native_snapshot_delegate.zig").Delegate {
         return .{ .ptr = self, .capture = captureNativeSnapshot, .install = installNativeSnapshot };
     }
 

@@ -493,9 +493,13 @@ pub fn Peer(comptime Log: type) type {
         /// Verify the sealed log, application image and local receipts under
         /// the same lock as ordered application.
         pub fn attestRaftReturn(self: *Self, plan: raft_handoff.ReturnPlan, application: anytype, snapshot: []const u8, rows: []const raft_handoff.ReplayReceipt, key: [32]u8) !raft_handoff.Receipt {
+            return self.attestRaftReturnImage(plan, application, .{ .bytes = snapshot }, rows, key);
+        }
+
+        pub fn attestRaftReturnImage(self: *Self, plan: raft_handoff.ReturnPlan, application: anytype, snapshot: @import("../replication/return_image.zig").Image, rows: []const raft_handoff.ReplayReceipt, key: [32]u8) !raft_handoff.Receipt {
             try self.mutex.lock(self.io);
             defer self.mutex.unlock(self.io);
-            return plan.attest(self.alloc, self.log, application, snapshot, rows, key);
+            return plan.attestImage(self.alloc, self.log, application, snapshot, rows, key);
         }
 
         fn submitValueAfter(self: *Self, prefix: u64, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize, control: bool) !u64 {

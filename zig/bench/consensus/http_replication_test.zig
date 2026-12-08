@@ -421,6 +421,77 @@ test "QuePaxa HTTP an optimistic predecessor cannot skip an intervening decision
     try std.testing.expectEqual(@as(?u64, 2), try preferred.locallyAppliedPredecessor(sink{ .cursor = 2 }));
 }
 
+test "QuePaxa HTTP return image authenticates auxiliary provenance and bounds its size" {
+    const images = antfly.replication.return_image;
+    const iface = @import("raft_engine").runtime.storage_iface;
+    const Example = struct {
+        const bytes = "snapshot bytes";
+        const manifest = "application manifest";
+
+        fn len(_: *anyopaque) u64 {
+            return bytes.len;
+        }
+
+        fn write(_: *anyopaque, writer: *std.Io.Writer) !void {
+            try writer.writeAll(bytes);
+        }
+
+        fn read(_: *anyopaque, alloc: std.mem.Allocator) ![]u8 {
+            return alloc.dupe(u8, bytes);
+        }
+
+        fn proof(_: *anyopaque) []const u8 {
+            return manifest;
+        }
+
+        fn deinit(_: *anyopaque) void {}
+
+        fn materialize(ptr: *anyopaque, _: std.mem.Allocator) !iface.SnapshotMaterialization {
+            return .{ .artifact = .{ .ptr = ptr, .vtable = &.{
+                .len = len,
+                .write_to = write,
+                .read_all = read,
+                .application_manifest = proof,
+                .deinit = deinit,
+            } } };
+        }
+    };
+    var context: u8 = 0;
+    const source: iface.SnapshotSource = .{
+        .ptr = &context,
+        .vtable = &.{ .materialize = Example.materialize, .deinit = Example.deinit },
+    };
+    var artifact = try source.materialize(a);
+    defer artifact.deinit(a);
+    const image: images.Image = .{ .bytes = Example.bytes, .manifest = Example.manifest };
+    try std.testing.expectEqual(try image.digest(), try images.digestMaterialization(artifact));
+    try std.testing.expect(!std.mem.eql(u8, &try image.digest(), &try (images.Image{ .bytes = Example.bytes }).digest()));
+
+    const Capture = antfly.replication.return_export.Capture;
+    const plan: antfly.replication.handoff.ReturnPlan = .{
+        .migration = 1,
+        .source_group = 1,
+        .source_epoch = 1,
+        .source_application = 1,
+        .source_incarnation = "11111111111111111111111111111111".*,
+        .cut = 2,
+        .prefix_hash = @splat(0),
+        .target_group = 1,
+        .target_incarnation = "22222222222222222222222222222222".*,
+        .source_voters = &.{1},
+        .target_voters = &.{2},
+        .snapshot_sha256 = @splat(0),
+        .receipts_sha256 = @splat(0),
+    };
+    const rejected: Capture = .{ .source = source, .draft = .{ .arena = std.heap.ArenaAllocator.init(a), .plan = plan, .receipts = &.{} } };
+    try std.testing.expectError(error.HandoffSnapshotTooLarge, rejected.materialize(Example.bytes.len));
+    const allowed: Capture = .{ .source = source, .draft = .{ .arena = std.heap.ArenaAllocator.init(a), .plan = plan, .receipts = &.{} } };
+    var captured = try allowed.materialize(Example.bytes.len + Example.manifest.len);
+    defer captured.deinit();
+    try std.testing.expectEqualStrings(Example.manifest, captured.application_manifest);
+    try std.testing.expectEqual(try image.digest(), captured.plan.snapshot_sha256);
+}
+
 test "QuePaxa HTTP old majority recovers a return seal and cold Raft majority preserves replay admission" {
     try checkRaftReturn(.recover);
 }
