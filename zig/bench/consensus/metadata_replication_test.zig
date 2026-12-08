@@ -786,6 +786,42 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     try std.testing.expectEqual(1, sql_table.value.tables.len);
     try std.testing.expectEqual(mutation.table_id, sql_table.value.tables[0].table_id);
 
+    const fk_prepare: CatalogCall = .{ .fk_initial_create_prepare = .{
+        .namespace_id = 2,
+        .logical_name = "nodes",
+        .candidate = .{
+            .table_id = 0,
+            .name = "",
+            .schema_json =
+            \\{"version":1,"storage_mode":"relational","default_type":"row","unique_constraints":[{"name":"pk","columns":["id"]}],"foreign_keys":[{"name":"self_fk","child_columns":["parent_id"],"parent_table":"nodes","parent_columns":["id"]}],"document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"},"parent_id":{"type":"integer"}},"required":["id"],"additionalProperties":false}}}}
+            ,
+        },
+    } };
+    const first_preview = try client.readSystemCatalog(follower_uri, fk_prepare, 5000, null);
+    defer first_preview.deinit(a);
+    const second_preview = try client.readSystemCatalog(peer_uri, fk_prepare, 5000, null);
+    defer second_preview.deinit(a);
+    try std.testing.expectEqualStrings(first_preview.body, second_preview.body);
+    const Preview = struct {
+        child: antfly.metadata.TableRecord,
+        child_ranges: []const antfly.metadata.RangeRecord,
+        metadata_incarnation: [32]u8,
+    };
+    const preview = try std.json.parseFromSlice(Preview, a, first_preview.body, .{ .ignore_unknown_fields = true });
+    defer preview.deinit();
+    try std.testing.expectEqual(profile.incarnation, preview.value.metadata_incarnation);
+    try std.testing.expect(preview.value.child.table_id != 0);
+    try std.testing.expectEqual(@as(usize, 1), preview.value.child_ranges.len);
+    try std.testing.expectEqual(preview.value.child.table_id, preview.value.child_ranges[0].table_id);
+    var hidden = try client.fetchLinearizableTableRoutingSnapshot(peer_uri, preview.value.child.name, null);
+    defer hidden.deinit();
+    try std.testing.expectEqual(@as(usize, 0), hidden.value.tables.len);
+    try std.testing.expectError(error.GenerationPublicationNotFound, client.readSystemCatalog(peer_uri, .{ .fk_initial_create_status = preview.value.child.table_id }, 5000, null));
+    const work = try client.readSystemCatalog(follower_uri, .{ .fk_initial_create_work = 0 }, 5000, null);
+    defer work.deinit(a);
+    try std.testing.expectEqualStrings("null", work.body);
+    try std.testing.expectEqualDeep(applied_cut, try survivor.readCut());
+
     servers[2].?.deinit(shutdown.afterMilliseconds(5000));
     servers[2] = null;
     const admin_uri = try std.fmt.allocPrint(tmp, "{s}/internal/v1/catalog/linearizable-snapshot", .{follower_uri});
@@ -797,6 +833,7 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     }, credentials.primary);
     defer no_quorum.deinit(a);
     try std.testing.expectEqual(503, no_quorum.status);
+    try std.testing.expectError(error.NotLeader, client.readSystemCatalog(follower_uri, fk_prepare, 5000, null));
 }
 
 // Match the document worker's persisted outer job and inner run record.

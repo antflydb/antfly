@@ -2466,6 +2466,20 @@ pub fn mutateFkGenerationPublication(svc: anytype, alloc: std.mem.Allocator, con
     return observed;
 }
 
+pub fn prepareFkInitialCreate(svc: anytype, a: std.mem.Allocator, context: operation.RequestContext, request: fk_publication.InitialCreatePrepareRequest) ![]u8 {
+    const reads = @import("replicated_reads.zig");
+    const input: @import("server_call.zig").Call = .{ .fk_initial_create_prepare = request };
+    try reads.authorize(context, input);
+    var minimum: u16 = 0;
+    if (request.creation_copy != null) minimum = protocol.initial_fk_creation_copy_version;
+    if (request.column_sequences.len != 0) minimum = @max(minimum, protocol.initial_fk_column_sequences_version);
+    if (request.generated_constraint_names.len != 0) minimum = @max(minimum, protocol.constraint_occupancy_version);
+    if (minimum != 0) _ = try svc.ensureTableTopologyProtocolReadyWithContext(context, minimum);
+    try svc.ensureLinearizableReadWithContext(context);
+    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+    return reads.project(store, a, svc.metadata_group_id, null, context, input);
+}
+
 pub fn mutateFkInitialCreate(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, command: fk_publication.InitialCommand) ![]u8 {
     if (!context.fk_generation_publication_authority) return error.Forbidden;
     try command.validateShape();
@@ -2937,18 +2951,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             const store = svc.projectedStore() orelse return error.MissingMetadataStore;
             break :blk store.prepareRelationCreateJsonWithContext(alloc, svc.metadata_group_id, request, .query_population, context);
         },
-        .fk_initial_create_prepare => |request| blk: {
-            if (!context.fk_generation_publication_authority) return error.Forbidden;
-            if (request.creation_copy != null)
-                _ = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.initial_fk_creation_copy_version);
-            if (request.column_sequences.len != 0)
-                _ = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.initial_fk_column_sequences_version);
-            if (request.generated_constraint_names.len != 0)
-                _ = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.constraint_occupancy_version);
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.fkInitialCreatePrepareJsonWithContext(alloc, svc.metadata_group_id, request, context);
-        },
+        .fk_initial_create_prepare => |request| prepareFkInitialCreate(svc, alloc, context, request),
         .constraint_name_prepare => |request| blk: {
             if (!context.setting_admin) return error.Forbidden;
             _ = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.constraint_occupancy_version);
@@ -2964,38 +2967,8 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             try store.checkConstraintNamesWithContext(alloc, svc.metadata_group_id, request, context);
             break :blk std.json.Stringify.valueAlloc(alloc, true, .{});
         },
-        .fk_initial_child_decision => |request| blk: {
-            if (!context.fk_generation_publication_authority) return error.Forbidden;
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.fkInitialChildDecisionJson(alloc, svc.metadata_group_id, request);
-        },
         .fk_initial_create_begin => |plan| mutateFkInitialCreate(svc, alloc, context, .{ .catalog_coverage = plan.catalog_coverage, .plan_id = plan.id, .child_table_id = plan.child.table_id, .expected_revision = 0, .action = .begin, .plan = plan }),
         .fk_initial_create_mutate => |command| mutateFkInitialCreate(svc, alloc, context, command),
-        .fk_initial_create_status => |child_table_id| blk: {
-            if (!context.fk_generation_publication_authority) return error.Forbidden;
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.fkInitialCreateStatusJson(alloc, svc.metadata_group_id, child_table_id);
-        },
-        .fk_generation_table_locked => |table_id| blk: {
-            if (!context.fk_generation_publication_authority) return error.Forbidden;
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.fkGenerationTableLockedJson(alloc, svc.metadata_group_id, table_id);
-        },
-        .fk_initial_create_work => |after_child_table_id| blk: {
-            if (!context.fk_generation_publication_authority) return error.Forbidden;
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.fkInitialCreateWorkJson(alloc, svc.metadata_group_id, after_child_table_id);
-        },
-        .fk_initial_parent_decision => |request| blk: {
-            if (!context.fk_generation_publication_authority) return error.Forbidden;
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.fkInitialParentDecisionJson(alloc, svc.metadata_group_id, request);
-        },
         // A shared internal catalog read capability cannot attest to the
         // requested physical store. Leave the durable projection available to
         // a future store-bound transport, but never serve it through this
@@ -3005,7 +2978,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         .store_root_enrollment_status => |identity| storeRootEnrollmentStatus(svc, alloc, context, identity),
         .fk_initial_retirement_signed_page => |request| storeRootPage(svc, alloc, context, request),
         .setting_mutate => |request| mutateSetting(svc, alloc, context, request),
-        .store_report_basis, .write_validation_revision, .write_validation, .query_definition, .table_record_read, .resolve, .resolve_many, .sql_trigger_snapshot, .policy_publication_status, .quepaxa_replica_admission, .table_status, .list_tables => blk: {
+        .store_report_basis, .write_validation_revision, .write_validation, .query_definition, .table_record_read, .resolve, .resolve_many, .sql_trigger_snapshot, .policy_publication_status, .quepaxa_replica_admission, .table_status, .list_tables, .fk_initial_child_decision, .fk_initial_create_status, .fk_generation_table_locked, .fk_initial_create_work, .fk_initial_parent_decision => blk: {
             const reads = @import("replicated_reads.zig");
             try reads.authorize(context, input);
             try svc.ensureLinearizableReadWithContext(context);

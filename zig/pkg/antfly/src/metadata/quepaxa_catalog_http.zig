@@ -514,6 +514,7 @@ fn AdapterFor(comptime Group: type) type {
                     if (!supportsTableCatalogMutation(command.mutation)) return error.UnsupportedOperation;
                     return operations.mutateSqlCatalog(&session, a, request, command);
                 },
+                .fk_initial_create_prepare => |prepare| return operations.prepareFkInitialCreate(&session, a, request, prepare),
                 .fk_generation_publication_begin => |plan| {
                     if (!request.fk_generation_publication_authority) return error.Forbidden;
                     // This profile implements the relational shard source controls.
