@@ -13988,6 +13988,7 @@ pub const Node = struct {
         // Preserve model-selection validity in direct and brokered execution.
         execution_options.control = model_path_selection_control;
         defer scratch.free(model_path);
+        if (!decision_execution) try model_path_selection.requireConstraint(if (control) |active| active.model_selection else null);
         // Only architecture/configuration and capability are needed here.
         // Full tokenizer JSON materialization belongs to the admitted managed
         // loader; repeating it per request can exceed the request heap before
@@ -14001,7 +14002,7 @@ pub const Node = struct {
         if (usesDeclaredSpanV2Route(manifest)) {
             const json = try self.extractV2Span(scratch, model_path, &request, resolved_span_selection != null, classification_compatibility, model_path_selection_control, failure, response_limit, budget, working_bytes, allocation_failure, observer, null, manifest.gliner_specialty_profile);
             if (decision_execution) return json;
-            return self.annotateNativeExtraction(scratch, json, request.model, model_path_selection, &manifest, execution_options.max_response_bytes);
+            return self.annotateNativeExtraction(scratch, json, request.model, model_path_selection, execution_options.max_response_bytes);
         }
         if (manifest.gliner_classification_head == .label_marker_mlp) {
             try decision_executor.preflight(&request);
@@ -14021,7 +14022,7 @@ pub const Node = struct {
             if (backend == .pjrt) pipeline.batch_dispatch = null;
             const json = try decision_executor.execute(scratch, &pipeline, &request, execution_options.max_response_bytes, model_path_selection_control);
             if (decision_execution) return json;
-            return self.annotateNativeExtraction(scratch, json, request.model, model_path_selection, &manifest, execution_options.max_response_bytes);
+            return self.annotateNativeExtraction(scratch, json, request.model, model_path_selection, execution_options.max_response_bytes);
         }
         // Only a declared gliner2 2.x span checkpoint has the upstream
         // classifier head and processor contract this route executes; other
@@ -14057,7 +14058,7 @@ pub const Node = struct {
         const microbatch = if (test_qualification) null else try self.tryBoundaryRequestMicrobatch(scratch, io, loaded, &request, request_json, execution_options, working_bytes, budget);
         const json = microbatch orelse try self.executeBoundaryLoaded(scratch, loaded, &request, execution_options, budget, working_bytes, test_qualification);
         if (decision_execution) return json;
-        return self.annotateNativeExtraction(scratch, json, request.model, model_path_selection, &manifest, execution_options.max_response_bytes);
+        return self.annotateNativeExtraction(scratch, json, request.model, model_path_selection, execution_options.max_response_bytes);
     }
 
     const BoundaryRequestTicket = struct {
@@ -14788,6 +14789,7 @@ pub const Node = struct {
         // extractText/extractImages below.
         var extractor = try extractors_mod.resolve(extractor_ctx, model_name, media_shape.image_count > 0);
         defer extractor.deinit(allocator);
+        try extractor.modelSelection().requireConstraint(if (execution_control) |active| active.model_selection else null);
         var admission_manifest = try self.manifestForSelection(allocator, extractor.modelSelection());
         defer admission_manifest.deinit();
         const extraction_contract = try resolvedInferenceExecutorContract(self, "extract", &admission_manifest);
@@ -14882,7 +14884,7 @@ pub const Node = struct {
 
         return .{
             .allocator = allocator,
-            .json = try self.annotateNativeExtraction(allocator, try extractionResponseJsonAlloc(allocator, model_name, request.inputs, results), model_name, extractor.modelSelection(), &admission_manifest, request.max_response_bytes orelse 64 * 1024 * 1024),
+            .json = try self.annotateNativeExtraction(allocator, try extractionResponseJsonAlloc(allocator, model_name, request.inputs, results), model_name, extractor.modelSelection(), request.max_response_bytes orelse 64 * 1024 * 1024),
         };
     }
 
@@ -14927,6 +14929,7 @@ pub const Node = struct {
         const model_path = model_path_selection.path;
         const model_path_selection_control: ?InferenceExecutionControl = model_path_selection.bind(self.bindExecutionControl(null, execution_control orelse .{}));
         defer allocator.free(model_path);
+        try model_path_selection.requireConstraint(if (execution_control) |active| active.model_selection else null);
         const executor_contract = try resolvedSelectedExecutorContract(self, allocator, model_path_selection, "extract", model_path_selection_control);
         const schema_json = try std.json.Stringify.valueAlloc(allocator, schema, .{});
         defer allocator.free(schema_json);
@@ -14942,8 +14945,6 @@ pub const Node = struct {
         if (rebel_mod.isRebelModel(allocator, model_path)) {
             try rebel_mod.validateSchemaSupport(request.labels, request.relation_labels);
             var failure_stage: RebelExtractionFailureStage = .model_layout;
-            var manifest = try self.manifestForSelection(allocator, model_path_selection);
-            defer manifest.deinit();
             const json = try self.extractRebelJsonAlloc(
                 allocator,
                 model_path,
@@ -14954,7 +14955,7 @@ pub const Node = struct {
                 &failure_stage,
                 model_path_selection_control,
             );
-            return self.annotateNativeExtraction(allocator, json, model_name, model_path_selection, &manifest, response_limit);
+            return self.annotateNativeExtraction(allocator, json, model_name, model_path_selection, response_limit);
         }
 
         var model_handle = if (model_path_selection_control) |control|
@@ -15011,9 +15012,9 @@ pub const Node = struct {
                 if (options.resolver) |resolver_cfg| {
                     var resolved = try resolveExtractedOutput(allocator, extracted.entities, extracted.relations, resolver_cfg);
                     defer resolved.deinit(allocator);
-                    return self.annotateNativeExtraction(allocator, try entityExtractionResponseJsonAlloc(allocator, request, resolved.entities, resolved.relations, texts), model_name, model_path_selection, &model.manifest, response_limit);
+                    return self.annotateNativeExtraction(allocator, try entityExtractionResponseJsonAlloc(allocator, request, resolved.entities, resolved.relations, texts), model_name, model_path_selection, response_limit);
                 }
-                return self.annotateNativeExtraction(allocator, try entityExtractionResponseJsonAlloc(allocator, request, extracted.entities, extracted.relations, texts), model_name, model_path_selection, &model.manifest, response_limit);
+                return self.annotateNativeExtraction(allocator, try entityExtractionResponseJsonAlloc(allocator, request, extracted.entities, extracted.relations, texts), model_name, model_path_selection, response_limit);
             }
 
             const input_tokens = try pipeline.maxExtractionInputTokens(texts, labels, null);
@@ -15034,9 +15035,9 @@ pub const Node = struct {
             if (options.resolver) |resolver_cfg| {
                 var resolved = try resolveExtractedOutput(allocator, entities_for_response, null, resolver_cfg);
                 defer resolved.deinit(allocator);
-                return self.annotateNativeExtraction(allocator, try entityExtractionResponseJsonAlloc(allocator, request, resolved.entities, resolved.relations, texts), model_name, model_path_selection, &model.manifest, response_limit);
+                return self.annotateNativeExtraction(allocator, try entityExtractionResponseJsonAlloc(allocator, request, resolved.entities, resolved.relations, texts), model_name, model_path_selection, response_limit);
             }
-            return self.annotateNativeExtraction(allocator, try entityExtractionResponseJsonAlloc(allocator, request, entities_for_response, null, texts), model_name, model_path_selection, &model.manifest, response_limit);
+            return self.annotateNativeExtraction(allocator, try entityExtractionResponseJsonAlloc(allocator, request, entities_for_response, null, texts), model_name, model_path_selection, response_limit);
         }
 
         if (want_relations) return error.UnsupportedRelationExtraction;
@@ -15062,9 +15063,9 @@ pub const Node = struct {
         if (options.resolver) |resolver_cfg| {
             var resolved = try resolveExtractedOutput(allocator, entities_for_response, null, resolver_cfg);
             defer resolved.deinit(allocator);
-            return self.annotateNativeExtraction(allocator, try entityExtractionResponseJsonAlloc(allocator, request, resolved.entities, resolved.relations, texts), model_name, model_path_selection, &model.manifest, response_limit);
+            return self.annotateNativeExtraction(allocator, try entityExtractionResponseJsonAlloc(allocator, request, resolved.entities, resolved.relations, texts), model_name, model_path_selection, response_limit);
         }
-        return self.annotateNativeExtraction(allocator, try entityExtractionResponseJsonAlloc(allocator, request, entities_for_response, null, texts), model_name, model_path_selection, &model.manifest, response_limit);
+        return self.annotateNativeExtraction(allocator, try entityExtractionResponseJsonAlloc(allocator, request, entities_for_response, null, texts), model_name, model_path_selection, response_limit);
     }
 
     fn extractClassificationsDirectJsonAlloc(
@@ -15085,6 +15086,7 @@ pub const Node = struct {
         const model_path = model_path_selection.path;
         const model_path_selection_control: ?InferenceExecutionControl = model_path_selection.bind(self.bindExecutionControl(null, execution_control orelse .{}));
         defer allocator.free(model_path);
+        try model_path_selection.requireConstraint(if (execution_control) |active| active.model_selection else null);
         const executor_contract = try resolvedSelectedExecutorContract(self, allocator, model_path_selection, "extract", model_path_selection_control);
         const schema_json = try std.json.Stringify.valueAlloc(allocator, schema, .{});
         defer allocator.free(schema_json);
@@ -15190,7 +15192,7 @@ pub const Node = struct {
             .data = data,
             .usage = .{ .map = usage },
         }, .{});
-        return self.annotateNativeExtraction(allocator, json, model_name, model_path_selection, &model.manifest, response_limit);
+        return self.annotateNativeExtraction(allocator, json, model_name, model_path_selection, response_limit);
     }
 
     /// Returns a newly allocated canonical path. The caller must free it with
@@ -23494,10 +23496,10 @@ pub const Node = struct {
         if (body.resolver) |resolver_cfg| {
             var resolved = try resolveExtractedOutput(ctx.allocator, entities_for_response, null, resolver_cfg);
             defer resolved.deinit(ctx.allocator);
-            return self.buildEntityExtractionResponse(ctx, model_path_selection, &model.manifest, body, resolved.entities, resolved.relations, texts);
+            return self.buildEntityExtractionResponse(ctx, model_path_selection, body, resolved.entities, resolved.relations, texts);
         }
 
-        return self.buildEntityExtractionResponse(ctx, model_path_selection, &model.manifest, body, entities_for_response, null, texts);
+        return self.buildEntityExtractionResponse(ctx, model_path_selection, body, entities_for_response, null, texts);
     }
 
     fn extractRebel(
@@ -23510,8 +23512,6 @@ pub const Node = struct {
         want_relations: bool,
     ) !httpx.Response {
         const execution_control = model_path_selection.bind(httpInferenceExecutionControl(self, ctx));
-        var manifest = self.manifestForSelection(ctx.allocator, model_path_selection) catch |err| return modelLoadFailureResponse(ctx, err);
-        defer manifest.deinit();
         var failure_stage: RebelExtractionFailureStage = .model_layout;
         const raw = self.extractRebelJsonAlloc(
             ctx.allocator,
@@ -23546,7 +23546,7 @@ pub const Node = struct {
                 },
             };
         };
-        const json = self.annotateNativeExtraction(ctx.allocator, raw, body.model, model_path_selection, &manifest, 64 * 1024 * 1024) catch |err| return extractionDirectFailureResponse(ctx, err);
+        const json = self.annotateNativeExtraction(ctx.allocator, raw, body.model, model_path_selection, 64 * 1024 * 1024) catch |err| return extractionDirectFailureResponse(ctx, err);
         defer ctx.allocator.free(json);
         try ctx.setHeader("content-type", "application/json");
         _ = ctx.response.body(json);
@@ -23731,10 +23731,10 @@ pub const Node = struct {
             if (body.resolver) |resolver_cfg| {
                 var resolved = try resolveExtractedOutput(ctx.allocator, extracted.entities, extracted.relations, resolver_cfg);
                 defer resolved.deinit(ctx.allocator);
-                return self.buildEntityExtractionResponse(ctx, model_path_selection, &model.manifest, body, resolved.entities, resolved.relations, texts);
+                return self.buildEntityExtractionResponse(ctx, model_path_selection, body, resolved.entities, resolved.relations, texts);
             }
 
-            return self.buildEntityExtractionResponse(ctx, model_path_selection, &model.manifest, body, extracted.entities, extracted.relations, texts);
+            return self.buildEntityExtractionResponse(ctx, model_path_selection, body, extracted.entities, extracted.relations, texts);
         }
 
         const input_tokens = pipeline.maxExtractionInputTokens(texts, labels, null) catch |err|
@@ -23759,17 +23759,16 @@ pub const Node = struct {
         if (body.resolver) |resolver_cfg| {
             var resolved = try resolveExtractedOutput(ctx.allocator, entities_for_response, null, resolver_cfg);
             defer resolved.deinit(ctx.allocator);
-            return self.buildEntityExtractionResponse(ctx, model_path_selection, &model.manifest, body, resolved.entities, resolved.relations, texts);
+            return self.buildEntityExtractionResponse(ctx, model_path_selection, body, resolved.entities, resolved.relations, texts);
         }
 
-        return self.buildEntityExtractionResponse(ctx, model_path_selection, &model.manifest, body, entities_for_response, null, texts);
+        return self.buildEntityExtractionResponse(ctx, model_path_selection, body, entities_for_response, null, texts);
     }
 
     fn buildEntityExtractionResponse(
         self: *Node,
         ctx: *httpx.Context,
         model_path_selection: ResolvedModel,
-        manifest: *const manifest_mod.ModelManifest,
         request: EntityExtractionRequest,
         all_entities: []const []const @import("../pipelines/ner.zig").Entity,
         all_relations: ?[]const []const gliner_mod.Relation,
@@ -23788,7 +23787,7 @@ pub const Node = struct {
             }),
             else => return err,
         };
-        const json = self.annotateNativeExtraction(ctx.allocator, raw, request.model, model_path_selection, manifest, 64 * 1024 * 1024) catch |err| return extractionDirectFailureResponse(ctx, err);
+        const json = self.annotateNativeExtraction(ctx.allocator, raw, request.model, model_path_selection, 64 * 1024 * 1024) catch |err| return extractionDirectFailureResponse(ctx, err);
         defer ctx.allocator.free(json);
         try ctx.setHeader("content-type", "application/json");
         _ = ctx.response.body(json);
@@ -24578,17 +24577,22 @@ pub const Node = struct {
         };
         const pinned = snapshot orelse return result;
         result.identity = try a.dupe(u8, &std.fmt.bytesToHex(pinned.identity, .lower));
-        const publication = pinned.managed_publication orelse return result;
+        return self.completeExtractionAttribution(a, result, .{ .path = pinned.path, .publication = pinned.managed_publication });
+    }
+
+    fn completeExtractionAttribution(self: *Node, a: std.mem.Allocator, attribution: document_contract.ExtractionAttribution, selection: ResolvedModel) !document_contract.ExtractionAttribution {
+        const publication = selection.publication orelse return attribution;
+        var result = attribution;
         var owned_io: ?std.Io.Threaded = null;
         defer if (owned_io) |*owned| owned.deinit();
         const io = self.inferenceIo(a, null, &owned_io);
         const receipts = @import("../registry/managed_receipt.zig");
-        const root = try receipts.publicationRootAlloc(a, io, pinned.path);
-        defer a.free(root);
-        var receipt = (try receipts.loadValidated(a, io, root)) orelse return error.DocumentModelRevisionMismatch;
+        const receipt = receipts.sourceForGeneration(a, io, selection.path, publication) catch |err| switch (err) {
+            error.ModelArtifactsChanging => return error.DocumentModelRevisionMismatch,
+            else => return err,
+        };
         defer receipt.deinit();
-        if (!std.mem.eql(u8, &publication, &receipt.publication_generation)) return error.DocumentModelRevisionMismatch;
-        const source = receipt.parsed.value.source orelse return result;
+        const source = receipt.value.source orelse return result;
         const variant = source.variant[0 .. std.mem.indexOfScalar(u8, source.variant, '@') orelse source.variant.len];
         result.model = try std.fmt.allocPrint(a, "{s}/{s}:{s}", .{ source.owner, source.name, variant });
         if (source.resolved_revision) |revision| {
@@ -24598,19 +24602,18 @@ pub const Node = struct {
         return result;
     }
 
-    fn annotateNativeExtraction(self: *Node, alloc: std.mem.Allocator, json: []u8, model: []const u8, selection: ResolvedModel, manifest: *const manifest_mod.ModelManifest, limit: usize) ![]u8 {
+    fn annotateNativeExtraction(self: *Node, alloc: std.mem.Allocator, json: []u8, model: []const u8, selection: ResolvedModel, limit: usize) ![]u8 {
         errdefer alloc.free(json);
         if (json.len == 0 or json[json.len - 1] != '}') return error.InvalidExtractionResponse;
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        const binding: document_contract.Binding = .{ .name = "extractor", .model = model, .operation = .extract };
-        const attribution = self.documentExtractionAttribution(a, binding, .{
-            .binding = binding,
-            .path = selection.path,
-            .identity = try self.model_manager.modelIdentityForManifest(selection.path, manifest.*),
-            .managed_publication = selection.publication,
-        }) catch |err| switch (err) {
+        const attribution = self.completeExtractionAttribution(a, .{
+            .alias = model,
+            .provider = "antfly",
+            .model = model,
+            .identity = if (selection.publication) |publication_id| try a.dupe(u8, &std.fmt.bytesToHex(publication_id, .lower)) else null,
+        }, selection) catch |err| switch (err) {
             error.DocumentModelRevisionMismatch => return error.ModelArtifactsChanging,
             else => return err,
         };
@@ -28225,7 +28228,7 @@ pub const Node = struct {
             .data = data,
             .usage = .{ .map = usage },
         }, .{});
-        const json = self.annotateNativeExtraction(ctx.allocator, raw, body.model, model_path_selection, &model.manifest, 64 * 1024 * 1024) catch |err| return extractionDirectFailureResponse(ctx, err);
+        const json = self.annotateNativeExtraction(ctx.allocator, raw, body.model, model_path_selection, 64 * 1024 * 1024) catch |err| return extractionDirectFailureResponse(ctx, err);
         defer ctx.allocator.free(json);
         try ctx.setHeader("content-type", "application/json");
         _ = ctx.response.body(json);
@@ -61025,6 +61028,19 @@ test "extractor attribution keeps a verified installation distinct from the requ
     const a = arena.allocator();
     const binding: document_contract.Binding = .{ .name = "leaf", .model = "an-extractor-alias", .operation = .extract };
     var snapshot: document_contract.Snapshot = .{ .binding = binding, .path = path, .identity = @splat(1), .managed_publication = installation.publication_generation };
+    const unmanaged = try node.annotateNativeExtraction(a, try a.dupe(u8, "{\"data\":[]}"), binding.model, .{ .path = "/absent-extractor", .publication = null }, 1024);
+    const unmanaged_json = try std.json.parseFromSliceLeaky(std.json.Value, a, unmanaged, .{});
+    try std.testing.expect(unmanaged_json.object.get("model_attribution").?.object.get("identity") == null);
+
+    const selected: ResolvedModel = .{ .path = path, .publication = installation.publication_generation };
+    try selected.requireConstraint(selected.binding());
+    try std.testing.expectError(error.ModelArtifactsChanging, selected.requireConstraint(selected.withPath("/another-extractor").binding()));
+    try std.testing.expectError(error.ModelArtifactsChanging, selected.requireConstraint((ResolvedModel{ .path = path, .publication = null }).binding()));
+
+    const body = try node.annotateNativeExtraction(a, try a.dupe(u8, "{\"data\":[]}"), binding.model, .{ .path = path, .publication = installation.publication_generation }, 1024);
+    const json = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
+    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(installation.publication_generation, .lower), json.object.get("model_attribution").?.object.get("identity").?.string);
+
     const verified = try node.documentExtractionAttribution(a, binding, snapshot);
     try std.testing.expectEqualStrings("an-extractor-alias", verified.alias);
     try std.testing.expectEqualStrings("acme/demo:gguf:Q4_0", verified.model);

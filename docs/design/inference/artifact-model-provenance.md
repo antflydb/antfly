@@ -36,8 +36,11 @@ The durable extraction checkpoint preserves the same producer and verifiers
 when a run resumes.
 
 A managed Antfly extractor can report the concrete installed model, variant,
-and verified revision. An adapter without revision evidence leaves the revision
-absent. Gateway routing can preserve the requested alias while returning the
+and verified revision. Direct extraction uses the bound installation receipt
+as its execution identity. It reads attribution from that receipt without
+revalidating the model weights after inference. An adapter without revision
+evidence leaves the revision absent. Gateway routing can preserve the
+requested alias while returning the
 execution identity reported by the selected backend. Stored extraction rows
 carry that identity after the responses are split into individual artifacts.
 Existing indexed evidence still identifies the source text supporting individual

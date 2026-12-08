@@ -592,7 +592,15 @@ pub fn Service(comptime Node: type) type {
             for (graph.plans.items) |plan| try plans.append(a, .{ .key = plan.key, .definition = plan.definition });
             const ModelPin = struct { binding: c.Binding, identity: durable.Digest, max_total_tokens: u64, token_usage: @FieldType(c.Snapshot, "token_usage"), adjustable_output_budget: bool };
             var models = std.ArrayList(ModelPin).empty;
-            for (graph.snapshots.items) |model| try models.append(a, .{ .binding = model.binding, .identity = model.identity, .max_total_tokens = model.max_total_tokens, .token_usage = model.token_usage, .adjustable_output_budget = model.adjustable_output_budget });
+            for (graph.snapshots.items) |model| {
+                // Identical model files can be published with different
+                // resolved revisions. Replay must pin that attribution too.
+                const identity = if (model.managed_publication) |publication|
+                    durable.hash(std.mem.asBytes(&[2]durable.Digest{ model.identity, publication }))
+                else
+                    model.identity;
+                try models.append(a, .{ .binding = model.binding, .identity = identity, .max_total_tokens = model.max_total_tokens, .token_usage = model.token_usage, .adjustable_output_budget = model.adjustable_output_budget });
+            }
             try durable.pin(session, a, .{ .root = key, .definition = definition, .children = plans.items, .limits = run.limits }, .{ .models = models.items, .audio_executions = graph.audio_pins.items }, adapter_version);
             const record = try session.store.loadAt(a, session.lease.run_id, session.lease.owner, durable.now(null));
             run.limits.max_model_calls = @min(run.limits.max_model_calls, @as(usize, @intCast(record.limits.calls)));
@@ -1578,13 +1586,14 @@ pub fn Service(comptime Node: type) type {
                 const pinned = graph.snapshot(binding) orelse return error.DocumentCapabilityMismatch;
                 const current = try node.documentResolveBinding(work, binding);
                 if (!std.mem.eql(u8, pinned.path, current.path) or !std.mem.eql(u8, &pinned.identity, &current.identity) or !std.meta.eql(pinned.managed_publication, current.managed_publication) or pinned.max_total_tokens != current.max_total_tokens or pinned.token_usage != current.token_usage or pinned.adjustable_output_budget != current.adjustable_output_budget) return error.DocumentModelRevisionMismatch;
+                const selected: @import("../registry/model_selection.zig").ResolvedModel = .{ .path = pinned.path, .publication = pinned.managed_publication };
                 var response = try node.extractDirectWithControl(work, binding.model, .{
                     .inputs = &.{canonical},
                     .schema_json = try std.json.Stringify.valueAlloc(work, schema, .{}),
                     .schema_version = version.requested,
                     .options_json = try std.json.Stringify.valueAlloc(work, options, .{}),
                     .max_response_bytes = run.limits.max_output_bytes,
-                }, control);
+                }, selected.bind(control));
                 defer response.deinit();
                 const after = try node.documentResolveBinding(work, binding);
                 if (!std.mem.eql(u8, pinned.path, after.path) or !std.mem.eql(u8, &pinned.identity, &after.identity) or !std.meta.eql(pinned.managed_publication, after.managed_publication)) return error.DocumentModelRevisionMismatch;
@@ -1592,7 +1601,13 @@ pub fn Service(comptime Node: type) type {
                 try recordUsage(run, result);
                 if (@hasDecl(Node, "documentExtractionAttribution")) {
                     if (cf.field(result, "model_attribution")) |attribution| {
-                        observed = try std.json.parseFromValueLeaky(c.ExtractionAttribution, a, attribution, .{ .allocate = .alloc_always });
+                        var reported = try std.json.parseFromValueLeaky(c.ExtractionAttribution, a, attribution, .{ .allocate = .alloc_always });
+                        if (pinned.managed_publication) |generation| {
+                            if (!std.mem.eql(u8, reported.identity orelse "", &std.fmt.bytesToHex(generation, .lower))) return error.DocumentModelRevisionMismatch;
+                        } else if (reported.identity == null) {
+                            reported.identity = try a.dupe(u8, &std.fmt.bytesToHex(pinned.identity, .lower));
+                        }
+                        observed = reported;
                     }
                 }
                 try version.accept(cf.field(result, "schema_version"));
@@ -2092,6 +2107,7 @@ test "document extraction keeps independent sources atomic and reuses retained r
         require_omitted_version: bool = false,
         verifier_version: ?u32 = null,
         slides: bool = false,
+        publication: ?durable.Digest = null,
         fn documentDefinition(self: *@This(), a: A, name: []const u8, operation: c.Operation) !?[]const u8 {
             // The current PDF fixture must exhaust either budget on its first source.
             if (std.mem.eql(u8, name, "limited-output-reader")) return try a.dupe(u8,
@@ -2124,10 +2140,10 @@ test "document extraction keeps independent sources atomic and reuses retained r
                 \\{"models":[{"name":"extractor","model":"leaf","operation":"extract"},{"name":"verifier","model":"verifier","operation":"extract"}],"extract":{"model":"extractor","verification_model":"verifier","require_source_support":true},"budget":{"max_model_calls":4}}
             );
         }
-        fn documentResolveBinding(_: *@This(), _: A, binding: c.Binding) !c.Snapshot {
+        fn documentResolveBinding(self: *@This(), _: A, binding: c.Binding) !c.Snapshot {
             var identity: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(binding.model, &identity, .{});
-            return .{ .binding = binding, .path = binding.model, .identity = identity };
+            return .{ .binding = binding, .path = binding.model, .identity = identity, .managed_publication = self.publication };
         }
         fn documentDownload(self: *@This(), _: A, url: []const u8, _: usize, _: Control) !struct { data: []const u8 } {
             self.downloads += 1;
@@ -2366,6 +2382,7 @@ test "document extraction keeps independent sources atomic and reuses retained r
         defer session.deinit();
         session.io = io_impl.io();
         fake.calls = 0;
+        fake.publication = @splat(1);
         const nested = try Service(Fake).extractJson(&fake, a, nested_request, .{ .document_session = &session });
         defer a.free(nested);
         try std.testing.expectEqual(@as(usize, 3), fake.calls);
@@ -2388,6 +2405,13 @@ test "document extraction keeps independent sources atomic and reuses retained r
             try std.testing.expectEqual(@as(usize, 1), verifiers.len);
             try std.testing.expectEqualStrings("verifier", verifiers[0].object.get("model").?.string);
         }
+
+        // A new receipt may name a different revision for identical weights.
+        // Replay cannot silently relabel the existing accepted result.
+        fake.publication = @splat(2);
+        try std.testing.expectError(error.DocumentModelRevisionMismatch, Service(Fake).extractJson(&fake, a, nested_request, .{ .document_session = &resumed }));
+        try std.testing.expectEqual(@as(usize, 3), fake.calls);
+        fake.publication = null;
     }
 
     fake.with_fallback = false;
