@@ -254,7 +254,9 @@ raises SQLSTATE `39000`. Whitespace is part of the passphrase.
 The default uses AES-128, as in PostgreSQL. To encrypt a binary value with
 AES-256, call `pgp_sym_encrypt_bytea($1::bytea, $2::text, 'cipher-algo=aes256')`.
 The supported options are `cipher-algo` (`aes`, `aes128`, or `aes256`),
-`s2k-digest-algo` (`sha1` or `sha256`), `s2k-count` and `compress-algo=0`. The
+`s2k-digest-algo` (`sha1` or `sha256`), `s2k-count`, `compress-algo=0` and
+`unicode-mode` (`0` by default). Set `unicode-mode=1` to mark text packets as
+UTF-8. Binary input retains its binary packet type. The
 iterated salted passphrase derivation defaults to SHA-1 and a randomized work factor.
 An explicit `s2k-count` from 1,024 through 65,011,712 rounds up to the next
 representable OpenPGP count. The SQL execution budget applies to this work. Decryption reads the

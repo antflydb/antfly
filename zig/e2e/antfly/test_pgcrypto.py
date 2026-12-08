@@ -180,6 +180,42 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                 "SELECT pgp_sym_decrypt(%s, %s), pgp_sym_decrypt_bytea(%s, %s)",
                 (unicode_packet, password, unicode_packet, password),
             ).fetchone() == (unicode_text, unicode_text.encode())
+            notices = []
+            reference.add_notice_handler(
+                lambda notice: notices.append(notice.message_primary)
+            )
+            for source in (reference, antfly):
+                for suffix, data, kind in (
+                    ("", unicode_text, "text"),
+                    ("_bytea", unicode_text.encode(), "bytea"),
+                ):
+                    for option, unicode_literal in (
+                        ("unicode-mode=0", False),
+                        ("unicode-mode=1", not suffix),
+                        ("unicode-mode=1,unicode-mode=0", False),
+                    ):
+                        message = source.execute(
+                            f"SELECT pgp_sym_encrypt{suffix}(%s::{kind}, %s, %s)",
+                            (data, password, option),
+                        ).fetchone()[0]
+                        # PostgreSQL reports a notice if its observed
+                        # literal mode differs from expect-unicode-mode.
+                        for expected in (unicode_literal, not unicode_literal):
+                            notices.clear()
+                            assert (
+                                reference.execute(
+                                    f"SELECT pgp_sym_decrypt{suffix}(%s, %s, %s)",
+                                    (
+                                        message,
+                                        password,
+                                        f"expect-unicode-mode={int(expected)}",
+                                    ),
+                                ).fetchone()[0]
+                                == data
+                            )
+                            assert any(
+                                "unicode_mode" in notice for notice in notices
+                            ) == (expected != unicode_literal)
             antfly.execute("CREATE TABLE vault (id BIGINT PRIMARY KEY, secret bytea)")
             antfly.execute(
                 "INSERT INTO vault (id, secret) VALUES (1, pgp_sym_encrypt(%s, %s))",

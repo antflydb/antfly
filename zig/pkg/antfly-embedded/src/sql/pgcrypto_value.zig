@@ -31,6 +31,7 @@ pub const Options = struct {
     cipher: Cipher = .aes128,
     s2k_hash: S2kHash = .sha1,
     s2k_count_code: ?u8 = null,
+    unicode_mode: bool = false,
 };
 
 fn s2kByteCount(code: u8) u32 {
@@ -52,6 +53,17 @@ fn parseS2kCount(value: []const u8) !u8 {
     unreachable;
 }
 
+fn parseUnicodeMode(value: []const u8) bool {
+    // PostgreSQL uses atoi and tests whether the result is nonzero.
+    const digits = if (value[0] == '+' or value[0] == '-') value[1..] else value;
+    var count: u32 = 0;
+    for (digits) |digit| {
+        if (!std.ascii.isDigit(digit)) break;
+        count = count *% 10 +% (digit - '0');
+    }
+    return count != 0;
+}
+
 pub fn parseOptions(options: []const u8) !Options {
     var result: Options = .{};
     var remaining = options;
@@ -69,6 +81,8 @@ pub fn parseOptions(options: []const u8) !Options {
             result.s2k_hash = if (std.ascii.eqlIgnoreCase(value, "sha1")) .sha1 else if (std.ascii.eqlIgnoreCase(value, "sha256")) .sha256 else return error.PgpUnsupportedDigest;
         } else if (std.ascii.eqlIgnoreCase(name, "s2k-count")) {
             result.s2k_count_code = try parseS2kCount(value);
+        } else if (std.ascii.eqlIgnoreCase(name, "unicode-mode")) {
+            result.unicode_mode = parseUnicodeMode(value);
         } else if (!std.ascii.eqlIgnoreCase(name, "compress-algo") or !std.mem.eql(u8, value, "0")) return error.PgpInvalidOption;
         remaining = if (comma == remaining.len) "" else remaining[comma + 1 ..];
     }
@@ -305,7 +319,7 @@ pub fn encrypt(alloc: Allocator, options: Options, kind: Kind, data: []const u8,
     try writer.writeAll(entropy[0..16]);
     try writer.writeAll(entropy[14..16]);
     try writePacketHeader(&writer, 11, literal_len);
-    try writer.writeByte(@backingInt(kind));
+    try writer.writeByte(if (kind == .text and options.unicode_mode) 'u' else @backingInt(kind));
     try writer.writeAll(&.{ 0, 0, 0, 0, 0 });
     try writer.writeAll(data);
     try writer.writeAll(&mdc_header);
@@ -488,6 +502,38 @@ test "pgcrypto SQL cipher options accept the supported PostgreSQL spellings" {
     try std.testing.expectError(error.PgpUnsupportedDigest, parseOptions("s2k-digest-algo=unknown"));
     try std.testing.expectError(error.PgpInvalidOption, parseOptions("s2k-digest-algo="));
     try std.testing.expectError(error.PgpInvalidOption, parseOptions("cipher-algo="));
+    for ([_][]const u8{ "unicode-mode=1", "unicode-mode=+2", "unicode-mode=-1", "unicode-mode=09", "unicode-mode=1x" }) |option|
+        try std.testing.expect((try parseOptions(option)).unicode_mode);
+    for ([_][]const u8{ "", "unicode-mode=0", "unicode-mode=garbage", "unicode-mode=1,unicode-mode=0" }) |option|
+        try std.testing.expect(!(try parseOptions(option)).unicode_mode);
+    try std.testing.expectError(error.PgpInvalidOption, parseOptions("unicode-mode="));
+}
+
+test "pgcrypto Unicode mode sets the literal type only for text" {
+    const alloc = std.testing.allocator;
+    var work: Context = .{ .alloc = alloc };
+    const entropy: [entropy_size]u8 = @splat(0);
+    const cases = [_]struct { kind: Kind, mode: bool, literal_type: u8 }{
+        .{ .kind = .text, .mode = false, .literal_type = 't' },
+        .{ .kind = .text, .mode = true, .literal_type = 'u' },
+        .{ .kind = .binary, .mode = true, .literal_type = 'b' },
+    };
+    for (cases) |case| {
+        const options: Options = .{ .s2k_count_code = 0, .unicode_mode = case.mode };
+        const message = try encrypt(alloc, options, case.kind, "résumé", "pass", &entropy, 1024, &work);
+        defer alloc.free(message);
+        var input: []const u8 = message;
+        _ = try Packet.read(alloc, &input, 3, 13);
+        const encrypted = try Packet.read(alloc, &input, 18, 1024);
+        defer encrypted.deinit(alloc);
+        const payload = try alloc.dupe(u8, encrypted.bytes[1..]);
+        defer alloc.free(payload);
+        try crypt(true, options, payload, "pass", entropy[16..24], 0, &work);
+        input = payload[18..];
+        const literal = try Packet.read(alloc, &input, 11, 1024);
+        defer literal.deinit(alloc);
+        try std.testing.expectEqual(case.literal_type, literal.bytes[0]);
+    }
 }
 
 test "pgcrypto S2K counts round upward across all OpenPGP work factors" {
