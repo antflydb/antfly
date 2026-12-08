@@ -2442,6 +2442,13 @@ pub const GraphQueryDiagnosticSink = struct {
 };
 
 pub const IndexAliasFence = struct { name: []const u8, incarnation: u64 };
+pub const RecordedContextAudience = struct {
+    artifacts: []const []const u8,
+    /// Immutable source identities the coordinator has authorized for an
+    /// unrestricted read, in strictly increasing byte order.
+    allowed_source_ids: []const []const u8,
+};
+
 pub const QueryInferenceBinding = struct {
     connections: *const @import("../../common/config.zig").Config.ConnectionsConfig,
     principal: ?[]const u8 = null,
@@ -2462,6 +2469,9 @@ pub const SearchRequest = struct {
     /// Private authoritative metadata assertion. Zero means no active masking;
     /// a nonzero value must match the installed policy before reading data.
     index_alias_fences: []const IndexAliasFence = &.{},
+    /// Borrowed coordinator authority. Checked against the primary alongside
+    /// index incarnation checks. No completeness claim about legacy artifacts.
+    recorded_context_audience: ?RecordedContextAudience = null,
     privacy_policy_version: ?[64]u8 = null,
     // Borrowed from the trusted query coordinator. Never serialized.
     inference_binding: ?QueryInferenceBinding = null,
@@ -2693,6 +2703,7 @@ const hierarchy_children_validated_fields = [_][]const u8{
 
 const hierarchy_children_supported_internal_fields = [_][]const u8{
     "index_alias_fences",
+    "recorded_context_audience",
     "privacy_policy_version",
     "graph_work_budget",
     // Conditional delivery runs after child authorization and retrieval.

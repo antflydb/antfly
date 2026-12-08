@@ -1828,30 +1828,80 @@ fn planPublicationAudience(alloc: Allocator, reader: Reader, plan: *Plan, artifa
 pub fn publicationAudienceAlloc(alloc: Allocator, reader: Reader, artifacts: []const []const u8) ![][]const u8 {
     const Collect = struct {
         alloc: Allocator,
-        prefix_len: usize = 0,
         tables: std.StringArrayHashMapUnmanaged(void) = .empty,
 
-        fn visit(ptr: *anyopaque, key: []const u8, value: []const u8) anyerror!bool {
+        fn visit(ptr: *anyopaque, identity: []const u8) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (key.len < self.prefix_len or value.len != 0) return error.InvalidDependencyState;
-            const identity = key[self.prefix_len..];
-            if (self.tables.contains(identity)) return true;
+            if (self.tables.contains(identity)) return;
             const table = try self.alloc.dupe(u8, identity);
             errdefer self.alloc.free(table);
             try self.tables.put(self.alloc, table, {});
-            return true;
         }
     };
     var collect: Collect = .{ .alloc = alloc };
     defer collect.tables.deinit(alloc);
     errdefer for (collect.tables.keys()) |table| alloc.free(table);
+    try visitPublicationAudience(alloc, reader, artifacts, &collect, Collect.visit);
+    return alloc.dupe([]const u8, collect.tables.keys());
+}
+
+/// Check membership without allocating an audience list or inspecting any
+/// document rows. The caller pins the snapshot used by the index read.
+pub fn requirePublicationAudience(
+    alloc: Allocator,
+    reader: Reader,
+    artifacts: []const []const u8,
+    allowed_source_ids: []const []const u8,
+) !void {
+    const Check = struct {
+        allowed: []const []const u8,
+
+        fn compare(needle: []const u8, candidate: []const u8) std.math.Order {
+            return std.mem.order(u8, needle, candidate);
+        }
+
+        fn visit(ptr: *anyopaque, identity: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (std.sort.binarySearch([]const u8, self.allowed, identity, compare) == null)
+                return error.Forbidden;
+        }
+    };
+    if (artifacts.len == 0) return error.InvalidQueryRequest;
+    for (artifacts) |artifact| if (artifact.len == 0) return error.InvalidQueryRequest;
+    for (allowed_source_ids, 0..) |id, i| {
+        if (i != 0 and std.mem.order(u8, allowed_source_ids[i - 1], id) != .lt)
+            return error.InvalidQueryRequest;
+    }
+    var check: Check = .{ .allowed = allowed_source_ids };
+    try visitPublicationAudience(alloc, reader, artifacts, &check, Check.visit);
+}
+
+fn visitPublicationAudience(
+    alloc: Allocator,
+    reader: Reader,
+    artifacts: []const []const u8,
+    ctx_ptr: *anyopaque,
+    visit_fn: *const fn (*anyopaque, []const u8) anyerror!void,
+) !void {
+    const Scan = struct {
+        prefix_len: usize = 0,
+        ctx_ptr: *anyopaque,
+        visit_fn: *const fn (*anyopaque, []const u8) anyerror!void,
+
+        fn visit(ptr: *anyopaque, key: []const u8, value: []const u8) anyerror!bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (key.len < self.prefix_len or value.len != 0) return error.InvalidDependencyState;
+            try self.visit_fn(self.ctx_ptr, key[self.prefix_len..]);
+            return true;
+        }
+    };
+    var scan: Scan = .{ .ctx_ptr = ctx_ptr, .visit_fn = visit_fn };
     for (artifacts) |artifact| {
         const prefix = try publicationAudiencePrefixAlloc(alloc, artifact);
         defer alloc.free(prefix);
-        collect.prefix_len = prefix.len;
-        try reader.scanPrefix(alloc, prefix, .{ .ptr = &collect, .visit_fn = Collect.visit });
+        scan.prefix_len = prefix.len;
+        try reader.scanPrefix(alloc, prefix, .{ .ptr = &scan, .visit_fn = Scan.visit });
     }
-    return alloc.dupe([]const u8, collect.tables.keys());
 }
 
 /// Copy subscription and impact hints for documents in `[lower, upper)` from
@@ -2570,6 +2620,9 @@ test "publication audience survives replacement and split without recording reje
     }
     try testing.expectEqual(@as(usize, 4), audience.len);
     for (audience, &[_][]const u8{ "t:1", "t:2", "t:3", "t:4" }) |actual, expected| try testing.expectEqualStrings(expected, actual);
+    try requirePublicationAudience(alloc, child.reader(), &.{ "summary", "second" }, audience);
+    try testing.expectError(error.Forbidden, requirePublicationAudience(alloc, child.reader(), &.{ "summary", "second" }, audience[0..3]));
+    try testing.expectError(error.InvalidQueryRequest, requirePublicationAudience(alloc, child.reader(), &.{"summary"}, &.{ "t:2", "t:1" }));
 }
 
 test "split copies delivered inbox notices and publish intents for the moved range" {

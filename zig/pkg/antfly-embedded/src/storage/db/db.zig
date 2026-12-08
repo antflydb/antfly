@@ -54364,7 +54364,7 @@ pub const DB = struct {
         };
         const search_access = self.beginDenseSearchAccess(req);
         defer self.endDenseSearchAccess(search_access);
-        var external_work = DenseExternalWork.init(self, search_access, accounting);
+        var external_work = DenseExternalWork.init(self, search_access, accounting, req.recorded_context_audience);
         external_work.activate();
         defer external_work.deinit();
         try self.enforcePortableRuntimeGate();
@@ -54441,7 +54441,7 @@ pub const DB = struct {
     }
 
     fn queryLeaseSearchAttempt(self: *DB, alloc: Allocator, req: types.SearchRequest, allow_handoff: bool, accounting: *QueryRecoveryAccounting) !SearchWithDenseProfileResult {
-        var external_work = DenseExternalWork.init(self, .apply_shared, accounting);
+        var external_work = DenseExternalWork.init(self, .apply_shared, accounting, req.recorded_context_audience);
         if (allow_handoff) external_work.activate();
         defer if (allow_handoff) external_work.deinit();
         const db = self;
@@ -54560,7 +54560,7 @@ pub const DB = struct {
             try self.lockApplySharedForPortableRuntime();
             defer self.core.unlockApplyShared();
             _ = try @import("privacy_read.zig").requirePublished(self, alloc, req);
-            var external_work = DenseExternalWork.init(self, .apply_shared, accounting);
+            var external_work = DenseExternalWork.init(self, .apply_shared, accounting, req.recorded_context_audience);
             external_work.activate();
             defer external_work.deinit();
             const snapshot_req = try self.searchRequestAtCurrentIdentityGeneration(req);
@@ -54584,7 +54584,7 @@ pub const DB = struct {
         const search_access = self.beginDenseSearchAccess(req);
         if (bench_profile) lock_wait_ns = platform_time.monotonicNs() - lock_start_ns;
         defer self.endDenseSearchAccess(search_access);
-        var external_work = DenseExternalWork.init(self, search_access, accounting);
+        var external_work = DenseExternalWork.init(self, search_access, accounting, req.recorded_context_audience);
         external_work.activate();
         defer external_work.deinit();
         // beginDenseSearchAccess either owns apply-shared or a catalog lease
@@ -54618,10 +54618,18 @@ pub const DB = struct {
             const incarnation = self.core.index_manager.coverageGenerationForIndex(fence.name) orelse return error.CatalogGenerationChanged;
             if (incarnation != fence.incarnation) return error.CatalogGenerationChanged;
         }
+        if (req.recorded_context_audience) |audience| try self.requireRecordedContextAudience(audience);
         var snapshot_req = req;
         snapshot_req.identity_read_generation = try self.currentIdentityReadGenerationForRequest(snapshot_req.identity_read_generation);
         try self.validateResolvedDocFilterWireContext(snapshot_req);
         return snapshot_req;
+    }
+
+    fn requireRecordedContextAudience(self: *DB, audience: types.RecordedContextAudience) !void {
+        var txn = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
+        defer txn.abort();
+        var reader: context_dependency_store.TxnReader(@TypeOf(txn)) = .{ .txn = &txn };
+        try context_dependency_store.requirePublicationAudience(self.alloc, reader.reader(), audience.artifacts, audience.allowed_source_ids);
     }
 
     fn validateResolvedDocFilterWireContext(self: *DB, req: types.SearchRequest) !void {
@@ -58487,7 +58495,7 @@ pub const DB = struct {
         };
         const search_access = self.beginDenseSearchAccess(req);
         defer self.endDenseSearchAccess(search_access);
-        var external_work = DenseExternalWork.init(self, search_access, accounting);
+        var external_work = DenseExternalWork.init(self, search_access, accounting, req.recorded_context_audience);
         external_work.activate();
         defer external_work.deinit();
         // Publication can begin after the optimistic retry above. Validate
@@ -59522,6 +59530,9 @@ pub const DB = struct {
     }
 
     fn publishedDenseRequestEligible(req: types.SearchRequest) bool {
+        // This path pins the dense catalog, but does not exclude primary
+        // publications. Audience checks need the ordinary apply read lease.
+        if (req.recorded_context_audience != null) return false;
         if (req.document_authority_mode != .none) return false;
         // Graph execution must hold apply-shared from the retirement-gate
         // check through the entire read. The published-dense lease only pins
@@ -59569,9 +59580,11 @@ pub const DB = struct {
         sequence: u64 = 0,
         catalog_generation: u64 = 0,
         changed: bool = false,
+        recorded_context_audience: ?types.RecordedContextAudience,
+        recheck_audience: bool = false,
 
-        fn init(db: *DB, access: DenseSearchAccess, accounting: *QueryRecoveryAccounting) @This() {
-            return .{ .db = db, .access = access, .accounting = accounting };
+        fn init(db: *DB, access: DenseSearchAccess, accounting: *QueryRecoveryAccounting, audience: ?types.RecordedContextAudience) @This() {
+            return .{ .db = db, .access = access, .accounting = accounting, .recorded_context_audience = audience };
         }
 
         fn activate(self: *@This()) void {
@@ -59630,6 +59643,7 @@ pub const DB = struct {
                 self.db.core.lockApplyShared();
                 self.db.endPublishedDenseSearch();
                 self.catalog = false;
+                self.recheck_audience = self.recorded_context_audience != null;
             }
             self.changed = self.changed or self.db.core.nextDerivedSequence() != self.sequence or
                 self.db.core.index_manager.write_plan_generation.load(.acquire) != self.catalog_generation;
@@ -59643,6 +59657,10 @@ pub const DB = struct {
         fn validate(raw: *anyopaque) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             if (self.changed) return error.QueryReadRetry;
+            if (self.recheck_audience) {
+                try self.db.requireRecordedContextAudience(self.recorded_context_audience.?);
+                self.recheck_audience = false;
+            }
         }
     };
 
@@ -174888,6 +174906,19 @@ test "db context sources evaluate antfly filter trees with storage row filters" 
     try std.testing.expectEqual(@as(usize, 1), recorded_tables.value.len);
     const duplicate_names = "{\"mode\":\"context_read\",\"context\":{\"op\":\"artifact_publication_audience\",\"key\":\"\",\"names\":[\"summary\",\"summary\"]}}";
     try std.testing.expectError(error.InvalidArgument, db.lookupRelationalTopology(alloc, duplicate_names, .{}));
+
+    var scoped: types.SearchRequest = .{ .recorded_context_audience = .{ .artifacts = &.{"summary"}, .allowed_source_ids = &.{} } };
+    try std.testing.expectError(error.Forbidden, db.search(alloc, scoped));
+    try std.testing.expectError(error.Forbidden, db.collectSearchRequestTextStats(alloc, scoped));
+    try std.testing.expectError(error.Forbidden, db.preflightSearchRequest(alloc, scoped, 1));
+    {
+        var lease = try db.beginQueryReadLease();
+        defer lease.release();
+        try std.testing.expectError(error.Forbidden, lease.search(alloc, scoped));
+    }
+    scoped.recorded_context_audience.?.allowed_source_ids = recorded_tables.value;
+    var admitted = try db.search(alloc, scoped);
+    defer admitted.deinit();
 
     const control = "{\"mode\":\"context_read\",\"context\":{\"op\":\"artifact_projection_evidence\",\"key\":\"doc:a\",\"names\":[\"summary\",\"missing\"],\"fields\":[\"_artifacts\"],\"include_all_fields\":false}}";
     try std.testing.expect(try wire.isPrivateArtifactEvidenceRead(alloc, control));
