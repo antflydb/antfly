@@ -317,9 +317,18 @@ def test_named_dictation_cleanup_and_streaming(tmp_path, provider):
         ), empty_segment.text
         assert len(state["cleanup"]) == clean_before
 
+        framed_audio = audio
+        mime = "audio/wav"
+        if provider == "apple":
+            # The original WAV also runs through the JSON path above.
+            framed_audio = (
+                Path(__file__).resolve().parents[2]
+                / "lib/transcribing/src/testdata/apple-speech.webm"
+            ).read_bytes()
+            mime = "audio/webm;codecs=opus"
         framed_result = requests.post(
             server.url + "/ai/v1/dictate",
-            data=frame({**request, "audio": "attachment:0"}, audio),
+            data=frame({**request, "audio": "attachment:0"}, framed_audio, mime),
             headers={"Content-Type": "application/vnd.antfly.attachments.v1"},
             timeout=40,
         )
