@@ -152,10 +152,12 @@ which should be narrowed or given `expect=`.
    collects per-process NDJSON from `ANTFLY_TRACE_DIR`, and replays it through
    `Traceetcdraft.tla` and `storage/db/TraceAntflyTransaction.tla`. These are
    the only models tied to running code.
-4. **Simulator histories (one model so far).** `make tla-conformance` records
+4. **Simulator histories (two models so far).** `make tla-conformance` records
    VOPR histories of the `distributed-transaction-lifecycle` scenario, exports
    each one, and replays it through
-   `storage/db/TraceAntflyDistributedTransactionRecovery.tla`; see
+   `storage/db/TraceAntflyDistributedTransactionRecovery.tla`, and the
+   `serverless-publication` scenario through
+   `serverless/TraceAntflyServerlessPublication.tla`; see
    [Trace conformance](#trace-conformance). Other `Trace*` modules (for
    example `metadata/TraceAntflyPlacementReadiness.tla`) define an event
    vocabulary but have no producer yet. No hand-written fixtures are checked
@@ -258,9 +260,12 @@ and the gate's JSON results, as a workflow artifact.
 `HISTORIES` (default 200) VOPR histories of one scenario with seeds 1..N,
 exports each with `vopr tla --domain transaction`, and runs TLC on the
 `witness` section of the scenario's Trace module, once per distinct export.
-Only `SCENARIO=distributed-transaction` (`distributed-transaction-lifecycle`,
-checked by `storage/db/TraceAntflyDistributedTransactionRecovery.tla`) is wired
-today. The run directory `zig/.tla-conformance/<timestamp>-<scenario>/`
+The default is `SCENARIO=distributed-transaction` (`distributed-transaction-lifecycle`,
+checked by `storage/db/TraceAntflyDistributedTransactionRecovery.tla`).
+`SCENARIO=serverless-publication DOMAIN=serverless
+TRACE_MODEL_CONFORMANCE=TraceAntflyServerlessPublication` runs production
+serverless publishers, retention, and a reader (export domain `serverless`).
+The run directory `zig/.tla-conformance/<timestamp>-<scenario>/`
 (gitignored) holds the histories, the NDJSON exports, each TLC log and witness,
 `results.jsonl`, and `coverage.json`. `scripts/tla-conformance.py --validate
 <file.ndjson>...` checks existing exports without the simulator.
