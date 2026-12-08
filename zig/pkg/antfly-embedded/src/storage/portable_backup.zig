@@ -3834,6 +3834,47 @@ pub fn fenceMissingRestoredContextAudiences(alloc: Allocator, store: *DocStore, 
     }
 }
 
+/// Keep historical server table IDs from becoming grants in a different
+/// metadata incarnation. Independent native restore has no cohort mapping.
+pub fn unbindHistoricalNativeContextAudiences(alloc: Allocator, store: *DocStore, cancellation: @import("antfly_cancellation").CancellationToken) !void {
+    const prefix = &context_dependency.publication_audience_prefix;
+    var continuation: std.ArrayList(u8) = .empty;
+    defer continuation.deinit(alloc);
+    try continuation.appendSlice(alloc, prefix);
+    while (true) {
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        var writes: std.ArrayList(KVPair) = .empty;
+        var deletes: std.ArrayList([]const u8) = .empty;
+        const more = page: {
+            var read = try store.beginReadTxn();
+            defer read.abort();
+            var cursor = try read.openCursor();
+            defer cursor.close();
+            var entry = try cursor.seekAtOrAfter(continuation.items);
+            var examined: usize = 0;
+            while (entry) |row| : (entry = try cursor.next()) {
+                if (!std.mem.startsWith(u8, row.key, prefix)) break;
+                try cancellation.check();
+                // Both the old and new keys count toward the write budget.
+                if (writes.items.len == 8 or examined == 1024) {
+                    continuation.clearRetainingCapacity();
+                    try continuation.appendSlice(alloc, row.key);
+                    break :page true;
+                }
+                examined += 1;
+                const rebound = try context_dependency.unbindRestoredServerAudienceKeyAlloc(a, row.key, row.value) orelse continue;
+                try writes.append(a, .{ .key = rebound, .value = "" });
+                try deletes.append(a, try a.dupe(u8, row.key));
+            }
+            break :page false;
+        };
+        if (writes.items.len != 0) try store.putBatch(writes.items, deletes.items);
+        if (!more) return;
+    }
+}
+
 fn importPortableDerivedBlocks(alloc: Allocator, store: *DocStore, reader: anytype, opts: ImportOptions) !void {
     _ = try reader.readHeader();
     while (reader.hasRemaining()) {
@@ -7059,10 +7100,56 @@ test "direct portable restore fences context outputs with missing archived audie
         try std.testing.expectError(error.NotFound, destination.get(alloc, context_dependency.publication_audience_prefix ++ "recorded\x00\x00" ++ context_dependency.missing_restored_audience));
         try std.testing.expectError(error.NotFound, destination.get(alloc, context_dependency.publication_audience_prefix ++ "plain\x00\x00" ++ context_dependency.missing_restored_audience));
         try destination.put(context_dependency.publication_audience_prefix ++ "old\x00\x00srv:7", "");
-        var snapshot = try destination.beginReadTxn();
-        defer snapshot.abort();
-        var reader: context_dependency.TxnReader(@TypeOf(snapshot)) = .{ .txn = &snapshot };
-        try std.testing.expectError(error.Forbidden, context_dependency.requirePublicationAudience(alloc, reader.reader(), &.{"old"}, &.{"srv:7"}));
+        {
+            var snapshot = try destination.beginReadTxn();
+            defer snapshot.abort();
+            var reader: context_dependency.TxnReader(@TypeOf(snapshot)) = .{ .txn = &snapshot };
+            try std.testing.expectError(error.Forbidden, context_dependency.requirePublicationAudience(alloc, reader.reader(), &.{"old"}, &.{"srv:7"}));
+        }
+        if (from_file) {
+            const unbound = context_dependency.publication_audience_prefix ++ "native\x00\x00restore:unbound:srv:7";
+            try destination.put(unbound, "");
+            const recorded_names: []const []const u8 = &.{"recorded"};
+            const earlier = earlier: {
+                var snapshot = try destination.beginReadTxn();
+                defer snapshot.abort();
+                var reader: context_dependency.TxnReader(@TypeOf(snapshot)) = .{ .txn = &snapshot };
+                break :earlier try context_dependency.publicationAudienceAlloc(alloc, reader.reader(), recorded_names);
+            };
+            defer {
+                for (earlier) |id| alloc.free(id);
+                alloc.free(earlier);
+            }
+            try std.testing.expectEqual(1, earlier.len);
+            try std.testing.expect(context_dependency.isUnqualifiedRestoredAudience(earlier[0]));
+
+            var successor_backup = std.Io.Writer.Allocating.init(alloc);
+            defer successor_backup.deinit();
+            try exportPortableToWriter(alloc, &destination, &successor_backup.writer);
+            var successor_tmp = std.testing.tmpDir(.{});
+            defer successor_tmp.cleanup();
+            var successor = try openTestStore(alloc, &successor_tmp);
+            defer successor.close();
+            try importPortableWithOptions(alloc, &successor, successor_backup.written(), .{ .unpublished_staging = true });
+
+            for ([_][]const u8{ old, companion, unbound }) |key| {
+                const value = try successor.get(alloc, key);
+                defer alloc.free(value);
+                try std.testing.expectEqualStrings("", value);
+            }
+            var snapshot = try successor.beginReadTxn();
+            defer snapshot.abort();
+            var reader: context_dependency.TxnReader(@TypeOf(snapshot)) = .{ .txn = &snapshot };
+            const recorded = try context_dependency.publicationAudienceAlloc(alloc, reader.reader(), recorded_names);
+            defer {
+                for (recorded) |id| alloc.free(id);
+                alloc.free(recorded);
+            }
+            try std.testing.expectEqual(1, recorded.len);
+            try std.testing.expectEqualStrings(earlier[0], recorded[0]);
+            for ([_][]const u8{ "old", "companion", "recorded", "native" }) |name|
+                try std.testing.expectError(error.Forbidden, context_dependency.requirePublicationAudience(alloc, reader.reader(), &.{name}, &.{"srv:7"}));
+        }
     }
 }
 

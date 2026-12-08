@@ -29477,8 +29477,10 @@ pub const DB = struct {
         // active/historical constraints and integrity records remain rejected.
         if (detach_backup_fence)
             try opened_primary.store.delete(@import("relational/integrity/topology.zig").fence_key);
-        if (purpose == .historical_table)
+        if (purpose == .historical_table) {
+            try portable_backup.unbindHistoricalNativeContextAudiences(alloc, &opened_primary.store, cancellation);
             try portable_backup.fenceMissingRestoredContextAudiences(alloc, &opened_primary.store, &.{}, cancellation);
+        }
         if (!streaming_store)
             try db_core.importChangeJournalSnapshot(alloc, &opened_primary.store, snapshot_root);
         // The candidate root owns its identity. Creating it while the staged
@@ -155987,6 +155989,14 @@ test "db restore snapshot recreates logical store for durable lsm primary backen
         const catalog = try enrichments.serializeCatalog(alloc, &.{.{ .name = "legacy_native", .kind = .asset, .source_field = "title", .context_sources_json = sources, .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}" }});
         defer alloc.free(catalog);
         try db.core.store.put(@import("artifact_inventory.zig").enrichment_key, catalog);
+        const audience = @import("enrichment/context_dependency_store.zig");
+        const prefix = audience.publication_audience_prefix ++ "recorded_native\x00\x00";
+        for (1..12) |table| {
+            var raw: [audience.max_server_table_identity_len]u8 = undefined;
+            const key = try std.mem.concat(alloc, u8, &.{ prefix, audience.formatServerTableIdentity(&raw, table) });
+            defer alloc.free(key);
+            try db.core.store.put(key, "");
+        }
         _ = try db.snapshot("snap1");
     }
 
@@ -156020,6 +156030,19 @@ test "db restore snapshot recreates logical store for durable lsm primary backen
     const fence = try restored.core.store.get(alloc, key);
     defer alloc.free(fence);
     try std.testing.expectEqualStrings("", fence);
+    const recorded = audience.publication_audience_prefix ++ "recorded_native\x00\x00";
+    for (1..12) |table| {
+        var raw: [audience.max_server_table_identity_len]u8 = undefined;
+        const identity = audience.formatServerTableIdentity(&raw, table);
+        const old_key = try std.mem.concat(alloc, u8, &.{ recorded, identity });
+        defer alloc.free(old_key);
+        try std.testing.expectError(error.NotFound, restored.core.store.get(alloc, old_key));
+        const new_key = try std.mem.concat(alloc, u8, &.{ recorded, "restore:unbound:", identity });
+        defer alloc.free(new_key);
+        const value = try restored.core.store.get(alloc, new_key);
+        defer alloc.free(value);
+        try std.testing.expectEqualStrings("", value);
+    }
 
     var result = try restored.search(alloc, .{
         .index_name = "ft_v1",

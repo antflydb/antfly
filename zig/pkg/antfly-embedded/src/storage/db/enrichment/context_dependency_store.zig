@@ -1829,6 +1829,17 @@ pub fn publicationAudienceIdentityOffset(key: []const u8) !usize {
     return error.InvalidDependencyState;
 }
 
+/// Server table IDs have authority only within their metadata incarnation.
+pub fn unbindRestoredServerAudienceKeyAlloc(alloc: Allocator, key: []const u8, value: []const u8) !?[]const u8 {
+    const offset = try publicationAudienceIdentityOffset(key);
+    if (value.len != 0) return error.InvalidDependencyState;
+    const identity = key[offset..];
+    if (parseServerTableIdentity(identity) == null) return null;
+    const unbound = restored_audience_identity_prefix ++ "unbound:";
+    if (key.len + unbound.len > 1024 * 1024) return error.TransactionTooLarge;
+    return try std.mem.concat(alloc, u8, &.{ key[0..offset], unbound, identity });
+}
+
 /// Keep the original source identity under its archive's manifest digest.
 /// Re-exporting a restored record preserves its original qualification scope.
 pub fn rebindPublicationAudienceToArchive(alloc: Allocator, key: []const u8, manifest_digest: Digest) ![]const u8 {
