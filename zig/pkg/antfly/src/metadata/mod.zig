@@ -22,6 +22,7 @@ pub const authority = @import("authority.zig");
 pub const agent_placement = @import("agent_placement.zig");
 pub const quepaxa_catalog = @import("quepaxa_catalog.zig");
 pub const quepaxa_catalog_host = @import("quepaxa_catalog_host.zig");
+pub const quepaxa_catalog_http = @import("quepaxa_catalog_http.zig");
 pub const quepaxa_jobs = @import("quepaxa_jobs.zig");
 pub const job_state = @import("job_state.zig");
 pub const incarnation = @import("antfly_local_sources").metadata_incarnation;

@@ -324,6 +324,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         module.addImport("antfly", antfly_mod);
         module.addImport("raft_engine", raft_engine_mod);
         module.addImport("quepaxa", quepaxa_mod);
+        if (comptime std.mem.eql(u8, suite[1], "metadata_replication_test.zig")) module.addImport("httpx", httpx_mod);
         const run = b.addRunArtifact(b.addTest(.{ .root_module = module, .filters = &.{"QuePaxa HTTP"} }));
         b.step(suite[0], suite[2]).dependOn(&run.step);
         quepaxa_http.dependOn(&run.step);

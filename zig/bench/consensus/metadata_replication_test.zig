@@ -245,17 +245,67 @@ test "QuePaxa HTTP hosted catalog shares peer listeners through restart" {
     try hosts[0].?.activate();
     const source = &hosts[0].?.voter.catalog;
     const token = try source.claimWork(0);
-    const receipt = try source.publishWork(token, 1, .{ .upsert_table = .{ .table_id = 7, .name = "hosted" } });
+    const receipt = try source.publishWork(token, 1, .{ .apply_table_topology = .{ .create = .{
+        .expected_transition_generation = 0,
+        .table = .{ .table_id = 7, .name = "hosted", .min_ranges = 1 },
+        .ranges = &.{.{ .group_id = 301, .range_id = 301, .table_id = 7, .start_key = "" }},
+    } } });
     hosts[0].?.deinit();
     hosts[0] = null;
 
     const survivor = hosts[1].?;
+    const httpx = @import("httpx");
+    var routing = antfly.metadata.http_server.MetadataHttpServer.init(a, .{}, antfly.metadata.quepaxa_catalog_http.routingSource(&survivor.voter.catalog));
+    var server = httpx.Server.initWithConfig(a, io, .{ .host = "127.0.0.1", .port = 0, .borrow_http_runtime_io = true, .h1_disconnect_cancellation = .disabled });
+    defer server.deinit();
+    try routing.registerAuthoritativeRoutingReads(&server);
+    var listener = httpx.ListenerTask.init(&server);
+    try listener.start();
+    defer {
+        listener.requestStop();
+        listener.join() catch unreachable;
+    }
+    const uri = try std.fmt.allocPrint(tmp, "http://{f}", .{server.boundAddress() orelse return error.AddressNotAvailable});
+    var executor = antfly.raft.transport.StdHttpExecutor.init(a, .{ .request_timeout_ms = 5000 });
+    defer executor.deinit();
+    var client = antfly.metadata.http_client.MetadataHttpClient.init(a, executor.executor());
+    try std.testing.expect(survivor.log.committed < receipt.index);
+    var route = try client.fetchLinearizableTableRoutingSnapshot(uri, "hosted", null);
+    defer route.deinit();
+    try std.testing.expectEqual(catalog_group, route.value.metadata_group_id);
+    try std.testing.expectEqualDeep(@as(?[32]u8, profile.incarnation), route.value.metadata_incarnation);
+    try std.testing.expectEqual(1, route.value.tables.len);
+    try std.testing.expectEqual(1, route.value.ranges.len);
+    try std.testing.expectEqualStrings("hosted", route.value.tables[0].name);
+    try std.testing.expectEqual(301, route.value.ranges[0].group_id);
+    var all = try client.fetchLinearizableRoutingSnapshot(uri, null);
+    defer all.deinit();
+    try std.testing.expectEqualDeep(route.value.change_token, all.value.change_token);
+    var cursor = try client.fetchRoutingToken(uri, null);
+    defer cursor.deinit();
+    try std.testing.expectEqualDeep(route.value.change_token, cursor.value);
+    var admission = try client.fetchDecisionAdmission(uri, .{ .table_id = 7, .table_name = "hosted" }, null);
+    defer admission.deinit();
+    try std.testing.expect(admission.value.stable);
+    try std.testing.expectEqual(cursor.value.revision, admission.value.catalog_revision);
+    const range = route.value.ranges[0];
+    const manager = antfly.metadata.table_manager;
+    var ready = try client.fetchOwnerReadiness(uri, .{ .table_id = 7, .owners = &.{.{
+        .group_id = range.group_id,
+        .shard_id = manager.rangeDocIdentityShardId(range),
+        .range_id = manager.rangeDocIdentityRangeId(range),
+    }} }, null);
+    defer ready.deinit();
+    try std.testing.expectEqual(.ready, ready.value.status);
     try std.testing.expectEqual(receipt.index, (try survivor.voter.catalog.waitForApplied(receipt)).applied_index);
     const row = (try survivor.store.getTable(tmp, catalog_group, 7)) orelse return error.MissingTable;
     try std.testing.expectEqualStrings("hosted", row.name);
     var rng = std.Random.DefaultPrng.init(333);
     try std.testing.expectEqual(1, try cluster.peers[0].submit(1, "unrelated group still serves", rng.random(), 64));
 
+    hosts[2].?.deinit();
+    hosts[2] = null;
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, client.fetchRoutingToken(uri, null));
     profile.mode = .recover;
     hosts[0] = try Host.openOnRouter(a, io, profile, addresses[0].node_id, &addresses, roots[0], key, null, &cluster.routers[0]);
     try std.testing.expectEqual(receipt.index, (try hosts[0].?.voter.catalog.waitForApplied(receipt)).applied_index);
