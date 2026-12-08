@@ -11936,6 +11936,11 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
             var parsed_admission = try std.json.parseFromSlice(initial_placement.Admission, alloc, admission, .{});
             defer parsed_admission.deinit();
             try std.testing.expectEqualDeep(hidden_proof, parsed_admission.value.genesis.fk_reservation.?);
+            const private_initial = parsed_admission.value.private_initial orelse return error.TestUnexpectedResult;
+            try private_initial.requireReservation(hidden_proof);
+            try std.testing.expectEqualStrings(candidate.child.name, private_initial.table_name);
+            try std.testing.expectEqualStrings(candidate.child_ranges[0].start_key, private_initial.start_key);
+            try std.testing.expectEqual(candidate.child.table_id, private_initial.bootstrap.namespace.table_id);
             var txn = try store.store.beginReadTxn();
             defer txn.abort();
             var key: [256]u8 = undefined;
@@ -54876,10 +54881,23 @@ pub const RaftApplyStore = struct {
         const intent = (try self.loadPlacementIntentTxn(&txn, try placementKeyForGroup(&key, metadata_group, request.group_id, request.node_id))) orelse return a.dupe(u8, "null");
         defer raft_reconciler.freeIntentOwned(self.alloc, intent);
         if (intent.store_id != request.store_id) return a.dupe(u8, "null");
+        if (!genesis.value.matchesPlacement(intent)) return error.InvalidInitialPlacement;
+        const member = genesis.value.members[@intCast(intent.record.replica_id - 1)];
+        const store = (try self.loadStoreHeaderTxn(&txn, metadata_group, request.store_id)) orelse return a.dupe(u8, "null");
+        defer metadata_table_manager.freeStore(self.alloc, store);
+        if (!store.live or store.drain_requested or store.node_id != member.node_id or
+            store.replica_root_incarnation != member.root_incarnation or
+            !std.mem.eql(u8, &store.replica_root_public_key, &member.root_public_key))
+            return a.dupe(u8, "null");
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const tmp = arena.allocator();
+        var private_initial: ?initial_placement.PrivateInitial = null;
         if (genesis.value.fk_reservation) |proof| {
             const reservation = try stagingGet(&txn, try fk_generation_publication.initialGroupKey(&key, metadata_group, request.group_id));
             if (reservation) |raw| {
                 if (!proof.activeMatches(try fk_generation_publication.InitialGroupReservation.decode(raw))) return a.dupe(u8, "null");
+                private_initial = (try self.privateQuePaxaInitialTxn(tmp, &txn, metadata_group, request.group_id, proof)) orelse return a.dupe(u8, "null");
             } else {
                 // Release removes the private reservation atomically with
                 // public routing. Keep the same genesis for that exact range.
@@ -54889,15 +54907,47 @@ pub const RaftApplyStore = struct {
                 if (range.table_id != proof.child_table_id or range.range_id != proof.range_id) return a.dupe(u8, "null");
             }
         }
-        if (!genesis.value.matchesPlacement(intent)) return error.InvalidInitialPlacement;
-        const member = genesis.value.members[@intCast(intent.record.replica_id - 1)];
-        const store = (try self.loadStoreHeaderTxn(&txn, metadata_group, request.store_id)) orelse return a.dupe(u8, "null");
-        defer metadata_table_manager.freeStore(self.alloc, store);
-        if (!store.live or store.drain_requested or store.node_id != member.node_id or
-            store.replica_root_incarnation != member.root_incarnation or
-            !std.mem.eql(u8, &store.replica_root_public_key, &member.root_public_key))
-            return a.dupe(u8, "null");
-        return std.json.Stringify.valueAlloc(a, initial_placement.Admission{ .genesis = genesis.value, .intent = intent }, .{});
+        const bytes = try std.json.Stringify.valueAlloc(a, initial_placement.Admission{ .genesis = genesis.value, .intent = intent, .private_initial = private_initial }, .{});
+        errdefer a.free(bytes);
+        if (bytes.len > initial_placement.Admission.max_wire_bytes) return error.CatalogCommandTooLarge;
+        return bytes;
+    }
+
+    fn privateQuePaxaInitialTxn(self: *RaftApplyStore, tmp: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, shard: u64, proof: fk_generation_publication.InitialPlacementProof) !?initial_placement.PrivateInitial {
+        var key: [256]u8 = undefined;
+        const bytes = (try stagingGet(txn, try fk_generation_publication.initialKey(&key, group, proof.child_table_id))) orelse return null;
+        const publication = try std.json.parseFromSliceLeaky(fk_generation_publication.InitialPublication, tmp, bytes, .{});
+        if (!std.mem.eql(u8, &publication.plan.id, &proof.plan_id) or
+            !std.mem.eql(u8, &publication.plan_digest, &proof.plan_digest) or
+            publication.plan.child.table_id != proof.child_table_id or
+            publication.plan.retirement_scope != .hosted_store or
+            publication.phase == .preparing_support or publication.phase == .published or publication.phase == .canceled)
+            return null;
+        try publication.validateState(self.alloc);
+        const range = for (publication.plan.child_ranges) |entry| {
+            if (entry.group_id == shard and entry.range_id == proof.range_id and entry.table_id == proof.child_table_id) break entry;
+        } else return null;
+        const result: initial_placement.PrivateInitial = .{
+            .table_name = publication.plan.child.name,
+            .start_key = range.start_key,
+            .end_key = range.end_key orelse "",
+            .storage = publication.plan.child.storage,
+            .bootstrap = .{
+                .plan_id = proof.plan_id,
+                .plan_digest = proof.plan_digest,
+                .namespace = .{
+                    .table_id = proof.child_table_id,
+                    .shard_id = metadata_table_manager.rangeDocIdentityShardId(range),
+                    .range_id = metadata_table_manager.rangeDocIdentityRangeId(range),
+                },
+                .schema_version = publication.candidate.schema_version,
+                .schema_digest = publication.candidate.schema_digest,
+                .public_schema_json_digest = publication.candidate.public_schema_json_digest,
+                .catalog_digest = publication.candidate.catalog_digest,
+            },
+        };
+        try result.requireReservation(proof);
+        return result;
     }
 
     fn applyPlacementCompareAndUpsertTxn(

@@ -50,19 +50,30 @@ pub const Binding = struct {
     metadata_group: u64,
     metadata_incarnation: metadata.MetadataClusterIncarnation,
     native_first: bool = false,
+    fk_reservation: ?@import("../metadata/fk_generation_publication.zig").InitialPlacementProof = null,
 
     pub fn applicationId(self: Binding) !u64 {
         if (self.table.len == 0 or self.table_id == 0 or self.metadata_group == 0 or !incarnation.isValid(self.metadata_incarnation))
             return error.InvalidTableBinding;
         var hash = std.crypto.hash.Blake3.init(.{});
         if (linked_storage and self.native_first) return error.StorageKernelOwnerUnavailable;
-        hash.update(if (self.native_first) "antfly-quepaxa-native-first-table-v1" else "antfly-quepaxa-routed-table-v1");
+        hash.update(if (self.fk_reservation != null) "antfly-quepaxa-initial-fk-table-v1" else if (self.native_first) "antfly-quepaxa-native-first-table-v1" else "antfly-quepaxa-routed-table-v1");
         hash.update(&self.metadata_incarnation);
         var fields: [18]u8 = undefined;
         std.mem.writeInt(u16, fields[0..2], row_protocol, .big);
         std.mem.writeInt(u64, fields[2..10], self.metadata_group, .big);
         std.mem.writeInt(u64, fields[10..18], self.table_id, .big);
         hash.update(&fields);
+        if (self.fk_reservation) |proof| {
+            if (self.native_first or proof.child_table_id != self.table_id or proof.range_id == 0 or
+                std.mem.allEqual(u8, &proof.plan_id, 0) or std.mem.allEqual(u8, &proof.plan_digest, 0))
+                return error.InvalidTableBinding;
+            hash.update(&proof.plan_id);
+            hash.update(&proof.plan_digest);
+            var range: [8]u8 = undefined;
+            std.mem.writeInt(u64, &range, proof.range_id, .big);
+            hash.update(&range);
+        }
         hash.update(self.table);
         var digest: [32]u8 = undefined;
         hash.final(&digest);

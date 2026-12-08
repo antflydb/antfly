@@ -27809,7 +27809,8 @@ pub const DataServer = struct {
 
     fn quepaxaPlacementHere(snapshot: *const antfly.metadata_api.AdminSnapshot, intent: antfly.raft.PlacementIntent, registration: StoreRegistrationConfig) bool {
         return intent.record.bootstrap_mode == .quepaxa_genesis and intent.record.local_node_id == registration.node_id and
-            intent.store_id == registration.store_id and findRangeByGroupId(snapshot.ranges, intent.record.group_id) != null;
+            intent.store_id == registration.store_id and
+            (findRangeByGroupId(snapshot.ranges, intent.record.group_id) != null or intent.record.initial_fk_root_generation != 0);
     }
 
     fn syncQuePaxaShards(
@@ -27822,10 +27823,10 @@ pub const DataServer = struct {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        var desired: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        var desired: std.AutoHashMapUnmanaged(u64, antfly.raft.PlacementIntent) = .empty;
         for (snapshot.placement_intents) |intent| {
             if (quepaxaPlacementHere(snapshot, intent, registration))
-                try desired.put(a, intent.record.group_id, {});
+                try desired.put(a, intent.record.group_id, intent);
         }
         const mounted = try host.mountedGroups(a);
         if (mounted.len == 0 and desired.count() == 0) return;
@@ -27863,8 +27864,9 @@ pub const DataServer = struct {
         const projection = apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
         const root = self.write_source.replica_root_dir;
         const identity = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, host.io, root);
-        var it = desired.keyIterator();
-        while (it.next()) |id| {
+        var it = desired.iterator();
+        while (it.next()) |entry| {
+            const id = entry.key_ptr;
             try host.remember(id.*);
             if (host.route(id.*) == .mounted) continue;
             const response = try remote.readSystemCatalogAtIdentity(a, .{}, .{ .quepaxa_replica_admission = .{
@@ -27874,25 +27876,54 @@ pub const DataServer = struct {
             } }, catalog);
             const admission = (try std.json.parseFromSliceLeaky(?@import("../metadata/initial_placement.zig").Admission, a, response, .{})) orelse continue;
             if (admission.genesis.group_id != id.*) return error.WrongReplicaPlacement;
-            const range = findRangeByGroupId(snapshot.ranges, id.*) orelse continue;
-            const table = findTableById(snapshot.tables, range.table_id) orelse continue;
+            const observed = entry.value_ptr.*;
+            if (admission.intent.store_id != observed.store_id or !std.meta.eql(admission.intent.record, observed.record)) continue;
+            const placement_authority: @import("quepaxa_replica.zig").PlacementAuthority = .{
+                .catalog = catalog,
+                .assignment = admission,
+                .local_root = .{
+                    .node_id = registration.node_id,
+                    .store_id = registration.store_id,
+                    .root_incarnation = identity.root_incarnation,
+                    .root_public_key = identity.public_key,
+                },
+            };
+            try placement_authority.requireLocalRoot(registration.node_id);
+            const public_range = findRangeByGroupId(snapshot.ranges, id.*);
+            var private_activity: ?antfly.public_api.ProvisionedTableWriteSource.GroupRefreshActivity = null;
+            defer if (private_activity) |*activity| activity.deinit();
+            const table_name = if (admission.private_initial) |private| name: {
+                if (public_range != null) continue;
+                try private.requireReservation(admission.genesis.fk_reservation orelse return error.WrongReplicaPlacement);
+                const confirmed_root = self.confirmedHiddenInitialStoreRoot(snapshot, registration);
+                if (confirmed_root == 0) {
+                    self.store_root_urgent_probe_requested.store(true, .release);
+                    continue;
+                }
+                private_activity = self.liveRuntimeWriteSource().tryBeginGroupRefreshActivity(private.table_name, id.*) orelse
+                    return error.TransitionDestinationProvisioningBusy;
+                try self.primeInitialChildBootstrap(id.*, private, confirmed_root);
+                break :name private.table_name;
+            } else name: {
+                const range = public_range orelse continue;
+                if (range.table_id != admission.genesis.table_id) return error.WrongReplicaPlacement;
+                const table = findTableById(snapshot.tables, range.table_id) orelse continue;
+                break :name table.name;
+            };
             const layout = try antfly.raft.storage.ReplicaPathLayout.initForLocalNode(a, root, id.*, registration.node_id);
             try fs_paths.createDirPathPortable(host.io, std.fs.path.dirname(layout.root_dir).?);
             const opened = try @import("quepaxa_shards.zig").Host.Replica.open(table_host, &host.router, .{
                 .root = layout.root_dir,
                 .mode = .provision,
                 .admission_root = root,
-                .authority = .{
-                    .catalog = catalog,
-                    .assignment = admission,
-                    .local_root = .{
-                        .node_id = registration.node_id,
-                        .store_id = registration.store_id,
-                        .root_incarnation = identity.root_incarnation,
-                        .root_public_key = identity.public_key,
-                    },
+                .authority = placement_authority,
+                .binding = .{
+                    .table = table_name,
+                    .table_id = admission.genesis.table_id,
+                    .metadata_group = catalog.metadata_group_id,
+                    .metadata_incarnation = catalog.metadata_incarnation,
+                    .fk_reservation = admission.genesis.fk_reservation,
                 },
-                .binding = .{ .table = table.name, .table_id = table.table_id, .metadata_group = catalog.metadata_group_id, .metadata_incarnation = catalog.metadata_incarnation },
                 .executor = host.executor.executor(),
                 .peer = .{ .key = host.key, .peer_resolver = host.endpoints.resolver(), .max_frame_bytes = 16 * 1024 * 1024, .request_timeout_ms = 1000, .decoder_version = @import("quepaxa_table.zig").retirement_protocol },
                 .apply = apply,
@@ -27922,7 +27953,7 @@ pub const DataServer = struct {
         }
         const metadata_epoch = snapshot.status.metadata_epoch;
         const has_local_hidden_initial = for (snapshot.placement_intents) |intent| {
-            if (intent.record.initial_fk_root_generation != 0 and
+            if (intent.record.bootstrap_mode != .quepaxa_genesis and intent.record.initial_fk_root_generation != 0 and
                 intent.record.local_node_id == registration.node_id and
                 intent.store_id == registration.store_id) break true;
         } else false;
@@ -29166,20 +29197,6 @@ pub const DataServer = struct {
     }
 
     fn primePrivateInitialChildOwner(self: *DataServer, owner: @import("private_provisioning.zig").InitialOwner, confirmed_root: ?u128) !void {
-        if (comptime !linked_storage) return error.InvalidInitialChildPublication;
-        if (self.data_raft != null) {
-            const runtime = try self.ensureBackendRuntime();
-            if (try @import("fk_retirement_worker.zig").blocksPlan(self.alloc, runtime.apiIo() orelse return error.BackendRuntimeUnavailable, self.write_source.replica_root_dir, owner.range.group_id, owner.descriptor.plan_id, owner.descriptor.plan_digest))
-                return error.InitialFkRetirementWorkChanged;
-        }
-        if (confirmed_root) |expected| {
-            if (expected == 0 or !self.store_registration_confirmed or
-                (try self.replicaRootIncarnation()) != expected)
-            {
-                self.store_registration_confirmed = false;
-                return error.StoreRootIdentityChanged;
-            }
-        }
         const descriptor = owner.descriptor;
         const bootstrap: @import("antfly_local_sources").storage_db_relational_initial_child_publication.Bootstrap = .{
             .plan_id = descriptor.plan_id,
@@ -29190,15 +29207,39 @@ pub const DataServer = struct {
             .public_schema_json_digest = descriptor.public_schema_json_digest,
             .catalog_digest = descriptor.catalog_digest,
         };
-        try bootstrap.validate();
-        const encoded = try std.json.Stringify.valueAlloc(self.alloc, bootstrap, .{});
+        return self.primeInitialChildBootstrap(owner.range.group_id, .{
+            .table_name = owner.table.name,
+            .start_key = owner.range.start_key,
+            .end_key = owner.range.end_key orelse "",
+            .storage = owner.table.storage,
+            .bootstrap = bootstrap,
+        }, confirmed_root);
+    }
+
+    fn primeInitialChildBootstrap(self: *DataServer, group: u64, owner: @import("../metadata/initial_placement.zig").PrivateInitial, confirmed_root: ?u128) !void {
+        if (comptime !linked_storage) return error.InvalidInitialChildPublication;
+        if (self.data_raft != null) {
+            const runtime = try self.ensureBackendRuntime();
+            if (try @import("fk_retirement_worker.zig").blocksPlan(self.alloc, runtime.apiIo() orelse return error.BackendRuntimeUnavailable, self.write_source.replica_root_dir, group, owner.bootstrap.plan_id, owner.bootstrap.plan_digest))
+                return error.InitialFkRetirementWorkChanged;
+        }
+        if (confirmed_root) |expected| {
+            if (expected == 0 or !self.store_registration_confirmed or
+                (try self.replicaRootIncarnation()) != expected)
+            {
+                self.store_registration_confirmed = false;
+                return error.StoreRootIdentityChanged;
+            }
+        }
+        try owner.bootstrap.validate();
+        const encoded = try std.json.Stringify.valueAlloc(self.alloc, owner.bootstrap, .{});
         defer self.alloc.free(encoded);
-        return (try self.ensureKernelOwnerSource()).primeInitialChildOwner(owner.range.group_id, owner.table.name, .{
-            .lsm_root_generation = self.provisioned_storage.groupVisibleRootGenerationSource().visibleRootGenerationForGroup(owner.range.group_id),
-            .identity = .{ .table_id = descriptor.namespace.table_id, .shard_id = descriptor.namespace.shard_id, .range_id = descriptor.namespace.range_id },
-            .initial_range = .{ .start = owner.range.start_key, .end = owner.range.end_key orelse "" },
+        return (try self.ensureKernelOwnerSource()).primeInitialChildOwner(group, owner.table_name, .{
+            .lsm_root_generation = self.provisioned_storage.groupVisibleRootGenerationSource().visibleRootGenerationForGroup(group),
+            .identity = .{ .table_id = owner.bootstrap.namespace.table_id, .shard_id = owner.bootstrap.namespace.shard_id, .range_id = owner.bootstrap.namespace.range_id },
+            .initial_range = .{ .start = owner.start_key, .end = owner.end_key },
             .initial_child_bootstrap_json = encoded,
-            .table_storage = owner.table.storage,
+            .table_storage = owner.storage,
         });
     }
 

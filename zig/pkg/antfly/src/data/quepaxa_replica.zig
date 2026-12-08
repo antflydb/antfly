@@ -36,6 +36,15 @@ pub const PlacementAuthority = struct {
     assignment: placement.Admission,
     /// Identity obtained from the local physical replica root.
     local_root: placement.Genesis.Member,
+
+    pub fn requireLocalRoot(self: PlacementAuthority, node: u64) !void {
+        const genesis = self.assignment.genesis;
+        const intent = self.assignment.intent;
+        try genesis.validate();
+        if (!genesis.matchesPlacement(intent) or intent.record.local_node_id != node) return error.WrongReplicaPlacement;
+        const member = genesis.members[@intCast(intent.record.replica_id - 1)];
+        if (!std.meta.eql(member, self.local_root)) return error.WrongReplicaRoot;
+    }
 };
 
 pub fn Replica(comptime voters: usize) type {
@@ -82,13 +91,14 @@ pub fn Replica(comptime voters: usize) type {
             var binding = options.binding;
             const authority = options.authority;
             const genesis = authority.assignment.genesis;
-            const intent = authority.assignment.intent;
-            try genesis.validate();
-            if (!genesis.matchesPlacement(intent) or genesis.members.len != voters or
-                genesis.table_id != binding.table_id or intent.record.local_node_id != host.node)
+            try authority.requireLocalRoot(host.node);
+            if (genesis.members.len != voters or genesis.table_id != binding.table_id or
+                !std.meta.eql(genesis.fk_reservation, binding.fk_reservation))
                 return error.WrongReplicaPlacement;
-            const member = genesis.members[@intCast(intent.record.replica_id - 1)];
-            if (!std.meta.eql(member, authority.local_root)) return error.WrongReplicaRoot;
+            if (authority.assignment.private_initial) |private| {
+                try private.requireReservation(genesis.fk_reservation orelse return error.WrongReplicaPlacement);
+                if (!std.mem.eql(u8, private.table_name, binding.table)) return error.WrongReplicaPlacement;
+            }
             var members: [voters]u64 = undefined;
             for (&members, genesis.members) |*node, peer| node.* = peer.node_id;
             const config: Log.Config = .{

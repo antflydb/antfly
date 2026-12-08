@@ -452,6 +452,75 @@ test "QuePaxa routed rows survive a linked owner restart" {
             .apply = &apply,
             .projection = &projection,
         };
+        const private_replica = private_mount: {
+            const hidden_group = 80;
+            try dir.dir.createDirPath(std.testing.io, "group-80");
+            var layout = try app.raft.storage.ReplicaPathLayout.initForLocalNode(a, root, hidden_group, cfg.node);
+            defer layout.deinit(a);
+            const proof: @import("metadata/fk_generation_publication.zig").InitialPlacementProof = .{
+                .plan_id = @splat(1),
+                .plan_digest = @splat(2),
+                .child_table_id = 8,
+                .range_id = hidden_group,
+            };
+            const private: @import("metadata/initial_placement.zig").PrivateInitial = .{
+                .table_name = "private",
+                .start_key = "",
+                .end_key = "",
+                .storage = .{},
+                .bootstrap = .{
+                    .plan_id = proof.plan_id,
+                    .plan_digest = proof.plan_digest,
+                    .namespace = .{ .table_id = proof.child_table_id, .shard_id = hidden_group, .range_id = hidden_group },
+                    .schema_version = 1,
+                    .schema_digest = @splat(3),
+                    .public_schema_json_digest = @splat(4),
+                    .catalog_digest = @splat(5),
+                },
+            };
+            var hidden = options;
+            hidden.root = layout.root_dir;
+            hidden.mode = .provision;
+            hidden.binding.table = private.table_name;
+            hidden.binding.table_id = proof.child_table_id;
+            hidden.binding.fk_reservation = proof;
+            hidden.authority.assignment.genesis.table_id = proof.child_table_id;
+            hidden.authority.assignment.genesis.group_id = hidden_group;
+            hidden.authority.assignment.genesis.fk_reservation = proof;
+            hidden.authority.assignment.intent.record.group_id = hidden_group;
+            hidden.authority.assignment.intent.record.initial_fk_root_generation = 1;
+            hidden.authority.assignment.private_initial = private;
+            var wrong = hidden;
+            wrong.binding.fk_reservation.?.plan_digest[0] ^= 1;
+            try std.testing.expectError(error.WrongReplicaPlacement, Replica.open(&table_host, &peer_routes, wrong));
+            if (pass != 0) {
+                wrong.authority.assignment.genesis.fk_reservation = wrong.binding.fk_reservation;
+                wrong.authority.assignment.private_initial.?.bootstrap.plan_digest = wrong.binding.fk_reservation.?.plan_digest;
+                try std.testing.expectError(error.ReplicaManifestMismatch, Replica.open(&table_host, &peer_routes, wrong));
+            }
+
+            const encoded = try std.json.Stringify.valueAlloc(a, private.bootstrap, .{});
+            defer a.free(encoded);
+            try bound.owner.primeInitialChildOwner(hidden_group, private.table_name, .{
+                .lsm_root_generation = 0,
+                .identity = .{ .table_id = proof.child_table_id, .shard_id = hidden_group, .range_id = hidden_group },
+                .initial_range = .{ .start = "", .end = "" },
+                .initial_child_bootstrap_json = encoded,
+            });
+            const replica = try Replica.open(&table_host, &peer_routes, hidden);
+            errdefer replica.deinit();
+            try std.testing.expect(table_host.groups.contains(hidden_group));
+            try std.testing.expectEqual(try hidden.binding.applicationId(), replica.log.config.application);
+            var preflight = (try bound.owner.lookupInitialChildPrivate(a, hidden_group, private.table_name, private.bootstrap, .{
+                .relational_topology_json = "{\"mode\":\"initial_child_preflight\"}",
+            })) orelse return error.MissingHiddenOwner;
+            defer preflight.deinit(a);
+            const hidden_record = try std.json.parseFromSlice(struct { has_schema: bool }, a, preflight.json, .{ .ignore_unknown_fields = true });
+            defer hidden_record.deinit();
+            try std.testing.expect(!hidden_record.value.has_schema);
+            break :private_mount replica;
+        };
+        defer private_replica.deinit();
         if (pass == 0) {
             try std.testing.expectError(error.MissingReplicaLog, Replica.open(&table_host, &peer_routes, options));
             options.mode = .provision;
@@ -514,6 +583,9 @@ test "QuePaxa routed rows survive a linked owner restart" {
         }, reads.source(), recipient.source());
         defer api.deinit();
         const execute = @import("api/http_test_runtime.zig").executeOnce;
+        var private_read = try execute(a, &api, .{ .method = .GET, .uri = "/tables/private/documents/absent?consistency=read_index" });
+        defer private_read.deinit(a);
+        try std.testing.expectEqual(@as(u16, 404), private_read.status);
         if (pass == 0) {
             var inserted = try execute(a, &api, .{ .method = .POST, .uri = "/tables/docs/batch", .content_type = "application/json", .body = "{\"inserts\":{\"abc\":{\"count\":9}},\"sync_level\":\"full_index\"}" });
             defer inserted.deinit(a);

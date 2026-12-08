@@ -33,11 +33,33 @@ pub const AdmissionRequest = struct {
     }
 };
 
+pub const PrivateInitial = struct {
+    table_name: []const u8,
+    start_key: []const u8,
+    end_key: []const u8,
+    storage: @FieldType(manager.TableRecord, "storage"),
+    bootstrap: @import("antfly_local_sources").storage_db_relational_initial_child_publication.Bootstrap,
+
+    pub fn requireReservation(self: PrivateInitial, proof: InitialPlacementProof) !void {
+        try self.bootstrap.validate();
+        if (self.table_name.len == 0 or self.bootstrap.namespace.table_id != proof.child_table_id or
+            !std.mem.eql(u8, &self.bootstrap.plan_id, &proof.plan_id) or
+            !std.mem.eql(u8, &self.bootstrap.plan_digest, &proof.plan_digest) or
+            (self.end_key.len != 0 and std.mem.order(u8, self.start_key, self.end_key) != .lt))
+            return error.InvalidInitialPlacement;
+    }
+};
+
 pub const Admission = struct {
     pub const max_wire_bytes = 128 * 1024;
 
     genesis: Genesis,
     intent: PlacementIntent,
+    private_initial: ?PrivateInitial = null,
+
+    pub fn jsonStringify(self: Admission, writer: anytype) !void {
+        try writePlacementJson(self, writer, "private_initial");
+    }
 };
 
 pub const Genesis = struct {
@@ -48,7 +70,7 @@ pub const Genesis = struct {
     fk_reservation: ?InitialPlacementProof = null,
 
     pub fn jsonStringify(self: Genesis, writer: anytype) !void {
-        try writePlacementJson(self, writer);
+        try writePlacementJson(self, writer, "fk_reservation");
     }
 
     pub const Member = struct {
@@ -107,7 +129,7 @@ pub const Command = struct {
     fk_reservation: ?InitialPlacementProof = null,
 
     pub fn jsonStringify(self: Command, writer: anytype) !void {
-        try writePlacementJson(self, writer);
+        try writePlacementJson(self, writer, "fk_reservation");
     }
 
     pub fn validate(self: Command) !void {
@@ -149,10 +171,10 @@ fn validateReservation(table: u64, proof: ?InitialPlacementProof) !void {
     }
 }
 
-fn writePlacementJson(value: anytype, writer: anytype) !void {
+fn writePlacementJson(value: anytype, writer: anytype, comptime optional: []const u8) !void {
     try writer.beginObject();
     inline for (@typeInfo(@TypeOf(value)).@"struct".field_names) |name| {
-        if (!std.mem.eql(u8, name, "fk_reservation") or value.fk_reservation != null) {
+        if (!std.mem.eql(u8, name, optional) or @field(value, optional) != null) {
             try writer.objectField(name);
             try writer.write(@field(value, name));
         }
