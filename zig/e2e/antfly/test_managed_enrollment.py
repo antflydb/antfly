@@ -418,7 +418,9 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         verify_receipt()
         return self.data_api_urls.index(url + "/db/v1"), verify_receipt
 
-    def exercise_document_access(self, roles: tuple[str, ...], notes: str) -> None:
+    def exercise_document_access(
+        self, roles: tuple[str, ...], notes: str, diagnosis: str | None = None
+    ) -> None:
         api = self.data_api_urls[0]
         admin = ("admin", AUTH_BOOTSTRAP_PASSWORD)
         reader = "managed_document_client"
@@ -448,7 +450,12 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             session.auth = (reader, password)
             document = tables + "/documents/visit-a"
             batch = tables + "/batch"
-            rows = {"inserts": {"visit-a": {"visits": 7, "notes": notes}}}
+            public_row = {"visits": 7}
+            private_row = {**public_row, "notes": notes}
+            if diagnosis is not None:
+                public_row["patient"] = {"ward": 14}
+                private_row["patient"] = {"ward": 14, "diagnosis": diagnosis}
+            rows = {"inserts": {"visit-a": private_row}}
 
             def put():
                 response = session.post(batch, json=rows, timeout=5)
@@ -462,7 +469,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 ).raise_for_status()
             artifact_seed = session.post(
                 batch,
-                json={"inserts": {"visit-a": {"notes": notes, "_artifacts": {}}}},
+                json={"inserts": {"visit-a": {**private_row, "_artifacts": {}}}},
                 timeout=5,
             )
             assert artifact_seed.status_code == 400
@@ -475,7 +482,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
 
             public = session.get(document, timeout=5)
             assert public.status_code == 200
-            assert public.json() == {"visits": 7}
+            assert public.json() == public_row
             assert public.headers["Cache-Control"] == "private, no-store"
             assert int(public.headers["X-Antfly-Version"]) > 0
             assert (
@@ -487,7 +494,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             ).raise_for_status()
             private = session.get(document, params={"decrypt": "true"}, timeout=5)
             assert private.status_code == 200
-            assert private.json() == {"visits": 7, "notes": notes}
+            assert private.json() == private_row
             assert private.headers["Cache-Control"] == "private, no-store"
             assert (
                 private.headers["X-Antfly-Version"]
@@ -500,7 +507,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 session.get(document, params={"decrypt": "true"}, timeout=5).status_code
                 == 403
             )
-            assert session.get(document, timeout=5).json() == {"visits": 7}
+            assert session.get(document, timeout=5).json() == public_row
 
 
 @pytest.fixture
@@ -522,17 +529,19 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("storage_mode", "failover"),
+    ("storage_mode", "failover", "multiple_fields"),
     [
-        pytest.param("protected_document", False, id="document"),
-        pytest.param("protected_document", True, id="document-leader-failover"),
-        pytest.param("protected_relational", False, id="relational"),
+        pytest.param("protected_document", False, False, id="document"),
+        pytest.param("protected_document", True, False, id="document-leader-failover"),
+        pytest.param("protected_document", True, True, id="document-multiple-fields"),
+        pytest.param("protected_relational", False, False, id="relational"),
     ],
 )
 def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
     managed_enrollment_cluster,
     storage_mode,
     failover,
+    multiple_fields,
 ):
     psycopg = pytest.importorskip("psycopg")
     cluster = managed_enrollment_cluster
@@ -597,7 +606,11 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
     read_role, write_role, decrypt_role = role_ids
     grants = json.dumps(
         {
-            "field": "notes",
+            **(
+                {"fields": ["notes", "patient.diagnosis"]}
+                if multiple_fields
+                else {"field": "notes"}
+            ),
             "read_role": read_role,
             "write_role": write_role,
             "decrypt_role": decrypt_role,
@@ -1143,13 +1156,20 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 select(reader_conn, prepared_query, ("visit-1",), prepare=True)
     else:
         document_notes = "protected-note-" + secrets.token_hex(12)
-        cluster.exercise_document_access(role_names, document_notes)
+        diagnosis = (
+            "protected-diagnosis-" + secrets.token_hex(12) if multiple_fields else None
+        )
+        cluster.exercise_document_access(role_names, document_notes, diagnosis)
         notes = document_notes.encode()
 
+    secrets_to_scan = [notes, base64.b64encode(notes)]
+    if multiple_fields:
+        diagnosis_bytes = diagnosis.encode()
+        secrets_to_scan.extend([diagnosis_bytes, base64.b64encode(diagnosis_bytes)])
     cluster.assert_processes_alive()
     for node_id in range(4, 7):
         replica_root = cluster.root / f"data-{node_id}-replicas"
         primary_files = list(replica_root.glob("managed-tables/group-*/primary.aflite"))
         assert len(primary_files) == ranges, cluster.debug_logs()
         assert all(path.stat().st_size > 0 for path in primary_files)
-        assert_no_cleartext(replica_root, (notes, base64.b64encode(notes)))
+        assert_no_cleartext(replica_root, tuple(secrets_to_scan))

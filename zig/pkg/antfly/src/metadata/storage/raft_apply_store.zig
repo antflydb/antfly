@@ -24878,6 +24878,7 @@ pub const RaftApplyStore = struct {
         }
         candidate.placement = placement;
         candidate.reserve_ranges = reserve_ranges;
+        if (activation.version < candidate.protocolVersion()) return error.TableTopologyProtocolUpgradeRequired;
         if (previous == null and placement != null) {
             if (reserve_ranges and !try relationWriterEnabledTxn(&txn, group)) return error.CatalogOccupancyNotReady;
             var groups = try managedTableRangePlanAvailable(view, candidate);
@@ -89930,6 +89931,15 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
             \\{"active":"test","keys":[{"id":"test","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
         });
         replica.* = try managed_cohort.Replica.attest(scratch, io, .{ .directory = replica_root }, replica_root, scope, identity, 11);
+        if (index == 0) {
+            var multi_scope = scope;
+            multi_scope.multiple_document_fields = true;
+            const candidate: managed_cohort.Candidate = .{ .identity = identity, .reporter = 11, .api_url = "https://store.example.test" };
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, replica.requireCandidate(multi_scope, candidate));
+            const multi_replica = try managed_cohort.Replica.attest(scratch, io, .{ .directory = replica_root }, replica_root, multi_scope, identity, 11);
+            try multi_replica.requireCandidate(multi_scope, candidate);
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, multi_replica.requireCandidate(scope, candidate));
+        }
         try store.applyStandaloneCommand(group, .{ .register_node = .{ .node_id = node } });
         const report: metadata.StoreRecord = .{
             .node_id = node,

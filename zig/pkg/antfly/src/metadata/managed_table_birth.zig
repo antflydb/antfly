@@ -57,6 +57,18 @@ pub const Request = struct {
         try writer.endObject();
     }
 
+    pub fn reservationProtocolVersion(self: Request, alloc: A) !u16 {
+        try self.validate();
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var input = (try definitions.Input.parse(a, self.schema_json)) orelse return error.InvalidProtectedFieldPolicy;
+        const decl = try input.declaration(a);
+        const protocol = @import("topology_protocol.zig");
+        if (decl.grants.fields.len != 0) return protocol.managed_document_paths_version;
+        return if (self.command_fence != null) protocol.managed_sql_reservation_version else protocol.managed_table_range_reservation_version;
+    }
+
     pub fn validate(self: Request) !void {
         if (self.expected_target) |target| {
             try target.validate();
@@ -438,7 +450,9 @@ pub const Pending = struct {
 
     pub fn protocolVersion(self: Pending) u16 {
         const protocol = @import("topology_protocol.zig");
-        return if (self.command_fence != null)
+        return if (self.definition.policy.fields.len != 0)
+            protocol.managed_document_paths_version
+        else if (self.command_fence != null)
             protocol.managed_sql_reservation_version
         else if (self.serving_installation != null)
             protocol.managed_table_publish_version
@@ -491,12 +505,9 @@ pub const Pending = struct {
         const physical_id = std.hash.Wyhash.hash(0x54424c45, physical_name);
         var input = (try definitions.Input.parse(a, request.schema_json)) orelse return error.InvalidProtectedFieldPolicy;
         const decl = try input.declaration(a);
-        // A mixed metadata cohort must decode the same reservation. The
-        // existing birth protocol only attests to single-field definitions.
-        if (decl.grants.fields.len != 0) return error.TableTopologyProtocolUpgradeRequired;
         const pending: Pending = .{ .group = group, .cluster = cluster, .namespace_id = request.namespace_id, .catalog_id = oid, .previous_revision = revision, .primary_policy = request.primary_policy, .command_fence = request.command_fence, .definition = .{
             .issuer = request.issuer,
-            .policy = .{ .id = request.policy_id, .database = database, .table = request.logical_name, .table_id = if (physical_id == 0) 1 else physical_id, .field = decl.grants.field, .generation = 1, .catalog_epoch = epoch, .read_role = decl.grants.read_role, .write_role = decl.grants.write_role, .decrypt_role = decl.grants.decrypt_role, .proof_binding = .{ .namespace = namespace, .physical_name = physical_name } },
+            .policy = .{ .id = request.policy_id, .database = database, .table = request.logical_name, .table_id = if (physical_id == 0) 1 else physical_id, .field = decl.grants.field, .fields = decl.grants.fields, .generation = 1, .catalog_epoch = epoch, .read_role = decl.grants.read_role, .write_role = decl.grants.write_role, .decrypt_role = decl.grants.decrypt_role, .proof_binding = .{ .namespace = namespace, .physical_name = physical_name } },
             .relational_schema = decl.relational_schema,
         } };
         try pending.validate(a);
@@ -510,7 +521,6 @@ pub const Pending = struct {
                 return error.InvalidProtectedFieldPolicy;
         }
         const policy = self.definition.policy;
-        if (policy.fields.len != 0) return error.TableTopologyProtocolUpgradeRequired;
         const binding = policy.proof_binding orelse return error.InvalidProtectedFieldPolicy;
         if (self.group == 0 or !incarnation.isValid(self.cluster) or self.namespace_id == 0 or self.catalog_id < 3 or self.previous_revision == std.math.maxInt(u64) or
             policy.generation != 1 or policy.catalog_epoch != self.previous_revision + 1 or std.mem.allEqual(u8, &self.primary_policy, 0)) return error.InvalidProtectedFieldPolicy;
@@ -751,6 +761,19 @@ test "managed table birth binds hidden owner to catalog identity and policy epoc
         \\{"storage_mode":"protected_document","managed_encryption":{"field":"patient.notes","read_role":"reader","write_role":"author","decrypt_role":"clinical"}}
         ,
     };
+    const protocol = @import("topology_protocol.zig");
+    try std.testing.expectEqual(protocol.managed_table_range_reservation_version, try request.reservationProtocolVersion(a));
+    var multiple = request;
+    multiple.schema_json =
+        \\{"storage_mode":"protected_document","managed_encryption":{"fields":["patient.notes","patient.diagnosis"],"read_role":"reader","write_role":"author","decrypt_role":"clinical"}}
+    ;
+    try std.testing.expectEqual(protocol.managed_document_paths_version, try multiple.reservationProtocolVersion(a));
+    const pending_multiple = try Pending.prepare(a, multiple, 1, @splat('5'), "app", "public", 41, 8);
+    try std.testing.expectEqual(protocol.managed_document_paths_version, pending_multiple.protocolVersion());
+    const multiple_bytes = try std.json.Stringify.valueAlloc(a, pending_multiple, .{});
+    var restored_multiple = try checked(a, multiple_bytes);
+    defer restored_multiple.deinit();
+    try std.testing.expectEqualStrings("patient.diagnosis", restored_multiple.value.definition.policy.fields[1]);
     const pending = try Pending.prepare(a, request, 1, @splat('5'), "app", "public", 41, 8);
     const owner = try pending.owner(a);
     try std.testing.expectEqual(names.Phase.reserved, owner.phase);

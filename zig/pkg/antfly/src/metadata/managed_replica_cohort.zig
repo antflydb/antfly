@@ -77,15 +77,21 @@ pub const Scope = struct {
     definition_digest: [32]u8,
     transition_generation: u64,
     range_count: ?u32 = null,
+    /// Each replica signs a scope containing this flag before it can install
+    /// a file with the multi-path document policy decoder.
+    multiple_document_fields: bool = false,
 
     pub fn requiredVersion(self: Scope) u16 {
+        if (self.multiple_document_fields) return protocol.managed_document_paths_version;
         return if (self.range_count == null) protocol.managed_replica_cohort_version else protocol.managed_cohort_row_bounds_version;
     }
 
     pub fn jsonStringify(self: Scope, stream: anytype) @TypeOf(stream.*).Error!void {
         try stream.beginObject();
         inline for (@typeInfo(Scope).@"struct".field_names) |field| {
-            if (!std.mem.eql(u8, field, "range_count") or self.range_count != null) {
+            if ((!std.mem.eql(u8, field, "range_count") or self.range_count != null) and
+                (!std.mem.eql(u8, field, "multiple_document_fields") or self.multiple_document_fields))
+            {
                 try stream.objectField(field);
                 try stream.write(@field(self, field));
             }
@@ -107,6 +113,7 @@ pub const Scope = struct {
             .definition_digest = definition_digest,
             .transition_generation = placement.transition_generation,
             .range_count = if (placement.ranges > 1) placement.ranges else null,
+            .multiple_document_fields = pending.definition.policy.fields.len != 0,
         };
     }
 
@@ -133,6 +140,7 @@ pub const Scope = struct {
             std.mem.writeInt(u32, &encoded, count, .big);
             hash.update(&encoded);
         }
+        if (self.multiple_document_fields) hash.update("antfly/managed-range-cohort/multiple-document-fields/v1");
         var result: [32]u8 = undefined;
         hash.final(&result);
         return result;

@@ -5022,12 +5022,8 @@ pub fn submitSqlSelinuxAuthority(service: anytype, context: api_operation.Reques
 pub fn reserveManagedTable(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, request: @import("managed_table_birth.zig").Request) ![]u8 {
     if (!context.setting_admin) return error.Forbidden;
     try context.ensureActive();
-    try request.validate();
     const group = service.metadata_group_id;
-    const version = if (request.command_fence != null)
-        metadata_topology_protocol.managed_sql_reservation_version
-    else
-        metadata_topology_protocol.managed_table_range_reservation_version;
+    const version = try request.reservationProtocolVersion(a);
     try ensureDurableDecoderActivation(service, context, version);
     try service.ensureLinearizableReadWithContext(context);
     const store = service.projectedStore() orelse return error.MissingMetadataStore;
