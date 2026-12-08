@@ -373,3 +373,27 @@ kernel void antfly_bf16_projection_pair_split_k8(device const float *x [[buffer(
 kernel void antfly_bf16_projection_pair_split_k16(device const float *x [[buffer(0)]], device const ushort *wa [[buffer(1)]], device const ushort *wb [[buffer(2)]], device const float *ba [[buffer(3)]], device const float *bb [[buffer(4)]], device float *ya [[buffer(5)]], device float *yb [[buffer(6)]], constant termite_lightonocr3_local_params &p [[buffer(7)]], uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]], threadgroup float *scratch [[threadgroup(0)]]) {
     antfly_project_bf16_pair_split_k<16>(x,group.y ? wb : wa,group.y ? bb : ba,group.y ? yb : ya,p,group.x,sg,lane,tid,scratch);
 }
+// native-program:entry linear_f32_simd2_unroll4_2816x128
+// native-program:indent 11
+kernel void linear_f32_simd2_unroll4_2816x128(device const float *input [[buffer(0)]],
+                              device const float *weights [[buffer(1)]],
+                              device const float *bias [[buffer(2)]],
+                              device float *output [[buffer(3)]],
+                              constant termite_metal_apply_linear_params &p [[buffer(4)]],
+                              ushort lane [[thread_index_in_simdgroup]],
+                              ushort sg [[simdgroup_index_in_threadgroup]],
+                              uint group [[threadgroup_position_in_grid]]) {
+    const uint row = group * 2 + sg;
+    const device float *weight = weights + row * p.in_dim;
+    float sum = lane == 0 ? bias[row] : 0.0f;
+    uint i = lane;
+    for (uint block = 0; block + 128 <= p.in_dim; block += 128, i += 128) {
+        sum += input[i] * weight[i];
+        sum += input[i + 32] * weight[i + 32];
+        sum += input[i + 64] * weight[i + 64];
+        sum += input[i + 96] * weight[i + 96];
+    }
+    for (; i < p.in_dim; i += 32) sum += input[i] * weight[i];
+    for (ushort step = 16; step > 0; step >>= 1) sum += simd_shuffle_xor(sum, step);
+    if (lane == 0) output[row] = sum;
+}

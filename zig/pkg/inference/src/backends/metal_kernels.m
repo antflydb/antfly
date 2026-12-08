@@ -10442,7 +10442,6 @@ static NSString *termite_metal_shader_source(void) {
            "    if (q0 + 8u <= p.q_len) { for (uint dt = 0u; dt < 8u; ++dt) simdgroup_store(mo[dt], output + q0 * q_stride + h * 512u + dslice + dt * 8u, q_stride); return; }\n"
            "    const uint valid_rows = p.q_len - q0; for (uint owner = 0u; owner < 8u; ++owner) { threadgroup_barrier(mem_flags::mem_threadgroup); if (uint(sgitg) == owner) for (uint dt = 0u; dt < 8u; ++dt) simdgroup_store(mo[dt], so + dt * 8u, 64u); threadgroup_barrier(mem_flags::mem_threadgroup); for (uint i = uint(tid); i < valid_rows * 64u; i += 256u) { uint j = i / 64u; uint d = i - j * 64u; output[(q0 + j) * q_stride + h * 512u + owner * 64u + d] = so[i]; } }\n"
            "}\n"
-           ANTFLY_METAL_PAGED_FLASH_F16_PAIR_SOURCE
            "kernel void paged_attention_f16kv_hd256_q8_k64(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_paged_attention_1x_params &p [[buffer(6)]], threadgroup char *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
            "    const uint q0 = tg.x * 8u; const uint h = tg.y;\n"
            "    if (q0 >= p.q_len || h >= p.num_heads || p.format != 3u || p.page_size == 0u || (p.page_size & 7u) != 0u || p.num_kv_heads == 0u || p.num_heads % p.num_kv_heads != 0u || p.head_dim != 256u) return;\n"
@@ -10572,6 +10571,7 @@ static NSString *termite_metal_shader_source(void) {
            "    antfly_projection_k_tile<antfly_projection_decode_q4_k, antfly_projection_plain, 4u, 4u, 4u>(input, weight_q4_k, nullptr, output, rows, in_dim, out_dim, lane_id, simdgroup_id, group_pos);\n"
            "}\n"
            // quant-kernel-codegen:end generated quant kernels
+           ANTFLY_METAL_PAGED_FLASH_F16_PAIR_SOURCE
            "// Keep Q4_K half staging and Q6_K float staging as distinct compile-time policies.\n"
            "template<typename Input, typename Tile, bool Q6> inline void termite_k_mm_matrix_m64_n64(\n"
            "    device const Input *input, device const uchar *weight, device float *output,\n"
@@ -12108,6 +12108,7 @@ static NSString *termite_metal_shader_source(void) {
            "}\n"
            // tile-codegen:end projection.direct.10 family
            // Preserve scalar dot accumulation order while exposing four independent loads.
+           // tile-codegen:begin projection.direct.29 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void linear_f32_simd2_unroll4_2816x128(device const float *input [[buffer(0)]],\n"
            "                              device const float *weights [[buffer(1)]],\n"
            "                              device const float *bias [[buffer(2)]],\n"
@@ -12130,6 +12131,7 @@ static NSString *termite_metal_shader_source(void) {
            "    for (ushort step = 16; step > 0; step >>= 1) sum += simd_shuffle_xor(sum, step);\n"
            "    if (lane == 0) output[row] = sum;\n"
            "}\n"
+           // tile-codegen:end projection.direct.29 family
            // tile-codegen:begin quant_metal.dense_f16_1x family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void termite_apply_linear_f16_1x(device const float *input [[buffer(0)]], device const half *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant termite_metal_apply_linear_params &p [[buffer(4)]], uint gid [[thread_position_in_grid]]) {\n"
            "    if (gid >= p.out_dim) return; termite_dense_scalar(input, weight, bias, output, p.in_dim, p.out_dim, 0u, gid);\n"
