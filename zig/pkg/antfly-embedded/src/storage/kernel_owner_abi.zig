@@ -504,11 +504,11 @@ pub const ManagedFileOperationReadRequest = extern struct {
     version: u32 = abi_version,
     token: BorrowedBytes,
     applied_index: u64,
-    operation: [@import("managed_operation.zig").Operation.wire_len]u8,
+    operation: [72]u8,
 };
 
 pub const ManagedFileOperationReadResult = extern struct {
-    bytes: [@import("managed_operation.zig").Observation.wire_len]u8,
+    bytes: [26]u8,
 };
 
 pub const ManagedFileApplyRowsRequest = extern struct {
