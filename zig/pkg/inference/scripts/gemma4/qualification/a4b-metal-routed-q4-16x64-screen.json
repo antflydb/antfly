@@ -1,0 +1,167 @@
+{
+  "host": "Wolfspider",
+  "scope": "Isolated gate and up projections with real routed rows and Q4_0 weights. The two projections were dispatched separately for both arms. Short runs of at most eight rows and the activation, down and scatter operations were outside the timed interval.",
+  "candidate": "Two SIMD groups per 16x64 output tile, compared with four SIMD groups per 32x64 tile. Each input block retains the 32-wide K traversal and the original eight-wide SIMD matrix accumulation.",
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "harness_sha256": "a78686408a9f73f3c29ccd833371e987cb975fa1d2684250b28177aea1e8b274",
+  "shader_sha256": "7c02b5498b912f3641730b3cf880726364baa15354bcef43ba797e8cf4eb4605",
+  "chunks": [
+    {
+      "rows": 896,
+      "fixtures": {
+        "pair-probe-u32-896.bin": "efcb7c27b6a0cf1c6acce524bf391373013ee0ac3bed8ff302d67645c973a0c8",
+        "pair-probe-hidden-896.bin": "e5102d51c8c814ca2bd2da5a2d16751be701b0bffd832b7b65490dbef51172ef"
+      },
+      "exact_output_words": 9995392,
+      "route_rows": {
+        "short": 69,
+        "matrix": 7099
+      },
+      "tile_row_capacity": {
+        "control": 8256,
+        "candidate": 7680
+      },
+      "samples": [
+        {
+          "rep": 0,
+          "control_ms": 6.1715,
+          "candidate_ms": 6.566542
+        },
+        {
+          "rep": 1,
+          "control_ms": 6.105375,
+          "candidate_ms": 6.945875
+        },
+        {
+          "rep": 2,
+          "control_ms": 6.1305,
+          "candidate_ms": 6.536917
+        },
+        {
+          "rep": 3,
+          "control_ms": 6.512125,
+          "candidate_ms": 6.57775
+        },
+        {
+          "rep": 4,
+          "control_ms": 6.102125,
+          "candidate_ms": 6.530792
+        },
+        {
+          "rep": 5,
+          "control_ms": 6.102375,
+          "candidate_ms": 6.526375
+        },
+        {
+          "rep": 6,
+          "control_ms": 6.520917,
+          "candidate_ms": 6.527
+        },
+        {
+          "rep": 7,
+          "control_ms": 6.103875,
+          "candidate_ms": 6.524625
+        },
+        {
+          "rep": 8,
+          "control_ms": 6.101667,
+          "candidate_ms": 6.937583
+        },
+        {
+          "rep": 9,
+          "control_ms": 6.10325,
+          "candidate_ms": 6.531125
+        },
+        {
+          "rep": 10,
+          "control_ms": 6.097958,
+          "candidate_ms": 6.532542
+        },
+        {
+          "rep": 11,
+          "control_ms": 6.114583,
+          "candidate_ms": 6.751
+        }
+      ]
+    },
+    {
+      "rows": 166,
+      "fixtures": {
+        "pair-probe-u32-166.bin": "b69df6d1ddb32a6d0673094546daa99b3a00a103ec5bf30844da2bf04383b4cc",
+        "pair-probe-hidden-166.bin": "0d5a7d8da577a31c159f59ce19acc6d4413b6215841cadda7fb07ded6e1e1c12"
+      },
+      "exact_output_words": 1712128,
+      "route_rows": {
+        "short": 112,
+        "matrix": 1216
+      },
+      "tile_row_capacity": {
+        "control": 1856,
+        "candidate": 1488
+      },
+      "samples": [
+        {
+          "rep": 0,
+          "control_ms": 1.427375,
+          "candidate_ms": 1.4245
+        },
+        {
+          "rep": 1,
+          "control_ms": 1.636083,
+          "candidate_ms": 1.42175
+        },
+        {
+          "rep": 2,
+          "control_ms": 1.526375,
+          "candidate_ms": 1.431333
+        },
+        {
+          "rep": 3,
+          "control_ms": 1.460333,
+          "candidate_ms": 1.426125
+        },
+        {
+          "rep": 4,
+          "control_ms": 1.43325,
+          "candidate_ms": 1.424375
+        },
+        {
+          "rep": 5,
+          "control_ms": 1.462,
+          "candidate_ms": 1.42825
+        },
+        {
+          "rep": 6,
+          "control_ms": 1.431583,
+          "candidate_ms": 1.436042
+        },
+        {
+          "rep": 7,
+          "control_ms": 1.466375,
+          "candidate_ms": 1.42625
+        },
+        {
+          "rep": 8,
+          "control_ms": 1.4975,
+          "candidate_ms": 1.434208
+        },
+        {
+          "rep": 9,
+          "control_ms": 1.431375,
+          "candidate_ms": 1.425708
+        },
+        {
+          "rep": 10,
+          "control_ms": 1.462792,
+          "candidate_ms": 1.42875
+        },
+        {
+          "rep": 11,
+          "control_ms": 1.633875,
+          "candidate_ms": 1.421542
+        }
+      ]
+    }
+  ],
+  "decision": "The full chunk was slower. The small tail-only saving did not warrant a packaged test."
+}
