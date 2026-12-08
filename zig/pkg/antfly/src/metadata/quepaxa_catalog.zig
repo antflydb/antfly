@@ -24,6 +24,13 @@ const adapter = @import("../raft/state_machine/quepaxa_apply.zig");
 pub const application_id = std.mem.readInt(u64, "AFMCATL1", .big);
 const activation_request = 0;
 
+pub const ReadCut = struct {
+    group: u64,
+    incarnation: incarnation.MetadataClusterIncarnation,
+    index: u64,
+    prefix: [32]u8,
+};
+
 pub const CommittedReceipt = struct {
     group: u64,
     incarnation: incarnation.MetadataClusterIncarnation,
@@ -95,9 +102,41 @@ pub fn Group(comptime Peer: type) type {
             return index;
         }
 
+        pub fn readCut(self: *Self) !ReadCut {
+            const cfg = self.peer.log.config;
+            const index = try self.readBarrier();
+            try self.peer.mutex.lock(self.peer.io);
+            defer self.peer.mutex.unlock(self.peer.io);
+            return .{
+                .group = cfg.group,
+                .incarnation = cfg.incarnation.?,
+                .index = index,
+                .prefix = try self.peer.log.prefixHash(index),
+            };
+        }
+
         /// Commit the exact command after the catalog service's admission
         /// checks. The receipt also covers commands that apply as no-ops.
         pub fn propose(self: *Self, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {
+            return self.proposeAt(null, request_id, command);
+        }
+
+        /// Bind admission to the observed catalog cut. If another command
+        /// advances the log, callers must observe and authorize work again.
+        pub fn proposeAfter(self: *Self, cut: ReadCut, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {
+            const cfg = self.peer.log.config;
+            if (cut.group != cfg.group or cut.index == 0 or
+                !std.mem.eql(u8, &cut.incarnation, &cfg.incarnation.?)) return error.WrongCatalogCut;
+            {
+                try self.peer.mutex.lock(self.peer.io);
+                defer self.peer.mutex.unlock(self.peer.io);
+                if (cut.index > self.peer.log.committed) return error.PrefixChanged;
+                if (!std.mem.eql(u8, &cut.prefix, &(try self.peer.log.prefixHash(cut.index)))) return error.WrongCatalogCut;
+            }
+            return self.proposeAt(cut.index, request_id, command);
+        }
+
+        fn proposeAt(self: *Self, prefix: ?u64, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {
             if (request_id == activation_request or command == .initialize_metadata_incarnation) return error.ReservedCatalogActivation;
             const cfg = self.peer.log.config;
             try self.store.requireMetadataIncarnation(cfg.group, cfg.incarnation);
@@ -105,7 +144,11 @@ pub fn Group(comptime Peer: type) type {
             const encoded = try storage.encodeTransitionCommand(self.peer.alloc, command);
             defer self.peer.alloc.free(encoded);
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
-            const index = try self.peer.submit(request_id, encoded, entropy.interface(), self.max_rounds);
+            const random = entropy.interface();
+            const index = if (prefix) |cut|
+                try self.peer.submitAfter(cut, request_id, encoded, random, self.max_rounds)
+            else
+                try self.peer.submit(request_id, encoded, random, self.max_rounds);
             try self.peer.mutex.lock(self.peer.io);
             defer self.peer.mutex.unlock(self.peer.io);
             return .{

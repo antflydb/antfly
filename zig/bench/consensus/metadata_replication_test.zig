@@ -34,7 +34,7 @@ test "QuePaxa HTTP metadata recovers the table and range lifecycle on a survivin
         .table = table,
         .ranges = &.{.{ .group_id = range_id, .range_id = range_id, .table_id = table.table_id, .start_key = "" }},
     } } };
-    const create_receipt = blk: {
+    const created_at = blk: {
         var store = try MetadataStore.init(a, .{ .root_dir = source_path });
         defer store.deinit();
         const proposer = &cluster.peers[0];
@@ -44,22 +44,24 @@ test "QuePaxa HTTP metadata recovers the table and range lifecycle on a survivin
         try mounted.activate();
         try mounted.activate();
         try std.testing.expectError(error.ReservedCatalogActivation, mounted.propose(0, create));
-        const receipt = try mounted.propose(1, create);
+        const cut = try mounted.readCut();
+        const receipt = try mounted.proposeAfter(cut, 1, create);
         try std.testing.expectEqual(2, receipt.index);
         try std.testing.expectEqual(null, try store.getTable(tmp, group, table.table_id));
-        break :blk receipt;
+        break :blk .{ .cut = cut, .receipt = receipt };
     };
     cluster.stop(0);
 
     const peer = &cluster.peers[1];
-    try std.testing.expect(peer.log.committed < create_receipt.index);
+    try std.testing.expect(peer.log.committed < created_at.receipt.index);
     var drop: antfly.metadata.TransitionCommand = undefined;
     const drop_receipt = blk: {
         var store = try MetadataStore.init(a, .{ .root_dir = path });
         defer store.deinit();
         var mounted = try Catalog.open(peer, &store, .enroll);
-        try std.testing.expectEqual(2, (try mounted.waitForApplied(create_receipt)).applied_index);
-        try std.testing.expectEqual(2, try mounted.readBarrier());
+        try std.testing.expectEqual(2, (try mounted.waitForApplied(created_at.receipt)).applied_index);
+        const cut = try mounted.readCut();
+        try std.testing.expectEqual(2, cut.index);
         try std.testing.expectEqualDeep(incarnation, (try store.getMetadataIncarnation(group)).?);
         const created = (try store.getTable(tmp, group, table.table_id)) orelse return error.MissingTable;
         try std.testing.expectEqualStrings(table.name, created.name);
@@ -72,7 +74,11 @@ test "QuePaxa HTTP metadata recovers the table and range lifecycle on a survivin
             .expected_transition_generation = fence.generation,
             .range_contract = .{ .membership = fence.membership(table.table_id) },
         } } };
-        const receipt = try mounted.propose(2, drop);
+        try std.testing.expectError(error.PrefixChanged, mounted.proposeAfter(created_at.cut, 2, drop));
+        var crossed_cut = cut;
+        crossed_cut.prefix[0] ^= 1;
+        try std.testing.expectError(error.WrongCatalogCut, mounted.proposeAfter(crossed_cut, 2, drop));
+        const receipt = try mounted.proposeAfter(cut, 2, drop);
         try std.testing.expectEqual(3, (try mounted.waitForApplied(receipt)).applied_index);
         break :blk receipt;
     };
