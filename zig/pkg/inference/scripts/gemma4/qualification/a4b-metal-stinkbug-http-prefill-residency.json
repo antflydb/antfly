@@ -375,5 +375,510 @@
       "server_log_sha256": "a35d443952c00a9d6e74df5ecbb13de815fcc0532da7d039318adcbb4da68617",
       "loaded_prefill_median_ms": 257.0
     }
+  },
+  "resident_switch_isolation": {
+    "method": "One resident preloaded server per switch configuration. The high-memory-only arm explicitly disabled prepared decode. Both arms left the same routing switches enabled as in the first cohort.",
+    "arms": {
+      "prepared-only": {
+        "flags": {
+          "TERMITE_METAL_ENABLE_A4B_PREPARED_DECODE": "1"
+        },
+        "runs": [
+          {
+            "request": 0,
+            "text": "L",
+            "usage": {
+              "prompt_tokens": 29,
+              "completion_tokens": 1,
+              "total_tokens": 30
+            },
+            "first_visible_s": 0.6413209589663893,
+            "total_s": 0.6649076249450445,
+            "request_timing_ms": {
+              "prompt_format": 0,
+              "tokenize": 0,
+              "multimodal_prepare": 0,
+              "runtime_prepare": 0,
+              "prefill": 598,
+              "decode": 0,
+              "text_decode": 0,
+              "total": 598
+            },
+            "residency_requests": [],
+            "concurrent_processes": []
+          },
+          {
+            "request": 1,
+            "text": "L",
+            "usage": {
+              "prompt_tokens": 29,
+              "completion_tokens": 1,
+              "total_tokens": 30
+            },
+            "first_visible_s": 0.6661625829292461,
+            "total_s": 0.6896353329066187,
+            "request_timing_ms": {
+              "prompt_format": 0,
+              "tokenize": 0,
+              "multimodal_prepare": 0,
+              "runtime_prepare": 0,
+              "prefill": 641,
+              "decode": 0,
+              "text_decode": 0,
+              "total": 641
+            },
+            "residency_requests": [],
+            "concurrent_processes": []
+          },
+          {
+            "request": 2,
+            "text": "L",
+            "usage": {
+              "prompt_tokens": 29,
+              "completion_tokens": 1,
+              "total_tokens": 30
+            },
+            "first_visible_s": 0.6324313749792054,
+            "total_s": 0.6560240839608014,
+            "request_timing_ms": {
+              "prompt_format": 0,
+              "tokenize": 0,
+              "multimodal_prepare": 0,
+              "runtime_prepare": 0,
+              "prefill": 607,
+              "decode": 0,
+              "text_decode": 0,
+              "total": 607
+            },
+            "residency_requests": [],
+            "concurrent_processes": []
+          }
+        ],
+        "warm_prefill_ms": 624.0
+      },
+      "high-memory-only": {
+        "flags": {
+          "TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH": "1",
+          "TERMITE_METAL_DISABLE_A4B_PREPARED_DECODE": "1"
+        },
+        "runs": [
+          {
+            "request": 0,
+            "text": "L",
+            "usage": {
+              "prompt_tokens": 29,
+              "completion_tokens": 1,
+              "total_tokens": 30
+            },
+            "first_visible_s": 0.29518595803529024,
+            "total_s": 0.2970257500419393,
+            "request_timing_ms": {
+              "prompt_format": 0,
+              "tokenize": 0,
+              "multimodal_prepare": 0,
+              "runtime_prepare": 0,
+              "prefill": 257,
+              "decode": 0,
+              "text_decode": 0,
+              "total": 257
+            },
+            "residency_requests": [],
+            "concurrent_processes": []
+          },
+          {
+            "request": 1,
+            "text": "L",
+            "usage": {
+              "prompt_tokens": 29,
+              "completion_tokens": 1,
+              "total_tokens": 30
+            },
+            "first_visible_s": 0.2773878329899162,
+            "total_s": 0.2792016660096124,
+            "request_timing_ms": {
+              "prompt_format": 0,
+              "tokenize": 0,
+              "multimodal_prepare": 0,
+              "runtime_prepare": 0,
+              "prefill": 252,
+              "decode": 1,
+              "text_decode": 0,
+              "total": 253
+            },
+            "residency_requests": [],
+            "concurrent_processes": []
+          },
+          {
+            "request": 2,
+            "text": "L",
+            "usage": {
+              "prompt_tokens": 29,
+              "completion_tokens": 1,
+              "total_tokens": 30
+            },
+            "first_visible_s": 0.2807013330748305,
+            "total_s": 0.28246554208453745,
+            "request_timing_ms": {
+              "prompt_format": 0,
+              "tokenize": 0,
+              "multimodal_prepare": 0,
+              "runtime_prepare": 0,
+              "prefill": 255,
+              "decode": 0,
+              "text_decode": 0,
+              "total": 255
+            },
+            "residency_requests": [],
+            "concurrent_processes": []
+          }
+        ],
+        "warm_prefill_ms": 253.5
+      }
+    }
+  },
+  "resident_medium_pilot": {
+    "method": "Both servers preloaded the same resident checkpoint. Prefix caching was disabled. Warm medians exclude the first request in each process.",
+    "arms": {
+      "resident-default": {
+        "flags": {},
+        "runs": [
+          {
+            "request": 0,
+            "text": "LSM trees optimize write performance by buffering incoming data in memory and performing sequential writes",
+            "usage": {
+              "prompt_tokens": 870,
+              "completion_tokens": 16,
+              "total_tokens": 886
+            },
+            "first_visible_s": 6.49978412501514,
+            "total_s": 8.556387709104456,
+            "request_timing_ms": {
+              "prompt_format": 0,
+              "tokenize": 0,
+              "multimodal_prepare": 0,
+              "runtime_prepare": 0,
+              "prefill": 6460,
+              "decode": 2036,
+              "text_decode": 0,
+              "total": 8496
+            },
+            "residency_requests": [],
+            "concurrent_processes": []
+          },
+          {
+            "request": 1,
+            "text": "LSM trees optimize write performance by buffering incoming data in memory and performing sequential writes",
+            "usage": {
+              "prompt_tokens": 870,
+              "completion_tokens": 16,
+              "total_tokens": 886
+            },
+            "first_visible_s": 6.328510708990507,
+            "total_s": 8.361069291946478,
+            "request_timing_ms": {
+              "prompt_format": 0,
+              "tokenize": 0,
+              "multimodal_prepare": 0,
+              "runtime_prepare": 0,
+              "prefill": 6300,
+              "decode": 2013,
+              "text_decode": 0,
+              "total": 8313
+            },
+            "residency_requests": [],
+            "concurrent_processes": []
+          },
+          {
+            "request": 2,
+            "text": "LSM trees optimize write performance by buffering incoming data in memory and performing sequential writes",
+            "usage": {
+              "prompt_tokens": 870,
+              "completion_tokens": 16,
+              "total_tokens": 886
+            },
+            "first_visible_s": 6.308857000083663,
+            "total_s": 8.349337000050582,
+            "request_timing_ms": {
+              "prompt_format": 0,
+              "tokenize": 0,
+              "multimodal_prepare": 0,
+              "runtime_prepare": 0,
+              "prefill": 6281,
+              "decode": 2021,
+              "text_decode": 0,
+              "total": 8302
+            },
+            "residency_requests": [],
+            "concurrent_processes": []
+          }
+        ],
+        "warm_prefill_ms": 6290.5,
+        "warm_decode_ms": 2017.0,
+        "warm_total_s": 8.35520314599853
+      },
+      "high-memory-only": {
+        "flags": {
+          "TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH": "1",
+          "TERMITE_METAL_DISABLE_A4B_PREPARED_DECODE": "1"
+        },
+        "runs": [
+          {
+            "request": 0,
+            "text": "LSM trees optimize write performance by buffering incoming data in memory and performing sequential writes",
+            "usage": {
+              "prompt_tokens": 870,
+              "completion_tokens": 16,
+              "total_tokens": 886
+            },
+            "first_visible_s": 5.771689250017516,
+            "total_s": 6.180441458011046,
+            "request_timing_ms": {
+              "prompt_format": 0,
+              "tokenize": 0,
+              "multimodal_prepare": 0,
+              "runtime_prepare": 0,
+              "prefill": 5732,
+              "decode": 394,
+              "text_decode": 0,
+              "total": 6126
+            },
+            "residency_requests": [
+              [
+                666,
+                15074541568
+              ],
+              [
+                541,
+                15074541568
+              ],
+              [
+                584,
+                15074541568
+              ],
+              [
+                708,
+                15074541568
+              ],
+              [
+                3458,
+                15074541568
+              ],
+              [
+                3500,
+                15074541568
+              ],
+              [
+                792,
+                15074541568
+              ],
+              [
+                3541,
+                15074541568
+              ],
+              [
+                3000,
+                15074541568
+              ],
+              [
+                3334,
+                15074541568
+              ],
+              [
+                625,
+                15074541568
+              ],
+              [
+                625,
+                15074541568
+              ],
+              [
+                5459,
+                15074541568
+              ],
+              [
+                3334,
+                15074541568
+              ],
+              [
+                1833,
+                15074541568
+              ]
+            ],
+            "concurrent_processes": []
+          },
+          {
+            "request": 1,
+            "text": "LSM trees optimize write performance by buffering incoming data in memory and performing sequential writes",
+            "usage": {
+              "prompt_tokens": 870,
+              "completion_tokens": 16,
+              "total_tokens": 886
+            },
+            "first_visible_s": 5.749858708004467,
+            "total_s": 6.152737875003368,
+            "request_timing_ms": {
+              "prompt_format": 0,
+              "tokenize": 0,
+              "multimodal_prepare": 0,
+              "runtime_prepare": 0,
+              "prefill": 5723,
+              "decode": 388,
+              "text_decode": 0,
+              "total": 6111
+            },
+            "residency_requests": [
+              [
+                833,
+                15074541568
+              ],
+              [
+                875,
+                15074541568
+              ],
+              [
+                458,
+                15074541568
+              ],
+              [
+                750,
+                15074541568
+              ],
+              [
+                750,
+                15074541568
+              ],
+              [
+                791,
+                15074541568
+              ],
+              [
+                708,
+                15074541568
+              ],
+              [
+                1167,
+                15074541568
+              ],
+              [
+                4208,
+                15074541568
+              ],
+              [
+                1458,
+                15074541568
+              ],
+              [
+                1542,
+                15074541568
+              ],
+              [
+                2875,
+                15074541568
+              ],
+              [
+                1834,
+                15074541568
+              ],
+              [
+                833,
+                15074541568
+              ],
+              [
+                1917,
+                15074541568
+              ]
+            ],
+            "concurrent_processes": []
+          },
+          {
+            "request": 2,
+            "text": "LSM trees optimize write performance by buffering incoming data in memory and performing sequential writes",
+            "usage": {
+              "prompt_tokens": 870,
+              "completion_tokens": 16,
+              "total_tokens": 886
+            },
+            "first_visible_s": 5.745186125044711,
+            "total_s": 6.155548333073966,
+            "request_timing_ms": {
+              "prompt_format": 0,
+              "tokenize": 0,
+              "multimodal_prepare": 0,
+              "runtime_prepare": 0,
+              "prefill": 5717,
+              "decode": 396,
+              "text_decode": 0,
+              "total": 6113
+            },
+            "residency_requests": [
+              [
+                917,
+                15074541568
+              ],
+              [
+                458,
+                15074541568
+              ],
+              [
+                500,
+                15074541568
+              ],
+              [
+                3125,
+                15074541568
+              ],
+              [
+                3459,
+                15074541568
+              ],
+              [
+                4875,
+                15074541568
+              ],
+              [
+                791,
+                15074541568
+              ],
+              [
+                5458,
+                15074541568
+              ],
+              [
+                875,
+                15074541568
+              ],
+              [
+                3375,
+                15074541568
+              ],
+              [
+                3375,
+                15074541568
+              ],
+              [
+                3375,
+                15074541568
+              ],
+              [
+                833,
+                15074541568
+              ],
+              [
+                3333,
+                15074541568
+              ],
+              [
+                3000,
+                15074541568
+              ]
+            ],
+            "concurrent_processes": []
+          }
+        ],
+        "warm_prefill_ms": 5720.0,
+        "warm_decode_ms": 392.0,
+        "warm_total_s": 6.154143104038667
+      }
+    }
   }
 }
