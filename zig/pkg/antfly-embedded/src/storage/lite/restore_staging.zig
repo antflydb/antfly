@@ -175,7 +175,7 @@ fn inspectInput(allocator: Allocator, input_path: []const u8, options: preflight
         defer opened.deinit();
         if (options.file_keyring != null) return error.UnexpectedFileKeyring;
         report.source_bytes = opened.size;
-        const digest = std.fmt.bytesToHex(opened.sha256, .lower);
+        const digest = std.fmt.bytesToHex(opened.sha256.?, .lower);
         stores.options.staging_dir = options.staging_dir orelse ".";
         try inspectAfb(allocator, io, input_path, backup_codec.FileReader.initEncrypted(&opened), digest, stores.options, &stores, report);
         try opened.checkUnchanged();
@@ -776,7 +776,7 @@ fn stagePortableFile(
     if (detached) |*manifest| {
         if (manifest.shards[0].artifact_size_bytes != size) return error.BackupArtifactIntegrityMismatch;
         if (hasActiveMigration(manifest)) {
-            const digest = if (archive.encrypted) |src| std.fmt.bytesToHex(src.sha256, .lower) else value: {
+            const digest = if (archive.encrypted) |src| std.fmt.bytesToHex(src.sha256.?, .lower) else value: {
                 var hash = std.crypto.hash.sha2.Sha256.init(.{});
                 try backups_api.hashFileContents(io, archive.file, initial_stat, &hash);
                 break :value std.fmt.bytesToHex(hash.finalResult(), .lower);
@@ -806,7 +806,7 @@ fn stagePortableFile(
         digest = hash.finalResult();
         pinned = try openInputFile(io, copy);
         reader = backup_codec.FileReader.init(io, pinned.?, size);
-    } else digest = archive.encrypted.?.sha256;
+    } else digest = archive.encrypted.?.sha256.?;
     const integrity: backups_api.ArtifactIntegrity = .{ .size_bytes = size, .sha256 = try allocator.dupe(u8, &std.fmt.bytesToHex(digest, .lower)) };
     var integrity_owned = true;
     defer if (integrity_owned) allocator.free(integrity.sha256);

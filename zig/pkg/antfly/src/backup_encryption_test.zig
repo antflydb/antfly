@@ -277,7 +277,7 @@ test "encrypted backup stream supports bounded positional reads on the authentic
         try std.testing.expect(indexed.cache.len <= 512 * 1024);
         var expected: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(plain, &expected, .{});
-        try std.testing.expectEqualSlices(u8, &expected, &indexed.sha256);
+        try std.testing.expectEqualSlices(u8, &expected, &indexed.sha256.?);
         var out: [8192]u8 = undefined;
         for ([_]usize{ plain.len - 3, 256 * 1024 - 1, 17, 265000, 530000, plain.len, plain.len + 1 }) |off| {
             const n = try indexed.readAt(&out, off);

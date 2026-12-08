@@ -51526,13 +51526,13 @@ pub const DB = struct {
     pub fn importEncryptedPortableFileIntoUnpublishedEmpty(self: *DB, alloc: Allocator, io: Io, file: std.Io.File, keyring_path: []const u8, max_wire: u64, max_plain: u64, target_identity: doc_identity.Namespace) !void {
         if (comptime storage_engine.enabled) return storage_engine.call("importEncryptedPortableFileIntoUnpublishedEmpty", .{ self, alloc, io, file, keyring_path, max_wire, max_plain, target_identity });
         var keys: @import("../../common/secret_keyring.zig").Keyring = .{ .alloc = alloc, .io = io, .path = keyring_path };
-        var source = try @import("../encrypted_backup.zig").IndexedFile.init(alloc, io, file, keys.provider(), max_wire, max_plain);
+        var source = try @import("../encrypted_backup.zig").IndexedFile.initForPortableImport(alloc, io, file, keys.provider(), max_wire, max_plain);
         defer source.deinit();
         if (source.manifest.bytes.len != 0) {
             const backups = @import("../../api/backups.zig");
             var companion = try backups.parsePortableCompanion(alloc, source.manifest.bytes);
             defer companion.deinit(alloc);
-            try backups.verifyPortableCompanion(&companion, source.size, &std.fmt.bytesToHex(source.sha256, .lower));
+            try backups.verifyPortableCompanion(&companion, source.size, &std.fmt.bytesToHex(source.sha256.?, .lower));
             if (companion.read_schema_json.len != 0) return error.UnsupportedBackupMigrationState;
         }
         try self.importPortableLogicalSourceFile(alloc, io, file, source.size, target_identity, null, .none, &source);

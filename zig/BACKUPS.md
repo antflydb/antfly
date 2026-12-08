@@ -316,11 +316,16 @@ and 0.88 s with the first sparse positional reader. Highest process RSS was
 and 0.45 s. Other builds were active, and the binaries ran in separate series.
 The measured benefit at this size is eliminating the plaintext scratch file.
 
-Offline inspection now retains authenticated body frames in memory when their
-wire representation fits in 2 MiB. It verifies the terminal frame and EOF before
-reporting an inventory, and clears the cache when the reader closes. Larger
-inputs use sparse positional reads. Five interleaved native Debug trials on
-the same 1,414,206-byte archive returned identical 64-document inventories.
+Offline inspection and Lite restore retain authenticated body frames in
+memory when their wire representation fits in 2 MiB. They verify the
+terminal frame and EOF and clear the cache when the reader closes. Larger
+inputs use sparse positional reads. Lite restore computes the whole-body
+SHA-256 when the archive carries a companion manifest. With an empty
+manifest it still authenticates every frame and the terminal marker and
+pins each sparse group before rereading it.
+
+Five interleaved native Debug inspection trials on the same 1,414,206-byte
+archive returned identical 64-document inventories.
 Median inspection time was 0.856 s with sparse reads and 0.528 s with the
 resident cache. A separate comparison through the packaged CLI discarded one
 warmup per build and alternated their order across five trials. The medians
