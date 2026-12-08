@@ -1,0 +1,202 @@
+{
+  "package": {
+    "sha256": "2d128b1865e9c493c6ee837f77d1d94e7e5682a40e066c99c00ac269d5a46e9b",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig"
+  },
+  "pilot": [
+    {
+      "arm": "control-32",
+      "chunk": 2048,
+      "reuse_decode_readback": false,
+      "output_cap": 32,
+      "frozen_prefix": 32,
+      "matching_ids": 32,
+      "prefill_seconds": 18.32171,
+      "decode_seconds": 2.636163,
+      "delegated_request_seconds": 28.759040083000002,
+      "verify_through_worker_exit_seconds": 28.363363417000002,
+      "ready_to_last_token_seconds": 20.957873,
+      "startup_seconds": 0.5021743329999993,
+      "decode_stage_and_transport_seconds": [
+        0.5313504589999916,
+        2.1048125410000083
+      ],
+      "shard_worker_timings": [
+        {
+          "prefill": {
+            "frames": 2,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 2862166000,
+            "write_ns": 7502050000
+          },
+          "decode": {
+            "frames": 31,
+            "input_wait_ns": 9523212000,
+            "compute_readback_ns": 520386000,
+            "write_ns": 773000
+          }
+        },
+        {
+          "prefill": {
+            "frames": 2,
+            "input_wait_ns": 4119485000,
+            "compute_readback_ns": 14058092000,
+            "write_ns": 14000
+          },
+          "decode": {
+            "frames": 31,
+            "input_wait_ns": 1238237000,
+            "compute_readback_ns": 1400365000,
+            "write_ns": 273000
+          }
+        }
+      ],
+      "stage_residency": [
+        {
+          "mode": "streamed",
+          "budget_mb": 6144
+        },
+        {
+          "mode": "resident",
+          "budget_mb": 14500
+        }
+      ],
+      "prompt_sha256_le_i32": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "token_ids": [
+        236798,
+        13215,
+        7146,
+        659,
+        6684,
+        573,
+        4903,
+        236772,
+        53767,
+        34438,
+        1547,
+        901,
+        4959,
+        4940,
+        19874,
+        1131,
+        8143,
+        236764,
+        48835,
+        564,
+        236786,
+        236806,
+        684,
+        173739,
+        1091,
+        528,
+        6571,
+        236761,
+        1174,
+        4313,
+        86050,
+        13403
+      ]
+    },
+    {
+      "arm": "readback-32",
+      "chunk": 2048,
+      "reuse_decode_readback": true,
+      "output_cap": 32,
+      "frozen_prefix": 32,
+      "matching_ids": 32,
+      "prefill_seconds": 20.928936333,
+      "decode_seconds": 2.3653190829999993,
+      "delegated_request_seconds": 30.726795208,
+      "verify_through_worker_exit_seconds": 30.346075541,
+      "ready_to_last_token_seconds": 23.294255416,
+      "startup_seconds": 0.40525462499999954,
+      "decode_stage_and_transport_seconds": [
+        0.49825974699999165,
+        1.8670593360000076
+      ],
+      "shard_worker_timings": [
+        {
+          "prefill": {
+            "frames": 2,
+            "input_wait_ns": 1000,
+            "compute_readback_ns": 2764377000,
+            "write_ns": 10022335000
+          },
+          "decode": {
+            "frames": 31,
+            "input_wait_ns": 9391917000,
+            "compute_readback_ns": 488170000,
+            "write_ns": 665000
+          }
+        },
+        {
+          "prefill": {
+            "frames": 2,
+            "input_wait_ns": 6698813000,
+            "compute_readback_ns": 14092133000,
+            "write_ns": 16000
+          },
+          "decode": {
+            "frames": 31,
+            "input_wait_ns": 1016745000,
+            "compute_readback_ns": 1284786000,
+            "write_ns": 190000
+          }
+        }
+      ],
+      "stage_residency": [
+        {
+          "mode": "streamed",
+          "budget_mb": 6144
+        },
+        {
+          "mode": "resident",
+          "budget_mb": 14500
+        }
+      ],
+      "prompt_sha256_le_i32": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "token_ids": [
+        236798,
+        13215,
+        7146,
+        659,
+        6684,
+        573,
+        4903,
+        236772,
+        53767,
+        34438,
+        1547,
+        901,
+        4959,
+        4940,
+        19874,
+        1131,
+        8143,
+        236764,
+        48835,
+        564,
+        236786,
+        236806,
+        684,
+        173739,
+        1091,
+        528,
+        6571,
+        236761,
+        1174,
+        4313,
+        86050,
+        13403
+      ]
+    }
+  ],
+  "confirmation": [],
+  "advance": false,
+  "sustained": [],
+  "placement": "Spiderbeetle layer 0 with delegated coordinator. Stinkbug layers 1 through 29 with device KV.",
+  "prompt_tokens": 3750,
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "minimum_decode_improvement_fraction": 0.15
+}
