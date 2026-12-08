@@ -283,3 +283,12 @@
            "    output_a[r * p.out_dim + o] = acc_a;\n"
            "    output_b[r * p.out_dim + o] = acc_b;\n"
            "}\n"
+// native-program:entry antfly_q4_0_pair_expand_f32_rows
+           "kernel void antfly_q4_0_pair_expand_f32_rows(device const uchar *a [[buffer(0)]], device const uchar *b [[buffer(1)]], device float4 *out [[buffer(2)]], constant termite_metal_linear_params &p [[buffer(3)]], uint group [[thread_position_in_grid]]) {\n"
+           "    const uint blocks_per_bank = p.out_dim * p.row_blocks;\n"
+           "    const uint block = group / 8u;\n"
+           "    if (block >= 2u * blocks_per_bank) return;\n"
+           "    device const uchar *packed = (block < blocks_per_bank ? a : b) + (block % blocks_per_bank) * 18u;\n"
+           "    const int lane = int(group % 8u) * 4;\n"
+           "    out[group] = float4(antfly_q4_0_dequant_lane_v2(packed, lane), antfly_q4_0_dequant_lane_v2(packed, lane + 1), antfly_q4_0_dequant_lane_v2(packed, lane + 2), antfly_q4_0_dequant_lane_v2(packed, lane + 3));\n"
+           "}\n"

@@ -10578,6 +10578,7 @@ static NSString *termite_metal_shader_source(void) {
            "    antfly_projection_k_tile<antfly_projection_decode_q4_k, antfly_projection_plain, 4u, 4u, 4u>(input, weight_q4_k, nullptr, output, rows, in_dim, out_dim, lane_id, simdgroup_id, group_pos);\n"
            "}\n"
            // quant-kernel-codegen:end generated quant kernels
+           // tile-codegen:begin projection.direct.abi.25 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_q4_0_pair_expand_f32_rows(device const uchar *a [[buffer(0)]], device const uchar *b [[buffer(1)]], device float4 *out [[buffer(2)]], constant termite_metal_linear_params &p [[buffer(3)]], uint group [[thread_position_in_grid]]) {\n"
            "    const uint blocks_per_bank = p.out_dim * p.row_blocks;\n"
            "    const uint block = group / 8u;\n"
@@ -10586,6 +10587,7 @@ static NSString *termite_metal_shader_source(void) {
            "    const int lane = int(group % 8u) * 4;\n"
            "    out[group] = float4(antfly_q4_0_dequant_lane_v2(packed, lane), antfly_q4_0_dequant_lane_v2(packed, lane + 1), antfly_q4_0_dequant_lane_v2(packed, lane + 2), antfly_q4_0_dequant_lane_v2(packed, lane + 3));\n"
            "}\n"
+           // tile-codegen:end projection.direct.abi.25 family
            ANTFLY_METAL_PAGED_FLASH_F16_PAIR_SOURCE
            "// Keep Q4_K half staging and Q6_K float staging as distinct compile-time policies.\n"
            "template<typename Input, typename Tile, bool Q6> inline void termite_k_mm_matrix_m64_n64(\n"
