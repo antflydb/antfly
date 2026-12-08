@@ -89,6 +89,17 @@ Connection bucket allowlists and prefix boundaries are validated at startup.
 Missing named connections, incompatible capabilities, malformed explicit
 environment overrides, and disallowed buckets fail closed.
 
+## TLS key exchange
+
+Set `ANTFLY_S3_TLS_KEY_EXCHANGE=require_hybrid` on each native process that
+reads or writes S3 objects to require TLS 1.3 with X25519MLKEM768 or
+SecP384r1MLKEM1024. Set `require_mlkem1024` when the endpoint supports
+SecP384r1MLKEM1024 and the deployment requires that group. The default,
+`compatible`, offers hybrid groups and accepts classical handshakes.
+Restart existing processes after changing the policy. Qualify both
+backup and restore with the configured endpoint and verify the negotiated
+group in S3 data events. [AWS hybrid TLS](https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingEncryptionInTransit.PQ-TLS.html)
+
 ## Credentials
 
 On AWS, omit static keys to use the refreshable default credential chain:

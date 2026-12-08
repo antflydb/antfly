@@ -71,7 +71,7 @@ def verify_signature(headers, body, credentials):
 
 
 @pytest.fixture
-def kms(tmp_path, monkeypatch):
+def kms(tmp_path, monkeypatch, request):
     # Trust a per-run loopback certificate and provision only synthetic credentials.
     cert, private = tmp_path / "cert.pem", tmp_path / "server.key"
     config = tmp_path / "tls.conf"
@@ -167,6 +167,8 @@ def kms(tmp_path, monkeypatch):
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.minimum_version = ssl.TLSVersion.TLSv1_2
+        if getattr(request, "param", None) is not None:
+            tls.maximum_version = request.param
         tls.load_cert_chain(cert, private)
         server.socket = tls.wrap_socket(server.socket, server_side=True)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -184,6 +186,26 @@ def kms(tmp_path, monkeypatch):
             server.shutdown()
             thread.join()
         assert not failures
+
+
+@pytest.mark.parametrize("kms", [ssl.TLSVersion.TLSv1_2], indirect=True)
+def test_kms_requires_hybrid_before_sending_keys(require_native, tmp_path, kms):
+    ring, calls, *_ = kms
+    keyring = ring("writer", WRITER)
+    existing = tmp_path / "existing.aflite"
+    with af.create(existing, file_keyring=keyring):
+        pass
+    assert ("TrentService.Encrypt", WRITER) in calls
+
+    config = json.loads(keyring.read_text())
+    config["keys"][0]["aws_kms"]["tls_key_exchange"] = "require_hybrid"
+    keyring.write_text(json.dumps(config))
+    before = list(calls)
+    with pytest.raises(af.errors.AntflyError):
+        af.open(existing, file_keyring=keyring)
+    with pytest.raises(af.errors.AntflyError):
+        af.create(tmp_path / "new.aflite", file_keyring=keyring)
+    assert calls == before
 
 
 def test_kms_file_and_archive_recovery(require_native, tmp_path, kms, monkeypatch):

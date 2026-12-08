@@ -41,7 +41,9 @@ fi
 # The reviewed patch includes optional client-certificate handshakes and
 # retaining plaintext across ciphertext-buffer boundaries during flush, and
 # the certificate compatibility owner used for scoped chain/bundle cleanup.
-expected_compat=6cb32be9feaa19f478852977f39f77e042c180b4d2ac82090b193040ea0b8c11
+# The client enforces the configured RFC 10024 groups and uses constant-time
+# multiplication for private ECDHE scalars.
+expected_compat=174cb9d6d7b37b9d7cbfd58b66d4ba4b197092ad3b5ac9e9487768235540cfbb
 actual_compat=$(hash_file "$compat")
 if [ "$actual_compat" != "$expected_compat" ]; then
     echo "Zig TLS compatibility patch drift: expected compatibility source $expected_compat, found $actual_compat" >&2

@@ -26,6 +26,7 @@ const max_blob = 6144;
 pub const Options = struct {
     endpoint: ?[]const u8 = null,
     ca_file: ?[]const u8 = null,
+    tls_key_exchange: httpx.tls.KeyExchangePolicy = .compatible,
 };
 const Key = struct { region: []const u8, suffix: []const u8 };
 
@@ -118,7 +119,13 @@ fn call(a: A, io: std.Io, options: Options, id: []const u8, context: []const u8,
     const signature = try sigv4.authorizationValueAlloc(a, credentials, key.region, "kms", "POST", "/", headers[0..count], hash, date, date[0..8]);
     defer a.free(signature);
     headers[count] = .{ "authorization", signature };
-    var http = httpx.Client.initWithConfig(a, io, .{ .tls_ca_file = options.ca_file, .keep_alive = false, .cookies_enabled = false, .max_response_size = 16384 });
+    var http = httpx.Client.initWithConfig(a, io, .{
+        .tls_ca_file = options.ca_file,
+        .tls_key_exchange = options.tls_key_exchange,
+        .keep_alive = false,
+        .cookies_enabled = false,
+        .max_response_size = 16384,
+    });
     defer http.deinit();
     var response = try http.request(.POST, endpoint, .{ .headers = headers[0 .. count + 1], .borrowed_body = body, .follow_redirects = false, .max_retries = 0, .timeout_ms = try control.remainingTimeoutMs(io) });
     defer response.deinit();

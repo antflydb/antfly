@@ -337,6 +337,14 @@ origin. Set `aws_kms.ca_file` to an absolute PEM trust-bundle path if the
 endpoint uses a private CA. Protect the integrity of the mounted keyring
 and trust bundle. The configured service receives plaintext envelope keys.
 
+Set `"tls_key_exchange": "require_hybrid"` inside each `aws_kms` entry
+to require a hybrid TLS 1.3 handshake before a wrapping or unwrapping
+request. Use `require_mlkem1024` only where the endpoint negotiates
+SecP384r1MLKEM1024. Check real KMS calls in CloudTrail under
+`tlsDetails.keyExchange` on both writer and recovery hosts. Credential
+discovery and an endpoint's certificate chain require their own
+qualification. [AWS KMS hybrid TLS](https://docs.aws.amazon.com/kms/latest/developerguide/pqtls.html)
+
 In the local HTTPS fixture, 24 writes and their reads issued no KMS calls
 after open. A multi-frame database archive used one wrap for export and one
 unwrap for restore. The SDK restored after the fixture denied the original
@@ -362,6 +370,28 @@ uv run --project zig/e2e/antfly pytest -q \
 ```
 
 [Encrypt](https://docs.aws.amazon.com/kms/latest/APIReference/API_Encrypt.html) · [Decrypt](https://docs.aws.amazon.com/kms/latest/APIReference/API_Decrypt.html)
+
+### Post-quantum migration
+
+Antfly's Lite pages, encrypted portable backups and local wrapping
+records use 256-bit symmetric keys. Check the key establishment used
+to move those keys or data, and the signatures used to authenticate
+peers and durable proofs. The December 2026 joint statement calls for
+accelerating adoption of NIST's post-quantum standards.
+[Joint statement](https://www.anthropic.com/news/joint-statement-post-quantum-cryptography) · [NIST transition guidance](https://csrc.nist.gov/pubs/ir/8547/final)
+
+Use the native S3 and KMS policies to require ML-KEM on backup traffic.
+Deployment qualification must also cover public HTTPS, PostgreSQL,
+Raft and service links, SDK transports, and their respective certificate
+chains. The separate store-root migration adds an ML-DSA-87 verifier
+for initial foreign-key retirement proofs. Schema and audit attestations,
+deployment PKI and externally issued signatures need their own migration
+and recovery checks. [S3 TLS policy](../docs/reference/s3-storage.md#tls-key-exchange) · [TLS hybrid groups](https://www.rfc-editor.org/rfc/rfc10024.html) · [Store-root migration](https://github.com/antflydb/antfly/pull/2007)
+
+CNSA 2.0 specifies AES-256 for symmetric encryption. That deployment
+profile also requires qualification of the Lite and archive cipher
+implementations and every relevant key and signature policy.
+[NSA CNSA 2.0 guidance](https://www.nsa.gov/Portals/75/documents/CNSA%20Suite%20documents%2009-2026/CSI_CNSA_2.0_FAQ_.pdf)
 
 ### Use independent Lite database and backup keys
 

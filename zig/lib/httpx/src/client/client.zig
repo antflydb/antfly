@@ -250,6 +250,9 @@ pub const ClientConfig = struct {
     verify_ssl: bool = true,
     /// Optional explicit CA bundle file. When set, system roots are not loaded.
     tls_ca_file: ?[]const u8 = null,
+    /// Fixed when the connection pools are created. Initialize a new client to change policy.
+    tls_key_exchange: @FieldType(TlsConfig, "key_exchange_policy") = .compatible,
+    tls_handshake_observer: @FieldType(TlsConfig, "handshake_observer") = null,
     /// Enable HTTP/2 via "prior knowledge" mode (RFC 7540 §3.4).
     /// The client sends the h2 preface directly without ALPN negotiation.
     /// When Zig's stdlib exposes ALPN, this will additionally negotiate h2.
@@ -1265,6 +1268,8 @@ pub const Client = struct {
             .tls_pool = TlsPool.initWithConfig(allocator, io, pool_cfg, .{
                 .verify_ssl = config.verify_ssl,
                 .ca_file = config.tls_ca_file,
+                .key_exchange_policy = config.tls_key_exchange,
+                .handshake_observer = config.tls_handshake_observer,
             }),
         };
     }
@@ -2340,8 +2345,15 @@ pub const Client = struct {
         };
     }
 
+    fn checkKeyExchangePolicy(self: *const Self, is_tls: bool) !void {
+        const policy = self.tls_pool.context.key_exchange_policy;
+        if (self.config.tls_key_exchange != policy or (policy != .compatible and !is_tls))
+            return error.TlsKeyExchangePolicyMismatch;
+    }
+
     fn executeRequestOnceUnobserved(self: *Self, req: *Request, timeout_override_ms: ?u64, deadline_ms: ?i64, interrupt: *RequestInterrupt) !Response {
         try ensureRequestDeadline(self.io, deadline_ms);
+        try self.checkKeyExchangePolicy(req.uri.isTls());
         const host = req.uri.host orelse return error.InvalidUri;
         const port = req.uri.effectivePort();
         // Use request_ms as a fallback ceiling for socket timeouts when the
@@ -2477,6 +2489,7 @@ pub const Client = struct {
         progress_ctx: ?*anyopaque,
         interrupt: *RequestInterrupt,
     ) !Response {
+        try self.checkKeyExchangePolicy(req.uri.isTls());
         const host = req.uri.host orelse return error.InvalidUri;
         const port = req.uri.effectivePort();
         const timeout_ms = timeout_override_ms orelse blk: {
@@ -2695,6 +2708,8 @@ pub const Client = struct {
     fn executeOnNewTls(self: *Self, socket: *Socket, host: []const u8, req: *Request, deadline_ms: ?i64) !Response {
         var tls_cfg = if (self.config.verify_ssl) TlsConfig.init(self.allocator) else TlsConfig.insecure(self.allocator);
         tls_cfg.ca_file = self.config.tls_ca_file;
+        tls_cfg.key_exchange_policy = self.config.tls_key_exchange;
+        tls_cfg.handshake_observer = self.config.tls_handshake_observer;
         var session = TlsSession.init(tls_cfg, self.io);
         defer session.deinit();
         session.attachSocket(socket);
@@ -2714,6 +2729,8 @@ pub const Client = struct {
     ) !Response {
         var tls_cfg = if (self.config.verify_ssl) TlsConfig.init(self.allocator) else TlsConfig.insecure(self.allocator);
         tls_cfg.ca_file = self.config.tls_ca_file;
+        tls_cfg.key_exchange_policy = self.config.tls_key_exchange;
+        tls_cfg.handshake_observer = self.config.tls_handshake_observer;
         var session = TlsSession.init(tls_cfg, self.io);
         defer session.deinit();
         session.attachSocket(socket);
@@ -2856,6 +2873,8 @@ pub const Client = struct {
         if (is_tls) {
             var tls_cfg = if (self.config.verify_ssl) TlsConfig.init(self.allocator) else TlsConfig.insecure(self.allocator);
             tls_cfg.ca_file = self.config.tls_ca_file;
+            tls_cfg.key_exchange_policy = self.config.tls_key_exchange;
+            tls_cfg.handshake_observer = self.config.tls_handshake_observer;
             tls_cfg.alpn_protocols = &.{ "h2", "http/1.1" };
             entry.session = TlsSession.init(tls_cfg, self.io);
             entry.session.attachSocket(&entry.socket);
@@ -3442,6 +3461,7 @@ pub const Client = struct {
         // policy-aware streaming API.
         if (self.config.request_origin != null or (self.config.equivalent_route != null and self.config.equivalent_route.?.covers(req.uri.raw))) return error.ScopedRequestRequiresWriter;
         if (req.body_stream != null) return error.StreamingRequestRequiresWriter;
+        try self.checkKeyExchangePolicy(req.uri.isTls());
         const host = req.uri.host orelse return error.InvalidUri;
         const is_tls = req.uri.isTls();
         const port = req.uri.effectivePort();
@@ -6178,6 +6198,87 @@ test "writer H1 timeout evicts an interrupted pooled connection" {
     const elapsed_ms = common.milliTimestamp(io) - started_ms;
     try std.testing.expect(elapsed_ms < 750);
     try std.testing.expectEqual(@as(usize, 0), client.pool.stats().total);
+}
+
+test "TLS client refuses policy edits on a running connection pool" {
+    var client = Client.initWithConfig(std.testing.allocator, std.testing.io, .{});
+    defer client.deinit();
+    client.config.tls_key_exchange = .require_hybrid;
+    try std.testing.expectError(error.TlsKeyExchangePolicyMismatch, client.get("https://localhost", .{}));
+}
+
+test "TLS PQ policy enforces the selected group against OpenSSL" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const available = std.process.run(alloc, io, .{ .argv = &.{ "openssl", "list", "-tls1_3", "-tls-groups" } }) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    defer alloc.free(available.stdout);
+    defer alloc.free(available.stderr);
+    if (std.mem.indexOf(u8, available.stdout, "SecP384r1MLKEM1024") == null) return error.SkipZigTest;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "cert.pem", .data = test_tls_cert_pem });
+    try tmp.dir.writeFile(io, .{ .sub_path = "key.pem", .data = test_tls_key_pem });
+    const ca_path = try tmp.dir.realPathFileAlloc(io, "cert.pem", alloc);
+    defer alloc.free(ca_path);
+
+    const Case = struct { group: []const u8, policy: @FieldType(ClientConfig, "tls_key_exchange"), accepted: bool, tls12: bool = false };
+    const Event = struct {
+        info: ?@import("../tls/tls.zig").HandshakeInfo = null,
+        fn record(ptr: *anyopaque, _: []const u8, info: @import("../tls/tls.zig").HandshakeInfo) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.info = info;
+        }
+    };
+    for ([_]Case{
+        .{ .group = "SecP384r1MLKEM1024", .policy = .require_mlkem1024, .accepted = true },
+        .{ .group = "X25519MLKEM768", .policy = .require_hybrid, .accepted = true },
+        .{ .group = "X25519MLKEM768", .policy = .require_mlkem1024, .accepted = false },
+        .{ .group = "P-256", .policy = .require_hybrid, .accepted = false },
+        .{ .group = "P-256", .policy = .compatible, .accepted = true },
+        .{ .group = "P-256", .policy = .compatible, .accepted = true, .tls12 = true },
+        .{ .group = "P-256", .policy = .require_hybrid, .accepted = false, .tls12 = true },
+    }) |case| {
+        const port = try reserveEphemeralPort(io);
+        var address_buf: [32]u8 = undefined;
+        const address = try std.fmt.bufPrint(&address_buf, "127.0.0.1:{d}", .{port});
+        var child = try std.process.spawn(io, .{
+            .argv = &.{ "openssl", "s_server", "-accept", address, if (case.tls12) "-tls1_2" else "-tls1_3", "-groups", case.group, "-cert", "cert.pem", "-key", "key.pem", "-www", "-quiet" },
+            .cwd = .{ .dir = tmp.dir },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        defer child.kill(io);
+        var event = Event{};
+        var client = Client.initWithConfig(alloc, io, .{
+            .tls_handshake_observer = .{ .context = &event, .record = Event.record },
+            .tls_key_exchange = case.policy,
+            .tls_ca_file = ca_path,
+            .retry_policy = .{ .max_retries = 0 },
+            .timeouts = .{ .request_ms = 3000 },
+        });
+        defer client.deinit();
+        var url_buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "https://{s}/", .{address});
+        if (case.accepted) {
+            var response = try getWithRetry(&client, io, url, 20);
+            defer response.deinit();
+            try std.testing.expectEqual(@as(u16, 200), response.status.code);
+        } else {
+            try std.testing.expectError(error.TlsAlert, getWithRetry(&client, io, url, 20));
+            try std.testing.expect(event.info == null);
+        }
+        if (case.accepted) {
+            const negotiated = event.info orelse return error.MissingHandshakeInfo;
+            try std.testing.expectEqual(if (case.tls12) std.crypto.tls.ProtocolVersion.tls_1_2 else .tls_1_3, negotiated.version);
+            try std.testing.expectEqualStrings(if (std.mem.eql(u8, case.group, "P-256")) "secp256r1" else case.group, negotiated.groupName());
+        }
+        if (case.policy != .compatible) try std.testing.expectError(error.TlsKeyExchangePolicyMismatch, client.get("http://127.0.0.1/", .{}));
+    }
 }
 
 test "HTTPS verified round trip preserves separate bounded transport and body ownership" {
