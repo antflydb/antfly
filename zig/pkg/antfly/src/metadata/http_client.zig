@@ -5842,6 +5842,7 @@ fn catalogResponseLimit(input: @import("../system_catalog/server_call.zig").Call
         .managed_file_provision_ticket => @import("managed_table_file.zig").max_ticket_bytes,
         .managed_raft_bootstrap_ticket => @import("managed_table_file.zig").max_bootstrap_ticket_bytes,
         .managed_table_file, .managed_table_readiness, .seal_managed_table, .advance_managed_table_grants, .publish_managed_table => 768,
+        .managed_table_enrollment_status => @import("managed_table_birth.zig").EnrollmentStatus.max_encoded_bytes,
         .managed_table_point_route => @import("managed_table_birth.zig").PointRoute.max_encoded_bytes,
         .sql_relation_boot_read => |query| if (query.recovery_capture != null) @import("../system_catalog/trigger_snapshot.zig").max_snapshot_bytes else 64 * 1024,
         .sql_relation_boot_submit => 64 * 1024,

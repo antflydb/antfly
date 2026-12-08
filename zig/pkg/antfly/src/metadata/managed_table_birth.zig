@@ -145,6 +145,25 @@ pub const PointRoute = struct {
     }
 };
 
+/// Recover an enrollment by its exact logical target and coordinator-selected
+/// policy identity. The caller may have lost the original reservation reply.
+pub const EnrollmentStatusRequest = struct {
+    target: catalog.Target,
+    policy_id: [16]u8,
+};
+
+pub const EnrollmentStatus = struct {
+    pub const State = enum { reserved, sealed, published };
+    pub const max_encoded_bytes = 1024;
+
+    catalog_id: u64,
+    table_id: u64,
+    policy_id: [16]u8,
+    catalog_epoch: u64,
+    state: State,
+    installation: ?[32]u8 = null,
+};
+
 pub const ReadyRequest = struct {
     table_id: u64,
     policy_id: [16]u8,

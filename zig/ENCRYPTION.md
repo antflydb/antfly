@@ -820,6 +820,11 @@ materialize results to disk. A wildcard projection returns the public columns.
 Protected predicates and expressions, range and multi-source snapshots, and
 SQL mutations remain open. Managed SQL CREATE still needs a receipt that binds
 the SQL table identity to the storage enrollment and resumes after interruption.
+The private metadata enrollment lookup recovers the assigned catalog and
+physical table IDs from the logical target and the original policy ID. It
+reports whether the enrollment is reserved, sealed, or published. A published
+result binds the active name to the exact installation digest across metadata
+recovery, even when replica reports are temporarily unavailable.
 [Server SQL catalog](pkg/antfly/src/api/sql/catalog/catalog.zig) · [Managed SQL point reads](pkg/antfly/src/api/sql/execution/managed_relation.zig)
 
 #### Upgrading databases with a previously ignored declaration

@@ -3119,6 +3119,10 @@ pub fn metadataApplyStoreProjection(
                     const value = handle.store.managedTableReadiness(group_id, input) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
+                .managed_table_enrollment_status => |input| {
+                    const value = handle.store.managedTableEnrollmentStatus(group_id, input) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, value);
+                },
                 .managed_table_point_route => |input| {
                     const value = handle.store.managedTablePointRouteJson(a, group_id, input) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
