@@ -1409,7 +1409,11 @@ const RuntimeContext = struct {
             .pool_id = pool_id,
             .moe_runtime = runtime.moe.runtime.MoeRuntime.init(allocator, shared_moe_cache),
             .shared_moe_cache = shared_moe_cache,
-            .kv_metadata = ExecutorKvMetadataLayer.init(allocator, pool_id, executorUsesLazyDeviceKvReserve(gpt_config)),
+            .kv_metadata = ExecutorKvMetadataLayer.init(
+                allocator,
+                pool_id,
+                executorUsesLazyDeviceKvReserve(gpt_config) or decoder_storage.perLayerDeviceF16(gpt_config, kv_dtype),
+            ),
             .mirrored_token_count = 0,
             .mirrored_kv_view = null,
             .mirrored_kv_compacted = false,

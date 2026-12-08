@@ -1,0 +1,96 @@
+{
+  "package": {
+    "sha256": "c9c105beaabaf779571cbac156b85338d8e2af7588bf930e24700b0ee8b618c0",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+    "patch_sha256": "6d56a8124247ea3a0c2331aee23a2522b48227e20a2ab6454fba307dfa2f0810"
+  },
+  "input_tokens": 3750,
+  "output_cap": 16,
+  "results": {
+    "model-wide": {
+      "arm": "auto",
+      "before": {
+        "backend_kv_bytes": 1073741824,
+        "host_kv_bytes": 0,
+        "backend_scratch_bytes": 67108864,
+        "backend_weight_bytes": 14063501312
+      },
+      "after": {
+        "backend_kv_bytes": 1073741824,
+        "host_kv_bytes": 0,
+        "backend_scratch_bytes": 67108864,
+        "backend_weight_bytes": 14063501312
+      },
+      "status": 400,
+      "error": {
+        "error": "MODEL_RESOURCE_LIMIT",
+        "message": "request and required model residency exceed the configured inference budget",
+        "retryable": false,
+        "budget": "kv",
+        "required_bytes": 3857711104,
+        "limit_bytes": 3221225472
+      }
+    },
+    "per-layer": {
+      "arm": "auto",
+      "before": {
+        "backend_kv_bytes": 1073741824,
+        "host_kv_bytes": 0,
+        "backend_scratch_bytes": 67108864,
+        "backend_weight_bytes": 14063501312
+      },
+      "after": {
+        "backend_kv_bytes": 1073741824,
+        "host_kv_bytes": 0,
+        "backend_scratch_bytes": 67108864,
+        "backend_weight_bytes": 14063501312
+      },
+      "status": 200,
+      "usage": {
+        "prompt_tokens": 3750,
+        "completion_tokens": 16,
+        "total_tokens": 3766
+      },
+      "text": "LSM trees are useful for write-heavy databases because they transform random writes into",
+      "output_ids": [
+        236798,
+        13215,
+        7146,
+        659,
+        6684,
+        573,
+        4903,
+        236772,
+        53767,
+        34438,
+        1547,
+        901,
+        4959,
+        4940,
+        19874,
+        1131
+      ],
+      "output_ids_i32le_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+      "frozen_positions": 16,
+      "instrumented_prefill_ms": 11744,
+      "instrumented_decode_ms": 266
+    }
+  },
+  "server_model_preload": {
+    "mode": "resident",
+    "weight_envelope_mb": 14500,
+    "kv_charge_bytes": 1073741824
+  },
+  "admission_limits": {
+    "kv_bytes": 3221225472,
+    "scratch_bytes": 2147483648,
+    "explicit_override": false
+  },
+  "admission_tests": {
+    "selected": 513,
+    "passed": 481,
+    "skipped": 32,
+    "per_layer_gemma_geometry": "passed"
+  }
+}

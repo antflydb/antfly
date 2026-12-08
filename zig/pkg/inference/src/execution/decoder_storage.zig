@@ -67,6 +67,17 @@ pub fn capacityPolicy(route: Route, split_ring_eligible: bool) CapacityPolicy {
     return if (route == .metal_whole_model and split_ring_eligible) .split_swa_ring else .full_history;
 }
 
+/// The compiled Metal owner writes each qualified A4B layer into its own
+/// F16 planes. Eager pools may also own a model-wide host mirror.
+pub fn perLayerDeviceF16(config: Config, dtype: pool.KvDType) bool {
+    if (comptime !@import("build_options").enable_metal) return false;
+    const gemma4_runtime = @import("../architectures/gemma4_runtime.zig");
+    return dtype == .f16 and config.hasMixedSlidingAndGlobalAttentionLayers() and
+        gemma4_runtime.hasQualifiedA4bDecoder(config) and
+        !gemma4_runtime.supportsPreparedA4bRuntimeConfig(config) and
+        @import("antfly_platform").env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_PER_LAYER_F16_KV", true);
+}
+
 pub fn lazyDeviceReservation(config: Config) bool {
     if (config.family != .gemma or !config.hasPle()) return false;
     const mixed_width = config.hasGlobalAttentionLayers() and
@@ -149,7 +160,9 @@ pub fn splitRingEligible(config: Config, request: Request, dtype: pool.KvDType, 
 
 pub fn routeCapacityPolicy(route: Route, config: Config, request: Request, dtype: pool.KvDType, sampled_qualified: bool) CapacityPolicy {
     if (route == .standard) return .full_history;
-    return capacityPolicy(route, splitRingEligible(config, request, dtype, sampled_qualified));
+    const policy = capacityPolicy(route, splitRingEligible(config, request, dtype, sampled_qualified));
+    if (policy == .full_history and perLayerDeviceF16(config, dtype)) return .per_layer_device_f16;
+    return policy;
 }
 
 pub fn selectedPeakBytes(config: Config, dtype: pool.KvDType, gpu_oracle: bool) !usize {

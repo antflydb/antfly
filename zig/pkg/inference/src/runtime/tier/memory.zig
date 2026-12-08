@@ -3756,6 +3756,7 @@ fn generationMaxInflightTokens(prefill_chunk_size: usize) usize {
 pub const GenerationKvCapacityPolicy = enum {
     full_history,
     split_swa_ring,
+    per_layer_device_f16,
 };
 
 fn recurrentStateProduct(values: []const usize) EstimateError!usize {
@@ -3828,9 +3829,9 @@ pub fn estimateGptGenerationForKvPolicy(
     const split_gemma_kv = kv_capacity_policy == .split_swa_ring and
         backend == .metal and
         config.supportsSplitSwaGlobalKvRing();
-    // KvPoolConfig has one row geometry for every packed layer. Budget that
-    // exact model-wide geometry even when individual layers expose narrower
-    // local-attention heads.
+    const per_layer_device_f16 = kv_capacity_policy == .per_layer_device_f16 and backend == .metal and kv_dtype == .f16;
+    // A layer-packed host mirror or eager device reservation needs the maximum
+    // row shape. A lazy device-only owner allocates each donor's actual shape.
     const pool_kv_heads = config.maxKvHeads();
     const pool_head_dim = try estimateMaxHeadDim(config);
     if (pool_kv_heads == 0 or pool_head_dim == 0) return error.InvalidModelConfig;
@@ -3852,7 +3853,12 @@ pub fn estimateGptGenerationForKvPolicy(
                 return error.ResourceLimitExceeded;
             layer_capacity_tokens = ring_tokens;
         }
-        const layer_bytes = std.math.mul(usize, layer_capacity_tokens, kv_pair_bytes) catch
+        const layer_pair_bytes = if (per_layer_device_f16) blk: {
+            const donor = config.kvDonorGeometry(layer) catch return error.InvalidModelConfig;
+            break :blk kv_dtype.bytesForTokenPairChecked(donor.num_kv_heads, donor.head_dim) catch
+                return error.ResourceLimitExceeded;
+        } else kv_pair_bytes;
+        const layer_bytes = std.math.mul(usize, layer_capacity_tokens, layer_pair_bytes) catch
             return error.ResourceLimitExceeded;
         kv_bytes = std.math.add(usize, kv_bytes, layer_bytes) catch
             return error.ResourceLimitExceeded;
@@ -6620,6 +6626,32 @@ test "shared invocation quotas aggregate CPU and GPU KV and scratch atomically" 
         }, false));
         try std.testing.expectEqualDeep(AdmissionAmounts{}, controller.snapshot());
     }
+}
+
+test "Metal device-only F16 admission budgets the actual Gemma layer widths" {
+    const config = gpt_mod.Config{
+        .family = .gemma,
+        .hidden_size = 2816,
+        .vocab_size = 262144,
+        .num_hidden_layers = 30,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 8,
+        .num_global_key_value_heads = 2,
+        .attention_head_dim = 256,
+        .global_head_dim = 512,
+        .sliding_window = 1024,
+        .sliding_window_pattern = 6,
+        .position_encoding = .rope,
+    };
+    const eager = try estimateGptGenerationForKvPolicy(.metal, .f16, config, 3750, 16, 2048, .full_history);
+    const compiled = try estimateGptGenerationForKvPolicy(.metal, .f16, config, 3750, 16, 2048, .per_layer_device_f16);
+    const capacity = try geometricTokenCapacityChecked(3750 + 16);
+    try std.testing.expectEqual(@as(usize, 2_783_969_280), eager.kv_bytes);
+    try std.testing.expectEqual(capacity * (25 * 8 * 256 + 5 * 2 * 512) * 4, compiled.kv_bytes);
+    try std.testing.expect(eager.kv_bytes + gib(1) > gib(3));
+    try std.testing.expect(compiled.kv_bytes + gib(1) <= gib(3));
+    try std.testing.expectEqual(eager.host_metadata_bytes, compiled.host_metadata_bytes);
+    try std.testing.expectEqual(eager.scratch_bytes, compiled.scratch_bytes);
 }
 
 test "generation budget preserves managed prefill shape and external KV ownership" {
