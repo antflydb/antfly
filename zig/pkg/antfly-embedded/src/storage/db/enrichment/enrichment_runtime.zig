@@ -25825,30 +25825,7 @@ fn recoverTruncatedPdfPage(
     try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, scoped.invocation_context);
     if (!whole or !corroboration.complete()) {
         if (!generator or fragments.items.len == 0) return if (truncated_crop) .output_limit else .reference_mismatch;
-        var merged: std.ArrayList(document_extraction_mod.TextRegion) = .empty;
-        defer merged.deinit(alloc);
-        try merged.appendSlice(alloc, unit.text_regions);
-        for (fragments.items, 0..) |region, n| {
-            for (fragments.items, 0..) |other, m| {
-                if (n != m and (std.meta.eql(region.span, other.span) or recovery.conflictsWithRegion(region, other))) break;
-            } else {
-                for (unit.text_regions) |prior| {
-                    if (std.meta.eql(region.span, prior.span)) break;
-                } else try merged.append(alloc, region);
-            }
-        }
-        if (merged.items.len == unit.text_regions.len) return .reference_mismatch;
-        const Order = struct {
-            fn less(_: void, a: document_extraction_mod.TextRegion, b: document_extraction_mod.TextRegion) bool {
-                return a.span[0] < b.span[0] or (a.span[0] == b.span[0] and a.span[1] < b.span[1]);
-            }
-        };
-        std.mem.sort(document_extraction_mod.TextRegion, merged.items, {}, Order.less);
-        const regions = try merged.toOwnedSlice(alloc);
-        errdefer alloc.free(regions);
-        try recordRecoveryModel(alloc, unit, recovery_config.ocr_model);
-        if (unit.text_regions.len > 0) alloc.free(unit.text_regions);
-        unit.text_regions = regions;
+        if (!try retainPartialRecoveryRegions(alloc, unit, fragments.items)) return .reference_mismatch;
         return .partial;
     }
     var replacement = try cloneDocumentExtractionUnit(alloc, unit.*);
@@ -25867,6 +25844,58 @@ fn recoverTruncatedPdfPage(
     unit.deinit(alloc);
     unit.* = replacement;
     return .recovered;
+}
+
+/// A partial recovery corroborates spans in the text that was already
+/// retained. Only a replacement of the actual text changes its producer.
+fn retainPartialRecoveryRegions(alloc: Allocator, unit: *document_extraction_mod.Unit, fragments: []const document_extraction_mod.TextRegion) !bool {
+    const recovery = @import("ocr_region_recovery.zig");
+    var merged: std.ArrayList(document_extraction_mod.TextRegion) = .empty;
+    defer merged.deinit(alloc);
+    try merged.appendSlice(alloc, unit.text_regions);
+    for (fragments, 0..) |region, n| {
+        for (fragments, 0..) |other, m| {
+            if (n != m and (std.meta.eql(region.span, other.span) or recovery.conflictsWithRegion(region, other))) break;
+        } else {
+            for (unit.text_regions) |prior| {
+                if (std.meta.eql(region.span, prior.span)) break;
+            } else try merged.append(alloc, region);
+        }
+    }
+    if (merged.items.len == unit.text_regions.len) return false;
+    const Order = struct {
+        fn less(_: void, a: document_extraction_mod.TextRegion, b: document_extraction_mod.TextRegion) bool {
+            return a.span[0] < b.span[0] or (a.span[0] == b.span[0] and a.span[1] < b.span[1]);
+        }
+    };
+    std.mem.sort(document_extraction_mod.TextRegion, merged.items, {}, Order.less);
+    const regions = try merged.toOwnedSlice(alloc);
+    if (unit.text_regions.len > 0) alloc.free(unit.text_regions);
+    unit.text_regions = regions;
+    return true;
+}
+
+test "partial OCR recovery keeps the producer of retained text" {
+    const a = std.testing.allocator;
+    const revision = "0123456789abcdef0123456789abcdef01234567";
+    var unit: document_extraction_mod.Unit = .{
+        .unit_id = @constCast("page:1"),
+        .unit_type = @constCast("page"),
+        .text = @constCast("original retained text"),
+        .method = @constCast("pdf_text"),
+        .reader_model = @constCast("acme/original:safetensors"),
+        .reader_revision = @constCast(revision),
+        .reader_provenance_json = @constCast("{\"version\":1}"),
+    };
+    defer if (unit.text_regions.len != 0) a.free(unit.text_regions);
+    try std.testing.expect(try retainPartialRecoveryRegions(a, &unit, &.{
+        .{ .span = .{ 9, 17 }, .bbox = .{ 4, 8, 24, 20 } },
+    }));
+    try std.testing.expectEqual(@as(usize, 1), unit.text_regions.len);
+    try std.testing.expectEqualStrings("original retained text", unit.text);
+    try std.testing.expectEqualStrings("acme/original:safetensors", unit.reader_model.?);
+    try std.testing.expectEqualStrings(revision, unit.reader_revision.?);
+    try std.testing.expectEqualStrings("{\"version\":1}", unit.reader_provenance_json.?);
 }
 
 fn recordRecoveryModel(a: Allocator, unit: *document_extraction_mod.Unit, reference: []const u8) !void {

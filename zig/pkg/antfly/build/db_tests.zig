@@ -744,6 +744,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "asset producer runtime batch path accepts an unrequested boundary-model schema_version upgrade",
         "graph artifact mappings can project accepted extractor identity",
         "document reader provenance marker is installed only for the v10 catalog floor",
+        "partial OCR recovery keeps the producer of retained text",
         "db dense index consuming a chunk-then-embed source via plural sources config converges its target counter",
         "runUntilIdle no-progress guard fails fast with a named stuck-index diagnostic",
         "target advance stuck tracking records first-seen time and clears on success",
