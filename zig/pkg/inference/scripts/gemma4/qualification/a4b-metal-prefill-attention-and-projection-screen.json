@@ -1153,6 +1153,159 @@
           }
         ]
       }
-    ]
+    ],
+    "split_bank_pair": {
+      "scope": "Same captured routed inputs. Eight SIMD groups share one input tile. Four groups own each weight bank and write separate gate and up outputs. The control uses two independent matrix launches. Activation is outside this comparison. The comparison covers both projections for expert runs above eight rows.",
+      "captures": [
+        {
+          "rows": 896,
+          "exact_words": 9995392,
+          "separate_ms": 6.1031045,
+          "split_pair_ms": 6.7087915,
+          "hashes": {
+            "pair-probe-u32-896.bin": "efcb7c27b6a0cf1c6acce524bf391373013ee0ac3bed8ff302d67645c973a0c8",
+            "pair-probe-hidden-896.bin": "e5102d51c8c814ca2bd2da5a2d16751be701b0bffd832b7b65490dbef51172ef",
+            "split-pair.metal": "98b197bfcd0195b4377e1d1e2d767707260cd11af3cfb25347598466c4d1b9eb",
+            "replay.mm": "c529cbb02ace2ea6378169fd875f81e9bd1dace8d06f4688871cab56627bac63"
+          },
+          "runs": [
+            {
+              "rep": 0,
+              "separate_ms": 6.099417,
+              "split_pair_ms": 6.72025
+            },
+            {
+              "rep": 1,
+              "separate_ms": 6.13525,
+              "split_pair_ms": 6.682
+            },
+            {
+              "rep": 2,
+              "separate_ms": 6.335833,
+              "split_pair_ms": 6.699625
+            },
+            {
+              "rep": 3,
+              "separate_ms": 6.102917,
+              "split_pair_ms": 6.7635
+            },
+            {
+              "rep": 4,
+              "separate_ms": 6.103292,
+              "split_pair_ms": 7.06925
+            },
+            {
+              "rep": 5,
+              "separate_ms": 6.103583,
+              "split_pair_ms": 6.710375
+            },
+            {
+              "rep": 6,
+              "separate_ms": 6.10175,
+              "split_pair_ms": 6.713208
+            },
+            {
+              "rep": 7,
+              "separate_ms": 6.1015,
+              "split_pair_ms": 7.097417
+            },
+            {
+              "rep": 8,
+              "separate_ms": 6.102667,
+              "split_pair_ms": 6.707208
+            },
+            {
+              "rep": 9,
+              "separate_ms": 6.537042,
+              "split_pair_ms": 6.697375
+            },
+            {
+              "rep": 10,
+              "separate_ms": 6.101625,
+              "split_pair_ms": 6.698125
+            },
+            {
+              "rep": 11,
+              "separate_ms": 6.103458,
+              "split_pair_ms": 6.699458
+            }
+          ]
+        },
+        {
+          "rows": 166,
+          "exact_words": 1712128,
+          "separate_ms": 1.4627080000000001,
+          "split_pair_ms": 1.602854,
+          "hashes": {
+            "pair-probe-u32-166.bin": "b69df6d1ddb32a6d0673094546daa99b3a00a103ec5bf30844da2bf04383b4cc",
+            "pair-probe-hidden-166.bin": "0d5a7d8da577a31c159f59ce19acc6d4413b6215841cadda7fb07ded6e1e1c12",
+            "split-pair.metal": "98b197bfcd0195b4377e1d1e2d767707260cd11af3cfb25347598466c4d1b9eb",
+            "replay.mm": "c529cbb02ace2ea6378169fd875f81e9bd1dace8d06f4688871cab56627bac63"
+          },
+          "runs": [
+            {
+              "rep": 0,
+              "separate_ms": 1.458875,
+              "split_pair_ms": 1.602625
+            },
+            {
+              "rep": 1,
+              "separate_ms": 1.462333,
+              "split_pair_ms": 1.60125
+            },
+            {
+              "rep": 2,
+              "separate_ms": 1.463125,
+              "split_pair_ms": 1.598958
+            },
+            {
+              "rep": 3,
+              "separate_ms": 1.46225,
+              "split_pair_ms": 1.603083
+            },
+            {
+              "rep": 4,
+              "separate_ms": 1.463083,
+              "split_pair_ms": 1.597333
+            },
+            {
+              "rep": 5,
+              "separate_ms": 1.714083,
+              "split_pair_ms": 1.6235
+            },
+            {
+              "rep": 6,
+              "separate_ms": 1.463875,
+              "split_pair_ms": 1.602125
+            },
+            {
+              "rep": 7,
+              "separate_ms": 1.430875,
+              "split_pair_ms": 1.606708
+            },
+            {
+              "rep": 8,
+              "separate_ms": 1.494458,
+              "split_pair_ms": 1.60375
+            },
+            {
+              "rep": 9,
+              "separate_ms": 1.4975,
+              "split_pair_ms": 1.601
+            },
+            {
+              "rep": 10,
+              "separate_ms": 1.428375,
+              "split_pair_ms": 1.610292
+            },
+            {
+              "rep": 11,
+              "separate_ms": 1.42975,
+              "split_pair_ms": 1.608
+            }
+          ]
+        }
+      ]
+    }
   }
 }
