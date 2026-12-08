@@ -28329,6 +28329,29 @@ fn hasQ4_0TcPrefillWeight(self: *const CudaCompute, weight: *const CudaTensor) b
         isQ4_0TcHmmaShape(@intCast(weight.shape[1]), @intCast(weight.shape[0]));
 }
 
+fn tryPreparedQ4Wmma(
+    self: *CudaCompute,
+    dst: buffer_mod.DeviceBuffer,
+    input: buffer_mod.DeviceBuffer,
+    packed_weight: buffer_mod.DeviceBuffer,
+    rows: usize,
+    width: usize,
+    columns: usize,
+) !bool {
+    if (self.a4b_runtime == null or (rows != 678 and rows != 1024) or self.execution_scope != null or
+        self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
+        self.kernels.attention_match_repeat or !self.kernels.hasPreparedQ4Wmma() or
+        !platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_PREPARED_Q4_WMMA") or dst.ptr % 32 != 0) return false;
+    const layout = kernels_mod.KernelModule.PreparedQ4Wmma.plan(rows, width, columns) orelse return false;
+    var scratch = allocDeviceBufferWithRole(self, layout.input_bytes + layout.weight_bytes, .optional, .operation_scratch) catch |err| switch (err) {
+        error.MemoryBudgetExceeded, error.ResourceLimitExceeded, error.ResourceTemporarilyUnavailable, error.CudaMemoryLimitExceeded, error.OutOfMemory => return false,
+        else => return err,
+    };
+    defer releaseDeviceBuffer(self, &scratch);
+    try self.kernels.launchPreparedQ4Wmma(&self.ctx, dst, input, packed_weight, scratch, rows, width, columns);
+    return true;
+}
+
 fn launchQ4_0TcHmmaNoBias(
     self: *CudaCompute,
     variant: kernels_mod.QMatmulVariant,
@@ -28351,6 +28374,7 @@ fn launchQ4_0TcHmmaNoBias(
     // precision (diverges from the exact reference). Fall back to f16 only if
     // the bf16 symbol is unavailable (e.g. artifacts not yet regenerated).
     if (self.kernels.linear_q4_0_f32_tc_hmma_bf16 != null) {
+        if (try tryPreparedQ4Wmma(self, dst, input.buffer, packed_buffer, rows, in_dim, out_dim)) return true;
         self.kernels.launchLinearQ4_0TcHmmaBf16F32(&self.ctx, dst, input.buffer, packed_buffer, rows, in_dim, out_dim) catch |err| return missingTcSymbolFallback(err);
         self.dispatch_stats.note(self.allocator, .linear_no_bias, .q4_0, .q4_tc_hmma, .none, .none, rows, in_dim, out_dim, 0);
         return true;

@@ -2937,6 +2937,9 @@ pub const KernelModule = struct {
     linear_q4_0_f32_tc_hmma: driver_mod.CUfunction = null,
     linear_q4_0_f32_tc_hmma_bf16: driver_mod.CUfunction = null,
     linear_q4_0_bf16_staged: driver_mod.CUfunction = null,
+    pack_q4_hmma_bf16_rows: driver_mod.CUfunction = null,
+    pack_padded_f32_bf16_rows: driver_mod.CUfunction = null,
+    linear_prepared_bf16_wmma_k16_f32: driver_mod.CUfunction = null,
     gemma4_vision_norm_rope_f32: driver_mod.CUfunction = null,
     spatial_rms_rope_f32_hd72: driver_mod.CUfunction = null,
     gemma4_vision_attention_registers: driver_mod.CUfunction = null,
@@ -3132,6 +3135,9 @@ pub const KernelModule = struct {
         if (std.mem.eql(u8, field, "gqa_repeat_split_scores")) return "antfly_gqa_repeat_split_scores_f32";
         if (std.mem.eql(u8, field, "gqa_repeat_split_coefficients")) return "antfly_gqa_repeat_split_coefficients_f32";
         if (std.mem.eql(u8, field, "gqa_repeat_split_values")) return "antfly_gqa_repeat_split_values_f32";
+        if (std.mem.eql(u8, field, "pack_q4_hmma_bf16_rows")) return "antfly_pack_q4_hmma_bf16_rows";
+        if (std.mem.eql(u8, field, "pack_padded_f32_bf16_rows")) return "antfly_pack_padded_f32_bf16_rows";
+        if (std.mem.eql(u8, field, "linear_prepared_bf16_wmma_k16_f32")) return "antfly_linear_prepared_bf16_wmma_k16_f32";
         if (std.mem.eql(u8, field, "linear_q4_0_bf16_staged")) return "antfly_linear_q4_0_bf16_staged";
         if (std.mem.eql(u8, field, "linear_q4_0_q8_1_argmax_rows_stage1_tile8_e2b")) return quant_kernel_compiler.first_e2b_cuda_q4_0_q8_1_argmax_kernel_id;
         if (std.mem.eql(u8, field, "linear_q6_k_q8_1_argmax_generated_k2560")) return quant_kernel_compiler.first_cuda_q6_k_q8_1_argmax_k2560_kernel_id;
@@ -3291,6 +3297,7 @@ pub const KernelModule = struct {
         if (comptime std.mem.eql(u8, field, "linear_gemma4_q4_0_bf16_raw")) return bundledQ4_0TcHmmaBf16Supported(major, minor);
         if (comptime std.mem.eql(u8, field, "e4b_down_prefetch_l2")) return major == 12 and minor == 1;
         if (comptime std.mem.eql(u8, field, "linear_q4_0_f32_tc_hmma_bf16")) return bundledQ4_0TcHmmaBf16Supported(major, minor);
+        if (comptime (std.mem.eql(u8, field, "pack_q4_hmma_bf16_rows") or std.mem.eql(u8, field, "pack_padded_f32_bf16_rows") or std.mem.eql(u8, field, "linear_prepared_bf16_wmma_k16_f32"))) return cuda_artifact.is_fatbin and major == 12 and minor == 1;
         if (comptime std.mem.eql(u8, field, "linear_q4_0_bf16_staged")) return major == 8 and minor == 9 and bundledQ4_0TcHmmaBf16Supported(major, minor);
         if (comptime std.mem.eql(u8, field, "gqa_attention_prefill_flash_sm89_e4b_hd256_f32") or std.mem.eql(u8, field, "gqa_attention_prefill_flash_sm89_e4b_hd512_f32")) return !cuda_artifact.uses_jit;
         return true;
@@ -13152,6 +13159,64 @@ pub const KernelModule = struct {
         var arguments = .{ .dst = dst.ptr, .input = input.ptr, .weight = weight_packed.ptr, .rows = try toU32(rows), .in_dim = try toU32(in_dim), .out_dim = try toU32(out_dim) };
         var params = launch_abi.fieldsFor("QUANT_LINEAR", &arguments);
         try launch2d(function, ctx, (out_dim + q_tc_hmma_cols - 1) / q_tc_hmma_cols, (rows + q_tc_hmma_rows - 1) / q_tc_hmma_rows, q_tc_hmma_threads, &params);
+    }
+
+    pub const PreparedQ4Wmma = struct {
+        padded_rows: usize,
+        input_bytes: usize,
+        weight_bytes: usize,
+
+        pub fn plan(rows: usize, width: usize, columns: usize) ?PreparedQ4Wmma {
+            if (rows == 0 or rows > 1024 or width == 0 or width % 32 != 0 or
+                columns == 0 or columns % 32 != 0 or width > 8192 or columns > 8192) return null;
+            const padded_rows = (rows + 15) / 16 * 16;
+            const input_bytes = padded_rows * width * @sizeOf(u16);
+            const weight_bytes = width * columns * @sizeOf(u16);
+            if (input_bytes + weight_bytes > 60 * 1024 * 1024) return null;
+            return .{ .padded_rows = padded_rows, .input_bytes = input_bytes, .weight_bytes = weight_bytes };
+        }
+    };
+
+    pub fn hasPreparedQ4Wmma(self: *const KernelModule) bool {
+        return self.pack_q4_hmma_bf16_rows != null and self.pack_padded_f32_bf16_rows != null and
+            self.linear_prepared_bf16_wmma_k16_f32 != null;
+    }
+
+    pub fn launchPreparedQ4Wmma(
+        self: *KernelModule,
+        ctx: *context_mod.CudaContext,
+        dst: buffer_mod.DeviceBuffer,
+        input: buffer_mod.DeviceBuffer,
+        packed_weight: buffer_mod.DeviceBuffer,
+        scratch: buffer_mod.DeviceBuffer,
+        rows: usize,
+        width: usize,
+        columns: usize,
+    ) driver_mod.Error!void {
+        const pack_weight = self.pack_q4_hmma_bf16_rows orelse return error.CudaSymbolMissing;
+        const pack_input = self.pack_padded_f32_bf16_rows orelse return error.CudaSymbolMissing;
+        const project = self.linear_prepared_bf16_wmma_k16_f32 orelse return error.CudaSymbolMissing;
+        const layout = PreparedQ4Wmma.plan(rows, width, columns) orelse return error.InvalidCudaState;
+        const weights = width * columns;
+        try checkSourceSpan(scratch, layout.input_bytes + layout.weight_bytes, 32);
+        try checkSourceSpan(dst, rows * columns * @sizeOf(f32), 32);
+        try checkBytes(input, rows * width);
+        try checkRawBytes(packed_weight, weights / q4_0_values_per_block * q4_0_block_bytes);
+        var input_bf16 = scratch.ptr;
+        var weight_bf16 = scratch.ptr + layout.input_bytes;
+        var input_ptr = input.ptr;
+        var packed_ptr = packed_weight.ptr;
+        var dst_ptr = dst.ptr;
+        var r = try toU32(rows);
+        var pad = try toU32(layout.padded_rows);
+        var k = try toU32(width);
+        var n = try toU32(columns);
+        var weight_params = launch_abi.addresses(.{ &weight_bf16, &packed_ptr, &k, &n });
+        var input_params = launch_abi.addresses(.{ &input_bf16, &input_ptr, &r, &pad, &k });
+        var project_params = launch_abi.addresses(.{ &dst_ptr, &input_bf16, &weight_bf16, &r, &k, &n });
+        try launch1d(pack_weight, ctx, weights, &weight_params);
+        try launch1d(pack_input, ctx, layout.padded_rows * width, &input_params);
+        try launch2d(project, ctx, columns / q_tc_hmma_cols, (rows + q_tc_hmma_rows - 1) / q_tc_hmma_rows, q_tc_hmma_threads, &project_params);
     }
 
     // Same BF16 rounding and accumulation, directly from GGUF blocks.

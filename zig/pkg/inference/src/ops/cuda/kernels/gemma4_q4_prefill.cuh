@@ -78,3 +78,52 @@ extern "C" __global__ void antfly_linear_gemma4_q4_0_bf16_raw(
 ) {
     antfly_gemma4_q4_0_bf16_raw<>(dst, input, packed, rows, in_dim, out_dim);
 }
+
+#if __CUDA_ARCH__ >= 1200
+// Preserve the original BF16 roundings and K=16 accumulator updates while
+// reading the prepared BF16 operands directly from device memory.
+extern "C" __global__ void antfly_pack_q4_hmma_bf16_rows(__nv_bfloat16* weights, const unsigned char* packed,
+                                     unsigned width, unsigned columns) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= width * columns) return;
+    const unsigned column = i % columns;
+    weights[i] = __float2bfloat16_rn(
+        termite_q4_0_tc_value_at_f32(packed, columns, column, width / 32u, i / columns));
+}
+
+extern "C" __global__ void antfly_pack_padded_f32_bf16_rows(__nv_bfloat16* activations, const float* input,
+                                     unsigned rows, unsigned padded_rows, unsigned width) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= padded_rows * width) return;
+    activations[i] = __float2bfloat16_rn(i < rows * width ? input[i] : 0.0f);
+}
+
+extern "C" __global__ void antfly_linear_prepared_bf16_wmma_k16_f32(float* output, const __nv_bfloat16* input,
+                                      const __nv_bfloat16* weights,
+                                      unsigned rows, unsigned width, unsigned columns) {
+    using namespace nvcuda::wmma;
+    const unsigned warp = threadIdx.x / 32u;
+    const unsigned row = blockIdx.y * 64u + (warp % 4u) * 16u;
+    const unsigned column = blockIdx.x * 32u + (warp / 4u) * 16u;
+    if (row >= rows) return;
+    fragment<accumulator, 16, 16, 16, float> result;
+    fill_fragment(result, 0.0f);
+    for (unsigned k = 0; k < width; k += 16u) {
+        fragment<matrix_a, 16, 16, 16, __nv_bfloat16, row_major> a;
+        fragment<matrix_b, 16, 16, 16, __nv_bfloat16, row_major> b;
+        load_matrix_sync(a, input + row * width + k, width);
+        load_matrix_sync(b, weights + k * columns + column, columns);
+        mma_sync(result, a, b, result);
+    }
+    if (row + 16u <= rows) {
+        store_matrix_sync(output + row * columns + column, result, columns, mem_row_major);
+    } else {
+        __shared__ __align__(32) float tail[8][16*16];
+        store_matrix_sync(tail[warp], result, 16u, mem_row_major);
+        __syncwarp();
+        for (unsigned i = threadIdx.x % 32u; i < (rows - row) * 16u; i += 32u) {
+            output[(row + i / 16u) * columns + column + i % 16u] = tail[warp][i];
+        }
+    }
+}
+#endif

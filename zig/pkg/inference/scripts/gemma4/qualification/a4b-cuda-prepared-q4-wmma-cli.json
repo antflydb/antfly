@@ -1,0 +1,126 @@
+{
+  "host": "Glowworm",
+  "package_sha256": "dc7beac9ed97cb406d2376179ac0e80934f3d454611dd732a906153bb21a010c",
+  "earlier_package_sha256": "003a513d415ea851d31dc83359ff9cf41cb56a701b1e933b74c2b9cdc12671de",
+  "runs": [
+    {
+      "case": "alternate",
+      "cap": 32,
+      "arm": "control",
+      "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_sha256": "737ac541e1186becc3f485afb992dde582f3f7bb8d3f3da15ad186c84554c466",
+      "options": {},
+      "current_matching_prefix": 32,
+      "graph_counters": {},
+      "prefill_ms": 4761,
+      "decode_ms": 650,
+      "fresh_s": 7.755027385894209,
+      "flash_calls": 0,
+      "prefill_calls": 120,
+      "prepared_dispatches": 0,
+      "prepared_scratch_bytes": 0
+    },
+    {
+      "case": "alternate",
+      "cap": 32,
+      "arm": "prepared",
+      "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_sha256": "737ac541e1186becc3f485afb992dde582f3f7bb8d3f3da15ad186c84554c466",
+      "options": {
+        "ANTFLY_TRIAL_PREPARED_WMMA_CUBIN": "plugin.cubin",
+        "LD_PRELOAD": "interpose.so"
+      },
+      "current_matching_prefix": 32,
+      "graph_counters": {},
+      "prefill_ms": 4239,
+      "decode_ms": 648,
+      "fresh_s": 7.310840955004096,
+      "flash_calls": 0,
+      "prefill_calls": 120,
+      "prepared_dispatches": 700,
+      "prepared_scratch_bytes": 62914560
+    },
+    {
+      "case": "original",
+      "cap": 32,
+      "arm": "prepared",
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c",
+      "options": {
+        "ANTFLY_TRIAL_PREPARED_WMMA_CUBIN": "plugin.cubin",
+        "LD_PRELOAD": "interpose.so"
+      },
+      "current_matching_prefix": 32,
+      "graph_counters": {},
+      "prefill_ms": 4224,
+      "decode_ms": 650,
+      "fresh_s": 7.157455953769386,
+      "flash_calls": 0,
+      "prefill_calls": 120,
+      "prepared_dispatches": 700,
+      "prepared_scratch_bytes": 62914560
+    },
+    {
+      "case": "original",
+      "cap": 32,
+      "arm": "control",
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c",
+      "options": {},
+      "current_matching_prefix": 32,
+      "graph_counters": {},
+      "prefill_ms": 4766,
+      "decode_ms": 654,
+      "fresh_s": 7.660380406770855,
+      "flash_calls": 0,
+      "prefill_calls": 120,
+      "prepared_dispatches": 0,
+      "prepared_scratch_bytes": 0
+    },
+    {
+      "case": "alternate",
+      "cap": 512,
+      "arm": "prepared",
+      "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_sha256": "44a5351c9e815fbc33fedb1d4668da809bc6e5c77029e9e325aabff658535ef2",
+      "options": {
+        "ANTFLY_TRIAL_PREPARED_WMMA_CUBIN": "plugin.cubin",
+        "LD_PRELOAD": "interpose.so"
+      },
+      "current_matching_prefix": 512,
+      "graph_counters": {},
+      "prefill_ms": 4233,
+      "decode_ms": 10799,
+      "fresh_s": 17.447834910824895,
+      "flash_calls": 0,
+      "prefill_calls": 120,
+      "prepared_dispatches": 700,
+      "prepared_scratch_bytes": 62914560
+    },
+    {
+      "case": "original",
+      "cap": 512,
+      "arm": "prepared",
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "abfe3bc460dd024d86fcaf852ea51642a2132ebe2cdbce36582b47527f31d25a",
+      "options": {
+        "ANTFLY_TRIAL_PREPARED_WMMA_CUBIN": "plugin.cubin",
+        "LD_PRELOAD": "interpose.so"
+      },
+      "current_matching_prefix": 512,
+      "graph_counters": {},
+      "prefill_ms": 4233,
+      "decode_ms": 10835,
+      "fresh_s": 17.442542223259807,
+      "flash_calls": 0,
+      "prefill_calls": 120,
+      "prepared_dispatches": 700,
+      "prepared_scratch_bytes": 62914560
+    }
+  ],
+  "probe_sha256": {
+    "interpose.so": "e179b453d7ed8d7cc52bca6204bf5e792095393a1e2e9339bd107d69cb497c5d",
+    "plugin.cubin": "7746e1d4c24e6be1ae7f25045019d4b01ab675f33a654b6a51893b966145458c"
+  },
+  "scope": "Existing public CLI with a diagnostic kernel replacement. Both arms used the same measured 36 GiB resident envelope. The integration has separate numeric and package gates."
+}
