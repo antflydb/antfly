@@ -10721,7 +10721,7 @@ pub const DataServer = struct {
             lockAtomic(&self.data_raft_mutex);
             defer self.data_raft_mutex.unlock();
             const raft = self.data_raft orelse return error.NotLeader;
-            const host = &raft.host.http_host.host;
+            const host = raft.host.http_host.host;
             if (!host.isLocalLeader(group)) return error.NotLeader;
             const status = host.raftStatus(group) orelse return error.NotLeader;
             break :leader status.hard.current_term;
