@@ -287,6 +287,10 @@ python3 scripts/bench/lite_backup_encryption.py --binary zig/zig-out/bin/antfly 
 ```
 
 Add `--inspect` to measure offline inventory and verify the document count.
+Add `--encrypted-files` to benchmark an encrypted source and destination
+with independent file keys. The benchmark checks that the restored file
+requires its destination key. AFE restore and inspection receive a regular
+file as the staging path so they must succeed without scratch.
 A macOS arm64 Debug comparison used 64 rows, 16,384 random bytes per row and
 three trials per format per binary. The encrypted archive was 1,414,206 bytes.
 Median encrypted inspection took 0.39 s with the temporary decrypted file

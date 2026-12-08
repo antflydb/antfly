@@ -56,13 +56,24 @@ def benchmark(args, root):
                 stream,
             )
 
-    keyring(key, "bench")
-    credentials = ["--file-keyring", str(key)] if args.rotation else []
+    keyring(key, "archive")
+    source_credentials = []
+    destination_credentials = []
+    if args.rotation or args.encrypted_files:
+        source_key = root / "source-key.json"
+        keyring(source_key, "source")
+        source_credentials = ["--file-keyring", str(source_key)]
+    if args.encrypted_files and not args.rotation:
+        destination_key = root / "destination-key.json"
+        keyring(destination_key, "destination")
+        destination_credentials = ["--file-keyring", str(destination_key)]
     rng = random.Random(1977)
     probes = {0, args.rows // 2, args.rows - 1}
     expected = {}
     subprocess.run(
-        [*lite, *credentials, "init", source], check=True, stdout=subprocess.DEVNULL
+        [*lite, *source_credentials, "init", source],
+        check=True,
+        stdout=subprocess.DEVNULL,
     )
     batch = root / "batch.json"
     for start in range(0, args.rows, 64):
@@ -74,12 +85,12 @@ def benchmark(args, root):
                 expected[index] = value
         batch.write_text(json.dumps({"inserts": rows}))
         subprocess.run(
-            [*lite, *credentials, "batch", source, "--file", batch],
+            [*lite, *source_credentials, "batch", source, "--file", batch],
             check=True,
             stdout=subprocess.DEVNULL,
         )
     subprocess.run(
-        [*lite, *credentials, "run-until-idle", source],
+        [*lite, *source_credentials, "run-until-idle", source],
         check=True,
         stdout=subprocess.DEVNULL,
     )
@@ -109,7 +120,19 @@ def benchmark(args, root):
             ):
                 raise ValueError(f"document {index} differs from the generated fixture")
 
-    verify(source, credentials)
+    def verify_destination_key(database):
+        for credentials in ([], source_credentials):
+            probe = subprocess.run(
+                [*lite, *credentials, "lookup", database, "--key", "0", "--readonly"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if probe.returncode == 0:
+                raise ValueError(
+                    "restored Lite file opened without its destination key"
+                )
+
+    verify(source, source_credentials)
     samples = []
     if args.rotation:
         target_key = root / "next.json"
@@ -124,11 +147,21 @@ def benchmark(args, root):
                         ["--new-keyring", target_key] if mode != "snapshot" else []
                     )
                     cost = measure(
-                        [*lite, *credentials, mode, source, "--out", output, *rotation]
+                        [
+                            *lite,
+                            *source_credentials,
+                            mode,
+                            source,
+                            "--out",
+                            output,
+                            *rotation,
+                        ]
                     )
                     verify(
                         output,
-                        ["--file-keyring", target_key] if rotation else credentials,
+                        ["--file-keyring", target_key]
+                        if rotation
+                        else source_credentials,
                     )
                     samples.append(
                         {
@@ -154,8 +187,20 @@ def benchmark(args, root):
                 archive = destination / f"backup.{mode}"
                 restored = destination / "restored.aflite"
                 credentials = ["--keyring", str(key)] if mode == "afe" else []
+                staging = destination
+                if mode == "afe" and args.encrypted_files:
+                    staging = destination / "unusable-scratch"
+                    staging.touch()
                 export = measure(
-                    [*lite, "backup", source, "--out", archive, *credentials]
+                    [
+                        *lite,
+                        *source_credentials,
+                        "backup",
+                        source,
+                        "--out",
+                        archive,
+                        *credentials,
+                    ]
                 )
                 archive_bytes = sum(
                     p.stat().st_size
@@ -165,16 +210,19 @@ def benchmark(args, root):
                 restore = measure(
                     [
                         *lite,
+                        *destination_credentials,
                         "restore",
                         archive,
                         "--out",
                         restored,
                         "--staging-dir",
-                        destination,
+                        staging,
                         *credentials,
                     ]
                 )
-                verify(restored)
+                verify(restored, destination_credentials)
+                if destination_credentials:
+                    verify_destination_key(restored)
                 sample = {
                     "trial": trial + 1,
                     "format": mode,
@@ -192,7 +240,7 @@ def benchmark(args, root):
                                 "--input",
                                 archive,
                                 "--staging-dir",
-                                destination,
+                                staging,
                                 *credentials,
                             ],
                             stdout=report,
@@ -220,6 +268,7 @@ def benchmark(args, root):
     return {
         "rows": args.rows,
         "raw_value_bytes_per_row": args.value_bytes,
+        "encrypted_source_and_destination": args.encrypted_files,
         "samples": samples,
         "median_encrypted_to_plain_time": ratios,
     }
@@ -243,6 +292,11 @@ def main():
         "--inspect",
         action="store_true",
         help="Also measure offline inspection and verify the full document count",
+    )
+    parser.add_argument(
+        "--encrypted-files",
+        action="store_true",
+        help="Use independent file keys for the source and restored Lite files",
     )
     parser.add_argument("--rows", type=int, default=512)
     parser.add_argument("--value-bytes", type=int, default=1024)
