@@ -1,0 +1,77 @@
+{
+  "host": "Stinkbug",
+  "package_sha256": "f9c5e9d7223488787a7cdcd56319528c29804009cd8abe405aeeafc8c0c67fa5",
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "prompt_file_sha256": "22ae7bf63236240fc180213e0fe51ae5e0c68801afc6a55c1e1b13c01daac83e",
+  "runs": [
+    {
+      "name": "control",
+      "cap": 32,
+      "pair": 0,
+      "wall_s": 17.876815458992496,
+      "prefill_ms": 8643,
+      "decode_ms": 4264,
+      "prompt_ids_sha256_le_i32": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_ids_sha256_le_i32": "6de0e45f3ebf99216c0f015fc1164936dda519917995056f372bfc411075b784",
+      "dispatch": []
+    },
+    {
+      "name": "grouped",
+      "cap": 32,
+      "pair": 0,
+      "wall_s": 11.828169791027904,
+      "prefill_ms": 7321,
+      "decode_ms": 4265,
+      "prompt_ids_sha256_le_i32": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_ids_sha256_le_i32": "6de0e45f3ebf99216c0f015fc1164936dda519917995056f372bfc411075b784",
+      "dispatch": [
+        "metal_ordered_gqa2_prefill: rows=896 kv_rows=896 scratch_bytes=12800"
+      ]
+    },
+    {
+      "name": "grouped",
+      "cap": 512,
+      "pair": 1,
+      "wall_s": 74.95180074998643,
+      "prefill_ms": 7283,
+      "decode_ms": 67274,
+      "prompt_ids_sha256_le_i32": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_ids_sha256_le_i32": "724a55b067711fca73cec9c6c1bf0c16aac475d80fc72364efe80364a6e142b9",
+      "dispatch": [
+        "metal_ordered_gqa2_prefill: rows=896 kv_rows=896 scratch_bytes=12800"
+      ]
+    },
+    {
+      "name": "pinned",
+      "cap": 512,
+      "prefill_ms": 2946.64,
+      "decode_ms": 5489.4,
+      "wall_s": 9.486628958955407,
+      "package_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+      "prompt_ids_sha256_le_i32": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_ids_sha256_le_i32": "724a55b067711fca73cec9c6c1bf0c16aac475d80fc72364efe80364a6e142b9",
+      "fixed_history": true
+    },
+    {
+      "name": "control",
+      "cap": 512,
+      "pair": 1,
+      "wall_s": 76.15532833291218,
+      "prefill_ms": 8631,
+      "decode_ms": 67271,
+      "prompt_ids_sha256_le_i32": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_ids_sha256_le_i32": "724a55b067711fca73cec9c6c1bf0c16aac475d80fc72364efe80364a6e142b9",
+      "dispatch": []
+    }
+  ],
+  "short_passed": true,
+  "package": {
+    "sha256": "f9c5e9d7223488787a7cdcd56319528c29804009cd8abe405aeeafc8c0c67fa5",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+    "patch_sha256": [
+      "8a3b0cf210d9e62653a7fbd60433729a49686a6dd07943db80cf25067ffa8bfc"
+    ]
+  },
+  "scope": "Stinkbug with warm checkpoint bytes, fresh processes and F16 KV. Native used default memory limits, forced streamed admission, 896-row prompt chunks and the reported tuned projection settings. The native opt-in ran with no diagnostic library. The pinned CLI used all 31 layers on Metal and replayed the frozen output with a 4,352-token context."
+}
