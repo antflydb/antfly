@@ -518,3 +518,22 @@ The default process suite kills the proposer after native application, after pro
 Four interleaved ReleaseSafe trials per configuration compared native-first QuePaxa with limit sixteen, the previous projection-first QuePaxa binary, and fixed and routed Raft. Three voters ran on loopback on a shared macOS workstation. The 48 trials recovered 6,144 documents on cold majorities. At thirty-two clients, native-first QuePaxa delivered 2.24× routed Raft insert throughput and 2.25× update throughput. Its median p99 was 17.66 ms for inserts and 13.77 ms for updates, compared with 57.24 ms and 52.93 ms for routed Raft. At one client, it delivered about two-thirds of routed Raft throughput.
 
 Eight matched trials per load then compared both application orders on the same QuePaxa executable using `--compare-native-first`. The 32 trials recovered another 6,144 documents. At sixteen clients, native-first insert throughput was 2.2% lower and update throughput was 5.1% higher. At thirty-two clients, inserts were 1.4% higher and updates were 3.0% lower. [Per-trial results and executable digests](results/native-rows-native-first-macos-arm64.jsonl)
+
+#### Native-first batch limit above sixteen
+
+Four interleaved ReleaseSafe trials per configuration compared limits of 16, 24, and 32 on the same native-first QuePaxa executable with fixed and routed Raft. Three voters ran on a shared macOS workstation. At each client count, a trial submitted 512 independent single-row inserts and 512 single-row increments, then checked exact values on the cold majority without the acknowledging proposer. Across the 40 trials, cold majorities verified 20,480 documents. [Per-trial results and executable digests](results/native-rows-native-first-batch32-macos-arm64.jsonl)
+
+| Clients | Write path | Inserts/s | Updates/s | Insert p99 | Update p99 |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 32 | QuePaxa limit 16 | 3,950 | 3,981 | 11.52 ms | 14.02 ms |
+| 32 | QuePaxa limit 24 | 5,085 | 4,839 | 11.98 ms | 16.00 ms |
+| 32 | QuePaxa limit 32 | 5,645 | 5,390 | 10.98 ms | 15.32 ms |
+| 32 | Routed Raft | 1,475 | 1,509 | 50.79 ms | 58.32 ms |
+| 64 | QuePaxa limit 16 | 4,320 | 4,022 | 17.54 ms | 26.18 ms |
+| 64 | QuePaxa limit 24 | 5,944 | 5,668 | 14.80 ms | 18.91 ms |
+| 64 | QuePaxa limit 32 | 7,320 | 7,321 | 13.07 ms | 12.12 ms |
+| 64 | Routed Raft | 1,495 | 1,638 | 115.49 ms | 95.81 ms |
+
+At 64 clients, the median matched throughput ratios for limit 32 versus limit 16 were 1.84× for inserts and 1.85× for updates. The proposer used 17 WAL slots per 512 writes in each phase, down from 33 slots. At 32 clients, the corresponding matched gains were 1.40× and 1.33×. Reproduce the sweep with `shard-consensus-native-row-bench -- --native-first --raft-routed --local-batch-limits 16 24 32 --clients 32 64 --rows-per-batch 1 --batches 512 --pairs 4`.
+
+The ReleaseSafe crash test withheld the replies from both voters after they recorded the same full 32-row cohort, then killed the proposer. A cold majority running the prior 16-row-cap executable recovered all 32 values in both stores. Reproduce this with `quepaxa-local-batch-recovery-test -- --native-first --local-batch-limit 32 --minimum-cohort-size 32 --previous-binary /path/to/previous/quepaxa-test-replica`.

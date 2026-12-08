@@ -88,9 +88,17 @@ class Relay(BaseHTTPRequestHandler):
         pass
 
 
-def exercise(candidate, recovery_binary, root, local_batch_limit, minimum_size):
+def exercise(
+    candidate, recovery_binary, root, local_batch_limit, minimum_size, native_first
+):
     nodes = [
-        Replica(candidate, root, voter, local_batch_limit=local_batch_limit)
+        Replica(
+            candidate,
+            root,
+            voter,
+            local_batch_limit=local_batch_limit,
+            native_first=native_first,
+        )
         for voter in range(3)
     ]
     cohort = Cohort(minimum_size)
@@ -108,8 +116,9 @@ def exercise(candidate, recovery_binary, root, local_batch_limit, minimum_size):
 
         leader = nodes[0]
         write(leader, {"inserts": {"a-warmup": {"count": 0}}})
-        leader.send("batch-stream docs 32 64")
-        for i in range(64):
+        clients = 2 * local_batch_limit if local_batch_limit > 16 else 32
+        leader.send(f"batch-stream docs {clients} {2 * clients}")
+        for i in range(2 * clients):
             leader.send(batch_body({"inserts": {f"b-durable-{i:03d}": {"count": i}}}))
         if not cohort.ready.wait(10):
             raise AssertionError(
@@ -130,8 +139,13 @@ def exercise(candidate, recovery_binary, root, local_batch_limit, minimum_size):
                 f"cold majority stopped before the cohort at slot {slot}"
             )
         for key in keys:
-            row = json.loads(nodes[1].request(f"lookup read_index {key.decode()}"))
-            expect(row, {"count": int(key[-3:])})
+            document = key.decode()
+            expected = {"count": int(key[-3:])}
+            expect(
+                json.loads(nodes[1].request(f"lookup read_index {document}")), expected
+            )
+            if native_first:
+                expect(json.loads(nodes[1].request(f"raw-row {document}")), expected)
         print(f"Cold majority recovered all {len(keys)} rows at slot {slot}.")
     finally:
         cohort.release.set()
@@ -148,9 +162,10 @@ def main():
     parser.add_argument("--previous-binary", type=Path)
     parser.add_argument("--local-batch-limit", type=int, default=4)
     parser.add_argument("--minimum-cohort-size", type=int, default=2)
+    parser.add_argument("--native-first", action="store_true")
     args = parser.parse_args()
-    if not 2 <= args.minimum_cohort_size <= args.local_batch_limit <= 16:
-        parser.error("expected 2 <= minimum cohort size <= local batch limit <= 16")
+    if not 2 <= args.minimum_cohort_size <= args.local_batch_limit <= 32:
+        parser.error("expected 2 <= minimum cohort size <= local batch limit <= 32")
     binary = args.binary.resolve()
     recovery_binary = args.previous_binary.resolve() if args.previous_binary else binary
     cache = Path(".zig-cache")
@@ -164,6 +179,7 @@ def main():
             Path(root).resolve(),
             args.local_batch_limit,
             args.minimum_cohort_size,
+            args.native_first,
         )
 
 

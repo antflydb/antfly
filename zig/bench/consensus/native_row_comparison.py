@@ -147,10 +147,14 @@ def trial(
             else None
         )
         inserts_result = measure(nodes[0], inserts, rows_per_batch, clients)
+        pairs_after_inserts = wal_pair_count(nodes[0]) if require_paired_wal else None
         updates_result = measure(nodes[0], updates, rows_per_batch, clients)
         timed_wal_pairs = None
         if pairs_before is not None:
-            timed_wal_pairs = wal_pair_count(nodes[0]) - pairs_before
+            pairs_after_updates = wal_pair_count(nodes[0])
+            inserts_result["wal_slots"] = pairs_after_inserts - pairs_before
+            updates_result["wal_slots"] = pairs_after_updates - pairs_after_inserts
+            timed_wal_pairs = pairs_after_updates - pairs_before
             if clients is None or clients == 1:
                 expect(timed_wal_pairs, 2 * count)
             elif timed_wal_pairs <= 0:
@@ -270,9 +274,9 @@ def main():
     if args.raft_routed and not args.raft:
         parser.error("--raft-routed requires --raft")
     if args.local_batch_limits and any(
-        not 1 <= limit <= 16 for limit in args.local_batch_limits
+        not 1 <= limit <= 32 for limit in args.local_batch_limits
     ):
-        parser.error("--local-batch-limits requires values between 1 and 16")
+        parser.error("--local-batch-limits requires values between 1 and 32")
     candidate = args.binary.resolve()
     executables = [(candidate, "quepaxa", "routed", None)]
     if args.previous:
@@ -306,17 +310,19 @@ def main():
             configurations.append(
                 (*executable, args.native_first and executable[0] == candidate)
             )
+    cache = Path(".zig-cache")
+    cache.mkdir(exist_ok=True)
     for pair in range(args.pairs):
         order = configurations if pair % 2 == 0 else list(reversed(configurations))
         for size, clients in product(args.rows_per_batch, args.clients or [None]):
             for binary, protocol, write_path, local_batch_limit, native_first in order:
                 with tempfile.TemporaryDirectory(
-                    prefix="antfly-native-row-"
+                    prefix="antfly-native-row-", dir=cache
                 ) as directory:
                     result = trial(
                         binary,
                         protocol,
-                        Path(directory),
+                        Path(directory).resolve(),
                         args.batches,
                         size,
                         args.require_paired_wal and binary == candidate,
