@@ -1740,7 +1740,17 @@ def exercise_local_write_batches(binary, previous, directory):
             leader.send(json.dumps({"sync_level": "write", **payload}))
         samples = json.loads(leader.receive())["samples"]
         expect(len(samples), len(payloads))
-        expect([item["failure"] for item in samples if item["failure"]], [])
+        return [item["failure"] for item in samples]
+
+    def intent_rejections_since(journal, offset):
+        with journal.open("rb") as file:
+            file.seek(offset)
+            frames = list(iter(lambda: file.read(256), b""))
+        return [
+            frame
+            for frame in frames
+            if len(frame) == 256 and frame[93 : 93 + frame[92]] == b"intent_conflict"
+        ]
 
     try:
         start((0, 1, 2), "table-create")
@@ -1755,16 +1765,99 @@ def exercise_local_write_batches(binary, previous, directory):
             ]
         }
         before = int(leader.request("wal-pairs"))
-        stream([increment] * count)
+        expect(stream([increment] * count), [None] * count)
         # Every request overlaps on a key, so each consumes its own slot.
         expect(int(leader.request("wal-pairs")) - before, count)
 
         inserts = {f"b-{index:04d}": {"count": index} for index in range(count)}
         before = int(leader.request("wal-pairs"))
-        stream([{"inserts": {key: value}} for key, value in inserts.items()])
+        expect(
+            stream([{"inserts": {key: value}} for key, value in inserts.items()]),
+            [None] * count,
+        )
         slots = int(leader.request("wal-pairs")) - before
         if not 0 < slots < count:
             raise AssertionError(f"{count} independent writes consumed {slots} slots")
+        # Hold native intents on several distinct keys to force a genuine
+        # apply-time rejection without failing ingress validation.
+        txn_id = f"{501:032x}"
+        held_indexes = (24, 31, 47, 54)
+        held = {f"b-{index:04d}": {"count": -1} for index in held_indexes}
+        held_puts = {f"c-{index:04d}": {"count": -1} for index in held_indexes}
+
+        def txn(request, phase, fields, mutation=None):
+            membership = {"txn_id": txn_id, "phase": phase, **fields}
+            body = {
+                "_transaction": membership,
+                "sync_level": "write",
+                **(mutation or {}),
+            }
+            return f"write {request} 16 " + json.dumps({"table": "docs", "batch": body})
+
+        begin = txn(
+            501,
+            "begin",
+            {
+                "begin_timestamp": "100",
+                "created_at_ns": "100",
+                "topology_epoch": "1",
+                "participants": ["table2:00000004:docs:162"],
+            },
+        )
+        prepare = txn(
+            502, "prepare", {"topology_epoch": "1"}, {"inserts": {**held, **held_puts}}
+        )
+        for control in (begin, prepare):
+            reply = leader.request(control)
+            if not reply.startswith("ok "):
+                raise AssertionError(f"intent setup failed: {reply}")
+
+        journal = leader.root / "quepaxa-results.v1"
+        before = journal.stat().st_size
+        updates = stream(
+            [
+                {"transforms": [{**increment["transforms"][0], "key": key}]}
+                for key in inserts
+            ],
+        )
+        expect(updates, ["IntentConflict" if key in held else None for key in inserts])
+        proven = sum(
+            frame[223] == 1 for frame in intent_rejections_since(journal, before)
+        )
+        if proven <= len(held):
+            raise AssertionError(
+                "no grouped intent rejection reached the durable journal"
+            )
+
+        # A put also touches the raw projection. A native rejection alone
+        # cannot authorize replay of the cohort as individual calls.
+        before = journal.stat().st_size
+        puts = {f"c-{index:04d}": {"count": index} for index in range(count)}
+        put_outcomes = stream([{"inserts": {key: row}} for key, row in puts.items()])
+        if "RaftBatchWriteOutcomeUnknown" not in put_outcomes:
+            raise AssertionError("no put cohort preserved the shared unknown outcome")
+        if any(frame[223] != 0 for frame in intent_rejections_since(journal, before)):
+            raise AssertionError("put rejection published a replay certificate")
+        for key, outcome in zip(puts, put_outcomes):
+            if key in held_puts:
+                if outcome not in ("IntentConflict", "RaftBatchWriteOutcomeUnknown"):
+                    raise AssertionError(f"conflicting put returned {outcome!r}")
+            elif outcome not in (None, "RaftBatchWriteOutcomeUnknown"):
+                raise AssertionError(f"uncontended put returned {outcome!r}")
+
+        abort = txn(503, "resolve", {"status": "aborted", "commit_version": "0"})
+        reply = leader.request(abort)
+        if not reply.startswith("ok "):
+            raise AssertionError(f"intent release failed: {reply}")
+
+        # Reopen one current result journal with the older reader. The
+        # other surviving voter can recover the commands from the WAL.
+        json.loads(nodes[1].request("read", retry_writer=True))
+        follower_journal = nodes[1].root / journal.name
+        if not any(
+            frame[223] == 1 for frame in intent_rejections_since(follower_journal, 0)
+        ):
+            raise AssertionError("the cold reader would miss the new journal format")
         for node in nodes:
             node.kill()
         if previous:
@@ -1772,8 +1865,25 @@ def exercise_local_write_batches(binary, previous, directory):
                 node.binary = previous
         start((1, 2), "table-recover")
         json.loads(nodes[1].request("read", retry_writer=True))
-        for key, row in {**inserts, "a-tally": {"count": count}}.items():
+        expected = {
+            key: {"count": row["count"] + (key not in held)}
+            for key, row in inserts.items()
+        }
+        expected["a-tally"] = {"count": count}
+        expected.update(
+            {
+                key: row
+                for (key, row), outcome in zip(puts.items(), put_outcomes)
+                if outcome is None
+            }
+        )
+        for key, row in expected.items():
             expect(json.loads(nodes[1].request(f"lookup read_index {key}")), row)
+        for key in held_puts:
+            expect(json.loads(nodes[1].request(f"lookup read_index {key}")), None)
+        print(
+            f"Local batching recovered {count - len(held)} neighboring updates and isolated {len(held)} intent conflicts."
+        )
         print(
             f"Local write batching recovered {count} overlapping updates and "
             f"{count} independent inserts chosen in {slots} slots on a cold majority."

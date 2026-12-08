@@ -18,11 +18,15 @@
 const std = @import("std");
 const raft = @import("raft_engine");
 
+pub const Observation = struct {
+    rejection: ?[]const u8 = null,
+    primary_effect_absent: bool = false,
+};
+
 pub const Observer = struct {
     ptr: *anyopaque,
-    // Apply the composite state machine once and return its stable semantic
-    // rejection tag, or null for success. Infrastructure errors propagate.
-    apply: *const fn (*anyopaque, raft.runtime.storage_iface.StateMachine, u64, raft.core.Entry) anyerror!?[]const u8,
+    // Apply the composite state machine once. Infrastructure errors propagate.
+    apply: *const fn (*anyopaque, raft.runtime.storage_iface.StateMachine, u64, raft.core.Entry) anyerror!Observation,
     rejection: *const fn ([]const u8) anyerror,
 };
 
@@ -30,6 +34,9 @@ pub const Results = struct {
     pub const filename = "quepaxa-results.v1";
     const Frame = [256]u8;
     const tag_max = 224 - 93;
+    // Old QOR1 writers zero this padding. Old readers validate its checksum
+    // and recover the original rejection tag regardless of this evidence.
+    const primary_effect_absent_offset = 223;
     io: std.Io,
     file: std.Io.File,
     observer: Observer,
@@ -89,7 +96,11 @@ pub const Results = struct {
         if (frame[92] == 0) return .{ .applied_index = index };
         const rejection = self.observer.rejection(frame[93..][0..frame[92]]);
         if (rejection == error.UnsupportedApplicationResult) return rejection;
-        return .{ .applied_index = index, .rejection = rejection };
+        return .{
+            .applied_index = index,
+            .rejection = rejection,
+            .primary_effect_absent = frame[92] < tag_max and frame[primary_effect_absent_offset] == 1,
+        };
     }
 
     // An intact record beyond the checkpoint proves that all outputs of
@@ -105,7 +116,7 @@ pub const Results = struct {
         return true;
     }
 
-    pub fn append(self: Results, index: u64, value: u256, hash: [32]u8, rejection: ?[]const u8) !void {
+    pub fn append(self: Results, index: u64, value: u256, hash: [32]u8, result: Observation) !void {
         var frame: Frame = @splat(0);
         frame[0..4].* = "QOR1".*;
         std.mem.writeInt(u64, frame[4..12], self.group, .little);
@@ -113,10 +124,11 @@ pub const Results = struct {
         std.mem.writeInt(u64, frame[20..28], index, .little);
         std.mem.writeInt(u256, frame[28..60], value, .big);
         frame[60..92].* = hash;
-        if (rejection) |tag| {
+        if (result.rejection) |tag| {
             if (tag.len == 0 or tag.len > tag_max) return error.InvalidApplicationResult;
             frame[92] = @intCast(tag.len);
             @memcpy(frame[93..][0..tag.len], tag);
+            if (result.primary_effect_absent and tag.len < tag_max) frame[primary_effect_absent_offset] = 1;
         }
         std.crypto.hash.Blake3.hash(frame[0..224], frame[224..], .{});
         try self.file.writePositionalAll(self.io, &frame, try offset(index));

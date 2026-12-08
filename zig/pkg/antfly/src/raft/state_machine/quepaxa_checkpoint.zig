@@ -24,6 +24,7 @@ const results_mod = @import("quepaxa_results.zig");
 
 pub const CheckpointedApply = struct {
     pub const Observer = results_mod.Observer;
+    pub const Observation = results_mod.Observation;
     pub const Mode = enum { create, recover };
     const filename = "quepaxa-applied.v1";
     const size = 92;
@@ -118,11 +119,11 @@ pub const CheckpointedApply = struct {
                 return err;
             });
             if (!already_recorded) {
-                const reason = results.observer.apply(results.observer.ptr, self.machine, self.group, application_entry.committedEntry(entry)) catch |err| {
+                const observation = results.observer.apply(results.observer.ptr, self.machine, self.group, application_entry.committedEntry(entry)) catch |err| {
                     if (!self.machine.isApplyRetryable(self.group, err)) self.uncertain = true;
                     return err;
                 };
-                results.append(entry.slot.index, entry.value, hash, reason) catch |err| {
+                results.append(entry.slot.index, entry.value, hash, observation) catch |err| {
                     self.uncertain = true;
                     return err;
                 };

@@ -29,6 +29,8 @@ pub const CommandResult = struct {
     applied_index: u64,
     /// Set only for a confirmed, deterministic state-machine rejection.
     rejection: ?anyerror = null,
+    /// This rejection was witnessed without ordered primary row effects.
+    primary_effect_absent: bool = false,
 
     pub fn requireSuccess(self: CommandResult) !u64 {
         if (self.rejection) |err| return err;

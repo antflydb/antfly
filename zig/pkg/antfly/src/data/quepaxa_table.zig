@@ -415,17 +415,17 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             // the shared submission even if this owner's task is canceled.
             const protection = self.peer.io.swapCancelProtection(.blocked);
             defer _ = self.peer.io.swapCancelProtection(protection);
-            var dispatched = false;
-            const shared = self.submitRows(a, table, batch.combined(), &dispatched);
+            var may_have_effects = false;
+            const shared = self.submitRows(a, table, batch.combined(), &may_have_effects);
             if (shared) |_| {
                 for (batch.followers[0..batch.count]) |waiter| self.write_queue.complete(self.peer.io, waiter, null);
             } else |_| {
-                if (dispatched) {
+                if (may_have_effects) {
                     for (batch.followers[0..batch.count]) |waiter| self.write_queue.complete(self.peer.io, waiter, error.RaftBatchWriteOutcomeUnknown);
                     return error.RaftBatchWriteOutcomeUnknown;
                 }
-                // Each original request gets its own route, budget and
-                // outcome whenever the combined proposal could not start.
+                // Retry each original route and budget after a known
+                // pre-dispatch failure or a durable rejection with no effects.
                 const first_result = self.submitRows(a, table, first, null);
                 for (batch.followers[0..batch.count]) |waiter| {
                     const result = self.submitRows(a, table, waiter.work, null);
@@ -435,7 +435,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             }
         }
 
-        fn submitRows(self: *@This(), a: std.mem.Allocator, table: []const u8, work: QueuedRows, dispatched: ?*bool) !void {
+        fn submitRows(self: *@This(), a: std.mem.Allocator, table: []const u8, work: QueuedRows, may_have_effects: ?*bool) !void {
             const fence = work.fence;
             const req = work.req;
             const deadline = work.deadline;
@@ -472,7 +472,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 const index = blk: {
                     var admission = try source.acquireRoutedWriteAdmission(a, table, fence, deadline, cancellation);
                     defer admission.deinit();
-                    const catalog_cut = try self.checkRouting(a, table, fence, deadline, req, dispatched != null);
+                    const catalog_cut = try self.checkRouting(a, table, fence, deadline, req, may_have_effects != null);
                     const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
                     if (prefix == 0) {
                         // Every voter in this application understands this exact row
@@ -508,15 +508,15 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         a.free(encoded);
                         return err;
                     };
-                    if (dispatched != null) self.peer.validateProposalSize(encoded.len) catch |err| {
+                    if (may_have_effects != null) self.peer.validateProposalSize(encoded.len) catch |err| {
                         a.free(encoded);
                         return err;
                     };
-                    break :blk quorum.runTracked(.row, Peer.submitAfter, .{ self.peer, prefix, id, encoded, random, self.max_rounds }, dispatched) catch |err| {
+                    break :blk quorum.runTracked(.row, Peer.submitAfter, .{ self.peer, prefix, id, encoded, random, self.max_rounds }, may_have_effects) catch |err| {
                         a.free(encoded);
                         switch (err) {
                             error.PrefixChanged => {
-                                if (dispatched) |flag| flag.* = false;
+                                if (may_have_effects) |flag| flag.* = false;
                                 repair_prefix = true;
                                 continue;
                             },
@@ -539,6 +539,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     break;
                 }
                 const result = self.peer.commandResult(index, id, encoded, self.sink) catch return error.RaftBatchWriteOutcomeUnknown;
+                if (req.writes.len == 0 and req.deletes.len == 0 and result.primary_effect_absent and
+                    (result.rejection orelse error.RaftBatchWriteOutcomeUnknown) == error.IntentConflict)
+                {
+                    if (may_have_effects) |flag| flag.* = false;
+                }
                 _ = try result.requireSuccess();
                 return;
             }

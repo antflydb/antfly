@@ -1691,6 +1691,7 @@ pub const RaftTableApplyStateMachine = struct {
         nonce: u64,
         expected_term: u64,
         outcome: ApplyOutcome = .pending,
+        primary_effect_absent: bool = false,
     };
 
     const ApplyOutcomeToken = struct {
@@ -2162,6 +2163,7 @@ pub const RaftTableApplyStateMachine = struct {
         storage_owner_descriptor: ?kernel_owner_descriptor.Descriptor,
         history_commit_time_ns: ?i64,
         exact_prepare: bool,
+        primary_effect_absent: ?*bool,
     ) !void {
         const protocol = @import("../common/data_raft_protocol.zig");
         const required_protocol = if (history_commit_time_ns != null)
@@ -2261,12 +2263,13 @@ pub const RaftTableApplyStateMachine = struct {
             // only after the committed mutation succeeds.
             self.write_source.publishStorageOwnerDataChange(table_name, req);
         } else {
-            _ = try self.write_source.applyPreparedReplicatedBatchGroupLocalAtRaftEntry(
+            _ = try self.write_source.applyPreparedReplicatedBatchGroupLocalWithEvidence(
                 self.alloc,
                 group_id,
                 table_name,
                 req,
                 entry,
+                primary_effect_absent,
             );
         }
         if (@import("builtin").is_test) self.test_faults.document_apply_successes += 1;
@@ -2556,6 +2559,10 @@ pub const RaftTableApplyStateMachine = struct {
     }
 
     fn takeRegisteredApplyOutcome(self: *RaftTableApplyStateMachine, token: ApplyOutcomeToken) ?ApplyOutcome {
+        return if (self.takeRegisteredApplyEvidence(token)) |waiter| waiter.outcome else null;
+    }
+
+    fn takeRegisteredApplyEvidence(self: *RaftTableApplyStateMachine, token: ApplyOutcomeToken) ?ApplyOutcomeWaiter {
         lockAtomic(&self.applied_mutex);
         defer self.applied_mutex.unlock();
         const key = ApplyFailureKey{ .group_id = token.group_id, .index = token.index };
@@ -2563,7 +2570,14 @@ pub const RaftTableApplyStateMachine = struct {
         if (waiter.nonce != token.nonce) return null;
         _ = self.apply_outcomes.remove(key);
         self.releaseCompletionGroupLocked(token.group_id);
-        return waiter.outcome;
+        return waiter;
+    }
+
+    fn clearRegisteredPrimaryEvidence(self: *RaftTableApplyStateMachine, token: ApplyOutcomeToken) void {
+        lockAtomic(&self.applied_mutex);
+        defer self.applied_mutex.unlock();
+        const waiter = self.apply_outcomes.getPtr(.{ .group_id = token.group_id, .index = token.index }) orelse return;
+        if (waiter.nonce == token.nonce) waiter.primary_effect_absent = false;
     }
 
     fn cancelRegisteredApplyOutcome(self: *RaftTableApplyStateMachine, token: ApplyOutcomeToken) void {
@@ -2577,6 +2591,17 @@ pub const RaftTableApplyStateMachine = struct {
         applied_term: u64,
         failure: ExpectedApplyFailure,
     ) void {
+        self.recordApplyRejection(group_id, index, applied_term, failure, false);
+    }
+
+    fn recordApplyRejection(
+        self: *RaftTableApplyStateMachine,
+        group_id: u64,
+        index: u64,
+        applied_term: u64,
+        failure: ExpectedApplyFailure,
+        primary_effect_absent: bool,
+    ) void {
         lockAtomic(&self.applied_mutex);
         defer self.applied_mutex.unlock();
         const entry = self.apply_outcomes.getPtr(.{ .group_id = group_id, .index = index }) orelse return;
@@ -2584,6 +2609,7 @@ pub const RaftTableApplyStateMachine = struct {
             .{ .failed = failure }
         else
             .unknown;
+        entry.primary_effect_absent = entry.expected_term == applied_term and primary_effect_absent;
     }
 
     fn takeApplyOutcome(self: *RaftTableApplyStateMachine, group_id: u64, index: u64) ?ApplyOutcome {
@@ -2642,11 +2668,14 @@ pub const RaftTableApplyStateMachine = struct {
             self.* = undefined;
         }
 
-        fn observe(ptr: *anyopaque, composite: raft_engine.runtime.storage_iface.StateMachine, group_id: u64, entry: raft_engine.core.Entry) !?[]const u8 {
+        fn observe(ptr: *anyopaque, composite: raft_engine.runtime.storage_iface.StateMachine, group_id: u64, entry: raft_engine.core.Entry) !antfly.raft.state_machine.QuePaxaCheckpointedApply.Observation {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (self.pending) |token| {
                 if (token.group_id != group_id or token.index != entry.index or self.term != entry.term)
                     return error.WrongApplicationResult;
+                // A sibling output can fail after document apply. A later
+                // attempt must establish any evidence it publishes itself.
+                self.table.clearRegisteredPrimaryEvidence(token);
             } else {
                 self.pending = try self.table.registerApplyOutcomeToken(group_id, entry.index, entry.term);
                 self.term = entry.term;
@@ -2654,11 +2683,11 @@ pub const RaftTableApplyStateMachine = struct {
             // Retain the original waiter across a retryable apply. It can
             // already contain a rejection if another output needs a retry.
             try composite.applyReady(group_id, null, &.{entry}, &.{});
-            const outcome = self.table.takeRegisteredApplyOutcome(self.pending.?) orelse return error.RaftBatchWriteOutcomeUnknown;
+            const evidence = self.table.takeRegisteredApplyEvidence(self.pending.?) orelse return error.RaftBatchWriteOutcomeUnknown;
             self.pending = null;
-            return switch (outcome) {
-                .succeeded => null,
-                .failed => |failure| @tagName(failure),
+            return switch (evidence.outcome) {
+                .succeeded => .{},
+                .failed => |failure| .{ .rejection = @tagName(failure), .primary_effect_absent = evidence.primary_effect_absent },
                 .pending, .unknown => error.RaftBatchWriteOutcomeUnknown,
             };
         }
@@ -2795,7 +2824,7 @@ pub const RaftTableApplyStateMachine = struct {
                         // Advance the native marker without its effects before
                         // publishing the same typed outcome to the proposer.
                         if (batchRequiresDocumentDbApply(decoded.batch.req)) {
-                            self.applyDocumentBatchForEntry(group_id, entry.index, entry.term, decoded.table_name, .{}, if (decoded.storage_owner_descriptor) |*value| value.view() else null, null, false) catch |err| switch (err) {
+                            self.applyDocumentBatchForEntry(group_id, entry.index, entry.term, decoded.table_name, .{}, if (decoded.storage_owner_descriptor) |*value| value.view() else null, null, false, null) catch |err| switch (err) {
                                 error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending, error.RetainedEffectsFull, error.OnlineSourcePinPending, error.ResourceBudgetExceeded, error.RestoreProjectionCatchUpPending => return error.RaftApplyWriterUnavailable,
                                 else => return err,
                             };
@@ -2819,6 +2848,7 @@ pub const RaftTableApplyStateMachine = struct {
                     // Other source lifecycle commands need no document DB work.
                     batchRequiresDocumentDbApply(decoded.batch.req))
                 {
+                    var primary_effect_absent = false;
                     self.applyDocumentBatchForEntry(
                         group_id,
                         entry.index,
@@ -2828,6 +2858,7 @@ pub const RaftTableApplyStateMachine = struct {
                         if (decoded.storage_owner_descriptor) |*value| value.view() else null,
                         decoded.history_commit_time_ns,
                         decoded.exact_prepare,
+                        &primary_effect_absent,
                     ) catch |err| {
                         // Writer contention can arise during receipt recovery
                         // or lifecycle publication, beyond mutation admission.
@@ -2837,7 +2868,7 @@ pub const RaftTableApplyStateMachine = struct {
                             // Transaction conflicts are deterministic command
                             // results, not state-machine failures. Every replica
                             // rejects the prepare at this log index and continues.
-                            self.recordApplyFailure(group_id, entry.index, entry.term, failure);
+                            self.recordApplyRejection(group_id, entry.index, entry.term, failure, failure == .intent_conflict and primary_effect_absent);
                             std.log.debug("data raft document apply rejected group_id={} index={} table={s} transaction_phase={s} err={s}", .{
                                 group_id,
                                 entry.index,

@@ -23301,6 +23301,7 @@ pub const ProvisionedTableWriteSource = struct {
             req,
             .catalog,
             null,
+            null,
         );
     }
 
@@ -23321,6 +23322,7 @@ pub const ProvisionedTableWriteSource = struct {
             req,
             .local_persisted,
             null,
+            null,
         );
     }
 
@@ -23335,6 +23337,21 @@ pub const ProvisionedTableWriteSource = struct {
         req: db_mod.types.BatchRequest,
         entry: db_mod.OrderedApplyReceipt,
     ) !?void {
+        return self.applyPreparedReplicatedBatchGroupLocalWithEvidence(alloc, group_id, table_name, req, entry, null);
+    }
+
+    /// An ordered primary mutation and its receipt commit together. Collect
+    /// evidence on errors only while holding the same physical writer lease.
+    pub fn applyPreparedReplicatedBatchGroupLocalWithEvidence(
+        self: *ProvisionedTableWriteSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        req: db_mod.types.BatchRequest,
+        entry: db_mod.OrderedApplyReceipt,
+        primary_effect_absent: ?*bool,
+    ) !?void {
+        if (primary_effect_absent) |proof| proof.* = false;
         return self.applyReplicatedBatchGroupLocalWithMetadata(
             alloc,
             group_id,
@@ -23342,6 +23359,7 @@ pub const ProvisionedTableWriteSource = struct {
             req,
             .local_persisted,
             entry,
+            primary_effect_absent,
         ) catch |err| return @import("../storage/server_db_adapter.zig").normalizeOrderedApplyError(err);
     }
 
@@ -23370,6 +23388,31 @@ pub const ProvisionedTableWriteSource = struct {
         return err;
     }
 
+    fn certifyAbsentPrimaryEffect(db: *db_mod.DB, req: db_mod.types.BatchRequest, entry: db_mod.OrderedApplyReceipt, evidence: *bool) void {
+        // Only the ordinary row path ties all primary effects to this marker.
+        // The sibling shard projection mirrors puts and deletes. A transform
+        // has no projected row mutation, so its missing primary receipt can
+        // certify absence of row effects across both apply paths.
+        const rows: db_mod.types.BatchRequest = .{
+            .transforms = req.transforms,
+            .source_producer = req.source_producer,
+            .timestamp_ns = req.timestamp_ns,
+            .sync_level = req.sync_level,
+            .document_version_scheme = req.document_version_scheme,
+        };
+        if ((req.source_producer != .ordinary and req.source_producer != .unlabelled) or req.transforms.len == 0) return;
+        inline for (@typeInfo(db_mod.types.BatchRequest).@"struct".field_names) |name| {
+            const actual = @field(req, name);
+            const expected = @field(rows, name);
+            if (comptime @typeInfo(@TypeOf(actual)) == .pointer and @typeInfo(@TypeOf(actual)).pointer.size == .slice) {
+                // The decoder can supply empty slices with different backing addresses.
+                if (actual.len != expected.len) return;
+            } else if (!std.meta.eql(actual, expected)) return;
+        }
+        const applied = db.orderedMutationAlreadyApplied(entry) catch return;
+        evidence.* = !applied;
+    }
+
     fn applyReplicatedBatchGroupLocalWithMetadata(
         self: *ProvisionedTableWriteSource,
         alloc: std.mem.Allocator,
@@ -23378,6 +23421,7 @@ pub const ProvisionedTableWriteSource = struct {
         req: db_mod.types.BatchRequest,
         metadata_source: ReplicatedApplyMetadataSource,
         raft_entry: ?db_mod.OrderedApplyReceipt,
+        primary_effect_absent: ?*bool,
     ) !?void {
         const apply_req = req;
         try @import("antfly_local_sources").storage_db_relational_index_raft_contract.validateBatchRequest(apply_req);
@@ -23472,6 +23516,10 @@ pub const ProvisionedTableWriteSource = struct {
                     },
                 ) catch |err| return mapReplicatedApplyWriterAcquireError(metadata_source, err);
             defer cached.deinit(alloc);
+            errdefer if (primary_effect_absent) |proof| if (raft_entry) |entry| {
+                certifyAbsentPrimaryEffect(cached.db, apply_req, entry, proof);
+            };
+
             const already_applied = if (raft_entry) |entry|
                 cached.db.orderedMutationAlreadyApplied(entry) catch |err| {
                     return normalizeCachedApplyError(err, raft_entry != null, &preserve_writer_on_error);
@@ -23535,6 +23583,10 @@ pub const ProvisionedTableWriteSource = struct {
                     split_identity_namespace,
                 );
             defer db.close();
+            errdefer if (primary_effect_absent) |proof| if (raft_entry) |entry| {
+                certifyAbsentPrimaryEffect(&db, apply_req, entry, proof);
+            };
+
             if (!local_prepared)
                 try validateProvisionedDbIdentityNamespace(alloc, self.catalog, table_name, group_id, &db);
             const already_applied = if (raft_entry) |entry|
@@ -34914,6 +34966,7 @@ fn consumerTests() type {
                     "docs",
                     .{},
                     .local_persisted,
+                    null,
                     null,
                 ));
                 // Failed dispatch must release admission so a structural

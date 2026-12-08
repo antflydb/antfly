@@ -748,11 +748,14 @@ test "QuePaxa HTTP typed outcome recovers an unpublished result and refuses dama
     const Watch = struct {
         applications: usize = 0,
 
-        fn apply(ptr: *anyopaque, machine: raft.runtime.storage_iface.StateMachine, group: u64, entry: raft.core.Entry) !?[]const u8 {
+        fn apply(ptr: *anyopaque, machine: raft.runtime.storage_iface.StateMachine, group: u64, entry: raft.core.Entry) !Cursor.Observation {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try machine.applyReady(group, null, &.{entry}, &.{});
             self.applications += 1;
-            return if (std.mem.eql(u8, entry.data, "reject")) "conflict" else null;
+            return if (std.mem.eql(u8, entry.data, "reject"))
+                .{ .rejection = "conflict", .primary_effect_absent = true }
+            else
+                .{};
         }
 
         fn rejection(tag: []const u8) anyerror {
@@ -797,6 +800,7 @@ test "QuePaxa HTTP typed outcome recovers an unpublished result and refuses dama
         const result = try writer.write(.result, rejected);
         try std.testing.expectEqual(2, result.applied_index);
         try std.testing.expectEqual(@as(?anyerror, error.IntentConflict), result.rejection);
+        try std.testing.expect(result.primary_effect_absent);
         try std.testing.expectError(error.IntentConflict, result.requireSuccess());
         try std.testing.expectEqual(2, watch.applications);
         try std.testing.expectError(error.WrongApplicationHistory, sink.checkResult(group_id, 2, Log.digest(2, "reject"), try p.log.prefixHash(1)));
