@@ -4850,7 +4850,7 @@ pub fn encodeQueryResponsesWithDelivery(
     else
         null;
 
-    const profile = if (req.profile or result.document_authority_version != 0) try buildProfileValue(arena, req, meta, result) else null;
+    const profile = if (req.profile or result.document_authority_version != 0) try buildProfileValue(arena, table_name, req, meta, result) else null;
     const graph_metric_results = if (result.graph_metric_results.len > 0)
         try buildGraphMetricResults(arena, result.graph_metric_results)
     else
@@ -7368,6 +7368,7 @@ fn buildGraphMetricProfiles(
 
 fn buildProfileValue(
     alloc: std.mem.Allocator,
+    table_name: []const u8,
     req: db_mod.types.SearchRequest,
     meta: QueryResponseMeta,
     result: db_mod.types.SearchResult,
@@ -7425,7 +7426,7 @@ fn buildProfileValue(
         // "Shared IR"); JSON, SQL and Cypher requests that agree share it.
         var plan_arena = std.heap.ArenaAllocator.init(alloc);
         defer plan_arena.deinit();
-        const plan = try @import("query_plan.zig").fromRequest(plan_arena.allocator(), "", req);
+        const plan = try @import("query_plan.zig").fromRequest(plan_arena.allocator(), table_name, req);
         const plan_json = try @import("query_plan.zig").encodeAlloc(plan_arena.allocator(), plan);
         const plan_value = try std.json.parseFromSliceLeaky(std.json.Value, alloc, plan_json, .{ .allocate = .alloc_always });
         try parsed.value.object.put(alloc, "plan", plan_value);
@@ -14292,7 +14293,10 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 1), sort.len);
             try std.testing.expectEqualStrings("doc:a", sort[0].string);
 
-            const profile_sort = parsed.value.object.get("responses").?.array.items[0].object.get("profile").?.object.get("sort").?.object;
+            const profile = parsed.value.object.get("responses").?.array.items[0].object.get("profile").?.object;
+            const plan = profile.get("plan").?.array.items;
+            try std.testing.expectEqualStrings("docs", plan[0].object.get("source").?.object.get("table").?.string);
+            const profile_sort = profile.get("sort").?.object;
             const emitted_order = profile_sort.get("order_by").?.array.items;
             try std.testing.expectEqual(@as(usize, 1), emitted_order.len);
             try std.testing.expectEqualStrings("_id", emitted_order[0].object.get("field").?.string);
