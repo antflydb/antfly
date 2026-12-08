@@ -617,11 +617,25 @@ unresolved entry when historical access records are absent, including
 when the destination omits a producer still named in the archive.
 The unresolved entry survives later publications. Coordinate metadata
 protocol 282, data Raft protocol 86 and standby mutation format 35
-before starting these restores. Restart unfinished staged restores
-that began on older writers. Rebuilding and qualifying derived data
+before starting these restores. Rebuilding and qualifying derived data
 from older archives remains open for producers absent from both
 catalogs and for partial histories that span the introduction of
 audience recording.
+
+Before a rolling upgrade, list queued and running jobs with
+`GET /db/v1/restore/jobs`, following the pagination cursor. Use an
+operator identity authorized to see the affected jobs. For a staged
+restore begun on an older writer, request cancellation with
+`DELETE /db/v1/restore/jobs/{job_id}` and poll that job until its phase
+is `cancelled`. Running jobs may need to clean up hidden owners before
+they reach that phase. A job that publishes before cancellation takes
+effect reports `succeeded`. Inspect that destination before starting
+another job.
+
+After metadata, data and standby readers support the required versions,
+submit a fresh restore against the same retained backup with a new
+`Idempotency-Key`. Reusing the previous key returns the previous job
+and its staging history. [Restore job API](../openapi.yaml)
 
 Direct portable restore and embedded database archive import also check
 the stored producer catalog before replaying generated values. Repository

@@ -3308,7 +3308,15 @@ test "restore staging incarnation survives retries and cancellation waits for ow
         var store = Store.initWithIo(alloc, std.testing.io);
         defer store.deinit();
         try store.attachReplicated(persistence.persistence());
-        const initial = try store.start(alloc, .{ .scope = .cluster, .backup_id = "daily", .location = "s3://archive/daily", .connection = "archive-reader", .idempotency_namespace = "principal:admin:cluster" });
+        var request: StartRequest = .{
+            .scope = .cluster,
+            .backup_id = "daily",
+            .location = "s3://archive/daily",
+            .connection = "archive-reader",
+            .idempotency_namespace = "principal:admin:cluster",
+            .idempotency_key = "before-upgrade",
+        };
+        const initial = try store.start(alloc, request);
         defer alloc.free(initial);
         var admitted = try std.json.parseFromSlice(JobState, alloc, initial, .{});
         defer admitted.deinit();
@@ -3360,6 +3368,25 @@ test "restore staging incarnation survives retries and cancellation waits for ow
         var finished = try std.json.parseFromSlice(JobState, alloc, terminal, .{});
         defer finished.deinit();
         try std.testing.expectEqual(if (resolution == .published) Phase.succeeded else Phase.cancelled, finished.value.phase);
+
+        const repeated = try store.start(alloc, request);
+        defer alloc.free(repeated);
+        var same = try std.json.parseFromSlice(JobState, alloc, repeated, .{});
+        defer same.deinit();
+        try std.testing.expectEqual(job_id, same.value.job_id);
+        try std.testing.expectEqual(finished.value.phase, same.value.phase);
+        if (resolution == .canceled) {
+            request.idempotency_key = "after-upgrade";
+            const restarted = try store.start(alloc, request);
+            defer alloc.free(restarted);
+            var fresh = try std.json.parseFromSlice(JobState, alloc, restarted, .{});
+            defer fresh.deinit();
+            try std.testing.expect(fresh.value.job_id != job_id);
+            try std.testing.expectEqual(Phase.queued, fresh.value.phase);
+            try std.testing.expectEqual(0, fresh.value.staging_attempt_id);
+            try std.testing.expectEqual(0, fresh.value.staging_owner_cursor);
+            try std.testing.expectEqual(0, fresh.value.staging_validation_owner);
+        }
     }
 }
 
