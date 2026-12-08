@@ -2166,14 +2166,11 @@ pub const MetadataHttpServer = struct {
         try server.post(snapshot_transfer.peer_path, httpx.Handler.bind(self, metadataPeerSnapshotPage));
         try server.post(snapshot_transfer.planning_path, httpx.Handler.bind(self, metadataPlanningSnapshotPage));
         try server.get(routes.Routes.health, httpx.Handler.bind(self, metadataHealth));
-        try server.get(routes.Routes.head, httpx.Handler.bind(self, metadataHead));
+        try self.registerCatalogHeads(server);
         try server.get(routes.Routes.capabilities, httpx.Handler.bind(self, metadataCapabilities));
         // POST prevents intermediary GET caches from bypassing the read-index
         // barrier that gives this endpoint its meaning.
-        try server.post(routes.Routes.internal_linearizable_head, httpx.Handler.bind(self, metadataLinearizableHead));
-        try server.post(routes.Routes.internal_store_root_readiness, httpx.Handler.bind(self, metadataStoreRootReadiness));
-        try server.post(routes.Routes.internal_store_root_signing_readiness, httpx.Handler.bind(self, metadataStoreRootSigningReadiness));
-        try server.post(routes.Routes.internal_schema_reader_readiness, httpx.Handler.bind(self, metadataSchemaReaderReadiness));
+        try self.registerStoreReadiness(server);
         try self.registerLinearizableAdminSnapshot(server);
         try server.post(routes.Routes.internal_provisioning_snapshot, httpx.Handler.bind(self, metadataProvisioningSnapshot));
         try server.post(routes.Routes.internal_restore_staging_authority, httpx.Handler.bind(self, metadataRestoreStagingAuthority));
@@ -2204,7 +2201,7 @@ pub const MetadataHttpServer = struct {
         try server.get(node_shutdown_path, httpx.Handler.bind(self, metadataNodeShutdownStatus));
         try server.put(node_shutdown_path, httpx.Handler.bind(self, metadataRequestNodeShutdown));
         try server.delete(node_shutdown_path, httpx.Handler.bind(self, metadataCancelNodeShutdown));
-        try server.post(routes.Routes.internal_nodes, httpx.Handler.bind(self, metadataRegisterNode));
+        try self.registerNodeRegistration(server);
         const node_path = routes.Routes.internal_nodes_prefix ++ ":node_id";
         try server.delete(node_path, httpx.Handler.bind(self, metadataFinalizeNodeShutdown));
         try server.post(node_path ++ routes.Routes.internal_node_status_suffix, httpx.Handler.bind(self, metadataReportNodeStatus));
@@ -2806,6 +2803,25 @@ pub const MetadataHttpServer = struct {
         defer self.source.freeRoutingSnapshot(&result);
         request.ensureActive() catch |err| return metadataReadError(ctx, err);
         return self.trackedRoutingSnapshotJsonUntil(ctx, result);
+    }
+
+    pub fn registerCatalogHeads(self: *MetadataHttpServer, server: *httpx.Server) !void {
+        try server.get(routes.Routes.head, httpx.Handler.bind(self, metadataHead));
+        try server.post(routes.Routes.internal_linearizable_head, httpx.Handler.bind(self, metadataLinearizableHead));
+    }
+
+    pub fn registerStoreReadiness(self: *MetadataHttpServer, server: *httpx.Server) !void {
+        try server.post(routes.Routes.internal_store_root_readiness, httpx.Handler.bind(self, metadataStoreRootReadiness));
+        try server.post(routes.Routes.internal_store_root_signing_readiness, httpx.Handler.bind(self, metadataStoreRootSigningReadiness));
+        try server.post(routes.Routes.internal_schema_reader_readiness, httpx.Handler.bind(self, metadataSchemaReaderReadiness));
+    }
+
+    pub fn registerNodeRegistration(self: *MetadataHttpServer, server: *httpx.Server) !void {
+        try server.post(routes.Routes.internal_nodes, httpx.Handler.bind(self, metadataRegisterNode));
+    }
+
+    pub fn registerNodeRegistrationBackend(server: *httpx.Server, backend: *node_operations.RegistrationBackend) !void {
+        try server.post(routes.Routes.internal_nodes, httpx.Handler.bind(backend, metadataRegisterNodeWithBackend));
     }
 
     pub fn registerLinearizableAdminSnapshot(self: *MetadataHttpServer, server: *httpx.Server) !void {
@@ -3752,6 +3768,14 @@ pub const MetadataHttpServer = struct {
     }
 
     fn metadataRegisterNode(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
+        return handleNodeRegistration(self.nodeOperations(), ctx);
+    }
+
+    fn metadataRegisterNodeWithBackend(backend: *node_operations.RegistrationBackend, ctx: *httpx.Context) !httpx.Response {
+        return handleNodeRegistration(backend.*, ctx);
+    }
+
+    fn handleNodeRegistration(source: anytype, ctx: *httpx.Context) !httpx.Response {
         const body = (try ctx.body()) orelse "";
         const node = parseNodeRecord(ctx.allocator, body) catch return ctx.status(400).text("invalid node registration request");
         var registration = node_operations.Registration{ .node = node };
@@ -3759,9 +3783,11 @@ pub const MetadataHttpServer = struct {
         if (parseNodeRegistrationIncludesStore(ctx.allocator, body) catch return ctx.status(400).text("invalid node registration request")) {
             registration.store = parseStoreRecord(ctx.allocator, body) catch return ctx.status(400).text("invalid node registration request");
         }
-        self.nodeOperations().register(ctx.allocator, requestContext(ctx), &registration) catch |err| switch (err) {
+        source.register(ctx.allocator, requestContext(ctx), &registration) catch |err| switch (err) {
+            error.MetadataMutationOutcomeUnknown => return ctx.status(503).text("metadata registration outcome unknown"),
             error.StoreIdentityMismatch => return ctx.status(400).text("store identity must match node identity"),
-            else => return nodeMutationError(ctx, err),
+            error.MetadataMutationNotApplied, error.MetadataTopologyCommandTooLarge => return metadataMutationError(ctx, err),
+            else => return nodeLifecycleMutationError(ctx, err),
         };
         return ctx.status(202).text("accepted");
     }

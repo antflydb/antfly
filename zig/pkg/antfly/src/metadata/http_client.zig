@@ -900,17 +900,22 @@ pub const MetadataHttpClient = struct {
     ) !void {
         const uri = try join(self.alloc, base_uri, routes.Routes.internal_nodes);
         defer self.alloc.free(uri);
-        var response = try self.executeWithRetry(.{
+        var response = self.executeWithRetryPolicy(.{
             .method = .POST,
             .uri = uri,
             .body = body,
             .content_type = "application/json",
             .timeout_ms = default_request_timeout_ms,
-        });
+        }, null, .at_most_once) catch |err| return switch (err) {
+            error.ReallocationOutcomeUnknown => error.MetadataMutationOutcomeUnknown,
+            else => err,
+        };
         defer response.deinit(self.alloc);
         // The v17 decoder preflight rejects before proposing a UUID-bearing
         // store record. Keep this verdict distinct from an ambiguous transport
         // or mutation failure so only that response can use legacy fallback.
+        if (response.status == 503 and std.mem.eql(u8, response.body, "metadata registration outcome unknown"))
+            return error.MetadataMutationOutcomeUnknown;
         if (response.status == 426) return error.TableTopologyProtocolUpgradeRequired;
         try mapResponseStatus(response, error.InvalidNodeRegistrationRequest, null, null);
     }
@@ -3214,6 +3219,8 @@ fn consumerTests() type {
         test "metadata node registration distinguishes definite decoder preflight from unknown rejection" {
             const ResponseExecutor = struct {
                 status: u16,
+                body: []const u8 = "upgrade required",
+                fail_transport: bool = false,
                 calls: usize = 0,
 
                 fn executor(self: *@This()) http_common.RequestExecutor {
@@ -3225,10 +3232,11 @@ fn consumerTests() type {
                     self.calls += 1;
                     try std.testing.expectEqual(http_common.Method.POST, req.method);
                     try std.testing.expect(std.mem.endsWith(u8, req.uri, routes.Routes.internal_nodes));
+                    if (self.fail_transport) return error.EndOfStream;
                     return .{
                         .status = self.status,
                         .content_type = try alloc.dupe(u8, "text/plain"),
-                        .body = try alloc.dupe(u8, "upgrade required"),
+                        .body = try alloc.dupe(u8, self.body),
                     };
                 }
             };
@@ -3241,6 +3249,16 @@ fn consumerTests() type {
             client = MetadataHttpClient.init(std.testing.allocator, unknown.executor());
             try std.testing.expectError(error.InvalidNodeRegistrationRequest, client.upsertNode("http://127.0.0.1:9000", "{}"));
             try std.testing.expectEqual(@as(usize, 1), unknown.calls);
+
+            var partial = ResponseExecutor{ .status = 503, .body = "metadata registration outcome unknown" };
+            client = MetadataHttpClient.init(std.testing.allocator, partial.executor());
+            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.upsertNode("http://127.0.0.1:9000", "{}"));
+            try std.testing.expectEqual(@as(usize, 1), partial.calls);
+
+            var interrupted = ResponseExecutor{ .status = 503, .fail_transport = true };
+            client = MetadataHttpClient.init(std.testing.allocator, interrupted.executor());
+            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.upsertNode("http://127.0.0.1:9000", "{}"));
+            try std.testing.expectEqual(@as(usize, 1), interrupted.calls);
         }
 
         test "store root readiness accepts only authenticated complete decoder proof" {

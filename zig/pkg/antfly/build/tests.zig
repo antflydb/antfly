@@ -4691,6 +4691,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "metadata http server replaces a table definition through compare-and-swap",
             "store registration preserves physical replica root identity",
             "store-root readiness returns only an exact durable v17 activation",
+            "metadata node registration distinguishes definite decoder preflight from unknown rejection",
             "extension lifecycle proposal",
         },
         .test_runner = .{

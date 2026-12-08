@@ -3411,6 +3411,27 @@ fn storesHaveDenseNativeAuthority(stores: []const metadata_table_manager.StoreRe
     return false;
 }
 
+pub fn requiredStoreRegistrationDecoderVersion(service: anytype, record: metadata_table_manager.StoreRecord) !u16 {
+    return @max(
+        try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .register_store = record }),
+        try schemaReaderDecoderFloor(service),
+    );
+}
+
+pub fn validateStoreRegistrationAdmission(service: anytype, stores: []const metadata_table_manager.StoreRecord, record: metadata_table_manager.StoreRecord) !void {
+    const activated_version = if (service.projectedStore()) |store|
+        try store.getDenseNativeStorageProtocolActivationVersion(service.metadata_group_id)
+    else
+        0;
+    try validateDenseNativeStoreAdmission(stores, activated_version, record);
+    try requirePrivacyStoreAdmission(service, record);
+    try requireIndexAliasStoreAdmission(service, record);
+    const topology_floor = if (service.projectedStore()) |store| try store.getRelationalTopologyProtocolActivationVersion(service.metadata_group_id) else 0;
+    try @import("relational_topology_admission.zig").requireStoreAtFloor(topology_floor, record);
+    const reader_floor = if (service.projectedStore()) |store| try store.getSchemaReaderFloor(service.metadata_group_id) else metadata_table_manager.SchemaReaderFloor{};
+    try metadata_table_manager.requireSchemaReaderAtFloor(reader_floor, record);
+}
+
 fn requirePrivacyStoreAdmission(service: anytype, record: metadata_table_manager.StoreRecord) !void {
     if (!metadata_table_manager.storeServesTableData(record.role) or metadata_table_manager.privacyProtocolSupported(record.reporter_incarnation, record.artifact_sources_protocol_version)) return;
     const tables = try service.listProjectedTables(service.alloc);
@@ -8323,24 +8344,14 @@ pub const MetadataService = struct {
     }
 
     pub fn registerStore(self: *MetadataService, record: metadata_table_manager.StoreRecord) !void {
-        const required_version = @max((try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .register_store = record })), try schemaReaderDecoderFloor(self));
+        const required_version = try requiredStoreRegistrationDecoderVersion(self, record);
         const readiness = if (required_version != 0) try self.ensureTableTopologyProtocolReadyWithContext(.{}, required_version) else null;
         self.lockCatalogMutation();
         defer self.unlockCatalogMutation();
         if (readiness) |token| try self.validateTableTopologyProtocolReadinessWithContext(.{}, token);
         const stores = try self.listProjectedStores(self.alloc);
         defer self.freeProjectedStores(self.alloc, stores);
-        const activated_version = if (self.projectedStore()) |store|
-            try store.getDenseNativeStorageProtocolActivationVersion(self.metadata_group_id)
-        else
-            0;
-        try validateDenseNativeStoreAdmission(stores, activated_version, record);
-        try requirePrivacyStoreAdmission(self, record);
-        try requireIndexAliasStoreAdmission(self, record);
-        const topology_floor = if (self.projectedStore()) |store| try store.getRelationalTopologyProtocolActivationVersion(self.metadata_group_id) else 0;
-        try @import("relational_topology_admission.zig").requireStoreAtFloor(topology_floor, record);
-        const reader_floor = if (self.projectedStore()) |store| try store.getSchemaReaderFloor(self.metadata_group_id) else metadata_table_manager.SchemaReaderFloor{};
-        try metadata_table_manager.requireSchemaReaderAtFloor(reader_floor, record);
+        try validateStoreRegistrationAdmission(self, stores, record);
         try self.proposeTransitionCommand(.{ .register_store = record });
     }
 
@@ -11567,24 +11578,14 @@ pub const MetadataHttpService = struct {
     }
 
     pub fn registerStore(self: *MetadataHttpService, record: metadata_table_manager.StoreRecord) !void {
-        const required_version = @max((try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .register_store = record })), try schemaReaderDecoderFloor(self));
+        const required_version = try requiredStoreRegistrationDecoderVersion(self, record);
         const readiness = if (required_version != 0) try self.ensureTableTopologyProtocolReadyWithContext(.{}, required_version) else null;
         self.lockCatalogMutation();
         defer self.unlockCatalogMutation();
         if (readiness) |token| try self.validateTableTopologyProtocolReadinessWithContext(.{}, token);
         const stores = try self.listProjectedStores(self.alloc);
         defer self.freeProjectedStores(self.alloc, stores);
-        const activated_version = if (self.projectedStore()) |store|
-            try store.getDenseNativeStorageProtocolActivationVersion(self.metadata_group_id)
-        else
-            0;
-        try validateDenseNativeStoreAdmission(stores, activated_version, record);
-        try requirePrivacyStoreAdmission(self, record);
-        try requireIndexAliasStoreAdmission(self, record);
-        const topology_floor = if (self.projectedStore()) |store| try store.getRelationalTopologyProtocolActivationVersion(self.metadata_group_id) else 0;
-        try @import("relational_topology_admission.zig").requireStoreAtFloor(topology_floor, record);
-        const reader_floor = if (self.projectedStore()) |store| try store.getSchemaReaderFloor(self.metadata_group_id) else metadata_table_manager.SchemaReaderFloor{};
-        try metadata_table_manager.requireSchemaReaderAtFloor(reader_floor, record);
+        try validateStoreRegistrationAdmission(self, stores, record);
         try self.proposeTransitionCommand(.{ .register_store = record });
     }
 

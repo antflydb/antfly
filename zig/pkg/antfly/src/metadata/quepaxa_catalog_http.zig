@@ -21,17 +21,20 @@ const http = @import("http_server.zig");
 const operation = @import("antfly_local_sources").api_operation;
 const RoutingBudget = @import("../api/table_catalog.zig").RoutingBudget;
 const topology = @import("table_topology_mutations.zig");
+const topology_protocol = @import("topology_protocol.zig");
+const membership = @import("reallocation_request.zig");
 const topology_projection = @import("table_topology_projection.zig");
 const Catalog = @import("quepaxa_catalog.zig");
 const tables = @import("../api/tables.zig");
 const manager = @import("table_manager.zig");
 const storage = @import("storage/mod.zig");
 const service = @import("service.zig");
+const node_operations = @import("node_operations.zig");
+const transition_commit = @import("transition_commit.zig");
 const AppliedCommand = @import("../common/replicated_write.zig").AppliedCommand;
 
-pub fn adminSource(group: anytype) http.AdminSource {
-    const Group = @TypeOf(group.*);
-    const Adapter = struct {
+fn AdapterFor(comptime Group: type) type {
+    return struct {
         fn runRequest(comptime T: type, self: *Group, request: operation.RequestContext, comptime call: anytype, args: anytype) !T {
             try request.ensureActive();
             const io = self.peer.io;
@@ -140,7 +143,7 @@ pub fn adminSource(group: anytype) http.AdminSource {
             return self.store.decisionAdmission(self.peer.alloc, self.peer.log.config.group, input, try budget(request));
         }
 
-        const TopologyRequest = struct {
+        const CatalogMutation = struct {
             group: *Group,
             request: operation.RequestContext,
             cut: ?Catalog.ReadCut = null,
@@ -196,6 +199,31 @@ pub fn adminSource(group: anytype) http.AdminSource {
                 return topology_projection.verifyDrop(self.group.store, a, self.group.peer.log.config.group, table_id);
             }
 
+            fn ensureDecoderActivation(self: *@This(), required_version: u16) !u16 {
+                try self.request.ensureActive();
+                _ = try self.ensureTableTopologyProtocolReadyWithContext(self.request, required_version);
+                const cut = self.cut orelse return error.MetadataSnapshotUnavailable;
+                var members = self.group.peer.log.config.members;
+                std.mem.sort(u64, &members, {}, comptime std.sort.asc(u64));
+                const current = try self.group.store.topologyActivation(cut.group);
+                const required: topology_protocol.Activation = .{
+                    .version = if (current) |activation| @max(activation.version, required_version) else required_version,
+                    .incarnation = cut.incarnation,
+                    .member_count = members.len,
+                    .membership_fingerprint = membership.membershipFingerprint(&members),
+                };
+                if (required.version > Catalog.table_topology_version) return error.TableTopologyProtocolUpgradeRequired;
+                if (current) |activation| if (activation.satisfies(required)) return activation.version;
+                const a = self.group.peer.alloc;
+                const bytes = try std.json.Stringify.valueAlloc(a, required, .{});
+                defer a.free(bytes);
+                _ = try transition_commit.apply(self, self.request, .{ .activate_topology_protocol = bytes });
+                const activated = (self.group.store.topologyActivation(cut.group) catch |err|
+                    return transition_commit.outcomeUnknown(err)) orelse return error.MetadataMutationOutcomeUnknown;
+                if (!activated.satisfies(required)) return error.MetadataMutationOutcomeUnknown;
+                return activated.version;
+            }
+
             pub fn proposeTransitionCommandWithReceipt(self: *@This(), command: storage.TransitionCommand) !Catalog.CommittedReceipt {
                 try self.request.ensureActive();
                 const cut = self.cut orelse return error.MetadataSnapshotUnavailable;
@@ -215,17 +243,113 @@ pub fn adminSource(group: anytype) http.AdminSource {
 
             pub fn waitForTransitionAppliedWithContext(self: *@This(), receipt: Catalog.CommittedReceipt, request: operation.RequestContext) !void {
                 _ = try runRequest(AppliedCommand, self.group, request, Group.waitForApplied, .{ self.group, receipt });
+                self.cut = .{
+                    .group = receipt.group,
+                    .incarnation = receipt.incarnation,
+                    .index = receipt.index,
+                    .prefix = receipt.prefix,
+                };
             }
         };
 
         fn createTable(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, name: []const u8, definition: tables.CreateTableRequest) !void {
-            var session: TopologyRequest = .{ .group = @ptrCast(@alignCast(raw)), .request = request };
+            var session: CatalogMutation = .{ .group = @ptrCast(@alignCast(raw)), .request = request };
             return topology.create(&session, a, request, name, definition);
         }
 
         fn dropTable(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, name: []const u8) !topology.DropResult {
-            var session: TopologyRequest = .{ .group = @ptrCast(@alignCast(raw)), .request = request };
+            var session: CatalogMutation = .{ .group = @ptrCast(@alignCast(raw)), .request = request };
             return topology.drop(&session, a, request, name);
+        }
+
+        fn storeDecoderReadiness(comptime required_version: u16) *const fn (*anyopaque, operation.RequestContext) anyerror!api.StoreDecoderReadiness {
+            return struct {
+                fn call(raw: *anyopaque, request: operation.RequestContext) !api.StoreDecoderReadiness {
+                    const self: *Group = @ptrCast(@alignCast(raw));
+                    var session: CatalogMutation = .{ .group = self, .request = request };
+                    try session.ensureLinearizableReadWithContext(request);
+                    return .{ .activated_version = try session.ensureDecoderActivation(required_version) };
+                }
+            }.call;
+        }
+
+        const RegistrationSource = struct {
+            store: *storage.ApplyStore,
+            alloc: std.mem.Allocator,
+            metadata_group_id: u64,
+
+            pub fn projectedStore(self: *@This()) ?*storage.ApplyStore {
+                return self.store;
+            }
+
+            pub fn listProjectedTables(self: *@This(), a: std.mem.Allocator) ![]manager.TableRecord {
+                return self.store.listTables(a, self.metadata_group_id);
+            }
+
+            pub fn freeProjectedTables(self: *@This(), a: std.mem.Allocator, records: []manager.TableRecord) void {
+                self.store.freeTables(a, records);
+            }
+        };
+
+        fn registerNode(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, registration: *node_operations.Registration) !void {
+            const self: *Group = @ptrCast(@alignCast(raw));
+            var session: CatalogMutation = .{ .group = self, .request = request };
+            const node_id = registration.node.?.node_id;
+            try session.ensureLinearizableReadWithContext(request);
+            const cut = session.cut.?;
+            var source: RegistrationSource = .{ .store = self.store, .alloc = a, .metadata_group_id = cut.group };
+            const nodes = try self.store.listNodes(a, cut.group);
+            defer self.store.freeNodes(a, nodes);
+            const stores: []manager.StoreRecord = if (registration.store != null) try self.store.listStores(a, cut.group) else &.{};
+            defer self.store.freeStores(a, stores);
+            try node_operations.preserveLifecycleAndDrainIntent(a, nodes, stores, registration);
+            if (registration.store) |record| {
+                const version = try service.requiredStoreRegistrationDecoderVersion(&source, record);
+                if (version > Catalog.table_topology_version) return error.TableTopologyProtocolUpgradeRequired;
+                try service.validateStoreRegistrationAdmission(&source, stores, record);
+                for (stores) |prior| {
+                    if (prior.store_id != node_id) continue;
+                    if (prior.replica_root_incarnation == record.replica_root_incarnation and
+                        !std.mem.allEqual(u8, &prior.replica_root_public_key, 0) and
+                        !std.mem.eql(u8, &prior.replica_root_public_key, &record.replica_root_public_key))
+                        return error.StoreIdentityMismatch;
+                    break;
+                }
+                if (version != 0) _ = try session.ensureDecoderActivation(version);
+            }
+
+            _ = try transition_commit.apply(&session, request, .{ .register_node = registration.node.? });
+            if (registration.store) |record| {
+                // The store command follows the exact committed node prefix.
+                // A competing mutation can leave the node registration durable.
+                _ = transition_commit.apply(&session, request, .{ .register_store = record }) catch |err| return transition_commit.outcomeUnknown(err);
+                const applied = (self.store.readStore(a, cut.group, record.store_id, false) catch |err|
+                    return transition_commit.outcomeUnknown(err)) orelse return error.MetadataMutationOutcomeUnknown;
+                defer manager.freeStore(a, applied);
+                if (applied.reporter_incarnation != record.reporter_incarnation or
+                    !manager.storeRegistrationVisible(&.{applied}, record) or
+                    !std.mem.eql(u8, applied.failure_domain, record.failure_domain) or
+                    applied.live != record.live)
+                    return error.MetadataMutationOutcomeUnknown;
+            }
+        }
+
+        fn head(raw: *anyopaque) !api.MetadataHead {
+            const self: *Group = @ptrCast(@alignCast(raw));
+            const cfg = self.peer.log.config;
+            const point = try self.store.captureCatalogCursor(cfg.group);
+            if (!std.meta.eql(point.metadata_incarnation, cfg.incarnation)) return error.MetadataSnapshotUnavailable;
+            return .{
+                .metadata_group_id = cfg.group,
+                .metadata_incarnation = point.metadata_incarnation,
+                .metadata_epoch = point.revision,
+            };
+        }
+
+        fn linearizableHead(raw: *anyopaque, request: operation.RequestContext) !api.MetadataHead {
+            const self: *Group = @ptrCast(@alignCast(raw));
+            try read(self, request);
+            return head(raw);
         }
 
         fn status(_: *anyopaque) !api.MetadataStatus {
@@ -285,19 +409,35 @@ pub fn adminSource(group: anytype) http.AdminSource {
             api.freeSnapshot(self.peer.alloc, snapshotSource(self, 0), owned);
         }
     };
-    return .{ .ptr = group, .vtable = &.{
-        .status = Adapter.status,
-        .admin_snapshot = Adapter.adminSnapshot,
-        .linearizable_snapshot = Adapter.linearizableAdminSnapshot,
-        .free_admin_snapshot = Adapter.freeAdminSnapshot,
-        .linearizable_routing_snapshot = Adapter.routingSnapshot,
-        .linearizable_table_routing_snapshot = Adapter.tableSnapshot,
-        .linearizable_table_projection = Adapter.tableSnapshot,
-        .linearizable_routing_token = Adapter.token,
-        .free_routing_snapshot = Adapter.freeSnapshot,
-        .owner_readiness = Adapter.ownerReadiness,
-        .decision_admission = Adapter.decisionAdmission,
-        .create_table_with_context = Adapter.createTable,
-        .drop_table_exact_with_context = Adapter.dropTable,
-    } };
+}
+
+pub fn nodeRegistrationBackend(group: anytype) node_operations.RegistrationBackend {
+    return .{ .ptr = group, .call = AdapterFor(@TypeOf(group.*)).registerNode };
+}
+
+pub fn adminSource(group: anytype) http.AdminSource {
+    const Adapter = AdapterFor(@TypeOf(group.*));
+    const Dispatch = struct {
+        const methods: http.AdminSource.VTable = .{
+            .head = Adapter.head,
+            .linearizable_head = Adapter.linearizableHead,
+            .status = Adapter.status,
+            .admin_snapshot = Adapter.adminSnapshot,
+            .linearizable_snapshot = Adapter.linearizableAdminSnapshot,
+            .ensure_store_root_readiness = Adapter.storeDecoderReadiness(topology_protocol.privacy_version),
+            .ensure_store_root_signing_readiness = Adapter.storeDecoderReadiness(topology_protocol.store_root_signing_decoder_version),
+            .ensure_schema_reader_readiness = Adapter.storeDecoderReadiness(topology_protocol.clock_defaults_reader_version),
+            .free_admin_snapshot = Adapter.freeAdminSnapshot,
+            .linearizable_routing_snapshot = Adapter.routingSnapshot,
+            .linearizable_table_routing_snapshot = Adapter.tableSnapshot,
+            .linearizable_table_projection = Adapter.tableSnapshot,
+            .linearizable_routing_token = Adapter.token,
+            .free_routing_snapshot = Adapter.freeSnapshot,
+            .owner_readiness = Adapter.ownerReadiness,
+            .decision_admission = Adapter.decisionAdmission,
+            .create_table_with_context = Adapter.createTable,
+            .drop_table_exact_with_context = Adapter.dropTable,
+        };
+    };
+    return .{ .ptr = group, .vtable = &Dispatch.methods };
 }

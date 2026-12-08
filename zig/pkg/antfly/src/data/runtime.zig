@@ -35078,7 +35078,7 @@ const RemoteMetadataSource = struct {
                 // instruction to repair an obsolete delta base. A follower's
                 // later NotLeader must never hide that recovery signal.
                 switch (@as(anyerror, err)) {
-                    error.StoreReportBaseMismatch, error.UnknownStore, error.InvalidStoreStatusRequest, error.InvalidStoreReporterFence => return err,
+                    error.StoreReportBaseMismatch, error.UnknownStore, error.InvalidStoreStatusRequest, error.InvalidStoreReporterFence, error.MetadataMutationOutcomeUnknown => return err,
                     else => {},
                 }
                 last_err = err;
@@ -38813,32 +38813,7 @@ fn registeredSchemaReaderCapability(stores: []const antfly.metadata.table_manage
     return record.schema_reader;
 }
 
-fn storeRegistrationVisible(
-    stores: []const antfly.metadata.table_manager.StoreRecord,
-    record: antfly.metadata.table_manager.StoreRecord,
-) bool {
-    for (stores) |store| {
-        if (store.store_id != record.store_id) continue;
-        if (store.node_id != record.node_id) continue;
-        if (!std.mem.eql(u8, store.role, record.role)) continue;
-        if (!std.mem.eql(u8, store.api_url, record.api_url)) continue;
-        if (!std.mem.eql(u8, store.raft_url, record.raft_url)) continue;
-        // A zero committed incarnation is a legacy rolling-upgrade record.
-        // Once the v15 safety profile is active, registration visibility requires the exact
-        // process incarnation and stale processes lose report authority.
-        if (store.reporter_incarnation != 0 and
-            store.reporter_incarnation != record.reporter_incarnation) continue;
-        if (store.replica_root_incarnation != record.replica_root_incarnation) continue;
-        if (!std.mem.eql(u8, &store.replica_root_public_key, &record.replica_root_public_key)) continue;
-        if (store.artifact_sources_protocol_version != record.artifact_sources_protocol_version) continue;
-        if (store.native_generation_restore_version != record.native_generation_restore_version) continue;
-        if (store.dense_native_storage_protocol_version != record.dense_native_storage_protocol_version) continue;
-        if (store.relational_topology_protocol_version != record.relational_topology_protocol_version) continue;
-        if (!std.meta.eql(store.schema_reader, record.schema_reader)) continue;
-        return true;
-    }
-    return false;
-}
+const storeRegistrationVisible = antfly.metadata.table_manager.storeRegistrationVisible;
 
 fn validatePreviousStoreRootSigning(
     previous: ?antfly.metadata.table_manager.StoreRecord,

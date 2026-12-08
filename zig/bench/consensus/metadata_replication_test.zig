@@ -429,14 +429,38 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     try std.testing.expectEqual(403, unsigned.status);
     var client = antfly.metadata.http_client.MetadataHttpClient.init(a, transport.executor());
     _ = client.withInternalServiceAuth(credentials.primary.secret, credentials.primary.issuer);
+    const head = try client.fetchHeadWithBudget(leader_uri, null);
+    try std.testing.expectEqual(group, head.metadata_group_id);
+    try std.testing.expectEqualDeep(@as(?[32]u8, profile.incarnation), head.metadata_incarnation);
     var absent = try client.fetchLinearizableTableRoutingSnapshot(leader_uri, "signed", null);
     defer absent.deinit();
     try std.testing.expectEqual(0, absent.value.tables.len);
     try client.createTable(leader_uri, "signed", "{}");
+    const wire = antfly.metadata.topology_protocol;
+    try std.testing.expectEqual(wire.privacy_version, try client.storeRootActivatedVersion(leader_uri));
+    try std.testing.expect(try client.storeRootSigningReadiness(leader_uri));
+    try std.testing.expect(try client.schemaReaderReadiness(leader_uri));
+    var registration: antfly.metadata.table_manager.StoreRecord = .{
+        .store_id = 99,
+        .node_id = 99,
+        .reporter_incarnation = 8,
+        .replica_root_incarnation = 17,
+        .replica_root_public_key = @splat(7),
+        .api_url = "http://data.local:8080",
+        .failure_domain = "rack-1",
+    };
+    try client.upsertNode(leader_uri, try std.json.Stringify.valueAlloc(tmp, registration, .{}));
     const catalog = &hosts[0].?.voter.catalog;
-    const node = try catalog.propose(101, .{ .register_node = .{ .node_id = 99 } });
-    const store = try catalog.proposeAfter(try catalog.readCut(), 102, .{ .register_store = .{ .store_id = 99, .node_id = 99 } });
-    try std.testing.expect(store.index > node.index);
+    var conflict = registration;
+    conflict.replica_root_public_key[0] ^= 1;
+    const before_conflict = try catalog.readCut();
+    try std.testing.expectError(error.InvalidNodeRegistrationRequest, client.upsertNode(leader_uri, try std.json.Stringify.valueAlloc(tmp, conflict, .{})));
+    try std.testing.expectEqual(before_conflict.index, (try catalog.readCut()).index);
+    const shutdown_node = try catalog.propose(101, .{ .request_node_shutdown = .{ .node_id = 99 } });
+    _ = try catalog.waitForApplied(shutdown_node);
+    registration.reporter_incarnation += 1;
+    try client.upsertNode(leader_uri, try std.json.Stringify.valueAlloc(tmp, registration, .{}));
+    const registration_cut = try catalog.readCut();
     servers[0].?.deinit(shutdown.afterMilliseconds(5000));
     servers[0] = null;
     hosts[0].?.deinit();
@@ -455,11 +479,19 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     try std.testing.expectEqual(projected.value.tables[0].table_id, admin.value.tables[0].table_id);
     try std.testing.expectEqual(group, admin.value.status.metadata_group_id);
     try std.testing.expectEqualDeep(@as(?[32]u8, profile.incarnation), admin.value.status.metadata_incarnation);
-    try std.testing.expect(admin.value.status.metadata_epoch >= store.index);
+    try std.testing.expect(admin.value.status.metadata_epoch >= registration_cut.index);
+    const recovered_head = try client.fetchLinearizableHead(follower_uri);
+    try std.testing.expectEqualDeep(admin.value.status.metadata_incarnation, recovered_head.metadata_incarnation);
     try std.testing.expectEqual(1, admin.value.nodes.len);
     try std.testing.expectEqual(1, admin.value.stores.len);
     try std.testing.expectEqual(99, admin.value.nodes[0].node_id);
     try std.testing.expectEqual(99, admin.value.stores[0].node_id);
+    try std.testing.expectEqualStrings("draining", admin.value.nodes[0].lifecycle);
+    try std.testing.expect(admin.value.stores[0].drain_requested);
+    try std.testing.expect(antfly.metadata.table_manager.storeRegistrationVisible(admin.value.stores, registration));
+    const readiness_cut = try hosts[1].?.voter.catalog.readCut();
+    try std.testing.expectEqual(wire.privacy_version, try client.storeRootActivatedVersion(follower_uri));
+    try std.testing.expectEqual(readiness_cut.index, (try hosts[1].?.voter.catalog.readCut()).index);
     try client.dropTable(follower_uri, "signed");
 
     servers[2].?.deinit(shutdown.afterMilliseconds(5000));

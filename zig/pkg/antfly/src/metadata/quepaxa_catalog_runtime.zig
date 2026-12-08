@@ -91,6 +91,7 @@ pub const Server = struct {
     alloc: std.mem.Allocator,
     host: *Host,
     admin: routes.MetadataHttpServer,
+    registration: @import("node_operations.zig").RegistrationBackend,
     http_server: httpx.Server,
     admin_listener: httpx.ListenerTask,
     peer_listener: transport.HttpxRuntime,
@@ -105,6 +106,7 @@ pub const Server = struct {
             .alloc = a,
             .host = host,
             .admin = routes.MetadataHttpServer.init(a, .{}, catalog_http.adminSource(&host.voter.catalog)),
+            .registration = catalog_http.nodeRegistrationBackend(&host.voter.catalog),
             .http_server = httpx.Server.initWithConfig(a, io, .{ .host = admin.host, .port = admin.port }),
             .admin_listener = undefined,
             .peer_listener = undefined,
@@ -116,6 +118,9 @@ pub const Server = struct {
         try self.http_server.get("/readyz", httpx.Handler.bind(self, readiness));
         try self.admin.registerAuthoritativeRoutingReads(&self.http_server);
         try self.admin.registerLinearizableAdminSnapshot(&self.http_server);
+        try routes.MetadataHttpServer.registerNodeRegistrationBackend(&self.http_server, &self.registration);
+        try self.admin.registerStoreReadiness(&self.http_server);
+        try self.admin.registerCatalogHeads(&self.http_server);
         try self.admin.registerTableLifecycleMutations(&self.http_server);
         self.peer_listener = try transport.HttpxRuntime.startQuePaxa(a, io, host.router.executor(), peer.host, peer.port, host.voter.catalog.peer.config.max_frame_bytes);
         errdefer self.peer_listener.deinitWithTimeout(0) catch {};

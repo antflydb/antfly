@@ -80,12 +80,38 @@ def exercise(binary, root):
         for node in (2, 3):
             cluster.start(node, "provision", catalog=True)
         await_ready(cluster, (1, 2, 3))
+        head_route = "/metadata/v1/head"
+        status, body = request(cluster, 1, "GET", head_route)
+        assert status == 200, (status, body)
+        original_head = json.loads(body)
 
         table = "/internal/v1/tables/qualified"
         status, body = request(cluster, 1, "POST", table, {}, signed=False)
         assert status == 403, (status, body)
         status, body = request(cluster, 1, "POST", table, {})
         assert status == 201, (status, body)
+        readiness_route = "/internal/v1/catalog/store-root-readiness"
+        status, body = request(cluster, 1, "POST", readiness_route, {})
+        assert status == 200, (status, body)
+        activated = json.loads(body)["activated_version"]
+        assert activated > 0
+        registration = {
+            "node_id": 99,
+            "store_id": 99,
+            "reporter_incarnation": 10,
+            "replica_root_incarnation": 17,
+            "api_url": "http://data.local:8080",
+        }
+        status, body = request(
+            cluster, 1, "POST", "/internal/v1/nodes", registration, signed=False
+        )
+        assert status == 403, (status, body)
+        status, body = request(
+            cluster, 1, "POST", "/internal/v1/nodes", {**registration, "store_id": 98}
+        )
+        assert status == 400, (status, body)
+        status, body = request(cluster, 1, "POST", "/internal/v1/nodes", registration)
+        assert status == 202, (status, body)
         route = "/internal/v2/catalog/linearizable-table-routing-snapshot"
         lookup = {"table_name": "qualified"}
         status, body = request(cluster, 1, "POST", route, lookup)
@@ -97,8 +123,10 @@ def exercise(binary, root):
         assert status == 403, (status, body)
         status, body = request(cluster, 1, "POST", admin_route, {})
         assert status == 200, (status, body)
-        admin_original = json.loads(body)["tables"]
-        assert len(admin_original) == 1, admin_original
+        admin_original = json.loads(body)
+        assert len(admin_original["tables"]) == 1, admin_original
+        assert len(admin_original["nodes"]) == 1, admin_original
+        assert len(admin_original["stores"]) == 1, admin_original
         for node in (1, 2, 3):
             cluster.stop(node)
 
@@ -109,13 +137,20 @@ def exercise(binary, root):
         for node in (2, 3):
             cluster.start(node, "recover", catalog=True)
         await_ready(cluster, (2, 3))
+        status, body = request(cluster, 2, "GET", head_route)
+        assert status == 200, (status, body)
+        recovered_head = json.loads(body)
+        for field in ("metadata_group_id", "metadata_incarnation"):
+            assert recovered_head[field] == original_head[field], recovered_head
         status, body = request(cluster, 2, "POST", route, lookup)
         assert status == 200 and json.loads(body)["tables"] == original, (status, body)
         status, body = request(cluster, 2, "POST", admin_route, {})
-        assert status == 200 and json.loads(body)["tables"] == admin_original, (
-            status,
-            body,
-        )
+        assert status == 200, (status, body)
+        recovered = json.loads(body)
+        for collection in ("tables", "nodes", "stores"):
+            assert recovered[collection] == admin_original[collection], recovered
+        status, body = request(cluster, 2, "POST", readiness_route, {})
+        assert status == 200 and json.loads(body)["activated_version"] == activated
         status, body = request(cluster, 3, "DELETE", table)
         assert status == 200, (status, body)
         status, body = request(cluster, 2, "POST", route, lookup)
@@ -124,6 +159,10 @@ def exercise(binary, root):
         status, body = request(cluster, 2, "POST", route, lookup)
         assert status == 503, (status, body)
         status, body = request(cluster, 2, "POST", admin_route, {})
+        assert status == 503, (status, body)
+        status, body = request(cluster, 2, "POST", readiness_route, {})
+        assert status == 503, (status, body)
+        status, body = request(cluster, 2, "POST", "/internal/v1/nodes", registration)
         assert status == 503, (status, body)
 
 
