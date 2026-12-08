@@ -11917,8 +11917,15 @@ static NSString *termite_metal_shader_source(void) {
            "    const uint lane = cooperative ? gid.x : 0u;\n"
            "    if (row >= p.rows || p.hidden_size == 0u) return;\n"
            "    const uint row_base = row * p.hidden_size;\n"
+           "#if defined(ANTFLY_PACKED_ROW_RMS) || defined(ANTFLY_PACKED_SINGLE_ROW_RMS)\n"
+           "    if (p.hidden_size == 2816u && (false\n"
            "#if defined(ANTFLY_PACKED_ROW_RMS)\n"
-           "    if (p.hidden_size == 2816u && p.rows > 32u && p.rows <= 896u) {\n"
+           "        || (p.rows > 32u && p.rows <= 896u)\n"
+           "#endif\n"
+           "#if defined(ANTFLY_PACKED_SINGLE_ROW_RMS)\n"
+           "        || p.rows == 1u\n"
+           "#endif\n"
+           "    )) {\n"
            "        device const packed_float4 *values = (device const packed_float4 *)(input + row_base);\n"
            "        device const packed_float4 *weights = (device const packed_float4 *)weight;\n"
            "        device packed_float4 *results = (device packed_float4 *)(output + row_base);\n"
@@ -26609,8 +26616,15 @@ static id<MTLLibrary> termite_metal_make_library(id<MTLDevice> device, BOOL prec
     if (precise_math && termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_PREFILL_FOUR_VALUES"))) {
         options.preprocessorMacros = @{ @"ANTFLY_PAGED_PREFILL_FOUR_VALUES": @1 };
     }
-    if (!precise_math && termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_PREFILL_PACKED_RMS"))) {
-        options.preprocessorMacros = @{ @"ANTFLY_PACKED_ROW_RMS": @1 };
+    if (!precise_math) {
+        NSMutableDictionary<NSString *, NSObject *> *macros = [NSMutableDictionary dictionary];
+        if (termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_PREFILL_PACKED_RMS"))) {
+            macros[@"ANTFLY_PACKED_ROW_RMS"] = @1;
+        }
+        if (termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_SINGLE_ROW_PACKED_RMS"))) {
+            macros[@"ANTFLY_PACKED_SINGLE_ROW_RMS"] = @1;
+        }
+        if (macros.count != 0) options.preprocessorMacros = macros;
     }
     id<MTLLibrary> library = [device newLibraryWithSource:termite_metal_shader_source() options:options error:&error];
     if (library == nil && error != nil) {
