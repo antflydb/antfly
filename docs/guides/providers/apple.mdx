@@ -241,10 +241,11 @@ instructions use the same cleanup prompts as Whisper. Without a cleanup generato
 or with `style: verbatim`, the raw transcript is returned. Apple rejects
 Whisper-specific recognition hints, VAD tuning, and audio-context options.
 
-For browser recordings from `MediaRecorder`, send the original WebM/Opus bytes
-to `POST /ai/v1/dictate` as an `audio/webm` framed attachment. Set `audio` to
-`"attachment:0"` in the JSON metadata. Antfly converts the clip to mono PCM WAV
-for SpeechAnalyzer.
+For WebM/Opus recordings from `MediaRecorder`, send the original bytes to
+`POST /ai/v1/dictate` as base64 in the JSON `audio` field or as an
+`audio/webm` framed attachment with `"audio": "attachment:0"` in the metadata.
+Antfly converts WebM to mono PCM WAV for SpeechAnalyzer. If you switch to a
+different transcriber, check which audio formats that provider accepts.
 
 With `stream: true`, the raw transcript arrives before cleanup. Provider cleanup
 can emit the entire result as one delta; this does not enable live Apple

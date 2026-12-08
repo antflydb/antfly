@@ -185,6 +185,7 @@ test "api HTTP runtime discovery" {
 
 test "httpx inference gateway source discovery" {
     _ = @import("api/inference_gateway.zig");
+    _ = @import("api/inference_media.zig");
     _ = @import("api/inference_source.zig");
 }
 

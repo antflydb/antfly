@@ -76,7 +76,14 @@ pub fn base64(a: std.mem.Allocator, bytes: []const u8) ![]const u8 {
 }
 
 pub fn dataUri(a: std.mem.Allocator, attachment: envelope.Attachment) ![]const u8 {
-    return std.fmt.allocPrint(a, "data:{s};base64,{s}", .{ attachment.mime_type, try base64(a, attachment.data) });
+    if (!@import("antfly_scraping").data_uri.canEmbedMediaType(attachment.mime_type)) return error.InvalidInferenceMedia;
+    const encoder = std.base64.standard.Encoder;
+    const prefix_len = "data:;base64,".len + attachment.mime_type.len;
+    const uri = try a.alloc(u8, prefix_len + encoder.calcSize(attachment.data.len));
+    errdefer a.free(uri);
+    _ = try std.fmt.bufPrint(uri[0..prefix_len], "data:{s};base64,", .{attachment.mime_type});
+    _ = encoder.encode(uri[prefix_len..], attachment.data);
+    return uri;
 }
 
 // A batch item receives only its own attachments, with references rebased to
