@@ -1,0 +1,737 @@
+{
+  "host": "Stinkbug",
+  "package_sha256": "438d37173c92ec05b6e28dbd8d670b0829fc391bb60f4e93d7d79b7d37840440",
+  "fused_max": [
+    {
+      "capture": {
+        "physical_rows": 870,
+        "scratch": 12496,
+        "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+        "rows": 870,
+        "position": 0,
+        "kv_rows": 870
+      },
+      "replays": [
+        {
+          "gpu_ms": [
+            3.2125000143423676,
+            3.207750036381185,
+            3.213499905541539,
+            3.212208393961191,
+            3.209750051610172,
+            3.2183750299736857,
+            3.2153750071302056
+          ],
+          "total_words": 3563520,
+          "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 12496,
+          "exact_words": 3563520
+        },
+        {
+          "gpu_ms": [
+            3.2132499618455768,
+            3.2218750566244125,
+            3.219291684217751,
+            3.232999937608838,
+            3.214124939404428,
+            3.2953749177977443,
+            3.2167083118110895
+          ],
+          "total_words": 3563520,
+          "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 12496,
+          "exact_words": 3563520
+        },
+        {
+          "gpu_ms": [
+            2.2031250409781933,
+            2.2031250409781933,
+            2.2024583304300904,
+            2.2048333194106817,
+            2.2082083160057664,
+            2.2068750113248825,
+            2.2060417104512453
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        },
+        {
+          "gpu_ms": [
+            3.272166708484292,
+            3.2144166762009263,
+            3.215125063434243,
+            3.2115416834130883,
+            3.2154166838154197,
+            3.275708295404911,
+            3.209750051610172
+          ],
+          "total_words": 3563520,
+          "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 12496,
+          "exact_words": 3563520
+        }
+      ],
+      "variant": "fused",
+      "shader_sha256": "7f35b8c8d00783532f6987a1d9aaaf461083a0b1632259ad0961607e76650d2f",
+      "capture_hashes": {
+        "q.f32": "9167ef1a9ec0914b47387a8a4efa83d6ba44da2de2a4a54f37b91ea46b395541",
+        "k.f16": "3661ac78711481d5030a52c60b6366e806881893cdf4cf1d176e7fc492cb9456",
+        "v.f16": "39f2d0a4eada8d389365643398406a23d0fbbe996cab61a36d95d9900ad35c65",
+        "output.f32": "af79dcb69bc61387737296dae5fd096c9ee6b64b3ec5cb5c5694113fcb86db07",
+        "pages.u32": "a0e97e38ec446337ce71bb1e78fe84881c5b80fb162b64b76cd12e7725ba0fcb",
+        "params.bin": "cdf814af1afeb9e0c878a7c6290f0a2d8401b1b429dec34e067092b9f6300834",
+        "precise.metal": "925ed9572ec2a06eb0ab145a4ca18e62680a12bd3116142847fa76ae10f65301"
+      }
+    },
+    {
+      "capture": {
+        "physical_rows": 870,
+        "scratch": 12496,
+        "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+        "rows": 870,
+        "position": 0,
+        "kv_rows": 870
+      },
+      "replays": [
+        {
+          "gpu_ms": [
+            4.701541620306671,
+            3.2182083232328296,
+            3.219124977476895,
+            3.2102500554174185,
+            3.2319166930392385,
+            3.207625006325543,
+            3.2132499618455768
+          ],
+          "total_words": 3563520,
+          "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 12496,
+          "exact_words": 3563520
+        },
+        {
+          "gpu_ms": [
+            3.2218749402090907,
+            3.2123749842867255,
+            3.2184167066589,
+            3.2130000181496143,
+            3.2143749995157123,
+            3.2107499428093433,
+            3.2143749995157123
+          ],
+          "total_words": 3563520,
+          "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 12496,
+          "exact_words": 3563520
+        },
+        {
+          "gpu_ms": [
+            2.173833316192031,
+            2.171874977648258,
+            2.165833255276084,
+            2.17166671063751,
+            2.169583342038095,
+            2.171041676774621,
+            2.1722499513998628
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        },
+        {
+          "gpu_ms": [
+            3.2087916042655706,
+            3.222750034183264,
+            3.2087500439956784,
+            3.2143749995157123,
+            3.2074167393147945,
+            3.205499961040914,
+            3.230916685424745
+          ],
+          "total_words": 3563520,
+          "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 12496,
+          "exact_words": 3563520
+        }
+      ],
+      "variant": "adjacent",
+      "shader_sha256": "fd05bc47efea270b4a5e26cbd94eb44194e759ae5555c16475467d4ab2862524",
+      "capture_hashes": {
+        "q.f32": "9167ef1a9ec0914b47387a8a4efa83d6ba44da2de2a4a54f37b91ea46b395541",
+        "k.f16": "3661ac78711481d5030a52c60b6366e806881893cdf4cf1d176e7fc492cb9456",
+        "v.f16": "39f2d0a4eada8d389365643398406a23d0fbbe996cab61a36d95d9900ad35c65",
+        "output.f32": "af79dcb69bc61387737296dae5fd096c9ee6b64b3ec5cb5c5694113fcb86db07",
+        "pages.u32": "a0e97e38ec446337ce71bb1e78fe84881c5b80fb162b64b76cd12e7725ba0fcb",
+        "params.bin": "cdf814af1afeb9e0c878a7c6290f0a2d8401b1b429dec34e067092b9f6300834",
+        "precise.metal": "925ed9572ec2a06eb0ab145a4ca18e62680a12bd3116142847fa76ae10f65301"
+      }
+    },
+    {
+      "capture": {
+        "physical_rows": 870,
+        "scratch": 12496,
+        "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+        "rows": 870,
+        "position": 0,
+        "kv_rows": 870
+      },
+      "replays": [
+        {
+          "gpu_ms": [
+            4.943833337165415,
+            3.2108750892803073,
+            3.210624912753701,
+            3.2146249432116747,
+            3.2094999914988875,
+            3.203541738912463,
+            3.2096666982397437
+          ],
+          "total_words": 3563520,
+          "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 12496,
+          "exact_words": 3563520
+        },
+        {
+          "gpu_ms": [
+            3.2037500059232116,
+            3.207499976269901,
+            3.2167499884963036,
+            3.2131667248904705,
+            3.2087082508951426,
+            3.211291623301804,
+            3.215666743926704
+          ],
+          "total_words": 3563520,
+          "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 12496,
+          "exact_words": 3563520
+        },
+        {
+          "gpu_ms": [
+            2.1639582701027393,
+            2.1648333640769124,
+            2.1633750293403864,
+            2.1648750407621264,
+            2.164458390325308,
+            2.1664584055542946,
+            2.1688750712201
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        },
+        {
+          "gpu_ms": [
+            3.204666660167277,
+            3.217749996110797,
+            3.207625006325543,
+            3.208499983884394,
+            3.209208371117711,
+            3.2153333304449916,
+            3.205624991096556
+          ],
+          "total_words": 3563520,
+          "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 12496,
+          "exact_words": 3563520
+        }
+      ],
+      "variant": "adjacent",
+      "shader_sha256": "fd05bc47efea270b4a5e26cbd94eb44194e759ae5555c16475467d4ab2862524",
+      "capture_hashes": {
+        "q.f32": "9167ef1a9ec0914b47387a8a4efa83d6ba44da2de2a4a54f37b91ea46b395541",
+        "k.f16": "3661ac78711481d5030a52c60b6366e806881893cdf4cf1d176e7fc492cb9456",
+        "v.f16": "39f2d0a4eada8d389365643398406a23d0fbbe996cab61a36d95d9900ad35c65",
+        "output.f32": "af79dcb69bc61387737296dae5fd096c9ee6b64b3ec5cb5c5694113fcb86db07",
+        "pages.u32": "a0e97e38ec446337ce71bb1e78fe84881c5b80fb162b64b76cd12e7725ba0fcb",
+        "params.bin": "cdf814af1afeb9e0c878a7c6290f0a2d8401b1b429dec34e067092b9f6300834",
+        "precise.metal": "925ed9572ec2a06eb0ab145a4ca18e62680a12bd3116142847fa76ae10f65301"
+      }
+    },
+    {
+      "capture": {
+        "physical_rows": 870,
+        "scratch": 12496,
+        "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+        "rows": 870,
+        "position": 0,
+        "kv_rows": 870
+      },
+      "replays": [
+        {
+          "gpu_ms": [
+            3.208999987691641,
+            3.224249929189682,
+            3.207708359695971,
+            3.2088749576359987,
+            3.211833303794265,
+            3.204833250492811,
+            3.2130000181496143
+          ],
+          "total_words": 3563520,
+          "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 12496,
+          "exact_words": 3563520
+        },
+        {
+          "gpu_ms": [
+            3.2197083346545696,
+            3.222375060431659,
+            3.210499999113381,
+            3.222750034183264,
+            3.2176667591556907,
+            3.2176250824704766,
+            3.215791773982346
+          ],
+          "total_words": 3563520,
+          "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 12496,
+          "exact_words": 3563520
+        },
+        {
+          "gpu_ms": [
+            2.2080832859501243,
+            2.2055000299587846,
+            2.2082499926909804,
+            2.2067083045840263,
+            2.1995833376422524,
+            2.20383342821151,
+            2.2062083007767797
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        },
+        {
+          "gpu_ms": [
+            3.222999977879226,
+            3.2172499923035502,
+            3.221458406187594,
+            3.2282499596476555,
+            3.210458322428167,
+            3.2189165940508246,
+            3.222083323635161
+          ],
+          "total_words": 3563520,
+          "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 12496,
+          "exact_words": 3563520
+        }
+      ],
+      "variant": "fused",
+      "shader_sha256": "7f35b8c8d00783532f6987a1d9aaaf461083a0b1632259ad0961607e76650d2f",
+      "capture_hashes": {
+        "q.f32": "9167ef1a9ec0914b47387a8a4efa83d6ba44da2de2a4a54f37b91ea46b395541",
+        "k.f16": "3661ac78711481d5030a52c60b6366e806881893cdf4cf1d176e7fc492cb9456",
+        "v.f16": "39f2d0a4eada8d389365643398406a23d0fbbe996cab61a36d95d9900ad35c65",
+        "output.f32": "af79dcb69bc61387737296dae5fd096c9ee6b64b3ec5cb5c5694113fcb86db07",
+        "pages.u32": "a0e97e38ec446337ce71bb1e78fe84881c5b80fb162b64b76cd12e7725ba0fcb",
+        "params.bin": "cdf814af1afeb9e0c878a7c6290f0a2d8401b1b429dec34e067092b9f6300834",
+        "precise.metal": "925ed9572ec2a06eb0ab145a4ca18e62680a12bd3116142847fa76ae10f65301"
+      }
+    }
+  ],
+  "page_values": [
+    {
+      "capture": {
+        "physical_rows": 870,
+        "scratch": 12496,
+        "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+        "rows": 870,
+        "position": 0,
+        "kv_rows": 870
+      },
+      "replays": [
+        {
+          "gpu_ms": [
+            3.5894999746233225,
+            3.2101249089464545,
+            3.2102499390020967,
+            3.2071250025182962,
+            3.210583352483809,
+            3.210791735909879,
+            3.2073749462142587
+          ],
+          "total_words": 3563520,
+          "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 12496,
+          "exact_words": 3563520
+        },
+        {
+          "gpu_ms": [
+            3.212833311408758,
+            3.205624991096556,
+            3.217166638933122,
+            3.2035834155976772,
+            3.2087916042655706,
+            3.205000073648989,
+            3.2088333973661065
+          ],
+          "total_words": 3563520,
+          "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 12496,
+          "exact_words": 3563520
+        },
+        {
+          "gpu_ms": [
+            3.508874913677573,
+            3.5078750224784017,
+            3.5077499924227595,
+            3.5041666124016047,
+            3.4918750170618296,
+            3.512499970383942,
+            3.5070417216047645
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        },
+        {
+          "gpu_ms": [
+            3.21562506724149,
+            3.2060834346339107,
+            3.210374969057739,
+            3.2167083118110895,
+            3.2110000029206276,
+            3.212666604667902,
+            3.2108749728649855
+          ],
+          "total_words": 3563520,
+          "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 12496,
+          "exact_words": 3563520
+        }
+      ],
+      "variant": "page_values",
+      "shader_sha256": "dbd47a2883db6b3a55e1f61c7fa96d26572c507191fc3ed3915b440d77b9ab7b",
+      "capture_hashes": {
+        "q.f32": "9167ef1a9ec0914b47387a8a4efa83d6ba44da2de2a4a54f37b91ea46b395541",
+        "k.f16": "3661ac78711481d5030a52c60b6366e806881893cdf4cf1d176e7fc492cb9456",
+        "v.f16": "39f2d0a4eada8d389365643398406a23d0fbbe996cab61a36d95d9900ad35c65",
+        "output.f32": "af79dcb69bc61387737296dae5fd096c9ee6b64b3ec5cb5c5694113fcb86db07",
+        "pages.u32": "a0e97e38ec446337ce71bb1e78fe84881c5b80fb162b64b76cd12e7725ba0fcb",
+        "params.bin": "cdf814af1afeb9e0c878a7c6290f0a2d8401b1b429dec34e067092b9f6300834",
+        "precise.metal": "925ed9572ec2a06eb0ab145a4ca18e62680a12bd3116142847fa76ae10f65301"
+      }
+    },
+    {
+      "capture": {
+        "physical_rows": 870,
+        "scratch": 12496,
+        "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+        "rows": 870,
+        "position": 0,
+        "kv_rows": 870
+      },
+      "replays": [
+        {
+          "gpu_ms": [
+            4.952749935910106,
+            3.2202500151470304,
+            3.2160000409930944,
+            3.2187500037252903,
+            3.221375052817166,
+            3.202541614882648,
+            3.2180832931771874
+          ],
+          "total_words": 3563520,
+          "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 12496,
+          "exact_words": 3563520
+        },
+        {
+          "gpu_ms": [
+            3.2162084244191647,
+            3.2215416431427,
+            3.22141672950238,
+            3.2172499923035502,
+            3.2129166647791862,
+            3.213916555978358,
+            3.2174582593142986
+          ],
+          "total_words": 3563520,
+          "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 12496,
+          "exact_words": 3563520
+        },
+        {
+          "gpu_ms": [
+            2.167333266697824,
+            2.1656249882653356,
+            2.1675833268091083,
+            2.1684583043679595,
+            2.16737505979836,
+            2.1639999467879534,
+            2.164541627280414
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        },
+        {
+          "gpu_ms": [
+            3.2158748945221305,
+            3.215000033378601,
+            3.2225833274424076,
+            3.2211249927058816,
+            3.2201249850913882,
+            3.223416628316045,
+            3.2110000029206276
+          ],
+          "total_words": 3563520,
+          "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 12496,
+          "exact_words": 3563520
+        }
+      ],
+      "variant": "adjacent",
+      "shader_sha256": "fd05bc47efea270b4a5e26cbd94eb44194e759ae5555c16475467d4ab2862524",
+      "capture_hashes": {
+        "q.f32": "9167ef1a9ec0914b47387a8a4efa83d6ba44da2de2a4a54f37b91ea46b395541",
+        "k.f16": "3661ac78711481d5030a52c60b6366e806881893cdf4cf1d176e7fc492cb9456",
+        "v.f16": "39f2d0a4eada8d389365643398406a23d0fbbe996cab61a36d95d9900ad35c65",
+        "output.f32": "af79dcb69bc61387737296dae5fd096c9ee6b64b3ec5cb5c5694113fcb86db07",
+        "pages.u32": "a0e97e38ec446337ce71bb1e78fe84881c5b80fb162b64b76cd12e7725ba0fcb",
+        "params.bin": "cdf814af1afeb9e0c878a7c6290f0a2d8401b1b429dec34e067092b9f6300834",
+        "precise.metal": "925ed9572ec2a06eb0ab145a4ca18e62680a12bd3116142847fa76ae10f65301"
+      }
+    },
+    {
+      "capture": {
+        "physical_rows": 870,
+        "scratch": 12496,
+        "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+        "rows": 870,
+        "position": 0,
+        "kv_rows": 870
+      },
+      "replays": [
+        {
+          "gpu_ms": [
+            5.169749958440661,
+            3.2071666792035103,
+            3.218583296984434,
+            3.2197500113397837,
+            3.2152083003893495,
+            3.2097083749249578,
+            3.2146249432116747
+          ],
+          "total_words": 3563520,
+          "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 12496,
+          "exact_words": 3563520
+        },
+        {
+          "gpu_ms": [
+            3.2168750185519457,
+            3.214083379134536,
+            3.210750059224665,
+            3.2296250574290752,
+            3.215708304196596,
+            3.2249584328383207,
+            3.2196249812841415
+          ],
+          "total_words": 3563520,
+          "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 12496,
+          "exact_words": 3563520
+        },
+        {
+          "gpu_ms": [
+            2.166750025935471,
+            2.167999977245927,
+            2.168291714042425,
+            2.1736666094511747,
+            2.1642916835844517,
+            2.165124984458089,
+            2.16587504837662
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        },
+        {
+          "gpu_ms": [
+            3.219375037588179,
+            3.2126250443980098,
+            3.2238750718533993,
+            3.2223749440163374,
+            3.2101667020469904,
+            3.219291684217751,
+            3.2100832322612405
+          ],
+          "total_words": 3563520,
+          "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 12496,
+          "exact_words": 3563520
+        }
+      ],
+      "variant": "adjacent",
+      "shader_sha256": "fd05bc47efea270b4a5e26cbd94eb44194e759ae5555c16475467d4ab2862524",
+      "capture_hashes": {
+        "q.f32": "9167ef1a9ec0914b47387a8a4efa83d6ba44da2de2a4a54f37b91ea46b395541",
+        "k.f16": "3661ac78711481d5030a52c60b6366e806881893cdf4cf1d176e7fc492cb9456",
+        "v.f16": "39f2d0a4eada8d389365643398406a23d0fbbe996cab61a36d95d9900ad35c65",
+        "output.f32": "af79dcb69bc61387737296dae5fd096c9ee6b64b3ec5cb5c5694113fcb86db07",
+        "pages.u32": "a0e97e38ec446337ce71bb1e78fe84881c5b80fb162b64b76cd12e7725ba0fcb",
+        "params.bin": "cdf814af1afeb9e0c878a7c6290f0a2d8401b1b429dec34e067092b9f6300834",
+        "precise.metal": "925ed9572ec2a06eb0ab145a4ca18e62680a12bd3116142847fa76ae10f65301"
+      }
+    },
+    {
+      "capture": {
+        "physical_rows": 870,
+        "scratch": 12496,
+        "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+        "rows": 870,
+        "position": 0,
+        "kv_rows": 870
+      },
+      "replays": [
+        {
+          "gpu_ms": [
+            3.3311665756627917,
+            3.2103750854730606,
+            3.208416630513966,
+            3.209125017747283,
+            3.207499976269901,
+            3.2146249432116747,
+            3.2158750109374523
+          ],
+          "total_words": 3563520,
+          "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 12496,
+          "exact_words": 3563520
+        },
+        {
+          "gpu_ms": [
+            3.2079999800771475,
+            3.212874988093972,
+            3.2135415822267532,
+            3.2196249812841415,
+            3.22412489913404,
+            3.21574998088181,
+            3.2188750337809324
+          ],
+          "total_words": 3563520,
+          "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 12496,
+          "exact_words": 3563520
+        },
+        {
+          "gpu_ms": [
+            3.4796249819919467,
+            3.479875042103231,
+            3.4866667119786143,
+            3.4714166540652514,
+            3.494916600175202,
+            3.4759166883304715,
+            3.4976250026375055
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        },
+        {
+          "gpu_ms": [
+            3.219166654162109,
+            3.2146250596269965,
+            3.2125000143423676,
+            3.215125063434243,
+            3.2165416050702333,
+            3.211374976672232,
+            3.214333322830498
+          ],
+          "total_words": 3563520,
+          "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 12496,
+          "exact_words": 3563520
+        }
+      ],
+      "variant": "page_values",
+      "shader_sha256": "dbd47a2883db6b3a55e1f61c7fa96d26572c507191fc3ed3915b440d77b9ab7b",
+      "capture_hashes": {
+        "q.f32": "9167ef1a9ec0914b47387a8a4efa83d6ba44da2de2a4a54f37b91ea46b395541",
+        "k.f16": "3661ac78711481d5030a52c60b6366e806881893cdf4cf1d176e7fc492cb9456",
+        "v.f16": "39f2d0a4eada8d389365643398406a23d0fbbe996cab61a36d95d9900ad35c65",
+        "output.f32": "af79dcb69bc61387737296dae5fd096c9ee6b64b3ec5cb5c5694113fcb86db07",
+        "pages.u32": "a0e97e38ec446337ce71bb1e78fe84881c5b80fb162b64b76cd12e7725ba0fcb",
+        "params.bin": "cdf814af1afeb9e0c878a7c6290f0a2d8401b1b429dec34e067092b9f6300834",
+        "precise.metal": "925ed9572ec2a06eb0ab145a4ca18e62680a12bd3116142847fa76ae10f65301"
+      }
+    }
+  ],
+  "decision": "Both experiments matched every captured output word and were slower than the adjacent-row baseline. Neither advanced beyond operator replay."
+}

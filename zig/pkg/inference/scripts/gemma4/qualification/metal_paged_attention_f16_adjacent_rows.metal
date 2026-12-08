@@ -45,7 +45,9 @@ kernel void replay_paged_f16_adjacent_rows(
     const uint span = end.y - aligned;
     threadgroup float4 *weights = workspace;
     threadgroup float4 *partial = weights + span;
+#if !defined(A4B_REPLAY_PAGE_VALUES)
     threadgroup uint *physical = reinterpret_cast<threadgroup uint *>(partial + width);
+#endif
     const uint kv_head = group.y * width;
     const uint q0 = (row * p.num_heads + 2u * group.y) * width;
     const uint q1 = (next * p.num_heads + 2u * group.y) * width;
@@ -57,6 +59,9 @@ kernel void replay_paged_f16_adjacent_rows(
         q[part] = float4(query[q0 + d], query[q0 + width + d],
                          query[q1 + d], query[q1 + width + d]);
     }
+#if defined(A4B_REPLAY_FUSED_MAX)
+    float4 largest = invalid;
+#endif
     for (uint base = aligned; base < end.y; base += groups) {
         const uint key = base + subgroup;
         const bool2 visible = (key >= begin) & (key < end);
@@ -71,16 +76,26 @@ kernel void replay_paged_f16_adjacent_rows(
         const float4 scores = float4(simd_sum(sum.x), simd_sum(sum.y), simd_sum(sum.z), simd_sum(sum.w)) * scale;
         if (lane == 0u && key < end.y) {
             const bool4 valid = visible.xxyy & isfinite(scores) & (token != 0xffffffffu);
+#if defined(A4B_REPLAY_FUSED_MAX)
+            const float4 finite_scores = select(float4(invalid), scores, valid);
+            weights[key - aligned] = finite_scores;
+            largest = max(largest, finite_scores);
+#else
             weights[key - aligned] = select(float4(invalid), scores, valid);
+#endif
+#if !defined(A4B_REPLAY_PAGE_VALUES)
             physical[key - aligned] = token == 0xffffffffu ? 0u : token;
+#endif
         }
     }
+#if !defined(A4B_REPLAY_FUSED_MAX)
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float4 largest = invalid;
     for (uint key = tid; key < span; key += width)
         largest = max(largest, weights[key]);
     largest = float4(simd_max(largest.x), simd_max(largest.y), simd_max(largest.z), simd_max(largest.w));
+#endif
     if (lane == 0u) partial[subgroup] = largest;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float4 local = uint(lane) < groups ? partial[lane] : float4(invalid);
@@ -118,6 +133,31 @@ kernel void replay_paged_f16_adjacent_rows(
 
     const device half *v = reinterpret_cast<const device half *>(value_bytes) + kv_head + tid;
     float4 result = 0.0f;
+#if defined(A4B_REPLAY_PAGE_VALUES)
+    for (uint first = begin.x; first < end.y;) {
+        const uint page_end = first + (p.page_size - first % p.page_size);
+        const uint last = p.contiguous_blocks != 0u ? end.y : min(page_end, end.y);
+        const uint token = antfly_paged_attention_1x_page_token(page_table, p, first);
+        const bool mapped = token != 0xffffffffu;
+        const device half *page = v + (mapped ? token * p.v_row_stride : 0u);
+        uint key = first;
+        for (; key + 4u <= last; key += 4u) {
+            float values[4];
+            for (uint j = 0; j < 4u; ++j)
+                values[j] = mapped ? float(page[(key - first + j) * p.v_row_stride]) : 0.0f;
+            for (uint j = 0; j < 4u; ++j) {
+                const float4 w = weights[key + j - aligned];
+                result += w * select(float4(values[j]), float4(0.0f), w == 0.0f);
+            }
+        }
+        for (; key < last; ++key) {
+            const float value = mapped ? float(page[(key - first) * p.v_row_stride]) : 0.0f;
+            const float4 w = weights[key - aligned];
+            result += w * select(float4(value), float4(0.0f), w == 0.0f);
+        }
+        first = last;
+    }
+#else
     uint key = begin.x - aligned;
     for (; key + 4u <= span; key += 4u) {
         float values[4];
@@ -132,6 +172,7 @@ kernel void replay_paged_f16_adjacent_rows(
         const float value = float(v[physical[key] * p.v_row_stride]);
         result += w * select(float4(value), float4(0.0f), w == 0.0f);
     }
+#endif
     output[q0 + tid] = result.x;
     output[q0 + width + tid] = result.y;
     if (next != row) {

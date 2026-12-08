@@ -1,0 +1,70 @@
+{
+  "host": "Spiderbeetle",
+  "native_package": {
+    "sha256": "438d37173c92ec05b6e28dbd8d670b0829fc391bb60f4e93d7d79b7d37840440",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+    "patch_sha256": [
+      "9ed563d432ad0180f304f10c04ecde582625dfb163cd7826b97554929616cc6f"
+    ]
+  },
+  "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+  "runs": [
+    {
+      "arm": "native",
+      "prompt_tokens": 29,
+      "output_tokens": 32,
+      "code": 0,
+      "fresh_s": 9.411100833,
+      "prefill_ms": 2807,
+      "decode_ms": 5725,
+      "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "output_sha256": "6532b65c95b96776d5af5e0b899a1335849b3d288a181218dc2f36d9f104e21c",
+      "exact": true
+    },
+    {
+      "arm": "pinned",
+      "prompt_tokens": 29,
+      "output_tokens": 32,
+      "code": 0,
+      "fresh_s": 46.81553075,
+      "prefill_ms": 4829.42,
+      "decode_ms": 3019.78,
+      "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "output_sha256": "6532b65c95b96776d5af5e0b899a1335849b3d288a181218dc2f36d9f104e21c",
+      "exact": true,
+      "cpu_tensor_overrides": true
+    },
+    {
+      "arm": "pinned",
+      "prompt_tokens": 870,
+      "output_tokens": 32,
+      "code": 0,
+      "fresh_s": 55.682347666,
+      "prefill_ms": 27284.47,
+      "decode_ms": 6455.32,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+      "exact": true,
+      "cpu_tensor_overrides": true
+    },
+    {
+      "arm": "native",
+      "prompt_tokens": 870,
+      "output_tokens": 32,
+      "code": 0,
+      "fresh_s": 19.33206100000001,
+      "prefill_ms": 11828,
+      "decode_ms": 6457,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+      "exact": true
+    }
+  ],
+  "pinned_revision": "217ccb20a8",
+  "cache_dtype": "f16",
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "warm_file_before_each_launch": true,
+  "protocol": "Native natural greedy generation and pinned frozen-history replay. Each shape used one pair, with opposite launch orders across the two shapes.",
+  "fitting": "llama.cpp automatic GPU fitting at context 4096 reported CPU tensor overrides with mmap. The preliminary forced full GPU offload at 29/32 ran out of Metal memory."
+}
