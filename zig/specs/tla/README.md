@@ -152,10 +152,14 @@ which should be narrowed or given `expect=`.
    collects per-process NDJSON from `ANTFLY_TRACE_DIR`, and replays it through
    `Traceetcdraft.tla` and `storage/db/TraceAntflyTransaction.tla`. These are
    the only models tied to running code.
-4. **Simulator export (planned).** Other `Trace*` modules (for example
-   `metadata/TraceAntflyPlacementReadiness.tla`) define an event vocabulary but
-   have no producer yet. The intended producer is the VOPR simulator. No
-   hand-written fixtures are checked in as implementation evidence.
+4. **Simulator histories (one model so far).** `make tla-conformance` records
+   VOPR histories of the `distributed-transaction-lifecycle` scenario, exports
+   each one, and replays it through
+   `storage/db/TraceAntflyDistributedTransactionRecovery.tla`; see
+   [Trace conformance](#trace-conformance). Other `Trace*` modules (for
+   example `metadata/TraceAntflyPlacementReadiness.tla`) define an event
+   vocabulary but have no producer yet. No hand-written fixtures are checked
+   in as implementation evidence.
 
 Model headers state their correspondence tier: trace-backed (layer 3),
 test-backed (named Zig tests exercise the same rules), or hand-modeled.
@@ -247,6 +251,51 @@ splits the result into bounded segments.
 
 `scripts/ci/zig-tla-verify.sh` runs both pipelines in CI and keeps the traces,
 and the gate's JSON results, as a workflow artifact.
+
+### Trace conformance (simulator histories)
+
+`make tla-conformance` builds `vopr` (skip with `VOPR=<binary>`), records
+`HISTORIES` (default 200) VOPR histories of one scenario with seeds 1..N,
+exports each with `vopr tla --domain transaction`, and runs TLC on the
+`witness` section of the scenario's Trace module, once per distinct export.
+Only `SCENARIO=distributed-transaction` (`distributed-transaction-lifecycle`,
+checked by `storage/db/TraceAntflyDistributedTransactionRecovery.tla`) is wired
+today. The run directory `zig/.tla-conformance/<timestamp>-<scenario>/`
+(gitignored) holds the histories, the NDJSON exports, each TLC log and witness,
+`results.jsonl`, and `coverage.json`. `scripts/tla-conformance.py --validate
+<file.ndjson>...` checks existing exports without the simulator.
+
+```bash
+make tla-conformance HISTORIES=200
+```
+
+- **Pass**: some behavior of the model produces exactly the logged sequence of
+  participant-record changes, with driver, network, and recovery steps that
+  change no record filled in silently. TLC's shortest such behavior is kept as
+  `witness.json`; each step carries `act`, the model action that produced it.
+  A pass says the code's record transitions were a legal model behavior in
+  that history. It does not say the model's silent steps happened: the
+  scenario calls `TxnManager` directly and logs no driver steps, so an abort
+  decision is typically explained as `LocalAutoAbort` (stale recovery) rather
+  than a driver abort.
+- **Rejected**: no behavior matches. `first_unmatched` in `results.jsonl` (and
+  `<<"TraceUnmatched", i, name, shard>>` in the TLC log) names the first event,
+  1-based in the export, that no behavior could consume; everything before it
+  was explained. Read the export up to that line, then decide which side is
+  wrong: the Trace module's event mapping, the exporter, or the code. Do not
+  fix a rejection by loosening the mapping until the code path is understood.
+- **Error**: recording, export, or TLC failed before a verdict (`message`).
+
+Each `results.jsonl` record has `id` (`<TraceModel>:h<index>`), `model`,
+`section` (`witness`), `tier` and `kind` (`trace`), `scenario`, `history`,
+`seed`, `events`, `trace_file`, `trace_hash`, `expected` (`pass`), `outcome`
+(`pass`, `rejected`, or `error`), `ok`, `first_unmatched`, TLC's
+`states_generated`/`distinct_states`/`depth`, `wall_seconds`, `tlc_exit`,
+`tlc_cached` (true when an identical export was already checked), `log`, and
+`witness`. `coverage.json` counts, per model action, the witness steps that
+consumed a logged event (`observed`) and the silent steps the witnesses
+needed, and lists actions never used. It reflects one shortest witness per
+export, not every possible explanation.
 
 ## Root models
 

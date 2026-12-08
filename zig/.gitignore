@@ -27,3 +27,6 @@ pkg/inference/onnxruntime/
 
 # Local standalone research-job state
 /api-research-jobs/
+
+# Trace conformance runs (make tla-conformance)
+.tla-conformance/
