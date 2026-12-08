@@ -1,0 +1,277 @@
+{
+  "host": "Wolfspider, 36 GiB M4 Max",
+  "package_sha256": "438d37173c92ec05b6e28dbd8d670b0829fc391bb60f4e93d7d79b7d37840440",
+  "compiler": "Nix Zig d06d3fa9b871a8a9ef154cfd0076abaf81c00806",
+  "scope": "Warm checkpoint, same executable, raw greedy text and F16 KV. The smaller model budget is explicit in all resident launches. Live admission uses the standard macOS reserve. The 32-token pilot includes one ordinary launch. Full requests check both 512-token frozen native references. Automatic retry needs qualification in a rebuilt package.",
+  "pilot": [
+    {
+      "budget_mb": 13440,
+      "output_tokens": 32,
+      "code": 0,
+      "fresh_s": 5.470137582859024,
+      "flags": [
+        "--backend",
+        "metal",
+        "--a4b-metal-long-prefill",
+        "--mode",
+        "eager",
+        "--a4b-residency-mode",
+        "resident",
+        "--a4b-memory-budget-mb",
+        "13440",
+        "--a4b-kv-budget-mb",
+        "64"
+      ],
+      "diagnostics": [
+        "+2026-12-08T11:10:08Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128 model=<qualified-q4-gguf>",
+        "metal_a4b_resident_decode: enabled",
+        "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+      ],
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c",
+      "prefill_ms": 4489,
+      "decode_ms": 456,
+      "resident": true,
+      "resident_frozen_exact": true
+    },
+    {
+      "budget_mb": 13440,
+      "output_tokens": 32,
+      "code": 0,
+      "fresh_s": 5.092382041970268,
+      "flags": [
+        "--backend",
+        "metal",
+        "--a4b-metal-long-prefill",
+        "--mode",
+        "eager",
+        "--a4b-residency-mode",
+        "resident",
+        "--a4b-memory-budget-mb",
+        "13440",
+        "--a4b-kv-budget-mb",
+        "64"
+      ],
+      "diagnostics": [
+        "+2026-12-08T11:10:14Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128 model=<qualified-q4-gguf>",
+        "metal_a4b_resident_decode: enabled",
+        "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+      ],
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c",
+      "prefill_ms": 4318,
+      "decode_ms": 452,
+      "resident": true,
+      "resident_frozen_exact": true
+    },
+    {
+      "budget_mb": null,
+      "output_tokens": 32,
+      "code": 0,
+      "fresh_s": 20.341168083017692,
+      "flags": [],
+      "diagnostics": [
+        "+2026-12-08T11:10:20Z warn  [default] inference live-memory admission denied requested_bytes=17179869184 pending_bytes=0 available_bytes=25898652794 reserve_bytes=9663676416 capacity_bytes=16234976378 basis=macos_memory_pressure policy=dynamic_pressure process_rss_bytes=259915776 process_anonymous_bytes=0 process_private_dirty_bytes=0",
+        "+2026-12-08T11:10:20Z warn  [default] inference run admission denied error=ResourceTemporarilyUnavailable retryable=true pressure=live_host denied_count=1 request_count=1 admitted_host_bytes=176690198 admitted_backend_bytes=0 admitted_kv_bytes=0 admitted_scratch_bytes=0 shared_host_limit_bytes=28991029248 shared_unified_limit_bytes=28991029248",
+        "+2026-12-08T11:10:20Z warn  [default] loadModel(<qualified-q4-gguf>) backend metal admission failed: ResourceTemporarilyUnavailable; peak_host=0 peak_backend=17179869184 host_limit=28991029248 backend_limit=28991029248 combined_limit=28991029248",
+        "+2026-12-08T11:10:20Z info  [default] gemma4_a4b_runtime: mode=streamed budget_mb=2048 kv_mb=512 safety_mb=64 expert_slots=8 model=<qualified-q4-gguf>"
+      ],
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "6de0e45f3ebf99216c0f015fc1164936dda519917995056f372bfc411075b784",
+      "prefill_ms": 15720,
+      "decode_ms": 4200,
+      "resident": false,
+      "resident_frozen_exact": false
+    }
+  ],
+  "long_requested_512": [
+    {
+      "case": "original",
+      "arm": "resident-1",
+      "cap": 512,
+      "code": 0,
+      "flags": [
+        "--backend",
+        "metal",
+        "--a4b-metal-long-prefill",
+        "--mode",
+        "eager",
+        "--a4b-residency-mode",
+        "resident",
+        "--a4b-memory-budget-mb",
+        "13440",
+        "--a4b-kv-budget-mb",
+        "64"
+      ],
+      "wall_s": 11.692451958078891,
+      "diagnostics": [
+        "+2026-12-08T11:11:04Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128 model=<qualified-q4-gguf>",
+        "metal_a4b_resident_decode: enabled",
+        "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+      ],
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+      "resident_prefix_exact": true,
+      "expected_resident_prefix_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+      "timings": {
+        "load_model": 171,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 3,
+        "decode_setup": 0,
+        "generate": 11326,
+        "total": 11502,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 3,
+        "prefill_inner": 4327,
+        "decode_inner": 6999,
+        "text_decode_inner": 0,
+        "total_inner": 11502
+      },
+      "residency": "resident"
+    },
+    {
+      "case": "original",
+      "arm": "resident-2",
+      "cap": 512,
+      "code": 0,
+      "flags": [
+        "--backend",
+        "metal",
+        "--a4b-metal-long-prefill",
+        "--mode",
+        "eager",
+        "--a4b-residency-mode",
+        "resident",
+        "--a4b-memory-budget-mb",
+        "13440",
+        "--a4b-kv-budget-mb",
+        "64"
+      ],
+      "wall_s": 11.62997004087083,
+      "diagnostics": [
+        "+2026-12-08T11:11:16Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128 model=<qualified-q4-gguf>",
+        "metal_a4b_resident_decode: enabled",
+        "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+      ],
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+      "resident_prefix_exact": true,
+      "expected_resident_prefix_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+      "timings": {
+        "load_model": 170,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 3,
+        "decode_setup": 0,
+        "generate": 11308,
+        "total": 11482,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 3,
+        "prefill_inner": 4316,
+        "decode_inner": 6991,
+        "text_decode_inner": 0,
+        "total_inner": 11482
+      },
+      "residency": "resident"
+    },
+    {
+      "case": "alternate",
+      "arm": "resident-1",
+      "cap": 512,
+      "code": 0,
+      "flags": [
+        "--backend",
+        "metal",
+        "--a4b-metal-long-prefill",
+        "--mode",
+        "eager",
+        "--a4b-residency-mode",
+        "resident",
+        "--a4b-memory-budget-mb",
+        "13440",
+        "--a4b-kv-budget-mb",
+        "64"
+      ],
+      "wall_s": 11.712410832988098,
+      "diagnostics": [
+        "+2026-12-08T11:11:29Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128 model=<qualified-q4-gguf>",
+        "metal_a4b_resident_decode: enabled",
+        "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+      ],
+      "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa",
+      "resident_prefix_exact": true,
+      "expected_resident_prefix_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa",
+      "timings": {
+        "load_model": 174,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 3,
+        "decode_setup": 0,
+        "generate": 11268,
+        "total": 11447,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 3,
+        "prefill_inner": 4297,
+        "decode_inner": 6971,
+        "text_decode_inner": 0,
+        "total_inner": 11447
+      },
+      "residency": "resident"
+    },
+    {
+      "case": "alternate",
+      "arm": "resident-2",
+      "cap": 512,
+      "code": 0,
+      "flags": [
+        "--backend",
+        "metal",
+        "--a4b-metal-long-prefill",
+        "--mode",
+        "eager",
+        "--a4b-residency-mode",
+        "resident",
+        "--a4b-memory-budget-mb",
+        "13440",
+        "--a4b-kv-budget-mb",
+        "64"
+      ],
+      "wall_s": 11.655735166976228,
+      "diagnostics": [
+        "+2026-12-08T11:11:41Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128 model=<qualified-q4-gguf>",
+        "metal_a4b_resident_decode: enabled",
+        "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+      ],
+      "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa",
+      "resident_prefix_exact": true,
+      "expected_resident_prefix_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa",
+      "timings": {
+        "load_model": 173,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 3,
+        "decode_setup": 0,
+        "generate": 11303,
+        "total": 11480,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 3,
+        "prefill_inner": 4312,
+        "decode_inner": 6990,
+        "text_decode_inner": 0,
+        "total_inner": 11480
+      },
+      "residency": "resident"
+    }
+  ]
+}

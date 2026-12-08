@@ -1,0 +1,758 @@
+{
+  "host": "Wolfspider, Apple M4 Max",
+  "checkpoint": "gemma-4-26B_q4_0-it.gguf",
+  "checkpoint_bank_offset": 7696679456,
+  "scope": "Paired GPU command-buffer times for separate gate and up projections for experts assigned more than eight rows. FP32 bitwise comparisons cover every eligible output word. All arms keep the same half operand and the same matrix accumulation sequence. The direct fragment arms populate the SIMD registers directly from input only, weights only, or both. The compact scratch arms use the original shared staging and publish partial output tiles directly from SIMD registers, permitting 6144 bytes per group instead of 8192. One compact arm also skips the SIMD-only memoryless fences, retaining the threadgroup publication barriers.",
+  "runs": [
+    {
+      "bench.mm": "f300137b61e2f58e6fda0c09e7dfb0200e3c2b248f1ee495f7af517a413dc485",
+      "screen.metal": "0a10e45e7f0b577eeff0322e6574a577bdd543cf044d3e11d1d43b389918563a",
+      "arm": "direct_input",
+      "rows": 896,
+      "fixtures": {
+        "pair-probe-u32-896.bin": "efcb7c27b6a0cf1c6acce524bf391373013ee0ac3bed8ff302d67645c973a0c8",
+        "pair-probe-hidden-896.bin": "e5102d51c8c814ca2bd2da5a2d16751be701b0bffd832b7b65490dbef51172ef"
+      },
+      "samples": [
+        {
+          "repetition": 0,
+          "control_ms": 6.178208,
+          "candidate_ms": 6.341
+        },
+        {
+          "repetition": 1,
+          "control_ms": 6.133125,
+          "candidate_ms": 6.31675
+        },
+        {
+          "repetition": 2,
+          "control_ms": 6.559,
+          "candidate_ms": 6.325875
+        },
+        {
+          "repetition": 3,
+          "control_ms": 6.100625,
+          "candidate_ms": 6.362708
+        },
+        {
+          "repetition": 4,
+          "control_ms": 6.1025,
+          "candidate_ms": 6.746625
+        },
+        {
+          "repetition": 5,
+          "control_ms": 6.10275,
+          "candidate_ms": 6.321167
+        },
+        {
+          "repetition": 6,
+          "control_ms": 6.103375,
+          "candidate_ms": 6.32225
+        },
+        {
+          "repetition": 7,
+          "control_ms": 6.103625,
+          "candidate_ms": 6.562792
+        },
+        {
+          "repetition": 8,
+          "control_ms": 6.101125,
+          "candidate_ms": 6.320625
+        },
+        {
+          "repetition": 9,
+          "control_ms": 6.351375,
+          "candidate_ms": 6.320708
+        },
+        {
+          "repetition": 10,
+          "control_ms": 6.122708,
+          "candidate_ms": 6.320125
+        },
+        {
+          "repetition": 11,
+          "control_ms": 6.102,
+          "candidate_ms": 6.317833
+        }
+      ],
+      "exact_words": 9995392,
+      "median_control_ms": 6.1035,
+      "median_candidate_ms": 6.3217085
+    },
+    {
+      "bench.mm": "f300137b61e2f58e6fda0c09e7dfb0200e3c2b248f1ee495f7af517a413dc485",
+      "screen.metal": "0a10e45e7f0b577eeff0322e6574a577bdd543cf044d3e11d1d43b389918563a",
+      "arm": "direct_input",
+      "rows": 166,
+      "fixtures": {
+        "pair-probe-u32-166.bin": "b69df6d1ddb32a6d0673094546daa99b3a00a103ec5bf30844da2bf04383b4cc",
+        "pair-probe-hidden-166.bin": "0d5a7d8da577a31c159f59ce19acc6d4413b6215841cadda7fb07ded6e1e1c12"
+      },
+      "samples": [
+        {
+          "repetition": 0,
+          "control_ms": 1.461084,
+          "candidate_ms": 1.519625
+        },
+        {
+          "repetition": 1,
+          "control_ms": 1.463875,
+          "candidate_ms": 1.488625
+        },
+        {
+          "repetition": 2,
+          "control_ms": 1.429875,
+          "candidate_ms": 1.555125
+        },
+        {
+          "repetition": 3,
+          "control_ms": 1.430708,
+          "candidate_ms": 1.523
+        },
+        {
+          "repetition": 4,
+          "control_ms": 1.431375,
+          "candidate_ms": 1.48925
+        },
+        {
+          "repetition": 5,
+          "control_ms": 1.464917,
+          "candidate_ms": 1.525625
+        },
+        {
+          "repetition": 6,
+          "control_ms": 1.431375,
+          "candidate_ms": 1.729917
+        },
+        {
+          "repetition": 7,
+          "control_ms": 1.42875,
+          "candidate_ms": 1.534625
+        },
+        {
+          "repetition": 8,
+          "control_ms": 1.431458,
+          "candidate_ms": 1.523
+        },
+        {
+          "repetition": 9,
+          "control_ms": 1.431167,
+          "candidate_ms": 1.556125
+        },
+        {
+          "repetition": 10,
+          "control_ms": 1.464833,
+          "candidate_ms": 1.561375
+        },
+        {
+          "repetition": 11,
+          "control_ms": 1.462625,
+          "candidate_ms": 1.520542
+        }
+      ],
+      "exact_words": 1712128,
+      "median_control_ms": 1.4314165,
+      "median_candidate_ms": 1.5243125
+    },
+    {
+      "bench.mm": "f300137b61e2f58e6fda0c09e7dfb0200e3c2b248f1ee495f7af517a413dc485",
+      "screen.metal": "20b95d37d7ff29be6bd078447f5a4cb806d84cfca7dfded08ec894eb544c974e",
+      "arm": "direct_weight",
+      "rows": 896,
+      "fixtures": {
+        "pair-probe-u32-896.bin": "efcb7c27b6a0cf1c6acce524bf391373013ee0ac3bed8ff302d67645c973a0c8",
+        "pair-probe-hidden-896.bin": "e5102d51c8c814ca2bd2da5a2d16751be701b0bffd832b7b65490dbef51172ef"
+      },
+      "samples": [
+        {
+          "repetition": 0,
+          "control_ms": 6.121,
+          "candidate_ms": 7.1655
+        },
+        {
+          "repetition": 1,
+          "control_ms": 6.16175,
+          "candidate_ms": 7.631292
+        },
+        {
+          "repetition": 2,
+          "control_ms": 6.1485,
+          "candidate_ms": 7.202958
+        },
+        {
+          "repetition": 3,
+          "control_ms": 6.49225,
+          "candidate_ms": 7.2135
+        },
+        {
+          "repetition": 4,
+          "control_ms": 6.099875,
+          "candidate_ms": 7.173625
+        },
+        {
+          "repetition": 5,
+          "control_ms": 6.095125,
+          "candidate_ms": 7.1735
+        },
+        {
+          "repetition": 6,
+          "control_ms": 6.497417,
+          "candidate_ms": 7.210167
+        },
+        {
+          "repetition": 7,
+          "control_ms": 6.099,
+          "candidate_ms": 7.173
+        },
+        {
+          "repetition": 8,
+          "control_ms": 6.103667,
+          "candidate_ms": 7.57425
+        },
+        {
+          "repetition": 9,
+          "control_ms": 6.102,
+          "candidate_ms": 7.17375
+        },
+        {
+          "repetition": 10,
+          "control_ms": 6.1015,
+          "candidate_ms": 7.6
+        },
+        {
+          "repetition": 11,
+          "control_ms": 6.101875,
+          "candidate_ms": 7.17775
+        }
+      ],
+      "exact_words": 9995392,
+      "median_control_ms": 6.1028335,
+      "median_candidate_ms": 7.190353999999999
+    },
+    {
+      "bench.mm": "f300137b61e2f58e6fda0c09e7dfb0200e3c2b248f1ee495f7af517a413dc485",
+      "screen.metal": "20b95d37d7ff29be6bd078447f5a4cb806d84cfca7dfded08ec894eb544c974e",
+      "arm": "direct_weight",
+      "rows": 166,
+      "fixtures": {
+        "pair-probe-u32-166.bin": "b69df6d1ddb32a6d0673094546daa99b3a00a103ec5bf30844da2bf04383b4cc",
+        "pair-probe-hidden-166.bin": "0d5a7d8da577a31c159f59ce19acc6d4413b6215841cadda7fb07ded6e1e1c12"
+      },
+      "samples": [
+        {
+          "repetition": 0,
+          "control_ms": 1.57525,
+          "candidate_ms": 1.706625
+        },
+        {
+          "repetition": 1,
+          "control_ms": 1.43,
+          "candidate_ms": 1.67
+        },
+        {
+          "repetition": 2,
+          "control_ms": 1.430458,
+          "candidate_ms": 1.6775
+        },
+        {
+          "repetition": 3,
+          "control_ms": 1.429292,
+          "candidate_ms": 1.670375
+        },
+        {
+          "repetition": 4,
+          "control_ms": 1.436542,
+          "candidate_ms": 1.668125
+        },
+        {
+          "repetition": 5,
+          "control_ms": 1.4305,
+          "candidate_ms": 1.666875
+        },
+        {
+          "repetition": 6,
+          "control_ms": 1.432458,
+          "candidate_ms": 1.671
+        },
+        {
+          "repetition": 7,
+          "control_ms": 1.462084,
+          "candidate_ms": 1.66725
+        },
+        {
+          "repetition": 8,
+          "control_ms": 1.463375,
+          "candidate_ms": 1.706583
+        },
+        {
+          "repetition": 9,
+          "control_ms": 1.673625,
+          "candidate_ms": 1.692875
+        },
+        {
+          "repetition": 10,
+          "control_ms": 1.46325,
+          "candidate_ms": 1.669875
+        },
+        {
+          "repetition": 11,
+          "control_ms": 1.431583,
+          "candidate_ms": 1.670625
+        }
+      ],
+      "exact_words": 1712128,
+      "median_control_ms": 1.4344999999999999,
+      "median_candidate_ms": 1.6705
+    },
+    {
+      "bench.mm": "f300137b61e2f58e6fda0c09e7dfb0200e3c2b248f1ee495f7af517a413dc485",
+      "screen.metal": "a3f213b6af49e5c25ff091f21410d44b445f3fbf995465ffe58a5ecf3271806d",
+      "arm": "direct_both",
+      "rows": 896,
+      "fixtures": {
+        "pair-probe-u32-896.bin": "efcb7c27b6a0cf1c6acce524bf391373013ee0ac3bed8ff302d67645c973a0c8",
+        "pair-probe-hidden-896.bin": "e5102d51c8c814ca2bd2da5a2d16751be701b0bffd832b7b65490dbef51172ef"
+      },
+      "samples": [
+        {
+          "repetition": 0,
+          "control_ms": 6.363042,
+          "candidate_ms": 7.104125
+        },
+        {
+          "repetition": 1,
+          "control_ms": 6.277625,
+          "candidate_ms": 7.104
+        },
+        {
+          "repetition": 2,
+          "control_ms": 6.194334,
+          "candidate_ms": 7.151083
+        },
+        {
+          "repetition": 3,
+          "control_ms": 6.099292,
+          "candidate_ms": 7.0765
+        },
+        {
+          "repetition": 4,
+          "control_ms": 6.524917,
+          "candidate_ms": 7.08125
+        },
+        {
+          "repetition": 5,
+          "control_ms": 6.10275,
+          "candidate_ms": 7.080125
+        },
+        {
+          "repetition": 6,
+          "control_ms": 6.105625,
+          "candidate_ms": 7.601792
+        },
+        {
+          "repetition": 7,
+          "control_ms": 6.103042,
+          "candidate_ms": 7.078
+        },
+        {
+          "repetition": 8,
+          "control_ms": 6.10475,
+          "candidate_ms": 7.079
+        },
+        {
+          "repetition": 9,
+          "control_ms": 6.103375,
+          "candidate_ms": 7.50475
+        },
+        {
+          "repetition": 10,
+          "control_ms": 6.100875,
+          "candidate_ms": 7.075958
+        },
+        {
+          "repetition": 11,
+          "control_ms": 6.575125,
+          "candidate_ms": 7.078625
+        }
+      ],
+      "exact_words": 9995392,
+      "median_control_ms": 6.1051874999999995,
+      "median_candidate_ms": 7.0806875
+    },
+    {
+      "bench.mm": "f300137b61e2f58e6fda0c09e7dfb0200e3c2b248f1ee495f7af517a413dc485",
+      "screen.metal": "a3f213b6af49e5c25ff091f21410d44b445f3fbf995465ffe58a5ecf3271806d",
+      "arm": "direct_both",
+      "rows": 166,
+      "fixtures": {
+        "pair-probe-u32-166.bin": "b69df6d1ddb32a6d0673094546daa99b3a00a103ec5bf30844da2bf04383b4cc",
+        "pair-probe-hidden-166.bin": "0d5a7d8da577a31c159f59ce19acc6d4413b6215841cadda7fb07ded6e1e1c12"
+      },
+      "samples": [
+        {
+          "repetition": 0,
+          "control_ms": 1.460625,
+          "candidate_ms": 1.644375
+        },
+        {
+          "repetition": 1,
+          "control_ms": 1.495292,
+          "candidate_ms": 1.720958
+        },
+        {
+          "repetition": 2,
+          "control_ms": 1.459375,
+          "candidate_ms": 1.639375
+        },
+        {
+          "repetition": 3,
+          "control_ms": 1.703,
+          "candidate_ms": 1.64825
+        },
+        {
+          "repetition": 4,
+          "control_ms": 1.460625,
+          "candidate_ms": 1.646208
+        },
+        {
+          "repetition": 5,
+          "control_ms": 1.430125,
+          "candidate_ms": 1.643125
+        },
+        {
+          "repetition": 6,
+          "control_ms": 1.463208,
+          "candidate_ms": 1.642625
+        },
+        {
+          "repetition": 7,
+          "control_ms": 1.430542,
+          "candidate_ms": 1.647625
+        },
+        {
+          "repetition": 8,
+          "control_ms": 1.463,
+          "candidate_ms": 1.680542
+        },
+        {
+          "repetition": 9,
+          "control_ms": 1.432,
+          "candidate_ms": 1.646125
+        },
+        {
+          "repetition": 10,
+          "control_ms": 1.463625,
+          "candidate_ms": 1.644917
+        },
+        {
+          "repetition": 11,
+          "control_ms": 1.464833,
+          "candidate_ms": 1.643667
+        }
+      ],
+      "exact_words": 1712128,
+      "median_control_ms": 1.4618125000000002,
+      "median_candidate_ms": 1.645521
+    },
+    {
+      "bench.mm": "f300137b61e2f58e6fda0c09e7dfb0200e3c2b248f1ee495f7af517a413dc485",
+      "screen.metal": "47f2203a048ee62d52a4a38d1d23cf6d2590eec80dd65f0fd1a7494b6a843b50",
+      "arm": "direct_tail_compact",
+      "rows": 896,
+      "fixtures": {
+        "pair-probe-u32-896.bin": "efcb7c27b6a0cf1c6acce524bf391373013ee0ac3bed8ff302d67645c973a0c8",
+        "pair-probe-hidden-896.bin": "e5102d51c8c814ca2bd2da5a2d16751be701b0bffd832b7b65490dbef51172ef"
+      },
+      "samples": [
+        {
+          "repetition": 0,
+          "control_ms": 6.1175,
+          "candidate_ms": 6.15125
+        },
+        {
+          "repetition": 1,
+          "control_ms": 6.14325,
+          "candidate_ms": 6.506417
+        },
+        {
+          "repetition": 2,
+          "control_ms": 6.101,
+          "candidate_ms": 6.122083
+        },
+        {
+          "repetition": 3,
+          "control_ms": 6.533583,
+          "candidate_ms": 6.121958
+        },
+        {
+          "repetition": 4,
+          "control_ms": 6.102458,
+          "candidate_ms": 6.121833
+        },
+        {
+          "repetition": 5,
+          "control_ms": 6.103208,
+          "candidate_ms": 6.120417
+        },
+        {
+          "repetition": 6,
+          "control_ms": 6.544708,
+          "candidate_ms": 6.121583
+        },
+        {
+          "repetition": 7,
+          "control_ms": 6.10075,
+          "candidate_ms": 6.11925
+        },
+        {
+          "repetition": 8,
+          "control_ms": 6.100417,
+          "candidate_ms": 6.535417
+        },
+        {
+          "repetition": 9,
+          "control_ms": 6.108375,
+          "candidate_ms": 6.124792
+        },
+        {
+          "repetition": 10,
+          "control_ms": 6.100417,
+          "candidate_ms": 6.148542
+        },
+        {
+          "repetition": 11,
+          "control_ms": 6.344,
+          "candidate_ms": 6.246417
+        }
+      ],
+      "exact_words": 9995392,
+      "median_control_ms": 6.1057915000000005,
+      "median_candidate_ms": 6.1234375
+    },
+    {
+      "bench.mm": "f300137b61e2f58e6fda0c09e7dfb0200e3c2b248f1ee495f7af517a413dc485",
+      "screen.metal": "47f2203a048ee62d52a4a38d1d23cf6d2590eec80dd65f0fd1a7494b6a843b50",
+      "arm": "direct_tail_compact",
+      "rows": 166,
+      "fixtures": {
+        "pair-probe-u32-166.bin": "b69df6d1ddb32a6d0673094546daa99b3a00a103ec5bf30844da2bf04383b4cc",
+        "pair-probe-hidden-166.bin": "0d5a7d8da577a31c159f59ce19acc6d4413b6215841cadda7fb07ded6e1e1c12"
+      },
+      "samples": [
+        {
+          "repetition": 0,
+          "control_ms": 1.4295,
+          "candidate_ms": 1.431125
+        },
+        {
+          "repetition": 1,
+          "control_ms": 1.750167,
+          "candidate_ms": 1.465875
+        },
+        {
+          "repetition": 2,
+          "control_ms": 1.434875,
+          "candidate_ms": 1.4665
+        },
+        {
+          "repetition": 3,
+          "control_ms": 1.432083,
+          "candidate_ms": 1.430375
+        },
+        {
+          "repetition": 4,
+          "control_ms": 1.463917,
+          "candidate_ms": 1.433833
+        },
+        {
+          "repetition": 5,
+          "control_ms": 1.4315,
+          "candidate_ms": 1.46575
+        },
+        {
+          "repetition": 6,
+          "control_ms": 1.4625,
+          "candidate_ms": 1.43375
+        },
+        {
+          "repetition": 7,
+          "control_ms": 1.462792,
+          "candidate_ms": 1.467208
+        },
+        {
+          "repetition": 8,
+          "control_ms": 1.4275,
+          "candidate_ms": 1.433333
+        },
+        {
+          "repetition": 9,
+          "control_ms": 1.431,
+          "candidate_ms": 1.464625
+        },
+        {
+          "repetition": 10,
+          "control_ms": 1.462875,
+          "candidate_ms": 1.433625
+        },
+        {
+          "repetition": 11,
+          "control_ms": 1.505333,
+          "candidate_ms": 1.741875
+        }
+      ],
+      "exact_words": 1712128,
+      "median_control_ms": 1.4486875,
+      "median_candidate_ms": 1.4492289999999999
+    },
+    {
+      "bench.mm": "f300137b61e2f58e6fda0c09e7dfb0200e3c2b248f1ee495f7af517a413dc485",
+      "screen.metal": "3002c3e1c8eb268d4cfa91e96997df562ce2d6ea42f7097f63de2b83fa998536",
+      "arm": "direct_tail_compact_no_simd_fences",
+      "rows": 896,
+      "fixtures": {
+        "pair-probe-u32-896.bin": "efcb7c27b6a0cf1c6acce524bf391373013ee0ac3bed8ff302d67645c973a0c8",
+        "pair-probe-hidden-896.bin": "e5102d51c8c814ca2bd2da5a2d16751be701b0bffd832b7b65490dbef51172ef"
+      },
+      "samples": [
+        {
+          "repetition": 0,
+          "control_ms": 6.110208,
+          "candidate_ms": 6.06875
+        },
+        {
+          "repetition": 1,
+          "control_ms": 6.127208,
+          "candidate_ms": 6.069375
+        },
+        {
+          "repetition": 2,
+          "control_ms": 6.54,
+          "candidate_ms": 6.084458
+        },
+        {
+          "repetition": 3,
+          "control_ms": 6.095958,
+          "candidate_ms": 6.072375
+        },
+        {
+          "repetition": 4,
+          "control_ms": 6.100417,
+          "candidate_ms": 6.504125
+        },
+        {
+          "repetition": 5,
+          "control_ms": 6.102625,
+          "candidate_ms": 6.042583
+        },
+        {
+          "repetition": 6,
+          "control_ms": 6.105583,
+          "candidate_ms": 6.042417
+        },
+        {
+          "repetition": 7,
+          "control_ms": 6.103417,
+          "candidate_ms": 6.459041
+        },
+        {
+          "repetition": 8,
+          "control_ms": 6.10125,
+          "candidate_ms": 6.0405
+        },
+        {
+          "repetition": 9,
+          "control_ms": 6.12275,
+          "candidate_ms": 6.039458
+        },
+        {
+          "repetition": 10,
+          "control_ms": 6.448333,
+          "candidate_ms": 6.041375
+        },
+        {
+          "repetition": 11,
+          "control_ms": 6.104833,
+          "candidate_ms": 6.03825
+        }
+      ],
+      "exact_words": 9995392,
+      "median_control_ms": 6.105208,
+      "median_candidate_ms": 6.055666499999999
+    },
+    {
+      "bench.mm": "f300137b61e2f58e6fda0c09e7dfb0200e3c2b248f1ee495f7af517a413dc485",
+      "screen.metal": "3002c3e1c8eb268d4cfa91e96997df562ce2d6ea42f7097f63de2b83fa998536",
+      "arm": "direct_tail_compact_no_simd_fences",
+      "rows": 166,
+      "fixtures": {
+        "pair-probe-u32-166.bin": "b69df6d1ddb32a6d0673094546daa99b3a00a103ec5bf30844da2bf04383b4cc",
+        "pair-probe-hidden-166.bin": "0d5a7d8da577a31c159f59ce19acc6d4413b6215841cadda7fb07ded6e1e1c12"
+      },
+      "samples": [
+        {
+          "repetition": 0,
+          "control_ms": 1.426583,
+          "candidate_ms": 1.4525
+        },
+        {
+          "repetition": 1,
+          "control_ms": 1.43025,
+          "candidate_ms": 1.41525
+        },
+        {
+          "repetition": 2,
+          "control_ms": 1.432083,
+          "candidate_ms": 1.444042
+        },
+        {
+          "repetition": 3,
+          "control_ms": 1.430125,
+          "candidate_ms": 1.447208
+        },
+        {
+          "repetition": 4,
+          "control_ms": 1.463458,
+          "candidate_ms": 1.44425
+        },
+        {
+          "repetition": 5,
+          "control_ms": 1.430208,
+          "candidate_ms": 1.416417
+        },
+        {
+          "repetition": 6,
+          "control_ms": 1.461375,
+          "candidate_ms": 1.446
+        },
+        {
+          "repetition": 7,
+          "control_ms": 1.684625,
+          "candidate_ms": 1.412625
+        },
+        {
+          "repetition": 8,
+          "control_ms": 1.513417,
+          "candidate_ms": 1.447875
+        },
+        {
+          "repetition": 9,
+          "control_ms": 1.462542,
+          "candidate_ms": 1.415667
+        },
+        {
+          "repetition": 10,
+          "control_ms": 1.427125,
+          "candidate_ms": 1.415458
+        },
+        {
+          "repetition": 11,
+          "control_ms": 1.462875,
+          "candidate_ms": 1.448958
+        }
+      ],
+      "exact_words": 1712128,
+      "median_control_ms": 1.446729,
+      "median_candidate_ms": 1.444146
+    }
+  ]
+}

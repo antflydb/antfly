@@ -8324,25 +8324,28 @@ fn acquireAutomaticMetalA4bResidentModel(
     ) catch return null;
     if (model_config == null) return null;
 
-    // The managed loader rechecks the artifact and leases the resident peak.
-    // A failed lease leaves the ordinary streamed load available.
-    return manager.acquireFromDirWithPreferredBackendsAndA4bRequest(
-        opts.model_dir,
-        &.{.metal},
-        false,
-        // Keep the model-level KV reservation small for this offline load.
-        // Generation separately leases the complete KV allocation.
-        .{ .residency_mode = .resident, .memory_budget_mb = 16 * 1024, .kv_budget_mb = 64 },
-    ) catch |err| switch (err) {
-        error.A4bUnsupportedArtifact,
-        error.A4bUnsupportedGeometry,
-        error.A4bBudgetTooSmall,
-        error.MemoryBudgetExceeded,
-        error.ResourceLimitExceeded,
-        error.ResourceTemporarilyUnavailable,
-        => null,
-        else => return err,
-    };
+    // The managed loader checks each full-residency budget against live
+    // capacity. Both profiles retain all 128 experts. Generation separately
+    // leases the complete request KV allocation.
+    for ([_]u32{ 16 * 1024, 13_440 }) |memory_budget_mb| {
+        return manager.acquireFromDirWithPreferredBackendsAndA4bRequest(
+            opts.model_dir,
+            &.{.metal},
+            false,
+            .{ .residency_mode = .resident, .memory_budget_mb = memory_budget_mb, .kv_budget_mb = 64 },
+        ) catch |err| switch (err) {
+            error.A4bUnsupportedArtifact,
+            error.A4bUnsupportedGeometry,
+            error.A4bBudgetTooSmall,
+            => return null,
+            error.MemoryBudgetExceeded,
+            error.ResourceLimitExceeded,
+            error.ResourceTemporarilyUnavailable,
+            => continue,
+            else => return err,
+        };
+    }
+    return null;
 }
 
 fn automaticMetalResidentRetry(automatically_admitted: bool, err: anyerror) bool {
