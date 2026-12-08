@@ -25306,9 +25306,12 @@ pub const RaftApplyStore = struct {
             var selected: std.ArrayList(Authorization.Role) = .empty;
             for (inherited) |role| {
                 const instance = std.fmt.bytesToHex(role.instance, .lower);
+                const field_role = for (policy.decrypt_roles) |required| {
+                    if (std.mem.eql(u8, &instance, required)) break true;
+                } else false;
                 if (std.mem.eql(u8, &instance, policy.read_role) or
                     std.mem.eql(u8, &instance, policy.write_role) or
-                    std.mem.eql(u8, &instance, policy.decrypt_role))
+                    std.mem.eql(u8, &instance, policy.decrypt_role) or field_role)
                     try selected.append(a, role);
             }
             break :cut .{ .principal = principal, .roles = selected.items };
@@ -25353,6 +25356,7 @@ pub const RaftApplyStore = struct {
                 .read_role = policy.read_role,
                 .write_role = policy.write_role,
                 .decrypt_role = policy.decrypt_role,
+                .decrypt_roles = policy.decrypt_roles,
             } else null,
         };
     }
@@ -32418,8 +32422,18 @@ pub const RaftApplyStore = struct {
         if (policy.read_role.len != 2 * reader.len) return error.InvalidCatalogRecord;
         _ = std.fmt.hexToBytes(&reader, policy.read_role) catch return error.InvalidCatalogRecord;
         var decryptor: [16]u8 = undefined;
-        if (policy.decrypt_role.len != 2 * decryptor.len) return error.InvalidCatalogRecord;
-        _ = std.fmt.hexToBytes(&decryptor, policy.decrypt_role) catch return error.InvalidCatalogRecord;
+        var column_decryptors: [@import("antfly_local_sources").storage_lite_protected_documents.definition.max_protected_fields][16]u8 = undefined;
+        if (policy.decrypt_roles.len == 0) {
+            if (policy.decrypt_role.len != 2 * decryptor.len) return error.InvalidCatalogRecord;
+            _ = std.fmt.hexToBytes(&decryptor, policy.decrypt_role) catch return error.InvalidCatalogRecord;
+        } else {
+            if (policy.decrypt_roles.len > column_decryptors.len or policy.decrypt_roles.len != policy.fields.len)
+                return error.InvalidCatalogRecord;
+            for (policy.decrypt_roles, column_decryptors[0..policy.decrypt_roles.len]) |role, *id| {
+                if (role.len != 2 * id.len) return error.InvalidCatalogRecord;
+                _ = std.fmt.hexToBytes(id, role) catch return error.InvalidCatalogRecord;
+            }
+        }
         const physical = try a.dupe(u8, binding.physical_name);
         errdefer a.free(physical);
         const definition: system_catalog.ManagedRelationalDefinition = .{
@@ -32427,7 +32441,8 @@ pub const RaftApplyStore = struct {
             .protected_column = policy.field,
             .protected_columns = if (policy.fields.len != 0) policy.fields else null,
             .reader = reader,
-            .decryptor = decryptor,
+            .decryptor = if (policy.decrypt_roles.len == 0) decryptor else null,
+            .column_decryptors = if (policy.decrypt_roles.len != 0) column_decryptors[0..policy.decrypt_roles.len] else null,
             .version = .{ .policy_id = policy.id, .generation = policy.generation, .catalog_epoch = policy.catalog_epoch },
         };
         return .{ .table_id = active.table_id, .name = physical, .managed_relational = try definition.clone(a) };
@@ -89935,6 +89950,13 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
             const multi_replica = try managed_cohort.Replica.attest(scratch, io, .{ .directory = replica_root }, replica_root, multi_scope, identity, 11);
             try multi_replica.requireCandidate(multi_scope, candidate);
             try std.testing.expectError(error.StoreRootEnrollmentChanged, multi_replica.requireCandidate(scope, candidate));
+            var separate = multi_scope;
+            separate.independent_field_roles = true;
+            try std.testing.expectEqual(topology_protocol.managed_field_roles_version, separate.requiredVersion());
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, multi_replica.requireCandidate(separate, candidate));
+            const scoped_replica = try managed_cohort.Replica.attest(scratch, io, .{ .directory = replica_root }, replica_root, separate, identity, 11);
+            try scoped_replica.requireCandidate(separate, candidate);
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, scoped_replica.requireCandidate(multi_scope, candidate));
         }
         try store.applyStandaloneCommand(group, .{ .register_node = .{ .node_id = node } });
         const report: metadata.StoreRecord = .{

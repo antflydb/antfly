@@ -345,29 +345,40 @@ pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedT
     const protected_names = definition.protected_columns orelse &legacy_column;
     if (protected_names.len == 0 or protected_names.len > protected.definition.max_protected_fields)
         return error.InvalidSqlBackendResponse;
-    const decrypt = for (root.managed_plaintext_projections) |projection| {
+    const separate_roles = definition.column_decryptors;
+    if (separate_roles) |roles| {
+        if (definition.protected_columns == null or definition.decryptor != null or roles.len != protected_names.len)
+            return error.InvalidSqlBackendResponse;
+    }
+    var selected: std.StaticBitSet(protected.definition.max_protected_fields) = .empty;
+    if (action == .read) for (root.managed_plaintext_projections) |projection| {
         const field = if (std.mem.lastIndexOfScalar(u8, projection.field, 0)) |at| projection.field[at + 1 ..] else projection.field;
-        if (columnOrdinal(protected_names, field) != null) break true;
-    } else false;
-    if (decrypt) {
-        const decryptor = definition.decryptor orelse return error.Forbidden;
+        const ordinal = columnOrdinal(protected_names, field) orelse continue;
+        if (selected.isSet(ordinal)) continue;
+        const decryptor = if (separate_roles) |roles| roles[ordinal] else definition.decryptor orelse return error.Forbidden;
         for (authority.roles) |role| {
             if (std.mem.eql(u8, &role.instance, &decryptor)) break;
         } else return error.Forbidden;
-    }
+        selected.set(ordinal);
+    };
 
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
     const schema = try protected.column_schema.parseColumns(scratch.allocator(), definition.schema_json, protected_names);
-    const include_private = decrypt or operation == .insert or operation == .update;
-    const columns = try a.alloc(catalog.Column, schema.columns.count() - if (include_private) @as(usize, 0) else schema.private_count);
+    const writing = operation == .insert or operation == .update;
+    const visible_private = if (writing) schema.private_count else selected.count();
+    const columns = try a.alloc(catalog.Column, schema.columns.count() - schema.private_count + visible_private);
     var i: usize = 0;
     for (schema.columns.keys(), schema.columns.values()) |name, kind| {
         const column_type: local.sql_ast.ColumnType = switch (kind) {
             .keyword => .string,
             .integer => .integer,
             .boolean => .boolean,
-            .blob => if (include_private) .bytea else continue,
+            .blob => kind: {
+                const ordinal = columnOrdinal(protected_names, name) orelse return error.InvalidSqlBackendResponse;
+                if (!writing and !selected.isSet(ordinal)) continue;
+                break :kind .bytea;
+            },
         };
         const field = try a.dupe(u8, name);
         columns[i] = .{ .name = field, .path = field, .type = column_type, .nullable = false };
@@ -375,9 +386,15 @@ pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedT
     }
     const named_columns: [][]const u8 = if (definition.protected_columns != null) try a.alloc([]const u8, protected_names.len) else &.{};
     for (named_columns, protected_names[0..named_columns.len]) |*slot, name| slot.* = try a.dupe(u8, name);
+    const projections = try a.alloc([]const u8, selected.count());
+    var selected_iter = selected.iterator(.{});
+    var projection_index: usize = 0;
+    while (selected_iter.next()) |ordinal| : (projection_index += 1) {
+        projections[projection_index] = try a.dupe(u8, protected_names[ordinal]);
+    }
     const binding: catalog.Table = .{
         .managed_relational = definition.version,
-        .managed_private_projection = if (decrypt) try a.dupe(u8, protected_names[0]) else null,
+        .managed_private_projections = projections,
         .managed_private_columns = named_columns,
         .id = table.table_id,
         .physical_name = table.name,
@@ -541,8 +558,10 @@ const Point = struct {
         const a = owned.allocator();
         const value = try std.json.parseFromSliceLeaky(std.json.Value, a, row.json, .{ .allocate = .alloc_always });
         const private = row.private_value;
-        const private_count = if (private != null or self.public_preimage) @max(self.private_names.len, 1) else 0;
-        const public_count = self.columns.len - private_count;
+        var public_count: usize = 0;
+        for (self.columns) |column| {
+            if (column.type != .bytea) public_count += 1;
+        }
         if (value != .object or value.object.count() != public_count) return error.InvalidManagedReadResult;
         for (self.columns) |column| {
             if (column.type == .bytea) {
@@ -561,9 +580,9 @@ const Point = struct {
         const rows = try a.alloc(catalog.Row, 1);
         rows[0] = .{ .id = try a.dupe(u8, self.key), .version = row.version orelse return error.InvalidManagedReadResult, .value = value };
         if (private) |bytes| {
-            var private_cells: [protected.definition.max_protected_fields][]const u8 = undefined;
+            var private_cells: [protected.definition.max_protected_fields]?[]const u8 = undefined;
             if (self.private_names.len != 0)
-                protected.column_values.decode(bytes, self.private_names, private_cells[0..self.private_names.len]) catch return error.InvalidManagedReadResult;
+                protected.column_values.decodeSubset(bytes, self.private_names, private_cells[0..self.private_names.len]) catch return error.InvalidManagedReadResult;
             const scalar = local.sql_scalar;
             const values = try a.alloc(catalog.Row.Cell, self.columns.len);
             const names = try a.alloc([]const u8, self.columns.len);
@@ -572,7 +591,7 @@ const Point = struct {
                 if (column.type == .bytea) {
                     const binary = try a.create(scalar.ByteaValue);
                     const cell_bytes = if (self.private_names.len != 0)
-                        private_cells[columnOrdinal(self.private_names, column.path) orelse return error.InvalidManagedReadResult]
+                        private_cells[columnOrdinal(self.private_names, column.path) orelse return error.InvalidManagedReadResult] orelse return error.Forbidden
                     else
                         bytes;
                     binary.* = .{ .bytes = try a.dupe(u8, cell_bytes) };
@@ -622,7 +641,7 @@ pub fn open(root: *Adapter, a: A, entry: catalog.StatementScan) !catalog.Stateme
         entry.table.physical_name,
         expected,
         0,
-        entry.table.managed_private_projection != null,
+        entry.table.managed_private_projections.len != 0,
         root.context,
     );
     point.* = .{

@@ -81,8 +81,10 @@ pub const Scope = struct {
     /// a file with the multi-path document policy decoder.
     multiple_document_fields: bool = false,
     multiple_relational_columns: bool = false,
+    independent_field_roles: bool = false,
 
     pub fn requiredVersion(self: Scope) u16 {
+        if (self.independent_field_roles) return protocol.managed_field_roles_version;
         if (self.multiple_relational_columns) return protocol.managed_relational_columns_version;
         if (self.multiple_document_fields) return protocol.managed_document_paths_version;
         return if (self.range_count == null) protocol.managed_replica_cohort_version else protocol.managed_cohort_row_bounds_version;
@@ -93,7 +95,8 @@ pub const Scope = struct {
         inline for (@typeInfo(Scope).@"struct".field_names) |field| {
             if ((!std.mem.eql(u8, field, "range_count") or self.range_count != null) and
                 (!std.mem.eql(u8, field, "multiple_document_fields") or self.multiple_document_fields) and
-                (!std.mem.eql(u8, field, "multiple_relational_columns") or self.multiple_relational_columns))
+                (!std.mem.eql(u8, field, "multiple_relational_columns") or self.multiple_relational_columns) and
+                (!std.mem.eql(u8, field, "independent_field_roles") or self.independent_field_roles))
             {
                 try stream.objectField(field);
                 try stream.write(@field(self, field));
@@ -118,6 +121,7 @@ pub const Scope = struct {
             .range_count = if (placement.ranges > 1) placement.ranges else null,
             .multiple_document_fields = pending.definition.policy.fields.len != 0 and pending.definition.relational_schema == null,
             .multiple_relational_columns = pending.definition.policy.fields.len != 0 and pending.definition.relational_schema != null,
+            .independent_field_roles = pending.definition.policy.decrypt_roles.len != 0,
         };
     }
 
@@ -125,6 +129,7 @@ pub const Scope = struct {
         if (std.mem.allEqual(u8, &self.primary_policy, 0) or std.mem.allEqual(u8, &self.field_policy, 0) or
             std.mem.allEqual(u8, &self.definition_digest, 0)) return error.StoreRootEnrollmentChanged;
         if (self.multiple_document_fields and self.multiple_relational_columns) return error.StoreRootEnrollmentChanged;
+        if (self.independent_field_roles and !self.multiple_document_fields and !self.multiple_relational_columns) return error.StoreRootEnrollmentChanged;
         try self.range.validate();
         var hash = std.crypto.hash.Blake3.init(.{});
         hash.update("antfly/managed-range-cohort/v1");
@@ -147,6 +152,7 @@ pub const Scope = struct {
         }
         if (self.multiple_document_fields) hash.update("antfly/managed-range-cohort/multiple-document-fields/v1");
         if (self.multiple_relational_columns) hash.update("antfly/managed-range-cohort/multiple-relational-columns/v1");
+        if (self.independent_field_roles) hash.update("antfly/managed-range-cohort/independent-field-roles/v1");
         var result: [32]u8 = undefined;
         hash.final(&result);
         return result;

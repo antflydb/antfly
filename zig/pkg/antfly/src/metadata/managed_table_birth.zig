@@ -65,6 +65,7 @@ pub const Request = struct {
         var input = (try definitions.Input.parse(a, self.schema_json)) orelse return error.InvalidProtectedFieldPolicy;
         const decl = try input.declaration(a);
         const protocol = @import("topology_protocol.zig");
+        if (decl.grants.decrypt_roles.len != 0) return protocol.managed_field_roles_version;
         if (decl.grants.fields.len != 0) {
             if (decl.relational_schema != null) return protocol.managed_relational_columns_version;
             return protocol.managed_document_paths_version;
@@ -158,6 +159,18 @@ pub const PointRoute = struct {
         read_role: []const u8,
         write_role: []const u8,
         decrypt_role: []const u8,
+        decrypt_roles: []const []const u8 = &.{},
+
+        pub fn jsonStringify(self: GrantAuthority, writer: anytype) !void {
+            try writer.beginObject();
+            inline for (@typeInfo(GrantAuthority).@"struct".field_names) |field| {
+                if (!std.mem.eql(u8, field, "decrypt_roles") or self.decrypt_roles.len != 0) {
+                    try writer.objectField(field);
+                    try writer.write(@field(self, field));
+                }
+            }
+            try writer.endObject();
+        }
     };
 
     pub const max_data_url_bytes = 512;
@@ -453,6 +466,7 @@ pub const Pending = struct {
 
     pub fn protocolVersion(self: Pending) u16 {
         const protocol = @import("topology_protocol.zig");
+        if (self.definition.policy.decrypt_roles.len != 0) return protocol.managed_field_roles_version;
         return if (self.definition.policy.fields.len != 0)
             if (self.definition.relational_schema != null) protocol.managed_relational_columns_version else protocol.managed_document_paths_version
         else if (self.command_fence != null)
@@ -510,7 +524,7 @@ pub const Pending = struct {
         const decl = try input.declaration(a);
         const pending: Pending = .{ .group = group, .cluster = cluster, .namespace_id = request.namespace_id, .catalog_id = oid, .previous_revision = revision, .primary_policy = request.primary_policy, .command_fence = request.command_fence, .definition = .{
             .issuer = request.issuer,
-            .policy = .{ .id = request.policy_id, .database = database, .table = request.logical_name, .table_id = if (physical_id == 0) 1 else physical_id, .field = decl.grants.field, .fields = decl.grants.fields, .generation = 1, .catalog_epoch = epoch, .read_role = decl.grants.read_role, .write_role = decl.grants.write_role, .decrypt_role = decl.grants.decrypt_role, .proof_binding = .{ .namespace = namespace, .physical_name = physical_name } },
+            .policy = .{ .id = request.policy_id, .database = database, .table = request.logical_name, .table_id = if (physical_id == 0) 1 else physical_id, .field = decl.grants.field, .fields = decl.grants.fields, .generation = 1, .catalog_epoch = epoch, .read_role = decl.grants.read_role, .write_role = decl.grants.write_role, .decrypt_role = decl.grants.decrypt_role, .decrypt_roles = decl.grants.decrypt_roles, .proof_binding = .{ .namespace = namespace, .physical_name = physical_name } },
             .relational_schema = decl.relational_schema,
         } };
         try pending.validate(a);
@@ -777,6 +791,18 @@ test "managed table birth binds hidden owner to catalog identity and policy epoc
     var restored_multiple = try checked(a, multiple_bytes);
     defer restored_multiple.deinit();
     try std.testing.expectEqualStrings("patient.diagnosis", restored_multiple.value.definition.policy.fields[1]);
+    var separate = multiple;
+    separate.schema_json =
+        \\{"storage_mode":"protected_document","managed_encryption":{"fields":["patient.notes","patient.diagnosis"],"read_role":"reader","write_role":"author","decrypt_roles":["nurse","doctor"]}}
+    ;
+    try std.testing.expectEqual(protocol.managed_field_roles_version, try separate.reservationProtocolVersion(a));
+    const pending_separate = try Pending.prepare(a, separate, 1, @splat('5'), "app", "public", 41, 8);
+    try std.testing.expectEqual(protocol.managed_field_roles_version, pending_separate.protocolVersion());
+    const separate_bytes = try std.json.Stringify.valueAlloc(a, pending_separate, .{});
+    var restored_separate = try checked(a, separate_bytes);
+    defer restored_separate.deinit();
+    try std.testing.expectEqualStrings("doctor", restored_separate.value.definition.policy.decrypt_roles[1]);
+
     const pending = try Pending.prepare(a, request, 1, @splat('5'), "app", "public", 41, 8);
     const owner = try pending.owner(a);
     try std.testing.expectEqual(names.Phase.reserved, owner.phase);

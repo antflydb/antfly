@@ -10174,7 +10174,8 @@ pub const ApiHttpServer = struct {
                 .revision = route.publication.grant_revision,
                 .user_instance = instance,
                 .required_role = if (access == .write) authority.write_role else authority.read_role,
-                .decrypt_role = if (decrypt) authority.decrypt_role else null,
+                .decrypt_role = if (decrypt and authority.decrypt_roles.len == 0) authority.decrypt_role else null,
+                .decrypt_roles = if (decrypt) authority.decrypt_roles else &.{},
             },
         );
     }
@@ -10457,7 +10458,8 @@ pub const ApiHttpServer = struct {
             .{
                 .revision = route.publication.grant_revision,
                 .required_role = if (access == .read) authority.read_role else authority.write_role,
-                .decrypt_role = if (decrypt) authority.decrypt_role else null,
+                .decrypt_role = if (decrypt and authority.decrypt_roles.len == 0) authority.decrypt_role else null,
+                .decrypt_roles = if (decrypt) authority.decrypt_roles else &.{},
                 .include_principal_instance = tracked,
             },
         );

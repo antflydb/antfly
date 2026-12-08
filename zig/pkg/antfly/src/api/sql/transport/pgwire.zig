@@ -2475,6 +2475,21 @@ test "SQL transaction timestamp pgwire pages preserve exact native values and re
 
 /// The portal owns this entire capsule. No cursor retains Job.runInner's stack
 /// identity, authority, schema binding or temporary request context.
+const max_managed_private_projections = @import("antfly_local_sources").storage_lite_protected_documents.definition.max_protected_fields;
+
+fn managedPolicyProjections(names: []const []const u8, projections: *[max_managed_private_projections]ast.Projection) ![]const ast.Projection {
+    if (names.len > projections.len) return error.InvalidSqlBackendResponse;
+    const populated = projections[0..names.len];
+    for (populated, names) |*projection, name| projection.* = .{ .field = name };
+    return populated;
+}
+
+fn equalProjectionNames(left: []const []const u8, right: []const []const u8) bool {
+    if (left.len != right.len) return false;
+    for (left, right) |a, b| if (!std.mem.eql(u8, a, b)) return false;
+    return true;
+}
+
 const OwnedRead = struct {
     alloc: std.mem.Allocator,
     adapter: *Adapter,
@@ -2505,7 +2520,7 @@ const OwnedRead = struct {
         schema_version: u32 = 0,
         graph_revision: ?u64 = null,
         managed_relational: ?@import("antfly_local_sources").system_catalog_domain.ManagedRelationalVersion = null,
-        managed_private_projection: ?[]const u8 = null,
+        managed_private_projections: []const []const u8 = &.{},
         authority_table: ?catalog.Table = null,
         sql_authorization: ?@import("../../transactions.zig").TableCommitRequest.SqlAuthorization = null,
 
@@ -2516,13 +2531,15 @@ const OwnedRead = struct {
                 .id = graph.graph.incarnation,
                 .graph_revision = graph.graph.revision,
             };
+            const projections = try a.alloc([]const u8, table.managed_private_projections.len);
+            for (projections, table.managed_private_projections) |*copy, name| copy.* = try a.dupe(u8, name);
             return .{
                 .resource = try a.dupe(u8, table.physical_name),
                 .filter = try http.resolveEffectiveRowFilterJson(a, identity, table.physical_name),
                 .id = table.id,
                 .schema_version = table.schema_version,
                 .managed_relational = table.managed_relational,
-                .managed_private_projection = if (table.managed_private_projection) |name| try a.dupe(u8, name) else null,
+                .managed_private_projections = projections,
                 .name = if (table.scope) |scope| .{ .database = try a.dupe(u8, scope.database), .namespace = try a.dupe(u8, scope.namespace), .table = try a.dupe(u8, scope.name) } else null,
             };
         }
@@ -2722,7 +2739,7 @@ const OwnedRead = struct {
         self.plan = plan;
         self.admission = admission;
         moved = true;
-        const plaintext = if (binding.table) |table| table.managed_private_projection != null else false;
+        const plaintext = if (binding.table) |table| table.managed_private_projections.len != 0 else false;
         return .{ .context = self, .columns = columns, .next = next, .close = close, .detach = if (plaintext) null else detach, .validate = validate, .copy_out = if (plan.compiled().statement == .copy_to) plan.compiled().statement.copy_to.options else null };
     }
 
@@ -2755,15 +2772,15 @@ const OwnedRead = struct {
         const catalog_backend = adapter.backend();
         for (self.policies) |policy| if (policy.name) |name| {
             var scoped = adapter;
-            const projection = [1]ast.Projection{.{ .field = policy.managed_private_projection orelse "" }};
-            if (policy.managed_private_projection != null) scoped.managed_plaintext_projections = &projection;
+            var projections: [max_managed_private_projections]ast.Projection = undefined;
+            scoped.managed_plaintext_projections = try managedPolicyProjections(policy.managed_private_projections, &projections);
             var effective: ?http.AuthenticatedIdentity = null;
             defer if (effective) |*identity| identity.deinit(self.adapter.server.alloc);
             if (policy.authority_table) |pinned| {
                 effective = try http.cloneCatalogIdentity(self.adapter.server.alloc, @import("../execution/read_authority.zig").context(pinned).?.effective);
                 scoped.identity = &effective;
             }
-            const resolver = if (effective != null or policy.managed_private_projection != null) scoped.backend() else catalog_backend;
+            const resolver = if (effective != null or policy.managed_private_projections.len != 0) scoped.backend() else catalog_backend;
             const table = try resolver.vtable.resolve(resolver.ptr, alloc, name, .read);
             if (table.id != policy.id or table.schema_version != policy.schema_version or !std.mem.eql(u8, table.physical_name, policy.resource)) return error.CatalogGenerationChanged;
         };
@@ -3272,12 +3289,12 @@ const RetainedRead = struct {
                 .database = name.database orelse return error.InvalidSqlBackendResponse,
                 .namespace = name.namespace orelse return error.InvalidSqlBackendResponse,
             };
-            const projection = [1]ast.Projection{.{ .field = policy.managed_private_projection orelse "" }};
-            if (policy.managed_private_projection != null) adapter.managed_plaintext_projections = &projection;
+            var projections: [max_managed_private_projections]ast.Projection = undefined;
+            adapter.managed_plaintext_projections = try managedPolicyProjections(policy.managed_private_projections, &projections);
             const backend = adapter.backend();
             const table = try backend.vtable.resolve(backend.ptr, a, name, .read);
             if (table.id != policy.id or !std.mem.eql(u8, table.physical_name, policy.resource) or
-                !std.mem.eql(u8, table.managed_private_projection orelse "", policy.managed_private_projection orelse "") or
+                !equalProjectionNames(table.managed_private_projections, policy.managed_private_projections) or
                 !std.meta.eql(table.managed_relational, @as(?@TypeOf(expected), expected))) return error.CatalogGenerationChanged;
         }
     }
@@ -4171,7 +4188,7 @@ const Job = struct {
             self.description = .{
                 .is_select = compiled.statement == .select,
                 .stamp = if (probe.sampled and probe.catalog == null) null else .{ .catalog = probe.catalog, .authority = authority_revision, .reusable = !compiled.uses_current_setting and !describe_freeze },
-                .cursor_readable = compiled.statement == .select and (description.binding.table == null or description.binding.table.?.managed_private_projection == null),
+                .cursor_readable = compiled.statement == .select and (description.binding.table == null or description.binding.table.?.managed_private_projections.len == 0),
                 .copy_out = if (compiled.statement == .copy_to and compiled.statement.copy_to.target == null) try compiled.statement.copy_to.options.clone(self.alloc) else null,
                 .copy_in = if (copy_columns != null and compiled.statement.copy_from.target == null) .{ .freeze_admitted = describe_freeze and self.request.copy_freeze_admission, .source_statement = if (compiled.statement.copy_from.predicate != null or describe_freeze) try self.alloc.dupe(u8, self.request.statement) else null, .table = try cloneName(self.alloc, compiled.statement.copy_from.table), .columns = copy_columns.?, .options = try compiled.statement.copy_from.options.clone(self.alloc) } else null,
                 .columns = if (managed_write != null and managed_write.?.returnsReceipt())

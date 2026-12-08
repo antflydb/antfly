@@ -524,7 +524,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             },
             timeout=10,
         ).raise_for_status()
-        reader_role, writer_role, decrypt_role = roles
+        reader_role, writer_role, decrypt_role, *diagnosis_roles = roles
         with requests.Session() as session:
             session.auth = (reader, password)
             document = tables + "/documents/visit-a"
@@ -573,7 +573,17 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             ).raise_for_status()
             private = session.get(document, params={"decrypt": "true"}, timeout=5)
             assert private.status_code == 200
-            assert private.json() == private_row
+            if diagnosis_roles:
+                assert private.json() == {**public_row, "notes": notes}
+                requests.post(
+                    membership, auth=admin, json={"role": diagnosis_roles[0]}, timeout=5
+                ).raise_for_status()
+                assert (
+                    session.get(document, params={"decrypt": "true"}, timeout=5).json()
+                    == private_row
+                )
+            else:
+                assert private.json() == private_row
             assert private.headers["Cache-Control"] == "private, no-store"
             assert (
                 private.headers["X-Antfly-Version"]
@@ -582,6 +592,19 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             requests.delete(
                 membership, auth=admin, params={"role": decrypt_role}, timeout=5
             ).raise_for_status()
+            if diagnosis_roles:
+                remaining = session.get(document, params={"decrypt": "true"}, timeout=5)
+                assert remaining.status_code == 200
+                assert remaining.json() == {
+                    **public_row,
+                    "patient": {"ward": 14, "diagnosis": diagnosis},
+                }
+                requests.delete(
+                    membership,
+                    auth=admin,
+                    params={"role": diagnosis_roles[0]},
+                    timeout=5,
+                ).raise_for_status()
             assert (
                 session.get(document, params={"decrypt": "true"}, timeout=5).status_code
                 == 403
@@ -606,9 +629,12 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
         else None
     )
     mixed_relational = (
-        request.node.name == "test_clustered_relational_column_replacement"
+        getattr(request.node, "originalname", request.node.name)
+        == "test_clustered_relational_column_replacement"
     )
-    if mixed_relational:
+    if callspec is not None and callspec.params.get("independent_roles"):
+        previous_package = os.environ.get("ANTFLY_PRE_FIELD_ROLES_BIN")
+    elif mixed_relational:
         previous_package = os.environ.get("ANTFLY_PRE_RELATIONAL_COLUMNS_BIN")
     if previous_package:
         previous = Path(previous_package).resolve(strict=True)
@@ -628,12 +654,17 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("storage_mode", "failover", "multiple_fields"),
+    ("storage_mode", "failover", "multiple_fields", "independent_roles"),
     [
-        pytest.param("protected_document", False, False, id="document"),
-        pytest.param("protected_document", True, False, id="document-leader-failover"),
-        pytest.param("protected_document", True, True, id="document-multiple-fields"),
-        pytest.param("protected_relational", False, False, id="relational"),
+        pytest.param("protected_document", False, False, False, id="document"),
+        pytest.param(
+            "protected_document", True, False, False, id="document-leader-failover"
+        ),
+        pytest.param(
+            "protected_document", True, True, False, id="document-multiple-fields"
+        ),
+        pytest.param("protected_document", True, True, True, id="document-field-roles"),
+        pytest.param("protected_relational", False, False, False, id="relational"),
     ],
 )
 def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
@@ -641,6 +672,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
     storage_mode,
     failover,
     multiple_fields,
+    independent_roles,
 ):
     psycopg = pytest.importorskip("psycopg")
     cluster = managed_enrollment_cluster
@@ -682,6 +714,8 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
         response.raise_for_status()
 
     role_names = ("enrollment_reader", "enrollment_writer", "enrollment_clinician")
+    if independent_roles:
+        role_names += ("enrollment_diagnosis",)
     role_ids = role_names
     columns = ""
     if storage_mode == "protected_relational":
@@ -701,7 +735,12 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
         )
         columns = "visits BIGINT NOT NULL, notes BYTEA NOT NULL"
 
-    read_role, write_role, decrypt_role = role_ids
+    read_role, write_role, decrypt_role, *diagnosis_roles = role_ids
+    decrypt_grants = (
+        {"decrypt_roles": [decrypt_role, *diagnosis_roles]}
+        if independent_roles
+        else {"decrypt_role": decrypt_role}
+    )
     grants = json.dumps(
         {
             **(
@@ -711,7 +750,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             ),
             "read_role": read_role,
             "write_role": write_role,
-            "decrypt_role": decrypt_role,
+            **decrypt_grants,
         }
     )
     sql = (
@@ -1282,7 +1321,12 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
         assert_no_cleartext(replica_root, tuple(secrets_to_scan))
 
 
-def test_clustered_relational_column_replacement(managed_enrollment_cluster):
+@pytest.mark.parametrize(
+    "independent_roles", [False, True], ids=["shared-role", "separate-roles"]
+)
+def test_clustered_relational_column_replacement(
+    managed_enrollment_cluster, independent_roles
+):
     psycopg = pytest.importorskip("psycopg")
     cluster = managed_enrollment_cluster
     origin = cluster.current_metadata_leader()
@@ -1290,7 +1334,9 @@ def test_clustered_relational_column_replacement(managed_enrollment_cluster):
     writer = ("column_writer", secrets.token_hex(16))
     reader = ("column_reader", secrets.token_hex(16))
     target = {"database": "default", "namespace": "public", "table": "column_records"}
-    role_names = ("column_read", "column_write", "column_decrypt")
+    role_names = ["column_read", "column_write", "column_decrypt"]
+    if independent_roles:
+        role_names.append("notes_decrypt")
     policy_id = secrets.token_hex(16)
     keyring_id = secrets.token_hex(16)
 
@@ -1315,14 +1361,19 @@ def test_clustered_relational_column_replacement(managed_enrollment_cluster):
         timeout_s=30,
     )
     assert authority is not None, cluster.debug_logs()
-    assert [role["name"] for role in authority["roles"]] == list(role_names)
+    assert [role["name"] for role in authority["roles"]] == role_names
     roles = [_binary_hex(role["instance"]) for role in authority["roles"]]
+    decrypt_grants = (
+        {"decrypt_roles": roles[2:]}
+        if independent_roles
+        else {"decrypt_role": roles[2]}
+    )
     grants = json.dumps(
         dict(
             fields=["attachment", "notes"],
             read_role=roles[0],
             write_role=roles[1],
-            decrypt_role=roles[2],
+            **decrypt_grants,
         )
     )
     statement = (
@@ -1454,6 +1505,30 @@ def test_clustered_relational_column_replacement(managed_enrollment_cluster):
             ).statusmessage
             == "UPDATE 1"
         )
+        if independent_roles:
+            attachment_select = "SELECT attachment FROM column_records WHERE _id = %s"
+            notes_select = "SELECT notes FROM column_records WHERE _id = %s"
+            assert reads.execute(
+                attachment_select, (row_key,), prepare=True
+            ).fetchall() == [(attachment,)]
+            for statement in (notes_select, readback):
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    reads.execute(statement, (row_key,), prepare=True)
+            with connect(admin) as conn:
+                conn.execute(f"GRANT {role_names[3]} TO {reader[0]}")
+            assert reads.execute(readback, (row_key,), prepare=True).fetchall() == [
+                (notes_marker, attachment, 2)
+            ]
+            with connect(admin) as conn:
+                conn.execute(f"REVOKE {role_names[2]} FROM {reader[0]}")
+            for statement in (attachment_select, readback):
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    reads.execute(statement, (row_key,), prepare=True)
+            assert reads.execute(notes_select, (row_key,), prepare=True).fetchall() == [
+                (notes_marker,)
+            ]
+            with connect(admin) as conn:
+                conn.execute(f"GRANT {role_names[2]} TO {reader[0]}")
         assert reads.execute(readback, (row_key,), prepare=True).fetchall() == [
             (notes_marker, attachment, 2)
         ]

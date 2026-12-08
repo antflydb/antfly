@@ -241,6 +241,7 @@ pub const ManagedRelationalDefinition = struct {
     reader: [16]u8,
     decryptor: ?[16]u8 = null,
     protected_columns: ?[]const []const u8 = null,
+    column_decryptors: ?[]const [16]u8 = null,
 
     pub fn clone(self: @This(), a: std.mem.Allocator) !@This() {
         var owned = self;
@@ -248,6 +249,8 @@ pub const ManagedRelationalDefinition = struct {
         errdefer a.free(owned.schema_json);
         owned.protected_column = try a.dupe(u8, self.protected_column);
         errdefer a.free(owned.protected_column);
+        if (self.column_decryptors) |roles| owned.column_decryptors = try a.dupe([16]u8, roles);
+        errdefer if (owned.column_decryptors) |roles| a.free(roles);
         if (self.protected_columns) |columns| {
             const copies = try a.alloc([]const u8, columns.len);
             errdefer a.free(copies);
@@ -265,6 +268,7 @@ pub const ManagedRelationalDefinition = struct {
     fn deinit(self: @This(), a: std.mem.Allocator) void {
         a.free(self.schema_json);
         a.free(self.protected_column);
+        if (self.column_decryptors) |roles| a.free(roles);
         if (self.protected_columns) |columns| {
             for (columns) |name| a.free(name);
             a.free(columns);
@@ -275,8 +279,10 @@ pub const ManagedRelationalDefinition = struct {
         if (self.protected_columns != null) {
             try writer.beginObject();
             inline for (@typeInfo(@This()).@"struct".field_names) |field| {
-                try writer.objectField(field);
-                try writer.write(@field(self, field));
+                if (!std.mem.eql(u8, field, "column_decryptors") or self.column_decryptors != null) {
+                    try writer.objectField(field);
+                    try writer.write(@field(self, field));
+                }
             }
             return writer.endObject();
         }
