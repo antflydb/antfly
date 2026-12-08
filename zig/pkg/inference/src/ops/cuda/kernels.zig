@@ -305,6 +305,8 @@ pub const GeneratedGqaScorePreworkRoute = enum(u8) {
     }
 };
 
+pub const gb10_a4b_global_score_capacity = 5120;
+
 pub const GeneratedGqaScorePreworkRequest = struct {
     batch: usize,
     q_seq_len: usize,
@@ -323,6 +325,7 @@ pub const GeneratedGqaScorePreworkRequest = struct {
     format: u32,
     value_format: u32,
     physical_token_capacity: usize,
+    decode_scalars_present: bool = false,
 };
 
 pub const GeneratedGqaScorePreworkSelection = struct {
@@ -525,12 +528,17 @@ fn generatedGqaScorePreworkSelectionFor(
         request.num_kv_heads == 2 and request.head_dim == 512 and request.sliding_window == 0 and
         request.format == 2 and request.value_format == 2 and
         request.key_row_bytes == f16_row_bytes and request.value_row_bytes == f16_row_bytes and
-        (mode == .explicit or request.kv_seq_len >= 29) and request.kv_seq_len <= 5120)
+        (mode == .explicit or request.kv_seq_len >= 29))
     {
-        if (request.kv_seq_len <= standard_capacity) return .{ .route = .gemma4_f16_global, .score_capacity = standard_capacity };
-        // Route identity is part of the CUDA graph key. Crossing this boundary
-        // changes both the launch function and its fixed score stride.
-        return .{ .route = .paged_f16_hd512_cap5120, .score_capacity = 5120 };
+        // Device scalars change the visible context between graph replays.
+        // Keep the global stride large enough for the mapped logical pages.
+        const score_tokens = if (request.decode_scalars_present)
+            if (request.block_count == 0) request.physical_token_capacity else std.math.mul(usize, request.block_count, request.page_size_tokens) catch return null
+        else
+            request.kv_seq_len;
+        if (score_tokens > gb10_a4b_global_score_capacity) return null;
+        if (score_tokens <= standard_capacity) return .{ .route = .gemma4_f16_global, .score_capacity = standard_capacity };
+        return .{ .route = .paged_f16_hd512_cap5120, .score_capacity = gb10_a4b_global_score_capacity };
     }
     if (request.kv_seq_len > standard_capacity) return null;
 
@@ -22511,6 +22519,20 @@ test "GB10 A4B paged score prework selects measured local and global F16 layouts
         try std.testing.expectEqual(@as(?usize, 327680), long.workspaceBytes(16));
         try std.testing.expect(generatedGqaScorePreworkSelectionFor(request, .automatic, 12, 0) == null);
     }
+    request.kv_seq_len = 3750;
+    request.block_count = 134;
+    request.physical_token_capacity = 8192;
+    request.decode_scalars_present = true;
+    const captured = generatedGqaScorePreworkSelectionFor(request, .automatic, 12, 1) orelse
+        return error.MissingScorePreworkSelection;
+    try std.testing.expectEqual(GeneratedGqaScorePreworkRoute.paged_f16_hd512_cap5120, captured.route);
+    try std.testing.expectEqual(@as(u16, gb10_a4b_global_score_capacity), captured.score_capacity);
+    request.block_count = 161;
+    try std.testing.expect(generatedGqaScorePreworkSelectionFor(request, .automatic, 12, 1) == null);
+    request.decode_scalars_present = false;
+    const eager = generatedGqaScorePreworkSelectionFor(request, .automatic, 12, 1) orelse
+        return error.MissingScorePreworkSelection;
+    try std.testing.expectEqual(GeneratedGqaScorePreworkRoute.gemma4_f16_global, eager.route);
     request.kv_seq_len = 5121;
     try std.testing.expect(generatedGqaScorePreworkSelectionFor(request, .automatic, 12, 1) == null);
     request.kv_seq_len = 4261;

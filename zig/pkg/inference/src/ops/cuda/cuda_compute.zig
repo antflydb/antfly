@@ -10708,7 +10708,11 @@ pub const CudaCompute = struct {
         // Installed artifact-qualified automatic plans and explicit experiments
         // share the same bounded paged-KV contract. Default promotion still
         // requires pure greedy generation and every capture/storage safety gate.
-        const planned_replay = self.gemma4_dense_qualified and self.gemma4_native_plan != null and (explicit_mode or automaticNativeDecodeReplayQualified(self));
+        const explicit_a4b_replay = explicit_mode and self.a4b_runtime != null and
+            self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1;
+        const planned_replay = explicit_a4b_replay or
+            (self.gemma4_dense_qualified and self.gemma4_native_plan != null and
+                (explicit_mode or automaticNativeDecodeReplayQualified(self)));
         if ((!self.gemma4_e4b_sm89_qualified and !planned_replay) or (explicit_mode and !cudaDecodeGraphReplayEnabled()) or
             (!explicit_mode and (!allow_default or
                 !cuda_artifact.hasBf16WmmaCodeFor(self.ctx.info.compute_major, self.ctx.info.compute_minor) or
@@ -10719,7 +10723,8 @@ pub const CudaCompute = struct {
             self.resident_training_cache or self.execution_scope != null or
             self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return null;
         self.gemma4_request_replay_disabled = false;
-        const capacity = gemma4RequestReplayCapacity(prompt, output) orelse {
+        const maximum_positions = if (explicit_a4b_replay) kernels_mod.gb10_a4b_global_score_capacity else 4096;
+        const capacity = gemma4RequestReplayCapacity(prompt, output, maximum_positions) orelse {
             // Automatic promotion is bounded, including explicit "auto".
             // Only required replay fails closed outside the qualified envelope.
             if (cudaDecodeGraphReplayMode() == .required) return error.CudaGraphReplayRequired;
@@ -18928,25 +18933,28 @@ fn cudaDebugGraphPersistentReplayEnabled(self: *const CudaCompute) bool {
 // This initial envelope covers the qualified short-text, page, 2K and media
 // requests, including their EOS quality probes. Longer requests keep the
 // existing capacity policy until they have their own replay qualification.
-fn gemma4RequestReplayCapacity(prompt: usize, output: usize) ?usize {
+fn gemma4RequestReplayCapacity(prompt: usize, output: usize, maximum_positions: usize) ?usize {
     if (prompt == 0 or output == 0 or output > 512) return null;
     const total = std.math.add(usize, prompt, output) catch return null;
-    if (total > 4096) return null;
+    if (total > maximum_positions) return null;
     return std.mem.alignForward(usize, total, 16);
 }
 
 test "Gemma4 CUDA request replay capacity covers the admitted decode tail" {
-    try std.testing.expectEqual(@as(?usize, 288), gemma4RequestReplayCapacity(32, 256));
-    try std.testing.expectEqual(@as(?usize, 560), gemma4RequestReplayCapacity(419, 128));
-    try std.testing.expectEqual(@as(?usize, 1840), gemma4RequestReplayCapacity(1775, 64));
-    try std.testing.expectEqual(@as(?usize, 352), gemma4RequestReplayCapacity(278, 64));
-    try std.testing.expectEqual(@as(?usize, 144), gemma4RequestReplayCapacity(80, 64));
-    try std.testing.expectEqual(@as(?usize, 4096), gemma4RequestReplayCapacity(4095, 1));
-    try std.testing.expect(gemma4RequestReplayCapacity(4096, 1) == null);
-    try std.testing.expect(gemma4RequestReplayCapacity(1, 513) == null);
-    try std.testing.expect(gemma4RequestReplayCapacity(0, 64) == null);
-    try std.testing.expect(gemma4RequestReplayCapacity(32, 0) == null);
-    try std.testing.expect(gemma4RequestReplayCapacity(std.math.maxInt(usize), 64) == null);
+    try std.testing.expectEqual(@as(?usize, 288), gemma4RequestReplayCapacity(32, 256, 4096));
+    try std.testing.expectEqual(@as(?usize, 560), gemma4RequestReplayCapacity(419, 128, 4096));
+    try std.testing.expectEqual(@as(?usize, 1840), gemma4RequestReplayCapacity(1775, 64, 4096));
+    try std.testing.expectEqual(@as(?usize, 352), gemma4RequestReplayCapacity(278, 64, 4096));
+    try std.testing.expectEqual(@as(?usize, 144), gemma4RequestReplayCapacity(80, 64, 4096));
+    try std.testing.expectEqual(@as(?usize, 4096), gemma4RequestReplayCapacity(4095, 1, 4096));
+    try std.testing.expect(gemma4RequestReplayCapacity(4096, 1, 4096) == null);
+    try std.testing.expect(gemma4RequestReplayCapacity(1, 513, 4096) == null);
+    try std.testing.expect(gemma4RequestReplayCapacity(0, 64, 4096) == null);
+    try std.testing.expect(gemma4RequestReplayCapacity(32, 0, 4096) == null);
+    try std.testing.expect(gemma4RequestReplayCapacity(std.math.maxInt(usize), 64, 4096) == null);
+    try std.testing.expect(gemma4RequestReplayCapacity(3750, 512, 4096) == null);
+    try std.testing.expectEqual(@as(?usize, 4272), gemma4RequestReplayCapacity(3750, 512, kernels_mod.gb10_a4b_global_score_capacity));
+    try std.testing.expect(gemma4RequestReplayCapacity(4609, 512, kernels_mod.gb10_a4b_global_score_capacity) == null);
 }
 
 fn cudaDebugGraphForcedKvReplayCapacityTokens(self: *const CudaCompute) ?usize {
