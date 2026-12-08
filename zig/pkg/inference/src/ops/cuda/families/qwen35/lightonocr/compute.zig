@@ -1591,7 +1591,7 @@ test "LightOnOCR3 CUDA batched attention preserves page bindings and validates b
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = CudaCompute.init(a) catch |err| switch (err) {
-        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        error.CudaUnavailable, error.NoCudaDevices => if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return err else return error.SkipZigTest,
         else => return err,
     };
     defer compute.deinit();
@@ -2474,7 +2474,7 @@ test "LightOnOCR3 CUDA compact vision norm QKV preserves rounded normalization F
     const a = std.testing.allocator;
     for ([_]usize{ 768, 1024 }) |dim| {
         var compute = CudaCompute.init(a) catch |err| switch (err) {
-            error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+            error.CudaUnavailable, error.NoCudaDevices => if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return err else return error.SkipZigTest,
             else => return err,
         };
         defer compute.deinit();

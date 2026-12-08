@@ -775,7 +775,7 @@ test "LightOnOCR3 CUDA Florence fused attention QKV matches both original layout
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = CudaCompute.init(a) catch |err| switch (err) {
-        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        error.CudaUnavailable, error.NoCudaDevices => if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return err else return error.SkipZigTest,
         else => return err,
     };
     defer compute.deinit();
@@ -843,7 +843,7 @@ test "LightOnOCR3 CUDA Florence fused KV append preserves exact bits active pref
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = CudaCompute.init(a) catch |err| switch (err) {
-        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        error.CudaUnavailable, error.NoCudaDevices => if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return err else return error.SkipZigTest,
         else => return err,
     };
     defer compute.deinit();

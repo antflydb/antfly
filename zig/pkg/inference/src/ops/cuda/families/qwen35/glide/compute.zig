@@ -403,7 +403,7 @@ test "GLiDE CUDA shared projection staging matches independent projections" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = CudaCompute.init(a) catch |err| switch (@as(anyerror, err)) {
-        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        error.CudaUnavailable, error.NoCudaDevices => if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return err else return error.SkipZigTest,
         else => return err,
     };
     defer compute.deinit();
@@ -464,7 +464,7 @@ test "GLiDE CUDA packed encoder preserves local global and pruned row attention"
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = CudaCompute.init(a) catch |err| switch (@as(anyerror, err)) {
-        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        error.CudaUnavailable, error.NoCudaDevices => if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return err else return error.SkipZigTest,
         else => return err,
     };
     defer compute.deinit();
@@ -561,7 +561,7 @@ test "GLiDE CUDA compact attention preserves KV groups and query tile tails" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = CudaCompute.init(a) catch |err| switch (@as(anyerror, err)) {
-        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        error.CudaUnavailable, error.NoCudaDevices => if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return err else return error.SkipZigTest,
         else => return err,
     };
     defer compute.deinit();
@@ -623,7 +623,7 @@ test "GLiDE CUDA grouped attention matches dense oracle and rejects invalid work
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = CudaCompute.init(a) catch |err| switch (@as(anyerror, err)) {
-        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        error.CudaUnavailable, error.NoCudaDevices => if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return err else return error.SkipZigTest,
         else => return err,
     };
     defer compute.deinit();

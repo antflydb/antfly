@@ -17303,7 +17303,7 @@ const CudaHostAdmissionTests = if (build_options.enable_cuda) struct {
         defer if (host) |*lease| lease.release();
         host.?.lifetime = (try manager.retainResourceLifetime()).leaseLifetime();
         var compute = @import("../ops/cuda/cuda_compute.zig").CudaCompute.init(a) catch |err| switch (@as(anyerror, err)) {
-            error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+            error.CudaUnavailable, error.NoCudaDevices => if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return err else return error.SkipZigTest,
             else => return err,
         };
         var alive = true;

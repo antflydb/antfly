@@ -10312,7 +10312,7 @@ test "Gemma4 CUDA mapped F32 projector linear preserves orientation and repeated
     const a = std.testing.allocator;
     const compat = @import("../io/compat.zig");
     var compute = @import("../ops/cuda/cuda_compute.zig").CudaCompute.init(a) catch |err| switch (@as(anyerror, err)) {
-        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        error.CudaUnavailable, error.NoCudaDevices => if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return err else return error.SkipZigTest,
         else => return err,
     };
     defer compute.deinit();
@@ -13636,7 +13636,7 @@ test "Gemma4 CUDA projector request caches share weights only within one store i
     const a = std.testing.allocator;
     const compat = @import("../io/compat.zig");
     var compute = @import("../ops/cuda/cuda_compute.zig").CudaCompute.init(a) catch |err| switch (@as(anyerror, err)) {
-        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        error.CudaUnavailable, error.NoCudaDevices => if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return err else return error.SkipZigTest,
         else => return err,
     };
     defer compute.deinit();
@@ -13687,7 +13687,7 @@ test "Gemma4 CUDA fused audio frontend preserves FFT oracle and masked mel rows"
     const setting = try AudioTestEnv.set(name, "1");
     defer setting.deinit();
     var compute = cuda.CudaCompute.init(a) catch |err| switch (@as(anyerror, err)) {
-        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        error.CudaUnavailable, error.NoCudaDevices => if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return err else return error.SkipZigTest,
         else => return err,
     };
     defer compute.deinit();

@@ -728,7 +728,7 @@ test "LightOnOCR3 CUDA 128 page recurrent partitioning preserves both original 6
     const recurrent = @import("gated_delta.zig");
     for ([_]usize{ 16, 32 }) |vh| {
         var compute = CudaCompute.init(a) catch |err| switch (err) {
-            error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+            error.CudaUnavailable, error.NoCudaDevices => if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return err else return error.SkipZigTest,
             else => return err,
         };
         defer compute.deinit();
@@ -1086,7 +1086,7 @@ test "GLiDE CUDA chunked linear core matches recurrence and resets row history" 
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = CudaCompute.init(a) catch |err| switch (@as(anyerror, err)) {
-        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        error.CudaUnavailable, error.NoCudaDevices => if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return err else return error.SkipZigTest,
         else => return err,
     };
     defer compute.deinit();
