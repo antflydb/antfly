@@ -1823,32 +1823,35 @@ fn planPublicationAudience(alloc: Allocator, reader: Reader, plan: *Plan, artifa
     }
 }
 
-/// Read the historical source identities known to this owner. The result
-/// covers publications that recorded their audience in this storage image.
-pub fn publicationAudienceAlloc(alloc: Allocator, reader: Reader, artifact: []const u8) ![][]u8 {
-    const prefix = try publicationAudiencePrefixAlloc(alloc, artifact);
-    defer alloc.free(prefix);
+/// Read the union of recorded source identities for these artifacts. The
+/// caller supplies a single snapshot for all prefixes.
+pub fn publicationAudienceAlloc(alloc: Allocator, reader: Reader, artifacts: []const []const u8) ![][]const u8 {
     const Collect = struct {
         alloc: Allocator,
-        prefix_len: usize,
-        tables: std.ArrayListUnmanaged([]u8) = .empty,
+        prefix_len: usize = 0,
+        tables: std.StringArrayHashMapUnmanaged(void) = .empty,
 
         fn visit(ptr: *anyopaque, key: []const u8, value: []const u8) anyerror!bool {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (key.len < self.prefix_len or value.len != 0) return error.InvalidDependencyState;
-            const table = try self.alloc.dupe(u8, key[self.prefix_len..]);
+            const identity = key[self.prefix_len..];
+            if (self.tables.contains(identity)) return true;
+            const table = try self.alloc.dupe(u8, identity);
             errdefer self.alloc.free(table);
-            try self.tables.append(self.alloc, table);
+            try self.tables.put(self.alloc, table, {});
             return true;
         }
     };
-    var collect: Collect = .{ .alloc = alloc, .prefix_len = prefix.len };
-    errdefer {
-        for (collect.tables.items) |table| alloc.free(table);
-        collect.tables.deinit(alloc);
+    var collect: Collect = .{ .alloc = alloc };
+    defer collect.tables.deinit(alloc);
+    errdefer for (collect.tables.keys()) |table| alloc.free(table);
+    for (artifacts) |artifact| {
+        const prefix = try publicationAudiencePrefixAlloc(alloc, artifact);
+        defer alloc.free(prefix);
+        collect.prefix_len = prefix.len;
+        try reader.scanPrefix(alloc, prefix, .{ .ptr = &collect, .visit_fn = Collect.visit });
     }
-    try reader.scanPrefix(alloc, prefix, .{ .ptr = &collect, .visit_fn = Collect.visit });
-    return collect.tables.toOwnedSlice(alloc);
+    return alloc.dupe([]const u8, collect.tables.keys());
 }
 
 /// Copy subscription and impact hints for documents in `[lower, upper)` from
@@ -2553,17 +2556,20 @@ test "publication audience survives replacement and split without recording reje
     defer alloc.free(pruned);
     try testing.expect((try source.reader().get(alloc, pruned)) == null);
 
+    try planPublicationAudience(alloc, source.reader(), &plan, "second", "{\"t:3\":\"43\",\"t:4\":\"44\"}");
+    try planPublicationAudience(alloc, source.reader(), &plan, "unselected", "{\"t:5\":\"45\"}");
+    try commit(&source, &plan);
     var child = MemoryStore{ .alloc = alloc };
     defer child.deinit();
     _ = try copyHintsForRange(alloc, source.reader(), &plan, "m", "z");
     try commit(&child, &plan);
-    const audience = try publicationAudienceAlloc(alloc, child.reader(), "summary");
+    const audience = try publicationAudienceAlloc(alloc, child.reader(), &.{ "summary", "second", "missing" });
     defer {
         for (audience) |table| alloc.free(table);
         alloc.free(audience);
     }
-    try testing.expectEqual(@as(usize, 3), audience.len);
-    for (audience, &[_][]const u8{ "t:1", "t:2", "t:3" }) |actual, expected| try testing.expectEqualStrings(expected, actual);
+    try testing.expectEqual(@as(usize, 4), audience.len);
+    for (audience, &[_][]const u8{ "t:1", "t:2", "t:3", "t:4" }) |actual, expected| try testing.expectEqualStrings(expected, actual);
 }
 
 test "split copies delivered inbox notices and publish intents for the moved range" {

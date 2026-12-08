@@ -467,7 +467,9 @@ each child because an index can retain effects of earlier publications.
 Older Raft entries replay without adding audience entries. Upgrade
 standby readers before enabling protocol 81 on writers.
 
-The owner can read the recorded audience by artifact name. Search
+The owner can return the union of recorded source identities for selected
+artifact names in one storage snapshot. A missing entry provides no
+evidence about outputs produced before audience recording began. Search
 admission still uses the declared audience. Enforcing the historical
 audience at the search read cut, qualifying pre-81 and portable restore
 coverage, and carrying inherited field grants through producers remain

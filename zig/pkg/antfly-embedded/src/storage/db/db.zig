@@ -36290,11 +36290,18 @@ pub const DB = struct {
                     },
                     .artifact_projection_evidence => try self.writeArtifactProjectionEvidence(alloc, read, &stream),
                     .artifact_publication_audience => {
-                        if (read.key.len != 0 or read.names.len != 1 or read.names[0].len == 0) return error.InvalidArgument;
+                        const max_names = @import("context_host_wire.zig").max_artifact_publication_audience_names;
+                        if (read.key.len != 0 or read.names.len == 0 or read.names.len > max_names) return error.InvalidArgument;
+                        for (read.names, 0..) |name, i| {
+                            if (name.len == 0) return error.InvalidArgument;
+                            for (read.names[0..i]) |previous| {
+                                if (std.mem.eql(u8, name, previous)) return error.InvalidArgument;
+                            }
+                        }
                         var read_txn = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
                         defer read_txn.abort();
                         var txn_reader: context_dependency_store.TxnReader(@TypeOf(read_txn)) = .{ .txn = &read_txn };
-                        const audience = try context_dependency_store.publicationAudienceAlloc(alloc, txn_reader.reader(), read.names[0]);
+                        const audience = try context_dependency_store.publicationAudienceAlloc(alloc, txn_reader.reader(), read.names);
                         defer {
                             for (audience) |identity| alloc.free(identity);
                             alloc.free(audience);
@@ -174872,13 +174879,15 @@ test "db context sources evaluate antfly filter trees with storage row filters" 
     try std.testing.expect(publication.payload.len != 0);
     try std.testing.expectEqualStrings(manifest, publication.manifest);
     const wire = @import("context_host_wire.zig");
-    const audience_control = "{\"mode\":\"context_read\",\"context\":{\"op\":\"artifact_publication_audience\",\"key\":\"\",\"names\":[\"summary\"]}}";
+    const audience_control = "{\"mode\":\"context_read\",\"context\":{\"op\":\"artifact_publication_audience\",\"key\":\"\",\"names\":[\"summary\",\"missing\"]}}";
     try std.testing.expect(try wire.isPrivateArtifactEvidenceRead(alloc, audience_control));
     var recorded = (try db.lookupRelationalTopology(alloc, audience_control, .{})).?;
     defer recorded.deinit(alloc);
     var recorded_tables = try std.json.parseFromSlice([]const []const u8, alloc, recorded.json, .{});
     defer recorded_tables.deinit();
     try std.testing.expectEqual(@as(usize, 1), recorded_tables.value.len);
+    const duplicate_names = "{\"mode\":\"context_read\",\"context\":{\"op\":\"artifact_publication_audience\",\"key\":\"\",\"names\":[\"summary\",\"summary\"]}}";
+    try std.testing.expectError(error.InvalidArgument, db.lookupRelationalTopology(alloc, duplicate_names, .{}));
 
     const control = "{\"mode\":\"context_read\",\"context\":{\"op\":\"artifact_projection_evidence\",\"key\":\"doc:a\",\"names\":[\"summary\",\"missing\"],\"fields\":[\"_artifacts\"],\"include_all_fields\":false}}";
     try std.testing.expect(try wire.isPrivateArtifactEvidenceRead(alloc, control));

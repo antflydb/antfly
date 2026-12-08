@@ -55,6 +55,8 @@ pub const Op = enum(u32) {
 /// generated record) still holds a change for `dependent_table_id`.
 /// `impact`: this group's reverse lineage rows for input `key` of
 /// `input_table_id`, reported under `own_table_id`.
+/// `artifact_publication_audience`: the union of recorded source table
+/// identities for `names` in a single read transaction.
 pub const ReadRequest = struct {
     op: enum { edges, artifacts, dependencies, outbox_pending, impact, artifact_projection_evidence, artifact_publication_audience },
     key: []const u8,
@@ -85,6 +87,7 @@ pub const ArtifactProjectionEvidence = union(enum) {
 };
 
 pub const max_artifact_projection_evidence = 64;
+pub const max_artifact_publication_audience_names = 64;
 
 pub fn artifactProjectionDigest(alloc: Allocator, value: std.json.Value) ![32]u8 {
     const encoded = try std.json.Stringify.valueAlloc(alloc, value, .{});
