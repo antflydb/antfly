@@ -270,7 +270,8 @@ extern "C" int antfly_reference_device_softmax(void *input, void *output,
 template<bool PackedWeight = false>
 static int reference_vector(id<MTLBuffer> a, id<MTLBuffer> b, id<MTLBuffer> c,
                             size_t k, size_t n, size_t weightOffset = 0,
-                            size_t inputOffset = 0, size_t outputOffset = 0) {
+                            size_t inputOffset = 0, size_t outputOffset = 0,
+                            NSMutableArray<id<MTLCommandBuffer>> *pending = nil) {
   @autoreleasepool {
     @try {
       id<MTLDevice> dev = a.device;
@@ -339,6 +340,8 @@ kernel void bf16_gemv_simd32_vec8(device const float *x [[buffer(0)]],
         return 4;
       id<MTLCommandBuffer> cb = [queue commandBuffer];
       id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+      if (!cb || !e)
+        return 4;
       unsigned int dims[2] = {(unsigned)k, (unsigned)n};
       [e setComputePipelineState:pso];
       [e setBuffer:a offset:inputOffset atIndex:0];
@@ -349,6 +352,10 @@ kernel void bf16_gemv_simd32_vec8(device const float *x [[buffer(0)]],
           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
       [e endEncoding];
       [cb commit];
+      if (pending) {
+        [pending addObject:cb];
+        return 0;
+      }
       [cb waitUntilCompleted];
       if (cb.error)
         return 5;
@@ -607,17 +614,23 @@ static int deviceBf16Matrix(void *input, void *weight, void *output, size_t m,
       if (m == 1) {
         if (fd < 0)
           return reference_vector(x, w, y, k, n);
+        const char *asyncVectors = std::getenv("ANTFLY_DIFFUSIONGEMMA_METAL_ASYNC_EXPERT_VECTORS");
+        auto vectorCommands = pending && asyncVectors && std::strcmp(asyncVectors, "1") == 0
+            ? pending : nil;
         const char *mapVector = std::getenv("ANTFLY_DIFFUSIONGEMMA_METAL_MAP_EXPERT_VECTOR");
         if (mapVector && std::strcmp(mapVector, "1") == 0 && offset % 4 == 0) {
           size_t prefix = 0;
           auto mapped = mappedBf16Buffer(x.device, fd, offset, n * k * sizeof(uint16_t), &prefix);
-          if (mapped) return reference_vector<true>(x, mapped, y, k, n, prefix, inputOffset, outputOffset);
+          if (mapped) return reference_vector<true>(x, mapped, y, k, n, prefix,
+                                                     inputOffset, outputOffset, vectorCommands);
         }
         auto packed = weightBuffer();
         if (!packed) return 3;
         if (int status = readBf16Weight(packed, fd, offset, n * k * sizeof(uint16_t))) return status;
-        int status = reference_vector<true>(x, packed, y, k, n, 0, inputOffset, outputOffset);
-        if (!status && reuse) staging.put(packed);
+        int status = reference_vector<true>(x, packed, y, k, n, 0, inputOffset,
+                                            outputOffset, vectorCommands);
+        // A pending command retains the buffer until the batch drains.
+        if (!status && reuse && !vectorCommands) staging.put(packed);
         return status;
       }
       id<MTLDevice> device = x.device;

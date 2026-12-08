@@ -78,7 +78,7 @@ static bool check(id<MTLDevice> device, FILE *file, size_t rows, size_t width, s
 }
 
 static bool checkBatch(id<MTLDevice> device, FILE *file, size_t width, size_t columns) {
-  const size_t counts[] = {2, 0, 1, 7, 4, 0, 2, 3};
+  const size_t counts[] = {2, 0, 1, 1, 4, 0, 1, 10};
   const size_t rows = 19;
   const size_t prefix = 256;
   const size_t weightBytes = width * columns * sizeof(uint16_t);
@@ -104,11 +104,12 @@ static bool checkBatch(id<MTLDevice> device, FILE *file, size_t width, size_t co
   const int fd = fileno(file);
   std::vector<uint8_t> expected(y.length, 0x55);
   for (int rep = 0; rep < 3; ++rep) {
-    for (int step = 0; step < 2; ++step) {
-      const bool batch = (step ^ (rep & 1)) != 0;
+    for (int step = 0; step < 3; ++step) {
+      const int schedule = (rep + step) % 3;
+      setenv("ANTFLY_DIFFUSIONGEMMA_METAL_ASYNC_EXPERT_VECTORS", schedule == 2 ? "1" : "0", 1);
       std::memset(y.contents, 0x55, y.length);
       auto start = std::chrono::steady_clock::now();
-      if (batch) {
+      if (schedule != 0) {
         if (antfly_bf16_file_projection_batch_f32_views((__bridge void *)x, prefix,
               (__bridge void *)y, prefix, fd, offsets, counts, 8, width, columns)) return false;
       } else {
@@ -124,12 +125,28 @@ static bool checkBatch(id<MTLDevice> device, FILE *file, size_t width, size_t co
       }
       const auto elapsed = std::chrono::duration<double, std::milli>(
           std::chrono::steady_clock::now() - start).count();
-      if (rep == 0 && !batch)
+      if (rep == 0 && schedule == 0)
         std::memcpy(expected.data() + prefix, (uint8_t *)y.contents + prefix, outBytes);
       if (std::memcmp(y.contents, expected.data(), y.length)) return false;
-      std::printf("batch,%zu,%zu,%d,%d,%.6f,%zu\n", width, columns, rep, int(batch), elapsed, rows * columns);
+      std::printf("batch,%zu,%zu,%d,%d,%.6f,%zu\n", width, columns, rep, schedule, elapsed, rows * columns);
     }
   }
+
+  // A read failure after submitting one vector still drains its command.
+  setenv("ANTFLY_DIFFUSIONGEMMA_METAL_ASYNC_EXPERT_VECTORS", "1", 1);
+  std::memset(y.contents, 0x55, y.length);
+  const uint64_t brokenOffsets[] = {offsets[2], UINT64_MAX};
+  const size_t brokenCounts[] = {1, 1};
+  const size_t vectorInput = prefix + 2 * width * sizeof(float);
+  const size_t vectorOutput = prefix + 2 * columns * sizeof(float);
+  if (!antfly_bf16_file_projection_batch_f32_views((__bridge void *)x, vectorInput,
+        (__bridge void *)y, vectorOutput, fd, brokenOffsets, brokenCounts, 2,
+        width, columns)) return false;
+  const size_t vectorBytes = columns * sizeof(float);
+  auto data = (const uint8_t *)y.contents;
+  if (std::memcmp(data + vectorOutput, expected.data() + vectorOutput, vectorBytes)) return false;
+  for (size_t i = 0; i < y.length; ++i)
+    if ((i < vectorOutput || i >= vectorOutput + vectorBytes) && data[i] != 0x55) return false;
   return true;
 }
 
@@ -139,7 +156,7 @@ int main(int argc, const char **argv) {
     FILE *file = tmpfile();
     if (!device || !file) return 1;
     if (argc == 2 && !std::strcmp(argv[1], "--batch")) {
-      std::puts("kind,width,columns,rotation,batched,milliseconds,exact_output_words");
+      std::puts("kind,width,columns,rotation,schedule,milliseconds,exact_output_words");
       const bool ok = checkBatch(device, file, 2816, 1408) && checkBatch(device, file, 704, 2816);
       fclose(file);
       return ok ? 0 : 3;

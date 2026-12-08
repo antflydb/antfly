@@ -1,0 +1,189 @@
+{
+  "source_sha256": {
+    "bf16_mps.mm": "bd51849d4a841f90c6330c10784ce970b7656b457a4b77b815afb0b907117636",
+    "diffusiongemma-metal-file-projection-views.mm": "62be16e4d134fdd5fc3aeca802c000262a50e0cccaf5701d290bfb63c32de9f6"
+  },
+  "host": "Wolfspider",
+  "partial_failure_drain_passed": true,
+  "rows": [
+    {
+      "kind": "batch",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "0",
+      "schedule": "0",
+      "milliseconds": "199.489417",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "batch",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "0",
+      "schedule": "1",
+      "milliseconds": "6.243833",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "batch",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "0",
+      "schedule": "2",
+      "milliseconds": "4.126666",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "batch",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "1",
+      "schedule": "1",
+      "milliseconds": "5.407084",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "batch",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "1",
+      "schedule": "2",
+      "milliseconds": "3.781334",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "batch",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "1",
+      "schedule": "0",
+      "milliseconds": "6.477000",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "batch",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "2",
+      "schedule": "2",
+      "milliseconds": "3.682167",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "batch",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "2",
+      "schedule": "0",
+      "milliseconds": "7.268875",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "batch",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "2",
+      "schedule": "1",
+      "milliseconds": "4.192458",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "batch",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "0",
+      "schedule": "0",
+      "milliseconds": "62.671625",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "batch",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "0",
+      "schedule": "1",
+      "milliseconds": "2.973167",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "batch",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "0",
+      "schedule": "2",
+      "milliseconds": "1.975875",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "batch",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "1",
+      "schedule": "1",
+      "milliseconds": "2.540375",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "batch",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "1",
+      "schedule": "2",
+      "milliseconds": "1.978333",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "batch",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "1",
+      "schedule": "0",
+      "milliseconds": "3.537625",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "batch",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "2",
+      "schedule": "2",
+      "milliseconds": "1.840541",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "batch",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "2",
+      "schedule": "0",
+      "milliseconds": "3.504083",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "batch",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "2",
+      "schedule": "1",
+      "milliseconds": "2.316084",
+      "exact_output_words": "53504"
+    }
+  ],
+  "medians_ms": {
+    "2816": {
+      "0": 7.268875,
+      "1": 5.407084,
+      "2": 3.781334
+    },
+    "704": {
+      "0": 3.537625,
+      "1": 2.540375,
+      "2": 1.975875
+    }
+  },
+  "schedules": {
+    "0": "synchronous per expert",
+    "1": "batched matrices and synchronous vectors",
+    "2": "batched matrices and vectors"
+  }
+}
