@@ -1,0 +1,186 @@
+{
+  "method": "File reads and digests on Wolfspider. No conversion, GPU upload, or inference. For each region the arms ran in the recorded order with uncontrolled file residency.",
+  "sampled": {
+    "host": "Wolfspider",
+    "model": "/Volumes/T9/antfly-models/diffusiongemma-public-bf16-qualification/generators/diffusiongemma/model.gguf",
+    "regions": {
+      "first": 15827328,
+      "last": 1425113472
+    },
+    "runs": [
+      {
+        "region": "first",
+        "strategy": "mmap",
+        "bytes": 67108864,
+        "read_seconds": 6.988812501,
+        "digest_seconds": 0.020456664,
+        "sha256": "8a848909bfa777aa57ee1b91501555d7e148f5a86e08e23f7139bedb42877986",
+        "major_faults": 4097,
+        "input_blocks": 0
+      },
+      {
+        "region": "first",
+        "strategy": "pread",
+        "bytes": 67108864,
+        "read_seconds": 0.003801999,
+        "digest_seconds": 0.020380252,
+        "sha256": "8a848909bfa777aa57ee1b91501555d7e148f5a86e08e23f7139bedb42877986",
+        "major_faults": 0,
+        "input_blocks": 0
+      },
+      {
+        "region": "first",
+        "strategy": "pread-no-cache",
+        "bytes": 67108864,
+        "read_seconds": 0.003736168,
+        "digest_seconds": 0.020093167,
+        "sha256": "8a848909bfa777aa57ee1b91501555d7e148f5a86e08e23f7139bedb42877986",
+        "major_faults": 0,
+        "input_blocks": 0
+      },
+      {
+        "region": "last",
+        "strategy": "pread-no-cache",
+        "bytes": 67108864,
+        "read_seconds": 0.150022293,
+        "digest_seconds": 0.020213123,
+        "sha256": "7c3d48959ec19d1c738dd258055e22d43e3aadeeebde3209486c6a623963096b",
+        "major_faults": 0,
+        "input_blocks": 0
+      },
+      {
+        "region": "last",
+        "strategy": "pread",
+        "bytes": 67108864,
+        "read_seconds": 0.330409417,
+        "digest_seconds": 0.020001584,
+        "sha256": "7c3d48959ec19d1c738dd258055e22d43e3aadeeebde3209486c6a623963096b",
+        "major_faults": 0,
+        "input_blocks": 0
+      },
+      {
+        "region": "last",
+        "strategy": "mmap",
+        "bytes": 67108864,
+        "read_seconds": 0.004908793,
+        "digest_seconds": 0.020174458,
+        "sha256": "7c3d48959ec19d1c738dd258055e22d43e3aadeeebde3209486c6a623963096b",
+        "major_faults": 0,
+        "input_blocks": 0
+      }
+    ]
+  },
+  "full_pread": {
+    "uncached": {
+      "sha256": "c44d37bf12a8b20d4b656d5e9a6a70183f5a93e0e118190ba5ad44f3f0c6c8ec",
+      "read_seconds": 2.57022588,
+      "hash_seconds": 0.448525628,
+      "elapsed_s": 3.019037834,
+      "major_faults": 0,
+      "by_128_mib": [
+        {
+          "bytes": 134217728,
+          "read_seconds": 0.21457429
+        },
+        {
+          "bytes": 268435456,
+          "read_seconds": 0.522721039
+        },
+        {
+          "bytes": 402653184,
+          "read_seconds": 0.84088379
+        },
+        {
+          "bytes": 536870912,
+          "read_seconds": 1.135690166
+        },
+        {
+          "bytes": 671088640,
+          "read_seconds": 1.40622225
+        },
+        {
+          "bytes": 805306368,
+          "read_seconds": 1.701463459
+        },
+        {
+          "bytes": 939524096,
+          "read_seconds": 2.149014916
+        },
+        {
+          "bytes": 1073741824,
+          "read_seconds": 2.451963666
+        },
+        {
+          "bytes": 1207959552,
+          "read_seconds": 2.458838835
+        },
+        {
+          "bytes": 1342177280,
+          "read_seconds": 2.465626669
+        },
+        {
+          "bytes": 1476395008,
+          "read_seconds": 2.57022588
+        }
+      ]
+    },
+    "ordinary": {
+      "sha256": "c44d37bf12a8b20d4b656d5e9a6a70183f5a93e0e118190ba5ad44f3f0c6c8ec",
+      "read_seconds": 4.833014796,
+      "hash_seconds": 0.444934664,
+      "elapsed_s": 5.278312167,
+      "major_faults": 0,
+      "by_128_mib": [
+        {
+          "bytes": 134217728,
+          "read_seconds": 0.283046
+        },
+        {
+          "bytes": 268435456,
+          "read_seconds": 0.853995416
+        },
+        {
+          "bytes": 402653184,
+          "read_seconds": 1.401265998
+        },
+        {
+          "bytes": 536870912,
+          "read_seconds": 2.03860621
+        },
+        {
+          "bytes": 671088640,
+          "read_seconds": 2.670581877
+        },
+        {
+          "bytes": 805306368,
+          "read_seconds": 3.32796321
+        },
+        {
+          "bytes": 939524096,
+          "read_seconds": 4.053935754
+        },
+        {
+          "bytes": 1073741824,
+          "read_seconds": 4.621269252
+        },
+        {
+          "bytes": 1207959552,
+          "read_seconds": 4.62788896
+        },
+        {
+          "bytes": 1342177280,
+          "read_seconds": 4.634623838
+        },
+        {
+          "bytes": 1476395008,
+          "read_seconds": 4.833014796
+        }
+      ]
+    },
+    "bytes": 1476395008,
+    "offset": 15827328,
+    "checkpoint": "/Volumes/T9/antfly-models/diffusiongemma-public-bf16-qualification/generators/diffusiongemma/model.gguf",
+    "verified_internal_sha256": "c44d37bf12a8b20d4b656d5e9a6a70183f5a93e0e118190ba5ad44f3f0c6c8ec",
+    "chunk_bytes": 4194304
+  }
+}
