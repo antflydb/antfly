@@ -54,7 +54,16 @@ class MetadataCluster:
     def __exit__(self, *_):
         self.close()
 
-    def start(self, node, mode=None, claim=None, *, incarnation="2" * 32, binary=None):
+    def start(
+        self,
+        node,
+        mode=None,
+        claim=None,
+        *,
+        incarnation="2" * 32,
+        binary=None,
+        catalog=False,
+    ):
         home = self.root / str(node)
         home.mkdir(exist_ok=True)
         command = [
@@ -79,12 +88,14 @@ class MetadataCluster:
             "false",
         ]
         if mode is not None:
-            profile = {"group": 901, "incarnation": incarnation, "mode": mode}
+            group = (1 << 63) | 1 if catalog else 901
+            profile = {"group": group, "incarnation": incarnation, "mode": mode}
             if claim is not None:
                 profile["claim_from_generation"] = claim
             path = home / "profile.json"
             path.write_text(json.dumps(profile))
-            command.extend(["--quepaxa-agents", str(path)])
+            flag = "--quepaxa-catalog" if catalog else "--quepaxa-agents"
+            command.extend([flag, str(path)])
         for sock in self.sockets[2 * node - 2 : 2 * node]:
             sock.close()
         self.logs[node] = home / "process.log"
