@@ -274,6 +274,11 @@ fn AdapterFor(comptime Group: type) type {
                 _ = try self.ensureDecoderActivation(required);
             }
 
+            pub fn ensureSqlSequenceDecoderReadyWithContext(self: *@This(), request: operation.RequestContext) !void {
+                const version = if (request.sql_command_fence == null) topology_protocol.sql_sequence_catalog_version else topology_protocol.sql_command_fence_version;
+                return self.ensureCatalogDecoderActivation(request, version);
+            }
+
             pub fn projectedStore(self: *@This()) ?*storage.ApplyStore {
                 return self.group.store;
             }
@@ -495,6 +500,21 @@ fn AdapterFor(comptime Group: type) type {
             return mutation.kind == .table and (mutation.action == .create or mutation.action == .drop);
         }
 
+        fn mutateSqlSequence(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            const operations = @import("../system_catalog/operations.zig");
+            const max_attempts = 4;
+            for (0..max_attempts) |attempt| {
+                return operations.callSqlSequence(session, a, request, input) catch |err| {
+                    if (err != error.MetadataMutationNotApplied or attempt + 1 == max_attempts) return err;
+                    // Keep the original request identity and have the shared
+                    // operation preflight it again against a fresh cut.
+                    session.cut = null;
+                    continue;
+                };
+            }
+            unreachable;
+        }
+
         fn mutateFkInitialCreate(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, command: @import("fk_generation_publication.zig").InitialCommand) ![]u8 {
             if (!request.fk_generation_publication_authority) return error.Forbidden;
             try command.validateShape();
@@ -548,6 +568,16 @@ fn AdapterFor(comptime Group: type) type {
                     if (!supportsTableCatalogMutation(command.mutation)) return error.UnsupportedOperation;
                     return operations.mutateSqlCatalog(&session, a, request, command);
                 },
+                .sql_sequence_prepare,
+                .sql_sequence_mutate,
+                .sql_sequence_counter_mutate,
+                => return mutateSqlSequence(&session, a, request, input),
+                .sql_column_sequence_handoffs,
+                .sql_sequence_snapshot,
+                .sql_sequence_admission_head,
+                .sql_sequence_outcome,
+                .sql_sequence_counter_outcome,
+                => return operations.callSqlSequence(&session, a, request, input),
                 .store_root_enroll => {
                     if (!request.setting_admin) return error.Forbidden;
                     try input.store_root_enroll.validate();

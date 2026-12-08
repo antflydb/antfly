@@ -256,8 +256,148 @@ def assert_definition_changes(cluster, node, table, admin_route, head, other_nod
     return final
 
 
+def catalog_call(cluster, voter, query, *, retryable=False):
+    headers = {}
+    purpose = None
+    if "fk_initial_create_status" in query:
+        purpose = "read"
+    elif any(
+        call in query
+        for call in (
+            "store_root_enroll",
+            "store_root_enrollment_status",
+            "sql_sequence_snapshot",
+            "sql_sequence_counter_mutate",
+            "sql_sequence_counter_outcome",
+        )
+    ):
+        purpose = "admin"
+    if purpose:
+        headers["X-Antfly-Setting-Grant"] = setting_grant(
+            cluster.credentials, query, purpose
+        )
+    deadline = time.monotonic() + 10
+    while True:
+        status, body = request(
+            cluster,
+            voter,
+            "POST",
+            "/internal/v1/system-catalog",
+            query,
+            headers={
+                "X-Antfly-Raft-Mutation-Remaining-Ms": "5000",
+                "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
+                "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+                **headers,
+            },
+        )
+        if not (
+            "store_root_enroll" in query
+            and status == 500
+            and body == b"MetadataMutationNotApplied"
+            and time.monotonic() < deadline
+        ):
+            break
+        time.sleep(0.1)
+    if retryable and status == 503:
+        return None
+    assert status == 200, (voter, status, body)
+    return json.loads(body)
+
+
+def restart_catalog_majority(cluster):
+    for voter in (2, 3):
+        cluster.stop(voter)
+    for voter in (2, 3):
+        cluster.start(
+            voter,
+            "recover",
+            catalog=True,
+            initial_placement=True,
+            placement_backend="quepaxa",
+        )
+    await_ready(cluster, (2, 3))
+
+
+def assert_public_sql_sequence_recovery(cluster, apis):
+    api, survivor, peer = (apis[node] + "/db/v1/sql" for node in (100, 101, 102))
+
+    def mutate(endpoint, statement):
+        status, body = json_request(
+            endpoint, "POST", {"statement": statement}, timeout=25
+        )
+        return status, json.loads(body)
+
+    sequence = "qualification_counter"
+
+    def sequence_ddl(endpoint, statement):
+        status, reply = mutate(endpoint, statement)
+        assert status == 200 and reply["catalog_receipt"]["state"] == "committed", (
+            status,
+            reply,
+        )
+
+    def next_value(endpoint):
+        status, reply = mutate(endpoint, f"SELECT nextval('{sequence}')")
+        assert status == 200 and len(reply["rows"]) == 1, (status, reply)
+        return int(reply["rows"][0][0])
+
+    sequence_ddl(api, f"CREATE SEQUENCE {sequence} START 100 INCREMENT 3 CACHE 1")
+    assert next_value(peer) == 100
+    assert next_value(survivor) == 103
+    snapshot = catalog_call(
+        cluster,
+        2,
+        {
+            "sql_sequence_snapshot": {
+                "targets": [{"table": sequence}],
+                "include_counters": True,
+            }
+        },
+    )
+    entry = snapshot["entries"][0]
+    counter = {
+        "target": entry["target"],
+        "namespace_id": entry["namespace_id"],
+        "sequence_id": entry["value"]["sequence"]["id"],
+        "incarnation": snapshot["incarnation"],
+        "request": {
+            "expected": entry["counter"],
+            "request_id": list(secrets.token_bytes(16)),
+            "operation": {"set": {"value": 103, "called": True}},
+        },
+    }
+    receipt = catalog_call(cluster, 2, {"sql_sequence_counter_mutate": counter})
+    assert receipt["success"]["state"]["revision"] == entry["counter"]["revision"] + 1
+    cluster.stop(1)
+    restart_catalog_majority(cluster)
+    assert (
+        catalog_call(cluster, 3, {"sql_sequence_counter_outcome": counter}) == receipt
+    )
+    assert next_value(survivor) == 106
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(next_value, (peer, survivor))) == [109, 112]
+    assert (
+        catalog_call(cluster, 2, {"sql_sequence_counter_outcome": counter}) == receipt
+    )
+
+    sequence_ddl(peer, f"ALTER SEQUENCE {sequence} RESTART WITH 200")
+    assert next_value(survivor) == 200
+    sequence_ddl(survivor, f"DROP SEQUENCE {sequence}")
+    restart_catalog_majority(cluster)
+    status, reply = mutate(peer, f"SELECT nextval('{sequence}')")
+    assert status != 200 and reply.get("code") == "42P01", (status, reply)
+
+
 def assert_public_sql_recovery(
-    cluster, processes, apis, start_data, *, sql_drop=False, sql_fk=False
+    cluster,
+    processes,
+    apis,
+    start_data,
+    *,
+    sql_drop=False,
+    sql_fk=False,
 ):
     name = "sql_qualification"
     api = apis[100] + "/db/v1/sql"
@@ -280,67 +420,15 @@ def assert_public_sql_recovery(
     assert reply["catalog_receipt"]["state"] == "committed", reply
     table_id = int(reply["ddl_receipt"]["table_id"])
 
-    def catalog_call(voter, query, *, retryable=False):
-        headers = {}
-        purpose = None
-        if "fk_initial_create_status" in query:
-            purpose = "read"
-        elif "store_root_enroll" in query or "store_root_enrollment_status" in query:
-            purpose = "admin"
-        if purpose:
-            headers["X-Antfly-Setting-Grant"] = setting_grant(
-                cluster.credentials, query, purpose
-            )
-        deadline = time.monotonic() + 10
-        while True:
-            status, body = request(
-                cluster,
-                voter,
-                "POST",
-                "/internal/v1/system-catalog",
-                query,
-                headers={
-                    "X-Antfly-Raft-Mutation-Remaining-Ms": "5000",
-                    "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
-                    "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
-                    **headers,
-                },
-            )
-            if not (
-                "store_root_enroll" in query
-                and status == 500
-                and body == b"MetadataMutationNotApplied"
-                and time.monotonic() < deadline
-            ):
-                break
-            time.sleep(0.1)
-        if retryable and status == 503:
-            return None
-        assert status == 200, (voter, status, body)
-        return json.loads(body)
-
     def resolve(voter, table=name):
-        return catalog_call(voter, {"resolve": {"table": table}})
-
-    def restart_majority():
-        for voter in (2, 3):
-            cluster.stop(voter)
-        for voter in (2, 3):
-            cluster.start(
-                voter,
-                "recover",
-                catalog=True,
-                initial_placement=True,
-                placement_backend="quepaxa",
-            )
-        await_ready(cluster, (2, 3))
+        return catalog_call(cluster, voter, {"resolve": {"table": table}})
 
     original = resolve(2)
     assert original is not None and original["table_id"] == table_id, original
     assert resolve(3) == original
     if sql_drop:
         cluster.stop(1)
-    restart_majority()
+    restart_catalog_majority(cluster)
     assert resolve(2) == original == resolve(3)
 
     deadline = time.monotonic() + 40
@@ -457,9 +545,10 @@ def assert_public_sql_recovery(
             identity["root_incarnation"] = int(identity["root_incarnation"])
             identity["public_key"] = list(bytes.fromhex(identity["public_key"]))
             proof["signature"] = list(bytes.fromhex(proof["signature"]))
-            assert catalog_call(2, {"store_root_enroll": proof}) == identity
+            assert catalog_call(cluster, 2, {"store_root_enroll": proof}) == identity
             assert (
-                catalog_call(3, {"store_root_enrollment_status": identity}) == identity
+                catalog_call(cluster, 3, {"store_root_enrollment_status": identity})
+                == identity
             )
 
         child = "sql_fk_qualification"
@@ -478,7 +567,7 @@ def assert_public_sql_recovery(
         while True:
             try:
                 published = catalog_call(
-                    2, {"resolve": {"table": child}}, retryable=True
+                    cluster, 2, {"resolve": {"table": child}}, retryable=True
                 )
             except urllib.error.URLError:
                 if (
@@ -492,7 +581,7 @@ def assert_public_sql_recovery(
                 assert published["table_id"] == child_id, published
                 break
             if time.monotonic() >= deadline:
-                publication = catalog_call(2, publication_query)
+                publication = catalog_call(cluster, 2, publication_query)
                 raise AssertionError(
                     (receipt, publication["phase"], publication["revision"])
                 )
@@ -550,9 +639,9 @@ def assert_public_sql_recovery(
         )
         reject_fk(survivor, f"DELETE FROM {name} WHERE id = 'a'", await_visibility=True)
         cluster.stop(1)
-        restart_majority()
+        restart_catalog_majority(cluster)
         assert resolve(2, child) == published == resolve(3, child)
-        publication = catalog_call(2, publication_query)
+        publication = catalog_call(cluster, 2, publication_query)
         assert publication["phase"] == "published", publication
         assert publication["child_provisioned"] and publication["child_released"], (
             publication
@@ -561,7 +650,7 @@ def assert_public_sql_recovery(
             publication
         )
         assert publication["parent_acknowledged"], publication
-        assert catalog_call(3, publication_query) == publication
+        assert catalog_call(cluster, 3, publication_query) == publication
 
         read_child(survivor, [["child", "a"]])
 
@@ -677,7 +766,7 @@ def assert_public_sql_recovery(
                 break
             assert time.monotonic() < deadline, remaining
             time.sleep(0.5)
-        restart_majority()
+        restart_catalog_majority(cluster)
         assert resolve(2) is None and resolve(3) is None
         return
 
@@ -698,6 +787,7 @@ def assert_initial_placement(
     sql_ddl=False,
     sql_drop=False,
     sql_fk=False,
+    sql_sequence=False,
 ):
     processes = {}
     logs = {}
@@ -993,6 +1083,11 @@ def assert_initial_placement(
                     if all(
                         any((cluster.root / f"data-{i}").rglob(marker)) for i in ids
                     ):
+                        if sql_sequence:
+                            assert_public_sql_sequence_recovery(
+                                cluster, {i: stores[i]["api_url"] for i in ids}
+                            )
+                            return intents
                         if sql_ddl or sql_drop or sql_fk:
                             assert_public_sql_recovery(
                                 cluster,
@@ -1209,6 +1304,7 @@ def exercise(
     sql_ddl=False,
     sql_drop=False,
     sql_fk=False,
+    sql_sequence=False,
 ):
     with MetadataCluster(str(binary), root) as cluster:
         cluster.credentials.update(
@@ -1222,8 +1318,10 @@ def exercise(
                 node,
                 "provision",
                 catalog=True,
-                initial_placement=sql_drop or sql_fk,
-                placement_backend="quepaxa" if sql_drop or sql_fk else "raft",
+                initial_placement=sql_drop or sql_fk or sql_sequence,
+                placement_backend="quepaxa"
+                if sql_drop or sql_fk or sql_sequence
+                else "raft",
             )
 
         provision(1)
@@ -1231,7 +1329,7 @@ def exercise(
         for node in (2, 3):
             provision(node)
         await_ready(cluster, (1, 2, 3))
-        if sql_drop or sql_fk:
+        if sql_drop or sql_fk or sql_sequence:
             assert_initial_placement(
                 cluster,
                 data_binary,
@@ -1240,6 +1338,7 @@ def exercise(
                 quepaxa_data,
                 sql_drop=sql_drop,
                 sql_fk=sql_fk,
+                sql_sequence=sql_sequence,
             )
             return
 
@@ -1491,8 +1590,15 @@ if __name__ == "__main__":
         metavar="ANTFLY_CLI",
         help="Enroll local roots using this CLI, then verify foreign-key publication, enforcement and cold recovery",
     )
+    sql.add_argument(
+        "--sql-sequence",
+        action="store_true",
+        help="Verify public SQL sequence lifecycle and allocations across cold metadata recovery",
+    )
     args = parser.parse_args()
-    if (args.sql_ddl or args.sql_drop or args.sql_fk) and not args.quepaxa_data:
+    if (
+        args.sql_ddl or args.sql_drop or args.sql_fk or args.sql_sequence
+    ) and not args.quepaxa_data:
         parser.error("The SQL qualification options require --quepaxa-data")
     if args.quepaxa_data and args.data_binary is None:
         parser.error("--quepaxa-data requires --data-binary")
@@ -1505,9 +1611,15 @@ if __name__ == "__main__":
             sql_ddl=args.sql_ddl,
             sql_drop=args.sql_drop,
             sql_fk=args.sql_fk.resolve() if args.sql_fk else False,
+            sql_sequence=args.sql_sequence,
         )
-        if not (args.sql_drop or args.sql_fk):
+        if not (args.sql_drop or args.sql_fk or args.sql_sequence):
             exercise_raft_definitions(args.binary.resolve(), Path(root) / "raft")
+    if args.sql_sequence:
+        print(
+            "SQL sequence allocations and retirement survived cold metadata majority restarts."
+        )
+        raise SystemExit(0)
     if args.sql_fk:
         print(
             "Foreign-key enforcement survived cold metadata and data majority restarts and concurrent parent deletes."

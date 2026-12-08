@@ -2707,6 +2707,61 @@ pub fn resolve(svc: anytype, alloc: std.mem.Allocator, context: operation.Reques
     return store.resolveSystemCatalogTable(alloc, svc.metadata_group_id, target);
 }
 
+/// Execute a sequence request whose command fence was bound at admission.
+pub fn callSqlSequence(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
+    return switch (input) {
+        .sql_sequence_prepare => blk: {
+            if (!context.setting_admin) return error.Forbidden;
+            try context.ensureActive();
+            try svc.ensureSqlSequenceDecoderReadyWithContext(context);
+            try context.ensureActive();
+            break :blk alloc.dupe(u8, "null");
+        },
+        .sql_sequence_mutate => |request| mutateSqlSequence(svc, alloc, context, request),
+        .sql_column_sequence_handoffs => |request| blk: {
+            if (!context.setting_admin) return error.Forbidden;
+            try context.ensureActive();
+            const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.sql_column_sequences_version);
+            try svc.ensureLinearizableReadWithContext(context);
+            try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            const bytes = try store.prepareColumnSequenceHandoffs(alloc, svc.metadata_group_id, request);
+            errdefer alloc.free(bytes);
+            try context.ensureActive();
+            break :blk bytes;
+        },
+        .sql_sequence_snapshot => |request| readSqlSequenceSnapshot(svc, alloc, context, request),
+        .sql_sequence_admission_head => blk: {
+            if (!context.setting_admin) return error.Forbidden;
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            const head = try store.sqlSequenceAdmissionHead(svc.metadata_group_id);
+            try context.ensureActive();
+            break :blk std.json.Stringify.valueAlloc(alloc, head, .{});
+        },
+        .sql_sequence_outcome => |request| blk: {
+            if (!context.setting_admin) return error.Forbidden;
+            try request.validate();
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            const outcome = try store.sqlSequenceOutcome(alloc, svc.metadata_group_id, request);
+            try context.ensureActive();
+            break :blk std.json.Stringify.valueAlloc(alloc, outcome, .{});
+        },
+        .sql_sequence_counter_mutate => |request| mutateSqlSequenceCounter(svc, alloc, context, request),
+        .sql_sequence_counter_outcome => |request| blk: {
+            if (!context.setting_admin) return error.Forbidden;
+            try request.validate();
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            const result = try store.sqlSequenceCounterOutcome(alloc, svc.metadata_group_id, request);
+            try context.ensureActive();
+            break :blk std.json.Stringify.valueAlloc(alloc, result, .{});
+        },
+        else => error.UnsupportedOperation,
+    };
+}
+
 pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, unbound: @import("server_call.zig").Call) anyerror![]u8 {
     const input = try unbound.requireCommandFence(context.sql_command_fence);
     return switch (input) {
@@ -3341,14 +3396,6 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             const store = svc.projectedStore() orelse return error.MissingMetadataStore;
             break :blk store.sqlRoutineOutcome(alloc, svc.metadata_group_id, request);
         },
-        .sql_sequence_prepare => blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try context.ensureActive();
-            try svc.ensureSqlSequenceDecoderReadyWithContext(context);
-            try context.ensureActive();
-            break :blk alloc.dupe(u8, "null");
-        },
-        .sql_sequence_mutate => |request| mutateSqlSequence(svc, alloc, context, request),
         .sql_index_annotations => |request| blk: {
             if (!context.setting_admin) return error.Forbidden;
             try context.ensureActive();
@@ -3360,46 +3407,15 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             try context.ensureActive();
             break :blk bytes;
         },
-        .sql_column_sequence_handoffs => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try context.ensureActive();
-            const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.sql_column_sequences_version);
-            try svc.ensureLinearizableReadWithContext(context);
-            try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            const bytes = try store.prepareColumnSequenceHandoffs(alloc, svc.metadata_group_id, request);
-            errdefer alloc.free(bytes);
-            try context.ensureActive();
-            break :blk bytes;
-        },
-        .sql_sequence_snapshot => |request| readSqlSequenceSnapshot(svc, alloc, context, request),
-        .sql_sequence_admission_head => blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            const head = try store.sqlSequenceAdmissionHead(svc.metadata_group_id);
-            try context.ensureActive();
-            break :blk std.json.Stringify.valueAlloc(alloc, head, .{});
-        },
-        .sql_sequence_outcome => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try request.validate();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            const outcome = try store.sqlSequenceOutcome(alloc, svc.metadata_group_id, request);
-            try context.ensureActive();
-            break :blk std.json.Stringify.valueAlloc(alloc, outcome, .{});
-        },
-        .sql_sequence_counter_mutate => |request| mutateSqlSequenceCounter(svc, alloc, context, request),
-        .sql_sequence_counter_outcome => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try request.validate();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            const result = try store.sqlSequenceCounterOutcome(alloc, svc.metadata_group_id, request);
-            try context.ensureActive();
-            break :blk std.json.Stringify.valueAlloc(alloc, result, .{});
-        },
+        .sql_sequence_prepare,
+        .sql_sequence_mutate,
+        .sql_column_sequence_handoffs,
+        .sql_sequence_snapshot,
+        .sql_sequence_admission_head,
+        .sql_sequence_outcome,
+        .sql_sequence_counter_mutate,
+        .sql_sequence_counter_outcome,
+        => callSqlSequence(svc, alloc, context, input),
         .native_memory_create => |request| blk: {
             if (!context.setting_admin) return error.Forbidden;
             var admitted = context;
