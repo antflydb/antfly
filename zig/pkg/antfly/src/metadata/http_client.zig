@@ -2343,7 +2343,7 @@ pub const MetadataHttpClient = struct {
             index_name,
         });
         defer self.alloc.free(path);
-        try self.requestWithBody(base_uri, .PUT, path, index_json, error.InvalidCreateIndexRequest, error.TableNotFound, error.TableTransitionActive);
+        try self.requestIndexMutation(base_uri, path, .PUT, index_json, error.TableNotFound);
     }
 
     pub fn dropIndex(
@@ -2359,7 +2359,27 @@ pub const MetadataHttpClient = struct {
             index_name,
         });
         defer self.alloc.free(path);
-        try self.requestNoBody(base_uri, .DELETE, path, error.IndexNotFound, null, error.TableTransitionActive);
+        try self.requestIndexMutation(base_uri, path, .DELETE, null, error.IndexNotFound);
+    }
+
+    fn requestIndexMutation(self: *MetadataHttpClient, base_uri: []const u8, path: []const u8, method: http_common.Method, body: ?[]const u8, not_found: anyerror) !void {
+        const uri = try join(self.alloc, base_uri, path);
+        defer self.alloc.free(uri);
+        var response = self.executeWithRetryPolicy(.{
+            .method = method,
+            .uri = uri,
+            .body = body orelse "",
+            .content_type = if (body != null) "application/json" else null,
+            .timeout_ms = default_request_timeout_ms,
+        }, null, .at_most_once) catch |err| switch (err) {
+            error.ReallocationOutcomeUnknown => return error.MetadataMutationOutcomeUnknown,
+            else => return err,
+        };
+        defer response.deinit(self.alloc);
+        mapResponseStatus(response, if (body != null) error.InvalidCreateIndexRequest else null, not_found, error.TableTransitionActive) catch |err| switch (err) {
+            error.UnexpectedHttpStatus => return error.MetadataMutationOutcomeUnknown,
+            else => return err,
+        };
     }
 
     pub fn putArtifactEnrichment(

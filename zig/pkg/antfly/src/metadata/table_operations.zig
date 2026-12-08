@@ -74,6 +74,7 @@ pub const Source = struct {
         mutate_schema_with_context: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, []const u8, tables_api.SchemaMutationMode, []const u8, ?u32) anyerror!tables_api.SchemaMutationResult = null,
         create_index: *const fn (*anyopaque, std.mem.Allocator, []const u8, []const u8, []const u8) anyerror!void,
         drop_index: *const fn (*anyopaque, std.mem.Allocator, []const u8, []const u8) anyerror!void,
+        mutate_index_with_context: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, []const u8, []const u8, ?[]const u8) anyerror!void = null,
         put_enrichment: *const fn (*anyopaque, std.mem.Allocator, []const u8, []const u8, []const u8) anyerror!void,
         delete_enrichment: *const fn (*anyopaque, std.mem.Allocator, []const u8, []const u8) anyerror!void,
         validate_split: *const fn (*anyopaque, []const u8, SplitRequest) anyerror!void,
@@ -154,12 +155,16 @@ pub const Operations = struct {
     pub fn createIndex(self: Operations, alloc: std.mem.Allocator, ctx: operation.RequestContext, table_name: []const u8, index_name: []const u8, index_json: []const u8) !void {
         try validateNameAndContext(ctx, table_name);
         if (index_name.len == 0) return error.InvalidArgument;
+        if (self.source.vtable.mutate_index_with_context) |mutate|
+            return mutate(self.source.ptr, alloc, ctx, table_name, index_name, index_json);
         try self.source.vtable.create_index(self.source.ptr, alloc, table_name, index_name, index_json);
     }
 
     pub fn dropIndex(self: Operations, alloc: std.mem.Allocator, ctx: operation.RequestContext, table_name: []const u8, index_name: []const u8) !void {
         try validateNameAndContext(ctx, table_name);
         if (index_name.len == 0) return error.InvalidArgument;
+        if (self.source.vtable.mutate_index_with_context) |mutate|
+            return mutate(self.source.ptr, alloc, ctx, table_name, index_name, null);
         try self.source.vtable.drop_index(self.source.ptr, alloc, table_name, index_name);
     }
 

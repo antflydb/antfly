@@ -353,6 +353,7 @@ pub const AdminSource = struct {
         mutate_schema_with_context: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, []const u8, tables_api.SchemaMutationMode, []const u8, ?u32) anyerror!tables_api.SchemaMutationResult = null,
         create_index: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8, index_json: []const u8) anyerror!void = null,
         drop_index: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8) anyerror!void = null,
+        mutate_index_with_context: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, []const u8, []const u8, ?[]const u8) anyerror!void = null,
         put_artifact_enrichment: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, enrichment_name: []const u8, enrichment_json: []const u8) anyerror!void = null,
         delete_artifact_enrichment: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, enrichment_name: []const u8) anyerror!void = null,
         upsert_node: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, record: metadata_table_manager.NodeRecord) anyerror!void = null,
@@ -1319,36 +1320,39 @@ pub const AdminSource = struct {
         return result;
     }
 
-    fn metadataServiceCreateIndex(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8, index_json: []const u8) !void {
-        const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
+    pub fn mutateIndexOnService(
+        svc: anytype,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        index_name: []const u8,
+        index_json: ?[]const u8,
+    ) !void {
         var snapshot = try svc.adminSnapshot();
         defer svc.freeAdminSnapshot(&snapshot);
         const table = findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
         if (extensionOwnsIndex(&snapshot, table_name, index_name)) return error.ExtensionOwnedObject;
 
-        var updated = table.*;
-        updated.indexes_json = try indexes_api.addIndexToTableIndexesJson(alloc, table.indexes_json, index_name, index_json);
-        defer alloc.free(updated.indexes_json);
-        try indexes_api.validateArtifactEnrichmentsForTableIndexesJson(alloc, updated.indexes_json);
-        try managed_embedder.validateEmbeddingProducerOwnershipJson(alloc, updated.indexes_json);
-        try svc.replaceTableDefinition(table.*, updated);
+        const indexes_json = if (index_json) |definition|
+            try indexes_api.addIndexToTableIndexesJson(alloc, table.indexes_json, index_name, definition)
+        else
+            (try indexes_api.removeIndexFromTableIndexesJson(alloc, table.indexes_json, index_name)) orelse return error.IndexNotFound;
+        defer alloc.free(indexes_json);
+        try indexes_api.validateArtifactEnrichmentsForTableIndexesJson(alloc, indexes_json);
+        try managed_embedder.validateEmbeddingProducerOwnershipJson(alloc, indexes_json);
+        var replacement = table.*;
+        replacement.indexes_json = indexes_json;
+        try svc.replaceTableDefinition(table.*, replacement);
+    }
+
+    fn metadataServiceCreateIndex(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8, index_json: []const u8) !void {
+        const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
+        try mutateIndexOnService(svc, alloc, table_name, index_name, index_json);
         try flushMetadataServiceMutation(svc);
     }
 
     fn metadataServiceDropIndex(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8) !void {
         const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
-        var snapshot = try svc.adminSnapshot();
-        defer svc.freeAdminSnapshot(&snapshot);
-        const table = findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
-        if (extensionOwnsIndex(&snapshot, table_name, index_name)) return error.ExtensionOwnedObject;
-
-        const indexes_json = (try indexes_api.removeIndexFromTableIndexesJson(alloc, table.indexes_json, index_name)) orelse return error.IndexNotFound;
-        defer alloc.free(indexes_json);
-        try indexes_api.validateArtifactEnrichmentsForTableIndexesJson(alloc, indexes_json);
-        try managed_embedder.validateEmbeddingProducerOwnershipJson(alloc, indexes_json);
-        var updated = table.*;
-        updated.indexes_json = indexes_json;
-        try svc.replaceTableDefinition(table.*, updated);
+        try mutateIndexOnService(svc, alloc, table_name, index_name, null);
         try flushMetadataServiceMutation(svc);
     }
 
@@ -1820,34 +1824,13 @@ pub const AdminSource = struct {
 
     fn metadataHttpServiceCreateIndex(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8, index_json: []const u8) !void {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        var snapshot = try svc.adminSnapshot();
-        defer svc.freeAdminSnapshot(&snapshot);
-        const table = findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
-        if (extensionOwnsIndex(&snapshot, table_name, index_name)) return error.ExtensionOwnedObject;
-
-        var updated = table.*;
-        updated.indexes_json = try indexes_api.addIndexToTableIndexesJson(alloc, table.indexes_json, index_name, index_json);
-        defer alloc.free(updated.indexes_json);
-        try indexes_api.validateArtifactEnrichmentsForTableIndexesJson(alloc, updated.indexes_json);
-        try managed_embedder.validateEmbeddingProducerOwnershipJson(alloc, updated.indexes_json);
-        try svc.replaceTableDefinition(table.*, updated);
+        try mutateIndexOnService(svc, alloc, table_name, index_name, index_json);
         try flushMetadataHttpServiceMutation(svc);
     }
 
     fn metadataHttpServiceDropIndex(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8) !void {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        var snapshot = try svc.adminSnapshot();
-        defer svc.freeAdminSnapshot(&snapshot);
-        const table = findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
-        if (extensionOwnsIndex(&snapshot, table_name, index_name)) return error.ExtensionOwnedObject;
-
-        const indexes_json = (try indexes_api.removeIndexFromTableIndexesJson(alloc, table.indexes_json, index_name)) orelse return error.IndexNotFound;
-        defer alloc.free(indexes_json);
-        try indexes_api.validateArtifactEnrichmentsForTableIndexesJson(alloc, indexes_json);
-        try managed_embedder.validateEmbeddingProducerOwnershipJson(alloc, indexes_json);
-        var updated = table.*;
-        updated.indexes_json = indexes_json;
-        try svc.replaceTableDefinition(table.*, updated);
+        try mutateIndexOnService(svc, alloc, table_name, index_name, null);
         try flushMetadataHttpServiceMutation(svc);
     }
 
@@ -2186,7 +2169,7 @@ pub const MetadataHttpServer = struct {
         try server.post(routes.Routes.internal_routing_change, httpx.Handler.bind(self, metadataRoutingChange));
         try server.post(routes.Routes.internal_routing_authority, httpx.Handler.bind(self, metadataRoutingChange));
         try server.post(routes.Routes.internal_await_route, httpx.Handler.bind(self, metadataAwaitRoute));
-        try server.get(routes.Routes.runtime_topology, httpx.Handler.bind(self, metadataRuntimeTopology));
+        try self.registerRuntimeTopology(server);
         try server.get(routes.Routes.status, httpx.Handler.bind(self, metadataStatus));
         try server.get(routes.Routes.routing_snapshot, httpx.Handler.bind(self, metadataRoutingSnapshot));
         try server.get(routes.Routes.active_transitions, httpx.Handler.bind(self, metadataActiveTransitions));
@@ -2242,9 +2225,6 @@ pub const MetadataHttpServer = struct {
         const table_path = routes.Routes.internal_tables_prefix ++ ":table_name";
         try self.registerTableLifecycleMutations(server);
         try self.registerTableDefinitionMutations(server);
-        const index_path = table_path ++ routes.Routes.internal_table_indexes_infix ++ ":index_name";
-        try server.put(index_path, httpx.Handler.bind(self, metadataCreateTableIndex));
-        try server.delete(index_path, httpx.Handler.bind(self, metadataDropTableIndex));
         const enrichment_path = table_path ++ routes.Routes.internal_table_enrichments_infix ++ ":enrichment_name";
         try server.put(enrichment_path, httpx.Handler.bind(self, metadataPutTableEnrichment));
         try server.delete(enrichment_path, httpx.Handler.bind(self, metadataDeleteTableEnrichment));
@@ -2805,6 +2785,10 @@ pub const MetadataHttpServer = struct {
     pub fn registerCatalogHeads(self: *MetadataHttpServer, server: *httpx.Server) !void {
         try server.get(routes.Routes.head, httpx.Handler.bind(self, metadataHead));
         try server.post(routes.Routes.internal_linearizable_head, httpx.Handler.bind(self, metadataLinearizableHead));
+    }
+
+    pub fn registerRuntimeTopology(self: *MetadataHttpServer, server: *httpx.Server) !void {
+        try server.get(routes.Routes.runtime_topology, httpx.Handler.bind(self, metadataRuntimeTopology));
     }
 
     pub fn registerSystemCatalog(self: *MetadataHttpServer, server: *httpx.Server) !void {
@@ -3892,6 +3876,7 @@ pub const MetadataHttpServer = struct {
             .mutate_schema_with_context = mutateTableSchemaOperation,
             .create_index = createTableIndexOperation,
             .drop_index = dropTableIndexOperation,
+            .mutate_index_with_context = mutateTableIndexOperationWithContext,
             .put_enrichment = putTableEnrichmentOperation,
             .delete_enrichment = deleteTableEnrichmentOperation,
             .validate_split = validateTableSplitOperation,
@@ -3967,6 +3952,14 @@ pub const MetadataHttpServer = struct {
         return self.source.dropIndex(alloc, table_name, index_name);
     }
 
+    fn mutateTableIndexOperationWithContext(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, table_name: []const u8, index_name: []const u8, index_json: ?[]const u8) !void {
+        const self: *MetadataHttpServer = @ptrCast(@alignCast(ptr));
+        if (self.source.vtable.mutate_index_with_context) |mutate|
+            return mutate(self.source.ptr, alloc, request, table_name, index_name, index_json);
+        if (index_json) |definition| return self.source.createIndex(alloc, table_name, index_name, definition);
+        return self.source.dropIndex(alloc, table_name, index_name);
+    }
+
     fn putTableEnrichmentOperation(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, enrichment_name: []const u8, enrichment_json: []const u8) !void {
         const self: *MetadataHttpServer = @ptrCast(@alignCast(ptr));
         return self.source.putArtifactEnrichment(alloc, table_name, enrichment_name, enrichment_json);
@@ -4024,6 +4017,9 @@ pub const MetadataHttpServer = struct {
             tables_api.max_table_create_body_bytes,
             httpx.Handler.bind(self, metadataMutateTableSchema),
         );
+        const index_path = path ++ routes.Routes.internal_table_indexes_infix ++ ":index_name";
+        try server.put(index_path, httpx.Handler.bind(self, metadataCreateTableIndex));
+        try server.delete(index_path, httpx.Handler.bind(self, metadataDropTableIndex));
     }
 
     pub fn registerTableLifecycleMutations(self: *MetadataHttpServer, server: *httpx.Server) !void {
@@ -4328,7 +4324,7 @@ pub const MetadataHttpServer = struct {
             error.ExtensionOwnedObject => return ctx.status(405).text("method not allowed"),
             error.UnsupportedOperation => return ctx.status(405).text("unsupported operation"),
             error.InvalidTableIndexMetadata, error.InvalidCreateIndexRequest, error.UnsupportedCreateTableRequest => return ctx.status(400).text("unsupported index configuration"),
-            else => return metadataReadError(ctx, err),
+            else => return metadataMutationError(ctx, err),
         };
         return ctx.status(202).text("accepted");
     }
@@ -4344,7 +4340,7 @@ pub const MetadataHttpServer = struct {
                 error.TableTransitionActive => ctx.status(409).text("table transition active"),
                 error.ExtensionOwnedObject => ctx.status(405).text("method not allowed"),
                 error.UnsupportedOperation => ctx.status(405).text("unsupported operation"),
-                else => metadataReadError(ctx, err),
+                else => metadataMutationError(ctx, err),
             };
         };
         return ctx.status(204).text("");

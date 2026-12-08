@@ -518,6 +518,11 @@ fn AdapterFor(comptime Group: type) type {
             result.deinit(a);
         }
 
+        fn mutateIndex(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, table_name: []const u8, index_name: []const u8, definition: ?[]const u8) !void {
+            var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
+            return http.AdminSource.mutateIndexOnService(&session, a, table_name, index_name, definition);
+        }
+
         fn storeDecoderReadiness(comptime required_version: u16) *const fn (*anyopaque, operation.RequestContext) anyerror!api.StoreDecoderReadiness {
             return struct {
                 fn call(raw: *anyopaque, request: operation.RequestContext) !api.StoreDecoderReadiness {
@@ -611,6 +616,12 @@ fn AdapterFor(comptime Group: type) type {
         fn status(_: *anyopaque) !api.MetadataStatus {
             return error.UnsupportedOperation;
         }
+
+        fn runtimeTopology(raw: *anyopaque) !api.MetadataRuntimeTopology {
+            const self: *Group = @ptrCast(@alignCast(raw));
+            const cfg = self.peer.log.config;
+            return .{ .metadata_group_id = cfg.group, .metadata_incarnation = cfg.incarnation };
+        }
         fn snapshotSource(self: *Group, index: u64) AdminSnapshotSource {
             const cfg = self.peer.log.config;
             return .{
@@ -683,6 +694,7 @@ pub fn adminSource(group: anytype) http.AdminSource {
             .head = Adapter.head,
             .linearizable_head = Adapter.linearizableHead,
             .status = Adapter.status,
+            .runtime_topology = Adapter.runtimeTopology,
             .report_store_status = Adapter.reportStoreStatus,
             .report_store_update = Adapter.reportStoreUpdate,
             .report_store_baseline = Adapter.reportStoreBaseline,
@@ -711,6 +723,7 @@ pub fn adminSource(group: anytype) http.AdminSource {
             .replace_table_definition_stamped_with_context = Adapter.replaceTableDefinition,
             .update_schema = Adapter.updateSchema,
             .mutate_schema_with_context = Adapter.mutateSchema,
+            .mutate_index_with_context = Adapter.mutateIndex,
         };
     };
     return .{ .ptr = group, .vtable = &Dispatch.methods };
