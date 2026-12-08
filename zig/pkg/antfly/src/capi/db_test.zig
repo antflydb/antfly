@@ -3707,6 +3707,67 @@ test "capi SQL document ranked projections retain JSON null metadata and highlig
     try std.testing.expect(result.output.rows[0][3].bool);
 }
 
+test "capi SQL hierarchy columns read a document's units in position order" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("capi-sql-hierarchy-columns");
+    defer directory.cleanup();
+    var database = try db_mod.DB.open(a, directory.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer database.close();
+    try database.addEnrichment(.{
+        .name = "document_units_v1",
+        .kind = .asset,
+        .field = "url",
+        .content_type = "application/json",
+        .producer_json = "{\"type\":\"document_extraction\",\"config\":{}}",
+    });
+    try database.batch(.{ .writes = &.{
+        .{ .key = "doc:h", .value = "{\"title\":\"report\"}" },
+        .{ .key = "doc:other", .value = "{\"title\":\"other\"}" },
+    }, .sync_level = .write });
+    // More units than one navigation block and one search page.
+    const unit_count: u32 = 150;
+    try @import("antfly_local_sources").storage_db_db.testing_fixtures.installDocumentUnits(&database, a, "doc:h", "document_units_v1", unit_count);
+    try @import("antfly_local_sources").storage_db_db.testing_fixtures.installDocumentUnits(&database, a, "doc:other", "document_units_v1", 2);
+    const sql = @import("antfly_local_sources").capi_sql;
+    var adapter = sql.Adapter(antfly){ .db = &database, .table_name = "docs" };
+    var compiled = try sql.compiler.compile(a,
+        \\SELECT s._id, s._hierarchy_level, s._hierarchy_parent, s._hierarchy_artifact, s._hierarchy_position
+        \\FROM antfly_search('docs', '{}') s
+        \\WHERE s._hierarchy_parent = 'doc:h' AND s._hierarchy_level = 'unit'
+        \\ORDER BY s._hierarchy_position
+    , .{});
+    defer compiled.deinit();
+    var result = try sql.runtime.execute(a, adapter.backend(), &compiled, &.{}, .{});
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, unit_count), result.output.rows.len);
+    var previous: []const u8 = "";
+    for (result.output.rows, 1..) |row, page| {
+        var ref = (try db_mod.artifact_ids.decodeArtifactPublicIdAlloc(a, row[0].string)).?;
+        defer ref.deinit(a);
+        const expected = try std.fmt.allocPrint(a, "page:{d}", .{page});
+        defer a.free(expected);
+        try std.testing.expectEqualStrings(expected, ref.unit_id.?);
+        try std.testing.expectEqualStrings("unit", row[1].string);
+        try std.testing.expectEqualStrings("doc:h", row[2].string);
+        try std.testing.expectEqualStrings("document_units_v1", row[3].string);
+        try std.testing.expect(std.mem.order(u8, previous, row[4].string) == .lt);
+        previous = row[4].string;
+    }
+
+    // LIMIT stops the navigation scan early, still in position order.
+    var limited = try sql.compiler.compile(a,
+        \\SELECT s._id FROM antfly_search('docs', '{}') s
+        \\WHERE s._hierarchy_parent = 'doc:other' ORDER BY s._hierarchy_position LIMIT 1
+    , .{});
+    defer limited.deinit();
+    var first = try sql.runtime.execute(a, adapter.backend(), &limited, &.{}, .{});
+    defer first.deinit();
+    try std.testing.expectEqual(@as(usize, 1), first.output.rows.len);
+    var ref = (try db_mod.artifact_ids.decodeArtifactPublicIdAlloc(a, first.output.rows[0][0].string)).?;
+    defer ref.deinit(a);
+    try std.testing.expectEqualStrings("page:1", ref.unit_id.?);
+}
+
 test "capi SQL relational search highlight values own captured text and match public JSON" {
     const a = std.testing.allocator;
     const sql = @import("antfly_local_sources").capi_sql;

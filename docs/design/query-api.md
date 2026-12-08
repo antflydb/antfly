@@ -433,22 +433,40 @@ There are two views of the same storage. Both lower to the navigation scan.
 
 #### Graph view
 
-A built-in graph `_hierarchy` with edge type `_contains` from each parent to each child,
-carrying edge properties `position` and `revision`. Reading children is a one-hop
-traversal ordered by edge position (`order_by` and `search_after` on `traverse` are new):
+A built-in graph `_hierarchy` with edge type `_contains` from each parent to each child:
+a source to each extracted unit, a source to each member of its other artifacts
+(non-extraction assets, and chunks that belong to no unit), and a unit to each chunk cut
+from it. Sources are named by document id and children by public artifact id, the ids
+`hierarchy.children` returns. Every edge carries `position` (the child's navigation
+position, or the member cursor for members), `revision` (the source hierarchy revision a
+unit position belongs to) and `artifact`. Nothing is stored: the edges are read from the
+navigation scans, so they follow the same visibility, publication and revision rules,
+and a derivation is visible exactly when its source document is.
 
 ```json
 "graph": {"units": {"index": "_hierarchy", "traverse": {
-  "start": {"keys": ["doc-123"]}, "edge_types": ["_contains"], "max_depth": 1,
-  "order_by": [{"edge": "position"}], "limit": 100, "search_after": [...]}}}
+  "start": {"keys": ["doc-123"]}, "edge_types": ["_contains"], "max_depth": 1}}}
 ```
 
-In Cypher: `MATCH (d {_id: $doc})-[c:_CONTAINS]->(u) RETURN u ORDER BY c.position`.
+Each parent's children come out in position order, and traversal keeps discovery order,
+so a one-hop read is ordered and `max_depth: 2` reads units, then their chunks, in
+document order; no `order_by` on `traverse` is needed for this graph. `direction: in`
+returns the parent. Every graph query type runs on it (traverse, neighbors, shortest
+and k-shortest paths, patterns); graph metrics need a stored index and are rejected.
+Reads past `max_results` page through the column view or Cypher. A parent with more
+than 10,000 children fails the traversal instead of returning part of the list.
 
-This requires `traverse` to gain `order_by` over edge properties and a cursor, which
-also serves any other ordered relationship. A deeper `max_depth` reads a whole subtree
-(units, then their chunks); a reverse traversal (`direction: in`) replaces `ancestors`
-for multi-parent nodes.
+In Cypher, a graph definition maps a relationship onto the index:
+`{"name": "CONTAINS", "index": "_hierarchy", "source_label": "Doc",
+"target_label": "Unit", "stored_type": "_contains"}`; then
+`MATCH (d:Doc)-[c:CONTAINS]->(u:Unit) RETURN u ORDER BY c.position`. Artifact nodes
+carry the artifact's public payload as properties, so a label can select them with a
+`where` on payload fields (`{"unit_type": "page"}`).
+
+On several shards a derivation lives with its source document: the coordinator routes
+each edge read to the group that owns the source, and distributed Cypher asks every
+owner of the table for artifact nodes and `_hierarchy` adjacency, which only the
+source's owner answers.
 
 #### Column view
 
@@ -661,6 +679,14 @@ Implemented:
   (`distributed_reachable.zig` over `distributed_graph.executeCrossRange`) and rewrites
   the leaves to `doc_id` before fanout; `similar` stays shard-local, since each shard's
   dense index holds exactly its own documents.
+- The `_hierarchy` graph (`storage/db/hierarchy_graph.zig`): `_contains` edges from
+  sources to units and members and from units to chunks, with `position`, `revision`
+  and `artifact` properties, through the ordinary graph engine
+  (`GraphQueryEngine.executeWithEdgeReaders`), Cypher, and the distributed coordinator.
+- SQL `antfly_search` columns `_hierarchy_level`, `_hierarchy_parent`,
+  `_hierarchy_artifact` and `_hierarchy_position`. Equality on parent, level and
+  artifact pushes into the navigation scan, and `ORDER BY _hierarchy_position` is
+  satisfied by it; a unit chunk's parent is the unit's artifact id, as in the graph.
 - SQL pushes `WHERE` conjuncts on document columns into `antfly_search` and exposes
   `_score`; Cypher pushes `WHERE` conjuncts on the yielded node into `antfly.search` and
   takes `text` for its search text.
@@ -689,7 +715,6 @@ Implemented:
 - The typed search plan of "Shared IR": filters still travel as JSON strings and the
   stage order is still per path; `$hits` on a single-group fast path is the fused,
   pre-rerank page.
-- `_hierarchy` pseudo-columns in SQL, and the `_contains` edge in graph traversals.
 - searchaf still sends the retired v0.2 hierarchy keys.
 
 ## Compatibility

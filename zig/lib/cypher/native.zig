@@ -1637,6 +1637,11 @@ pub fn Adapter(comptime DB: type, comptime GraphIndex: type, comptime EdgeScanCu
             var served: [128]bool = @splat(false);
             for (identities, 0..) |identity, i| {
                 if (self.work) |work| try work.charge(work.ptr, 1);
+                if (comptime @hasDecl(DB, "cypherArtifactKey")) if (DB.cypherArtifactKey(identity.key)) {
+                    nodes[i] = try get(ptr, a, identity);
+                    served[i] = true;
+                    continue;
+                };
                 if (comptime @hasDecl(DB, "cypherDocumentKeyAllowed")) if (!DB.cypherDocumentKeyAllowed(identity.key)) {
                     served[i] = true;
                     continue;
@@ -1675,6 +1680,15 @@ pub fn Adapter(comptime DB: type, comptime GraphIndex: type, comptime EdgeScanCu
             var scratch = std.heap.ArenaAllocator.init(b.reclaimingAllocator(a));
             defer scratch.deinit();
             const temporary = scratch.allocator();
+            // `_hierarchy` children are artifacts of a row, named by artifact id.
+            if (comptime @hasDecl(DB, "cypherArtifactKey")) if (DB.cypherArtifactKey(identity.key)) {
+                try checkpoint(ptr);
+                const db = try self.selected(identity.table);
+                const authorization = try self.readAuthorization(temporary, identity.table);
+                var document = (try db.getCypherArtifactDocument(temporary, identity.key, try pointOptions(.{ .row_policy_principal_proof = authorization.proof, .row_policy_database = authorization.database, .execution_deadline_ns = authorization.deadline_ns }, authorization.privacy_policy_version))) orelse return null;
+                defer document.deinit(temporary);
+                return self.node(a, identity.table, identity.key, document.json);
+            };
             if (comptime @hasDecl(DB, "cypherDocumentKeyAllowed")) {
                 if (!DB.cypherDocumentKeyAllowed(identity.key)) return null;
             }

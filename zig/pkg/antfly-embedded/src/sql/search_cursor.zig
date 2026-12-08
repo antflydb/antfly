@@ -24,7 +24,7 @@ const A = std.mem.Allocator;
 const Json = std.json.Value;
 
 pub fn metadata(name: []const u8) bool {
-    return std.mem.eql(u8, name, "_id") or std.mem.eql(u8, name, "score") or std.mem.eql(u8, name, "_highlights");
+    return std.mem.eql(u8, name, "_id") or documents.Projection.isSearchMetadataName(name);
 }
 
 /// Names borrow the immutable bound plan. Only the returned directory is owned.
@@ -108,6 +108,16 @@ pub fn Cursor(comptime Provider: type) type {
                 const document = if (typed) |row| row.typed orelse return error.InvalidSqlBackendResponse else if (self.needs_document) try Provider.document(&page, hit) else Json{ .object = .empty };
                 if (document != .object) return error.InvalidSqlBackendResponse;
                 const source: catalog.Row = .{ .id = hit.id, .version = if (typed) |row| row.version else 0, .value = document, .sql_nulls = if (typed) |row| row.sql_nulls else null, .document = if (self.projection.document_root) document else null };
+                // `_hierarchy_*` columns are hit metadata, exactly like
+                // `score`/`_highlights`; a Provider without a `hierarchy` decl
+                // (the test provider, any future one with no containment
+                // concept) simply leaves every one of them SQL NULL.
+                const hierarchy = if (comptime @hasDecl(Provider, "hierarchy")) try Provider.hierarchy(pa, hit) else struct {
+                    level: []const u8 = "source",
+                    parent: ?[]const u8 = null,
+                    artifact: ?[]const u8 = null,
+                    position: ?[]const u8 = null,
+                }{ .level = "source" };
                 const values = try pa.alloc(catalog.Row.Cell, self.projection.columns.len);
                 const presence = try pa.alloc(bool, values.len);
                 for (self.projection.columns, values, presence) |column, *value, *present| {
@@ -115,6 +125,14 @@ pub fn Cursor(comptime Provider: type) type {
                         if (hit.score) |score| catalog.Row.Cell.json(.{ .float = score }) else .{}
                     else if (std.mem.eql(u8, column.path, "_highlights"))
                         if (try Provider.highlights(pa, hit)) |highlights| catalog.Row.Cell.json(highlights) else .{}
+                    else if (std.mem.eql(u8, column.path, "_hierarchy_level"))
+                        catalog.Row.Cell.json(.{ .string = hierarchy.level })
+                    else if (std.mem.eql(u8, column.path, "_hierarchy_parent"))
+                        if (hierarchy.parent) |parent| catalog.Row.Cell.json(.{ .string = parent }) else .{}
+                    else if (std.mem.eql(u8, column.path, "_hierarchy_artifact"))
+                        if (hierarchy.artifact) |artifact| catalog.Row.Cell.json(.{ .string = artifact }) else .{}
+                    else if (std.mem.eql(u8, column.path, "_hierarchy_position"))
+                        if (hierarchy.position) |position| catalog.Row.Cell.json(.{ .string = position }) else .{}
                     else
                         try source.cell(column.path);
                     // Document JSON null is a JSONB value; only a missing

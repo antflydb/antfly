@@ -4114,13 +4114,25 @@ fn Source(comptime Context: type) type {
                     out.column = origin.name;
                 }
                 const index = scan_index orelse break :negotiate;
-                if (scans[index].table.graph == null) break :negotiate;
+                // A search scan may also attest order: the hierarchy
+                // navigation scan behind `_hierarchy_parent`/`_hierarchy_level`
+                // predicates already returns `_hierarchy_position` order
+                // (`docs/design/query-api.md` "Hierarchy"). Whether it truly
+                // does is the cursor's own `order_satisfied` below, not this
+                // request-shape check, so proposing the order here is never
+                // unsound even for an ordinary (non-hierarchy) search.
+                if (scans[index].table.graph == null and scans[index].request.search == null) break :negotiate;
                 const changed = try search_arena.allocator().dupe(catalog.StatementScan, scans);
                 changed[index].request.order = physical;
                 // A costing row_goal is never a source cap. Grant a separate
                 // exact-prefix proof across identity frames and a completely
                 // consumed predicate, without fallible outputs or cardinality observers.
+                // The graph-predicate certificate below assumes a graph table;
+                // a search scan never attempts it (search has no comparable
+                // exact-filter proof), so it only ever gains the plain order
+                // attestation, never the extra `ordered_window` truncation.
                 license: {
+                    if (scans[index].table.graph == null) break :license;
                     if (relation.statement.limit == null or relation.statement.scalar_cardinality_limit or binding.rowPreservingScan(relation.root) != index) break :license;
                     for (context.binding.scalars.projections) |program| if (program) |value| {
                         if (value.instructions.len != 1 or value.root != 0) break :license;

@@ -99,6 +99,8 @@ pub fn captureSelected(db: anytype, a: A, fence: anytype, names: []const []const
             break;
         };
         if (duplicate) continue;
+        // `_hierarchy` is read from the published hierarchy, not an index cut.
+        if (std.mem.eql(u8, index_name, @import("hierarchy_graph.zig").index_name)) continue;
         const identity = (try db.cypherGraphIndexIdentity(a, index_name)) orelse return error.IndexNotFound;
         db.core.lockApplyShared();
         defer db.core.unlockApplyShared();
@@ -303,6 +305,11 @@ pub fn adjacencyRoutes(a: A, cut: *Snapshot) ![]const cypher.backend.AdjacencyRo
 }
 
 pub fn edges(db: anytype, a: A, cut: *Snapshot, name: []const u8, key: []const u8, edge_types: []const []const u8, direction: graph.EdgeDirection, cursor: ?graph.CypherEdgeScanCursor, limits: graph.EdgePageLimits) !graph.CypherEdgePage {
+    if (std.mem.eql(u8, name, @import("hierarchy_graph.zig").index_name)) {
+        db.core.lockApplyShared();
+        defer db.core.unlockApplyShared();
+        return db.hierarchyCypherEdgePageLocked(a, key, edge_types, direction, cursor, limits);
+    }
     const pinned = for (cut.graphs) |*entry| {
         if (std.mem.eql(u8, entry.name, name)) break entry;
     } else return error.IndexNotFound;
@@ -412,6 +419,17 @@ pub fn Database(comptime DB: type) type {
         }
         pub fn getDocument(self: *@This(), a: A, key: []const u8, opts: types.LookupOptions) !?types.LookupResult {
             return self.source.getCypherPinnedDocument(a, &self.cut, key, opts);
+        }
+        pub fn cypherArtifactKey(key: []const u8) bool {
+            return DB.cypherArtifactKey(key);
+        }
+        /// Readable exactly when the source document is readable in this cut.
+        pub fn getCypherArtifactDocument(self: *@This(), a: A, key: []const u8, opts: types.LookupOptions) !?types.LookupResult {
+            var ref = (try @import("artifact_ids.zig").decodeArtifactPublicIdAlloc(a, key)) orelse return null;
+            defer ref.deinit(a);
+            var source = (try self.getDocument(a, ref.document_id, opts)) orelse return null;
+            source.deinit(a);
+            return try self.source.cypherArtifactPayload(a, key);
         }
         /// Authenticate every adjacency read while retaining its captured roots.
         /// Producer/end-point projection remains the adapter's authoritative
