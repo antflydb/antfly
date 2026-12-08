@@ -68,7 +68,7 @@ def test_protected_document_fields_survive_reopen_without_field_key(require_nati
         )
         reports = root.protected_table("reports")
         reports.patch(writer, "row", [{"op": "$inc", "path": "patient.visits", "value": 1}])
-        assert reports.get(reader, "row") == {"patient": {"visits": 3}}
+        assert reports.get(reader, "row") == ({"patient": {"visits": 3}}, None)
         with pytest.raises(af.errors.AntflyError):
             reports.patch(writer, "row", [{"op": "$set", "path": "patient.notes", "value": "replacement"}])
         with pytest.raises(af.errors.AntflyError):
@@ -77,10 +77,10 @@ def test_protected_document_fields_survive_reopen_without_field_key(require_nati
     with af.open(source, storage=af.Storage.DIRECTORY) as root:
         root.configure_protected_tables(options, signing_secret=secret)
         reports = root.protected_table("reports")
-        assert reports.get(doctor, "row", decrypt=True) == {
-            "patient": {"notes": "note", "diagnosis": "diagnosis", "visits": 3},
-            "account": "account",
-        }
+        assert reports.get(doctor, "row", decrypt=True) == (
+            {"patient": {"notes": "note", "diagnosis": "diagnosis", "visits": 3}, "account": "account"},
+            None,
+        )
 
 
 def test_protected_patch_preserves_ciphertext_and_native_versions(require_native, tmp_path):
