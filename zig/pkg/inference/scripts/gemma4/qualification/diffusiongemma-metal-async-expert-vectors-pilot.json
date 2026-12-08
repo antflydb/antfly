@@ -1,0 +1,85 @@
+{
+  "package": {
+    "sha256": "ee6551ef30e32ed1690b5e4bd6ec7512c4da9817c77900453ec1c72dac8a37d1",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+    "patch_sha256": "dd4a8dffafde7a3496be64622d6266f7e384da7f964e04d045ee4364ce60f5ac"
+  },
+  "uses_default_memory_limits": true,
+  "rows": [
+    {
+      "arm": "batched",
+      "package_sha256": "ee6551ef30e32ed1690b5e4bd6ec7512c4da9817c77900453ec1c72dac8a37d1",
+      "total_wall_s": 152.56761424988508,
+      "timing": {
+        "peak_cuda_owned_device_buffer_bytes": null,
+        "peak_metal_owned_tensor_bytes": 10213191920,
+        "peak_process_rss_bytes": 8487518208,
+        "architecture": "diffusion-gemma",
+        "prompt_tokens": 22,
+        "output_tokens": 5,
+        "committed_blocks": 1,
+        "decoder_passes": 2,
+        "finish_reason": "eos",
+        "load_and_prompt_ns": 40346449000,
+        "media_projection_ns": 0,
+        "prompt_prefill_ns": 36259202000,
+        "refinement_ns": 74874286000,
+        "committed_block_encode_ns": 0,
+        "request_ns": 111133592000,
+        "total_ns": 151480041000,
+        "first_commit_ns": 151479951000,
+        "first_visible_ns": 151480035000
+      },
+      "output_ids": [
+        100,
+        45518,
+        107,
+        101,
+        50429
+      ],
+      "frozen_match": true,
+      "grouping_markers": 90,
+      "file_projection_batches": 2798,
+      "concurrent_processes": []
+    },
+    {
+      "arm": "async-vectors",
+      "package_sha256": "ee6551ef30e32ed1690b5e4bd6ec7512c4da9817c77900453ec1c72dac8a37d1",
+      "total_wall_s": 144.3465397078544,
+      "timing": {
+        "peak_cuda_owned_device_buffer_bytes": null,
+        "peak_metal_owned_tensor_bytes": 10213191920,
+        "peak_process_rss_bytes": 8478900224,
+        "architecture": "diffusion-gemma",
+        "prompt_tokens": 22,
+        "output_tokens": 5,
+        "committed_blocks": 1,
+        "decoder_passes": 2,
+        "finish_reason": "eos",
+        "load_and_prompt_ns": 36787751000,
+        "media_projection_ns": 0,
+        "prompt_prefill_ns": 33851502000,
+        "refinement_ns": 73140533000,
+        "committed_block_encode_ns": 0,
+        "request_ns": 106992106000,
+        "total_ns": 143779857000,
+        "first_commit_ns": 143779793000,
+        "first_visible_ns": 143779852000
+      },
+      "output_ids": [
+        100,
+        45518,
+        107,
+        101,
+        50429
+      ],
+      "frozen_match": true,
+      "grouping_markers": 90,
+      "file_projection_batches": 2798,
+      "concurrent_processes": []
+    }
+  ],
+  "advance": false,
+  "fixture": "DiffusionGemma Paris short text, local Metal run with the Wolfspider-built package"
+}
