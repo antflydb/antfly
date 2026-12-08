@@ -90939,7 +90939,9 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         try std.testing.expectEqual(@as(u8, 0), row.has_private_value);
         try std.testing.expectEqualStrings("{\"visits\":3}", row.json.slice());
         server_owner.managedFileReadResultDestroy(&row);
-        try std.testing.expectEqual(.ok, server_owner.managedFileRead(handle, &.{ .decrypt = 1, .token = .fromSlice(read), .key = .fromSlice("ordered-column") }, &row));
+        var column_version: abi.ManagedFileReadVersion = .{};
+        try std.testing.expectEqual(.ok, server_owner.managedFileReadVersioned(handle, &.{ .decrypt = 1, .token = .fromSlice(read), .key = .fromSlice("ordered-column") }, &row, &column_version));
+        try std.testing.expectEqualDeep(abi.ManagedFileReadVersion{ .present = 1, .value = 100 }, column_version);
         try std.testing.expectEqual(@as(u8, 1), row.has_private_value);
         try std.testing.expectEqualStrings("relational-bytes\x00\xff", row.private_value.slice());
         server_owner.managedFileReadResultDestroy(&row);

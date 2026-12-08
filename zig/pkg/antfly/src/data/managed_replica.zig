@@ -458,8 +458,16 @@ pub const ManagedFileOwner = struct {
                 break :blk .{ .json = json, .version = version };
             },
             .relational => |owner| blk: {
-                const row = (try owner.get(a, token, key, decrypt)) orelse return null;
-                break :blk .{ .json = .{ .bytes = row.public_json }, .private_value = row.private_value };
+                var version: u64 = undefined;
+                const row = (try if (versioned)
+                    owner.getVersioned(a, token, key, decrypt, &version)
+                else
+                    owner.get(a, token, key, decrypt)) orelse return null;
+                break :blk .{
+                    .json = .{ .bytes = row.public_json },
+                    .private_value = row.private_value,
+                    .version = if (versioned) version else null,
+                };
             },
         };
     }

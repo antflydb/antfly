@@ -4945,7 +4945,7 @@ pub const AntflyApiHandler = struct {
             error.Forbidden, error.RowPolicyAuthenticationRequired, error.RowPolicyDenied => 403,
             error.InvalidCatalogMutation, error.InvalidCatalogName, error.InvalidManagedRowCommand, error.InvalidProtectedRow, error.InvalidProtectedDocumentKey, error.ProtectedFieldRequired, error.UnsupportedProtectedDocument => 400,
             error.ProtectedFieldTooLarge => 413,
-            error.NotLeader, error.UnknownGroup, error.ReadUnavailable, error.ManagedPrimaryKeyPolicyUnavailable => 503,
+            error.NotLeader, error.UnknownGroup, error.ReadUnavailable, error.CatalogRoutingUnavailable, error.ManagedPrimaryKeyPolicyUnavailable => 503,
             error.CatalogGenerationChanged, error.InvalidManagedApplyIdentity, error.ManagedRowOutsideRange, error.RowPolicyCatalogChanged => 409,
             error.Canceled, error.Cancelled, error.DeadlineExceeded, error.ManagedWriteOutcomeUnknown => 504,
             else => return err,
@@ -29149,6 +29149,7 @@ test "managed point read requires a service credential and forwards the scoped g
             try std.testing.expectEqualStrings("records", input.lookup.target.table);
             try std.testing.expectEqualStrings("ff", input.lookup.key_hex);
             try std.testing.expectEqual(@as(u64, 15), input.minimum_index);
+            if (std.mem.eql(u8, input.grant, "route-retry")) return error.CatalogRoutingUnavailable;
             if (!std.mem.eql(u8, input.grant, "managed-grant")) return error.Forbidden;
             const row: operations.Row = .{ .json = "{}", .private_value = if (input.decrypt) "\x00\xff" else null };
             return try row.encode(alloc);
@@ -29198,8 +29199,12 @@ test "managed point read requires a service credential and forwards the scoped g
     };
     try std.testing.expect(requiresInternalServicePrincipal(operations.read_path));
     try std.testing.expectEqual(.read_only, AntflyApiHandler.classifyHotStandbyMutation(.POST, operations.read_path).?.disposition);
-    for ([_]u16{ 401, 403, 200, 200, 400 }, 0..) |status, i| {
-        input.grant = @constCast(if (i == 1) "wrong" else "managed-grant");
+    for ([_]u16{ 401, 403, 200, 200, 400, 503 }, 0..) |status, i| {
+        input.grant = @constCast(switch (i) {
+            1 => "wrong",
+            5 => "route-retry",
+            else => "managed-grant",
+        });
         input.decrypt = i == 3;
         input.lookup.key_hex = if (i == 4) "00" else "ff";
         const body = try std.json.Stringify.valueAlloc(a, input, .{});
@@ -29220,7 +29225,7 @@ test "managed point read requires a service credential and forwards the scoped g
             if (input.decrypt) try std.testing.expectEqualStrings("\x00\xff", row.private_value.?) else try std.testing.expect(row.private_value == null);
         }
     }
-    try std.testing.expectEqual(@as(usize, 3), fixture.calls);
+    try std.testing.expectEqual(@as(usize, 4), fixture.calls);
 
     const wire = metadata_http_routes.Routes;
     try std.testing.expectEqual(.reject, AntflyApiHandler.classifyHotStandbyMutation(.POST, operations.write_path).?.disposition);

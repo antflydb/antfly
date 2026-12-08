@@ -20,6 +20,7 @@ Run with psycopg from the lake extra.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -40,6 +41,7 @@ from conftest import (
 from e2e_scheduler import e2e_resource
 from helpers import wait_until
 from test_backup_restore import ThreeByThreeBackupCluster
+from test_pgcrypto import assert_no_cleartext
 
 
 def _binary_hex(value: str | list[int]) -> str:
@@ -71,6 +73,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             path.touch(mode=0o600)
             path.write_bytes(secrets.token_bytes(32))
         config = json.loads(self.config_path.read_text())
+        self.managed_grant_secret = grant_secret
         grant_file = {"managed_grant_secret_file": str(grant_secret.resolve())}
         data_storage = {
             "engine": "local",
@@ -150,6 +153,97 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         response.raise_for_status()
         return response.json()
 
+    def seed_relational_row(self, table: str, key: str, visits: int, notes: bytes):
+        """Use the fixture's separate grant key to seed a row through Raft."""
+        lookup = {
+            "target": {"table": table},
+            "key_hex": key.encode().hex(),
+            "require_serving": True,
+        }
+        route = wait_until(
+            lambda: self.catalog_read(
+                {
+                    "managed_table_point_route": {
+                        **lookup,
+                        "include_data_urls": True,
+                        "include_grant_authority": True,
+                    }
+                }
+            ),
+            timeout_s=30,
+        )
+        assert route, self.debug_logs()
+        scope = route["scope"]
+        enrollment = scope["managed_table"]
+        authority = route["grant_authority"]
+        assert authority["kind"] == "relational"
+        role = authority["write_role"]
+        signing_key = hmac.digest(
+            self.managed_grant_secret.read_bytes(),
+            b"antfly/row-policy-principal/key/v1",
+            "sha256",
+        )
+
+        def write():
+            payload = {
+                "principal": "enrollment_fixture",
+                "roles": [f"$antfly.sql.role:{role}"],
+                "sql_roles": [role],
+                "auth_revision": route["publication"].get("grant_revision", 1),
+                "table_id": scope["table_id"],
+                "table": scope["table"],
+                "database": scope["database"],
+                "policy_generation": scope["policy_generation"],
+                "catalog_epoch": scope["catalog_epoch"],
+                "access": "write",
+                "expires": int(time.time()) + 30,
+            }
+            encoded = base64.urlsafe_b64encode(json.dumps(payload).encode()).rstrip(
+                b"="
+            )
+            mac = hmac.digest(
+                signing_key,
+                b"antfly/managed-policy-principal/v1\0"
+                + bytes.fromhex(_binary_hex(enrollment["policy_id"]))
+                + enrollment["namespace"].encode()
+                + b"\0"
+                + enrollment["physical_name"].encode()
+                + b"\0"
+                + authority["issuer"].encode()
+                + b"\0"
+                + encoded,
+                "sha256",
+            ).hex()
+            for url in route["data_urls"]:
+                if url is None:
+                    continue
+                response = requests.post(
+                    url + "/internal/v1/managed/point-write-v1",
+                    headers=internal_service_headers(),
+                    json={
+                        "lookup": lookup,
+                        "expected": route["range"],
+                        "grant": f"m1:{encoded.decode()}:{mac}",
+                        "row": {
+                            "json": json.dumps({"visits": visits}),
+                            "private_base64": base64.b64encode(notes).decode(),
+                        },
+                    },
+                    timeout=5,
+                )
+                outcome = response.headers.get("X-Antfly-Raft-Mutation-Outcome")
+                if response.status_code == 503 and outcome == "not-proposed-v1":
+                    continue
+                response.raise_for_status()
+                assert outcome == "committed-v1"
+                return response.json()
+            return None
+
+        receipt = wait_until(write, timeout_s=20, interval_s=0.25)
+        assert receipt and receipt["term"] > 0 and receipt["index"] > 0, (
+            self.debug_logs()
+        )
+
 
 @pytest.fixture
 @e2e_resource("antfly_process")
@@ -186,13 +280,13 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
     primary_policy = secrets.token_hex(16)
     enrollment_id = secrets.token_hex(16)
 
-    def connect(node_id):
+    def connect(node_id, user="admin", password=AUTH_BOOTSTRAP_PASSWORD):
         return psycopg.connect(
             host=cluster.host,
             port=cluster.pgwire_ports[node_id - 1],
             dbname="default",
-            user="admin",
-            password=AUTH_BOOTSTRAP_PASSWORD,
+            user=user,
+            password=password,
             autocommit=True,
             connect_timeout=10,
         )
@@ -327,12 +421,85 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
         assert ready["table_id"] == receipt["table_id"]
         assert ready["managed_installation_digest"] == installation
 
+    if storage_mode == "protected_relational":
+        reader = "enrollment_test_reader"
+        password = secrets.token_hex(16)
+        response = requests.post(
+            cluster.metadata_admin_urls[origin - 1] + f"/auth/v1/users/{reader}",
+            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+            json={
+                "password": password,
+                "initial_policies": [
+                    {
+                        "resource_type": "table",
+                        "table_target": {
+                            "database": "default",
+                            "namespace": "public",
+                            "table": "enrolled_records",
+                        },
+                        "type": "read",
+                    }
+                ],
+            },
+            timeout=10,
+        )
+        response.raise_for_status()
+        notes = b"protected-note\x00\xff" + secrets.token_bytes(8)
+        cluster.seed_relational_row("enrolled_records", "visit-1", 7, notes)
+        public_query = "SELECT visits FROM enrolled_records WHERE _id = 'visit-1'"
+        private_query = "SELECT notes FROM enrolled_records WHERE _id = 'visit-1'"
+
+        def select(conn, query):
+            def run():
+                try:
+                    return conn.execute(query)
+                except psycopg.errors.InsufficientResources as error:
+                    if (
+                        json.loads(error.diag.message_detail or "{}").get("retryable")
+                        is not True
+                    ):
+                        raise
+                    return None
+
+            result = wait_until(run, timeout_s=20, interval_s=0.25)
+            assert result is not None, cluster.debug_logs()
+            return result
+
+        with (
+            connect(origin, reader, password) as reader_conn,
+            connect(origin) as admin_conn,
+        ):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                select(reader_conn, public_query)
+            assert (
+                admin_conn.execute(f"GRANT {role_names[0]} TO {reader}").statusmessage
+                == "GRANT ROLE"
+            )
+            assert select(reader_conn, public_query).fetchall() == [(7,)]
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                select(reader_conn, private_query)
+            assert (
+                admin_conn.execute(f"GRANT {role_names[2]} TO {reader}").statusmessage
+                == "GRANT ROLE"
+            )
+            result = select(reader_conn, private_query)
+            assert result.description[0].type_code == 17
+            assert result.fetchall() == [(notes,)]
+            assert (
+                admin_conn.execute(
+                    f"REVOKE {role_names[2]} FROM {reader}"
+                ).statusmessage
+                == "REVOKE ROLE"
+            )
+            assert select(reader_conn, public_query).fetchall() == [(7,)]
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                select(reader_conn, private_query)
+
     cluster.assert_processes_alive()
     for node_id in range(4, 7):
-        primary_files = list(
-            (cluster.root / f"data-{node_id}-replicas").glob(
-                "managed-tables/group-*/primary.aflite"
-            )
-        )
+        replica_root = cluster.root / f"data-{node_id}-replicas"
+        primary_files = list(replica_root.glob("managed-tables/group-*/primary.aflite"))
         assert len(primary_files) == ranges, cluster.debug_logs()
         assert all(path.stat().st_size > 0 for path in primary_files)
+        if storage_mode == "protected_relational":
+            assert_no_cleartext(replica_root, (notes, base64.b64encode(notes)))

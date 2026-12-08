@@ -1316,6 +1316,22 @@ pub const ColumnTable = opaque {
         try checkRow(row);
         const stored = (try s.connection.db.get(a, row)) orelse return null;
         defer a.free(stored);
+        return try revealRow(s, a, token, row, decrypt, stored);
+    }
+
+    pub fn getVersioned(self: *ColumnTable, a: A, token: []const u8, row: []const u8, decrypt: bool, version: *u64) !?Row {
+        const s = self.table().state();
+        try s.authorized(token, .read, decrypt);
+        try checkRow(row);
+        var saved = (try s.connection.db.lookup(a, row, .{ .include_all_fields = true, .include_primary_digest = true })) orelse return null;
+        defer saved.deinit(a);
+        const observed = saved.version orelse return error.CorruptInput;
+        const output = try revealRow(s, a, token, row, decrypt, saved.json);
+        version.* = observed;
+        return output;
+    }
+
+    fn revealRow(s: *State, a: A, token: []const u8, row: []const u8, decrypt: bool, stored: []const u8) !Row {
         var parsed = try parseDocument(a, stored, 2 * max_document, false);
         defer parsed.deinit();
         const name = s.config.policy.field;
@@ -1989,13 +2005,20 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
         const packed_row = (try underlying.core.getStoreValue(scratch, rk)).?;
         try std.testing.expect(std.mem.startsWith(u8, packed_row, "AROW"));
         try std.testing.expect(std.mem.indexOf(u8, packed_row, marker) == null);
+        var first_version: u64 = undefined;
+        var redacted = (try t.getVersioned(a, reader, "one", false, &first_version)).?;
+        defer redacted.deinit(a);
+        try std.testing.expectEqualStrings(pubrow, redacted.public_json);
+        try std.testing.expect(redacted.private_value == null and first_version != 0);
         try t.put(author, "one", pubrow, marker);
         const overwritten = (try underlying.core.getStoreValue(scratch, rk)).?;
         try std.testing.expect(!std.mem.eql(u8, packed_row, overwritten));
         try std.testing.expectError(error.Forbidden, t.get(a, native, "one", false));
         try std.testing.expectError(error.Forbidden, t.get(a, reader, "one", true));
-        var plain = (try t.get(a, doctor, "one", true)).?;
+        var next_version: u64 = undefined;
+        var plain = (try t.getVersioned(a, doctor, "one", true, &next_version)).?;
         defer plain.deinit(a);
+        try std.testing.expect(next_version != first_version);
         try std.testing.expectEqualStrings(pubrow, plain.public_json);
         try std.testing.expectEqualSlices(u8, marker, plain.private_value.?.bytes);
         const stored = (try underlying.get(scratch, "one")).?;
