@@ -10367,7 +10367,13 @@ const MetadataVoprDriver = struct {
             .step => try self.cluster.stepNode(selected.node_index.?),
             .network_deliver => try self.cluster.virtual_network.deliverMessage(selected.message_id.?),
             .network_drop => try self.cluster.virtual_network.dropMessage(selected.message_id.?),
-            .network_duplicate => _ = try self.cluster.virtual_network.duplicateMessage(selected.message_id.?),
+            // A duplicate onto a queue held at capacity by the queue_capacity
+            // fault is lost to saturation, like any other send; the network
+            // has already counted it.
+            .network_duplicate => _ = self.cluster.virtual_network.duplicateMessage(selected.message_id.?) catch |err| switch (err) {
+                error.VirtualNetworkQueueFull => {},
+                else => return err,
+            },
             .network_delay => try self.cluster.virtual_network.delayMessage(selected.message_id.?, selected.ticks),
             .network_release => try self.cluster.virtual_network.releaseMessage(selected.message_id.?),
             .time_advance => self.cluster.advanceVoprTime(selected.ticks),
