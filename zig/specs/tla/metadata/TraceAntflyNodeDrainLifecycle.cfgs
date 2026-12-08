@@ -1,0 +1,73 @@
+\* Copyright 2026 Antfly, Inc.
+\*
+\* Licensed under the Apache License, Version 2.0 (the "License");
+\* you may not use this file except in compliance with the License.
+\* You may obtain a copy of the License at
+\*
+\*     http://www.apache.org/licenses/LICENSE-2.0
+\*
+\* Unless required by applicable law or agreed to in writing, software
+\* distributed under the License is distributed on an "AS IS" BASIS,
+\* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+\* See the License for the specific language governing permissions and
+\* limitations under the License.
+
+\* TLC config for TraceAntflyNodeDrainLifecycle.tla (JSON env var names the
+\* NDJSON export). Run with -workers 1.
+\* positive: pass/fail (POSTCONDITION TraceAccepted; on rejection TLC prints
+\*   <<"TraceUnmatched", index, name, group>> for the first unmatched event).
+\* witness: same, plus INVARIANT TraceNotFinished, whose counterexample labels
+\*   each step. Used by scripts/tla-conformance.py.
+
+==== positive
+CONSTANTS
+    BuggyFinalizeSkipsDebtCheck = FALSE
+    BuggyApplyTrustsPreflight = FALSE
+    BuggyNoRetriggerOnReport = FALSE
+    BuggyRegistrationClearsDrain = FALSE
+    BuggyIgnoreDrainFence = FALSE
+    BuggyStaleStatusRead = FALSE
+    BuggyRequestRegressesFinalizing = FALSE
+    BuggyFinalizingVolatile = FALSE
+
+SPECIFICATION TraceSpec
+CHECK_DEADLOCK FALSE
+
+INVARIANTS
+    MarkAccepted
+    TypeOK
+    DrainStateConsistent
+    NoDeleteWithPlacement
+    NoDeleteWithStoreDebt
+    FinalizingImpliesDebt
+    SafeReportImpliesNoPlacement
+    TerminatedNodeHasNoPlacement
+
+POSTCONDITION TraceAccepted
+
+==== witness
+CONSTANTS
+    BuggyFinalizeSkipsDebtCheck = FALSE
+    BuggyApplyTrustsPreflight = FALSE
+    BuggyNoRetriggerOnReport = FALSE
+    BuggyRegistrationClearsDrain = FALSE
+    BuggyIgnoreDrainFence = FALSE
+    BuggyStaleStatusRead = FALSE
+    BuggyRequestRegressesFinalizing = FALSE
+    BuggyFinalizingVolatile = FALSE
+
+SPECIFICATION TraceSpec
+CHECK_DEADLOCK FALSE
+
+INVARIANTS
+    MarkAccepted
+    TraceNotFinished
+    TypeOK
+    DrainStateConsistent
+    NoDeleteWithPlacement
+    NoDeleteWithStoreDebt
+    FinalizingImpliesDebt
+    SafeReportImpliesNoPlacement
+    TerminatedNodeHasNoPlacement
+
+POSTCONDITION TraceAccepted

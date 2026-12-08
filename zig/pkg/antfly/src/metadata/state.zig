@@ -19,6 +19,7 @@ const metadata_reconciler = @import("reconciler.zig");
 const reallocation_request = @import("reallocation_request.zig");
 const metadata_store_observer = @import("store_observer.zig");
 const metadata_table_manager = @import("table_manager.zig");
+const placement_trace = @import("placement_trace.zig");
 const transition_state = @import("transition_state.zig");
 const data = @import("../data/domain.zig");
 
@@ -672,6 +673,7 @@ pub fn mergeHealthyGroupStatuses(
         PlacementMemberEvidence,
     ).empty;
     defer placement_members.deinit(alloc);
+    placement_trace.beginAggregation(.state);
     try placement_members.ensureTotalCapacity(alloc, @intCast(placement_intents.len));
     for (placement_intents) |intent| {
         const member = placement_members.getOrPutAssumeCapacity(.{
@@ -732,6 +734,7 @@ pub fn mergeHealthyGroupStatuses(
             }
             state.leader_evidence.observe(store.store_id, group_status);
             state.voter_set_evidence.observe(group_status);
+            placement_trace.observeReport(.state, store.store_id, group_status);
             state.joint_consensus = state.joint_consensus or group_status.joint_consensus;
             state.transition_pending = state.transition_pending or group_status.transition_pending;
             state.replay_required = state.replay_required or group_status.replay_required;
@@ -827,6 +830,18 @@ pub fn mergeHealthyGroupStatuses(
             merged[i].cutover_ready = leader.report.cutover_ready;
             merged[i].reads_ready_after_cutover = leader.report.reads_ready_after_cutover;
         }
+        placement_trace.resolveEvidence(.state, .{
+            .group_id = merged[i].group_id,
+            .voter_count_known = merged[i].voter_count_known,
+            .voter_count = merged[i].voter_count,
+            .voter_set_known = merged[i].voter_set_known,
+            .voter_set_fingerprint = merged[i].voter_set_fingerprint,
+            .leader_known = merged[i].leader_known,
+            .leader_store_id = merged[i].leader_store_id,
+            .healthy_voter_reports = merged[i].healthy_voter_reports,
+            .joint_consensus = merged[i].joint_consensus,
+            .leader = if (authoritative_leader) |leader| leader.report else null,
+        });
     }
     overlayDocIdentityNamespaceExpectations(merged, ranges);
     overlayTransitionObservationReadiness(merged, split_transitions, merge_transitions, split_observations, merge_observations);

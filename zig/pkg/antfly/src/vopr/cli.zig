@@ -1023,6 +1023,8 @@ fn tlaCommand(alloc: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
         } else return error.UnknownArgument;
         index += 1;
     }
+    if (std.mem.eql(u8, domain, "placement")) return exportPlacementTlaTrace(alloc, io, trace_path, output_path);
+    if (std.mem.eql(u8, domain, "drain")) return exportNodeDrainTlaTrace(alloc, io, trace_path, output_path);
     if (!std.mem.eql(u8, domain, "raft") and !std.mem.eql(u8, domain, "transaction")) return error.UnsupportedTlaDomain;
     const input = trace_path orelse return error.TracePathRequired;
     const output = output_path orelse return error.TraceOutputRequired;
@@ -1048,6 +1050,60 @@ fn tlaCommand(alloc: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = output, .data = ndjson.written() });
     std.debug.print("VOPR TLA export domain={s} events={d} trace={s} out={s}\n", .{
         domain,
+        countNonEmptyLines(ndjson.written()),
+        input,
+        output,
+    });
+}
+
+/// `vopr tla --domain placement`: replay a metadata-vopr history with the
+/// group-status evidence trace enabled (metadata/placement_trace.zig) for
+/// TraceAntflyPlacementReadiness.tla. The replay must reproduce the recording.
+fn exportPlacementTlaTrace(alloc: std.mem.Allocator, io: std.Io, trace_path: ?[]const u8, output_path: ?[]const u8) !void {
+    const input = trace_path orelse return error.TracePathRequired;
+    const output = output_path orelse return error.TraceOutputRequired;
+    const encoded = try std.Io.Dir.cwd().readFileAlloc(io, input, alloc, .limited(max_trace_bytes));
+    defer alloc.free(encoded);
+    var recorded = try vopr.trace.parseAlloc(alloc, encoded);
+    defer recorded.deinit();
+    if (!std.mem.eql(u8, recorded.header.scenario, "metadata-vopr")) return error.UnsupportedTlaDomain;
+
+    var ndjson: std.Io.Writer.Allocating = .init(alloc);
+    defer ndjson.deinit();
+    const placement_trace = antfly.metadata.placement_trace;
+    placement_trace.sink = &ndjson.writer;
+    var replayed = replayed: {
+        defer placement_trace.sink = null;
+        break :replayed try antfly.metadata_vopr_harness.replayMetadataVoprCampaign(alloc, &recorded);
+    };
+    defer replayed.deinit();
+    try validateTransactionTraceNdjson(alloc, ndjson.written());
+    if (std.fs.path.dirname(output)) |parent| try ensureDir(io, parent);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = output, .data = ndjson.written() });
+    std.debug.print("VOPR TLA export domain=placement events={d} trace={s} out={s}\n", .{
+        countNonEmptyLines(ndjson.written()),
+        input,
+        output,
+    });
+}
+
+/// `vopr tla --domain drain`: replay a node-drain-lifecycle history with its
+/// trace context (vopr/node_drain.zig) for TraceAntflyNodeDrainLifecycle.tla.
+fn exportNodeDrainTlaTrace(alloc: std.mem.Allocator, io: std.Io, trace_path: ?[]const u8, output_path: ?[]const u8) !void {
+    const input = trace_path orelse return error.TracePathRequired;
+    const output = output_path orelse return error.TraceOutputRequired;
+    const encoded = try std.Io.Dir.cwd().readFileAlloc(io, input, alloc, .limited(max_trace_bytes));
+    defer alloc.free(encoded);
+    var recorded = try vopr.trace.parseAlloc(alloc, encoded);
+    defer recorded.deinit();
+    var ndjson: std.Io.Writer.Allocating = .init(alloc);
+    defer ndjson.deinit();
+    var replayed = try antfly.node_drain_vopr.replayToTrace(alloc, &recorded, &ndjson.writer);
+    defer replayed.deinit();
+    try validateTransactionTraceNdjson(alloc, ndjson.written());
+    if (std.fs.path.dirname(output)) |parent| try ensureDir(io, parent);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = output, .data = ndjson.written() });
+    std.debug.print("VOPR TLA export domain=drain events={d} trace={s} out={s}\n", .{
         countNonEmptyLines(ndjson.written()),
         input,
         output,
@@ -2618,7 +2674,7 @@ fn usage() error{InvalidUsage} {
         \\  vopr campaign --scenario metadata|transaction|distributed-data|distributed-transaction|data-plane|derived-workflow|backup-restore|clock-fault|wal|persistent|index-manager|db-split|raft|lsm|standby|standby-scaling --histories <n> [--transitions <n>] --workers <n> --artifact-dir <path> [--fail-on-findings] [--defer-diagnostics] [--exploration-policy cooperative|bounded-fair|adversarial]
         \\  vopr reduce --trace <path> --out <path> [--attempts <n>]
         \\  vopr promote --trace <path> --name <fixture-name> [--force]
-        \\  vopr tla --trace <path> --domain raft|transaction --out <path.ndjson>
+        \\  vopr tla --trace <path> --domain raft|transaction|placement|drain --out <path.ndjson>
         \\  vopr explain --trace <path> [--failure <ordinal>] --out <path.json>
         \\  vopr debug --trace <path> [--prefix <choice-index>] [--out <path.json>] [--commands <path>] [--interactive]
         \\  vopr results --trace <path> [--run-id <id>] [--history-id <id>] [--json-out <path>] [--html-out <path>]

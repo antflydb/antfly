@@ -50,6 +50,7 @@ const replayable_sources = [_]Source{
     .{ .path = "vopr/db_index_races.zig", .bytes = @embedFile("db_index_races.zig") },
     .{ .path = "vopr/distributed_query.zig", .bytes = @embedFile("distributed_query.zig") },
     .{ .path = "vopr/domain_vopr.zig", .bytes = @embedFile("domain_vopr.zig") },
+    .{ .path = "vopr/node_drain.zig", .bytes = @embedFile("node_drain.zig") },
     .{ .path = "vopr/embedded_lite_lifecycle.zig", .bytes = @embedFile("embedded_lite_lifecycle.zig") },
     .{ .path = "vopr/external_lake.zig", .bytes = @embedFile("external_lake.zig") },
     .{ .path = "vopr/full_cluster.zig", .bytes = @embedFile("full_cluster.zig") },

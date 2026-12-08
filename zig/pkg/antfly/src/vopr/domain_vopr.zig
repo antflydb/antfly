@@ -1020,6 +1020,8 @@ pub fn replayKnown(allocator: Allocator, artifact: *const vopr.trace.Trace) !vop
         return vopr.replay.exact(BackupRestoreScenario, allocator, artifact);
     if (std.mem.eql(u8, artifact.header.scenario, ClockLeaseTtlScenario.name))
         return vopr.replay.exact(ClockLeaseTtlScenario, allocator, artifact);
+    if (std.mem.eql(u8, artifact.header.scenario, @import("node_drain.zig").Scenario.name))
+        return vopr.replay.exact(@import("node_drain.zig").Scenario, allocator, artifact);
     return error.UnsupportedDomainScenario;
 }
 
@@ -1032,6 +1034,7 @@ pub const Kind = enum {
     derived_workflow,
     backup_restore,
     clock_fault,
+    node_drain,
 
     pub fn cliName(self: Kind) []const u8 {
         return switch (self) {
@@ -1043,6 +1046,7 @@ pub const Kind = enum {
             .index_maintenance => "index-maintenance",
             .index_ownership => "index-ownership",
             .secrets => "secrets",
+            .node_drain => "node-drain",
         };
     }
 
@@ -1056,6 +1060,7 @@ pub const Kind = enum {
             .index_maintenance => @import("index_maintenance.zig").Scenario,
             .index_ownership => @import("index_maintenance.zig").OwnerScenario,
             .secrets => @import("secrets.zig").Scenario,
+            .node_drain => @import("node_drain.zig").Scenario,
         };
     }
 
@@ -1079,6 +1084,7 @@ pub const Kind = enum {
             .index_maintenance => 256,
             .index_ownership => 8,
             .secrets => 32,
+            .node_drain => 24,
         };
     }
 };
@@ -1107,6 +1113,7 @@ pub fn recordNamed(allocator: Allocator, cli_name: []const u8, seed: u64) !vopr.
         .index_maintenance => record(@import("index_maintenance.zig").Scenario, allocator, seed, 256),
         .index_ownership => record(@import("index_maintenance.zig").OwnerScenario, allocator, seed, 8),
         .secrets => record(@import("secrets.zig").Scenario, allocator, seed, 32),
+        .node_drain => record(@import("node_drain.zig").Scenario, allocator, seed, 24),
     };
 }
 
@@ -1157,6 +1164,7 @@ pub fn runKnownWithChoicesAndRecorder(
         .index_maintenance => runWithChoices(@import("index_maintenance.zig").Scenario, allocator, artifact, source, recorder),
         .index_ownership => runWithChoices(@import("index_maintenance.zig").OwnerScenario, allocator, artifact, source, recorder),
         .secrets => runWithChoices(@import("secrets.zig").Scenario, allocator, artifact, source, recorder),
+        .node_drain => runWithChoices(@import("node_drain.zig").Scenario, allocator, artifact, source, recorder),
     };
 }
 
@@ -1170,6 +1178,7 @@ pub fn reduceKnown(allocator: Allocator, artifact: *const vopr.trace.Trace, targ
         .index_maintenance => vopr.reducer.reduce(@import("index_maintenance.zig").Scenario, allocator, artifact, target, config),
         .index_ownership => vopr.reducer.reduce(@import("index_maintenance.zig").OwnerScenario, allocator, artifact, target, config),
         .secrets => vopr.reducer.reduce(@import("secrets.zig").Scenario, allocator, artifact, target, config),
+        .node_drain => vopr.reducer.reduce(@import("node_drain.zig").Scenario, allocator, artifact, target, config),
     };
 }
 

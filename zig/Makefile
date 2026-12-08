@@ -271,7 +271,7 @@ tla-conformance: tla-tools ## Record VOPR histories, export, and validate each w
 	@run="$(TLA_CONFORMANCE_DIR)/$$(date +%Y%m%d-%H%M%S)-$(SCENARIO)"; \
 	python3 ../scripts/tla-conformance.py --vopr "$(or $(VOPR),zig-out/bin/vopr)" \
 	  --scenario "$(SCENARIO)" --histories "$(HISTORIES)" --trace-model "$(TRACE_MODEL_CONFORMANCE)" \
-	  $(if $(JOBS),--jobs $(JOBS)) --out "$$run"
+	  $(if $(JOBS),--jobs $(JOBS)) $(if $(TLA_CONFORMANCE_DOMAIN),--domain $(TLA_CONFORMANCE_DOMAIN)) --out "$$run"
 
 # Zig watch uses fanotify; Docker's default seccomp policy blocks it.
 .PHONY: watch-linux
