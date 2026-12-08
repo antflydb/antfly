@@ -287,6 +287,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         binding: Binding,
         max_rounds: usize = 128,
         max_entries: usize = 128,
+        write_queue: WriteQueue = .{},
 
         pub fn batcher(self: *@This()) writes.RaftBatcher {
             return .{ .ptr = self, .vtable = &.{
@@ -389,6 +390,24 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             clock.deadline_ns = clock.deadlineFrom(source.catalog.budget(deadline));
             clock.cancellation = fence.admission_cancellation;
             const quorum = ConsensusWait{ .io = self.peer.io, .clock = clock, .cancellation = cancellation };
+
+            {
+                try self.write_queue.acquire(quorum);
+                defer self.write_queue.release(self.peer.io);
+                try self.submitRows(a, fence, table, req, deadline, quorum);
+            }
+            if (req.sync_level == .propose or req.sync_level == .write) return;
+            if (comptime linked_storage) {
+                const owner = self.apply.kernel_owner_source orelse return error.RaftBatchWriteOutcomeUnknown;
+                owner.waitForCurrentSyncGroupLocalWithCancellation(group, table, req.sync_level, cancellation) catch |err| return visibilityError(err);
+                source.publishStorageOwnerRuntimeStatusChange(a, group, table);
+            } else source.syncReplicatedBatchGroupLocalWithCancellation(a, group, table, req.sync_level, cancellation) catch |err| return visibilityError(err);
+        }
+
+        fn submitRows(self: *@This(), a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, deadline: u64, quorum: ConsensusWait) !void {
+            const group = self.peer.log.config.group;
+            const source = &self.apply.write_source;
+            const cancellation = quorum.cancellation;
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
             var id: u128 = undefined;
@@ -481,13 +500,6 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 }
                 const result = self.peer.commandResult(index, id, encoded, self.sink) catch return error.RaftBatchWriteOutcomeUnknown;
                 _ = try result.requireSuccess();
-                if (req.sync_level != .write) {
-                    if (comptime linked_storage) {
-                        const owner = self.apply.kernel_owner_source orelse return error.RaftBatchWriteOutcomeUnknown;
-                        owner.waitForCurrentSyncGroupLocalWithCancellation(group, table, req.sync_level, cancellation) catch |err| return visibilityError(err);
-                        source.publishStorageOwnerRuntimeStatusChange(a, group, table);
-                    } else source.syncReplicatedBatchGroupLocalWithCancellation(a, group, table, req.sync_level, cancellation) catch |err| return visibilityError(err);
-                }
                 return;
             }
         }
@@ -532,6 +544,65 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
     };
 }
 
+/// Keep competing local callers out of the optimistic predecessor path until
+/// the current writer publishes its decision and required local result.
+/// Remote proposers and recovery still arbitrate through consensus.
+const WriteQueue = struct {
+    mutex: std.Io.Mutex = .init,
+    pending: std.DoublyLinkedList = .{},
+    held: bool = false,
+
+    const Waiter = struct {
+        node: std.DoublyLinkedList.Node = .{},
+        ready: std.Io.Event = .unset,
+    };
+
+    fn acquire(self: *WriteQueue, budget: ConsensusWait) !void {
+        _ = try budget.nextWait();
+        const io = budget.io;
+        try self.mutex.lock(io);
+        if (!self.held) {
+            self.held = true;
+            self.mutex.unlock(io);
+            return;
+        }
+
+        var waiter: Waiter = .{};
+        self.pending.append(&waiter.node);
+        self.mutex.unlock(io);
+        errdefer {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            if (waiter.ready.isSet()) {
+                // A release handed this turn to us while cancellation won.
+                self.releaseLocked(io);
+            } else {
+                self.pending.remove(&waiter.node);
+            }
+        }
+        try budget.wait(&waiter.ready);
+        _ = try budget.nextWait();
+        // Join the handoff before the stack waiter leaves scope. The event
+        // may become visible before release completes its wake operation.
+        self.mutex.lockUncancelable(io);
+        self.mutex.unlock(io);
+    }
+
+    fn release(self: *WriteQueue, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.releaseLocked(io);
+    }
+
+    fn releaseLocked(self: *WriteQueue, io: std.Io) void {
+        std.debug.assert(self.held);
+        if (self.pending.popFirst()) |node| {
+            const next: *Waiter = @fieldParentPtr("node", node);
+            next.ready.set(io);
+        } else self.held = false;
+    }
+};
+
 const ConsensusWait = struct {
     io: std.Io,
     clock: catalog.RoutingBudget,
@@ -561,19 +632,23 @@ const ConsensusWait = struct {
 
     fn wait(self: ConsensusWait, done: *std.Io.Event) !void {
         while (!done.isSet()) {
-            try self.cancellation.check();
-            try self.clock.cancellation.check();
-            const remaining = self.clock.deadline_ns.? -| self.clock.nowNs();
-            if (remaining == 0) return error.CatalogRoutingSnapshotTimeout;
-            const wait_ns = if (self.cancellation.ptr != null or self.clock.cancellation.ptr != null)
-                @min(remaining, 10 * std.time.ns_per_ms)
-            else
-                remaining;
-            done.waitTimeout(self.io, .{ .duration = .{ .clock = .awake, .raw = .fromNanoseconds(wait_ns) } }) catch |err| switch (err) {
+            done.waitTimeout(self.io, try self.nextWait()) catch |err| switch (err) {
                 error.Timeout => continue,
                 error.Canceled => return err,
             };
         }
+    }
+
+    fn nextWait(self: ConsensusWait) !std.Io.Timeout {
+        try self.cancellation.check();
+        try self.clock.cancellation.check();
+        const remaining = self.clock.deadline_ns.? -| self.clock.nowNs();
+        if (remaining == 0) return error.CatalogRoutingSnapshotTimeout;
+        const wait_ns = if (self.cancellation.ptr != null or self.clock.cancellation.ptr != null)
+            @min(remaining, 10 * std.time.ns_per_ms)
+        else
+            remaining;
+        return .{ .duration = .{ .clock = .awake, .raw = .fromNanoseconds(wait_ns) } };
     }
 };
 
