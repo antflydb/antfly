@@ -1,0 +1,258 @@
+{
+  "package_sha256": "e2f758cf474b7e0839120705007382d8fd57d64c498b3c68aa51bdb736af981a",
+  "host": "Glowworm",
+  "runs": [
+    {
+      "arm": "flash-control",
+      "returncode": 0,
+      "wall_s": 7.503927626181394,
+      "flags": [
+        "--prefill-chunk-size",
+        "1024",
+        "--a4b-scratch-reserve-mb",
+        "512",
+        "--a4b-memory-budget-mb",
+        "32768",
+        "--a4b-kv-budget-mb",
+        "2304"
+      ],
+      "options": {
+        "ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL": "both"
+      },
+      "prefill_ms": 4105,
+      "decode_ms": 324,
+      "output_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+      "exact": true,
+      "counters": {
+        "a4b_prefill_calls": 120,
+        "device_kv_paged_identity_attention_reads": 570,
+        "launch_attention": 570,
+        "launch_attention_gqa_decode": 450,
+        "launch_attention_gqa_decode_generated": 450,
+        "launch_attention_gqa_decode_score_prework": 450,
+        "launch_attention_gqa_decode_score_prework_serial": 450,
+        "launch_attention_gqa_decode_score_prework_serial_hd256": 375,
+        "launch_attention_gqa_decode_score_prework_serial_hd512": 75,
+        "launch_attention_gqa_prefill_flash_f16_sm89": 120
+      },
+      "leading16_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+      "diagnostics": [
+        "info: cuda_gqa_prefill_profile: status=configured profile=automatic source=default",
+        "info: cuda_a4b: dense upload start weights=598 mmap_weights=598 access=offset_sorted_sequential",
+        "info: cuda_a4b: dense upload complete weights=598 elapsed_ms=899",
+        "info: cuda_a4b: resident upload start sources=60 source_mib=12251 mmap_sources=60 access=offset_sorted_sequential",
+        "info: cuda_a4b: resident upload complete sources=60 source_mib=12251 elapsed_ms=874",
+        "info: cuda_a4b: resident load complete layers=30 sources=60 source_mib=12251 workspace_mib=188 budget_mib=32768 strategy=auto workers=4 staging_mib=256 chunks=420 plan_ms=0 host_stage_worker_ms=1432 h2d_wall_ms=360 finalize_ms=0 total_ms=882",
+        "info: cuda_a4b: retaining clean checkpoint pages for shared-cache reloads",
+        "info: cuda_gqa_prefill_profile: status=active profile=automatic route=prefill-flash-f16-sm89 batch=1 q_seq_len=1024 num_heads=16 num_kv_heads=8 head_dim=256",
+        "info: cuda_gqa_prefill_profile: status=active profile=automatic route=prefill-flash-f16-sm89 reason=qualified-contract compute=12.1 batch=1 q_seq_len=1024 kv_seq_len=1024 query_position_offset=0 kv_position_offset=0 total_sequence_len=1024 sliding_window=1024 num_heads=16 num_kv_heads=8 head_dim=256 format=2 value_format=2 block_table_present=false block_count=0 page_size_tokens=16 physical_token_capacity=1024",
+        "info: cuda_gqa_prefill_profile: status=active profile=automatic route=prefill-flash-f16-sm89 batch=1 q_seq_len=1024 num_heads=16 num_kv_heads=2 head_dim=512",
+        "info: cuda_gqa_prefill_profile: status=active profile=automatic route=prefill-flash-f16-sm89 reason=qualified-contract compute=12.1 batch=1 q_seq_len=1024 kv_seq_len=1024 query_position_offset=0 kv_position_offset=0 total_sequence_len=1024 sliding_window=0 num_heads=16 num_kv_heads=2 head_dim=512 format=2 value_format=2 block_table_present=false block_count=0 page_size_tokens=16 physical_token_capacity=1024"
+      ]
+    },
+    {
+      "arm": "packed-down",
+      "returncode": 0,
+      "wall_s": 7.648282950278372,
+      "flags": [
+        "--prefill-chunk-size",
+        "1024",
+        "--a4b-scratch-reserve-mb",
+        "512",
+        "--a4b-memory-budget-mb",
+        "32768",
+        "--a4b-kv-budget-mb",
+        "2304"
+      ],
+      "options": {
+        "ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL": "both",
+        "ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_PLANES": "down"
+      },
+      "prefill_ms": 3983,
+      "decode_ms": 316,
+      "output_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+      "exact": true,
+      "counters": {
+        "a4b_prefill_calls": 120,
+        "a4b_prefill_plane_calls": 120,
+        "device_kv_paged_identity_attention_reads": 570,
+        "launch_attention": 570,
+        "launch_attention_gqa_decode": 450,
+        "launch_attention_gqa_decode_generated": 450,
+        "launch_attention_gqa_decode_score_prework": 450,
+        "launch_attention_gqa_decode_score_prework_serial": 450,
+        "launch_attention_gqa_decode_score_prework_serial_hd256": 375,
+        "launch_attention_gqa_decode_score_prework_serial_hd512": 75,
+        "launch_attention_gqa_prefill_flash_f16_sm89": 120
+      },
+      "leading16_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+      "diagnostics": [
+        "info: cuda_gqa_prefill_profile: status=configured profile=automatic source=default",
+        "info: cuda_a4b: dense upload start weights=598 mmap_weights=598 access=offset_sorted_sequential",
+        "info: cuda_a4b: dense upload complete weights=598 elapsed_ms=945",
+        "info: cuda_a4b: resident upload start sources=60 source_mib=12251 mmap_sources=60 access=offset_sorted_sequential",
+        "info: cuda_a4b: resident upload complete sources=60 source_mib=12251 elapsed_ms=1063",
+        "info: cuda_a4b: packed expert prefill planes scope=down bytes=4282122240 down_only_prefix_layers=0 pageable_bytes=0",
+        "info: cuda_a4b: resident load complete layers=30 sources=60 source_mib=12251 workspace_mib=188 budget_mib=32768 strategy=auto workers=4 staging_mib=256 chunks=420 plan_ms=0 host_stage_worker_ms=1290 h2d_wall_ms=325 finalize_ms=183 total_ms=1071",
+        "info: cuda_a4b: retaining clean checkpoint pages for shared-cache reloads",
+        "info: cuda_gqa_prefill_profile: status=active profile=automatic route=prefill-flash-f16-sm89 batch=1 q_seq_len=1024 num_heads=16 num_kv_heads=8 head_dim=256",
+        "info: cuda_gqa_prefill_profile: status=active profile=automatic route=prefill-flash-f16-sm89 reason=qualified-contract compute=12.1 batch=1 q_seq_len=1024 kv_seq_len=1024 query_position_offset=0 kv_position_offset=0 total_sequence_len=1024 sliding_window=1024 num_heads=16 num_kv_heads=8 head_dim=256 format=2 value_format=2 block_table_present=false block_count=0 page_size_tokens=16 physical_token_capacity=1024",
+        "info: cuda_gqa_prefill_profile: status=active profile=automatic route=prefill-flash-f16-sm89 batch=1 q_seq_len=1024 num_heads=16 num_kv_heads=2 head_dim=512",
+        "info: cuda_gqa_prefill_profile: status=active profile=automatic route=prefill-flash-f16-sm89 reason=qualified-contract compute=12.1 batch=1 q_seq_len=1024 kv_seq_len=1024 query_position_offset=0 kv_position_offset=0 total_sequence_len=1024 sliding_window=0 num_heads=16 num_kv_heads=2 head_dim=512 format=2 value_format=2 block_table_present=false block_count=0 page_size_tokens=16 physical_token_capacity=1024"
+      ]
+    },
+    {
+      "arm": "packed-last15-and-down",
+      "returncode": 0,
+      "wall_s": 7.648147162050009,
+      "flags": [
+        "--prefill-chunk-size",
+        "1024",
+        "--a4b-scratch-reserve-mb",
+        "512",
+        "--a4b-memory-budget-mb",
+        "32768",
+        "--a4b-kv-budget-mb",
+        "2304"
+      ],
+      "options": {
+        "ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL": "both",
+        "ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_PLANES": "both",
+        "ANTFLY_INFERENCE_CUDA_ROUTED_Q4_GATE_UP_START_LAYER": "15"
+      },
+      "prefill_ms": 3888,
+      "decode_ms": 316,
+      "output_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+      "exact": true,
+      "counters": {
+        "a4b_prefill_calls": 120,
+        "a4b_prefill_plane_calls": 120,
+        "device_kv_paged_identity_attention_reads": 570,
+        "launch_attention": 570,
+        "launch_attention_gqa_decode": 450,
+        "launch_attention_gqa_decode_generated": 450,
+        "launch_attention_gqa_decode_score_prework": 450,
+        "launch_attention_gqa_decode_score_prework_serial": 450,
+        "launch_attention_gqa_decode_score_prework_serial_hd256": 375,
+        "launch_attention_gqa_decode_score_prework_serial_hd512": 75,
+        "launch_attention_gqa_prefill_flash_f16_sm89": 120
+      },
+      "leading16_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+      "diagnostics": [
+        "info: cuda_gqa_prefill_profile: status=configured profile=automatic source=default",
+        "info: cuda_a4b: dense upload start weights=598 mmap_weights=598 access=offset_sorted_sequential",
+        "info: cuda_a4b: dense upload complete weights=598 elapsed_ms=908",
+        "info: cuda_a4b: resident upload start sources=60 source_mib=12251 mmap_sources=60 access=offset_sorted_sequential",
+        "info: cuda_a4b: resident upload complete sources=60 source_mib=12251 elapsed_ms=1204",
+        "info: cuda_a4b: packed expert prefill planes scope=both bytes=8564244480 down_only_prefix_layers=15 pageable_bytes=0",
+        "info: cuda_a4b: resident load complete layers=30 sources=60 source_mib=12251 workspace_mib=188 budget_mib=32768 strategy=auto workers=4 staging_mib=256 chunks=420 plan_ms=0 host_stage_worker_ms=1460 h2d_wall_ms=368 finalize_ms=331 total_ms=1215",
+        "info: cuda_a4b: retaining clean checkpoint pages for shared-cache reloads",
+        "info: cuda_gqa_prefill_profile: status=active profile=automatic route=prefill-flash-f16-sm89 batch=1 q_seq_len=1024 num_heads=16 num_kv_heads=8 head_dim=256",
+        "info: cuda_gqa_prefill_profile: status=active profile=automatic route=prefill-flash-f16-sm89 reason=qualified-contract compute=12.1 batch=1 q_seq_len=1024 kv_seq_len=1024 query_position_offset=0 kv_position_offset=0 total_sequence_len=1024 sliding_window=1024 num_heads=16 num_kv_heads=8 head_dim=256 format=2 value_format=2 block_table_present=false block_count=0 page_size_tokens=16 physical_token_capacity=1024",
+        "info: cuda_gqa_prefill_profile: status=active profile=automatic route=prefill-flash-f16-sm89 batch=1 q_seq_len=1024 num_heads=16 num_kv_heads=2 head_dim=512",
+        "info: cuda_gqa_prefill_profile: status=active profile=automatic route=prefill-flash-f16-sm89 reason=qualified-contract compute=12.1 batch=1 q_seq_len=1024 kv_seq_len=1024 query_position_offset=0 kv_position_offset=0 total_sequence_len=1024 sliding_window=0 num_heads=16 num_kv_heads=2 head_dim=512 format=2 value_format=2 block_table_present=false block_count=0 page_size_tokens=16 physical_token_capacity=1024"
+      ]
+    },
+    {
+      "arm": "packed-full-chunk-and-down",
+      "returncode": 0,
+      "wall_s": 8.009621691890061,
+      "flags": [
+        "--prefill-chunk-size",
+        "1024",
+        "--a4b-scratch-reserve-mb",
+        "512",
+        "--a4b-memory-budget-mb",
+        "32768",
+        "--a4b-kv-budget-mb",
+        "2304"
+      ],
+      "options": {
+        "ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL": "both",
+        "ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_PLANES": "both",
+        "ANTFLY_INFERENCE_CUDA_ROUTED_Q4_GATE_UP_MIN_ROWS": "1024"
+      },
+      "prefill_ms": 3784,
+      "decode_ms": 320,
+      "output_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+      "exact": true,
+      "counters": {
+        "a4b_prefill_calls": 120,
+        "a4b_prefill_plane_calls": 120,
+        "device_kv_paged_identity_attention_reads": 570,
+        "launch_attention": 570,
+        "launch_attention_gqa_decode": 450,
+        "launch_attention_gqa_decode_generated": 450,
+        "launch_attention_gqa_decode_score_prework": 450,
+        "launch_attention_gqa_decode_score_prework_serial": 450,
+        "launch_attention_gqa_decode_score_prework_serial_hd256": 375,
+        "launch_attention_gqa_decode_score_prework_serial_hd512": 75,
+        "launch_attention_gqa_prefill_flash_f16_sm89": 120
+      },
+      "leading16_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+      "diagnostics": [
+        "info: cuda_gqa_prefill_profile: status=configured profile=automatic source=default",
+        "info: cuda_a4b: dense upload start weights=598 mmap_weights=598 access=offset_sorted_sequential",
+        "info: cuda_a4b: dense upload complete weights=598 elapsed_ms=1029",
+        "info: cuda_a4b: resident upload start sources=60 source_mib=12251 mmap_sources=60 access=offset_sorted_sequential",
+        "info: cuda_a4b: resident upload complete sources=60 source_mib=12251 elapsed_ms=1427",
+        "info: cuda_a4b: packed expert prefill planes scope=both bytes=12846366720 down_only_prefix_layers=0 pageable_bytes=0",
+        "info: cuda_a4b: resident load complete layers=30 sources=60 source_mib=12251 workspace_mib=188 budget_mib=32768 strategy=auto workers=4 staging_mib=256 chunks=420 plan_ms=0 host_stage_worker_ms=1337 h2d_wall_ms=336 finalize_ms=535 total_ms=1435",
+        "info: cuda_a4b: retaining clean checkpoint pages for shared-cache reloads",
+        "info: cuda_gqa_prefill_profile: status=active profile=automatic route=prefill-flash-f16-sm89 batch=1 q_seq_len=1024 num_heads=16 num_kv_heads=8 head_dim=256",
+        "info: cuda_gqa_prefill_profile: status=active profile=automatic route=prefill-flash-f16-sm89 reason=qualified-contract compute=12.1 batch=1 q_seq_len=1024 kv_seq_len=1024 query_position_offset=0 kv_position_offset=0 total_sequence_len=1024 sliding_window=1024 num_heads=16 num_kv_heads=8 head_dim=256 format=2 value_format=2 block_table_present=false block_count=0 page_size_tokens=16 physical_token_capacity=1024",
+        "info: cuda_gqa_prefill_profile: status=active profile=automatic route=prefill-flash-f16-sm89 batch=1 q_seq_len=1024 num_heads=16 num_kv_heads=2 head_dim=512",
+        "info: cuda_gqa_prefill_profile: status=active profile=automatic route=prefill-flash-f16-sm89 reason=qualified-contract compute=12.1 batch=1 q_seq_len=1024 kv_seq_len=1024 query_position_offset=0 kv_position_offset=0 total_sequence_len=1024 sliding_window=0 num_heads=16 num_kv_heads=2 head_dim=512 format=2 value_format=2 block_table_present=false block_count=0 page_size_tokens=16 physical_token_capacity=1024"
+      ]
+    },
+    {
+      "arm": "flash-control",
+      "returncode": 0,
+      "wall_s": 7.406252803746611,
+      "flags": [
+        "--prefill-chunk-size",
+        "1024",
+        "--a4b-scratch-reserve-mb",
+        "512",
+        "--a4b-memory-budget-mb",
+        "32768",
+        "--a4b-kv-budget-mb",
+        "2304"
+      ],
+      "options": {
+        "ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL": "both"
+      },
+      "prefill_ms": 4106,
+      "decode_ms": 318,
+      "output_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+      "exact": true,
+      "counters": {
+        "a4b_prefill_calls": 120,
+        "device_kv_paged_identity_attention_reads": 570,
+        "launch_attention": 570,
+        "launch_attention_gqa_decode": 450,
+        "launch_attention_gqa_decode_generated": 450,
+        "launch_attention_gqa_decode_score_prework": 450,
+        "launch_attention_gqa_decode_score_prework_serial": 450,
+        "launch_attention_gqa_decode_score_prework_serial_hd256": 375,
+        "launch_attention_gqa_decode_score_prework_serial_hd512": 75,
+        "launch_attention_gqa_prefill_flash_f16_sm89": 120
+      },
+      "leading16_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+      "diagnostics": [
+        "info: cuda_gqa_prefill_profile: status=configured profile=automatic source=default",
+        "info: cuda_a4b: dense upload start weights=598 mmap_weights=598 access=offset_sorted_sequential",
+        "info: cuda_a4b: dense upload complete weights=598 elapsed_ms=875",
+        "info: cuda_a4b: resident upload start sources=60 source_mib=12251 mmap_sources=60 access=offset_sorted_sequential",
+        "info: cuda_a4b: resident upload complete sources=60 source_mib=12251 elapsed_ms=834",
+        "info: cuda_a4b: resident load complete layers=30 sources=60 source_mib=12251 workspace_mib=188 budget_mib=32768 strategy=auto workers=4 staging_mib=256 chunks=420 plan_ms=0 host_stage_worker_ms=1288 h2d_wall_ms=324 finalize_ms=0 total_ms=841",
+        "info: cuda_a4b: retaining clean checkpoint pages for shared-cache reloads",
+        "info: cuda_gqa_prefill_profile: status=active profile=automatic route=prefill-flash-f16-sm89 batch=1 q_seq_len=1024 num_heads=16 num_kv_heads=8 head_dim=256",
+        "info: cuda_gqa_prefill_profile: status=active profile=automatic route=prefill-flash-f16-sm89 reason=qualified-contract compute=12.1 batch=1 q_seq_len=1024 kv_seq_len=1024 query_position_offset=0 kv_position_offset=0 total_sequence_len=1024 sliding_window=1024 num_heads=16 num_kv_heads=8 head_dim=256 format=2 value_format=2 block_table_present=false block_count=0 page_size_tokens=16 physical_token_capacity=1024",
+        "info: cuda_gqa_prefill_profile: status=active profile=automatic route=prefill-flash-f16-sm89 batch=1 q_seq_len=1024 num_heads=16 num_kv_heads=2 head_dim=512",
+        "info: cuda_gqa_prefill_profile: status=active profile=automatic route=prefill-flash-f16-sm89 reason=qualified-contract compute=12.1 batch=1 q_seq_len=1024 kv_seq_len=1024 query_position_offset=0 kv_position_offset=0 total_sequence_len=1024 sliding_window=0 num_heads=16 num_kv_heads=2 head_dim=512 format=2 value_format=2 block_table_present=false block_count=0 page_size_tokens=16 physical_token_capacity=1024"
+      ]
+    }
+  ],
+  "scope": "One 3750/16 launch per packed schedule with identical 32 GiB model and 2304 MiB KV limits, with flash-only controls bracketing the candidates. Model file cache warmed for all arms. All 16 output IDs matched. Packed planes did not improve launch-to-exit time."
+}

@@ -1,0 +1,48 @@
+{
+  "package_sha256": "e2f758cf474b7e0839120705007382d8fd57d64c498b3c68aa51bdb736af981a",
+  "host": "Glowworm",
+  "runs": [
+    {
+      "cap": 16,
+      "code": 0,
+      "seconds": 16.501926498953253,
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+      "prefill_ms": 5419,
+      "decode_ms": 316,
+      "budget": [
+        "budget: host=3072MiB backend=18432MiB combined=21504MiB"
+      ],
+      "matches_explicit_control": true
+    },
+    {
+      "cap": 128,
+      "code": 0,
+      "seconds": 11.216274997685105,
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "470575fe255d8a93d887739c1adac4cfd5e19e6c61c92eff59960d7cc89358d3",
+      "prefill_ms": 5419,
+      "decode_ms": 2651,
+      "budget": [
+        "budget: host=3072MiB backend=18432MiB combined=21504MiB"
+      ],
+      "matches_explicit_control": true
+    },
+    {
+      "cap": 512,
+      "code": 0,
+      "seconds": 19.37745102774352,
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "abfe3bc460dd024d86fcaf852ea51642a2132ebe2cdbce36582b47527f31d25a",
+      "prefill_ms": 5417,
+      "decode_ms": 10822,
+      "budget": [
+        "budget: host=3072MiB backend=18432MiB combined=21504MiB"
+      ],
+      "matches_explicit_control": true
+    }
+  ],
+  "prompt_file_sha256": "22ae7bf63236240fc180213e0fe51ae5e0c68801afc6a55c1e1b13c01daac83e",
+  "explicit_control_binary_sha256": "05828b8c736e06d169bd558d2b0e774e31d6795869fac973adc8361041ca6fe5",
+  "scope": "One public CLI launch per output cap with F16 KV and automatic model and global memory budgets. All prompt and output IDs were compared with the explicit 18 GiB and 2304 MiB control. The first process was colder than subsequent launches, so compare these as admission checks."
+}

@@ -1,0 +1,332 @@
+{
+  "scope": "One ordinary CLI launch per 3750-token prompt and host using F16 KV. Stinkbug runs used 512 output tokens. Wolfspider used the 32-token short screen and preserves the live-host admission refusal. The Stinkbug short screen also compares explicitly resident weights without requesting eager execution, which selects a different path.",
+  "runs_by_host": [
+    {
+      "host": "Stinkbug",
+      "package": {
+        "sha256": "438d37173c92ec05b6e28dbd8d670b0829fc391bb60f4e93d7d79b7d37840440",
+        "compiler": "0.17.0",
+        "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+        "patch_sha256": [
+          "9ed563d432ad0180f304f10c04ecde582625dfb163cd7826b97554929616cc6f"
+        ]
+      },
+      "runs": [
+        {
+          "case": "original",
+          "arm": "default",
+          "cap": 512,
+          "code": 0,
+          "flags": [],
+          "wall_s": 11.783487334032543,
+          "diagnostics": [
+            "+2026-12-08T09:29:40Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b-rpc/gemma-4-26B_q4_0-it.gguf"
+          ],
+          "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+          "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+          "resident_prefix_exact": true,
+          "expected_resident_prefix_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+          "timings": {
+            "load_model": 168,
+            "prompt_prep": 0,
+            "scheduler": 0,
+            "backend_setup": 4,
+            "decode_setup": 0,
+            "generate": 11432,
+            "total": 11605,
+            "prompt_format_inner": 0,
+            "tokenize_inner": 0,
+            "multimodal_prepare_inner": 0,
+            "runtime_prepare_inner": 4,
+            "prefill_inner": 4452,
+            "decode_inner": 6979,
+            "text_decode_inner": 0,
+            "total_inner": 11605
+          },
+          "residency": "resident"
+        },
+        {
+          "case": "alternate",
+          "arm": "default",
+          "cap": 512,
+          "code": 0,
+          "flags": [],
+          "wall_s": 11.713229625020176,
+          "diagnostics": [
+            "+2026-12-08T09:29:53Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b-rpc/gemma-4-26B_q4_0-it.gguf"
+          ],
+          "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+          "output_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa",
+          "resident_prefix_exact": true,
+          "expected_resident_prefix_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa",
+          "timings": {
+            "load_model": 169,
+            "prompt_prep": 0,
+            "scheduler": 0,
+            "backend_setup": 3,
+            "decode_setup": 0,
+            "generate": 11421,
+            "total": 11595,
+            "prompt_format_inner": 0,
+            "tokenize_inner": 0,
+            "multimodal_prepare_inner": 0,
+            "runtime_prepare_inner": 3,
+            "prefill_inner": 4440,
+            "decode_inner": 6980,
+            "text_decode_inner": 0,
+            "total_inner": 11595
+          },
+          "residency": "resident"
+        }
+      ]
+    },
+    {
+      "host": "Wolfspider",
+      "package": {
+        "sha256": "438d37173c92ec05b6e28dbd8d670b0829fc391bb60f4e93d7d79b7d37840440",
+        "compiler": "0.17.0",
+        "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+        "patch_sha256": [
+          "9ed563d432ad0180f304f10c04ecde582625dfb163cd7826b97554929616cc6f"
+        ]
+      },
+      "runs": [
+        {
+          "case": "original",
+          "arm": "default",
+          "cap": 32,
+          "code": 0,
+          "flags": [],
+          "wall_s": 25.01090145786293,
+          "diagnostics": [
+            "+2026-12-08T09:30:05Z warn  [default] inference live-memory admission denied requested_bytes=17179869184 pending_bytes=0 available_bytes=24739011624 reserve_bytes=9663676416 capacity_bytes=15075335208 basis=macos_memory_pressure policy=dynamic_pressure process_rss_bytes=259964928 process_anonymous_bytes=0 process_private_dirty_bytes=0",
+            "+2026-12-08T09:30:05Z warn  [default] inference run admission denied error=ResourceTemporarilyUnavailable retryable=true pressure=live_host denied_count=1 request_count=1 admitted_host_bytes=176690198 admitted_backend_bytes=0 admitted_kv_bytes=0 admitted_scratch_bytes=0 shared_host_limit_bytes=28991029248 shared_unified_limit_bytes=28991029248",
+            "+2026-12-08T09:30:06Z info  [default] gemma4_a4b_runtime: mode=streamed budget_mb=2048 kv_mb=512 safety_mb=64 expert_slots=8 model=/Users/ajroetker/antfly/.benchmark-results/a4b/model/gemma-4-26B_q4_0-it.gguf"
+          ],
+          "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+          "output_sha256": "6de0e45f3ebf99216c0f015fc1164936dda519917995056f372bfc411075b784",
+          "resident_prefix_exact": false,
+          "expected_resident_prefix_sha256": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c",
+          "timings": {
+            "load_model": 4437,
+            "prompt_prep": 0,
+            "scheduler": 0,
+            "backend_setup": 3,
+            "decode_setup": 0,
+            "generate": 20400,
+            "total": 24841,
+            "prompt_format_inner": 0,
+            "tokenize_inner": 0,
+            "multimodal_prepare_inner": 0,
+            "runtime_prepare_inner": 0,
+            "prefill_inner": 16240,
+            "decode_inner": 4159,
+            "text_decode_inner": 1,
+            "total_inner": 20400
+          },
+          "residency": "streamed"
+        },
+        {
+          "case": "alternate",
+          "arm": "default",
+          "cap": 32,
+          "code": 0,
+          "flags": [],
+          "wall_s": 20.29379529110156,
+          "diagnostics": [
+            "+2026-12-08T09:30:31Z warn  [default] inference live-memory admission denied requested_bytes=17179869184 pending_bytes=0 available_bytes=24352464568 reserve_bytes=9663676416 capacity_bytes=14688788152 basis=macos_memory_pressure policy=dynamic_pressure process_rss_bytes=259997696 process_anonymous_bytes=0 process_private_dirty_bytes=0",
+            "+2026-12-08T09:30:31Z warn  [default] inference run admission denied error=ResourceTemporarilyUnavailable retryable=true pressure=live_host denied_count=1 request_count=1 admitted_host_bytes=176690198 admitted_backend_bytes=0 admitted_kv_bytes=0 admitted_scratch_bytes=0 shared_host_limit_bytes=28991029248 shared_unified_limit_bytes=28991029248",
+            "+2026-12-08T09:30:31Z info  [default] gemma4_a4b_runtime: mode=streamed budget_mb=2048 kv_mb=512 safety_mb=64 expert_slots=8 model=/Users/ajroetker/antfly/.benchmark-results/a4b/model/gemma-4-26B_q4_0-it.gguf"
+          ],
+          "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+          "output_sha256": "86050b38bc57dc085c63880c2cd3b732a299954101962475295e25203b981960",
+          "resident_prefix_exact": false,
+          "expected_resident_prefix_sha256": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8",
+          "timings": {
+            "load_model": 311,
+            "prompt_prep": 0,
+            "scheduler": 0,
+            "backend_setup": 3,
+            "decode_setup": 0,
+            "generate": 19862,
+            "total": 20178,
+            "prompt_format_inner": 0,
+            "tokenize_inner": 0,
+            "multimodal_prepare_inner": 0,
+            "runtime_prepare_inner": 0,
+            "prefill_inner": 15699,
+            "decode_inner": 4162,
+            "text_decode_inner": 0,
+            "total_inner": 19861
+          },
+          "residency": "streamed"
+        }
+      ]
+    },
+    {
+      "host": "Stinkbug",
+      "package": {
+        "sha256": "438d37173c92ec05b6e28dbd8d670b0829fc391bb60f4e93d7d79b7d37840440",
+        "compiler": "0.17.0",
+        "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+        "patch_sha256": [
+          "9ed563d432ad0180f304f10c04ecde582625dfb163cd7826b97554929616cc6f"
+        ]
+      },
+      "runs": [
+        {
+          "case": "original",
+          "arm": "default",
+          "cap": 32,
+          "code": 0,
+          "flags": [],
+          "wall_s": 5.2054031669395044,
+          "diagnostics": [
+            "+2026-12-08T09:28:14Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b-rpc/gemma-4-26B_q4_0-it.gguf"
+          ],
+          "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+          "output_sha256": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c",
+          "resident_prefix_exact": true,
+          "expected_resident_prefix_sha256": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c",
+          "timings": {
+            "load_model": 168,
+            "prompt_prep": 0,
+            "scheduler": 0,
+            "backend_setup": 3,
+            "decode_setup": 0,
+            "generate": 4907,
+            "total": 5080,
+            "prompt_format_inner": 0,
+            "tokenize_inner": 0,
+            "multimodal_prepare_inner": 0,
+            "runtime_prepare_inner": 3,
+            "prefill_inner": 4450,
+            "decode_inner": 456,
+            "text_decode_inner": 0,
+            "total_inner": 5080
+          },
+          "residency": "resident"
+        },
+        {
+          "case": "original",
+          "arm": "resident",
+          "cap": 32,
+          "code": 0,
+          "flags": [
+            "--backend",
+            "metal",
+            "--a4b-metal-long-prefill",
+            "--a4b-residency-mode",
+            "resident",
+            "--a4b-memory-budget-mb",
+            "16384",
+            "--a4b-kv-budget-mb",
+            "64"
+          ],
+          "wall_s": 20.03769570798613,
+          "diagnostics": [
+            "+2026-12-08T09:28:20Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b-rpc/gemma-4-26B_q4_0-it.gguf"
+          ],
+          "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+          "output_sha256": "6de0e45f3ebf99216c0f015fc1164936dda519917995056f372bfc411075b784",
+          "resident_prefix_exact": false,
+          "expected_resident_prefix_sha256": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c",
+          "timings": {
+            "load_model": 166,
+            "prompt_prep": 0,
+            "scheduler": 0,
+            "backend_setup": 3,
+            "decode_setup": 0,
+            "generate": 19612,
+            "total": 19782,
+            "prompt_format_inner": 0,
+            "tokenize_inner": 0,
+            "multimodal_prepare_inner": 0,
+            "runtime_prepare_inner": 0,
+            "prefill_inner": 15442,
+            "decode_inner": 4170,
+            "text_decode_inner": 0,
+            "total_inner": 19612
+          },
+          "residency": "resident"
+        },
+        {
+          "case": "alternate",
+          "arm": "default",
+          "cap": 32,
+          "code": 0,
+          "flags": [],
+          "wall_s": 5.155357583076693,
+          "diagnostics": [
+            "+2026-12-08T09:28:40Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b-rpc/gemma-4-26B_q4_0-it.gguf"
+          ],
+          "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+          "output_sha256": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8",
+          "resident_prefix_exact": true,
+          "expected_resident_prefix_sha256": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8",
+          "timings": {
+            "load_model": 168,
+            "prompt_prep": 0,
+            "scheduler": 0,
+            "backend_setup": 3,
+            "decode_setup": 0,
+            "generate": 4895,
+            "total": 5067,
+            "prompt_format_inner": 0,
+            "tokenize_inner": 0,
+            "multimodal_prepare_inner": 0,
+            "runtime_prepare_inner": 3,
+            "prefill_inner": 4439,
+            "decode_inner": 455,
+            "text_decode_inner": 0,
+            "total_inner": 5067
+          },
+          "residency": "resident"
+        },
+        {
+          "case": "alternate",
+          "arm": "resident",
+          "cap": 32,
+          "code": 0,
+          "flags": [
+            "--backend",
+            "metal",
+            "--a4b-metal-long-prefill",
+            "--a4b-residency-mode",
+            "resident",
+            "--a4b-memory-budget-mb",
+            "16384",
+            "--a4b-kv-budget-mb",
+            "64"
+          ],
+          "wall_s": 19.941649292013608,
+          "diagnostics": [
+            "+2026-12-08T09:28:46Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b-rpc/gemma-4-26B_q4_0-it.gguf"
+          ],
+          "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+          "output_sha256": "86050b38bc57dc085c63880c2cd3b732a299954101962475295e25203b981960",
+          "resident_prefix_exact": false,
+          "expected_resident_prefix_sha256": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8",
+          "timings": {
+            "load_model": 166,
+            "prompt_prep": 0,
+            "scheduler": 0,
+            "backend_setup": 3,
+            "decode_setup": 0,
+            "generate": 19595,
+            "total": 19766,
+            "prompt_format_inner": 0,
+            "tokenize_inner": 0,
+            "multimodal_prepare_inner": 0,
+            "runtime_prepare_inner": 0,
+            "prefill_inner": 15427,
+            "decode_inner": 4168,
+            "text_decode_inner": 0,
+            "total_inner": 19595
+          },
+          "residency": "resident"
+        }
+      ]
+    }
+  ]
+}
