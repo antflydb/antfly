@@ -487,5 +487,188 @@
       }
     ],
     "rejected": []
+  },
+  "invoice_default_followup": {
+    "host": "Glowworm",
+    "binaries": {
+      "native": "452c70481bfd5668ec6dc28bcdb9746cbdbfe7be0fe7cb4de5e16fc7b31f5b0b",
+      "pinned_fork": "bef826d15ec9769d205116c52863ca2d431ee5a6129c02bf50dcc4d049c4a481"
+    },
+    "weights": {
+      "native_projector": "9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e",
+      "fork_projector": "9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e"
+    },
+    "scope": "Default-budget CUDA invoice pairs after the same-binary pinned-file loader diagnostic. Both engines receive the same invoice PNG and matched prompt settings.",
+    "runs": [
+      {
+        "case": "invoice",
+        "round": 0,
+        "engine": "native",
+        "fresh_s": 8.567964053,
+        "first_commit_s": 7.769619054,
+        "peak_rss_bytes": 2067947520,
+        "output_tokens": 15,
+        "passes": 2,
+        "prompt_sha256": "e067e82889058a3867f8801bfce780ce23273eb5e0f1df082be0284fab9d7fb2",
+        "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+        "native_timing_ns": {
+          "load_and_prompt_ns": 6845271785,
+          "media_projection_ns": 1386940854,
+          "prompt_prefill_ns": 351005281,
+          "refinement_ns": 572029020,
+          "committed_block_encode_ns": 0,
+          "request_ns": 923106217,
+          "total_ns": 7768378002,
+          "first_commit_ns": 7768309909,
+          "first_visible_ns": 7768369266
+        },
+        "gpu_peak_bytes": 52960764516,
+        "output_sha256": "fd3ce82c0ec56ec2f6fae383f914e46129431552342ce5ee8f1e7765458d1536",
+        "frozen_output": true
+      },
+      {
+        "case": "invoice",
+        "round": 0,
+        "engine": "fork",
+        "fresh_s": 10.30730536,
+        "first_commit_s": 9.355937922,
+        "peak_rss_bytes": 4879233024,
+        "output_tokens": 15,
+        "passes": 2,
+        "prompt_sha256": "e067e82889058a3867f8801bfce780ce23273eb5e0f1df082be0284fab9d7fb2",
+        "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+        "ready_s": 7.643813509,
+        "ready_through_done_s": 1.712153804,
+        "stats": {
+          "prompt_n": "287",
+          "predicted_n": "15",
+          "prompt_prepare_ms": "0.111",
+          "wall_ms": "1711.791",
+          "decode_ms": "1711.738",
+          "blocks": "1",
+          "steps": "2",
+          "canvas": "256",
+          "n_ctx": "1024"
+        }
+      },
+      {
+        "case": "invoice",
+        "round": 1,
+        "engine": "fork",
+        "fresh_s": 9.960171563,
+        "first_commit_s": 9.013367655,
+        "peak_rss_bytes": 4879171584,
+        "output_tokens": 15,
+        "passes": 2,
+        "prompt_sha256": "e067e82889058a3867f8801bfce780ce23273eb5e0f1df082be0284fab9d7fb2",
+        "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+        "ready_s": 7.398939044,
+        "ready_through_done_s": 1.614458818,
+        "stats": {
+          "prompt_n": "287",
+          "predicted_n": "15",
+          "prompt_prepare_ms": "0.118",
+          "wall_ms": "1613.931",
+          "decode_ms": "1613.875",
+          "blocks": "1",
+          "steps": "2",
+          "canvas": "256",
+          "n_ctx": "1024"
+        }
+      },
+      {
+        "case": "invoice",
+        "round": 1,
+        "engine": "native",
+        "fresh_s": 9.324924444,
+        "first_commit_s": 8.521997989,
+        "peak_rss_bytes": 2067861504,
+        "output_tokens": 15,
+        "passes": 2,
+        "prompt_sha256": "e067e82889058a3867f8801bfce780ce23273eb5e0f1df082be0284fab9d7fb2",
+        "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+        "native_timing_ns": {
+          "load_and_prompt_ns": 7590270825,
+          "media_projection_ns": 1447542313,
+          "prompt_prefill_ns": 351585202,
+          "refinement_ns": 578140286,
+          "committed_block_encode_ns": 0,
+          "request_ns": 929800092,
+          "total_ns": 8520070917,
+          "first_commit_ns": 8520001704,
+          "first_visible_ns": 8520061669
+        },
+        "gpu_peak_bytes": 52960764516,
+        "output_sha256": "fd3ce82c0ec56ec2f6fae383f914e46129431552342ce5ee8f1e7765458d1536",
+        "frozen_output": true
+      },
+      {
+        "case": "invoice",
+        "round": 2,
+        "engine": "native",
+        "fresh_s": 9.310952771,
+        "first_commit_s": 8.509200226,
+        "peak_rss_bytes": 2068054016,
+        "output_tokens": 15,
+        "passes": 2,
+        "prompt_sha256": "e067e82889058a3867f8801bfce780ce23273eb5e0f1df082be0284fab9d7fb2",
+        "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+        "native_timing_ns": {
+          "load_and_prompt_ns": 7577211466,
+          "media_projection_ns": 1449503966,
+          "prompt_prefill_ns": 353234189,
+          "refinement_ns": 576889205,
+          "committed_block_encode_ns": 0,
+          "request_ns": 930196015,
+          "total_ns": 8507407481,
+          "first_commit_ns": 8507339052,
+          "first_visible_ns": 8507398649
+        },
+        "gpu_peak_bytes": 52960764516,
+        "output_sha256": "fd3ce82c0ec56ec2f6fae383f914e46129431552342ce5ee8f1e7765458d1536",
+        "frozen_output": true
+      },
+      {
+        "case": "invoice",
+        "round": 2,
+        "engine": "fork",
+        "fresh_s": 9.51371771,
+        "first_commit_s": 8.513845801,
+        "peak_rss_bytes": 4878995456,
+        "output_tokens": 15,
+        "passes": 2,
+        "prompt_sha256": "e067e82889058a3867f8801bfce780ce23273eb5e0f1df082be0284fab9d7fb2",
+        "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+        "ready_s": 6.876241331,
+        "ready_through_done_s": 1.637633301,
+        "stats": {
+          "prompt_n": "287",
+          "predicted_n": "15",
+          "prompt_prepare_ms": "0.113",
+          "wall_ms": "1637.229",
+          "decode_ms": "1637.171",
+          "blocks": "1",
+          "steps": "2",
+          "canvas": "256",
+          "n_ctx": "1024"
+        }
+      }
+    ],
+    "rejected": [],
+    "qualification": {
+      "pairs": 3,
+      "fresh_wins": 3,
+      "first_commit_wins": 3,
+      "native": {
+        "fresh_s": 9.310952771,
+        "first_commit_s": 8.509200226,
+        "peak_rss_bytes": 2067947520
+      },
+      "fork": {
+        "fresh_s": 9.960171563,
+        "first_commit_s": 9.013367655,
+        "peak_rss_bytes": 4879171584
+      }
+    }
   }
 }
