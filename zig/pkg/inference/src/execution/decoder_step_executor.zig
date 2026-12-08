@@ -2122,11 +2122,21 @@ pub const Executor = struct {
             return .{ .logits = null, .greedy_tokens = choices, .max_query_seq_len = 1 };
         }
 
-        if (cuda_lighton and claimed.len == 1 and claimed[0].phase == .prefill) {
-            // Only the final prefix row is sampled. Avoid constructing and
-            // downloading a vocabulary distribution for every image token.
-            const logits = try gpt_arch.forwardLastLogitsFromTokens(self.context.cb, self.context.allocator, self.context.gpt_config.*, input_ids, 1, max_query_seq_len, &owned_ctx.context, "gpt.cuda_lighton_prefill");
-            return .{ .logits = logits, .max_query_seq_len = max_query_seq_len, .last_rows_only = true };
+        if (claimed.len == 1 and claimed[0].phase == .prefill) {
+            const metal_a4b_last_row = self.context.cb.kind() == .metal and self.graph_cache == null and
+                self.context.compiled_partition_backend == null and
+                platform.env.getenvBool("ANTFLY_INFERENCE_METAL_A4B_LAST_ROW_PREFILL") and
+                @import("../architectures/gemma4_runtime.zig").isQualifiedA4bArchitecture(self.context.gpt_config.*);
+            if (cuda_lighton or metal_a4b_last_row) {
+                // The singleton publisher consumes only the final vocabulary row.
+                // Keep the batch's KV reservations and avoid the other head rows.
+                const label = if (cuda_lighton) "gpt.cuda_lighton_prefill" else "gpt.metal_a4b_prefill";
+                const logits = try gpt_arch.forwardLastLogitsFromTokens(self.context.cb, self.context.allocator, self.context.gpt_config.*, input_ids, 1, max_query_seq_len, &owned_ctx.context, label);
+                if (metal_a4b_last_row and platform.env.getenvBool("TERMITE_GEN_STAGE_DEBUG")) {
+                    std.log.info("metal_a4b_scheduled_last_logits: prompt_rows={d} vocabulary_rows=1", .{max_query_seq_len});
+                }
+                return .{ .logits = logits, .max_query_seq_len = max_query_seq_len, .last_rows_only = true };
+            }
         }
         // Preserve batching and physical KV ownership; prune only vocabulary
         // rows. A compact hidden gather must fit the original logits envelope.

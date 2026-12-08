@@ -1,0 +1,364 @@
+{
+  "package": {
+    "sha256": "49a03a30687c9193b82e7d403f5be43d926397d014a9c143ee2dfa9293e77c57",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+    "patch_sha256": "34fd66c99e62027aa93ad40d361a1e8ade75eaa3c60b755c9f42201482298764"
+  },
+  "requests": {
+    "control": [
+      {
+        "request": 0,
+        "last_row_projection": false,
+        "text": "LSM trees optimize write performance by buffering incoming data in memory and performing sequential writes",
+        "usage": {
+          "prompt_tokens": 870,
+          "completion_tokens": 16,
+          "total_tokens": 886
+        },
+        "first_visible_s": 5.797660332988016,
+        "total_s": 6.169889666023664,
+        "request_timing_ms": {
+          "prompt_format": 0,
+          "tokenize": 0,
+          "multimodal_prepare": 0,
+          "runtime_prepare": 0,
+          "prefill": 5762,
+          "decode": 356,
+          "text_decode": 0,
+          "total": 6118
+        },
+        "residency_requests": [
+          [
+            1042,
+            15074541568
+          ],
+          [
+            500,
+            15074541568
+          ],
+          [
+            3083,
+            15074541568
+          ],
+          [
+            2000,
+            15074541568
+          ],
+          [
+            750,
+            15074541568
+          ],
+          [
+            1542,
+            15074541568
+          ],
+          [
+            3333,
+            15074541568
+          ],
+          [
+            1208,
+            15074541568
+          ],
+          [
+            4833,
+            15074541568
+          ],
+          [
+            3333,
+            15074541568
+          ],
+          [
+            1959,
+            15074541568
+          ],
+          [
+            709,
+            15074541568
+          ],
+          [
+            792,
+            15074541568
+          ],
+          [
+            5791,
+            15074541568
+          ],
+          [
+            3333,
+            15074541568
+          ]
+        ],
+        "concurrent_processes": []
+      },
+      {
+        "request": 1,
+        "last_row_projection": false,
+        "text": "LSM trees optimize write performance by buffering incoming data in memory and performing sequential writes",
+        "usage": {
+          "prompt_tokens": 870,
+          "completion_tokens": 16,
+          "total_tokens": 886
+        },
+        "first_visible_s": 5.739194166962989,
+        "total_s": 6.142914041993208,
+        "request_timing_ms": {
+          "prompt_format": 0,
+          "tokenize": 0,
+          "multimodal_prepare": 0,
+          "runtime_prepare": 0,
+          "prefill": 5713,
+          "decode": 389,
+          "text_decode": 0,
+          "total": 6102
+        },
+        "residency_requests": [
+          [
+            834,
+            15074541568
+          ],
+          [
+            583,
+            15074541568
+          ],
+          [
+            3041,
+            15074541568
+          ],
+          [
+            3500,
+            15074541568
+          ],
+          [
+            3667,
+            15074541568
+          ],
+          [
+            3375,
+            15074541568
+          ],
+          [
+            5583,
+            15074541568
+          ],
+          [
+            3333,
+            15074541568
+          ],
+          [
+            958,
+            15074541568
+          ],
+          [
+            2917,
+            15074541568
+          ],
+          [
+            2917,
+            15074541568
+          ],
+          [
+            1084,
+            15074541568
+          ],
+          [
+            5708,
+            15074541568
+          ],
+          [
+            1041,
+            15074541568
+          ],
+          [
+            5250,
+            15074541568
+          ]
+        ],
+        "concurrent_processes": []
+      }
+    ],
+    "last-row": [
+      {
+        "request": 0,
+        "last_row_projection": true,
+        "text": "LSM trees optimize write performance by buffering incoming data in memory and performing sequential writes",
+        "usage": {
+          "prompt_tokens": 870,
+          "completion_tokens": 16,
+          "total_tokens": 886
+        },
+        "first_visible_s": 1.3921470410423353,
+        "total_s": 1.6376777910627425,
+        "request_timing_ms": {
+          "prompt_format": 0,
+          "tokenize": 0,
+          "multimodal_prepare": 0,
+          "runtime_prepare": 0,
+          "prefill": 1355,
+          "decode": 240,
+          "text_decode": 0,
+          "total": 1595
+        },
+        "residency_requests": [
+          [
+            1292,
+            15074541568
+          ],
+          [
+            1208,
+            15074541568
+          ],
+          [
+            2625,
+            15074541568
+          ],
+          [
+            3375,
+            15074541568
+          ],
+          [
+            875,
+            15074541568
+          ],
+          [
+            3291,
+            15074541568
+          ],
+          [
+            1792,
+            15074541568
+          ],
+          [
+            3333,
+            15074541568
+          ],
+          [
+            833,
+            15074541568
+          ],
+          [
+            3375,
+            15074541568
+          ],
+          [
+            3375,
+            15074541568
+          ],
+          [
+            4583,
+            15074541568
+          ],
+          [
+            1167,
+            15074541568
+          ],
+          [
+            3417,
+            15074541568
+          ],
+          [
+            5916,
+            15074541568
+          ]
+        ],
+        "concurrent_processes": []
+      },
+      {
+        "request": 1,
+        "last_row_projection": true,
+        "text": "LSM trees optimize write performance by buffering incoming data in memory and performing sequential writes",
+        "usage": {
+          "prompt_tokens": 870,
+          "completion_tokens": 16,
+          "total_tokens": 886
+        },
+        "first_visible_s": 1.3722295829793438,
+        "total_s": 1.6100702909752727,
+        "request_timing_ms": {
+          "prompt_format": 0,
+          "tokenize": 0,
+          "multimodal_prepare": 0,
+          "runtime_prepare": 0,
+          "prefill": 1347,
+          "decode": 232,
+          "text_decode": 0,
+          "total": 1579
+        },
+        "residency_requests": [
+          [
+            1041,
+            15074541568
+          ],
+          [
+            2750,
+            15074541568
+          ],
+          [
+            1000,
+            15074541568
+          ],
+          [
+            4917,
+            15074541568
+          ],
+          [
+            1791,
+            15074541568
+          ],
+          [
+            3375,
+            15074541568
+          ],
+          [
+            833,
+            15074541568
+          ],
+          [
+            3292,
+            15074541568
+          ],
+          [
+            1834,
+            15074541568
+          ],
+          [
+            834,
+            15074541568
+          ],
+          [
+            833,
+            15074541568
+          ],
+          [
+            3375,
+            15074541568
+          ],
+          [
+            5750,
+            15074541568
+          ],
+          [
+            3417,
+            15074541568
+          ],
+          [
+            1917,
+            15074541568
+          ]
+        ],
+        "concurrent_processes": []
+      }
+    ]
+  },
+  "matched_reference_text": true,
+  "warm_prefill_ms": {
+    "control": 5713,
+    "last-row": 1347
+  },
+  "advance": true,
+  "host": "Stinkbug",
+  "implementation": "Wolfspider-built standalone Zig inference server",
+  "input_tokens": 870,
+  "output_tokens": 16
+}
