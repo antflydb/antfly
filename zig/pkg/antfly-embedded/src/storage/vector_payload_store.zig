@@ -7921,17 +7921,16 @@ test "source checkpoint foreground write latency benchmark" {
     var joined = false;
     defer if (!joined) thread.join();
     while (!Trial.started.load(.acquire) and !Trial.finished.load(.acquire)) time.yieldNow();
-    var durations: std.ArrayList(u64) = .empty;
-    defer durations.deinit(a);
-    while (!Trial.finished.load(.acquire)) {
-        try durations.append(a, try Trial.batch(&store, artifact, rows + 8 * durations.items.len, 8));
+    var durations: [256]u64 = undefined;
+    for (&durations, 0..) |*latency, i| {
+        if (Trial.finished.load(.acquire)) return error.CheckpointFinishedBeforeWriteSample;
+        latency.* = try Trial.batch(&store, artifact, rows + 8 * i, 8);
     }
     thread.join();
     joined = true;
     if (Trial.failure) |err| return err;
-    if (durations.items.len == 0) return error.NoOverlappingWrites;
-    std.mem.sort(u64, durations.items, {}, std.sort.asc(u64));
-    const n = durations.items.len;
+    std.mem.sort(u64, &durations, {}, std.sort.asc(u64));
+    const n = durations.len;
     const usage = std.posix.getrusage(std.posix.rusage.SELF);
-    std.debug.print("CHECKPOINT_RESULT n={d} checkpoint_ns={d} p95_ns={d} p99_ns={d} max_ns={d} rss_kib={d}\n", .{ n, Trial.elapsed, durations.items[(n * 95 + 99) / 100 - 1], durations.items[(n * 99 + 99) / 100 - 1], durations.items[n - 1], usage.maxrss });
+    std.debug.print("CHECKPOINT_RESULT n={d} checkpoint_ns={d} p95_ns={d} p99_ns={d} max_ns={d} rss_kib={d}\n", .{ n, Trial.elapsed, durations[(n * 95 + 99) / 100 - 1], durations[(n * 99 + 99) / 100 - 1], durations[n - 1], usage.maxrss });
 }
