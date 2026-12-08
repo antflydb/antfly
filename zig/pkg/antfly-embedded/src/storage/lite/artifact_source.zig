@@ -727,7 +727,18 @@ fn openPublicationGuard(allocator: Allocator, io: std.Io, root: []const u8) !std
 
 test "lite marker sweeping throttles fresh passes and resumes unfinished passes" {
     const a = std.testing.allocator;
-    const io = std.testing.io;
+    const Clock = struct {
+        fn at(comptime nanoseconds: i96) *const fn (?*anyopaque, std.Io.Clock) std.Io.Timestamp {
+            return &struct {
+                fn now(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+                    return .{ .nanoseconds = nanoseconds };
+                }
+            }.now;
+        }
+    };
+    var vtable = std.testing.io.vtable.*;
+    vtable.now = Clock.at(0);
+    const io: std.Io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/db.aflite", .{tmp.sub_path});
@@ -749,11 +760,12 @@ test "lite marker sweeping throttles fresh passes and resumes unfinished passes"
 
     const marker_name = ".aflite-lease-0123456789abcdef0123456789abcdef";
     (try tmp.dir.createFile(io, marker_name, .{ .exclusive = true })).close(io);
+    vtable.now = Clock.at(MarkerSweep.sweep_min_interval_ns - 1);
     try sweep.run(&file);
     try std.testing.expect(sweep.iterator == null);
     try tmp.dir.access(io, marker_name, .{});
 
-    sweep.last_run_ns = sweep.last_run_ns.? - MarkerSweep.sweep_min_interval_ns;
+    vtable.now = Clock.at(MarkerSweep.sweep_min_interval_ns);
     try sweep.run(&file);
     try std.testing.expect(sweep.iterator != null);
     try sweep.run(&file);
