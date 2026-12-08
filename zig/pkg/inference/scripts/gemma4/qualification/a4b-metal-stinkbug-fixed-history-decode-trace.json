@@ -271,5 +271,219 @@
       ]
     }
   },
-  "scope": "One instrumented run per engine and output cap on Stinkbug. The 1-token command sequence is an exact dispatch prefix of the matching 33-token run. Timed command buffers after that prefix may include extra device work around token publication. Encoder durations use nanoseconds and were checked against the command-buffer clock. Mixed encoders do not attribute time to individual kernels."
+  "scope": "One instrumented run per engine and output cap on Stinkbug. The 1-token command sequence is an exact dispatch prefix of the matching 33-token run. Timed command buffers after that prefix may include extra device work around token publication. Encoder durations use nanoseconds and were checked against the command-buffer clock. Mixed encoders do not attribute time to individual kernels.",
+  "separate_encoder_diagnostic": {
+    "host": "Stinkbug",
+    "prompt_tokens": 3750,
+    "flags": {
+      "ANTFLY_INFERENCE_JSON_TOKEN_IDS": "1",
+      "TERMITE_METAL_DISABLE_PLANNED_ENCODER_COALESCING": "1",
+      "TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH": "1",
+      "TERMITE_METAL_ENABLE_A4B_PREPARED_DECODE": "1",
+      "ANTFLY_INFERENCE_METAL_A4B_PREFILL_RMS_ORDERED": "1",
+      "ANTFLY_INFERENCE_METAL_SEPARATE_PREFILL_ENCODERS": "1",
+      "ANTFLY_INFERENCE_METAL_DEVICE_PREFILL_ROUTES": "1",
+      "ANTFLY_INFERENCE_METAL_PREFILL_FOUR_VALUES": "1",
+      "ANTFLY_INFERENCE_METAL_Q4_PAIR_FOUR_ROWS": "1",
+      "ANTFLY_INFERENCE_METAL_Q4_PAIR_TWO_ROWS": "1",
+      "ANTFLY_INFERENCE_METAL_Q4_PAIR_2D_GROUP": "1"
+    },
+    "assets": {
+      "antfly": "d0fb9fcb9573072c57992a5e934f43e39c36fa388b650f4695b5b3142dbf4681",
+      "llama-completion-replay": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+      "gemma-4-26B_q4_0-it.gguf": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "p2-chat-4k.txt": "22ae7bf63236240fc180213e0fe51ae5e0c68801afc6a55c1e1b13c01daac83e"
+    },
+    "runs": {
+      "native": [
+        {
+          "arm": "native-1",
+          "prefill_ms": 4430.0,
+          "decode_ms": 0.0,
+          "fresh_s": 4.720730166998692,
+          "reported_offload": null,
+          "frozen_prefix": 1,
+          "frozen_positions": 1,
+          "output_ids_sha256": "2abc85fb8f3c6d081899bc8d5c08904e0a129a4c6099c4b0d1451cf2611713b0"
+        },
+        {
+          "arm": "native-9",
+          "prefill_ms": 4433.0,
+          "decode_ms": 165.0,
+          "fresh_s": 4.952926666941494,
+          "reported_offload": null,
+          "frozen_prefix": 9,
+          "frozen_positions": 9,
+          "output_ids_sha256": "47563cbeb6a198230165024b78e20d8c4cca843fc21804d7e64eefa2e8a2b277"
+        }
+      ]
+    },
+    "decode_trace": {
+      "native": {
+        "prefill_prefix_match": true,
+        "decode_buffers": 9,
+        "steps": 8,
+        "encoder_samples": 5148,
+        "buffer_gpu_ms": 138.10162502340972,
+        "elapsed_gpu_ms": 139.8252083454281,
+        "top_dispatch_counts": [
+          [
+            "termite_q4_0_linear_1x_reduce_nr4_nsg4",
+            1350
+          ],
+          [
+            "termite_apply_head_rms_rope",
+            540
+          ],
+          [
+            "termite_apply_scale_1x",
+            279
+          ],
+          [
+            "termite_apply_rms_norm_1x_reduce",
+            279
+          ],
+          [
+            "termite_apply_rms_norm_rows_simd4_reduce",
+            270
+          ],
+          [
+            "termite_paged_f16_kv_seed",
+            270
+          ],
+          [
+            "termite_paged_attention_kv_decode_gqa_split_stage",
+            270
+          ],
+          [
+            "termite_paged_attention_kv_decode_gqa_split_reduce",
+            270
+          ],
+          [
+            "termite_apply_rms_norm_add_scale_simd4",
+            270
+          ],
+          [
+            "termite_apply_rms_norm_rows_triple_simd4_reduce",
+            270
+          ],
+          [
+            "termite_q4_0_pair_activation_1x_reduce_nr4_nsg2",
+            270
+          ],
+          [
+            "termite_apply_linear_1x_reduce",
+            270
+          ],
+          [
+            "termite_moe_route_select_tg_register",
+            270
+          ],
+          [
+            "termite_q4_0_linear_id_a4b_gate_up",
+            270
+          ],
+          [
+            "termite_moe_merged_gate_up_activation",
+            270
+          ],
+          [
+            "termite_q4_0_linear_id_a4b_down",
+            270
+          ],
+          [
+            "termite_moe_slot_reduce",
+            270
+          ],
+          [
+            "termite_apply_parallel_ffn_post_residual_simd4",
+            270
+          ],
+          [
+            "termite_q6_k_get_rows",
+            9
+          ],
+          [
+            "termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1",
+            9
+          ],
+          [
+            "termite_argmax_logits_partials",
+            9
+          ],
+          [
+            "termite_argmax_logits_reduce_tg",
+            9
+          ]
+        ],
+        "top_encoder_ms": [
+          [
+            "termite_q4_0_linear_1x_reduce_nr4_nsg4",
+            26.54050400000002
+          ],
+          [
+            "termite_q4_0_linear_id_a4b_gate_up + termite_moe_merged_gate_up_activation + termite_q4_0_linear_id_a4b_down + termite_moe_slot_reduce",
+            24.036201000000013
+          ],
+          [
+            "termite_paged_attention_kv_decode_gqa_split_stage + termite_paged_attention_kv_decode_gqa_split_reduce",
+            18.714579
+          ],
+          [
+            "termite_apply_rms_norm_1x_reduce + termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1 + termite_argmax_logits_partials + termite_argmax_logits_reduce_tg",
+            14.562376
+          ],
+          [
+            "termite_q4_0_pair_activation_1x_reduce_nr4_nsg2",
+            7.591708999999997
+          ],
+          [
+            "termite_apply_linear_1x_reduce",
+            7.453525999999999
+          ],
+          [
+            "termite_moe_route_select_tg_register",
+            5.587291999999995
+          ],
+          [
+            "termite_apply_head_rms_rope",
+            2.9503470000000007
+          ],
+          [
+            "termite_apply_parallel_ffn_post_residual_simd4",
+            2.331840000000001
+          ],
+          [
+            "termite_apply_rms_norm_1x_reduce",
+            2.2212940000000017
+          ],
+          [
+            "termite_apply_rms_norm_add_scale_simd4",
+            1.8976750000000002
+          ],
+          [
+            "termite_apply_rms_norm_rows_triple_simd4_reduce",
+            1.356581
+          ],
+          [
+            "termite_paged_f16_kv_seed",
+            0.9272449999999994
+          ],
+          [
+            "termite_apply_rms_norm_rows_simd4_reduce",
+            0.8077889999999985
+          ],
+          [
+            "termite_apply_scale_1x",
+            0.6084539999999992
+          ],
+          [
+            "termite_q6_k_get_rows + termite_apply_scale_1x",
+            0.044168
+          ]
+        ]
+      }
+    },
+    "scope": "One native one-token and one native nine-token trace with planned encoder coalescing disabled. Timings are diagnostic and include extra synchronization. Compare timings within this capture only."
+  }
 }
