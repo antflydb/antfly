@@ -495,5 +495,15 @@
   "host": "Stinkbug",
   "input_tokens": 870,
   "output_tokens": 16,
-  "matched_reference_text": true
+  "matched_reference_text": true,
+  "long_default_admission": {
+    "input_tokens": 3750,
+    "requested_output_tokens": 16,
+    "http_status": 400,
+    "error": "MODEL_RESOURCE_LIMIT",
+    "budget": "kv",
+    "required_bytes": 3857711104,
+    "limit_bytes": 3221225472,
+    "arm": "eager-control"
+  }
 }
