@@ -83,7 +83,8 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 141 distinguishes deferred graph installation from an admitted write plan.
 /// Reconciliation returns whether a durably advanced repair is ready for another slice.
 // The immutable state header and DB maintenance owners have new lifetime metadata.
-pub const abi_version: u32 = 143;
+// Version 144 adds replica-local repair controls and the storage-owner table point projection.
+pub const abi_version: u32 = 144;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -588,6 +589,7 @@ pub const MetadataProjectionKind = enum(u32) {
     /// acceptance intent. No ASVI frame is escaped into a JSON envelope.
     schema_validation_preflight = 82,
     verify_query_catalog_indexes = 83,
+    catalog_table_definition = 84,
 };
 
 pub const MetadataHABindRequest = extern struct {
@@ -1783,6 +1785,7 @@ pub const RepairControls = extern struct {
     estimated_candidate_bytes: u64 = 0,
     max_activation_gap_sequences: u64 = 200,
     max_convergence_rounds: u32 = 32,
+    replica_local_only: u8 = 0,
     max_activation_pause_ms: u64 = 250,
 };
 
@@ -3028,4 +3031,5 @@ test "metadata schema preflight appends after published projection ordinals" {
     try std.testing.expectEqual(@as(u32, 80), @backingInt(MetadataProjectionKind.native_root_producer_cohort));
     try std.testing.expectEqual(@as(u32, 81), @backingInt(MetadataProjectionKind.native_root_producer_cohort_sealed));
     try std.testing.expectEqual(@as(u32, 82), @backingInt(MetadataProjectionKind.schema_validation_preflight));
+    try std.testing.expectEqual(@as(u32, 84), @backingInt(MetadataProjectionKind.catalog_table_definition));
 }

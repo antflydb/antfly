@@ -7365,6 +7365,15 @@ fn selectedOwnersAllowIdentityRead(service: anytype, request: metadata_api.Owner
     return true;
 }
 
+/// A successful batch acknowledges a durable replay of every observation.
+pub fn applySchemaProgressBatch(backend: anytype, context: api_operation.RequestContext, records: []const metadata_table_manager.SchemaProgressRecord) !void {
+    try metadata_table_manager.validateSchemaProgressBatch(records);
+    const readiness = try backend.ensureTableTopologyProtocolReadyWithContext(context, metadata_topology_protocol.schema_progress_batch_version);
+    try backend.validateTableTopologyProtocolReadinessWithContext(context, readiness);
+    const receipt = try backend.proposeTransitionCommandWithReceipt(.{ .upsert_schema_progress_batch = records });
+    try backend.waitForTransitionAppliedWithContext(receipt, context);
+}
+
 pub const MetadataService = struct {
     query_population_jobs: ?@import("query_population_job.zig").Port = null,
     online_merge_runtime: ?@import("online_merge_driver.zig").Runtime = null,
@@ -8518,11 +8527,7 @@ pub const MetadataService = struct {
     }
 
     pub fn upsertSchemaProgressBatch(self: *MetadataService, context: api_operation.RequestContext, records: []const metadata_table_manager.SchemaProgressRecord) !void {
-        try metadata_table_manager.validateSchemaProgressBatch(records);
-        const readiness = try self.ensureTableTopologyProtocolReadyWithContext(context, metadata_topology_protocol.schema_progress_batch_version);
-        try self.validateTableTopologyProtocolReadinessWithContext(context, readiness);
-        const receipt = try self.proposeTransitionCommandWithReceipt(.{ .upsert_schema_progress_batch = records });
-        try self.waitForTransitionAppliedWithContext(receipt, context);
+        try applySchemaProgressBatch(self, context, records);
     }
 
     pub fn upsertSchemaProgress(self: *MetadataService, record: metadata_table_manager.SchemaProgressRecord) !void {
@@ -11851,11 +11856,7 @@ pub const MetadataHttpService = struct {
     }
 
     pub fn upsertSchemaProgressBatch(self: *MetadataHttpService, context: api_operation.RequestContext, records: []const metadata_table_manager.SchemaProgressRecord) !void {
-        try metadata_table_manager.validateSchemaProgressBatch(records);
-        const readiness = try self.ensureTableTopologyProtocolReadyWithContext(context, metadata_topology_protocol.schema_progress_batch_version);
-        try self.validateTableTopologyProtocolReadinessWithContext(context, readiness);
-        const receipt = try self.proposeTransitionCommandWithReceipt(.{ .upsert_schema_progress_batch = records });
-        try self.waitForTransitionAppliedWithContext(receipt, context);
+        try applySchemaProgressBatch(self, context, records);
     }
 
     pub fn upsertSchemaProgress(self: *MetadataHttpService, record: metadata_table_manager.SchemaProgressRecord) !void {

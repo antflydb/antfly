@@ -3221,13 +3221,14 @@ pub fn metadataApplyStoreProjection(
             defer handle.store.freeRanges(alloc, value.ranges);
             break :blk metadataProjectionJson(alloc, out_json, value);
         },
-        .catalog_table_projection => blk: {
-            const value = handle.store.captureCatalogTableProjection(
-                alloc,
-                request.group_id,
-                request.key.slice(),
-                if (request.arg0 == 0) null else request.arg0,
-            ) catch |err| break :blk if (err == error.CatalogRoutingSnapshotTimeout)
+        .catalog_table_projection, .catalog_table_definition => blk: {
+            const deadline_ns: ?u64 = if (request.arg0 == 0) null else request.arg0;
+            const name = request.key.slice();
+            const observation = if (request.kind == .catalog_table_definition)
+                handle.store.captureCatalogTableDefinition(alloc, request.group_id, name, deadline_ns)
+            else
+                handle.store.captureCatalogTableProjection(alloc, request.group_id, name, deadline_ns);
+            const value = observation catch |err| break :blk if (err == error.CatalogRoutingSnapshotTimeout)
                 .timeout
             else
                 metadataProjectionStatusFromError(err);
@@ -5143,6 +5144,7 @@ pub const OwnerRepairControls = struct {
             .yield_check = if (self.wire.yield_requested != null) .{ .ptr = self, .is_requested = yieldRequested } else null,
             .activation_check = if (self.wire.activation_allowed != null) .{ .ptr = self, .is_current_owner = activationAllowed } else null,
             .owner_epoch = self.wire.owner_epoch,
+            .replica_local_only = self.wire.replica_local_only != 0,
             .capacity_domain_id = (@as(u128, self.wire.capacity_domain_hi) << 64) | self.wire.capacity_domain_lo,
             .estimated_candidate_bytes = self.wire.estimated_candidate_bytes,
             .max_activation_gap_sequences = self.wire.max_activation_gap_sequences,
@@ -5165,7 +5167,7 @@ pub fn storageOwnerReconcile(
     const reconciled = if (request.repair_only != 0)
         local_write.repairStorageKernelOwnerDb(handle.alloc, &handle.db, if (request.target_index_name.slice().len == 0) null else request.target_index_name.slice(), request.advance_index_repair != 0, controls.options()) catch |err| return storageOwnerStatusFromError(err)
     else
-        local_write.reconcileStorageKernelOwnerDb(
+        local_write.reconcileStorageKernelOwnerDbControlled(
             handle.alloc,
             &handle.db,
             request.table_name.slice(),
@@ -5177,8 +5179,9 @@ pub fn storageOwnerReconcile(
             if (asStorageOwnerContext(handle.storage_owner_context)) |context| context.antflyProvider() else null,
             if (asStorageOwnerContext(handle.storage_owner_context)) |context| context.inferenceDefaults() else .{},
             &handle.storage_owner_managed_config,
+            controls.options(),
         ) catch |err| return storageOwnerStatusFromError(err);
-    handle.db.enqueueGeneratedArtifactCatalog() catch |err| switch (err) {
+    if (controls.wire.replica_local_only == 0) handle.db.enqueueGeneratedArtifactCatalog() catch |err| switch (err) {
         error.NotLeader, error.ResourceLimitExceeded, error.ResourceBudgetExceeded, error.ResourceTemporarilyUnavailable => {},
         else => return storageOwnerStatusFromError(err),
     };

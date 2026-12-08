@@ -21551,6 +21551,23 @@ pub const DB = struct {
             return result;
         }
 
+        if (effective_options.replica_local_only) {
+            const config = self.core.index_manager.get(entry.intent.index_name);
+            if (entry.intent.source_replay_state != .not_required or config == null or
+                !try index_manager_mod.isReplicaLocalIndex(alloc, config.?.*) or effective_options.activation_check == null)
+            {
+                result.deferred = true;
+                return result;
+            }
+            checkArtifactRepairActivationOwner(effective_options) catch |err| switch (err) {
+                error.RepairOwnershipLost => {
+                    result.deferred = true;
+                    return result;
+                },
+                else => return err,
+            };
+        }
+
         if (entry.intent.root_generation != self.core.root_generation or
             entry.intent.group_id != self.localRepairGroupId())
         {
@@ -22381,7 +22398,10 @@ pub const DB = struct {
     ) !StartupIndexRepairResult {
         if (comptime storage_engine.enabled) return storage_engine.call("repairRecoverableStartupIndexFailures", .{ self, alloc, limit, options });
         var result: StartupIndexRepairResult = .{};
-        const discovery = if (options.source_replay_only) StartupIndexRepairDiscovery{} else try self.discoverRecoverableStartupIndexFailures(alloc, limit);
+        const discovery = if (options.source_replay_only or options.replica_local_only)
+            StartupIndexRepairDiscovery{}
+        else
+            try self.discoverRecoverableStartupIndexFailures(alloc, limit);
         result.discovered = discovery.discovered;
         result.automatic_discovery_pending = discovery.automaticDiscoveryPending();
         // Existing terminal intents are counted from the durable state below.
@@ -36720,7 +36740,7 @@ pub const DB = struct {
     }
     pub fn reconcileArtifactDeleteIndex(self: *DB, name: []const u8, context: @import("artifact_reconcile_intent.zig").Context) !bool {
         if (comptime storage_engine.enabled) return storage_engine.call("reconcileArtifactDeleteIndex", .{ self, name, context });
-        return self.deleteIndexForReconciliation(name, context);
+        return self.deleteIndexForReconciliation(name, context, false);
     }
     pub fn reconcileArtifactDeleteResolver(self: *DB, name: []const u8, context: @import("artifact_reconcile_intent.zig").Context) !bool {
         const removed = try self.removeResolverForReconciliation(name, context);
@@ -43051,10 +43071,14 @@ pub const DB = struct {
     pub fn deleteIndex(self: *DB, name: []const u8) !bool {
         if (comptime storage_engine.enabled) return storage_engine.call("deleteIndex", .{ self, name });
         if (self.core.index_manager.get(name) == null) return self.cancelReplacement(name);
-        return self.deleteIndexForReconciliation(name, null);
+        return self.deleteIndexForReconciliation(name, null, false);
     }
 
-    fn deleteIndexForReconciliation(self: *DB, name: []const u8, context: ?@import("artifact_reconcile_intent.zig").Context) !bool {
+    pub fn deleteReplicaLocalIndex(self: *DB, name: []const u8) !bool {
+        return self.deleteIndexForReconciliation(name, null, true);
+    }
+
+    fn deleteIndexForReconciliation(self: *DB, name: []const u8, context: ?@import("artifact_reconcile_intent.zig").Context, replica_local_only: bool) !bool {
         // Match maintenance/cancellation ordering: replacement -> replication
         // -> resolver/structural -> apply. The marker and serving catalog are
         // removed by the same storage transaction below.
@@ -43071,6 +43095,10 @@ pub const DB = struct {
         defer resolver_activity.deinit();
         var structural_guard = self.beginIndexStructuralMutation("index deletion", name);
         defer structural_guard.deinit();
+        if (replica_local_only) {
+            const cfg = self.core.index_manager.get(name) orelse return false;
+            if (!try index_manager_mod.isReplicaLocalIndex(self.alloc, cfg.*)) return false;
+        }
         {
             lockApplyShared(self);
             defer self.core.unlockApplyShared();
@@ -43086,7 +43114,7 @@ pub const DB = struct {
             };
             return delete_err;
         };
-        if (removed) {
+        if (removed and !replica_local_only) {
             self.clearGraphReplacementManager();
             self.scheduleGeneratedArtifactCleanup();
             if (self.resolution_runtime) |runtime| runtime.notifyBackfill();

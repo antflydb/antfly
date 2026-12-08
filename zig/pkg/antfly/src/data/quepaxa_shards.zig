@@ -35,7 +35,13 @@ pub const Host = struct {
     table_host: ?*table.TableHost = null,
     // Retain classification after draining an assignment. An unavailable
     // QuePaxa replica must never fall through to a Raft proposal or read.
-    groups: std.AutoHashMapUnmanaged(u64, ?*Replica) = .empty,
+    groups: std.AutoHashMapUnmanaged(u64, Mount) = .empty,
+    next_mount_generation: u64 = 1,
+
+    const Mount = struct {
+        replica: ?*Replica = null,
+        generation: u64 = 0,
+    };
 
     pub fn init(a: std.mem.Allocator, io: std.Io, key: [32]u8) !*Host {
         const host = try a.create(Host);
@@ -81,22 +87,31 @@ pub const Host = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const entry = self.groups.get(group) orelse return .raft;
-        return if (entry != null) .{ .mounted = self.table_host.? } else .unavailable;
+        return if (entry.replica != null) .{ .mounted = self.table_host.? } else .unavailable;
+    }
+
+    /// Changes on every mount, including a reopen of the same storage root.
+    pub fn localMountGeneration(self: *Host, group: u64) ?u64 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const mount = self.groups.get(group) orelse return null;
+        return if (mount.replica != null) mount.generation else null;
     }
 
     pub fn remember(self: *Host, group: u64) !void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const entry = try self.groups.getOrPut(self.alloc, group);
-        if (!entry.found_existing) entry.value_ptr.* = null;
+        if (!entry.found_existing) entry.value_ptr.* = .{};
     }
 
     pub fn publish(self: *Host, group: u64, opened: *Replica) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const entry = self.groups.getPtr(group).?;
-        std.debug.assert(entry.* == null);
-        entry.* = opened;
+        std.debug.assert(entry.replica == null);
+        entry.* = .{ .replica = opened, .generation = self.next_mount_generation };
+        self.next_mount_generation += 1;
     }
 
     pub fn mountedGroups(self: *Host, a: std.mem.Allocator) ![]u64 {
@@ -106,7 +121,7 @@ pub const Host = struct {
         errdefer groups.deinit(a);
         var entries = self.groups.iterator();
         while (entries.next()) |entry| {
-            if (entry.value_ptr.* != null) try groups.append(a, entry.key_ptr.*);
+            if (entry.value_ptr.replica != null) try groups.append(a, entry.key_ptr.*);
         }
         return groups.toOwnedSlice(a);
     }
@@ -114,8 +129,8 @@ pub const Host = struct {
     pub fn retire(self: *Host, group: u64) void {
         self.mutex.lockUncancelable(self.io);
         const opened = if (self.groups.getPtr(group)) |entry| blk: {
-            const value = entry.*;
-            entry.* = null;
+            const value = entry.replica;
+            entry.* = .{};
             break :blk value;
         } else null;
         self.mutex.unlock(self.io);
@@ -126,7 +141,7 @@ pub const Host = struct {
     pub fn deinit(self: *Host) void {
         var entries = self.groups.iterator();
         while (entries.next()) |entry| {
-            if (entry.value_ptr.*) |mounted| mounted.deinit();
+            if (entry.value_ptr.replica) |mounted| mounted.deinit();
         }
         self.groups.deinit(self.alloc);
         if (self.table_host) |host| {

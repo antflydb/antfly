@@ -476,6 +476,18 @@ pub const Owner = struct {
         target_index_name: ?[]const u8,
         advance_index_repair: bool,
     ) !abi.ReconcileResult {
+        return self.reconcileControlled(table_name, schema_json, indexes_json, target_index_name, advance_index_repair, .{});
+    }
+
+    pub fn reconcileControlled(
+        self: *Owner,
+        table_name: []const u8,
+        schema_json: []const u8,
+        indexes_json: []const u8,
+        target_index_name: ?[]const u8,
+        advance_index_repair: bool,
+        controls: abi.RepairControls,
+    ) !abi.ReconcileResult {
         var result: abi.ReconcileResult = .{};
         try statusToError(abi.antfly_storage_owner_reconcile(self.handle, &.{
             .advance_index_repair = @intFromBool(advance_index_repair),
@@ -483,6 +495,7 @@ pub const Owner = struct {
             .schema_json = .fromSlice(schema_json),
             .indexes_json = .fromSlice(indexes_json),
             .target_index_name = .fromSlice(target_index_name orelse ""),
+            .repair_controls = controls,
         }, &result));
         if (result.version != abi.abi_version) return error.InvalidAbi;
         return result;

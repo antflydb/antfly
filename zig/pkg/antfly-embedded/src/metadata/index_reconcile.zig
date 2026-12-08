@@ -22,6 +22,7 @@ pub const managed_embedder = @import("../inference/managed_embedder.zig");
 pub const coverage_policy = @import("../api/coverage_policy.zig");
 pub const table_index_config = @import("../api/table_index_config.zig");
 pub const indexes_api = @import("../api/indexes.zig");
+const index_manager = @import("../storage/db/catalog/index_manager.zig");
 pub const enrichment_config_validation = @import("../storage/db/enrichment/config_validation.zig");
 /// Results of reconciling indexes and producers in one local DB.
 pub const IndexReconcileSummary = struct {
@@ -295,7 +296,24 @@ pub fn reconcileDbIndexTargetWithOptions(
     };
 }
 
+/// Mount-local physical reconciliation reads an authoritative table
+/// definition and installs only indexes derived directly from committed rows.
+pub fn reconcileReplicaLocalIndexes(alloc: std.mem.Allocator, db: *db_mod.DB, indexes_json: []const u8) !IndexReconcileSummary {
+    if (!dbIndexReconciliationCanMutate(db)) return error.ReadOnly;
+    const removed = try removeMissingIndexesScoped(alloc, db, indexes_json, true);
+    const indexes = try ensureIndexesScoped(alloc, db, indexes_json, true);
+    return .{
+        .indexes_added = indexes.added,
+        .indexes_removed = removed + indexes.removed,
+        .indexes_pending = indexes.pending,
+    };
+}
+
 pub fn removeMissingIndexes(alloc: std.mem.Allocator, db: *db_mod.DB, indexes_json: []const u8) !usize {
+    return removeMissingIndexesScoped(alloc, db, indexes_json, false);
+}
+
+fn removeMissingIndexesScoped(alloc: std.mem.Allocator, db: *db_mod.DB, indexes_json: []const u8, replica_local_only: bool) !usize {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, indexes_json, .{});
     defer parsed.deinit();
     const object = switch (parsed.value) {
@@ -309,7 +327,8 @@ pub fn removeMissingIndexes(alloc: std.mem.Allocator, db: *db_mod.DB, indexes_js
     var removed: usize = 0;
     for (current) |cfg| {
         if (try desiredIndexContains(object, cfg.name)) continue;
-        if (try db.deleteIndex(cfg.name)) removed += 1;
+        const deleted = if (replica_local_only) try db.deleteReplicaLocalIndex(cfg.name) else try db.deleteIndex(cfg.name);
+        if (deleted) removed += 1;
     }
     return removed;
 }
@@ -322,6 +341,10 @@ pub const IndexEnsureSummary = struct {
 };
 
 pub fn ensureIndexes(alloc: std.mem.Allocator, db: *db_mod.DB, indexes_json: []const u8) !IndexEnsureSummary {
+    return ensureIndexesScoped(alloc, db, indexes_json, false);
+}
+
+fn ensureIndexesScoped(alloc: std.mem.Allocator, db: *db_mod.DB, indexes_json: []const u8, replica_local_only: bool) !IndexEnsureSummary {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, indexes_json, .{});
     defer parsed.deinit();
     const object = switch (parsed.value) {
@@ -342,7 +365,7 @@ pub fn ensureIndexes(alloc: std.mem.Allocator, db: *db_mod.DB, indexes_json: []c
             const name = try indexDefinitionName(item);
             const kind = try parseIndexKind(item);
             const config_value = indexDefinitionConfigValue(item);
-            try ensureIndexDefinition(alloc, db, current, &summary, name, kind, config_value, true);
+            try ensureIndexDefinitionScoped(alloc, db, current, &summary, name, kind, config_value, true, replica_local_only);
         }
         return summary;
     }
@@ -353,7 +376,7 @@ pub fn ensureIndexes(alloc: std.mem.Allocator, db: *db_mod.DB, indexes_json: []c
         // by the index reconciler.
         if (indexes_api.isReservedIndexMetadataEntry(entry.key_ptr.*)) continue;
         const kind = try parseIndexKind(entry.value_ptr.*);
-        try ensureIndexDefinition(alloc, db, current, &summary, entry.key_ptr.*, kind, entry.value_ptr.*, false);
+        try ensureIndexDefinitionScoped(alloc, db, current, &summary, entry.key_ptr.*, kind, entry.value_ptr.*, false, replica_local_only);
     }
     return summary;
 }
@@ -410,6 +433,21 @@ pub fn ensureIndexDefinition(
     config_value: std.json.Value,
     storage_config: bool,
 ) !void {
+    return ensureIndexDefinitionScoped(alloc, db, current, summary, name, kind, config_value, storage_config, false);
+}
+
+fn ensureIndexDefinitionScoped(
+    alloc: std.mem.Allocator,
+    db: *db_mod.DB,
+    current: []const db_mod.types.IndexConfig,
+    summary: *IndexEnsureSummary,
+    name: []const u8,
+    kind: db_mod.types.IndexKind,
+    config_value: std.json.Value,
+    storage_config: bool,
+    replica_local_only: bool,
+) !void {
+    if (replica_local_only and kind != .full_text) return;
     const config_json = if (storage_config)
         try extractStoredIndexConfigJson(alloc, config_value)
     else
@@ -426,8 +464,10 @@ pub fn ensureIndexDefinition(
         // by public readiness and storage-open parsing.
         .coverage_generation = configured_coverage_generation,
     };
+    if (replica_local_only and !try index_manager.isReplicaLocalIndex(alloc, desired)) return;
     const existing = findIndexConfig(current, name);
     if (existing) |existing_cfg| {
+        if (replica_local_only and !try index_manager.isReplicaLocalIndex(alloc, existing_cfg)) return;
         if (existing_cfg.kind == .graph and kind == .graph) {
             if (existing_cfg.coverage_generation == desired.coverage_generation and
                 !std.mem.eql(u8, existing_cfg.config_json, desired.config_json) and
@@ -456,7 +496,8 @@ pub fn ensureIndexDefinition(
             }
             return;
         }
-        if (try db.deleteIndex(desired.name)) {
+        const deleted = if (replica_local_only) try db.deleteReplicaLocalIndex(desired.name) else try db.deleteIndex(desired.name);
+        if (deleted) {
             if (kind == .graph) summary.missing_graph_index = true;
             summary.removed += 1;
             summary.pending += 1;

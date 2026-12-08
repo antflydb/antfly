@@ -2053,7 +2053,24 @@ pub fn reconcileStorageKernelOwnerDb(
     inference: InferenceDefaults,
     installed: ?*OwnerManagedConfig,
 ) !StorageKernelReconcileResult {
-    if (comptime storage_engine.enabled) return storage_engine.call("writeReconcileStorageKernelOwnerDb", .{ alloc, db, table_name, schema_json, indexes_json, target_index_name, advance_index_repair, backend_runtime, antfly_provider, inference, installed });
+    return reconcileStorageKernelOwnerDbControlled(alloc, db, table_name, schema_json, indexes_json, target_index_name, advance_index_repair, backend_runtime, antfly_provider, inference, installed, .{});
+}
+
+pub fn reconcileStorageKernelOwnerDbControlled(
+    alloc: std.mem.Allocator,
+    db: *db_mod.DB,
+    table_name: []const u8,
+    schema_json: []const u8,
+    indexes_json: []const u8,
+    target_index_name: ?[]const u8,
+    advance_index_repair: bool,
+    backend_runtime: ?*db_mod.background_runtime.BackendRuntime,
+    antfly_provider: ?managed_embedder.AntflyProvider,
+    inference: InferenceDefaults,
+    installed: ?*OwnerManagedConfig,
+    repair_options: db_mod.types.ArtifactRepairRunOptions,
+) !StorageKernelReconcileResult {
+    if (comptime storage_engine.enabled) return storage_engine.call("writeReconcileStorageKernelOwnerDb", .{ alloc, db, table_name, schema_json, indexes_json, target_index_name, advance_index_repair, backend_runtime, antfly_provider, inference, installed, repair_options });
     // A scheduler hint cannot repair or mutate this protected catalog, even
     // if the visible descriptor happens to equal the newly installed schema.
     if (try db.schemaOwnerCatalogPolicy("", true) != .unprotected)
@@ -2062,6 +2079,19 @@ pub fn reconcileStorageKernelOwnerDb(
         return .{ .state = .busy };
     if (try db.childGenerationSourceDefersOwnerCatalog())
         return .{ .state = .busy };
+    if (repair_options.replica_local_only) {
+        const fence = repair_options.activation_check orelse return error.RepairOwnershipLost;
+        if (repair_options.cancelled() or !try fence.current()) return error.RepairOwnershipLost;
+        if (advance_index_repair or target_index_name != null) return error.InvalidArgument;
+        if (indexes_json.len == 0) return .{};
+        const indexes = try metadata_table_provisioner.reconcileReplicaLocalIndexes(alloc, db, indexes_json);
+        return .{
+            .state = if (indexes.indexes_pending != 0) .repair_pending else .complete,
+            .indexes_added = @intCast(indexes.indexes_added),
+            .indexes_removed = @intCast(indexes.indexes_removed),
+            .indexes_pending = @intCast(indexes.indexes_pending),
+        };
+    }
     if (target_index_name == null and schema_json.len > 0) try applyLocalTableSchemaJson(alloc, db, schema_json);
     try persistPrivacyExecution(alloc, db, indexes_json);
     const installed_matches = if (installed) |state| state.matches(indexes_json) else false;

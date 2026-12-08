@@ -83,12 +83,15 @@ fn AdapterFor(comptime Group: type) type {
             };
         }
 
-        fn snapshot(self: *Group, name: ?[]const u8, request: operation.RequestContext) !api.CatalogRoutingSnapshot {
+        fn snapshot(self: *Group, name: ?[]const u8, request: operation.RequestContext, comptime with_definition: bool) !api.CatalogRoutingSnapshot {
             try read(self, request);
             const deadline = (try request.platformDeadline()).deadline_ns;
             const cfg = self.peer.log.config;
             const point = (if (name) |table|
-                self.store.captureCatalogTableProjection(self.peer.alloc, cfg.group, table, deadline)
+                if (with_definition)
+                    self.store.captureCatalogTableDefinition(self.peer.alloc, cfg.group, table, deadline)
+                else
+                    self.store.captureCatalogTableProjection(self.peer.alloc, cfg.group, table, deadline)
             else
                 self.store.captureCatalogProjection(self.peer.alloc, cfg.group, deadline)) catch |err| switch (err) {
                 error.InvalidDerivedCatalogIndex => return error.MetadataSnapshotUnavailable,
@@ -109,18 +112,22 @@ fn AdapterFor(comptime Group: type) type {
         }
 
         fn routingSnapshot(raw: *anyopaque, request: operation.RequestContext) !api.CatalogRoutingSnapshot {
-            return snapshot(@ptrCast(@alignCast(raw)), null, request);
+            return snapshot(@ptrCast(@alignCast(raw)), null, request, false);
         }
 
         fn tableSnapshot(raw: *anyopaque, name: []const u8, request: operation.RequestContext) !api.CatalogRoutingSnapshot {
-            return snapshot(@ptrCast(@alignCast(raw)), name, request);
+            return snapshot(@ptrCast(@alignCast(raw)), name, request, true);
+        }
+
+        fn tableProjection(raw: *anyopaque, name: []const u8, request: operation.RequestContext) !api.CatalogRoutingSnapshot {
+            return snapshot(@ptrCast(@alignCast(raw)), name, request, false);
         }
 
         fn matchesPublication(raw: *anyopaque, contract: anytype) !bool {
             const self: *Group = @ptrCast(@alignCast(raw));
             // Publication compares authored definitions and exact ranges. The
             // compact table routing projection carries only identity and bounds.
-            var view = try snapshot(self, null, .{});
+            var view = try snapshot(self, null, .{}, false);
             defer freeSnapshot(self, &view);
             return contract.matchesProjection(view.metadata_group_id, view.metadata_incarnation, view.tables, view.ranges);
         }
@@ -513,6 +520,16 @@ fn AdapterFor(comptime Group: type) type {
             return http.AdminSource.mutateSchemaOnService(&session, a, name, mode, body, expected_version);
         }
 
+        fn upsertSchemaProgressBatch(raw: *anyopaque, request: operation.RequestContext, records: []const manager.SchemaProgressRecord) !void {
+            var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
+            try session.ensureTableDefinitionReadWithContext(request);
+            try service.applySchemaProgressBatch(&session, request, records);
+        }
+
+        fn upsertSchemaProgress(raw: *anyopaque, _: std.mem.Allocator, record: manager.SchemaProgressRecord) !void {
+            return upsertSchemaProgressBatch(raw, .{}, &.{record});
+        }
+
         fn updateSchema(raw: *anyopaque, a: std.mem.Allocator, name: []const u8, body: []const u8) !void {
             var result = try mutateSchema(raw, a, .{}, name, .replace, body, null);
             result.deinit(a);
@@ -703,6 +720,8 @@ pub fn adminSource(group: anytype) http.AdminSource {
             .runtime_topology = Adapter.runtimeTopology,
             .report_store_status = Adapter.reportStoreStatus,
             .report_store_update = Adapter.reportStoreUpdate,
+            .upsert_schema_progress_batch = Adapter.upsertSchemaProgressBatch,
+            .upsert_schema_progress = Adapter.upsertSchemaProgress,
             .report_store_baseline = Adapter.reportStoreBaseline,
             .catalog_identity = Adapter.catalogIdentity,
             .system_catalog = Adapter.systemCatalog,
@@ -717,7 +736,7 @@ pub fn adminSource(group: anytype) http.AdminSource {
             .privacy_policy_binding = Adapter.privacyPolicyBinding,
             .linearizable_routing_snapshot = Adapter.routingSnapshot,
             .linearizable_table_routing_snapshot = Adapter.tableSnapshot,
-            .linearizable_table_projection = Adapter.tableSnapshot,
+            .linearizable_table_projection = Adapter.tableProjection,
             .linearizable_routing_token = Adapter.token,
             .free_routing_snapshot = Adapter.freeSnapshot,
             .owner_readiness = Adapter.ownerReadiness,

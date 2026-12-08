@@ -176,7 +176,38 @@ def assert_definition_changes(cluster, node, table, admin_route, head, other_nod
     index = table + "/indexes/metadata_text"
     status, body = request(cluster, node, "PUT", index, {"type": "full_text"})
     assert status == 202, (status, body)
-    assert "metadata_text" in json.loads(current()["indexes_json"])
+    indexed = current()
+    authored_index = json.loads(indexed["indexes_json"])["metadata_text"]
+    for name in ("table-routing-snapshot", "linearizable-table-routing-snapshot"):
+        status, body = request(
+            cluster,
+            node,
+            "POST",
+            "/internal/v2/catalog/" + name,
+            {"table_name": indexed["name"]},
+        )
+        assert status == 200, (status, body)
+        owner = json.loads(body)["tables"][0]
+        assert owner["table_id"] == indexed["table_id"], owner
+        assert json.loads(owner["schema_json"]) == json.loads(indexed["schema_json"]), (
+            owner
+        )
+        assert json.loads(owner["indexes_json"])["metadata_text"] == authored_index, (
+            owner
+        )
+    progress = {
+        "table_id": indexed["table_id"],
+        "node_id": 99,
+        "schema_version": json.loads(indexed["schema_json"])["version"],
+    }
+    status, body = request(
+        cluster, node, "POST", "/internal/v1/schema-progress/batch", [progress]
+    )
+    assert status == 200, (status, body)
+    status, body = request(cluster, node, "POST", admin_route, {})
+    assert status == 200, (status, body)
+    assert progress in json.loads(body)["schema_progresses"], body
+
     status, body = request(cluster, node, "DELETE", index)
     assert status == 204, (status, body)
     final = current()
@@ -272,9 +303,22 @@ def assert_initial_placement(cluster, binary, node, admin_route, quepaxa_data):
             "placed"
         ], (status, body)
 
-    def assert_public_index_definition(api_url):
+    def assert_public_index_lifecycle(writer, reader, count):
         index_name = "qualified_text"
-        index_url = api_url + "/db/v1/tables/placed/indexes/" + index_name
+        table_url = writer + "/db/v1/tables/placed"
+        index_url = table_url + "/indexes/" + index_name
+
+        def search(label):
+            return json_request(
+                reader + query_path,
+                "POST",
+                {
+                    "full_text_index": index_name,
+                    "full_text_search": {"match": label, "field": "label"},
+                    "fields": ["label"],
+                    "limit": 10,
+                },
+            )
 
         def catalog_indexes():
             status, body = request(cluster, node, "POST", admin_route, {})
@@ -287,14 +331,51 @@ def assert_initial_placement(cluster, binary, node, admin_route, quepaxa_data):
             return json.loads(table["indexes_json"])
 
         previous_incarnation = None
-        for _ in range(2):
+        previous_label = None
+        for label in ("quorumneedle", "replacementneedle"):
             status, body = json_request(
-                index_url, "POST", {"type": "full_text"}, timeout=35
+                table_url + "/batch",
+                "POST",
+                {
+                    "inserts": {"first": {"count": count, "label": label}},
+                    "sync_level": "write",
+                },
+                timeout=35,
+            )
+            assert status == 201 and json.loads(body)["status"] == "committed", (
+                status,
+                body,
+            )
+            status, body = json_request(
+                index_url, "POST", {"type": "full_text", "field": "label"}, timeout=35
             )
             assert status == 201, (status, body)
             incarnation = catalog_indexes()[index_name]["_index_incarnation"]
             assert incarnation and incarnation != previous_incarnation, incarnation
             previous_incarnation = incarnation
+
+            deadline = time.monotonic() + 35
+            while True:
+                status, body = search(label)
+                if status == 200:
+                    result = json.loads(body)["responses"][0]
+                    if result["status"] == 200:
+                        hits = (result.get("hits") or {}).get("hits", [])
+                        if hits:
+                            assert [
+                                (hit["_id"], hit["_source"]["label"]) for hit in hits
+                            ] == [("first", label)], result
+                            break
+                assert time.monotonic() < deadline, (status, body)
+                time.sleep(0.2)
+            if previous_label is not None:
+                status, body = search(previous_label)
+                assert status == 200, (status, body)
+                result = json.loads(body)["responses"][0]
+                assert result["status"] == 200 and not (result.get("hits") or {}).get(
+                    "hits"
+                ), result
+            previous_label = label
 
             status, body = json_request(index_url, "DELETE", timeout=35)
             assert status == 201, (status, body)
@@ -480,7 +561,7 @@ def assert_initial_placement(cluster, binary, node, admin_route, quepaxa_data):
                         )
                         assert_scan_and_query(left, right, 2)
                         assert_public_schema_update(left)
-                        assert_public_index_definition(left)
+                        assert_public_index_lifecycle(left, right, 2)
                         status, body = json_request(
                             left + batch_path,
                             "POST",
@@ -555,7 +636,9 @@ def assert_initial_placement(cluster, binary, node, admin_route, quepaxa_data):
                         stores[follower]["api_url"], stores[follower]["api_url"], 1
                     )
                     assert_public_schema_update(stores[leader]["api_url"])
-                    assert_public_index_definition(stores[leader]["api_url"])
+                    assert_public_index_lifecycle(
+                        stores[leader]["api_url"], stores[follower]["api_url"], 1
+                    )
                     return intents
             time.sleep(0.2)
         observed = None if last is None else last["placement_intents"]
@@ -699,7 +782,7 @@ def exercise(binary, root, data_binary=None, quepaxa_data=False):
         status, body = request(cluster, 2, "POST", admin_route, {})
         assert status == 200, (status, body)
         recovered = json.loads(body)
-        for collection in ("tables", "nodes", "stores"):
+        for collection in ("tables", "nodes", "stores", "schema_progresses"):
             assert recovered[collection] == admin_original[collection], recovered
         assert recovered["tables"] == [definition], recovered
         status, body = request(cluster, 2, "POST", readiness_route, {})
@@ -826,9 +909,9 @@ if __name__ == "__main__":
     )
     if args.quepaxa_data:
         print(
-            "Production QuePaxa data voters verified cold quorum recovery, row and schema mutations, full-text index definition recreation, point reads, scans, queries, and rejection of strong reads after quorum loss."
+            "Production QuePaxa data voters verified cold quorum recovery, row and schema mutations, full-text index search and recreation, point reads, scans, queries, and rejection of strong reads after quorum loss."
         )
     elif args.data_binary:
         print(
-            "Production Raft data voters verified row and schema mutations, follower point reads, scans, queries, and full-text index definition recreation on a shard placed by QuePaxa metadata."
+            "Production Raft data voters verified row and schema mutations, follower point reads, scans, queries, and full-text index search and recreation on a shard placed by QuePaxa metadata."
         )

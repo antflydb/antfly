@@ -5722,12 +5722,14 @@ pub const GroupLeadershipSource = struct {
 
 const IndexRepairOwnershipFence = struct {
     leadership_source: ?GroupLeadershipSource,
+    replica_host: ?*@import("quepaxa_shards.zig").Host = null,
     write_source: *antfly.public_api.table_writes.ProvisionedTableWriteSource,
     group_id: u64,
     root_generation: u64,
     owner_epoch: u64,
 
     fn currentOwnerEpoch(self: *const @This()) u64 {
+        if (self.replica_host) |host| return host.localMountGeneration(self.group_id) orelse 0;
         if (self.leadership_source) |source| {
             if (source.currentEpoch(self.group_id)) |epoch| return epoch;
         }
@@ -5740,6 +5742,7 @@ const IndexRepairOwnershipFence = struct {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         if (self.write_source.visibleRootGenerationForRepair(self.group_id) != self.root_generation) return false;
         if (self.currentOwnerEpoch() != self.owner_epoch) return false;
+        if (self.replica_host != null) return self.owner_epoch != 0;
         const source = self.leadership_source orelse return true;
         // Activation is intentionally stricter than discovery. Snapshot
         // placement can admit inspection while leadership is converging, but
@@ -30461,11 +30464,14 @@ pub const DataServer = struct {
 
         for (queued_repairs.items) |queued| {
             const group_id = queued.group_id;
-            const queued_disposition = queuedRepairLiveOwnershipDisposition(
-                self.group_leadership_source,
-                self.group_membership_source,
-                group_id,
-            );
+            const queued_disposition: StartupCatchUpGroupDisposition = disposition: {
+                if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
+                    .mounted => break :disposition .attempt,
+                    .unavailable => break :disposition .retry_unknown,
+                    .raft => {},
+                };
+                break :disposition queuedRepairLiveOwnershipDisposition(self.group_leadership_source, self.group_membership_source, group_id);
+            };
             switch (queuedRepairOwnershipAction(queued_disposition)) {
                 .schedule => {},
                 // Leadership is temporarily ambiguous while metadata and the
@@ -30581,11 +30587,18 @@ pub const DataServer = struct {
                 const route_index = (window.start + distance) % routes.len;
                 const route = routes[route_index];
                 const group_id = route.group_id;
-                if (self.group_leadership_source) |source| {
-                    if (!source.isLocalLeader(group_id)) {
-                        if (!fallback_prefix_blocked) fallback_consumed_prefix = distance + 1;
-                        continue;
-                    }
+                const may_inspect = inspect: {
+                    if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
+                        .mounted => break :inspect true,
+                        .unavailable => break :inspect false,
+                        .raft => {},
+                    };
+                    const source = self.group_leadership_source orelse break :inspect true;
+                    break :inspect source.isLocalLeader(group_id);
+                };
+                if (!may_inspect) {
+                    if (!fallback_prefix_blocked) fallback_consumed_prefix = distance + 1;
+                    continue;
                 }
                 if (self.hasQueuedProvisionedIndexRepair(group_id)) {
                     if (!fallback_prefix_blocked) fallback_consumed_prefix = distance + 1;
@@ -30619,6 +30632,14 @@ pub const DataServer = struct {
             }
             const group_id = candidate.group_id;
             const table_name = candidate.table_name;
+            const replica_host = if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
+                .mounted => host,
+                .unavailable => {
+                    found_pending = true;
+                    continue;
+                },
+                .raft => null,
+            } else null;
 
             // A structural activation owns this group's control-plane lease.
             // Do not open the resident writer merely to discover cancellation
@@ -30635,7 +30656,7 @@ pub const DataServer = struct {
             // runtime status directly. A resident writer with repair metadata
             // or durable intent debt must still be audited, while a contended
             // writer is retried without consuming the fallback cursor.
-            if (!candidate.queued) switch (self.liveRuntimeWriteSource().residentWriterRepairStateBestEffort(group_id, table_name)) {
+            if (!candidate.queued and replica_host == null) switch (self.liveRuntimeWriteSource().residentWriterRepairStateBestEffort(group_id, table_name)) {
                 .clean => {
                     fallback_advance_count = @max(fallback_advance_count, candidate.cursor_distance + 1);
                     continue;
@@ -30650,6 +30671,7 @@ pub const DataServer = struct {
 
             var ownership_fence = IndexRepairOwnershipFence{
                 .leadership_source = self.group_leadership_source,
+                .replica_host = replica_host,
                 .write_source = self.liveRuntimeWriteSource(),
                 .group_id = group_id,
                 .root_generation = self.liveRuntimeWriteSource().visibleRootGenerationForRepair(group_id),
@@ -30664,6 +30686,10 @@ pub const DataServer = struct {
                 .deadline_ns = self.backgroundMonotonicNs() +| provisioned_index_repair_build_slice_ns,
             };
             ownership_fence.owner_epoch = ownership_fence.currentOwnerEpoch();
+            if (replica_host != null and ownership_fence.owner_epoch == 0) {
+                found_pending = true;
+                continue;
+            }
             groups_inspected +|= 1;
             const attempt_started_ns = self.backgroundMonotonicNs();
             std.log.debug("provisioned index repair begin group={} table={s} queued={}", .{
@@ -30688,6 +30714,7 @@ pub const DataServer = struct {
                     .estimated_candidate_bytes = candidate.estimated_bytes,
                     .capacity_domain_id = registration.store_id,
                     .owner_epoch = ownership_fence.owner_epoch,
+                    .replica_local_only = replica_host != null,
                     .max_activation_gap_sequences = self.provisioned_index_repair_max_activation_gap_sequences,
                     .max_convergence_rounds = self.provisioned_index_repair_max_convergence_rounds,
                     .max_activation_pause_ms = self.provisioned_index_repair_max_activation_pause_ms,

@@ -21537,7 +21537,7 @@ pub const RaftApplyStore = struct {
                 var scratch = std.heap.ArenaAllocator.init(alloc);
                 defer scratch.deinit();
                 const a = scratch.allocator();
-                const point = try self.catalogTableProjectionTxn(a, &txn, group, request.table_name, budget);
+                const point = try self.catalogTableProjectionTxn(a, &txn, group, request.table_name, budget, false);
                 const plan = try @import("../../api/table_catalog.zig").routePlanFromSnapshotWithBudget(a, .{
                     .tables = point.tables,
                     .ranges = point.ranges,
@@ -21556,7 +21556,7 @@ pub const RaftApplyStore = struct {
                     var scratch = std.heap.ArenaAllocator.init(alloc);
                     defer scratch.deinit();
                     const a = scratch.allocator();
-                    const point = try self.catalogTableProjectionTxn(a, &txn, group, table.table_name, budget);
+                    const point = try self.catalogTableProjectionTxn(a, &txn, group, table.table_name, budget, false);
                     const plan = try @import("../../api/table_catalog.zig").routePlanFromSnapshotWithBudget(a, .{
                         .tables = point.tables,
                         .ranges = point.ranges,
@@ -33145,6 +33145,16 @@ pub const RaftApplyStore = struct {
     /// Scope the read to the derived table name and range membership indexes.
     /// Capture the authority, revision, and physical bounds in one transaction.
     pub fn captureCatalogTableProjection(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, name: []const u8, deadline_ns: ?u64) !CatalogProjectionSnapshot {
+        return self.captureCatalogTablePoint(alloc, group_id, name, deadline_ns, false);
+    }
+
+    /// Storage owners need schema, index definitions, and restore proof from
+    /// the same catalog revision as the table's ranges.
+    pub fn captureCatalogTableDefinition(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, name: []const u8, deadline_ns: ?u64) !CatalogProjectionSnapshot {
+        return self.captureCatalogTablePoint(alloc, group_id, name, deadline_ns, true);
+    }
+
+    fn captureCatalogTablePoint(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, name: []const u8, deadline_ns: ?u64, comptime with_definition: bool) !CatalogProjectionSnapshot {
         try catalogProjectionDeadline(deadline_ns, null);
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
@@ -33152,10 +33162,10 @@ pub const RaftApplyStore = struct {
         // the apply mutex. Startup and snapshot install prepare the indexes.
         try requireDerivedCatalogIndexesTxn(&txn, group_id);
 
-        return self.catalogTableProjectionTxn(alloc, &txn, group_id, name, .{ .deadline_ns = deadline_ns });
+        return self.catalogTableProjectionTxn(alloc, &txn, group_id, name, .{ .deadline_ns = deadline_ns }, with_definition);
     }
 
-    fn catalogTableProjectionTxn(self: *RaftApplyStore, alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn, group_id: u64, name: []const u8, budget: @import("../../api/table_catalog.zig").RoutingBudget) !CatalogProjectionSnapshot {
+    fn catalogTableProjectionTxn(self: *RaftApplyStore, alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn, group_id: u64, name: []const u8, budget: @import("../../api/table_catalog.zig").RoutingBudget, comptime with_definition: bool) !CatalogProjectionSnapshot {
         const cursor = try readCatalogCursorTxn(txn, group_id);
         var result: CatalogProjectionSnapshot = .{
             .metadata_incarnation = cursor.metadata_incarnation,
@@ -33163,12 +33173,24 @@ pub const RaftApplyStore = struct {
             .tables = &.{},
             .ranges = &.{},
         };
-        const identity = (try self.getTableByNameResultTxn(system_catalog.ResolvedTable, alloc, txn, group_id, name)) orelse {
+        const maybe_table: ?metadata.TableRecord = if (with_definition)
+            try self.getTableByNameTxn(alloc, txn, group_id, name)
+        else compact: {
+            const identity = (try self.getTableByNameResultTxn(system_catalog.ResolvedTable, alloc, txn, group_id, name)) orelse break :compact null;
+            defer identity.deinit(alloc);
+            break :compact try metadata_table_manager.cloneRoutingTable(alloc, .{ .table_id = identity.table_id, .name = identity.name });
+        };
+        var table = maybe_table orelse {
             try budget.checkpoint();
             return result;
         };
-        defer identity.deinit(alloc);
-        const ids = try self.indexedTableRangeIdsTxnUntil(alloc, txn, group_id, identity.table_id, budget);
+        errdefer metadata_table_manager.freeTable(alloc, table);
+        if (with_definition and table.query_indexes_json.len != 0) {
+            alloc.free(table.indexes_json);
+            table.indexes_json = table.query_indexes_json;
+            table.query_indexes_json = "";
+        }
+        const ids = try self.indexedTableRangeIdsTxnUntil(alloc, txn, group_id, table.table_id, budget);
         defer alloc.free(ids);
         const ranges = try alloc.alloc(metadata.RangeRecord, ids.len);
         var filled: usize = 0;
@@ -33185,17 +33207,17 @@ pub const RaftApplyStore = struct {
                 else => return err,
             };
             var pos: usize = 0;
-            range.* = try readRangeRecordProjected(alloc, encoded, &pos, true);
+            range.* = try readRangeRecordProjected(alloc, encoded, &pos, !with_definition);
             filled += 1;
-            if (range.table_id != identity.table_id or range.group_id != group) return error.InvalidDerivedCatalogIndex;
+            if (range.table_id != table.table_id or range.group_id != group) return error.InvalidDerivedCatalogIndex;
             try membership.add(group);
         }
-        const fence = try self.loadTableTransitionFenceTxn(txn, group_id, identity.table_id);
-        if (!membership.finish(identity.table_id).eql(fence.membership(identity.table_id))) return error.InvalidDerivedCatalogIndex;
+        const fence = try self.loadTableTransitionFenceTxn(txn, group_id, table.table_id);
+        if (!membership.finish(table.table_id).eql(fence.membership(table.table_id))) return error.InvalidDerivedCatalogIndex;
         try budget.checkpoint();
         const tables = try alloc.alloc(metadata.TableRecord, 1);
         errdefer alloc.free(tables);
-        tables[0] = try metadata_table_manager.cloneRoutingTable(alloc, .{ .table_id = identity.table_id, .name = identity.name });
+        tables[0] = table;
         result.tables = tables;
         result.ranges = ranges;
         return result;

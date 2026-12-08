@@ -2199,8 +2199,7 @@ pub const MetadataHttpServer = struct {
         try self.registerCatalogPublicationChecks(server);
         try server.post(routes.Routes.internal_catalog_group_retirement_check, httpx.Handler.bind(self, metadataCatalogGroupRetirementCheck));
         try server.post(routes.Routes.internal_reallocate, httpx.Handler.bind(self, metadataTriggerReallocate));
-        try server.postWithBodyLimit(routes.Routes.internal_schema_progress_batch, 16384, httpx.Handler.bind(self, metadataUpsertSchemaProgressBatch));
-        try server.post(routes.Routes.internal_schema_progress, httpx.Handler.bind(self, metadataUpsertSchemaProgress));
+        try self.registerSchemaProgress(server);
         try server.post(routes.Routes.internal_restore_progress, httpx.Handler.bind(self, metadataUpsertRestoreProgress));
         try server.postWithBodyLimit(
             routes.Routes.internal_restore_progress_sync,
@@ -2789,6 +2788,11 @@ pub const MetadataHttpServer = struct {
 
     pub fn registerStatus(self: *MetadataHttpServer, server: *httpx.Server) !void {
         try server.get(routes.Routes.status, httpx.Handler.bind(self, metadataStatus));
+    }
+
+    pub fn registerSchemaProgress(self: *MetadataHttpServer, server: *httpx.Server) !void {
+        try server.postWithBodyLimit(routes.Routes.internal_schema_progress_batch, 16384, httpx.Handler.bind(self, metadataUpsertSchemaProgressBatch));
+        try server.post(routes.Routes.internal_schema_progress, httpx.Handler.bind(self, metadataUpsertSchemaProgress));
     }
 
     pub fn registerRuntimeTopology(self: *MetadataHttpServer, server: *httpx.Server) !void {

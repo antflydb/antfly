@@ -1578,8 +1578,16 @@ pub const RaftApplyStore = struct {
     }
 
     pub fn captureCatalogTableProjection(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, name: []const u8, deadline_ns: ?u64) !CatalogProjectionSnapshot {
+        return self.captureCatalogTablePoint(alloc, group_id, name, deadline_ns, .catalog_table_projection);
+    }
+
+    pub fn captureCatalogTableDefinition(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, name: []const u8, deadline_ns: ?u64) !CatalogProjectionSnapshot {
+        return self.captureCatalogTablePoint(alloc, group_id, name, deadline_ns, .catalog_table_definition);
+    }
+
+    fn captureCatalogTablePoint(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, name: []const u8, deadline_ns: ?u64, kind: abi.MetadataProjectionKind) !CatalogProjectionSnapshot {
         return self.projectionWithAllocator(CatalogProjectionSnapshot, alloc, .{
-            .kind = .catalog_table_projection,
+            .kind = kind,
             .group_id = group_id,
             .arg0 = deadline_ns orelse 0,
             .key = .fromSlice(name),

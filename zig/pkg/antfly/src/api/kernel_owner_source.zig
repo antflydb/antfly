@@ -921,6 +921,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         // Shared repair steps may reuse it until a structural follow-up is due.
         repair_target: ?[]u8 = null,
         repair_configuration: ?abi.ReconcileResult = null,
+        repair_configuration_replica_local_only: bool = false,
         active_users: usize = 0,
         /// A source/dual FK fence permits exact topology control to reopen the
         /// durable owner, but forbids public reads until a whole-table catalog
@@ -4010,6 +4011,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 .yield_requested = yieldRequested,
                 .activation_allowed = activationAllowed,
                 .owner_epoch = self.options.owner_epoch,
+                .replica_local_only = @intFromBool(self.options.replica_local_only),
                 .capacity_domain_lo = @truncate(self.options.capacity_domain_id),
                 .capacity_domain_hi = @truncate(self.options.capacity_domain_id >> 64),
                 .estimated_candidate_bytes = self.options.estimated_candidate_bytes,
@@ -4038,7 +4040,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (repair_options.cancelled()) return error.Canceled;
         if (repair_options.yield_check) |check| if (check.requested()) return .{ .result = .{ .state = .busy } };
         const configured = if (advance_index_repair)
-            self.tryAcquireConfiguredRepair(group_id, table_name, descriptor.view(), target_index_name)
+            self.tryAcquireConfiguredRepair(group_id, table_name, descriptor.view(), target_index_name, repair_options.replica_local_only)
         else
             null;
         var lease = if (configured) |ready| ready.lease else (try self.acquireDescriptorForReconcile(
@@ -4055,17 +4057,19 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer lease.deinit();
         errdefer lease.requestTransientRetirement();
 
-        var result = if (configured) |ready| ready.result else lease.owner().reconcile(
+        var controls = RepairControlsBridge{ .options = repair_options };
+        var result = if (configured) |ready| ready.result else lease.owner().reconcileControlled(
             table_name,
             descriptor.schema_json,
             descriptor.indexes_json,
             target_index_name,
             false,
+            if (repair_options.replica_local_only) controls.wire() else .{},
         ) catch |err| {
             lease.retireAfterConfigurationFailure();
             return err;
         };
-        if (configured == null) self.noteWholeCatalogReconciled(lease.entry, target_index_name, result.state);
+        if (configured == null and !repair_options.replica_local_only) self.noteWholeCatalogReconciled(lease.entry, target_index_name, result.state);
         const advance_repair = advance_index_repair and result.restore_repair_pending == 0;
         if (advance_repair and configured == null) {
             const owned_target = if (target_index_name) |target| try self.alloc.dupe(u8, target) else null;
@@ -4073,13 +4077,13 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (lease.entry.repair_target) |old| self.alloc.free(old);
             lease.entry.repair_target = owned_target;
             lease.entry.repair_configuration = result;
+            lease.entry.repair_configuration_replica_local_only = repair_options.replica_local_only;
             self.mutex.unlock();
         }
         // Configuration and its admission flags are published. Keep the pin
         // while reading status or advancing repair, but let queries share it.
         if (lease.exclusive) lease.downgrade();
         if (advance_repair) {
-            var controls = RepairControlsBridge{ .options = repair_options };
             const repair = try lease.owner().repairIndex(table_name, target_index_name, controls.wire());
             const added = result.indexes_added;
             const removed = result.indexes_removed;
@@ -4149,7 +4153,7 @@ pub const ProvisionedKernelOwnerSource = struct {
 
     const ConfiguredRepair = struct { lease: Lease, result: abi.ReconcileResult };
 
-    fn tryAcquireConfiguredRepair(self: *ProvisionedKernelOwnerSource, group_id: u64, table_name: []const u8, descriptor: descriptor_contract.Descriptor, target: ?[]const u8) ?ConfiguredRepair {
+    fn tryAcquireConfiguredRepair(self: *ProvisionedKernelOwnerSource, group_id: u64, table_name: []const u8, descriptor: descriptor_contract.Descriptor, target: ?[]const u8, replica_local_only: bool) ?ConfiguredRepair {
         if (!self.mutex.tryLock()) return null;
         defer self.mutex.unlock();
         for (self.entries.items) |entry| {
@@ -4159,6 +4163,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 !std.mem.eql(u8, entry.indexes_json, descriptor.indexes_json) or !std.meta.eql(entry.table_storage, descriptor.table_storage) or
                 !std.meta.eql(entry.sql_persistence, descriptor.sql_persistence)) return null;
             const result = entry.repair_configuration orelse return null;
+            if (entry.repair_configuration_replica_local_only != replica_local_only) return null;
             if ((target == null) != (entry.repair_target == null)) return null;
             if (target) |name| if (!std.mem.eql(u8, entry.repair_target.?, name)) return null;
             if (!tryReserveEntryLeaseLocked(entry, .shared)) return null;
@@ -14756,21 +14761,21 @@ test "scheduled repair admission yields to readers and reuses exact configured g
     entry.active_users -= 1;
     entry.repair_target = @constCast("text");
     entry.repair_configuration = .{ .state = .busy, .repair_remaining = 1 };
-    var repair = source.tryAcquireConfiguredRepair(1, "docs", descriptor, "text").?;
+    var repair = source.tryAcquireConfiguredRepair(1, "docs", descriptor, "text", false).?;
     try std.testing.expect(!repair.lease.exclusive);
     try std.testing.expectEqual(@as(usize, 2), entry.active_users);
     repair.lease.deinit();
-    try std.testing.expect(source.tryAcquireConfiguredRepair(1, "docs", descriptor, "other") == null);
+    try std.testing.expect(source.tryAcquireConfiguredRepair(1, "docs", descriptor, "other", false) == null);
     var changed = descriptor;
     changed.schema_json = "new schema";
-    try std.testing.expect(source.tryAcquireConfiguredRepair(1, "docs", changed, "text") == null);
+    try std.testing.expect(source.tryAcquireConfiguredRepair(1, "docs", changed, "text", false) == null);
     entry.repair_target = null;
-    var ordinary = source.tryAcquireConfiguredRepair(1, "docs", descriptor, null).?;
+    var ordinary = source.tryAcquireConfiguredRepair(1, "docs", descriptor, null, false).?;
     try std.testing.expect(!ordinary.lease.exclusive);
     ordinary.lease.deinit();
     changed = descriptor;
     changed.lsm_root_generation += 1;
-    try std.testing.expect(source.tryAcquireConfiguredRepair(1, "docs", changed, null) == null);
+    try std.testing.expect(source.tryAcquireConfiguredRepair(1, "docs", changed, null, false) == null);
 }
 
 // The fake clock controls only the publication wait. Owners below use the real
