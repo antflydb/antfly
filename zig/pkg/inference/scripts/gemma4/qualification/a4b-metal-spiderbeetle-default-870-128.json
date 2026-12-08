@@ -1,0 +1,94 @@
+{
+  "host": "Spiderbeetle (Apple M4, 16 GiB unified memory)",
+  "scope": "Two alternating launches with freshly started processes and a checkpoint hash read immediately before each process. The pinned runner replayed frozen native IDs with automatic Metal fitting. The ambient memoryaf service remained active.",
+  "model": "Gemma 4 26B-A4B IT Q4_0",
+  "kv_dtype": "f16",
+  "prompt_tokens": 870,
+  "output_tokens": 128,
+  "native_memory_envelope_mib": 2048,
+  "pinned_revision": "217ccb20a8",
+  "hashes": {
+    "antfly": "c9c105beaabaf779571cbac156b85338d8e2af7588bf930e24700b0ee8b618c0",
+    "llama-completion-replay": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+    "gemma-4-26B_q4_0-it.gguf": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "chat-long.txt": "8e9a8c74c14a5f3a5ba2684207b5c1324058c3b6683b184ba2ea61aa47525052"
+  },
+  "package": {
+    "sha256": "c9c105beaabaf779571cbac156b85338d8e2af7588bf930e24700b0ee8b618c0",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+    "patch_sha256": "6d56a8124247ea3a0c2331aee23a2522b48227e20a2ab6454fba307dfa2f0810"
+  },
+  "orders": [
+    {
+      "runs": [
+        {
+          "arm": "pinned-fixed",
+          "prefill_ms": 17843.77,
+          "decode_ms": 10458.61,
+          "fresh_s": 64.911766583,
+          "offload": "31/31",
+          "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+          "output_ids_sha256": "315165ec9dd5ab6c7c413fbb0566dbd6a7476200d26c4713d64a017b24aa1f66",
+          "matching_output_ids": 128,
+          "matching_prefix": 128
+        },
+        {
+          "arm": "native-default",
+          "prefill_ms": 13962.0,
+          "decode_ms": 20791.0,
+          "fresh_s": 35.518713042,
+          "offload": "streamed, 2048 MiB",
+          "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+          "output_ids_sha256": "315165ec9dd5ab6c7c413fbb0566dbd6a7476200d26c4713d64a017b24aa1f66",
+          "matching_output_ids": 128,
+          "matching_prefix": 128
+        }
+      ],
+      "pinned_cpu_model_mib": 4260.65,
+      "ambient_process_sample": "  PID  %CPU    RSS COMM\n  541  23.1 265152 /Users/stinkbug/bin/antfly-memoryaf\n"
+    },
+    {
+      "runs": [
+        {
+          "arm": "native-default",
+          "prefill_ms": 16237.0,
+          "decode_ms": 20291.0,
+          "fresh_s": 37.155510667,
+          "offload": "streamed, 2048 MiB",
+          "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+          "output_ids_sha256": "315165ec9dd5ab6c7c413fbb0566dbd6a7476200d26c4713d64a017b24aa1f66",
+          "matching_output_ids": 128,
+          "matching_prefix": 128
+        },
+        {
+          "arm": "pinned-fixed",
+          "prefill_ms": 20167.08,
+          "decode_ms": 12119.06,
+          "fresh_s": 63.432537749999995,
+          "offload": "31/31",
+          "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+          "output_ids_sha256": "315165ec9dd5ab6c7c413fbb0566dbd6a7476200d26c4713d64a017b24aa1f66",
+          "matching_output_ids": 128,
+          "matching_prefix": 128
+        }
+      ],
+      "pinned_cpu_model_mib": 4260.65,
+      "ambient_process_sample": "  PID  %CPU    RSS COMM\n  541   8.2 143056 /Users/stinkbug/bin/antfly-memoryaf\n"
+    }
+  ],
+  "medians": {
+    "prefill_ms": {
+      "native-default": 15099.5,
+      "pinned-fixed": 19005.425000000003
+    },
+    "decode_ms": {
+      "native-default": 20541.0,
+      "pinned-fixed": 11288.835
+    },
+    "fresh_s": {
+      "native-default": 36.3371118545,
+      "pinned-fixed": 64.1721521665
+    }
+  }
+}
