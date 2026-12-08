@@ -446,6 +446,12 @@ def test_previous_package_opens_only_plain_consensus_wal(managed_raft_driver, ma
             "operation",
             id="pre-operation",
         ),
+        pytest.param(
+            "ANTFLY_PRE_NO_MATCH_RAFT_TEST_BIN",
+            "operation",
+            "no-match",
+            id="pre-no-match",
+        ),
     ],
 )
 @pytest.mark.parametrize("wal_format", ["unchanged", "delta", "checkpoint"])
@@ -470,6 +476,8 @@ def test_previous_encrypted_wal_reader_obeys_format_floor(
         env["ANTFLY_TEST_RAFT_ROLLBACK_REAFFIRMED"] = "1"
     if floor == "operation":
         env["ANTFLY_TEST_RAFT_ROLLBACK_OPERATION"] = "1"
+    if floor == "no-match":
+        env["ANTFLY_TEST_RAFT_ROLLBACK_NO_MATCH"] = "1"
     if wal_format == "delta":
         env["ANTFLY_TEST_RAFT_ROLLBACK_DELTA"] = "1"
     subprocess.run(

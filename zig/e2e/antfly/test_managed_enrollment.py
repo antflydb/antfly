@@ -234,6 +234,8 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             expected_conflict=None,
             invalid_cut=False,
             operation=None,
+            operation_lookup=tracked_lookup,
+            zero_rows=False,
         ):
             request = {
                 "lookup": lookup,
@@ -248,8 +250,11 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 },
             }
             if operation is not None:
-                request["lookup"] = tracked_lookup
+                request["lookup"] = operation_lookup
                 request["operation"] = operation
+            if zero_rows:
+                request["condition"] = {"no_match_delete": {}}
+                request["row"] = None
             for url in route["data_urls"]:
                 if url is None:
                     continue
@@ -277,7 +282,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 return url, response.json()
             return None
 
-        def observe(operation):
+        def observe(operation, operation_lookup=tracked_lookup):
             for url in route["data_urls"]:
                 if url is None:
                     continue
@@ -286,7 +291,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                         url + "/internal/v1/managed/point-read-v1",
                         headers=internal_service_headers(),
                         json={
-                            "lookup": tracked_lookup,
+                            "lookup": operation_lookup,
                             "expected": route["range"],
                             "grant": grant_for(operation),
                             "operation": operation,
@@ -357,6 +362,43 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         mismatch = wait_until(lambda: observe(different), timeout_s=20)
         assert mismatch is not None and mismatch[0] == (3, 0, 0, 0)
 
+        absent_lookup = {**lookup, "key_hex": (key + "-absent").encode().hex()}
+        missing = {
+            **operation,
+            "id": list(secrets.token_bytes(16)),
+            "intent_digest": list(hashlib.sha256(b"enrollment absent delete").digest()),
+        }
+        zero = wait_until(
+            lambda: write(
+                operation=missing, operation_lookup=absent_lookup, zero_rows=True
+            ),
+            timeout_s=20,
+        )
+        assert zero is not None and zero[1]["rows_affected"] == 0, self.debug_logs()
+        arrival = {**operation, "id": list(secrets.token_bytes(16))}
+        appeared = wait_until(
+            lambda: write(operation=arrival, operation_lookup=absent_lookup),
+            timeout_s=20,
+        )
+        assert appeared is not None and appeared[1]["rows_affected"] == 1
+        replay = wait_until(
+            lambda: write(
+                operation=missing, operation_lookup=absent_lookup, zero_rows=True
+            ),
+            timeout_s=20,
+        )
+        assert replay is not None and replay[1]["rows_affected"] == 0
+        stale_absence = {**missing, "id": list(secrets.token_bytes(16))}
+        assert wait_until(
+            lambda: write(
+                operation=stale_absence,
+                operation_lookup=absent_lookup,
+                zero_rows=True,
+                expected_conflict="VersionConflict",
+            ),
+            timeout_s=20,
+        )
+
         def verify_receipt():
             committed = wait_until(lambda: observe(operation), timeout_s=20)
             assert committed is not None and committed[0] == (
@@ -364,6 +406,13 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 tracked[1]["term"],
                 tracked[1]["index"],
                 1,
+            ), self.debug_logs()
+            absent = wait_until(lambda: observe(missing, absent_lookup), timeout_s=20)
+            assert absent is not None and absent[0] == (
+                4,
+                zero[1]["term"],
+                zero[1]["index"],
+                6,
             ), self.debug_logs()
 
         verify_receipt()

@@ -897,7 +897,9 @@ Set `ANTFLY_PRE_ROW_DECODER_RAFT_TEST_BIN` to the previous
 `ANTFLY_PRE_REAFFIRMED_RAFT_TEST_BIN` to a driver that supports conditional
 rows and the first WAL fence to test both reaffirmation formats. Set
 `ANTFLY_PRE_OPERATION_RAFT_TEST_BIN` to a reader that supports reaffirmation
-to test the operation-receipt delta and checkpoint.
+to test the operation-receipt delta and checkpoint. Set
+`ANTFLY_PRE_NO_MATCH_RAFT_TEST_BIN` to a reader that supports tracked writes
+to test the zero-row receipt delta and checkpoint.
 [Mixed-package WAL tests](e2e/antfly/test_managed_raft_upgrade.py)
 
 A cold reopen checks the proof against the activation entry in the encrypted
@@ -966,9 +968,11 @@ a terminal receipt before evaluating a retry against a changed row.
 An exact-key update or delete that finds no row records a zero-row outcome
 with an atomic absence check. A retry returns zero even if another write
 created the row after the first attempt. A row that appears before the
-absence check commits causes a version conflict. The new command and
-outcome need a decoder upgrade fence before mixed-version clusters can
-use the zero-row path. Public SQL ticket negotiation remains open.
+absence check commits causes a version conflict. Every voter must attest
+to the zero-row decoder before this path can append a command. The signed
+activation raises the encrypted WAL floor to checkpoint version 9 and
+delta version 7. Earlier readers can still open a cohort that has only
+activated tracked writes. Public SQL ticket negotiation remains open.
 
 Cluster pgwire supports autocommit managed
 `CREATE TABLE` when durable SQL sessions and the managed grant key are

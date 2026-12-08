@@ -31,10 +31,12 @@ test "build or verify a managed Raft rollback fixture" {
     const fenced = std.c.getenv("ANTFLY_TEST_RAFT_ROLLBACK_FENCED") != null;
     const reaffirmed = std.c.getenv("ANTFLY_TEST_RAFT_ROLLBACK_REAFFIRMED") != null;
     const operation = std.c.getenv("ANTFLY_TEST_RAFT_ROLLBACK_OPERATION") != null;
+    const no_match = std.c.getenv("ANTFLY_TEST_RAFT_ROLLBACK_NO_MATCH") != null;
     const checkpoint = std.c.getenv("ANTFLY_TEST_RAFT_ROLLBACK_DELTA") == null;
-    if ((plain and fenced) or ((reaffirmed or operation) and !fenced) or (reaffirmed and operation))
+    const fences = @as(u8, @intFromBool(reaffirmed)) + @intFromBool(operation) + @intFromBool(no_match);
+    if ((plain and fenced) or (fences != 0 and !fenced) or fences > 1)
         return error.InvalidArgument;
-    const protocol: Activation.Protocol = if (operation) .operation_wal else if (reaffirmed) .reaffirmed_wal else .protected_wal;
+    const protocol: Activation.Protocol = if (no_match) .no_match_wal else if (operation) .operation_wal else if (reaffirmed) .reaffirmed_wal else .protected_wal;
     const key = try std.fs.path.join(a, &.{ dir, "wrap.json" });
     defer a.free(key);
     const catalog_file = try std.fs.path.join(a, &.{ dir, "replicas.txt" });
@@ -102,6 +104,7 @@ test "build or verify a managed Raft rollback fixture" {
     try std.testing.expectEqual(fenced, voter.row_decoder_floor != .ordinary);
     try std.testing.expectEqual(reaffirmed, voter.row_decoder_floor == .reaffirmed);
     try std.testing.expectEqual(operation, voter.row_decoder_floor == .operation);
+    try std.testing.expectEqual(no_match, voter.row_decoder_floor == .no_match);
     try std.testing.expectEqual(@as(u64, 1), voter.completedAppliedIndex());
     const entries = try voter.storage().entries(a, 1, 2, 0);
     defer raft.core.types.freeEntries(a, entries);

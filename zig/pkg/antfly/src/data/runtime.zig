@@ -5212,11 +5212,13 @@ pub const ManagedRaftRanges = struct {
     const RowActivationStage = enum {
         conditional,
         operation_receipts,
+        no_match_receipts,
 
         fn pendingProtocol(stage: RowActivationStage, replica: *const @import("managed_replica.zig").Replica) ?@import("managed_row_log.zig").Activation.Protocol {
             return switch (stage) {
                 .conditional => if (replica.conditionalActivationIndex() != null) null else replica.conditionalActivationProtocol(),
                 .operation_receipts => if (replica.row_operation_activation != null) null else .operation_wal,
+                .no_match_receipts => if (replica.row_no_match_activation != null) null else .no_match_wal,
             };
         }
     };
@@ -5316,6 +5318,10 @@ pub const ManagedRaftRanges = struct {
         try context.ensureActive();
         if (rows[0].condition != null) try self.activateConditionalRows(route, token, rows, deadline, context, operation, .conditional);
         if (operation != null) try self.activateConditionalRows(route, token, rows, deadline, context, operation, .operation_receipts);
+        if (rows[0].condition) |condition| {
+            if (condition.isNoMatch())
+                try self.activateConditionalRows(route, token, rows, deadline, context, operation, .no_match_receipts);
+        }
         try context.ensureActive();
         const pending = try self.beginPointWrite(route, token, rows, document_batch, operation);
         while (std.Io.Clock.awake.now(self.io).nanoseconds < deadline) {

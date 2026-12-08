@@ -21,6 +21,7 @@ pub const Operation = @import("antfly_local_sources").storage_managed_operation.
 const magic = "AFMLROW1";
 const conditional_magic = "AFMLROW2";
 const tracked_magic = "AFMLROW3";
+const no_match_magic = "AFMLROW4";
 const header_len = magic.len + 32 + 8 + 1 + 2;
 const mutation_header_len = 2 + 4 + 4;
 const condition_len = 1 + 8;
@@ -40,16 +41,18 @@ pub const Activation = struct {
     const legacy_magic_bytes = "AFMLACT1";
     const reaffirmed_magic_bytes = "AFMLACT3";
     const operation_magic_bytes = "AFMLACT4";
+    const no_match_magic_bytes = "AFMLACT5";
     const transcript_domain = "antfly/managed-conditional-row-decoder/v2";
     const legacy_transcript_domain = "antfly/managed-conditional-row-decoder/v1";
     const reaffirmed_transcript_domain = "antfly/managed-conditional-row-decoder/v3";
     const operation_transcript_domain = "antfly/managed-conditional-row-decoder/v4";
+    const no_match_transcript_domain = "antfly/managed-conditional-row-decoder/v5";
     const transcript_len = transcript_domain.len + 32 + 8 + 32;
     const header_bytes = magic_bytes.len + 32 + 8 + 32 + 1;
     const signature_bytes = 64;
     pub const max_voters = std.math.maxInt(u8);
     pub const max_encoded_bytes = header_bytes + @as(usize, max_voters) * signature_bytes;
-    pub const Protocol = enum { legacy, protected_wal, reaffirmed_wal, operation_wal };
+    pub const Protocol = enum { legacy, protected_wal, reaffirmed_wal, operation_wal, no_match_wal };
 
     pub const Challenge = struct {
         cohort_digest: [32]u8,
@@ -66,6 +69,7 @@ pub const Activation = struct {
                 .protected_wal => transcript_domain.*,
                 .reaffirmed_wal => reaffirmed_transcript_domain.*,
                 .operation_wal => operation_transcript_domain.*,
+                .no_match_wal => no_match_transcript_domain.*,
             };
             self.write(output[transcript_domain.len..][0..72]);
             return output;
@@ -82,7 +86,7 @@ pub const Activation = struct {
     signatures: []const [signature_bytes]u8,
 
     pub fn hasPrefix(bytes: []const u8) bool {
-        return std.mem.startsWith(u8, bytes, magic_bytes) or std.mem.startsWith(u8, bytes, legacy_magic_bytes) or isReaffirmation(bytes) or isOperationActivation(bytes);
+        return std.mem.startsWith(u8, bytes, magic_bytes) or std.mem.startsWith(u8, bytes, legacy_magic_bytes) or isReaffirmation(bytes) or isOperationActivation(bytes) or isNoMatchActivation(bytes);
     }
 
     pub fn isReaffirmation(bytes: []const u8) bool {
@@ -91,6 +95,10 @@ pub const Activation = struct {
 
     pub fn isOperationActivation(bytes: []const u8) bool {
         return std.mem.startsWith(u8, bytes, operation_magic_bytes);
+    }
+
+    pub fn isNoMatchActivation(bytes: []const u8) bool {
+        return std.mem.startsWith(u8, bytes, no_match_magic_bytes);
     }
 
     pub fn encode(self: Activation, a: std.mem.Allocator) ![]u8 {
@@ -102,6 +110,7 @@ pub const Activation = struct {
             .protected_wal => magic_bytes.*,
             .reaffirmed_wal => reaffirmed_magic_bytes.*,
             .operation_wal => operation_magic_bytes.*,
+            .no_match_wal => no_match_magic_bytes.*,
         };
         self.challenge.write(output[magic_bytes.len..][0..72]);
         output[header_bytes - 1] = @intCast(self.signatures.len);
@@ -119,7 +128,9 @@ pub const Activation = struct {
                 .cohort_digest = body[0..32].*,
                 .term = std.mem.readInt(u64, body[32..40], .big),
                 .nonce = body[40..72].*,
-                .protocol = if (isOperationActivation(bytes))
+                .protocol = if (isNoMatchActivation(bytes))
+                    .no_match_wal
+                else if (isOperationActivation(bytes))
                     .operation_wal
                 else if (isReaffirmation(bytes))
                     .reaffirmed_wal
@@ -187,6 +198,10 @@ pub const Condition = union(enum(u8)) {
     preserve_private: u64 = 3,
     no_match_update = 4,
     no_match_delete = 5,
+
+    pub fn isNoMatch(self: Condition) bool {
+        return self == .no_match_update or self == .no_match_delete;
+    }
 };
 const ConditionTag = std.meta.Tag(Condition);
 
@@ -274,7 +289,11 @@ pub fn hasConditions(bytes: []const u8) bool {
 }
 
 pub fn hasOperation(bytes: []const u8) bool {
-    return std.mem.startsWith(u8, bytes, tracked_magic);
+    return std.mem.startsWith(u8, bytes, tracked_magic) or hasNoMatch(bytes);
+}
+
+pub fn hasNoMatch(bytes: []const u8) bool {
+    return std.mem.startsWith(u8, bytes, no_match_magic);
 }
 
 pub fn decode(bytes: []const u8) !Command {
@@ -290,6 +309,8 @@ pub fn decodeBounded(bytes: []const u8, bounds: ?ByteRange) !Command {
     if (conditional and kind != .relational) return error.InvalidManagedRowCommand;
     const count = std.mem.readInt(u16, bytes[header_len - 2 ..][0..2], .big);
     if (time <= 0 or count == 0 or count > max_rows or std.mem.allEqual(u8, &binding, 0)) return error.InvalidManagedRowCommand;
+    const no_match = hasNoMatch(bytes);
+    if (no_match and count != 1) return error.InvalidManagedRowCommand;
     const row_start = header_len + if (hasOperation(bytes)) Operation.wire_len else @as(usize, 0);
     if (bytes.len < row_start) return error.InvalidManagedRowCommand;
     const result: Command = .{
@@ -304,10 +325,9 @@ pub fn decodeBounded(bytes: []const u8, bounds: ?ByteRange) !Command {
     var rows = result.iterator();
     while (try rows.next()) |row| {
         if (row.key[0] == 0 or (kind == .document and row.private.len != 0)) return error.InvalidManagedRowCommand;
-        if (row.condition) |condition| switch (condition) {
-            .no_match_update, .no_match_delete => if (result.operation == null or result.count != 1) return error.InvalidManagedRowCommand,
-            else => {},
-        };
+        if (row.condition) |condition| {
+            if (condition.isNoMatch() != no_match) return error.InvalidManagedRowCommand;
+        }
         if (bounds) |range| if (!range.contains(row.key)) return error.ManagedRowOutsideRange;
     }
     return result;
@@ -320,7 +340,9 @@ pub fn encode(a: std.mem.Allocator, digest: [32]u8, time: i64, kind: Kind, rows:
 pub fn encodeWithOperation(a: std.mem.Allocator, digest: [32]u8, time: i64, kind: Kind, rows: []const Row, operation: ?Operation) ![]u8 {
     if (rows.len == 0 or rows.len > max_rows) return error.InvalidManagedRowCommand;
     const conditional = rows[0].condition != null;
+    const no_match = if (rows[0].condition) |condition| condition.isNoMatch() else false;
     if (operation != null and !conditional) return error.InvalidManagedRowCommand;
+    if (no_match and (operation == null or rows.len != 1)) return error.InvalidManagedRowCommand;
     const prefix_len = mutation_header_len + if (conditional) condition_len else @as(usize, 0);
     const row_start = header_len + if (operation != null) Operation.wire_len else @as(usize, 0);
     var size = row_start;
@@ -337,7 +359,7 @@ pub fn encodeWithOperation(a: std.mem.Allocator, digest: [32]u8, time: i64, kind
         std.crypto.secureZero(u8, output);
         a.free(output);
     }
-    @memcpy(output[0..magic.len], if (operation != null) tracked_magic else if (conditional) conditional_magic else magic);
+    @memcpy(output[0..magic.len], if (no_match) no_match_magic else if (operation != null) tracked_magic else if (conditional) conditional_magic else magic);
     output[magic.len..][0..32].* = digest;
     std.mem.writeInt(i64, output[magic.len + 32 ..][0..8], time, .big);
     output[header_len - 3] = @backingInt(kind);
@@ -466,6 +488,7 @@ test "managed zero-row results require one tracked relational absence check" {
         const encoded = try encodeWithOperation(a, digest, 60, .relational, &.{row}, operation);
         defer a.free(encoded);
         var rows = (try decode(encoded)).iterator();
+        try std.testing.expect(hasNoMatch(encoded));
         try std.testing.expectEqualDeep(row, (try rows.next()).?);
         try std.testing.expect((try rows.next()) == null);
         try std.testing.expectError(error.InvalidManagedRowCommand, encode(a, digest, 60, .relational, &.{row}));
@@ -473,6 +496,8 @@ test "managed zero-row results require one tracked relational absence check" {
         var malformed = row;
         malformed.json = "{}";
         try std.testing.expectError(error.InvalidManagedRowCommand, encodeWithOperation(a, digest, 60, .relational, &.{malformed}, operation));
+        @memcpy(encoded[0..magic.len], tracked_magic);
+        try std.testing.expectError(error.InvalidManagedRowCommand, decode(encoded));
     }
 }
 
@@ -522,6 +547,15 @@ test "managed conditional decoder activation requires every enrolled voter in th
     try (try Activation.decode(tracked)).verify(challenge.cohort_digest, challenge.term, &voters);
     @memcpy(tracked[0..Activation.magic_bytes.len], Activation.reaffirmed_magic_bytes);
     try std.testing.expectError(error.InvalidManagedApplyIdentity, (try Activation.decode(tracked)).verify(challenge.cohort_digest, challenge.term, &voters));
+    upgrade.protocol = .no_match_wal;
+    const zero_transcript = try upgrade.transcript();
+    const zero_signatures = [_][64]u8{ (try first.sign(&zero_transcript, null)).toBytes(), (try second.sign(&zero_transcript, null)).toBytes() };
+    const zero = try (Activation{ .challenge = upgrade, .signatures = &zero_signatures }).encode(a);
+    defer a.free(zero);
+    try std.testing.expect(Activation.isNoMatchActivation(zero));
+    try (try Activation.decode(zero)).verify(challenge.cohort_digest, challenge.term, &voters);
+    @memcpy(zero[0..Activation.magic_bytes.len], Activation.operation_magic_bytes);
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, (try Activation.decode(zero)).verify(challenge.cohort_digest, challenge.term, &voters));
     try std.testing.expectError(error.InvalidManagedApplyIdentity, decoded.verify(challenge.cohort_digest, 20, &voters));
     try std.testing.expectError(error.InvalidManagedApplyIdentity, decoded.verify(@splat(5), challenge.term, &voters));
     try std.testing.expectError(error.InvalidManagedApplyIdentity, decoded.verify(challenge.cohort_digest, challenge.term, voters[0..1]));
