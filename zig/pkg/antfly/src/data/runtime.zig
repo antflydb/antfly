@@ -45501,6 +45501,20 @@ fn consumerTests() type {
             var decoded_page = try data_raft_batch.decode(alloc, page_bytes);
             defer decoded_page.deinit(alloc);
             try std.testing.expectEqualDeep(page.merge_page.?.context_audience_keys, decoded_page.batch.req.merge_page.?.context_audience_keys);
+
+            page.merge_page.?.phase = .tail;
+            page.merge_page.?.next = "";
+            page.merge_page.?.next_snapshot_position = null;
+            page.merge_page.?.tail = .{ .fragment = .{ .sequence = 1, .offset = 0, .total_effects = 1, .frame_digest = @splat(8) } };
+            page.merge_page.?.digest = @import("antfly_local_sources").storage_db_merge_page_contract.commandDigest(page);
+            const tail_floor = @import("../common/data_raft_protocol.zig").batch_merge_context_audience_tail_protocol_version;
+            try std.testing.expectEqual(tail_floor, try DataServer.requiredRaftBatchProtocolVersion(alloc, page));
+            try std.testing.expectError(error.UnsupportedRaftBatchProtocolVersion, DataServer.raftBatchRequestForActiveProtocol(page, copy_floor, 100));
+            const tail_bytes = try data_raft_batch.encode(alloc, "docs", try DataServer.raftBatchRequestForActiveProtocol(page, tail_floor, 100));
+            defer alloc.free(tail_bytes);
+            var decoded_tail = try data_raft_batch.decode(alloc, tail_bytes);
+            defer decoded_tail.deinit(alloc);
+            try std.testing.expectEqualDeep(page.merge_page.?, decoded_tail.batch.req.merge_page.?);
         }
 
         test "data runtime provisioned cache warmup defers the linked serving owner" {

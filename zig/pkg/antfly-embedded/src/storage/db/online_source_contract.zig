@@ -129,13 +129,29 @@ pub fn namespaceBytes(value: identity.Namespace) [24]u8 {
 }
 
 pub const Command = union(enum) {
-    admit: struct { scope: Scope, limit: u64 = 256 * 1024 * 1024, artifact_catalog: ?@import("artifact_inventory.zig").Binding = null, ttl_sources: bool = false },
+    admit: Admission,
     acknowledge: struct { scope: Scope, previous: u64, next: u64 },
     release: Scope,
     final_fence: struct { scope: Scope, expected_sequence: u64 },
     publish_certificate: struct { scope: Scope, certificate: @import("../source_snapshot.zig").Certificate },
     /// Explicit bounded maintenance; never reclaim an unacknowledged frame.
     reclaim: struct { scope: Scope, frame_limit: u8 = 16, byte_limit: u32 = 1024 * 1024 },
+
+    pub const Admission = struct {
+        scope: Scope,
+        limit: u64 = 256 * 1024 * 1024,
+        artifact_catalog: ?@import("artifact_inventory.zig").Binding = null,
+        ttl_sources: bool = false,
+        context_audiences: bool = false,
+
+        pub fn nativeJsonSkipField(self: Admission, name: []const u8) bool {
+            return std.mem.eql(u8, name, "context_audiences") and !self.context_audiences;
+        }
+    };
+
+    pub fn capturesContextAudiences(self: Command) bool {
+        return self == .admit and self.admit.context_audiences;
+    }
 
     pub fn scope(self: Command) Scope {
         return switch (self) {
@@ -148,6 +164,7 @@ pub const Command = union(enum) {
         switch (self) {
             .admit => |value| {
                 if (value.limit < 16 * 1024 * 1024) return error.InvalidOnlineSourceCommand;
+                if (value.context_audiences and value.scope.fence.role != .merge_source) return error.InvalidOnlineSourceCommand;
                 if (value.artifact_catalog) |binding| if (!binding.valid()) return error.InvalidOnlineSourceCommand;
             },
             .acknowledge => |value| if (value.next < value.previous) return error.InvalidOnlineSourceCommand,

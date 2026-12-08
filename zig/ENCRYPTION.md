@@ -473,8 +473,13 @@ table and requires reader version 10 when it contains audience records.
 The receiver adds those memberships through ordered merge pages after
 its data Raft group activates protocol 82. Standby readers need mutation
 format 30 to replay those pages. The receiving shard retains imported
-memberships conservatively if the merge rolls back. Publications made
-after the pinned cut still need coverage in retained-effect replay.
+memberships conservatively if the merge rolls back. New merge admissions
+and pages carrying audience records from the retained tail require data
+Raft protocol 83 and standby mutation format 31. The donor records new
+memberships in the same transaction as publication. Repeated publications
+with the same artifact and source table require no additional audience
+record. Upgrades preserve the negotiated format of merges already in
+progress.
 An ordinary portable backup may be restored into a catalog with different
 table identities. Its restore requires independent source qualification.
 

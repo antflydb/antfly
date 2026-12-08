@@ -649,7 +649,7 @@ fn testVectorReceiver(active_vectors: bool, full_sync: bool, transfer_proof: boo
     const audience_key = @import("enrichment/context_dependency_store.zig").publication_audience_prefix ++ "summary\x00\x00srv:41";
     try donor.core.store.put(audience_key, "");
     const scope: source.Scope = .{ .fence = .{ .role = .merge_source, .transition_id = 77, .attempt = 1, .admission_epoch = identity.next_epoch, .peer_group_id = 3, .owner_group_id = 2, .namespace = identity.namespace, .catalog_digest = identity.catalog_digest }, .receiver_namespace = receiver_options.identity_namespace.?, .consumer_epoch = 1, .copy_attempt = .{ .donor_term = 1, .sequence = 1 } };
-    try server_test_adapter.applyOrdered(&donor, .{ .artifact_catalog = donor_catalog, .online_source = .{ .admit = .{ .scope = scope, .artifact_catalog = donor_catalog.binding } } }, .{ .term = 1, .index = 2 });
+    try server_test_adapter.applyOrdered(&donor, .{ .artifact_catalog = donor_catalog, .online_source = .{ .admit = .{ .scope = scope, .artifact_catalog = donor_catalog.binding, .context_audiences = true } } }, .{ .term = 1, .index = 2 });
     const certificate = try donor.prepareOnlineSourcePublication(scope, .none);
     if (late_authority == .before_publication) {
         var namespace: @import("artifact_publication.zig").Namespace = undefined;
@@ -662,6 +662,19 @@ fn testVectorReceiver(active_vectors: bool, full_sync: bool, transfer_proof: boo
     try server_test_adapter.applyOrdered(&donor, .{ .online_source = .{ .publish_certificate = .{ .scope = scope, .certificate = certificate } } }, .{ .term = 1, .index = 3 });
     try server_test_adapter.applyOrdered(&donor, .{ .writes = &.{.{ .key = "a", .value = "{\"v\":[3,4],\"s\":{\"indices\":[1],\"values\":[9]},\"_embeddings\":{\"retired\":[9,10]}}" }}, .sync_level = .full_index }, .{ .term = 1, .index = 4 });
     try server_test_adapter.applyOrdered(&donor, .{ .deletes = &.{"b"}, .sync_level = .full_index }, .{ .term = 1, .index = 5 });
+    const tail_audience_key = @import("enrichment/context_dependency_store.zig").publication_audience_prefix ++ "summary\x00\x00srv:42";
+    {
+        // Exercise the same batch-transaction capture used by ordered
+        // publication, using a synthetic audience and no producer fixture.
+        const receipts = @import("apply_receipts.zig");
+        var txn = try donor.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        try txn.put(tail_audience_key, "");
+        var marker_bytes: [receipts.ordered_apply_receipt_value_len]u8 = undefined;
+        const marker = receipts.orderedApplyReceiptWrite(.{ .term = 1, .index = 5 }, &marker_bytes);
+        try txn.put(marker.key, marker.value);
+        try txn.commit();
+    }
     if (active_vectors) try expectSparseSourceHits(&donor, "updated", 1);
     const retained_head = head: {
         const status_raw = try online_io.executeJson(&donor, alloc, .{ .scope = scope, .operation = .{ .status = .donor } }, .none);
@@ -701,6 +714,7 @@ fn testVectorReceiver(active_vectors: bool, full_sync: bool, transfer_proof: boo
     var complete = false;
     var final_applied_index: u64 = 0;
     var proof_pages: usize = 0;
+    var saw_audience_tail = false;
     for (0..200) |_| {
         const status_raw = try online_io.executeJson(&receiver, alloc, .{ .scope = scope, .operation = .{ .status = .receiver } }, .none);
         defer alloc.free(status_raw);
@@ -754,6 +768,12 @@ fn testVectorReceiver(active_vectors: bool, full_sync: bool, transfer_proof: boo
         }
         try server_test_adapter.applyOrdered(&receiver, request, .{ .term = 1, .index = index });
         const page = request.merge_page.?;
+        if (page.phase == .tail and page.context_audience_keys.len != 0) {
+            try std.testing.expect(!saw_audience_tail);
+            try std.testing.expectEqual(@as(usize, 1), page.context_audience_keys.len);
+            try std.testing.expectEqualStrings(tail_audience_key, page.context_audience_keys[0]);
+            saw_audience_tail = true;
+        }
         if (page.provenance_effects.len != 0 or (if (page.chunk) |chunk| chunk.payload == .provenance and chunk.complete() else false)) proof_pages += 1;
         if (page.artifact_effects.len != 0 or (if (page.chunk) |chunk| chunk.payload == .artifact and chunk.complete() else false)) {
             const entries = try @import("derived/replay_stream.zig").iterateFrom(alloc, receiver.core.store, receiver.core.store.lastReplaySequence(0));
@@ -831,6 +851,10 @@ fn testVectorReceiver(active_vectors: bool, full_sync: bool, transfer_proof: boo
     const audience = try receiver.core.store.get(alloc, audience_key);
     defer alloc.free(audience);
     try std.testing.expectEqualStrings("", audience);
+    try std.testing.expect(saw_audience_tail);
+    const tail_audience = try receiver.core.store.get(alloc, tail_audience_key);
+    defer alloc.free(tail_audience);
+    try std.testing.expectEqualStrings("", tail_audience);
     for ([_]struct { key: []const u8, digest: pages.Digest }{ .{ .key = large_key, .digest = large_digest }, .{ .key = wide_key, .digest = wide_digest } }) |expected| {
         const value = try receiver.core.store.get(alloc, expected.key);
         defer alloc.free(value);

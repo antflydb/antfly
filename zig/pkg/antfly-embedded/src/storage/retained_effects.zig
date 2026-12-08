@@ -20,11 +20,16 @@
 //! Physical row envelopes retain their schema version; consumers must possess
 //! that immutable schema registry. Derived indexes/artifacts are not this log.
 const std = @import("std");
+const context_dependencies = @import("db/enrichment/context_dependency_store.zig");
 const internal_keys = @import("internal_keys.zig");
 const integrity = @import("db/relational/integrity/contract.zig");
 const retained_frame = @import("retained_frame.zig");
 const Allocator = std.mem.Allocator;
 pub const state_key = "\x00\x00__retained_rows__:state";
+
+pub fn isContextAudienceKey(key: []const u8) bool {
+    return std.mem.startsWith(u8, key, &context_dependencies.publication_audience_prefix);
+}
 const record_prefix = "\x00\x00__retained_rows__:record:";
 const chunk_prefix = "\x00\x00__retained_rows__:chunk:";
 const gc_cursor_key = "\x00\x00__retained_rows__:gc_cursor";
@@ -104,6 +109,7 @@ fn admissionReservations(txn: anytype, current: Namespace) !Reservations {
     return value;
 }
 pub const State = struct {
+    context_audiences: bool = false,
     direct_vectors: bool = false,
     chunked_frames: bool = false,
     ttl_sources: bool = false,
@@ -139,6 +145,7 @@ const legacy_state_size = 4 + 24 + 5 * 8 + max_consumers * 56 + 32;
 const state_size = legacy_state_size + 1;
 const chunked_state_size = state_size + 1;
 const graph_state_size = chunked_state_size + 1;
+const audience_state_size = graph_state_size + 2;
 
 fn checksum(bytes: []const u8) [32]u8 {
     var result: [32]u8 = undefined;
@@ -193,13 +200,24 @@ fn encodeSources(state: State) [graph_state_size + 1]u8 {
     @memcpy(bytes[bytes.len - 32 ..], &checksum(bytes[0 .. bytes.len - 32]));
     return bytes;
 }
+fn encodeAudiences(state: State) [audience_state_size]u8 {
+    var bytes: [audience_state_size]u8 = undefined;
+    const previous = encodeGraph(state);
+    @memcpy(bytes[0 .. graph_state_size - 32], previous[0 .. graph_state_size - 32]);
+    @memcpy(bytes[0..4], "RER7");
+    bytes[graph_state_size - 32] = @intFromBool(state.ttl_sources);
+    bytes[graph_state_size - 31] = 1;
+    @memcpy(bytes[bytes.len - 32 ..], &checksum(bytes[0 .. bytes.len - 32]));
+    return bytes;
+}
 pub fn decode(bytes: []const u8) !State {
+    const audiences = bytes.len == audience_state_size;
     const sources = bytes.len == graph_state_size + 1;
     const legacy = bytes.len == legacy_state_size;
     const chunked = bytes.len == chunked_state_size;
-    const graph = bytes.len == graph_state_size or sources;
+    const graph = bytes.len == graph_state_size or sources or audiences;
     if ((!legacy and bytes.len != state_size and !chunked and !graph) or
-        !std.mem.eql(u8, bytes[0..4], if (sources) "RER6" else if (legacy) "RER2" else if (graph) "RER5" else if (chunked) "RER4" else "RER3") or
+        !std.mem.eql(u8, bytes[0..4], if (audiences) "RER7" else if (sources) "RER6" else if (legacy) "RER2" else if (graph) "RER5" else if (chunked) "RER4" else "RER3") or
         !std.mem.eql(u8, bytes[bytes.len - 32 ..], &checksum(bytes[0 .. bytes.len - 32])))
         return error.RetainedEffectsCorrupt;
     var state: State = .{ .namespace = bytes[4..28].* };
@@ -243,6 +261,11 @@ pub fn decode(bytes: []const u8) !State {
         if (bytes[pos] != 1) return error.RetainedEffectsCorrupt;
         state.ttl_sources = true;
     }
+    if (audiences) {
+        if (!state.chunked_frames or bytes[pos] > 1 or bytes[pos + 1] != 1) return error.RetainedEffectsCorrupt;
+        state.ttl_sources = bytes[pos] == 1;
+        state.context_audiences = true;
+    }
     return state;
 }
 /// Diagnostic catalog read, including foreign state awaiting adoption cleanup.
@@ -255,7 +278,9 @@ pub fn load(txn: anytype) !?State {
     return try decode(raw);
 }
 fn save(txn: anytype, state: State) !void {
-    if (state.ttl_sources) {
+    if (state.context_audiences) {
+        try txn.put(state_key, &encodeAudiences(state));
+    } else if (state.ttl_sources) {
         try txn.put(state_key, &encodeSources(state));
     } else if (state.graph_artifacts) {
         try txn.put(state_key, &encodeGraph(state));
@@ -308,9 +333,14 @@ pub fn admitWithArtifactCapabilities(txn: anytype, expected_namespace: Namespace
     return admitWithSourceCapabilities(txn, expected_namespace, epoch, pin, limit, direct_vectors, chunked_frames, graph_artifacts, false);
 }
 pub fn admitWithSourceCapabilities(txn: anytype, expected_namespace: Namespace, epoch: u64, pin: [32]u8, limit: u64, direct_vectors: bool, chunked_frames: bool, graph_artifacts: bool, ttl_sources: bool) !u64 {
+    return admitWithContextAudiences(txn, expected_namespace, epoch, pin, limit, direct_vectors, chunked_frames, graph_artifacts, ttl_sources, false);
+}
+
+pub fn admitWithContextAudiences(txn: anytype, expected_namespace: Namespace, epoch: u64, pin: [32]u8, limit: u64, direct_vectors: bool, chunked_frames: bool, graph_artifacts: bool, ttl_sources: bool, context_audiences: bool) !u64 {
     if (epoch == 0 or std.mem.eql(u8, &pin, &@as([32]u8, @splat(0))) or limit < max_frame_bytes)
         return error.InvalidRetainedEffectsAdmission;
     if (graph_artifacts and (!chunked_frames or !direct_vectors)) return error.InvalidRetainedEffectsAdmission;
+    if (context_audiences and !chunked_frames) return error.InvalidRetainedEffectsAdmission;
     const current = (try namespace(txn)) orelse return error.RetainedEffectsIdentityRequired;
     if (!std.mem.eql(u8, &current, &expected_namespace)) return error.RetainedEffectsNamespaceMismatch;
     var state = (try load(txn)) orelse State{ .namespace = current, .limit = limit };
@@ -340,6 +370,10 @@ pub fn admitWithSourceCapabilities(txn: anytype, expected_namespace: Namespace, 
         if (state.active()) return error.InvalidRetainedEffectsAdmission;
         if (!try noExistingIntents(txn)) return error.RetainedEffectsFull;
         state.ttl_sources = ttl_sources;
+    }
+    if (state.context_audiences != context_audiences) {
+        if (state.active()) return error.InvalidRetainedEffectsAdmission;
+        state.context_audiences = context_audiences;
     }
     for (state.consumers) |value| if (value.epoch == epoch) {
         if (!std.mem.eql(u8, &value.pin, &pin)) return error.RetainedEffectsFenceMismatch;
@@ -757,9 +791,11 @@ pub const Capture = struct {
     enabled: bool = false,
     direct_vectors: bool = false,
     graph_artifacts: bool = false,
+    context_audiences: bool = false,
     raft_marker: bool = false,
     touched_vector: bool = false,
     touched_graph: bool = false,
+    touched_context_audience: bool = false,
     touched_primary: bool = false,
     control: bool = false,
     staging: bool = false,
@@ -848,14 +884,18 @@ pub const Capture = struct {
         }
         const vector = @import("db/online_vector_artifacts.zig").isKey(key);
         const graph = @import("db/online_graph_artifacts.zig").isKey(key) or @import("db/group_source_transfer.zig").isKey(key);
-        if (!primary and !internal_keys.isTtlKey(key) and !integrity.isKey(key) and !vector and !graph) return;
-        if (graph) {
-            // Preserve the old zero-retention graph path. Merely recognizing a
-            // graph key must not turn ordinary graph work into primary-capture
-            // control or add a durable point read on the catalog-less fast path.
+        const context_audience = isContextAudienceKey(key);
+        if (!primary and !internal_keys.isTtlKey(key) and !integrity.isKey(key) and !vector and !graph and !context_audience) return;
+        if (graph or context_audience) {
+            // Only take part in capture control for a negotiated effect.
+            // The catalog-less fast path needs no durable point read.
             if (cache) |known| if (known.load(.acquire) == 1) return;
-            const graph_state = (try load(txn)) orelse return;
-            if (!graph_state.active() or !graph_state.graph_artifacts or !try matchesNamespace(txn, graph_state)) return;
+            if (self.checked) {
+                if (!self.enabled or (graph and !self.graph_artifacts) or (context_audience and !self.context_audiences)) return;
+            } else {
+                const state = (try load(txn)) orelse return;
+                if (!state.active() or (graph and !state.graph_artifacts) or (context_audience and !state.context_audiences) or !try matchesNamespace(txn, state)) return;
+            }
         }
         if (self.staged or self.poisoned) return error.RetainedEffectsTransactionFailed;
         if (self.control) return error.RetainedEffectsMixedControl;
@@ -868,6 +908,7 @@ pub const Capture = struct {
                 self.enabled = if (state) |value| value.active() and try matchesNamespace(txn, value) else false;
                 self.direct_vectors = if (state) |value| value.direct_vectors else false;
                 self.graph_artifacts = if (state) |value| value.graph_artifacts else false;
+                self.context_audiences = if (state) |value| value.context_audiences else false;
                 if (self.enabled) try @import("source_pin_state.zig").requireNoPrepared(txn, state.?.namespace);
                 if (cache) |value| {
                     if (state != null) value.store(2, .release) else _ = value.cmpxchgStrong(0, 1, .acq_rel, .acquire);
@@ -879,6 +920,7 @@ pub const Capture = struct {
         if (graph and !self.graph_artifacts) return;
         if (vector) self.touched_vector = true;
         if (graph) self.touched_graph = true;
+        if (context_audience) self.touched_context_audience = true;
         // Primary and timestamp sidecar keys coexist until normalization. A
         // legal final frame must not fail because its key is temporarily held
         // twice (especially a near-limit delete with a long binary key).
@@ -895,7 +937,7 @@ pub const Capture = struct {
         errdefer self.poisoned = true;
         // Direct vectors are ordered by the same Raft entry as their rows.
         // A background/local artifact publication cannot enter this stream.
-        if ((self.touched_vector or self.touched_graph) and !self.raft_marker) return error.RetainedEffectsFenceMismatch;
+        if ((self.touched_vector or self.touched_graph or self.touched_context_audience) and !self.raft_marker) return error.RetainedEffectsFenceMismatch;
         self.staging = true;
         defer self.staging = false;
         // A timestamp-only refresh is a logical row mutation too. Resolve its
@@ -906,7 +948,7 @@ pub const Capture = struct {
         defer alloc.free(touched);
         var touched_iter = self.keys.keyIterator();
         for (touched) |*key| key.* = touched_iter.next().?.*;
-        for (touched) |key| if (internal_keys.isTtlKey(key) and !@import("db/group_source_transfer.zig").isKey(key)) {
+        for (touched) |key| if (internal_keys.isTtlKey(key) and !@import("db/group_source_transfer.zig").isKey(key) and !isContextAudienceKey(key)) {
             const candidate = try alloc.dupe(u8, key);
             errdefer alloc.free(candidate);
             candidate[candidate.len - 1] = internal_keys.primary_kind;
@@ -977,7 +1019,10 @@ pub const Capture = struct {
                 }
                 timestamp.* = deletion_version_floor.?;
             }
-            if (integrity.isKey(key)) {
+            if (isContextAudienceKey(key)) {
+                if (!state.context_audiences or value.* == null or key.len > 1024 * 1024) return error.RetainedEffectsCorrupt;
+                context_dependencies.validatePublicationAudienceEntry(key, value.*.?) catch return error.RetainedEffectsCorrupt;
+            } else if (integrity.isKey(key)) {
                 _ = integrity.parseKey(key) catch return error.RetainedEffectsCorrupt;
                 if (value.*) |raw| _ = integrity.validateTransferRecord(key, raw) catch return error.RetainedEffectsCorrupt;
             } else if (@import("db/online_vector_artifacts.zig").isKey(key)) {
@@ -1030,7 +1075,7 @@ pub const Capture = struct {
         // REF3/4 stay inline and allocation-light. REF5 is admitted only
         // after all consumers negotiate support; its immutable chunk records
         // are written in this same primary mutation transaction.
-        const chunked = size > max_frame_bytes or state.graph_artifacts;
+        const chunked = size > max_frame_bytes or state.graph_artifacts or self.touched_context_audience;
         if (chunked and !state.chunked_frames) return error.RetainedEffectsFull;
         const descriptor_len = if (chunked) try retained_frame.descriptorLength(@intCast(size), @intCast(keys.len)) else 0;
         const stored_bytes = std.math.add(usize, size, descriptor_len) catch return error.RetainedEffectsFull;
@@ -1064,7 +1109,7 @@ pub const Capture = struct {
             }
             if (frame_offset + 32 != size) return error.RetainedEffectsCorrupt;
             const payload_checksum = payload_hash.finalResult();
-            const chunk_buffer = try alloc.alloc(u8, retained_frame.chunk_bytes);
+            const chunk_buffer = try alloc.alloc(u8, @min(size, retained_frame.chunk_bytes));
             defer alloc.free(chunk_buffer);
             var emitter: ChunkEmitter = .{ .sequence = sequence, .buffer = chunk_buffer, .hashes = hashes };
             try emitter.append(txn, &header);
@@ -1086,6 +1131,7 @@ pub const Capture = struct {
                 .direct_vectors = state.direct_vectors,
                 .graph_artifacts = state.graph_artifacts,
                 .ttl_sources = state.ttl_sources,
+                .context_audiences = self.touched_context_audience,
                 .logical_digest = logical_digest,
                 .payload_checksum = payload_checksum,
                 .chunk_hashes = hashes,
@@ -1157,6 +1203,14 @@ test "REF5 capability is encoded only after explicit chunked admission" {
     const graph = encodeGraph(chunked);
     try std.testing.expectEqual(@as(usize, graph_state_size), graph.len);
     try std.testing.expect((try decode(&graph)).graph_artifacts);
+    chunked.context_audiences = true;
+    for ([_]bool{ false, true }) |ttl_sources| {
+        chunked.ttl_sources = ttl_sources;
+        try std.testing.expectEqualDeep(chunked, try decode(&encodeAudiences(chunked)));
+    }
+    chunked.chunked_frames = false;
+    try std.testing.expectError(error.RetainedEffectsCorrupt, decode(&encodeAudiences(chunked)));
+    chunked.chunked_frames = true;
     chunked.direct_vectors = false;
     try std.testing.expectError(error.RetainedEffectsCorrupt, decode(&encodeGraph(chunked)));
 }

@@ -462,6 +462,14 @@ fn Adapter(comptime Service: type) type {
             const body = try @import("antfly_local_sources").api_internal_batch.encodeBatchRequest(alloc, proposed);
             var transport = self.client(alloc);
             var cancellation: http.RequestCancellation = .{ .borrowed_context = owned.request.cancellation.ptr, .borrowed_is_cancelled = owned.request.cancellation.is_cancelled_fn };
+            if (proposed.online_source) |command| if (command.capturesContextAudiences()) {
+                const minimum = @import("../common/data_raft_protocol.zig").batch_merge_context_audience_tail_protocol_version;
+                const routes = try @import("service.zig").onlineMergeRoutes(self.service, alloc, group, state.scope.fence.peer_group_id, owned.request);
+                for ([_][]const u8{ routes.donor_uri, routes.receiver_uri }) |uri| {
+                    if (try transport.fetchDataRaftBatchProtocolVersion(uri, try timeout(owned.request), &cancellation) < minimum)
+                        return error.OnlineMergeUnavailable;
+                }
+            };
             const timeout_ms = try timeout(owned.request);
             var response = try transport.fetchGroupBatchWithForwarding(try owned.uri(group), group, owned.context.record.table_contract.table_name, body, timeout_ms, .{ .remaining_ms = timeout_ms, .forwards_remaining = 2, .campaign_allowed = true }, &cancellation, null);
             defer response.deinit(alloc);

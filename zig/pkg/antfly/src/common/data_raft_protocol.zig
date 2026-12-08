@@ -83,10 +83,15 @@ pub const batch_context_artifact_output_binding_protocol_version: u16 = 80;
 pub const batch_context_artifact_audience_protocol_version: u16 = 81;
 /// Version 82 carries certified source audience memberships to merge receivers.
 pub const batch_merge_context_audience_protocol_version: u16 = 82;
-pub const batch_protocol_version: u16 = batch_merge_context_audience_protocol_version;
+/// Version 83 negotiates retained audience capture and replays those effects.
+pub const batch_merge_context_audience_tail_protocol_version: u16 = 83;
+pub const batch_protocol_version: u16 = batch_merge_context_audience_tail_protocol_version;
 
 pub fn contextArtifactProtocolVersion(req: anytype) ?u16 {
-    if (req.merge_page) |page| if (page.context_audience_keys.len != 0) return batch_merge_context_audience_protocol_version;
+    if (req.online_source) |command| if (command.capturesContextAudiences()) return batch_merge_context_audience_tail_protocol_version;
+    if (req.merge_page) |page| if (page.context_audience_keys.len != 0) {
+        return if (page.phase == .tail) batch_merge_context_audience_tail_protocol_version else batch_merge_context_audience_protocol_version;
+    };
     if (req.record_context_artifact_audience) return batch_context_artifact_audience_protocol_version;
     if (req.bind_context_artifact_output) return batch_context_artifact_output_binding_protocol_version;
     return null;

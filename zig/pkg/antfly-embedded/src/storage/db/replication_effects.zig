@@ -83,9 +83,11 @@ const graph_apply_envelope_version: u32 = 21;
 
 fn encodeBatchPayloadAlloc(alloc: Allocator, input: BatchMutationPayload) ![]u8 {
     var payload = input;
-    // Audience-only pages have a dedicated decoder and cannot carry graph
-    // effects. The graph wrapper accepts only its legacy inner versions.
-    if (payload.schema_version != merge_context_audience_version and db_types.requiresGraphRelationshipProtocol(payload.request)) {
+    // The audience formats independently require a decoder that understands
+    // the whole page. The graph wrapper accepts only legacy inner versions.
+    if (payload.schema_version != merge_context_audience_version and payload.schema_version != merge_context_audience_tail_version and
+        db_types.requiresGraphRelationshipProtocol(payload.request))
+    {
         payload.apply_schema_version = payload.schema_version;
         payload.schema_version = graph_apply_envelope_version;
     }
@@ -122,6 +124,7 @@ const bound_artifact_finalize_version = 27;
 const audience_artifact_publication_version = 28;
 const audience_artifact_finalize_version = 29;
 const merge_context_audience_version = 30;
+const merge_context_audience_tail_version = 31;
 
 fn batchMutationVersion(request: db_types.BatchRequest) u32 {
     if (hasSqlLocks(request)) return 24;
@@ -136,8 +139,11 @@ fn batchMutationVersion(request: db_types.BatchRequest) u32 {
         if (request.record_context_artifact_audience) return audience_artifact_publication_version;
         return if (request.bind_context_artifact_output) bound_artifact_publication_version else 14;
     }
+    if (request.online_source) |command| if (command.capturesContextAudiences()) return merge_context_audience_tail_version;
     if (request.artifact_catalog != null) return 12;
-    if (request.merge_page) |page| if (page.context_audience_keys.len != 0) return merge_context_audience_version;
+    if (request.merge_page) |page| if (page.context_audience_keys.len != 0) {
+        return if (page.phase == .tail) merge_context_audience_tail_version else merge_context_audience_version;
+    };
     if (request.restore_staging) |command| if (command == .import_page and command.import_page.source_generation_proof_page) return 11;
     if (request.restore_staging) |command| if (command == .install_generation_admissions) return 10;
     if (request.relational_topology) |command| switch (command.action) {
@@ -443,6 +449,19 @@ test "storage.hot_standby merge pages require version two and reject silent down
     defer alloc.free(downgraded_audience);
     record.payload = downgraded_audience;
     try std.testing.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeBatchMutationRequest(alloc, record));
+    request.merge_page.?.phase = .tail;
+    request.merge_page.?.next = "";
+    request.merge_page.?.next_snapshot_position = null;
+    request.merge_page.?.tail = .{ .fragment = .{ .sequence = 1, .offset = 0, .total_effects = 1, .frame_digest = @splat(5) } };
+    request.merge_page.?.digest = pages.commandDigest(request);
+    const audience_tail = try encodeBatchMutationRequestAlloc(alloc, request);
+    defer alloc.free(audience_tail);
+    record.payload = audience_tail;
+    var decoded_audience_tail = try decodeBatchMutationRequest(alloc, record);
+    defer decoded_audience_tail.deinit();
+    try std.testing.expectEqual(@as(u32, merge_context_audience_tail_version), decoded_audience_tail.value.schema_version);
+    try std.testing.expectEqualDeep(request.merge_page.?, decoded_audience_tail.value.request.merge_page.?);
+    try std.testing.expect(try decodeRestoreFinishForReplay(alloc, record) == null);
 }
 
 test "storage.hot_standby merge pages chunk receipts require version four" {
@@ -523,6 +542,17 @@ test "storage.hot_standby source controls preserve original cut and require vers
     try std.testing.expectEqual(@as(u32, 7), decoded.value.schema_version);
     try std.testing.expectEqual(@as(?u64, 9007199254740993), decoded.value.online_source_applied_index);
     try std.testing.expectEqualDeep(request.online_source, decoded.value.request.online_source);
+    try std.testing.expect(try decodeRestoreFinishForReplay(alloc, record) == null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "context_audiences") == null);
+    var audience_request = request;
+    audience_request.online_source.?.admit.context_audiences = true;
+    const audience = try encodeOnlineSourceMutationRequestAlloc(alloc, audience_request, 9007199254740993);
+    defer alloc.free(audience);
+    record.payload = audience;
+    var decoded_audience = try decodeBatchMutationRequest(alloc, record);
+    defer decoded_audience.deinit();
+    try std.testing.expectEqual(@as(u32, merge_context_audience_tail_version), decoded_audience.value.schema_version);
+    try std.testing.expectEqualDeep(audience_request.online_source, decoded_audience.value.request.online_source);
     try std.testing.expect(try decodeRestoreFinishForReplay(alloc, record) == null);
     const missing = try std.json.Stringify.valueAlloc(alloc, BatchMutationPayload{ .schema_version = 7, .request = request }, .{});
     defer alloc.free(missing);
@@ -658,7 +688,7 @@ pub fn encodeOnlineSourceMutationRequestAlloc(alloc: Allocator, request: db_type
 pub fn encodeArtifactCatalogMutationRequestAlloc(alloc: Allocator, request: db_types.BatchRequest, entry: db_types.OrderedApplyReceipt) ![]u8 {
     if (request.artifact_catalog == null or entry.term == 0 or entry.index == 0) return error.InvalidArtifactCatalogCommand;
     try validatePageFields(request);
-    return encodeBatchPayloadAlloc(alloc, BatchMutationPayload{ .schema_version = 12, .request = request, .artifact_catalog_raft_entry = entry, .online_source_applied_index = if (request.online_source != null) entry.index else null });
+    return encodeBatchPayloadAlloc(alloc, BatchMutationPayload{ .schema_version = batchMutationVersion(request), .request = request, .artifact_catalog_raft_entry = entry, .online_source_applied_index = if (request.online_source != null) entry.index else null });
 }
 
 pub fn encodeArtifactPublicationMutationRequestAlloc(alloc: Allocator, request: db_types.BatchRequest, entry: db_types.OrderedApplyReceipt) ![]u8 {
@@ -958,7 +988,9 @@ pub fn decodeBatchMutationRequest(
         if (entry.term == 0 or entry.index == 0 or parsed.value.restore_staging_bootstrap != null) return error.InvalidBatchRequest;
         try @import("artifact_publication.zig").validateRequest(alloc, parsed.value.request);
     }
-    if ((parsed.value.schema_version == 12) != (parsed.value.artifact_catalog_raft_entry != null)) return error.InvalidArtifactCatalogCommand;
+    const catalog_envelope = parsed.value.schema_version == 12 or
+        (parsed.value.schema_version == merge_context_audience_tail_version and parsed.value.request.artifact_catalog != null);
+    if (catalog_envelope != (parsed.value.artifact_catalog_raft_entry != null)) return error.InvalidArtifactCatalogCommand;
     if (parsed.value.artifact_catalog_raft_entry) |entry| if (entry.term == 0 or entry.index == 0) return error.InvalidArtifactCatalogCommand;
     if ((parsed.value.schema_version == 8) != (parsed.value.initial_child_raft_entry != null)) return error.InvalidInitialChildPublication;
     if (parsed.value.initial_child_raft_entry) |entry| if (entry.term == 0 or entry.index == 0) return error.InvalidInitialChildPublication;
@@ -1098,7 +1130,7 @@ pub fn decodeRestoreFinishForReplay(
     }
     if (parsed.value.merge_proof_adoption_raft_entry != null or parsed.value.request.merge_proof_adoption != null or
         parsed.value.artifact_publication_raft_entry != null or parsed.value.request.artifact_publication != null) return error.UnsupportedBatchMutationPayloadVersion;
-    if (parsed.value.schema_version == 13 or parsed.value.schema_version == merge_context_audience_version) {
+    if (parsed.value.schema_version == 13 or parsed.value.schema_version == merge_context_audience_version or parsed.value.schema_version == merge_context_audience_tail_version) {
         // Validate these bounded control records before accepting a duplicate.
         var control = try decodeBatchMutationRequest(alloc, record);
         defer control.deinit();

@@ -232,7 +232,12 @@ pub fn decide(current: State, observation: Observation, cancel: bool) !Decision 
                 if (value.phase != .retaining) return error.OnlineMergeReceiptMismatch;
                 if (value.snapshot_phase != .prepared) return advance(current, .publish);
             }
-            return .{ .execute = .{ .source_command = .{ .admit = .{ .scope = current.scope, .artifact_catalog = current.artifact_catalog, .ttl_sources = if (progress) |value| value.ttl_sources else true } } } };
+            return .{ .execute = .{ .source_command = .{ .admit = .{
+                .scope = current.scope,
+                .artifact_catalog = current.artifact_catalog,
+                .ttl_sources = if (progress) |value| value.ttl_sources else true,
+                .context_audiences = if (progress) |value| value.context_audiences else true,
+            } } } };
         },
         .publish => {
             const value = progress orelse return error.OnlineMergeReceiptMismatch;
