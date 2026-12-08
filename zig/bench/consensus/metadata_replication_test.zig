@@ -216,6 +216,52 @@ test "QuePaxa HTTP catalog voter requires its enrolled projection before mountin
     }
 }
 
+test "QuePaxa HTTP hosted catalog shares peer listeners through restart" {
+    const fixture = @import("http_cluster.zig");
+    const hosted = antfly.metadata.quepaxa_catalog_host;
+    const Host = hosted.Host(3);
+    const catalog_group = 42;
+    const io = std.testing.io;
+    var cluster: Cluster = undefined;
+    try cluster.init(41);
+    defer cluster.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const PeerAddress = struct { node_id: u64, raft_url: []const u8 };
+    var addresses: [3]PeerAddress = undefined;
+    var roots: [3][]const u8 = undefined;
+    for (fixture.members, 0..) |node, i| {
+        addresses[i] = .{ .node_id = node, .raft_url = try cluster.listeners[i].baseUri(tmp) };
+        roots[i] = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}/hosted-catalog-{d}", .{ cluster.dir.sub_path, node });
+    }
+    const key: [32]u8 = @splat(72);
+    var profile: hosted.Profile = .{ .group = catalog_group, .incarnation = @splat('2'), .mode = .provision };
+    var hosts: [3]?*Host = @splat(null);
+    defer for (hosts) |item| if (item) |host| host.deinit();
+    for (&hosts, 0..) |*item, i| {
+        item.* = try Host.openOnRouter(a, io, profile, addresses[i].node_id, &addresses, roots[i], key, null, &cluster.routers[i]);
+    }
+    try hosts[0].?.activate();
+    const source = &hosts[0].?.voter.catalog;
+    const token = try source.claimWork(0);
+    const receipt = try source.publishWork(token, 1, .{ .upsert_table = .{ .table_id = 7, .name = "hosted" } });
+    hosts[0].?.deinit();
+    hosts[0] = null;
+
+    const survivor = hosts[1].?;
+    try std.testing.expectEqual(receipt.index, (try survivor.voter.catalog.waitForApplied(receipt)).applied_index);
+    const row = (try survivor.store.getTable(tmp, catalog_group, 7)) orelse return error.MissingTable;
+    try std.testing.expectEqualStrings("hosted", row.name);
+    var rng = std.Random.DefaultPrng.init(333);
+    try std.testing.expectEqual(1, try cluster.peers[0].submit(1, "unrelated group still serves", rng.random(), 64));
+
+    profile.mode = .recover;
+    hosts[0] = try Host.openOnRouter(a, io, profile, addresses[0].node_id, &addresses, roots[0], key, null, &cluster.routers[0]);
+    try std.testing.expectEqual(receipt.index, (try hosts[0].?.voter.catalog.waitForApplied(receipt)).applied_index);
+    try std.testing.expectEqualDeep(token, try hosts[0].?.voter.catalog.acquireWork());
+}
+
 // Match the document worker's persisted outer job and inner run record.
 // The billing principal stays fixed while successive attempts hold the lease.
 fn jobRow(alloc: std.mem.Allocator, attempt: u8, revision: u64, result_id: ?[]const u8) ![]u8 {
