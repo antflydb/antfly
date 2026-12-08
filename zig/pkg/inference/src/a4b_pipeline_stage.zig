@@ -121,6 +121,22 @@ pub fn run(
         !@import("architectures/gemma4_runtime.zig").isQualifiedA4bArchitecture(cfg) or
         cfg.ple_hidden_size != 0 or cfg.num_kv_shared_layers != 0 or layers[0] >= layers[1] or
         layers[1] > cfg.num_hidden_layers or tokens == 0) return error.UnsupportedShape;
+    const first = layers[0] == 0;
+    const MetalCompute = @import("ops/metal_compute.zig").MetalCompute;
+    const upload_scope: ?struct { metal: *MetalCompute, previous: bool } = if (comptime @import("build_options").enable_metal) blk: {
+        if (first or cb.kind() != .metal or
+            !@import("antfly_platform").env.getenvBool("ANTFLY_INFERENCE_METAL_RESIDENT_STAGE_INPUTS")) break :blk null;
+        const metal: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        const runtime = metal.data.a4b_inference orelse break :blk null;
+        if (runtime.residency_mode != .resident) break :blk null;
+        const previous = metal.upload_f32_inputs;
+        metal.upload_f32_inputs = true;
+        std.log.info("a4b_stage_resident_inputs: layers={d}:{d}", .{ layers[0], layers[1] });
+        break :blk .{ .metal = metal, .previous = previous };
+    } else null;
+    defer if (upload_scope) |scope| {
+        scope.metal.upload_f32_inputs = scope.previous;
+    };
     if (comptime @import("build_options").enable_metal) {
         if (cb.kind() == .metal and (layers[0] != 0 or layers[1] != cfg.num_hidden_layers) and
             @import("antfly_platform").env.getenvBool("ANTFLY_INFERENCE_METAL_STAGE_WEIGHT_RANGE"))
@@ -135,7 +151,6 @@ pub fn run(
     var output = std.Io.File.stdout().writerStreaming(io, &out_buf);
     const r = &input.interface;
     const w = &output.interface;
-    const first = layers[0] == 0;
     var digest: [32]u8 = undefined;
     const prompt_len: usize = if (forwarded_prompt) |descriptor| received: {
         if (first or prompt.len != 0) return error.InvalidArguments;
