@@ -1,0 +1,331 @@
+{
+  "host": "Stinkbug",
+  "package_sha256": "2042cec624c2a58c527d925baf73fa849c5d33e8ae6039757665fbca4809ed91",
+  "prompt_sha256": "22ae7bf63236240fc180213e0fe51ae5e0c68801afc6a55c1e1b13c01daac83e",
+  "captures": [
+    {
+      "capture": {
+        "physical_rows": 896,
+        "scratch": 8192,
+        "function": "termite_paged_attention_kv_1x",
+        "rows": 896,
+        "position": 0,
+        "kv_rows": 896
+      },
+      "replays": [
+        {
+          "gpu_ms": [
+            9.64412500616163,
+            7.871208246797323,
+            7.6456667156890035,
+            7.634999928995967,
+            7.641499978490174,
+            7.64895835891366,
+            7.630874984897673
+          ],
+          "total_words": 3670016,
+          "function": "termite_paged_attention_kv_1x",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 8192,
+          "exact_words": 3670016
+        },
+        {
+          "gpu_ms": [
+            3.401625086553395,
+            3.3977499697357416,
+            3.400416695512831,
+            3.39525006711483,
+            3.4064583014696836,
+            3.404750023037195,
+            3.40245827101171
+          ],
+          "total_words": 3670016,
+          "function": "replay_gqa2_shuffle_value4",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 12800,
+          "exact_words": 3670016
+        }
+      ],
+      "capture_hashes": {
+        "q.f32": "f548bb971c2eab35f32f1e736fcba221f473c6030251ea2d04c1af11ffed1093",
+        "k.f16": "405e90be645acc6ecae837168bca2f9b279d26fc1f3b3bd90d3c5ca9536bae9e",
+        "v.f16": "f365c9a1af4f12527e4cc08d6fcb10284d3cd0375bac08d8cb425e0a47e76339",
+        "output.f32": "f400be547aece26c1f17809dd002d28d6d9db1ab14548688d0c224ad89214c70",
+        "pages.u32": "2d527ae97d25dfe372879e075975f7d9ebfd7345fdf7ea31b515a2ed96416c34",
+        "params.bin": "a9bc50c2a4c56136defd5d66f63a7ff681820cb10477de9c1bf515285feb6b5b",
+        "precise.metal": "0ce6d380bdc1aab8d3982f8f96113e050169d665d6bd2110d92d53404857d699"
+      },
+      "summary": {
+        "rows": 896,
+        "position": 0,
+        "control": "termite_paged_attention_kv_1x",
+        "control_ms": 7.6456667156890035,
+        "candidate_ms": 3.401625086553395,
+        "candidate_exact": true,
+        "words": 3670016
+      }
+    },
+    {
+      "capture": {
+        "physical_rows": 1792,
+        "scratch": 15360,
+        "function": "termite_paged_attention_kv_1x",
+        "rows": 896,
+        "position": 896,
+        "kv_rows": 1792
+      },
+      "replays": [
+        {
+          "gpu_ms": [
+            23.365624947473407,
+            23.36137497331947,
+            23.370833252556622,
+            23.650625022128224,
+            23.403250030241907,
+            23.38012494146824,
+            23.39075005147606
+          ],
+          "total_words": 3670016,
+          "function": "termite_paged_attention_kv_1x",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 15360,
+          "exact_words": 3670016
+        },
+        {
+          "gpu_ms": [
+            7.464625057764351,
+            7.456791703589261,
+            7.461500004865229,
+            7.462499896064401,
+            7.459375075995922,
+            7.466708426363766,
+            7.4637500802055
+          ],
+          "total_words": 3670016,
+          "function": "replay_gqa2_shuffle_value4",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 17408,
+          "exact_words": 3670016
+        }
+      ],
+      "capture_hashes": {
+        "q.f32": "9474d1f6742d83672083f4e5ed0ceaef5ffefca012a4b3b64b0b93ad369107a3",
+        "k.f16": "07bec7887dce7646c31a1781844c15de948d9e808f0609596003a8c92a2b0ba7",
+        "v.f16": "9805687bfea9cf581eebb117ecb8ca63c94a0f5830738249063ce873657fabbf",
+        "output.f32": "c250eb416fe4072eba0a1435f4babdf852df13d0a838df1f0329373a1da04d0a",
+        "pages.u32": "31446917344f7b2cc2d8a981851788d36a9676a159ba914a198a633a8fe9e8f2",
+        "params.bin": "0a5194ca840cd225121df9d51a36e63ed1f149968dd595d66264a52cdd72ff3a",
+        "precise.metal": "0ce6d380bdc1aab8d3982f8f96113e050169d665d6bd2110d92d53404857d699"
+      },
+      "summary": {
+        "rows": 896,
+        "position": 896,
+        "control": "termite_paged_attention_kv_1x",
+        "control_ms": 23.38012494146824,
+        "candidate_ms": 7.462499896064401,
+        "candidate_exact": true,
+        "words": 3670016
+      }
+    },
+    {
+      "capture": {
+        "physical_rows": 2688,
+        "scratch": 16384,
+        "function": "termite_paged_attention_kv_1x",
+        "rows": 896,
+        "position": 1792,
+        "kv_rows": 1920
+      },
+      "replays": [
+        {
+          "gpu_ms": [
+            23.957208264619112,
+            23.95791665185243,
+            23.966750013642013,
+            23.96629168651998,
+            23.968791705556214,
+            23.936541634611785,
+            23.970833397470415
+          ],
+          "total_words": 3670016,
+          "function": "termite_paged_attention_kv_1x",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 16384,
+          "exact_words": 3670016
+        },
+        {
+          "gpu_ms": [
+            7.536125020124018,
+            7.5703749898821115,
+            7.533083320595324,
+            7.5471666641533375,
+            7.542958250269294,
+            7.557416683994234,
+            7.537791738286614
+          ],
+          "total_words": 3670016,
+          "function": "replay_gqa2_shuffle_value4",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 17408,
+          "exact_words": 3670016
+        }
+      ],
+      "capture_hashes": {
+        "q.f32": "a7faca05056a6f3734b2fe48260b74c55db6f68eb7060dd769e1c0dcadc54416",
+        "k.f16": "81e9f729dee0adeed88a650390805297e74921e3e63dc8229bdadfc06c54da30",
+        "v.f16": "67d378e27001da6f93f6863fb2e4e787d90b22750d22f67ec6b91acbcac43ae4",
+        "output.f32": "e57c00c8bfa03d01c60c6f3f6a1179539ea67a9ddf382b3510ad02817c563548",
+        "pages.u32": "e53ffe54637cd28c08f2dd9e4263f6c25cbf2ab7e17c8017e525c3a27de8fa76",
+        "params.bin": "98146ab7fd493f2cb808307036bff755c71fa2e1c1cfd3d399f2dae0e7276c14",
+        "precise.metal": "0ce6d380bdc1aab8d3982f8f96113e050169d665d6bd2110d92d53404857d699"
+      },
+      "summary": {
+        "rows": 896,
+        "position": 1792,
+        "control": "termite_paged_attention_kv_1x",
+        "control_ms": 23.96629168651998,
+        "candidate_ms": 7.542958250269294,
+        "candidate_exact": true,
+        "words": 3670016
+      }
+    },
+    {
+      "capture": {
+        "physical_rows": 3584,
+        "scratch": 16384,
+        "function": "termite_paged_attention_kv_1x",
+        "rows": 896,
+        "position": 2688,
+        "kv_rows": 1920
+      },
+      "replays": [
+        {
+          "gpu_ms": [
+            23.951250012032688,
+            23.928791633807123,
+            23.958000005222857,
+            23.938499973155558,
+            23.918000049889088,
+            23.959125042892992,
+            23.921750020235777
+          ],
+          "total_words": 3670016,
+          "function": "termite_paged_attention_kv_1x",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 16384,
+          "exact_words": 3670016
+        },
+        {
+          "gpu_ms": [
+            7.713166647590697,
+            7.527666632086039,
+            7.737166713923216,
+            7.577166659757495,
+            7.620833348482847,
+            7.5304999481886625,
+            7.537916651926935
+          ],
+          "total_words": 3670016,
+          "function": "replay_gqa2_shuffle_value4",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 17408,
+          "exact_words": 3670016
+        }
+      ],
+      "capture_hashes": {
+        "q.f32": "3e8b22a78b9febaf77ece9e5c07788363f35d5ed669ddc37b132d0e41d44a6af",
+        "k.f16": "c82e924a72ef8a46b3fe775696f37b629fc1dc157c16e01d330f7189520d5279",
+        "v.f16": "ea740160a911b82dd36fd1f7af29f77d8a06906e9d89c495e4cfcad0f1f3a427",
+        "output.f32": "1ac9937e25408cb35d457dbfc5c175475d9052b4cc870507e01ca7d8add6d192",
+        "pages.u32": "cf162815d0e30fd3d4105f3237bc0a53a8fda6f21ce72134ca18583c42bb238c",
+        "params.bin": "c9bf5322f30488e4aa603a73fd3531bddf16eeb548f94586bef58a2222eefc08",
+        "precise.metal": "0ce6d380bdc1aab8d3982f8f96113e050169d665d6bd2110d92d53404857d699"
+      },
+      "summary": {
+        "rows": 896,
+        "position": 2688,
+        "control": "termite_paged_attention_kv_1x",
+        "control_ms": 23.938499973155558,
+        "candidate_ms": 7.577166659757495,
+        "candidate_exact": true,
+        "words": 3670016
+      }
+    },
+    {
+      "capture": {
+        "physical_rows": 3750,
+        "scratch": 10544,
+        "function": "termite_paged_attention_kv_1x",
+        "rows": 166,
+        "position": 3584,
+        "kv_rows": 1190
+      },
+      "replays": [
+        {
+          "gpu_ms": [
+            5.353583372198045,
+            3.390875062905252,
+            3.3954583341255784,
+            3.385916701517999,
+            3.3845416037365794,
+            3.394416649825871,
+            3.3852916676551104
+          ],
+          "total_words": 679936,
+          "function": "termite_paged_attention_kv_1x",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 10544,
+          "exact_words": 679936
+        },
+        {
+          "gpu_ms": [
+            1.5808750176802278,
+            1.5891666989773512,
+            1.5750000020489097,
+            1.5864166198298335,
+            1.5820416156202555,
+            1.5848333714529872,
+            1.5939583536237478
+          ],
+          "total_words": 679936,
+          "function": "replay_gqa2_shuffle_value4",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 16336,
+          "exact_words": 679936
+        }
+      ],
+      "capture_hashes": {
+        "q.f32": "8d4a98f5cdf373d2fc2f5bdea443a6a726c31431016e1360de7a71d6fb457393",
+        "k.f16": "5d527b01a289ab742756d04d8dbd8aa74a55d02586c7433624e459cbe2cbeafb",
+        "v.f16": "1995e0e67563890c8141853c004e49d115611f3a6a706ad48a1824ef01bd09c9",
+        "output.f32": "97b1a981976569b3443c11d52044fecf18fd471fab82b6051a3157aa77ec8362",
+        "pages.u32": "c630d6630c20208e2674ac0b1c028ac7c59dccae9397d1225346dd44bbbf54ff",
+        "params.bin": "b46e1b5be7521b811aed74a2010327bcce4572cc8c3ebeb6d7677bea61cadacb",
+        "precise.metal": "0ce6d380bdc1aab8d3982f8f96113e050169d665d6bd2110d92d53404857d699"
+      },
+      "summary": {
+        "rows": 166,
+        "position": 3584,
+        "control": "termite_paged_attention_kv_1x",
+        "control_ms": 3.390875062905252,
+        "candidate_ms": 1.5848333714529872,
+        "candidate_exact": true,
+        "words": 679936
+      }
+    }
+  ],
+  "scope": "One captured FP32 local-attention dispatch per streamed prompt chunk. Each pipeline ran once to warm and seven times for GPU timing. Summed dispatch medians represent one width-256 layer over the prompt.",
+  "control_ms": 82.32145837973803,
+  "candidate_ms": 27.56908326409757,
+  "exact_words": 15360000
+}

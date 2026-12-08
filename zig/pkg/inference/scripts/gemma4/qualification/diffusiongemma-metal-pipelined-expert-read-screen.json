@@ -1,0 +1,388 @@
+{
+  "host": "Wolfspider",
+  "checkpoint": "DiffusionGemma BF16 GGUF on external T9",
+  "provider_sha256": "c7ddb8015d870f0edb200810ec0a3a5c1af20074402798d646c0972517777f75",
+  "scope": "Six checkpoint extents per shape, rotated first reader. Generated FP32 activations. File cache residency uncontrolled. Later-arm medians exclude the first mode within each extent.",
+  "guards_and_partial_read_exit": 0,
+  "advance_to_product_build": false,
+  "shapes": {
+    "gate_up": {
+      "runs": [
+        {
+          "width": 2816,
+          "columns": 1408,
+          "extent": 0,
+          "position": 0,
+          "mode": "serial",
+          "ms": 86.494667,
+          "exact": true,
+          "words": 85888
+        },
+        {
+          "width": 2816,
+          "columns": 1408,
+          "extent": 0,
+          "position": 1,
+          "mode": "read_all",
+          "ms": 5.011458,
+          "exact": true,
+          "words": 85888
+        },
+        {
+          "width": 2816,
+          "columns": 1408,
+          "extent": 0,
+          "position": 2,
+          "mode": "pipeline",
+          "ms": 3.393083,
+          "exact": true,
+          "words": 85888
+        },
+        {
+          "width": 2816,
+          "columns": 1408,
+          "extent": 1,
+          "position": 0,
+          "mode": "read_all",
+          "ms": 62.948083,
+          "exact": true,
+          "words": 85888
+        },
+        {
+          "width": 2816,
+          "columns": 1408,
+          "extent": 1,
+          "position": 1,
+          "mode": "pipeline",
+          "ms": 4.169375,
+          "exact": true,
+          "words": 85888
+        },
+        {
+          "width": 2816,
+          "columns": 1408,
+          "extent": 1,
+          "position": 2,
+          "mode": "serial",
+          "ms": 10.437166,
+          "exact": true,
+          "words": 85888
+        },
+        {
+          "width": 2816,
+          "columns": 1408,
+          "extent": 2,
+          "position": 0,
+          "mode": "pipeline",
+          "ms": 69.12925,
+          "exact": true,
+          "words": 85888
+        },
+        {
+          "width": 2816,
+          "columns": 1408,
+          "extent": 2,
+          "position": 1,
+          "mode": "serial",
+          "ms": 17.565,
+          "exact": true,
+          "words": 85888
+        },
+        {
+          "width": 2816,
+          "columns": 1408,
+          "extent": 2,
+          "position": 2,
+          "mode": "read_all",
+          "ms": 5.181833,
+          "exact": true,
+          "words": 85888
+        },
+        {
+          "width": 2816,
+          "columns": 1408,
+          "extent": 3,
+          "position": 0,
+          "mode": "serial",
+          "ms": 66.09225,
+          "exact": true,
+          "words": 85888
+        },
+        {
+          "width": 2816,
+          "columns": 1408,
+          "extent": 3,
+          "position": 1,
+          "mode": "read_all",
+          "ms": 11.511625,
+          "exact": true,
+          "words": 85888
+        },
+        {
+          "width": 2816,
+          "columns": 1408,
+          "extent": 3,
+          "position": 2,
+          "mode": "pipeline",
+          "ms": 6.69175,
+          "exact": true,
+          "words": 85888
+        },
+        {
+          "width": 2816,
+          "columns": 1408,
+          "extent": 4,
+          "position": 0,
+          "mode": "read_all",
+          "ms": 25.575,
+          "exact": true,
+          "words": 85888
+        },
+        {
+          "width": 2816,
+          "columns": 1408,
+          "extent": 4,
+          "position": 1,
+          "mode": "pipeline",
+          "ms": 8.110334,
+          "exact": true,
+          "words": 85888
+        },
+        {
+          "width": 2816,
+          "columns": 1408,
+          "extent": 4,
+          "position": 2,
+          "mode": "serial",
+          "ms": 12.555208,
+          "exact": true,
+          "words": 85888
+        },
+        {
+          "width": 2816,
+          "columns": 1408,
+          "extent": 5,
+          "position": 0,
+          "mode": "pipeline",
+          "ms": 38.040917,
+          "exact": true,
+          "words": 85888
+        },
+        {
+          "width": 2816,
+          "columns": 1408,
+          "extent": 5,
+          "position": 1,
+          "mode": "serial",
+          "ms": 13.817708,
+          "exact": true,
+          "words": 85888
+        },
+        {
+          "width": 2816,
+          "columns": 1408,
+          "extent": 5,
+          "position": 2,
+          "mode": "read_all",
+          "ms": 5.758666,
+          "exact": true,
+          "words": 85888
+        }
+      ],
+      "later_arm_medians_ms": {
+        "serial": 13.186458,
+        "read_all": 5.4702494999999995,
+        "pipeline": 5.4305625
+      }
+    },
+    "down": {
+      "runs": [
+        {
+          "width": 704,
+          "columns": 2816,
+          "extent": 0,
+          "position": 0,
+          "mode": "serial",
+          "ms": 45.610125,
+          "exact": true,
+          "words": 171776
+        },
+        {
+          "width": 704,
+          "columns": 2816,
+          "extent": 0,
+          "position": 1,
+          "mode": "read_all",
+          "ms": 2.367416,
+          "exact": true,
+          "words": 171776
+        },
+        {
+          "width": 704,
+          "columns": 2816,
+          "extent": 0,
+          "position": 2,
+          "mode": "pipeline",
+          "ms": 2.068458,
+          "exact": true,
+          "words": 171776
+        },
+        {
+          "width": 704,
+          "columns": 2816,
+          "extent": 1,
+          "position": 0,
+          "mode": "read_all",
+          "ms": 34.119083,
+          "exact": true,
+          "words": 171776
+        },
+        {
+          "width": 704,
+          "columns": 2816,
+          "extent": 1,
+          "position": 1,
+          "mode": "pipeline",
+          "ms": 1.93825,
+          "exact": true,
+          "words": 171776
+        },
+        {
+          "width": 704,
+          "columns": 2816,
+          "extent": 1,
+          "position": 2,
+          "mode": "serial",
+          "ms": 3.71225,
+          "exact": true,
+          "words": 171776
+        },
+        {
+          "width": 704,
+          "columns": 2816,
+          "extent": 2,
+          "position": 0,
+          "mode": "pipeline",
+          "ms": 34.275,
+          "exact": true,
+          "words": 171776
+        },
+        {
+          "width": 704,
+          "columns": 2816,
+          "extent": 2,
+          "position": 1,
+          "mode": "serial",
+          "ms": 4.201458,
+          "exact": true,
+          "words": 171776
+        },
+        {
+          "width": 704,
+          "columns": 2816,
+          "extent": 2,
+          "position": 2,
+          "mode": "read_all",
+          "ms": 2.636541,
+          "exact": true,
+          "words": 171776
+        },
+        {
+          "width": 704,
+          "columns": 2816,
+          "extent": 3,
+          "position": 0,
+          "mode": "serial",
+          "ms": 34.4575,
+          "exact": true,
+          "words": 171776
+        },
+        {
+          "width": 704,
+          "columns": 2816,
+          "extent": 3,
+          "position": 1,
+          "mode": "read_all",
+          "ms": 2.399291,
+          "exact": true,
+          "words": 171776
+        },
+        {
+          "width": 704,
+          "columns": 2816,
+          "extent": 3,
+          "position": 2,
+          "mode": "pipeline",
+          "ms": 1.607375,
+          "exact": true,
+          "words": 171776
+        },
+        {
+          "width": 704,
+          "columns": 2816,
+          "extent": 4,
+          "position": 0,
+          "mode": "read_all",
+          "ms": 16.839375,
+          "exact": true,
+          "words": 171776
+        },
+        {
+          "width": 704,
+          "columns": 2816,
+          "extent": 4,
+          "position": 1,
+          "mode": "pipeline",
+          "ms": 2.12875,
+          "exact": true,
+          "words": 171776
+        },
+        {
+          "width": 704,
+          "columns": 2816,
+          "extent": 4,
+          "position": 2,
+          "mode": "serial",
+          "ms": 4.119833,
+          "exact": true,
+          "words": 171776
+        },
+        {
+          "width": 704,
+          "columns": 2816,
+          "extent": 5,
+          "position": 0,
+          "mode": "pipeline",
+          "ms": 19.716667,
+          "exact": true,
+          "words": 171776
+        },
+        {
+          "width": 704,
+          "columns": 2816,
+          "extent": 5,
+          "position": 1,
+          "mode": "serial",
+          "ms": 4.066125,
+          "exact": true,
+          "words": 171776
+        },
+        {
+          "width": 704,
+          "columns": 2816,
+          "extent": 5,
+          "position": 2,
+          "mode": "read_all",
+          "ms": 2.087834,
+          "exact": true,
+          "words": 171776
+        }
+      ],
+      "later_arm_medians_ms": {
+        "serial": 4.092979,
+        "read_all": 2.3833535,
+        "pipeline": 2.003354
+      }
+    }
+  }
+}
