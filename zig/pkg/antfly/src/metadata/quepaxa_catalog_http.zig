@@ -613,8 +613,14 @@ fn AdapterFor(comptime Group: type) type {
             return head(raw);
         }
 
-        fn status(_: *anyopaque) !api.MetadataStatus {
-            return error.UnsupportedOperation;
+        fn status(raw: *anyopaque) !api.MetadataStatus {
+            const self: *Group = @ptrCast(@alignCast(raw));
+            const cfg = self.peer.log.config;
+            try self.peer.mutex.lock(self.peer.io);
+            defer self.peer.mutex.unlock(self.peer.io);
+            const index = try self.appliedIndex(cfg.group);
+            try self.store.requireMetadataIncarnation(cfg.group, cfg.incarnation);
+            return snapshotSource(self, index).snapshot_status;
         }
 
         fn runtimeTopology(raw: *anyopaque) !api.MetadataRuntimeTopology {

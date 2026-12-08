@@ -135,6 +135,7 @@ pub const Server = struct {
         try self.admin.registerCatalogPublicationChecks(&self.http_server);
         try self.admin.registerCatalogHeads(&self.http_server);
         try self.admin.registerRuntimeTopology(&self.http_server);
+        try self.admin.registerStatus(&self.http_server);
         try self.admin.registerTableLifecycleMutations(&self.http_server);
         try self.admin.registerTableDefinitionMutations(&self.http_server);
         self.peer_listener = try transport.HttpxRuntime.startQuePaxa(a, io, host.router.executor(), peer.host, peer.port, host.voter.catalog.peer.config.max_frame_bytes);

@@ -2170,7 +2170,7 @@ pub const MetadataHttpServer = struct {
         try server.post(routes.Routes.internal_routing_authority, httpx.Handler.bind(self, metadataRoutingChange));
         try server.post(routes.Routes.internal_await_route, httpx.Handler.bind(self, metadataAwaitRoute));
         try self.registerRuntimeTopology(server);
-        try server.get(routes.Routes.status, httpx.Handler.bind(self, metadataStatus));
+        try self.registerStatus(server);
         try server.get(routes.Routes.routing_snapshot, httpx.Handler.bind(self, metadataRoutingSnapshot));
         try server.get(routes.Routes.active_transitions, httpx.Handler.bind(self, metadataActiveTransitions));
         try server.get(
@@ -2785,6 +2785,10 @@ pub const MetadataHttpServer = struct {
     pub fn registerCatalogHeads(self: *MetadataHttpServer, server: *httpx.Server) !void {
         try server.get(routes.Routes.head, httpx.Handler.bind(self, metadataHead));
         try server.post(routes.Routes.internal_linearizable_head, httpx.Handler.bind(self, metadataLinearizableHead));
+    }
+
+    pub fn registerStatus(self: *MetadataHttpServer, server: *httpx.Server) !void {
+        try server.get(routes.Routes.status, httpx.Handler.bind(self, metadataStatus));
     }
 
     pub fn registerRuntimeTopology(self: *MetadataHttpServer, server: *httpx.Server) !void {

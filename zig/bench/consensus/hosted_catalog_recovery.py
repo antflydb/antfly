@@ -599,11 +599,27 @@ def exercise(binary, root, data_binary=None, quepaxa_data=False):
         assert topology["metadata_raft_role"] == "absent", topology
         assert topology.get("metadata_raft_leader_id") is None, topology
 
+        status_route = "/metadata/v1/status"
+        status, body = request(cluster, 1, "GET", status_route, signed=False)
+        assert status == 403, (status, body)
+        status, body = request(cluster, 1, "GET", status_route)
+        assert status == 200, (status, body)
+        initial_status = json.loads(body)
+        for field in ("metadata_group_id", "metadata_incarnation"):
+            assert initial_status[field] == topology[field], initial_status
+        assert initial_status["metadata_raft_role"] == "absent", initial_status
+        assert initial_status["metadata_epoch"] > 0, initial_status
+
         table = "/internal/v1/tables/qualified"
         status, body = request(cluster, 1, "POST", table, {}, signed=False)
         assert status == 403, (status, body)
         status, body = request(cluster, 1, "POST", table, {})
         assert status == 201, (status, body)
+        status, body = request(cluster, 1, "GET", status_route)
+        assert status == 200, (status, body)
+        assert json.loads(body)["metadata_epoch"] > initial_status["metadata_epoch"], (
+            body
+        )
         readiness_route = "/internal/v1/catalog/store-root-readiness"
         status, body = request(cluster, 1, "POST", readiness_route, {})
         assert status == 200, (status, body)
@@ -729,6 +745,13 @@ def exercise(binary, root, data_binary=None, quepaxa_data=False):
                 intent["record"]["local_node_id"]: intent for intent in placement
             }, recovered_placement
         cluster.stop(3)
+        status, body = request(cluster, 2, "GET", status_route)
+        assert status == 200, (status, body)
+        local_status = json.loads(body)
+        assert (
+            local_status["metadata_epoch"] >= admin_original["status"]["metadata_epoch"]
+        )
+        assert local_status["metadata_raft_role"] == "absent", local_status
         status, body = request(cluster, 2, "POST", route, lookup)
         assert status == 503, (status, body)
         status, body = request(cluster, 2, "POST", admin_route, {})
