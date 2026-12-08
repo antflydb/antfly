@@ -469,7 +469,7 @@ fn checkRaftReturn(comptime scenario: enum { recover, crossed_image, intervening
         .migration = 64,
         .group = group_id,
         .incarnation = "22222222222222222222222222222222".*,
-        .voters = &.{ 21, 22, 23 },
+        .voters = &.{21},
     };
     var draft = blk: {
         var store = try Store.init(a, .{ .root_dir = source_root });
@@ -573,39 +573,98 @@ fn checkRaftReturn(comptime scenario: enum { recover, crossed_image, intervening
         defer returned.deinit();
         try storage.WalReplicaState.stageRaftReturn(a, root, target_node, migration, authorization, &seals, snapshot, receipts, &returned);
     }
-    var returned = try Store.init(a, .{ .root_dir = target_root });
-    defer returned.deinit();
-    var durable = try storage.WalReplicaState.initReturning(a, root, target_node, .{}, migration, authorization.plan_digest, &returned);
-    defer durable.deinit();
-    try std.testing.expectEqual(migration.cut, durable.completedAppliedIndex());
-    const writes = antfly.common.replicated_write;
-    const RejectProposal = struct {
-        pub fn write(_: *@This(), comptime guarantee: writes.Guarantee, _: writes.Command) !writes.Receipt(guarantee) {
-            return error.ReproposedImportedRequest;
+    const Factory = struct {
+        fallback: *raft.core.MemoryStorage,
+        voters: []const u64,
+
+        fn build(ptr: *anyopaque, record: storage.ReplicaRecord) !raft.runtime.ReplicaDescriptor {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return .{
+                .group = .{
+                    .group_id = record.group_id,
+                    .local_node_id = record.local_node_id,
+                    .raft_config = .{
+                        .id = record.local_node_id,
+                        .group_id = record.group_id,
+                        .peers = self.voters,
+                        .election_tick = 10,
+                        .heartbeat_tick = 1,
+                    },
+                    .storage = self.fallback.storage(),
+                },
+                .initial_voters = self.voters,
+                .bootstrap = .persisted,
+            };
+        }
+
+        fn downstream(_: *anyopaque, context: raft.core.ProposalAdmission.Context) !void {
+            for (context.proposed_entries) |entry| {
+                if (std.mem.eql(u8, entry.data, "put:denied=yes")) return error.TestApplicationAdmissionDenied;
+            }
         }
     };
-    var next = RejectProposal{};
-    var admission: antfly.data.raft_return_writer.Writer(Store) = .{
-        .alloc = a,
-        .store = &returned,
-        .group = group_id,
-        .plan = authorization.plan_digest,
-        .next = writes.GroupWriter.bind(&next),
-    };
-    const replay = try admission.write(.result, .{ .request_id = 11, .bytes = command });
-    try std.testing.expectEqual(1, try replay.requireSuccess());
-    try std.testing.expectError(error.RequestConflict, admission.write(.accepted, .{ .request_id = 11, .bytes = "put:retained=bad" }));
-    const rows = try returned.groupState(a, group_id);
-    defer {
-        for (rows) |row| {
-            a.free(row.key);
-            a.free(row.value);
+    const catalog_path = try std.fmt.allocPrint(a, "{s}/returned-catalog", .{root});
+    defer a.free(catalog_path);
+    var fallback = raft.core.MemoryStorage.init(a);
+    defer fallback.deinit();
+    var factory: Factory = .{ .fallback = &fallback, .voters = migration.target_voters };
+    for (0..2) |pass| {
+        var returned = try Store.init(a, .{ .root_dir = target_root });
+        defer returned.deinit();
+        var managed = try antfly.raft.ManagedHost.init(a, .{
+            .host = .{ .local_node_id = target_node, .replica_root_dir = root, .replica_catalog_path = catalog_path, .replica_state_backend = .wal },
+        }, .{
+            .host = .{ .descriptor_factory = .{ .ptr = &factory, .vtable = &.{ .build_descriptor = Factory.build } }, .data_proposal_admission = .{ .ptr = &factory, .check = Factory.downstream } },
+            .data_snapshot_builder = returned.snapshotBuilder(),
+            .raft_returns = &.{.{ .plan = migration, .authorized = authorization.plan_digest, .application = antfly.data.raft_return_writer.application(&returned) }},
+        });
+        defer managed.deinit();
+        const host = managed.host;
+        if (pass == 0) _ = try host.ensureReplica(.{ .local_node_id = target_node, .group_id = group_id, .replica_id = 1 });
+        try std.testing.expect(host.hasReplica(group_id));
+        try host.campaignGroup(group_id);
+        _ = try managed.runRound(1, 32);
+        const durable = managed.owned_wal_replica_provider.?.stateForGroup(group_id).?;
+        const before = try durable.storage().lastIndex();
+        const replay = try host.proposeIdentified(group_id, .{ .request_id = 11, .bytes = command });
+        try std.testing.expectEqual(1, try replay.replayed.requireSuccess());
+        try std.testing.expectError(error.RequestConflict, host.proposeIdentified(group_id, .{ .request_id = 11, .bytes = "put:retained=bad" }));
+        try std.testing.expectError(error.ReturnRequestIdentityRequired, host.propose(group_id, command));
+        var first: ?u64 = null;
+        var last: ?u64 = null;
+        try std.testing.expectError(error.ReturnRequestIdentityRequired, host.proposeBatchWithReceipt(group_id, &.{command}, &first, &last));
+        const raft_group = host.runtime_host.group(group_id).?;
+        var forwarded = [_]raft.core.Entry{.{ .data = @constCast(command) }};
+        try std.testing.expectError(error.ReturnRequestIdentityRequired, raft_group.raw_node.step(.{
+            .msg_type = .propose,
+            .to = target_node,
+            .from = target_node,
+            .entries = &forwarded,
+        }));
+        try std.testing.expectError(error.ReturnRequestAlreadyApplied, host.runtime_host.proposeIdentifiedWithReceipt(group_id, 11, command, &first));
+        try std.testing.expectEqual(before, try durable.storage().lastIndex());
+        if (pass == 0) {
+            try std.testing.expectError(error.TestApplicationAdmissionDenied, host.proposeIdentified(group_id, .{ .request_id = 12, .bytes = "put:denied=yes" }));
+            const fresh = try host.proposeIdentified(group_id, .{ .request_id = 13, .bytes = "put:retained=updated" });
+            try std.testing.expectEqual(before + 1, fresh.accepted.accepted_index);
+            for (0..32) |_| {
+                _ = try managed.runRound(1, 32);
+                if (durable.completedAppliedIndex() >= fresh.accepted.accepted_index) break;
+            }
+            try std.testing.expectEqual(fresh.accepted.accepted_index, durable.completedAppliedIndex());
         }
-        a.free(rows);
+        const rows = try returned.groupState(a, group_id);
+        defer {
+            for (rows) |row| {
+                a.free(row.key);
+                a.free(row.value);
+            }
+            a.free(rows);
+        }
+        try std.testing.expectEqual(1, rows.len);
+        try std.testing.expectEqualStrings("retained", rows[0].key);
+        try std.testing.expectEqualStrings("updated", rows[0].value);
     }
-    try std.testing.expectEqual(1, rows.len);
-    try std.testing.expectEqualStrings("retained", rows[0].key);
-    try std.testing.expectEqualStrings("yes", rows[0].value);
 }
 
 test "QuePaxa HTTP disjoint voters inherit shard history and a restarted old majority stays fenced" {

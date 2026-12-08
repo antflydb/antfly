@@ -20,11 +20,15 @@ const host = @import("../host.zig");
 const state_machine = @import("../state_machine/mod.zig");
 const storage_mod = @import("mod.zig");
 const wal_replica_state = @import("wal_replica_state.zig");
+const returned = @import("../return_admission.zig");
 
 pub const WalReplicaProviderConfig = struct {
     root_dir: []const u8,
     state: wal_replica_state.WalReplicaStateConfig = .{},
     flush_on_deinit: bool = true,
+    /// Explicit authorization and application evidence outlive the provider.
+    raft_returns: []const returned.Binding = &.{},
+    data_proposal_admission: ?raft_engine.core.ProposalAdmission = null,
 };
 
 pub const WalReplicaProvider = struct {
@@ -52,6 +56,7 @@ pub const WalReplicaProvider = struct {
         cfg: WalReplicaProviderConfig,
         base_factory: host.ReplicaDescriptorFactory,
     ) !WalReplicaProvider {
+        try returned.validateBindings(cfg.raft_returns);
         return .{
             .alloc = alloc,
             .cfg = cfg,
@@ -155,12 +160,30 @@ pub const WalReplicaProvider = struct {
         desc.group.storage = state.storage();
         desc.group.raft_config.applied = state.completedAppliedIndex();
         desc.recover_persisted_snapshot = state.completedAppliedIndex() < state.store.snapshot_state.metadata.index;
+        if (self.returnBinding(record.group_id)) |binding| {
+            const downstream = self.cfg.data_proposal_admission orelse desc.group.raft_config.proposal_admission;
+            if (state.return_admission) |guard| {
+                if (!std.meta.eql(guard.downstream, downstream)) return error.ReturnAdmissionChanged;
+            } else {
+                state.return_admission = .{ .alloc = self.alloc, .group = record.group_id, .plan = binding.authorized, .application = binding.application, .downstream = downstream };
+            }
+            desc.group.raft_config.proposal_admission = state.return_admission.?.admission();
+        }
         return desc;
     }
 
     fn acceptsRecord(ptr: *anyopaque, record: catalog.ReplicaRecord) bool {
         const self: *WalReplicaProvider = @ptrCast(@alignCast(ptr));
+        if (self.returnBinding(record.group_id) != null and
+            (record.bootstrap_mode != .persisted or record.snapshot_bootstrap != null or record.backup_restore_bootstrap != null)) return false;
         return self.base_factory.acceptsRecord(record);
+    }
+
+    fn returnBinding(self: *const WalReplicaProvider, group: u64) ?returned.Binding {
+        for (self.cfg.raft_returns) |binding| {
+            if (binding.plan.target_group == group) return binding;
+        }
+        return null;
     }
 
     fn freeDescriptor(ptr: *anyopaque, alloc: std.mem.Allocator, desc: *raft_engine.runtime.ReplicaDescriptor) void {
@@ -247,12 +270,16 @@ pub const WalReplicaProvider = struct {
     fn ensureState(self: *WalReplicaProvider, record: catalog.ReplicaRecord) !*wal_replica_state.WalReplicaState {
         if (self.states.get(record.group_id)) |state| return state;
 
-        var layout = try storage_mod.ReplicaPathLayout.initForLocalNode(self.alloc, self.root_dir, record.group_id, record.local_node_id);
-        defer layout.deinit(self.alloc);
-
         const state = try self.alloc.create(wal_replica_state.WalReplicaState);
         errdefer self.alloc.destroy(state);
-        state.* = try wal_replica_state.WalReplicaState.init(self.alloc, layout, self.cfg.state);
+        state.* = if (self.returnBinding(record.group_id)) |binding| blk: {
+            if (!acceptsRecord(self, record)) return error.ReplicaAdmissionRejected;
+            break :blk try wal_replica_state.WalReplicaState.initReturning(self.alloc, self.root_dir, record.local_node_id, self.cfg.state, binding.plan, binding.authorized, binding.application);
+        } else blk: {
+            var layout = try storage_mod.ReplicaPathLayout.initForLocalNode(self.alloc, self.root_dir, record.group_id, record.local_node_id);
+            defer layout.deinit(self.alloc);
+            break :blk try wal_replica_state.WalReplicaState.init(self.alloc, layout, self.cfg.state);
+        };
         errdefer state.deinit();
 
         try self.states.put(self.alloc, record.group_id, state);

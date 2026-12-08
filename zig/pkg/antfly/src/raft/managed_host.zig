@@ -35,6 +35,7 @@ const metadata_storage = @import("../metadata/storage/mod.zig");
 const metadata_view = @import("metadata_view.zig");
 const reconciler = @import("reconciler.zig");
 const state_machine = @import("state_machine/mod.zig");
+const return_admission = @import("return_admission.zig");
 const storage = @import("storage/mod.zig");
 const backup_restore = @import("storage/backup_restore.zig");
 const background_runtime = @import("antfly_local_sources").storage_background_runtime;
@@ -57,6 +58,7 @@ pub const ManagedHostDeps = struct {
     leader_observer: ?leader_runtime.LeaderObserver = null,
     read_state_observer: ?state_machine.ReadStateObserver = null,
     data_apply_storage_context: ?*anyopaque = null,
+    raft_returns: []const return_admission.Binding = &.{},
 };
 
 pub const ManagedHttpHostConfig = struct {
@@ -75,6 +77,7 @@ pub const ManagedHttpHostDeps = struct {
     leader_observer: ?leader_runtime.LeaderObserver = null,
     read_state_observer: ?state_machine.ReadStateObserver = null,
     data_apply_storage_context: ?*anyopaque = null,
+    raft_returns: []const return_admission.Binding = &.{},
 };
 
 pub const ManagedSyncResult = struct {
@@ -165,6 +168,7 @@ pub const ManagedHost = struct {
             deps.read_state_observer,
             deps.data_apply_storage_context,
             deps.native_snapshot_delegate,
+            deps.raft_returns,
         );
         errdefer prepared_deps.deinit(alloc);
 
@@ -492,6 +496,7 @@ pub const ManagedHttpHost = struct {
             deps.read_state_observer,
             deps.data_apply_storage_context,
             deps.native_snapshot_delegate,
+            deps.raft_returns,
         );
         errdefer prepared_deps.deinit(alloc);
 
@@ -1058,7 +1063,19 @@ fn prepareHostDeps(
     read_state_observer: ?state_machine.ReadStateObserver,
     data_apply_storage_context: ?*anyopaque,
     native_snapshot_delegate: ?@import("native_snapshot_delegate.zig").Delegate,
+    raft_returns: []const return_admission.Binding,
 ) !PreparedHostDeps {
+    if (raft_returns.len != 0) {
+        try return_admission.validateBindings(raft_returns);
+        if (cfg.replica_state_backend != .wal or cfg.replica_root_dir == null or replica_apply_store_no_sync or
+            base.runtime_hooks.apply_queue != null or base.runtime_hooks.state_machine != null)
+            return error.UnsupportedRaftReturnHost;
+        const builder = data_snapshot_builder orelse return error.MissingRaftReturnApplication;
+        for (raft_returns) |binding| {
+            if (builder.ptr != binding.application.ptr or cfg.metadata_group_id == binding.plan.target_group)
+                return error.WrongHandoffApplication;
+        }
+    }
     var prepared = PreparedHostDeps{ .host = base };
     var effective_metadata_builder = metadata_snapshot_builder;
     var effective_data_builder = data_snapshot_builder;
@@ -1146,6 +1163,8 @@ fn prepareHostDeps(
                     .root_dir = replica_root_dir,
                     .state = wal_replica_state_cfg,
                     .flush_on_deinit = wal_flush_on_deinit,
+                    .raft_returns = raft_returns,
+                    .data_proposal_admission = base.data_proposal_admission,
                 }, base_factory);
                 prepared.owned_wal_replica_provider = owned_provider;
                 prepared.host.descriptor_factory = owned_provider.descriptorFactory();

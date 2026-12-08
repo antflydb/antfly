@@ -1,0 +1,87 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Admit commands by request identity on a Raft replica returned from QuePaxa.
+const std = @import("std");
+const raft = @import("raft_engine");
+const handoff = @import("../replication/handoff.zig");
+const writes = @import("../common/replicated_write.zig");
+
+/// Borrowed durable application verifier for an explicitly authorized shard.
+pub const Application = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        verify: *const fn (*anyopaque, u64, u64, [32]u8, u64) anyerror!void,
+        outcome: *const fn (*anyopaque, std.mem.Allocator, u64, [32]u8, writes.Command) anyerror!?writes.CommandResult,
+    };
+
+    pub fn verifyRaftReturn(self: Application, group: u64, cut: u64, plan: [32]u8, applied: u64) !void {
+        try self.vtable.verify(self.ptr, group, cut, plan, applied);
+    }
+};
+
+pub const Binding = struct {
+    plan: handoff.ReturnPlan,
+    authorized: [32]u8,
+    application: Application,
+};
+
+pub fn validateBindings(bindings: []const Binding) !void {
+    for (bindings, 0..) |binding, i| {
+        if (!std.mem.eql(u8, &try binding.plan.digest(), &binding.authorized)) return error.ConflictingHandoff;
+        for (bindings[0..i]) |previous| {
+            if (previous.plan.target_group == binding.plan.target_group) return error.ConflictingHandoff;
+        }
+    }
+}
+
+/// Holds the lifetime of the mounted WAL. Inspecting a preloaded projection
+/// never grants authority to mount a different or ordinary replica root.
+pub const Guard = struct {
+    alloc: std.mem.Allocator,
+    group: u64,
+    plan: [32]u8,
+    application: Application,
+    downstream: ?raft.core.ProposalAdmission,
+
+    pub fn admission(self: *Guard) raft.core.ProposalAdmission {
+        return .{ .ptr = self, .check = check };
+    }
+
+    pub fn fromAdmission(value: ?raft.core.ProposalAdmission) ?*Guard {
+        const current = value orelse return null;
+        if (current.check != &check) return null;
+        return @ptrCast(@alignCast(current.ptr));
+    }
+
+    pub fn outcome(self: *const Guard, command: writes.Command) !?writes.CommandResult {
+        return self.application.vtable.outcome(self.application.ptr, self.alloc, self.group, self.plan, command);
+    }
+
+    fn check(ptr: *anyopaque, context: raft.core.ProposalAdmission.Context) !void {
+        const self: *Guard = @ptrCast(@alignCast(ptr));
+        if (context.group_id != self.group) return error.ConflictingHandoff;
+        for (context.proposed_entries) |entry| {
+            if (entry.entry_type != .normal or entry.data.len == 0) continue;
+            const id = context.request_id orelse return error.ReturnRequestIdentityRequired;
+            if (context.proposed_entries.len != 1) return error.ReturnRequestIdentityRequired;
+            if (try self.outcome(.{ .request_id = id, .bytes = entry.data }) != null)
+                return error.ReturnRequestAlreadyApplied;
+        }
+        if (self.downstream) |next| try next.check(next.ptr, context);
+    }
+};

@@ -19,8 +19,32 @@ const std = @import("std");
 const qp = @import("quepaxa");
 const write_contract = @import("../common/replicated_write.zig");
 const outcome_codec = @import("../replication/return_outcome.zig");
+const returned = @import("../raft/return_admission.zig");
 
 pub const encodeOutcome = outcome_codec.encode;
+
+pub fn application(store: anytype) returned.Application {
+    const Store = std.meta.Child(@TypeOf(store));
+    const Adapter = struct {
+        fn verify(ptr: *anyopaque, group: u64, cut: u64, plan: [32]u8, applied: u64) !void {
+            const projection: *Store = @ptrCast(@alignCast(ptr));
+            return projection.verifyRaftReturn(group, cut, plan, applied);
+        }
+
+        fn lookup(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, plan: [32]u8, command: write_contract.Command) !?write_contract.CommandResult {
+            const projection: *Store = @ptrCast(@alignCast(ptr));
+            return outcome(projection, alloc, group, plan, command);
+        }
+    };
+    return .{ .ptr = store, .vtable = &.{ .verify = Adapter.verify, .outcome = Adapter.lookup } };
+}
+
+fn outcome(store: anytype, alloc: std.mem.Allocator, group: u64, plan: [32]u8, command: write_contract.Command) !?write_contract.CommandResult {
+    const value = qp.commandDigest(command.request_id, command.bytes);
+    const receipt = (try store.raftReturnReceipt(alloc, group, plan, command.request_id, value)) orelse return null;
+    defer receipt.deinit(alloc);
+    return .{ .applied_index = receipt.index, .rejection = try outcome_codec.decode(receipt.outcome()) };
+}
 
 /// Borrow the guarded projection and the ordinary writer for the same mounted
 /// group. Only requests already executed by QuePaxa are deduplicated here.

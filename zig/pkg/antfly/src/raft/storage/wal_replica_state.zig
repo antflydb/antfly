@@ -128,6 +128,7 @@ pub const WalReplicaState = struct {
     delta_bytes_since_checkpoint: usize = 0,
     checkpoint_encoded_bytes: usize = 0,
     return_guard: ?ReturnGuard = null,
+    return_admission: ?@import("../return_admission.zig").Guard = null,
     stats: WalReplicaStateStats = .{},
 
     pub fn init(
