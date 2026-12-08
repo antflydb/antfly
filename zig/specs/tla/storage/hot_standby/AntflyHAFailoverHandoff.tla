@@ -125,9 +125,15 @@
   AntflyHAFailoverHandoffBadSingleGenerationCheck,
   AntflyHAFailoverHandoffBadNoLateAuthorityUpgrade.
 
-  CORRESPONDENCE TIER: hand-modeled from the code above; no emitter yet.
+  CORRESPONDENCE TIER: trace-backed for the old-primary watchdog, both gates,
+  the write path and promotion: TraceAntflyHAFailoverHandoff replays VOPR
+  `ha-lease-handoff` histories (`make tla-conformance SCENARIO=ha-handoff
+  DOMAIN=ha-handoff TRACE_MODEL_CONFORMANCE=TraceAntflyHAFailoverHandoff`).
+  The operator, Lease service, HTTP boundary, applyDecision and DB commit
+  order are played by the scenario driver, not executed.
 
-  TRACE EVENT VOCABULARY (for a future simulator export; field -> variable)
+  TRACE EVENT VOCABULARY (original proposal; the exported names and fields
+  are listed in TraceAntflyHAFailoverHandoff)
     clock.tick{}                                   -> Tick
     lease.renew{holder}                            -> OpRenew
     lease.transfer{from,to,transitions}            -> OpTransfer
@@ -407,19 +413,23 @@ OldDeadlineLatch ==
                    snapAge, elapsed, renewedSince>>
     /\ UNCHANGED <<leaseVars, oVars, dataVars, cVars, awVars>>
 
-\* applyDecision(.fence): exclusive mutation barrier (no admitted writer),
-\* then publishExternalAuthority(false) and publishPrimaryFence(true).
+\* applyDecision(.fence): exclusive mutation barrier, then
+\* publishExternalAuthority(false) and publishPrimaryFence(true). The writer's
+\* shared lease covers admission through the HA append only; mutation_commit
+\* releases it before waitForDurabilityAndAuthority, so a fence can land while
+\* an appended write waits for durability (its final recheck then fails).
 ApplyOldFence ==
     /\ oLatched
     /\ oRole # "fenced_primary"
-    /\ wState = "idle"
+    /\ wState # "admitted"
     /\ oRole' = "fenced_primary"
     /\ oGranted' = FALSE
     /\ UNCHANGED <<wState, wLsn, oLog>>
     /\ UNCHANGED <<leaseVars, oWdVars, dataVars, cVars, awVars>>
 
 ----------------------------------------------------------------------------
-\* Old primary write path (one in-flight writer holding the shared barrier)
+\* Old primary write path (one in-flight writer; it holds the shared barrier
+\* from admission through the HA append)
 
 OldAdmit ==
     /\ wState = "idle"
