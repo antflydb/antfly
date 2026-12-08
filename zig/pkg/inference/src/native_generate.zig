@@ -684,7 +684,7 @@ fn generateWithResidentPolicy(allocator: std.mem.Allocator, io: std.Io, args: []
         .pjrt => return error.UnexpectedPjrtBackend,
         .wasm => return error.UnexpectedWasmBackend,
     };
-    const idle_prefill_ceiling = @import("execution/architecture_session.zig").cudaTextPrefillCeiling(
+    const idle_prefill_ceiling = @import("execution/architecture_session.zig").cudaCliTextPrefillCeiling(
         model.session,
         prompt_tokens,
         opts.video_path != null or opts.image_count != 0 or opts.audio_count != 0,
@@ -693,6 +693,11 @@ fn generateWithResidentPolicy(allocator: std.mem.Allocator, io: std.Io, args: []
             gpt_config,
             (runtime.scheduler.native_generate.Policy{}).max_idle_prefill_chunk_size,
         ),
+        !opts.a4b_options_explicit and opts.prefill_chunk_size == 0 and opts.raw_prompt and
+            opts.mode == null and opts.compiled_target == null and opts.pipeline_stage == null and
+            opts.draft_model == null and !opts.raw_decode_bench and opts.max_tokens > 0 and opts.max_tokens <= 512 and
+            isPureGreedyConfig(config) and
+            (if (opts.cache_dtype) |dtype| runtime.kv.pool.parseKvDType(dtype) == .f16 else session_factory.recommendedKvDTypeForSession(model.session, backend_kind) == .f16),
     );
     const decoder_runtime_scheduler_override = false;
     var native_generate_lease: ?runtime.scheduler.native_generate.Lease = null;

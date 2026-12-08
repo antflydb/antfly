@@ -1,0 +1,183 @@
+{
+  "host": "Glowworm",
+  "package_sha256": "e2f758cf474b7e0839120705007382d8fd57d64c498b3c68aa51bdb736af981a",
+  "runs": [
+    {
+      "case": "alternate",
+      "cap": 512,
+      "arm": "chunk-only",
+      "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_sha256": "44a5351c9e815fbc33fedb1d4668da809bc6e5c77029e9e325aabff658535ef2",
+      "options": {},
+      "graph_counters": {},
+      "prefill_ms": 4772,
+      "decode_ms": 10816,
+      "fresh_s": 18.670976876281202,
+      "flash_calls": 0,
+      "prefill_calls": 120
+    },
+    {
+      "case": "alternate",
+      "cap": 512,
+      "arm": "control",
+      "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_sha256": "44a5351c9e815fbc33fedb1d4668da809bc6e5c77029e9e325aabff658535ef2",
+      "options": {},
+      "graph_counters": {},
+      "prefill_ms": 5380,
+      "decode_ms": 10805,
+      "fresh_s": 19.17507345788181,
+      "flash_calls": 0,
+      "prefill_calls": 450
+    },
+    {
+      "case": "original",
+      "cap": 512,
+      "arm": "chunk-only",
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "abfe3bc460dd024d86fcaf852ea51642a2132ebe2cdbce36582b47527f31d25a",
+      "options": {},
+      "graph_counters": {},
+      "prefill_ms": 4762,
+      "decode_ms": 10842,
+      "fresh_s": 18.719633236993104,
+      "flash_calls": 0,
+      "prefill_calls": 120
+    },
+    {
+      "case": "original",
+      "cap": 512,
+      "arm": "control",
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "abfe3bc460dd024d86fcaf852ea51642a2132ebe2cdbce36582b47527f31d25a",
+      "options": {},
+      "graph_counters": {},
+      "prefill_ms": 5421,
+      "decode_ms": 10799,
+      "fresh_s": 19.479670570697635,
+      "flash_calls": 0,
+      "prefill_calls": 450
+    }
+  ],
+  "scope": "One warm-file Antfly pair per prompt with default memory in the control and 256 MiB of scratch with requested 1024-row chunks in the candidate. F16 KV and the same packaged binary in both. Neither arm uses Q16 flash.",
+  "decode_screen": {
+    "host": "Glowworm",
+    "package_sha256": "e2f758cf474b7e0839120705007382d8fd57d64c498b3c68aa51bdb736af981a",
+    "flash_flags": [
+      "--a4b-scratch-reserve-mb",
+      "256",
+      "--prefill-chunk-size",
+      "1024"
+    ],
+    "runs": [
+      {
+        "case": "alternate",
+        "cap": 512,
+        "arm": "chunk-only",
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "output_sha256": "44a5351c9e815fbc33fedb1d4668da809bc6e5c77029e9e325aabff658535ef2",
+        "options": {},
+        "graph_counters": {},
+        "prefill_ms": 4762,
+        "decode_ms": 10817,
+        "fresh_s": 18.61558113899082,
+        "flash_calls": 0,
+        "prefill_calls": 120
+      },
+      {
+        "case": "original",
+        "cap": 64,
+        "arm": "chunk-only",
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "c944a11ecef8f988b2dc28a344c0fa7074d6e33152d346191826881121a77ba8",
+        "options": {},
+        "graph_counters": {},
+        "prefill_ms": 4781,
+        "decode_ms": 1318,
+        "fresh_s": 9.083516351878643,
+        "flash_calls": 0,
+        "prefill_calls": 120
+      },
+      {
+        "case": "original",
+        "cap": 64,
+        "arm": "serial-score",
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "c944a11ecef8f988b2dc28a344c0fa7074d6e33152d346191826881121a77ba8",
+        "options": {
+          "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "1"
+        },
+        "graph_counters": {},
+        "prefill_ms": 4791,
+        "decode_ms": 1516,
+        "fresh_s": 9.319483902305365,
+        "flash_calls": 0,
+        "prefill_calls": 120
+      },
+      {
+        "case": "original",
+        "cap": 64,
+        "arm": "graph",
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "c944a11ecef8f988b2dc28a344c0fa7074d6e33152d346191826881121a77ba8",
+        "options": {
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "4352",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC": "1",
+          "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY": "required",
+          "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN": "1"
+        },
+        "graph_counters": {
+          "graph_capture_begins": 1,
+          "graph_capture_replays": 60,
+          "graph_capture_instantiates": 1,
+          "graph_capture_scalar_updates": 5,
+          "graph_capture_persistent_replays": 59
+        },
+        "prefill_ms": 4775,
+        "decode_ms": 1213,
+        "fresh_s": 8.972056700848043,
+        "flash_calls": 0,
+        "prefill_calls": 120
+      },
+      {
+        "case": "original",
+        "cap": 64,
+        "arm": "graph-split32",
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "987b843dee5cc80bee7a09ca68801314228758c190774de940b65deb402fd782",
+        "options": {
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "4352",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC": "1",
+          "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY": "required",
+          "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN": "1",
+          "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION_CHUNK": "32",
+          "ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT": "1"
+        },
+        "graph_counters": {
+          "graph_capture_begins": 1,
+          "graph_capture_replays": 60,
+          "graph_capture_instantiates": 1,
+          "graph_capture_scalar_updates": 5,
+          "graph_capture_persistent_replays": 59
+        },
+        "prefill_ms": 4783,
+        "decode_ms": 892,
+        "fresh_s": 8.681622632779181,
+        "flash_calls": 0,
+        "prefill_calls": 120
+      }
+    ]
+  },
+  "candidate_flags": [
+    "--a4b-scratch-reserve-mb",
+    "256",
+    "--prefill-chunk-size",
+    "1024"
+  ]
+}

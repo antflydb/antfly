@@ -4802,15 +4802,27 @@ pub fn glinerCudaBf16Enabled(session: Session) ?bool {
 /// Choose the measured tensor-core prompt widths before idle scheduler and
 /// scratch admission. A caller with an explicit chunk bypasses this ceiling.
 pub fn cudaTextPrefillCeiling(session: Session, tokens: usize, has_media: bool, ceiling: usize) usize {
+    return cudaTextPrefillCeilingImpl(session, tokens, has_media, ceiling, false);
+}
+
+pub fn cudaCliTextPrefillCeiling(session: Session, tokens: usize, has_media: bool, ceiling: usize, allow_qualified_default: bool) usize {
+    return cudaTextPrefillCeilingImpl(session, tokens, has_media, ceiling, allow_qualified_default);
+}
+
+fn cudaTextPrefillCeilingImpl(session: Session, tokens: usize, has_media: bool, ceiling: usize, allow_qualified_default: bool) usize {
     if (comptime !build_options.enable_cuda) return ceiling;
-    if (has_media or tokens == 0 or tokens > 4096 or session.vtable != &arch_vtable or
-        !platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_TEXT_PREFILL_CHUNKS")) return ceiling;
+    if (has_media or tokens == 0 or tokens > 4096 or session.vtable != &arch_vtable) return ceiling;
+    const requested = platform.env.getenv("ANTFLY_INFERENCE_CUDA_TEXT_PREFILL_CHUNKS");
+    const automatic = requested == null and allow_qualified_default and tokens == 3750;
+    if (!automatic and !platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_TEXT_PREFILL_CHUNKS")) return ceiling;
     const owner: *const ArchSession = @ptrCast(@alignCast(session.ptr));
     if (owner.backend_type != .cuda) return ceiling;
     const compute = owner.backend_data.cuda.compute;
     const experts = if (compute.a4b_runtime) |*resident| resident else return ceiling;
     if (compute.ctx.info.compute_major != 12 or compute.ctx.info.compute_minor != 1 or
         experts.config.residency_mode != .resident) return ceiling;
+    if (automatic and experts.config.safety_reserve_bytes <
+        @as(u64, backend_contracts.qualified_cuda_a4b_scratch_reserve_mb) * 1024 * 1024) return ceiling;
     // 512 rows qualified the short/medium grid. Larger prompts repay the
     // 1,024-row schedule, which admits full-width packed gates when enabled.
     return @min(ceiling, if (tokens <= 1024) @as(usize, 512) else @as(usize, 1024));
