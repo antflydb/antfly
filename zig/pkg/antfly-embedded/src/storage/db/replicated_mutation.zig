@@ -31,6 +31,7 @@ pub const ContextDependencyEffects = struct {
 };
 
 pub const Batch = struct {
+    accepted_inherited_publication: bool = false,
     index_owner_control: ?@import("relational/indexes/owner_control.zig").Frame = null,
     context_dependency_effects: ?ContextDependencyEffects = null,
     request: types.BatchRequest,

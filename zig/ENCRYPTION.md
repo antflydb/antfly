@@ -720,10 +720,13 @@ the selected effects of a Raft plan carrying an inherited audience as
 standby format 37, in the transaction that commits the plan and its Raft
 receipt. Standby applies those effects with the original namespace and
 receipt, then advances its replay cursor in the same transaction.
-Cluster activation still requires a capability check for standby
-readers and promotion, publication dispatch through the standby journal
-with a check for matching dependency state, and resolver opt-in at the
-negotiated floor.
+Formats 38 and 39 identify a successful publication or upload
+finalization that consumed an inherited intent. A standby receiving
+one of these records requires the matching intent and publication
+inputs before advancing its replay cursor. Cluster activation still
+requires support checks for standby readers and promotion, routing
+all publication and upload stages through the ordered journal, and
+resolver opt-in at the negotiated floor.
 
 Randomized ciphertext does not support ordinary equality, range, sort or vector operations on the original value. An optional keyed equality index could support exact lookup of a normalized email address. Use a separate lookup key and explicitly disclose equality and frequency leakage. Range queries, uniqueness checks, foreign keys and joins over protected values each need an explicit supported policy. Reject unsupported definitions before accepting writes. For nested documents, define path and array semantics across whole-document writes, patches and bulk imports so a different write path cannot bypass protection.
 

@@ -10385,6 +10385,11 @@ pub const DB = struct {
     /// receipt remain in the same primary-store transaction.
     pub fn applyReplicatedBatch(self: *DB, mutation: replicated_mutation.Batch, sequence: u64) !void {
         if (comptime storage_engine.enabled) return storage_engine.call("applyReplicatedBatch", .{ self, mutation, sequence });
+        if (mutation.accepted_inherited_publication and
+            (sequence == 0 or mutation.receipt != .ordered or !mutation.request.record_context_artifact_audience or
+                mutation.index_owner_control != null or mutation.context_dependency_effects != null or
+                !types.canBindContextArtifactOutput(mutation.request)))
+            return error.InvalidBatchRequest;
         if (mutation.context_dependency_effects) |frame| {
             if (mutation.receipt != .none or mutation.index_owner_control != null) return error.InvalidBatchRequest;
             try replication_effects_mod.validateContextDependencyEffectsRequest(mutation.request);
@@ -10518,6 +10523,7 @@ pub const DB = struct {
             .wait_for_sync_level = false,
             .bypass_replication_write_gate = true,
             .replication_applied_lsn_marker = sequence,
+            .require_inherited_publication = mutation.accepted_inherited_publication,
         };
         switch (mutation.receipt) {
             .native => |position| options.native_topology_position = position,
@@ -37665,6 +37671,12 @@ pub const DB = struct {
                 return self.applyArtifactPublicationBatch(publication_request, publication_opts);
             }
         }
+        if (opts.require_inherited_publication) {
+            // Any accepted finalize that reaches here failed to assemble its
+            // original upload. The ordinary no-op would consume its WAL LSN.
+            if (try self.replicationMutationAlreadyApplied(opts.replication_applied_lsn_marker.?)) return;
+            return error.InheritedPublicationReplayMismatch;
+        }
         var replication_mutation = if (opts.bypass_replication_write_gate) null else self.acquireReplicationMutationShared();
         defer if (replication_mutation) |*lease| lease.release();
         if (!opts.bypass_replication_write_gate) {
@@ -37746,6 +37758,7 @@ pub const DB = struct {
     }
 
     fn rejectArtifactPublicationAssumeApply(self: *DB, command: @import("artifact_publication.zig").Command, opts: BatchExecutionOptions, replication_payload: ?[]const u8, reason: @import("artifact_publication.zig").Rejection, apply_held: *bool) !void {
+        if (opts.require_inherited_publication) return error.InheritedPublicationReplayMismatch;
         if (opts.dag_publication_resolution != null) return error.GraphConstraintNotReady;
         // A source/catalog race is an ordered outcome, not an apply failure.
         // Keep accepted provenance intact and commit the rejection with the
@@ -37784,6 +37797,8 @@ pub const DB = struct {
         const inventory = @import("artifact_inventory.zig");
         try publication.validateRequest(self.alloc, req);
         const command = req.artifact_publication orelse return error.InvalidBatchRequest;
+        if (opts.require_inherited_publication and
+            (!req.record_context_artifact_audience or !types.canBindContextArtifactOutput(req))) return error.InheritedPublicationReplayMismatch;
         const entry = opts.ordered_apply_receipt orelse return error.InvalidBatchRequest;
         if (entry.term == 0 or entry.index == 0) return error.InvalidBatchRequest;
         if (opts.dag_publication_resolution != null and (opts.artifact_upload_finalize != null or command.mode != .publish or
@@ -37798,16 +37813,17 @@ pub const DB = struct {
             try self.flushDurableReplicationOutboxes();
             try self.preflightReplicationBatchSyncCommit();
         }
+        const replication_request: types.BatchRequest = if (opts.artifact_upload_finalize) |upload| .{
+            .artifact_publication_transport = upload.control,
+            .bind_context_artifact_output = req.bind_context_artifact_output,
+            .record_context_artifact_audience = req.record_context_artifact_audience,
+            .sync_level = req.sync_level,
+        } else req;
         const replication_payload = if (!opts.bypass_replication_write_gate and self.local_execution.replication_async_batch_mirror != null)
-            if (opts.artifact_upload_finalize) |upload|
-                try replication_effects_mod.encodeArtifactPublicationTransportMutationRequestAlloc(self.alloc, .{
-                    .artifact_publication_transport = upload.control,
-                    .bind_context_artifact_output = req.bind_context_artifact_output,
-                    .record_context_artifact_audience = req.record_context_artifact_audience,
-                    .sync_level = req.sync_level,
-                }, entry)
+            if (opts.artifact_upload_finalize != null)
+                try replication_effects_mod.encodeArtifactPublicationTransportMutationRequestAlloc(self.alloc, replication_request, entry)
             else
-                try replication_effects_mod.encodeArtifactPublicationMutationRequestAlloc(self.alloc, req, entry)
+                try replication_effects_mod.encodeArtifactPublicationMutationRequestAlloc(self.alloc, replication_request, entry)
         else
             null;
         defer if (replication_payload) |value| self.alloc.free(value);
@@ -38024,7 +38040,11 @@ pub const DB = struct {
         try self.tryLockApplyForPortableRuntime();
         var apply_held = true;
         defer if (apply_held) self.core.unlockApply();
-        if (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), entry) == .already_applied) return;
+        if (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), entry) == .already_applied) {
+            if (opts.require_inherited_publication and !try self.replicationMutationAlreadyApplied(opts.replication_applied_lsn_marker.?))
+                return error.InheritedPublicationReplayMismatch;
+            return;
+        }
         var namespace: [24]u8 = undefined;
         doc_identity.encodeNamespace(&namespace, self.core.identity_namespace);
         if (!std.mem.eql(u8, &namespace, &command.namespace)) return error.IdentityNamespaceMismatch;
@@ -38257,6 +38277,9 @@ pub const DB = struct {
         const Guard = struct {
             db: *DB,
             replication_payload: ?[]const u8,
+            replication_request: *const types.BatchRequest,
+            replaying: bool,
+            require_inherited_publication: bool,
             command: publication.Command,
             bind_context_artifact_output: bool,
             record_context_artifact_audience: bool,
@@ -38289,9 +38312,19 @@ pub const DB = struct {
                 try guard.prepared.bindDagPublication(txn, guard.command);
                 try guard.stageMetadata(alloc, txn);
                 if (guard.command.producer_kind == .resolver) try @import("artifact_publication_resolution.zig").stageHandoff(alloc, txn, guard.command);
-                try guard.db.promoteContextIntentsTxn(alloc, txn, guard.command, guard.bind_context_artifact_output, guard.record_context_artifact_audience);
-                try DB.completeArtifactUpload(txn, guard.upload, .{ .term = guard.position.raft.term, .index = guard.position.raft.index });
-                try guard.db.stageRestoreStagingReplicationOutbox(txn, guard.replication_payload);
+                const inherited = guard.db.promoteContextIntentsTxn(alloc, txn, guard.command, guard.bind_context_artifact_output, guard.record_context_artifact_audience, guard.require_inherited_publication) catch |err| switch (err) {
+                    error.EnrichmentSourceChanged => if (guard.require_inherited_publication) return error.InheritedPublicationReplayMismatch else return err,
+                    else => return err,
+                };
+                if (guard.replaying and inherited != guard.require_inherited_publication) return error.InheritedPublicationReplayMismatch;
+
+                const receipt: OrderedApplyReceipt = .{ .term = guard.position.raft.term, .index = guard.position.raft.index };
+                try DB.completeArtifactUpload(txn, guard.upload, receipt);
+                if (inherited and guard.replication_payload != null) {
+                    const payload = try replication_effects_mod.encodeAcceptedInheritedPublicationAlloc(alloc, guard.replication_request.*, receipt);
+                    defer alloc.free(payload);
+                    try guard.db.stageRestoreStagingReplicationOutbox(txn, payload);
+                } else try guard.db.stageRestoreStagingReplicationOutbox(txn, guard.replication_payload);
             }
 
             fn validateInputs(guard: *@This(), alloc: Allocator, txn: anytype) !void {
@@ -38309,7 +38342,7 @@ pub const DB = struct {
                 try publication.stageArtifactRevisions(alloc, txn, guard.command, guard.position);
             }
         };
-        var guard: Guard = .{ .db = self, .replication_payload = replication_payload, .command = command, .bind_context_artifact_output = req.bind_context_artifact_output, .record_context_artifact_audience = req.record_context_artifact_audience, .sequence = sequence, .prepared = prepared_value, .coverage = prepared_value.coverage, .chunk_fence = prepared_value.chunk_fence, .chunk_vector_fence = prepared_value.chunk_vector_fence, .asset_upstream_fences = prepared_value.asset_upstream_fences, .position = .{ .raft = .{ .term = entry.term, .index = entry.index } }, .proof = prepared_proof orelse return error.ArtifactCatalogCorrupt, .document_references = if (prepared_document_refs) |*value| value else return error.ArtifactCatalogCorrupt, .upload = opts.artifact_upload_finalize };
+        var guard: Guard = .{ .db = self, .replication_payload = replication_payload, .replication_request = &replication_request, .replaying = opts.replication_applied_lsn_marker != null, .require_inherited_publication = opts.require_inherited_publication, .command = command, .bind_context_artifact_output = req.bind_context_artifact_output, .record_context_artifact_audience = req.record_context_artifact_audience, .sequence = sequence, .prepared = prepared_value, .coverage = prepared_value.coverage, .chunk_fence = prepared_value.chunk_fence, .chunk_vector_fence = prepared_value.chunk_vector_fence, .asset_upstream_fences = prepared_value.asset_upstream_fences, .position = .{ .raft = .{ .term = entry.term, .index = entry.index } }, .proof = prepared_proof orelse return error.ArtifactCatalogCorrupt, .document_references = if (prepared_document_refs) |*value| value else return error.ArtifactCatalogCorrupt, .upload = opts.artifact_upload_finalize };
         if (opts.dag_publication_resolution) |generated| {
             var manager = try transactions_mod.TxnManager.init(self.alloc, self.core.store);
             defer manager.deinit();
@@ -38460,13 +38493,14 @@ pub const DB = struct {
     /// Inside an ordered publication's commit, on every replica: promote the
     /// context publish intent recorded for each published asset output (by
     /// exact output digest), so dependency state lands with the artifact.
-    fn promoteContextIntentsTxn(self: *DB, alloc: Allocator, txn: anytype, command: anytype, bind_output: bool, record_audience: bool) !void {
-        if (!self.core.index_manager.hasAssetContextSources()) return;
+    fn promoteContextIntentsTxn(self: *DB, alloc: Allocator, txn: anytype, command: anytype, bind_output: bool, record_audience: bool, require_inherited: bool) !bool {
+        if (!require_inherited and !self.core.index_manager.hasAssetContextSources()) return false;
         // Only context-bound enrichment outputs carry an execution identity
         // (their rendered context). Their dependency state must land with
         // them: an intent superseded by a newer source change (or missing)
         // means the output was built from stale context and must not publish.
         const context_bound = command.producer_kind == .enrichment and command.execution_identity != null;
+        var inherited = false;
         for (command.mutations) |effect| {
             const value = effect.value orelse continue;
             var ref = (artifact_ids.decodeArtifactRefAlloc(alloc, effect.key) catch null) orelse continue;
@@ -38478,9 +38512,11 @@ pub const DB = struct {
             var plan = context_dependency_store.Plan.init(alloc);
             defer plan.deinit();
             const promoted = try context_dependency_store.planPromoteIntent(alloc, reader.reader(), &plan, ref.document_id, ref.name, output_digest, bind_output and context_bound, record_audience and context_bound, if (context_bound) command.execution_identity else null);
-            if (context_bound and !promoted) return error.EnrichmentSourceChanged;
+            if (context_bound and promoted == .none) return error.EnrichmentSourceChanged;
+            inherited = inherited or promoted == .inherited;
             try context_dependency_store.applyPlanToTxn(txn, &plan);
         }
+        return inherited;
     }
 
     fn applyArtifactCatalogBatch(self: *DB, req: types.BatchRequest, opts: BatchExecutionOptions) !void {
@@ -177690,6 +177726,45 @@ test "db read-only reopen restores context topology without writing it" {
     try readonly.setContextDependencyHost("lite:1", &inbound, null, null);
 }
 
+test "db standby accepted inherited publication requires its upload before advancing" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("context-publication-standby");
+    defer tmp.cleanup();
+    const namespace: doc_identity.Namespace = .{ .table_id = 12, .shard_id = 34, .range_id = 56 };
+    var db = try DB.open(alloc, tmp.path(), .{
+        .identity_namespace = namespace,
+        .start_optional_runtimes = false,
+        .start_index_workers = false,
+    });
+    defer db.close();
+    var namespace_bytes: [24]u8 = undefined;
+    doc_identity.encodeNamespace(&namespace_bytes, namespace);
+    const payload = try replication_effects_mod.encodeAcceptedInheritedPublicationAlloc(alloc, .{
+        .artifact_publication_transport = .{
+            .action = .finalize,
+            .namespace = namespace_bytes,
+            .publication_digest = @splat(1),
+            .manifest_root = @splat(2),
+        },
+        .bind_context_artifact_output = true,
+        .record_context_artifact_audience = true,
+    }, .{ .term = 1, .index = 2 });
+    defer alloc.free(payload);
+    const record: @import("replication_record.zig").RecordView = .{
+        .kind = .batch_mutation,
+        .payload_codec = .json,
+        .cluster_id = 1,
+        .timeline_id = 1,
+        .epoch = 1,
+        .lsn = 1,
+        .previous_lsn = 0,
+        .payload = payload,
+    };
+    try std.testing.expectError(error.InheritedPublicationReplayMismatch, @import("replication_ingress.zig").applyRecord(&db, record));
+    try std.testing.expectEqual(@as(u64, 0), try db.replicationAppliedSequence());
+    try std.testing.expect((try db.orderedApplyReceipt()) == null);
+}
+
 test "db ordered context-bound publication requires its promoted dependency intent" {
     const alloc = std.testing.allocator;
     const publication = @import("artifact_publication.zig");
@@ -177712,10 +177787,10 @@ test "db ordered context-bound publication requires its promoted dependency inte
     // Context-bound output with no intent for these bytes (superseded or
     // never recorded): the publication must not commit.
     command.execution_identity = @splat(3);
-    try std.testing.expectError(error.EnrichmentSourceChanged, db.promoteContextIntentsTxn(alloc, &txn, command, false, false));
+    try std.testing.expectError(error.EnrichmentSourceChanged, db.promoteContextIntentsTxn(alloc, &txn, command, false, false, false));
     // Outputs that are not context-bound keep the old, optional promotion.
     command.execution_identity = null;
-    try db.promoteContextIntentsTxn(alloc, &txn, command, false, false);
+    try std.testing.expect(!try db.promoteContextIntentsTxn(alloc, &txn, command, false, false, false));
 
     const store = context_dependency_store;
     var reader = store.TxnReader(@TypeOf(txn)){ .txn = &txn };
@@ -177740,13 +177815,13 @@ test "db ordered context-bound publication requires its promoted dependency inte
 
     // An older execution can generate identical bytes. It cannot take the
     // newer capture's place or consume its pending publication.
-    try std.testing.expectError(error.EnrichmentSourceChanged, db.promoteContextIntentsTxn(alloc, &txn, command, false, false));
+    try std.testing.expectError(error.EnrichmentSourceChanged, db.promoteContextIntentsTxn(alloc, &txn, command, false, false, false));
     const stale_fingerprint: store.Digest = @splat(3);
     command.execution_identity = store.contextExecutionIdentity(&stale_fingerprint);
-    try std.testing.expectError(error.EnrichmentSourceChanged, db.promoteContextIntentsTxn(alloc, &txn, command, true, true));
+    try std.testing.expectError(error.EnrichmentSourceChanged, db.promoteContextIntentsTxn(alloc, &txn, command, true, true, true));
     try std.testing.expect((try store.loadBoundManifest(alloc, reader.reader(), "doc:a", "summary", effect.value.?)) == null);
     command.execution_identity = store.contextExecutionIdentity(&fingerprint);
-    try db.promoteContextIntentsTxn(alloc, &txn, command, true, true);
+    try std.testing.expect(try db.promoteContextIntentsTxn(alloc, &txn, command, true, true, true));
     const manifest = (try store.loadBoundManifest(alloc, reader.reader(), "doc:a", "summary", effect.value.?)).?;
     defer alloc.free(manifest);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "srv:10") != null);

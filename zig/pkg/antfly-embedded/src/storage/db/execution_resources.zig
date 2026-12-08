@@ -1330,6 +1330,7 @@ pub const BatchExecutionOptions = struct {
     restore_replication_request: ?types.BatchRequest = null,
     /// Borrowed upload identity. Finalization retires staged bytes in the
     /// same transaction as either accepted effects or a durable rejection.
+    require_inherited_publication: bool = false,
     artifact_upload_finalize: ?@import("artifact_publication_transport.zig").Finalization = null,
     dag_publication_resolution: ?struct {
         upload: @import("artifact_publication_transport.zig").DagCustody,

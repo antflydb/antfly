@@ -97,7 +97,7 @@ pub fn normalizeBatch(payload: effects.BatchMutationPayload) !@import("replicate
         try effects.validateIndexOwnerPayload(payload);
         return .{ .request = .{}, .index_owner_control = frame, .receipt = .{ .native = frame.position } };
     }
-    return .{ .request = payload.request, .receipt = if (payload.native_topology_position) |position|
+    return .{ .request = payload.request, .accepted_inherited_publication = payload.accepted_inherited_publication != null, .receipt = if (payload.native_topology_position) |position|
         .{ .native = position }
     else if (payload.ordinary_raft_entry orelse payload.artifact_publication_raft_entry orelse payload.artifact_publication_transport_raft_entry orelse payload.merge_proof_adoption_raft_entry orelse payload.artifact_catalog_raft_entry orelse payload.initial_child_raft_entry orelse payload.graph_retirement_raft_entry orelse payload.restore_generation_admission_raft_entry) |entry|
         .{ .ordered = entry }
