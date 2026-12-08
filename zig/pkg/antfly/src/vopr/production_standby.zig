@@ -120,8 +120,14 @@ pub const Owners = struct {
         return .{ .metadata_group_id = 6849, .tables = @constCast(&tables), .ranges = @constCast(&ranges) };
     }
     fn freeRouting(_: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {}
+    /// Public reads and writes fence on the table's privacy policy version.
+    /// `standby_docs` declares no privacy policy, which production reports as
+    /// the all-zero version.
+    fn privacyBinding(_: *anyopaque, _: []const u8, _: ?u64) !metadata_api.PrivacyPolicyBinding {
+        return .{ .metadata_group_id = 6849, .metadata_incarnation = null, .catalog_revision = 0, .policy_version = @splat(0) };
+    }
     fn catalogSource(self: *Owners) catalog.CatalogSource {
-        return .{ .ptr = self, .io = @import("antfly_runtime_abi").io_abi.Borrow.init(&self.io), .vtable = &.{ .admin_snapshot = snapshot, .free_admin_snapshot = freeSnapshot, .routing_snapshot = routing, .linearizable_routing_snapshot = routing, .free_routing_snapshot = freeRouting } };
+        return .{ .ptr = self, .io = @import("antfly_runtime_abi").io_abi.Borrow.init(&self.io), .vtable = &.{ .admin_snapshot = snapshot, .free_admin_snapshot = freeSnapshot, .routing_snapshot = routing, .linearizable_routing_snapshot = routing, .free_routing_snapshot = freeRouting, .privacy_policy_binding = privacyBinding } };
     }
     fn statusSource(self: *Owners) api.StatusSource {
         return .{ .ptr = self, .vtable = &.{ .status = status, .admin_snapshot = snapshot, .free_admin_snapshot = freeSnapshot, .routing_snapshot = routing, .linearizable_routing_snapshot = routing, .free_routing_snapshot = freeRouting } };
@@ -140,7 +146,10 @@ pub const Owners = struct {
         var client = api_client.ApiHttpClient.init(self.alloc, executor);
         var response = try client.fetchBatchResponse(uri, "standby_docs", body);
         defer response.deinit(self.alloc);
-        if (response.status != 201 and response.status != 202) return error.ProductionStandbyPublicWriteRejected;
+        if (response.status != 201 and response.status != 202) {
+            std.debug.print("standby write status={d} body={s}\n", .{ response.status, response.body });
+            return error.ProductionStandbyPublicWriteRejected;
+        }
     }
     pub fn verify(self: *Owners, executor: http.RequestExecutor, uri: []const u8, key: []const u8, value: []const u8) !void {
         // Standby reads explicitly request the supported stale-read policy;
