@@ -203,7 +203,149 @@ pub fn stageForBatch(
 pub fn artifactValuesJsonAlloc(alloc: Allocator, primary: *docstore_mod.DocStore, manager: anytype, doc_key: []const u8, names: []const []const u8) ![]u8 {
     var reader = try StoreReader.init(primary);
     defer reader.deinit();
-    return artifactValuesFromReaderAlloc(alloc, reader.reader(), manager, doc_key, names);
+    return artifactValuesFromReaderAlloc(alloc, reader.reader(), manager, doc_key, names, null);
+}
+
+/// Both point reads and prefix scans run on the same storage transaction.
+/// The caller owns the arena used for the response and its source identities.
+pub fn captureArtifactInputs(a: Allocator, primary: *docstore_mod.DocStore, manager: anytype, doc_key: []const u8, names: []const []const u8, own_table_id: u64) !@import("context_host_wire.zig").CapturedArtifactInputs {
+    var snapshot = try primary.beginReadTxnWithBlockCacheAdmission(.transient);
+    defer snapshot.abort();
+    var reader: store.TxnReader(@TypeOf(snapshot)) = .{ .txn = &snapshot };
+    var audience: InputAudience = .{ .own_table_id = own_table_id };
+    const values = try artifactValuesFromReaderAlloc(a, reader.reader(), manager, doc_key, names, @as(?*InputAudience, &audience));
+    std.mem.sort([]const u8, audience.identities.keys(), {}, struct {
+        fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
+            return std.mem.lessThan(u8, lhs, rhs);
+        }
+    }.lessThan);
+    return .{
+        .values_json = values,
+        .inherited_source_table_ids = audience.identities.keys(),
+        .complete = audience.complete,
+    };
+}
+
+const InputAudience = struct {
+    own_table_id: u64,
+    identities: std.StringArrayHashMapUnmanaged(void) = .empty,
+    complete: bool = true,
+
+    fn add(self: *InputAudience, a: Allocator, raw_identity: []const u8) !void {
+        var buffer: [store.max_server_table_identity_len]u8 = undefined;
+        if (raw_identity.len == 0 and self.own_table_id == 0) return;
+        const identity = if (raw_identity.len == 0) store.formatServerTableIdentity(&buffer, self.own_table_id) else raw_identity;
+        if (store.parseServerTableIdentity(identity) == null) {
+            self.complete = false;
+            return;
+        }
+        if (!self.identities.contains(identity)) try self.identities.put(a, try a.dupe(u8, identity), {});
+    }
+
+    fn captureAsset(self: *InputAudience, a: Allocator, reader: store.Reader, doc_key: []const u8, cfg: anytype, payload: []const u8) !void {
+        const encoded = (try store.loadBoundManifest(a, reader, doc_key, cfg.name, payload)) orelse {
+            self.complete = false;
+            return;
+        };
+        defer a.free(encoded);
+        var manifest = try store.decodeManifestAlloc(a, encoded);
+        defer manifest.deinit();
+        const fields = manifest.value().object;
+        const frontier = fields.get("frontier") orelse return error.InvalidDependencyState;
+        if (frontier != .string or frontier.string.len == 0) return error.InvalidDependencyState;
+        var sources = try std.json.parseFromSlice(std.json.Value, a, frontier.string, .{});
+        defer sources.deinit();
+        if (sources.value != .object) return error.InvalidDependencyState;
+        if (!try store.publicationAudienceQualified(a, reader, cfg.name, sources.value.object.keys()))
+            self.complete = false;
+        for (sources.value.object.keys(), sources.value.object.values()) |identity, position| {
+            if (position != .string) return error.InvalidDependencyState;
+            try self.add(a, identity);
+        }
+        if (fields.get("inherited_source_table_ids")) |inherited| {
+            for (inherited.array.items) |identity| try self.add(a, identity.string);
+            return;
+        }
+        // A legacy capture can prove a direct context only when the current
+        // declaration matches the bound manifest and needs no generated data.
+        if (cfg.context_sources_json.len == 0 or cfg.source_artifact_name.len != 0 or
+            cfg.neighbor_context_json.len != 0 or cfg.prior_context_json.len != 0)
+        {
+            self.complete = false;
+            return;
+        }
+        var declaration = try ctx.parseStoredJson(a, cfg.context_sources_json);
+        defer declaration.deinit();
+        const digest = fields.get("config_digest") orelse return error.InvalidDependencyState;
+        if (digest != .string) return error.InvalidDependencyState;
+        const captured_digest = store.parseRevision(digest.string) orelse return error.InvalidDependencyState;
+        if (!std.mem.eql(u8, &captured_digest, &declaration.digest())) self.complete = false;
+        for (declaration.sources) |src| {
+            if (src.artifact_names.len != 0 or src.kind == .search or
+                (src.kind == .graph and src.graph.include_generated)) self.complete = false;
+        }
+    }
+};
+
+test "artifact input capture qualifies the source audience of the exact bytes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Fixture = struct {
+        entries: std.StringHashMapUnmanaged([]const u8) = .empty,
+
+        fn get(ptr: *anyopaque, alloc: Allocator, key: []const u8) anyerror!?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const value = self.entries.get(key) orelse return null;
+            return try alloc.dupe(u8, value);
+        }
+
+        fn scan(ptr: *anyopaque, start: []const u8, end: []const u8, visitor: store.Reader.Visitor) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            var entries = self.entries.iterator();
+            while (entries.next()) |entry| {
+                const key = entry.key_ptr.*;
+                if (std.mem.order(u8, key, start) == .lt or std.mem.order(u8, key, end) != .lt) continue;
+                if (!try visitor.visit_fn(visitor.ptr, key, entry.value_ptr.*)) return;
+            }
+        }
+    };
+    var fixture: Fixture = .{};
+    const reader: store.Reader = .{ .ptr = &fixture, .get_fn = Fixture.get, .scan_fn = Fixture.scan };
+    var declaration = try ctx.parsePublicJson(a,
+        \\{"peer":{"document":{"table":"source","key_from":"/ref"},"fields":["title"]}}
+    , "");
+    defer declaration.deinit();
+    @constCast(&declaration.sources[0]).table_id = "srv:10";
+    const config = .{ .name = "summary", .context_sources_json = try declaration.canonicalJsonAlloc(a), .source_artifact_name = "", .neighbor_context_json = "", .prior_context_json = "" };
+    const payload = "bound source input";
+    var digest: store.Digest = undefined;
+    std.crypto.hash.sha2.Sha256.hash(payload, &digest, .{});
+    try fixture.entries.put(a, try store.stateKeyAlloc(a, "row", config.name), try store.encodeStateAlloc(a, .{ .published_version = 1 }));
+    try fixture.entries.put(a, try store.historyKeyAlloc(a, "row", config.name, 1), try store.encodeManifestAlloc(a, .{
+        .version = 1,
+        .generation = 1,
+        .input_fingerprint = @splat(0),
+        .config_digest = declaration.digest(),
+        .frontier = "{\"srv:10\":\"position\"}",
+        .output_digest = digest,
+    }));
+    const prefix = try store.publicationAudiencePrefixAlloc(a, config.name);
+    try fixture.entries.put(a, try std.mem.concat(a, u8, &.{ prefix, "srv:10" }), "");
+
+    var capture: InputAudience = .{ .own_table_id = 20 };
+    try capture.captureAsset(a, reader, "row", config, payload);
+    try std.testing.expect(capture.complete);
+    try std.testing.expectEqualStrings("srv:10", capture.identities.keys()[0]);
+    var replacement: InputAudience = .{ .own_table_id = 20 };
+    try replacement.captureAsset(a, reader, "row", config, "replacement");
+    try std.testing.expect(!replacement.complete);
+    try std.testing.expectEqual(@as(usize, 0), replacement.identities.count());
+
+    try fixture.entries.put(a, try std.mem.concat(a, u8, &.{ prefix, store.missing_restored_audience }), "");
+    var restored: InputAudience = .{ .own_table_id = 20 };
+    try restored.captureAsset(a, reader, "row", config, payload);
+    try std.testing.expect(!restored.complete);
 }
 
 fn appendPayloadValue(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), raw: []const u8) !void {
@@ -218,7 +360,7 @@ fn appendPayloadValue(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), raw: [
     }
 }
 
-fn artifactValuesFromReaderAlloc(alloc: Allocator, reader: store.Reader, manager: anytype, doc_key: []const u8, names: []const []const u8) ![]u8 {
+fn artifactValuesFromReaderAlloc(alloc: Allocator, reader: store.Reader, manager: anytype, doc_key: []const u8, names: []const []const u8, audience: anytype) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
     try out.append(alloc, '{');
@@ -227,14 +369,18 @@ fn artifactValuesFromReaderAlloc(alloc: Allocator, reader: store.Reader, manager
         try ctx.appendJsonString(alloc, &out, name);
         try out.append(alloc, ':');
         const start = out.items.len;
-        if (manager.getEnrichment(.asset, name) != null) {
+        if (manager.getEnrichment(.asset, name)) |cfg| {
             const key = try internal_keys.artifactNamedPrefixAlloc(alloc, doc_key, "asset", name);
             defer alloc.free(key);
             if (try reader.get(alloc, key)) |raw| {
                 defer alloc.free(raw);
+                if (audience) |capture| try capture.captureAsset(alloc, reader, doc_key, cfg, raw);
                 try appendPayloadValue(alloc, &out, raw);
+            } else if (audience) |capture| {
+                capture.complete = false;
             }
         } else if (manager.getEnrichment(.embedding, name) != null) {
+            if (audience) |capture| capture.complete = false;
             const key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, doc_key, name);
             defer alloc.free(key);
             if (try reader.get(alloc, key)) |raw| {
@@ -249,6 +395,7 @@ fn artifactValuesFromReaderAlloc(alloc: Allocator, reader: store.Reader, manager
                 }
             }
         } else if (manager.getEnrichment(.chunk, name) != null) {
+            if (audience) |capture| capture.complete = false;
             const prefix = try internal_keys.artifactNamedPrefixAlloc(alloc, doc_key, "chunk", name);
             defer alloc.free(prefix);
             const record_prefix = try std.mem.concat(alloc, u8, &.{ prefix, &.{internal_keys.chunk_record_kind} });
@@ -269,7 +416,7 @@ fn artifactValuesFromReaderAlloc(alloc: Allocator, reader: store.Reader, manager
             var collect = Collect{ .alloc = alloc, .out = &out };
             try reader.scanPrefix(alloc, record_prefix, .{ .ptr = &collect, .visit_fn = Collect.visit });
             try out.append(alloc, ']');
-        }
+        } else if (audience) |capture| capture.complete = false;
         if (out.items.len == start) try out.appendSlice(alloc, "null");
     }
     try out.append(alloc, '}');
@@ -280,7 +427,7 @@ fn artifactValuesFromReaderAlloc(alloc: Allocator, reader: store.Reader, manager
 fn logicalRowAlloc(a: Allocator, reader: store.Reader, manager: anytype, doc_key: []const u8, doc_json: []const u8, names: []const []const u8) ![]const u8 {
     var row = std.json.parseFromSliceLeaky(std.json.Value, a, doc_json, .{}) catch return doc_json;
     if (row != .object) return doc_json;
-    const values = try artifactValuesFromReaderAlloc(a, reader, manager, doc_key, names);
+    const values = try artifactValuesFromReaderAlloc(a, reader, manager, doc_key, names, null);
     try row.object.put(a, "_artifacts", try std.json.parseFromSliceLeaky(std.json.Value, a, values, .{}));
     return std.json.Stringify.valueAlloc(a, row, .{});
 }
@@ -390,7 +537,7 @@ fn planGenerated(alloc: Allocator, reader: store.Reader, plan: *store.Plan, mana
     };
     var changes = std.ArrayListUnmanaged(notices.RowChange).empty;
     for (docs.keys()) |doc| {
-        const values = try artifactValuesFromReaderAlloc(a, reader, manager, doc, specs.artifact_names);
+        const values = try artifactValuesFromReaderAlloc(a, reader, manager, doc, specs.artifact_names, null);
         const shadow = try reader.get(a, try notices.shadowKeyAlloc(a, doc));
         var base: std.json.Value = .{ .object = .empty };
         if (shadow) |raw| if (raw.len >= 32 and std.mem.eql(u8, raw[0..32], &specs.fields_digest)) {

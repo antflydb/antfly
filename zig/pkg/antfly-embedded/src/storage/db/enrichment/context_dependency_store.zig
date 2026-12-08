@@ -822,30 +822,41 @@ pub fn loadBoundManifest(
     if (inherited) |identities| {
         // Restore can rename or quarantine a source identity. A manifest
         // copied from an older namespace does not itself qualify its IDs.
-        const prefix = try publicationAudiencePrefixAlloc(alloc, artifact);
-        defer alloc.free(prefix);
-        const unqualified_prefix = try std.mem.concat(alloc, u8, &.{ prefix, restored_audience_identity_prefix });
-        defer alloc.free(unqualified_prefix);
-        var unqualified = false;
-        const Check = struct {
-            fn visit(ptr: *anyopaque, _: []const u8, _: []const u8) anyerror!bool {
-                const found: *bool = @ptrCast(@alignCast(ptr));
-                found.* = true;
-                return false;
-            }
-        };
-        try reader.scanPrefix(alloc, unqualified_prefix, .{ .ptr = &unqualified, .visit_fn = Check.visit });
-        if (unqualified) return null;
-        for (identities.array.items) |identity| {
-            const audience_key = try std.mem.concat(alloc, u8, &.{ prefix, identity.string });
-            defer alloc.free(audience_key);
-            const value = (try reader.get(alloc, audience_key)) orelse return null;
-            defer alloc.free(value);
-            if (value.len != 0) return error.InvalidDependencyState;
-        }
+        const ids = try alloc.alloc([]const u8, identities.array.items.len);
+        defer alloc.free(ids);
+        for (ids, identities.array.items) |*id, identity| id.* = identity.string;
+        if (!try publicationAudienceQualified(alloc, reader, artifact, ids)) return null;
     }
     transfer = true;
     return raw;
+}
+
+/// Check the listed identities against the durable audience in the same cut.
+/// A restored artifact with unresolved identity evidence cannot qualify a
+/// capture, even if a later publication added the same numerical ID.
+pub fn publicationAudienceQualified(alloc: Allocator, reader: Reader, artifact: []const u8, ids: []const []const u8) !bool {
+    const prefix = try publicationAudiencePrefixAlloc(alloc, artifact);
+    defer alloc.free(prefix);
+    const unqualified_prefix = try std.mem.concat(alloc, u8, &.{ prefix, restored_audience_identity_prefix });
+    defer alloc.free(unqualified_prefix);
+    var unqualified = false;
+    const Check = struct {
+        fn visit(ptr: *anyopaque, _: []const u8, _: []const u8) anyerror!bool {
+            const found: *bool = @ptrCast(@alignCast(ptr));
+            found.* = true;
+            return false;
+        }
+    };
+    try reader.scanPrefix(alloc, unqualified_prefix, .{ .ptr = &unqualified, .visit_fn = Check.visit });
+    if (unqualified) return false;
+    for (ids) |identity| {
+        const key = try std.mem.concat(alloc, u8, &.{ prefix, identity });
+        defer alloc.free(key);
+        const value = (try reader.get(alloc, key)) orelse return false;
+        defer alloc.free(value);
+        if (value.len != 0) return error.InvalidDependencyState;
+    }
+    return true;
 }
 
 pub fn membershipDigest(members: []const ctx.ConsumedInput) Digest {

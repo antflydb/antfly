@@ -246,6 +246,32 @@ def test_context_asset_point_projection_requires_source_access(
         return None
 
     assert _wait_until(original_audience_recorded, timeout=60, interval=1)
+    capture_params = {
+        "read_consistency": "read_index",
+        "_relational_topology": json.dumps(
+            {
+                "mode": "context_read",
+                "context": {
+                    "op": "artifact_inputs",
+                    "key": "out:1",
+                    "names": ["brief"],
+                },
+            }
+        ),
+    }
+    unauthenticated = requests.get(audience_url, params=capture_params, timeout=5)
+    assert unauthenticated.status_code == 401, unauthenticated.text
+    capture = requests.get(
+        audience_url,
+        headers=internal_service_headers(),
+        params=capture_params,
+        timeout=5,
+    )
+    capture.raise_for_status()
+    captured = capture.json()
+    assert captured["complete"], captured
+    assert captured["inherited_source_table_ids"] == [f"srv:{source_id}"], captured
+    assert json.loads(captured["values_json"])["brief"] is not None, captured
     api.create_table("proof_replacement", {"num_shards": NUM_SHARDS})
     api.batch_write(
         "proof_replacement",

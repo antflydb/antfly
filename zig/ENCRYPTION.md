@@ -678,6 +678,12 @@ audience entries in the same transaction. It verifies the entries before
 serving that manifest and withholds it if restore left an unresolved
 identity. Writers still need to capture the inherited identities with
 their inputs and negotiate support before emitting version 2 manifests.
+The storage owner exposes a private read for that capture. It returns
+the generated values and source identities from one read transaction.
+The response marks the capture incomplete when publication evidence
+is absent, no longer matches the bytes, or lacks qualified source
+identities after restore. The response carries no row-level or
+field-level grants.
 
 Randomized ciphertext does not support ordinary equality, range, sort or vector operations on the original value. An optional keyed equality index could support exact lookup of a normalized email address. Use a separate lookup key and explicitly disclose equality and frequency leakage. Range queries, uniqueness checks, foreign keys and joins over protected values each need an explicit supported policy. Reject unsupported definitions before accepting writes. For nested documents, define path and array semantics across whole-document writes, patches and bulk imports so a different write path cannot bypass protection.
 

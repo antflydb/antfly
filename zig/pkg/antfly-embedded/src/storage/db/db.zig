@@ -36330,6 +36330,26 @@ pub const DB = struct {
                         try stream.writer.writeAll(values);
                         stream.endWriteRaw();
                     },
+                    .artifact_inputs => {
+                        const wire = @import("context_host_wire.zig");
+                        if (read.key.len == 0 or read.names.len == 0 or read.names.len > wire.max_artifact_publication_audience_names)
+                            return error.InvalidArgument;
+                        self.core.lockApplyShared();
+                        defer self.core.unlockApplyShared();
+                        const range = self.core.byteRange();
+                        if (!context_dependency_store.inRange(read.key, range.start, range.end)) return error.TopologyChanged;
+                        var arena = std.heap.ArenaAllocator.init(alloc);
+                        defer arena.deinit();
+                        const capture = try @import("context_dependency_db.zig").captureArtifactInputs(
+                            arena.allocator(),
+                            self.core.store,
+                            self.core.index_manager,
+                            read.key,
+                            read.names,
+                            self.core.identity_namespace.table_id,
+                        );
+                        try stream.write(capture);
+                    },
                     .artifact_projection_evidence => try self.writeArtifactProjectionEvidence(alloc, read, &stream),
                     .artifact_publication_audience => {
                         const max_names = @import("context_host_wire.zig").max_artifact_publication_audience_names;
@@ -175312,6 +175332,16 @@ test "db context sources evaluate antfly filter trees with storage row filters" 
     try std.testing.expect(publication.payload.len != 0);
     try std.testing.expectEqualStrings(manifest, publication.manifest);
     const wire = @import("context_host_wire.zig");
+    const capture_control = "{\"mode\":\"context_read\",\"context\":{\"op\":\"artifact_inputs\",\"key\":\"doc:a\",\"names\":[\"summary\"]}}";
+    try std.testing.expect(try wire.isPrivateArtifactEvidenceRead(alloc, capture_control));
+    const capture = (try db.lookupRelationalTopology(alloc, capture_control, .{})).?;
+    defer alloc.free(capture.json);
+    var captured = try std.json.parseFromSlice(wire.CapturedArtifactInputs, alloc, capture.json, .{});
+    defer captured.deinit();
+    try std.testing.expect(captured.value.complete);
+    var captured_values = try std.json.parseFromSlice(std.json.Value, alloc, captured.value.values_json, .{});
+    defer captured_values.deinit();
+    try std.testing.expect(captured_values.value.object.get("summary") != null);
     const audience_control = "{\"mode\":\"context_read\",\"context\":{\"op\":\"artifact_publication_audience\",\"key\":\"\",\"names\":[\"summary\",\"missing\"]}}";
     try std.testing.expect(try wire.isPrivateArtifactEvidenceRead(alloc, audience_control));
     var recorded = (try db.lookupRelationalTopology(alloc, audience_control, .{})).?;
@@ -175363,6 +175393,12 @@ test "db context sources evaluate antfly filter trees with storage row filters" 
     var rejected = try std.json.parseFromSlice([]const wire.ArtifactProjectionEvidence, alloc, replaced.json, .{});
     defer rejected.deinit();
     try std.testing.expect(rejected.value[0] == .unavailable);
+    const replacement_capture = (try db.lookupRelationalTopology(alloc, capture_control, .{})).?;
+    defer alloc.free(replacement_capture.json);
+    var captured_replacement = try std.json.parseFromSlice(wire.CapturedArtifactInputs, alloc, replacement_capture.json, .{});
+    defer captured_replacement.deinit();
+    try std.testing.expect(!captured_replacement.value.complete);
+    try std.testing.expectEqual(@as(usize, 0), captured_replacement.value.inherited_source_table_ids.len);
 }
 
 const ContextReplicaPair = struct {

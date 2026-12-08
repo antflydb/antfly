@@ -44,6 +44,8 @@ pub const Op = enum(u32) {
     /// Request: `{"table","envelope","after","limit"}`: the page after key
     /// `after` (exclusive; "" from the start). Response: page.
     scan = 10,
+    /// Request: `{"table","key","names"}`. Response: CapturedArtifactInputs.
+    artifact_inputs = 11,
 };
 
 /// A group-local context read (lookup mode `context_read`), routed by key
@@ -57,8 +59,10 @@ pub const Op = enum(u32) {
 /// `input_table_id`, reported under `own_table_id`.
 /// `artifact_publication_audience`: the union of recorded source table
 /// identities for `names` in a single read transaction.
+/// `artifact_inputs`: the requested values and their inherited source
+/// audience from one owner snapshot.
 pub const ReadRequest = struct {
-    op: enum { edges, artifacts, dependencies, outbox_pending, impact, artifact_projection_evidence, artifact_publication_audience },
+    op: enum { edges, artifacts, dependencies, outbox_pending, impact, artifact_projection_evidence, artifact_publication_audience, artifact_inputs },
     key: []const u8,
     graph_index: []const u8 = "",
     edge_types: []const []const u8 = &.{},
@@ -75,6 +79,12 @@ pub const ReadRequest = struct {
     revision: []const u8 = "",
     transitive: bool = false,
     max_depth: u32 = 8,
+};
+
+pub const CapturedArtifactInputs = struct {
+    values_json: []const u8,
+    inherited_source_table_ids: []const []const u8,
+    complete: bool,
 };
 
 pub const ArtifactProjectionEvidence = union(enum) {
@@ -114,7 +124,8 @@ pub fn isPrivateArtifactEvidenceRead(alloc: Allocator, raw: []const u8) !bool {
     const context = header.value.context orelse return false;
     const op = context.op orelse return false;
     return std.mem.eql(u8, mode, "context_read") and
-        (std.mem.eql(u8, op, "artifact_projection_evidence") or std.mem.eql(u8, op, "artifact_publication_audience"));
+        (std.mem.eql(u8, op, "artifact_projection_evidence") or std.mem.eql(u8, op, "artifact_publication_audience") or
+            std.mem.eql(u8, op, "artifact_inputs"));
 }
 
 /// Page response: `{"rows":[{"key","value"}],"exhausted":bool}`.

@@ -474,10 +474,13 @@ pub const Host = struct {
                 const read = try std.json.Stringify.valueAlloc(a, .{ .mode = "context_read", .context = .{ .op = "edges", .key = body.node, .graph_index = body.graph_index, .edge_types = body.edge_types, .direction = body.direction, .limit = body.limit, .include_generated = body.include_generated } }, .{});
                 return self.groupRead(alloc, a, name, body.node, read);
             },
-            .artifacts => {
+            .artifacts, .artifact_inputs => {
                 const body = try std.json.parseFromSliceLeaky(struct { table: []const u8, key: []const u8, names: []const []const u8 }, a, request, .{ .allocate = .alloc_always });
                 const name = try self.tableName(a, body.table, table_name);
-                const read = try std.json.Stringify.valueAlloc(a, .{ .mode = "context_read", .context = .{ .op = "artifacts", .key = body.key, .names = body.names } }, .{});
+                const read = try std.json.Stringify.valueAlloc(a, .{
+                    .mode = "context_read",
+                    .context = .{ .op = if (op == .artifact_inputs) @as([]const u8, "artifact_inputs") else "artifacts", .key = body.key, .names = body.names },
+                }, .{});
                 return self.groupRead(alloc, a, name, body.key, read);
             },
             .request => {

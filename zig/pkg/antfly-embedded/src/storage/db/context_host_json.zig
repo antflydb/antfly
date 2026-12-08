@@ -148,6 +148,14 @@ pub const Host = struct {
         return self.call.call(alloc, .artifacts, encoded);
     }
 
+    pub fn captureArtifactInputs(self: *Host, alloc: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) !std.json.Parsed(wire.CapturedArtifactInputs) {
+        const encoded = try std.json.Stringify.valueAlloc(alloc, .{ .table = table_id, .key = key, .names = names }, .{});
+        defer alloc.free(encoded);
+        const response = try self.call.call(alloc, .artifact_inputs, encoded);
+        defer alloc.free(response);
+        return std.json.parseFromSlice(wire.CapturedArtifactInputs, alloc, response, .{ .allocate = .alloc_always });
+    }
+
     fn fetchTopology(ptr: *anyopaque, alloc: Allocator) anyerror![]u8 {
         const self: *Host = @ptrCast(@alignCast(ptr));
         return self.call.call(alloc, .topology, "");
@@ -204,6 +212,7 @@ test "json host adapter round trips pages and lookups" {
                 .query, .request, .scan => encodePageAlloc(a, &.{.{ .key = @constCast("r1"), .value = @constCast("{\"t\":\"a\"}") }}, true),
                 .edges => a.dupe(u8, "[{\"edge_type\":\"cites\",\"neighbor\":\"n2\",\"outgoing\":true}]"),
                 .artifacts => a.dupe(u8, "{\"tag\":\"x\"}"),
+                .artifact_inputs => a.dupe(u8, "{\"values_json\":\"{\\\"tag\\\":\\\"x\\\"}\",\"inherited_source_table_ids\":[\"srv:3\"],\"complete\":true}"),
                 .topology => a.dupe(u8, "{\"table_id\":\"srv:1\",\"inbound\":[]}"),
                 .deliver => a.dupe(u8, ""),
             };
@@ -230,6 +239,11 @@ test "json host adapter round trips pages and lookups" {
     try std.testing.expectEqualStrings("n2", edges[0].neighbor);
     const values = try source.artifacts_fn(source.ptr, alloc, "srv:2", "n1", &.{"tag"});
     defer alloc.free(values);
+    var capture = try host.captureArtifactInputs(alloc, "srv:2", "n1", &.{"tag"});
+    defer capture.deinit();
+    try std.testing.expectEqualStrings(values, capture.value.values_json);
+    try std.testing.expectEqualStrings("srv:3", capture.value.inherited_source_table_ids[0]);
+    try std.testing.expect(capture.value.complete);
     try std.testing.expectEqualStrings("{\"tag\":\"x\"}", values);
     const topo = try host.topology().fetch(alloc);
     defer alloc.free(topo);
