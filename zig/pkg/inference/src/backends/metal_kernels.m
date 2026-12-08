@@ -32312,6 +32312,25 @@ static int termite_metal_encode_rms_norm_add_f16_input_on_encoder(
     return 0;
 }
 
+static bool termite_metal_use_tiled_attention_f32(
+    termite_metal_decode_runtime *runtime,
+    const termite_metal_attention_f32_params *params,
+    bool long_decode_default
+) {
+    if (runtime->attention_f32_prefill_pipeline == nil ||
+        params->q_len == 0 || params->head_dim > 1024u) return false;
+    if (params->kv_len <= 2048u) return true;
+    // The long contiguous F32 program was checked on the grouped decode
+    // shape. Its scalar and tiled variants use different reduction orders.
+    const bool long_decode = params->q_len == 1 && params->kv_len <= 4261u &&
+        params->num_heads == 16 && params->num_kv_heads == 2 && params->head_dim == 512 &&
+        params->query_position_offset == params->kv_len - 1 && params->kv_position_offset == 0 &&
+        params->sliding_window == 0 && params->batch == 1 && !params->has_bias && !params->has_mask &&
+        termite_metal_threadgroup_memory_16((params->kv_len + 256u) * sizeof(float)) <= runtime->device.maxThreadgroupMemoryLength;
+    return long_decode && (long_decode_default ||
+        termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_LONG_CONTIGUOUS_F32_DECODE")));
+}
+
 static int termite_metal_encode_attention_f32_on_encoder(
     termite_metal_decode_runtime *runtime,
     id<MTLComputeCommandEncoder> encoder,
@@ -32377,7 +32396,7 @@ static int termite_metal_encode_attention_f32_on_encoder(
         .batch = 1u,
         .reserved0 = 0u,
     };
-    const BOOL use_prefill_tiled = (runtime->attention_f32_prefill_pipeline != nil && q_len >= 1 && kv_tokens <= 2048u && head_dim <= 1024u);
+    const BOOL use_prefill_tiled = termite_metal_use_tiled_attention_f32(runtime, &params, false);
     id<MTLComputePipelineState> pipeline = use_prefill_tiled ? runtime->attention_f32_prefill_pipeline : runtime->attention_f32_pipeline;
     antfly_metal_set_compute_pipeline(encoder, (pipeline));
     termite_metal_bind_four_buffers(encoder, q_buffer, q_offset, k_buffer, k_offset, v_buffer, v_offset, output_buffer, output_offset, &zero_bias, sizeof(zero_bias));
@@ -42326,16 +42345,7 @@ int termite_metal_decode_runtime_apply_attention_f32(
         if (command_buffer == nil) return -10;
         id<MTLComputeCommandEncoder> encoder = termite_metal_tracked_compute_command_encoder_for(command_buffer, TERMITE_METAL_COMPUTE_SOURCE_ATTENTION);
         if (encoder == nil) return -11;
-        // One-row grouped decode otherwise assigns an entire long attention head
-        // to one thread. Reuse the existing tiled reduction for this measured
-        // contiguous F32 layout, within the device's threadgroup storage limit.
-        const BOOL long_grouped_decode = q_len == 1 && kv_len > 2048u && kv_len <= 4261u &&
-            num_heads == 16 && num_kv_heads == 2 && head_dim == 512 &&
-            query_position_offset == kv_len - 1 && kv_position_offset == 0 && sliding_window == 0 &&
-            bias == NULL && mask == NULL &&
-            termite_metal_threadgroup_memory_16((kv_len + 256u) * sizeof(float)) <= runtime->device.maxThreadgroupMemoryLength;
-        const BOOL use_prefill_tiled = runtime->attention_f32_prefill_pipeline != nil && q_len >= 1 &&
-            head_dim <= 1024u && (kv_len <= 2048u || long_grouped_decode);
+        const BOOL use_prefill_tiled = termite_metal_use_tiled_attention_f32(runtime, &params, true);
         antfly_metal_set_compute_pipeline(encoder, ((use_prefill_tiled ? runtime->attention_f32_prefill_pipeline : runtime->attention_f32_pipeline)));
         termite_metal_bind_four_buffers_only(encoder, q_buffer, 0, k_buffer, 0, v_buffer, 0, output_buffer, 0);
         if (bias_buffer != nil) {
@@ -42620,7 +42630,7 @@ static int antfly_metal_apply_attention_f32_device(
             }
             return 0;
         }
-        const BOOL use_prefill_tiled = (runtime->attention_f32_prefill_pipeline != nil && q_len >= 1 && kv_len <= 2048u && head_dim <= 1024u);
+        const BOOL use_prefill_tiled = termite_metal_use_tiled_attention_f32(runtime, &params, false);
         antfly_metal_set_compute_pipeline(encoder, ((use_prefill_tiled ? runtime->attention_f32_prefill_pipeline : runtime->attention_f32_pipeline)));
         termite_metal_bind_four_buffers_only(encoder, q_buffer, q_offset, k_buffer, k_offset, v_buffer, v_offset, output_buffer, output_offset);
         const size_t effective_bias_offset = bias_buffer != nil && bias_handle != NULL ? bias_offset : 0;
