@@ -25961,6 +25961,8 @@ test "httpx inference gateway preserves framed media through raw and named nativ
         calls: usize = 0,
         chunk: bool = false,
         expected_model: []const u8 = "backend",
+        expected_mime: []const u8 = "image/png",
+        expected_bytes: []const u8 = "binary\x00payload",
         fn invoke(context: *const inference_connection_abi.InvokeContext) callconv(.c) inference_connection_abi.Status {
             check(context) catch |err| return inference_connection_abi.statusFromError(err);
             return .ok;
@@ -25974,8 +25976,8 @@ test "httpx inference gateway preserves framed media through raw and named nativ
             var envelope = try httpx.attachment_envelope.parseAlloc(a, context.body.slice(), .{});
             defer envelope.deinit();
             try std.testing.expectEqual(@as(usize, 1), envelope.attachments.len);
-            try std.testing.expectEqualStrings("image/png", envelope.attachments[0].mime_type);
-            try std.testing.expectEqualStrings("binary\x00payload", envelope.attachments[0].data);
+            try std.testing.expectEqualStrings(self.expected_mime, envelope.attachments[0].mime_type);
+            try std.testing.expectEqualStrings(self.expected_bytes, envelope.attachments[0].data);
             const parsed = try std.json.parseFromSlice(std.json.Value, a, envelope.metadata, .{});
             defer parsed.deinit();
             const model = if (self.chunk) parsed.value.object.get("config").?.object.get("model").? else parsed.value.object.get("model").?;
@@ -25993,7 +25995,15 @@ test "httpx inference gateway preserves framed media through raw and named nativ
     var server = ApiHttpServer.init(a, .{ .node_config = &config, .local_inference_connection_target = .{ .capabilities = inference_connection_abi.Capability.streaming_response, .context = &state, .invoke = State.invoke } }, source.iface(), null, null);
     defer server.deinit();
     var handler = AntflyApiHandler{ .api_server = &server };
-    const Case = struct { path: []const u8, operation: []const u8, body: []const u8, model: []const u8 = "backend" };
+    const Case = struct {
+        path: []const u8,
+        operation: []const u8,
+        body: []const u8,
+        model: []const u8 = "backend",
+        sent_mime: []const u8 = "image/png",
+        expected_mime: []const u8 = "image/png",
+        bytes: []const u8 = "binary\x00payload",
+    };
     for ([_]Case{
         .{ .path = "read", .operation = "read", .model = "transcribers/speech", .body = "{\"model\":\"transcribers/speech\",\"audio\":\"attachment:0\",\"retain_artifact\":true}" },
         .{ .path = "read", .operation = "read", .body = "{\"model\":\"local/backend\",\"images\":[{\"url\":\"attachment:0\"}]}" },
@@ -26002,16 +26012,42 @@ test "httpx inference gateway preserves framed media through raw and named nativ
         .{ .path = "read", .operation = "read", .body = "{\"model\":\"local/backend\",\"audio\":\"attachment:0\",\"audio_options\":{\"timestamps\":true}}" },
         .{ .path = "extract", .operation = "extract", .body = "{\"model\":\"extractors/entities\",\"input\":[{\"type\":\"media\",\"data\":\"attachment:0\",\"mime_type\":\"image/png\"}]}" },
         .{ .path = "chunk", .operation = "chunk", .body = "{\"model\":\"chunkers/paragraphs\",\"input\":{\"type\":\"media\",\"data\":\"attachment:0\",\"mime_type\":\"image/png\"}}" },
+        .{
+            .path = "read",
+            .operation = "read",
+            .body = "{\"model\":\"local/backend\",\"audio\":\"attachment:0\"}",
+            .sent_mime = "application/octet-stream",
+            .expected_mime = "audio/wav",
+            .bytes = "RIFF\x24\x00\x00\x00WAVE",
+        },
+        .{
+            .path = "read",
+            .operation = "read",
+            .body = "{\"model\":\"local/backend\",\"images\":[{\"url\":\"attachment:0\"}]}",
+            .sent_mime = "application/octet-stream",
+            .bytes = "\x89PNG\r\n\x1a\n",
+        },
+        .{
+            .path = "chunk",
+            .operation = "chunk",
+            .body = "{\"model\":\"chunkers/paragraphs\",\"input\":{\"type\":\"media\",\"data\":\"attachment:0\"}}",
+            .sent_mime = "application/octet-stream",
+            .expected_mime = "video/webm",
+            .bytes = "\x1a\x45\xdf\xa3\x87\x42\x82\x84webm" ++
+                "\x18\x53\x80\x67\xff\x16\x54\xae\x6b\x85\xae\x83\x83\x81\x01",
+        },
         .{ .path = "generate", .operation = "generate", .body = "{\"model\":\"generators/native\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"media\",\"data\":\"attachment:0\",\"mime_type\":\"image/png\"}]}]}" },
     }) |case| {
         state.expected_model = case.model;
+        state.expected_mime = case.expected_mime;
+        state.expected_bytes = case.bytes;
         state.operation = case.operation;
         state.chunk = std.mem.eql(u8, case.path, "chunk");
         const url = try std.fmt.allocPrint(a, "http://localhost/ai/v1/{s}", .{case.path});
         defer a.free(url);
         var request = try httpx.Request.init(a, .POST, url);
         defer request.deinit();
-        const framed = try httpx.attachment_envelope.encodeAlloc(a, case.body, &.{.{ .mime_type = "image/png", .data = "binary\x00payload" }});
+        const framed = try httpx.attachment_envelope.encodeAlloc(a, case.body, &.{.{ .mime_type = case.sent_mime, .data = case.bytes }});
         defer a.free(framed);
         request.body = framed;
         try request.headers.set("content-type", "Application/Vnd.Antfly.Attachments.V1; version=1");

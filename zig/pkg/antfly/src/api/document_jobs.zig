@@ -170,6 +170,7 @@ fn handleBounded(server: anytype, ctx: *httpx.Context, principal: []const u8, us
         var nodes: usize = 1_000_000;
         try validateTree(request, 0, &nodes);
         try validateSubmission(a, operation, request);
+        _ = try @import("inference_media.zig").normalize(a, &request, null, if (operation == .read) .read else .extract);
         // Persist the effective selector and defaults. Hosted ASR retains its
         // deployment-owned runtime identity, never inline provider settings.
         const selector = request.object.get("model") orelse return error.ModelRequired;

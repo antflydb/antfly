@@ -22,6 +22,8 @@ const gateway = @import("antfly_local_sources").common_inference_gateway;
 const tasks = @import("antfly_local_sources").common_inference_tasks;
 const Json = std.json.Value;
 const payloads = @import("inference_payload.zig");
+const media_types = @import("inference_media.zig");
+const data_uri = @import("antfly_scraping").data_uri;
 pub const source_media = @import("inference_source.zig");
 const empty_registry = registry.Registry.init(std.heap.page_allocator);
 const generating = sources.generating_mod;
@@ -439,14 +441,26 @@ fn executeBounded(server: anytype, ctx: *httpx.Context, task: gateway.Task, back
     const payload = try payloads.Payload.parse(metadata_allocator, ctx);
     var execution = options;
     execution.attachments = payload.attachments;
-    const request = payload.value;
+    var request = payload.value;
     try source_media.resolve(metadata_allocator, request, execution.source_port, &execution.attachments);
     // Hosted adapters may produce multiple base64 and JSON copies. Their actual
     // allocation capacity shares admission with fetches and native framing.
     var media_budget = source_media.allocationBudget(ctx.allocator);
     var execution_arena = std.heap.ArenaAllocator.init(if (execution.attachments != null) media_budget.allocator() else backing);
     defer execution_arena.deinit();
-    return executePrepared(server, ctx, task, execution_arena.allocator(), request, execution) catch |err| {
+    const a = execution_arena.allocator();
+    const surface: ?media_types.Surface = switch (task) {
+        .read => .read,
+        .extract => .extract,
+        .transcribe => .dictate,
+        .generate, .embed, .rerank, .decide, .chunk, .predict => .content,
+        else => null,
+    };
+    if (surface) |kind| execution.attachments = media_types.normalize(a, &request, execution.attachments, kind) catch |err| {
+        if (err == error.OutOfMemory and media_budget.isLocallyExhausted()) return error.InferenceCapacityUnavailable;
+        return err;
+    };
+    return executePrepared(server, ctx, task, a, request, execution) catch |err| {
         if (err == error.OutOfMemory and media_budget.isLocallyExhausted()) return error.InferenceCapacityUnavailable;
         return err;
     };
@@ -1709,14 +1723,15 @@ fn inlineTaskAttachments(a: std.mem.Allocator, task: gateway.Task, request: Json
                     if (object.get("type")) |kind| if (kind == .string and std.mem.eql(u8, kind.string, "media")) {
                         const data = object.getPtr("data") orelse return error.InvalidInferenceRequest;
                         if (try self.take(data.*)) |attachment| {
-                            const mime = object.get("mime_type") orelse return error.InvalidInferenceRequest;
-                            if (mime != .string or !std.ascii.eqlIgnoreCase(mime.string, attachment.mime_type)) return error.InvalidInferenceRequest;
+                            const mime = object.getPtr("mime_type") orelse return error.InvalidInferenceRequest;
+                            if (mime.* != .string or !data_uri.mediaTypesCompatible(mime.string, attachment.mime_type)) return error.InvalidInferenceRequest;
+                            mime.* = .{ .string = attachment.mime_type };
                             data.* = .{ .string = try payloads.base64(self.a, attachment.data) };
                         }
                         // Hosted chat adapters read audio and video as inline media parts.
                         const mime = object.get("mime_type") orelse return error.InvalidInferenceRequest;
                         if (mime != .string or data.* != .string) return error.InvalidInferenceRequest;
-                        if (self.chat and std.mem.startsWith(u8, mime.string, "image/")) {
+                        if (self.chat and std.ascii.startsWithIgnoreCase(mime.string, "image/")) {
                             var image: Json = .{ .object = .empty };
                             try image.object.put(self.a, "url", .{ .string = try std.fmt.allocPrint(self.a, "data:{s};base64,{s}", .{ mime.string, data.string }) });
                             value.* = .{ .object = .empty };
@@ -2919,7 +2934,7 @@ fn dictationAttachment(audio: []const u8, attachments: ?[]const httpx.attachment
     const index = try payloads.attachmentIndex(audio);
     if (attachments) |items| {
         if (items.len != 1 or index == null or index.? != 0) return error.InvalidInferenceRequest;
-        if (!std.mem.startsWith(u8, items[0].mime_type, "audio/")) return error.InvalidInferenceMedia;
+        if (!std.ascii.startsWithIgnoreCase(items[0].mime_type, "audio/")) return error.InvalidInferenceMedia;
         return items[0];
     }
     if (index != null) return error.InvalidInferenceRequest;
