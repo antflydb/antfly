@@ -1186,6 +1186,14 @@ fn putSubscriptionValue(alloc: Allocator, reader: Reader, plan: *Plan, t: ctx.Su
 /// state (freshness, subscriptions, lineage) commit together everywhere.
 pub const intent_family: u8 = 0x09;
 
+pub fn intentRecordsInheritedAudience(alloc: Allocator, key: []const u8, value: []const u8) !bool {
+    if (!std.mem.startsWith(u8, key, &familyPrefix(intent_family))) return false;
+    const Header = struct { inherited_source_table_ids: ?[]const []const u8 = null };
+    var parsed = try std.json.parseFromSlice(Header, alloc, value, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    return if (parsed.value.inherited_source_table_ids) |ids| ids.len != 0 else false;
+}
+
 /// Document key of a publish intent key (null when malformed).
 pub fn intentDocKey(key: []const u8) ?[]const u8 {
     if (key.len < 8) return null;

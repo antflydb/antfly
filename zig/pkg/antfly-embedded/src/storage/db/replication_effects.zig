@@ -88,6 +88,7 @@ fn encodeBatchPayloadAlloc(alloc: Allocator, input: BatchMutationPayload) ![]u8 
     if (payload.schema_version != merge_context_audience_version and payload.schema_version != merge_context_audience_tail_version and
         payload.schema_version != restore_context_audience_version and payload.schema_version != restore_owner_audience_version and
         payload.schema_version != restore_missing_audience_version and
+        payload.schema_version != inherited_context_audience_intent_version and
         db_types.requiresGraphRelationshipProtocol(payload.request))
     {
         payload.apply_schema_version = payload.schema_version;
@@ -130,8 +131,10 @@ const merge_context_audience_tail_version = 31;
 pub const restore_context_audience_version = 33;
 pub const restore_owner_audience_version = 34;
 pub const restore_missing_audience_version = 35;
+pub const inherited_context_audience_intent_version = 36;
 
 fn batchMutationVersion(request: db_types.BatchRequest) u32 {
+    if (request.context_dependency) |command| if (command.carries_inherited_audience) return inherited_context_audience_intent_version;
     if (hasSqlLocks(request)) return 24;
     if (request.resolver_review != null) return 22;
     if (request.graph_endpoint_cleanup) return 18;
@@ -267,6 +270,28 @@ test "storage.hot_standby source generation proof page requires versioned standb
     defer alloc.free(downgraded);
     record.payload = downgraded;
     try std.testing.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeBatchMutationRequest(alloc, record));
+}
+
+test "storage.hot_standby inherited context audience intents require their decoder version" {
+    const alloc = std.testing.allocator;
+    const request: db_types.BatchRequest = .{ .context_dependency = .{
+        .carries_inherited_audience = true,
+        .puts = &.{.{ .key = "01", .value = "02" }},
+    } };
+    const encoded = try encodeBatchMutationRequestAlloc(alloc, request);
+    defer alloc.free(encoded);
+    var record: replication_record.RecordView = .{ .kind = .batch_mutation, .payload_codec = .json, .cluster_id = 1, .timeline_id = 1, .epoch = 1, .lsn = 1, .previous_lsn = 0, .payload = encoded };
+    var decoded = try decodeBatchMutationRequest(alloc, record);
+    defer decoded.deinit();
+    try std.testing.expectEqual(@as(u32, inherited_context_audience_intent_version), decoded.value.schema_version);
+    try std.testing.expect(decoded.value.request.context_dependency.?.carries_inherited_audience);
+    try std.testing.expect((try decodeRestoreFinishForReplay(alloc, record)) == null);
+
+    const downgraded = try std.json.Stringify.valueAlloc(alloc, BatchMutationPayload{ .request = request }, .{});
+    defer alloc.free(downgraded);
+    record.payload = downgraded;
+    try std.testing.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeBatchMutationRequest(alloc, record));
+    try std.testing.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeRestoreFinishForReplay(alloc, record));
 }
 
 pub fn encodeInitialChildMutationRequestAlloc(alloc: Allocator, request: db_types.BatchRequest, entry: db_types.OrderedApplyReceipt) ![]u8 {
@@ -1076,6 +1101,7 @@ pub fn decodeRestoreFinishForReplay(
         request: struct {
             artifact_publication: ?struct {} = null,
             artifact_publication_transport: ?struct {} = null,
+            context_dependency: ?struct { carries_inherited_audience: bool = false } = null,
             merge_proof_adoption: ?struct {} = null,
             restore_staging: ?struct {
                 finish: ?Finish = null,
@@ -1089,6 +1115,13 @@ pub fn decodeRestoreFinishForReplay(
     };
     var parsed = try std.json.parseFromSlice(Projection, alloc, record.payload, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
+    const inherited_audience = if (parsed.value.request.context_dependency) |command| command.carries_inherited_audience else false;
+    if (inherited_audience != (parsed.value.schema_version == inherited_context_audience_intent_version)) return error.UnsupportedBatchMutationPayloadVersion;
+    if (inherited_audience) {
+        var control = try decodeBatchMutationRequest(alloc, record);
+        defer control.deinit();
+        return null;
+    }
     if (parsed.value.request.restore_staging) |staging| {
         const restore_audience = if (staging.import_page) |page| page.artifact_audience_page else false;
         const binds_audience = if (staging.begin) |begin| begin.audience_bindings.len != 0 else if (staging.import_page) |page| page.artifact_owner_audience_page else false;

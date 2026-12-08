@@ -934,6 +934,27 @@ test "raft protocol barrier source replication rejects an older encoder" {
         try std.testing.expectError(error.UnsupportedRaftBatchProtocolVersion, encode(a, "rows", req));
 }
 
+test "raft protocol barrier classifies inherited context publication intents" {
+    const a = std.testing.allocator;
+    const protocol = @import("../common/data_raft_protocol.zig");
+    var req: db_mod.types.BatchRequest = .{ .context_dependency = .{
+        .puts = &.{.{ .key = "01", .value = "02" }},
+    } };
+    try std.testing.expectEqual(@as(?u16, null), protocol.contextArtifactProtocolVersion(req));
+    req.context_dependency.?.carries_inherited_audience = true;
+    const required = protocol.batch_inherited_context_audience_protocol_version;
+    try std.testing.expectEqual(@as(?u16, required), protocol.contextArtifactProtocolVersion(req));
+    if (protocol_version < required) {
+        try std.testing.expectError(error.UnsupportedRaftBatchProtocolVersion, encode(a, "rows", req));
+        return;
+    }
+    const raw = try encode(a, "rows", req);
+    defer a.free(raw);
+    var decoded = try decode(a, raw);
+    defer decoded.deinit(a);
+    try std.testing.expect(decoded.batch.req.context_dependency.?.carries_inherited_audience);
+}
+
 test "raft protocol barrier external transaction admission expires only new votes and stamps at the leader" {
     const owner: @import("antfly_local_sources").storage_transactions.ExternalDecisionOwner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(2), .admission_digest = @splat(3), .expires_at_unix_ns = 200 };
     const types = @import("antfly_local_sources").storage_db_types;

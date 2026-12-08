@@ -71,6 +71,7 @@ pub const Command = struct {
     /// rebuilds only once the plan applies, so a rebuild never runs against
     /// dependency state the plan has not yet written.
     rebuilds: []const Rebuild = &.{},
+    carries_inherited_audience: bool = false,
 
     pub const Put = struct { key: []const u8, value: []const u8 };
     /// Hex-encoded artifact name and document key.
@@ -84,9 +85,22 @@ pub const Command = struct {
         return self.inbox.len != 0;
     }
 
+    pub fn jsonStringify(self: Command, writer: *std.json.Stringify) std.json.Stringify.Error!void {
+        try writer.beginObject();
+        inline for (comptime std.meta.fieldNames(Command)) |name| {
+            const emit = if (comptime std.mem.eql(u8, name, "carries_inherited_audience")) self.carries_inherited_audience else true;
+            if (emit) {
+                try writer.objectField(name);
+                try writer.write(@field(self, name));
+            }
+        }
+        try writer.endObject();
+    }
+
     pub fn validate(self: Command) !void {
         const plan = self.puts.len != 0 or self.deletes.len != 0 or self.reads.len != 0 or self.scans.len != 0 or self.acks.len != 0;
         if (plan == self.isInbox()) return error.InvalidContextDependencyCommand;
+        if (self.carries_inherited_audience and self.puts.len == 0) return error.InvalidContextDependencyCommand;
         if (self.puts.len + self.deletes.len > max_effects or self.reads.len + self.scans.len > max_reads or self.inbox.len > max_inbox_notices)
             return error.InvalidContextDependencyCommand;
         for (self.puts) |p| if (!isHex(p.key) or !isHex(p.value) or p.key.len == 0) return error.InvalidContextDependencyCommand;
@@ -129,6 +143,7 @@ pub const Command = struct {
             field(&h, r.artifact);
             field(&h, r.doc_key);
         }
+        if (self.carries_inherited_audience) field(&h, "inherited_audience");
         var out: Digest = undefined;
         h.final(&out);
         return out;
@@ -294,10 +309,14 @@ pub const Recorder = struct {
         const a = self.arena.allocator();
         if (plan.puts.items.len + plan.deletes.items.len > max_effects or self.readCount() > max_reads) return error.ContextBudgetExceeded;
         const puts = try a.alloc(Command.Put, plan.puts.items.len);
-        for (plan.puts.items, puts) |e, *o| o.* = .{ .key = try hexAlloc(a, e.key), .value = try hexAlloc(a, e.value) };
+        var carries_inherited_audience = false;
+        for (plan.puts.items, puts) |e, *o| {
+            if (try store.intentRecordsInheritedAudience(a, e.key, e.value)) carries_inherited_audience = true;
+            o.* = .{ .key = try hexAlloc(a, e.key), .value = try hexAlloc(a, e.value) };
+        }
         const deletes = try a.alloc([]const u8, plan.deletes.items.len);
         for (plan.deletes.items, deletes) |k, *o| o.* = try hexAlloc(a, k);
-        return .{ .puts = puts, .deletes = deletes, .reads = self.reads.items, .scans = self.scans.items };
+        return .{ .puts = puts, .deletes = deletes, .reads = self.reads.items, .scans = self.scans.items, .carries_inherited_audience = carries_inherited_audience };
     }
 };
 
@@ -356,6 +375,15 @@ pub fn applyTxn(alloc: Allocator, txn: anytype, command: Command) !Outcome {
         h.final(&d);
         if (!std.mem.eql(u8, try hexAlloc(a, &d), s.digest)) return .conflict;
     }
+    const intent_prefix = std.fmt.bytesToHex(store.familyPrefix(store.intent_family), .lower);
+    var carries_inherited_audience = false;
+    for (command.puts) |p| {
+        if (p.key.len < intent_prefix.len or !std.ascii.eqlIgnoreCase(p.key[0..intent_prefix.len], &intent_prefix)) continue;
+        const key = try unhexAlloc(a, p.key);
+        const value = try unhexAlloc(a, p.value);
+        if (try store.intentRecordsInheritedAudience(a, key, value)) carries_inherited_audience = true;
+    }
+    if (carries_inherited_audience != command.carries_inherited_audience) return error.InvalidContextDependencyCommand;
     for (command.deletes) |hex| {
         const key = try unhexAlloc(a, hex);
         txn.delete(key) catch |err| {
@@ -581,6 +609,37 @@ test "context dependency commands carry hex rebuilds on plans only" {
     // Inbox appends never journal; rebuilds must be hex.
     try std.testing.expectError(error.InvalidContextDependencyCommand, (Command{ .inbox = &.{"n"}, .rebuilds = rebuilds }).validate());
     try std.testing.expectError(error.InvalidContextDependencyCommand, (Command{ .deletes = &.{"aa"}, .rebuilds = &.{.{ .artifact = "zz", .doc_key = "00" }} }).validate());
+}
+
+test "context dependency commands fence inherited publication intent bytes" {
+    const alloc = testing.allocator;
+    var source = store.MemoryStore{ .alloc = alloc };
+    defer source.deinit();
+    var replica = store.MemoryStore{ .alloc = alloc };
+    defer replica.deinit();
+    var recorder = Recorder.init(alloc, source.reader());
+    defer recorder.deinit();
+    var plan = store.Plan.init(alloc);
+    defer plan.deinit();
+    const key = try store.intentKeyAlloc(alloc, "doc", "summary");
+    defer alloc.free(key);
+    const inherited_intent = "{\"inherited_source_table_ids\":[\"srv:10\"]}";
+    try plan.put(key, inherited_intent);
+    const command = try recorder.commandAlloc(&plan);
+    try testing.expect(command.carries_inherited_audience);
+
+    var downgraded = command;
+    downgraded.carries_inherited_audience = false;
+    const legacy = try std.json.Stringify.valueAlloc(alloc, downgraded, .{});
+    defer alloc.free(legacy);
+    try testing.expect(std.mem.indexOf(u8, legacy, "carries_inherited_audience") == null);
+    try testing.expect(!std.mem.eql(u8, &command.digest(), &downgraded.digest()));
+    var txn: MemTxn = .{ .s = &replica };
+    try testing.expectError(error.InvalidContextDependencyCommand, applyTxn(alloc, &txn, downgraded));
+    try testing.expect(memGet(&replica, key) == null);
+    try testing.expectEqual(Outcome.applied, try applyTxn(alloc, &txn, command));
+    try testing.expectEqualStrings(inherited_intent, memGet(&replica, key).?);
+    try testing.expect(try wasApplied(alloc, replica.reader(), command));
 }
 
 test "outbox acknowledgements use replicated identity, one occurrence each" {
