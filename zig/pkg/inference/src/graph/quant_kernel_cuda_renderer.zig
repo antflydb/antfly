@@ -2553,7 +2553,7 @@ const helper_antfly_tq_physical_token = SourceFragment{
         \\) {
         \\{{page_body}}
         \\}
-    , .{ .page_body = (@import("antfly_tile").layout.PageTable{ .unit = .blocks }).native(.{ .wide = true, .page_size = "page_size_tokens", .block_count = "block_count" }) }),
+    , .{ .page_body = std.mem.trimEnd(u8, (@import("antfly_tile").layout.PageTable{ .unit = .blocks }).native(.{ .wide = true, .page_size = "page_size_tokens", .block_count = "block_count" }), "\n") }),
 };
 
 const helper_antfly_tq_f16_value = SourceFragment{
@@ -4152,7 +4152,8 @@ test "cuda renderer emits typed two-stage split-KV attention" {
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "__device__ __forceinline__ float antfly_block_reduce_sum_f32("));
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "const float dot = antfly_block_reduce_sum_f32(partial, warp_sums);"));
         try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "for (unsigned int ki = key_start; ki < key_end; ++ki)"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "key_end = visible < kv_seq_len ? visible : kv_seq_len;"));
+        // The causal bound comes from the shared Tile phase macro.
+        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_CAUSAL_KEY_WINDOW(const unsigned int, query_pos, kv_seq_len, kv_position_offset, sliding_window, key_start, key_end)"));
         try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "unsigned int split_begin = (kv_seq_len * split) / splits;"));
         try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "unsigned int split_end = (kv_seq_len * (split + 1u)) / splits;"));
         try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "if (split_begin < key_start) split_begin = key_start;"));
