@@ -75,6 +75,7 @@ const stage_markers = [_][]const u8{
     "\"$graph.",
     "_hierarchy.",
     "\"_id\"",
+    "\"/_id\"",
 };
 
 /// Returns true when the body may use a stage-shaped field. A backslash may
@@ -207,15 +208,16 @@ const Lowering = struct {
                 _ = bool_body.object.orderedRemove(key);
                 extracted = true;
             } else if (clauses.* == .array) {
-                for (clauses.array.items, 0..) |item, i| {
-                    if (idPrefix(item)) |prefix| {
+                var i: usize = 0;
+                const before = clauses.array.items.len;
+                while (i < clauses.array.items.len) {
+                    if (idPrefix(clauses.array.items[i])) |prefix| {
                         try self.put("filter_prefix", prefix);
                         _ = clauses.array.orderedRemove(i);
-                        if (clauses.array.items.len == 0) _ = bool_body.object.orderedRemove(key);
                         extracted = true;
-                        break;
-                    }
+                    } else i += 1;
                 }
+                if (before != 0 and clauses.array.items.len == 0) _ = bool_body.object.orderedRemove(key);
             }
         }
         if (!extracted) return;
@@ -1226,7 +1228,7 @@ test "api query contract shape lowers key prefix predicates" {
         \\{"query":{"bool":{"filter":[{"term":{"field":"status","value":"x"}}]}},"filter_prefix":"tenant:acme:"}
     );
     try expectLowered(
-        \\{"query":{"prefix":{"field":"_id","value":"user:7:"}},"limit":5}
+        \\{"query":{"prefix":{"path":"/_id","value":"user:7:"}},"limit":5}
     ,
         \\{"limit":5,"filter_prefix":"user:7:"}
     );
