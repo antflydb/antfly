@@ -182,5 +182,45 @@
     "checkpoint": "/Volumes/T9/antfly-models/diffusiongemma-public-bf16-qualification/generators/diffusiongemma/model.gguf",
     "verified_internal_sha256": "c44d37bf12a8b20d4b656d5e9a6a70183f5a93e0e118190ba5ad44f3f0c6c8ec",
     "chunk_bytes": 4194304
+  },
+  "packaged_loader_screen": {
+    "package_sha256": "10699719bf88e89548aca2e55f07ecc5c0fd4d1468a7a5571b54dc13bdabc1e3",
+    "rows": [
+      {
+        "strategy": "pread",
+        "verdict": "phase_complete",
+        "process_status": -15,
+        "timed_phase_s": 1.49319,
+        "elapsed_s": 6.852690582862124,
+        "competing_processes": [],
+        "oracle": false
+      },
+      {
+        "strategy": "sequential",
+        "verdict": "phase_complete",
+        "process_status": -15,
+        "timed_phase_s": 0.201849,
+        "elapsed_s": 0.49443887500092387,
+        "competing_processes": [],
+        "oracle": false
+      },
+      {
+        "strategy": "control",
+        "verdict": "phase_complete",
+        "process_status": -15,
+        "timed_phase_s": 0.189057,
+        "elapsed_s": 0.5517382919788361,
+        "competing_processes": [],
+        "oracle": false
+      }
+    ],
+    "threshold": 0.15,
+    "package": {
+      "sha256": "10699719bf88e89548aca2e55f07ecc5c0fd4d1468a7a5571b54dc13bdabc1e3",
+      "compiler": "0.17.0",
+      "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+      "patch_sha256": "6b8eafd2ecec386f07debcfe4e145f010b2678573a3fe2043dab7819c58acbf3"
+    },
+    "scope": "One launch per loader in recorded order. File residency was uncontrolled. The driver stopped each child after tied-embedding conversion and upload completed. It did not launch a full request after the alternatives missed the 15% gate."
   }
 }
