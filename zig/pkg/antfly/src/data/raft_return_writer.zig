@@ -18,28 +18,9 @@
 const std = @import("std");
 const qp = @import("quepaxa");
 const write_contract = @import("../common/replicated_write.zig");
-const failure = @import("kernel_error_identity");
+const outcome_codec = @import("../raft/storage/quepaxa_return_outcome.zig");
 
-/// Persist stable failure identities rather than process-local Zig error IDs.
-pub fn encodeOutcome(rejection: ?anyerror) ![4]u8 {
-    const status = if (rejection) |err| failure.statusFromError(err) else .ok;
-    if (status == .internal) return error.UnsupportedReturnOutcome;
-    var bytes: [4]u8 = undefined;
-    std.mem.writeInt(u32, &bytes, @backingInt(status), .little);
-    return bytes;
-}
-
-fn decodeOutcome(bytes: []const u8) !?anyerror {
-    if (bytes.len != 4) return error.UnsupportedReturnOutcome;
-    const raw = std.mem.readInt(u32, bytes[0..4], .little);
-    const status = std.enums.fromInt(failure.Status, raw) orelse return error.UnsupportedReturnOutcome;
-    failure.statusToError(status) catch |rejection| {
-        if (failure.statusFromError(rejection) != status or status == .internal)
-            return error.UnsupportedReturnOutcome;
-        return @as(?anyerror, rejection);
-    };
-    return null;
-}
+pub const encodeOutcome = outcome_codec.encode;
 
 /// Borrow the guarded projection and the ordinary writer for the same mounted
 /// group. Only requests already executed by QuePaxa are deduplicated here.
@@ -60,7 +41,7 @@ pub fn Writer(comptime Store: type) type {
                 .accepted => .{ .accepted_index = original.index },
                 .committed => .{ .committed_index = original.index },
                 .applied => .{ .applied_index = original.index },
-                .result => .{ .applied_index = original.index, .rejection = try decodeOutcome(original.outcome()) },
+                .result => .{ .applied_index = original.index, .rejection = try outcome_codec.decode(original.outcome()) },
             };
         }
     };

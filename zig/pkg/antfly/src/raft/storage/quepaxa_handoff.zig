@@ -218,18 +218,19 @@ pub const ReturnPlan = struct {
         return hash.finalResult();
     }
 
-    /// Called while the caller pins the authenticated application checkpoint
-    /// and exports its durable command outcomes. Signing requires the exact
-    /// local WAL seal and every original request in the exported log prefix.
-    pub fn attest(self: ReturnPlan, a: std.mem.Allocator, log: anytype, applied_index: u64, applied_hash: [32]u8, snapshot: []const u8, rows: []const ReplayReceipt, key: [32]u8) !Receipt {
+    /// The caller pins the local application and committed history while
+    /// capturing the image. Every signer checks the supplied rows against
+    /// its own durable results before attesting the terminal decision.
+    pub fn attest(self: ReturnPlan, a: std.mem.Allocator, log: anytype, application: anytype, snapshot: []const u8, rows: []const ReplayReceipt, key: [32]u8) !Receipt {
         const hash = try self.verifyImage(snapshot, rows);
         const history = try log.handoffInfo(a);
         const terminal = try log.raftReturn(a);
+        const applied = try application.raftReturnAppliedCut(self.source_group, self.source_application);
         const incarnation = history.incarnation orelse return error.ConflictingHandoff;
         if (history.group != self.source_group or history.epoch != self.source_epoch or
             history.application != self.source_application or history.anchor.index != self.cut or
-            applied_index != self.cut or terminal.cut != self.cut or
-            !std.mem.eql(u8, &history.anchor.hash, &applied_hash) or
+            applied.index != self.cut or terminal.cut != self.cut or
+            !std.mem.eql(u8, &history.anchor.hash, &applied.hash) or
             !std.mem.eql(u8, &incarnation, &self.source_incarnation) or
             !std.mem.eql(u8, &terminal.plan_digest, &hash) or
             !std.mem.eql(u64, &log.config.members, self.source_voters) or
@@ -237,16 +238,20 @@ pub const ReturnPlan = struct {
             return error.ConflictingHandoff;
 
         var offset: u64 = if (log.config.snapshot_base) |base| base.index else 0;
+        var prefix = try log.prefixHash(offset);
         var matched: usize = 0;
         while (offset < self.cut - 1) {
             const entry = (try log.next(a, offset)) orelse return error.IncompleteHandoff;
             defer entry.content.deinit(a);
             offset = entry.slot.index;
+            prefix = entry.extendPrefix(prefix);
             if (entry.disposition != .execute) continue;
             if (matched == rows.len) return error.IncompleteHandoff;
             const row = rows[matched];
             if (row.index != entry.slot.index or row.request != entry.content.request or row.value != entry.value)
                 return error.ConflictingHandoff;
+            const outcome = try application.raftReturnOutcome(self.source_group, row.index, row.value, prefix);
+            if (!std.mem.eql(u8, row.outcome, &outcome)) return error.ConflictingHandoff;
             matched += 1;
         }
         if (matched != rows.len) return error.ConflictingHandoff;
@@ -279,6 +284,8 @@ pub const ReturnPlan = struct {
         return hash;
     }
 };
+
+pub const AppliedCut = struct { index: u64, hash: [32]u8 };
 
 /// An application-supplied encoding of the exact durable command result.
 /// In particular, a rejected command still consumes its original request ID.
@@ -334,7 +341,28 @@ test "QuePaxa return authenticates the target, snapshot and complete original co
     const source = "11111111111111111111111111111111".*;
     const snapshot = "counter=1";
     const value = Log.digest(5, "increment");
-    const rows = [_]ReplayReceipt{.{ .index = 1, .request = 5, .value = value, .outcome = "success" }};
+    const success = [_]u8{ 0, 0, 0, 0 };
+    const rows = [_]ReplayReceipt{.{ .index = 1, .request = 5, .value = value, .outcome = &success }};
+    const Application = struct {
+        cut: AppliedCut,
+        value: u256,
+        prefix: [32]u8,
+        outcome: [4]u8,
+
+        pub fn raftReturnAppliedCut(self: @This(), group: u64, application: u64) !AppliedCut {
+            try std.testing.expectEqual(41, group);
+            try std.testing.expectEqual(5, application);
+            return self.cut;
+        }
+
+        pub fn raftReturnOutcome(self: @This(), group: u64, index: u64, digest: u256, prefix: [32]u8) ![4]u8 {
+            try std.testing.expectEqual(41, group);
+            try std.testing.expectEqual(1, index);
+            try std.testing.expectEqual(self.value, digest);
+            try std.testing.expectEqual(self.prefix, prefix);
+            return self.outcome;
+        }
+    };
     var wals: [3]qp.testing.MemoryWal = @splat(.{ .allocator = a });
     defer for (&wals) |*wal| wal.deinit();
     var logs: [3]Log = undefined;
@@ -373,8 +401,19 @@ test "QuePaxa return authenticates the target, snapshot and complete original co
         try log.learnFrom(3, try log.slot(3), Log.sealDigest(&bytes));
         const key = voterKey(root, plan.source_group, log.config.node);
         const hash = try log.prefixHash(3);
-        try std.testing.expectError(error.ConflictingHandoff, plan.attest(a, log, 2, hash, snapshot, &rows, key));
-        seal.* = try plan.attest(a, log, 3, hash, snapshot, &rows, key);
+        var application: Application = .{
+            .cut = .{ .index = 2, .hash = hash },
+            .value = value,
+            .prefix = try log.prefixHash(1),
+            .outcome = success,
+        };
+        try std.testing.expectError(error.ConflictingHandoff, plan.attest(a, log, application, snapshot, &rows, key));
+        application.cut.index = 3;
+        seal.* = try plan.attest(a, log, application, snapshot, &rows, key);
+        // A terminal decision can pin a plan containing a false receipt.
+        // The application journal, independently of that decision, must agree.
+        application.outcome[0] ^= 1;
+        try std.testing.expectError(error.ConflictingHandoff, plan.attest(a, log, application, snapshot, &rows, key));
     }
     try plan.verify(auth, &seals, snapshot, &rows);
     try std.testing.expectError(error.IncompleteHandoff, plan.verify(auth, seals[0..1], snapshot, &rows));
@@ -398,5 +437,11 @@ test "QuePaxa return authenticates the target, snapshot and complete original co
     const missing_bytes = try missing.encode(2);
     try logs[2].retain(Log.sealDigest(&missing_bytes), 0, &missing_bytes);
     try logs[2].learnFrom(1, try logs[2].slot(3), Log.sealDigest(&missing_bytes));
-    try std.testing.expectError(error.IncompleteHandoff, plan.attest(a, &logs[2], 3, try logs[2].prefixHash(3), snapshot, &.{}, voterKey(root, plan.source_group, 2)));
+    const application: Application = .{
+        .cut = .{ .index = 3, .hash = try logs[2].prefixHash(3) },
+        .value = value,
+        .prefix = try logs[2].prefixHash(1),
+        .outcome = success,
+    };
+    try std.testing.expectError(error.IncompleteHandoff, plan.attest(a, &logs[2], application, snapshot, &.{}, voterKey(root, plan.source_group, 2)));
 }

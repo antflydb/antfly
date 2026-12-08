@@ -422,15 +422,50 @@ test "QuePaxa HTTP an optimistic predecessor cannot skip an intervening decision
 }
 
 test "QuePaxa HTTP old majority recovers a Raft return seal before admitting another write" {
+    const raft = @import("raft_engine");
+    const Handoff = @import("antfly").raft.storage.quepaxa_handoff;
+    const Cursor = sm.QuePaxaCheckpointedApply;
+    const Observer = struct {
+        fn apply(_: *anyopaque, machine: raft.runtime.storage_iface.StateMachine, group: u64, entry: raft.core.Entry) !Cursor.Observation {
+            try machine.applyReady(group, null, &.{entry}, &.{});
+            return .{};
+        }
+
+        fn rejection(_: []const u8) anyerror {
+            return error.UnsupportedApplicationResult;
+        }
+    };
+    const incarnation = "11111111111111111111111111111111".*;
+    const snapshot = "retained=yes";
     var cluster: Cluster = undefined;
-    try cluster.initScoped(group_id, 17, true, members, null, null, null);
+    try cluster.initScoped(group_id, 17, true, members, null, null, incarnation);
     defer cluster.deinit();
     var rng = std.Random.DefaultPrng.init(83);
     const random = rng.random();
-    const plan: Log.RaftReturn = .{ .cut = 2, .plan_digest = @splat(73) };
     const writer = &cluster.peers[0];
-    try std.testing.expectError(error.PrefixChanged, writer.sealForRaft(plan, random, 32));
-    try std.testing.expectEqual(@as(u64, 1), try writer.submit(11, "put:retained=yes", random, 32));
+    try std.testing.expectError(error.PrefixChanged, writer.sealForRaft(.{ .cut = 2, .plan_digest = @splat(73) }, random, 32));
+    const command = "put:retained=yes";
+    try std.testing.expectEqual(@as(u64, 1), try writer.submit(11, command, random, 32));
+    const success = try @import("antfly").data.raft_return_writer.encodeOutcome(null);
+    const receipts = [_]Handoff.ReplayReceipt{.{ .index = 1, .request = 11, .value = Log.digest(11, command), .outcome = &success }};
+    var image_hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(snapshot, &image_hash, .{});
+    const migration: Handoff.ReturnPlan = .{
+        .migration = 64,
+        .source_group = group_id,
+        .source_epoch = 1,
+        .source_application = 17,
+        .source_incarnation = incarnation,
+        .cut = 2,
+        .prefix_hash = try writer.log.prefixHash(1),
+        .target_group = group_id,
+        .target_incarnation = "22222222222222222222222222222222".*,
+        .source_voters = &members,
+        .target_voters = &.{ 21, 22, 23 },
+        .snapshot_sha256 = image_hash,
+        .receipts_sha256 = try Handoff.replayReceiptHash(&receipts, 2),
+    };
+    const plan: Log.RaftReturn = .{ .cut = migration.cut, .plan_digest = try migration.digest() };
     try std.testing.expectEqual(@as(u64, 2), try writer.sealForRaft(plan, random, 32));
     try std.testing.expectEqual(@as(u64, 2), try writer.sealForRaft(plan, random, 0));
     // Lose the decider before announcing the seal. The only available quorum
@@ -444,6 +479,26 @@ test "QuePaxa HTTP old majority recovers a Raft return seal before admitting ano
     try std.testing.expectEqualDeep(plan, try survivor.log.raftReturn(a));
     try std.testing.expectError(error.WrongSuccessor, survivor.sealForRaft(.{ .cut = 2, .plan_digest = @splat(74) }, random, 32));
     try std.testing.expectError(error.WrongSuccessor, survivor.reconfigure(&members, random, 32));
+
+    var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink() };
+    const dir = cluster.dir.dir;
+    const io = std.testing.io;
+    const observer: Cursor.Observer = .{ .ptr = &machine, .apply = Observer.apply, .rejection = Observer.rejection };
+    const key = Handoff.voterKey(@splat(92), group_id, survivor.log.config.node);
+    {
+        var application = try Cursor.openWithResults(io, dir, survivor.log, machine.stateMachine(), .create, observer);
+        defer application.deinit();
+        try std.testing.expectError(error.ConflictingHandoff, survivor.attestRaftReturn(migration, &application, snapshot, &receipts, key));
+        try survivor.applyThrough(migration.cut, &application, 2);
+    }
+    var recovered = try Cursor.openWithResults(io, dir, survivor.log, machine.stateMachine(), .recover, observer);
+    defer recovered.deinit();
+    const seal = try survivor.attestRaftReturn(migration, &recovered, snapshot, &receipts, key);
+    try std.testing.expectEqual(survivor.log.config.node, seal.node);
+    const result_file = try dir.openFile(io, "quepaxa-results.v1", .{ .mode = .read_write });
+    defer result_file.close(io);
+    try result_file.writePositionalAll(io, "bad", 0);
+    try std.testing.expectError(error.InvalidApplicationResult, survivor.attestRaftReturn(migration, &recovered, snapshot, &receipts, key));
 }
 
 test "QuePaxa HTTP disjoint voters inherit shard history and a restarted old majority stays fenced" {
@@ -889,6 +944,14 @@ test "QuePaxa HTTP typed outcome recovers an unpublished result and refuses dama
         try std.testing.expect(result.primary_effect_absent);
         try std.testing.expectError(error.IntentConflict, result.requireSuccess());
         try std.testing.expectEqual(2, watch.applications);
+        const applied_cut = try sink.raftReturnAppliedCut(group_id, 48);
+        try std.testing.expectEqual(@as(u64, 2), applied_cut.index);
+        try std.testing.expectEqual(try p.log.prefixHash(2), applied_cut.hash);
+        try std.testing.expectError(error.WrongApplicationCheckpoint, sink.raftReturnAppliedCut(group_id, 49));
+        const encode = @import("antfly").data.raft_return_writer.encodeOutcome;
+        try std.testing.expectEqual(try encode(error.IntentConflict), try sink.raftReturnOutcome(group_id, 2, Log.digest(2, "reject"), applied_cut.hash));
+        try std.testing.expectEqual(try encode(null), try sink.raftReturnOutcome(group_id, 1, Log.digest(1, "success"), try p.log.prefixHash(1)));
+        try std.testing.expectError(error.WrongApplicationHistory, sink.raftReturnOutcome(group_id, 2, Log.digest(2, "reject"), try p.log.prefixHash(1)));
         try std.testing.expectError(error.WrongApplicationHistory, sink.checkResult(group_id, 2, Log.digest(2, "reject"), try p.log.prefixHash(1)));
         try std.testing.expectError(error.WrongApplicationResult, sink.checkResult(group_id, 2, Log.digest(1, "success"), try p.log.prefixHash(2)));
     }
@@ -904,6 +967,7 @@ test "QuePaxa HTTP typed outcome recovers an unpublished result and refuses dama
         try std.testing.expectEqual(@as(u64, 3), try p.submitResult(3, "later", rng.random(), 32, &sink, 1));
         try std.testing.expectEqual(3, watch.applications);
         try file.writePositionalAll(io, "bad", 0);
+        try std.testing.expectError(error.InvalidApplicationResult, sink.raftReturnOutcome(group_id, 1, Log.digest(1, "success"), try p.log.prefixHash(1)));
         var mount = Group.Writer(Cursor){ .peer = p, .sink = &sink, .max_rounds = 32, .max_entries = 0 };
         try std.testing.expectError(error.InvalidApplicationResult, antfly.common.replicated_write.GroupWriter.bind(&mount).write(.result, .{ .request_id = 1, .bytes = "success" }));
         try std.testing.expectError(error.IntentConflict, p.submitResult(2, "reject", rng.random(), 32, &sink, 0));

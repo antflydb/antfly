@@ -20,6 +20,7 @@ const std = @import("std");
 const http = @import("http_common.zig");
 const replicated = @import("../../common/replicated_write.zig");
 const route = @import("routes.zig").Routes.quepaxa_peer;
+const raft_handoff = @import("../storage/quepaxa_handoff.zig");
 
 pub fn Peer(comptime Log: type) type {
     const Wire = Log.PeerProtocol;
@@ -477,6 +478,14 @@ pub fn Peer(comptime Log: type) type {
             if (!self.log.config.ordered_membership) return error.FixedConfiguration;
             const bytes = try plan.encode(try std.math.add(u64, self.log.config.epoch, 1));
             return self.submitValueAfter(plan.cut - 1, 0, &bytes, random, max_rounds, true);
+        }
+
+        /// Verify the sealed log and local receipts under the same lock as
+        /// ordered application. The image must come from this terminal cut.
+        pub fn attestRaftReturn(self: *Self, plan: raft_handoff.ReturnPlan, application: anytype, snapshot: []const u8, rows: []const raft_handoff.ReplayReceipt, key: [32]u8) !raft_handoff.Receipt {
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            return plan.attest(self.alloc, self.log, application, snapshot, rows, key);
         }
 
         fn submitValueAfter(self: *Self, prefix: u64, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize, control: bool) !u64 {
