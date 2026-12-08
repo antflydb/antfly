@@ -383,40 +383,6 @@ class RuntimeCacheTest(unittest.TestCase):
         self.assert_archives(self.build("cache-probe"))
         self.assertIn("FileNotFound", self.build("cache-vopr-tests", succeeds=False))
 
-    def test_lmdb_cache_contracts(self):
-        source = self.own("zig/lib/lmdb/src/root.zig")
-        source.write_bytes(
-            source.read_bytes()
-            + b"\npub const cache_test_revision: u8 = 1;\npub const cache_test_evented = build_options.lmdb_evented_async_io;\n"
-        )
-        targets = ("cache-probe", "cache-lmdb-tests")
-        self.assertIn("LMDB_PROBE zig false 1", self.build(*targets))
-        self.assert_archives(self.build(*targets))
-        for settings, expected in (
-            (("-Dlmdb_backend=c",), "LMDB_PROBE c false 1"),
-            (("-Dlmdb_evented_async_io=true",), "LMDB_PROBE zig true 1"),
-        ):
-            with self.subTest(settings=settings):
-                changed = self.build(*targets, settings=settings)
-                self.assert_archives(changed)
-                self.assertRegex(changed, r"compile test debug \S+ success")
-                self.assertIn(expected, changed)
-        self.assert_archives(self.build(*targets))
-        source.write_bytes(
-            source.read_bytes().replace(
-                b"pub const cache_test_revision: u8 = 1;",
-                b"pub const cache_test_revision: u8 = 2;",
-            )
-        )
-        changed = self.build(*targets)
-        self.assert_archives(changed)
-        self.assertRegex(changed, r"compile test debug \S+ success")
-        self.assertIn("LMDB_PROBE zig false 2", changed)
-        self.assertRegex(self.build(*targets), r"compile test debug \S+ cached")
-        source.unlink()
-        self.assert_archives(self.build("cache-probe"))
-        self.assertIn("FileNotFound", self.build("cache-lmdb-tests", succeeds=False))
-
     def test_pjrt_cache_contracts(self):
         source = self.own("zig/lib/pjrt/src/root.zig")
         initial = source.read_bytes() + b"\npub const cache_test_revision: u8 = 1;\n"
@@ -1342,34 +1308,32 @@ class RuntimeCacheTest(unittest.TestCase):
             'check.root_module.addImport(b.fmt("command_{d}", .{index}), module);'
         )
         self.assertIn(attachment, contents)
-        common.write_text(
-            contents.replace(
-                attachment,
-                'module.addImport("undeclared-test-import", ctx.jinja_mod);\n'
-                + attachment,
-            )
-        )
-        failure = self.build("cache-finetune-registry", succeeds=False)
-        self.assertIn("received undeclared import undeclared-test-import", failure)
-        document_import = '            module.addImport("antfly_document_runs", ctx.document_runs_mod);'
-        self.assertIn(document_import, contents)
-        for replacement in (
-            "",
-            document_import.replace("ctx.document_runs_mod", "ctx.jinja_mod"),
+        # Corrupt only the command module at the registration boundary. The
+        # group root must keep its real imports as the identity reference.
+        for mutation, diagnostic in (
+            (
+                'module.addImport("undeclared-test-import", ctx.jinja_mod);',
+                "received undeclared import undeclared-test-import",
+            ),
+            (
+                '_ = module.import_table.swapRemove("antfly_document_runs");',
+                "command lost its shared document-run identity",
+            ),
+            (
+                'module.addImport("antfly_document_runs", ctx.jinja_mod);',
+                "command lost its shared document-run identity",
+            ),
+            (
+                '_ = module.import_table.swapRemove("antfly_runtime_abi");',
+                "command lost its shared runtime ABI identity",
+            ),
         ):
-            with self.subTest(document_run_import=replacement):
-                common.write_text(contents.replace(document_import, replacement, 1))
+            with self.subTest(mutation=mutation):
+                common.write_text(
+                    contents.replace(attachment, mutation + "\n" + attachment)
+                )
                 failure = self.build("cache-finetune-registry", succeeds=False)
-                self.assertIn("command lost its shared document-run identity", failure)
-        common.write_text(
-            contents.replace(
-                '            module.addImport("antfly_runtime_abi", ctx.runtime_abi_mod);',
-                "",
-                1,
-            )
-        )
-        failure = self.build("cache-finetune-registry", succeeds=False)
-        self.assertIn("command lost its shared runtime ABI identity", failure)
+                self.assertIn(diagnostic, failure)
 
     def test_finetune_shared_test_ownership(self):
         shutil.copyfile(
@@ -1569,7 +1533,6 @@ class RuntimeCacheTest(unittest.TestCase):
             (
                 "-Dtarget=x86_64-linux-musl",
                 "-Doptimize=fast",
-                "-Dlmdb_evented_async_io=true",
             ),
         ):
             with self.subTest(settings=settings):

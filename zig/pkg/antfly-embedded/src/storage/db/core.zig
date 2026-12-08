@@ -4198,3 +4198,37 @@ fn writeFileAbsolute(path: []const u8, data: []const u8) !void {
     try writer.interface.writeAll(data);
     try writer.flush();
 }
+
+test "store snapshot import restores legacy and streaming v2 records" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const Memory = @import("../mem_backend.zig").Backend;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var source_backend = Memory.init(a, .{});
+    defer source_backend.close();
+    var source = try docstore_mod.DocStore.openRuntime(a, try source_backend.runtimeStore(a, .{}));
+    defer source.close();
+    try source.put("key", "value");
+    for ([_]bool{ false, true }) |streaming| {
+        if (streaming) {
+            var snapshot: LogicalPinnedStoreSnapshot = .{ .txn = try source.beginReadTxn() };
+            defer snapshot.deinit();
+            _ = try snapshot.materialize(a, io, root, .none);
+        } else {
+            const raw = try lsm_table_file.encodeAlloc(a, &.{.{ .key = "key", .value = "value" }});
+            defer a.free(raw);
+            try tmp.dir.writeFile(io, .{ .sub_path = store_snapshot_file_name, .data = raw });
+        }
+        var target_backend = Memory.init(a, .{});
+        defer target_backend.close();
+        var target = try docstore_mod.DocStore.openRuntime(a, try target_backend.runtimeStore(a, .{}));
+        defer target.close();
+        try std.testing.expectEqual(streaming, try importStoreSnapshotWithIo(a, io, &target, root, .none));
+        var read = try target.beginReadTxn();
+        defer read.abort();
+        try std.testing.expectEqualStrings("value", try read.get("key"));
+    }
+}

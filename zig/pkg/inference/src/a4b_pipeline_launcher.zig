@@ -32,6 +32,7 @@ pub fn generate(allocator: std.mem.Allocator, io: std.Io, args: []const []const 
         if (err == error.FileNotFound) std.debug.print("distributed A4B generation requires python3 on PATH\n", .{});
         return err;
     };
+    defer child.kill(io);
     switch (try child.wait(io)) {
         .exited => |code| if (code != 0) return error.DistributedGenerationFailed,
         else => return error.DistributedGenerationFailed,

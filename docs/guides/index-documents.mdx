@@ -233,6 +233,18 @@ A mark inside a cell, overlapping text, or unsupported page artwork keeps the
 page eligible for OCR under the usual quality settings. Use `ocr.mode: "always"`
 to send even a verified empty form to the configured reader.
 
+For raw image requests, LightOnOCR’s default transcription mode can recognize a
+leading ruled table on an opaque, lossless PNG or simple lossless WebP. For a
+verified grid, `/read` returns the row and column counts in `data[].tables`.
+It transcribes isolated occupied cells in reading order, followed by any
+separate footer. Cell coordinates are zero-based. Empty cells add no text or
+cell entries. All regions share the page’s output-token allowance.
+
+Ambiguous rules, ink touching a rule, crowded forms, and grounding requests
+use the full image. A length-limited strict read reports `OUTPUT_TRUNCATED`.
+Use the finish reason and generated-token count in the inference logs when
+investigating a truncation.
+
 After changing extraction settings, reprocess affected documents so stored text,
 geometry, chunks, and vectors use the new policy.
 
@@ -280,17 +292,22 @@ PNG and JPEG images work the same way with a `data:image/png;base64,...` or `dat
 
 ### 4. Check the Extracted Pages
 
-Each page becomes a unit under its source document. List them:
+Each page becomes a unit under its source document. List them in page order by filtering on the document's `_hierarchy` columns:
 
 ```bash
 curl -fsS -X POST http://127.0.0.1:8080/db/v1/tables/scans/query \
   -H 'Content-Type: application/json' \
   -d '{
-    "fields": ["unit_type", "extraction_status", "extraction_warning", "text", "native_text_quality", "native_text_diagnostics", "text_blocks", "provenance.page_number"],
-    "hierarchy": {"children": {"parent": {"level": "source", "id": "scan-1"}, "level": "unit"}},
-    "order_by": [{"field": "_hierarchy.position"}]
+    "query": {"bool": {"filter": [
+      {"term": {"field": "_hierarchy.parent", "value": "scan-1"}},
+      {"term": {"field": "_hierarchy.level", "value": "unit"}}
+    ]}},
+    "order_by": [{"field": "_hierarchy.position"}],
+    "fields": ["unit_type", "extraction_status", "extraction_warning", "text", "native_text_quality", "native_text_diagnostics", "text_blocks", "provenance.page_number"]
   }'
 ```
+
+Set `limit` (at most 100 units per page) and pass the last hit's `_sort` values as `search_after`, with the response's `remote_snapshot`, to read the next page. Requests written with `hierarchy.children` keep working through the v0.4 series.
 
 Each unit's `text` holds the page's native text or the reader's transcription, and `extraction_status` reports where it is: `pending_ocr` while the reader runs, `completed` when the text is ready, `failed_ocr` if the reader failed, and `ocr_not_configured` if the page needed OCR but the enrichment has no `ocr` block. LightOnOCR returns Markdown, so a scanned table comes back as a table and a figure as a short description.
 

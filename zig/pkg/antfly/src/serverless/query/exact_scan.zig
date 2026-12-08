@@ -29,7 +29,7 @@ const search_sources = @import("../search_sources.zig");
 const platform_time = @import("antfly_platform").time;
 pub const max_state_bytes = 128 * 1024;
 pub const State = struct {
-    format: u8 = 1,
+    format: u8,
     generation: []const u8,
     cutoff: []const u8,
     query: [32]u8,
@@ -413,11 +413,11 @@ pub fn scan(a: A, session: *runtime.QuerySession, query: []const f32, limit: usi
     var selection = Selection{ .capacity = limit };
     defer selection.deinit(a);
     if (previous) |state| {
-        if ((state.format != 1 and state.format != 2) or !std.mem.eql(u8, &state.query, &binding) or try generation(state) != session.version() or try decimal(state.cutoff) != session.manifest.wal_end_lsn or state.top.len > limit) return error.ExactScanBindingMismatch;
+        if (state.format != 2 or !std.mem.eql(u8, &state.query, &binding) or try generation(state) != session.version() or try decimal(state.cutoff) != session.manifest.wal_end_lsn or state.top.len > limit) return error.ExactScanBindingMismatch;
         scanned = try decimal(state.scanned);
-        if (state.pending.len > 128 or (state.format == 1 and state.pending.len != 0)) return error.InvalidExactScanState;
-        previous_refined = if (state.format == 1) scanned else try decimal(state.refined_records);
-        previous_pruned = if (state.format == 1) 0 else try decimal(state.pruned_records);
+        if (state.pending.len > 128) return error.InvalidExactScanState;
+        previous_refined = try decimal(state.refined_records);
+        previous_pruned = try decimal(state.pruned_records);
         const resolved = std.math.add(u64, previous_refined, previous_pruned) catch return error.InvalidExactScanState;
         if (resolved > scanned or scanned - resolved != state.pending.len) return error.InvalidExactScanState;
         if (scanned > total or (scanned == 0) != (state.after.len == 0)) return error.InvalidExactScanState;
@@ -665,6 +665,9 @@ test "serverless exact scan resumes bounded immutable ranges and merges multi-pr
             session.manifest.version = 2;
             try std.testing.expectError(error.ExactScanBindingMismatch, scan(a, &session, &query, 10, next.state, 13));
             session.manifest.version = 1;
+            var retired = next.state;
+            retired.format = 1;
+            try std.testing.expectError(error.ExactScanBindingMismatch, scan(a, &session, &query, 10, retired, 13));
             var stale = next.state;
             stale.scanned = "99999";
             try std.testing.expectError(error.InvalidExactScanState, scan(a, &session, &query, 10, stale, 13));

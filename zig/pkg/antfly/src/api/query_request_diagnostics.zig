@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const ant_json = @import("antfly-json");
 const graph = @import("graph_request_diagnostics.zig");
 const query_contract = @import("antfly_local_sources").api_query_contract;
 const reranking = @import("antfly_reranking");
@@ -57,8 +58,13 @@ pub fn reset() void {
 
 /// A single response body for standalone, multi-query and serverless routes.
 /// Only literal field paths and messages leave request-owned storage.
-pub fn takeValidationErrorBody(alloc: std.mem.Allocator) !?[]u8 {
+fn takeValidationErrorBody(alloc: std.mem.Allocator, table_name: []const u8) !?[]u8 {
     const diagnostic = query_contract.takeValidationDiagnostic() orelse return null;
+    return try validationErrorBody(alloc, table_name, diagnostic);
+}
+
+fn validationErrorBody(alloc: std.mem.Allocator, table_name: []const u8, diagnostic: query_contract.ValidationDiagnostic) ![]u8 {
+    std.log.warn("public query validation failed table={s} pointer={s} reason={s}", .{ table_name, diagnostic.pointer, diagnostic.message });
     return try std.json.Stringify.valueAlloc(alloc, .{
         .@"error" = "invalid_query_request",
         .message = diagnostic.message,
@@ -71,15 +77,47 @@ pub fn takeValidationErrorBody(alloc: std.mem.Allocator) !?[]u8 {
 /// parsing runs. Recover its canonical field diagnostic only on that error path;
 /// successful queries incur no extra parse or allocation.
 pub fn validationErrorBodyForRequest(alloc: std.mem.Allocator, table_name: []const u8, body: []const u8) !?[]u8 {
-    if (try takeValidationErrorBody(alloc)) |error_body| return error_body;
+    if (try takeValidationErrorBody(alloc, table_name)) |error_body| return error_body;
+    if (try missingGroupProjection(alloc, body, .group_or_match)) |diagnostic|
+        return try validationErrorBody(alloc, table_name, diagnostic);
     var context: Context = .{};
     const scope = Scope.init(&context);
     defer scope.deinit();
     var parsed = query_contract.parseQueryRequest(alloc, null, table_name, body) catch |err| {
         if (err == error.OutOfMemory) return err;
-        return takeValidationErrorBody(alloc);
+        return takeValidationErrorBody(alloc, table_name);
     };
     defer parsed.deinit(alloc);
+    return null;
+}
+
+/// The generated envelope requires matches.fields. Inspect only that path when
+/// the decoder reports a missing member; canonical query planning may allocate
+/// for unrelated inputs and publish execution diagnostics.
+pub fn globalEnvelopeErrorBody(alloc: std.mem.Allocator, body: []const u8, err: anyerror) !?[]u8 {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    if (err != error.MissingField) return null;
+
+    const diagnostic = (try missingGroupProjection(alloc, body, .match_only)) orelse return null;
+    return try validationErrorBody(alloc, "", diagnostic);
+}
+
+fn missingGroupProjection(alloc: std.mem.Allocator, body: []const u8, mode: enum { group_or_match, match_only }) !?query_contract.ValidationDiagnostic {
+    if (std.mem.indexOf(u8, body, "\"group_by\"") == null and std.mem.indexOf(u8, body, "\\u00") == null) return null;
+    const Matches = struct { fields: ant_json.BorrowedValue = .{ .json = "" } };
+    const Group = struct { matches: ?Matches = null };
+    const Hierarchy = struct { group_by: ?Group = null };
+    const Envelope = struct { hierarchy: ?Hierarchy = null, fields: ?ant_json.BorrowedValue = null };
+
+    const parsed = std.json.parseFromSlice(Envelope, alloc, body, .{ .ignore_unknown_fields = true }) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    defer parsed.deinit();
+    const hierarchy = parsed.value.hierarchy orelse return null;
+    const group = hierarchy.group_by orelse return null;
+    if (group.matches) |matches| {
+        if (matches.fields.json.len == 0) return query_contract.missing_match_fields_diagnostic;
+    }
+    if (mode == .group_or_match and parsed.value.fields == null) return query_contract.missing_group_fields_diagnostic;
     return null;
 }
 
@@ -93,6 +131,38 @@ test "hierarchy validation body survives rejection before canonical dispatch" {
     defer parsed.deinit();
     try std.testing.expectEqualStrings("/hierarchy/group_by/matches/fields", parsed.value.object.get("pointer").?.string);
     try std.testing.expect((try validationErrorBodyForRequest(alloc, "docs", "{\"bad\":true}")) == null);
+
+    // A rejected global envelope owns its diagnostic even with another query bound.
+    var outer: Context = .{};
+    const scope = Scope.init(&outer);
+    defer scope.deinit();
+    outer.validation.diagnostic = .{ .pointer = "/order_by", .message = "outer query" };
+    // An unrelated vector must fit through the diagnostic path without building a DOM.
+    const numbers: [8192][2]u8 = @splat("0,".*);
+    const large_body = "{\"embeddings\":[" ++ std.mem.asBytes(&numbers).* ++
+        "0],\"hierarchy\":{\"group_by\":{\"level\":\"source\",\"m\\u0061tches\":{}}}}";
+    var scratch: [4096]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+    const global = (try globalEnvelopeErrorBody(fixed.allocator(), large_body, error.MissingField)).?;
+    defer fixed.allocator().free(global);
+    var detail = try std.json.parseFromSlice(std.json.Value, alloc, global, .{});
+    defer detail.deinit();
+    try std.testing.expectEqualStrings("/hierarchy/group_by/matches/fields", detail.value.object.get("pointer").?.string);
+    try std.testing.expectEqualStrings("/order_by", query_contract.takeValidationDiagnostic().?.pointer);
+
+    const joined = (try validationErrorBodyForRequest(alloc, "docs",
+        \\{"join":{"right_table":"other","on":{"left_field":"id","right_field":"id"}},"hierarchy":{"group_by":{"level":"unit"}}}
+    )).?;
+    defer alloc.free(joined);
+    var joined_detail = try std.json.parseFromSlice(std.json.Value, alloc, joined, .{});
+    defer joined_detail.deinit();
+    try std.testing.expectEqualStrings("/fields", joined_detail.value.object.get("pointer").?.string);
+
+    try std.testing.expect((try globalEnvelopeErrorBody(alloc, large_body, error.InvalidQueryRequest)) == null);
+    try std.testing.expectError(error.OutOfMemory, globalEnvelopeErrorBody(alloc, large_body, error.OutOfMemory));
+    try std.testing.expect((try globalEnvelopeErrorBody(alloc,
+        \\{"hierarchy":{"ancestors":{"unit":{}},"group_by":{"matches":{"fields":[]}}}}
+    , error.MissingField)) == null);
 }
 
 test "nested query scopes restore their caller reranker diagnostic" {

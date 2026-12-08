@@ -76,12 +76,6 @@ class LicenseHeaderTests(unittest.TestCase):
         self.assertEqual(
             policy.group_for("zig/pkg/inference/src/main.zig", "all"), "apache"
         )
-        self.assertEqual(policy.group_for("zig/lib/lmdb/src/root.zig", "all"), "apache")
-        self.assertIsNone(policy.group_for("zig/deps/lmdb/mdb.c", "all"))
-        self.assertEqual(
-            (policy.ROOT / "zig/lib/lmdb/LICENSE").read_bytes(),
-            (policy.ROOT / "LICENSES/Apache-2.0.txt").read_bytes(),
-        )
 
     def test_physical_package_roots_have_no_server_exceptions(self):
         for name in policy.APACHE_FILES:
@@ -170,6 +164,16 @@ class LicenseHeaderTests(unittest.TestCase):
                     b"// source-sha256: " + hashlib.sha256(source).hexdigest().encode(),
                 )
 
+    def test_preserves_shader_comment_after_single_line_spdx_notice(self):
+        path = Path("example.wgsl")
+        body = "// K is divisible by four.\nstruct Params { k: u32 };\n"
+        notice = "// Copyright 2026 Antfly, Inc. SPDX-License-Identifier: Apache-2.0\n"
+        header = policy.read_header("apache")
+        self.assertEqual(
+            policy.apply_header(notice + body, path, header),
+            policy.render_header(path, header) + body,
+        )
+
     def test_preserves_usage_comments_adjacent_to_full_notice(self):
         path = Path("example.sh")
         usage = "#\n# Usage: example.sh --help\n# More instructions.\n\nexit 0\n"
@@ -237,7 +241,6 @@ class LicenseHeaderTests(unittest.TestCase):
     def test_complete_upstream_notice_and_bundle_are_required(self):
         names = (
             "zig/lib/hash/src/sha256.zig",
-            "zig/deps/lmdb/mdb.c",
             "zig/pkg/inference/src/ops/cuda/artifacts/gliner25_training_math.cu",
             "zig/pkg/inference/src/pipelines/extraction_assignment.zig",
             "zig/pkg/inference/licenses/scipy-rectangular-lsap.txt",

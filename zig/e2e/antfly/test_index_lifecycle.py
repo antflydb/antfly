@@ -1080,6 +1080,64 @@ def test_stateful_back_to_back_external_embedding_indexes_admit_immediate_batch(
         assert _response_hit_ids(result) == ["doc:a"]
 
 
+@pytest.mark.parametrize("chunked", [False, True], ids=["document", "chunked"])
+def test_field_embeddings_ready_with_missing_source(
+    backup_api, openai_embedder, chunked
+):
+    table = f"optional_field_{time.time_ns()}"
+    index = "body_vectors"
+    backup_api.create_table(table, num_shards=1)
+    config = {
+        "type": "embeddings",
+        "field": "body",
+        "dimension": 3,
+        "embedder": {
+            "provider": "openai",
+            "model": "text-embedding-3-small",
+            "url": openai_embedder,
+        },
+    }
+    if chunked:
+        config["chunker"] = {
+            "provider": "antfly",
+            "model": "fixed",
+            "text": {"target_tokens": 64, "overlap_tokens": 0},
+        }
+    backup_api.create_index(table, index, config)
+    backup_api.batch_write(
+        table,
+        inserts={
+            "a": {"body": "alpha"},
+            "b": {"body": "beta"},
+            "c": {"title": "no body"},
+        },
+        sync_level="write",
+    )
+    ready = wait_until(
+        lambda: _ready_index(backup_api, table, index, expected_docs=2),
+        timeout_s=30.0,
+        interval_s=0.25,
+    )
+    assert ready is not None, backup_api.get_index(table, index)
+    assert ready["readiness_state"] == "ready"
+    assert ready["pending_reasons"] == []
+    coverage = ready["source_coverage"]
+    assert coverage["policy"] == "partial"
+    assert coverage["total"] == 3
+    assert coverage["covered"] == 2
+    assert coverage["skipped"] == 1
+    assert coverage["failed"] == 0
+    assert coverage["healthy"] is True
+    result = backup_api.query_table(
+        table, {"semantic_search": "alpha", "indexes": [index], "limit": 3}
+    )
+    hits = result["responses"][0]["hits"]["hits"]
+    source_ids = {
+        hit.get("hierarchy", {}).get("parent_doc_key") or hit["_id"] for hit in hits
+    }
+    assert source_ids == {"a", "b"}, hits
+
+
 def test_stateful_managed_embeddings_replay_tail_converges_without_probe_write(
     stateful_api,
     openai_embedder,
@@ -1099,6 +1157,7 @@ def test_stateful_managed_embeddings_replay_tail_converges_without_probe_write(
                 "name": index_name,
                 "type": "embeddings",
                 "field": "semantic_content",
+                "coverage_policy": "strict",
                 "dimension": 3,
                 "embedder": {
                     "provider": "openai",
@@ -1171,7 +1230,7 @@ def test_stateful_managed_embeddings_replay_tail_converges_without_probe_write(
     converged = wait_until(converged_replay_status, timeout_s=12.0, interval_s=0.1)
     assert converged is not None, json.dumps(latest_status, indent=2, sort_keys=True)
 
-    # The default strict policy reports the three field-less documents as
+    # The strict policy reports the three field-less documents as
     # settled but uncovered. It must not rewrite the authoritative replay
     # ledger into fake pending work or imply that a worker is still active.
     source_coverage = converged["source_coverage"]

@@ -2500,6 +2500,7 @@ pub const TextModel = struct {
             if (previous.prefix) |p| pending.prefix = try p.suffix(cb, (try p.shape(cb))[1]);
             const output = try layer.forwardWithVision(cb, hidden, pending, .encoder, control, spans);
             if (i == 0 and cache[0].positions == 0 and cb.kind() == .cuda and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_TRACE_PHASES")) {
+                errdefer cb.free(output);
                 try cb.synchronize();
                 tracePhase("mark", "first_prompt_gpu_layer_complete");
             }

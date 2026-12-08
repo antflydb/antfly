@@ -1934,8 +1934,9 @@ test "external lake native repository reuses immutable extents and collects expi
     const retained = @import("native_retained_cut.zig");
     const table = .{ .table_id = @as(u64, 7), .schema_json = "{}", .read_schema_json = "{}", .indexes_json = "{}" };
     const identity = try retained.storeIdentity(a, repository.store.locator);
-    const capability = try retained.save(a, &store, identity, io, table, cut.nowMs(), .none);
+    const capability = try retained.saveWithCover(a, &store, identity, io, table, cut.nowMs(), @import("lake_retained_cut.zig").ttl_ms, &.{.{ .group_id = 1, .namespace = namespace, .start_key = "" }}, .none);
     defer a.free(capability);
+    _ = try retained.load(scratch, &store, identity, capability, table, cut.nowMs(), .none);
     try store.delete(first_manifest.files[0].chunks[0].artifact_id);
     // Remove the repository's verified local copy as well: this assertion is
     // specifically about a reader with neither local bytes nor remote data.

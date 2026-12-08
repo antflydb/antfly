@@ -574,7 +574,11 @@ pub const NodeRecord = struct {
 
 pub const StoreRecord = struct {
     pub fn jsonStringify(self: @This(), writer: anytype) !void {
-        try stringifyReaderReport(self, writer);
+        try stringifyReaderReport(self, writer, false);
+    }
+
+    pub fn writeTableListing(self: @This(), writer: anytype) !void {
+        try stringifyReaderReport(self, writer, true);
     }
 
     store_id: u64,
@@ -948,7 +952,7 @@ pub const store_runtime_reference_header = "X-Antfly-Store-Runtime-Reference";
 
 pub const StoreStatusReport = struct {
     pub fn jsonStringify(self: @This(), writer: anytype) !void {
-        try stringifyReaderReport(self, writer);
+        try stringifyReaderReport(self, writer, false);
     }
 
     relational_topology_protocol_version: u16 = 0,
@@ -984,15 +988,34 @@ pub const StoreStatusReport = struct {
     runtime_statuses: []RuntimeGroupStatusReport = &.{},
 };
 
-fn stringifyReaderReport(record: anytype, writer: anytype) !void {
+fn stringifyReaderReport(record: anytype, writer: anytype, comptime table_listing: bool) !void {
     try writer.beginObject();
     inline for (@typeInfo(@TypeOf(record)).@"struct".field_names) |name| {
         // Keep legacy JSON envelopes byte-for-byte unchanged when unknown.
         if (comptime std.mem.eql(u8, name, "schema_reader")) {
-            if (record.schema_reader.known()) {
+            if (!table_listing and record.schema_reader.known()) {
                 try writer.objectField(name);
                 try writer.write(@field(record, name));
             }
+        } else if (comptime table_listing and std.mem.eql(u8, name, "runtime_statuses")) {
+            try writer.objectField(name);
+            try writer.beginArray();
+            for (record.runtime_statuses) |status| {
+                try writer.beginObject();
+                // Freeze this presentation projection at the released v0.3
+                // fields. Runtime report extensions belong on control routes.
+                inline for (.{
+                    "table_id",            "table_name",          "group_id",          "store_id",                    "node_id",                     "updated_at_ns",        "source",                      "freshness",
+                    "topology_generation", "lsm_root_generation", "status_generation", "target_observation_revision", "target_observation_complete", "schema_epoch",         "doc_count",                   "disk_bytes",
+                    "disk_bytes_known",    "created_at_millis",   "index_count",       "enrichment",                  "async_indexing_active",       "async_startup_active", "async_dense_catch_up_active", "async_bulk_coalescing_active",
+                    "doc_identity",        "doc_set_planning",    "indexes",
+                }) |field| {
+                    try writer.objectField(field);
+                    try writer.write(@field(status, field));
+                }
+                try writer.endObject();
+            }
+            try writer.endArray();
         } else {
             try writer.objectField(name);
             try writer.write(@field(record, name));
@@ -1182,6 +1205,23 @@ pub const RuntimeEnrichmentStatusReport = struct {
 };
 
 pub const RuntimeGroupStatusReport = struct {
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(@This()).@"struct".field_names) |name| {
+            if (comptime std.mem.eql(u8, name, "source_authority")) {
+                // A released metadata decoder rejects the key even when null.
+                if (self.source_authority) |authority| {
+                    try writer.objectField(name);
+                    try writer.write(authority);
+                }
+            } else {
+                try writer.objectField(name);
+                try writer.write(@field(self, name));
+            }
+        }
+        try writer.endObject();
+    }
+
     table_id: u64 = 0,
     table_name: []const u8 = "",
     group_id: u64 = 0,

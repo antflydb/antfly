@@ -168,6 +168,29 @@ pub const Request = struct {
     row_policy_database: []const u8 = "",
     writes: []const types.BatchWrite = &.{},
 
+    // v0.3 owners reject unknown fields. Send each newer query option only
+    // when the caller uses it, so its semantics still require a capable owner.
+    fn writeQuery(query: types.RelationalRowQuery, writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(types.RelationalRowQuery).@"struct".field_names) |field| {
+            const omit = if (comptime std.mem.eql(u8, field, "text_filter"))
+                query.text_filter == null
+            else if (comptime std.mem.eql(u8, field, "require_normalized_visibility"))
+                !query.require_normalized_visibility
+            else if (comptime std.mem.eql(u8, field, "normalization_transaction_micros"))
+                query.normalization_transaction_micros == null
+            else if (comptime std.mem.eql(u8, field, "expression_equalities"))
+                query.expression_equalities.len == 0
+            else
+                false;
+            if (!omit) {
+                try writer.objectField(field);
+                try writer.write(@field(query, field));
+            }
+        }
+        try writer.endObject();
+    }
+
     pub fn jsonStringify(self: @This(), writer: anytype) !void {
         try writer.beginObject();
         inline for (@typeInfo(@This()).@"struct".field_names) |field| {
@@ -177,23 +200,15 @@ pub const Request = struct {
                 (comptime std.mem.eql(u8, field, "required_sql_indexes")) and self.required_sql_indexes.len == 0;
             if (!omit) {
                 try writer.objectField(field);
-                try writer.write(@field(self, field));
+                if (comptime std.mem.eql(u8, field, "query")) {
+                    if (self.query) |query| try writeQuery(query, writer) else try writer.write(null);
+                } else try writer.write(@field(self, field));
             }
         }
         try writer.endObject();
     }
 };
 
-// The legacy wire shape deliberately excludes native pointers/directories.
-pub const WireRow = struct {
-    id: []const u8,
-    version: u64,
-    schema_version: u32,
-    value: std.json.Value,
-    expected_content_digest: ?[32]u8 = null,
-    document: ?std.json.Value = null,
-    sql_nulls: ?[]const bool = null,
-};
 const native_page = @import("retained_read_page.zig");
 
 pub const Response = struct {
@@ -204,7 +219,8 @@ pub const Response = struct {
     token: ?registry.Token = null,
     busy: bool = false,
     sequence: u64 = 0,
-    rows: []const WireRow = &.{},
+    // Released peers include an empty rows array on JSON control replies.
+    rows: [0]std.json.Value = .{},
     after: ?[]const u8 = null,
     writes: []const types.BatchWrite = &.{},
 
@@ -212,6 +228,7 @@ pub const Response = struct {
         try writer.beginObject();
         inline for (@typeInfo(@This()).@"struct".field_names) |field| {
             const omit = (comptime std.mem.eql(u8, field, "graph_page")) and self.graph_page == null or
+                (comptime std.mem.eql(u8, field, "text_filter_digest")) and self.text_filter_digest == null or
                 (comptime std.mem.eql(u8, field, "required_indexes_digest")) and self.required_indexes_digest == null;
             if (!omit) {
                 try writer.objectField(field);
@@ -226,13 +243,6 @@ pub const Response = struct {
 /// request. Body schema identity is only a requested epoch; native open checks
 /// it against the pinned schema before a cursor can be created.
 pub fn execute(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry.Scope, table: []const u8, input: Request) ![]u8 {
-    return executeWithPageFormat(alloc, owner, scope, table, input, false);
-}
-
-pub fn executeWithPageFormat(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry.Scope, table: []const u8, input: Request, native: bool) ![]u8 {
-    return executeWithCodec(alloc, owner, scope, table, input, if (native) .v1 else .json);
-}
-pub fn executeWithCodec(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry.Scope, table: []const u8, input: Request, format: native_page.Format) ![]u8 {
     if ((input.operation == .open_frozen) != (input.frozen != null)) return error.InvalidRetainedReadQuery;
     if (input.operation != .open and input.required_sql_indexes.len != 0) return error.InvalidRetainedReadQuery;
     if (input.schema_version != scope.schema_version) return error.RetainedReadScopeChanged;
@@ -382,8 +392,7 @@ pub fn executeWithCodec(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope:
             // Cursor has advanced. Encoding failure poisons it instead of
             // allowing a retry to omit a page without an explicit failure.
             errdefer owner.registry.close(token, scope) catch {};
-            if (format != .json) return native_page.encodeVersion(alloc, input.sequence, page.rows, page.after, if (format == .v2) .v2 else .v1);
-            return encodeLegacyPage(alloc, input.sequence, page.rows, page.after);
+            return native_page.encode(alloc, input.sequence, page.rows, page.after);
         },
         .range_proofs => {
             const proofs = try owner.rangeProofs(alloc, scope, input.token orelse return error.InvalidRetainedReadToken);
@@ -403,49 +412,6 @@ pub fn executeWithCodec(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope:
     }
 }
 
-pub fn encodeLegacyPage(alloc: std.mem.Allocator, sequence: u64, input: []const reads.RelationalReadView.Row, after: ?[]const u8) ![]u8 {
-    var arena = std.heap.ArenaAllocator.init(alloc);
-    defer arena.deinit();
-    var budget: @import("antfly_local_sources").sql_memory_budget = .{ .backing = arena.allocator(), .limit = max_response_bytes * 4 };
-    const a = budget.allocator();
-    const rows = try a.alloc(WireRow, input.len);
-    for (input, rows) |row, *out| {
-        out.* = .{ .id = row.id, .version = row.version, .schema_version = row.schema_version, .value = row.value, .expected_content_digest = row.expected_content_digest, .document = row.document, .sql_nulls = row.sql_nulls };
-        if (row.typed_cells) |cells| {
-            var object: std.json.ObjectMap = .empty;
-            const flags = try a.alloc(bool, cells.count());
-            var count: usize = 0;
-            const source: @import("antfly_local_sources").sql_catalog.Row = .{ .id = row.id, .version = row.version, .value = .null, .typed_cells = cells };
-            for (cells.layout.names) |name| {
-                if (!try source.hasField(name)) continue;
-                const datum = try source.cell(name);
-                const value = if (datum.array) |array| try @import("antfly_local_sources").sql_array_wire.toJsonLeaky(a, array.*, .{}) else if (datum.numeric) |number| value: {
-                    var context: @import("antfly_local_sources").sql_numeric_value.Context = .{ .alloc = a };
-                    break :value std.json.Value{ .string = try @import("antfly_local_sources").sql_numeric_value.format(&context, number.*) };
-                } else if (datum.range()) |range| value: {
-                    try datum.validateTemporal();
-                    const ranges = @import("antfly_local_sources").sql_range_value;
-                    var context: ranges.Context = .{ .alloc = a };
-                    break :value std.json.Value{ .string = try ranges.formatLeaky(&context, range.*) };
-                } else if (datum.temporal()) |temporal| value: {
-                    try datum.validateTemporal();
-                    var text: [@import("antfly_local_sources").sql_temporal_text.output_capacity]u8 = undefined;
-                    break :value std.json.Value{ .string = try a.dupe(u8, try @import("antfly_local_sources").sql_temporal_text.format(temporal.*, &text)) };
-                } else if (datum.value == .float and !std.math.isFinite(datum.value.float))
-                    std.json.Value{ .string = if (std.math.isNan(datum.value.float)) "NaN" else if (datum.value.float < 0) "-Infinity" else "Infinity" }
-                else
-                    datum.value;
-                try object.put(a, name, value);
-                flags[count] = datum.sql_null;
-                count += 1;
-            }
-            out.value = .{ .object = object };
-            out.sql_nulls = flags[0..count];
-        }
-    }
-    return encode(alloc, .{ .sequence = sequence, .rows = rows, .after = after });
-}
-
 pub fn encode(alloc: std.mem.Allocator, response: Response) ![]u8 {
     // Bound actual writer growth, including JSON string escaping, before it
     // allocates. Returned bytes have no allocator callbacks and may be freed
@@ -460,25 +426,7 @@ pub fn encode(alloc: std.mem.Allocator, response: Response) ![]u8 {
     return bytes;
 }
 
-/// A response owns all strings and exact number lexemes. SQL-null metadata is
-/// mandatory and aligned; otherwise a JSON null could silently become SQL NULL.
-pub fn decodePage(alloc: std.mem.Allocator, bytes: []const u8, sequence: u64, schema_version: u32, limit: u32) !reads.RelationalReadView.Page {
-    if (native_page.isNative(bytes)) return native_page.decode(alloc, bytes, sequence, schema_version, limit);
-    if (limit == 0 or limit > 4096 or bytes.len > max_response_bytes) return error.InvalidRetainedReadPage;
-    var arena = std.heap.ArenaAllocator.init(alloc);
-    errdefer arena.deinit();
-    const response = try std.json.parseFromSliceLeaky(Response, arena.allocator(), bytes, .{ .allocate = .alloc_always, .parse_numbers = false });
-    if (response.sequence != sequence or response.token != null or response.busy or response.rows.len > limit or response.writes.len != 0) return error.InvalidRetainedReadPage;
-    for (response.rows) |row| {
-        if (row.schema_version != schema_version or row.value != .object) return error.InvalidRetainedReadPage;
-        const nulls = row.sql_nulls orelse return error.InvalidRetainedReadPage;
-        if (nulls.len != row.value.object.count()) return error.InvalidRetainedReadPage;
-        for (nulls, row.value.object.values()) |sql_null, value| if (sql_null and value != .null) return error.InvalidRetainedReadPage;
-    }
-    const rows = try arena.allocator().alloc(reads.RelationalReadView.Row, response.rows.len);
-    for (response.rows, rows) |row, *out| out.* = .{ .id = row.id, .version = row.version, .schema_version = row.schema_version, .value = row.value, .expected_content_digest = row.expected_content_digest, .document = row.document, .sql_nulls = row.sql_nulls };
-    return .{ .arena = arena, .rows = rows, .after = response.after };
-}
+pub const decodePage = native_page.decode;
 
 pub const consumer_tests = consumerTests();
 comptime {
@@ -489,9 +437,9 @@ fn consumerTests() type {
     const root = @import("antfly_source_root");
     if (@hasDecl(root, "implementation_tests_only") and root.implementation_tests_only) return struct {};
     return struct {
-        test "retained read RPC native pages preserve typed payloads and legacy negotiation" {
+        test "retained read RPC native pages preserve typed payloads" {
             const Probe = struct {
-                fn run(a: std.mem.Allocator, version: @import("antfly_local_sources").sql_spill.ColumnarVersion) !void {
+                fn run(a: std.mem.Allocator) !void {
                     const src = @import("antfly_local_sources");
                     var arena = std.heap.ArenaAllocator.init(a);
                     defer arena.deinit();
@@ -504,7 +452,7 @@ fn consumerTests() type {
                     const layout = try src.sql_catalog.Row.TypedLayout.init(owned, &.{ "a", "n", "j", "z", "missing", "f", "_id" });
                     const values = [_]src.sql_catalog.Row.Cell{ .typedArray(&array.value), .typedNumeric(&number.value), .json(.null), .{}, .{}, .json(.{ .float = std.math.nan(f64) }), .json(.{ .string = "payload-id" }) };
                     const rows = [_]reads.RelationalReadView.Row{.{ .id = "row", .version = std.math.maxInt(u64), .schema_version = 3, .value = .null, .typed_cells = .{ .layout = layout, .values = &values, .presence = &.{ true, true, true, true, false, true, true } }, .expected_content_digest = @splat(7) }};
-                    const bytes = try native_page.encodeVersion(a, 4, &rows, "next", version);
+                    const bytes = try native_page.encode(a, 4, &rows, "next");
                     defer a.free(bytes);
                     var page = try decodePage(a, bytes, 4, 3, 1);
                     defer page.deinit();
@@ -514,7 +462,7 @@ fn consumerTests() type {
                     try std.testing.expectEqual(@as(i64, 9007199254740993), (try row.cell("a")).array.?.flatCell(0).value.integer);
                     try std.testing.expectEqual(@as(i32, 0), (try row.cell("a")).array.?.dimensions[0].lower);
                     try std.testing.expect((try row.cell("a")).array.?.flatCell(1).sql_null);
-                    try std.testing.expectEqual(version == .v2, (try row.cell("a")).array.?.stored != null);
+                    try std.testing.expect((try row.cell("a")).array.?.stored != null);
                     const text = try src.sql_numeric_value.format(&context, (try row.cell("n")).numeric.?.*);
                     defer a.free(text);
                     try std.testing.expectEqualStrings("9007199254740993.1200", text);
@@ -524,27 +472,19 @@ fn consumerTests() type {
                     try std.testing.expect(std.math.isNan((try row.cell("f")).value.float));
                     try std.testing.expectEqualStrings("row", (try page.rows[0].typed_cells.?.at(6)).value.string);
                     try std.testing.expectEqualStrings("next", page.after.?);
-                    const legacy = try encodeLegacyPage(a, 4, &rows, "next");
-                    defer a.free(legacy);
-                    var legacy_page = try decodePage(a, legacy, 4, 3, 1);
-                    defer legacy_page.deinit();
-                    try std.testing.expect(legacy_page.rows[0].value.object.get("a").? == .object);
-                    try std.testing.expect(!legacy_page.rows[0].sql_nulls.?[2]);
-                    const legacy_float = try src.sql_document_row.declaredCell(a, .{ .name = "f", .path = "f", .type = .number, .element_type = .float64 }, .json(legacy_page.rows[0].value.object.get("f").?));
-                    try std.testing.expect(std.math.isNan(legacy_float.value.float));
                     @memset(bytes, 0);
                     try std.testing.expectEqualStrings("row", row.id);
                     try std.testing.expectEqual(@as(i64, -7), (try row.cell("a")).array.?.flatCell(2).value.integer);
                 }
             };
-            for ([_]@import("antfly_local_sources").sql_spill.ColumnarVersion{ .v1, .v2 }) |version| try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Probe.run, .{version});
+            try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Probe.run, .{});
         }
 
         test "retained read RPC native pages reject truncation identity and invalid framing" {
             const a = std.testing.allocator;
             const row: reads.RelationalReadView.Row = .{ .id = "a", .version = 2, .schema_version = 3, .value = .{ .object = .empty }, .sql_nulls = &.{} };
-            for ([_]@import("antfly_local_sources").sql_spill.ColumnarVersion{ .v1, .v2 }) |version| {
-                const bytes = try native_page.encodeVersion(a, 4, &.{row}, null, version);
+            {
+                const bytes = try native_page.encode(a, 4, &.{row}, null);
                 defer a.free(bytes);
                 for (0..bytes.len) |length| {
                     if (native_page.decode(a, bytes[0..length], 4, 3, 1)) |value| {
@@ -572,8 +512,8 @@ fn consumerTests() type {
             for (cells, 0..) |*cell, index| cell.* = .json(.{ .integer = @intCast(index) });
             const rows = try owned.alloc(reads.RelationalReadView.Row, 257);
             for (rows, 0..) |*row, index| row.* = .{ .id = try std.fmt.allocPrint(owned, "r{d}", .{index}), .version = index, .schema_version = 3, .value = .null, .typed_cells = .{ .layout = layout, .values = cells } };
-            for ([_]@import("antfly_local_sources").sql_spill.ColumnarVersion{ .v1, .v2 }) |version| {
-                const bytes = try native_page.encodeVersion(a, 4, rows, "next", version);
+            {
+                const bytes = try native_page.encode(a, 4, rows, "next");
                 defer a.free(bytes);
                 var page = try decodePage(a, bytes, 4, 3, 257);
                 defer page.deinit();
@@ -585,19 +525,32 @@ fn consumerTests() type {
                 try std.testing.expectEqual(@as(i64, 1024), value.value.integer);
                 try std.testing.expect(!value.sql_null);
                 try std.testing.expectEqualStrings("next", page.after.?);
+                const block = std.mem.indexOf(u8, bytes, "NCB\x02") orelse return error.MissingColumnarBlock;
+                bytes[block + 3] = 1;
+                try std.testing.expectError(error.InvalidRetainedReadPage, decodePage(a, bytes, 4, 3, 257));
             }
         }
 
-        test "retained read RPC validates exact typed page identity and null metadata" {
-            const bytes = "{\"sequence\":4,\"rows\":[{\"id\":\"a\",\"version\":7,\"schema_version\":3,\"value\":{\"n\":9007199254740993,\"j\":null,\"missing\":null},\"sql_nulls\":[false,false,true]}],\"after\":\"a\"}";
-            var page = try decodePage(std.testing.allocator, bytes, 4, 3, 1);
+        test "retained read RPC reads and reproduces the released v0.3.8 worker page" {
+            const a = std.testing.allocator;
+            const released = @embedFile("testdata/v038_retained_page.bin");
+            var page = try decodePage(a, released, 0, 0, 1);
             defer page.deinit();
-            try std.testing.expectEqualStrings("9007199254740993", page.rows[0].value.object.get("n").?.number_string);
-            try std.testing.expectEqualSlices(bool, &.{ false, false, true }, page.rows[0].sql_nulls.?);
-            try std.testing.expectError(error.InvalidRetainedReadPage, decodePage(std.testing.allocator, bytes, 5, 3, 1));
-            try std.testing.expectError(error.InvalidRetainedReadPage, decodePage(std.testing.allocator, bytes, 4, 2, 1));
-            try std.testing.expectError(error.InvalidRetainedReadPage, decodePage(std.testing.allocator, "{\"rows\":[{\"id\":\"a\",\"version\":1,\"schema_version\":3,\"value\":{\"j\":null}}]}", 0, 3, 1));
-            try std.testing.expectError(error.InvalidRetainedReadPage, decodePage(std.testing.allocator, "{\"rows\":[{\"id\":\"a\",\"version\":1,\"schema_version\":3,\"value\":{\"j\":2},\"sql_nulls\":[true]}]}", 0, 3, 1));
+            try std.testing.expectEqual(@as(usize, 1), page.rows.len);
+            try std.testing.expectEqualStrings("a", page.rows[0].id);
+            try std.testing.expectEqualStrings("sensor", (try page.rows[0].cell("device_id")).value.string);
+            const encoded = try native_page.encode(a, 0, page.rows, page.after);
+            defer a.free(encoded);
+            try std.testing.expectEqualSlices(u8, released, encoded);
+        }
+
+        test "retained read RPC rejects superseded JSON and ARP1 pages" {
+            const a = std.testing.allocator;
+            try std.testing.expectError(error.InvalidRetainedReadPage, decodePage(a, "{\"sequence\":4,\"rows\":[],\"after\":null}", 4, 3, 1));
+            const page = try native_page.encode(a, 4, &.{}, null);
+            defer a.free(page);
+            page[3] = 1;
+            try std.testing.expectError(error.InvalidRetainedReadPage, decodePage(a, page, 4, 3, 1));
         }
     };
 }
@@ -619,6 +572,7 @@ test "retained graph request keeps ordinary wire unchanged and explicitly select
     const ordinary_response = try encode(a, .{});
     defer a.free(ordinary_response);
     try std.testing.expect(std.mem.indexOf(u8, ordinary_response, "graph_page") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ordinary_response, "text_filter_digest") == null);
     const graph_response = try encode(a, .{ .graph_page = .{
         .proof = .{ .source_sequence = 1, .source_graph_sequence = 1, .applied_sequence = 1, .config_hash = 1, .graph_generation = 1, .reverse_generation = 1, .owner_generation = 1, .ownership_fingerprint = 1, .ttl_read_at_ns = 1 },
         .page = .{ .edges = &.{} },

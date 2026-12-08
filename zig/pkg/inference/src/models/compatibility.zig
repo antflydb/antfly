@@ -188,6 +188,12 @@ fn assessWithRuntimeFacts(
         );
     }
 
+    if (man.isDiffusionGemmaGguf()) {
+        if (man.model_type != .generator or !std.mem.eql(u8, architecture, "diffusion-gemma"))
+            return makeIncompatible(architecture, .unsupported_backend, "DiffusionGemma generation requires a DiffusionGemma GGUF decoder");
+        return makeCompatible(architecture, "DiffusionGemma native Metal and CUDA generation");
+    }
+
     if (man.isQwen4()) {
         if (man.model_type != .generator or !man.usesGgufWeights() or !@import("build_options").enable_cuda or !std.mem.eql(u8, architecture, "qwen4exp"))
             return makeIncompatible(architecture, .unsupported_backend, "Qwen4 text generation requires the qualified GB10 CUDA GGUF");

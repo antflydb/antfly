@@ -46,10 +46,10 @@ Manage search history with localStorage persistence.
 import { useSearchHistory } from '@antfly/components';
 
 function MyComponent() {
-  const { history, isReady, saveSearch, clearHistory } = useSearchHistory(10);
+  const { history, isReady, upsertSearch, clearHistory } = useSearchHistory(10);
 
   // Save a search result (history is a SearchResult[], upserted by id)
-  saveSearch({
+  upsertSearch({
     id: "search-123",
     query: "how does raft work",
     timestamp: Date.now(),

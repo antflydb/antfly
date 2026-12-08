@@ -63,6 +63,13 @@ Current slices:
 - `inference.scratch_working_set`
 - `dense_repair.working_set`
 - `shard_transition.working_set`
+- `relational.preparation_working_set`
+- `dense.vector_block_build_working_set`
+- `dense.source_payload_state`
+- `lake.range_cache_queue`
+- `lsm.read_working_set`
+- `sql.execution_working_set`
+- `graph.predicate_cache`
 
 Each slice exports:
 
@@ -168,6 +175,13 @@ replay admission, maintenance drain, structural mutation lock, projection
 worker drain, catalog readers, apply lock, checkpoint pinning, sealing, and
 repository publication. A canceled capture logs its interrupted phase as it
 unwinds. The phase names are available in stripped release binaries.
+
+For profiled provisioned and hosted queries, `ANTFLY_BENCH_QUERY_API_PHASES=1`
+emits one `antfly_bench_routed_query` line per routing attempt. It times catalog
+routing, range preparation, and the remaining execution through cleanup. Compare
+the total with the dense search profile and client dispatch-to-response time
+when investigating a slow request. HTTP ingress and client scheduling fall
+outside the routed timer.
 
 ## Text visibility qualification
 

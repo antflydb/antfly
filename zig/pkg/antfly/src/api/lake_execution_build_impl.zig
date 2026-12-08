@@ -189,10 +189,6 @@ fn buildAttemptWithCloudMemory(a: A, artifact_store: *stores.ArtifactStore, tabl
     if (!reuse_published) current.value.published = null;
     if (!reuse) current.value.checkpoint = null;
     const attempt = current.value.pending orelse return error.LakeIndexPublicationFenceChanged;
-    // Old publications/checkpoints remain readable. A worker must renew an
-    // old pending lease before producing artifacts under the expanded current
-    // admission contract; never advertise them under a prior reader protocol.
-    if (attempt.reader_protocol != catalog.native_reader_protocol) return error.LakeIndexPublicationFenceChanged;
     const started = try clock.now_ms(clock.ptr);
     if (started < attempt.started_at_ms or started >= attempt.lease_expires_at_ms) return error.LakeIndexPublicationFenceChanged;
     var binding = (try local.serverless_external_source_schema_binding.externalBindingFromSchemaJsonAlloc(a, table.schema_json)) orelse return error.InvalidExternalTableBinding;
@@ -344,7 +340,7 @@ fn buildAttemptWithCloudMemory(a: A, artifact_store: *stores.ArtifactStore, tabl
         }
         provider.progress = .{ .ptr = &progress, .save = BuildProgress.save, .save_batch = BuildProgress.saveBatch, .save_work = BuildProgress.saveWork };
     };
-    provider.bulk_checkpoints = policy.bulk_source_checkpoints and attempt.reader_protocol >= 98;
+    provider.bulk_checkpoints = policy.bulk_source_checkpoints;
     provider.bulk_compact_partitions = policy.bulk_compact_partitions;
     provider.bulk_prebind_parents = policy.bulk_prebind_parents;
     var bulk_stage = if (policy.fuse_bulk_identity and current.value.published == null and provider.construction.len == 0 and provider.progress != null and (current.value.checkpoint == null or current.value.checkpoint.?.row_identity == null))

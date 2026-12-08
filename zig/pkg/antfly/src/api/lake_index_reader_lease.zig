@@ -194,12 +194,14 @@ pub const Pool = struct {
                     if (available == null) available = index;
                     continue;
                 };
+                const matches = owner.table == table and owner.generation == generation and
+                    (token == null or std.mem.eql(u8, &owner.token, &token.?));
                 if (owner.initializing.load(.acquire)) {
-                    if (owner.table == table and owner.generation == generation) pending = true;
+                    if (matches) pending = true;
                     continue;
                 }
                 const active = if (owner.check()) |_| true else |_| false;
-                if (active and owner.table == table and owner.generation == generation) {
+                if (active and matches) {
                     _ = owner.users.fetchAdd(1, .acq_rel);
                     selected = owner;
                     break;
@@ -272,12 +274,23 @@ pub const Pool = struct {
 
 test "external lake native reader pool amortizes admission and fences every cached read" {
     const a = std.testing.allocator;
+    const AdmissionGate = struct {
+        io: std.Io,
+        first: std.atomic.Value(bool) = .init(true),
+        entered: std.Io.Event = .unset,
+        proceed: std.Io.Event = .unset,
+    };
     const Harness = struct {
+        gate: ?*AdmissionGate = null,
         arena: std.heap.ArenaAllocator,
         state: lifecycle.State,
         mutations: usize = 0,
         fn read(raw: *anyopaque, alloc: A, _: u64, _: Request) ![]u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.gate) |gate| if (gate.first.swap(false, .acq_rel)) {
+                gate.entered.set(gate.io);
+                try gate.proceed.wait(gate.io);
+            };
             return lifecycle.encode(alloc, self.state);
         }
         fn mutate(raw: *anyopaque, _: u64, revision: u64, mutation: lifecycle.Mutation, _: Request) !void {
@@ -323,6 +336,39 @@ test "external lake native reader pool amortizes admission and fences every cach
     try retained_copy.readContext().ensureActive();
     try std.testing.expect(first.owner == retained_copy.owner);
     try std.testing.expectEqual(@as(usize, 1), harness.mutations);
+    // Independent processes can retain distinct tokens for one publication.
+    var peer: Pool = .{};
+    defer peer.deinit(std.testing.io);
+    const second = try peer.acquire(std.testing.io, authority, 4, 1, .{});
+    defer second.deinit();
+    const warm = try pool.acquireRetained(std.testing.io, authority, 4, 1, .{}, second.retainedToken());
+    defer warm.deinit();
+    try std.testing.expectEqual(second.retainedToken(), warm.retainedToken());
+    try std.testing.expect(first.owner != warm.owner);
+    try std.testing.expectError(error.LakeIndexReaderLeaseExpired, pool.acquireRetained(std.testing.io, authority, 4, 1, .{}, @splat(0)));
+    {
+        var threaded = std.Io.Threaded.init(a, .{});
+        defer threaded.deinit();
+        const io = threaded.io();
+        var cold: Pool = .{};
+        defer cold.deinit(io);
+        var gate: AdmissionGate = .{ .io = io };
+        harness.gate = &gate;
+        defer harness.gate = null;
+        var pending = try io.concurrent(Pool.acquireRetained, .{ &cold, io, authority, @as(u64, 4), @as(u64, 1), Context{}, @as(?local.metadata_lake_index_catalog.Token, first.retainedToken()) });
+        errdefer {
+            gate.proceed.set(io);
+            if (pending.cancel(io)) |handle| handle.deinit() else |_| {}
+        }
+        try gate.entered.wait(io);
+        const resumed = try cold.acquireRetained(io, authority, 4, 1, .{ .deadline_ns = platform.time.monotonicNs() + 2 * std.time.ns_per_s }, second.retainedToken());
+        defer resumed.deinit();
+        try std.testing.expectEqual(second.retainedToken(), resumed.retainedToken());
+        gate.proceed.set(io);
+        const original = try pending.await(io);
+        try std.testing.expectEqual(first.retainedToken(), original.retainedToken());
+        original.deinit();
+    }
     var replacement = publication;
     replacement.generation = 2;
     replacement.token = @splat(2);
@@ -400,4 +446,8 @@ test "external lake native renewal honors cancellation delivered with the mutati
     owner.authority_deadline.store(std.math.maxInt(u64), .release);
     try std.testing.expectError(error.Canceled, owner.renew());
     try std.testing.expectEqual(std.math.maxInt(u64), owner.authority_deadline.load(.acquire));
+}
+
+test "storage contention benchmark native reader renewal" {
+    try @import("native_renewal_benchmark.zig").run(Owner.renew);
 }

@@ -754,7 +754,7 @@ pub const CreateEmbeddingsIndexRequest = struct {
     /// Inline managed enrichment definitions required by this index.
     enrichments: ?[]const EnrichmentConfig = null,
     publication_policy: ?IndexPublicationPolicy = null,
-    /// Source-unit completeness policy for managed embeddings. `strict` requires one produced outcome per source document; `partial` permits intentional skips; `best_effort` also treats terminal failures as complete while reporting the index unhealthy. External indexes use `external: true` and must not set this field.
+    /// Source-unit completeness policy for managed embeddings. Direct field indexes default to `partial`, including when chunked. Template and artifact indexes default to `strict`. `strict` requires one produced outcome per source document; `partial` permits intentional skips; `best_effort` also treats terminal failures as complete while reporting the index unhealthy. External indexes use `external: true` and must not set this field.
     coverage_policy: ?DerivedCoveragePolicy = null,
     /// When true, embeddings are supplied externally via _embeddings and the index does not derive prompts from a field or template.
     external: ?bool = null,
@@ -4005,7 +4005,7 @@ pub const EmbeddingSourceCoverageStatus = struct {
 /// Unified configuration for embeddings indexes. When sparse is true, creates a sparse vector index (SPLADE inverted index). When sparse is false (default), creates a dense vector index; `algorithm` selects HBC (default) or LEANN. For dense indexes, dimension can be omitted if an embedder is configured — it will be auto-detected.
 pub const EmbeddingsIndexConfig = struct {
     publication_policy: ?IndexPublicationPolicy = null,
-    /// Source-unit completeness policy for managed embeddings. `strict` requires one produced outcome per source document; `partial` permits intentional skips; `best_effort` also treats terminal failures as complete while reporting the index unhealthy. External indexes use `external: true` and must not set this field.
+    /// Source-unit completeness policy for managed embeddings. Direct field indexes default to `partial`, including when chunked. Template and artifact indexes default to `strict`. `strict` requires one produced outcome per source document; `partial` permits intentional skips; `best_effort` also treats terminal failures as complete while reporting the index unhealthy. External indexes use `external: true` and must not set this field.
     coverage_policy: ?DerivedCoveragePolicy = null,
     /// When true, embeddings are supplied externally via _embeddings and the index does not derive prompts from a field or template.
     external: ?bool = null,
@@ -10020,7 +10020,7 @@ pub const GraphResultNode = struct {
 
 /// Select nodes from a prior graph result. `binding` is valid only when `result_ref` names a prior MATCH result; traversal and path results select their returned or endpoint nodes and prohibit `binding`.
 pub const GraphResultRefNodeSelector = struct {
-    /// `$query_results` selects the final ranked query results. `$graph_results.<query-name>` selects a prior graph query result. Prior MATCH results require `binding`; traversal and path results prohibit it. A path result selects the endpoint node of each returned path.
+    /// `$hits` (alias `$query_results`) selects the final ranked query results. `$fused` selects the fused candidates before reranking. `$retrievers.<name>` selects one retriever's ranked list. `$graph.<query-name>` (alias `$graph_results.<query-name>`) selects a prior graph query result. Prior MATCH results require `binding`; traversal and path results prohibit it. A path result selects the endpoint node of each returned path.
     result_ref: []const u8,
     binding: ?antfly_graph_identifier_openapi.GraphIdentifier = null,
     /// Maximum referenced results to use. Omit only when the referenced result is complete.
@@ -10623,7 +10623,7 @@ pub const IndexConfig = struct {
     artifact_name: ?[]const u8 = null,
     analysis_config: ?TextAnalysisConfig = null,
     publication_policy: ?IndexPublicationPolicy = null,
-    /// Source-unit completeness policy for managed embeddings. `strict` requires one produced outcome per source document; `partial` permits intentional skips; `best_effort` also treats terminal failures as complete while reporting the index unhealthy. External indexes use `external: true` and must not set this field.
+    /// Source-unit completeness policy for managed embeddings. Direct field indexes default to `partial`, including when chunked. Template and artifact indexes default to `strict`. `strict` requires one produced outcome per source document; `partial` permits intentional skips; `best_effort` also treats terminal failures as complete while reporting the index unhealthy. External indexes use `external: true` and must not set this field.
     coverage_policy: ?DerivedCoveragePolicy = null,
     /// When true, embeddings are supplied externally via _embeddings and the index does not derive prompts from a field or template.
     external: ?bool = null,
@@ -11878,7 +11878,7 @@ pub const MergeConfig = struct {
     }
 };
 
-/// Merge strategy for combining results from the semantic_search and full_text_search. rrf: Reciprocal Rank Fusion - combines scores using reciprocal rank formula rsf: Relative Score Fusion - normalizes scores by min/max within a window and combines weighted scores
+/// Strategy for fusing the ranked lists of a query: the full-text list and one list per selected embedding index. rrf: Reciprocal Rank Fusion - combines scores using reciprocal rank formula rsf: Relative Score Fusion - normalizes scores by min/max within a window and combines weighted scores
 pub const MergeStrategy = enum {
     rrf,
     rsf,

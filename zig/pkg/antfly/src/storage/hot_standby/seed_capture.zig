@@ -345,9 +345,7 @@ fn validatePublishedGCManifest(manifest: backup_manifest.ManifestView, receipt: 
 }
 
 fn validateRemoteAgainstCapture(remote: seed_artifact.Receipt, local: CaptureReceipt, local_json: []const u8) !void {
-    if (remote.format_version != seed_artifact.chunked_format_version and
-        remote.format_version != seed_artifact.topology_format_version and
-        remote.format_version != seed_artifact.format_version)
+    if (!seed_artifact.supportsArtifactVersion(remote.format_version))
         return error.LocalGCRequiresArtifactV2;
     if (!std.mem.eql(u8, remote.generation, local.generation) or
         !std.mem.eql(u8, remote.slot_name, local.slot_name) or

@@ -19,6 +19,7 @@
 const std = @import("std");
 const ExecutionControl = @import("../execution_control.zig").InferenceExecutionControl;
 const registry = @import("registry.zig");
+const install_layout = @import("install_layout.zig");
 const catalog_publication = @import("catalog_publication.zig");
 pub const ResolvedModel = @import("model_selection.zig").ResolvedModel;
 
@@ -125,6 +126,16 @@ pub const Inventory = struct {
                     const path = try std.fs.path.join(a, &.{ child, candidate.name });
                     if (candidate.kind != .directory and !try directoryExists(io, path)) continue;
                     try watchInstallation(&paths, a, io, path);
+                    if (install_layout.hasFlatContent(io, path)) continue;
+                    // Repository containers: installations one level deeper.
+                    var container = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch continue;
+                    defer container.close(io);
+                    var installs = container.iterate();
+                    while (try installs.next(io)) |install| {
+                        try control.check();
+                        if (install.name.len == 0 or install.name[0] == '.' or install.kind != .directory) continue;
+                        try watchInstallation(&paths, a, io, try std.fs.path.join(a, &.{ path, install.name }));
+                    }
                 }
             }
         }
@@ -194,11 +205,14 @@ pub const Inventory = struct {
                         const bare = std.mem.indexOfAny(u8, selector, ":@") == null;
                         const root = if (bare) try std.fs.path.join(a, &.{ self.models_dir, selector }) else "";
                         const legacy = if (bare) try std.fs.path.join(a, &.{ self.models_dir, scope, selector }) else "";
-                        const priority: u2 = if (bare and std.mem.eql(u8, root, entry.path)) 2 else if (bare and std.mem.eql(u8, legacy, entry.path)) 1 else 0;
+                        // A repository's `default` installation owns its bare
+                        // `owner/name` selector, as the flat legacy path did.
+                        const default_install = if (bare) try std.fs.path.join(a, &.{ root, install_layout.default_install_name }) else "";
+                        const priority: u2 = if (bare and (std.mem.eql(u8, root, entry.path) or std.mem.eql(u8, default_install, entry.path))) 2 else if (bare and std.mem.eql(u8, legacy, entry.path)) 1 else 0;
                         const owner = try local.getOrPut(a, selector);
                         if (!owner.found_existing or priority > owner.value_ptr.priority) {
                             owner.value_ptr.* = .{ .path = entry.path, .priority = priority };
-                        } else if (priority == 0 and (owner.value_ptr.path == null or !std.mem.eql(u8, owner.value_ptr.path.?, entry.path))) owner.value_ptr.path = null;
+                        } else if (priority == 0 and owner.value_ptr.priority == 0 and (owner.value_ptr.path == null or !std.mem.eql(u8, owner.value_ptr.path.?, entry.path))) owner.value_ptr.path = null;
                     }
                 }
                 var iterator = local.iterator();
@@ -218,6 +232,18 @@ pub const Inventory = struct {
                 return found.path orelse error.AmbiguousModelIdentifier;
             };
             return null;
+        }
+        // A bare repository selector belongs to its default installation (or
+        // the flat pre-container path), exactly as in the task-scoped owners.
+        if (std.mem.indexOfAny(u8, selector, ":@") == null) {
+            var buf: [std.fs.max_path_bytes * 2]u8 = undefined;
+            var storage = std.heap.FixedBufferAllocator.init(&buf);
+            const flat = std.fs.path.join(storage.allocator(), &.{ self.models_dir, selector }) catch "";
+            const default_install = std.fs.path.join(storage.allocator(), &.{ flat, install_layout.default_install_name }) catch "";
+            for (self.discovered, self.names) |entry, selectors| for (selectors) |name| {
+                if (!std.mem.eql(u8, name, selector)) continue;
+                if (std.mem.eql(u8, entry.path, flat) or std.mem.eql(u8, entry.path, default_install)) return entry.path;
+            };
         }
         var selected: ?[]const u8 = null;
         for (self.discovered, self.names) |entry, selectors| for (selectors) |name| {

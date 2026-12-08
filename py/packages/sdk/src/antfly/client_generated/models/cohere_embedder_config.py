@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from attrs import define as _attrs_define
 from attrs import field as _attrs_field
 
-from ..models.cohere_embedder_config_input_type import CohereEmbedderConfigInputType
 from ..models.cohere_embedder_config_provider import CohereEmbedderConfigProvider
 from ..models.cohere_embedder_config_truncate import CohereEmbedderConfigTruncate
 from ..types import UNSET, Unset
@@ -29,17 +28,14 @@ class CohereEmbedderConfig:
     **Docs:** https://docs.cohere.com/reference/embed
 
         Example:
-            {'provider': 'cohere', 'model': 'embed-english-v3.0', 'input_type': 'search_document'}
+            {'provider': 'cohere', 'model': 'embed-english-v3.0', 'retrieval': {'query_input_type': 'search_query',
+                'document_input_type': 'search_document'}}
 
         Attributes:
             provider (CohereEmbedderConfigProvider):
             model (str): The name of the Cohere embedding model to use. Default: 'embed-english-v3.0'. Example: embed-
                 english-v3.0.
             api_key (str | Unset): The Cohere API key. Can also be set via COHERE_API_KEY environment variable.
-            input_type (CohereEmbedderConfigInputType | Unset): Legacy fixed input type applied to every embedding
-                operation. When omitted,
-                Antfly derives `search_query` for semantic searches and `search_document`
-                for indexed documents. Prefer the role-specific fields under `retrieval`.
             truncate (CohereEmbedderConfigTruncate | Unset): How to handle inputs longer than the max token length. Default:
                 CohereEmbedderConfigTruncate.END.
             retrieval (EmbeddingRetrievalConfig | Unset): Advanced retrieval-role overrides. Antfly assigns canonical task
@@ -52,7 +48,6 @@ class CohereEmbedderConfig:
     provider: CohereEmbedderConfigProvider
     model: str = "embed-english-v3.0"
     api_key: str | Unset = UNSET
-    input_type: CohereEmbedderConfigInputType | Unset = UNSET
     truncate: CohereEmbedderConfigTruncate | Unset = CohereEmbedderConfigTruncate.END
     retrieval: EmbeddingRetrievalConfig | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
@@ -63,10 +58,6 @@ class CohereEmbedderConfig:
         model = self.model
 
         api_key = self.api_key
-
-        input_type: str | Unset = UNSET
-        if not isinstance(self.input_type, Unset):
-            input_type = self.input_type.value
 
         truncate: str | Unset = UNSET
         if not isinstance(self.truncate, Unset):
@@ -86,8 +77,6 @@ class CohereEmbedderConfig:
         )
         if api_key is not UNSET:
             field_dict["api_key"] = api_key
-        if input_type is not UNSET:
-            field_dict["input_type"] = input_type
         if truncate is not UNSET:
             field_dict["truncate"] = truncate
         if retrieval is not UNSET:
@@ -105,13 +94,6 @@ class CohereEmbedderConfig:
         model = d.pop("model")
 
         api_key = d.pop("api_key", UNSET)
-
-        _input_type = d.pop("input_type", UNSET)
-        input_type: CohereEmbedderConfigInputType | Unset
-        if isinstance(_input_type, Unset):
-            input_type = UNSET
-        else:
-            input_type = CohereEmbedderConfigInputType(_input_type)
 
         _truncate = d.pop("truncate", UNSET)
         truncate: CohereEmbedderConfigTruncate | Unset
@@ -131,7 +113,6 @@ class CohereEmbedderConfig:
             provider=provider,
             model=model,
             api_key=api_key,
-            input_type=input_type,
             truncate=truncate,
             retrieval=retrieval,
         )

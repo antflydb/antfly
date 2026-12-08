@@ -604,11 +604,35 @@ class TestAntflyClient:
         AntflyClient(base_url="http://localhost:8080").query("files", hierarchy=hierarchy)
         mock_httpx.stream.assert_called_once_with("POST", "/db/v1/tables/files/query", json={"hierarchy": hierarchy})
 
-    def test_query_rejects_ambiguous_aggregation_aliases(self) -> None:
-        client = AntflyClient(base_url="http://localhost:8080")
-
-        with pytest.raises(AntflyException, match="either aggregations or facets"):
-            client.query(table="docs", aggregations={"a": {}}, facets={"b": {}})
+    @patch("antfly.client.Client")
+    def test_query_terms_aggregation(self, mock_client_class: MagicMock) -> None:
+        mock_httpx = MagicMock()
+        configure_response(
+            mock_httpx,
+            200,
+            {
+                "responses": [
+                    {
+                        "took": 1,
+                        "status": 200,
+                        "aggregations": {
+                            "authors": {"type": "terms", "buckets": [{"key": "john.doe", "doc_count": 2}]}
+                        },
+                    }
+                ]
+            },
+        )
+        mock_client_class.return_value.get_httpx_client.return_value = mock_httpx
+        aggregations = {"authors": {"type": "terms", "field": "author", "size": 10}}
+        result = AntflyClient(base_url="http://localhost:8080").query("docs", aggregations=aggregations)
+        mock_httpx.stream.assert_called_once_with(
+            "POST", "/db/v1/tables/docs/query", json={"aggregations": aggregations}
+        )
+        assert not isinstance(result.responses, Unset)
+        assert not isinstance(result.responses[0].aggregations, Unset)
+        buckets = result.responses[0].aggregations["authors"].buckets
+        assert not isinstance(buckets, Unset)
+        assert [(bucket.key, bucket.doc_count) for bucket in buckets] == [("john.doe", 2)]
 
     @patch("antfly.client.Client")
     def test_query_serializes_typed_graph_operations(self, mock_client_class: MagicMock) -> None:
@@ -953,6 +977,16 @@ class TestAntflyClient:
                     }
                 },
             )
+
+    @pytest.mark.parametrize("ref", ["$hits", "$fused", "$retrievers.text", "$graph.people"])
+    def test_stage_graph_selector_serializes(self, ref: str) -> None:
+        from antfly.client import _serialize_graph_queries
+
+        start = {"result_ref": ref}
+        if ref == "$graph.people":
+            start["binding"] = "person"
+        graph = {"walk": {"index": "social", "traverse": {"start": start}}}
+        assert _serialize_graph_queries(graph) == graph
 
     @pytest.mark.parametrize(
         ("start", "error"),

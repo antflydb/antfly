@@ -51,7 +51,7 @@ lib/
 bench/
   full_text/         Full-text indexing/query/codec benchmarks
   graph/             Graph-pattern latency and demand-working-set benchmarks
-  storage/           LMDB, LSM, WAL, replay, open, and storage-path benches
+  storage/           LSM, WAL, replay, open, and storage-path benches
   vectors/           Dense, HBC, RaBitQ, recall, and sparse vector benches
   baselines/         Checked benchmark baseline JSONL outputs
 

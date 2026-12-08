@@ -56,21 +56,33 @@ pub fn topologyRootSize(directory_len: usize) usize {
 /// Directory leaves grow with the graph; the small root never requires a
 /// whole-directory query read or dropping routing at a cardinality threshold.
 pub fn topologyDirectorySize(kinds: []const []const u8, nodes: usize, covered_bytes: usize, routing_extra: usize) usize {
+    return directorySizeControlled(kinds, nodes, covered_bytes, routing_extra, .none) catch unreachable;
+}
+
+fn directorySizeControlled(kinds: []const []const u8, nodes: usize, covered_bytes: usize, routing_extra: usize, cancellation: CancellationToken) !usize {
     const pages = nodes / node_page_entries + @intFromBool(nodes % node_page_entries != 0);
     var size: usize = 16 +| ((pages + 1) *| 8) +| (pages *| node_page_fence_bytes);
     const covered = covered_bytes +| (nodes *| 8) +| routing_extra;
     size +|= ((covered / authentication_block_bytes + @intFromBool(covered % authentication_block_bytes != 0)) *| 32);
     size +|= (kinds.len +| 1) *| 8;
-    for (kinds) |kind| size +|= 52 +| kind.len;
+    for (kinds, 0..) |kind, i| {
+        if (i % 4096 == 0) try cancellation.check();
+        size +|= 52 +| kind.len;
+    }
     return size;
 }
 
 pub fn topologyExtensionSize(kinds: []const []const u8, nodes: usize, edges: usize, body_len: usize, routing_extra: usize) !usize {
+    return (try topologyLayout(kinds, nodes, edges, body_len, routing_extra, .none)).extension;
+}
+
+pub fn topologyLayout(kinds: []const []const u8, nodes: usize, edges: usize, body_len: usize, routing_extra: usize, cancellation: CancellationToken) !struct { directory: usize, extension: usize } {
     const covered = std.math.add(usize, body_len, std.math.mul(usize, edges, 8) catch return error.GraphSegmentTooLarge) catch return error.GraphSegmentTooLarge;
-    const directory = topologyDirectorySize(kinds, nodes, covered, routing_extra);
+    const directory = try directorySizeControlled(kinds, nodes, covered, routing_extra, cancellation);
     if (directory > max_topology_directory_bytes) return error.GraphSegmentTooLarge;
     const bytes = if (directory == 4) 0 else std.math.mul(usize, std.math.add(usize, edges, nodes) catch return error.GraphSegmentTooLarge, 8) catch return error.GraphSegmentTooLarge;
-    return std.math.add(usize, std.math.add(usize, bytes, routing_extra) catch return error.GraphSegmentTooLarge, directory + topologyRootSize(directory) + topology_trailer_len) catch error.GraphSegmentTooLarge;
+    const extension = std.math.add(usize, std.math.add(usize, bytes, routing_extra) catch return error.GraphSegmentTooLarge, directory + topologyRootSize(directory) + topology_trailer_len) catch return error.GraphSegmentTooLarge;
+    return .{ .directory = directory, .extension = extension };
 }
 
 pub const TopologyTrailer = struct {
@@ -112,6 +124,20 @@ pub fn decodeTopologyTrailer(raw: []const u8, payload_len: u64) !TopologyTrailer
         payload_len - body_len - topology_len - adjacency_index_len != @as(u64, dir_len) + topologyRootSize(dir_len) + topology_trailer_len) return error.InvalidGraphSegment;
     if (!std.mem.eql(u8, raw[60..64], &.{ 0, 0, 0, 0 })) return error.InvalidGraphSegment;
     return .{ .body_len = body_len, .topology_len = topology_len, .adjacency_index_len = adjacency_index_len, .directory_len = dir_len, .checksum = raw[16..48].*, .root_checksum = raw[80..112].*, .source_nodes = std.mem.readInt(u32, raw[48..52], .little), .source_edges = std.mem.readInt(u64, raw[52..60], .little) };
+}
+
+test "serverless graph layout can cancel a long type directory before allocation" {
+    const Probe = struct {
+        calls: usize = 0,
+        fn check(raw: *const anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            self.calls += 1;
+            if (self.calls == 2) return error.Canceled;
+        }
+    };
+    const kinds: [4097][]const u8 = @splat("edge");
+    var probe: Probe = .{};
+    try std.testing.expectError(error.Canceled, topologyLayout(&kinds, 0, 0, 0, 0, .{ .ptr = &probe, .check_fn = Probe.check }));
 }
 
 test "serverless graph topology directory is bounded authenticated and distinguishes empty from unavailable" {
@@ -278,7 +304,8 @@ pub fn finishEncoding(alloc: Allocator, payload: []u8, body_len: usize, director
         const states = try alloc.alloc(State, type_count);
         defer alloc.free(states);
         var cursor = Cursor{ .bytes = payload[0..body_len] };
-        for (0..table_count) |_| {
+        for (0..table_count) |i| {
+            if (i % 4096 == 0) try cancellation.check();
             const name = try cursor.take(try cursor.int());
             if (name.len == 0) return error.InvalidGraphSegment;
         }
@@ -317,6 +344,7 @@ pub fn finishEncoding(alloc: Allocator, payload: []u8, body_len: usize, director
         const type_offsets_start = pos;
         pos += (@as(usize, type_count) + 1) * 8;
         for (states, 0..) |*state, i| {
+            if (i % 4096 == 0) try cancellation.check();
             const kind = try cursor.take(try cursor.int());
             if (!edge_type.isValid(kind) or (i > 0 and std.mem.order(u8, states[i - 1].kind, kind) != .lt)) return error.InvalidGraphSegment;
             state.* = .{ .kind = kind };
@@ -382,7 +410,8 @@ pub fn finishEncoding(alloc: Allocator, payload: []u8, body_len: usize, director
         }
         if (cursor.pos != body_len or run_pos != directory_start) return error.InvalidGraphSegment;
         var start = body_len;
-        for (states) |*state| {
+        for (states, 0..) |*state, i| {
+            if (i % 4096 == 0) try cancellation.check();
             state.start = start;
             state.cursor = start;
             start = std.math.add(usize, start, std.math.mul(usize, @intCast(state.count), 8) catch return error.GraphSegmentTooLarge) catch return error.GraphSegmentTooLarge;
@@ -434,6 +463,7 @@ pub fn finishEncoding(alloc: Allocator, payload: []u8, body_len: usize, director
             _ = try cursor.take(@as(usize, incoming) * edge_len);
         }
         for (states, 0..) |*state, type_id| {
+            if (type_id % 4096 == 0) try cancellation.check();
             std.mem.writeInt(u64, directory[type_offsets_start + type_id * 8 ..][0..8], pos, .little);
             putString(directory, &pos, state.kind);
             std.mem.writeInt(u64, directory[pos..][0..8], state.count, .little);
@@ -585,7 +615,8 @@ pub fn encodeAlloc(alloc: Allocator, segment: types.Segment) ![]u8 {
 pub fn encodeAllocWithLimit(alloc: Allocator, segment: types.Segment, max_bytes: usize, cancellation: CancellationToken) ![]u8 {
     var plan = try Encoding.init(alloc, segment, cancellation);
     defer plan.deinit(alloc);
-    const size = std.math.add(usize, plan.size, try topologyExtensionSize(plan.edge_types.values.items, plan.nodes.values.items.len, plan.local_edges, plan.size, plan.routing_extra)) catch return error.GraphSegmentTooLarge;
+    const layout = try topologyLayout(plan.edge_types.values.items, plan.nodes.values.items.len, plan.local_edges, plan.size, plan.routing_extra, cancellation);
+    const size = std.math.add(usize, plan.size, layout.extension) catch return error.GraphSegmentTooLarge;
     if (size > max_bytes) return error.GraphSegmentTooLarge;
     const buf = try alloc.alloc(u8, size);
     errdefer alloc.free(buf);
@@ -613,7 +644,7 @@ pub fn encodeAllocWithLimit(alloc: Allocator, segment: types.Segment, max_bytes:
         };
     }
     std.debug.assert(pos == plan.size);
-    try finishEncoding(alloc, buf, plan.size, topologyDirectorySize(plan.edge_types.values.items, plan.nodes.values.items.len, plan.size + plan.local_edges * 8, plan.routing_extra), plan.routing_extra, cancellation);
+    try finishEncoding(alloc, buf, plan.size, layout.directory, plan.routing_extra, cancellation);
     return buf;
 }
 

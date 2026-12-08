@@ -29,7 +29,7 @@ const operation = local.api_operation;
 const A = std.mem.Allocator;
 const Table = local.common_topology_records.TableRecord;
 
-pub const CapturePhase = enum(u5) { resolve, authority, alignment, access, needed_definition, capture_definition, broker_create, capture_table, graph_prepare, prepare_rows, method_create, select_integrity, finish, sign, commit, authorize_integrity, integrity_preparation };
+pub const CapturePhase = enum(u5) { resolve, access, needed_definition, capture_definition, broker_create, capture_table, graph_prepare, prepare_rows, method_create, select_integrity, finish, sign, commit, authorize_integrity, integrity_preparation };
 var capture_failure_phases: std.atomic.Value(u32) = .init(0);
 pub fn captureFailure(comptime phase: CapturePhase, err: anyerror) anyerror {
     if (comptime @import("builtin").mode == .debug) {
@@ -50,6 +50,34 @@ pub fn requireNullFieldReferences(value: std.json.Value, fields: []const []const
     if (fields.len == 0) return;
     if (value != .object) return error.InvalidResponse;
     for (fields) |field| if ((value.object.get(field) orelse return error.InvalidResponse) != .null) return error.InvalidResponse;
+}
+
+fn readBindings(source: anytype, arena: A, request: operation.RequestContext, lookup: domain.ResolveMany) !domain.ResolvedMany {
+    const bytes = try source.systemCatalog(arena, request, .{ .resolve_many = lookup });
+    return std.json.parseFromSliceLeaky(domain.ResolvedMany, arena, bytes, .{ .allocate = .alloc_always });
+}
+
+pub fn resolvePhysicalBindings(source: anytype, arena: A, request: operation.RequestContext, names: []const []const u8) !domain.ResolvedMany {
+    const lookup: domain.ResolveMany = .{ .storage_names = names, .include_storage_bindings = true, .include_query_definitions = true };
+    const resolved = readBindings(source, arena, request, lookup) catch |err| released: {
+        if (err != error.InvalidCatalogName) return err;
+        // Released metadata rejects the physical-binding selector. Resolve the
+        // same names at one catalog revision, retaining the full access and
+        // trigger checks on the resulting bindings.
+        const reverse = try readBindings(source, arena, request, .{ .storage_names = names });
+        if (reverse.logical_names.len != names.len) return error.InvalidSqlBackendResponse;
+        const targets = try arena.alloc(domain.Target, names.len);
+        // Unbound default.public tables retain their literal storage name.
+        for (reverse.logical_names, names, targets) |logical, physical, *target|
+            target.* = if (logical) |key| try domain.Target.parse(key) else try domain.Target.literal(physical);
+        var forward = try readBindings(source, arena, request, .{ .targets = targets, .expected_revision = reverse.revision, .include_query_definitions = true });
+        if (forward.revision != reverse.revision) return error.CatalogGenerationChanged;
+        forward.storage_tables = forward.tables;
+        break :released forward;
+    };
+    // Validate alignment and physical names even when the two reads succeeded.
+    try resolved.validateAuthority(arena, lookup);
+    return resolved;
 }
 
 pub const Owner = struct {
@@ -97,11 +125,7 @@ pub const Owner = struct {
         const a = self.arena.allocator();
         const names = try a.alloc([]const u8, input.len);
         for (input, names) |table, *name| name.* = table.table_name;
-        const lookup: domain.ResolveMany = .{ .storage_names = names, .include_storage_bindings = true, .include_query_definitions = true };
-        const bytes = server.source.systemCatalog(a, request, .{ .resolve_many = lookup }) catch |err| return captureFailure(.resolve, err);
-        const resolved = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
-        resolved.validateAuthority(a, lookup) catch |err| return captureFailure(.authority, err);
-        if (resolved.storage_tables.len != input.len) return captureFailure(.alignment, error.InvalidSqlBackendResponse);
+        const resolved = resolvePhysicalBindings(server.source, a, request, names) catch |err| return captureFailure(.resolve, err);
         var needed = false;
         for (resolved.storage_tables, input) |maybe, table| {
             const binding = maybe orelse return error.TableNotFound;

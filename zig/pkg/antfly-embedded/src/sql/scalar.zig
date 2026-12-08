@@ -603,6 +603,9 @@ pub const NamedTypeResolver = struct {
     resolve: *const fn (*anyopaque, Allocator, ast.Name) anyerror!Type,
 };
 pub const BindLimits = struct {
+    /// Borrowed during binding, including evaluation of constant inputs.
+    checkpoint: ?*const fn (?*anyopaque) anyerror!void = null,
+    checkpoint_context: ?*anyopaque = null,
     named_types: ?NamedTypeResolver = null,
     routines: ?@import("routine_bindings.zig").Resolver = null,
     nodes: usize = 8192,
@@ -1948,7 +1951,12 @@ pub const Program = struct {
                     .typed_parameters = self.preparedValues(),
                     .constant_preparation = true,
                     .input_validation = input_validation,
-                    .limits = .{ .steps = pool.remaining, .output_bytes = @min(@import("resource_limits.zig").default_memory_bytes, pool.memory.limit -| pool.memory.footprint()) },
+                    .limits = .{
+                        .steps = pool.remaining,
+                        .output_bytes = @min(@import("resource_limits.zig").default_memory_bytes, pool.memory.limit -| pool.memory.footprint()),
+                        .checkpoint = limits.checkpoint,
+                        .checkpoint_context = limits.checkpoint_context,
+                    },
                 };
                 const value = context.runDatum(@intCast(index), 0) catch |err| {
                     pool.remaining -|= context.usedSteps();
@@ -1989,7 +1997,13 @@ pub const Program = struct {
             if (quantified and (array.cardinality() < 32 or array.element_type == .numeric)) continue;
             if (pool.memory.isExhausted() or pool.remaining == 0 or pool.memory.footprint() >= pool.memory.limit) break;
             const index = try a.create(arrays.Membership);
-            var work: arrays.Budget = .{ .remaining = pool.remaining };
+            var owner: @import("numeric/value.zig").Context = .{
+                .alloc = pool.memory.allocator(),
+                .remaining = pool.remaining,
+                .checkpoint = limits.checkpoint,
+                .ptr = limits.checkpoint_context,
+            };
+            var work: arrays.Budget = .{ .remaining = pool.remaining, .shared = if (limits.checkpoint != null) &owner else null };
             index.* = arrays.Membership.initBorrowedWithBudget(pool.memory.allocator(), array.*, .{
                 .bytes = pool.memory.limit,
             }, pool.memory.limit -| pool.memory.footprint(), &work) catch |err| {
@@ -3242,6 +3256,18 @@ test "SQL constant preparation owns adopted regions and unwinds every allocation
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Faults.run, .{});
 }
 
+test "SQL binding releases constant input storage on request cancellation" {
+    const digits: [4096]u8 = @splat('7');
+    var parsed = try @import("compiler.zig").compileScalar(std.testing.allocator, "'" ++ digits ++ "'::numeric", .{});
+    defer parsed.deinit();
+    const Cancel = struct {
+        fn check(_: ?*anyopaque) anyerror!void {
+            return error.QueryCanceled;
+        }
+    };
+    try std.testing.expectError(error.QueryCanceled, bind(std.testing.allocator, parsed.expression, &.{}, &.{}, .{ .checkpoint = Cancel.check }));
+}
+
 test "SQL constant cache exhaustion stops speculative allocation without hiding backing faults" {
     const Run = struct {
         fn run(a: Allocator) !void {
@@ -4284,6 +4310,7 @@ const Binder = struct {
     fn infer(self: *Binder, expression: *const ast.Scalar, depth: usize) anyerror!Type {
         if (depth >= self.limits.depth) return error.SqlProgramLimitExceeded;
         if (self.inferred.get(expression)) |cached| return cached;
+        if (self.inferred.count() % 128 == 127) if (self.limits.checkpoint) |check| try check(self.limits.checkpoint_context);
         if (self.inferred.count() >= self.limits.nodes) return error.SqlProgramLimitExceeded;
         const result: Type = switch (expression.*) {
             .literal => |value| if (value == .parameter) blk: {
@@ -5535,6 +5562,7 @@ const Binder = struct {
     }
 
     fn compileTypedContext(self: *Binder, expression: *const ast.Scalar, expected: ?ast.ColumnType, array_element: ?arrays.ElementType, temporal_kind: ?@import("temporal/value.zig").Kind, depth: usize) anyerror!u32 {
+        if (self.instructions.items.len % 128 == 127) if (self.limits.checkpoint) |check| try check(self.limits.checkpoint_context);
         if (depth >= self.limits.depth or self.instructions.items.len >= self.limits.nodes) return error.SqlProgramLimitExceeded;
         if (expression.* == .cast and expression.cast.type == .number and expression.cast.element_type != null and builtin_cast.floating(expression.cast.element_type.?)) {
             const operand = expression.cast.operand;

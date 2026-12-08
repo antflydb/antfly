@@ -55291,7 +55291,7 @@ test "embeddinggemma2 Metal audio storage admission survives wrappers and yields
         defer controller.deinit();
         var store = testMetalWeightStoreInit(a);
         store.tier_cache = runtime_root.tier.cache.SharedCache.init(.{ .backend_limit_bytes = limit });
-        store.tier_cache.?.configureHardBudget(.{ .backend_limit_bytes = limit });
+        try store.tier_cache.?.configureHardBudget(.{ .backend_limit_bytes = limit });
         try store.tier_cache.?.configureAdmission(a, &controller, .gpu, .{ .backend_limit_bytes = limit, .combined_limit_bytes = limit }, .{});
         defer store.tier_cache.?.deinitAdmission();
         defer store.lazy_weights.deinit(a);

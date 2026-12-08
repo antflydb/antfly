@@ -54,7 +54,6 @@ const internal_join_operations = @import("internal_join_operations.zig");
 const internal_repair_operations = @import("internal_repair_operations.zig");
 const internal_batch_forwarding = @import("internal_batch_forwarding.zig");
 const internal_service_auth = @import("internal_service_auth.zig");
-const algebraic_partials_wire = @import("algebraic_partials_wire.zig");
 const http_client = @import("http_client.zig");
 const repair_jobs = @import("repair_jobs.zig");
 const ApiHttpServer = http_server_mod.ApiHttpServer;
@@ -170,8 +169,7 @@ const ResumeRaftQuarantineRequest = struct {
 };
 
 fn parseGlobalQueryTable(alloc: std.mem.Allocator, body: []const u8) !ParsedGlobalQueryTable {
-    try query_contract.validatePublicQuerySortTupleContract(alloc, body);
-    var parsed = metadata_server_openapi.server.parseGlobalQueryBody(alloc, body) catch return error.InvalidQueryRequest;
+    var parsed = try http_server_mod.parsePublicGlobalQueryBody(alloc, body);
     errdefer parsed.deinit();
     const table_name = parsed.value.table orelse return error.InvalidQueryRequest;
     if (table_name.len == 0) return error.InvalidQueryRequest;
@@ -5095,6 +5093,7 @@ pub const AntflyApiHandler = struct {
         request: *db_mod.types.SearchRequest,
     ) !?httpx.Response {
         const prepared = @import("prepared_query_routing.zig");
+        request.omit_resolved_indexes = !std.mem.eql(u8, ctx.header(@import("http_routes.zig").resolved_indexes_header) orelse "", "1");
         const applied = prepared.apply(ctx.allocator, table_name, ctx.header(prepared.header_name), ctx.header(metadata_api.catalog_route_fence_header), request) catch |err| return try textResponse(ctx, 400, @errorName(err));
         if (applied) return null;
         query_context.routeQuery(table_name, request) catch |err| {
@@ -5278,20 +5277,20 @@ pub const AntflyApiHandler = struct {
         var principal: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(identity.credential_principal, &principal, .{});
         const runtime = self.api_server.retainedReadRuntime() catch return textResponse(ctx, 503, "retained read owner unavailable");
-        const encoded = rpc.executeWithCodec(ctx.allocator, .{ .registry = &runtime.registry, .source = source }, .{
+        const encoded = rpc.execute(ctx.allocator, .{ .registry = &runtime.registry, .source = source }, .{
             .principal = principal,
             .authorization_revision = 1,
             .table_id = route.table_id,
             .group_id = route.route.group_id,
             .topology_revision = route.topology_epoch,
             .schema_version = parsed.value.schema_version,
-        }, params.table_name, parsed.value, @import("retained_read_page.zig").formatForAccept(ctx.header("accept") orelse "")) catch |err| {
+        }, params.table_name, parsed.value) catch |err| {
             if (parsed.value.operation == .normalize or parsed.value.operation == .graph_page)
                 return textResponse(ctx, rpc.normalizationFailureHttpStatus(err), @errorName(err));
             return textResponse(ctx, rpc.errorStatus(err), @errorName(err));
         };
         defer ctx.allocator.free(encoded);
-        try ctx.setHeader("content-type", if (std.mem.startsWith(u8, encoded, @import("retained_read_page.zig").compact_magic)) @import("retained_read_page.zig").compact_media_type else if (std.mem.startsWith(u8, encoded, @import("retained_read_page.zig").magic)) @import("retained_read_page.zig").media_type else "application/json");
+        try ctx.setHeader("content-type", if (parsed.value.operation == .next) @import("retained_read_page.zig").media_type else "application/json");
         try ctx.setHeader(metadata_api.catalog_route_fence_ack_header, metadata_api.catalog_route_fence_ack_value);
         try privacyFenceAck(ctx, parsed.value.privacy_policy_version);
         return ctx.response.body(try ctx.allocator.dupe(u8, encoded)).build();
@@ -5488,15 +5487,12 @@ pub const AntflyApiHandler = struct {
         defer params.deinit(ctx.allocator);
         const body = (try ctx.body()) orelse "";
         var result = self.internalGroupOperations().algebraicPartials(ctx.allocator, operationContext(ctx, null), params.group_id, params.table_name, body) catch |err|
-            return if (err == error.InvalidArgument) textResponse(ctx, 400, "invalid algebraic partials request") else internalGroupErrorResponse(ctx, err);
+            return switch (err) {
+                error.OutOfMemory => textResponse(ctx, 500, "OutOfMemory"),
+                else => internalGroupErrorResponse(ctx, err),
+            };
         defer result.deinit(ctx.allocator);
-        if (algebraic_partials_wire.acceptsBase64V1(ctx.header(algebraic_partials_wire.response_encoding_header))) {
-            return jsonResponse(ctx, 200, result.json);
-        }
-        const legacy = algebraic_partials_wire.base64V1ToLegacyAlloc(ctx.allocator, result.json) catch
-            return textResponse(ctx, 500, "internal server error");
-        defer ctx.allocator.free(legacy);
-        return jsonResponse(ctx, 200, legacy);
+        return jsonResponse(ctx, 200, result.json);
     }
 
     fn internalGroupRoutedBatch(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
@@ -7764,6 +7760,7 @@ pub const AntflyApiHandler = struct {
             error.TableNotFound => textResponse(ctx, 404, "not found"),
             error.InvalidBatchRequest,
             error.InvalidArgument,
+            error.InvalidGraphEdges,
             error.UnsupportedOperation,
             error.RelationalCheckViolation,
             error.UnsupportedTransformOperation,
@@ -9971,7 +9968,11 @@ pub const AntflyApiHandler = struct {
             );
             return respondOwnedContextualResponse(ctx, &resp, self.api_server.alloc);
         }
-        var parsed_table = parseGlobalQueryTable(ctx.allocator, body_data) catch {
+        var parsed_table = parseGlobalQueryTable(ctx.allocator, body_data) catch |err| {
+            if (try query_request_diagnostics.globalEnvelopeErrorBody(ctx.allocator, body_data, err)) |detail| {
+                var resp = contextual_operations.jsonWithStatus(400, detail, false);
+                return respondOwnedContextualResponse(ctx, &resp, ctx.allocator);
+            }
             _ = ctx.status(400);
             return ctx.text("invalid query request");
         };
@@ -25961,6 +25962,8 @@ test "httpx inference gateway preserves framed media through raw and named nativ
         calls: usize = 0,
         chunk: bool = false,
         expected_model: []const u8 = "backend",
+        expected_mime: []const u8 = "image/png",
+        expected_bytes: []const u8 = "binary\x00payload",
         fn invoke(context: *const inference_connection_abi.InvokeContext) callconv(.c) inference_connection_abi.Status {
             check(context) catch |err| return inference_connection_abi.statusFromError(err);
             return .ok;
@@ -25974,8 +25977,8 @@ test "httpx inference gateway preserves framed media through raw and named nativ
             var envelope = try httpx.attachment_envelope.parseAlloc(a, context.body.slice(), .{});
             defer envelope.deinit();
             try std.testing.expectEqual(@as(usize, 1), envelope.attachments.len);
-            try std.testing.expectEqualStrings("image/png", envelope.attachments[0].mime_type);
-            try std.testing.expectEqualStrings("binary\x00payload", envelope.attachments[0].data);
+            try std.testing.expectEqualStrings(self.expected_mime, envelope.attachments[0].mime_type);
+            try std.testing.expectEqualStrings(self.expected_bytes, envelope.attachments[0].data);
             const parsed = try std.json.parseFromSlice(std.json.Value, a, envelope.metadata, .{});
             defer parsed.deinit();
             const model = if (self.chunk) parsed.value.object.get("config").?.object.get("model").? else parsed.value.object.get("model").?;
@@ -25993,7 +25996,15 @@ test "httpx inference gateway preserves framed media through raw and named nativ
     var server = ApiHttpServer.init(a, .{ .node_config = &config, .local_inference_connection_target = .{ .capabilities = inference_connection_abi.Capability.streaming_response, .context = &state, .invoke = State.invoke } }, source.iface(), null, null);
     defer server.deinit();
     var handler = AntflyApiHandler{ .api_server = &server };
-    const Case = struct { path: []const u8, operation: []const u8, body: []const u8, model: []const u8 = "backend" };
+    const Case = struct {
+        path: []const u8,
+        operation: []const u8,
+        body: []const u8,
+        model: []const u8 = "backend",
+        sent_mime: []const u8 = "image/png",
+        expected_mime: []const u8 = "image/png",
+        bytes: []const u8 = "binary\x00payload",
+    };
     for ([_]Case{
         .{ .path = "read", .operation = "read", .model = "transcribers/speech", .body = "{\"model\":\"transcribers/speech\",\"audio\":\"attachment:0\",\"retain_artifact\":true}" },
         .{ .path = "read", .operation = "read", .body = "{\"model\":\"local/backend\",\"images\":[{\"url\":\"attachment:0\"}]}" },
@@ -26002,16 +26013,42 @@ test "httpx inference gateway preserves framed media through raw and named nativ
         .{ .path = "read", .operation = "read", .body = "{\"model\":\"local/backend\",\"audio\":\"attachment:0\",\"audio_options\":{\"timestamps\":true}}" },
         .{ .path = "extract", .operation = "extract", .body = "{\"model\":\"extractors/entities\",\"input\":[{\"type\":\"media\",\"data\":\"attachment:0\",\"mime_type\":\"image/png\"}]}" },
         .{ .path = "chunk", .operation = "chunk", .body = "{\"model\":\"chunkers/paragraphs\",\"input\":{\"type\":\"media\",\"data\":\"attachment:0\",\"mime_type\":\"image/png\"}}" },
+        .{
+            .path = "read",
+            .operation = "read",
+            .body = "{\"model\":\"local/backend\",\"audio\":\"attachment:0\"}",
+            .sent_mime = "application/octet-stream",
+            .expected_mime = "audio/wav",
+            .bytes = "RIFF\x24\x00\x00\x00WAVE",
+        },
+        .{
+            .path = "read",
+            .operation = "read",
+            .body = "{\"model\":\"local/backend\",\"images\":[{\"url\":\"attachment:0\"}]}",
+            .sent_mime = "application/octet-stream",
+            .bytes = "\x89PNG\r\n\x1a\n",
+        },
+        .{
+            .path = "chunk",
+            .operation = "chunk",
+            .body = "{\"model\":\"chunkers/paragraphs\",\"input\":{\"type\":\"media\",\"data\":\"attachment:0\"}}",
+            .sent_mime = "application/octet-stream",
+            .expected_mime = "video/webm",
+            .bytes = "\x1a\x45\xdf\xa3\x87\x42\x82\x84webm" ++
+                "\x18\x53\x80\x67\xff\x16\x54\xae\x6b\x85\xae\x83\x83\x81\x01",
+        },
         .{ .path = "generate", .operation = "generate", .body = "{\"model\":\"generators/native\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"media\",\"data\":\"attachment:0\",\"mime_type\":\"image/png\"}]}]}" },
     }) |case| {
         state.expected_model = case.model;
+        state.expected_mime = case.expected_mime;
+        state.expected_bytes = case.bytes;
         state.operation = case.operation;
         state.chunk = std.mem.eql(u8, case.path, "chunk");
         const url = try std.fmt.allocPrint(a, "http://localhost/ai/v1/{s}", .{case.path});
         defer a.free(url);
         var request = try httpx.Request.init(a, .POST, url);
         defer request.deinit();
-        const framed = try httpx.attachment_envelope.encodeAlloc(a, case.body, &.{.{ .mime_type = "image/png", .data = "binary\x00payload" }});
+        const framed = try httpx.attachment_envelope.encodeAlloc(a, case.body, &.{.{ .mime_type = case.sent_mime, .data = case.bytes }});
         defer a.free(framed);
         request.body = framed;
         try request.headers.set("content-type", "Application/Vnd.Antfly.Attachments.V1; version=1");
@@ -27204,7 +27241,7 @@ test "httpx inference gateway document jobs persist before dispatch and publish 
     {
         var request = try httpx.Request.init(a, .POST, "http://localhost/ai/v1/read/jobs");
         defer request.deinit();
-        request.body = "{\"request\":{\"model\":\"local/native-reader\",\"documents\":[{\"id\":\"receipt\",\"url\":\"https://example.invalid/receipt.pdf\",\"media_type\":\"application/pdf\"}]},\"retention_seconds\":60}";
+        request.body = "{\"request\":{\"model\":\"local/native-reader\",\"documents\":[{\"id\":\"receipt\",\"url\":\"data:application/octet-stream;base64,JVBERi0xLjc=\"}]},\"retention_seconds\":60}";
         var ctx = httpx.Context.init(a, std.testing.io, &request);
         defer ctx.deinit();
         var response = try handler.documentReadCreate(&ctx);
@@ -27222,6 +27259,13 @@ test "httpx inference gateway document jobs persist before dispatch and publish 
     defer arena.deinit();
     const work = arena.allocator();
     try std.testing.expectError(error.DocumentRunNotFound, store.load(work, id, "bob"));
+    const queued_read = try store.load(work, id, "anonymous");
+    const saved_read = try store.read(work, queued_read.inputs[0], 1024 * 1024);
+    const read_request = try std.json.parseFromSliceLeaky(std.json.Value, work, saved_read, .{});
+    const document = read_request.object.get("documents").?.array.items[0].object;
+    try std.testing.expectEqualStrings("application/pdf", document.get("media_type").?.string);
+    try std.testing.expectEqualStrings("data:application/octet-stream;base64,JVBERi0xLjc=", document.get("url").?.string);
+
     try server.scheduleDocumentsOnce();
     const until = research_jobs.nowMillis() + 5000;
     while (target.calls.load(.acquire) == 0 and research_jobs.nowMillis() < until) try std.testing.io.sleep(.fromMilliseconds(5), .awake);

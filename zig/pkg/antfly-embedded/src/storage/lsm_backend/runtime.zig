@@ -6167,7 +6167,8 @@ fn buildRunGroups(allocator: Allocator, runs: []const Run) ![]RunGroup {
             group_largest_key,
         )) {
             std.mem.sort(usize, current.items, {}, std.sort.asc(usize));
-            try groups.append(allocator, .{
+            try groups.ensureUnusedCapacity(allocator, 1);
+            groups.appendAssumeCapacity(.{
                 .smallest_namespace_name = group_smallest_namespace_name,
                 .smallest_key = group_smallest_key,
                 .largest_namespace_name = group_largest_namespace_name,
@@ -6193,7 +6194,8 @@ fn buildRunGroups(allocator: Allocator, runs: []const Run) ![]RunGroup {
     }
 
     std.mem.sort(usize, current.items, {}, std.sort.asc(usize));
-    try groups.append(allocator, .{
+    try groups.ensureUnusedCapacity(allocator, 1);
+    groups.appendAssumeCapacity(.{
         .smallest_namespace_name = group_smallest_namespace_name,
         .smallest_key = group_smallest_key,
         .largest_namespace_name = group_largest_namespace_name,
@@ -13413,4 +13415,21 @@ test "public graph metric borrowed wire LSM write presence and key cursor preser
     try Check.entry(try cursor.prev(), "a");
     try Check.entry(try cursor.seekAtOrBefore("b"), "a");
     try std.testing.expectEqualStrings("old", try pinned.get("a"));
+}
+
+test "lsm run group construction transfers every index slice on allocation failure" {
+    const Fixture = struct {
+        fn run(a: Allocator) !void {
+            var runs: [3]Run = undefined;
+            for (&runs, [_][]const u8{ "a", "a", "z" }, 0..) |*entry, key, i| {
+                entry.* = .{ .id = i + 1, .level = 0, .size_bytes = 0, .entry_count = 1, .smallest_key = @constCast(key), .largest_key = @constCast(key), .smallest_namespace_name = null, .largest_namespace_name = null, .bloom_filter = null, .path = null, .state = null };
+            }
+            const groups = try buildRunGroups(a, &runs);
+            defer deinitRunGroups(a, groups);
+            try std.testing.expectEqual(@as(usize, 2), groups.len);
+            try std.testing.expectEqualSlices(usize, &.{ 0, 1 }, groups[0].run_indices);
+            try std.testing.expectEqualSlices(usize, &.{2}, groups[1].run_indices);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
 }

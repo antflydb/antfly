@@ -207,14 +207,11 @@ export class SQLControl {
     if(record.size>16384)throw Error('InvalidSqlExecutionState');
     const state=await record.json();
     if(state.version!==2||digestText(state.plan)!==query.id||state.expires_ms!==expires_ms||!['pending','running','succeeded','failed','cancelled'].includes(state.status))throw Error('InvalidSqlExecutionState');
+    const locator={tenant:digestText(state.tenant),query};
     if(['succeeded','failed','cancelled'].includes(state.status)){await bucket.delete(object.key);return 0;}
-    // Compact records are trusted execution metadata, as on native workers.
-    // Validate the scope before waking its DO; only legacy records need a plan.
-    if(state.tenant!=null){
-     const locator={tenant:digestText(state.tenant),query};
-     await this.env.SQL_COORDINATORS.getByName(locatorName(locator)).kick(locator);return 1;
-    }
+    await this.env.SQL_COORDINATORS.getByName(locatorName(locator)).kick(locator);return 1;
    }
+   // Submission can publish the immutable plan before creating query.json.
    const raw=await bucket.get(`${base}/plan.json`);if(!raw)return 0;
    if(raw.size>1024*1024)throw Error('InvalidSqlDistributedPlan');
    const bytes=new Uint8Array(await new Response(raw.body).arrayBuffer());

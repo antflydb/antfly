@@ -21,6 +21,7 @@
 //! scopes. Durable model/vector provenance must remain credential-free.
 
 const std = @import("std");
+pub const controlled_file = @import("controlled_file.zig");
 
 pub const CredentialSourceIdentity = struct {
     pub const Kind = enum(u8) {

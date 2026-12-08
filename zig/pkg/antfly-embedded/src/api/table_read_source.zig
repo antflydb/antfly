@@ -1306,6 +1306,12 @@ pub const TableReadSource = struct {
         return try BoundaryAbi.call("algebraic_partials_group_local", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, body });
     }
 
+    pub fn requireAlgebraicPartialsGroupLocal(self: TableReadSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, input: []const u8) !query_api.QueryResponse {
+        if (try self.algebraicPartialsGroupLocal(alloc, group_id, table_name, input)) |response| return response;
+        if (self.route_fence == null and self.vtable.algebraic_partials_group_local == null) return error.UnsupportedQueryRequest;
+        return error.TableNotFound;
+    }
+
     pub fn joinPartitionGroupLocal(
         self: TableReadSource,
         alloc: std.mem.Allocator,

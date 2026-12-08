@@ -16,7 +16,7 @@
 //! Range-based shard splitting with a 5-phase state machine and delta tracking.
 //!
 //! Matches Go antfly's PrepareSplit/Split/FinalizeSplit lifecycle:
-//!   - Split state persisted in LMDB under `splitstate:current`
+//!   - Split state persisted in the document store under `splitstate:current`
 //!   - Split deltas stored under `splitdelta:<seq>` (u64 big-endian for sorted iteration)
 //!   - streamRange for copying data between DocStores
 //!   - validateKeyOwnership considering active split state
@@ -354,7 +354,7 @@ pub fn freeDeltas(alloc: Allocator, deltas: []SplitDelta) void {
 }
 
 // ============================================================================
-// LMDB key helpers
+// Split-state key helpers
 // ============================================================================
 
 const split_state_key = "splitstate:current";

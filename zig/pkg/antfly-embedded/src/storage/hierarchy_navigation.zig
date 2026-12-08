@@ -28,6 +28,14 @@ pub const unit_fingerprint_field = "_artifact_unit_fingerprint";
 pub const grouped_unit_revision_envelope_field = "_hierarchy_unit_revision_token";
 pub const block_size: u32 = 128;
 
+/// Built-in graph view of the containment edge (`docs/design/query-api.md`
+/// "Hierarchy" / "Graph view"): a synthetic index name, reachable from
+/// `graph`/`graph_queries` like any other, with one edge type whose
+/// properties are `position` and `revision`. There is no catalog entry for
+/// it; `db.zig` recognizes the name before the ordinary `graphIndex` lookup.
+pub const builtin_graph_index_name = "_hierarchy";
+pub const contains_edge_type = "_contains";
+
 pub fn artifactDigestAlloc(alloc: std.mem.Allocator, units: anytype) ![]u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     hasher.update("antfly-hierarchy-artifact-v1");
@@ -312,9 +320,13 @@ pub fn encodedComponentMatches(encoded: []const u8, raw: []const u8) bool {
 }
 
 pub fn stripUnitFingerprintAlloc(alloc: std.mem.Allocator, stored: []const u8) ![]u8 {
+    return stripUnitFingerprintWithOptions(alloc, stored, .{});
+}
+
+pub fn stripUnitFingerprintWithOptions(alloc: std.mem.Allocator, stored: []const u8, options: std.json.ParseOptions) ![]u8 {
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
-    var parsed = try std.json.parseFromSlice(std.json.Value, scratch.allocator(), stored, .{});
+    var parsed = try std.json.parseFromSlice(std.json.Value, scratch.allocator(), stored, options);
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidDocumentExtractionState;
     stripUnitFingerprintValue(scratch.allocator(), &parsed.value);

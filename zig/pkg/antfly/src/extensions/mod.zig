@@ -1486,6 +1486,15 @@ fn validateUniqueExtensionMemberIdentities(members: []const ExtensionMember) !vo
     }
 }
 
+fn validateDeclaredRecipe(alloc: std.mem.Allocator, object: ExtensionObjectDecl) !void {
+    if (object.kind != .index and object.kind != .enrichment) return;
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, object.config_json, .{});
+    defer parsed.deinit();
+    const admission: @import("antfly_local_sources").api_coverage_policy.RecipeAdmission = .{ .extension_package = alloc };
+    if (object.kind == .index) return admission.validateIndex(parsed.value);
+    return admission.validateRecipe(parsed.value);
+}
+
 fn memberFromObjectAlloc(
     alloc: std.mem.Allocator,
     extension_name: []const u8,
@@ -1497,6 +1506,7 @@ fn memberFromObjectAlloc(
     // Enforce scope before lifecycle planning resolves the storage binding.
     if (scope.kind == .table and object.table_name.len != 0 and
         !std.mem.eql(u8, scope.table_name, object.table_name)) return error.MemberTableOutsideScope;
+    validateDeclaredRecipe(alloc, object) catch |err| return if (err == error.OutOfMemory) err else error.InvalidExtensionEnrichment;
     const table_name = if (object.table_name.len > 0)
         object.table_name
     else if (scope.kind == .table)

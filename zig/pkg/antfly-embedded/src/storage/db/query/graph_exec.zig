@@ -613,7 +613,7 @@ pub fn fuseNamedSets(
     // Intern every member into a private fusion key: public ids and parent
     // ordinals can both be shared by distinct direct embedding members.
     const member_mode = req.return_mode == .member or req.return_mode == .chunk;
-    const ordinal_complete = !member_mode and namedSetsHaveCompleteOrdinals(named_sets);
+    const ordinal_complete = !member_mode and try namedSetsHaveCompleteOrdinals(alloc, named_sets);
     var member_entries: MemberFusionMap = .empty;
     defer {
         var it = member_entries.valueIterator();
@@ -623,7 +623,7 @@ pub fn fuseNamedSets(
     var members_by_key = std.StringHashMapUnmanaged(types.SearchHit).empty;
     defer members_by_key.deinit(alloc);
     var ordinal_fusion_keys = std.AutoHashMapUnmanaged(doc_set.DocOrdinal, OrdinalFusionEntry).empty;
-    defer freeOrdinalFusionKeys(alloc, &ordinal_fusion_keys);
+    defer ordinal_fusion_keys.deinit(alloc);
     var fusion_key_entries = std.StringHashMapUnmanaged(OrdinalFusionEntry).empty;
     defer fusion_key_entries.deinit(alloc);
     var ordinal_by_id = std.StringHashMapUnmanaged(?doc_set.DocOrdinal).empty;
@@ -789,7 +789,20 @@ fn memberFusionKeyForHit(
 ) ![]const u8 {
     const identity = member_identity.Identity.fromHit(hit);
     if (entries.get(identity)) |entry| return entry.key;
-    const key = try std.fmt.allocPrint(alloc, "__member:{d}", .{entries.count()});
+    // The fusion key also breaks score ties. Encode the public id first, then
+    // disambiguate equal ids by table and canonical artifact identity.
+    var buffer: std.ArrayList(u8) = .empty;
+    defer buffer.deinit(alloc);
+    const append = @import("../../internal_keys.zig").appendEncodedComponent;
+    try append(&buffer, alloc, hit.id);
+    try buffer.append(alloc, @intFromBool(hit.source_table != null));
+    if (hit.source_table) |table| try append(&buffer, alloc, table);
+    if (hit.artifact_ref) |ref| {
+        const public_id = try @import("../artifact_ids.zig").artifactPublicIdAlloc(alloc, ref);
+        defer alloc.free(public_id);
+        try buffer.appendSlice(alloc, public_id);
+    }
+    const key = try buffer.toOwnedSlice(alloc);
     errdefer alloc.free(key);
     try entries.put(alloc, identity, .{ .key = key });
     errdefer _ = entries.remove(identity);
@@ -839,16 +852,15 @@ fn recordAncestorPayload(
     if (gop.value_ptr.artifact_ref == null) gop.value_ptr.artifact_ref = hit.artifact_ref;
 }
 
-fn namedSetsHaveCompleteOrdinals(named_sets: []const NamedResultSet) bool {
-    for (named_sets, 0..) |set, set_index| {
+fn namedSetsHaveCompleteOrdinals(alloc: Allocator, named_sets: []const NamedResultSet) !bool {
+    var ordinals: std.StringHashMapUnmanaged(doc_set.DocOrdinal) = .empty;
+    defer ordinals.deinit(alloc);
+    for (named_sets) |set| {
         for (set.hits) |hit| {
-            if (hit.doc_ordinal == null) return false;
-            for (named_sets[set_index..]) |other_set| {
-                for (other_set.hits) |other| {
-                    if (!std.mem.eql(u8, hit.id, other.id)) continue;
-                    if (other.doc_ordinal == null or other.doc_ordinal.? != hit.doc_ordinal.?) return false;
-                }
-            }
+            const ordinal = hit.doc_ordinal orelse return false;
+            const slot = try ordinals.getOrPut(alloc, hit.id);
+            if (slot.found_existing and slot.value_ptr.* != ordinal) return false;
+            slot.value_ptr.* = ordinal;
         }
     }
     return true;
@@ -863,8 +875,7 @@ fn ordinalFusionEntryForHit(
     const ordinal = hit.doc_ordinal orelse return error.UnsupportedQueryRequest;
     if (ordinal_entries.get(ordinal)) |entry| return entry;
 
-    const key = try std.fmt.allocPrint(alloc, "__doc_ord:{d}", .{ordinal});
-    errdefer alloc.free(key);
+    const key = hit.id;
     const entry = OrdinalFusionEntry{
         .key = key,
         .representative_doc_id = hit.id,
@@ -874,15 +885,6 @@ fn ordinalFusionEntryForHit(
     errdefer _ = ordinal_entries.remove(ordinal);
     try key_entries.put(alloc, key, entry);
     return entry;
-}
-
-fn freeOrdinalFusionKeys(
-    alloc: Allocator,
-    ordinal_entries: *std.AutoHashMapUnmanaged(doc_set.DocOrdinal, OrdinalFusionEntry),
-) void {
-    var it = ordinal_entries.valueIterator();
-    while (it.next()) |entry| alloc.free(@constCast(entry.key));
-    ordinal_entries.deinit(alloc);
 }
 
 fn lookupDocOrdinalForGraphHit(
@@ -2948,9 +2950,16 @@ test "prepared pattern filters evaluate scalar and nested ordinal cells" {
 pub const PreparedPatternFilterCache = struct {
     alloc: Allocator,
     entries: std.StringHashMapUnmanaged(*PreparedPatternFilter) = .empty,
+    /// The request's parsed filters; a node filter found here is compiled
+    /// from its parsed pattern tree instead of parsing the string.
+    parsed: ?*const @import("predicate.zig").ParsedSet = null,
 
     pub fn init(alloc: Allocator) PreparedPatternFilterCache {
         return .{ .alloc = alloc };
+    }
+
+    pub fn initParsed(alloc: Allocator, parsed: ?*const @import("predicate.zig").ParsedSet) PreparedPatternFilterCache {
+        return .{ .alloc = alloc, .parsed = parsed };
     }
 
     pub fn deinit(self: *PreparedPatternFilterCache) void {
@@ -2971,7 +2980,10 @@ pub const PreparedPatternFilterCache = struct {
 
         const prepared = try self.alloc.create(PreparedPatternFilter);
         errdefer self.alloc.destroy(prepared);
-        prepared.* = try PreparedPatternFilter.init(self.alloc, filter_query_json);
+        prepared.* = if (@import("predicate.zig").lookup(self.parsed, filter_query_json)) |parsed|
+            try PreparedPatternFilter.initValue(self.alloc, parsed.pattern)
+        else
+            try PreparedPatternFilter.init(self.alloc, filter_query_json);
         errdefer prepared.deinit();
         try self.entries.put(self.alloc, filter_query_json, prepared);
         return prepared;
@@ -5321,7 +5333,7 @@ fn findNamedSet(named_sets: []const NamedResultSet, name: []const u8) ?NamedResu
     return null;
 }
 
-fn findNamedSetByRef(named_sets: []const NamedResultSet, ref: []const u8) ?NamedResultSet {
+pub fn findNamedSetByRef(named_sets: []const NamedResultSet, ref: []const u8) ?NamedResultSet {
     if (findNamedSet(named_sets, ref)) |set| return set;
     if (std.mem.eql(u8, ref, "$query_results")) return findNamedSet(named_sets, "$fused_results");
     if (std.mem.eql(u8, ref, "$full_text_results")) return findNamedSet(named_sets, "full_text");
@@ -5334,6 +5346,9 @@ fn findNamedSetByRef(named_sets: []const NamedResultSet, ref: []const u8) ?Named
     }
     if (std.mem.startsWith(u8, ref, "$graph_results.")) {
         return findNamedSet(named_sets, ref["$graph_results.".len..]);
+    }
+    if (std.mem.startsWith(u8, ref, "$retriever_results.")) {
+        return findNamedSet(named_sets, ref["$retriever_results.".len..]);
     }
     return null;
 }
@@ -6569,14 +6584,13 @@ test "fuseNamedSets preserves source hit ordinals" {
     const id_b = try alloc.dupe(u8, "doc:b");
     defer alloc.free(id_b);
     const hits = [_]types.SearchHit{
-        .{ .id = id_a, .doc_ordinal = 11, .score = 1.0 },
+        .{ .id = id_a, .doc_ordinal = 99, .score = 1.0 },
         .{ .id = id_b, .doc_ordinal = 12, .score = 0.5 },
     };
-    const named_sets = [_]NamedResultSet{.{
-        .name = "dense",
-        .hits = &hits,
-        .total_hits = hits.len,
-    }};
+    const named_sets = [_]NamedResultSet{
+        .{ .name = "dense", .hits = hits[1..], .total_hits = 1 },
+        .{ .name = "text", .hits = hits[0..1], .total_hits = 1 },
+    };
 
     const Harness = struct {
         fn loadProjectedDocument(
@@ -6600,7 +6614,7 @@ test "fuseNamedSets preserves source hit ordinals" {
 
     try std.testing.expectEqual(@as(usize, 2), result.hits.len);
     try std.testing.expectEqualStrings("doc:a", result.hits[0].id);
-    try std.testing.expectEqual(@as(?doc_set.DocOrdinal, 11), result.hits[0].doc_ordinal);
+    try std.testing.expectEqual(@as(?doc_set.DocOrdinal, 99), result.hits[0].doc_ordinal);
     try std.testing.expectEqualStrings("doc:b", result.hits[1].id);
     try std.testing.expectEqual(@as(?doc_set.DocOrdinal, 12), result.hits[1].doc_ordinal);
     try std.testing.expectEqual(types.TotalHitsRelation.exact, result.total_hits_relation);

@@ -16,6 +16,8 @@
 const std = @import("std");
 const sim_fixture = @import("sim_fixture.zig");
 
+pub const max_batch = 4;
+
 pub const Action = union(enum) {
     append,
     append_batch: u8,
@@ -103,7 +105,9 @@ pub fn parseAction(line: []const u8) !Action {
     }
     if (std.mem.eql(u8, fields[0], "append_batch")) {
         if (fields.len != 2) return error.InvalidFixture;
-        return .{ .append_batch = try std.fmt.parseUnsigned(u8, fields[1], 10) };
+        const count = try std.fmt.parseUnsigned(u8, fields[1], 10);
+        if (count == 0 or count > max_batch) return error.InvalidFixture;
+        return .{ .append_batch = count };
     }
     if (std.mem.eql(u8, fields[0], "concurrent_pair")) {
         if (fields.len != 1) return error.InvalidFixture;

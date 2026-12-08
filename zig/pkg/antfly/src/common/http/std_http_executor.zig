@@ -85,47 +85,36 @@ pub const StdHttpExecutor = struct {
     requests_on_current_connection: u32,
 
     pub fn initInPlace(self: *StdHttpExecutor, alloc: std.mem.Allocator, cfg: StdHttpExecutorConfig) void {
-        const io_impl = alloc.create(std.Io.Threaded) catch @panic("OOM");
+        self.initInPlaceFallible(alloc, cfg) catch @panic("OOM");
+    }
+
+    pub fn initInPlaceFallible(self: *StdHttpExecutor, alloc: std.mem.Allocator, cfg: StdHttpExecutorConfig) !void {
+        const io_impl = try alloc.create(std.Io.Threaded);
+        errdefer alloc.destroy(io_impl);
         io_impl.* = std.Io.Threaded.init(alloc, .{
             .stack_size = cfg.thread_stack_size,
             .concurrent_limit = .limited(cfg.io_concurrent_limit),
         });
-        const io_vtable = threaded_connect_io.createVTable(alloc, io_impl) catch @panic("OOM");
-        self.* = .{
-            .alloc = alloc,
-            .cfg = cfg,
-            .io_impl = io_impl,
-            .io_vtable = io_vtable,
-            .io_owner = .owned,
-            .client = undefined,
-            .resolved_client = undefined,
-            .resolved_client_mutex = .init,
-            .lifecycle_mutex = .init,
-            .idle_cond = .init,
-            .closing = false,
-            .in_flight = 0,
-            .client_mutex = .init,
-            .reuse_mutex = .init,
-            .requests_on_current_connection = 0,
-        };
-        const safe_io = threaded_connect_io.ioWithOwnedVTable(io_impl, io_vtable);
-        self.client = .{
-            .allocator = alloc,
-            .io = safe_io,
-            .read_buffer_size = cfg.read_buffer_size,
-            .write_buffer_size = cfg.write_buffer_size,
-        };
-        self.resolved_client = httpx.Client.initWithConfig(alloc, safe_io, resolvedClientConfig(cfg));
+        errdefer io_impl.deinit();
+        try self.initWithIo(alloc, cfg, io_impl, .owned);
     }
 
     pub fn initSharedInPlace(self: *StdHttpExecutor, alloc: std.mem.Allocator, cfg: StdHttpExecutorConfig, io_impl: *std.Io.Threaded) void {
-        const io_vtable = threaded_connect_io.createVTable(alloc, io_impl) catch @panic("OOM");
+        self.initSharedInPlaceFallible(alloc, cfg, io_impl) catch @panic("OOM");
+    }
+
+    pub fn initSharedInPlaceFallible(self: *StdHttpExecutor, alloc: std.mem.Allocator, cfg: StdHttpExecutorConfig, io_impl: *std.Io.Threaded) !void {
+        try self.initWithIo(alloc, cfg, io_impl, .shared);
+    }
+
+    fn initWithIo(self: *StdHttpExecutor, alloc: std.mem.Allocator, cfg: StdHttpExecutorConfig, io_impl: *std.Io.Threaded, owner: IoOwner) !void {
+        const io_vtable = try threaded_connect_io.createVTable(alloc, io_impl);
         self.* = .{
             .alloc = alloc,
             .cfg = cfg,
             .io_impl = io_impl,
             .io_vtable = io_vtable,
-            .io_owner = .shared,
+            .io_owner = owner,
             .client = undefined,
             .resolved_client = undefined,
             .resolved_client_mutex = .init,
@@ -1771,4 +1760,19 @@ test "distributed SQL resolved RPCs overlap with independent deadlines and cance
     try group.await(std.testing.io);
     const failure = job.failure orelse return error.ExpectedCancellation;
     try std.testing.expect(failure == error.Cancelled or failure == error.Canceled);
+}
+
+test "HTTP executor startup unwinds failures for owned and borrowed IO" {
+    var shared = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer shared.deinit();
+    const Check = struct {
+        fn run(alloc: std.mem.Allocator, io: ?*std.Io.Threaded) !void {
+            var executor: StdHttpExecutor = undefined;
+            if (io) |impl| try executor.initSharedInPlaceFallible(alloc, .{}, impl) else try executor.initInPlaceFallible(alloc, .{});
+            defer executor.deinit();
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{@as(?*std.Io.Threaded, null)});
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{@as(?*std.Io.Threaded, &shared)});
+    try shared.io().checkCancel();
 }

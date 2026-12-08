@@ -83,11 +83,11 @@ Tune these fields under `pgwire`:
 | `max_transactions` | 8 | Concurrent SQL slots on this listener, capped by `max_connections`. |
 | `max_session_bytes` | 268435456 | Shared budget for session structures from startup onward, read/write buffers and allocator-managed protocol and backend response state. Includes cleanup headroom. |
 | `max_retained_bytes` | 134217728 | Portion of the shared budget available to prepared statements, portals and cursor storage. |
-| `max_transaction_waiters` | 32 | Maximum queued clients. Set to 0 to reject immediately when all slots are busy. |
+| `max_transaction_waiters` | 32 | Maximum queued clients. At depths from 8 through 32, one authenticated principal can occupy at most this value minus two. Set to 0 to reject immediately when all slots are busy. |
 | `transaction_wait_timeout_ms` | 5000 | Maximum queue time in milliseconds, also bounded by the statement timeout. |
 | `idle_transaction_timeout_ms` | 60000 | Disconnect a client paused in an open or failed transaction, including an implicit extended-query cycle holding a slot before `Sync`, after this many milliseconds. Cleanup releases its slot. The ordinary 60-second connection idle limit also applies. |
 
-A full queue returns SQLSTATE `53300`. A queue timeout returns `57014`. Both errors identify the pgwire listener transaction limit. The health listener’s `/metrics` endpoint exposes `antfly_pgwire_connected_clients`, `antfly_pgwire_transaction_slots_in_use`, `antfly_pgwire_open_transactions`, and `antfly_pgwire_transaction_waiters` alongside the configured limits and rejection and timeout counters.
+Hitting the global or per-principal queue limit returns SQLSTATE `53300`. A queue timeout returns `57014`. Both errors identify the pgwire listener transaction limit. The health listener’s `/metrics` endpoint exposes `antfly_pgwire_connected_clients`, `antfly_pgwire_transaction_slots_in_use`, `antfly_pgwire_open_transactions`, and `antfly_pgwire_transaction_waiters` alongside the configured limits and rejection and timeout counters. Rejections at the per-principal limit are included in `antfly_pgwire_transaction_rejections_total` and counted separately in `antfly_pgwire_transaction_principal_rejections_total`.
 
 A client can set a shorter SQL `statement_timeout`. A cooperative backend returns `57014` and the client can submit another query on the same connection (after `ROLLBACK` inside a failed transaction). The listener keeps a separate execution deadline for a backend or socket that stalls.
 
@@ -265,15 +265,26 @@ let rows = sqlx::query::<Antfly>("SELECT id, total FROM orders WHERE customer = 
 Embedded databases (Lite, and the Go, Python, Rust, and TypeScript embedded bindings) expose search as a table function, so ranked hits join, filter, and sort like any other relation:
 
 ```sql
-SELECT t.id, s._id, s.score
+SELECT t.id, s._id, s._score
 FROM antfly_search('history_items', $1, 50) s
 JOIN threads t ON t.id = s.thread_id
 WHERE t.project_id = $2 AND NOT t.archived
-ORDER BY s.score DESC, s._id
+ORDER BY s._score DESC, s._id
 LIMIT 20;
 ```
 
-The first argument is a literal table name. The second is query-string text or the JSON body of a search request (full-text, vector, or hybrid). The third caps the candidate window (1 to 10,000) before the outer filters run, so a selective `WHERE` can return fewer rows than `LIMIT`. The relation carries the table's columns plus `_id`, `score`, and `_highlights`.
+The first argument is a literal table name. The second is query-string text or the JSON body of a search request (full-text, vector, or hybrid). The third caps the candidate window (1 to 10,000) before the outer filters run, so a selective `WHERE` can return fewer rows than `LIMIT`. The relation carries the table's columns plus `_id`, `_score`, and `_highlights`. `score` is the pre-v0.5 spelling of `_score` and carries the same value.
+
+The relation also carries the document hierarchy as columns: `_hierarchy_level` (`source`, `unit`, `member`, `chunk`, `artifact`, or `embedding`), `_hierarchy_parent`, `_hierarchy_artifact`, and `_hierarchy_position`. Equality on the parent, level, and artifact reads a document's units or artifact members in order, with the same cursor the query API uses:
+
+```sql
+SELECT s._id, s.text
+FROM antfly_search('reports', '{}') s
+WHERE s._hierarchy_parent = 'report-2026' AND s._hierarchy_level = 'unit'
+ORDER BY s._hierarchy_position
+```
+
+Pass `'{}'` rather than search text: a hierarchy read takes no retrievers.
 
 Server SQL, over pgwire and HTTP, rejects `antfly_search` with SQLSTATE `0A000` today. On a server, run search through the [query API](/docs/guides/hybrid-search) and use SQL for the relational side.
 

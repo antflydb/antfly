@@ -82,7 +82,7 @@ pub const Descriptor = struct {
 };
 pub const ChangePage = struct { begin: u32, count: u32, token: []const u8 };
 pub const KeyPage = struct { first: [64]u8, last: [64]u8, token: []const u8 };
-pub const Paged = struct { count: u32, bytes: u64, changes: []const ChangePage, keys: []const KeyPage, bloom: []const u8, key_bytes: u8 = 64 };
+pub const Paged = struct { count: u32, bytes: u64, changes: []const ChangePage, keys: []const KeyPage, bloom: []const u8, key_bytes: u8 };
 pub const distributed_rows = 128;
 pub const Saved = struct {
     token: []const u8,
@@ -237,6 +237,7 @@ pub fn loadDescriptor(a: A, store: *artifacts.ArtifactStore, identity: [32]u8, t
     const bytes = try @import("lake_generation_envelope.zig").read(store, envelope, cancellation);
     defer store.allocator.free(bytes);
     const value = try std.json.parseFromSliceLeaky(Descriptor, a, bytes, .{ .allocate = .alloc_always });
+    if (value.paged) |index| if (index.key_bytes != 32) return error.CatalogGenerationChanged;
     if (value.version != 1 or value.table_id != table_id or value.expires_ms <= now or value.expires_ms != scope.fencingToken()) return error.CatalogGenerationChanged;
     return value;
 }

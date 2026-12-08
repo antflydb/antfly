@@ -2735,14 +2735,18 @@ pub fn storeFrom(allocator: Allocator, handle: anytype) !Store {
         }
 
         fn beginRead(alloc: Allocator, ptr: *anyopaque) anyerror!ReadTxn {
-            return try readTxnFrom(alloc, try unbox(ptr).handle.beginRead());
+            var opened = try unbox(ptr).handle.beginRead();
+            errdefer opened.abort();
+            return try readTxnFrom(alloc, opened);
         }
 
         pub fn beginReadWithBlockCacheAdmission(alloc: Allocator, ptr: *anyopaque, admission: backend_types.Namespace.BlockCacheAdmission) anyerror!ReadTxn {
             if (Handle == Store) {
                 return try unbox(ptr).handle.beginReadWithBlockCacheAdmission(admission);
             }
-            return try readTxnFrom(alloc, try unbox(ptr).handle.beginReadWithBlockCacheAdmission(admission));
+            var opened = try unbox(ptr).handle.beginReadWithBlockCacheAdmission(admission);
+            errdefer opened.abort();
+            return try readTxnFrom(alloc, opened);
         }
 
         pub fn beginProbe(alloc: Allocator, ptr: *anyopaque) anyerror!ProbeTxn {
@@ -2750,16 +2754,22 @@ pub fn storeFrom(allocator: Allocator, handle: anytype) !Store {
                 return try unbox(ptr).handle.beginProbe();
             }
             if (@hasDecl(Handle, "beginProbe")) {
-                return try probeTxnFrom(alloc, try unbox(ptr).handle.beginProbe());
+                var opened = try unbox(ptr).handle.beginProbe();
+                errdefer opened.abort();
+                return try probeTxnFrom(alloc, opened);
             }
-            return try probeTxnFrom(alloc, try unbox(ptr).handle.beginRead());
+            var opened = try unbox(ptr).handle.beginRead();
+            errdefer opened.abort();
+            return try probeTxnFrom(alloc, opened);
         }
 
         pub fn beginProbeWithBlockCacheAdmission(alloc: Allocator, ptr: *anyopaque, admission: backend_types.Namespace.BlockCacheAdmission) anyerror!ProbeTxn {
             if (Handle == Store) {
                 return try unbox(ptr).handle.beginProbeWithBlockCacheAdmission(admission);
             }
-            return try probeTxnFrom(alloc, try unbox(ptr).handle.beginProbeWithBlockCacheAdmission(admission));
+            var opened = try unbox(ptr).handle.beginProbeWithBlockCacheAdmission(admission);
+            errdefer opened.abort();
+            return try probeTxnFrom(alloc, opened);
         }
 
         pub fn beginCurrentScan(alloc: Allocator, ptr: *anyopaque) anyerror!CurrentScanTxn {
@@ -2767,9 +2777,13 @@ pub fn storeFrom(allocator: Allocator, handle: anytype) !Store {
                 return try unbox(ptr).handle.beginCurrentScan();
             }
             if (@hasDecl(Handle, "beginCurrentScan")) {
-                return try currentScanTxnFrom(alloc, try unbox(ptr).handle.beginCurrentScan());
+                var opened = try unbox(ptr).handle.beginCurrentScan();
+                errdefer opened.abort();
+                return try currentScanTxnFrom(alloc, opened);
             }
-            return try currentScanTxnFrom(alloc, try unbox(ptr).handle.beginRead());
+            var opened = try unbox(ptr).handle.beginRead();
+            errdefer opened.abort();
+            return try currentScanTxnFrom(alloc, opened);
         }
 
         pub fn beginReplayLaneScan(alloc: Allocator, ptr: *anyopaque, lane_ordinal: u8, from_sequence: u64) anyerror!CurrentScanTxn {
@@ -2777,24 +2791,32 @@ pub fn storeFrom(allocator: Allocator, handle: anytype) !Store {
                 return try unbox(ptr).handle.beginReplayLaneScan(lane_ordinal, from_sequence);
             }
             if (@hasDecl(Handle, "beginReplayLaneScan")) {
-                return try currentScanTxnFrom(alloc, try unbox(ptr).handle.beginReplayLaneScan(lane_ordinal, from_sequence));
+                var opened = try unbox(ptr).handle.beginReplayLaneScan(lane_ordinal, from_sequence);
+                errdefer opened.abort();
+                return try currentScanTxnFrom(alloc, opened);
             }
             return try beginCurrentScan(alloc, ptr);
         }
 
         fn beginWrite(alloc: Allocator, ptr: *anyopaque) anyerror!WriteTxn {
-            return try writeTxnFrom(alloc, try unbox(ptr).handle.beginWrite());
+            var opened = try unbox(ptr).handle.beginWrite();
+            errdefer opened.abort();
+            return try writeTxnFrom(alloc, opened);
         }
 
         fn beginBatch(alloc: Allocator, ptr: *anyopaque) anyerror!Batch {
-            return try batchFrom(alloc, try unbox(ptr).handle.beginBatch());
+            var opened = try unbox(ptr).handle.beginBatch();
+            errdefer opened.abort();
+            return try batchFrom(alloc, opened);
         }
 
         pub fn beginBatchWithOptions(alloc: Allocator, ptr: *anyopaque, options: backend_types.BatchOptions) anyerror!Batch {
             if (@hasDecl(Handle, "beginBatchWithOptions")) {
-                return try batchFrom(alloc, try unbox(ptr).handle.beginBatchWithOptions(options));
+                var opened = try unbox(ptr).handle.beginBatchWithOptions(options);
+                errdefer opened.abort();
+                return try batchFrom(alloc, opened);
             }
-            return try batchFrom(alloc, try unbox(ptr).handle.beginBatch());
+            return try beginBatch(alloc, ptr);
         }
 
         pub fn sync(ptr: *anyopaque, force: bool) anyerror!void {
@@ -3039,27 +3061,37 @@ pub fn namespaceStoreFrom(
         }
 
         fn beginRead(alloc: Allocator, ptr: *anyopaque) anyerror!NamespaceReadTxn {
-            return try namespaceReadTxnFrom(alloc, try unbox(ptr).handle.beginRead(), LocalNamespace, mapNamespace);
+            var opened = try unbox(ptr).handle.beginRead();
+            errdefer opened.abort();
+            return try namespaceReadTxnFrom(alloc, opened, LocalNamespace, mapNamespace);
         }
 
         pub fn beginProbe(alloc: Allocator, ptr: *anyopaque) anyerror!NamespaceReadTxn {
             if (@hasDecl(HandleDecl, "beginProbe")) {
-                return try namespaceReadTxnFrom(alloc, try unbox(ptr).handle.beginProbe(), LocalNamespace, mapNamespace);
+                var opened = try unbox(ptr).handle.beginProbe();
+                errdefer opened.abort();
+                return try namespaceReadTxnFrom(alloc, opened, LocalNamespace, mapNamespace);
             }
             return try beginRead(alloc, ptr);
         }
 
         fn beginWrite(alloc: Allocator, ptr: *anyopaque) anyerror!NamespaceWriteTxn {
-            return try namespaceWriteTxnFrom(alloc, try unbox(ptr).handle.beginWrite(), LocalNamespace, mapNamespace);
+            var opened = try unbox(ptr).handle.beginWrite();
+            errdefer opened.abort();
+            return try namespaceWriteTxnFrom(alloc, opened, LocalNamespace, mapNamespace);
         }
 
         fn beginBatch(alloc: Allocator, ptr: *anyopaque) anyerror!NamespaceBatch {
-            return try namespaceBatchFrom(alloc, try unbox(ptr).handle.beginBatch(), LocalNamespace, mapNamespace);
+            var opened = try unbox(ptr).handle.beginBatch();
+            errdefer opened.abort();
+            return try namespaceBatchFrom(alloc, opened, LocalNamespace, mapNamespace);
         }
 
         pub fn beginBatchWithOptions(alloc: Allocator, ptr: *anyopaque, options: backend_types.BatchOptions) anyerror!NamespaceBatch {
             if (@hasDecl(HandleDecl, "beginBatchWithOptions")) {
-                return try namespaceBatchFrom(alloc, try unbox(ptr).handle.beginBatchWithOptions(options), LocalNamespace, mapNamespace);
+                var opened = try unbox(ptr).handle.beginBatchWithOptions(options);
+                errdefer opened.abort();
+                return try namespaceBatchFrom(alloc, opened, LocalNamespace, mapNamespace);
             }
             return try beginBatch(alloc, ptr);
         }
@@ -3114,7 +3146,15 @@ test "runtime store erases concrete single-namespace store handles" {
     };
 
     const MockRead = struct {
-        pub fn abort(_: *@This()) void {}
+        box_alloc: ?Allocator = null,
+        aborted: ?*bool = null,
+
+        pub fn metadataAllocator(self: *const @This(), fallback: Allocator) Allocator {
+            return self.box_alloc orelse fallback;
+        }
+        pub fn abort(self: *@This()) void {
+            if (self.aborted) |aborted| aborted.* = true;
+        }
         pub fn get(_: *@This(), _: []const u8) ![]const u8 {
             return "r";
         }
@@ -3126,7 +3166,14 @@ test "runtime store erases concrete single-namespace store handles" {
     const MockWrite = struct {
         value: ?[]const u8 = null,
 
-        pub fn abort(_: *@This()) void {}
+        box_alloc: ?Allocator = null,
+        aborted: ?*bool = null,
+        pub fn metadataAllocator(self: *const @This(), fallback: Allocator) Allocator {
+            return self.box_alloc orelse fallback;
+        }
+        pub fn abort(self: *@This()) void {
+            if (self.aborted) |aborted| aborted.* = true;
+        }
         pub fn commit(_: *@This()) !void {}
         pub fn get(self: *@This(), _: []const u8) ![]const u8 {
             return self.value orelse error.NotFound;
@@ -3160,17 +3207,19 @@ test "runtime store erases concrete single-namespace store handles" {
 
     const MockStore = struct {
         fail_open: *bool,
+        write: MockWrite = .{},
+        read: MockRead = .{},
         pub fn capabilities(_: *@This()) backend_types.Capabilities {
             return .{ .cursors = true };
         }
 
-        pub fn beginRead(_: *@This()) !MockRead {
-            return .{};
+        pub fn beginRead(self: *@This()) !MockRead {
+            return self.read;
         }
 
         pub fn beginWrite(self: *@This()) !MockWrite {
             if (self.fail_open.*) return error.OpenFailed;
-            return .{};
+            return self.write;
         }
 
         pub fn beginBatch(self: *@This()) !MockBatch {
@@ -3232,6 +3281,23 @@ test "runtime store erases concrete single-namespace store handles" {
     try std.testing.expect(gate.tryLock());
     gate.unlock();
     try std.testing.expectError(error.OpenFailed, store.beginBatchWithOptions(.{}));
+    try std.testing.expect(gate.tryLock());
+    gate.unlock();
+    var denied = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var aborted = false;
+    fail_open = false;
+    var no_box = try storeFrom(std.testing.allocator, MockStore{
+        .fail_open = &fail_open,
+        .read = .{ .box_alloc = denied.allocator(), .aborted = &aborted },
+        .write = .{ .box_alloc = denied.allocator(), .aborted = &aborted },
+    });
+    defer no_box.deinit();
+    try std.testing.expectError(error.OutOfMemory, no_box.beginRead());
+    try std.testing.expect(aborted);
+    aborted = false;
+    no_box.write_gate = &gate;
+    try std.testing.expectError(error.OutOfMemory, no_box.beginWrite());
+    try std.testing.expect(aborted);
     try std.testing.expect(gate.tryLock());
     gate.unlock();
 }

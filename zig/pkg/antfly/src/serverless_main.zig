@@ -43,7 +43,6 @@ const CliConfig = struct {
     query_cache_dir: ?[]const u8 = null,
     query_cache_max_bytes: ?u64 = null,
     query_cache_payload_max_bytes: ?u64 = null,
-    manifest_write_version: ?u16 = null,
     embedding_indexes_json: ?[]const u8 = null,
     sparse_embedding_index_name: ?[]const u8 = null,
     chunk_embedding_index_name: ?[]const u8 = null,
@@ -89,7 +88,10 @@ pub fn runFromIterator(
     const alloc = init.gpa;
     var termination_signals = antfly.common.runtime_lifecycle.ProcessSignalScope.install();
     defer termination_signals.deinit();
-    const cli = try parseCli(args);
+    const cli = parseStartupOptions(args, init.environ_map) catch |err| {
+        reportStartupError(err);
+        return err;
+    };
     if (cli.help) {
         printUsage(argv0);
         return;
@@ -187,12 +189,6 @@ pub fn runFromIterator(
         .query_cache_dir = cli.query_cache_dir orelse init.environ_map.get("ANTFLY_SERVERLESS_QUERY_CACHE_DIR"),
         .query_cache_max_bytes = cli.query_cache_max_bytes orelse try parseEnvIntOrDefault(init.environ_map, u64, "ANTFLY_SERVERLESS_QUERY_CACHE_MAX_BYTES", serverless_default_query_cache_max_bytes),
         .query_cache_payload_max_bytes = cli.query_cache_payload_max_bytes orelse try parseEnvIntOrDefault(init.environ_map, u64, "ANTFLY_SERVERLESS_QUERY_CACHE_PAYLOAD_MAX_BYTES", serverless_default_query_cache_payload_max_bytes),
-        .manifest_write_version = cli.manifest_write_version orelse try parseEnvIntOrDefault(
-            init.environ_map,
-            u16,
-            "ANTFLY_SERVERLESS_MANIFEST_WRITE_VERSION",
-            serverless.manifest.codec.wire_version,
-        ),
         .embedding_indexes_json = cli.embedding_indexes_json orelse init.environ_map.get("ANTFLY_SERVERLESS_EMBEDDING_INDEXES_JSON"),
         .sparse_embedding_index_name = cli.sparse_embedding_index_name orelse init.environ_map.get("ANTFLY_SERVERLESS_SPARSE_EMBEDDING_INDEX_NAME") orelse "serverless_sparse",
         .chunk_embedding_index_name = cli.chunk_embedding_index_name orelse init.environ_map.get("ANTFLY_SERVERLESS_CHUNK_EMBEDDING_INDEX_NAME") orelse "serverless_chunk",
@@ -339,7 +335,7 @@ fn parseEnvOptionalInt(
     return std.fmt.parseInt(T, raw, 10) catch return invalidEnvironmentValue(env_name, raw, "an unsigned base-10 integer");
 }
 
-fn parseCli(args: *std.process.Args.Iterator) !CliConfig {
+fn parseStartupOptions(args: *std.process.Args.Iterator, env_map: *const std.process.Environ.Map) !CliConfig {
     var cfg = CliConfig{};
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
@@ -422,10 +418,7 @@ fn parseCli(args: *std.process.Args.Iterator) !CliConfig {
             cfg.query_cache_payload_max_bytes = try std.fmt.parseInt(u64, args.next() orelse return error.InvalidArguments, 10);
             continue;
         }
-        if (std.mem.eql(u8, arg, "--manifest-write-version")) {
-            cfg.manifest_write_version = try std.fmt.parseInt(u16, args.next() orelse return error.InvalidArguments, 10);
-            continue;
-        }
+        if (std.mem.eql(u8, arg, "--manifest-write-version")) return error.RetiredManifestWriteVersion;
         if (std.mem.eql(u8, arg, "--embedding-indexes-json")) {
             cfg.embedding_indexes_json = args.next() orelse return error.InvalidArguments;
             continue;
@@ -496,6 +489,7 @@ fn parseCli(args: *std.process.Args.Iterator) !CliConfig {
         }
         return error.InvalidArguments;
     }
+    if (!cfg.help and env_map.get("ANTFLY_SERVERLESS_MANIFEST_WRITE_VERSION") != null) return error.RetiredManifestWriteVersion;
     return cfg;
 }
 
@@ -784,7 +778,6 @@ fn printUsage(argv0: []const u8) void {
         \\  --wal-gc <bool> (managed indexed WAL, new prefix only)
         \\  --query-cache-dir <path>
         \\  --query-cache-max-bytes <bytes>
-        \\  --manifest-write-version <18>
         \\  --query-cache-payload-max-bytes <bytes>
         \\  --host <host>
         \\  --port <port>
@@ -817,7 +810,6 @@ fn printUsage(argv0: []const u8) void {
         \\  ANTFLY_SERVERLESS_QUERY_CACHE_DIR
         \\  ANTFLY_SERVERLESS_QUERY_CACHE_MAX_BYTES default: 4294967296
         \\  ANTFLY_SERVERLESS_QUERY_CACHE_PAYLOAD_MAX_BYTES default: 67108864
-        \\  ANTFLY_SERVERLESS_MANIFEST_WRITE_VERSION default: 18 (only the current version is supported)
         \\  ANTFLY_SERVERLESS_BIND_HOST      default: 127.0.0.1
         \\  ANTFLY_SERVERLESS_BIND_PORT      default: 8080
         \\  ANTFLY_SERVERLESS_HEALTH_PORT    default: unset (disables dedicated health server)
@@ -853,6 +845,7 @@ fn startupErrorHint(err: anyerror) ?[]const u8 {
         error.InvalidQueryCachePayloadBudget => "invalid query cache payload budget; ANTFLY_SERVERLESS_QUERY_CACHE_PAYLOAD_MAX_BYTES must be greater than zero when the cache is enabled",
         error.QueryCachePayloadExceedsBudget => "invalid query cache budgets; the per-payload limit cannot exceed the total cache limit",
         error.InvalidGraphMetricBuildOptions => "invalid graph metric build options; ANTFLY_SERVERLESS_GRAPH_METRIC_MAX_PARALLELISM must be between 1 and 16",
+        error.RetiredManifestWriteVersion => "remove --manifest-write-version and unset ANTFLY_SERVERLESS_MANIFEST_WRITE_VERSION. The runtime selects the manifest format.",
         error.InvalidRuntimeRole => "invalid runtime role; expected combined, api, query, or maintenance",
         error.InvalidEnvironmentValue => "invalid serverless environment configuration; see the preceding variable-specific error",
         error.MissingEndpoint => "missing S3-compatible endpoint; configure the storage connection endpoint or AWS_ENDPOINT_URL",
@@ -987,6 +980,18 @@ test "serverless main listener config allows env and cli listener limit override
     });
     try std.testing.expectEqual(@as(usize, 8 * 1024 * 1024), cli_cfg.max_request_bytes);
     try std.testing.expectEqual(@as(u32, 11), cli_cfg.max_connections);
+}
+
+test "serverless main rejects retired manifest version settings" {
+    var env_map = std.process.Environ.Map.init(std.testing.allocator);
+    defer env_map.deinit();
+    var flag = std.process.Args.Iterator.init(.{ .vector = &.{ "--manifest-write-version", "25" } });
+    try std.testing.expectError(error.RetiredManifestWriteVersion, parseStartupOptions(&flag, &env_map));
+    var empty = std.process.Args.Iterator.init(.{ .vector = &.{} });
+    _ = try parseStartupOptions(&empty, &env_map);
+    try env_map.put("ANTFLY_SERVERLESS_MANIFEST_WRITE_VERSION", "25");
+    try std.testing.expectError(error.RetiredManifestWriteVersion, parseStartupOptions(&empty, &env_map));
+    try std.testing.expect(startupErrorHint(error.RetiredManifestWriteVersion) != null);
 }
 
 test "serverless main rejects malformed explicit environment values" {

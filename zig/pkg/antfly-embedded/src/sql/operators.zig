@@ -339,13 +339,14 @@ pub const TopK = struct {
     }
     pub fn addBatch(self: *TopK, a: Allocator, batch: @import("execution_batch.zig").Batch, keys: []const []const Datum, ordinals: []const u64) !void {
         if (batch.len() != keys.len or keys.len != ordinals.len or self.finished) return error.InvalidSqlBackendResponse;
-        var lease = @import("typed_store.zig").Store.JsonLease.init(self.alloc);
+        const control = if (self.spill_manager) |manager| manager.workControl() else null;
+        var lease = @import("typed_store.zig").Store.JsonLease.initControlled(self.alloc, control);
         defer lease.deinit();
         var index: usize = 0;
         while (index < batch.len()) : (index += 1) {
             if (index != 0 and index % 64 == 0) {
                 lease.deinit();
-                lease = .init(self.alloc);
+                lease = .initControlled(self.alloc, control);
             }
             if (self.external) |sort| {
                 const selection = try a.alloc(usize, batch.len() - index);
@@ -1875,7 +1876,7 @@ pub const HashJoin = struct {
         self.row_count += 1;
     }
     fn admitBatch(self: *HashJoin, a: Allocator, batch: @import("execution_batch.zig").Batch, keys: []const []const Datum) !bool {
-        var payloads = @import("typed_store.zig").Store.JsonLease.init(a);
+        var payloads = @import("typed_store.zig").Store.JsonLease.initControlled(a, self.limits.widen_control);
         defer payloads.deinit();
         return self.admitBatchLeased(a, batch, keys, &payloads);
     }
@@ -1927,7 +1928,7 @@ pub const HashJoin = struct {
     /// failed reservation leaves retained state unchanged; descriptors are
     /// reclaimed between attempts and source leases remain pinned by callers.
     fn admitPrefix(self: *HashJoin, a: Allocator, batch: @import("execution_batch.zig").Batch, keys: []const []const Datum, begin: usize) !usize {
-        var payloads = @import("typed_store.zig").Store.JsonLease.init(a);
+        var payloads = @import("typed_store.zig").Store.JsonLease.initControlled(a, self.limits.widen_control);
         defer payloads.deinit();
         return self.admitPrefixLeased(a, batch, keys, begin, &payloads);
     }
@@ -1951,7 +1952,7 @@ pub const HashJoin = struct {
     pub fn addBatch(self: *HashJoin, a: Allocator, batch: @import("execution_batch.zig").Batch, keys: []const []const Datum) !void {
         if (batch.len() != keys.len or self.sealed) return error.InvalidSqlBackendResponse;
         if (keys.len > self.limits.rows -| self.row_count) return error.SqlProgramLimitExceeded;
-        var payloads = @import("typed_store.zig").Store.JsonLease.init(a);
+        var payloads = @import("typed_store.zig").Store.JsonLease.initControlled(a, self.limits.widen_control);
         defer payloads.deinit();
         var begin: usize = 0;
         while (begin != keys.len) {
@@ -1993,7 +1994,7 @@ pub const HashJoin = struct {
     pub fn addBatchUntilFull(self: *HashJoin, a: Allocator, batch: @import("execution_batch.zig").Batch, keys: []const []const Datum) !usize {
         if (batch.len() != keys.len or self.disk != null or self.sealed) return error.InvalidSqlBackendResponse;
         if (keys.len > self.limits.rows -| self.row_count) return error.SqlProgramLimitExceeded;
-        var payloads = @import("typed_store.zig").Store.JsonLease.init(a);
+        var payloads = @import("typed_store.zig").Store.JsonLease.initControlled(a, self.limits.widen_control);
         defer payloads.deinit();
         var begin: usize = 0;
         while (begin != keys.len) {
@@ -2277,9 +2278,11 @@ pub const Grouped = struct {
     /// Consume a certified prefix without allocating aggregate/output cells.
     /// The producer owns key traversal; logical row/page quotas still apply.
     pub fn skipPrefix(self: *Grouped, maximum: usize) !usize {
+        if (self.failed) return error.InvalidSqlBackendResponse;
         const source = self.finalized orelse return 0;
         const skip = source.skip orelse return 0;
         if (!source.ordered or maximum == 0) return 0;
+        errdefer self.failed = true;
         const count = try skip(source.ptr, maximum);
         if (count > maximum or count > source.count -| self.output_count) return error.InvalidSqlBackendResponse;
         try self.finalized_quota.admit(count, count < maximum);
@@ -2331,6 +2334,7 @@ pub const Grouped = struct {
     pub fn nextResultBatch(self: *Grouped, a: Allocator, maximum: usize, exact: bool) !?GroupBatch {
         if (maximum == 0) return error.InvalidSqlLimit;
         if (self.failed) return error.InvalidSqlBackendResponse;
+        errdefer self.failed = true;
         if (self.finalized != null) return self.nextFinalized(a, maximum, exact);
         if (self.reducers) |reducers| {
             while (self.reducer_cursor < reducers.groups.len) {
@@ -2379,6 +2383,8 @@ pub const Grouped = struct {
         };
     }
     pub fn nextResult(self: *Grouped, alloc: Allocator) !?GroupResult {
+        if (self.failed) return error.InvalidSqlBackendResponse;
+        errdefer self.failed = true;
         if (self.finalized != null) {
             const batch = (try self.nextFinalized(alloc, 1, false)) orelse return null;
             return .{ .keys = try batch.keys.row(alloc, 0), .aggregates = try batch.aggregates.row(alloc, 0), .ordinal = batch.ordinals[0] };
@@ -2407,6 +2413,8 @@ pub const Grouped = struct {
         return result;
     }
     pub fn nextTypedPartialResult(self: *Grouped, a: Allocator) !?GroupResult {
+        if (self.failed) return error.InvalidSqlBackendResponse;
+        errdefer self.failed = true;
         if (self.finalized != null) return self.nextPartialResult(a);
         if (self.external) |external| {
             // Decode once at the spill boundary, before any compact join pair.
@@ -2423,6 +2431,8 @@ pub const Grouped = struct {
         return .{ .keys = try self.key_columns.row(a, index), .aggregates = &.{}, .typed_states = states, .ordinal = self.groups.items[index].ordinal };
     }
     pub fn nextPartialResult(self: *Grouped, a: Allocator) !?GroupResult {
+        if (self.failed) return error.InvalidSqlBackendResponse;
+        errdefer self.failed = true;
         if (self.finalized != null) {
             const batch = (try self.nextFinalized(a, 1, true)) orelse return null;
             return .{ .keys = try batch.keys.row(a, 0), .aggregates = try batch.aggregates.row(a, 0), .ordinal = batch.ordinals[0] };
@@ -3366,7 +3376,8 @@ pub const Grouped = struct {
     }
     pub fn mergeExactSelected(self: *Grouped, source: *Grouped, ordinal_base: u64, selection: ?[]const usize) !void {
         if (selection != null and source.external != null) return error.InvalidSqlBackendResponse;
-        if (self.failed or self.finished or self.specs.len != source.specs.len) return error.InvalidSqlBackendResponse;
+        if (self.failed or self.finished or source.failed or self.specs.len != source.specs.len) return error.InvalidSqlBackendResponse;
+        errdefer self.failed = true;
         var arena = std.heap.ArenaAllocator.init(self.backing);
         defer arena.deinit();
         if (source.external != null) {
@@ -3559,6 +3570,9 @@ pub const Grouped = struct {
         return self.exportPartialAt(external, 0);
     }
     pub fn exportPartialAt(self: *Grouped, external: *@import("spill_grouped.zig").Grouped, ordinal_base: u64) !void {
+        if (self.failed) return error.InvalidSqlBackendResponse;
+        // Export borrows the source. The serial reducer may reuse it if the
+        // temporary spill destination cannot admit the exported rows.
         var scratch = std.heap.ArenaAllocator.init(self.backing);
         defer scratch.deinit();
         for (self.groups.items, 0..) |group, index| {
@@ -3714,6 +3728,7 @@ pub const Grouped = struct {
 
     pub fn resultAt(self: *Grouped, alloc: Allocator, index: usize) !GroupResult {
         if (self.failed or index >= self.groups.items.len) return error.InvalidSqlBackendResponse;
+        errdefer self.failed = true;
         self.finished = true;
         const values = try alloc.alloc(Datum, self.specs.len);
         errdefer alloc.free(values);
@@ -3780,6 +3795,7 @@ pub const Grouped = struct {
     /// operator. Use a caller arena or individually free each aggregates slice.
     pub fn finish(self: *Grouped, alloc: Allocator) ![]GroupResult {
         if (self.failed) return error.InvalidSqlBackendResponse;
+        errdefer self.failed = true;
         if (self.finalized != null) {
             var rows: std.ArrayList(GroupResult) = .empty;
             errdefer rows.deinit(alloc);
@@ -6887,6 +6903,11 @@ test "SQL finalized aggregate streams bypass hash retention and fence ownership 
         count: usize,
         position: usize = 0,
         closes: usize = 0,
+        fn skip(raw: *anyopaque, maximum: usize) !usize {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.position += maximum;
+            return error.OutOfMemory;
+        }
         fn close(raw: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.closes += 1;
@@ -6930,6 +6951,16 @@ test "SQL finalized aggregate streams bypass hash retention and fence ownership 
         try std.testing.expectEqual(@as(u64, 0), group.hash_probes);
     }
     try std.testing.expectEqual(@as(usize, 1), source.closes);
+    {
+        const group = try Grouped.create(a, &.{.{ .kind = .count }}, .{});
+        defer group.deinit();
+        var failing = Source{ .count = 2 };
+        try group.adoptFinalized(.{ .ptr = &failing, .count = 2, .ordered = true, .skip = Source.skip, .next = Source.next, .close = Source.close }, 1);
+        try std.testing.expectError(error.OutOfMemory, group.skipPrefix(1));
+        try std.testing.expectError(error.InvalidSqlBackendResponse, group.nextResultBatch(a, 1, false));
+        try std.testing.expectError(error.InvalidSqlBackendResponse, group.skipPrefix(1));
+        try std.testing.expectEqual(@as(usize, 1), failing.position);
+    }
     source = .{ .count = 10 };
     {
         const group = try Grouped.create(a, &.{.{ .kind = .count }}, .{ .groups = 10, .bytes = 16 * 1024 });
@@ -7315,4 +7346,50 @@ test "SQL top K reader batches reuse scalar descriptors without page growth and 
     };
     try Fixture.run(std.testing.allocator);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
+}
+
+test "grouped partial output failure is terminal across readers" {
+    for ([_]bool{ true, false }) |typed| {
+        const a = std.testing.allocator;
+        const group = try Grouped.create(a, &.{.{ .kind = .count }}, .{});
+        defer group.deinit();
+        try group.add(&.{}, &.{.{}});
+        var empty: [0]u8 = .{};
+        var bounded = std.heap.FixedBufferAllocator.init(&empty);
+        const result = if (typed) group.nextTypedPartialResult(bounded.allocator()) else group.nextPartialResult(bounded.allocator());
+        try std.testing.expectError(error.OutOfMemory, result);
+        try std.testing.expectError(error.InvalidSqlBackendResponse, group.skipPrefix(1));
+        try std.testing.expectError(error.InvalidSqlBackendResponse, group.nextTypedPartialResult(a));
+        try std.testing.expectError(error.InvalidSqlBackendResponse, group.nextPartialResult(a));
+        try std.testing.expectError(error.InvalidSqlBackendResponse, group.nextResultBatch(a, 1, false));
+        try std.testing.expectError(error.InvalidSqlBackendResponse, group.nextResult(a));
+        const destination = try Grouped.create(a, &.{.{ .kind = .count }}, .{});
+        defer destination.deinit();
+        try std.testing.expectError(error.InvalidSqlBackendResponse, destination.mergeExact(group, 0));
+        try std.testing.expect(!destination.failed);
+    }
+}
+
+test "grouped export allocation failure preserves the source for serial reduction" {
+    const a = std.testing.allocator;
+    var failing = std.testing.FailingAllocator.init(a, .{});
+    var marker: u8 = 0;
+    var manager: @import("spill.zig").Manager = .{ .alloc = failing.allocator(), .io = std.testing.io, .context = &marker, .checkpoint = struct {
+        fn check(_: *anyopaque) !void {}
+    }.check };
+    defer manager.deinit();
+    const source = try Grouped.create(a, &.{.{ .kind = .count }}, .{});
+    defer source.deinit();
+    try source.add(&.{}, &.{Datum.json(.{ .integer = 7 })});
+    var external = try @import("spill_grouped.zig").Grouped.init(a, &manager, source.specs, 0, 64 * 1024);
+    defer external.deinit();
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, source.exportPartial(&external));
+    const destination = try Grouped.create(a, source.specs, .{});
+    defer destination.deinit();
+    try destination.mergeExact(source, 0);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const result = (try destination.nextResult(arena.allocator())).?;
+    try std.testing.expectEqual(@as(i64, 1), result.aggregates[0].value.integer);
 }

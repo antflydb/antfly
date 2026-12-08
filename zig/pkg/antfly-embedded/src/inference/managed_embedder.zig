@@ -31,7 +31,7 @@ const credential_source_identity = @import("../common/credential_source_identity
 const credential_safety = @import("../common/credential_safety.zig");
 const provider_defaults = @import("antfly_inference_provider_defaults");
 const indexes_openapi = @import("antfly_indexes_openapi");
-const embeddings_openapi = @import("antfly_embeddings_openapi");
+const producer_identity = @import("embedding_producer_identity.zig");
 const embeddings_types = @import("antfly_embeddings");
 const scraping = @import("antfly_scraping");
 const inference_types = @import("antfly_inference_types");
@@ -4327,122 +4327,9 @@ fn resolveArtifactBackedEmbeddingDimensions(
     return resolved orelse error.EmbeddingArtifactDimensionRequired;
 }
 
-fn semanticProducerV2Sparse(value: std.json.Value) !?bool {
-    const object = switch (value) {
-        .object => |object| object,
-        else => return null,
-    };
-    const version = object.get("version") orelse return null;
-    if (version != .integer) return error.InvalidEmbeddingArtifactProducer;
-    if (version.integer < 2) return null;
-    if (version.integer != 2) return error.InvalidEmbeddingArtifactProducer;
-    const sparse = object.get("sparse") orelse return error.InvalidEmbeddingArtifactProducer;
-    return switch (sparse) {
-        .bool => |enabled| enabled,
-        else => error.InvalidEmbeddingArtifactProducer,
-    };
-}
-
-/// Adapt a v2 semantic identity into the parser's configuration shape solely
-/// to construct a temporary comparison entry. The result must never be added
-/// to the executable registry because it deliberately contains no credentials.
-fn semanticProducerComparisonConfigJsonAlloc(
-    alloc: std.mem.Allocator,
-    value: std.json.Value,
-) !?[]u8 {
-    const object = switch (value) {
-        .object => |object| object,
-        else => return null,
-    };
-    _ = (try semanticProducerV2Sparse(value)) orelse return null;
-    var fields = object.iterator();
-    while (fields.next()) |field| {
-        const allowed = std.mem.eql(u8, field.key_ptr.*, "version") or
-            std.mem.eql(u8, field.key_ptr.*, "provider") or
-            std.mem.eql(u8, field.key_ptr.*, "model") or
-            std.mem.eql(u8, field.key_ptr.*, "endpoint") or
-            std.mem.eql(u8, field.key_ptr.*, "region") or
-            std.mem.eql(u8, field.key_ptr.*, "project_id") or
-            std.mem.eql(u8, field.key_ptr.*, "request_format") or
-            std.mem.eql(u8, field.key_ptr.*, "task_encoding") or
-            std.mem.eql(u8, field.key_ptr.*, "sparse") or
-            // Identities written before input types were derived from
-            // capabilities carry this; it no longer affects identity.
-            std.mem.eql(u8, field.key_ptr.*, legacy_identity_multimodal_field) or
-            std.mem.eql(u8, field.key_ptr.*, "input_type") or
-            std.mem.eql(u8, field.key_ptr.*, "truncate") or
-            std.mem.eql(u8, field.key_ptr.*, "query_input_type") or
-            std.mem.eql(u8, field.key_ptr.*, "document_input_type") or
-            std.mem.eql(u8, field.key_ptr.*, "query_instruction") or
-            std.mem.eql(u8, field.key_ptr.*, "model_identity");
-        if (!allowed) return error.InvalidEmbeddingArtifactProducer;
-    }
-    if (object.get("url") != null or object.get("api_url") != null or object.get("base_url") != null)
-        return error.InvalidEmbeddingArtifactProducer;
-
-    const provider = object.get("provider") orelse return error.InvalidEmbeddingArtifactProducer;
-    const model = object.get("model") orelse return error.InvalidEmbeddingArtifactProducer;
-    const endpoint = object.get("endpoint") orelse return error.InvalidEmbeddingArtifactProducer;
-    if (provider != .string or provider.string.len == 0 or
-        model != .string or
-        endpoint != .string or endpoint.string.len == 0)
-    {
-        return error.InvalidEmbeddingArtifactProducer;
-    }
-    if (credential_safety.containsSecretReference(endpoint.string) or credential_safety.urlContainsCredentials(endpoint.string))
-        return error.InvalidEmbeddingArtifactProducer;
-    const embedded = std.mem.eql(u8, endpoint.string, "antfly:embedded");
-    if (embedded and !std.mem.eql(u8, provider.string, "antfly"))
-        return error.InvalidEmbeddingArtifactProducer;
-
-    const SemanticExecutionConfig = struct {
-        provider: []const u8,
-        model: []const u8,
-        url: ?[]const u8,
-        region: ?[]const u8 = null,
-        location: ?[]const u8 = null,
-        project_id: ?[]const u8 = null,
-        request_format: ?[]const u8 = null,
-        task_encoding: ?[]const u8 = null,
-        input_type: ?[]const u8 = null,
-        truncate: ?[]const u8 = null,
-        retrieval: ?embeddings_openapi.EmbeddingRetrievalConfig = null,
-        model_identity: ?[]const u8 = null,
-    };
-    const optionalString = struct {
-        fn get(source: std.json.ObjectMap, name: []const u8) !?[]const u8 {
-            const field = source.get(name) orelse return null;
-            if (field != .string) return error.InvalidEmbeddingArtifactProducer;
-            return field.string;
-        }
-    }.get;
-    if (object.get(legacy_identity_multimodal_field)) |field| {
-        if (field != .bool) return error.InvalidEmbeddingArtifactProducer;
-    }
-    // The identity uses a provider-neutral region field; execution uses the
-    // provider's own configuration spelling. Never re-resolve a pinned Vertex
-    // location from the comparison process's environment.
-    const pinned_region = try optionalString(object, "region");
-    const vertex = std.mem.eql(u8, provider.string, "vertex");
-    const retrieval: embeddings_openapi.EmbeddingRetrievalConfig = .{
-        .query_input_type = try optionalString(object, "query_input_type"),
-        .document_input_type = try optionalString(object, "document_input_type"),
-        .query_instruction = try optionalString(object, "query_instruction"),
-    };
-    return try std.json.Stringify.valueAlloc(alloc, SemanticExecutionConfig{
-        .provider = provider.string,
-        .model = model.string,
-        .url = if (embedded) null else endpoint.string,
-        .region = if (vertex) null else pinned_region,
-        .location = if (vertex) pinned_region else null,
-        .project_id = try optionalString(object, "project_id"),
-        .request_format = try optionalString(object, "request_format"),
-        .task_encoding = try optionalString(object, "task_encoding"),
-        .input_type = try optionalString(object, "input_type"),
-        .truncate = try optionalString(object, "truncate"),
-        .retrieval = if (retrieval.query_input_type != null or retrieval.document_input_type != null or retrieval.query_instruction != null) retrieval else null,
-        .model_identity = try optionalString(object, "model_identity"),
-    }, .{ .emit_null_optional_fields = false });
+fn semanticProducerComparisonConfigJsonAlloc(alloc: std.mem.Allocator, value: std.json.Value) !?[]u8 {
+    const comparison = try producer_identity.parse(value) orelse return null;
+    return try std.json.Stringify.valueAlloc(alloc, comparison, .{ .emit_null_optional_fields = false });
 }
 
 const ArtifactManagedEmbeddingEntry = struct {
@@ -4462,7 +4349,7 @@ fn buildArtifactManagedEmbeddingEntryFromProducerValue(
     artifact_cfg.embedding_name = artifact_name;
     artifact_cfg.sources = null;
     const sparse = artifact_cfg.sparse orelse false;
-    if (try semanticProducerV2Sparse(producer)) |producer_sparse| {
+    if (try producer_identity.sparseFlag(producer)) |producer_sparse| {
         if (producer_sparse != sparse) return error.InvalidEmbeddingArtifactProducer;
     }
     const dims = if (sparse) 0 else try resolveDeclaredEmbeddingDimensionsRequired(artifact_cfg);
@@ -4543,7 +4430,7 @@ fn validateEmbeddingEnrichmentProducerValue(
     executable_entries: ?[]const ManagedEmbeddingEntry,
     sparse_kind: ?bool,
 ) !void {
-    const producer_sparse = try semanticProducerV2Sparse(producer);
+    const producer_sparse = try producer_identity.sparseFlag(producer);
     if (producer_sparse) |sparse| {
         // Stage factories own only one executable registry. Do not mistake
         // the other stage's deliberately omitted owner for an orphan.
@@ -4734,10 +4621,8 @@ fn validateCatalogOwnerSemanticIdentity(
     var parsed_identity = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch
         return error.InvalidEmbeddingArtifactProducer;
     defer parsed_identity.deinit();
-    const comparison = try semanticProducerComparisonConfigJsonAlloc(alloc, parsed_identity.value);
-    defer if (comparison) |value| alloc.free(value);
-    if (comparison == null) return error.InvalidEmbeddingArtifactProducer;
-    const semantic_sparse = (try semanticProducerV2Sparse(parsed_identity.value)) orelse
+    _ = try producer_identity.parse(parsed_identity.value) orelse return error.InvalidEmbeddingArtifactProducer;
+    const semantic_sparse = (try producer_identity.sparseFlag(parsed_identity.value)) orelse
         return error.InvalidEmbeddingArtifactProducer;
     if (semantic_sparse != owner.sparse) return error.InvalidEmbeddingArtifactProducer;
 
@@ -4930,11 +4815,6 @@ fn semanticIdentityFieldsEqual(lhs: std.json.Value, rhs: std.json.Value) bool {
     };
 }
 
-/// Written by identities before embedder input types were derived from model
-/// capabilities. Accepted on read and ignored: what a model accepts does not
-/// change the vectors it produces.
-const legacy_identity_multimodal_field = "multimodal";
-
 fn semanticIdentityDefaultField(name: []const u8) ?std.json.Value {
     if (std.mem.eql(u8, name, "region") or
         std.mem.eql(u8, name, "project_id") or
@@ -4965,16 +4845,14 @@ fn validateCatalogSemanticProducerOwner(
     defer owner_identity.deinit();
     if (owner_identity.value != .object or producer != .object)
         return error.InvalidEmbeddingArtifactProducer;
-    const owner_sparse = (try semanticProducerV2Sparse(owner_identity.value)) orelse
+    const owner_sparse = (try producer_identity.sparseFlag(owner_identity.value)) orelse
         return error.InvalidEmbeddingArtifactProducer;
     if (owner_sparse != owner.sparse) return error.InvalidEmbeddingArtifactProducer;
-    const comparison = try semanticProducerComparisonConfigJsonAlloc(alloc, owner_identity.value);
-    defer if (comparison) |raw| alloc.free(raw);
-    if (comparison == null) return error.InvalidEmbeddingArtifactProducer;
+    _ = try producer_identity.parse(owner_identity.value) orelse return error.InvalidEmbeddingArtifactProducer;
 
     var fields = owner_identity.value.object.iterator();
     while (fields.next()) |field| {
-        if (std.mem.eql(u8, field.key_ptr.*, legacy_identity_multimodal_field)) continue;
+        if (std.mem.eql(u8, field.key_ptr.*, producer_identity.legacy_identity_multimodal_field)) continue;
         const producer_field = producer.object.get(field.key_ptr.*) orelse
             semanticIdentityDefaultField(field.key_ptr.*) orelse
             return error.InvalidEmbeddingArtifactProducer;
@@ -4988,7 +4866,7 @@ fn validateCatalogSemanticProducerOwner(
     // that was absent from the admitted owner identity.
     var producer_fields = producer.object.iterator();
     while (producer_fields.next()) |field| {
-        if (std.mem.eql(u8, field.key_ptr.*, legacy_identity_multimodal_field)) continue;
+        if (std.mem.eql(u8, field.key_ptr.*, producer_identity.legacy_identity_multimodal_field)) continue;
         const owner_field = owner_identity.value.object.get(field.key_ptr.*) orelse
             semanticIdentityDefaultField(field.key_ptr.*) orelse
             return error.InvalidEmbeddingArtifactProducer;
@@ -5081,10 +4959,7 @@ fn validateCatalogEmbeddingProducerOwnership(
                         },
                         else => return error.InvalidEmbeddingArtifactProducer,
                     };
-                    if (try semanticProducerV2Sparse(producer)) |_| {
-                        const comparison = try semanticProducerComparisonConfigJsonAlloc(alloc, producer);
-                        defer if (comparison) |raw| alloc.free(raw);
-                        if (comparison == null) return error.InvalidEmbeddingArtifactProducer;
+                    if (try producer_identity.parse(producer) != null) {
                         try validateCatalogProducerShape(
                             owner orelse return error.InvalidEmbeddingArtifactProducer,
                             expected_dims,
@@ -5475,7 +5350,7 @@ fn catalogSemanticExecutionBindingAlloc(
     var identity = std.json.parseFromSlice(std.json.Value, alloc, semantic.string, .{}) catch
         return error.InvalidEmbeddingArtifactProducer;
     defer identity.deinit();
-    if ((try semanticProducerV2Sparse(identity.value)) == null)
+    if ((try producer_identity.sparseFlag(identity.value)) == null)
         return error.InvalidEmbeddingArtifactProducer;
     const endpoint = try semanticIdentityStringField(identity.value, "endpoint");
     const region = try semanticIdentityStringField(identity.value, "region");
@@ -6474,29 +6349,7 @@ fn parseEmbedderConfigFromValue(
     alloc: std.mem.Allocator,
     value: std.json.Value,
 ) !embeddings_types.Config {
-    if (value != .object) return error.InvalidEmbedderConfig;
-    const parsed = try std.json.parseFromValue(embeddings_openapi.EmbedderConfig, alloc, value, .{
-        .allocate = .alloc_always,
-        .ignore_unknown_fields = true,
-    });
-    defer parsed.deinit();
-    var config = parsed.value;
-    // Released recipes stored the role settings at the root. Preserve the
-    // exact strings when reconstructing their semantic identity.
-    var retrieval = config.retrieval orelse embeddings_openapi.EmbeddingRetrievalConfig{};
-    inline for (.{ "query_input_type", "document_input_type", "query_instruction" }) |field| {
-        if (value.object.get(field)) |old| {
-            if (old != .null) {
-                if (old != .string) return error.InvalidEmbedderConfig;
-                if (@field(retrieval, field)) |nested| {
-                    if (!std.mem.eql(u8, nested, old.string)) return error.InvalidEmbedderConfig;
-                }
-                @field(retrieval, field) = old.string;
-            }
-        }
-    }
-    config.retrieval = retrieval;
-    return try embeddings_types.configFromOpenApi(alloc, config);
+    return embeddings_types.parseStoredConfigFromValue(alloc, value, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
 }
 
 fn resolveEmbedderRequestsPerMinute(value: std.json.Value, provider: ProviderKind) !u32 {

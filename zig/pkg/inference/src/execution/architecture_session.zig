@@ -7994,7 +7994,7 @@ pub fn configureSharedCacheAdmissionForSession(
     defer if (comptime build_options.enable_metal) {
         if (resume_reader_prefetch) gpuBackendData(self).prefetch.start() catch unreachable;
     };
-    cache.configureHardBudget(hard_budget);
+    try cache.configureHardBudget(hard_budget);
     if (self.backend_type == .native or self.backend_type == .metal) {
         try cache.configureManagedAdmissionOutsideExecution(controller, backend_class, limits, sharedCacheBaseline(self, resident));
         // Manually published canonical Sessions may already own their Domain.
@@ -21300,7 +21300,7 @@ fn nativeCacheActualStageCase(a: std.mem.Allocator, cancel_during_fund: bool, mo
     native_mod.initPrefetchQueue(data, a);
     try data.tier_cache.?.configureManagedAdmissionOutsideExecution(pin.controller(), .cpu, .{ .host_limit_bytes = 1 << 20 }, .{});
     try data.tier_cache.?.installRetirementDomainOutsideExecution(&pin);
-    if (mode == .audio_denied) data.tier_cache.?.configureHardBudget(.{ .host_limit_bytes = 1 });
+    if (mode == .audio_denied) try data.tier_cache.?.configureHardBudget(.{ .host_limit_bytes = 1 });
     var raw: [2][64 * 64]u16 = .{ @splat(0x3f80), @splat(0x4000) };
     for (names, 0..) |name, index| {
         const key = try a.dupe(u8, name);

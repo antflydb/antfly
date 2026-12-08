@@ -3749,7 +3749,10 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
     // layer. Let the naturally device-resident result flow directly instead.
     // A shared-KV suffix can change the row count. An unnormalized return
     // must also outlive reuse of both runtime-owned banks.
-    const direct_prefill_hidden = a4b_metal_prefill and getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_DIRECT_HIDDEN");
+    // Without an owned stack frame, direct handoff requires the per-layer
+    // frames to retire before the next layer can recycle the hidden buffer.
+    const direct_prefill_hidden = a4b_metal_prefill and getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_DIRECT_HIDDEN") and
+        !cb.decoderRuntimeHasActiveFrame() and !cb.decoderRuntimeHasSubmittedFrame();
     var reserved_hidden: ?ReservedHiddenCarrier = if (a4b_frame.owns or direct_prefill_hidden or !final_norm or shared_boundary != null)
         null
     else

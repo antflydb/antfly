@@ -54,6 +54,62 @@ fn origin(a: A, value: V, parent: c.Origin) !c.Origin {
     return ir.inheritOrigin(declared, parent);
 }
 
+const documents = @import("antfly_documents").types;
+
+fn validAttribution(proof: documents.ReaderAttribution) bool {
+    if (proof.model.len == 0 or proof.model.len > 512 or (proof.revision.len != 40 and proof.revision.len != 64)) return false;
+    for (proof.model) |byte| if (byte <= ' ' or byte == 0x7f or byte == '@') return false;
+    for (proof.revision) |byte| if (!std.ascii.isHex(byte)) return false;
+    return true;
+}
+
+fn attribution(a: A, value: ?V) error{OutOfMemory}!?documents.ReaderAttribution {
+    const item = present(value) orelse return null;
+    const proof = typed(documents.ReaderAttribution, a, item) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidDocumentModelResult => return null,
+    };
+    return if (validAttribution(proof)) proof else null;
+}
+
+fn readerEvidence(a: A, value: ?V) error{OutOfMemory}![]const documents.ReaderEvidence {
+    const items = present(value) orelse return &.{};
+    if (items != .array or items.array.items.len > 16) return &.{};
+    const evidence = typed([]const documents.ReaderEvidence, a, items) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidDocumentModelResult => return &.{},
+    };
+    for (evidence) |proof| {
+        if (proof.kind == .native_text) {
+            if (proof.reader_alias != null or proof.reader_attribution != null) return &.{};
+        } else {
+            const name = proof.reader_alias orelse return &.{};
+            if (name.len == 0 or name.len > 512) return &.{};
+            for (name) |byte| if (byte <= ' ' or byte == 0x7f) return &.{};
+            if (proof.reader_attribution) |reader| if (!validAttribution(reader)) return &.{};
+        }
+    }
+    return evidence;
+}
+
+fn hasReaderOverrides(regions: []const c.Region) bool {
+    for (regions) |region| {
+        if (region.reader_attribution != null or region.reader_evidence.len != 0 or region.validated or hasReaderOverrides(region.children)) return true;
+    }
+    return false;
+}
+
+/// A pin can identify a leaf response that supplies no model metadata. A
+/// composed response owns its contributor map, including unknown ranges.
+pub fn applyConfiguredAttribution(candidate: *executor.Candidate, configured: ?documents.ReaderAttribution) void {
+    if (candidate.base_reader_attribution != null or hasReaderOverrides(candidate.regions)) {
+        candidate.base_reader_attribution = candidate.base_reader_attribution orelse candidate.reader_attribution;
+        candidate.reader_attribution = null;
+        return;
+    }
+    candidate.reader_attribution = candidate.reader_attribution orelse configured;
+}
+
 pub fn decode(a: A, result: readers.Result, binding: c.Binding, limit: usize, byte_limit: usize, transform: c.Transform, offset: [2]f64) !executor.Candidate {
     var root = if (result.document_json) |json| try parse(a, json) else V{ .object = .{} };
     if (root != .object) return error.InvalidDocumentModelResult;
@@ -75,6 +131,9 @@ pub fn decode(a: A, result: readers.Result, binding: c.Binding, limit: usize, by
     return .{
         .text = content,
         .model = binding.model,
+        .reader_attribution = try attribution(a, field(root, "reader_attribution")),
+        .base_reader_attribution = try attribution(a, field(root, "base_reader_attribution")),
+        .reader_evidence = try readerEvidence(a, field(root, "reader_evidence")),
         .origin = parent_origin,
         .regions = regions,
         .tables = tables,
@@ -152,6 +211,8 @@ fn decodeRegions(a: A, value: ?V, parent_origin: c.Origin, model: []const u8) er
             .confidence = decoded.confidence,
             .label = try optionalText(field(item, "label")),
             .model = (try optionalText(field(item, "model"))) orelse model,
+            .reader_attribution = try attribution(a, field(item, "reader_attribution")),
+            .reader_evidence = try readerEvidence(a, field(item, "reader_evidence")),
             .validated = decoded.validated,
             .text_start = decoded.text_start,
             .text_end = decoded.text_end,
@@ -302,4 +363,24 @@ test "document reader allocation failures release partial structured decoding" {
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
+}
+
+test "reader reports preserve mixed contributors across the native adapter boundary" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const binding: c.Binding = .{ .name = "reader", .model = "router", .operation = .read };
+    const configured: documents.ReaderAttribution = .{ .model = "router", .revision = "0123456789abcdef0123456789abcdef01234567", .revision_source = .configured };
+    const json =
+        \\{"text":"A B","status":"complete","base_reader_attribution":{"model":"acme/initial:safetensors","revision":"0123456789abcdef0123456789abcdef01234567","revision_source":"configured"},"regions":[{"text":"B","text_start":2,"text_end":3,"validated":true,"reader_attribution":{"model":"acme/replacement:safetensors","revision":"1123456789abcdef0123456789abcdef01234567","revision_source":"configured"},"reader_evidence":[{"kind":"native_text"}]}]}
+    ;
+    var composed = try decode(a, .{ .text = "A B", .document_json = json }, binding, 16, 16384, .{}, .{ 0, 0 });
+    applyConfiguredAttribution(&composed, configured);
+    try std.testing.expect(composed.reader_attribution == null);
+    try std.testing.expectEqualStrings("acme/initial:safetensors", composed.base_reader_attribution.?.model);
+    try std.testing.expectEqualStrings("acme/replacement:safetensors", composed.regions[0].reader_attribution.?.model);
+    try std.testing.expectEqual(.native_text, composed.regions[0].reader_evidence[0].kind);
+    var plain = try decode(a, .{ .text = "A B" }, binding, 16, 16384, .{}, .{ 0, 0 });
+    applyConfiguredAttribution(&plain, configured);
+    try std.testing.expectEqualStrings("router", plain.reader_attribution.?.model);
 }

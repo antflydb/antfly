@@ -1410,7 +1410,7 @@ pub fn executeNativeAtomicBatch(a: std.mem.Allocator, catalog: table_catalog.Cat
     } else false;
     if (!has_native) return null;
     try cancellation.check();
-    var participants = try buildParticipantTxns(a, catalog, tables, true);
+    var participants = try buildParticipantTxnsWithDiscovery(a, catalog, tables, true, null, cancellation);
     const scoped = for (participants.items) |participant| {
         if (participant.restore_staging_scope != null) break true;
     } else false;
@@ -1463,7 +1463,7 @@ pub const ExternalPreparation = struct {
 
     pub fn initWithDagDiscovery(a: std.mem.Allocator, catalog: table_catalog.CatalogSource, tables: []const TableCommitRequest, discovery: ?DagOwnerDiscovery.Request) !ExternalPreparation {
         if (try contract.transactionProducer(tables) == .legacy_cdc) return error.ChangefeedCapabilityUnsupported;
-        const participants = try buildParticipantTxnsWithDiscovery(a, catalog, tables, true, discovery);
+        const participants = try buildParticipantTxnsWithDiscovery(a, catalog, tables, true, discovery, if (discovery) |d| d.cancellation else .none);
         // The metadata decision owner supplies provenance for this lane.
         // Ordered-history producer flags belong to data-owned completion.
         for (participants.items) |*participant| participant.source_producer = .unlabelled;
@@ -2009,6 +2009,11 @@ fn runExternalFanout(a: std.mem.Allocator, worker: ParticipantWorker, authority:
         .visibility => record.visibility,
         else => 0,
     };
+    const abort_on_version_conflict = record.identity.kind == .session_commit and switch (operation) {
+        .vote, .vote_ordinary, .vote_capture, .vote_dag_source, .vote_dag_authority => true,
+        else => false,
+    };
+    var first_failure: ?anyerror = null;
     const width = fanoutWidth(options, record.participants.len);
     var start: usize = 0;
     while (start < record.participants.len) : (start += width) {
@@ -2022,8 +2027,19 @@ fn runExternalFanout(a: std.mem.Allocator, worker: ParticipantWorker, authority:
             } else ExternalFanoutTask.run(worker, authority, record, preparation, operation, i, owner, options.external_deadline_ns, dag_source_resolver, &slots[i]);
         }
         if (options.fanout_io) |io| awaitFanout(&group, io);
+        for (slots[start..end]) |slot| if (slot.err) |err| {
+            if (first_failure == null) first_failure = err;
+            // A definite no vote closes this preparing revision. Publish it
+            // before another batch can consume the deadline. Lost replies
+            // alone may hide a successful vote.
+            if (abort_on_version_conflict and err == error.VersionConflict) {
+                const version = try authority.next_version(authority.ptr, record.identity.begin_timestamp);
+                _ = try authority.advance(authority.ptr, a, record, .{ .abort = version });
+                return err;
+            }
+        };
     }
-    for (slots[0..record.participants.len]) |slot| if (slot.err) |err| return err;
+    if (first_failure) |err| return err;
 }
 
 fn collectPublicationVotes(a: std.mem.Allocator, authority: ExternalAuthority, initial: ExternalRecord, limit: ?u64) !ExternalRecord {
@@ -2449,27 +2465,29 @@ const ParticipantRouting = struct {
     metadata_group_id: u64,
     metadata_incarnation: ?[32]u8,
 
-    fn init(a: std.mem.Allocator, catalog: table_catalog.CatalogSource, name: []const u8, frozen: bool) !?ParticipantRouting {
+    fn init(a: std.mem.Allocator, catalog: table_catalog.CatalogSource, name: []const u8, frozen: bool, budget: table_catalog.RoutingBudget) !?ParticipantRouting {
         if (frozen) {
-            var cut = (try table_catalog.authoritativeTableRoutingSnapshot(a, catalog, name, null)) orelse return null;
+            var cut = (try table_catalog.captureTableRouting(a, catalog, name, budget, true)) orelse return null;
             errdefer cut.deinit(a);
             var native_pin: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.PhysicalPin = null;
             if (cut.execution == .native_local) {
                 if (cut.ranges.len != 1) return error.TopologyChanged;
                 const selected = cut.resolveRouteForKey(cut.ranges[0].start_key) orelse return error.TopologyChanged;
                 var fence = cut.fenceForRoute(selected);
+                try budget.checkpoint();
                 if (try catalog.restoreScopeForGroup(name, selected.group_id)) |scope| {
                     const plan = (try catalog.restorePlanForGroup(name, selected.group_id)) orelse return error.RestoreStagingScopeChanged;
-                    try catalog.pinNativeRestoreParticipant(a, name, &fence, scope, plan, null);
-                } else try catalog.pinNativeParticipant(a, &fence, null);
+                    try catalog.pinNativeRestoreParticipant(a, name, &fence, scope, plan, budget.deadline_ns);
+                } else try catalog.pinNativeParticipant(a, &fence, budget.deadline_ns);
+                try budget.checkpoint();
                 native_pin = fence.native_participant;
             }
             return .{ .compact = cut, .native_pin = native_pin, .execution = cut.execution, .ranges = cut.ranges, .topology_epoch = cut.topology_epoch, .metadata_group_id = cut.snapshot.value.metadata_group_id, .metadata_incarnation = cut.snapshot.value.metadata_incarnation };
         }
-        var cut = (try table_catalog.transactionRoutingSnapshot(a, catalog, name)) orelse return null;
+        var cut = (try table_catalog.transactionRoutingSnapshotWithBudget(a, catalog, name, budget)) orelse return null;
         for (cut.snapshot.tables) |table| if (std.mem.eql(u8, table.name, name) and table.sql_persistence != null) {
             cut.deinit(a);
-            return init(a, catalog, name, true);
+            return init(a, catalog, name, true, budget);
         };
         return .{ .admin = cut, .ranges = cut.ranges, .topology_epoch = cut.topology_epoch, .metadata_group_id = cut.snapshot.status.metadata_group_id, .metadata_incarnation = cut.snapshot.status.metadata_incarnation };
     }
@@ -2483,10 +2501,12 @@ const ParticipantRouting = struct {
 };
 
 fn buildParticipantTxns(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSource, tables: []const TableCommitRequest, freeze_routes: bool) !std.ArrayListUnmanaged(ParticipantTxn) {
-    return buildParticipantTxnsWithDiscovery(alloc, catalog, tables, freeze_routes, null);
+    return buildParticipantTxnsWithDiscovery(alloc, catalog, tables, freeze_routes, null, .none);
 }
 
-fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSource, tables: []const TableCommitRequest, freeze_routes: bool, discovery: ?DagOwnerDiscovery.Request) !std.ArrayListUnmanaged(ParticipantTxn) {
+fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSource, tables: []const TableCommitRequest, freeze_routes: bool, discovery: ?DagOwnerDiscovery.Request, cancellation: db_mod.types.CancellationToken) !std.ArrayListUnmanaged(ParticipantTxn) {
+    var budget = catalog.budget(null);
+    budget.cancellation = cancellation;
     const producer = try contract.transactionProducer(tables);
     for (tables) |table| if (table.source_admission != null) return error.UnsupportedOperation;
     var reserved_tables = std.StringHashMapUnmanaged(void).empty;
@@ -2511,7 +2531,7 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
         bound_incarnation = incarnation;
     };
     for (tables) |table| {
-        var routing = (try ParticipantRouting.init(alloc, catalog, table.table_name, freeze_routes or table.trigger_receipts.len != 0 or table.document_revision_handoffs.len != 0)) orelse return error.TableNotFound;
+        var routing = (try ParticipantRouting.init(alloc, catalog, table.table_name, freeze_routes or table.trigger_receipts.len != 0 or table.document_revision_handoffs.len != 0, budget)) orelse return error.TableNotFound;
         defer routing.deinit(alloc);
         const topology_epoch = routing.topology_epoch;
         const captured_persistence = switch (routing.execution) {
@@ -2572,47 +2592,55 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
                 }
             } else participant.document_revision_handoff = handoff;
         }
-        for (table.writes) |write| {
+        for (table.writes, 0..) |write, item_index| {
+            try budget.checkpointIndex(item_index);
             const group_id = routing.resolveGroupForKey(write.key) orelse return error.UnknownGroup;
             const participant = try ensureParticipantTxn(alloc, alloc, &participants, groups, table.table_name, group_id, topology_epoch);
             try participant.writes.append(alloc, write);
         }
-        for (table.deletes) |key| {
+        for (table.deletes, 0..) |key, item_index| {
+            try budget.checkpointIndex(item_index);
             const group_id = routing.resolveGroupForKey(key) orelse return error.UnknownGroup;
             const participant = try ensureParticipantTxn(alloc, alloc, &participants, groups, table.table_name, group_id, topology_epoch);
             try participant.deletes.append(alloc, key);
         }
-        for (table.predicates) |predicate| {
+        for (table.predicates, 0..) |predicate, item_index| {
+            try budget.checkpointIndex(item_index);
             const group_id = routing.resolveGroupForKey(predicate.key) orelse return error.UnknownGroup;
             const participant = try ensureParticipantTxn(alloc, alloc, &participants, groups, table.table_name, group_id, topology_epoch);
             try participant.predicates.append(alloc, predicate);
         }
-        for (table.transforms) |transform| {
+        for (table.transforms, 0..) |transform, item_index| {
+            try budget.checkpointIndex(item_index);
             const group_id = routing.resolveGroupForKey(transform.key) orelse return error.UnknownGroup;
             const participant = try ensureParticipantTxn(alloc, alloc, &participants, groups, table.table_name, group_id, topology_epoch);
             if (table.graph_preparation != null) participant.graph_preparation = table.graph_preparation;
             try participant.transforms.append(alloc, transform);
         }
-        for (table.graph_writes) |write| {
+        for (table.graph_writes, 0..) |write, item_index| {
+            try budget.checkpointIndex(item_index);
             const key = if (write.owner_document.len != 0) write.owner_document else if (write.owner.len != 0) write.owner else write.source;
             const group_id = routing.resolveGroupForKey(key) orelse return error.UnknownGroup;
             const participant = try ensureParticipantTxn(alloc, alloc, &participants, groups, table.table_name, group_id, topology_epoch);
             participant.graph_preparation = table.graph_preparation;
             try participant.graph_writes.append(alloc, write);
         }
-        for (table.graph_deletes) |delete| {
+        for (table.graph_deletes, 0..) |delete, item_index| {
+            try budget.checkpointIndex(item_index);
             const key = if (delete.owner_document.len != 0) delete.owner_document else if (delete.owner.len != 0) delete.owner else delete.source;
             const group_id = routing.resolveGroupForKey(key) orelse return error.UnknownGroup;
             const participant = try ensureParticipantTxn(alloc, alloc, &participants, groups, table.table_name, group_id, topology_epoch);
             participant.graph_preparation = table.graph_preparation;
             try participant.graph_deletes.append(alloc, delete);
         }
-        for (table.integrity) |operation| {
+        for (table.integrity, 0..) |operation, item_index| {
+            try budget.checkpointIndex(item_index);
             const group_id = routing.resolveGroupForKey(operation.routing_key) orelse return error.UnknownGroup;
             const participant = try ensureParticipantTxn(alloc, alloc, &participants, groups, table.table_name, group_id, topology_epoch);
             try participant.integrity.append(alloc, operation);
         }
-        for (table.integrity_commands) |command| {
+        for (table.integrity_commands, 0..) |command, item_index| {
+            try budget.checkpointIndex(item_index);
             const group_id = routing.resolveGroupForKey(&command.address.routing) orelse return error.UnknownGroup;
             const participant = try ensureParticipantTxn(alloc, alloc, &participants, groups, table.table_name, group_id, topology_epoch);
             try participant.integrity_commands.append(alloc, command);
@@ -2808,6 +2836,7 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
             (participant.writes.items.len != 0 or participant.deletes.items.len != 0 or participant.transforms.items.len != 0)) return error.InvalidTxnRequest;
         try participant.validateDocumentRevisionHandoff(alloc);
     }
+    try budget.checkpoint();
     return participants;
 }
 
@@ -10103,6 +10132,7 @@ test "distributed txn external coordinator freezes authority and resumes every l
         catalog_attempts: usize = 0,
         fail_advance: ?ExternalAction = null,
         fail_activation: bool = false,
+        vote_failures: [2]?anyerror = .{ null, null },
         unsupported_ack: bool = false,
         unsupported_single_ack: bool = false,
         unsupported_many_ack: bool = false,
@@ -10183,6 +10213,7 @@ test "distributed txn external coordinator freezes authority and resumes every l
                 try std.testing.expectEqualStrings("db", request.req.row_policy_database);
                 try std.testing.expectEqual(@as(i64, 12), request.req.row_policy_admitted_at_seconds);
                 self.votes += 1;
+                if (self.vote_failures[group - 1]) |err| return err;
             }
         }
         fn resolve(raw: *anyopaque, a: std.mem.Allocator, group: u64, _: []const u8, request: TxnResolveRequest) anyerror!void {
@@ -10356,6 +10387,26 @@ test "distributed txn external coordinator freezes authority and resumes every l
     session_identity.commit_sync_level = .full_index;
     session_identity.gid = "";
     session_identity.session = .{ .owner_node_id = 9, .connection_id = @splat('2') };
+    // A lost vote reply alone cannot decide the transaction. A definite no
+    // from a different participant can, even if the abort reply itself is lost.
+    {
+        var uncertain: Harness = .{ .record = .{ .identity = session_identity, .participants = &manifest }, .vote_failures = .{ error.ConnectionResetByPeer, null } };
+        try std.testing.expectError(error.ConnectionResetByPeer, preparation.prepare(a, uncertain.worker(), uncertain.authority(), session_identity, .{}));
+        try std.testing.expect(uncertain.record.decision == null);
+        uncertain.vote_failures[1] = error.VersionConflict;
+        uncertain.fail_advance = .{ .abort = 0 };
+        try std.testing.expectError(error.ConnectionResetByPeer, preparation.prepare(a, uncertain.worker(), uncertain.authority(), session_identity, .{}));
+        try std.testing.expectEqual(.aborted, uncertain.record.decision.?.status);
+        const recovered = try recoverExternalTransaction(a, uncertain.worker(), uncertain.authority(), session_identity.operation_id, 0, .{});
+        try std.testing.expectEqual(external_registry.Phase.retired, recovered.phase);
+        try std.testing.expectEqual(.aborted, recovered.decision.?.status);
+    }
+    {
+        var rejected: Harness = .{ .record = .{ .identity = session_identity, .participants = &manifest }, .vote_failures = .{ error.VersionConflict, error.ConnectionResetByPeer } };
+        try std.testing.expectError(error.VersionConflict, preparation.prepare(a, rejected.worker(), rejected.authority(), session_identity, .{}));
+        try std.testing.expectEqual(@as(usize, 1), rejected.votes);
+        try std.testing.expectEqual(.aborted, rejected.record.decision.?.status);
+    }
     const commit_losses = [_]?ExternalAction{ null, .prepare, .{ .commit = .{ .version = 20 } }, .{ .activate = 3 }, .{ .resolve = 3 }, .{ .visibility = .{ .complete = 3 } }, .handoff };
     for (commit_losses) |loss| {
         var harness: Harness = .{ .record = .{ .identity = session_identity, .participants = &manifest }, .fail_advance = loss };

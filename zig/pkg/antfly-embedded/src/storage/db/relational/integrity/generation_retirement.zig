@@ -669,6 +669,33 @@ fn tombstoneRetirable(txn: anytype, physical_key: []const u8, value: []const u8)
     return true;
 }
 
+/// The scheduler polls every range, including document-only ranges that have
+/// never retired a generation. Avoid a cursor-capable snapshot on an idle poll.
+pub fn hasPendingGc(txn: anytype) !bool {
+    const raw = (try optionalKey(txn, gc_progress_key)) orelse return false;
+    return !(try GcProgress.decode(raw)).complete;
+}
+
+test "generation GC idle probe needs only the progress key" {
+    const Probe = struct {
+        value: ?[]const u8 = null,
+        pub fn get(self: *@This(), physical_key: []const u8) ![]const u8 {
+            try std.testing.expectEqualStrings(gc_progress_key, physical_key);
+            return self.value orelse error.NotFound;
+        }
+    };
+    var probe: Probe = .{};
+    try std.testing.expect(!try hasPendingGc(&probe));
+    for ([_]bool{ false, true }) |complete| {
+        const value = try (GcProgress{ .revision = 1, .cursor = "", .tombstones = true, .complete = complete }).encode(std.testing.allocator);
+        defer std.testing.allocator.free(value);
+        probe.value = value;
+        try std.testing.expectEqual(!complete, try hasPendingGc(&probe));
+    }
+    probe.value = "invalid";
+    try std.testing.expectError(error.InvalidGenerationRetirement, hasPendingGc(&probe));
+}
+
 /// Preparing a page never mutates the owner. An apply command must carry the
 /// exact expected/next progress and records into replicated apply; a timeout
 /// can safely reprepare from durable progress. The scan is bounded by both
@@ -769,9 +796,12 @@ pub fn applyGcPage(txn: anytype, page: anytype) !void {
     while (item) |entry| : (item = try cursor.next()) {
         if (!std.mem.startsWith(u8, entry.key, scan_prefix) or
             (!switched and after.cursor.len != 0 and std.mem.order(u8, entry.key, after.cursor) == .gt)) break;
+        // The range can grow between discovery and replicated apply. Stop as
+        // soon as this cannot be the proposed page, before verifying more rows.
+        if (observed == page.inspected) return error.GenerationRetirementChanged;
         observed += 1;
         observed_bytes = std.math.add(usize, observed_bytes, try gcRecordBudgetBytes(before.tombstones, entry.key.len, entry.value.len)) catch return error.IntegrityRecordTooLarge;
-        if (observed > 4096 or observed_bytes > 16 * 1024 * 1024) return error.InvalidIntegrityBudget;
+        if (observed_bytes > 16 * 1024 * 1024) return error.GenerationRetirementChanged;
         const retired = if (before.tombstones)
             try tombstoneRetirable(txn, entry.key, entry.value)
         else

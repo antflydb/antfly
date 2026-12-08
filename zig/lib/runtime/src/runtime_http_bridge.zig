@@ -26,6 +26,7 @@ fn callbackStatusFromError(err: anyerror) abi.CallbackStatus {
         error.Timeout => .timeout,
         error.BodyTooLarge => .body_too_large,
         error.BodyCapacityExceeded => .body_capacity_exceeded,
+        error.BodyBufferAllocationFailed => .body_buffer_allocation_failed,
         error.EndOfStream => .end_of_stream,
         else => .failed,
     };
@@ -168,6 +169,7 @@ fn inboundReadBodyChunk(raw: ?*anyopaque, dest: []u8) !usize {
         .timeout => return error.Timeout,
         .body_too_large => return error.BodyTooLarge,
         .body_capacity_exceeded => return error.BodyCapacityExceeded,
+        .body_buffer_allocation_failed => return error.BodyBufferAllocationFailed,
         .end_of_stream => return error.EndOfStream,
     }
     if (count > dest.len) return error.InvalidBodyReadCount;
@@ -185,6 +187,7 @@ fn inboundReadAllBody(raw: ?*anyopaque) !?[]const u8 {
         .timeout => return error.Timeout,
         .body_too_large => return error.BodyTooLarge,
         .body_capacity_exceeded => return error.BodyCapacityExceeded,
+        .body_buffer_allocation_failed => return error.BodyBufferAllocationFailed,
         .end_of_stream => return error.EndOfStream,
     }
     return bytes.slice();
@@ -222,6 +225,7 @@ fn callbackResult(status: abi.CallbackStatus) !void {
         .timeout => error.Timeout,
         .body_too_large => error.BodyTooLarge,
         .body_capacity_exceeded => error.BodyCapacityExceeded,
+        .body_buffer_allocation_failed => error.BodyBufferAllocationFailed,
         .end_of_stream => error.EndOfStream,
     };
 }
@@ -543,8 +547,9 @@ test "linked incremental body reads cross both adapters without materializing th
         calls: usize = 0,
         failure: ?anyerror = null,
         canceled: bool = false,
-        fn readAll(_: ?*anyopaque) !?[]const u8 {
-            return error.UnexpectedWholeBodyRead;
+        fn readAll(raw: ?*anyopaque) !?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            return self.failure orelse error.UnexpectedWholeBodyRead;
         }
         fn read(raw: ?*anyopaque, bytes: []u8) !usize {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
@@ -586,10 +591,12 @@ test "linked incremental body reads cross both adapters without materializing th
     }
     try std.testing.expectEqual(@as(usize, 1024 * 1024), total);
     try std.testing.expect(request.body == null);
-    for ([_]anyerror{ error.Timeout, error.BodyTooLarge, error.BodyCapacityExceeded, error.EndOfStream, error.Canceled }) |err| {
+    for ([_]anyerror{ error.Timeout, error.BodyTooLarge, error.BodyCapacityExceeded, error.BodyBufferAllocationFailed, error.EndOfStream, error.Canceled }) |err| {
         state.failure = err;
         try std.testing.expectError(err, reader.read(&buffer));
     }
+    state.failure = error.BodyBufferAllocationFailed;
+    try std.testing.expectError(error.BodyBufferAllocationFailed, inner.body());
     state.canceled = true;
     const calls = state.calls;
     try std.testing.expectError(error.Canceled, reader.read(&buffer));

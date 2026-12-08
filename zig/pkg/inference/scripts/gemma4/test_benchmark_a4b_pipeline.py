@@ -30,6 +30,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from benchmark_a4b_pipeline import activation_blocks, benchmark, file_digests
+from a4b_pipeline import read_stage_headers, reap_worker
 from profile_a4b_decode_relay import echo_worker, measure
 
 
@@ -50,6 +51,36 @@ class PipelineTest(unittest.TestCase):
         self.assertGreater(result["decode_seconds"], 0)
         self.assertLess(result["decode_seconds"], result["ready_to_last_token_seconds"])
         self.assertEqual(len(result["stage_and_transport_seconds"]), 2)
+
+    def test_failed_header_read_releases_other_workers_stdout(self):
+        async def run():
+            closed = asyncio.StreamReader()
+            waiting = asyncio.StreamReader()
+            closed.feed_eof()
+            workers = [SimpleNamespace(stdout=stream) for stream in (closed, waiting)]
+            with self.assertRaises(asyncio.IncompleteReadError):
+                await read_stage_headers(workers)
+            waiting.feed_data(b"ready")
+            self.assertEqual(await waiting.readexactly(5), b"ready")
+
+        asyncio.run(run())
+
+    def test_worker_reap_drains_blocked_stdout(self):
+        async def run():
+            child = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-c",
+                "import os; os.write(1, b'x' * (1024 * 1024))",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                limit=1024,
+            )
+            await child.stdout.readexactly(1)
+            await asyncio.wait_for(reap_worker(child), timeout=2)
+            self.assertIsNotNone(child.returncode)
+            self.assertEqual(await child.stdout.read(), b"")
+
+        asyncio.run(run())
 
     def test_worker_returns_ordered_binary_digests_for_all_files(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -221,6 +252,8 @@ if '--image' in args or '--video' in args:
     from pathlib import Path
     media = '--image' if '--image' in args else '--video'
     assert Path(args[args.index(media) + 1]).read_bytes() == b'fixture'
+    checkpoint = Path(args[args.index('--a4b-stage-expected-gguf') + 1])
+    assert checkpoint == Path(args[2]) / 'model' and checkpoint.read_bytes() == b'fixture'
 if '--a4b-stage-forwarded-prompt' in args:
     assert lo > 0 and r.read(40) == b'PFX1' + struct.pack('<I',1) + bytes(32)
 w.write(struct.pack('<4s7I32s', b'AFS1', lo, hi, 30, 2816, 1, 1, limit, bytes(32)))
@@ -656,16 +689,21 @@ for step, (position, rows) in enumerate([(7, 7), (9, 2), (10, 1), (11, 1)]):
             ssh.write_text("""#!/usr/bin/env python3
 import os, shlex, sys
 assert sys.argv[sys.argv.index('--')+1] == 'relay.test'
+assert 'StrictHostKeyChecking=yes' in sys.argv
+assert 'UserKnownHostsFile=' + os.environ['TEST_KNOWN_HOSTS'] in sys.argv
 argv = shlex.split(sys.argv[-1])
 os.execvp(argv[0], argv)
 """)
             ssh.chmod(0o755)
             delegated = root / "delegated"
+            known_hosts = str(root / "worker host keys")
             cli = [
                 sys.executable,
                 str(Path(__file__).with_name("benchmark_a4b_pipeline.py")),
                 "--coordinator-worker",
                 "0",
+                "--worker-known-hosts",
+                known_hosts,
                 "--worker",
                 "relay.test",
                 str(public_binary),
@@ -691,7 +729,11 @@ os.execvp(argv[0], argv)
                 "--out-dir",
                 str(delegated),
             ]
-            env = {**os.environ, "PATH": f"{root}{os.pathsep}{os.environ['PATH']}"}
+            env = {
+                **os.environ,
+                "PATH": f"{root}{os.pathsep}{os.environ['PATH']}",
+                "TEST_KNOWN_HOSTS": known_hosts,
+            }
             subprocess.run(cli, check=True, capture_output=True, env=env, timeout=20)
             received = json.loads((delegated / "timing.json").read_text())
             self.assertEqual(received["token_ids"], [1, 2, 3])

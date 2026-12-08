@@ -53,6 +53,7 @@ pub fn artifactCandidateForBackend(
     man: manifest_mod.ModelManifest,
     backend: backends.BackendType,
 ) ?ArtifactCandidateKind {
+    if (man.isDiffusionGemmaGguf() and backend != .metal and backend != .cuda) return null;
     if (man.isQwen4() and (backend != .cuda or !man.usesGgufWeights())) return null;
     if (man.isInkling2() and backend != .metal and (backend != .cuda or man.usesGgufWeights())) return null;
     if (backend == .wasm) return if (man.onnx_path != null) .onnx else null;

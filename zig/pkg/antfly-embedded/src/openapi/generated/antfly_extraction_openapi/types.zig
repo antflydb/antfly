@@ -1541,8 +1541,63 @@ pub const ExtractionLongDocumentOptions = struct {
     }
 };
 
+pub const ExtractionModelAttribution = struct {
+    /// Model selector configured for the producing or verifying leaf.
+    alias: []const u8,
+    provider: []const u8,
+    /// Concrete model and variant when verified or reported by the execution owner.
+    model: []const u8,
+    revision: ?[]const u8 = null,
+    revision_source: ?[]const u8 = null,
+    /// Model configuration fingerprint captured for the execution.
+    identity: ?[]const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "alias", "alias", false },
+        .{ "provider", "provider", false },
+        .{ "model", "model", false },
+        .{ "revision", "revision", true },
+        .{ "revision_source", "revision_source", true },
+        .{ "identity", "identity", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("alias");
+        try jw.write(self.alias);
+        try jw.objectField("provider");
+        try jw.write(self.provider);
+        try jw.objectField("model");
+        try jw.write(self.model);
+        if (self.revision) |value| {
+            try jw.objectField("revision");
+            try jw.write(value);
+        }
+        if (self.revision_source) |value| {
+            try jw.objectField("revision_source");
+            try jw.write(value);
+        }
+        if (self.identity) |value| {
+            try jw.objectField("identity");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
 pub const ExtractionObject = struct {
     model: ?[]const u8 = null,
+    /// Model attribution for the accepted extraction row and its fields.
+    extraction_provenance: ?ExtractionProvenance = null,
     /// Generated extraction confidence comes from measured decoder evidence or explicit verdict-only assertions.
     probability_source: ?[]const u8 = null,
     /// Generated mention proposals dropped because they could not be aligned to the source.
@@ -1562,6 +1617,7 @@ pub const ExtractionObject = struct {
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "model", "model", true },
+        .{ "extraction_provenance", "extraction_provenance", true },
         .{ "probability_source", "probability_source", true },
         .{ "unaligned_mentions", "unaligned_mentions", true },
         .{ "id", "id", true },
@@ -1587,6 +1643,10 @@ pub const ExtractionObject = struct {
         try jw.beginObject();
         if (self.model) |value| {
             try jw.objectField("model");
+            try jw.write(value);
+        }
+        if (self.extraction_provenance) |value| {
+            try jw.objectField("extraction_provenance");
             try jw.write(value);
         }
         if (self.probability_source) |value| {
@@ -1761,6 +1821,41 @@ pub const ExtractionOptions = struct {
 };
 
 pub const ExtractionProbability = f64;
+
+pub const ExtractionProvenance = struct {
+    version: i64,
+    producer: ExtractionModelAttribution,
+    /// Independent models that corroborated the accepted result.
+    verifiers: ?[]const ExtractionModelAttribution = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "version", "version", false },
+        .{ "producer", "producer", false },
+        .{ "verifiers", "verifiers", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("version");
+        try jw.write(self.version);
+        try jw.objectField("producer");
+        try jw.write(self.producer);
+        if (self.verifiers) |value| {
+            try jw.objectField("verifiers");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
 
 pub const ExtractionProvider = enum {
     antfly,
@@ -2230,6 +2325,8 @@ pub const ExtractionResolverOptions = struct {
 pub const ExtractionResponse = struct {
     object: []const u8,
     model: []const u8,
+    /// Shared producing model for direct extraction rows without per-row provenance.
+    model_attribution: ?ExtractionModelAttribution = null,
     schema_version: ?std.json.Value = null,
     data: []const ExtractionObject,
     usage: ?std.json.ArrayHashMap(std.json.Value) = null,
@@ -2238,6 +2335,7 @@ pub const ExtractionResponse = struct {
     pub const openApiFieldMetadata = .{
         .{ "object", "object", false },
         .{ "model", "model", false },
+        .{ "model_attribution", "model_attribution", true },
         .{ "schema_version", "schema_version", true },
         .{ "data", "data", false },
         .{ "usage", "usage", true },
@@ -2257,6 +2355,10 @@ pub const ExtractionResponse = struct {
         try jw.write(self.object);
         try jw.objectField("model");
         try jw.write(self.model);
+        if (self.model_attribution) |value| {
+            try jw.objectField("model_attribution");
+            try jw.write(value);
+        }
         if (self.schema_version) |value| {
             try jw.objectField("schema_version");
             try jw.write(value);

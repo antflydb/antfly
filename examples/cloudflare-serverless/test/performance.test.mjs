@@ -597,9 +597,9 @@ test("publication hints retain only confirmed immutable objects within the exist
  assert.equal(hints.forHead({op:'put',key:'antfly/progress/other/HEAD'},utf8.encode('7')),undefined);assert.equal(hints.forVersion('18446744073709551616'),undefined);
 });
 
-test("publication hints prioritize legacy and packed facts roots through cache and persisted page churn",async()=>{
+test("publication hints prioritize unpacked and packed facts roots through cache and persisted page churn",async()=>{
  const{PublicationReadHints,normalizeReadHints,encodeReadHints,decodeReadHints}=await import('../publication-read-hints.mjs');
- for(const[magic,bytes]of[['AFDFACTA',576],['AFDFACTD',1344],['AFDFACTE',1856]]){
+ for(const[magic,bytes]of[['AFDFACTA',576],['AFDFACTB',696],['AFDFACTC',576],['AFDFACTD',1344],['AFDFACTE',1856]]){
   const hints=new PublicationReadHints('priority'),manifest='antfly/manifests/priority/manifests/7.bin',facts='antfly/artifacts/sha256/aa/'+'b'.repeat(62),root=new Uint8Array(bytes);root.set(utf8.encode(magic));
   const transport=hints.wrap(async()=>({json:{etag:'durable'}}));await transport({op:'put',key:manifest,if_none_match:true},new Uint8Array(1000));await transport({op:'put',key:facts,if_none_match:true},root);
   for(let i=0;i<30;i++)await transport({op:'put',key:'antfly/artifacts/graph/'+'a'.repeat(64)+'/'+'b'.repeat(32)+'/'+i.toString(16).padStart(64,'0'),if_none_match:true},new Uint8Array(1024));
@@ -712,7 +712,7 @@ test("durable hint encoding bounds compact metadata and rejects corrupt or misma
 });
 
 test('durable hints retain the manifest and facts within escaped native root capacity',async()=>{
- const{encodeReadHints,writeReadHints}=await import('../publication-read-hints.mjs'),{inlineReadSet,captureReadView}=await import('../read-view.mjs'),namespace='qualification-'+ 'n'.repeat(140),keys=await metadataKeys(namespace),manifest=`antfly/manifests/${namespace}/manifests/7.bin`,artifact=i=>'antfly/artifacts/graph/'+'a'.repeat(64)+'/'+'b'.repeat(32)+'/'+i.repeat(64),facts=new Uint8Array(576);facts.set(utf8.encode('AFDFACT3'));
+ const{encodeReadHints,writeReadHints}=await import('../publication-read-hints.mjs'),{inlineReadSet,captureReadView}=await import('../read-view.mjs'),namespace='qualification-'+ 'n'.repeat(140),keys=await metadataKeys(namespace),manifest=`antfly/manifests/${namespace}/manifests/7.bin`,artifact=i=>'antfly/artifacts/graph/'+'a'.repeat(64)+'/'+'b'.repeat(32)+'/'+i.repeat(64),facts=new Uint8Array(576);facts.set(utf8.encode('AFDFACTA'));
  const hint={version:'7',records:[[manifest,{etag:'manifest',body:new Uint8Array(2000)}],[artifact('c'),{etag:'facts',body:facts}],[artifact('d'),{etag:'page-a',body:new Uint8Array(768)}],[artifact('e'),{etag:'page-b',body:new Uint8Array(768)}]]},encoded=encodeReadHints(namespace,'7',hint);
  assert.ok(encoded.records.some(([key])=>key===manifest));assert.ok(encoded.records.some(([key])=>key===artifact('c')));assert.ok(hint.records.length===4,'do not mutate caller hints');
  const bucket=new Bucket(),writer=new R2CoordinatorStore(module,bucket,'hint-root-capacity',{inlineReadSet:inlineReadSet(namespace)}),now=Date.now();

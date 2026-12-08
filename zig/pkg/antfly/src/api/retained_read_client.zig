@@ -40,6 +40,7 @@ pub const Client = struct {
     uri: []u8,
     route: []u8,
     schema_version: u32,
+    // SQL scan and snapshot deadlines are absolute platform monotonic timestamps.
     deadline_ns: u64,
     token: registry.Token,
     connection: u128,
@@ -66,7 +67,7 @@ pub const Client = struct {
         try receiver.io().randomSecure(&nonce);
         const connection = std.mem.readInt(u128, &nonce, .little);
         if (connection == 0) return error.ReadUnavailable;
-        self.* = .{ .alloc = alloc, .executor = executor, .uri = uri, .route = encoded_route, .schema_version = schema_version, .deadline_ns = deadline_ns orelse executor.monotonicNs() +| 30 * std.time.ns_per_s, .token = undefined, .connection = connection, .native_descriptor = if (route.route.execution == .native_local) route.route.execution.native_local else null, .owner_minter = route.admission_relation_minter, .table_id = route.table_id, .group_id = route.route.group_id };
+        self.* = .{ .alloc = alloc, .executor = executor, .uri = uri, .route = encoded_route, .schema_version = schema_version, .deadline_ns = deadline_ns orelse time.monotonicNs() +| 30 * std.time.ns_per_s, .token = undefined, .connection = connection, .native_descriptor = if (route.route.execution == .native_local) route.route.execution.native_local else null, .owner_minter = route.admission_relation_minter, .table_id = route.table_id, .group_id = route.route.group_id };
         return self;
     }
 
@@ -150,7 +151,7 @@ pub const Client = struct {
         var cancellation: ?http.RequestCancellation = if (token) |value| http.RequestCancellation.fromToken(value) else null;
         const cleanup = request.operation == .close or request.operation == .cancel;
         if (self.poisoned and !cleanup) return error.RetainedReadRestartRequired;
-        const now = self.executor.monotonicNs();
+        const now = time.monotonicNs();
         if (now >= self.deadline_ns and !cleanup) return error.DeadlineExceeded;
         const timeout: u32 = if (cleanup) 100 else @intCast(@max(1, @min(5000, (self.deadline_ns -| now) / std.time.ns_per_ms)));
         const body = try std.json.Stringify.valueAlloc(a, request, .{});
@@ -159,7 +160,7 @@ pub const Client = struct {
         var timeout_buffer: [16]u8 = undefined;
         var header_storage: [5]http.RequestHeader = undefined;
         header_storage[0..3].* = .{
-            .{ .name = "accept", .value = @import("retained_read_page.zig").compact_media_type },
+            .{ .name = "accept", .value = @import("retained_read_page.zig").media_type },
             .{ .name = metadata.catalog_route_fence_header, .value = self.route },
             .{ .name = metadata.catalog_route_deadline_ms_header, .value = try std.fmt.bufPrint(&timeout_buffer, "{d}", .{timeout}) },
         };
@@ -333,14 +334,14 @@ pub const Client = struct {
 
     fn renewRetainedSnapshot(ptr: *anyopaque, deadline_ns: ?u64) !void {
         const self: *Client = @ptrCast(@alignCast(ptr));
-        self.deadline_ns = deadline_ns orelse self.executor.monotonicNs() +| 5 * std.time.ns_per_s;
+        self.deadline_ns = deadline_ns orelse time.monotonicNs() +| 5 * std.time.ns_per_s;
         try self.renewSnapshot(rpc.max_lease_ms);
     }
 
     fn graphPage(ptr: *anyopaque, alloc: std.mem.Allocator, request: @import("antfly_local_sources").storage_statement_read_fence.RetainedGraphRead.Request) !@import("antfly_local_sources").storage_statement_read_fence.RetainedGraphRead.Page {
         const self: *Client = @ptrCast(@alignCast(ptr));
         try request.check();
-        self.deadline_ns = request.execution_deadline_ns orelse self.executor.monotonicNs() +| 5 * std.time.ns_per_s;
+        self.deadline_ns = request.execution_deadline_ns orelse time.monotonicNs() +| 5 * std.time.ns_per_s;
         var response = try self.callWithCancellation(.{ .operation = .graph_page, .schema_version = self.schema_version, .token = self.token, .graph_page_request = .{
             .index = request.index,
             .key = request.key,
@@ -360,7 +361,7 @@ pub const Client = struct {
         const self: *Client = @ptrCast(@alignCast(ptr));
         if (opts.cancellation) |token| try token.check();
         // Forks use the current statement budget, never a stale capture budget.
-        self.deadline_ns = opts.execution_deadline_ns orelse self.executor.monotonicNs() +| 30 * std.time.ns_per_s;
+        self.deadline_ns = opts.execution_deadline_ns orelse time.monotonicNs() +| 30 * std.time.ns_per_s;
         return self.openKind(alloc, from, to, opts, .open_snapshot, "");
     }
 
@@ -523,11 +524,19 @@ fn consumerTests() type {
             var lifetime = try registry.Registry.init(a, std.testing.io, 1, 8, 8, 30 * std.time.ns_per_s);
             defer lifetime.deinit();
             var fixture: Fixture = .{ .registry_owner = &lifetime };
-            const executor = http.RequestExecutor{ .ptr = &fixture, .clock_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io), .vtable = &.{ .execute = Fixture.execute } };
+            // A live native deadline must survive an unrelated HTTP clock epoch.
+            var vtable = std.testing.io.vtable.*;
+            vtable.now = struct {
+                fn now(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+                    return .{ .nanoseconds = std.math.maxInt(u64) };
+                }
+            }.now;
+            const transport_io: std.Io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+            const executor = http.RequestExecutor{ .ptr = &fixture, .clock_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&transport_io), .vtable = &.{ .execute = Fixture.execute } };
             const client = try Client.create(a, executor, "http://peer", "rows", Fixture.route, 5, null);
             var client_closed = false;
             defer if (!client_closed) Client.close(client);
-            const now = executor.monotonicNs();
+            const now = time.monotonicNs();
             client.deadline_ns = now + 10 * std.time.ns_per_s;
             const request_deadline = client.deadline_ns;
             client.token = try lifetime.insert(Fixture.scope, client.connection, now, now + std.time.ns_per_s, .{ .ptr = &fixture, .close = Fixture.release, .kind = .snapshot });
@@ -762,7 +771,6 @@ fn consumerTests() type {
                 advances: usize = 0,
                 fail_delivery: bool = false,
                 lose_capture: bool = false,
-                legacy_pages: bool = false,
                 const scope = registry.Scope{ .principal = @splat(1), .authorization_revision = 1, .table_id = 2, .group_id = 3, .topology_revision = 4, .schema_version = 5 };
                 const route = metadata.CatalogRouteFence{ .metadata_group_id = 1, .catalog_revision = 1, .table_id = 2, .topology_epoch = 4, .route = .{ .group_id = 3, .range_id = 3, .identity_namespace = .{ .table_id = 2, .shard_id = 3, .range_id = 3 } } };
                 fn capture(raw: *anyopaque, _: std.mem.Allocator, _: metadata.CatalogRouteFence, _: u64, _: []const u8, _: types.ScanOptions, _: @import("../raft/read_gate.zig").ReadConsistency) !?reads.StatementReadFence {
@@ -806,12 +814,9 @@ fn consumerTests() type {
                     const self: *@This() = @ptrCast(@alignCast(raw));
                     var parsed = try std.json.parseFromSlice(rpc.Request, alloc, request.body, .{ .parse_numbers = false });
                     defer parsed.deinit();
-                    var native: @import("retained_read_page.zig").Format = .json;
-                    for (request.headers) |header| if (std.ascii.eqlIgnoreCase(header.name, "accept")) {
-                        native = @import("retained_read_page.zig").formatForAccept(header.value);
-                    };
-                    if (self.legacy_pages) native = .json; // Older owners ignore the v2 Accept value.
-                    const body = try rpc.executeWithCodec(alloc, .{ .registry = self.registry_owner, .source = .{ .ptr = self, .route_fence = route, .remote_statement_fences_safe = true, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined, .try_statement_read_fence_group_local_routed = capture } } }, scope, "rows", parsed.value, native);
+                    if (parsed.value.operation == .next)
+                        try std.testing.expectEqualStrings(@import("retained_read_page.zig").media_type, request.header("accept") orelse return error.MissingPageMediaType);
+                    const body = try rpc.execute(alloc, .{ .registry = self.registry_owner, .source = .{ .ptr = self, .route_fence = route, .remote_statement_fences_safe = true, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined, .try_statement_read_fence_group_local_routed = capture } } }, scope, "rows", parsed.value);
                     errdefer alloc.free(body);
                     if ((self.fail_delivery and parsed.value.operation == .next) or (self.lose_capture and parsed.value.operation == .capture)) return error.ConnectionResetByPeer;
                     const headers = try alloc.alloc(http.Header, 1);
@@ -845,12 +850,6 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as([32]u8, @splat(17)), page.rows[0].expected_content_digest.?);
             try std.testing.expectEqualStrings("9007199254740993", page.rows[0].document.?.object.get("n").?.number_string);
             try std.testing.expect(page.rows[0].document.?.object.get("extra").?.object.get("retained").?.bool);
-            fixture.legacy_pages = true;
-            var legacy_page = try view.next(alloc, 1);
-            defer legacy_page.deinit();
-            try std.testing.expect(legacy_page.rows[0].typed_cells == null);
-            try std.testing.expectEqualStrings("9007199254740993", (try legacy_page.rows[0].cell("n")).value.number_string);
-            try std.testing.expect(!(try legacy_page.rows[0].cell("j")).sql_null);
             var normalized_arena = std.heap.ArenaAllocator.init(alloc);
             defer normalized_arena.deinit();
             const normalized = try view.normalize(normalized_arena.allocator(), &.{.{ .key = "a", .value = "{\"j\":null}", .json_null_fields = &.{"j"} }});
@@ -860,7 +859,7 @@ fn consumerTests() type {
             fixture.fail_delivery = true;
             try std.testing.expectError(error.ConnectionResetByPeer, view.next(alloc, 1));
             try std.testing.expectError(error.RetainedReadRestartRequired, view.next(alloc, 1));
-            try std.testing.expectEqual(@as(usize, 3), fixture.advances);
+            try std.testing.expectEqual(@as(usize, 2), fixture.advances);
             view.deinit();
             try std.testing.expectEqual(@as(usize, 1), fixture.cursor_closed);
             // Capture completed on the owner, but its token never reached the

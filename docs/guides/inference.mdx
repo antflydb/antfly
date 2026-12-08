@@ -184,6 +184,24 @@ budget. Projection still runs on the selected backend. HEVC requires NVDEC or
 VideoToolbox. See the [inference gateway reference](../reference/inference-gateway.md)
 for supported inputs and host-specific decoder requirements.
 
+## Send Media Through the Gateway
+
+Use the media fields supported by the operation and model you select. For
+example, use document sources for PDF reading and extraction, ordered media
+parts for video embedding, audio for dictation or transcription, and image
+inputs for vision and OCR.
+
+For a framed attachment, declare the MIME type with the original bytes. Include
+codec parameters when they matter, such as `audio/webm;codecs=opus`. The gateway
+preserves declared types and can identify formats from bounded headers when a
+type is missing or is `application/octet-stream`. ISO BMFF and WebM can carry
+audio, video, or both. If their tracks cannot be identified from available
+metadata, declare the type explicitly. For remote URLs, provide the type when
+the route requires it.
+
+The selected provider or Antfly runtime validates the codec and prepares the
+media for the model. Supported media and limits vary by operation and model.
+
 ## Model Storage
 
 Models live under `$ANTFLY_INFERENCE_MODELS_DIR`, else `~/.antfly/inference/models`; `--models-dir` overrides both. A variant-less pull installs flat under the HuggingFace owner and repository name:
@@ -299,7 +317,7 @@ The `enrichment_runtime` object carries sequence progress, retry and failure cou
 
 During capacity contention, `retrying: true`, `last_error_code: "EmbedAdmissionRefused"` (or `ResourceTemporarilyUnavailable`), and `next_retry_at_ms` explain the wait. Admission refusals do not consume the provider-failure attempt budget. A separate ceiling allows 16 admission attempts for the same request, approximately five minutes of capped backoff excluding execution time. That counter survives restart. Persistent refusals then become terminal repair debt, preserving the underlying error; they do not retry indefinitely. Once capacity or configuration is corrected, run a bounded repair pass for the affected documents.
 
-Index creation preserves permanent inference-budget failures as HTTP 400 `MODEL_RESOURCE_LIMIT` with `retryable: false`; a temporarily unavailable validation probe remains HTTP 503 with a retry hint. Query hierarchy validation reports a JSON pointer and a reason when grouped matches omit `fields` or child navigation uses an invalid `order_by`.
+Index creation preserves permanent inference-budget failures as HTTP 400 `MODEL_RESOURCE_LIMIT` with `retryable: false`; a temporarily unavailable validation probe remains HTTP 503 with a retry hint. Queries using `hierarchy.group_by` require top-level `fields` for the group hits and, when requesting nested matches, `hierarchy.group_by.matches.fields` for each match. Use `[]` at either level to return identity and hierarchy metadata without stored fields. Both query endpoints return HTTP 400 with a JSON pointer to the missing projection. Child navigation also reports a pointer for invalid `order_by`.
 
 For keys that have reached the durable repair queues, ask the bounded operator endpoint:
 

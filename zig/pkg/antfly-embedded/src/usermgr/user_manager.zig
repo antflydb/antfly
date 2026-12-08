@@ -137,10 +137,14 @@ pub const User = struct {
     metadata_json: []u8 = &.{},
 
     pub fn clone(self: User, alloc: Allocator) !User {
+        const username = try alloc.dupe(u8, self.username);
+        errdefer alloc.free(username);
+        const password_hash = try alloc.dupe(u8, self.password_hash);
+        errdefer alloc.free(password_hash);
         return .{
             .instance_id = self.instance_id,
-            .username = try alloc.dupe(u8, self.username),
-            .password_hash = try alloc.dupe(u8, self.password_hash),
+            .username = username,
+            .password_hash = password_hash,
             .metadata_json = if (self.metadata_json.len > 0) try alloc.dupe(u8, self.metadata_json) else &.{},
         };
     }
@@ -211,31 +215,23 @@ pub const ApiKey = struct {
     expires_at_ns: ?u64 = null,
 
     pub fn clone(self: ApiKey, alloc: Allocator) !ApiKey {
-        var permissions = try alloc.alloc(Permission, self.permissions.len);
-        errdefer alloc.free(permissions);
-        var filled_perms: usize = 0;
+        const permissions = try clonePermissions(alloc, self.permissions);
         errdefer {
-            for (permissions[0..filled_perms]) |*perm| perm.deinit(alloc);
+            for (permissions) |*permission| permission.deinit(alloc);
+            alloc.free(permissions);
         }
-        for (self.permissions, 0..) |perm, i| {
-            permissions[i] = try Permission.initOwned(alloc, perm.resource_type, perm.resource, perm.type);
-            filled_perms += 1;
-        }
-
-        var row_filter = try alloc.alloc(RowFilterEntry, self.row_filter.len);
-        errdefer alloc.free(row_filter);
-        var filled_filters: usize = 0;
+        const row_filter = try cloneRowFilters(alloc, self.row_filter);
         errdefer {
-            for (row_filter[0..filled_filters]) |*entry| entry.deinit(alloc);
+            for (row_filter) |*entry| entry.deinit(alloc);
+            alloc.free(row_filter);
         }
-        for (self.row_filter, 0..) |entry, i| {
-            row_filter[i] = try RowFilterEntry.initOwned(alloc, entry.table, entry.filter);
-            filled_filters += 1;
-        }
-
+        const key_id = try alloc.dupe(u8, self.key_id);
+        errdefer alloc.free(key_id);
+        const username = try alloc.dupe(u8, self.username);
+        errdefer alloc.free(username);
         return .{
-            .key_id = try alloc.dupe(u8, self.key_id),
-            .username = try alloc.dupe(u8, self.username),
+            .key_id = key_id,
+            .username = username,
             .name = try alloc.dupe(u8, self.name),
             .permissions = permissions,
             .row_filter = row_filter,
@@ -275,9 +271,13 @@ pub const ApiKeyRecord = struct {
     secret_salt: []u8,
 
     pub fn clone(self: ApiKeyRecord, alloc: Allocator) !ApiKeyRecord {
+        var key = try self.key.clone(alloc);
+        errdefer key.deinit(alloc);
+        const secret_hash = try alloc.dupe(u8, self.secret_hash);
+        errdefer alloc.free(secret_hash);
         return .{
-            .key = try self.key.clone(alloc),
-            .secret_hash = try alloc.dupe(u8, self.secret_hash),
+            .key = key,
+            .secret_hash = secret_hash,
             .secret_salt = try alloc.dupe(u8, self.secret_salt),
         };
     }
@@ -438,11 +438,9 @@ pub const MemoryStore = struct {
         _ = alloc;
         for (self.users.items) |*existing| {
             if (!std.mem.eql(u8, existing.username, user.username)) continue;
-            existing.instance_id = user.instance_id;
-            self.alloc.free(existing.password_hash);
-            existing.password_hash = try self.alloc.dupe(u8, user.password_hash);
-            if (existing.metadata_json.len > 0) self.alloc.free(existing.metadata_json);
-            existing.metadata_json = if (user.metadata_json.len > 0) try self.alloc.dupe(u8, user.metadata_json) else &.{};
+            const replacement = try user.clone(self.alloc);
+            existing.deinit(self.alloc);
+            existing.* = replacement;
             return;
         }
         try self.users.ensureUnusedCapacity(self.alloc, 1);
@@ -484,8 +482,9 @@ pub const MemoryStore = struct {
         _ = alloc;
         for (self.api_keys.items) |*existing| {
             if (!std.mem.eql(u8, existing.key.key_id, record.key.key_id)) continue;
+            const replacement = try record.clone(self.alloc);
             existing.deinit(self.alloc);
-            existing.* = try record.clone(self.alloc);
+            existing.* = replacement;
             return;
         }
         try self.api_keys.ensureUnusedCapacity(self.alloc, 1);
@@ -603,12 +602,8 @@ pub const UserManager = struct {
                 try store.saveUser(alloc, user);
             }
             try manager.putUserInstance(user.username, user.instance_id);
-            try manager.users.put(alloc, try alloc.dupe(u8, user.username), try alloc.dupe(u8, user.password_hash));
-            try manager.user_metadata.put(
-                alloc,
-                try alloc.dupe(u8, user.username),
-                if (user.metadata_json.len > 0) try alloc.dupe(u8, user.metadata_json) else try alloc.dupe(u8, "{}"),
-            );
+            try putClonedUserField(alloc, &manager.users, user.username, user.password_hash);
+            try putClonedUserField(alloc, &manager.user_metadata, user.username, if (user.metadata_json.len > 0) user.metadata_json else "{}");
         }
 
         const loaded_api_keys = try store.loadApiKeys(alloc);
@@ -617,7 +612,15 @@ pub const UserManager = struct {
             alloc.free(loaded_api_keys);
         }
         for (loaded_api_keys) |record| {
-            try manager.api_keys.put(alloc, try alloc.dupe(u8, record.key.key_id), try record.clone(alloc));
+            const key = try alloc.dupe(u8, record.key.key_id);
+            errdefer alloc.free(key);
+            var copy = try record.clone(alloc);
+            errdefer copy.deinit(alloc);
+            if (try manager.api_keys.fetchPut(alloc, key, copy)) |old| {
+                alloc.free(key);
+                var replaced = old.value;
+                replaced.deinit(alloc);
+            }
         }
         manager.enforcer.enableAutoSave(true);
         return manager;
@@ -714,8 +717,8 @@ pub const UserManager = struct {
         }
         try self.reachLifecycle(.{ .phase = .user_persisted, .username = username });
         try self.putUserInstance(username, stored.instance_id);
-        try self.users.put(self.alloc, try self.alloc.dupe(u8, stored.username), try self.alloc.dupe(u8, stored.password_hash));
-        try self.user_metadata.put(self.alloc, try self.alloc.dupe(u8, stored.username), try self.alloc.dupe(u8, stored.metadata_json));
+        try putClonedUserField(self.alloc, &self.users, stored.username, stored.password_hash);
+        try putClonedUserField(self.alloc, &self.user_metadata, stored.username, stored.metadata_json);
         try self.reachLifecycle(.{ .phase = .user_published, .username = username });
 
         if (initial_policies.len > 0) {
@@ -741,10 +744,21 @@ pub const UserManager = struct {
         return result;
     }
 
+    fn putClonedUserField(alloc: Allocator, map: *std.StringHashMapUnmanaged([]u8), username: []const u8, field: []const u8) !void {
+        const key = try alloc.dupe(u8, username);
+        errdefer alloc.free(key);
+        const value = try alloc.dupe(u8, field);
+        errdefer alloc.free(value);
+        if (try map.fetchPut(alloc, key, value)) |old| {
+            alloc.free(key);
+            alloc.free(old.value);
+        }
+    }
+
     fn putUserInstance(self: *UserManager, username: []const u8, instance_id: [16]u8) !void {
         const key = try self.alloc.dupe(u8, username);
         errdefer self.alloc.free(key);
-        try self.user_instances.put(self.alloc, key, instance_id);
+        if (try self.user_instances.fetchPut(self.alloc, key, instance_id) != null) self.alloc.free(key);
     }
 
     /// Scoped authority snapshot. Readers that need credentials and policies
@@ -815,18 +829,22 @@ pub const UserManager = struct {
         defer self.finishAuthorizationWrite(io);
         const existing = self.users.getPtr(username) orelse return error.UserNotFound;
         const metadata_json = self.user_metadata.get(username) orelse "{}";
-        const new_hash = try hashPassword(self.alloc, io, new_password);
-        errdefer self.alloc.free(new_hash);
-        var stored = User{
-            .instance_id = self.user_instances.get(username) orelse return error.UserNotFound,
-            .username = @constCast(username),
-            .password_hash = new_hash,
-            .metadata_json = @constCast(metadata_json),
+        const replacement = saved: {
+            const new_hash = try hashPassword(self.alloc, io, new_password);
+            errdefer self.alloc.free(new_hash);
+            var stored = User{
+                .instance_id = self.user_instances.get(username) orelse return error.UserNotFound,
+                .username = @constCast(username),
+                .password_hash = new_hash,
+                .metadata_json = @constCast(metadata_json),
+            };
+            try self.store.saveUser(self.alloc, &stored);
+            break :saved new_hash;
         };
-        try self.store.saveUser(self.alloc, &stored);
-        try self.reachLifecycle(.{ .phase = .password_persisted, .username = username });
+        const persisted = self.reachLifecycle(.{ .phase = .password_persisted, .username = username });
         self.alloc.free(existing.*);
-        existing.* = new_hash;
+        existing.* = replacement;
+        try persisted;
         try self.reachLifecycle(.{ .phase = .password_published, .username = username });
     }
 
@@ -1551,38 +1569,42 @@ pub const UserManager = struct {
         defer self.alloc.free(secret_raw);
         const key_secret = try encodeBase64UrlNoPad(self.alloc, secret_raw);
         errdefer self.alloc.free(key_secret);
-        const salt = try randomBytes(self.alloc, io, 16);
-        const secret_hash = try hashApiKeySecret(self.alloc, salt, secret_raw);
-
-        var api_key = ApiKey{
-            .key_id = try self.alloc.dupe(u8, key_id),
-            .username = try self.alloc.dupe(u8, username),
-            .name = try self.alloc.dupe(u8, name),
-            .permissions = try clonePermissions(self.alloc, permissions),
-            .row_filter = try cloneRowFilters(self.alloc, row_filter),
+        const template: ApiKey = .{
+            .key_id = key_id,
+            .username = @constCast(username),
+            .name = @constCast(name),
+            .permissions = @constCast(permissions),
+            .row_filter = @constCast(row_filter),
             .created_at_ns = nowNs(io),
             .expires_at_ns = expires_at_ns,
         };
-        errdefer api_key.deinit(self.alloc);
-
-        var record = ApiKeyRecord{
-            .key = api_key,
-            .secret_hash = secret_hash,
-            .secret_salt = salt,
-        };
-        defer record.deinit(self.alloc);
-
-        try self.store.saveApiKey(self.alloc, &record);
-        try self.reachLifecycle(.{ .phase = .api_key_persisted, .username = username, .key_id = key_id });
-        try self.api_keys.put(self.alloc, try self.alloc.dupe(u8, key_id), try record.clone(self.alloc));
-        try self.reachLifecycle(.{ .phase = .api_key_published, .username = username, .key_id = key_id });
-
+        var result_key = try template.clone(self.alloc);
+        errdefer result_key.deinit(self.alloc);
         const encoded = try encodeBasicCredential(self.alloc, key_id, key_secret);
-        return .{
-            .key = try record.publicClone(self.alloc),
-            .key_secret = key_secret,
-            .encoded = encoded,
+        errdefer self.alloc.free(encoded);
+
+        // Prepare the response and the cache entry before persisting. Once the
+        // store accepts the key, publishing it under the mutation lock is infallible.
+        const saved = prepared: {
+            const salt = try randomBytes(self.alloc, io, 16);
+            errdefer self.alloc.free(salt);
+            const secret_hash = try hashApiKeySecret(self.alloc, salt, secret_raw);
+            errdefer self.alloc.free(secret_hash);
+            var cached_key = try template.clone(self.alloc);
+            errdefer cached_key.deinit(self.alloc);
+            const map_key = try self.alloc.dupe(u8, key_id);
+            errdefer self.alloc.free(map_key);
+            if (self.api_keys.contains(key_id)) return error.ApiKeyExists;
+            try self.api_keys.ensureUnusedCapacity(self.alloc, 1);
+            const record: ApiKeyRecord = .{ .key = cached_key, .secret_hash = secret_hash, .secret_salt = salt };
+            try self.store.saveApiKey(self.alloc, &record);
+            break :prepared .{ .map_key = map_key, .record = record };
         };
+        const persisted = self.reachLifecycle(.{ .phase = .api_key_persisted, .username = username, .key_id = key_id });
+        self.api_keys.putAssumeCapacityNoClobber(saved.map_key, saved.record);
+        try persisted;
+        try self.reachLifecycle(.{ .phase = .api_key_published, .username = username, .key_id = key_id });
+        return .{ .key = result_key, .key_secret = key_secret, .encoded = encoded };
     }
 
     pub fn validateApiKey(self: *const UserManager, key_id: []const u8, key_secret: []const u8) !ValidatedApiKey {
@@ -3206,4 +3228,95 @@ test "usermgr replication keys obey live role revocation persistence and layered
     var revoked = try manager.validateApiKey(key.key.key_id, key.key_secret);
     defer revoked.deinit(a);
     try std.testing.expectEqual(@as(usize, 0), revoked.permissions.len);
+}
+
+test "memory auth updates preserve both old records when replacement allocation fails" {
+    const Fixture = struct {
+        fn run(a: Allocator) !void {
+            var store = MemoryStore.init(a);
+            defer store.deinit();
+            var user = User{ .username = @constCast("first"), .password_hash = @constCast("old"), .metadata_json = @constCast("old metadata") };
+            try MemoryStore.saveUser(&store, a, &user);
+            user.password_hash = @constCast("new");
+            user.metadata_json = @constCast("new metadata");
+            MemoryStore.saveUser(&store, a, &user) catch |err| {
+                try std.testing.expectEqualStrings("old", store.users.items[0].password_hash);
+                try std.testing.expectEqualStrings("old metadata", store.users.items[0].metadata_json);
+                return err;
+            };
+            var grant = try Permission.initOwned(a, .table, "docs", .write);
+            defer grant.deinit(a);
+            grant.deny_mutation = true;
+            var key = ApiKeyRecord{ .key = .{ .key_id = @constCast("id"), .username = user.username, .name = @constCast("old"), .permissions = (&grant)[0..1], .row_filter = &.{}, .created_at_ns = 0, .expires_at_ns = null }, .secret_hash = @constCast("old hash"), .secret_salt = @constCast("salt") };
+            try MemoryStore.saveApiKey(&store, a, &key);
+            key.key.name = @constCast("new");
+            key.secret_hash = @constCast("new hash");
+            MemoryStore.saveApiKey(&store, a, &key) catch |err| {
+                try std.testing.expectEqualStrings("old", store.api_keys.items[0].key.name);
+                try std.testing.expectEqualStrings("old hash", store.api_keys.items[0].secret_hash);
+                return err;
+            };
+            try std.testing.expect(store.api_keys.items[0].key.permissions[0].deny_mutation);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
+}
+
+test "memory auth key creation and reload keep one owner across allocation failures" {
+    const Fixture = struct {
+        fn run(a: Allocator) !void {
+            var store = MemoryStore.init(a);
+            defer store.deinit();
+            var policies = casbin.MemoryAdapter.init(std.testing.allocator);
+            defer policies.deinit();
+            const user: User = .{ .instance_id = @splat(1), .username = @constCast("reader"), .password_hash = @constCast("verifier") };
+            try store.iface().saveUser(a, &user);
+            {
+                var manager = try UserManager.init(a, store.iface(), try initDefaultEnforcer(std.testing.allocator, policies.iface()));
+                defer manager.deinit();
+                var key = manager.createApiKey("reader", "limited", &.{}, &.{}, null) catch |err| {
+                    try std.testing.expectEqual(@as(usize, 0), store.api_keys.items.len);
+                    try std.testing.expectEqual(@as(u32, 0), manager.api_keys.count());
+                    return err;
+                };
+                defer key.deinit(a);
+                try std.testing.expect(manager.api_keys.contains(key.key.key_id));
+            }
+            var reopened = try UserManager.init(a, store.iface(), try initDefaultEnforcer(std.testing.allocator, policies.iface()));
+            defer reopened.deinit();
+            try std.testing.expect(reopened.api_keys.contains(store.api_keys.items[0].key.key_id));
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
+}
+
+test "memory auth live credentials match persistence after interrupted publication" {
+    const Hook = struct {
+        fn stop(ptr: *anyopaque, event: AuthLifecycleEvent) !void {
+            const phase: *const AuthLifecyclePhase = @ptrCast(@alignCast(ptr));
+            if (phase.* == event.phase) return error.Interrupted;
+        }
+    };
+    const a = std.testing.allocator;
+    var store = MemoryStore.init(a);
+    defer store.deinit();
+    var policies = casbin.MemoryAdapter.init(a);
+    defer policies.deinit();
+    var manager = try UserManager.init(a, store.iface(), try initDefaultEnforcer(a, policies.iface()));
+    defer manager.deinit();
+    var user = try manager.createUser("reader", "initial", &.{});
+    defer user.deinit(a);
+    var phase: AuthLifecyclePhase = .password_persisted;
+    manager.setLifecycleHook(.{ .ptr = &phase, .reach_fn = Hook.stop });
+    for ([_]AuthLifecyclePhase{ .password_persisted, .password_published }) |cut| {
+        phase = cut;
+        try std.testing.expectError(error.Interrupted, manager.updatePassword("reader", "replacement"));
+        try std.testing.expectEqualStrings(store.users.items[0].password_hash, manager.users.get("reader").?);
+    }
+    for ([_]AuthLifecyclePhase{ .api_key_persisted, .api_key_published }) |cut| {
+        phase = cut;
+        try std.testing.expectError(error.Interrupted, manager.createApiKey("reader", "limited", &.{}, &.{}, null));
+        const stored = store.api_keys.items[store.api_keys.items.len - 1];
+        try std.testing.expectEqualSlices(u8, stored.secret_hash, manager.api_keys.get(stored.key.key_id).?.secret_hash);
+    }
 }

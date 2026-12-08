@@ -68,6 +68,7 @@ class ReleaseUpgradeGateTests(unittest.TestCase):
                 import argparse
                 from pathlib import Path
                 p = argparse.ArgumentParser()
+                p.add_argument('--lite-only', action='store_true')
                 p.add_argument('--old-bin', required=True)
                 p.add_argument('--new-bin', required=True, type=Path)
                 p.add_argument('--work-dir', required=True, type=Path)
@@ -76,6 +77,7 @@ class ReleaseUpgradeGateTests(unittest.TestCase):
                 assert release == 'v0.3.0'
                 assert Path(old).read_bytes() == b'released-v030'
                 assert args.new_bin.read_bytes() == b'candidate-rc1'
+                assert args.lite_only == (args.work_dir.name == 'lite')
                 args.work_dir.mkdir(parents=True)
                 (args.work_dir / 'called').write_text('verified')
                 """)
@@ -95,6 +97,10 @@ class ReleaseUpgradeGateTests(unittest.TestCase):
                 text=True,
             )
             called = (root / "runner temp/v03-upgrade/evidence/called").exists()
+            if result.returncode == 0:
+                self.assertTrue(
+                    (root / "runner temp/v03-upgrade/evidence/lite/called").exists()
+                )
             return result, called
 
     def test_built_archive_reaches_official_harness(self):

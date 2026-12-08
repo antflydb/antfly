@@ -2601,6 +2601,14 @@ pub const ModelManager = struct {
         try self.validateGenerationRemainder(remaining[0..requests.len]);
     }
 
+    pub fn inspectGenerationFloor(self: *ModelManager, request: GenerationAdmissionRequest) !runtime.tier.memory.SingleRequestFloor {
+        var remaining: [2]runtime.tier.memory.AdmissionRequest = undefined;
+        _ = try prepareGenerationRequests(&.{request}, &remaining);
+        try self.ensureResourceOwnerReady();
+        self.applyPhysicalRunLimits(remaining[0..1]);
+        return self.admissionController().inspectSingleRequest(remaining[0]);
+    }
+
     fn validateGenerationRemainder(self: *ModelManager, remaining: []runtime.tier.memory.AdmissionRequest) !void {
         try self.ensureResourceOwnerReady();
         self.applyPhysicalRunLimits(remaining);
@@ -8725,25 +8733,28 @@ test "required backend is applied before model manager backend planning" {
     try std.testing.expectEqualSlices(backends.BackendType, &.{.cuda}, policy_backends);
 }
 
-test "model manager rejects an unavailable required backend before artifact selection" {
+test "unavailable required backend fails readiness and never falls back" {
     const allocator = std.testing.allocator;
+    // Availability is a build option: pick a backend this build omits rather
+    // than assuming one (PJRT is compiled into some builds). Every backend now
+    // supports direct session loads, so planning keeps the compiled-out backend
+    // and readiness validation is what rejects it; the manager must never fall
+    // back to a compiled backend along the way.
+    const unavailable = for (std.enums.values(backends.BackendType)) |backend| {
+        if (!backend.available()) break backend;
+    } else return error.SkipZigTest;
     var session_manager = backends.SessionManager.init(allocator);
-    session_manager.required_backend = .pjrt;
+    session_manager.required_backend = unavailable;
     session_manager.required_backend_invalid = false;
-    var manager = ModelManager.init(allocator, session_manager);
-    defer manager.deinit();
-
     try std.testing.expectError(
         error.RequiredBackendUnavailable,
-        manager.acquireFromDir("/nonexistent/required-backend-model"),
+        session_manager.validateRequiredBackendPolicy(),
     );
-    try std.testing.expectError(
-        error.RequiredBackendUnavailable,
-        manager.componentLoaderForPaths(
-            "/nonexistent/required-backend-model",
-            &.{.native},
-            &.{"/nonexistent/component"},
-        ),
+    var required_scratch: [1]backends.BackendType = undefined;
+    try std.testing.expectEqualSlices(
+        backends.BackendType,
+        &.{unavailable},
+        try session_manager.requiredBackendCandidates(&.{ .native, .metal }, &required_scratch),
     );
 }
 
@@ -9171,6 +9182,9 @@ test "DiffusionGemma vision admission checks the GGUF backbone width" {
         .gguf_projector_path = try std.fs.path.join(a, &.{ root, "mmproj.gguf" }),
     };
     defer man.deinit();
+    for ([_]backends.BackendType{ .native, .wasm, .pjrt }) |backend| {
+        try std.testing.expect(backend_compatibility.artifactCandidateForBackend(man, backend) == null);
+    }
     for ([_]u32{ 4, 8, 0 }) |width| {
         try writeTinyGgufForModelManagerTest(tmp.dir, a, "model.gguf", &.{
             .{ .key = "general.architecture", .value = .{ .string = "diffusion-gemma" } },
@@ -9178,7 +9192,7 @@ test "DiffusionGemma vision admission checks the GGUF backbone width" {
         }, .{ .known = .F32 });
         for ([_]backends.BackendType{ .metal, .cuda }) |backend| {
             const summary = (try compatibilitySummaryForBackend(a, root, &man, backend)).?;
-            try std.testing.expectEqual(width != 4, summary.level == .incompatible);
+            try std.testing.expectEqual(if (width == 4) model_compatibility.Level.compatible else .incompatible, summary.level);
             if (width == 8) try std.testing.expectEqual(model_compatibility.Code.missing_required_tensor, summary.code);
             if (width == 0) try std.testing.expectEqual(model_compatibility.Code.artifact_unreadable, summary.code);
         }

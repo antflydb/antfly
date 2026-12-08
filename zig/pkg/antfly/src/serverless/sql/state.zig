@@ -74,11 +74,8 @@ fn sameWitness(left: ?Witness, right: ?Witness) bool {
 }
 pub const Status = enum { pending, running, succeeded, failed, cancelled };
 pub const Record = struct {
-    /// Absent only on pre-scope records; services validate their immutable plan.
+    /// Query services require the tenant recorded at submission.
     tenant: ?Digest = null,
-    /// Read-only compatibility with the short-lived inline admission format.
-    /// Writers preserve the original v2 wire schema for rolling upgrades.
-    task_attempt_limit: ?u16 = null,
     version: u8 = 2,
     plan: Digest,
     expires_ms: u64,
@@ -100,16 +97,6 @@ pub const Record = struct {
     cancel_requested: bool = false,
     output: ?Output = null,
     failure: ?[]const u8 = null,
-    pub fn jsonStringify(self: Record, jw: anytype) !void {
-        try jw.beginObject();
-        inline for (@typeInfo(Record).@"struct".field_names) |field| {
-            if (comptime !std.mem.eql(u8, field, "task_attempt_limit")) {
-                try jw.objectField(field);
-                try jw.write(@field(self, field));
-            }
-        }
-        try jw.endObject();
-    }
     pub fn terminal(self: Record) bool {
         return self.status == .succeeded or self.status == .failed or self.status == .cancelled;
     }
@@ -303,25 +290,14 @@ pub const Store = struct {
         return true;
     }
     fn validateRecord(self: Store, value: Record) !void {
-        if (value.task_attempt_limit) |limit| if (limit == 0 or limit > max_task_attempts) return error.InvalidSqlExecutionState;
         if (value.pending_after) |after| if (value.pending.len == 0 or after >= value.cursor) return error.InvalidSqlExecutionState;
-        if (self.tenant) |scope| if (value.tenant) |admitted| {
-            if (!std.meta.eql(scope, admitted)) return error.SqlExecutionUnauthorized;
-        };
+        if (self.tenant) |scope| {
+            if (!std.meta.eql(scope, value.tenant orelse return error.SqlExecutionUnauthorized)) return error.SqlExecutionUnauthorized;
+        }
         if (value.version != 2 or value.owner.len > 256 or (value.status == .succeeded and value.output == null)) return error.InvalidSqlExecutionState;
     }
     fn write(self: Store, a: A, path: []const u8, before: ?Loaded, value: Record) !void {
         try self.context.ensureActive();
-        if (value.task_attempt_limit) |limit| {
-            // Live mutations preserve authority before dropping the inline
-            // field. Cancellation/terminal writes need no retry authority and
-            // must remain available during an admission-storage outage.
-            if (!value.cancel_requested and !value.terminal()) {
-                var scoped = self;
-                scoped.tenant = value.tenant orelse self.tenant;
-                try scoped.publishAdmission(a, .{ .id = value.plan, .expires_ms = value.expires_ms }, limit);
-            }
-        }
         const bytes = try std.json.Stringify.valueAlloc(a, value, .{});
         defer a.free(bytes);
         if (bytes.len > 16384) return error.InvalidSqlExecutionState;

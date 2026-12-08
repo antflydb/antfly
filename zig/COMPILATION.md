@@ -257,11 +257,8 @@ The work has two related objectives:
   independently testable commands or modes even when some are co-generated.
 - The public C API is the `capi` build target and `libantfly` shared library.
   It must not retain unrelated server or runtime roots.
-- LSM is the production backend. The public Zig package, embedded library,
-  WASM bundle, and linked runtime disable LMDB. The standalone Zig LMDB port
-  and vendored C oracle remain available to explicit test/benchmark fixtures.
 - Runtime boundaries are coarse. They never cross per record, posting, edge,
-  LMDB operation, or vector candidate.
+  or vector candidate.
 - Allocation ownership, cancellation, deadlines, operation state, callbacks,
   and error translation are explicit at every compiled boundary.
 - Declared failures retain stable semantic identities across every nested
@@ -814,7 +811,7 @@ compiled runtime island.
 - One ABI call performs one complete local operation: group query, batch,
   transaction phase, restore publication, maintenance quantum, inference batch,
   or bounded extraction operation.
-- No ABI crosses per document, posting, edge, backend call, LMDB operation,
+- No ABI crosses per document, posting, edge, backend call,
   token, or vector candidate.
 - Logical/public validation remains with control. Local physical planning and
   execution stay together in the owning provider.
@@ -976,7 +973,7 @@ Repeat this loop until the exit criteria are satisfied:
    operation moves inside.
 3. Implement it within the split runtime graph while preserving the product
    and ABI constraints above.
-4. Validate behavior in production-LSM and LMDB compatibility configurations.
+4. Validate behavior with the production storage configuration.
 5. Run graph gates, cross-archive ABI tests, symbol/artifact audits, and a
    genuinely cold local ARM64 comparison.
 6. Send only a locally credible candidate to the unchanged normal runner.
@@ -1045,7 +1042,6 @@ Run validation in proportion to the moved code. A production-boundary change
 normally needs:
 
 - linked native Debug with production LSM-only sources;
-- linked native Debug with LMDB compatibility enabled;
 - affected data, metadata, serverless, standalone, Lite, API, inference, and
   CAPI tests;
 - cross-archive provider/consumer ownership and failure-identity tests;
@@ -1054,7 +1050,7 @@ normally needs:
 - backup/restore integrity, rollback, and idempotency tests;
 - maintenance and structural reconciliation tests;
 - graph-analyzer tests and source-selection gates;
-- symbol audits for LMDB and private CAPI exports;
+- symbol audits for private CAPI exports;
 - a cold local ARM64 Linux musl `ReleaseFast` comparison; and
 - a cold normal-runner build for any candidate considered for acceptance.
 
@@ -1076,8 +1072,7 @@ zig build antfly capi \
   -Dstrip=true \
   -Dcpu=baseline \
   -Dmetal=false \
-  -Dsystem-blas=false \
-  -Dproduction-lsm-only=true
+  -Dsystem-blas=false
 ```
 
 The production packaging script at
@@ -1098,8 +1093,7 @@ zig build antfly capi \
   -Dstrip=true \
   -Dcpu=baseline \
   -Dmetal=false \
-  -Dsystem-blas=false \
-  -Dproduction-lsm-only=true
+  -Dsystem-blas=false
 ```
 
 Use `.zig-cache/cold/baseline-local` and `.zig-cache/cold/baseline-global` in
@@ -1112,19 +1106,13 @@ Remove the cold directories afterward (`rm -rf .zig-cache/cold`).
 zig build antfly capi \
   -Doptimize=debug \
   -Dmetal=false \
-  -Dsystem-blas=false \
-  -Dproduction-lsm-only=true
+  -Dsystem-blas=false
 
 zig build capi-test capi-smoke antfly-standalone-runtime-test \
   -Doptimize=debug \
   -Dmetal=false \
   -Dsystem-blas=false
 
-zig build \
-  -Doptimize=debug \
-  -Dproduction-lsm-only=false
-
-zig build lmdb-test antfly-storage-lmdb-test
 ```
 
 ### Graph gates
@@ -1187,7 +1175,6 @@ zig build antfly capi \
   -Dcpu=baseline \
   -Dmetal=false \
   -Dsystem-blas=false \
-  -Dproduction-lsm-only=true \
   --time-report \
   --webui=127.0.0.1:19125
 ```
@@ -2026,7 +2013,7 @@ successful compile steps successful. The declarations still govern aggregate
 admission, so an understated claim can permit excessive overlap.
 
 Qualification used Zig 0.17.0, SDK 27.0 on macOS 27.0.1, baseline aarch64,
-unstripped Debug tests, the default Zig LMDB fixture selection, CPU inference
+unstripped Debug tests, CPU inference
 with Accelerate, and model execution dependencies in ReleaseFast. Production/test source was
 `a975e59463`; the previously anonymous root artifact now has the stable
 `root-unit-tests` label. Each isolated trial started with empty compiler
@@ -2071,7 +2058,7 @@ larger aggregate budget were added.
 
 Physical partitions previously inherited their consumers' reservations.
 They now use independent claims only after the build verifies the native
-Zig 0.17.0 / SDK 27.0 baseline CPU profile, default threaded Zig LMDB,
+Zig 0.17.0 / SDK 27.0 baseline CPU profile,
 Accelerate, ReleaseFast inference dependencies, and the absence of stripping, thread sanitization,
 TLA tracing, Metal, CUDA and PJRT inference. Other partition configurations
 retain their inherited fallback. Consumer floors preserve larger authored claims; Linux,

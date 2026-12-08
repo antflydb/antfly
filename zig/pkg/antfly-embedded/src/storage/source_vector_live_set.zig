@@ -20,7 +20,6 @@
 const std = @import("std");
 const native = @import("vector_block_store.zig");
 const block = @import("antfly_vectorindex").vector_block;
-const wal = @import("vector_wal_view.zig");
 const Digest = [32]u8;
 const Map = std.AutoHashMap(Digest, u32);
 
@@ -121,13 +120,9 @@ pub const LiveSet = struct {
         return .{ .allocator = alloc, .map = Map.init(alloc) };
     }
 
-    fn walCount(node: ?*wal.Node) usize {
-        const n = node orelse return 0;
-        return @intFromBool(n.record.kind == .upsert) + walCount(n.left) + walCount(n.right);
-    }
-
     fn fallbackBound(source: *const native.Opened) usize {
-        return if (source.wal_tree_initialized) walCount(source.wal_tree) else source.wal.records.items.len;
+        if (!source.wal_tree_initialized) return source.wal.records.items.len;
+        return if (source.wal_tree) |root| root.upsert_count else 0;
     }
 
     pub fn workspaceBytes(source: *const native.Opened) !usize {

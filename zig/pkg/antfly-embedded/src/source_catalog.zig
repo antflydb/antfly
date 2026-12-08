@@ -899,6 +899,7 @@ pub const storage_db_graph_cleanup_owner = @import("storage/db/graph_cleanup_own
 pub const storage_db_native_projection_owner = @import("storage/db/native_projection_owner.zig");
 pub const storage_db_runtime_restart_owner = @import("storage/db/runtime_restart_owner.zig");
 pub const storage_db_cleanup_job_owner = @import("storage/db/cleanup_job_owner.zig");
+pub const storage_db_query_predicate = @import("storage/db/query/predicate.zig");
 pub const storage_db_query_visibility = @import("storage/db/query_visibility.zig");
 pub const storage_db_source_pin_cleanup_owner = @import("storage/db/source_pin_cleanup_owner.zig");
 pub const storage_db_applied_sequence_coalescer = @import("storage/db/applied_sequence_coalescer.zig");

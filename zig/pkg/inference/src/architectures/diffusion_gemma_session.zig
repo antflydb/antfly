@@ -22,6 +22,8 @@ const diffusion = @import("../pipelines/block_diffusion.zig");
 const Scheduler = @import("../runtime/embedding_scheduler.zig").Scheduler;
 const Control = @import("../execution_control.zig").InferenceExecutionControl;
 
+pub const max_active_requests = 1;
+
 const media = @import("../pipelines/diffusion_media.zig");
 const projector_mod = @import("gemma4_projector.zig");
 const multimodal = @import("gemma4_multimodal.zig");
@@ -34,6 +36,7 @@ const MediaRequest = struct {
     allowance: usize = 0,
     host: usize = 0,
     workspace: usize = 0,
+    explicit_scratch_limit: usize = 0,
 
     fn deinit(self: *@This(), a: std.mem.Allocator) void {
         self.images.deinit(a);
@@ -210,6 +213,10 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             if (backend_kind == .metal) self.source_provider = try mps.Provider.openConfigured(a, mps.select(self.store));
             errdefer if (self.source_provider) |*provider| provider.close();
             self.weights = try diffusion.model.TextModel.loadGguf(&self.device.computeBackend(), a, self.store);
+            return self.asSession();
+        }
+
+        pub fn asSession(self: *Self) backends.Session {
             return .{ .ptr = self, .vtable = &vtable };
         }
 
@@ -232,9 +239,12 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             try self.scheduler.selectReady(&waiter, &self.gate, control);
             defer Scheduler.leave(&waiter);
             var admitted_session = session.withAdmissionControl(control);
+            var explicit_scratch_limit = prepared.explicit_scratch_limit;
             if (admitted_session.run_admission) |*admission| {
+                if (!admission.allow_automatic_scratch_floor and explicit_scratch_limit == 0)
+                    explicit_scratch_limit = admission.limits.scratch_limit_bytes;
                 if (admission.allow_automatic_scratch_floor)
-                    admission.limits = try @import("../runtime/tier/memory.zig").withAutomaticScratchFloor(admission.limits, 0, estimate.host_metadata_bytes, estimate.scratch_bytes);
+                    admission.limits = try @import("../runtime/tier/memory.zig").withAutomaticScratchFloor(admission.limits, explicit_scratch_limit, estimate.host_metadata_bytes, estimate.scratch_bytes);
             }
             var permit = try admitted_session.admitRetainedStateWithWorkspace(estimate.host_metadata_bytes, estimate.kv_bytes, estimate.scratch_bytes);
             defer permit.deinit();
@@ -249,17 +259,10 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             var images = if (prepared.images.items.len > 0) try projector_mod.encodeProjectedImagesWithResample(&cb, a, self.projector.?, prepared.images.items, .torchvision_bicubic) else null;
             defer if (images) |*rows| rows.deinit();
             if (images) |rows| if (!std.mem.eql(usize, rows.tokens_per_image, prepared.rows.items)) return error.ImagePlaceholderCountMismatch;
-            const explicit_scratch_limit = if (admitted_session.run_admission) |admission|
-                if (admission.allow_automatic_scratch_floor) 0 else admission.limits.scratch_limit_bytes
-            else
-                0;
-            var clip = if (prepared.video) |bytes| try video_pipeline.encode(
-                &cb,
-                .{ .session = admitted_session, .explicit_scratch_limit = explicit_scratch_limit },
-                a,
-                self.projector,
-                bytes,
-            ) else null;
+            var clip = if (prepared.video) |bytes| try video_pipeline.encode(&cb, .{
+                .session = admitted_session,
+                .explicit_scratch_limit = explicit_scratch_limit,
+            }, a, self.projector, bytes) else null;
             defer if (clip) |*v| v.deinit();
             const video_ids = if (clip) |v| ids: {
                 const expanded = try multimodal.expandDiffusionVideoPrompt(a, rendered, v.timestamps_us, v.images.tokens_per_image);
@@ -361,6 +364,7 @@ pub fn ServingPipeline(comptime kind: backends.BackendType) type {
         template: *const generation.ChatTemplate,
         control: Control,
         input_limit: ?usize,
+        explicit_scratch_limit: usize,
         continue_ctx: ?*anyopaque = null,
         continue_fn: ?*const fn (*anyopaque) bool = null,
 
@@ -385,7 +389,7 @@ pub fn ServingPipeline(comptime kind: backends.BackendType) type {
             }
             try control.check();
             if (config.temperature != 0 or (config.top_p != 0 and config.top_p != 1) or config.min_p != 0 or config.top_k != 0 or config.repetition_penalty != 1 or config.frequency_penalty != 0 or config.presence_penalty != 0 or config.grammar != null or config.speculation_requested or config.cache_dtype != null or config.prompt_cache_enabled or config.kv_cache_mode != .exact_hybrid or config.cache_compaction_ratio != null or config.token_observer != null) return error.UnsupportedDiffusionOption;
-            var prepared: MediaRequest = .{};
+            var prepared = MediaRequest{ .explicit_scratch_limit = self.explicit_scratch_limit };
             defer prepared.deinit(a);
             try prepared.prepare(a, messages, self.resident.projector, kind, self.resident.source_provider != null, control);
             const prompt = try self.template.applyWithOptions(a, messages, .{ .enable_thinking = config.enable_thinking, .video_text_separator = "" });

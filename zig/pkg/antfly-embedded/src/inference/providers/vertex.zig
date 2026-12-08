@@ -318,7 +318,7 @@ pub const Provider = struct {
         } else if (options.token_source) |source| {
             provider.token_source = source;
         } else {
-            provider.token_source = try initVertexTokenSource(allocator, options.credentials_path);
+            provider.token_source = try initVertexTokenSource(allocator, options.credentials_path, options.request_control);
             provider.owns_token_source = true;
         }
 
@@ -1120,7 +1120,7 @@ pub fn mintAuthorizationValueAlloc(alloc: Allocator, credentials_path: ?[]const 
 
 pub fn mintAuthorizationValueAllocWithControl(alloc: Allocator, credentials_path: ?[]const u8, control: google_auth.RequestControl) ![]u8 {
     try control.check();
-    const source = try initVertexTokenSource(alloc, credentials_path);
+    const source = try initVertexTokenSource(alloc, credentials_path, control);
     defer {
         source.deinit();
         alloc.destroy(source);
@@ -1128,10 +1128,14 @@ pub fn mintAuthorizationValueAllocWithControl(alloc: Allocator, credentials_path
     return try source.authorizationValueAllocWithControl(alloc, control);
 }
 
-fn initVertexTokenSource(alloc: Allocator, credentials_path: ?[]const u8) !*google_auth.CachedTokenSource {
-    var cfg = if (credentials_path) |path| blk: {
-        break :blk google_auth.configFromFileAlloc(alloc, path, vertex_auth_scope) catch return error.MissingVertexCredentials;
-    } else google_auth.configFromEnvAlloc(alloc, vertex_auth_scope) catch return error.MissingVertexCredentials;
+fn initVertexTokenSource(alloc: Allocator, credentials_path: ?[]const u8, control: google_auth.RequestControl) !*google_auth.CachedTokenSource {
+    var cfg = (if (credentials_path) |path|
+        google_auth.configFromFileAllocWithIoAndControl(alloc, path, vertex_auth_scope, null, control)
+    else
+        google_auth.configFromEnvWithIoAndControlAlloc(alloc, vertex_auth_scope, null, control)) catch |err| switch (@as(anyerror, err)) {
+        error.OutOfMemory, error.Timeout, error.Canceled, error.Cancelled => return err,
+        else => return error.MissingVertexCredentials,
+    };
     errdefer cfg.deinit(alloc);
 
     const source = try alloc.create(google_auth.CachedTokenSource);
@@ -1147,7 +1151,10 @@ pub fn vertexProjectIdFromConfigAlloc(alloc: Allocator, credentials_path: ?[]con
 pub fn vertexProjectIdFromConfigAllocWithControl(alloc: Allocator, credentials_path: ?[]const u8, control: google_auth.RequestControl) !?[]u8 {
     try control.check();
     if (credentials_path) |path| {
-        return google_auth.projectIdFromFileAlloc(alloc, path) catch null;
+        return google_auth.projectIdFromFileAllocWithIoAndControl(alloc, path, null, control) catch |err| switch (@as(anyerror, err)) {
+            error.OutOfMemory, error.Timeout, error.Canceled, error.Cancelled => return err,
+            else => null,
+        };
     }
     return try google_auth.projectIdFromDefaultCredentialsAllocWithControl(alloc, control);
 }

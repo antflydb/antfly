@@ -19,22 +19,16 @@ pub const derived_log_bench_root = "pkg/antfly/src/derived_log_bench_root.zig";
 pub const storage_bench_root = "pkg/antfly/src/storage_bench_root.zig";
 const addFilteredTestRunArtifact = @import("tests.zig").addFilteredTestRunArtifact;
 const addSnowballModule = @import("../../../build_support/embedded/snowball.zig").addSnowballModule;
-const makeLmdbBuildOptions = @import("../../../build_support/embedded/storage.zig").makeLmdbBuildOptions;
-const makeLmdbEngineModule = @import("../../../build_support/embedded/storage.zig").makeLmdbEngineModule;
-const makeLmdbModule = @import("../../../build_support/embedded/storage.zig").makeLmdbModule;
+const makeStorageModule = @import("../../../build_support/embedded/storage.zig").makeStorageModule;
 const makeRootBuildOptions = @import("../../../build_support/embedded/storage.zig").makeRootBuildOptions;
 
 const std = @import("std");
 const AntflyRootImports = @import("../../../build_support/antfly/imports.zig").AntflyRootImports;
-const LmdbBackend = @import("../../../build_support/embedded/storage.zig").LmdbBackend;
 
 pub const AddBenchmarksOptions = struct {
     vopr: *std.Build.Module,
-    lmdb_engine: *std.Build.Module,
     api_bench_standalone: bool,
     optimize: std.lang.Optimize,
-    lmdb_backend: LmdbBackend,
-    lmdb_evented_async_io: bool,
     with_tla: bool,
     antfly_imports: AntflyRootImports,
     antfly_mod: *std.Build.Module,
@@ -52,10 +46,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     const api_bench_standalone = options.api_bench_standalone;
     const target = options.antfly_imports.platform_target;
     const optimize = options.optimize;
-    const lmdb_backend = options.lmdb_backend;
-    const lmdb_evented_async_io = options.lmdb_evented_async_io;
     const with_tla = options.with_tla;
-    const lmdb_engine_mod = options.lmdb_engine;
     const raft_engine_mod = options.antfly_imports.raft_engine;
     const httpx_mod = options.antfly_imports.httpx;
     const platform_mod = options.antfly_imports.platform;
@@ -83,7 +74,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     b.step("sql-role-default-bench", "Benchmark maximum-sized role settings validation and no-op comparison").dependOn(&b.addRunArtifact(role_default_bench).step);
     // Native lake probes use the product source graph so generated options,
     // SDK inputs and platform dependencies are rebuilt after cache collection.
-    const lake_imports = @import("../../../build_support/antfly/test_support.zig").Imports{ .runtime = antfly_imports, .vopr = options.vopr, .lmdb_engine = options.lmdb_engine };
+    const lake_imports = @import("../../../build_support/antfly/test_support.zig").Imports{ .runtime = antfly_imports, .vopr = options.vopr };
     const lake_build = b.step("lake-native-bench-build", "Build and install the native lake performance probes");
     inline for (.{
         .{ "typed_spill_merge_probe", "lake-typed-merge-bench", "typed spill merge full sort probe" },
@@ -91,7 +82,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         .{ "source_capture_probe", "lake-source-capture-bench", "lake streaming source capture probe" },
     }) |probe| {
         const module = b.createModule(.{ .root_source_file = b.path("bench/lake/" ++ probe[0] ++ ".zig"), .target = target, .optimize = optimize });
-        lake_imports.configure(b, module, true, true);
+        lake_imports.configure(b, module, true);
         module.addImport("local", module.import_table.get("antfly_local_sources").?);
         const binary = b.addTest(.{ .name = probe[1], .root_module = module, .filters = &.{probe[2]}, .use_llvm = @import("../../../build_support/embedded/source_owner.zig").llvmBackend(target.result) });
         const install = b.addInstallArtifact(binary, .{});
@@ -123,51 +114,14 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
             .optimize = optimize,
         }),
     });
-    const catalog_bench_imports = @import("../../../build_support/antfly/test_support.zig").Imports{ .runtime = antfly_imports, .vopr = options.vopr, .lmdb_engine = options.lmdb_engine };
-    catalog_bench_imports.configure(b, system_catalog_routing_bench.root_module, true, true);
+    const catalog_bench_imports = @import("../../../build_support/antfly/test_support.zig").Imports{ .runtime = antfly_imports, .vopr = options.vopr };
+    catalog_bench_imports.configure(b, system_catalog_routing_bench.root_module, true);
     b.step("antfly-system-catalog-routing-bench", "Benchmark rebuilt and retained indexed routing generations").dependOn(&b.addRunArtifact(system_catalog_routing_bench).step);
-    const lmdb_bench_engine_options_c = makeLmdbBuildOptions(b, .c, false, false);
-    const lmdb_bench_build_options_c = lmdb_bench_engine_options_c;
-    const lmdb_bench_engine_mod_c = makeLmdbEngineModule(b, target, optimize, true, lmdb_bench_engine_options_c, platform_mod);
-    const lmdb_bench_wrapper_mod_c = makeLmdbModule(b, "lib/lmdb/src/lmdb.zig", target, optimize, lmdb_bench_build_options_c, lmdb_bench_engine_mod_c, platform_mod, hash_mod);
-    const lmstorage_bench_mod_c = b.createModule(.{
-        .root_source_file = b.path("bench/storage/lmdb_bench.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    lmstorage_bench_mod_c.addImport("lmdb", lmdb_bench_wrapper_mod_c);
-    lmstorage_bench_mod_c.addImport("lmdb_engine", lmdb_bench_engine_mod_c);
-
-    const lmdb_bench_c = b.addExecutable(.{
-        .name = "lmdb_bench_c",
-        .root_module = lmstorage_bench_mod_c,
-    });
-
-    const lmdb_bench_engine_options_zig = makeLmdbBuildOptions(b, .zig, lmdb_evented_async_io, false);
-    const lmdb_bench_build_options_zig = lmdb_bench_engine_options_zig;
-    const lmdb_bench_engine_mod_zig = makeLmdbEngineModule(b, target, optimize, true, lmdb_bench_engine_options_zig, platform_mod);
-    const lmdb_bench_wrapper_mod_zig = makeLmdbModule(b, "lib/lmdb/src/lmdb.zig", target, optimize, lmdb_bench_build_options_zig, lmdb_bench_engine_mod_zig, platform_mod, hash_mod);
-    const lmstorage_bench_mod_zig = b.createModule(.{
-        .root_source_file = b.path("bench/storage/lmdb_bench.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    lmstorage_bench_mod_zig.addImport("lmdb", lmdb_bench_wrapper_mod_zig);
-    lmstorage_bench_mod_zig.addImport("lmdb_engine", lmdb_bench_engine_mod_zig);
-
-    const lmdb_bench_zig = b.addExecutable(.{
-        .name = "lmdb_bench_zig",
-        .root_module = lmstorage_bench_mod_zig,
-    });
-
-    const lmstorage_bench_step = b.step("lmdb-bench", "Build and install both C and Zig LMDB benchmark binaries");
-    lmstorage_bench_step.dependOn(&b.addInstallArtifact(lmdb_bench_c, .{}).step);
-    lmstorage_bench_step.dependOn(&b.addInstallArtifact(lmdb_bench_zig, .{}).step);
-
-    const split_bench_engine_options = makeLmdbBuildOptions(b, lmdb_backend, lmdb_evented_async_io, false);
-    const split_bench_build_options = makeRootBuildOptions(b, false, false, true, false, false);
-    const split_bench_engine_mod = makeLmdbEngineModule(b, target, optimize, true, split_bench_engine_options, platform_mod);
-    const split_bench_root_mod = makeLmdbModule(b, split_bench_root, target, optimize, split_bench_build_options, split_bench_engine_mod, platform_mod, hash_mod);
+    const native_bench_options = makeRootBuildOptions(b, false, false, true, false, false);
+    const split_bench_root_mod = makeStorageBenchModule(b, split_bench_root, optimize, native_bench_options, antfly_imports);
+    split_bench_root_mod.addImport("antfly_schema_openapi", antfly_imports.schema_openapi);
+    split_bench_root_mod.addImport("antfly-json", antfly_imports.json);
+    split_bench_root_mod.addImport("antfly_regex", antfly_imports.regex);
     const split_bench_mod = b.createModule(.{
         .root_source_file = b.path("bench/storage/split_bench.zig"),
         .target = target,
@@ -182,21 +136,6 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
 
     const split_bench_step = b.step("split-bench", "Build and install split_bench");
     split_bench_step.dependOn(&b.addInstallArtifact(split_bench, .{}).step);
-
-    const db_split_bench_mod = b.createModule(.{
-        .root_source_file = b.path("bench/storage/db_split_bench.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    db_split_bench_mod.addImport("antfly-zig", antfly_mod);
-
-    const db_split_bench = b.addExecutable(.{
-        .name = "db_split_bench",
-        .root_module = db_split_bench_mod,
-    });
-
-    const db_split_bench_step = b.step("db-split-bench", "Build and install db_split_bench");
-    db_split_bench_step.dependOn(&b.addInstallArtifact(db_split_bench, .{}).step);
 
     const storage_bench_step = b.step("antfly-storage-bench", "Build and install storage benchmarks and comparisons");
 
@@ -336,17 +275,13 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     const lsm_backend_bench_compare_step = b.step("lsm-backend-bench-compare", "Build and install lsm_backend_bench_compare");
     lsm_backend_bench_compare_step.dependOn(&b.addInstallArtifact(lsm_backend_bench_compare, .{}).step);
 
-    const wal_bench_engine_options = makeLmdbBuildOptions(b, lmdb_backend, lmdb_evented_async_io, false);
-    const wal_bench_build_options = makeRootBuildOptions(b, false, false, true, false, false);
-    const wal_bench_engine_mod = makeLmdbEngineModule(b, target, optimize, true, wal_bench_engine_options, platform_mod);
-    const wal_bench_wal_mod = makeLmdbModule(b, wal_bench_root, target, optimize, wal_bench_build_options, wal_bench_engine_mod, platform_mod, hash_mod);
+    const wal_bench_wal_mod = makeStorageBenchModule(b, wal_bench_root, optimize, native_bench_options, antfly_imports);
     const wal_bench_mod = b.createModule(.{
         .root_source_file = b.path("bench/storage/wal_bench.zig"),
         .target = target,
         .optimize = optimize,
     });
     wal_bench_mod.addImport("wal", wal_bench_wal_mod);
-    wal_bench_wal_mod.addImport("bloom", bloom_mod);
 
     const wal_bench = b.addExecutable(.{
         .name = "wal_bench",
@@ -363,20 +298,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     const wal_bench_step = b.step("antfly-storage-wal-bench", "Build and install wal_bench");
     wal_bench_step.dependOn(&b.addInstallArtifact(wal_bench, .{}).step);
 
-    const derived_log_bench_engine_options = makeLmdbBuildOptions(b, lmdb_backend, lmdb_evented_async_io, false);
-    const derived_log_bench_build_options = makeRootBuildOptions(b, false, false, true, false, false);
-    const derived_log_bench_engine_mod = makeLmdbEngineModule(b, target, optimize, true, derived_log_bench_engine_options, platform_mod);
-    const derived_log_bench_root_mod = b.createModule(.{
-        .root_source_file = b.path(derived_log_bench_root),
-        .target = target,
-        .optimize = optimize,
-    });
-    derived_log_bench_root_mod.addOptions("build_options", derived_log_bench_build_options);
-    derived_log_bench_root_mod.addImport("lmdb_engine", derived_log_bench_engine_mod);
-    derived_log_bench_root_mod.addImport("bloom", bloom_mod);
-    derived_log_bench_root_mod.addImport("antfly_platform", platform_mod);
-    derived_log_bench_root_mod.addImport("antfly_hash", hash_mod);
-    derived_log_bench_root_mod.link_libc = true;
+    const derived_log_bench_root_mod = makeStorageBenchModule(b, derived_log_bench_root, optimize, native_bench_options, antfly_imports);
     const derived_log_bench_mod = b.createModule(.{
         .root_source_file = b.path("bench/storage/derived_log_bench.zig"),
         .target = target,
@@ -644,19 +566,6 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     search_bench_build_step.dependOn(&install_search_benchmark_codec_bench.step);
     search_bench_build_step.dependOn(&install_search_benchmark_bitpack_bench.step);
 
-    const storage_fixture_promote_mod = b.createModule(.{
-        .root_source_file = b.path("pkg/antfly/src/storage_fixture_promote.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const storage_fixture_promote = b.addExecutable(.{
-        .name = "storage_fixture_promote",
-        .root_module = storage_fixture_promote_mod,
-    });
-
-    const storage_fixture_promote_step = b.step("storage-fixture-promote", "Build and install storage_fixture_promote");
-    storage_fixture_promote_step.dependOn(&b.addInstallArtifact(storage_fixture_promote, .{}).step);
-
     const merge_cycle_mod = b.createModule(.{
         .root_source_file = b.path("bench/full_text/merge_cycle_bench.zig"),
         .target = target,
@@ -719,7 +628,6 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     hbc_isolate_build_options.addOption(bool, "standalone_runtime_focused_test", false);
     hbc_isolate_build_options.addOption(bool, "bench_minimal_deps", true);
     hbc_isolate_root_mod.addOptions("build_options", hbc_isolate_build_options);
-    hbc_isolate_root_mod.addImport("lmdb_engine", lmdb_engine_mod);
     hbc_isolate_root_mod.addImport("bloom", bloom_mod);
     hbc_isolate_root_mod.addImport("antfly_vector", vector_mod);
     hbc_isolate_root_mod.addImport("antfly_vectorindex", vectorindex_mod);
@@ -813,7 +721,6 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         .optimize = optimize,
     });
     antfly_imports.configureStorageBenchmark(b, storage_bench_root_mod);
-    @import("../../../build_support/embedded/storage.zig").configureLmdb(b, storage_bench_root_mod, lmdb_engine_mod, false);
     storage_bench_mod.addImport("antfly-zig", storage_bench_root_mod);
     options.antfly_imports.build_info.link(storage_bench_mod);
     storage_bench_mod.addImport("antfly_platform", platform_mod);
@@ -982,21 +889,6 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     const dense_profile_summary_step = b.step("dense-profile-summary", "Build and install dense_profile_summary");
     dense_profile_summary_step.dependOn(&b.addInstallArtifact(dense_profile_summary, .{}).step);
 
-    const lmdb_commit_compare_mod = b.createModule(.{
-        .root_source_file = b.path("bench/storage/lmdb_commit_compare.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    lmdb_commit_compare_mod.addImport("antfly-zig", antfly_mod);
-
-    const lmdb_commit_compare = b.addExecutable(.{
-        .name = "lmdb_commit_compare",
-        .root_module = lmdb_commit_compare_mod,
-    });
-
-    const lmdb_commit_compare_step = b.step("lmdb-commit-compare", "Build and install lmdb_commit_compare");
-    lmdb_commit_compare_step.dependOn(&b.addInstallArtifact(lmdb_commit_compare, .{}).step);
-
     const sparse_split_bench_mod = b.createModule(.{
         .root_source_file = b.path("bench/vectors/sparse_split_bench.zig"),
         .target = target,
@@ -1104,9 +996,22 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     );
     recall_ci_test_step.dependOn(&run_recall_checks.step);
     // Deprecated name kept so in-flight scripts and branches keep working.
-    b.step("antfly-recall-test", "Deprecated alias for antfly-recall-conformance").dependOn(recall_ci_test_step);
 
     return .{
         .recall_ci_test_step = recall_ci_test_step,
     };
+}
+
+fn makeStorageBenchModule(
+    b: *std.Build,
+    root: []const u8,
+    optimize: std.lang.Optimize,
+    options: *std.Build.Step.Options,
+    imports: AntflyRootImports,
+) *std.Build.Module {
+    const module = makeStorageModule(b, root, imports.platform_target, optimize, options, imports.platform, imports.hash);
+    imports.configureRuntimeContracts(module);
+    module.addImport("storage_engine_errors", imports.storage_boundary.engine_errors);
+    module.addImport("bloom", imports.bloom);
+    return module;
 }

@@ -31,10 +31,6 @@ fn resolveSharedLibRoot(b: *std.Build) []const u8 {
         []const u8,
         "shared-lib-root",
         "Path to the shared Zig library tree used by Antfly inference (defaults to ../..)",
-    ) orelse b.option(
-        []const u8,
-        "antfly-root",
-        "Deprecated alias for -Dshared-lib-root",
     ) orelse "../..";
 }
 

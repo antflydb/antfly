@@ -269,10 +269,12 @@ fn buildSortedHits(alloc: Allocator, score_map: *std.StringHashMapUnmanaged(Accu
         initialized += 1;
     }
 
-    // Sort descending by score
+    // Descending by score; ties by id, so every node orders them alike
+    // (the map's iteration order is not stable across shards or runs).
     std.mem.sort(FusionHit, hits, {}, struct {
         fn cmp(_: void, a: FusionHit, b: FusionHit) bool {
-            return a.score > b.score;
+            if (a.score != b.score) return a.score > b.score;
+            return std.mem.lessThan(u8, a.doc_id, b.doc_id);
         }
     }.cmp);
 

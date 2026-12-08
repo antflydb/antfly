@@ -117,6 +117,7 @@ pub const CatalogSource = struct {
         repair_route: ?*const fn (ptr: *anyopaque, table_name: []const u8, group_id: ?u64, budget: RoutingBudget) anyerror!?RepairRoute = null,
         /// Allocation-efficient point projection used by mutation routing.
         /// It returns the same owned wire type with zero or one table.
+        table_routing_snapshot_with_budget: ?*const fn (*anyopaque, []const u8, RoutingBudget, bool) anyerror!metadata_api.CatalogRoutingSnapshot = null,
         table_routing_snapshot: ?*const fn (ptr: *anyopaque, table_name: []const u8, deadline_ns: ?u64) anyerror!metadata_api.CatalogRoutingSnapshot = null,
         /// Compact projection captured after a linearizable read barrier. It
         /// is only required to confirm an eventual negative routing result.
@@ -333,12 +334,14 @@ pub const CatalogSource = struct {
                 .sql_relation_boot = metadataServiceSqlRelationBoot,
                 .graph_preparation_read = metadataServiceGraphPreparationRead,
                 .admin_snapshot = metadataServiceAdminSnapshot,
+                .admin_snapshot_with_budget = metadataServiceAdminSnapshotWithBudget,
                 .free_admin_snapshot = metadataServiceFreeAdminSnapshot,
                 .catalog_identity = metadataServiceCatalogIdentity,
                 .acquire_routing_generation = metadataServiceAcquireRoutingGeneration,
                 .cached_routing_generation = metadataServiceCachedRoutingGeneration,
                 .routing_snapshot = metadataServiceRoutingSnapshot,
                 .table_routing_snapshot = metadataServiceTableRoutingSnapshot,
+                .table_routing_snapshot_with_budget = metadataServiceTableRoutingWithBudget,
                 .linearizable_routing_snapshot = metadataServiceLinearizableRoutingSnapshot,
                 .linearizable_table_routing_snapshot = metadataServiceLinearizableTableRoutingSnapshot,
                 .owner_readiness = metadataServiceOwnerReadiness,
@@ -361,12 +364,14 @@ pub const CatalogSource = struct {
                 .sql_relation_boot = metadataHttpServiceSqlRelationBoot,
                 .graph_preparation_read = metadataHttpServiceGraphPreparationRead,
                 .admin_snapshot = metadataHttpServiceAdminSnapshot,
+                .admin_snapshot_with_budget = metadataHttpServiceAdminSnapshotWithBudget,
                 .free_admin_snapshot = metadataHttpServiceFreeAdminSnapshot,
                 .catalog_identity = metadataHttpServiceCatalogIdentity,
                 .acquire_routing_generation = metadataHttpServiceAcquireRoutingGeneration,
                 .cached_routing_generation = metadataHttpServiceCachedRoutingGeneration,
                 .routing_snapshot = metadataHttpServiceRoutingSnapshot,
                 .table_routing_snapshot = metadataHttpServiceTableRoutingSnapshot,
+                .table_routing_snapshot_with_budget = metadataHttpServiceTableRoutingWithBudget,
                 .linearizable_routing_snapshot = metadataHttpServiceLinearizableRoutingSnapshot,
                 .linearizable_table_routing_snapshot = metadataHttpServiceLinearizableTableRoutingSnapshot,
                 .owner_readiness = metadataHttpServiceOwnerReadiness,
@@ -389,12 +394,14 @@ pub const CatalogSource = struct {
                 .sql_relation_boot = metadataServerSqlRelationBoot,
                 .graph_preparation_read = metadataServerGraphPreparationRead,
                 .admin_snapshot = metadataServerAdminSnapshot,
+                .admin_snapshot_with_budget = metadataServerAdminSnapshotWithBudget,
                 .free_admin_snapshot = metadataServerFreeAdminSnapshot,
                 .catalog_identity = metadataServerCatalogIdentity,
                 .acquire_routing_generation = metadataServerAcquireRoutingGeneration,
                 .cached_routing_generation = metadataServerCachedRoutingGeneration,
                 .routing_snapshot = metadataServerRoutingSnapshot,
                 .table_routing_snapshot = metadataServerTableRoutingSnapshot,
+                .table_routing_snapshot_with_budget = metadataServerTableRoutingWithBudget,
                 .linearizable_routing_snapshot = metadataServerLinearizableRoutingSnapshot,
                 .linearizable_table_routing_snapshot = metadataServerLinearizableTableRoutingSnapshot,
                 .owner_readiness = metadataServerOwnerReadiness,
@@ -1603,14 +1610,16 @@ fn tableRoutingSnapshotFromOwned(
     alloc: std.mem.Allocator,
     snapshot_value: OwnedRoutingSnapshot,
     table_name: []const u8,
+    budget: RoutingBudget,
 ) !?AuthoritativeTableRoutingSnapshot {
     var snapshot = snapshot_value;
     errdefer snapshot.deinit();
+    try budget.checkpoint();
     const table = findTableByName(snapshot.value.tables, table_name) orelse {
         snapshot.deinit();
         return null;
     };
-    const ranges = try listTableRanges(alloc, snapshot.value.ranges, table.table_id);
+    const ranges = try listTableRangesWithBudget(alloc, snapshot.value.ranges, table.table_id, budget);
     errdefer alloc.free(ranges);
     if (ranges.len == 0) {
         alloc.free(ranges);
@@ -1624,89 +1633,54 @@ fn tableRoutingSnapshotFromOwned(
         .has_dag = try metadata_table_manager.tableRoutingHasDag(alloc, table.*),
         .execution = RouteExecution.fromPersistence(table.sql_persistence),
         .ranges = ranges,
-        .topology_epoch = topologyEpochFromSortedRanges(table.*, ranges),
+        .topology_epoch = try topologyEpochFromSortedRangesWithBudget(table.*, ranges, budget),
     };
 }
 
 /// Capture the latest locally observed compact projection for positive write
 /// routing. A stale capability is harmless because the mutation leader must
 /// validate it while holding structural admission before proposing it.
-pub fn observedTableRoutingSnapshot(
-    alloc: std.mem.Allocator,
-    catalog: CatalogSource,
-    table_name: []const u8,
-    deadline_ns: ?u64,
-) !?AuthoritativeTableRoutingSnapshot {
+pub fn observedTableRoutingSnapshot(alloc: std.mem.Allocator, catalog: CatalogSource, table_name: []const u8, deadline_ns: ?u64) !?AuthoritativeTableRoutingSnapshot {
     const routing = try catalog.routingSource();
-    return try tableRoutingSnapshotFromOwned(
-        alloc,
-        try routing.eventualSnapshot(deadline_ns),
-        table_name,
-    );
+    return tableRoutingSnapshotFromOwned(alloc, try routing.eventualSnapshot(deadline_ns), table_name, catalog.budget(deadline_ns));
 }
 
-/// Fast positive routing with authoritative negative confirmation. This is
-/// the coordinator-side half of routed write admission: normal traffic reads
-/// the cached projection, while a missing table/range cannot be reported until
-/// a compact linearizable snapshot confirms it.
-pub fn tableRoutingSnapshotForWrite(
-    alloc: std.mem.Allocator,
-    catalog: CatalogSource,
-    table_name: []const u8,
-    deadline_ns: ?u64,
-) !?AuthoritativeTableRoutingSnapshot {
-    const point_capture = catalog.vtable.table_routing_snapshot;
-    const point_authority = catalog.vtable.linearizable_table_routing_snapshot;
-    if ((point_capture == null) != (point_authority == null)) {
+pub fn tableRoutingSnapshotForWrite(alloc: std.mem.Allocator, catalog: CatalogSource, table_name: []const u8, deadline_ns: ?u64) !?AuthoritativeTableRoutingSnapshot {
+    return tableRoutingSnapshotForWriteWithBudget(alloc, catalog, table_name, catalog.budget(deadline_ns));
+}
+
+pub fn tableRoutingSnapshotForWriteWithBudget(alloc: std.mem.Allocator, catalog: CatalogSource, table_name: []const u8, budget: RoutingBudget) !?AuthoritativeTableRoutingSnapshot {
+    if ((catalog.vtable.table_routing_snapshot == null) != (catalog.vtable.linearizable_table_routing_snapshot == null))
         return error.CatalogRoutingUnavailable;
-    }
-    if (point_capture != null and catalog.vtable.free_routing_snapshot == unsupportedFreeRoutingSnapshot) {
-        return error.CatalogRoutingUnavailable;
-    }
-    const projection_source = CatalogProjectionSource{
-        .ptr = catalog.ptr,
-        .snapshot = unsupportedRoutingSnapshot,
-        .free_snapshot = catalog.vtable.free_routing_snapshot,
-    };
-    const observed_value = if (point_capture) |capture|
-        try tableRoutingSnapshotFromOwned(alloc, .{
-            .source = projection_source,
-            .value = try capture(catalog.ptr, table_name, deadline_ns),
-        }, table_name)
-    else
-        try observedTableRoutingSnapshot(alloc, catalog, table_name, deadline_ns);
-    if (observed_value) |value| {
+    if (try captureTableRouting(alloc, catalog, table_name, budget, false)) |value| {
         var observed = value;
         if (observed.coversKeyspace()) return observed;
         observed.deinit(alloc);
     }
-    return try authoritativeTableRoutingSnapshot(alloc, catalog, table_name, deadline_ns);
+    return captureTableRouting(alloc, catalog, table_name, budget, true);
 }
 
-pub fn authoritativeTableRoutingSnapshot(
-    alloc: std.mem.Allocator,
-    catalog: CatalogSource,
-    table_name: []const u8,
-    deadline_ns: ?u64,
-) !?AuthoritativeTableRoutingSnapshot {
-    if (catalog.vtable.linearizable_table_routing_snapshot) |capture| {
-        if (catalog.vtable.free_routing_snapshot == unsupportedFreeRoutingSnapshot)
-            return error.CatalogRoutingUnavailable;
-        return try tableRoutingSnapshotFromOwned(alloc, .{
-            .source = .{
-                .ptr = catalog.ptr,
-                .snapshot = unsupportedRoutingSnapshot,
-                .free_snapshot = catalog.vtable.free_routing_snapshot,
-            },
-            .value = try capture(catalog.ptr, table_name, deadline_ns),
-        }, table_name);
-    }
-    const routing = try catalog.routingSource();
-    return try tableRoutingSnapshotFromOwned(
-        alloc,
-        try routing.linearizableSnapshot(deadline_ns),
-        table_name,
-    );
+pub fn authoritativeTableRoutingSnapshot(alloc: std.mem.Allocator, catalog: CatalogSource, table_name: []const u8, deadline_ns: ?u64) !?AuthoritativeTableRoutingSnapshot {
+    return captureTableRouting(alloc, catalog, table_name, catalog.budget(deadline_ns), true);
+}
+
+pub fn captureTableRouting(alloc: std.mem.Allocator, catalog: CatalogSource, table_name: []const u8, budget: RoutingBudget, authoritative: bool) !?AuthoritativeTableRoutingSnapshot {
+    try budget.checkpoint();
+    const point = if (authoritative) catalog.vtable.linearizable_table_routing_snapshot else catalog.vtable.table_routing_snapshot;
+    const snapshot: OwnedRoutingSnapshot = if (catalog.vtable.table_routing_snapshot_with_budget != null or point != null) capture: {
+        if (catalog.vtable.free_routing_snapshot == unsupportedFreeRoutingSnapshot) return error.CatalogRoutingUnavailable;
+        break :capture .{
+            .source = .{ .ptr = catalog.ptr, .snapshot = unsupportedRoutingSnapshot, .free_snapshot = catalog.vtable.free_routing_snapshot },
+            .value = if (catalog.vtable.table_routing_snapshot_with_budget) |callback|
+                try callback(catalog.ptr, table_name, budget, authoritative)
+            else
+                try point.?(catalog.ptr, table_name, budget.deadline_ns),
+        };
+    } else legacy: {
+        const routing = try catalog.routingSource();
+        break :legacy if (authoritative) try routing.linearizableSnapshot(budget.deadline_ns) else try routing.eventualSnapshot(budget.deadline_ns);
+    };
+    return tableRoutingSnapshotFromOwned(alloc, snapshot, table_name, budget);
 }
 
 /// Owns one catalog snapshot and its sorted table-range projection for the
@@ -1736,16 +1710,29 @@ pub fn transactionRoutingSnapshot(
     catalog: CatalogSource,
     table_name: []const u8,
 ) !?TransactionRoutingSnapshot {
-    var snapshot = try catalog.adminSnapshot();
+    return transactionRoutingSnapshotWithBudget(alloc, catalog, table_name, catalog.budget(null));
+}
+
+pub fn transactionRoutingSnapshotWithBudget(
+    alloc: std.mem.Allocator,
+    catalog: CatalogSource,
+    table_name: []const u8,
+    budget: RoutingBudget,
+) !?TransactionRoutingSnapshot {
+    var snapshot = if (budget.deadline_ns != null or budget.cancellation.ptr != null)
+        try catalog.adminSnapshotWithBudget(budget)
+    else
+        try catalog.adminSnapshot();
     var transferred = false;
     defer if (!transferred) catalog.freeAdminSnapshot(&snapshot);
     const table = tables_api.findTableByName(&snapshot, table_name) orelse return null;
     try validateTransactionTopologyStableSnapshot(&snapshot, table.*);
 
-    const ranges = try metadata_admin.listTableRanges(alloc, &snapshot, table.table_id);
+    const ranges = try listTableRangesWithBudget(alloc, snapshot.ranges, table.table_id, budget);
     defer if (!transferred) metadata_admin.freeRangeRefs(alloc, ranges);
     if (ranges.len == 0) return null;
-    const epoch = sortedTransactionTopologyEpoch(table.*, ranges);
+    sortRangeRefs(ranges);
+    const epoch = try topologyEpochFromSortedRangesWithBudget(table.*, ranges, budget);
 
     transferred = true;
     return .{
@@ -3380,6 +3367,11 @@ fn metadataServerSqlRelationBoot(ptr: *anyopaque, alloc: std.mem.Allocator, quer
     return readSqlRelationBoot(@import("http_server.zig").StatusSource.fromMetadataHttpService(srv.svc), alloc, query, deadline_ns);
 }
 
+fn metadataServiceAdminSnapshotWithBudget(ptr: *anyopaque, budget: RoutingBudget) !metadata_api.AdminSnapshot {
+    const owner: *metadata_service.MetadataService = @ptrCast(@alignCast(ptr));
+    return metadata_api.captureSnapshotWithBudget(owner.alloc, owner, budget);
+}
+
 fn metadataServiceAdminSnapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
     const svc: *metadata_service.MetadataService = @ptrCast(@alignCast(ptr));
     return try svc.adminSnapshot();
@@ -3414,6 +3406,19 @@ fn metadataServiceAcquireRoutingGeneration(ptr: *anyopaque, budget: RoutingBudge
 fn metadataServiceRoutingSnapshot(ptr: *anyopaque, deadline_ns: ?u64) !metadata_api.CatalogRoutingSnapshot {
     const svc: *metadata_service.MetadataService = @ptrCast(@alignCast(ptr));
     return try svc.catalogRoutingSnapshot(deadline_ns);
+}
+
+fn serviceTableRoutingWithBudget(svc: anytype, table: []const u8, budget: RoutingBudget, authoritative: bool) !metadata_api.CatalogRoutingSnapshot {
+    if (authoritative) svc.ensureLinearizableReadWithContext(.{ .deadline_ns = budget.deadline_ns, .deadline_io = budget.io, .cancellation = budget.cancellation }) catch |err| switch (err) {
+        error.DeadlineExceeded, error.MetadataLinearizableReadTimeout => return error.CatalogRoutingSnapshotTimeout,
+        else => return err,
+    };
+    return svc.catalogTableRoutingWithBudget(table, budget);
+}
+
+fn metadataServiceTableRoutingWithBudget(ptr: *anyopaque, table: []const u8, budget: RoutingBudget, authoritative: bool) !metadata_api.CatalogRoutingSnapshot {
+    const svc: *metadata_service.MetadataService = @ptrCast(@alignCast(ptr));
+    return serviceTableRoutingWithBudget(svc, table, budget, authoritative);
 }
 
 fn metadataServiceTableRoutingSnapshot(ptr: *anyopaque, table_name: []const u8, deadline_ns: ?u64) !metadata_api.CatalogRoutingSnapshot {
@@ -3490,6 +3495,11 @@ fn metadataServiceValidateGroupRetirement(
     return try svc.validateGroupRetirement(contract);
 }
 
+fn metadataHttpServiceAdminSnapshotWithBudget(ptr: *anyopaque, budget: RoutingBudget) !metadata_api.AdminSnapshot {
+    const owner: *metadata_service.MetadataHttpService = @ptrCast(@alignCast(ptr));
+    return owner.adminSnapshotWithBudget(budget);
+}
+
 fn metadataHttpServiceAdminSnapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
     const svc: *metadata_service.MetadataHttpService = @ptrCast(@alignCast(ptr));
     return try svc.adminSnapshot();
@@ -3524,6 +3534,11 @@ fn metadataHttpServiceAcquireRoutingGeneration(ptr: *anyopaque, budget: RoutingB
 fn metadataHttpServiceRoutingSnapshot(ptr: *anyopaque, deadline_ns: ?u64) !metadata_api.CatalogRoutingSnapshot {
     const svc: *metadata_service.MetadataHttpService = @ptrCast(@alignCast(ptr));
     return try svc.catalogRoutingSnapshot(deadline_ns);
+}
+
+fn metadataHttpServiceTableRoutingWithBudget(ptr: *anyopaque, table: []const u8, budget: RoutingBudget, authoritative: bool) !metadata_api.CatalogRoutingSnapshot {
+    const svc: *metadata_service.MetadataHttpService = @ptrCast(@alignCast(ptr));
+    return serviceTableRoutingWithBudget(svc, table, budget, authoritative);
 }
 
 fn metadataHttpServiceTableRoutingSnapshot(ptr: *anyopaque, table_name: []const u8, deadline_ns: ?u64) !metadata_api.CatalogRoutingSnapshot {
@@ -3600,6 +3615,11 @@ fn metadataHttpServiceValidateGroupRetirement(
     return try svc.validateGroupRetirement(contract);
 }
 
+fn metadataServerAdminSnapshotWithBudget(ptr: *anyopaque, budget: RoutingBudget) !metadata_api.AdminSnapshot {
+    const owner: *metadata_server.MetadataServer = @ptrCast(@alignCast(ptr));
+    return owner.svc.adminSnapshotWithBudget(budget);
+}
+
 fn metadataServerAdminSnapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
     const srv: *metadata_server.MetadataServer = @ptrCast(@alignCast(ptr));
     return try srv.adminSnapshot();
@@ -3634,6 +3654,12 @@ fn metadataServerAcquireRoutingGeneration(ptr: *anyopaque, budget: RoutingBudget
 fn metadataServerRoutingSnapshot(ptr: *anyopaque, deadline_ns: ?u64) !metadata_api.CatalogRoutingSnapshot {
     const srv: *metadata_server.MetadataServer = @ptrCast(@alignCast(ptr));
     return try srv.svc.catalogRoutingSnapshot(deadline_ns);
+}
+
+fn metadataServerTableRoutingWithBudget(ptr: *anyopaque, table: []const u8, budget: RoutingBudget, authoritative: bool) !metadata_api.CatalogRoutingSnapshot {
+    const owner: *metadata_server.MetadataServer = @ptrCast(@alignCast(ptr));
+    const svc = owner.svc;
+    return serviceTableRoutingWithBudget(svc, table, budget, authoritative);
 }
 
 fn metadataServerTableRoutingSnapshot(ptr: *anyopaque, table_name: []const u8, deadline_ns: ?u64) !metadata_api.CatalogRoutingSnapshot {

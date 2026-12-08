@@ -24,7 +24,7 @@ const A = std.mem.Allocator;
 const Json = std.json.Value;
 
 pub fn metadata(name: []const u8) bool {
-    return std.mem.eql(u8, name, "_id") or std.mem.eql(u8, name, "score") or std.mem.eql(u8, name, "_highlights");
+    return std.mem.eql(u8, name, "_id") or documents.Projection.isSearchMetadataName(name);
 }
 
 /// Names borrow the immutable bound plan. Only the returned directory is owned.
@@ -48,6 +48,8 @@ pub fn Cursor(comptime Provider: type) type {
         reader: ?Provider.Reader,
         lease: ?Provider.Lease,
         needs_document: bool,
+        needs_hierarchy: bool,
+        member_scan: bool = false,
         position: usize = 0,
 
         /// Consume result, reader and lease on success only. Projection names,
@@ -63,11 +65,13 @@ pub fn Cursor(comptime Provider: type) type {
             for (fields) |field| if (!std.mem.eql(u8, field, "_id")) try paths.put(temporary, field, {});
             var names: std.ArrayList([]const u8) = .empty;
             var needs_document = false;
+            var needs_hierarchy = false;
             // Multiple logical aliases may own one physical path. Keep their
             // complete logical directory while reading the physical cell once.
             for (table.columns) |column| if (paths.contains(column.path)) {
                 try names.append(temporary, column.name);
                 needs_document = needs_document or !metadata(column.path);
+                needs_hierarchy = needs_hierarchy or std.mem.startsWith(u8, column.path, "_hierarchy_");
             };
             if (table.isDocumentRoot("_doc") and paths.contains("_doc")) {
                 try names.append(temporary, "_doc");
@@ -81,7 +85,7 @@ pub fn Cursor(comptime Provider: type) type {
                 } else false;
                 if (!exists and !table.isDocumentRoot(path)) return error.UndefinedColumn;
             }
-            self.* = .{ .a = a, .projection = try documents.Projection.init(a, table, names.items), .result = result, .reader = reader, .lease = lease, .needs_document = needs_document };
+            self.* = .{ .a = a, .projection = try documents.Projection.init(a, table, names.items), .result = result, .reader = reader, .lease = lease, .needs_document = needs_document, .needs_hierarchy = needs_hierarchy };
             return self;
         }
 
@@ -108,13 +112,30 @@ pub fn Cursor(comptime Provider: type) type {
                 const document = if (typed) |row| row.typed orelse return error.InvalidSqlBackendResponse else if (self.needs_document) try Provider.document(&page, hit) else Json{ .object = .empty };
                 if (document != .object) return error.InvalidSqlBackendResponse;
                 const source: catalog.Row = .{ .id = hit.id, .version = if (typed) |row| row.version else 0, .value = document, .sql_nulls = if (typed) |row| row.sql_nulls else null, .document = if (self.projection.document_root) document else null };
+                const hierarchy = if (comptime @hasDecl(Provider, "hierarchy")) blk: {
+                    if (self.needs_hierarchy) break :blk try Provider.hierarchy(pa, hit, self.member_scan);
+                    break :blk @as(@TypeOf(try Provider.hierarchy(pa, hit, self.member_scan)), .{ .level = "source" });
+                } else struct {
+                    level: []const u8 = "source",
+                    parent: ?[]const u8 = null,
+                    artifact: ?[]const u8 = null,
+                    position: ?[]const u8 = null,
+                }{};
                 const values = try pa.alloc(catalog.Row.Cell, self.projection.columns.len);
                 const presence = try pa.alloc(bool, values.len);
                 for (self.projection.columns, values, presence) |column, *value, *present| {
-                    var cell: catalog.Row.Cell = if (std.mem.eql(u8, column.path, "score"))
+                    var cell: catalog.Row.Cell = if (std.mem.eql(u8, column.path, "score") or std.mem.eql(u8, column.path, "_score"))
                         if (hit.score) |score| catalog.Row.Cell.json(.{ .float = score }) else .{}
                     else if (std.mem.eql(u8, column.path, "_highlights"))
                         if (try Provider.highlights(pa, hit)) |highlights| catalog.Row.Cell.json(highlights) else .{}
+                    else if (std.mem.eql(u8, column.path, "_hierarchy_level"))
+                        catalog.Row.Cell.json(.{ .string = hierarchy.level })
+                    else if (std.mem.eql(u8, column.path, "_hierarchy_parent"))
+                        if (hierarchy.parent) |parent| catalog.Row.Cell.json(.{ .string = parent }) else .{}
+                    else if (std.mem.eql(u8, column.path, "_hierarchy_artifact"))
+                        if (hierarchy.artifact) |artifact| catalog.Row.Cell.json(.{ .string = artifact }) else .{}
+                    else if (std.mem.eql(u8, column.path, "_hierarchy_position"))
+                        if (hierarchy.position) |position| catalog.Row.Cell.json(.{ .string = position }) else .{}
                     else
                         try source.cell(column.path);
                     // Document JSON null is a JSONB value; only a missing
@@ -203,6 +224,7 @@ const test_table: catalog.Table = .{ .id = 1, .physical_name = "rows", .schema_v
     .{ .name = "payload", .path = "payload", .type = .json },
     .{ .name = "nullable_json", .path = "nullable_json", .type = .json },
     .{ .name = "n", .path = "n", .type = .number, .element_type = .numeric },
+    .{ .name = "_score", .path = "_score", .type = .number },
     .{ .name = "score", .path = "score", .type = .number },
     .{ .name = "_highlights", .path = "_highlights", .type = .json },
 } };
@@ -212,7 +234,7 @@ test "SQL captured search cursor hydrates demanded pages and owns cells after cl
     var state: TestProvider.State = .{};
     const hits = [_]TestProvider.Hit{ .{ .id = "a", .score = 1, .state = &state }, .{ .id = "bad", .state = &state } };
     const C = Cursor(TestProvider);
-    const cursor = try C.init(a, test_table, &.{ "text", "payload", "nullable_json", "n", "score" }, .{ .hits = &hits, .state = &state }, .{ .state = &state }, .{ .state = &state });
+    const cursor = try C.init(a, test_table, &.{ "text", "payload", "nullable_json", "n", "score", "_score" }, .{ .hits = &hits, .state = &state }, .{ .state = &state }, .{ .state = &state });
     var open = true;
     defer if (open) C.close(cursor);
     try std.testing.expectEqual(@as(usize, 0), state.reads);
@@ -226,6 +248,7 @@ test "SQL captured search cursor hydrates demanded pages and owns cells after cl
     try std.testing.expectEqualStrings("before", (try page.rows[0].cell("alias")).value.string);
     try std.testing.expect(!(try page.rows[0].cell("payload")).sql_null);
     try std.testing.expect((try page.rows[0].cell("nullable_json")).sql_null);
+    try std.testing.expectEqual(@as(f64, 1), (try page.rows[0].cell("_score")).value.float);
     const n = (try page.rows[0].cell("n")).numeric.?;
     try std.testing.expectEqual(@as(u16, 4), n.scale);
     try std.testing.expectError(error.SqlStatementReadUnavailable, C.next(cursor, a, 1));

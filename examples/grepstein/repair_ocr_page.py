@@ -14,13 +14,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Run a pinned reader on one page or its ordered crops and emit a reviewed-write candidate."""
+"""Run a reader on one page or its ordered crops and emit a reviewed-write candidate."""
 
 import argparse
 import base64
 import json
 import math
 import os
+import re
 from pathlib import Path
 import sys
 from urllib.parse import urlsplit
@@ -45,10 +46,11 @@ def box(value):
 
 
 def make_batch(plan, result):
-    model, delimiter, revision = plan["reader"].rpartition("@")
-    if not delimiter or not model or not revision:
-        raise ValueError("reader requires a pinned model@revision")
-    if result["model"] != plan["reader"]:
+    selector = plan["reader"]
+    model, delimiter, revision = selector.rpartition("@")
+    if delimiter and (not model or not revision):
+        raise ValueError("invalid model revision")
+    if result["model"] != selector:
         raise ValueError("unexpected reader in response")
     items = sorted(result["data"], key=lambda item: item["index"])
     images = plan["images"]
@@ -57,6 +59,12 @@ def make_batch(plan, result):
     text = []
     regions = []
     end = 0
+    served_by = None
+    evidence_sources = (
+        ("verified_installation", "configured")
+        if delimiter
+        else ("verified_installation",)
+    )
     for image, item in zip(images, items):
         # Raw-reader usage can estimate tokens from text. Only the per-item
         # terminal status can distinguish EOS from an exhausted output budget.
@@ -66,6 +74,25 @@ def make_batch(plan, result):
             "finish_reason", "stop"
         ) not in ("stop", "complete"):
             raise ValueError("incomplete OCR output")
+        proof = item.get("reader_attribution")
+        if proof is None and delimiter:
+            identity = (model, revision)
+        elif (
+            not isinstance(proof, dict)
+            or proof.get("revision_source") not in evidence_sources
+            or not isinstance(proof.get("model"), str)
+            or not proof["model"]
+            or not isinstance(proof.get("revision"), str)
+            or not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", proof["revision"])
+        ):
+            raise ValueError("reader omitted a verified serving revision")
+        else:
+            identity = (proof["model"], proof["revision"])
+            if delimiter and identity[1] != revision:
+                raise ValueError("reader served a different revision than requested")
+        if served_by is not None and identity != served_by:
+            raise ValueError("crops were served by different model revisions")
+        served_by = identity
         line = item["text"].strip()
         if not line:
             raise ValueError("empty OCR output")
@@ -83,8 +110,8 @@ def make_batch(plan, result):
     page = {
         "page_number": plan["page_number"],
         "text": "\n".join(text),
-        "reader_model": model,
-        "reader_revision": revision,
+        "reader_model": served_by[0],
+        "reader_revision": served_by[1],
     }
     if regions:
         page.update(page_bbox=plan["page_bbox"], text_regions=regions)
@@ -125,8 +152,8 @@ def main():
         parser.error(
             "--read-url must be an HTTPS endpoint without embedded credentials"
         )
-    if not plan["reader"].rpartition("@")[0] or not plan["reader"].rpartition("@")[2]:
-        parser.error("reader must pin a revision")
+    if not isinstance(plan.get("reader"), str) or not plan["reader"].strip():
+        parser.error("reader must name a model")
     images = []
     for entry in plan["images"]:
         data = (args.plan.parent / entry["file"]).read_bytes()

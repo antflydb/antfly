@@ -37,6 +37,12 @@ const hash_table_size: usize = 1 << hash_table_bits; // 16384
 /// Decode Snappy-compressed block data.
 /// Returns decompressed bytes owned by caller.
 pub fn decode(alloc: Allocator, src: []const u8) ![]u8 {
+    return decodeWithControl(alloc, src, {});
+}
+
+/// Bound the decoded work between checkpoints for callers with a request deadline.
+pub fn decodeWithControl(alloc: Allocator, src: []const u8, control: anytype) ![]u8 {
+    if (@TypeOf(control) != void) try control.check();
     if (src.len == 0) return try alloc.alloc(u8, 0);
 
     // Read uncompressed length (varint preamble)
@@ -46,7 +52,8 @@ pub fn decode(alloc: Allocator, src: []const u8) ![]u8 {
     const dst = try alloc.alloc(u8, uncompressed_len);
     errdefer alloc.free(dst);
 
-    try decodePayload(src, pos, dst);
+    if (@TypeOf(control) == void or dst.len <= 64 * 1024) try decodePayload(src, pos, dst, {}) else try decodePayload(src, pos, dst, control);
+    if (@TypeOf(control) != void) try control.check();
     return dst;
 }
 
@@ -59,15 +66,21 @@ pub fn decodeInto(src: []const u8, dst: []u8) !void {
     var pos: usize = 0;
     const uncompressed_len = try readVarint(src, &pos);
     if (uncompressed_len != dst.len) return error.CorruptInput;
-    try decodePayload(src, pos, dst);
+    try decodePayload(src, pos, dst, {});
 }
 
-fn decodePayload(src: []const u8, start: usize, dst: []u8) !void {
+fn decodePayload(src: []const u8, start: usize, dst: []u8, control: anytype) !void {
     var pos = start;
     const uncompressed_len = dst.len;
     var d: usize = 0; // destination offset
 
+    const quantum = 64 * 1024;
+    var next_check: usize = quantum;
     while (pos < src.len) {
+        if (@TypeOf(control) != void and d >= next_check) {
+            try control.check();
+            next_check = d +| quantum;
+        }
         const tag = src[pos];
         pos += 1;
         const element_type: u2 = @truncate(tag);
@@ -89,6 +102,17 @@ fn decodePayload(src: []const u8, start: usize, dst: []u8) !void {
                 }
                 if (pos + length > src.len) return error.CorruptInput;
                 if (d + length > dst.len) return error.CorruptInput;
+                if (@TypeOf(control) != void) {
+                    while (length > next_check - d) {
+                        const chunk = next_check - d;
+                        @memcpy(dst[d..][0..chunk], src[pos..][0..chunk]);
+                        d += chunk;
+                        pos += chunk;
+                        length -= chunk;
+                        try control.check();
+                        next_check = d +| quantum;
+                    }
+                }
                 @memcpy(dst[d..][0..length], src[pos..][0..length]);
                 d += length;
                 pos += length;
@@ -761,5 +785,35 @@ test "privacy bulk Snappy copy tags remain byte identical to the scalar wire enc
             try emitCopy(a, &actual, offset, length);
             try std.testing.expectEqualSlices(u8, expected.items, actual.items);
         }
+    }
+}
+
+test "controlled Snappy decode releases interrupted literal and copy blocks" {
+    const Check = struct {
+        calls: usize = 0,
+        stop_at: usize = std.math.maxInt(usize),
+        pub fn check(self: *@This()) !void {
+            self.calls += 1;
+            if (self.calls == self.stop_at) return error.QueryCanceled;
+        }
+    };
+    const a = std.testing.allocator;
+    const raw = try a.alloc(u8, 256 * 1024);
+    defer a.free(raw);
+    @memset(raw, 42);
+    var random = std.Random.DefaultPrng.init(7);
+    for ([_]bool{ false, true }) |literal| {
+        if (literal) random.random().bytes(raw);
+        const encoded = try encode(a, raw);
+        defer a.free(encoded);
+        var check: Check = .{};
+        const decoded = try decodeWithControl(a, encoded, &check);
+        defer a.free(decoded);
+        try std.testing.expectEqualSlices(u8, raw, decoded);
+        try std.testing.expect(check.calls >= 4);
+        check = .{ .stop_at = 2 };
+        try std.testing.expectError(error.QueryCanceled, decodeWithControl(a, encoded, &check));
+        check = .{};
+        try std.testing.expectError(error.CorruptInput, decodeWithControl(a, encoded[0 .. encoded.len - 1], &check));
     }
 }

@@ -27,7 +27,6 @@ Detailed execution belongs in subsystem docs:
 - [pkg/antfly/src/metadata/METADATA.md](pkg/antfly/src/metadata/METADATA.md)
 - [pkg/antfly/src/api/PLAN.md](pkg/antfly/src/api/PLAN.md)
 - [pkg/antfly/src/raft/RAFT.md](pkg/antfly/src/raft/RAFT.md)
-- [lib/lmdb/src/LMDB.md](lib/lmdb/src/LMDB.md)
 - [pkg/inference/ROADMAP.md](pkg/inference/ROADMAP.md)
 - [lib/raft/ROADMAP.md](lib/raft/ROADMAP.md)
 
@@ -77,9 +76,7 @@ formats):
   [STATUS.md](STATUS.md), [STATUS_API.md](STATUS_API.md)
 - DB-backed shard transitions, durable replica state, WAL paths, and LSM
   backend work —
-  [DB.md](DB.md), [STORAGE.md](STORAGE.md) (the standalone LMDB library in
-  [lib/lmdb/src/LMDB.md](lib/lmdb/src/LMDB.md) is a test oracle, not a storage
-  backend)
+  [DB.md](DB.md), [STORAGE.md](STORAGE.md)
 - table/index lifecycle, routed reads/writes, graph/query/retrieval surfaces,
   and OpenAPI-shaped API contracts —
   [SCHEMA.md](SCHEMA.md), [GRAPH.md](GRAPH.md), [OPENAPI.md](OPENAPI.md)
@@ -164,11 +161,10 @@ Principle:
 
 ### 5. Storage Engine And Durability
 
-Primary reference:
-- [lib/lmdb/src/LMDB.md](lib/lmdb/src/LMDB.md)
+Primary reference: [STORAGE.md](STORAGE.md)
 
 Near-term goals:
-- keep LMDB/WAL durability and crash confidence improving
+- keep WAL durability and crash confidence improving
 - keep LSM/HBC/vector write guardrails aligned with production-shaped ingest
 - support metadata/data workflows without storage regressions
 - keep reopen/recovery and simulation matrices strong

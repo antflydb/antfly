@@ -21,6 +21,7 @@ test {
 }
 const sql_parser = @import("sql_parser");
 const lexer = sql_parser.lexer;
+pub const WorkControl = lexer.WorkControl;
 const token = sql_parser.token;
 pub const ast = @import("ast.zig");
 pub const Diagnostic = @import("diagnostics.zig").Diagnostic;
@@ -76,7 +77,7 @@ pub const PostgresCatalogRelation = enum(u32) {
     pg_replication_slots = 12001,
 };
 
-pub const Error = std.mem.Allocator.Error || error{
+pub const Error = std.mem.Allocator.Error || lexer.Interrupted || error{
     InvalidSqlSyntax,
     UnsupportedSqlShape,
     SqlPartitionUniqueKeyMissing,
@@ -410,12 +411,17 @@ pub const CompiledScalar = struct {
 };
 
 pub fn compileScalar(allocator: std.mem.Allocator, sql: []const u8, limits: Limits) Error!CompiledScalar {
+    return compileScalarControlled(allocator, sql, limits, null);
+}
+
+pub fn compileScalarControlled(allocator: std.mem.Allocator, sql: []const u8, limits: Limits, control: ?WorkControl) Error!CompiledScalar {
     if (sql.len > limits.max_bytes) return error.SqlLimitExceeded;
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
-    const lexed = lexer.tokenizeBoundedDiagnosticAlloc(scratch.allocator(), sql, limits.max_tokens) catch |err| switch (err) {
+    const lexed = lexer.tokenizeBoundedDiagnosticControlledAlloc(scratch.allocator(), sql, limits.max_tokens, control) catch |err| switch (err) {
+        error.Canceled, error.QueryCanceled => |e| return e,
         error.OutOfMemory => return error.OutOfMemory,
         error.SqlTokenLimitExceeded => return error.SqlLimitExceeded,
         else => return error.InvalidSqlSyntax,
@@ -425,14 +431,19 @@ pub fn compileScalar(allocator: std.mem.Allocator, sql: []const u8, limits: Limi
         .diagnostic => |failure| return lexicalError(failure.kind),
     };
     var diagnostic: Diagnostic = .{};
-    var parser: Parser = .{ .alloc = arena.allocator(), .tokens = tokens.items, .source = sql, .limits = limits, .diagnostic = &diagnostic };
+    var parser: Parser = .{ .alloc = arena.allocator(), .tokens = tokens.items, .source = sql, .limits = limits, .diagnostic = &diagnostic, .control = control };
     const expression = try parser.scalar(0, 0);
     if (parser.pos != tokens.items.len) return error.InvalidSqlSyntax;
     try parser.checkScalarDepth(expression, 0);
+    if (control) |c| try c.checkpoint(c.ptr);
     return .{ .arena = arena, .expression = expression, .parameter_count = parser.parameter_count };
 }
 
 pub fn compileDiagnostic(allocator: std.mem.Allocator, sql: []const u8, limits: Limits, diagnostic: *Diagnostic) Error!Compiled {
+    return compileDiagnosticControlled(allocator, sql, limits, diagnostic, null);
+}
+
+pub fn compileDiagnosticControlled(allocator: std.mem.Allocator, sql: []const u8, limits: Limits, diagnostic: *Diagnostic, control: ?WorkControl) Error!Compiled {
     diagnostic.* = .{};
     if (sql.len > limits.max_bytes) {
         diagnostic.message = "SQL statement byte budget exceeded";
@@ -445,7 +456,8 @@ pub fn compileDiagnostic(allocator: std.mem.Allocator, sql: []const u8, limits: 
     // plans retain only semantic data, not comments/source text/token capacity.
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
-    const result = lexer.tokenizeBoundedDiagnosticAlloc(scratch.allocator(), sql, limits.max_tokens) catch |err| switch (err) {
+    const result = lexer.tokenizeBoundedDiagnosticControlledAlloc(scratch.allocator(), sql, limits.max_tokens, control) catch |err| switch (err) {
+        error.QueryCanceled, error.Canceled => |e| return e,
         error.OutOfMemory => return error.OutOfMemory,
         error.SqlTokenLimitExceeded => {
             diagnostic.message = "SQL token budget exceeded";
@@ -461,7 +473,7 @@ pub fn compileDiagnostic(allocator: std.mem.Allocator, sql: []const u8, limits: 
         },
     };
     if (tokens.items.len > limits.max_tokens) return error.SqlLimitExceeded;
-    var parser: Parser = .{ .alloc = alloc, .tokens = tokens.items, .source = sql, .limits = limits, .diagnostic = diagnostic };
+    var parser: Parser = .{ .alloc = alloc, .tokens = tokens.items, .source = sql, .limits = limits, .diagnostic = diagnostic, .control = control };
     const statement = parser.statement() catch |err| {
         // An unsupported table producer must not hide a definite grammar
         // error later in its arguments. Keep this bounded, allocation-free
@@ -698,6 +710,7 @@ test "compiler resolves built-in input procedure regproc literals" {
 }
 
 const Parser = struct {
+    control: ?WorkControl = null,
     alloc: std.mem.Allocator,
     tokens: []const token.Token,
     source: []const u8,
@@ -759,6 +772,7 @@ const Parser = struct {
     fn node(self: *Parser) Error!void {
         if (self.node_count >= self.limits.max_nodes) return self.fail(error.SqlLimitExceeded, "SQL AST node budget exceeded");
         self.node_count += 1;
+        if (self.node_count % 128 == 0) if (self.control) |c| try c.checkpoint(c.ptr);
     }
 
     fn peek(self: *Parser, kind: token.TokenKind) bool {
@@ -2379,12 +2393,15 @@ const Parser = struct {
         try self.expect(.rparen);
         for (arguments) |argument| if (argument == null) return self.fail(error.InvalidSqlSyntax, "graph_match requires table_name, index, start, pattern and return");
         const pattern = arguments[3].?.string;
-        const tokenized = lexer.tokenizeBoundedDiagnosticAlloc(self.alloc, pattern, self.limits.max_tokens) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidSqlSyntax;
+        const tokenized = lexer.tokenizeBoundedDiagnosticControlledAlloc(self.alloc, pattern, self.limits.max_tokens, self.control) catch |err| switch (err) {
+            error.Canceled, error.QueryCanceled, error.OutOfMemory => |e| return e,
+            else => return error.InvalidSqlSyntax,
+        };
         const pattern_tokens = switch (tokenized) {
             .tokens => |tokens| tokens.items,
             .diagnostic => return self.fail(error.InvalidSqlSyntax, "invalid graph_match pattern"),
         };
-        var parser: Parser = .{ .alloc = self.alloc, .tokens = pattern_tokens, .source = pattern, .limits = self.limits, .diagnostic = self.diagnostic };
+        var parser: Parser = .{ .alloc = self.alloc, .tokens = pattern_tokens, .source = pattern, .limits = self.limits, .diagnostic = self.diagnostic, .control = self.control };
         var aliases: std.ArrayList([]const u8) = .empty;
         var edges: std.ArrayList([]const u8) = .empty;
         try parser.expect(.lparen);

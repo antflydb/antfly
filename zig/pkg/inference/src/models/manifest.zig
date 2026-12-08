@@ -680,9 +680,31 @@ pub const ModelManifest = struct {
 
     /// Readers whose vision and text decoder execute through generation,
     /// shared by HTTP, embedded reads and the standalone reader command.
+    /// Use the same input contract for generation discovery and media adapters.
+    /// A manifest with explicit inputs owns that declaration. Legacy bundles
+    /// with known artifact layouts can supply their missing input metadata.
+    pub fn generationInputs(self: *const ModelManifest) []const []const u8 {
+        if (self.isDiffusionGemmaGguf()) {
+            return if (self.gguf_projector_path != null) &.{ "text", "image", "video" } else &.{"text"};
+        }
+        const gemma4 = self.gguf_generator_gemma4 or std.mem.eql(u8, self.config_model_arch, "gemma4");
+        if (gemma4 and self.usesGgufWeights() and self.gguf_projector_path == null) return &.{"text"};
+        if (self.inputs.len != 0) return self.inputs;
+        if (gemma4 and self.gguf_projector_path != null) return &.{ "text", "image" };
+        if (self.isQwen3VlGgufBundle() and !self.isQwen3VlReranker()) return &.{ "text", "image" };
+        if (self.isInkling2()) {
+            return if (self.usesGgufWeights() and self.gguf_projector_path == null) &.{"text"} else &.{ "text", "image" };
+        }
+        return &.{};
+    }
+
     pub fn isGenerativeReader(self: *const ModelManifest) bool {
-        return (self.isLightOnOcr3() and self.hasTask("read")) or
-            (self.model_type == .generator and self.isQwen3VlGgufBundle() and !self.isQwen3VlReranker());
+        if (self.isLightOnOcr3() and self.hasTask("read")) return true;
+        if (self.model_type != .generator or self.isQwen3VlReranker()) return false;
+        for (self.generationInputs()) |input| {
+            if (std.mem.eql(u8, input, "image")) return true;
+        }
+        return false;
     }
 
     pub fn hasTask(self: *const ModelManifest, task: []const u8) bool {
@@ -2377,7 +2399,7 @@ fn applyImplicitModelTypeHints(manifest: *ModelManifest, model_dir_path: []const
         manifest.model_type_origin == .config;
     if (architecture_may_select_role and
         manifest.config_model_arch.len > 0 and
-        (manifest.isQwen4() or manifest.isInkling2() or gpt.isGenerativeModel(manifest.config_model_arch)))
+        (manifest.isDiffusionGemmaGguf() or manifest.isQwen4() or manifest.isInkling2() or gpt.isGenerativeModel(manifest.config_model_arch)))
     {
         manifest.model_type = .generator;
         manifest.model_type_origin = .config;
@@ -8200,7 +8222,7 @@ test "manifest prefers huggingface tokenizer from gemma4 gguf bpe metadata" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const gguf_bytes = try buildTestGgufWithGemma4Tokenizer(allocator);
+    const gguf_bytes = try buildTestGgufWithGemma4Tokenizer(allocator, "gemma4");
     defer allocator.free(gguf_bytes);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "gemma4-q4_0.gguf", .data = gguf_bytes });
 
@@ -8399,7 +8421,7 @@ fn buildTestGgufWithGpt2Tokenizer(allocator: std.mem.Allocator) ![]u8 {
     return data.toOwnedSlice(allocator);
 }
 
-fn buildTestGgufWithGemma4Tokenizer(allocator: std.mem.Allocator) ![]u8 {
+fn buildTestGgufWithGemma4Tokenizer(allocator: std.mem.Allocator, architecture: []const u8) ![]u8 {
     var data = std.ArrayListUnmanaged(u8).empty;
     defer data.deinit(allocator);
 
@@ -8408,7 +8430,7 @@ fn buildTestGgufWithGemma4Tokenizer(allocator: std.mem.Allocator) ![]u8 {
     try appendTestLe(u64, allocator, &data, 0);
     try appendTestLe(u64, allocator, &data, 11);
 
-    try appendTestMetadataString(allocator, &data, "general.architecture", "gemma4");
+    try appendTestMetadataString(allocator, &data, "general.architecture", architecture);
     try appendTestMetadataString(allocator, &data, "tokenizer.ggml.model", "gemma4");
     try appendTestMetadataStringArray(allocator, &data, "tokenizer.ggml.tokens", &.{
         "<pad>",
@@ -8433,7 +8455,7 @@ fn buildTestGgufWithGemma4Tokenizer(allocator: std.mem.Allocator) ![]u8 {
 
 test "listing recognizes Gemma 4 GGUF generators from a header prefix" {
     const allocator = std.testing.allocator;
-    const gguf = try buildTestGgufWithGemma4Tokenizer(allocator);
+    const gguf = try buildTestGgufWithGemma4Tokenizer(allocator, "gemma4");
     defer allocator.free(gguf);
     try std.testing.expectEqualStrings("gemma4", gguf_format.readArchitectureFromPrefix(gguf).?);
     try std.testing.expect(gguf_format.readArchitectureFromPrefix(gguf[0..12]) == null);
@@ -8450,6 +8472,29 @@ test "listing recognizes Gemma 4 GGUF generators from a header prefix" {
     defer manifest.deinit();
     try std.testing.expect(manifest.gguf_projector_path != null);
     try std.testing.expect(manifest.gguf_generator_gemma4);
+}
+
+test "DiffusionGemma GGUF discovery and execution infer the generator role without sidecars" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const gguf = try buildTestGgufWithGemma4Tokenizer(a, "diffusion-gemma");
+    defer a.free(gguf);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.gguf", .data = gguf });
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const file = try tmp.dir.realPathFileAlloc(io, "model.gguf", a);
+    defer a.free(file);
+
+    for ([_][]const u8{ dir, file }) |path| {
+        inline for (.{ loadListingFromDir, loadFromDir }) |load| {
+            var manifest = try load(a, path);
+            defer manifest.deinit();
+            try std.testing.expect(manifest.isDiffusionGemmaGguf());
+            try std.testing.expectEqual(ModelType.generator, manifest.model_type);
+        }
+    }
 }
 
 test "listing recognizes Gemma 4 architecture after large unrelated GGUF metadata" {

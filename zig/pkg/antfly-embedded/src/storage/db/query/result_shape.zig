@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const filter_predicate = @import("predicate.zig");
 const member_identity = @import("member_identity.zig");
 const Allocator = std.mem.Allocator;
 const types = @import("../types.zig");
@@ -824,7 +825,7 @@ fn loadUnitStoredForGroupedHits(
                 if (req.defer_hierarchy_child_hydration) continue;
                 return error.StoredDocMissing;
             };
-            hit.stored_data = try hierarchy_navigation.stripUnitFingerprintAlloc(alloc, stored);
+            hit.stored_data = try hierarchy_navigation.stripUnitFingerprintWithOptions(alloc, stored, .{ .parse_numbers = !req.preserve_json_numbers });
             alloc.free(stored);
             loaded[i] = null;
         }
@@ -840,7 +841,7 @@ fn loadUnitStoredForGroupedHits(
             return error.StoredDocMissing;
         };
         defer alloc.free(value);
-        hit.stored_data = try hierarchy_navigation.stripUnitFingerprintAlloc(alloc, value);
+        hit.stored_data = try hierarchy_navigation.stripUnitFingerprintWithOptions(alloc, value, .{ .parse_numbers = !req.preserve_json_numbers });
     }
 }
 
@@ -887,7 +888,7 @@ fn loadGroupedUnitAncestors(
                 if (req.defer_hierarchy_child_hydration) continue;
                 return error.StoredDocMissing;
             };
-            hit.ancestor_unit_data = try hierarchy_navigation.stripUnitFingerprintAlloc(alloc, stored);
+            hit.ancestor_unit_data = try hierarchy_navigation.stripUnitFingerprintWithOptions(alloc, stored, .{ .parse_numbers = !req.preserve_json_numbers });
         }
         return;
     }
@@ -902,7 +903,7 @@ fn loadGroupedUnitAncestors(
             return error.StoredDocMissing;
         };
         defer alloc.free(value);
-        hit.ancestor_unit_data = try hierarchy_navigation.stripUnitFingerprintAlloc(alloc, value);
+        hit.ancestor_unit_data = try hierarchy_navigation.stripUnitFingerprintWithOptions(alloc, value, .{ .parse_numbers = !req.preserve_json_numbers });
     }
 }
 
@@ -1840,30 +1841,27 @@ pub fn applyStoredSearchPatternFilters(
         }
     }
 
-    var filter_query = if (req.filter_query_json.len > 0)
-        try std.json.parseFromSlice(std.json.Value, alloc, req.filter_query_json, .{ .parse_numbers = false })
+    var pattern_arena = std.heap.ArenaAllocator.init(alloc);
+    defer pattern_arena.deinit();
+    const filter_query: ?std.json.Value = if (req.filter_query_json.len > 0)
+        try filter_predicate.patternTreeFor(pattern_arena.allocator(), req.parsed_filter, req.filter_query_json)
     else
         null;
-    defer if (filter_query) |*parsed| parsed.deinit();
-    if (filter_query) |*parsed| try graph_exec.normalizePatternNumbers(&parsed.value);
-
-    var exclusion_query = if (req.exclusion_query_json.len > 0)
-        try std.json.parseFromSlice(std.json.Value, alloc, req.exclusion_query_json, .{ .parse_numbers = false })
+    const exclusion_query: ?std.json.Value = if (req.exclusion_query_json.len > 0)
+        try filter_predicate.patternTreeFor(pattern_arena.allocator(), req.parsed_exclusion, req.exclusion_query_json)
     else
         null;
-    defer if (exclusion_query) |*parsed| parsed.deinit();
-    if (exclusion_query) |*parsed| try graph_exec.normalizePatternNumbers(&parsed.value);
 
     var matcher_arena = std.heap.ArenaAllocator.init(alloc);
     defer matcher_arena.deinit();
     const matcher_alloc = matcher_arena.allocator();
 
-    const compiled_filter = if (filter_query) |parsed|
-        try graph_exec.compilePatternFilter(matcher_alloc, parsed.value)
+    const compiled_filter = if (filter_query) |tree|
+        try graph_exec.compilePatternFilter(matcher_alloc, tree)
     else
         null;
-    const compiled_exclusion = if (exclusion_query) |parsed|
-        try graph_exec.compilePatternFilter(matcher_alloc, parsed.value)
+    const compiled_exclusion = if (exclusion_query) |tree|
+        try graph_exec.compilePatternFilter(matcher_alloc, tree)
     else
         null;
 
@@ -3707,7 +3705,7 @@ test "unit grouping batch-loads candidates and uses sanitized projected unit pay
             for (keys, 0..) |_, i| {
                 out[i] = try std.fmt.allocPrint(
                     inner_alloc,
-                    "{{\"_embeddings\":{{\"semantic\":[{d}]}},\"_artifact_unit_fingerprint\":\"internal\"}}",
+                    "{{\"_embeddings\":{{\"semantic\":[{d}.00]}},\"_artifact_unit_fingerprint\":\"internal\"}}",
                     .{i + 1},
                 );
                 initialized += 1;
@@ -3722,6 +3720,7 @@ test "unit grouping batch-loads candidates and uses sanitized projected unit pay
     raw_hits[1] = .{ .id = try alloc.dupe(u8, "chunk:b"), .score = 0.8 };
     var result = try postprocessVectorSearchResult(alloc, .{
         .return_mode = .unit,
+        .preserve_json_numbers = true,
         .limit = 2,
         .include_stored = true,
         .include_all_fields = false,
@@ -3747,7 +3746,8 @@ test "unit grouping batch-loads candidates and uses sanitized projected unit pay
     try std.testing.expectEqual(@as(usize, 1), loader.projected_batch_calls);
     for (result.hits) |hit| {
         const stored = hit.stored_data orelse return error.TestUnexpectedResult;
-        try std.testing.expect(std.mem.indexOf(u8, stored, "_embeddings") != null);
+        try std.testing.expect(std.mem.indexOf(u8, stored, "\"_embeddings\":{\"semantic\":[") != null);
+        try std.testing.expect(std.mem.indexOf(u8, stored, ".00]") != null);
         try std.testing.expect(std.mem.indexOf(u8, stored, hierarchy_navigation.unit_fingerprint_field) == null);
     }
 }
