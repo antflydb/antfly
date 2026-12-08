@@ -1,0 +1,135 @@
+{
+  "host": "Glowworm (GB10)",
+  "model": "google/diffusiongemma-26B-A4B-it, BF16",
+  "pinned_fork": "1093adc1d29917ea740f5bd21cde3e0d6bda3909",
+  "prompt": "Name the four colors in order.",
+  "prompt_tokens": 307,
+  "output_cap": 256,
+  "fork_request_sha256": "7e50381acfdf6ab888ab9850228240cf364f3cd248dbf6e6149d580ec6450162",
+  "protocol": "Three fresh-process pairs in fork/native, native/fork, fork/native order. Both engines used the same BF16 text model, verified projector weight file, raw blue-green-yellow-red MP4 and prompt IDs. The fork received serialized prompt IDs, encoded the raw video in process and streamed its finalized block. Files were reread before launch. Process monitoring observed no other GPU or compiler processes during any launch. Timings excluded logit dumps.",
+  "medians": {
+    "native": {
+      "fresh_s": 9.157683679,
+      "first_commit_s": 8.345435852,
+      "peak_rss_bytes": 2067259392,
+      "sampled_gpu_peak_bytes": 53026668544
+    },
+    "fork": {
+      "fresh_s": 10.390699425,
+      "first_commit_s": 9.435619286,
+      "peak_rss_bytes": 4873887744,
+      "sampled_gpu_peak_bytes": 53876539392
+    }
+  },
+  "native_wins": {
+    "fresh_s": 2,
+    "first_commit_s": 2
+  },
+  "package_and_projectors": {
+    "antfly": "2179d63dd9dc0f9876bd13a9272d1cdd3c7d8cd2aa16bc4e305bcb0774b831a9",
+    "generate": "bef826d15ec9769d205116c52863ca2d431ee5a6129c02bf50dcc4d049c4a481",
+    "goal-diffusion-mmproj-bf16-verified.gguf": "9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e",
+    "mmproj.gguf": "9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e"
+  },
+  "runs": [
+    {
+      "arm": "default",
+      "engine": "native",
+      "rep": 0,
+      "case": "reverse",
+      "fresh_s": 9.157683679,
+      "first_commit_s": 8.345435852,
+      "output_tokens": 27,
+      "passes": 3,
+      "answer": "The four colors in order are:\n\n1. Blue\n2. Green\n3. Yellow\n4. Red",
+      "peak_rss_bytes": 2067255296,
+      "sampled_gpu_peak_bytes": 53026668544,
+      "input_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+      "media_projection_s": 1.110441738,
+      "loaded_text_s": 1.249860807,
+      "matching_output_ids": 27,
+      "exact_first_pass_words": null
+    },
+    {
+      "arm": "fork",
+      "engine": "fork",
+      "rep": 0,
+      "case": "reverse",
+      "fresh_s": 12.263823099,
+      "first_commit_s": 11.308024986,
+      "output_tokens": 27,
+      "passes": 3,
+      "answer": "<|channel>thought\n<channel|>The four colors in order are:\n\n1. Blue\n2. Green\n3. Yellow\n4. Red",
+      "peak_rss_bytes": 4873666560,
+      "sampled_gpu_peak_bytes": 53876539392,
+      "input_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+      "media_plus_generation_s": 2.124264
+    },
+    {
+      "arm": "default",
+      "engine": "native",
+      "rep": 1,
+      "case": "reverse",
+      "fresh_s": 9.12814502,
+      "first_commit_s": 8.329969732,
+      "output_tokens": 27,
+      "passes": 3,
+      "answer": "The four colors in order are:\n\n1. Blue\n2. Green\n3. Yellow\n4. Red",
+      "peak_rss_bytes": 2067648512,
+      "sampled_gpu_peak_bytes": 53026668544,
+      "input_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+      "media_projection_s": 1.132202342,
+      "loaded_text_s": 1.252176731,
+      "matching_output_ids": 27,
+      "exact_first_pass_words": null
+    },
+    {
+      "arm": "fork",
+      "engine": "fork",
+      "rep": 1,
+      "case": "reverse",
+      "fresh_s": 9.554354238,
+      "first_commit_s": 8.600860682,
+      "output_tokens": 27,
+      "passes": 3,
+      "answer": "<|channel>thought\n<channel|>The four colors in order are:\n\n1. Blue\n2. Green\n3. Yellow\n4. Red",
+      "peak_rss_bytes": 4874039296,
+      "sampled_gpu_peak_bytes": 53876539392,
+      "input_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+      "media_plus_generation_s": 1.943962
+    },
+    {
+      "arm": "default",
+      "engine": "native",
+      "rep": 2,
+      "case": "reverse",
+      "fresh_s": 13.37556138,
+      "first_commit_s": 12.566908819,
+      "output_tokens": 27,
+      "passes": 3,
+      "answer": "The four colors in order are:\n\n1. Blue\n2. Green\n3. Yellow\n4. Red",
+      "peak_rss_bytes": 2067259392,
+      "sampled_gpu_peak_bytes": 53026668544,
+      "input_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+      "media_projection_s": 1.107564617,
+      "loaded_text_s": 1.254721739,
+      "matching_output_ids": 27,
+      "exact_first_pass_words": null
+    },
+    {
+      "arm": "fork",
+      "engine": "fork",
+      "rep": 2,
+      "case": "reverse",
+      "fresh_s": 10.390699425,
+      "first_commit_s": 9.435619286,
+      "output_tokens": 27,
+      "passes": 3,
+      "answer": "<|channel>thought\n<channel|>The four colors in order are:\n\n1. Blue\n2. Green\n3. Yellow\n4. Red",
+      "peak_rss_bytes": 4873887744,
+      "sampled_gpu_peak_bytes": 53876539392,
+      "input_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+      "media_plus_generation_s": 1.984815
+    }
+  ]
+}

@@ -1,0 +1,82 @@
+{
+  "host": "Stinkbug",
+  "short": [
+    {
+      "mode": "limited-kv",
+      "tokens": 16,
+      "fresh_s": 22.53563966602087,
+      "returncode": 0,
+      "peers": [],
+      "exact": true,
+      "residency": "streamed",
+      "timing_ms": {
+        "load_model": 133,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 3,
+        "decode_setup": 0,
+        "generate": 17498,
+        "total": 17635,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 15470,
+        "decode_inner": 2028,
+        "text_decode_inner": 0,
+        "total_inner": 17498
+      },
+      "resident_decode": false,
+      "streaming_retry": true,
+      "prompt_id_records": 1
+    },
+    {
+      "mode": "default",
+      "tokens": 16,
+      "fresh_s": 21.442147459019907,
+      "returncode": 0,
+      "peers": [],
+      "exact": true,
+      "residency": "resident",
+      "timing_ms": {
+        "load_model": 168,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 3,
+        "decode_setup": 0,
+        "generate": 21123,
+        "total": 21296,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 20767,
+        "decode_inner": 356,
+        "text_decode_inner": 0,
+        "total_inner": 21123
+      },
+      "resident_decode": true,
+      "streaming_retry": false,
+      "prompt_id_records": 1
+    }
+  ],
+  "advance": false,
+  "long": [],
+  "package": {
+    "sha256": "6dedb67941006a2b928774d26285aa4e7e87efb3ae25955c062c6556350337d8",
+    "compiler": "0.17.0",
+    "path": "~/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+    "patch_sha256": "4cdfe5ac5fa5add1b7921bb509265adbd253a220e46a05565e9187e806446cc7"
+  },
+  "model": "Gemma 4 26B-A4B Q4_0",
+  "prompt_tokens": 3750,
+  "scope": "Same pinned Nix-Zig package on Stinkbug, greedy raw prompt, default backend selection. One 16-output attempt under an explicit 2700 MiB global KV cap and one with default memory. Both reproduced all 16 frozen output IDs. This is an admission and dispatch pilot.",
+  "dispatch": {
+    "default": {
+      "paged_1x": 50,
+      "generated_flash_prefill": 0,
+      "generated_flash_prefill_hd512": 10
+    },
+    "finding": "Automatic backend selection activated resident decode. The live whole-model prefill selector required an explicitly named Metal backend, so the qualified 896-row prepared prefill was missed."
+  }
+}
