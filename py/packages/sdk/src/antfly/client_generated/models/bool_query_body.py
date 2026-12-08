@@ -35,7 +35,9 @@ if TYPE_CHECKING:
     from ..models.phrase_query import PhraseQuery
     from ..models.prefix_query import PrefixQuery
     from ..models.query_string_query import QueryStringQuery
+    from ..models.reachable_query import ReachableQuery
     from ..models.regexp_query import RegexpQuery
+    from ..models.similar_query import SimilarQuery
     from ..models.term_query import TermQuery
     from ..models.term_range_query import TermRangeQuery
     from ..models.wildcard_query import WildcardQuery
@@ -55,10 +57,10 @@ class BoolQueryBody:
             DisjunctionQuery | DocIdQuery | EqualsQuery | FuzzyQuery | GeoBoundingBoxQuery | GeoBoundingPolygonQuery |
             GeoDistanceQuery | GeoShapeQuery | IPRangeQuery | MatchAllQuery | MatchesQuery | MatchNoneQuery |
             MatchPhraseQuery | MatchQuery | MultiMatchQuery | MultiPhraseQuery | NumericRangeQuery | PhraseQuery |
-            PrefixQuery | QueryStringQuery | RegexpQuery | TermQuery | TermRangeQuery | WildcardQuery] | MatchAllQuery |
-            MatchesQuery | MatchNoneQuery | MatchPhraseQuery | MatchQuery | MultiMatchQuery | MultiPhraseQuery |
-            NumericRangeQuery | PhraseQuery | PrefixQuery | QueryStringQuery | RegexpQuery | TermQuery | TermRangeQuery |
-            Unset | WildcardQuery):
+            PrefixQuery | QueryStringQuery | ReachableQuery | RegexpQuery | SimilarQuery | TermQuery | TermRangeQuery |
+            WildcardQuery] | MatchAllQuery | MatchesQuery | MatchNoneQuery | MatchPhraseQuery | MatchQuery | MultiMatchQuery
+            | MultiPhraseQuery | NumericRangeQuery | PhraseQuery | PrefixQuery | QueryStringQuery | ReachableQuery |
+            RegexpQuery | SimilarQuery | TermQuery | TermRangeQuery | Unset | WildcardQuery):
         should (AutocompleteQuery | BooleanQuery | BoolFieldQuery | BoolQuery | ConjunctionQuery | ContainsQuery |
             DateRangeStringQuery | DisjunctionQuery | DocIdQuery | EqualsQuery | FuzzyQuery | GeoBoundingBoxQuery |
             GeoBoundingPolygonQuery | GeoDistanceQuery | GeoShapeQuery | IPRangeQuery | list[AutocompleteQuery |
@@ -66,10 +68,10 @@ class BoolQueryBody:
             DisjunctionQuery | DocIdQuery | EqualsQuery | FuzzyQuery | GeoBoundingBoxQuery | GeoBoundingPolygonQuery |
             GeoDistanceQuery | GeoShapeQuery | IPRangeQuery | MatchAllQuery | MatchesQuery | MatchNoneQuery |
             MatchPhraseQuery | MatchQuery | MultiMatchQuery | MultiPhraseQuery | NumericRangeQuery | PhraseQuery |
-            PrefixQuery | QueryStringQuery | RegexpQuery | TermQuery | TermRangeQuery | WildcardQuery] | MatchAllQuery |
-            MatchesQuery | MatchNoneQuery | MatchPhraseQuery | MatchQuery | MultiMatchQuery | MultiPhraseQuery |
-            NumericRangeQuery | PhraseQuery | PrefixQuery | QueryStringQuery | RegexpQuery | TermQuery | TermRangeQuery |
-            Unset | WildcardQuery):
+            PrefixQuery | QueryStringQuery | ReachableQuery | RegexpQuery | SimilarQuery | TermQuery | TermRangeQuery |
+            WildcardQuery] | MatchAllQuery | MatchesQuery | MatchNoneQuery | MatchPhraseQuery | MatchQuery | MultiMatchQuery
+            | MultiPhraseQuery | NumericRangeQuery | PhraseQuery | PrefixQuery | QueryStringQuery | ReachableQuery |
+            RegexpQuery | SimilarQuery | TermQuery | TermRangeQuery | Unset | WildcardQuery):
         must_not (AutocompleteQuery | BooleanQuery | BoolFieldQuery | BoolQuery | ConjunctionQuery | ContainsQuery |
             DateRangeStringQuery | DisjunctionQuery | DocIdQuery | EqualsQuery | FuzzyQuery | GeoBoundingBoxQuery |
             GeoBoundingPolygonQuery | GeoDistanceQuery | GeoShapeQuery | IPRangeQuery | list[AutocompleteQuery |
@@ -77,10 +79,10 @@ class BoolQueryBody:
             DisjunctionQuery | DocIdQuery | EqualsQuery | FuzzyQuery | GeoBoundingBoxQuery | GeoBoundingPolygonQuery |
             GeoDistanceQuery | GeoShapeQuery | IPRangeQuery | MatchAllQuery | MatchesQuery | MatchNoneQuery |
             MatchPhraseQuery | MatchQuery | MultiMatchQuery | MultiPhraseQuery | NumericRangeQuery | PhraseQuery |
-            PrefixQuery | QueryStringQuery | RegexpQuery | TermQuery | TermRangeQuery | WildcardQuery] | MatchAllQuery |
-            MatchesQuery | MatchNoneQuery | MatchPhraseQuery | MatchQuery | MultiMatchQuery | MultiPhraseQuery |
-            NumericRangeQuery | PhraseQuery | PrefixQuery | QueryStringQuery | RegexpQuery | TermQuery | TermRangeQuery |
-            Unset | WildcardQuery):
+            PrefixQuery | QueryStringQuery | ReachableQuery | RegexpQuery | SimilarQuery | TermQuery | TermRangeQuery |
+            WildcardQuery] | MatchAllQuery | MatchesQuery | MatchNoneQuery | MatchPhraseQuery | MatchQuery | MultiMatchQuery
+            | MultiPhraseQuery | NumericRangeQuery | PhraseQuery | PrefixQuery | QueryStringQuery | ReachableQuery |
+            RegexpQuery | SimilarQuery | TermQuery | TermRangeQuery | Unset | WildcardQuery):
         filter_ (AutocompleteQuery | BooleanQuery | BoolFieldQuery | BoolQuery | ConjunctionQuery | ContainsQuery |
             DateRangeStringQuery | DisjunctionQuery | DocIdQuery | EqualsQuery | FuzzyQuery | GeoBoundingBoxQuery |
             GeoBoundingPolygonQuery | GeoDistanceQuery | GeoShapeQuery | IPRangeQuery | list[AutocompleteQuery |
@@ -88,10 +90,10 @@ class BoolQueryBody:
             DisjunctionQuery | DocIdQuery | EqualsQuery | FuzzyQuery | GeoBoundingBoxQuery | GeoBoundingPolygonQuery |
             GeoDistanceQuery | GeoShapeQuery | IPRangeQuery | MatchAllQuery | MatchesQuery | MatchNoneQuery |
             MatchPhraseQuery | MatchQuery | MultiMatchQuery | MultiPhraseQuery | NumericRangeQuery | PhraseQuery |
-            PrefixQuery | QueryStringQuery | RegexpQuery | TermQuery | TermRangeQuery | WildcardQuery] | MatchAllQuery |
-            MatchesQuery | MatchNoneQuery | MatchPhraseQuery | MatchQuery | MultiMatchQuery | MultiPhraseQuery |
-            NumericRangeQuery | PhraseQuery | PrefixQuery | QueryStringQuery | RegexpQuery | TermQuery | TermRangeQuery |
-            Unset | WildcardQuery):
+            PrefixQuery | QueryStringQuery | ReachableQuery | RegexpQuery | SimilarQuery | TermQuery | TermRangeQuery |
+            WildcardQuery] | MatchAllQuery | MatchesQuery | MatchNoneQuery | MatchPhraseQuery | MatchQuery | MultiMatchQuery
+            | MultiPhraseQuery | NumericRangeQuery | PhraseQuery | PrefixQuery | QueryStringQuery | ReachableQuery |
+            RegexpQuery | SimilarQuery | TermQuery | TermRangeQuery | Unset | WildcardQuery):
         minimum_should_match (int | Unset): Minimum optional clauses required; omission follows the runtime's required-
             clause defaults.
         boost (float | None | Unset): A floating-point number used to decrease or increase the relevance scores of a
@@ -143,7 +145,9 @@ class BoolQueryBody:
             | PhraseQuery
             | PrefixQuery
             | QueryStringQuery
+            | ReachableQuery
             | RegexpQuery
+            | SimilarQuery
             | TermQuery
             | TermRangeQuery
             | WildcardQuery
@@ -159,7 +163,9 @@ class BoolQueryBody:
         | PhraseQuery
         | PrefixQuery
         | QueryStringQuery
+        | ReachableQuery
         | RegexpQuery
+        | SimilarQuery
         | TermQuery
         | TermRangeQuery
         | Unset
@@ -210,7 +216,9 @@ class BoolQueryBody:
             | PhraseQuery
             | PrefixQuery
             | QueryStringQuery
+            | ReachableQuery
             | RegexpQuery
+            | SimilarQuery
             | TermQuery
             | TermRangeQuery
             | WildcardQuery
@@ -226,7 +234,9 @@ class BoolQueryBody:
         | PhraseQuery
         | PrefixQuery
         | QueryStringQuery
+        | ReachableQuery
         | RegexpQuery
+        | SimilarQuery
         | TermQuery
         | TermRangeQuery
         | Unset
@@ -277,7 +287,9 @@ class BoolQueryBody:
             | PhraseQuery
             | PrefixQuery
             | QueryStringQuery
+            | ReachableQuery
             | RegexpQuery
+            | SimilarQuery
             | TermQuery
             | TermRangeQuery
             | WildcardQuery
@@ -293,7 +305,9 @@ class BoolQueryBody:
         | PhraseQuery
         | PrefixQuery
         | QueryStringQuery
+        | ReachableQuery
         | RegexpQuery
+        | SimilarQuery
         | TermQuery
         | TermRangeQuery
         | Unset
@@ -344,7 +358,9 @@ class BoolQueryBody:
             | PhraseQuery
             | PrefixQuery
             | QueryStringQuery
+            | ReachableQuery
             | RegexpQuery
+            | SimilarQuery
             | TermQuery
             | TermRangeQuery
             | WildcardQuery
@@ -360,7 +376,9 @@ class BoolQueryBody:
         | PhraseQuery
         | PrefixQuery
         | QueryStringQuery
+        | ReachableQuery
         | RegexpQuery
+        | SimilarQuery
         | TermQuery
         | TermRangeQuery
         | Unset
@@ -397,7 +415,9 @@ class BoolQueryBody:
         from ..models.phrase_query import PhraseQuery
         from ..models.prefix_query import PrefixQuery
         from ..models.query_string_query import QueryStringQuery
+        from ..models.reachable_query import ReachableQuery
         from ..models.regexp_query import RegexpQuery
+        from ..models.similar_query import SimilarQuery
         from ..models.term_query import TermQuery
         from ..models.term_range_query import TermRangeQuery
         from ..models.wildcard_query import WildcardQuery
@@ -466,6 +486,10 @@ class BoolQueryBody:
         elif isinstance(self.must, GeoBoundingPolygonQuery):
             must = self.must.to_dict()
         elif isinstance(self.must, GeoShapeQuery):
+            must = self.must.to_dict()
+        elif isinstance(self.must, ReachableQuery):
+            must = self.must.to_dict()
+        elif isinstance(self.must, SimilarQuery):
             must = self.must.to_dict()
         else:
             must = []
@@ -591,6 +615,14 @@ class BoolQueryBody:
                     componentsschemas_bool_query_clause_type_1_item = (
                         componentsschemas_bool_query_clause_type_1_item_data.to_dict()
                     )
+                elif isinstance(componentsschemas_bool_query_clause_type_1_item_data, GeoShapeQuery):
+                    componentsschemas_bool_query_clause_type_1_item = (
+                        componentsschemas_bool_query_clause_type_1_item_data.to_dict()
+                    )
+                elif isinstance(componentsschemas_bool_query_clause_type_1_item_data, ReachableQuery):
+                    componentsschemas_bool_query_clause_type_1_item = (
+                        componentsschemas_bool_query_clause_type_1_item_data.to_dict()
+                    )
                 else:
                     componentsschemas_bool_query_clause_type_1_item = (
                         componentsschemas_bool_query_clause_type_1_item_data.to_dict()
@@ -662,6 +694,10 @@ class BoolQueryBody:
         elif isinstance(self.should, GeoBoundingPolygonQuery):
             should = self.should.to_dict()
         elif isinstance(self.should, GeoShapeQuery):
+            should = self.should.to_dict()
+        elif isinstance(self.should, ReachableQuery):
+            should = self.should.to_dict()
+        elif isinstance(self.should, SimilarQuery):
             should = self.should.to_dict()
         else:
             should = []
@@ -787,6 +823,14 @@ class BoolQueryBody:
                     componentsschemas_bool_query_clause_type_1_item = (
                         componentsschemas_bool_query_clause_type_1_item_data.to_dict()
                     )
+                elif isinstance(componentsschemas_bool_query_clause_type_1_item_data, GeoShapeQuery):
+                    componentsschemas_bool_query_clause_type_1_item = (
+                        componentsschemas_bool_query_clause_type_1_item_data.to_dict()
+                    )
+                elif isinstance(componentsschemas_bool_query_clause_type_1_item_data, ReachableQuery):
+                    componentsschemas_bool_query_clause_type_1_item = (
+                        componentsschemas_bool_query_clause_type_1_item_data.to_dict()
+                    )
                 else:
                     componentsschemas_bool_query_clause_type_1_item = (
                         componentsschemas_bool_query_clause_type_1_item_data.to_dict()
@@ -858,6 +902,10 @@ class BoolQueryBody:
         elif isinstance(self.must_not, GeoBoundingPolygonQuery):
             must_not = self.must_not.to_dict()
         elif isinstance(self.must_not, GeoShapeQuery):
+            must_not = self.must_not.to_dict()
+        elif isinstance(self.must_not, ReachableQuery):
+            must_not = self.must_not.to_dict()
+        elif isinstance(self.must_not, SimilarQuery):
             must_not = self.must_not.to_dict()
         else:
             must_not = []
@@ -983,6 +1031,14 @@ class BoolQueryBody:
                     componentsschemas_bool_query_clause_type_1_item = (
                         componentsschemas_bool_query_clause_type_1_item_data.to_dict()
                     )
+                elif isinstance(componentsschemas_bool_query_clause_type_1_item_data, GeoShapeQuery):
+                    componentsschemas_bool_query_clause_type_1_item = (
+                        componentsschemas_bool_query_clause_type_1_item_data.to_dict()
+                    )
+                elif isinstance(componentsschemas_bool_query_clause_type_1_item_data, ReachableQuery):
+                    componentsschemas_bool_query_clause_type_1_item = (
+                        componentsschemas_bool_query_clause_type_1_item_data.to_dict()
+                    )
                 else:
                     componentsschemas_bool_query_clause_type_1_item = (
                         componentsschemas_bool_query_clause_type_1_item_data.to_dict()
@@ -1054,6 +1110,10 @@ class BoolQueryBody:
         elif isinstance(self.filter_, GeoBoundingPolygonQuery):
             filter_ = self.filter_.to_dict()
         elif isinstance(self.filter_, GeoShapeQuery):
+            filter_ = self.filter_.to_dict()
+        elif isinstance(self.filter_, ReachableQuery):
+            filter_ = self.filter_.to_dict()
+        elif isinstance(self.filter_, SimilarQuery):
             filter_ = self.filter_.to_dict()
         else:
             filter_ = []
@@ -1179,6 +1239,14 @@ class BoolQueryBody:
                     componentsschemas_bool_query_clause_type_1_item = (
                         componentsschemas_bool_query_clause_type_1_item_data.to_dict()
                     )
+                elif isinstance(componentsschemas_bool_query_clause_type_1_item_data, GeoShapeQuery):
+                    componentsschemas_bool_query_clause_type_1_item = (
+                        componentsschemas_bool_query_clause_type_1_item_data.to_dict()
+                    )
+                elif isinstance(componentsschemas_bool_query_clause_type_1_item_data, ReachableQuery):
+                    componentsschemas_bool_query_clause_type_1_item = (
+                        componentsschemas_bool_query_clause_type_1_item_data.to_dict()
+                    )
                 else:
                     componentsschemas_bool_query_clause_type_1_item = (
                         componentsschemas_bool_query_clause_type_1_item_data.to_dict()
@@ -1241,7 +1309,9 @@ class BoolQueryBody:
         from ..models.phrase_query import PhraseQuery
         from ..models.prefix_query import PrefixQuery
         from ..models.query_string_query import QueryStringQuery
+        from ..models.reachable_query import ReachableQuery
         from ..models.regexp_query import RegexpQuery
+        from ..models.similar_query import SimilarQuery
         from ..models.term_query import TermQuery
         from ..models.term_range_query import TermRangeQuery
         from ..models.wildcard_query import WildcardQuery
@@ -1304,7 +1374,9 @@ class BoolQueryBody:
                 | PhraseQuery
                 | PrefixQuery
                 | QueryStringQuery
+                | ReachableQuery
                 | RegexpQuery
+                | SimilarQuery
                 | TermQuery
                 | TermRangeQuery
                 | WildcardQuery
@@ -1320,7 +1392,9 @@ class BoolQueryBody:
             | PhraseQuery
             | PrefixQuery
             | QueryStringQuery
+            | ReachableQuery
             | RegexpQuery
+            | SimilarQuery
             | TermQuery
             | TermRangeQuery
             | Unset
@@ -1576,6 +1650,22 @@ class BoolQueryBody:
                 return componentsschemas_query_type_30
             except (TypeError, ValueError, AttributeError, KeyError):
                 pass
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                componentsschemas_query_type_31 = ReachableQuery.from_dict(data)
+
+                return componentsschemas_query_type_31
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                componentsschemas_query_type_32 = SimilarQuery.from_dict(data)
+
+                return componentsschemas_query_type_32
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
             if not isinstance(data, list):
                 raise TypeError()
             componentsschemas_bool_query_clause_type_1 = []
@@ -1612,7 +1702,9 @@ class BoolQueryBody:
                     | PhraseQuery
                     | PrefixQuery
                     | QueryStringQuery
+                    | ReachableQuery
                     | RegexpQuery
+                    | SimilarQuery
                     | TermQuery
                     | TermRangeQuery
                     | WildcardQuery
@@ -1857,11 +1949,27 @@ class BoolQueryBody:
                         return componentsschemas_query_type_29
                     except (TypeError, ValueError, AttributeError, KeyError):
                         pass
+                    try:
+                        if not isinstance(data, dict):
+                            raise TypeError()
+                        componentsschemas_query_type_30 = GeoShapeQuery.from_dict(data)
+
+                        return componentsschemas_query_type_30
+                    except (TypeError, ValueError, AttributeError, KeyError):
+                        pass
+                    try:
+                        if not isinstance(data, dict):
+                            raise TypeError()
+                        componentsschemas_query_type_31 = ReachableQuery.from_dict(data)
+
+                        return componentsschemas_query_type_31
+                    except (TypeError, ValueError, AttributeError, KeyError):
+                        pass
                     if not isinstance(data, dict):
                         raise TypeError()
-                    componentsschemas_query_type_30 = GeoShapeQuery.from_dict(data)
+                    componentsschemas_query_type_32 = SimilarQuery.from_dict(data)
 
-                    return componentsschemas_query_type_30
+                    return componentsschemas_query_type_32
 
                 componentsschemas_bool_query_clause_type_1_item = (
                     _parse_componentsschemas_bool_query_clause_type_1_item(
@@ -1922,7 +2030,9 @@ class BoolQueryBody:
                 | PhraseQuery
                 | PrefixQuery
                 | QueryStringQuery
+                | ReachableQuery
                 | RegexpQuery
+                | SimilarQuery
                 | TermQuery
                 | TermRangeQuery
                 | WildcardQuery
@@ -1938,7 +2048,9 @@ class BoolQueryBody:
             | PhraseQuery
             | PrefixQuery
             | QueryStringQuery
+            | ReachableQuery
             | RegexpQuery
+            | SimilarQuery
             | TermQuery
             | TermRangeQuery
             | Unset
@@ -2194,6 +2306,22 @@ class BoolQueryBody:
                 return componentsschemas_query_type_30
             except (TypeError, ValueError, AttributeError, KeyError):
                 pass
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                componentsschemas_query_type_31 = ReachableQuery.from_dict(data)
+
+                return componentsschemas_query_type_31
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                componentsschemas_query_type_32 = SimilarQuery.from_dict(data)
+
+                return componentsschemas_query_type_32
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
             if not isinstance(data, list):
                 raise TypeError()
             componentsschemas_bool_query_clause_type_1 = []
@@ -2230,7 +2358,9 @@ class BoolQueryBody:
                     | PhraseQuery
                     | PrefixQuery
                     | QueryStringQuery
+                    | ReachableQuery
                     | RegexpQuery
+                    | SimilarQuery
                     | TermQuery
                     | TermRangeQuery
                     | WildcardQuery
@@ -2475,11 +2605,27 @@ class BoolQueryBody:
                         return componentsschemas_query_type_29
                     except (TypeError, ValueError, AttributeError, KeyError):
                         pass
+                    try:
+                        if not isinstance(data, dict):
+                            raise TypeError()
+                        componentsschemas_query_type_30 = GeoShapeQuery.from_dict(data)
+
+                        return componentsschemas_query_type_30
+                    except (TypeError, ValueError, AttributeError, KeyError):
+                        pass
+                    try:
+                        if not isinstance(data, dict):
+                            raise TypeError()
+                        componentsschemas_query_type_31 = ReachableQuery.from_dict(data)
+
+                        return componentsschemas_query_type_31
+                    except (TypeError, ValueError, AttributeError, KeyError):
+                        pass
                     if not isinstance(data, dict):
                         raise TypeError()
-                    componentsschemas_query_type_30 = GeoShapeQuery.from_dict(data)
+                    componentsschemas_query_type_32 = SimilarQuery.from_dict(data)
 
-                    return componentsschemas_query_type_30
+                    return componentsschemas_query_type_32
 
                 componentsschemas_bool_query_clause_type_1_item = (
                     _parse_componentsschemas_bool_query_clause_type_1_item(
@@ -2540,7 +2686,9 @@ class BoolQueryBody:
                 | PhraseQuery
                 | PrefixQuery
                 | QueryStringQuery
+                | ReachableQuery
                 | RegexpQuery
+                | SimilarQuery
                 | TermQuery
                 | TermRangeQuery
                 | WildcardQuery
@@ -2556,7 +2704,9 @@ class BoolQueryBody:
             | PhraseQuery
             | PrefixQuery
             | QueryStringQuery
+            | ReachableQuery
             | RegexpQuery
+            | SimilarQuery
             | TermQuery
             | TermRangeQuery
             | Unset
@@ -2812,6 +2962,22 @@ class BoolQueryBody:
                 return componentsschemas_query_type_30
             except (TypeError, ValueError, AttributeError, KeyError):
                 pass
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                componentsschemas_query_type_31 = ReachableQuery.from_dict(data)
+
+                return componentsschemas_query_type_31
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                componentsschemas_query_type_32 = SimilarQuery.from_dict(data)
+
+                return componentsschemas_query_type_32
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
             if not isinstance(data, list):
                 raise TypeError()
             componentsschemas_bool_query_clause_type_1 = []
@@ -2848,7 +3014,9 @@ class BoolQueryBody:
                     | PhraseQuery
                     | PrefixQuery
                     | QueryStringQuery
+                    | ReachableQuery
                     | RegexpQuery
+                    | SimilarQuery
                     | TermQuery
                     | TermRangeQuery
                     | WildcardQuery
@@ -3093,11 +3261,27 @@ class BoolQueryBody:
                         return componentsschemas_query_type_29
                     except (TypeError, ValueError, AttributeError, KeyError):
                         pass
+                    try:
+                        if not isinstance(data, dict):
+                            raise TypeError()
+                        componentsschemas_query_type_30 = GeoShapeQuery.from_dict(data)
+
+                        return componentsschemas_query_type_30
+                    except (TypeError, ValueError, AttributeError, KeyError):
+                        pass
+                    try:
+                        if not isinstance(data, dict):
+                            raise TypeError()
+                        componentsschemas_query_type_31 = ReachableQuery.from_dict(data)
+
+                        return componentsschemas_query_type_31
+                    except (TypeError, ValueError, AttributeError, KeyError):
+                        pass
                     if not isinstance(data, dict):
                         raise TypeError()
-                    componentsschemas_query_type_30 = GeoShapeQuery.from_dict(data)
+                    componentsschemas_query_type_32 = SimilarQuery.from_dict(data)
 
-                    return componentsschemas_query_type_30
+                    return componentsschemas_query_type_32
 
                 componentsschemas_bool_query_clause_type_1_item = (
                     _parse_componentsschemas_bool_query_clause_type_1_item(
@@ -3158,7 +3342,9 @@ class BoolQueryBody:
                 | PhraseQuery
                 | PrefixQuery
                 | QueryStringQuery
+                | ReachableQuery
                 | RegexpQuery
+                | SimilarQuery
                 | TermQuery
                 | TermRangeQuery
                 | WildcardQuery
@@ -3174,7 +3360,9 @@ class BoolQueryBody:
             | PhraseQuery
             | PrefixQuery
             | QueryStringQuery
+            | ReachableQuery
             | RegexpQuery
+            | SimilarQuery
             | TermQuery
             | TermRangeQuery
             | Unset
@@ -3430,6 +3618,22 @@ class BoolQueryBody:
                 return componentsschemas_query_type_30
             except (TypeError, ValueError, AttributeError, KeyError):
                 pass
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                componentsschemas_query_type_31 = ReachableQuery.from_dict(data)
+
+                return componentsschemas_query_type_31
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                componentsschemas_query_type_32 = SimilarQuery.from_dict(data)
+
+                return componentsschemas_query_type_32
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
             if not isinstance(data, list):
                 raise TypeError()
             componentsschemas_bool_query_clause_type_1 = []
@@ -3466,7 +3670,9 @@ class BoolQueryBody:
                     | PhraseQuery
                     | PrefixQuery
                     | QueryStringQuery
+                    | ReachableQuery
                     | RegexpQuery
+                    | SimilarQuery
                     | TermQuery
                     | TermRangeQuery
                     | WildcardQuery
@@ -3711,11 +3917,27 @@ class BoolQueryBody:
                         return componentsschemas_query_type_29
                     except (TypeError, ValueError, AttributeError, KeyError):
                         pass
+                    try:
+                        if not isinstance(data, dict):
+                            raise TypeError()
+                        componentsschemas_query_type_30 = GeoShapeQuery.from_dict(data)
+
+                        return componentsschemas_query_type_30
+                    except (TypeError, ValueError, AttributeError, KeyError):
+                        pass
+                    try:
+                        if not isinstance(data, dict):
+                            raise TypeError()
+                        componentsschemas_query_type_31 = ReachableQuery.from_dict(data)
+
+                        return componentsschemas_query_type_31
+                    except (TypeError, ValueError, AttributeError, KeyError):
+                        pass
                     if not isinstance(data, dict):
                         raise TypeError()
-                    componentsschemas_query_type_30 = GeoShapeQuery.from_dict(data)
+                    componentsschemas_query_type_32 = SimilarQuery.from_dict(data)
 
-                    return componentsschemas_query_type_30
+                    return componentsschemas_query_type_32
 
                 componentsschemas_bool_query_clause_type_1_item = (
                     _parse_componentsschemas_bool_query_clause_type_1_item(

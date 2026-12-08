@@ -80,6 +80,7 @@ const template_remote = if (builtin.os.tag == .freestanding)
 else
     @import("antfly_local_sources").template_remote;
 const table_catalog = @import("table_catalog.zig");
+const distributed_reachable = @import("distributed_reachable.zig");
 const table_router = @import("table_router.zig");
 const tables_api = @import("tables.zig");
 const query_api = @import("antfly_local_sources").api_query;
@@ -5508,10 +5509,11 @@ pub const ProvisionedTableReadSource = struct {
         self: *ProvisionedTableReadSource,
         alloc: std.mem.Allocator,
         table_name: []const u8,
-        req: db_mod.types.SearchRequest,
+        requested: db_mod.types.SearchRequest,
         consistency: raft_mod.ReadConsistency,
         delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
     ) !?query_api.QueryResponse {
+        var req = requested;
         var timing = RoutedQueryTimer.begin(req.profile);
         defer if (timing) |timer| timer.finish();
         try checkQueryDeadline(req);
@@ -5533,6 +5535,17 @@ pub const ProvisionedTableReadSource = struct {
         try rejectNonGlobalGraphMetricFanout(group_ids.len, req);
         try tableReadsValidateDocIdentityReadyForMultiGroup(alloc, routed.catalog, table_name, group_ids.len);
         try rejectUnsupportedGraphQueryMode(group_ids.len, req);
+        // A shard sees only the edges it owns, so on several groups the
+        // coordinator resolves `reachable` leaves before fanout. Traversal
+        // workers take table admission themselves; release ours meanwhile.
+        var reachable_rewrite: distributed_reachable.Rewrite = .{};
+        defer reachable_rewrite.deinit(alloc);
+        if (group_ids.len > 1 and distributed_reachable.requestHasLeaf(req)) {
+            prepared.releaseActivity();
+            var worker_ctx = ProvisionedGraphWorkerContext.init(routed);
+            reachable_rewrite = distributed_reachable.resolve(alloc, routed.catalog, worker_ctx.worker(), table_name, &req, consistency) catch |err| return normalizeDistributedQueryOperationalError(err);
+            try routed.reacquirePinnedSpanRead(alloc, table_name, readPreparationKindForQuery(req), &prepared);
+        }
         const start_ns = self.monotonicNs();
         const logical_shard_count: u32 = @intCast(if (usesRetainedQueryCarrier(req)) req.native_query_cut.?.cover.len else group_ids.len);
         if (group_ids.len == 1 and !distributed_graph.supportsCrossRange(req)) {
@@ -8327,6 +8340,12 @@ pub const HostedProvisionedTableReadSource = struct {
         }
         try tableReadsValidateDocIdentityReadyForMultiGroup(alloc, self.catalog, table_name, group_ids.len);
         try rejectUnsupportedGraphQueryMode(group_ids.len, req);
+        // See the provisioned path: resolve `reachable` across groups first.
+        var reachable_rewrite: distributed_reachable.Rewrite = .{};
+        defer reachable_rewrite.deinit(alloc);
+        if (group_ids.len > 1 and distributed_reachable.requestHasLeaf(req)) {
+            reachable_rewrite = distributed_reachable.resolve(alloc, self.catalog, hostedGraphWorker(self), table_name, &req, consistency) catch |err| return normalizeDistributedQueryOperationalError(err);
+        }
         const start_ns = self.monotonicNs();
         const logical_shard_count: u32 = @intCast(if (usesRetainedQueryCarrier(req)) req.native_query_cut.?.cover.len else group_ids.len);
         // Coordinator-owned transforms always use raw retrieval below. Do not
@@ -38610,4 +38629,8 @@ test "time series owner envelopes retain budgets without native cuts" {
     try std.testing.expect(parsed.value.timeout_ms != null);
     try std.testing.expect(parsed.value.timeout_ms.? > 0 and parsed.value.timeout_ms.? <= 5000);
     try std.testing.expectError(error.Timeout, temporalOwnerBody(a, "readings", .{ .execution_deadline_ns = 0 }, 7, null));
+}
+
+test {
+    _ = distributed_reachable;
 }

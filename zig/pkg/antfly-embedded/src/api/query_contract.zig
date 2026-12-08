@@ -3369,6 +3369,27 @@ fn parseQueryRequestWithDeadlineCore(
     );
     try ensureQueryDeadline(execution_deadline_ns);
 
+    // `similar.text` is only legal here, at the public admission boundary:
+    // storage has no embedder, so a `similar` leaf must already carry a
+    // resolved `vector` by the time it reaches `filter_query_json` /
+    // `exclusion_query_json` / a doc-filter binding. Embedding with no
+    // resolver available fails closed (`error.UnsupportedQueryRequest`)
+    // instead of forwarding unresolved text downstream.
+    req.filter_query_json = try embedSimilarTextLeavesAlloc(alloc, semantic_resolver, table_name, req.filter_query_json);
+    req.exclusion_query_json = try embedSimilarTextLeavesAlloc(alloc, semantic_resolver, table_name, req.exclusion_query_json);
+    if (req.doc_filter_bindings.len > 0) {
+        const old_bindings = req.doc_filter_bindings;
+        const rewritten_bindings = try alloc.alloc(db_mod.types.NamedDocFilterBinding, old_bindings.len);
+        for (old_bindings, rewritten_bindings) |binding, *out| {
+            out.* = .{
+                .name = binding.name,
+                .filter_query_json = try embedSimilarTextLeavesAlloc(alloc, semantic_resolver, table_name, binding.filter_query_json),
+            };
+        }
+        alloc.free(old_bindings);
+        req.doc_filter_bindings = rewritten_bindings;
+    }
+
     {
         const vector_queries = try buildSemanticVectorQueries(alloc, semantic_resolver, table_name, request, if (req.hasHitEvaluation()) req.evaluation_limit else req.limit);
         errdefer vector_queries.deinit(alloc);
@@ -3390,6 +3411,18 @@ fn parseQueryRequestWithDeadlineCore(
         req.graph_query_transport = try captureGraphQueryTransportAlloc(alloc, effective_body, req.graph_queries);
     }
     if (contract_fields.has_list_filters) req.list_filters = try parseListFiltersAlloc(alloc, effective_body);
+    if (req.list_filters.len > 0) {
+        const old_list_filters = req.list_filters;
+        const rewritten_list_filters = try alloc.alloc(db_mod.types.ListFilter, old_list_filters.len);
+        for (old_list_filters, rewritten_list_filters) |entry, *out| {
+            out.* = .{
+                .list = entry.list,
+                .filter_query_json = try embedSimilarTextLeavesAlloc(alloc, semantic_resolver, table_name, entry.filter_query_json),
+            };
+        }
+        alloc.free(old_list_filters);
+        req.list_filters = rewritten_list_filters;
+    }
     if (contract_fields.has_graph_retrievers) {
         const retrievers = try parseGraphRetrieversAlloc(alloc, effective_body);
         req.graph_retrievers = retrievers.items;
@@ -3771,6 +3804,8 @@ fn publicFilterQueryNodeName(value: std.json.Value) []const u8 {
         "geo_shape",
         "ids",
         "doc_id",
+        "reachable",
+        "similar",
         "conjuncts",
         "disjuncts",
         "bool",
@@ -8307,6 +8342,8 @@ fn isStructuredFilterValue(value: std.json.Value) bool {
         "doc_ids",
         "docids",
         "ref",
+        "reachable",
+        "similar",
         "conjuncts",
         "disjuncts",
         "bool",
@@ -8381,6 +8418,8 @@ fn publicFilterTreeHasUnsupportedNode(value: std.json.Value) bool {
         "ids",
         "doc_id",
         "query",
+        "reachable",
+        "similar",
     }) |supported| {
         if (value.object.get(supported) != null) return false;
     }
@@ -8515,6 +8554,8 @@ fn isCanonicalStructuredFilterValue(value: std.json.Value) bool {
         "doc_ids",
         "docids",
         "ref",
+        "reachable",
+        "similar",
         "conjuncts",
         "disjuncts",
         "bool",
@@ -8553,6 +8594,8 @@ fn isUnambiguousStructuredFilterValue(value: std.json.Value) bool {
         "doc_ids",
         "docids",
         "ref",
+        "reachable",
+        "similar",
         "conjuncts",
         "disjuncts",
         "bool",
@@ -9558,6 +9601,8 @@ fn parseGeneratedBleveQueryBoost(query: query_openapi.Query) !f32 {
         .geo_distance_query => |value| parseGeneratedBoost(value.boost.valueOrNull()),
         .geo_bounding_polygon_query => |value| parseGeneratedBoost(value.boost.valueOrNull()),
         .geo_shape_query => |value| parseGeneratedBoost(value.boost.valueOrNull()),
+        .reachable_query => |value| parseGeneratedBoost(value.boost.valueOrNull()),
+        .similar_query => |value| parseGeneratedBoost(value.boost.valueOrNull()),
     };
 }
 
@@ -9824,6 +9869,9 @@ fn parseGeneratedBleveQueryValue(alloc: std.mem.Allocator, query: query_openapi.
                 .boost = query_boost,
             } };
         },
+        // Membership predicates over a graph or dense index, never text
+        // queries: callers route them to the structured-filter bucket.
+        .reachable_query, .similar_query => error.UnsupportedQueryRequest,
     };
 }
 
@@ -10057,6 +10105,88 @@ fn parseDateTimeOptionalToNs(text: []const u8) !?i128 {
 
 fn parseRfc3339ToNs(text: []const u8) !?u64 {
     return rfc3339.parseToUnixNs(text);
+}
+
+/// Embeds every `similar.text` leaf in a raw structured-filter JSON string
+/// into `similar.vector`, using the index's own embedder through the same
+/// `SemanticResolver` `retrievers.semantic` uses. Returns the input
+/// unchanged (and never allocates) when no `similar` leaf is present, which
+/// keeps the common case free of an extra JSON parse.
+fn embedSimilarTextLeavesAlloc(
+    alloc: std.mem.Allocator,
+    semantic_resolver: ?SemanticResolver,
+    table_name: []const u8,
+    filter_query_json: []const u8,
+) ![]const u8 {
+    if (filter_query_json.len == 0 or std.mem.indexOf(u8, filter_query_json, "\"similar\"") == null) {
+        return filter_query_json;
+    }
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    const scratch_alloc = scratch.allocator();
+    var root = std.json.parseFromSliceLeaky(std.json.Value, scratch_alloc, filter_query_json, .{}) catch |err| {
+        return if (err == error.OutOfMemory) err else error.InvalidQueryRequest;
+    };
+    var changed = false;
+    try embedSimilarTextLeavesNode(scratch_alloc, semantic_resolver, table_name, &root, &changed);
+    if (!changed) return filter_query_json;
+    const encoded = try jsonStringifyAlloc(alloc, root);
+    alloc.free(filter_query_json);
+    return encoded;
+}
+
+fn embedSimilarTextLeavesNode(
+    alloc: std.mem.Allocator,
+    semantic_resolver: ?SemanticResolver,
+    table_name: []const u8,
+    value: *std.json.Value,
+    changed: *bool,
+) anyerror!void {
+    switch (value.*) {
+        .array => |*array| for (array.items) |*item| {
+            try embedSimilarTextLeavesNode(alloc, semantic_resolver, table_name, item, changed);
+        },
+        .object => |*object| {
+            if (object.getPtr("similar")) |similar| {
+                if (similar.* != .object) return error.InvalidQueryRequest;
+                if (similar.object.fetchOrderedRemove("text")) |removed| {
+                    if (removed.value != .string) return error.InvalidQueryRequest;
+                    const index_value = similar.object.get("index") orelse return error.InvalidQueryRequest;
+                    if (index_value != .string or index_value.string.len == 0) return error.InvalidQueryRequest;
+                    const resolver = semantic_resolver orelse return error.UnsupportedQueryRequest;
+                    const resolved = try resolver.resolveDenseQuery(
+                        alloc,
+                        table_name,
+                        index_value.string,
+                        removed.value.string,
+                        null,
+                        1,
+                    );
+                    var vector = std.json.Array.init(alloc);
+                    try vector.ensureTotalCapacity(resolved.vector.len);
+                    for (resolved.vector) |component| vector.appendAssumeCapacity(.{ .float = component });
+                    try similar.object.put(alloc, "vector", .{ .array = vector });
+                    changed.* = true;
+                }
+                return;
+            }
+            inline for ([_][]const u8{ "conjuncts", "disjuncts" }) |key| {
+                if (object.getPtr(key)) |children| {
+                    try embedSimilarTextLeavesNode(alloc, semantic_resolver, table_name, children, changed);
+                }
+            }
+            if (object.getPtr("bool")) |bool_query| {
+                if (bool_query.* == .object) {
+                    inline for ([_][]const u8{ "filter", "must", "should", "must_not" }) |branch| {
+                        if (bool_query.object.getPtr(branch)) |children| {
+                            try embedSimilarTextLeavesNode(alloc, semantic_resolver, table_name, children, changed);
+                        }
+                    }
+                }
+            }
+        },
+        else => {},
+    }
 }
 
 fn buildSemanticVectorQueries(
@@ -18149,6 +18279,94 @@ fn consumerTests() type {
             try std.testing.expectError(
                 error.UnsupportedQueryRequest,
                 parseQueryRequest(alloc, resolver, "docs", approximate_only_body),
+            );
+        }
+
+        test "api query contract admits reachable and similar inside query.bool.filter" {
+            const alloc = std.testing.allocator;
+            const body =
+                \\{
+                \\  "query": {"bool": {"filter": [
+                \\    {"reachable": {"index": "cites", "start": {"keys": ["doc:a"]}, "edge_types": ["cites"], "max_depth": 2}},
+                \\    {"similar": {"index": "body_embedding", "vector": [0.1, 0.2], "max_distance": 0.5}}
+                \\  ]}},
+                \\  "limit": 10
+                \\}
+            ;
+            var parsed = try parsePublicQueryRequest(alloc, null, "docs", body);
+            defer parsed.deinit(alloc);
+            try std.testing.expect(std.mem.indexOf(u8, parsed.req.filter_query_json, "\"reachable\"") != null);
+            try std.testing.expect(std.mem.indexOf(u8, parsed.req.filter_query_json, "\"similar\"") != null);
+        }
+
+        test "api query contract rejects malformed reachable and similar shapes" {
+            inline for ([_][]const u8{
+                \\{"query":{"bool":{"filter":[{"reachable":{"index":"cites"}}]}}}
+                ,
+                \\{"query":{"bool":{"filter":[{"reachable":{"index":"cites","start":{"keys":["a"]},"max_depth":9}}]}}}
+                ,
+                \\{"query":{"bool":{"filter":[{"similar":{"index":"emb","max_distance":0.5}}]}}}
+                ,
+                \\{"query":{"bool":{"filter":[{"similar":{"index":"emb","vector":[0.1],"text":"x","max_distance":0.5}}]}}}
+                ,
+            }) |body| {
+                try std.testing.expectError(
+                    error.InvalidQueryRequest,
+                    parsePublicQueryRequest(std.testing.allocator, null, "docs", body),
+                );
+            }
+        }
+
+        test "api query contract embeds similar.text into vector with the semantic resolver" {
+            const alloc = std.testing.allocator;
+            const FakeResolver = struct {
+                fn resolve(
+                    _: *anyopaque,
+                    resolver_alloc: std.mem.Allocator,
+                    _: []const u8,
+                    _: []const u8,
+                    _: []const u8,
+                    _: ?[]const u8,
+                    limit: u32,
+                ) !db_mod.types.DenseKnnQuery {
+                    return .{
+                        .vector = try resolver_alloc.dupe(f32, &.{ 0.25, 0.75 }),
+                        .k = limit,
+                    };
+                }
+            };
+            var resolver_context: u8 = 0;
+            const resolver = SemanticResolver{
+                .ptr = &resolver_context,
+                .vtable = &.{ .resolve_dense_query = FakeResolver.resolve },
+            };
+            const body =
+                \\{
+                \\  "query": {"bool": {"filter": [
+                \\    {"similar": {"index": "body_embedding", "text": "raft snapshots", "max_distance": 0.5}}
+                \\  ]}},
+                \\  "limit": 10
+                \\}
+            ;
+            var parsed = try parsePublicQueryRequest(alloc, resolver, "docs", body);
+            defer parsed.deinit(alloc);
+            try std.testing.expect(std.mem.indexOf(u8, parsed.req.filter_query_json, "\"vector\"") != null);
+            try std.testing.expect(std.mem.indexOf(u8, parsed.req.filter_query_json, "0.25") != null);
+            try std.testing.expect(std.mem.indexOf(u8, parsed.req.filter_query_json, "\"text\"") == null);
+        }
+
+        test "api query contract rejects similar.text with no semantic resolver" {
+            const body =
+                \\{
+                \\  "query": {"bool": {"filter": [
+                \\    {"similar": {"index": "body_embedding", "text": "raft snapshots", "max_distance": 0.5}}
+                \\  ]}},
+                \\  "limit": 10
+                \\}
+            ;
+            try std.testing.expectError(
+                error.UnsupportedQueryRequest,
+                parsePublicQueryRequest(std.testing.allocator, null, "docs", body),
             );
         }
 
