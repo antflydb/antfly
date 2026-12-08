@@ -498,6 +498,13 @@ var visit = (try visits.get(a, read_and_decrypt_proof, "visit-42", true)).?;
 defer visit.deinit(a);
 ```
 
+Use `insert` to require a new row key. Use `getVersioned` to capture the row
+version for `replacePublic` or `deleteVersioned`. A stale version leaves
+the row and its indexes unchanged. `replacePublic` takes the complete
+public projection and preserves the existing private ciphertext, so a
+writer can use it with the file provider and a write grant. The native
+owner serializes the final write admission with a field-rekey freeze.
+
 Configure the read, write and decrypt roles with the catalog's immutable 32-character lowercase SQL role instance IDs. Supply a live native principal revision and SQL catalog epoch in the config. The SQL admission owner passes its captured ACL epoch to `config.sqlPrincipalScope(access, admitted_epoch)` when signing. Each operation verifies the issued scope, both revisions and the proof expiry. A membership or ACL change invalidates old proofs, including pages from a reader opened before the change. A native role with the same spelling grants no access. Passing `false` to `get` returns `public_json` and a null `private_value` and needs only the file provider and a read grant. Decrypting also needs the private column provider. An authorized read returns the original bytes, including empty values and embedded zero bytes.
 
 The schema accepts up to 64 columns and a protected value up to 64 KiB. A `relational_indexes` entry may declare a single public scalar key. For example, `{"name":"by_visits","keys":[{"column":"visits"}]}` permits an exact lookup using `publicEqual(read_proof, "by_visits", .{ .integer = 3 })`. Each `cursor.next(allocator, read_proof, limit)` returns a page of row keys. The index shares the encrypted file and the table read grant. Writers update the index and row together. Protected keys, included columns, expressions and partial or unique indexes are rejected during enrollment. SQL primary keys, foreign keys, CHECK constraints, generated columns, triggers and enrichments are also outside this schema.

@@ -364,6 +364,14 @@ const State = struct {
         return grant;
     }
 
+    fn commitGranted(self: *State, grant: Grant, request: db_types.BatchRequest) !void {
+        // The rekey fence must cover the final grant check and durable write.
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        try grant.check(self);
+        try self.connection.db.batch(request);
+    }
+
     fn secret(self: *State) !*const record.DataKey {
         const provider = self.config.field_keys orelse return error.ProtectedFieldKeyRequired;
         self.mutex.lockUncancelable(self.io);
@@ -1003,14 +1011,13 @@ pub const Table = opaque {
 
     pub fn put(self: *Table, token: []const u8, row: []const u8, json: []const u8) !void {
         const s = self.state();
-        try s.authorized(token, .write, false);
+        const grant = try s.admit(token, .write, false);
         if (!db.openModeCanWrite(s.connection.open_mode)) return error.ReadOnly;
         const stored = try encodeDocument(s, row, json);
         defer s.alloc.free(stored);
         // Wrapping on first use can contact an external provider. Recheck the
         // role revision and token lifetime before submitting the mutation.
-        try s.authorized(token, .write, false);
-        try s.connection.db.batch(.{ .writes = &.{.{ .key = row, .value = stored }}, .sync_level = .write });
+        try s.commitGranted(grant, .{ .writes = &.{.{ .key = row, .value = stored }}, .sync_level = .write });
     }
 
     pub fn batch(self: *Table, token: []const u8, mutations: []const Mutation) !void {
@@ -1022,8 +1029,7 @@ pub const Table = opaque {
         defer prepared.deinit(s.alloc);
         // Wrapping can contact an external provider. Recheck the admitted
         // principal before the native commit.
-        try grant.check(s);
-        try s.connection.db.batch(prepared.request());
+        try s.commitGranted(grant, prepared.request());
     }
 
     pub fn authorizeCommitted(self: *Table, token: []const u8, mutations: []const Mutation) !void {
@@ -1120,8 +1126,7 @@ pub const Table = opaque {
             const sealed = try std.base64.standard.Decoder.calcSizeForSlice(private.string[envelope_prefix.len..]);
             if (sealed < field_overhead or sealed - field_overhead > max_string) return error.CorruptInput;
             if (candidate.len - private.string.len + (sealed - field_overhead) > max_document) return error.ProtectedFieldTooLarge;
-            try grant.check(s);
-            s.connection.db.batch(.{
+            s.commitGranted(grant, .{
                 .writes = &.{.{ .key = row, .value = candidate }},
                 .predicates = &.{.{ .key = row, .expected_version = version, .expected_content_digest = previous.expected_content_digest orelse return error.CorruptInput }},
                 .sync_level = .write,
@@ -1174,11 +1179,15 @@ pub const Table = opaque {
     }
 
     pub fn delete(self: *Table, token: []const u8, row: []const u8) !void {
+        try self.deleteMatching(token, row, &.{});
+    }
+
+    fn deleteMatching(self: *Table, token: []const u8, row: []const u8, predicates: []const db_types.TransactionVersionPredicate) !void {
         const s = self.state();
-        try s.authorized(token, .write, false);
+        const grant = try s.admit(token, .write, false);
         if (!db.openModeCanWrite(s.connection.open_mode)) return error.ReadOnly;
         try checkRow(row);
-        try s.connection.db.batch(.{ .deletes = &.{row}, .sync_level = .write });
+        try s.commitGranted(grant, .{ .deletes = &.{row}, .predicates = predicates, .sync_level = .write });
     }
 };
 
@@ -1277,18 +1286,74 @@ pub const ColumnTable = opaque {
         try s.column_schema.?.checkPublic(parsed.value, name);
         const sealed = try s.seal(s.alloc, row, private);
         defer s.alloc.free(sealed);
-        try parsed.value.object.put(parsed.arena.allocator(), name, .{ .string = sealed });
-        return std.json.Stringify.valueAlloc(s.alloc, parsed.value, .{});
+        return try encodeSealedRow(s, &parsed, sealed);
+    }
+
+    fn encodeSealedRow(s: *State, public: *std.json.Parsed(std.json.Value), sealed: []const u8) ![]u8 {
+        try public.value.object.put(public.arena.allocator(), s.config.policy.field, .{ .string = sealed });
+        return std.json.Stringify.valueAlloc(s.alloc, public.value, .{});
     }
 
     pub fn put(self: *ColumnTable, token: []const u8, row: []const u8, public_json: []const u8, private: []const u8) !void {
+        try self.storeRow(token, row, public_json, private, &.{});
+    }
+
+    /// Insert a complete row under the write grant. The primary-key absence
+    /// check is atomic with the encrypted row and public index changes.
+    pub fn insert(self: *ColumnTable, token: []const u8, row: []const u8, public_json: []const u8, private: []const u8) !void {
+        try self.storeRow(token, row, public_json, private, &.{.{
+            .key = row,
+            .expected_version = 0,
+            .unique_absence = true,
+        }});
+    }
+
+    fn storeRow(self: *ColumnTable, token: []const u8, row: []const u8, public_json: []const u8, private: []const u8, predicates: []const db_types.TransactionVersionPredicate) !void {
         const s = self.table().state();
-        try s.authorized(token, .write, false);
+        const grant = try s.admit(token, .write, false);
         if (!db.openModeCanWrite(s.connection.open_mode)) return error.ReadOnly;
         const stored = try encodeRow(s, row, public_json, private);
         defer s.alloc.free(stored);
-        try s.authorized(token, .write, false);
-        try s.connection.db.batch(.{ .writes = &.{.{ .key = row, .value = stored }}, .sync_level = .write });
+        try s.commitGranted(grant, .{
+            .writes = &.{.{ .key = row, .value = stored }},
+            .predicates = predicates,
+            .sync_level = .write,
+        });
+    }
+
+    /// Replace the public projection of an existing row. The protected
+    /// column's ciphertext is copied from the same snapshot as the version
+    /// and digest used to admit the write.
+    pub fn replacePublic(self: *ColumnTable, token: []const u8, row: []const u8, public_json: []const u8, expected_version: u64) !void {
+        const s = self.table().state();
+        const grant = try s.admit(token, .write, false);
+        if (!db.openModeCanWrite(s.connection.open_mode)) return error.ReadOnly;
+        try checkRow(row);
+        var public = try parseDocument(s.alloc, public_json, max_document, false);
+        defer public.deinit();
+        const name = s.config.policy.field;
+        try s.column_schema.?.checkPublic(public.value, name);
+        var previous = (try s.connection.db.lookup(s.alloc, row, .{
+            .fields = &.{name},
+            .include_primary_digest = true,
+        })) orelse return error.VersionConflict;
+        defer previous.deinit(s.alloc);
+        const version = previous.version orelse return error.CorruptInput;
+        if (version != expected_version) return error.VersionConflict;
+        const digest = previous.expected_content_digest orelse return error.CorruptInput;
+        var stored = try parseDocument(s.alloc, previous.json, 2 * max_document, false);
+        defer stored.deinit();
+        const sealed = stored.value.object.get(name) orelse return error.CorruptInput;
+        if (sealed != .string) return error.CorruptInput;
+        const sealed_size = std.base64.standard.Decoder.calcSizeForSlice(sealed.string) catch return error.CorruptInput;
+        if (sealed_size < field_overhead or sealed_size - field_overhead > max_string) return error.CorruptInput;
+        const encoded = try encodeSealedRow(s, &public, sealed.string);
+        defer s.alloc.free(encoded);
+        try s.commitGranted(grant, .{
+            .writes = &.{.{ .key = row, .value = encoded }},
+            .predicates = &.{.{ .key = row, .expected_version = version, .expected_content_digest = digest }},
+            .sync_level = .write,
+        });
     }
 
     pub fn authorizeCommitted(self: *ColumnTable, token: []const u8, mutations: []const Mutation) !void {
@@ -1422,6 +1487,13 @@ pub const ColumnTable = opaque {
 
     pub fn delete(self: *ColumnTable, token: []const u8, row: []const u8) !void {
         try self.table().delete(token, row);
+    }
+
+    /// Delete an existing row at the observed version. An obsolete version
+    /// leaves both the protected row and its public indexes unchanged.
+    pub fn deleteVersioned(self: *ColumnTable, token: []const u8, row: []const u8, expected_version: u64) !void {
+        if (expected_version == 0) return error.InvalidArgument;
+        try self.table().deleteMatching(token, row, &.{.{ .key = row, .expected_version = expected_version }});
     }
 };
 
@@ -1985,7 +2057,8 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
         const underlying = &t.table().state().connection.db;
         try std.testing.expect(underlying.usesRelationalStorage());
         try std.testing.expect(underlying.indexGeneration(@import("../../common/full_text_index_defaults.zig").default_full_text_index_name) == null);
-        try t.put(author, "one", pubrow, marker);
+        try t.insert(author, "one", pubrow, marker);
+        try std.testing.expectError(error.UniqueConstraintViolation, t.insert(author, "one", "{\"visits\":99}", "replacement"));
         {
             const next_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "rekey-column.aflite" });
             const newer = try ColumnTable.create(a, io, next_path, cfg, schema);
@@ -2022,9 +2095,54 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
         try std.testing.expectEqualStrings(pubrow, plain.public_json);
         try std.testing.expectEqualSlices(u8, marker, plain.private_value.?.bytes);
         const stored = (try underlying.get(scratch, "one")).?;
+        const state = t.table().state();
+        const admitted_before_freeze = try state.admit(author, .write, false);
+        const successor: [16]u8 = @splat(7);
+        try t.fieldRekeyFence(cfg.signing_secret, successor, .install);
+        try std.testing.expectError(error.FileBusy, state.commitGranted(admitted_before_freeze, .{
+            .writes = &.{.{ .key = "one", .value = stored }},
+            .sync_level = .write,
+        }));
+        try t.fieldRekeyFence(cfg.signing_secret, successor, .release);
+        try std.testing.expectError(error.Forbidden, t.replacePublic(reader, "one", "{\"visits\":4}", next_version));
+        try std.testing.expectError(error.VersionConflict, t.replacePublic(author, "one", "{\"visits\":4}", first_version));
+        try std.testing.expectError(error.VersionConflict, t.replacePublic(author, "absent", "{\"visits\":4}", 0));
+        try std.testing.expectError(error.InvalidProtectedRow, t.replacePublic(author, "one", "{\"visits\":4,\"notes\":\"override\"}", next_version));
+        try t.replacePublic(author, "one", "{\"visits\":4}", next_version);
+        const changed = (try underlying.get(scratch, "one")).?;
+        var prior = try parseDocument(a, stored, 2 * max_document, false);
+        defer prior.deinit();
+        var updated = try parseDocument(a, changed, 2 * max_document, false);
+        defer updated.deinit();
+        try std.testing.expectEqualStrings(prior.value.object.get("notes").?.string, updated.value.object.get("notes").?.string);
+        var changed_version: u64 = undefined;
+        var changed_public = (try t.getVersioned(a, reader, "one", false, &changed_version)).?;
+        defer changed_public.deinit(a);
+        try std.testing.expect(changed_version != next_version);
+        try std.testing.expectEqualStrings("{\"visits\":4}", changed_public.public_json);
+        var preserved = (try t.get(a, doctor, "one", true)).?;
+        defer preserved.deinit(a);
+        try std.testing.expectEqualSlices(u8, marker, preserved.private_value.?.bytes);
+        for ([_]i64{ 3, 4 }) |visits| {
+            const matches = try t.publicEqual(reader, "by_visits", .{ .integer = visits });
+            defer matches.close();
+            var page = try matches.next(a, reader, 2);
+            defer page.deinit();
+            if (visits == 4) {
+                try std.testing.expectEqual(@as(usize, 1), page.keys.len);
+                try std.testing.expectEqualStrings("one", page.keys[0]);
+            } else try std.testing.expectEqual(@as(usize, 0), page.keys.len);
+        }
+        try t.replacePublic(author, "one", pubrow, changed_version);
         try underlying.batch(.{ .writes = &.{.{ .key = "two", .value = stored }}, .sync_level = .write });
         try std.testing.expectError(error.AuthenticationFailed, t.get(a, doctor, "two", true));
-        try t.delete(author, "two");
+        var two_version: u64 = undefined;
+        var second = (try t.getVersioned(a, reader, "two", false, &two_version)).?;
+        defer second.deinit(a);
+        try std.testing.expect(two_version > 1);
+        try std.testing.expectError(error.VersionConflict, t.deleteVersioned(author, "two", two_version - 1));
+        try t.deleteVersioned(author, "two", two_version);
+        try std.testing.expect((try t.get(a, reader, "two", false)) == null);
     }
     try std.testing.expectError(error.InvalidProtectedFieldPolicy, Table.open(a, io, path, cfg, true));
     try std.testing.expectError(error.Unavailable, db.Connection.openWithOptions(a, path, .query_readonly, .{ .file_key_provider = disk.provider() }));
@@ -2067,14 +2185,23 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
         try std.testing.expectError(error.Forbidden, t.get(a, doctor, "one", true));
         try std.testing.expectError(error.Forbidden, cfg.sqlPrincipalScope(.read, 4));
     }
-    const t = try ColumnTable.open(a, io, path, cfg, schema, false);
-    defer t.close();
     const fresh_author = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{ .principal = "alice", .roles = &.{alias ++ wr}, .sql_roles = &.{wr}, .auth_revision = 7 }, try cfg.sqlPrincipalScope(.write, 5), now);
     const fresh_doctor = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{ .principal = "alice", .roles = &.{ alias ++ rdr, alias ++ priv }, .sql_roles = &.{ rdr, priv }, .auth_revision = 7 }, try cfg.sqlPrincipalScope(.read, 5), now);
+    {
+        const writer = try ColumnTable.open(a, io, path, public_cfg, schema, false);
+        defer writer.close();
+        var version: u64 = undefined;
+        var original = (try writer.getVersioned(a, fresh_doctor, "one", false, &version)).?;
+        defer original.deinit(a);
+        try std.testing.expectError(error.ProtectedFieldKeyRequired, writer.put(fresh_author, "one", "{\"visits\":4}", marker));
+        try writer.replacePublic(fresh_author, "one", "{\"visits\":4}", version);
+    }
+    const t = try ColumnTable.open(a, io, path, cfg, schema, false);
+    defer t.close();
     var cold = (try t.get(a, fresh_doctor, "one", true)).?;
     defer cold.deinit(a);
+    try std.testing.expectEqualStrings("{\"visits\":4}", cold.public_json);
     try std.testing.expectEqualSlices(u8, marker, cold.private_value.?.bytes);
-    try t.put(fresh_author, "one", "{\"visits\":4}", marker);
     {
         const stale = try t.publicEqual(fresh_doctor, "by_visits", .{ .integer = 3 });
         defer stale.close();
