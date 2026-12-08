@@ -1175,7 +1175,7 @@ pub fn Service(comptime Node: type) type {
                     if (@max(total, input + output) > pinned.max_total_tokens) return error.DocumentTokenLimitExceeded;
                 }
                 var candidate = try @import("reader_result.zig").decode(a, batch.items[0], binding, run.limits.max_regions, run.remainingOutput(), view.raster_to_source, offset);
-                candidate.reader_attribution = pinned.reader_attribution;
+                @import("reader_result.zig").applyConfiguredAttribution(&candidate, pinned.reader_attribution);
                 return candidate;
             }
             const batch = if (self.reader_batcher) |batcher| try batcher.read(a, pinned.path, request, self.control, run) else direct: {
