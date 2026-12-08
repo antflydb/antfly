@@ -208,5 +208,216 @@
         "coalesced_staging": 4.053792
       }
     }
+  },
+  "expert_compression_probe": {
+    "scope": "Six actual public BF16 expert matrices from Wolfspider; compression and exact decode on the local Mac. Decode timing excludes byte-plane undo and disk I/O. No model or archive was written.",
+    "source_bytes": 35684352,
+    "raw_bf16_matrices": [
+      {
+        "name": "blk.0.ffn_down_exps.weight",
+        "expert": 7,
+        "shape": [
+          704,
+          2816,
+          128
+        ],
+        "offset": 1519976832,
+        "bytes": 3964928,
+        "sha256": "d4e06e784d05c77f87b195baa0ab6221d12e219d35e64fa0b7aa5bf269376db3"
+      },
+      {
+        "name": "blk.0.ffn_gate_up_exps.weight",
+        "expert": 7,
+        "shape": [
+          2816,
+          1408,
+          128
+        ],
+        "offset": 2055242112,
+        "bytes": 7929856,
+        "sha256": "eed017523706f3a6da424ee259f897e62df668623452dae08e6179fcc7636887"
+      },
+      {
+        "name": "blk.15.ffn_down_exps.weight",
+        "expert": 45,
+        "shape": [
+          704,
+          2816,
+          128
+        ],
+        "offset": 26162678112,
+        "bytes": 3964928,
+        "sha256": "1423080b7ff83db1fba7a94a8a8fb84f2b7faf21c669ee1a5b1eba110b262de8"
+      },
+      {
+        "name": "blk.15.ffn_gate_up_exps.weight",
+        "expert": 45,
+        "shape": [
+          2816,
+          1408,
+          128
+        ],
+        "offset": 26848610656,
+        "bytes": 7929856,
+        "sha256": "02201f77e3da7df03363ac3721be775622232e00f50169a10a86201e2694a489"
+      },
+      {
+        "name": "blk.29.ffn_down_exps.weight",
+        "expert": 87,
+        "shape": [
+          704,
+          2816,
+          128
+        ],
+        "offset": 49192281888,
+        "bytes": 3964928,
+        "sha256": "949c7344cc98a54d8d8f23c8728bf5e0f243a159578a6326e614c6941b5d2aad"
+      },
+      {
+        "name": "blk.29.ffn_gate_up_exps.weight",
+        "expert": 87,
+        "shape": [
+          2816,
+          1408,
+          128
+        ],
+        "offset": 50044741408,
+        "bytes": 7929856,
+        "sha256": "ff6bdb565278f0e7be137bd08bc397a7fbf6f7a58736afa9eeeaca23bb3f6355"
+      }
+    ],
+    "medians": [
+      {
+        "layout": "interleaved",
+        "codec": "lz4",
+        "compressed_fraction": 1.0001233313694473,
+        "decoder_mib_s": 57769.397649939114
+      },
+      {
+        "layout": "interleaved",
+        "codec": "lzfse",
+        "compressed_fraction": 0.7877602064905087,
+        "decoder_mib_s": 980.1587772181449
+      },
+      {
+        "layout": "interleaved",
+        "codec": "zlib",
+        "compressed_fraction": 0.7930000242122934,
+        "decoder_mib_s": 298.7061717536337
+      },
+      {
+        "layout": "byte-planes",
+        "codec": "lz4",
+        "compressed_fraction": 0.8607246461978628,
+        "decoder_mib_s": 4370.247350739202
+      },
+      {
+        "layout": "byte-planes",
+        "codec": "lzfse",
+        "compressed_fraction": 0.7156481782266917,
+        "decoder_mib_s": 1140.9794677738357
+      },
+      {
+        "layout": "byte-planes",
+        "codec": "zlib",
+        "compressed_fraction": 0.7082253448234117,
+        "decoder_mib_s": 850.1573157557389
+      },
+      {
+        "layout": "exponent-and-payload",
+        "codec": "lz4",
+        "compressed_fraction": 0.8570873165918775,
+        "decoder_mib_s": 4344.288283928428
+      },
+      {
+        "layout": "exponent-and-payload",
+        "codec": "lzfse",
+        "compressed_fraction": 0.7086645709581612,
+        "decoder_mib_s": 1131.6600053795642
+      },
+      {
+        "layout": "exponent-and-payload",
+        "codec": "zlib",
+        "compressed_fraction": 0.6999299861182852,
+        "decoder_mib_s": 940.7341709887794
+      }
+    ],
+    "decision": "Leave the checkpoint layout alone. The fast lossless LZ4 decode saved roughly 14% of file bytes before reconstruction and read overhead. LZFSE saved more bytes and took about four times as long to decode. Neither result is an end-to-end timing."
+  },
+  "darwin_residency_control": {
+    "page_bytes": 16384,
+    "pages": 256,
+    "cold_sparse_new_mapping_resident_pages": 0,
+    "new_mapping_after_file_cache_populated_resident_pages": 256,
+    "scope": "Local macOS test with two freshly mapped 4 MiB ranges in a disposable file. The cold range was sparse. The cached range was written and checked by positional I/O before mapping."
+  },
+  "adaptive": {
+    "scope": "One opt-in run of the packaged mixed read path, with default memory reservations. Page-cache residency was uncontrolled. The first-pass dump matched the trusted native frozen output.",
+    "package": {
+      "sha256": "c31128941c17376b8107d946cbb014ed857ff6e88e4070dd6fe53e6bbdfcd394",
+      "compiler": "0.17.0",
+      "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+      "patch_sha256": [
+        "cdd069c0d98cffe45e89478dffdfad78c598156dac823057d3e60db35b4f3e9f"
+      ]
+    },
+    "run": {
+      "sha256": "c31128941c17376b8107d946cbb014ed857ff6e88e4070dd6fe53e6bbdfcd394",
+      "returncode": 0,
+      "marks": [
+        [
+          1751170783707000,
+          "begin"
+        ],
+        [
+          1751170783719000,
+          "read"
+        ],
+        [
+          1751173527491000,
+          "end"
+        ]
+      ],
+      "wall_s": 149.45935195800848,
+      "embedding_ms": 2743.772,
+      "exact": true,
+      "output_ids": [
+        100,
+        45518,
+        107,
+        101,
+        50429
+      ],
+      "mapped_bytes": 520093696,
+      "positional_bytes": 956301312,
+      "timing": {
+        "peak_cuda_owned_device_buffer_bytes": null,
+        "peak_metal_owned_tensor_bytes": 10213191920,
+        "peak_process_rss_bytes": 7531823104,
+        "model_dir": "/Volumes/T9/antfly-models/diffusiongemma-public-bf16-qualification/generators/diffusiongemma",
+        "architecture": "diffusion-gemma",
+        "prompt_tokens": 22,
+        "output_tokens": 5,
+        "committed_blocks": 1,
+        "decoder_passes": 2,
+        "finish_reason": "length",
+        "load_and_prompt_ns": 22324208000,
+        "media_projection_ns": 0,
+        "prompt_prefill_ns": 39213682000,
+        "refinement_ns": 86837213000,
+        "committed_block_encode_ns": 0,
+        "request_ns": 126051047000,
+        "total_ns": 148375255000,
+        "first_commit_ns": 148375166000,
+        "first_commit_monotonic_ns": 1751314822511000,
+        "first_visible_ns": 148375240000
+      },
+      "logits_sha256": "9480a2349bba10e96b4f527484752d86fa4b24ac06b3c3af45a0ceb2662ea971",
+      "logits_bytes": 268435456,
+      "first_pass_ids_sha256": "19db19aa312c7fa6830589701cc6b9122493e26fc36bf6fac5844ab4d5de6e0a",
+      "first_pass_prompt_tokens": 22,
+      "first_pass_canvas_tokens": 256,
+      "matches_frozen_native_first_pass": true
+    }
   }
 }
