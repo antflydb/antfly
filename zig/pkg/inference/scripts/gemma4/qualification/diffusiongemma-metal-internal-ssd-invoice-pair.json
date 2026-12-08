@@ -1,0 +1,123 @@
+{
+  "assets": {
+    "host": "local M4 Max",
+    "assets": [
+      {
+        "asset": "generators/diffusiongemma/model.gguf",
+        "size": 50540836096,
+        "sha256": "e7f31d2c3be95fab113bbf7ee6b42241e21e457403de19b84f4efb11f835a066"
+      },
+      {
+        "asset": "generators/diffusiongemma/mmproj.gguf",
+        "size": 1194827616,
+        "sha256": "9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e"
+      },
+      {
+        "asset": "antfly",
+        "size": 68029848,
+        "sha256": "dab92a928b70afb57c69ad30231161733c19a57a3d61a896d5f404c2a75b78b4"
+      },
+      {
+        "asset": "antfly-fork-raw-media",
+        "size": 17169960,
+        "sha256": "3e6f295ad2e80d14fc44be1686eec606cdb26ba8bf288bbc1429124889541ed6"
+      },
+      {
+        "asset": "invoice.png",
+        "size": 29689,
+        "sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e"
+      },
+      {
+        "asset": "invoice-request.json",
+        "size": 2301,
+        "sha256": "fa4a7138155bb16a78908878ada8cff86e7a079b19e9a6439688a4d59d58e9eb"
+      }
+    ]
+  },
+  "prompt_sha256": "e067e82889058a3867f8801bfce780ce23273eb5e0f1df082be0284fab9d7fb2",
+  "native_first_pass_sha256": "773ac06c23b35a3552157379a00816c0154e7353c595a70d35a1b6d5de26d534",
+  "scope": "One local M4 Max raw invoice fork/native pair on the internal SSD. Warm decoder and projector files. Both launched during unrelated local Zig build activity. This is a contended pilot.",
+  "runs": [
+    {
+      "engine": "fork",
+      "code": 0,
+      "fresh_s": 471.429540708,
+      "ready_s": 279.39850137499997,
+      "first_output_s": 450.689461458,
+      "first_commit_s": 450.689461458,
+      "max_rss_bytes": 27724988416,
+      "warm_s": 6.986344750000001,
+      "other_compute_before": [
+        {
+          "cpu_pct": 99.1,
+          "name": "zig"
+        }
+      ],
+      "other_compute_after": [
+        {
+          "cpu_pct": 99.8,
+          "name": "zig"
+        }
+      ],
+      "stats": {
+        "prompt_n": "287",
+        "predicted_n": "15",
+        "prompt_prepare_ms": "0.773",
+        "wall_ms": "171291.137",
+        "decode_ms": "171285.653",
+        "blocks": "1",
+        "steps": "2",
+        "canvas": "256",
+        "n_ctx": "1024"
+      },
+      "correct_answer": true,
+      "placement": "31/31"
+    },
+    {
+      "engine": "native",
+      "code": 0,
+      "fresh_s": 65.20993937499998,
+      "ready_s": null,
+      "first_output_s": 64.774874125,
+      "first_commit_s": 64.669667,
+      "max_rss_bytes": 7795539968,
+      "warm_s": 7.343687332999991,
+      "other_compute_before": [
+        {
+          "cpu_pct": 99.4,
+          "name": "zig"
+        }
+      ],
+      "other_compute_after": [
+        {
+          "cpu_pct": 99.2,
+          "name": "zig"
+        }
+      ],
+      "correct_answer": true,
+      "output_sha256": "fd3ce82c0ec56ec2f6fae383f914e46129431552342ce5ee8f1e7765458d1536",
+      "prompt_sha256": "e067e82889058a3867f8801bfce780ce23273eb5e0f1df082be0284fab9d7fb2",
+      "exact": true,
+      "timing": {
+        "peak_cuda_owned_device_buffer_bytes": null,
+        "peak_metal_owned_tensor_bytes": 10332590320,
+        "peak_process_rss_bytes": 7795539968,
+        "architecture": "diffusion-gemma",
+        "prompt_tokens": 287,
+        "output_tokens": 15,
+        "committed_blocks": 1,
+        "decoder_passes": 2,
+        "finish_reason": "eos",
+        "load_and_prompt_ns": 13552441000,
+        "media_projection_ns": 5006974000,
+        "prompt_prefill_ns": 19694439000,
+        "refinement_ns": 31422204000,
+        "committed_block_encode_ns": 0,
+        "request_ns": 51119172000,
+        "total_ns": 64671613000,
+        "first_commit_ns": 64669667000,
+        "first_visible_ns": 64671033000
+      }
+    }
+  ]
+}
