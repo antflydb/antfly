@@ -152,6 +152,8 @@ fn encodeWithStorageOwnerDescriptorOwned(
         return error.UnsupportedRaftBatchProtocolVersion;
     if (try @import("../common/data_raft_protocol.zig").completionProtocolVersion(alloc, req)) |required| if (protocol_version < required)
         return error.UnsupportedRaftBatchProtocolVersion;
+    if (req.bind_context_artifact_output and protocol_version < @import("../common/data_raft_protocol.zig").batch_context_artifact_output_binding_protocol_version)
+        return error.UnsupportedRaftBatchProtocolVersion;
     if (req.commit_requires == .direct_enrichments and req.prepared_enrichments_json == null) return error.InvalidBatchRequest;
     const batch_json = try batch_api.encodeBatchRequest(alloc, req);
     defer alloc.free(batch_json);
@@ -307,6 +309,8 @@ fn decodeBatchValue(alloc: std.mem.Allocator, value: std.json.Value) !OwnedRepli
         try batch_api.parseInternalBatchValue(alloc, batch_value);
     errdefer batch.deinit(alloc);
     if (exact_prepare and !isFrozenPrepare(batch.req)) return error.InvalidReplicatedBatch;
+    if (batch.req.bind_context_artifact_output and protocol_version < @import("../common/data_raft_protocol.zig").batch_context_artifact_output_binding_protocol_version)
+        return error.UnsupportedRaftBatchProtocolVersion;
     if (try @import("../common/data_raft_protocol.zig").completionProtocolVersion(alloc, batch.req)) |required| if (protocol_version < required)
         return error.UnsupportedRaftBatchProtocolVersion;
     if (internal_batch_forwarding.graphTransactionProtocol(batch.req)) |required| {

@@ -1211,7 +1211,7 @@ pub fn planPublishIntent(alloc: Allocator, reader: Reader, plan: *Plan, doc_key:
 /// exactly `output_digest` (inside the publication's apply). A superseded
 /// generation drops the intent without publishing: the invalidation that
 /// superseded it already re-queued the document. Returns whether published.
-pub fn planPromoteIntent(alloc: Allocator, reader: Reader, plan: *Plan, doc_key: []const u8, artifact: []const u8, output_digest: Digest) !bool {
+pub fn planPromoteIntent(alloc: Allocator, reader: Reader, plan: *Plan, doc_key: []const u8, artifact: []const u8, output_digest: Digest, bind_output: bool) !bool {
     const key = try intentKeyAlloc(alloc, doc_key, artifact);
     defer alloc.free(key);
     const raw = (try reader.get(alloc, key)) orelse return false;
@@ -1247,6 +1247,7 @@ pub fn planPromoteIntent(alloc: Allocator, reader: Reader, plan: *Plan, doc_key:
         .queries = queries,
         .absent = try Conv.inputs(a, intent.absent),
         .retain_versions = intent.retain_versions,
+        .output_digest = if (bind_output) output_digest else null,
         .snapshot = intent.snapshot,
         .refresh_due_ms = intent.refresh_due_ms,
     }) catch |err| switch (err) {
@@ -2417,21 +2418,36 @@ test "publish intents promote only for the recorded output and generation" {
     try planPublishIntent(alloc, s.reader(), &plan, "doc", "summary", @splat(0xaa), .{ .capture = capture, .tuples = &.{t1}, .input_fingerprint = @splat(9), .inputs = &inputs, .published_at_ms = 5 });
     try commit(&s, &plan);
     // Another output (or none) leaves the intent pending.
-    try testing.expect(!try planPromoteIntent(alloc, s.reader(), &plan, "doc", "summary", @splat(0xbb)));
+    try testing.expect(!try planPromoteIntent(alloc, s.reader(), &plan, "doc", "summary", @splat(0xbb), false));
     try testing.expectEqual(@as(usize, 1), s.countPrefix(&familyPrefix(intent_family)));
-    try testing.expect(try planPromoteIntent(alloc, s.reader(), &plan, "doc", "summary", @splat(0xaa)));
+    try testing.expect(try planPromoteIntent(alloc, s.reader(), &plan, "doc", "summary", @splat(0xaa), false));
     try commit(&s, &plan);
     try testing.expectEqual(@as(usize, 0), s.countPrefix(&familyPrefix(intent_family)));
     var state = (try loadState(alloc, s.reader(), null, "doc", "summary")).?;
     defer state.deinit(alloc);
     try testing.expectEqual(Freshness.current, state.freshness);
     try testing.expectEqual(@as(u64, 1), state.published_version);
+    try testing.expect((try loadBoundManifest(alloc, s.reader(), "doc", "summary", "legacy")) == null);
+
+    const output = "protected output";
+    var digest: Digest = undefined;
+    Sha256.hash(output, &digest, .{});
+    try planPublishIntent(alloc, s.reader(), &plan, "doc", "summary", digest, .{ .capture = capture, .tuples = &.{t1}, .input_fingerprint = @splat(9), .inputs = &inputs, .published_at_ms = 6 });
+    try commit(&s, &plan);
+    try testing.expect((try loadBoundManifest(alloc, s.reader(), "doc", "summary", output)) == null);
+    try testing.expect(!try planPromoteIntent(alloc, s.reader(), &plan, "doc", "summary", @splat(0xbb), true));
+    try testing.expect(try planPromoteIntent(alloc, s.reader(), &plan, "doc", "summary", digest, true));
+    try commit(&s, &plan);
+    const bound = (try loadBoundManifest(alloc, s.reader(), "doc", "summary", output)).?;
+    defer alloc.free(bound);
+    try testing.expect((try loadBoundManifest(alloc, s.reader(), "doc", "summary", "replacement")) == null);
+
     // A superseded intent is dropped without publishing.
     _ = try planRegister(alloc, s.reader(), &plan, "doc", "summary", &.{t1}, @splat(2));
     try commit(&s, &plan);
     try planPublishIntent(alloc, s.reader(), &plan, "doc", "summary", @splat(0xcc), .{ .capture = capture, .tuples = &.{t1}, .input_fingerprint = @splat(9), .published_at_ms = 6 });
     try commit(&s, &plan);
-    try testing.expect(!try planPromoteIntent(alloc, s.reader(), &plan, "doc", "summary", @splat(0xcc)));
+    try testing.expect(!try planPromoteIntent(alloc, s.reader(), &plan, "doc", "summary", @splat(0xcc), true));
     try commit(&s, &plan);
     try testing.expectEqual(@as(usize, 0), s.countPrefix(&familyPrefix(intent_family)));
 }

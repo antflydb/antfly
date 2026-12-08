@@ -235,6 +235,19 @@ test "artifact publication upload control is private, bounded, and single purpos
     var recovered = try parseInternalBatchRequest(alloc, finalize);
     defer recovered.deinit(alloc);
     try std.testing.expectEqualDeep(recovery.request(), recovered.req.artifact_publication_transport.?);
+    try std.testing.expect(!recovered.req.bind_context_artifact_output);
+    const bound_finalize = try encodeBatchRequest(alloc, .{
+        .artifact_publication_transport = recovery.request(),
+        .bind_context_artifact_output = true,
+    });
+    defer alloc.free(bound_finalize);
+    var bound = try parseInternalBatchRequest(alloc, bound_finalize);
+    defer bound.deinit(alloc);
+    try std.testing.expect(bound.req.bind_context_artifact_output);
+    try std.testing.expectError(error.InvalidBatchRequest, parseBatchRequest(alloc, bound_finalize));
+    mixed = request;
+    mixed.bind_context_artifact_output = true;
+    try std.testing.expectError(error.InvalidBatchRequest, encodeBatchRequest(alloc, mixed));
     var abandoned = recovery;
     abandoned.action = .abandon;
     abandoned.observed_progress = @splat(4);
@@ -2394,6 +2407,11 @@ noinline fn finishBatchRequest(root: std.json.ObjectMap, allow_internal: bool, l
     out.req.artifact_catalog = if (out.artifact_catalog) |control| control.value else null;
     out.req.artifact_publication = if (out.artifact_publication) |control| control.value else null;
     out.req.artifact_publication_transport = if (out.artifact_publication_transport) |control| control.value else null;
+    if (root.get("_bind_context_artifact_output")) |binding| {
+        if (!allow_internal or binding != .bool or !binding.bool) return error.InvalidBatchRequest;
+        out.req.bind_context_artifact_output = true;
+        try db_types.validateContextArtifactOutputBinding(out.req);
+    }
     out.req.leann_record = if (out.leann_record_index) |name| .{ .index_name = name, .record = out.leann_record_bytes.? } else null;
     out.req.merge_proof_adoption = if (out.merge_proof_adoption) |control| control.value else null;
     out.req.writes = out.writes;
@@ -2716,6 +2734,7 @@ fn encodeBatchRequestOwned(alloc: std.mem.Allocator, req: db_types.BatchRequest,
     try db_types.validateLeannRecordCommand(req);
     if (req.sql_lock != null) try @import("../storage/pessimistic_lock/control.zig").validateBatch(req);
     try @import("../storage/db/group_source_contract.zig").validateRequest(req);
+    try db_types.validateContextArtifactOutputBinding(req);
     try @import("../storage/db/artifact_publication.zig").validateRequest(alloc, req);
     try @import("../storage/db/artifact_publication_transport.zig").validateBatchRequest(req);
     try validateRowPolicyPublicationRequest(req);
@@ -3035,6 +3054,7 @@ fn encodeBatchRequestOwned(alloc: std.mem.Allocator, req: db_types.BatchRequest,
         defer alloc.free(encoded);
         try writer.writeAll(encoded);
     }
+    if (req.bind_context_artifact_output) try writer.writeAll(",\"_bind_context_artifact_output\":true");
     if (req.leann_record) |command| {
         try writer.writeAll(",\"_merge_checkpoint\":{\"kind\":\"leann_record_v1\"},\"_leann_record\":{\"index_name\":");
         try std.json.Stringify.value(command.index_name, .{}, writer);

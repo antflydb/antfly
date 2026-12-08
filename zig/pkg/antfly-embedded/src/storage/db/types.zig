@@ -379,6 +379,8 @@ pub const BatchRequest = struct {
     /// Bounded authenticated upload stages for a large ordered publication.
     /// Only the owner leader proposes these private controls.
     artifact_publication_transport: ?@import("artifact_publication_transport.zig").Request = null,
+    /// Ordered publication semantics selected after data-Raft activation.
+    bind_context_artifact_output: bool = false,
     /// Leader-planned LEANN graph record (see storage/leann_replica.zig).
     /// Only the owner leader proposes it; replicas persist the committed
     /// bytes and apply them verbatim in log order. Never public JSON.
@@ -565,10 +567,20 @@ pub const BatchRequest = struct {
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        @setEvalBranchQuota(2000);
         try jw.beginObject();
         inline for (comptime std.meta.fieldNames(@This())) |reflected_name| {
             // Process-local; the wire carries no field for it.
             if (comptime std.mem.eql(u8, reflected_name, "seed_report")) continue;
+            // Old typed readers expect this field to be absent from legacy
+            // batches. The versioned envelopes carry it only when selected.
+            if (comptime std.mem.eql(u8, reflected_name, "bind_context_artifact_output")) {
+                if (self.bind_context_artifact_output) {
+                    try jw.objectField(reflected_name);
+                    try jw.write(true);
+                }
+                continue;
+            }
             try jw.objectField(reflected_name);
             if (comptime std.mem.eql(u8, reflected_name, "relational_integrity_generation_set") or std.mem.eql(u8, reflected_name, "restore_staging_scope") or std.mem.eql(u8, reflected_name, "restore_staging_plan_id")) {
                 if (@field(self, reflected_name)) |digest| {
@@ -5064,6 +5076,17 @@ pub const ExternalTransactionResolution = struct {
     ordered_receipt: ?OrderedApplyReceipt = null,
     resolved_participant: ?[]const u8 = null,
 };
+
+pub fn canBindContextArtifactOutput(req: BatchRequest) bool {
+    if (req.artifact_publication) |publication| {
+        return publication.mode == .publish and publication.producer_kind == .enrichment and publication.execution_identity != null;
+    }
+    return if (req.artifact_publication_transport) |transport| transport.action == .finalize else false;
+}
+
+pub fn validateContextArtifactOutputBinding(req: BatchRequest) !void {
+    if (req.bind_context_artifact_output and !canBindContextArtifactOutput(req)) return error.InvalidBatchRequest;
+}
 
 pub const OrderedApplyReceipt = struct {
     term: u64,

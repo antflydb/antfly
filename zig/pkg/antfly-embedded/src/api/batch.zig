@@ -170,6 +170,7 @@ const private_fields = [_][]const u8{
     "_artifact_catalog",
     "_artifact_publication",
     "_artifact_publication_transport",
+    "_bind_context_artifact_output",
     "_context_dependency",
     "_document_version_scheme",
     "_graph_deletes",

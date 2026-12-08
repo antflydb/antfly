@@ -76,7 +76,10 @@ pub const batch_seed_preparation_protocol_version: u16 = 77;
 pub const batch_dag_constraint_protocol_version: u16 = 78;
 /// The catalog admits document units whose fingerprint requires a v10 decoder.
 pub const batch_document_reader_provenance_protocol_version: u16 = 79;
-pub const batch_protocol_version: u16 = batch_document_reader_provenance_protocol_version;
+/// Version 80 binds an ordered context artifact's exact bytes to its
+/// lineage in the same write transaction.
+pub const batch_context_artifact_output_binding_protocol_version: u16 = 80;
+pub const batch_protocol_version: u16 = batch_context_artifact_output_binding_protocol_version;
 pub const maximum_decodable_batch_protocol_version: u16 = batch_protocol_version;
 pub const batch_split_origin_enrollment_protocol_version: u16 = 54;
 pub const batch_split_history_seed_protocol_version: u16 = 53;
