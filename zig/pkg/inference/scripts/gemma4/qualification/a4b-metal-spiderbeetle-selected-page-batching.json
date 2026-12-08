@@ -1,0 +1,58 @@
+{
+  "package": {
+    "sha256": "a1240bce3ded358a65eedab69b1509b2968c57a90f104343a118a83e116f7c5a",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+    "change_sha256": "660ca143e1fe26b3abdbb5a9dce06470338c1a8a8aaadf02f275dcfbda3c3f1f"
+  },
+  "active": true,
+  "advance": false,
+  "runs": [
+    {
+      "host": "spiderbeetle",
+      "input_tokens": "870",
+      "output_tokens": "32",
+      "rep": "0",
+      "arm": "eager-control-page",
+      "exit_code": "0",
+      "prefill_s": "20.645",
+      "decode_s": "8.139",
+      "process_s": "37.06218",
+      "prompt_file_sha256": "8e9a8c74c14a5f3a5ba2684207b5c1324058c3b6683b184ba2ea61aa47525052",
+      "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_ids_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "offloaded_layers": "",
+      "error": "",
+      "batched_projection": "0",
+      "slot_attempts": "0",
+      "slot_successes": "0",
+      "slot_uploads": "0",
+      "matches_frozen": true
+    },
+    {
+      "host": "spiderbeetle",
+      "input_tokens": "870",
+      "output_tokens": "32",
+      "rep": "0",
+      "arm": "eager-batch-page",
+      "exit_code": "0",
+      "prefill_s": "16.511",
+      "decode_s": "14.856",
+      "process_s": "32.046118",
+      "prompt_file_sha256": "8e9a8c74c14a5f3a5ba2684207b5c1324058c3b6683b184ba2ea61aa47525052",
+      "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_ids_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "offloaded_layers": "",
+      "error": "",
+      "batched_projection": "1",
+      "slot_attempts": "0",
+      "slot_successes": "0",
+      "slot_uploads": "0",
+      "matches_frozen": true
+    }
+  ],
+  "method": "One alternating-arm pilot on the 16 GiB Spiderbeetle with eager streamed expert weights. Both arms used selected expert page views. The candidate dispatched all eight page views together per projection. The frozen prompt and continuation IDs matched in both processes.",
+  "decision": "The candidate missed the required decode improvement and was removed from the working source. The single process-time improvement did not justify five repeated pairs given the decode regression."
+}

@@ -1,0 +1,51 @@
+{
+  "short_trace": {
+    "host": "Stinkbug",
+    "package_sha256": "3578b25bef019b45c7eeaa2c1837c348c76c880c807c23dd5d161e77b8e4b0d0",
+    "prompt_tokens": 29,
+    "output_tokens": 1,
+    "runs": [
+      {
+        "arm": "pair-shared",
+        "trace_sha256": "080471f4cc9d34996ff6b89cd26a732c2dee7c44b1ccf31dc529bce271ff39db",
+        "prefill_ms": 219,
+        "native_first_token": 236798,
+        "gpu_ms": 91.1624999716878,
+        "gpu_gaps_ms": 118.3870000531897,
+        "largest_gap_ms": 77.83137494698167,
+        "largest_gap_before_commit_ms": 77.29808294773102,
+        "full_model_mapping": true
+      },
+      {
+        "arm": "whole-model-ranges",
+        "trace_sha256": "6f27b1f3ab96efa7c2cee2e47bfb5fc385d9fcbcec345b1fd00f0c642ce43cb6",
+        "prefill_ms": 209,
+        "native_first_token": 236798,
+        "gpu_ms": 82.6887502335012,
+        "gpu_gaps_ms": 117.07749974448234,
+        "largest_gap_ms": 76.94037503097206,
+        "largest_gap_before_commit_ms": 76.39779102802277,
+        "full_model_mapping": true
+      },
+      {
+        "arm": "bank-ranges",
+        "trace_sha256": "aaa8b57cf0b390a21ea9dcde59ca54cbefb38306452e5ee55668435df422345e",
+        "prefill_ms": 214,
+        "native_first_token": 236798,
+        "gpu_ms": 151.82441659271717,
+        "gpu_gaps_ms": 53.14383341465145,
+        "largest_gap_ms": 0.9993750136345625,
+        "largest_gap_before_commit_ms": 0.9324163198471069,
+        "full_model_mapping": false
+      }
+    ]
+  },
+  "separate_medium_trace": {
+    "prompt_tokens": 870,
+    "output_tokens": 1,
+    "scope": "A separate resident-model run logged the host API interval. The short trace did not log this API call.",
+    "request_residency_ns": 81648791,
+    "allocation_bytes": 15074541568,
+    "log_sha256": "ad83f7b2c1483e4b479438c7f8c20846751bbbbec90619ad959da4399f589714"
+  }
+}
