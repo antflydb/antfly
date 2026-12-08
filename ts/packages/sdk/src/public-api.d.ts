@@ -8272,7 +8272,7 @@ export interface components {
              * @description Original terminal result when the state is committed.
              * @enum {string}
              */
-            outcome?: "applied" | "no_match" | "version_conflict" | "duplicate_key";
+            outcome?: "applied" | "no_match" | "version_conflict" | "duplicate_key" | "value_too_large";
         };
         SQLNotification: {
             channel: string;
