@@ -269,16 +269,23 @@ pub const CheckpointedApply = struct {
         return return_outcome.encode(result.rejection);
     }
 
-    pub fn raftReturnSnapshotHash(self: *const CheckpointedApply, alloc: std.mem.Allocator, group: u64, index: u64) ![32]u8 {
+    pub fn prepareRaftReturnSnapshot(self: *const CheckpointedApply, group: u64, index: u64) !raft.runtime.storage_iface.SnapshotSource {
         if (index != try self.appliedIndex(group)) return error.ConflictingHandoff;
-        const source = (try self.machine.prepareSnapshot(group, index)) orelse return error.HandoffSnapshotUnavailable;
+        return (try self.machine.prepareSnapshot(group, index)) orelse error.HandoffSnapshotUnavailable;
+    }
+
+    pub fn raftReturnSnapshotHash(self: *const CheckpointedApply, alloc: std.mem.Allocator, group: u64, index: u64) ![32]u8 {
+        const source = try self.prepareRaftReturnSnapshot(group, index);
         defer source.deinit();
         var image = try source.materialize(alloc);
         defer image.deinit(alloc);
         var hashing: std.Io.Writer.Hashing(std.crypto.hash.sha2.Sha256) = .init(&.{});
         switch (image) {
             .bytes => |bytes| try hashing.writer.writeAll(bytes),
-            .artifact => |artifact| try artifact.writeTo(&hashing.writer),
+            .artifact => |artifact| {
+                if (artifact.applicationManifest().len != 0) return error.UnsupportedHandoffSnapshot;
+                try artifact.writeTo(&hashing.writer);
+            },
         }
         try hashing.writer.flush();
         return hashing.hasher.finalResult();

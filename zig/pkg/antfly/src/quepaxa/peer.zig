@@ -21,6 +21,7 @@ const http = @import("antfly_local_sources").common_http_http_common;
 const replicated = @import("../common/replicated_write.zig");
 const route = @import("router.zig").peer_route;
 const raft_handoff = @import("../replication/handoff.zig");
+const return_export = @import("../replication/return_export.zig");
 
 pub fn Peer(comptime Log: type) type {
     const Wire = Log.PeerProtocol;
@@ -478,6 +479,15 @@ pub fn Peer(comptime Log: type) type {
             if (!self.log.config.ordered_membership) return error.FixedConfiguration;
             const bytes = try plan.encode(try std.math.add(u64, self.log.config.epoch, 1));
             return self.submitValueAfter(plan.cut - 1, 0, &bytes, random, max_rounds, true);
+        }
+
+        pub fn draftRaftReturn(self: *Self, application: anytype, destination: return_export.Destination, limits: return_export.Limits) !return_export.Draft {
+            const capture = blk: {
+                try self.mutex.lock(self.io);
+                defer self.mutex.unlock(self.io);
+                break :blk try return_export.pin(self.alloc, self.log, application, destination, limits.entries);
+            };
+            return capture.materialize(limits.snapshot_bytes);
         }
 
         /// Verify the sealed log, application image and local receipts under

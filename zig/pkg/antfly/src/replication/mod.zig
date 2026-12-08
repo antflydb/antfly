@@ -16,5 +16,6 @@
 //! Contracts shared by Antfly's replication engines.
 pub const application = @import("application.zig");
 pub const handoff = @import("handoff.zig");
+pub const return_export = @import("return_export.zig");
 pub const peer_resolver = @import("peer_resolver.zig");
 pub const applied_sink = @import("applied_sink.zig");

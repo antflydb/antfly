@@ -422,14 +422,18 @@ test "QuePaxa HTTP an optimistic predecessor cannot skip an intervening decision
 }
 
 test "QuePaxa HTTP old majority recovers a Raft return seal before admitting another write" {
-    try checkRaftReturn(false);
+    try checkRaftReturn(.recover);
 }
 
 test "QuePaxa HTTP a sealed Raft return plan cannot attest a different application image" {
-    try checkRaftReturn(true);
+    try checkRaftReturn(.crossed_image);
 }
 
-fn checkRaftReturn(crossed_image: bool) !void {
+test "QuePaxa HTTP writing after a Raft return draft prevents sealing its stale cut" {
+    try checkRaftReturn(.intervening_write);
+}
+
+fn checkRaftReturn(comptime scenario: enum { recover, crossed_image, intervening_write }) !void {
     const raft = @import("raft_engine");
     const storage = antfly.raft.storage;
     const Handoff = antfly.replication.handoff;
@@ -461,39 +465,48 @@ fn checkRaftReturn(crossed_image: bool) !void {
     try std.testing.expectEqual(@as(u64, 1), try writer.submit(11, command, random, 32));
     const source_root = try std.fmt.allocPrint(a, "{s}/writer", .{root});
     defer a.free(source_root);
-    const snapshot = blk: {
+    const destination: antfly.replication.return_export.Destination = .{
+        .migration = 64,
+        .group = group_id,
+        .incarnation = "22222222222222222222222222222222".*,
+        .voters = &.{ 21, 22, 23 },
+    };
+    var draft = blk: {
         var store = try Store.init(a, .{ .root_dir = source_root });
         defer store.deinit();
         var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() };
-        var application = antfly.quepaxa.Apply{ .machine = machine.stateMachine(), .cursor_ctx = &store, .read_cursor = applied };
+        const dir = try cluster.dir.dir.openDir(io, "writer", .{});
+        defer dir.close(io);
+        const observer: Cursor.Observer = .{ .ptr = &machine, .apply = Observer.apply, .rejection = Observer.rejection };
+        var application = try Cursor.openWithResults(io, dir, writer.log, machine.stateMachine(), .create, observer);
+        defer application.deinit();
+        const limits: antfly.replication.return_export.Limits = .{ .entries = 1, .snapshot_bytes = 4096 };
+        try std.testing.expectError(error.ConflictingHandoff, writer.draftRaftReturn(&application, destination, limits));
         try writer.applyThrough(1, &application, 1);
-        break :blk try machine.stateMachine().buildSnapshot(a, group_id) orelse return error.HandoffSnapshotUnavailable;
+        try std.testing.expectError(error.HandoffEntryLimitExceeded, writer.draftRaftReturn(&application, destination, .{ .entries = 0, .snapshot_bytes = 4096 }));
+        try std.testing.expectError(error.HandoffSnapshotTooLarge, writer.draftRaftReturn(&application, destination, .{ .entries = 1, .snapshot_bytes = 1 }));
+        break :blk try writer.draftRaftReturn(&application, destination, limits);
     };
-    defer a.free(snapshot);
-    if (crossed_image) {
-        const value = std.mem.indexOf(u8, snapshot, "yes") orelse return error.MissingSnapshotValue;
-        @memcpy(snapshot[value..][0..3], "bad");
+    defer draft.deinit();
+    if (scenario == .crossed_image) {
+        const crossed = try draft.arena.allocator().dupe(u8, draft.snapshot);
+        const value = std.mem.indexOf(u8, crossed, "yes") orelse return error.MissingSnapshotValue;
+        @memcpy(crossed[value..][0..3], "bad");
+        draft.snapshot = crossed;
+        std.crypto.hash.sha2.Sha256.hash(crossed, &draft.plan.snapshot_sha256, .{});
     }
-    const success = try @import("antfly").data.raft_return_writer.encodeOutcome(null);
-    const receipts = [_]Handoff.ReplayReceipt{.{ .index = 1, .request = 11, .value = Log.digest(11, command), .outcome = &success }};
-    var image_hash: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(snapshot, &image_hash, .{});
-    const migration: Handoff.ReturnPlan = .{
-        .migration = 64,
-        .source_group = group_id,
-        .source_epoch = 1,
-        .source_application = Store.handoff_application,
-        .source_incarnation = incarnation,
-        .cut = 2,
-        .prefix_hash = try writer.log.prefixHash(1),
-        .target_group = group_id,
-        .target_incarnation = "22222222222222222222222222222222".*,
-        .source_voters = &members,
-        .target_voters = &.{ 21, 22, 23 },
-        .snapshot_sha256 = image_hash,
-        .receipts_sha256 = try Handoff.replayReceiptHash(&receipts, 2),
-    };
+    const snapshot = draft.snapshot;
+    const receipts = draft.receipts;
+    const migration = draft.plan;
+    try std.testing.expectEqual(1, receipts.len);
+    try std.testing.expectEqual(11, receipts[0].request);
     const plan: Log.RaftReturn = .{ .cut = migration.cut, .plan_digest = try migration.digest() };
+    if (scenario == .intervening_write) {
+        try std.testing.expectEqual(@as(u64, 2), try writer.submit(12, "put:retained=new", random, 32));
+        try std.testing.expectError(error.PrefixChanged, writer.sealForRaft(plan, random, 32));
+        try std.testing.expectEqual(@as(u64, 3), try writer.submit(13, "put:retained=later", random, 32));
+        return;
+    }
     try std.testing.expectEqual(@as(u64, 2), try writer.sealForRaft(plan, random, 32));
     try std.testing.expectEqual(@as(u64, 2), try writer.sealForRaft(plan, random, 0));
     // Lose the decider before announcing the seal. The only available quorum
@@ -529,7 +542,7 @@ fn checkRaftReturn(crossed_image: bool) !void {
             const observer: Cursor.Observer = .{ .ptr = &machine, .apply = Observer.apply, .rejection = Observer.rejection };
             var application = try Cursor.openWithResults(io, dir, peer.log, machine.stateMachine(), .create, observer);
             defer application.deinit();
-            try std.testing.expectError(error.ConflictingHandoff, peer.attestRaftReturn(migration, &application, snapshot, &receipts, key));
+            try std.testing.expectError(error.ConflictingHandoff, peer.attestRaftReturn(migration, &application, snapshot, receipts, key));
             try peer.applyThrough(migration.cut, &application, 2);
         }
         var store = try Store.init(a, .{ .root_dir = projection });
@@ -538,18 +551,18 @@ fn checkRaftReturn(crossed_image: bool) !void {
         const observer: Cursor.Observer = .{ .ptr = &machine, .apply = Observer.apply, .rejection = Observer.rejection };
         var recovered = try Cursor.openWithResults(io, dir, peer.log, machine.stateMachine(), .recover, observer);
         defer recovered.deinit();
-        if (crossed_image) {
-            try std.testing.expectError(error.ConflictingHandoff, peer.attestRaftReturn(migration, &recovered, snapshot, &receipts, key));
+        if (scenario == .crossed_image) {
+            try std.testing.expectError(error.ConflictingHandoff, peer.attestRaftReturn(migration, &recovered, snapshot, receipts, key));
             continue;
         }
-        seal.* = try peer.attestRaftReturn(migration, &recovered, snapshot, &receipts, key);
+        seal.* = try peer.attestRaftReturn(migration, &recovered, snapshot, receipts, key);
         try std.testing.expectEqual(peer.log.config.node, seal.node);
         const result_file = try dir.openFile(io, "quepaxa-results.v1", .{ .mode = .read_write });
         defer result_file.close(io);
         try result_file.writePositionalAll(io, "bad", 0);
-        try std.testing.expectError(error.InvalidApplicationResult, peer.attestRaftReturn(migration, &recovered, snapshot, &receipts, key));
+        try std.testing.expectError(error.InvalidApplicationResult, peer.attestRaftReturn(migration, &recovered, snapshot, receipts, key));
     }
-    if (crossed_image) return;
+    if (scenario == .crossed_image) return;
 
     const authorization: Handoff.Authorization = .{ .verification_root = verification_root, .plan_digest = plan.plan_digest };
     const target_root = try std.fmt.allocPrint(a, "{s}/returned", .{root});
@@ -558,7 +571,7 @@ fn checkRaftReturn(crossed_image: bool) !void {
     {
         var returned = try Store.init(a, .{ .root_dir = target_root });
         defer returned.deinit();
-        try storage.WalReplicaState.stageRaftReturn(a, root, target_node, migration, authorization, &seals, snapshot, &receipts, &returned);
+        try storage.WalReplicaState.stageRaftReturn(a, root, target_node, migration, authorization, &seals, snapshot, receipts, &returned);
     }
     var returned = try Store.init(a, .{ .root_dir = target_root });
     defer returned.deinit();
