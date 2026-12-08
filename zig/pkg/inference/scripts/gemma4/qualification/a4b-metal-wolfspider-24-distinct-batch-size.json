@@ -1,0 +1,290 @@
+{
+  "host": "Wolfspider",
+  "package": {
+    "sha256": "db45c11ef0c28c8f80b838807c34a3fcbed69f0b7195f87775974013d82f9d60",
+    "revision": "23f9ea87a7",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig"
+  },
+  "sha256": {
+    "clip": "04695044a4767b1b409b75a222d549a9b6f6936350fffe817b06ebc0195055d6",
+    "decoder": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "projector": "a359953a076b877db30c31dbbb4c6d93b4a6e017ee5db5784247e4d4c0dd4f3b",
+    "exe": "db45c11ef0c28c8f80b838807c34a3fcbed69f0b7195f87775974013d82f9d60"
+  },
+  "prompt": "Describe what happens in this video.",
+  "scope": "Wolfspider, pinned 24-distinct-frame MP4 fixture. Warmed same decoder and projector, F16 KV, and native frozen natural output. Diagnostic runs establish actual projection batch sizes and are outside the timed 16-token batch-size gate. The ordinary streamed default is compared with batch caps two and eight. A separate explicit resident envelope admits scoped video decode and checks all 512 IDs.",
+  "runs": [
+    {
+      "arm": "default",
+      "cap": 16,
+      "fresh_s": 13.30923179211095,
+      "returncode": 0,
+      "diagnostic": true,
+      "offload": [
+        "+2026-12-08T17:44:47Z info  [default] gemma4_a4b_runtime: mode=streamed budget_mb=2048 kv_mb=512 safety_mb=64 expert_slots=8 model=/Users/ajroetker/antfly/.benchmark-results/a4b/goal-media"
+      ],
+      "media_prefill_ms": 11021,
+      "timing_ms": {
+        "load_model": 173,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 13036,
+        "total": 13209,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 4596,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 6425,
+        "decode_inner": 2015,
+        "text_decode_inner": 0,
+        "total_inner": 13036
+      },
+      "prompt_digest": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+      "scoped_video_decode": false,
+      "frames": 24,
+      "batches": 6,
+      "max_batch": 4,
+      "output_i32_sha256": "2332670739b3c80fe1c78e5574707063cf6ca687236c9b7f819904d2b30e9933"
+    },
+    {
+      "arm": "scoped",
+      "cap": 16,
+      "fresh_s": 11.708798207808286,
+      "returncode": 0,
+      "diagnostic": true,
+      "offload": [
+        "+2026-12-08T17:45:01Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b/goal-media"
+      ],
+      "media_prefill_ms": 10548,
+      "timing_ms": {
+        "load_model": 172,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 11216,
+        "total": 11389,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 4581,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 5967,
+        "decode_inner": 668,
+        "text_decode_inner": 0,
+        "total_inner": 11216
+      },
+      "prompt_digest": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+      "scoped_video_decode": true,
+      "frames": 24,
+      "batches": 6,
+      "max_batch": 4,
+      "output_i32_sha256": "2332670739b3c80fe1c78e5574707063cf6ca687236c9b7f819904d2b30e9933"
+    },
+    {
+      "arm": "scoped",
+      "cap": 512,
+      "fresh_s": 33.22979300003499,
+      "returncode": 0,
+      "diagnostic": false,
+      "offload": [
+        "+2026-12-08T17:45:14Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b/goal-media"
+      ],
+      "media_prefill_ms": 10569,
+      "timing_ms": {
+        "load_model": 173,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 32886,
+        "total": 33059,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 4593,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 5976,
+        "decode_inner": 22316,
+        "text_decode_inner": 0,
+        "total_inner": 32885
+      },
+      "prompt_digest": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+      "scoped_video_decode": true,
+      "output_i32_sha256": "1a58903b3df73b41a2b525c28411b7a205f4b92ac7c6ecd74091533fcd6067f0"
+    },
+    {
+      "arm": "8",
+      "cap": 16,
+      "fresh_s": 13.255783749977127,
+      "returncode": 0,
+      "diagnostic": true,
+      "offload": [
+        "+2026-12-08T17:45:47Z info  [default] gemma4_a4b_runtime: mode=streamed budget_mb=2048 kv_mb=512 safety_mb=64 expert_slots=8 model=/Users/ajroetker/antfly/.benchmark-results/a4b/goal-media"
+      ],
+      "media_prefill_ms": 10915,
+      "timing_ms": {
+        "load_model": 179,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 12926,
+        "total": 13106,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 4491,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 6424,
+        "decode_inner": 2011,
+        "text_decode_inner": 0,
+        "total_inner": 12926
+      },
+      "prompt_digest": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+      "scoped_video_decode": false,
+      "frames": 24,
+      "batches": 3,
+      "max_batch": 8,
+      "output_i32_sha256": "2332670739b3c80fe1c78e5574707063cf6ca687236c9b7f819904d2b30e9933"
+    },
+    {
+      "arm": "2",
+      "cap": 16,
+      "fresh_s": 13.901958958944306,
+      "returncode": 0,
+      "diagnostic": true,
+      "offload": [
+        "+2026-12-08T17:46:01Z info  [default] gemma4_a4b_runtime: mode=streamed budget_mb=2048 kv_mb=512 safety_mb=64 expert_slots=8 model=/Users/ajroetker/antfly/.benchmark-results/a4b/goal-media"
+      ],
+      "media_prefill_ms": 11562,
+      "timing_ms": {
+        "load_model": 176,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 13584,
+        "total": 13761,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 5138,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 6424,
+        "decode_inner": 2022,
+        "text_decode_inner": 0,
+        "total_inner": 13584
+      },
+      "prompt_digest": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+      "scoped_video_decode": false,
+      "frames": 24,
+      "batches": 12,
+      "max_batch": 2,
+      "output_i32_sha256": "2332670739b3c80fe1c78e5574707063cf6ca687236c9b7f819904d2b30e9933"
+    },
+    {
+      "arm": "default",
+      "cap": 16,
+      "fresh_s": 13.325166542083025,
+      "returncode": 0,
+      "diagnostic": false,
+      "offload": [
+        "+2026-12-08T17:46:16Z info  [default] gemma4_a4b_runtime: mode=streamed budget_mb=2048 kv_mb=512 safety_mb=64 expert_slots=8 model=/Users/ajroetker/antfly/.benchmark-results/a4b/goal-media"
+      ],
+      "media_prefill_ms": 11021,
+      "timing_ms": {
+        "load_model": 173,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 13051,
+        "total": 13225,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 4598,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 6423,
+        "decode_inner": 2030,
+        "text_decode_inner": 0,
+        "total_inner": 13051
+      },
+      "prompt_digest": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+      "scoped_video_decode": false,
+      "output_i32_sha256": "2332670739b3c80fe1c78e5574707063cf6ca687236c9b7f819904d2b30e9933"
+    },
+    {
+      "arm": "8",
+      "cap": 16,
+      "fresh_s": 13.373101792065427,
+      "returncode": 0,
+      "diagnostic": false,
+      "offload": [
+        "+2026-12-08T17:46:30Z info  [default] gemma4_a4b_runtime: mode=streamed budget_mb=2048 kv_mb=512 safety_mb=64 expert_slots=8 model=/Users/ajroetker/antfly/.benchmark-results/a4b/goal-media"
+      ],
+      "media_prefill_ms": 10934,
+      "timing_ms": {
+        "load_model": 176,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 12956,
+        "total": 13132,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 4506,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 6428,
+        "decode_inner": 2022,
+        "text_decode_inner": 0,
+        "total_inner": 12956
+      },
+      "prompt_digest": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+      "scoped_video_decode": false,
+      "output_i32_sha256": "2332670739b3c80fe1c78e5574707063cf6ca687236c9b7f819904d2b30e9933"
+    },
+    {
+      "arm": "2",
+      "cap": 16,
+      "fresh_s": 13.889584666816518,
+      "returncode": 0,
+      "diagnostic": false,
+      "offload": [
+        "+2026-12-08T17:46:44Z info  [default] gemma4_a4b_runtime: mode=streamed budget_mb=2048 kv_mb=512 safety_mb=64 expert_slots=8 model=/Users/ajroetker/antfly/.benchmark-results/a4b/goal-media"
+      ],
+      "media_prefill_ms": 11580,
+      "timing_ms": {
+        "load_model": 175,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 13600,
+        "total": 13776,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 5129,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 6451,
+        "decode_inner": 2020,
+        "text_decode_inner": 0,
+        "total_inner": 13600
+      },
+      "prompt_digest": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+      "scoped_video_decode": false,
+      "output_i32_sha256": "2332670739b3c80fe1c78e5574707063cf6ca687236c9b7f819904d2b30e9933"
+    }
+  ],
+  "resident_decode_gate": {
+    "exact_512": true,
+    "scoped_decode_ms": 22316
+  },
+  "gate": {
+    "reached_arms": [
+      "8",
+      "2"
+    ],
+    "eligible_arms": []
+  }
+}
