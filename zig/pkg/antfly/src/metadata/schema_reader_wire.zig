@@ -68,6 +68,10 @@ pub fn requiresTruncatePreparation(bytes: []const u8) bool {
     return requiresMarker(bytes, "truncate_preparation");
 }
 
+pub fn requiresRestoreAudienceBindings(bytes: []const u8) bool {
+    return requiresMarker(bytes, "audience_bindings");
+}
+
 pub fn requiresCoupledSchemaPolicy(bytes: []const u8) bool {
     return requiresMarker(bytes, "schema_pair") or requiresMarker(bytes, "policy_pair");
 }

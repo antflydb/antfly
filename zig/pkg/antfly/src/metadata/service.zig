@@ -3828,13 +3828,19 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command
         if (wire.requiresSqlViewIndexProofs(bytes) or wire.requiresSqlDocumentViewReaders(bytes)) metadata_topology_protocol.sql_document_view_indexes_version else 0
     else
         0;
+    const audience_version = switch (command) {
+        .apply_restore_staging => |bytes| if (wire.requiresRestoreAudienceBindings(bytes)) metadata_topology_protocol.restore_audience_bindings_version else 0,
+        .create_restore_job_with_staging => |request| if (wire.requiresRestoreAudienceBindings(request.plan_json)) metadata_topology_protocol.restore_audience_bindings_version else 0,
+        else => 0,
+    };
+    const envelope_version = @max(index_proof_version, audience_version);
     if (command == .apply_restore_staging and wire.requiresRestoreReservationOutcome(command.apply_restore_staging)) {
         // Marker detection is conservative on malformed JSON. Do not treat a
         // parse failure as a valid reservation-only capability floor.
         if (wire.catalogMarkers(command.apply_restore_staging) == null) return metadata_topology_protocol.current_version;
-        return @max(index_proof_version, metadata_topology_protocol.restore_reservation_outcome_version);
+        return @max(envelope_version, metadata_topology_protocol.restore_reservation_outcome_version);
     }
-    var required = @max(index_proof_version, try transitionBaseDecoderVersion(a, command));
+    var required = @max(envelope_version, try transitionBaseDecoderVersion(a, command));
     switch (command) {
         .apply_system_catalog => |bytes| {
             const Mutation = struct {
@@ -5169,6 +5175,14 @@ pub fn sealManagedTable(service: anytype, a: std.mem.Allocator, context: api_ope
     return std.json.Stringify.valueAlloc(a, ready.publication(), .{});
 }
 
+const CohortHttp = @import("../common/http/std_http_executor.zig").StdHttpExecutor;
+
+fn managedCohortHttpExecutor(service: anytype, local: *?CohortHttp) !@import("antfly_local_sources").common_http_http_common.RequestExecutor {
+    if (comptime @hasField(@TypeOf(service.raft.host), "http_host")) return service.raft.host.http_host.request_executor;
+    local.* = CohortHttp.init(service.alloc, try raft_host.peerHttpExecutorConfig(.{}));
+    return local.*.?.executor();
+}
+
 pub fn assembleManagedReplicaCohort(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, request: @import("managed_replica_cohort.zig").AssemblyRequest) ![]u8 {
     if (!context.setting_admin) return error.Forbidden;
     const cohort = @import("managed_replica_cohort.zig");
@@ -5190,10 +5204,12 @@ pub fn assembleManagedReplicaCohort(service: anytype, a: std.mem.Allocator, cont
             return admitManagedReplicaCohort(svc, alloc, input, assembled);
         }
     };
+    var local: ?CohortHttp = null;
+    defer if (local) |*executor| executor.deinit();
     const coordinator: @import("managed_cohort_coordinator.zig").Coordinator = .{
         .catalog = .{ .ptr = service, .read_page = Catalog.read, .prepare = Catalog.prepare, .admit = Catalog.admit },
         .transport = .{
-            .executor = service.raft.host.http_host.request_executor,
+            .executor = try managedCohortHttpExecutor(service, &local),
             .secret = service.internal_service_secret,
             .issuer = service.internal_service_issuer,
         },
@@ -5246,8 +5262,10 @@ pub fn reserveManagedCohortFiles(service: anytype, a: std.mem.Allocator, input: 
             alloc.free(response);
         }
     };
+    var local: ?CohortHttp = null;
+    defer if (local) |*executor| executor.deinit();
     const progress = try coordinator.reserveFiles(a, context, .{
-        .executor = service.raft.host.http_host.request_executor,
+        .executor = try managedCohortHttpExecutor(service, &local),
         .secret = service.internal_service_secret,
         .issuer = service.internal_service_issuer,
     }, work.value, .{ .ptr = service, .reserve = Writer.reserve });
@@ -27362,6 +27380,15 @@ test "row-policy coupled schema metadata175 is selected before historical catalo
     try std.testing.expectEqual(metadata_topology_protocol.coupled_schema_policy_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .apply_system_catalog = "{\"sql_relation\":{\"change\":{\"definition\":{\"policy_pair\":{}}}}}" })));
     try std.testing.expectEqual(metadata_topology_protocol.coupled_schema_policy_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .apply_sql_policy_publication = "{\"change\":{\"begin\":{\"schema_pair\":{}}}}" })));
     try std.testing.expect((try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .apply_system_catalog = "{\"schema_json\":\"schema_pair\",\"policy_pair\":null}" })) < metadata_topology_protocol.coupled_schema_policy_version);
+}
+
+test "restore audience bindings gate metadata before reservation outcomes" {
+    const a = std.testing.allocator;
+    const floor = metadata_topology_protocol.restore_audience_bindings_version;
+    const bound = "{\"record_reservation_outcome\":true,\"plan\":{\"audience_bindings\":[{\"source_table\":7,\"target_table\":17}]}}";
+    try std.testing.expectEqual(floor, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_restore_staging = bound }));
+    const legacy = "{\"record_reservation_outcome\":true,\"plan\":{}}";
+    try std.testing.expectEqual(metadata_topology_protocol.restore_reservation_outcome_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_restore_staging = legacy }));
 }
 
 test "SQL TRUNCATE preparation metadata177 precedes ordinary restore selectors" {

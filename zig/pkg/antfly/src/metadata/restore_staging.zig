@@ -844,6 +844,7 @@ pub const Plan = struct {
         // external parents became an optional part of the envelope.
         if (std.mem.eql(u8, name, "expected_incarnation")) return self.expected_incarnation == null;
         return (std.mem.eql(u8, name, "catalog_binding") and self.catalog_binding == null) or
+            (std.mem.eql(u8, name, "audience_bindings") and self.audience_bindings.len == 0) or
             (std.mem.eql(u8, name, "external_fk_parents") and self.external_fk_parents.len == 0) or
             (std.mem.eql(u8, name, "constraint_name_guard") and self.constraint_name_guard == null) or
             (std.mem.eql(u8, name, "type_retirement") and self.type_retirement == null) or
@@ -856,6 +857,7 @@ pub const Plan = struct {
     /// Authenticated server-issued aggregate manifest identity, not an
     /// independent set of user-selected table snapshot timestamps.
     cohort_digest: Digest,
+    audience_bindings: []const OwnerContract.AudienceBinding = &.{},
     source_location: []const u8 = "",
     source_connection: []const u8 = "",
     skipped_tables: []const []const u8 = &.{},
@@ -870,6 +872,50 @@ pub const Plan = struct {
 
     pub fn jsonStringify(self: Plan, jw: anytype) @TypeOf(jw.*).Error!void {
         try @import("antfly_local_sources").storage_db_relational_integrity_json.write(self, jw);
+    }
+
+    /// Called after verifying every selected table against the same aggregate
+    /// backup proof. Skipped and schema-only tables carry no restored rows.
+    pub fn bindCohortAudiences(self: *Plan, alloc: std.mem.Allocator) !void {
+        var count: usize = 0;
+        for (self.targets) |target| if (!target.empty_generation) {
+            count += 1;
+        };
+        if (count < 2) return;
+        const bindings = try alloc.alloc(OwnerContract.AudienceBinding, count);
+        errdefer alloc.free(bindings);
+        var index: usize = 0;
+        for (self.targets) |target| {
+            if (target.empty_generation) continue;
+            bindings[index] = .{ .source_table = target.source_table_id, .target_table = target.table.table_id };
+            index += 1;
+        }
+        std.mem.sort(OwnerContract.AudienceBinding, bindings, {}, OwnerContract.AudienceBinding.lessThan);
+        try self.validateCohortAudienceBindings(bindings);
+        self.audience_bindings = bindings;
+    }
+
+    fn validateCohortAudienceBindings(self: Plan, bindings: []const OwnerContract.AudienceBinding) !void {
+        if (bindings.len == 0) return;
+        if (bindings.len < 2 or self.preparing_sources) return error.InvalidRestoreStaging;
+        try OwnerContract.AudienceBinding.validateList(bindings);
+        var first: ?@import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Fence = null;
+        var expected_count: usize = 0;
+        for (self.targets) |target| {
+            if (target.empty_generation) continue;
+            if (target.rewrite != null or target.population != null or target.source_artifacts.len == 0 or
+                OwnerContract.AudienceBinding.lookup(bindings, target.source_table_id) != target.table.table_id) return error.InvalidRestoreStaging;
+            expected_count += 1;
+            for (target.source_artifacts) |artifact| {
+                const seal = artifact.cohort_seal orelse return error.InvalidRestoreStaging;
+                const fence = seal.fence;
+                if (fence.role != .backup_snapshot or !fence.namespace.eql(artifact.source_namespace)) return error.InvalidRestoreStaging;
+                if (first) |prior| {
+                    if (prior.transition_id != fence.transition_id or prior.attempt != fence.attempt) return error.InvalidRestoreStaging;
+                } else first = fence;
+            }
+        }
+        if (bindings.len != expected_count) return error.InvalidRestoreStaging;
     }
 
     pub fn constraintNameTarget(self: Plan) !?Target {
@@ -968,6 +1014,7 @@ pub const Plan = struct {
         }
         if (std.mem.allEqual(u8, &self.id, 0) or std.mem.allEqual(u8, &self.cohort_digest, 0) or
             self.targets.len == 0 or self.targets.len > 128 or self.external_fk_parents.len > 128) return error.InvalidRestoreStaging;
+        try self.validateCohortAudienceBindings(self.audience_bindings);
         if (try self.constraintNameTarget()) |target| {
             const guard = self.constraint_name_guard.?;
             const before = target.replace.?.table;
@@ -1783,6 +1830,7 @@ pub fn ownerScope(alloc: std.mem.Allocator, plan: Plan, plan_digest: Digest, tar
         .target_namespace = .{ .table_id = target.table.table_id, .shard_id = tables.rangeDocIdentityShardId(range), .range_id = tables.rangeDocIdentityRangeId(range) },
         .target_schema_digest = schema_digest,
         .preserve_artifacts = artifact.rewrite == null,
+        .audience_bindings = plan.audience_bindings,
         .rewrite = artifact.rewrite,
     };
 }
@@ -2697,6 +2745,41 @@ test "relational integrity restore staging pins an untouched FK parent and exact
     wrong.fences = &.{wrong_fence};
     bad.external_fk_parents = &.{wrong};
     try std.testing.expectError(error.InvalidRestoreStaging, bad.validate(alloc));
+}
+
+test "relational integrity restore staging binds audiences only across a verified common cut" {
+    const alloc = std.testing.allocator;
+    const ns_a: @FieldType(OwnerContract.Scope, "source_namespace") = .{ .table_id = 7, .shard_id = 101, .range_id = 101 };
+    const ns_b: @FieldType(OwnerContract.Scope, "source_namespace") = .{ .table_id = 9, .shard_id = 102, .range_id = 102 };
+    const common: @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Fence = .{
+        .role = .backup_snapshot,
+        .transition_id = 55,
+        .attempt = 3,
+        .peer_group_id = 101,
+        .owner_group_id = 101,
+        .namespace = ns_a,
+        .catalog_digest = @splat(1),
+    };
+    var second = common;
+    second.namespace = ns_b;
+    second.peer_group_id = 102;
+    second.owner_group_id = 102;
+    const first: SourceArtifact = .{ .target_group_id = 201, .source_namespace = ns_a, .format = .native, .snapshot_path = "first", .artifact_size_bytes = 1, .artifact_sha256 = @splat(1), .cohort_seal = .{ .fence = common, .digest = @splat(2) } };
+    var other = [_]SourceArtifact{.{ .target_group_id = 202, .source_namespace = ns_b, .format = .native, .snapshot_path = "second", .artifact_size_bytes = 1, .artifact_sha256 = @splat(2), .cohort_seal = .{ .fence = second, .digest = @splat(3) } }};
+    const targets = [_]Target{
+        .{ .source_table_id = 9, .table = .{ .table_id = 19, .name = "b" }, .ranges = &.{}, .source_artifacts = &other },
+        .{ .source_table_id = 7, .table = .{ .table_id = 17, .name = "a" }, .ranges = &.{}, .source_artifacts = &.{first} },
+        .{ .source_table_id = 11, .table = .{ .table_id = 21, .name = "schema_only" }, .ranges = &.{}, .empty_generation = true },
+    };
+    var plan: Plan = .{ .id = @splat(1), .cohort_digest = @splat(4), .targets = &targets };
+    try plan.bindCohortAudiences(alloc);
+    defer alloc.free(plan.audience_bindings);
+    const expected = [_]OwnerContract.AudienceBinding{ .{ .source_table = 7, .target_table = 17 }, .{ .source_table = 9, .target_table = 19 } };
+    try std.testing.expectEqualDeep(@as([]const OwnerContract.AudienceBinding, &expected), plan.audience_bindings);
+    const changed = [_]OwnerContract.AudienceBinding{ expected[0], .{ .source_table = 9, .target_table = 21 } };
+    try std.testing.expectError(error.InvalidRestoreStaging, plan.validateCohortAudienceBindings(&changed));
+    other[0].cohort_seal.?.fence.attempt += 1;
+    try std.testing.expectError(error.InvalidRestoreStaging, plan.validateCohortAudienceBindings(plan.audience_bindings));
 }
 
 test "relational integrity restore staging shares one plan across document and typed tables" {

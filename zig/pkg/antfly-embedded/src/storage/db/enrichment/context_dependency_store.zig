@@ -1842,27 +1842,32 @@ pub fn formatServerTableIdentity(buffer: *[max_server_table_identity_len]u8, tab
     return std.fmt.bufPrint(buffer, "srv:{d}", .{table_id}) catch unreachable;
 }
 
-/// A proven own-table source follows the restored table. References to an
-/// external table or a different archive retain their original scope.
-pub fn rebindRestoredOwnerAudience(alloc: Allocator, key: []const u8, source_table_id: u64, target_table_id: u64, source_digest: Digest, archive_scope: ?Digest) ![]const u8 {
+pub fn parseServerTableIdentity(identity: []const u8) ?u64 {
+    if (!std.mem.startsWith(u8, identity, "srv:") or identity.len > max_server_table_identity_len) return null;
+    const table = std.fmt.parseInt(u64, identity[4..], 10) catch return null;
+    var canonical: [max_server_table_identity_len]u8 = undefined;
+    return if (table != 0 and std.mem.eql(u8, identity, formatServerTableIdentity(&canonical, table))) table else null;
+}
+
+/// A proven owner and other selected tables from its common cut may follow
+/// their destination. An earlier archive retains its original scope.
+pub fn rebindRestoredAudience(alloc: Allocator, key: []const u8, scope: @import("../restore_staging_contract.zig").Scope, archive_scope: ?Digest) ![]const u8 {
     const offset = try publicationAudienceIdentityOffset(key);
     const identity = key[offset..];
-    var from_buf: [max_server_table_identity_len]u8 = undefined;
-    const from = formatServerTableIdentity(&from_buf, source_table_id);
     const local_identity = if (archive_scope) |digest| local: {
         const hex = std.fmt.bytesToHex(digest, .lower);
         const start = restored_audience_identity_prefix.len;
         const end = start + hex.len;
         if (!isUnqualifiedRestoredAudience(identity) or identity.len <= end or identity[end] != ':' or
-            !std.mem.eql(u8, identity[start..end], &hex)) return rebindPublicationAudienceToArchive(alloc, key, source_digest);
+            !std.mem.eql(u8, identity[start..end], &hex)) return rebindPublicationAudienceToArchive(alloc, key, scope.source_artifact_digest);
         break :local identity[end + 1 ..];
     } else identity;
-    if (local_identity.len == 0 or std.mem.eql(u8, local_identity, from)) {
-        var to_buf: [max_server_table_identity_len]u8 = undefined;
-        const to = formatServerTableIdentity(&to_buf, target_table_id);
-        return std.mem.concat(alloc, u8, &.{ key[0..offset], to });
-    }
-    return rebindPublicationAudienceToArchive(alloc, key, source_digest);
+    const source_table = if (local_identity.len == 0) scope.source_namespace.table_id else parseServerTableIdentity(local_identity) orelse
+        return rebindPublicationAudienceToArchive(alloc, key, scope.source_artifact_digest);
+    const target_table = if (source_table == scope.source_namespace.table_id) scope.target_namespace.table_id else @import("../restore_staging_contract.zig").AudienceBinding.lookup(scope.audience_bindings, source_table) orelse
+        return rebindPublicationAudienceToArchive(alloc, key, scope.source_artifact_digest);
+    var to_buf: [max_server_table_identity_len]u8 = undefined;
+    return std.mem.concat(alloc, u8, &.{ key[0..offset], formatServerTableIdentity(&to_buf, target_table) });
 }
 
 /// The frontier includes every declared source, even an empty result.

@@ -87,14 +87,15 @@ pub const batch_merge_context_audience_protocol_version: u16 = 82;
 pub const batch_merge_context_audience_tail_protocol_version: u16 = 83;
 /// Version 84 imports unresolved context audiences with staged restore artifacts.
 pub const batch_restore_context_audience_protocol_version: u16 = 84;
-/// Version 85 admits verified owner-table bindings while restoring audiences.
+/// Version 85 admits verified table bindings while restoring audiences.
 pub const batch_restore_owner_audience_protocol_version: u16 = 85;
 pub const batch_protocol_version: u16 = batch_restore_owner_audience_protocol_version;
 
 pub fn contextArtifactProtocolVersion(req: anytype) ?u16 {
-    if (req.restore_staging) |command| if (command.carriesArtifactAudiences()) {
-        return if (command.import_page.artifact_owner_audience_page) batch_restore_owner_audience_protocol_version else batch_restore_context_audience_protocol_version;
-    };
+    if (req.restore_staging) |command| {
+        if (command.bindsArtifactAudiences()) return batch_restore_owner_audience_protocol_version;
+        if (command.carriesArtifactAudiences()) return batch_restore_context_audience_protocol_version;
+    }
     if (req.online_source) |command| if (command.capturesContextAudiences()) return batch_merge_context_audience_tail_protocol_version;
     if (req.merge_page) |page| if (page.context_audience_keys.len != 0) {
         return if (page.phase == .tail) batch_merge_context_audience_tail_protocol_version else batch_merge_context_audience_protocol_version;

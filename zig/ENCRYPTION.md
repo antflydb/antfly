@@ -579,13 +579,16 @@ primary rows. A native snapshot with unscoped memberships uses the
 verified source artifact digest. Re-export preserves an earlier archive
 scope. Staged restore can bind an artifact's own-table source to the
 destination owner after verifying the source namespace and, for a
-portable decoder, the current manifest scope. An earlier archive scope
-or a cross-table source remains unresolved and continues to block use
-of that artifact. Upgrade every data voter to protocol 85 and standby
-readers to mutation format 34 before starting these restores. Restart
+portable decoder, the current manifest scope. An authenticated cluster
+backup also binds sources included in the same verified cut to their
+reserved destination tables. Older archive scopes and sources outside
+the restored data set, including skipped tables, remain unresolved and
+continue to block use of that artifact. Coordinate metadata protocol 282,
+data Raft protocol 85 and standby mutation format 34 before starting
+these restores. Restart
 unfinished staged restores of these backups that began on older
-writers. Cross-table destination bindings and qualification of older
-archives without audience records remain open.
+writers. Qualification of older archives without audience records
+remains open.
 
 The owner can return the union of recorded source identities for selected
 artifact names in one storage snapshot. A missing entry provides no

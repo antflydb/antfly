@@ -25879,6 +25879,7 @@ pub const ApiHttpServer = struct {
         };
         plan.source_location = req.location;
         plan.source_connection = req.connection orelse return error.InvalidRequest;
+        if (proof != null) try plan.bindCohortAudiences(a);
         const authorizer: stored_destination_authorization.Authorizer = .{ .manager = self.cfg.user_manager, .auth_enabled = self.cfg.auth_enabled };
         for (@constCast(plan.targets)) |*target| {
             const fingerprint = try stored_destination_authorization.destinationConfigFingerprintAlloc(a, target.table.replication_sources_json, target.table.indexes_json);

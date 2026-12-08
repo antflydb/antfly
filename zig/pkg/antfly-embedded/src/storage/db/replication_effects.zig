@@ -148,7 +148,8 @@ fn batchMutationVersion(request: db_types.BatchRequest) u32 {
         return if (page.phase == .tail) merge_context_audience_tail_version else merge_context_audience_version;
     };
     if (request.restore_staging) |command| {
-        if (command.carriesArtifactAudiences()) return if (command.import_page.artifact_owner_audience_page) restore_owner_audience_version else restore_context_audience_version;
+        if (command.bindsArtifactAudiences()) return restore_owner_audience_version;
+        if (command.carriesArtifactAudiences()) return restore_context_audience_version;
         if (command == .import_page and command.import_page.source_generation_proof_page) return 11;
     }
     if (request.restore_staging) |command| if (command == .install_generation_admissions) return 10;
@@ -1075,6 +1076,7 @@ pub fn decodeRestoreFinishForReplay(
             merge_proof_adoption: ?struct {} = null,
             restore_staging: ?struct {
                 finish: ?Finish = null,
+                begin: ?struct { audience_bindings: []const struct {} = &.{} } = null,
                 import_page: ?struct { artifact_audience_page: bool = false, artifact_owner_audience_page: bool = false } = null,
             } = null,
             online_source: ?struct {} = null,
@@ -1084,11 +1086,12 @@ pub fn decodeRestoreFinishForReplay(
     };
     var parsed = try std.json.parseFromSlice(Projection, alloc, record.payload, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
-    const restore_page = if (parsed.value.request.restore_staging) |staging| staging.import_page else null;
-    const restore_audience = restore_page != null and restore_page.?.artifact_audience_page;
-    const restore_owner_audience = restore_page != null and restore_page.?.artifact_owner_audience_page;
-    if (restore_audience != (parsed.value.schema_version == restore_context_audience_version or parsed.value.schema_version == restore_owner_audience_version) or
-        restore_owner_audience != (parsed.value.schema_version == restore_owner_audience_version)) return error.UnsupportedBatchMutationPayloadVersion;
+    if (parsed.value.request.restore_staging) |staging| {
+        const restore_audience = if (staging.import_page) |page| page.artifact_audience_page else false;
+        const binds_audience = if (staging.begin) |begin| begin.audience_bindings.len != 0 else if (staging.import_page) |page| page.artifact_owner_audience_page else false;
+        if (binds_audience != (parsed.value.schema_version == restore_owner_audience_version) or
+            (!binds_audience and restore_audience != (parsed.value.schema_version == restore_context_audience_version))) return error.UnsupportedBatchMutationPayloadVersion;
+    }
     if (parsed.value.index_owner_control != null or parsed.value.schema_version == @import("relational/indexes/owner_control.zig").envelope_version) {
         var control = try decodeBatchMutationRequest(alloc, record);
         defer control.deinit();

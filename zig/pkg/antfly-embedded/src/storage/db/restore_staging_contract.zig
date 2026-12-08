@@ -424,8 +424,44 @@ pub const Control = union(enum) {
         return self == .import_page and self.import_page.artifact_audience_page;
     }
 
+    pub fn bindsArtifactAudiences(self: Control) bool {
+        return switch (self) {
+            .begin => |scope| scope.audience_bindings.len != 0,
+            .import_page => |page| page.artifact_owner_audience_page,
+            else => false,
+        };
+    }
+
     pub fn jsonStringify(self: @This(), jw: anytype) @TypeOf(jw.*).Error!void {
         try @import("relational/integrity/json.zig").write(self, jw);
+    }
+};
+
+pub const AudienceBinding = struct {
+    source_table: u64,
+    target_table: u64,
+
+    pub fn lessThan(_: void, lhs: AudienceBinding, rhs: AudienceBinding) bool {
+        return lhs.source_table < rhs.source_table;
+    }
+
+    fn compareSource(source_table: u64, binding: AudienceBinding) std.math.Order {
+        return std.math.order(source_table, binding.source_table);
+    }
+
+    pub fn lookup(bindings: []const AudienceBinding, source_table: u64) ?u64 {
+        const index = std.sort.binarySearch(AudienceBinding, bindings, source_table, compareSource) orelse return null;
+        return bindings[index].target_table;
+    }
+
+    pub fn validateList(bindings: []const AudienceBinding) !void {
+        if (bindings.len > 128) return error.InvalidRestoreStagingCommand;
+        var previous: u64 = 0;
+        for (bindings) |binding| {
+            if (binding.source_table <= previous or binding.target_table == 0 or binding.source_table == binding.target_table)
+                return error.InvalidRestoreStagingCommand;
+            previous = binding.source_table;
+        }
     }
 };
 
@@ -436,6 +472,7 @@ pub const Scope = struct {
             (std.mem.eql(u8, name, "graph_retirement_digest") and self.graph_retirement_digest == null) or
             (std.mem.eql(u8, name, "catalog_intent_digest") and self.catalog_intent_digest == null) or
             (std.mem.eql(u8, name, "frozen_base") and self.frozen_base == null) or
+            (std.mem.eql(u8, name, "audience_bindings") and self.audience_bindings.len == 0) or
             (std.mem.eql(u8, name, "population") and self.population == null);
     }
     plan_id: [16]u8,
@@ -446,6 +483,8 @@ pub const Scope = struct {
     target_namespace: identity.Namespace,
     target_schema_digest: Digest,
     preserve_artifacts: bool = false,
+    /// Canonical source-to-destination map from the verified common backup cut.
+    audience_bindings: []const AudienceBinding = &.{},
     /// A fresh, proven-pristine owner; never accepts source rows or artifacts.
     empty_generation: bool = false,
     native_empty_origin: ?@import("native_empty_origin.zig").Origin = null,
@@ -501,6 +540,7 @@ pub const Scope = struct {
     pub fn validateReservation(self: Scope) !void {
         try self.validatePopulation();
         try self.validateNativeEmptyOrigin();
+        try self.validateAudienceBindings();
         if (self.empty_generation and (self.preserve_artifacts or self.rewrite != null)) return error.InvalidRestoreStagingCommand;
         if (!self.empty_generation and self.graph_retirement_digest != null) return error.InvalidRestoreStagingCommand;
         if (self.rewrite) |rewrite| {
@@ -516,6 +556,7 @@ pub const Scope = struct {
     pub fn validate(self: Scope) !void {
         try self.validatePopulation();
         try self.validateNativeEmptyOrigin();
+        try self.validateAudienceBindings();
         if (self.empty_generation and (self.preserve_artifacts or self.rewrite != null or !std.mem.allEqual(u8, &self.source_artifact_digest, 0) or !std.mem.allEqual(u8, &self.source_descriptor_digest, 0))) return error.InvalidRestoreStagingCommand;
         if (!self.empty_generation and self.graph_retirement_digest != null) return error.InvalidRestoreStagingCommand;
         if (self.preserve_artifacts and self.rewrite != null) return error.InvalidRestoreStagingCommand;
@@ -529,6 +570,15 @@ pub const Scope = struct {
             (self.population == null and !(self.native_empty_origin != null and self.native_empty_origin.? == .schema_only_snapshot) and (self.source_namespace.table_id == 0 or self.source_namespace.table_id == self.target_namespace.table_id)))
             return error.InvalidRestoreStagingCommand;
     }
+
+    fn validateAudienceBindings(self: Scope) !void {
+        if (self.audience_bindings.len == 0) return;
+        try AudienceBinding.validateList(self.audience_bindings);
+        if (!self.preserve_artifacts or std.mem.allEqual(u8, &self.source_descriptor_digest, 0) or
+            AudienceBinding.lookup(self.audience_bindings, self.source_namespace.table_id) != self.target_namespace.table_id)
+            return error.InvalidRestoreStagingCommand;
+    }
+
     pub fn digest(self: Scope) Digest {
         var hash = std.crypto.hash.Blake3.init(.{});
         hash.update("antfly-restore-owner-scope-v1");
@@ -562,6 +612,18 @@ pub const Scope = struct {
             hash.update(&rows);
         }
         if (self.preserve_artifacts) hash.update("native-artifact-preservation-v1");
+        if (self.audience_bindings.len != 0) {
+            hash.update("restore-audience-bindings-v1");
+            var bytes: [8]u8 = undefined;
+            std.mem.writeInt(u64, &bytes, self.audience_bindings.len, .little);
+            hash.update(&bytes);
+            for (self.audience_bindings) |binding| {
+                std.mem.writeInt(u64, &bytes, binding.source_table, .little);
+                hash.update(&bytes);
+                std.mem.writeInt(u64, &bytes, binding.target_table, .little);
+                hash.update(&bytes);
+            }
+        }
         if (self.empty_generation) hash.update("empty-generation-v1");
         if (self.native_empty_origin) |origin| {
             hash.update("native-empty-origin-v1");

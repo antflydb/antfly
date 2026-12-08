@@ -13492,6 +13492,9 @@ pub const DB = struct {
                     var previous_artifact: ?[]const u8 = null;
                     var has_document_artifacts = false;
                     const audience = @import("enrichment/context_dependency_store.zig");
+                    const staging = @import("restore_staging.zig");
+                    var audience_progress: ?std.json.Parsed(staging.Progress) = null;
+                    defer if (audience_progress) |*progress| progress.deinit();
                     var owner_identity_buf: [audience.max_server_table_identity_len]u8 = undefined;
                     const owner_identity = audience.formatServerTableIdentity(&owner_identity_buf, self.core.identity_namespace.table_id);
                     for (page.artifacts) |artifact| {
@@ -13510,8 +13513,18 @@ pub const DB = struct {
                             if (!page.artifact_audience_page or artifact.value.len != 0) return error.InvalidRestoreStagingCommand;
                             const offset = audience.publicationAudienceIdentityOffset(artifact.key) catch return error.InvalidRestoreStagingCommand;
                             const identity = artifact.key[offset..];
-                            if (!audience.isUnqualifiedRestoredAudience(identity) and
-                                !(page.artifact_owner_audience_page and std.mem.eql(u8, identity, owner_identity))) return error.InvalidRestoreStagingCommand;
+                            if (!audience.isUnqualifiedRestoredAudience(identity)) {
+                                if (!page.artifact_owner_audience_page) return error.InvalidRestoreStagingCommand;
+                                if (!std.mem.eql(u8, identity, owner_identity)) {
+                                    const table = audience.parseServerTableIdentity(identity) orelse return error.InvalidRestoreStagingCommand;
+                                    if (audience_progress == null) audience_progress = try staging.Progress.decode(self.alloc, page.next);
+                                    const scoped = audience_progress.?.value.scope;
+                                    if (!std.mem.eql(u8, &page.scope, &scoped.digest())) return error.InvalidRestoreStagingCommand;
+                                    for (scoped.audience_bindings) |binding| {
+                                        if (binding.target_table == table) break;
+                                    } else return error.InvalidRestoreStagingCommand;
+                                }
+                            }
                         } else if (!(if (page.projection_page) isMergeArtifactKey(artifact.key) else isRestoreArtifactKey(artifact.key))) return error.InvalidRestoreStagingCommand;
                         if (previous_artifact) |previous| if (std.mem.order(u8, previous, artifact.key) != .lt) return error.InvalidRestoreStagingCommand;
                         previous_artifact = artifact.key;
@@ -51292,7 +51305,7 @@ pub const DB = struct {
                     (examined_artifacts != 0 and monotonicTimeNs() >= artifact_deadline)) break;
                 if (audience_pass) {
                     try audience.validatePublicationAudienceEntry(row.key, row.value);
-                    const scoped = try audience.rebindRestoredOwnerAudience(scratch, row.key, scope.source_namespace.table_id, scope.target_namespace.table_id, scope.source_artifact_digest, archive_scope);
+                    const scoped = try audience.rebindRestoredAudience(scratch, row.key, scope, archive_scope);
                     if (scoped.len > 1024 * 1024) return error.TransactionTooLarge;
                     if (artifacts.items.len != 0 and artifact_bytes + scoped.len > 16 * 1024 * 1024) break;
                     try artifacts.append(owned, .{ .key = try owned.dupe(u8, scoped), .value = "" });
@@ -173393,10 +173406,12 @@ test "db restore staged pages preserve publication audiences across bounded page
         .plan_id = @splat(1),
         .plan_digest = @splat(2),
         .source_artifact_digest = @splat(3),
+        .source_descriptor_digest = @splat(8),
         .source_namespace = source_options.identity_namespace.?,
         .target_namespace = target_options.identity_namespace.?,
         .target_schema_digest = staging.digest(schema),
         .preserve_artifacts = true,
+        .audience_bindings = &.{ .{ .source_table = 7, .target_table = 30 }, .{ .source_table = 10, .target_table = 20 } },
     };
     const raw = audience.publication_audience_prefix ++ "summary\x00\x00srv:20";
     const qualified = try audience.rebindPublicationAudienceToArchive(a, raw, scope.source_artifact_digest);
@@ -173405,6 +173420,7 @@ test "db restore staged pages preserve publication audiences across bounded page
     defer a.free(older);
     const raw_owner = audience.publication_audience_prefix ++ "own\x00\x00srv:10";
     const bound_owner = audience.publication_audience_prefix ++ "own\x00\x00srv:20";
+    const restored_source = audience.publication_audience_prefix ++ "related\x00\x00srv:30";
     const historical_owner = try audience.rebindPublicationAudienceToArchive(a, audience.publication_audience_prefix ++ "historical\x00\x00srv:10", @splat(4));
     defer a.free(historical_owner);
     {
@@ -173416,6 +173432,7 @@ test "db restore staged pages preserve publication audiences across bounded page
         try source.core.store.put(raw_owner, "");
         try source.core.store.put(audience.publication_audience_prefix ++ "own\x00\x00", "");
         try source.core.store.put(historical_owner, "");
+        try source.core.store.put(audience.publication_audience_prefix ++ "related\x00\x00srv:7", "");
     }
     var readonly = source_options;
     readonly.open_mode = .query_readonly;
@@ -173425,6 +173442,13 @@ test "db restore staged pages preserve publication audiences across bounded page
     defer target.close();
     try target.reserveRestoreStaging(a, scope.plan_id, scope.plan_digest, scope.target_namespace);
     try target.beginRestoreStaging(a, scope);
+    const begin_payload = try replication_effects_mod.encodeBatchMutationRequestAlloc(a, .{ .restore_staging = .{ .begin = scope } });
+    defer a.free(begin_payload);
+    const begin_record: @import("replication_record.zig").RecordView = .{ .kind = .batch_mutation, .payload_codec = .json, .cluster_id = 1, .timeline_id = 1, .epoch = 1, .lsn = 1, .previous_lsn = 0, .payload = begin_payload };
+    var replay_begin = try replication_effects_mod.decodeBatchMutationRequest(a, begin_record);
+    defer replay_begin.deinit();
+    try std.testing.expect(replay_begin.value.request.restore_staging.?.bindsArtifactAudiences());
+    try std.testing.expect(try replication_effects_mod.decodeRestoreFinishForReplay(a, begin_record) == null);
 
     var audience_pages: usize = 0;
     for (0..12) |i| {
@@ -173447,6 +173471,12 @@ test "db restore staged pages preserve publication audiences across bounded page
             try std.testing.expectEqual(@as(u32, replication_effects_mod.restore_owner_audience_version), replay.value.schema_version);
             try std.testing.expect(replay.value.request.restore_staging.?.carriesArtifactAudiences());
             try std.testing.expect(try replication_effects_mod.decodeRestoreFinishForReplay(a, record) == null);
+            const page = decoded.req.restore_staging.?.import_page;
+            if (page.artifacts.len == 1 and std.mem.eql(u8, page.artifacts[0].key, restored_source)) {
+                var invalid = decoded.req;
+                invalid.restore_staging.?.import_page.artifacts = &.{.{ .key = audience.publication_audience_prefix ++ "related\x00\x00srv:99", .value = "" }};
+                try std.testing.expectError(error.InvalidRestoreStagingCommand, target.batch(invalid));
+            }
         }
         try target.batch(decoded.req);
         target.close();
@@ -173458,7 +173488,7 @@ test "db restore staged pages preserve publication audiences across bounded page
     try target.batch(.{ .restore_staging = .{ .finish = .{ .scope = scope.digest(), .phase = .published } } });
     try std.testing.expectError(error.NotFound, target.core.store.get(a, raw));
     try std.testing.expectError(error.NotFound, target.core.store.get(a, raw_owner));
-    for ([_][]const u8{ qualified, older, bound_owner, historical_owner }) |key| {
+    for ([_][]const u8{ qualified, older, bound_owner, historical_owner, restored_source }) |key| {
         const value = try target.core.store.get(a, key);
         defer a.free(value);
         try std.testing.expectEqualStrings("", value);
@@ -173469,6 +173499,8 @@ test "db restore staged pages preserve publication audiences across bounded page
     try std.testing.expectError(error.Forbidden, audience.requirePublicationAudience(a, source_reader.reader(), &.{"summary"}, &.{ "srv:20", "srv:7" }));
     try std.testing.expectError(error.Forbidden, audience.requirePublicationAudience(a, source_reader.reader(), &.{"own"}, &.{"srv:10"}));
     try audience.requirePublicationAudience(a, source_reader.reader(), &.{"own"}, &.{"srv:20"});
+    try audience.requirePublicationAudience(a, source_reader.reader(), &.{"related"}, &.{"srv:30"});
+    try std.testing.expectError(error.Forbidden, audience.requirePublicationAudience(a, source_reader.reader(), &.{"related"}, &.{"srv:7"}));
     try std.testing.expectError(error.Forbidden, audience.requirePublicationAudience(a, source_reader.reader(), &.{"historical"}, &.{"srv:20"}));
 }
 
