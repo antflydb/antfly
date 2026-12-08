@@ -1105,7 +1105,7 @@ export interface paths {
         put?: never;
         /**
          * Execute a durable prepared SQL resource
-         * @description Uses the stored statement, namespace and immutable binding identities. Resource admission linearizes when its durable record is loaded; a later close or expiry does not cancel that already admitted execution. Mutation outcomes must be reconciled rather than replayed after ambiguous errors.
+         * @description Uses the stored statement, namespace and immutable binding identities. Resource admission linearizes when its durable record is loaded; a later close or expiry does not cancel that already admitted execution. Mutation outcomes with a managed write ticket can be observed or retried using the same ticket and bound parameters. Other ambiguous mutation outcomes require reconciliation before another submission.
          */
         post: operations["executePreparedSQL"];
         delete?: never;
@@ -8111,6 +8111,7 @@ export interface components {
         };
         SQLPreparedExecutionRequest: {
             read_requirements?: components["schemas"]["ReadRequirements"];
+            managed_write?: components["schemas"]["SQLManagedWriteRequest"];
             parameters?: unknown[];
             /** @default 128 */
             limit?: number;
