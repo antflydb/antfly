@@ -1,0 +1,106 @@
+{
+  "host": "Stinkbug",
+  "package_sha256": "cfcfbb06c5b2893d1c13183fecf11472d6971a5b30159e7cc22f40e89fc87de6",
+  "runs": [
+    {
+      "name": "diagnostic",
+      "cap": 5,
+      "returncode": 0,
+      "wall_s": 3.602195749990642,
+      "settings": {
+        "TERMITE_METAL_ENABLE_A4B_EXPERT_SLOT_ARENA": "1",
+        "TERMITE_METAL_ENABLE_A4B_EXPERT_SLOT_CHECKPOINT_REPLAY": "1",
+        "ANTFLY_INFERENCE_METAL_TRACE_EXPERT_SLOT_CHECKPOINT": "1"
+      },
+      "admissions": [
+        "enabled=true replay=false active=false layers=30/30 top_k=8/8 arena=false populated=false frame=true",
+        "enabled=true replay=false active=false layers=30/30 top_k=8/8 arena=true populated=true frame=true",
+        "enabled=true replay=true active=false layers=30/30 top_k=8/8 arena=true populated=true frame=true",
+        "enabled=true replay=false active=false layers=30/30 top_k=8/8 arena=true populated=true frame=true",
+        "enabled=true replay=true active=false layers=30/30 top_k=8/8 arena=true populated=true frame=true",
+        "enabled=true replay=false active=false layers=30/30 top_k=8/8 arena=true populated=true frame=true",
+        "enabled=true replay=true active=false layers=30/30 top_k=8/8 arena=true populated=true frame=true"
+      ],
+      "exact": true,
+      "counters": {
+        "slot_arena_successes": 210,
+        "checkpoint_attempts": 3,
+        "checkpoint_all_hit_tokens": 0,
+        "checkpoint_miss_tokens": 3,
+        "checkpoint_replays": 3,
+        "slot_uploads": 736,
+        "slot_upload_bytes": 2472017920
+      },
+      "prefill_ms": 2121,
+      "decode_ms": 1214
+    },
+    {
+      "name": "default",
+      "cap": 16,
+      "returncode": 0,
+      "wall_s": 4.58280262502376,
+      "settings": {},
+      "admissions": [],
+      "exact": true,
+      "counters": {
+        "slot_arena_successes": 0,
+        "checkpoint_attempts": 0,
+        "checkpoint_all_hit_tokens": 0,
+        "checkpoint_miss_tokens": 0,
+        "checkpoint_replays": 0,
+        "slot_uploads": 0,
+        "slot_upload_bytes": 0
+      },
+      "prefill_ms": 2137,
+      "decode_ms": 2072
+    },
+    {
+      "name": "arena",
+      "cap": 16,
+      "returncode": 0,
+      "wall_s": 5.203483959077857,
+      "settings": {
+        "TERMITE_METAL_ENABLE_A4B_EXPERT_SLOT_ARENA": "1"
+      },
+      "admissions": [],
+      "exact": true,
+      "counters": {
+        "slot_arena_successes": 450,
+        "checkpoint_attempts": 0,
+        "checkpoint_all_hit_tokens": 0,
+        "checkpoint_miss_tokens": 0,
+        "checkpoint_replays": 0,
+        "slot_uploads": 2291,
+        "slot_upload_bytes": 7694827520
+      },
+      "prefill_ms": 2134,
+      "decode_ms": 2808
+    },
+    {
+      "name": "checkpoint",
+      "cap": 16,
+      "returncode": 0,
+      "wall_s": 6.792051709024236,
+      "settings": {
+        "TERMITE_METAL_ENABLE_A4B_EXPERT_SLOT_ARENA": "1",
+        "TERMITE_METAL_ENABLE_A4B_EXPERT_SLOT_CHECKPOINT_REPLAY": "1"
+      },
+      "admissions": [],
+      "exact": true,
+      "counters": {
+        "slot_arena_successes": 870,
+        "checkpoint_attempts": 14,
+        "checkpoint_all_hit_tokens": 0,
+        "checkpoint_miss_tokens": 14,
+        "checkpoint_replays": 14,
+        "slot_uploads": 2291,
+        "slot_upload_bytes": 7694827520
+      },
+      "prefill_ms": 2141,
+      "decode_ms": 4429
+    }
+  ],
+  "scope": "Stinkbug at 870 input tokens, with automatic execution mode, explicit streamed admission and default memory. One diagnostic at five outputs and one untraced launch per mode at 16 outputs. Both checkpoint opt-ins were explicitly enabled.",
+  "earlier_zero_attempt_cause": "The previous screen enabled the slot arena and cleared the checkpoint rollback flag but omitted the affirmative checkpoint opt-in.",
+  "advance_to_sustained": false
+}
