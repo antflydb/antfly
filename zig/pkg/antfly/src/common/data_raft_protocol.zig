@@ -89,10 +89,13 @@ pub const batch_merge_context_audience_tail_protocol_version: u16 = 83;
 pub const batch_restore_context_audience_protocol_version: u16 = 84;
 /// Version 85 admits verified table bindings while restoring audiences.
 pub const batch_restore_owner_audience_protocol_version: u16 = 85;
-pub const batch_protocol_version: u16 = batch_restore_owner_audience_protocol_version;
+/// Version 86 fences restored producers whose historical records are absent.
+pub const batch_restore_missing_audience_protocol_version: u16 = 86;
+pub const batch_protocol_version: u16 = batch_restore_missing_audience_protocol_version;
 
 pub fn contextArtifactProtocolVersion(req: anytype) ?u16 {
     if (req.restore_staging) |command| {
+        if (command.qualifiesMissingArtifactAudiences()) return batch_restore_missing_audience_protocol_version;
         if (command.bindsArtifactAudiences()) return batch_restore_owner_audience_protocol_version;
         if (command.carriesArtifactAudiences()) return batch_restore_context_audience_protocol_version;
     }

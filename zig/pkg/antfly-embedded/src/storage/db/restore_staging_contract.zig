@@ -191,6 +191,7 @@ pub const ImportPage = struct {
         return (std.mem.eql(u8, name, "population") and self.population == null) or
             (std.mem.eql(u8, name, "artifact_audience_page") and !self.artifact_audience_page) or
             (std.mem.eql(u8, name, "artifact_owner_audience_page") and !self.artifact_owner_audience_page) or
+            (std.mem.eql(u8, name, "artifact_missing_audience_page") and !self.artifact_missing_audience_page) or
             (std.mem.eql(u8, name, "document_timestamps") and self.document_timestamps == null);
     }
     expected: Digest,
@@ -206,8 +207,10 @@ pub const ImportPage = struct {
     artifact_page: bool = false,
     /// Admission and progress for a source with unresolved publication audiences.
     artifact_audience_page: bool = false,
-    /// The verified source may bind own-table memberships to this target.
+    /// The verified source may bind memberships to destinations in this scope.
     artifact_owner_audience_page: bool = false,
+    /// Scan for configured context producers whose history is missing.
+    artifact_missing_audience_page: bool = false,
     /// Replay explicit vectors/edges only after all target primary identities
     /// exist. Reuses the ordinary artifact journal and projection consumers.
     projection_page: bool = false,
@@ -430,6 +433,10 @@ pub const Control = union(enum) {
             .import_page => |page| page.artifact_owner_audience_page,
             else => false,
         };
+    }
+
+    pub fn qualifiesMissingArtifactAudiences(self: Control) bool {
+        return self == .import_page and self.import_page.artifact_missing_audience_page;
     }
 
     pub fn jsonStringify(self: @This(), jw: anytype) @TypeOf(jw.*).Error!void {

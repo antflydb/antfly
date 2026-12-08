@@ -45557,6 +45557,16 @@ fn consumerTests() type {
             var owner_decoded = try data_raft_batch.decode(alloc, owner_bytes);
             defer owner_decoded.deinit(alloc);
             try std.testing.expect(owner_decoded.batch.req.restore_staging.?.import_page.artifact_owner_audience_page);
+
+            const audit_floor = protocol.batch_restore_missing_audience_protocol_version;
+            request.restore_staging.?.import_page.artifact_missing_audience_page = true;
+            try std.testing.expectEqual(audit_floor, try DataServer.requiredRaftBatchProtocolVersion(alloc, request));
+            try std.testing.expectError(error.UnsupportedRaftBatchProtocolVersion, DataServer.raftBatchRequestForActiveProtocol(request, owner_floor, 100));
+            const audit_bytes = try data_raft_batch.encode(alloc, "docs", try DataServer.raftBatchRequestForActiveProtocol(request, audit_floor, 100));
+            defer alloc.free(audit_bytes);
+            var audit_decoded = try data_raft_batch.decode(alloc, audit_bytes);
+            defer audit_decoded.deinit(alloc);
+            try std.testing.expect(audit_decoded.batch.req.restore_staging.?.qualifiesMissingArtifactAudiences());
         }
 
         test "data runtime provisioned cache warmup defers the linked serving owner" {

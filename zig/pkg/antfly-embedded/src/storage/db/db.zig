@@ -13477,7 +13477,8 @@ pub const DB = struct {
                 },
                 .import_page, .rewrite_page => |page| {
                     if (req.writes.len +| req.deletes.len > 128 or page.timestamps.len != req.writes.len or page.next.len > 8 * 1024 * 1024) return error.InvalidRestoreStagingCommand;
-                    if ((page.artifact_owner_audience_page and !page.artifact_audience_page) or
+                    if ((page.artifact_missing_audience_page and !page.artifact_page) or
+                        (page.artifact_owner_audience_page and !page.artifact_audience_page) or
                         (page.artifact_audience_page and !page.artifact_page) or
                         page.artifacts.len > (if (page.source_generation_proof_page) @as(usize, 1024) else 128) or
                         @as(u8, @intFromBool(page.artifact_page)) + @as(u8, @intFromBool(page.projection_page)) + @as(u8, @intFromBool(page.source_generation_proof_page)) > 1 or
@@ -51262,13 +51263,69 @@ pub const DB = struct {
             var write_plan = if (!projections) try self.core.index_manager.acquireWritePlanSnapshot() else null;
             defer if (write_plan) |*view| view.release();
             var generated_embeddings: std.StringHashMapUnmanaged(void) = .empty;
+            var has_context_producers = false;
             if (write_plan) |view| for (view.plan().generated_templates) |request| {
                 if (request.kind == .dense_embedding or request.kind == .sparse_embedding)
                     try generated_embeddings.put(owned, requestEmbeddingName(request), {});
+                if (request.context_sources_json.len != 0) has_context_producers = true;
             };
+            if (has_context_producers and source.core.table_catalog.row_count == 0) {
+                const first_user = try artifacts_cursor.seekAtOrAfter(&.{internal_keys.user_namespace});
+                has_context_producers = if (first_user) |row| row.key.len != 0 and row.key[0] == internal_keys.user_namespace else false;
+            }
             const continuation = if (projections) &next.projection_cursor else &next.artifact_cursor;
             const audience = @import("enrichment/context_dependency_store.zig");
             const audience_prefix = &audience.publication_audience_prefix;
+            // This synthetic band sorts after both physical artifact bands.
+            // Inspect only declared producer names, never the corpus again.
+            const audit_prefix = "\xffrestore-context:";
+            if (!projections and std.mem.startsWith(u8, continuation.*, audit_prefix)) {
+                var names: std.ArrayList([]const u8) = .empty;
+                for (write_plan.?.plan().generated_templates) |request| {
+                    if (request.context_sources_json.len != 0) try names.append(owned, requestArtifactName(request));
+                }
+                std.mem.sort([]const u8, names.items, {}, struct {
+                    fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                        return std.mem.order(u8, a, b) == .lt;
+                    }
+                }.lessThan);
+                var last = continuation.*[audit_prefix.len..];
+                var missing: std.ArrayList(staging.Artifact) = .empty;
+                var bytes: usize = 0;
+                var examined: usize = 0;
+                const deadline = monotonicTimeNs() +| 100 * std.time.ns_per_ms;
+                for (names.items) |name| {
+                    if (std.mem.order(u8, name, last) != .gt) continue;
+                    if (cancellation.isCancelled()) return error.Canceled;
+                    if (missing.items.len == max_rows or examined == 1024 or (examined != 0 and monotonicTimeNs() >= deadline)) break;
+                    const prefix = try audience.publicationAudiencePrefixAlloc(alloc, name);
+                    defer alloc.free(prefix);
+                    const first = try artifacts_cursor.seekAtOrAfter(prefix);
+                    if (first == null or !std.mem.startsWith(u8, first.?.key, prefix)) {
+                        const size = prefix.len + audience.missing_restored_audience.len;
+                        if (size > 1024 * 1024) return error.TransactionTooLarge;
+                        if (bytes + size > 16 * 1024 * 1024) break;
+                        try missing.append(owned, .{ .key = try std.mem.concat(owned, u8, &.{ prefix, audience.missing_restored_audience }), .value = "" });
+                        bytes += size;
+                    }
+                    examined += 1;
+                    last = name;
+                } else {
+                    next.artifacts_complete = true;
+                }
+                next.artifact_cursor = if (next.artifacts_complete) "" else try std.mem.concat(owned, u8, &.{ audit_prefix, last });
+                const encoded_progress = try next.encode(owned);
+                return .{ .arena = arena, .phase = next.phase, .batch = .{ .sync_level = .write, .restore_staging = .{ .import_page = .{
+                    .expected = staging.digest(raw),
+                    .next = encoded_progress,
+                    .scope = scope.digest(),
+                    .timestamps = &.{},
+                    .artifact_page = true,
+                    .artifact_audience_page = true,
+                    .artifact_missing_audience_page = true,
+                    .artifacts = missing.items,
+                } } } };
+            }
             const audience_pass = !projections and std.mem.startsWith(u8, continuation.*, audience_prefix);
             const first_artifact_page = !projections and continuation.*.len == 0;
             const archive_scope = if (audience_pass) try @import("../portable_backup.zig").restoredAudienceArchiveScope(owned, source.core.store, scope.digest()) else null;
@@ -51403,6 +51460,8 @@ pub const DB = struct {
                     next.phase = .imported;
                 } else if (source_has_audience) {
                     continuation.* = audience_prefix;
+                } else if (has_context_producers) {
+                    continuation.* = audit_prefix;
                 } else next.artifacts_complete = true;
             } else continuation.* = try owned.dupe(u8, continuation.*);
             // Finish every arena allocation before copying its ownership into
@@ -51417,6 +51476,7 @@ pub const DB = struct {
                 .artifact_page = !projections,
                 .artifact_audience_page = audience_pass or source_has_audience,
                 .artifact_owner_audience_page = audience_pass or source_has_audience,
+                .artifact_missing_audience_page = !projections and has_context_producers and (first_artifact_page or std.mem.eql(u8, continuation.*, audit_prefix)),
                 .projection_page = projections,
                 .artifacts = artifacts.items,
             } } } };
@@ -173440,6 +173500,11 @@ test "db restore staged pages preserve publication audiences across bounded page
     defer source.close();
     var target = try DB.open(a, target_dir.path(), target_options);
     defer target.close();
+    const declaration = try contextSourcesTestDeclarationAlloc(a, "{\"organization\":{\"document\":{\"key_from\":\"/org\"},\"fields\":[\"voice\"]}}");
+    defer a.free(declaration);
+    for ([_][]const u8{ "legacy", "legacy_second", "own" }) |name| {
+        try target.addEnrichment(.{ .name = name, .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}", .context_sources_json = declaration });
+    }
     try target.reserveRestoreStaging(a, scope.plan_id, scope.plan_digest, scope.target_namespace);
     try target.beginRestoreStaging(a, scope);
     const begin_payload = try replication_effects_mod.encodeBatchMutationRequestAlloc(a, .{ .restore_staging = .{ .begin = scope } });
@@ -173451,7 +173516,8 @@ test "db restore staged pages preserve publication audiences across bounded page
     try std.testing.expect(try replication_effects_mod.decodeRestoreFinishForReplay(a, begin_record) == null);
 
     var audience_pages: usize = 0;
-    for (0..12) |i| {
+    var policy_pages: usize = 0;
+    for (0..20) |i| {
         var prepared = try target.prepareRestoreStagingPage(a, scope, &source, 1, .none);
         defer prepared.deinit();
         const request = prepared.batch orelse return error.TestUnexpectedResult;
@@ -173460,6 +173526,8 @@ test "db restore staged pages preserve publication audiences across bounded page
         var decoded = try wire.parseInternalBatchRequest(a, encoded);
         defer decoded.deinit(a);
         const carries = decoded.req.restore_staging.?.carriesArtifactAudiences();
+        const policy = decoded.req.restore_staging.?.qualifiesMissingArtifactAudiences();
+        if (policy) policy_pages += 1;
         if (i == 0) try std.testing.expect(carries);
         if (carries) {
             audience_pages += 1;
@@ -173468,7 +173536,8 @@ test "db restore staged pages preserve publication audiences across bounded page
             const record: @import("replication_record.zig").RecordView = .{ .kind = .batch_mutation, .payload_codec = .json, .cluster_id = 1, .timeline_id = 1, .epoch = 1, .lsn = i + 1, .previous_lsn = i, .payload = payload };
             var replay = try replication_effects_mod.decodeBatchMutationRequest(a, record);
             defer replay.deinit();
-            try std.testing.expectEqual(@as(u32, replication_effects_mod.restore_owner_audience_version), replay.value.schema_version);
+            const version: u32 = if (policy) replication_effects_mod.restore_missing_audience_version else replication_effects_mod.restore_owner_audience_version;
+            try std.testing.expectEqual(version, replay.value.schema_version);
             try std.testing.expect(replay.value.request.restore_staging.?.carriesArtifactAudiences());
             try std.testing.expect(try replication_effects_mod.decodeRestoreFinishForReplay(a, record) == null);
             const page = decoded.req.restore_staging.?.import_page;
@@ -173484,6 +173553,7 @@ test "db restore staged pages preserve publication audiences across bounded page
         if (prepared.phase == .imported) break;
     } else return error.TestUnexpectedResult;
     try std.testing.expect(audience_pages >= 3);
+    try std.testing.expect(policy_pages >= 3);
     try target.batch(.{ .restore_staging = .{ .finish = .{ .scope = scope.digest(), .phase = .validated } } });
     try target.batch(.{ .restore_staging = .{ .finish = .{ .scope = scope.digest(), .phase = .published } } });
     try std.testing.expectError(error.NotFound, target.core.store.get(a, raw));
@@ -173493,6 +173563,9 @@ test "db restore staged pages preserve publication audiences across bounded page
         defer a.free(value);
         try std.testing.expectEqualStrings("", value);
     }
+    // An ordinary new publication supplies its own source evidence, but the
+    // restored index may still contain contributions from unknown sources.
+    try target.core.store.put(audience.publication_audience_prefix ++ "legacy\x00\x00srv:20", "");
     var snapshot = try target.core.store.beginReadTxn();
     defer snapshot.abort();
     var source_reader: audience.TxnReader(@TypeOf(snapshot)) = .{ .txn = &snapshot };
@@ -173502,6 +173575,8 @@ test "db restore staged pages preserve publication audiences across bounded page
     try audience.requirePublicationAudience(a, source_reader.reader(), &.{"related"}, &.{"srv:30"});
     try std.testing.expectError(error.Forbidden, audience.requirePublicationAudience(a, source_reader.reader(), &.{"related"}, &.{"srv:7"}));
     try std.testing.expectError(error.Forbidden, audience.requirePublicationAudience(a, source_reader.reader(), &.{"historical"}, &.{"srv:20"}));
+    try std.testing.expectError(error.Forbidden, audience.requirePublicationAudience(a, source_reader.reader(), &.{"legacy"}, &.{"srv:20"}));
+    try std.testing.expectError(error.Forbidden, audience.requirePublicationAudience(a, source_reader.reader(), &.{"legacy_second"}, &.{"srv:20"}));
 }
 
 test "time series staged restore preserves timestamp presence sources and deleted revision floor" {

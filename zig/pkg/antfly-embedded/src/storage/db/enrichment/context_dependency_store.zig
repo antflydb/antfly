@@ -83,6 +83,9 @@ pub const pivot_family: u8 = 0x06;
 pub const publication_audience_family: u8 = 0x0b;
 pub const publication_audience_prefix = familyPrefix(publication_audience_family);
 pub const restored_audience_identity_prefix = "restore:";
+/// This producer was restored without historical access records. A later
+/// publication cannot establish which source data entered the older index.
+pub const missing_restored_audience = restored_audience_identity_prefix ++ "missing";
 
 pub fn isUnqualifiedRestoredAudience(identity: []const u8) bool {
     return std.mem.startsWith(u8, identity, restored_audience_identity_prefix);
@@ -1800,7 +1803,7 @@ test "document-scoped kinds follow the escaped document key" {
     try testing.expectEqual(@as(?u8, null), docScopedKind(&familyPrefix(subscription_family)));
 }
 
-fn publicationAudiencePrefixAlloc(alloc: Allocator, artifact: []const u8) ![]u8 {
+pub fn publicationAudiencePrefixAlloc(alloc: Allocator, artifact: []const u8) ![]u8 {
     var key: std.ArrayListUnmanaged(u8) = .empty;
     errdefer key.deinit(alloc);
     try key.appendSlice(alloc, &publication_audience_prefix);

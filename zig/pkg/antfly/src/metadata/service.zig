@@ -27382,7 +27382,7 @@ test "row-policy coupled schema metadata175 is selected before historical catalo
     try std.testing.expect((try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .apply_system_catalog = "{\"schema_json\":\"schema_pair\",\"policy_pair\":null}" })) < metadata_topology_protocol.coupled_schema_policy_version);
 }
 
-test "restore audience bindings gate metadata before reservation outcomes" {
+test "metadata service restore audience bindings gate before reservation outcomes" {
     const a = std.testing.allocator;
     const floor = metadata_topology_protocol.restore_audience_bindings_version;
     const bound = "{\"record_reservation_outcome\":true,\"plan\":{\"audience_bindings\":[{\"source_table\":7,\"target_table\":17}]}}";
