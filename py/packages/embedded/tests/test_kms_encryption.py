@@ -192,13 +192,16 @@ def kms(tmp_path, monkeypatch, request):
 def test_kms_requires_hybrid_before_sending_keys(require_native, tmp_path, kms):
     ring, calls, *_ = kms
     keyring = ring("writer", WRITER)
+    config = json.loads(keyring.read_text())
+    kms_options = config["keys"][0]["aws_kms"]
+    kms_options["tls_key_exchange"] = "compatible"
+    keyring.write_text(json.dumps(config))
     existing = tmp_path / "existing.aflite"
     with af.create(existing, file_keyring=keyring):
         pass
     assert ("TrentService.Encrypt", WRITER) in calls
 
-    config = json.loads(keyring.read_text())
-    config["keys"][0]["aws_kms"]["tls_key_exchange"] = "require_hybrid"
+    kms_options["tls_key_exchange"] = "require_hybrid"
     keyring.write_text(json.dumps(config))
     before = list(calls)
     with pytest.raises(af.errors.AntflyError):
