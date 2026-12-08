@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tarfile
@@ -45,6 +46,27 @@ FLAGS = [
     "--expt-relaxed-constexpr",
     "-arch=sm_89",
 ]
+
+
+def compiler_identity(version):
+    # Release and build identify the compiler; the banner's build timestamp
+    # differs between toolkit packagings of the same build.
+    return version.strip().splitlines()[-2:]
+
+
+def equivalent_cubins(cuobjdump, first, second):
+    # nvcc derives the _INTERNAL_ and anonymous-namespace hashes of internal
+    # symbols from build paths, so identical programs differ across checkouts.
+    def view(path, flag):
+        text = subprocess.check_output([cuobjdump, flag, str(path)], text=True)
+        return re.sub(r"_(INTERNAL|GLOBAL__N_)_[0-9a-f]{8}", r"_\1_", text).replace(
+            str(path), ""
+        )
+
+    return all(
+        view(first, flag) == view(second, flag)
+        for flag in ("-sass", "--dump-resource-usage", "--dump-elf-symbols")
+    )
 
 
 def sha(path):
@@ -215,15 +237,28 @@ def main():
                 staged.write_bytes(data)
                 staged.replace(path)
             print("wrote", output)
-        elif (
-            not output.is_file()
-            or output.read_bytes() != generated.read_bytes()
-            or not metadata.is_file()
-            or metadata.read_bytes() != record_bytes
-        ):
-            raise RuntimeError("GLiNER CUDA artifact is stale; rerun with --write")
         else:
-            print("GLiNER accurate Tensor Core artifact is current")
+            if not output.is_file() or not metadata.is_file():
+                raise RuntimeError("GLiNER CUDA artifact is stale; rerun with --write")
+            recorded = json.loads(metadata.read_text())
+            same_bytes = output.read_bytes() == generated.read_bytes()
+            if not same_bytes and not equivalent_cubins(cuobjdump, output, generated):
+                raise RuntimeError("GLiNER CUDA artifact is stale; rerun with --write")
+            record["artifact_sha256"] = sha(output)
+            if compiler_identity(recorded.get("nvcc_version", "")) == compiler_identity(
+                version
+            ):
+                record["nvcc_version"] = recorded["nvcc_version"]
+            if recorded != record:
+                raise RuntimeError("GLiNER CUDA metadata is stale; rerun with --write")
+            print(
+                "GLiNER accurate Tensor Core artifact is current"
+                + (
+                    ""
+                    if same_bytes
+                    else " (identical program; build-path symbol hashes differ)"
+                )
+            )
 
 
 if __name__ == "__main__":
