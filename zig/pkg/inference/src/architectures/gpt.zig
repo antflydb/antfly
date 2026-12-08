@@ -14906,6 +14906,11 @@ const DenseQwen3PrefillProbe = struct {
         probe.active = true;
         return true;
     }
+    // A frame owner must report its active frame; submission scopes take
+    // ownership only from backends that can (#1404).
+    fn hasActive(raw: *anyopaque) bool {
+        return self(raw).active;
+    }
     fn execute(raw: *anyopaque, request: *const ops.DecoderRuntimeGraphCommandPlanFrameRequest) !bool {
         const probe = self(raw);
         try std.testing.expect(probe.active);
@@ -14945,6 +14950,7 @@ const DenseQwen3PrefillProbe = struct {
         table.regions.decoder.planPrefillFrame = plan;
         table.regions.decoder.ensureLinearSlot = prepareHead;
         table.regions.commands.beginFrame = begin;
+        table.regions.commands.hasActiveFrame = hasActive;
         table.regions.decoder.executeGraphCommandPlanFrame = execute;
         table.regions.commands.submitAndWaitFrame = submit;
         table.regions.commands.cancelFrame = cancel;
