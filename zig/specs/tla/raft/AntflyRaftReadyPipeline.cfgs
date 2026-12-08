@@ -41,6 +41,80 @@ CONSTANTS
     MaxDenials = 1
     MaxExpiries = 0
     MaxInc = 4
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
+    BuggyRepeatHot = FALSE
+    BuggyEarlyContinuation = FALSE
+    BuggyDeniedContinuation = FALSE
+    BuggyOverBudget = FALSE
+    BuggyUnlockedProgress = FALSE
+    BuggySendBeforeDurable = FALSE
+    BuggyPrepareWhilePending = FALSE
+    BuggyHeartbeatAnyTerm = FALSE
+    BuggyPartialCompletion = FALSE
+    BuggyApplyUnstableEntries = FALSE
+    BuggyApplyAtAccept = FALSE
+    BuggySkipReadmission = FALSE
+    BuggyAcceptBeforeAdmission = FALSE
+    BuggyApplyConfBeforeAdmission = FALSE
+    BuggyAliasMessages = FALSE
+    BuggyUseLiveMembership = FALSE
+    BuggyIgnoreQuiesced = FALSE
+    BuggyDropOversized = FALSE
+    BuggyIgnoreApplyCeiling = FALSE
+    BuggyStaleResume = FALSE
+    BuggyPermitReuse = FALSE
+    BuggyContinuationPreemptsFair = FALSE
+    BuggyResumeWithoutPermit = FALSE
+SPECIFICATION Spec
+INVARIANTS
+    TypeOK
+    NoDuplicateFairVisit
+    FairCoverageBeforeContinuation
+    ContinuationRequiresProductiveAdvance
+    ReadyStepBudgetBounded
+    NoConcurrentGroupProcessing
+    DurableMessagesBacked
+    HeartbeatsCarryNoPendingPromise
+    AppliedInOrderOnce
+    ApplyRequiresCommitAndDurable
+    ReadmissionBoundsQueues
+    AcceptedReadyOwned
+    ConfChangeAppliedOnce
+    ReadyMessagesPreserved
+    SnapshotMembershipMatchesAppliedIndex
+    QuarantineFreezesGroup
+    QuarantinedReadyRetained
+    OversizedReadyNeedsPermit
+    ResumeFencedByIncident
+    PermitsScopedToRetainedReady
+
+==== sync tier=fast
+\* The production paths the trace conformance run exercises: inline (synchronous) persistence, groups registered and removed between rounds, and activity hints without Ready work. Otherwise as positive.
+CONSTANTS
+    N = 2
+    MaxReadySteps = 2
+    MaxIndex = 2
+    MaxTerm = 2
+    MaxPendingIO = 1
+    CapOut = 1
+    CapApply = 2
+    HotGroup = 0
+    BigGroup = 0
+    ConfGroup = 1
+    ConfIdx = 2
+    OversizeReasons = {}
+    CampaignGroups = {1}
+    HeartbeatGroups = {1, 2}
+    AppendGroups = {1}
+    RequestLane = FALSE
+    MaxDenials = 1
+    MaxExpiries = 0
+    MaxInc = 4
+    SyncPersist = TRUE
+    DynamicGroups = TRUE
+    ActivityHints = TRUE
     BuggyRepeatHot = FALSE
     BuggyEarlyContinuation = FALSE
     BuggyDeniedContinuation = FALSE
@@ -109,6 +183,9 @@ CONSTANTS
     MaxDenials = 1
     MaxExpiries = 0
     MaxInc = 4
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
     BuggyRepeatHot = FALSE
     BuggyEarlyContinuation = FALSE
     BuggyDeniedContinuation = FALSE
@@ -177,6 +254,9 @@ CONSTANTS
     MaxDenials = 1
     MaxExpiries = 1
     MaxInc = 6
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
     BuggyRepeatHot = FALSE
     BuggyEarlyContinuation = FALSE
     BuggyDeniedContinuation = FALSE
@@ -245,6 +325,9 @@ CONSTANTS
     MaxDenials = 1
     MaxExpiries = 1
     MaxInc = 5
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
     BuggyRepeatHot = FALSE
     BuggyEarlyContinuation = FALSE
     BuggyDeniedContinuation = FALSE
@@ -295,6 +378,9 @@ CONSTANTS
     MaxDenials = 2
     MaxExpiries = 1
     MaxInc = 6
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
     BuggyRepeatHot = FALSE
     BuggyEarlyContinuation = FALSE
     BuggyDeniedContinuation = FALSE
@@ -345,6 +431,9 @@ CONSTANTS
     MaxDenials = 1
     MaxExpiries = 1
     MaxInc = 6
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
     BuggyRepeatHot = FALSE
     BuggyEarlyContinuation = FALSE
     BuggyDeniedContinuation = FALSE
@@ -413,6 +502,9 @@ CONSTANTS
     MaxDenials = 1
     MaxExpiries = 0
     MaxInc = 4
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
     BuggyRepeatHot = TRUE
     BuggyEarlyContinuation = FALSE
     BuggyDeniedContinuation = FALSE
@@ -461,6 +553,9 @@ CONSTANTS
     MaxDenials = 1
     MaxExpiries = 0
     MaxInc = 4
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
     BuggyRepeatHot = FALSE
     BuggyEarlyContinuation = TRUE
     BuggyDeniedContinuation = FALSE
@@ -509,6 +604,9 @@ CONSTANTS
     MaxDenials = 1
     MaxExpiries = 0
     MaxInc = 4
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
     BuggyRepeatHot = FALSE
     BuggyEarlyContinuation = FALSE
     BuggyDeniedContinuation = TRUE
@@ -557,6 +655,9 @@ CONSTANTS
     MaxDenials = 1
     MaxExpiries = 0
     MaxInc = 4
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
     BuggyRepeatHot = FALSE
     BuggyEarlyContinuation = FALSE
     BuggyDeniedContinuation = FALSE
@@ -605,6 +706,9 @@ CONSTANTS
     MaxDenials = 1
     MaxExpiries = 0
     MaxInc = 4
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
     BuggyRepeatHot = FALSE
     BuggyEarlyContinuation = FALSE
     BuggyDeniedContinuation = FALSE
@@ -653,6 +757,9 @@ CONSTANTS
     MaxDenials = 1
     MaxExpiries = 0
     MaxInc = 4
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
     BuggyRepeatHot = FALSE
     BuggyEarlyContinuation = FALSE
     BuggyDeniedContinuation = FALSE
@@ -701,6 +808,9 @@ CONSTANTS
     MaxDenials = 1
     MaxExpiries = 0
     MaxInc = 4
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
     BuggyRepeatHot = FALSE
     BuggyEarlyContinuation = FALSE
     BuggyDeniedContinuation = FALSE
@@ -749,6 +859,9 @@ CONSTANTS
     MaxDenials = 1
     MaxExpiries = 0
     MaxInc = 4
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
     BuggyRepeatHot = FALSE
     BuggyEarlyContinuation = FALSE
     BuggyDeniedContinuation = FALSE
@@ -797,6 +910,9 @@ CONSTANTS
     MaxDenials = 1
     MaxExpiries = 0
     MaxInc = 4
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
     BuggyRepeatHot = FALSE
     BuggyEarlyContinuation = FALSE
     BuggyDeniedContinuation = FALSE
@@ -845,6 +961,9 @@ CONSTANTS
     MaxDenials = 1
     MaxExpiries = 0
     MaxInc = 4
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
     BuggyRepeatHot = FALSE
     BuggyEarlyContinuation = FALSE
     BuggyDeniedContinuation = FALSE
@@ -893,6 +1012,9 @@ CONSTANTS
     MaxDenials = 1
     MaxExpiries = 0
     MaxInc = 4
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
     BuggyRepeatHot = FALSE
     BuggyEarlyContinuation = FALSE
     BuggyDeniedContinuation = FALSE
@@ -941,6 +1063,9 @@ CONSTANTS
     MaxDenials = 1
     MaxExpiries = 0
     MaxInc = 4
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
     BuggyRepeatHot = FALSE
     BuggyEarlyContinuation = FALSE
     BuggyDeniedContinuation = FALSE
@@ -989,6 +1114,9 @@ CONSTANTS
     MaxDenials = 1
     MaxExpiries = 0
     MaxInc = 4
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
     BuggyRepeatHot = FALSE
     BuggyEarlyContinuation = FALSE
     BuggyDeniedContinuation = FALSE
@@ -1037,6 +1165,9 @@ CONSTANTS
     MaxDenials = 1
     MaxExpiries = 0
     MaxInc = 4
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
     BuggyRepeatHot = FALSE
     BuggyEarlyContinuation = FALSE
     BuggyDeniedContinuation = FALSE
@@ -1085,6 +1216,9 @@ CONSTANTS
     MaxDenials = 1
     MaxExpiries = 0
     MaxInc = 4
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
     BuggyRepeatHot = FALSE
     BuggyEarlyContinuation = FALSE
     BuggyDeniedContinuation = FALSE
@@ -1133,6 +1267,9 @@ CONSTANTS
     MaxDenials = 1
     MaxExpiries = 1
     MaxInc = 6
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
     BuggyRepeatHot = FALSE
     BuggyEarlyContinuation = FALSE
     BuggyDeniedContinuation = FALSE
@@ -1181,6 +1318,9 @@ CONSTANTS
     MaxDenials = 1
     MaxExpiries = 1
     MaxInc = 6
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
     BuggyRepeatHot = FALSE
     BuggyEarlyContinuation = FALSE
     BuggyDeniedContinuation = FALSE
@@ -1229,6 +1369,9 @@ CONSTANTS
     MaxDenials = 1
     MaxExpiries = 1
     MaxInc = 6
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
     BuggyRepeatHot = FALSE
     BuggyEarlyContinuation = FALSE
     BuggyDeniedContinuation = FALSE
@@ -1277,6 +1420,9 @@ CONSTANTS
     MaxDenials = 1
     MaxExpiries = 1
     MaxInc = 6
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
     BuggyRepeatHot = FALSE
     BuggyEarlyContinuation = FALSE
     BuggyDeniedContinuation = FALSE
@@ -1325,6 +1471,9 @@ CONSTANTS
     MaxDenials = 1
     MaxExpiries = 1
     MaxInc = 6
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
     BuggyRepeatHot = FALSE
     BuggyEarlyContinuation = FALSE
     BuggyDeniedContinuation = FALSE
@@ -1373,6 +1522,9 @@ CONSTANTS
     MaxDenials = 1
     MaxExpiries = 1
     MaxInc = 5
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
     BuggyRepeatHot = FALSE
     BuggyEarlyContinuation = FALSE
     BuggyDeniedContinuation = FALSE
@@ -1421,6 +1573,9 @@ CONSTANTS
     MaxDenials = 1
     MaxExpiries = 1
     MaxInc = 5
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
     BuggyRepeatHot = FALSE
     BuggyEarlyContinuation = FALSE
     BuggyDeniedContinuation = FALSE
