@@ -129,10 +129,12 @@ const Media = struct {
             const mime = declared orelse sniffPrefix(uri, kind) orelse return null;
             // Document loaders use the separate media_type field and take
             // the bytes directly from the source URI.
-            if (kind == .document or !data_uri.canEmbedMediaType(mime)) return mime;
-            value.* = .{ .string = try std.fmt.allocPrint(self.inline_allocator, "data:{s}{s},{s}", .{
-                mime, if (uri.encoding == .base64) @as([]const u8, ";base64") else "", uri.payload,
-            }) };
+            if (kind == .document) return mime;
+            const rewritten = data_uri.withEncodedPayload(self.inline_allocator, mime, uri.encoding, uri.payload) catch |err| switch (err) {
+                error.InvalidDataUri => return mime,
+                error.OutOfMemory => return err,
+            };
+            value.* = .{ .string = rewritten };
             return mime;
         }
         if (!bare or declared != null) return null;
@@ -143,7 +145,7 @@ const Media = struct {
             .payload = raw,
             .encoding = .base64,
         }, kind) orelse return null;
-        if (kind == .audio) value.* = .{ .string = try std.fmt.allocPrint(self.inline_allocator, "data:{s};base64,{s}", .{ mime, raw }) };
+        if (kind == .audio) value.* = .{ .string = try data_uri.withEncodedPayload(self.inline_allocator, mime, .base64, raw) };
         return mime;
     }
 };
@@ -224,7 +226,8 @@ test "httpx inference gateway media MIME charges URI rewrites to media and prese
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var budget: [128]u8 = undefined;
+    const expected_uri = "data:image/png;base64,iVBORw0KGgo=";
+    var budget: [expected_uri.len]u8 = undefined;
     var media = std.heap.FixedBufferAllocator.init(&budget);
     var request = try std.json.parseFromSliceLeaky(Value, a,
         \\{"input":[{"type":"media","data":"data:application/octet-stream;base64,iVBORw0KGgo="},{"type":"media","mime_type":"image/png;base64,AAAA","data":"data:application/octet-stream;base64,iVBORw0KGgo="}]}
@@ -232,7 +235,7 @@ test "httpx inference gateway media MIME charges URI rewrites to media and prese
     _ = try normalize(a, media.allocator(), &request, null, .content);
     const items = request.object.get("input").?.array.items;
     const rewritten = items[0].object.get("data").?.string;
-    try std.testing.expectEqualStrings("data:image/png;base64,iVBORw0KGgo=", rewritten);
+    try std.testing.expectEqualStrings(expected_uri, rewritten);
     try std.testing.expect(@intFromPtr(rewritten.ptr) >= @intFromPtr(&budget));
     try std.testing.expect(@intFromPtr(rewritten.ptr) < @intFromPtr(&budget) + budget.len);
     try std.testing.expectEqualStrings("data:application/octet-stream;base64,iVBORw0KGgo=", items[1].object.get("data").?.string);

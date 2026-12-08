@@ -732,8 +732,10 @@ pub fn chatImageDataUri(a: std.mem.Allocator, mime: []const u8, data: []const u8
         if (!data_uri.mediaTypesCompatible(mime, parsed.media_type)) return error.InvalidInferenceMedia;
         return data;
     }
-    if (!data_uri.canEmbedMediaType(mime)) return error.InvalidInferenceMedia;
-    return std.fmt.allocPrint(a, "data:{s};base64,{s}", .{ mime, data });
+    return data_uri.withEncodedPayload(a, mime, .base64, data) catch |err| switch (err) {
+        error.InvalidDataUri => error.InvalidInferenceMedia,
+        error.OutOfMemory => error.OutOfMemory,
+    };
 }
 
 const Base64Media = struct { mime: []const u8, data: []const u8 };

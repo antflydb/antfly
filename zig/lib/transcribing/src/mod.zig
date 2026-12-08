@@ -1073,7 +1073,7 @@ pub fn base64AudioSourceAlloc(a: Allocator, encoded: []const u8) ![]u8 {
         decoder.decode(header[0..len], prefix) catch break :detected "application/octet-stream";
         break :detected audio_codec.mimeForBytes(header[0..len]) catch "application/octet-stream";
     };
-    return std.fmt.allocPrint(a, "data:{s};base64,{s}", .{ mime, encoded });
+    return scraping.data_uri.withEncodedPayload(a, mime, .base64, encoded);
 }
 
 /// URL-only local callbacks share this compatibility boundary. The source is
