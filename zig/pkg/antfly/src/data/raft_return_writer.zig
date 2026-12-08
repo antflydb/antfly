@@ -18,6 +18,7 @@
 const std = @import("std");
 const qp = @import("quepaxa");
 const write_contract = @import("../common/replicated_write.zig");
+const request_identity = @import("../replication/request_identity.zig");
 const outcome_codec = @import("../replication/return_outcome.zig");
 const returned = @import("../raft/return_admission.zig");
 
@@ -31,19 +32,17 @@ pub fn application(store: anytype) returned.Application {
             return projection.verifyRaftReturn(group, cut, plan, applied);
         }
 
-        fn lookup(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, plan: [32]u8, command: write_contract.Command) !?write_contract.CommandResult {
+        fn lookup(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, plan: [32]u8, request_id: u128, invocation: returned.Invocation) !?write_contract.CommandResult {
             const projection: *Store = @ptrCast(@alignCast(ptr));
-            return outcome(projection, alloc, group, plan, command);
+            const receipt = (try projection.raftReturnReceiptMatching(alloc, group, plan, request_id, switch (invocation) {
+                .admitted => |bytes| .{ .encoded = qp.commandDigest(request_id, bytes) },
+                .canonical => |batch| .{ .logical = request_identity.digest(batch) },
+            })) orelse return null;
+            defer receipt.deinit(alloc);
+            return .{ .applied_index = receipt.index, .rejection = try outcome_codec.decode(receipt.outcome()) };
         }
     };
     return .{ .ptr = store, .vtable = &.{ .verify = Adapter.verify, .outcome = Adapter.lookup } };
-}
-
-fn outcome(store: anytype, alloc: std.mem.Allocator, group: u64, plan: [32]u8, command: write_contract.Command) !?write_contract.CommandResult {
-    const value = qp.commandDigest(command.request_id, command.bytes);
-    const receipt = (try store.raftReturnReceipt(alloc, group, plan, command.request_id, value)) orelse return null;
-    defer receipt.deinit(alloc);
-    return .{ .applied_index = receipt.index, .rejection = try outcome_codec.decode(receipt.outcome()) };
 }
 
 /// Borrow the guarded projection and the ordinary writer for the same mounted

@@ -17,6 +17,7 @@
 const std = @import("std");
 const SnapshotSource = @import("raft_engine").runtime.storage_iface.SnapshotSource;
 const handoff = @import("handoff.zig");
+const request_identity = @import("request_identity.zig");
 
 pub const Destination = struct {
     migration: u128,
@@ -123,6 +124,7 @@ pub fn pin(alloc: std.mem.Allocator, log: anytype, application: anytype, destina
             .request = entry.content.request,
             .value = entry.value,
             .outcome = try owned.dupe(u8, &outcome),
+            .request_digest = try request_identity.fromAdmitted(entry.content.bytes()),
         });
     }
     plan.receipts_sha256 = try handoff.replayReceiptHash(rows.items, plan.cut);

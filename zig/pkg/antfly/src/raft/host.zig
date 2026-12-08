@@ -1278,6 +1278,15 @@ pub const Host = struct {
         return .{ .accepted = try self.acceptLocalProposal(group_id, command.bytes, command.request_id) };
     }
 
+    /// Call under the Raft owner lock after authenticating the request.
+    /// Canonical client bytes can recover a receipt but cannot enter the log.
+    pub fn replayReturnedRequest(self: *Host, group_id: u64, request_id: u128, canonical: []const u8) !?writes.CommandResult {
+        if (!self.isLocalLeader(group_id)) return error.NotLeader;
+        const group = self.runtime_host.group(group_id) orelse return error.UnknownGroup;
+        const guard = returned.Guard.fromAdmission(group.cfg.raft_config.proposal_admission) orelse return null;
+        return guard.lookup(request_id, .{ .canonical = canonical });
+    }
+
     fn acceptLocalProposal(self: *Host, group_id: u64, data: []const u8, request_id: ?u128) !writes.AcceptedProposal {
         var index: ?u64 = null;
         const proposal = if (request_id) |id|

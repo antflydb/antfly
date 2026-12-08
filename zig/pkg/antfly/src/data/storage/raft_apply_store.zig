@@ -974,6 +974,10 @@ pub const RaftApplyStore = struct {
     /// Return an owned replay result for the original command. The returned
     /// record must be released with the same allocator.
     pub fn raftReturnReceipt(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, plan: [32]u8, request: u128, value: u256) !?ReturnReceipt {
+        return self.raftReturnReceiptMatching(alloc, group_id, plan, request, .{ .encoded = value });
+    }
+
+    pub fn raftReturnReceiptMatching(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, plan: [32]u8, request: u128, match: return_receipts.Match) !?ReturnReceipt {
         const io = self.runtimeIo();
         const shard = self.batchShard(group_id);
         shard.mutex.lockUncancelable(io);
@@ -992,23 +996,23 @@ pub const RaftApplyStore = struct {
             error.NotFound => return null,
             else => return err,
         };
-        if (record.len < return_receipts.receipt_header_len) return error.ConflictingHandoff;
-        if (std.mem.readInt(u256, record[8..40], .big) != value) return error.RequestConflict;
-        const index = std.mem.readInt(u64, record[0..8], .little);
-        if (index == 0 or index >= manifest.cut) return error.ConflictingHandoff;
-        return .{ .index = index, .encoded = try alloc.dupe(u8, record) };
+        const original = try return_receipts.Record.decode(record);
+        if (original.index == 0 or original.index >= manifest.cut or (!manifest.identified and original.request_digest != null))
+            return error.ConflictingHandoff;
+        if (!original.matches(match)) return error.RequestConflict;
+        return .{ .index = original.index, .outcome_bytes = try alloc.dupe(u8, &original.outcome) };
     }
 
     pub const ReturnReceipt = struct {
         index: u64,
-        encoded: []u8,
+        outcome_bytes: []u8,
 
         pub fn outcome(self: ReturnReceipt) []const u8 {
-            return self.encoded[return_receipts.receipt_header_len..];
+            return self.outcome_bytes;
         }
 
         pub fn deinit(self: ReturnReceipt, alloc: std.mem.Allocator) void {
-            alloc.free(self.encoded);
+            alloc.free(self.outcome_bytes);
         }
     };
 
@@ -1095,11 +1099,15 @@ pub const RaftApplyStore = struct {
                 }.lessThan);
                 var stream = return_receipts.Stream.init();
                 for (ordered) |receipt| {
-                    const record = try alloc.alloc(u8, try std.math.add(usize, return_receipts.receipt_header_len, receipt.outcome.len));
-                    defer alloc.free(record);
-                    std.mem.writeInt(u64, record[0..8], receipt.index, .little);
-                    std.mem.writeInt(u256, record[8..40], receipt.value, .big);
-                    @memcpy(record[return_receipts.receipt_header_len..], receipt.outcome);
+                    if (receipt.outcome.len != 4) return error.UnsupportedReturnOutcome;
+                    const original: return_receipts.Record = .{
+                        .index = receipt.index,
+                        .value = receipt.value,
+                        .outcome = receipt.outcome[0..4].*,
+                        .request_digest = receipt.request_digest,
+                    };
+                    var buffer: [return_receipts.max_record_len]u8 = undefined;
+                    const record = original.encode(&buffer);
                     const receipt_key = return_receipts.keyFor(receipt.request);
                     try stream.add(commit_index, &receipt_key, record);
                     try candidate.store.put(&receipt_key, record);
@@ -1109,8 +1117,10 @@ pub const RaftApplyStore = struct {
                     .cut = commit_index,
                     .count = stream.count,
                     .digest = stream.finish(),
+                    .identified = stream.identified,
                 };
-                try candidate.store.put(return_receipts.manifest_key, &manifest.encode());
+                var encoded_manifest: [return_receipts.Manifest.max_encoded_len]u8 = undefined;
+                try candidate.store.put(return_receipts.manifest_key, manifest.encode(&encoded_manifest));
                 try candidate.store.sync(true);
             }
         }

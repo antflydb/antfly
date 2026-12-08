@@ -18,6 +18,7 @@
 //! Receiver for routed shard mutations produced by ProvisionedTableWriteSource.
 //! The durable group application ID pins the baseline row codec.
 const std = @import("std");
+const request_identity = @import("../replication/request_identity.zig");
 const writes = @import("../api/table_writes.zig");
 const catalog = @import("../api/table_catalog.zig");
 const group_ops = @import("../api/internal_group_operations.zig");
@@ -807,9 +808,12 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             req.seed_report = null;
             try requireRows(req);
             if (req.sync_level != .write) return error.UnsupportedWriteGuarantee;
-            const canonical = try @import("raft_batch.zig").encode(a, table, req);
-            defer a.free(canonical);
-            const identity = RequestIdentity.init(id, canonical);
+            const fingerprint = blk: {
+                const canonical = try @import("raft_batch.zig").encode(a, table, req);
+                defer a.free(canonical);
+                break :blk request_identity.digest(canonical);
+            };
+            const identity: RequestIdentity = .{ .id = id, .digest = fingerprint };
             return self.batchRouted(a, fence, table, req, cancellation, null, null, false, identity);
         }
 
@@ -978,7 +982,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         if (try self.peer.committedRequest(a, identity.id)) |original| {
                             defer original.content.deinit(a);
                             if (original.index > prefix) continue;
-                            if (!identity.matches(original.content.bytes())) return error.RequestConflict;
+                            if (!std.meta.eql(try request_identity.fromAdmitted(original.content.bytes()), @as(?request_identity.Digest, identity.digest)))
+                                return error.RequestConflict;
                             // The quorum read has already applied the original
                             // command through the same durable result sink.
                             const result = self.peer.commandResult(original.index, id, original.content.bytes(), self.sink) catch
@@ -1039,7 +1044,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     if (work.identity) |identity| {
                         const batch = encoded;
                         defer a.free(batch);
-                        encoded = try identity.withBatch(a, batch);
+                        encoded = try request_identity.addToBatch(a, identity.digest, batch);
                     }
                     checkActive(source, fence, cancellation, deadline) catch |err| {
                         a.free(encoded);
@@ -1244,32 +1249,7 @@ const WriteQueue = struct {
     }
 };
 
-// The extra envelope field is ignored by the existing apply decoder. Keep it
-// in the exact command bytes so a retry can verify the logical batch while
-// retaining the original admission time and storage-owner descriptor.
-const RequestIdentity = struct {
-    id: u128,
-    digest: [64]u8,
-
-    const field = "{\"request_digest\":\"";
-
-    fn init(id: u128, canonical: []const u8) RequestIdentity {
-        var hash: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(canonical, &hash, .{});
-        return .{ .id = id, .digest = std.fmt.bytesToHex(hash, .lower) };
-    }
-
-    fn matches(self: RequestIdentity, batch: []const u8) bool {
-        const end = field.len + self.digest.len;
-        return batch.len > end + 1 and std.mem.startsWith(u8, batch, field) and
-            std.mem.eql(u8, batch[field.len..end], &self.digest) and std.mem.eql(u8, batch[end..][0..2], "\",");
-    }
-
-    fn withBatch(self: RequestIdentity, a: std.mem.Allocator, batch: []const u8) ![]u8 {
-        std.debug.assert(batch.len != 0 and batch[0] == '{');
-        return std.mem.concat(a, u8, &.{ field, &self.digest, "\",", batch[1..] });
-    }
-};
+const RequestIdentity = struct { id: u128, digest: request_identity.Digest };
 
 const QueuedRows = struct {
     req: types.BatchRequest,

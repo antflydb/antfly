@@ -19,6 +19,11 @@ const raft = @import("raft_engine");
 const handoff = @import("../replication/handoff.zig");
 const writes = @import("../common/replicated_write.zig");
 
+pub const Invocation = union(enum) {
+    admitted: []const u8,
+    canonical: []const u8,
+};
+
 /// Borrowed durable application verifier for an explicitly authorized shard.
 pub const Application = struct {
     ptr: *anyopaque,
@@ -26,7 +31,7 @@ pub const Application = struct {
 
     pub const VTable = struct {
         verify: *const fn (*anyopaque, u64, u64, [32]u8, u64) anyerror!void,
-        outcome: *const fn (*anyopaque, std.mem.Allocator, u64, [32]u8, writes.Command) anyerror!?writes.CommandResult,
+        outcome: *const fn (*anyopaque, std.mem.Allocator, u64, [32]u8, u128, Invocation) anyerror!?writes.CommandResult,
     };
 
     pub fn verifyRaftReturn(self: Application, group: u64, cut: u64, plan: [32]u8, applied: u64) !void {
@@ -69,7 +74,11 @@ pub const Guard = struct {
     }
 
     pub fn outcome(self: *const Guard, command: writes.Command) !?writes.CommandResult {
-        return self.application.vtable.outcome(self.application.ptr, self.alloc, self.group, self.plan, command);
+        return self.lookup(command.request_id, .{ .admitted = command.bytes });
+    }
+
+    pub fn lookup(self: *const Guard, request_id: u128, invocation: Invocation) !?writes.CommandResult {
+        return self.application.vtable.outcome(self.application.ptr, self.alloc, self.group, self.plan, request_id, invocation);
     }
 
     fn check(ptr: *anyopaque, context: raft.core.ProposalAdmission.Context) !void {

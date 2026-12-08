@@ -16,6 +16,7 @@
 //! Identity of a cold Raft-to-QuePaxa handoff. The host pins the source
 //! incarnation and application snapshot and authenticates receipt provenance.
 const std = @import("std");
+const request_identity = @import("request_identity.zig");
 const Mac = std.crypto.auth.hmac.sha2.HmacSha256;
 
 /// The control plane provisions the derived key to its source storage
@@ -256,7 +257,8 @@ pub const ReturnPlan = struct {
             if (entry.disposition != .execute) continue;
             if (matched == rows.len) return error.IncompleteHandoff;
             const row = rows[matched];
-            if (row.index != entry.slot.index or row.request != entry.content.request or row.value != entry.value)
+            if (row.index != entry.slot.index or row.request != entry.content.request or row.value != entry.value or
+                !std.meta.eql(row.request_digest, try request_identity.fromAdmitted(entry.content.bytes())))
                 return error.ConflictingHandoff;
             const outcome = try application.raftReturnOutcome(self.source_group, row.index, row.value, prefix);
             if (!std.mem.eql(u8, row.outcome, &outcome)) return error.ConflictingHandoff;
@@ -299,11 +301,23 @@ pub const AppliedCut = struct { index: u64, hash: [32]u8 };
 
 /// An application-supplied encoding of the exact durable command result.
 /// In particular, a rejected command still consumes its original request ID.
-pub const ReplayReceipt = struct { index: u64, request: u128, value: u256, outcome: []const u8 };
+pub const ReplayReceipt = struct {
+    index: u64,
+    request: u128,
+    value: u256,
+    outcome: []const u8,
+    request_digest: ?request_identity.Digest = null,
+};
+
+pub fn hasRequestDigests(rows: []const ReplayReceipt) bool {
+    for (rows) |row| if (row.request_digest != null) return true;
+    return false;
+}
 
 pub fn replayReceiptHash(rows: []const ReplayReceipt, cut: u64) ![32]u8 {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hash.update("Antfly QuePaxa replay receipts v1");
+    const identified = hasRequestDigests(rows);
+    hash.update(if (identified) "Antfly QuePaxa replay receipts v2" else "Antfly QuePaxa replay receipts v1");
     hashInt(&hash, @as(u64, @intCast(rows.len)));
     var prior: u64 = 0;
     for (rows) |row| {
@@ -313,6 +327,10 @@ pub fn replayReceiptHash(rows: []const ReplayReceipt, cut: u64) ![32]u8 {
         hashInt(&hash, row.value);
         hashInt(&hash, @as(u64, @intCast(row.outcome.len)));
         hash.update(row.outcome);
+        if (identified) {
+            hashInt(&hash, @as(u8, @intFromBool(row.request_digest != null)));
+            if (row.request_digest) |fingerprint| hash.update(&fingerprint);
+        }
         prior = row.index;
     }
     return hash.finalResult();

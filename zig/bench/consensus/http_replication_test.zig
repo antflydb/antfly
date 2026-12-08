@@ -429,11 +429,15 @@ test "QuePaxa HTTP a sealed Raft return plan cannot attest a different applicati
     try checkRaftReturn(.crossed_image);
 }
 
+test "QuePaxa HTTP a sealed Raft return plan cannot attest a different request fingerprint" {
+    try checkRaftReturn(.crossed_request);
+}
+
 test "QuePaxa HTTP writing after a Raft return draft prevents sealing its stale cut" {
     try checkRaftReturn(.intervening_write);
 }
 
-fn checkRaftReturn(comptime scenario: enum { recover, crossed_image, intervening_write }) !void {
+fn checkRaftReturn(comptime scenario: enum { recover, crossed_image, crossed_request, intervening_write }) !void {
     const raft = @import("raft_engine");
     const storage = antfly.raft.storage;
     const Handoff = antfly.replication.handoff;
@@ -461,7 +465,19 @@ fn checkRaftReturn(comptime scenario: enum { recover, crossed_image, intervening
     const random = rng.random();
     const writer = &cluster.peers[0];
     try std.testing.expectError(error.PrefixChanged, writer.sealForRaft(.{ .cut = 2, .plan_digest = @splat(73) }, random, 32));
-    const command = "put:retained=yes";
+    const identity = antfly.replication.request_identity;
+    const request: antfly.db.types.BatchRequest = .{ .writes = &.{.{ .key = "retained", .value = "{\"status\":\"yes\"}" }} };
+    const identified = scenario == .recover or scenario == .crossed_request;
+    const canonical = if (identified) try antfly.data.raft_batch.encode(a, "docs", request) else "";
+    defer if (identified) a.free(canonical);
+    const command = if (identified) blk: {
+        var admitted = request;
+        admitted.timestamp_ns = 7;
+        const encoded = try antfly.data.raft_batch.encode(a, "docs", admitted);
+        defer a.free(encoded);
+        break :blk try identity.addToBatch(a, identity.digest(canonical), encoded);
+    } else "put:retained=yes";
+    defer if (identified) a.free(command);
     try std.testing.expectEqual(@as(u64, 1), try writer.submit(11, command, random, 32));
     const source_root = try std.fmt.allocPrint(a, "{s}/writer", .{root});
     defer a.free(source_root);
@@ -494,12 +510,19 @@ fn checkRaftReturn(comptime scenario: enum { recover, crossed_image, intervening
         @memcpy(crossed[value..][0..3], "bad");
         draft.snapshot = crossed;
         std.crypto.hash.sha2.Sha256.hash(crossed, &draft.plan.snapshot_sha256, .{});
+    } else if (scenario == .crossed_request) {
+        const altered = try draft.arena.allocator().dupe(Handoff.ReplayReceipt, draft.receipts);
+        altered[0].request_digest = @splat(9);
+        draft.receipts = altered;
+        draft.plan.receipts_sha256 = try Handoff.replayReceiptHash(altered, draft.plan.cut);
     }
     const snapshot = draft.snapshot;
     const receipts = draft.receipts;
     const migration = draft.plan;
     try std.testing.expectEqual(1, receipts.len);
     try std.testing.expectEqual(11, receipts[0].request);
+    if (scenario == .recover)
+        try std.testing.expectEqualDeep(@as(?identity.Digest, identity.digest(canonical)), receipts[0].request_digest);
     const plan: Log.RaftReturn = .{ .cut = migration.cut, .plan_digest = try migration.digest() };
     if (scenario == .intervening_write) {
         try std.testing.expectEqual(@as(u64, 2), try writer.submit(12, "put:retained=new", random, 32));
@@ -551,7 +574,7 @@ fn checkRaftReturn(comptime scenario: enum { recover, crossed_image, intervening
         const observer: Cursor.Observer = .{ .ptr = &machine, .apply = Observer.apply, .rejection = Observer.rejection };
         var recovered = try Cursor.openWithResults(io, dir, peer.log, machine.stateMachine(), .recover, observer);
         defer recovered.deinit();
-        if (scenario == .crossed_image) {
+        if (scenario == .crossed_image or scenario == .crossed_request) {
             try std.testing.expectError(error.ConflictingHandoff, peer.attestRaftReturn(migration, &recovered, snapshot, receipts, key));
             continue;
         }
@@ -562,7 +585,7 @@ fn checkRaftReturn(comptime scenario: enum { recover, crossed_image, intervening
         try result_file.writePositionalAll(io, "bad", 0);
         try std.testing.expectError(error.InvalidApplicationResult, peer.attestRaftReturn(migration, &recovered, snapshot, receipts, key));
     }
-    if (scenario == .crossed_image) return;
+    if (scenario == .crossed_image or scenario == .crossed_request) return;
 
     const authorization: Handoff.Authorization = .{ .verification_root = verification_root, .plan_digest = plan.plan_digest };
     const raft_voters = migration.target_voters;
@@ -582,7 +605,7 @@ fn checkRaftReturn(comptime scenario: enum { recover, crossed_image, intervening
 
     try connectReturnedRaftVoters(&returned);
     try electReturnedRaftLeader(&returned, 0);
-    try expectReturnedRaftReplay(&returned[0], command);
+    try expectReturnedRaftReplay(&returned[0], command, canonical);
     for (returned[1..]) |*voter| {
         try std.testing.expectError(error.ProposalDropped, voter.managed.?.http_host.host.propose(group_id, command));
         try std.testing.expectError(error.NotLeader, voter.managed.?.http_host.host.proposeIdentified(group_id, .{
@@ -605,7 +628,7 @@ fn checkRaftReturn(comptime scenario: enum { recover, crossed_image, intervening
     }
     try connectReturnedRaftVoters(&returned);
     try electReturnedRaftLeader(&returned, 1);
-    try expectReturnedRaftReplay(&returned[1], command);
+    try expectReturnedRaftReplay(&returned[1], command, canonical);
     const successor = returned[1].managed.?.http_host.host;
     const second_write = try successor.proposeIdentified(group_id, .{ .request_id = 14, .bytes = "put:retained=after-failover" });
     try applyReturnedRaftThrough(&returned, second_write.accepted.accepted_index);
@@ -789,11 +812,15 @@ fn applyReturnedRaftThrough(voters: []ReturnedRaftVoter, index: u64) !void {
     return error.RaftReturnApplyDidNotFinish;
 }
 
-fn expectReturnedRaftReplay(voter: *ReturnedRaftVoter, command: []const u8) !void {
+fn expectReturnedRaftReplay(voter: *ReturnedRaftVoter, command: []const u8, canonical: []const u8) !void {
     const host = voter.managed.?.http_host.host;
     const before = try voter.durable().storage().lastIndex();
     const replay = try host.proposeIdentified(group_id, .{ .request_id = 11, .bytes = command });
     try std.testing.expectEqual(1, try replay.replayed.requireSuccess());
+    const logical = (try host.replayReturnedRequest(group_id, 11, canonical)) orelse return error.MissingReturnReceipt;
+    try std.testing.expectEqual(1, try logical.requireSuccess());
+    try std.testing.expectError(error.RequestConflict, host.replayReturnedRequest(group_id, 11, command));
+    try std.testing.expect((try host.replayReturnedRequest(group_id, 99, canonical)) == null);
     try std.testing.expectError(error.RequestConflict, host.proposeIdentified(group_id, .{ .request_id = 11, .bytes = "put:retained=bad" }));
     try std.testing.expectError(error.ReturnRequestIdentityRequired, host.propose(group_id, command));
     var first: ?u64 = null;
