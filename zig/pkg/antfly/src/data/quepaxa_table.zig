@@ -110,9 +110,10 @@ pub const TableHost = struct {
         retiring: bool = false,
         drained: std.Io.Condition = .init,
     };
+    const WorkMode = enum { current, recover };
     const Work = struct {
         ptr: *anyopaque,
-        acquire: *const fn (*anyopaque, types.CancellationToken) anyerror!WorkToken,
+        acquire: *const fn (*anyopaque, types.CancellationToken, WorkMode) anyerror!WorkToken,
         claim: *const fn (*anyopaque, u64, types.CancellationToken) anyerror!WorkToken,
         batch: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, types.BatchRequest, types.CancellationToken, WorkToken, ?*types.OrderedApplyReceipt) anyerror!void,
     };
@@ -249,7 +250,15 @@ pub const TableHost = struct {
     pub fn acquireWork(self: *TableHost, group: u64, cancellation: types.CancellationToken) !WorkToken {
         const entry = (try self.acquire(group)) orelse return error.TableNotMounted;
         defer self.release(entry);
-        return entry.work.acquire(entry.work.ptr, cancellation);
+        return entry.work.acquire(entry.work.ptr, cancellation, .current);
+    }
+
+    /// Obtain authority before starting producer work, allowing a new
+    /// assignment after the previous holder stops answering peer probes.
+    pub fn acquireAvailableWork(self: *TableHost, group: u64, cancellation: types.CancellationToken) !WorkToken {
+        const entry = (try self.acquire(group)) orelse return error.TableNotMounted;
+        defer self.release(entry);
+        return entry.work.acquire(entry.work.ptr, cancellation, .recover);
     }
 
     pub fn claimWork(self: *TableHost, group: u64, expected_generation: u64, cancellation: types.CancellationToken) !WorkToken {
@@ -342,14 +351,29 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         max_entries: usize = 128,
         max_local_batch: usize = 1,
         write_queue: WriteQueue = .{},
+        work_probe_mutex: std.Io.Mutex = .init,
+        work_probe: ?WorkProbe = null,
+
+        const WorkProbe = struct {
+            const interval_ns = 250 * std.time.ns_per_ms;
+            const grace_ns = 2 * std.time.ns_per_s;
+            const max_gap_ns = 5 * std.time.ns_per_s;
+
+            owner: WorkToken,
+            checked_ns: i128,
+            unavailable_since_ns: ?i128,
+        };
 
         fn workDispatch(self: *Self) TableHost.Work {
             return .{ .ptr = self, .acquire = acquireMountedWork, .claim = claimMountedWork, .batch = batchMountedWork };
         }
 
-        fn acquireMountedWork(ptr: *anyopaque, cancellation: types.CancellationToken) !WorkToken {
+        fn acquireMountedWork(ptr: *anyopaque, cancellation: types.CancellationToken, mode: TableHost.WorkMode) !WorkToken {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            return self.acquireWork(cancellation);
+            return switch (mode) {
+                .current => self.acquireWork(cancellation),
+                .recover => self.acquireAvailableWork(cancellation),
+            };
         }
 
         fn claimMountedWork(ptr: *anyopaque, expected_generation: u64, cancellation: types.CancellationToken) !WorkToken {
@@ -492,14 +516,58 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return self.requireLocalWork(observation);
         }
 
+        fn acquireAvailableWork(self: *Self, cancellation: types.CancellationToken) !WorkToken {
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            const quorum = self.workWait(cancellation);
+            var observation: WorkObservation = .{ .mount = self };
+            _ = try quorum.run(.admission, observeWork, .{ self, &observation, entropy.interface() });
+            const assignment = observation.assignment orelse return self.claimWorkWithin(0, quorum);
+            const owner = assignment.token(self.peer.log.config, observation.decision) orelse
+                return self.claimWorkWithin(assignment.generation, quorum);
+            if (owner.node == self.peer.log.config.node) return owner;
+
+            // One caller samples a remote holder and attempts its takeover.
+            // This mutex is independent of the RPC and storage locks.
+            if (!self.work_probe_mutex.tryLock()) return error.ShardWorkChanged;
+            defer self.work_probe_mutex.unlock(self.peer.io);
+            const started_ns = std.Io.Clock.now(.awake, self.peer.io).nanoseconds;
+            const previous: ?WorkProbe = if (self.work_probe) |last| relevant: {
+                if (!last.owner.equals(owner)) break :relevant null;
+                const elapsed = started_ns -| last.checked_ns;
+                if (elapsed < WorkProbe.interval_ns) return error.ShardWorkChanged;
+                break :relevant if (elapsed < WorkProbe.max_gap_ns) last else null;
+            } else null;
+
+            const healthy = if (quorum.run(.admission, Peer.probeVoter, .{ self.peer, owner.node })) |_| true else |err| switch (err) {
+                error.Canceled, error.OutOfMemory, error.UnknownVoter, error.CatalogRoutingSnapshotTimeout, error.PreDispatchDecisionAdmissionUnavailable => return err,
+                else => false,
+            };
+            const checked_ns = std.Io.Clock.now(.awake, self.peer.io).nanoseconds;
+            const since_ns = if (previous) |last| last.unavailable_since_ns orelse checked_ns else checked_ns;
+            self.work_probe = .{
+                .owner = owner,
+                .checked_ns = checked_ns,
+                .unavailable_since_ns = if (healthy) null else since_ns,
+            };
+            if (healthy or checked_ns -| since_ns < WorkProbe.grace_ns) return error.ShardWorkChanged;
+
+            // A probe supplies scheduling evidence. The second quorum read
+            // and conditional proposal below must still authorize the same
+            // predecessor. No probe or elapsed interval authorizes writes.
+            return self.claimWorkWithin(owner.generation, quorum);
+        }
+
         /// The caller's scheduler chooses when to take over. Repeating a claim
         /// against its original predecessor recovers the installed assignment.
         pub fn claimWork(self: *@This(), expected_generation: u64, cancellation: types.CancellationToken) !WorkToken {
+            return self.claimWorkWithin(expected_generation, self.workWait(cancellation));
+        }
+
+        fn claimWorkWithin(self: *Self, expected_generation: u64, quorum: ConsensusWait) !WorkToken {
             if (self.peer.log.config.application != try self.binding.applicationId()) return error.WrongTableApplication;
             const config = self.peer.log.config;
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
-            const quorum = self.workWait(cancellation);
             var observation: WorkObservation = .{ .mount = self };
             var prefix = try quorum.run(.admission, observeWork, .{ self, &observation, random });
             if (prefix == 0) {

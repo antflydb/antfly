@@ -1063,8 +1063,25 @@ const QuePaxaWorkHandoff = struct {
         try std.testing.expectEqual(suspended.encode(), producer_before);
         try original.batchOwned(a, fence, binding.table, batch("{\"count\":1}", &write), .none, suspended);
 
+        const successor_port = successor_dispatch.server.artifactPublicationPort();
+        const acquire_successor = successor_port.acquire_work_fn.?;
+        try std.testing.expectError(error.NotLeader, acquire_successor(successor_port.ptr, group));
         network.isolated.store(members[0].node_id, .release);
-        const replacement = try successor.claimWork(group, suspended.generation, .none);
+        try std.testing.expectError(error.NotLeader, original_port.acquire_work_fn.?(original_port.ptr, group));
+        try std.testing.expectError(error.NotLeader, acquire_successor(successor_port.ptr, group));
+
+        const started = std.Io.Clock.now(.awake, io);
+        const replacement = while (true) {
+            const token = acquire_successor(successor_port.ptr, group) catch |err| switch (err) {
+                error.NotLeader => {
+                    if (started.durationTo(std.Io.Clock.now(.awake, io)).toMilliseconds() > 8000) return error.WorkTakeoverTimedOut;
+                    try io.sleep(.fromMilliseconds(100), .awake);
+                    continue;
+                },
+                else => return err,
+            };
+            break mounted.WorkToken.decode(token orelse return error.MissingWorkAssignment);
+        };
         try std.testing.expectEqual(members[1].node_id, replacement.node);
         try std.testing.expect(replacement.generation > suspended.generation);
         var forged = replacement;
@@ -1107,10 +1124,9 @@ const QuePaxaWorkHandoff = struct {
         const codec = local.storage_db_artifact_publication_transport_codec;
         const activated = try codec.encodeAlloc(a, activate);
         defer a.free(activated);
-        const publication_port = successor_dispatch.server.artifactPublicationPort();
         var tracked: @import("storage/artifact_publication_dispatch.zig").Receipt = .{};
         defer tracked.release();
-        try publication_port.enqueue_tracked_fn.?(publication_port.ptr, group, namespace, activated, &tracked);
+        try successor_port.enqueue_tracked_fn.?(successor_port.ptr, group, namespace, activated, &tracked);
         try successor_dispatch.run();
         const observed = tracked.observe() orelse return error.MissingPublicationReceipt;
         try std.testing.expectEqual(.ordered, observed.state);
@@ -1132,11 +1148,11 @@ const QuePaxaWorkHandoff = struct {
         try std.testing.expectError(error.ShardWorkChanged, original_dispatch.run());
         try std.testing.expect(rejected.abandoned());
 
-        const producer_after = (try publication_port.acquire_work_fn.?(publication_port.ptr, group)).?;
+        const producer_after = (try successor_port.acquire_work_fn.?(successor_port.ptr, group)).?;
         try std.testing.expectEqual(replacement.encode(), producer_after);
         var accepted: @import("storage/artifact_publication_dispatch.zig").Receipt = .{};
         defer accepted.release();
-        try publication_port.enqueue_owned_fn.?(publication_port.ptr, group, namespace, payload, producer_after, &accepted);
+        try successor_port.enqueue_owned_fn.?(successor_port.ptr, group, namespace, payload, producer_after, &accepted);
         try successor_dispatch.run();
         const scoped = accepted.observe() orelse return error.MissingPublicationReceipt;
         try std.testing.expectEqual(.ordered, scoped.state);

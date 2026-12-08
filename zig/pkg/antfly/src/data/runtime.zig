@@ -9581,12 +9581,24 @@ pub const DataServer = struct {
             .unavailable => return error.NotLeader,
             .mounted => |value| value,
         };
+        return (try self.availableArtifactWork(mounted, group_id)).encode();
+    }
+
+    fn availableArtifactWork(self: *DataServer, mounted: *@import("quepaxa_table.zig").TableHost, group: u64) !@import("quepaxa_table.zig").WorkToken {
         const cancellation: antfly.raft.transport.http_common.RequestCancellation = .{ .borrowed = &self.background_jobs_shutdown };
-        const token = mounted.acquireWork(group_id, cancellation.token()) catch |err| switch (err) {
-            error.ShardWorkChanged, error.TableNotMounted, error.QuorumUnavailable, error.ReadSlotUnavailable, error.CatalogRoutingSnapshotTimeout => return error.NotLeader,
-            else => return err,
+        return mounted.acquireAvailableWork(group, cancellation.token()) catch |err| switch (err) {
+            error.ShardWorkChanged,
+            error.TableNotMounted,
+            error.QuorumUnavailable,
+            error.ReadSlotUnavailable,
+            error.PayloadUnavailable,
+            error.ProposalBudgetExhausted,
+            error.ReadApplyBudgetExhausted,
+            error.ConfigurationSealed,
+            error.CatalogRoutingSnapshotTimeout,
+            => error.NotLeader,
+            else => err,
         };
-        return token.encode();
     }
 
     fn enqueueOwnedArtifactPublication(ptr: *anyopaque, group_id: u64, namespace: [24]u8, command: []const u8, wire_token: artifact_publication_dispatch.WorkToken, receipt: *artifact_publication_dispatch.Receipt) !void {
@@ -9642,14 +9654,7 @@ pub const DataServer = struct {
                     }
                     if (!std.mem.eql(u8, &namespace, &decoded.command.namespace)) return error.IdentityNamespaceMismatch;
                 }
-                const cancellation: antfly.raft.transport.http_common.RequestCancellation = .{ .borrowed = &self.background_jobs_shutdown };
-                break :work host.acquireWork(group_id, cancellation.token()) catch |err| switch (err) {
-                    error.ShardWorkChanged => host.claimWork(group_id, 0, cancellation.token()) catch |claim_err| switch (claim_err) {
-                        error.ShardWorkChanged => return error.NotLeader,
-                        else => return claim_err,
-                    },
-                    else => return err,
-                };
+                break :work try self.availableArtifactWork(host, group_id);
             },
         };
         const proposal = (try self.artifact_publication_queue.reserveTracked(io, self.alloc, group_id, namespace, command, class, receipt)) orelse return;

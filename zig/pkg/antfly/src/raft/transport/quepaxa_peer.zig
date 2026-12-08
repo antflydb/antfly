@@ -610,6 +610,15 @@ pub fn Peer(comptime Log: type) type {
             return got.message.read_bound;
         }
 
+        /// Query one member using the normal authenticated read probe. Its
+        /// response is a liveness hint, never a quorum proof.
+        pub fn probeVoter(self: *Self, node: u64) !u64 {
+            const voter = std.mem.indexOfScalar(u64, &self.log.config.members, node) orelse return error.UnknownVoter;
+            var nonce: [32]u8 = undefined;
+            try self.io.randomSecure(&nonce);
+            return self.probe(voter, nonce);
+        }
+
         fn readQuorum(self: *Self) !u64 {
             var nonce: [32]u8 = undefined;
             try self.io.randomSecure(&nonce);
