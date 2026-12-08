@@ -1,0 +1,379 @@
+{
+  "host": "Stinkbug",
+  "workload": "29 input tokens and one streamed output token. Three identical HTTP requests per process with prompt prefix caching disabled. Only requests after the first enter the warm median.",
+  "scope": "One process per arm, with the existing Metal residency observer. Streamed used the ordinary server startup and resident used an explicit 14500 MiB model preload. Other memory limits were left at defaults. The fast arms set TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH and TERMITE_METAL_ENABLE_A4B_PREPARED_DECODE. This pilot measured the Antfly HTTP path.",
+  "arms": {
+    "streamed_default": {
+      "binary_sha256": "d0fb9fcb9573072c57992a5e934f43e39c36fa388b650f4695b5b3142dbf4681",
+      "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "prompt_cache_disabled": true,
+      "default_memory_reservations": true,
+      "requests": [
+        {
+          "request": 0,
+          "text": "L",
+          "usage": {
+            "prompt_tokens": 29,
+            "completion_tokens": 1,
+            "total_tokens": 30
+          },
+          "first_visible_s": 5.634444208000787,
+          "total_s": 5.6576660830760375,
+          "request_timing_ms": {
+            "prompt_format": 0,
+            "tokenize": 0,
+            "multimodal_prepare": 0,
+            "runtime_prepare": 0,
+            "prefill": 649,
+            "decode": 0,
+            "text_decode": 0,
+            "total": 649
+          },
+          "residency_requests": [],
+          "concurrent_processes": []
+        },
+        {
+          "request": 1,
+          "text": "L",
+          "usage": {
+            "prompt_tokens": 29,
+            "completion_tokens": 1,
+            "total_tokens": 30
+          },
+          "first_visible_s": 0.6592859579250216,
+          "total_s": 0.6823636660119519,
+          "request_timing_ms": {
+            "prompt_format": 0,
+            "tokenize": 0,
+            "multimodal_prepare": 0,
+            "runtime_prepare": 0,
+            "prefill": 632,
+            "decode": 1,
+            "text_decode": 0,
+            "total": 633
+          },
+          "residency_requests": [],
+          "concurrent_processes": []
+        },
+        {
+          "request": 2,
+          "text": "L",
+          "usage": {
+            "prompt_tokens": 29,
+            "completion_tokens": 1,
+            "total_tokens": 30
+          },
+          "first_visible_s": 0.6528929159976542,
+          "total_s": 0.6758787499275059,
+          "request_timing_ms": {
+            "prompt_format": 0,
+            "tokenize": 0,
+            "multimodal_prepare": 0,
+            "runtime_prepare": 0,
+            "prefill": 627,
+            "decode": 1,
+            "text_decode": 0,
+            "total": 628
+          },
+          "residency_requests": [],
+          "concurrent_processes": []
+        }
+      ],
+      "residency": {
+        "mode": "streamed",
+        "budget_mb": 2048,
+        "kv_mb": 512,
+        "safety_mb": 64,
+        "expert_slots": 8
+      },
+      "fast_switches": false,
+      "residency_calls": [],
+      "server_log_sha256": "b05030bfdab969126f2f7bb68b017b5a1c1009097be52b741c32137238a28185",
+      "loaded_prefill_median_ms": 629.5
+    },
+    "resident_same_switches": {
+      "binary_sha256": "d0fb9fcb9573072c57992a5e934f43e39c36fa388b650f4695b5b3142dbf4681",
+      "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "prompt_cache_disabled": true,
+      "startup_to_health_s": 5.607854541041888,
+      "a4b_residency": "resident",
+      "a4b_memory_budget_mb": 14500,
+      "requests": [
+        {
+          "request": 0,
+          "text": "L",
+          "usage": {
+            "prompt_tokens": 29,
+            "completion_tokens": 1,
+            "total_tokens": 30
+          },
+          "first_visible_s": 0.6434370829956606,
+          "total_s": 0.6702989579644054,
+          "request_timing_ms": {
+            "prompt_format": 0,
+            "tokenize": 0,
+            "multimodal_prepare": 0,
+            "runtime_prepare": 0,
+            "prefill": 603,
+            "decode": 0,
+            "text_decode": 0,
+            "total": 603
+          },
+          "residency_requests": [],
+          "concurrent_processes": []
+        },
+        {
+          "request": 1,
+          "text": "L",
+          "usage": {
+            "prompt_tokens": 29,
+            "completion_tokens": 1,
+            "total_tokens": 30
+          },
+          "first_visible_s": 0.662608083919622,
+          "total_s": 0.6860991669818759,
+          "request_timing_ms": {
+            "prompt_format": 0,
+            "tokenize": 0,
+            "multimodal_prepare": 0,
+            "runtime_prepare": 0,
+            "prefill": 640,
+            "decode": 0,
+            "text_decode": 0,
+            "total": 640
+          },
+          "residency_requests": [],
+          "concurrent_processes": []
+        },
+        {
+          "request": 2,
+          "text": "L",
+          "usage": {
+            "prompt_tokens": 29,
+            "completion_tokens": 1,
+            "total_tokens": 30
+          },
+          "first_visible_s": 0.6329577079741284,
+          "total_s": 0.6561316669685766,
+          "request_timing_ms": {
+            "prompt_format": 0,
+            "tokenize": 0,
+            "multimodal_prepare": 0,
+            "runtime_prepare": 0,
+            "prefill": 607,
+            "decode": 0,
+            "text_decode": 0,
+            "total": 607
+          },
+          "residency_requests": [],
+          "concurrent_processes": []
+        }
+      ],
+      "residency": {
+        "mode": "resident",
+        "budget_mb": 14500,
+        "kv_mb": 1024,
+        "safety_mb": 64,
+        "expert_slots": 128
+      },
+      "fast_switches": false,
+      "residency_calls": [],
+      "server_log_sha256": "01387d1e4b10d369bad5afd45e4b4a41ce799b4d35af8d2c0ce10526d7995a71",
+      "loaded_prefill_median_ms": 623.5
+    },
+    "resident_fast_switches": {
+      "binary_sha256": "d0fb9fcb9573072c57992a5e934f43e39c36fa388b650f4695b5b3142dbf4681",
+      "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "prompt_cache_disabled": true,
+      "a4b_residency": "resident",
+      "a4b_memory_budget_mb": 14500,
+      "requests": [
+        {
+          "request": 0,
+          "text": "L",
+          "usage": {
+            "prompt_tokens": 29,
+            "completion_tokens": 1,
+            "total_tokens": 30
+          },
+          "first_visible_s": 0.2969731669872999,
+          "total_s": 0.2988736249972135,
+          "request_timing_ms": {
+            "prompt_format": 0,
+            "tokenize": 0,
+            "multimodal_prepare": 0,
+            "runtime_prepare": 0,
+            "prefill": 258,
+            "decode": 0,
+            "text_decode": 0,
+            "total": 258
+          },
+          "residency_requests": [],
+          "concurrent_processes": []
+        },
+        {
+          "request": 1,
+          "text": "L",
+          "usage": {
+            "prompt_tokens": 29,
+            "completion_tokens": 1,
+            "total_tokens": 30
+          },
+          "first_visible_s": 0.28198504203464836,
+          "total_s": 0.28373945807106793,
+          "request_timing_ms": {
+            "prompt_format": 0,
+            "tokenize": 0,
+            "multimodal_prepare": 0,
+            "runtime_prepare": 0,
+            "prefill": 256,
+            "decode": 0,
+            "text_decode": 0,
+            "total": 256
+          },
+          "residency_requests": [],
+          "concurrent_processes": []
+        },
+        {
+          "request": 2,
+          "text": "L",
+          "usage": {
+            "prompt_tokens": 29,
+            "completion_tokens": 1,
+            "total_tokens": 30
+          },
+          "first_visible_s": 0.2835494999308139,
+          "total_s": 0.2853747089393437,
+          "request_timing_ms": {
+            "prompt_format": 0,
+            "tokenize": 0,
+            "multimodal_prepare": 0,
+            "runtime_prepare": 0,
+            "prefill": 257,
+            "decode": 0,
+            "text_decode": 0,
+            "total": 257
+          },
+          "residency_requests": [],
+          "concurrent_processes": []
+        }
+      ],
+      "residency": {
+        "mode": "resident",
+        "budget_mb": 14500,
+        "kv_mb": 1024,
+        "safety_mb": 64,
+        "expert_slots": 128
+      },
+      "fast_switches": true,
+      "residency_calls": [
+        {
+          "duration_ns": 72466792,
+          "allocation_bytes": 15074541568,
+          "before_first_request": true
+        }
+      ],
+      "server_log_sha256": "30608b57855bc0f3cf3884233623da64bf460c9c8395e43caf40d78d5078e217",
+      "loaded_prefill_median_ms": 256.5
+    },
+    "streamed_fast_switches": {
+      "binary_sha256": "d0fb9fcb9573072c57992a5e934f43e39c36fa388b650f4695b5b3142dbf4681",
+      "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "prompt_cache_disabled": true,
+      "default_memory_reservations": true,
+      "requests": [
+        {
+          "request": 0,
+          "text": "L",
+          "usage": {
+            "prompt_tokens": 29,
+            "completion_tokens": 1,
+            "total_tokens": 30
+          },
+          "first_visible_s": 5.332777875009924,
+          "total_s": 5.334602375049144,
+          "request_timing_ms": {
+            "prompt_format": 0,
+            "tokenize": 0,
+            "multimodal_prepare": 0,
+            "runtime_prepare": 0,
+            "prefill": 339,
+            "decode": 0,
+            "text_decode": 0,
+            "total": 339
+          },
+          "residency_requests": [
+            [
+              72782750,
+              15074541568
+            ]
+          ],
+          "concurrent_processes": []
+        },
+        {
+          "request": 1,
+          "text": "L",
+          "usage": {
+            "prompt_tokens": 29,
+            "completion_tokens": 1,
+            "total_tokens": 30
+          },
+          "first_visible_s": 0.2811574999941513,
+          "total_s": 0.2828964589862153,
+          "request_timing_ms": {
+            "prompt_format": 0,
+            "tokenize": 0,
+            "multimodal_prepare": 0,
+            "runtime_prepare": 0,
+            "prefill": 254,
+            "decode": 0,
+            "text_decode": 0,
+            "total": 254
+          },
+          "residency_requests": [],
+          "concurrent_processes": []
+        },
+        {
+          "request": 2,
+          "text": "L",
+          "usage": {
+            "prompt_tokens": 29,
+            "completion_tokens": 1,
+            "total_tokens": 30
+          },
+          "first_visible_s": 0.28525241604074836,
+          "total_s": 0.2870024580042809,
+          "request_timing_ms": {
+            "prompt_format": 0,
+            "tokenize": 0,
+            "multimodal_prepare": 0,
+            "runtime_prepare": 0,
+            "prefill": 260,
+            "decode": 0,
+            "text_decode": 0,
+            "total": 260
+          },
+          "residency_requests": [],
+          "concurrent_processes": []
+        }
+      ],
+      "residency": {
+        "mode": "streamed",
+        "budget_mb": 2048,
+        "kv_mb": 512,
+        "safety_mb": 64,
+        "expert_slots": 8
+      },
+      "fast_switches": true,
+      "residency_calls": [
+        {
+          "duration_ns": 72782750,
+          "allocation_bytes": 15074541568,
+          "before_first_request": false
+        }
+      ],
+      "server_log_sha256": "a35d443952c00a9d6e74df5ecbb13de815fcc0532da7d039318adcbb4da68617",
+      "loaded_prefill_median_ms": 257.0
+    }
+  }
+}
