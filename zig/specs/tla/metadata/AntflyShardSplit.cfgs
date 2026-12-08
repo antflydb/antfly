@@ -1,0 +1,350 @@
+\* All TLC checks for AntflyShardSplit.tla (run through ShardSplitMC).
+\* The positive sections include the two guards main lacks (see the module
+\* header): BuggyFinalizeWithoutAckCheck and BuggyRollbackNoopWithoutSourceState
+\* are TRUE on main, and their Bad* sections reproduce main's behaviour.
+
+==== positive tier=fast spec=ShardSplitMC
+CONSTANTS
+    l = l
+    r1 = r1
+    r2 = r2
+    LeftKey <- MCLeftKey
+    RightKeys <- MCRightKeys1
+    MaxWrites = 2
+    MaxAttempts = 1
+    MaxFaults = 1
+    MaxAborts = 1
+    BuggyFinalizeWithoutAckCheck = FALSE
+    BuggyRollbackNoopWithoutSourceState = FALSE
+    BuggyReplayDuplicates = FALSE
+    BuggyAckBeforePush = FALSE
+    BuggyFoldOnCutoverReady = FALSE
+    BuggyRecordRollbackOnRequest = FALSE
+    BuggyBootstrapUnready = FALSE
+    BuggySeedDropsTerminal = FALSE
+    BuggyReadIgnoresOwnership = FALSE
+    BuggyCatchUpNeverAcks = FALSE
+SPECIFICATION Spec
+INVARIANTS
+    TypeOK
+    NoAckedWriteLost
+    AckNeverAheadOfDestination
+    DestinationIsSequencePrefix
+    RouteChildRequiresFinalizedCaughtUp
+    RollbackKeepsParentOwner
+    BootstrapOnlyOnReadyDestination
+    TerminalTopologyPublished
+    QueryNeverMissesDocs
+
+==== liveness tier=fast spec=ShardSplitMC
+\* Fair controller/lane/fold/readiness; bounded faults, writes and aborts.
+CONSTANTS
+    l = l
+    r1 = r1
+    r2 = r2
+    LeftKey <- MCLeftKey
+    RightKeys <- MCRightKeys1
+    MaxWrites = 2
+    MaxAttempts = 1
+    MaxFaults = 1
+    MaxAborts = 1
+    BuggyFinalizeWithoutAckCheck = FALSE
+    BuggyRollbackNoopWithoutSourceState = FALSE
+    BuggyReplayDuplicates = FALSE
+    BuggyAckBeforePush = FALSE
+    BuggyFoldOnCutoverReady = FALSE
+    BuggyRecordRollbackOnRequest = FALSE
+    BuggyBootstrapUnready = FALSE
+    BuggySeedDropsTerminal = FALSE
+    BuggyReadIgnoresOwnership = FALSE
+    BuggyCatchUpNeverAcks = FALSE
+SPECIFICATION FairSpec
+PROPERTY EventuallyTerminal
+
+==== heavy tier=heavy spec=ShardSplitMC
+\* Two split-off docs, three writes, a retry attempt, two faults.
+CONSTANTS
+    l = l
+    r1 = r1
+    r2 = r2
+    LeftKey <- MCLeftKey
+    RightKeys <- MCRightKeys2
+    MaxWrites = 3
+    MaxAttempts = 2
+    MaxFaults = 2
+    MaxAborts = 1
+    BuggyFinalizeWithoutAckCheck = FALSE
+    BuggyRollbackNoopWithoutSourceState = FALSE
+    BuggyReplayDuplicates = FALSE
+    BuggyAckBeforePush = FALSE
+    BuggyFoldOnCutoverReady = FALSE
+    BuggyRecordRollbackOnRequest = FALSE
+    BuggyBootstrapUnready = FALSE
+    BuggySeedDropsTerminal = FALSE
+    BuggyReadIgnoresOwnership = FALSE
+    BuggyCatchUpNeverAcks = FALSE
+SPECIFICATION FairSpec
+INVARIANTS
+    TypeOK
+    NoAckedWriteLost
+    AckNeverAheadOfDestination
+    DestinationIsSequencePrefix
+    RouteChildRequiresFinalizedCaughtUp
+    RollbackKeepsParentOwner
+    BootstrapOnlyOnReadyDestination
+    TerminalTopologyPublished
+    QueryNeverMissesDocs
+PROPERTY EventuallyTerminal
+
+==== BadFinalizeWithoutAckCheck spec=ShardSplitMC
+\* Main's replicated finalize: no apply-time ack-covers-source-seq check. A right-range write
+\* applied after the controller observed cutover_ready is dropped by finalize_split.
+CONSTANTS
+    l = l
+    r1 = r1
+    r2 = r2
+    LeftKey <- MCLeftKey
+    RightKeys <- MCRightKeys1
+    MaxWrites = 2
+    MaxAttempts = 1
+    MaxFaults = 1
+    MaxAborts = 1
+    BuggyFinalizeWithoutAckCheck = TRUE
+    BuggyRollbackNoopWithoutSourceState = FALSE
+    BuggyReplayDuplicates = FALSE
+    BuggyAckBeforePush = FALSE
+    BuggyFoldOnCutoverReady = FALSE
+    BuggyRecordRollbackOnRequest = FALSE
+    BuggyBootstrapUnready = FALSE
+    BuggySeedDropsTerminal = FALSE
+    BuggyReadIgnoresOwnership = FALSE
+    BuggyCatchUpNeverAcks = FALSE
+SPECIFICATION Spec
+INVARIANT NoAckedWriteLost
+
+==== BadRollbackNoopWithoutSourceState spec=ShardSplitMC
+\* Main: rollback requested before prepare_split applied is an idempotent no-op that never
+\* writes a terminal, so the controller re-issues rollback forever.
+CONSTANTS
+    l = l
+    r1 = r1
+    r2 = r2
+    LeftKey <- MCLeftKey
+    RightKeys <- MCRightKeys1
+    MaxWrites = 2
+    MaxAttempts = 1
+    MaxFaults = 1
+    MaxAborts = 1
+    BuggyFinalizeWithoutAckCheck = FALSE
+    BuggyRollbackNoopWithoutSourceState = TRUE
+    BuggyReplayDuplicates = FALSE
+    BuggyAckBeforePush = FALSE
+    BuggyFoldOnCutoverReady = FALSE
+    BuggyRecordRollbackOnRequest = FALSE
+    BuggyBootstrapUnready = FALSE
+    BuggySeedDropsTerminal = FALSE
+    BuggyReadIgnoresOwnership = FALSE
+    BuggyCatchUpNeverAcks = FALSE
+SPECIFICATION FairSpec
+PROPERTY EventuallyTerminal
+
+==== BadReplayDuplicates spec=ShardSplitMC
+\* Destination re-applies an already-applied delta after a catch-up restart from the ack.
+CONSTANTS
+    l = l
+    r1 = r1
+    r2 = r2
+    LeftKey <- MCLeftKey
+    RightKeys <- MCRightKeys1
+    MaxWrites = 2
+    MaxAttempts = 1
+    MaxFaults = 1
+    MaxAborts = 1
+    BuggyFinalizeWithoutAckCheck = FALSE
+    BuggyRollbackNoopWithoutSourceState = FALSE
+    BuggyReplayDuplicates = TRUE
+    BuggyAckBeforePush = FALSE
+    BuggyFoldOnCutoverReady = FALSE
+    BuggyRecordRollbackOnRequest = FALSE
+    BuggyBootstrapUnready = FALSE
+    BuggySeedDropsTerminal = FALSE
+    BuggyReadIgnoresOwnership = FALSE
+    BuggyCatchUpNeverAcks = FALSE
+SPECIFICATION Spec
+INVARIANT DestinationIsSequencePrefix
+
+==== BadAckBeforePush spec=ShardSplitMC
+\* Source ack written for the catch-up target before the deltas reach the destination.
+CONSTANTS
+    l = l
+    r1 = r1
+    r2 = r2
+    LeftKey <- MCLeftKey
+    RightKeys <- MCRightKeys1
+    MaxWrites = 2
+    MaxAttempts = 1
+    MaxFaults = 1
+    MaxAborts = 1
+    BuggyFinalizeWithoutAckCheck = FALSE
+    BuggyRollbackNoopWithoutSourceState = FALSE
+    BuggyReplayDuplicates = FALSE
+    BuggyAckBeforePush = TRUE
+    BuggyFoldOnCutoverReady = FALSE
+    BuggyRecordRollbackOnRequest = FALSE
+    BuggyBootstrapUnready = FALSE
+    BuggySeedDropsTerminal = FALSE
+    BuggyReadIgnoresOwnership = FALSE
+    BuggyCatchUpNeverAcks = FALSE
+SPECIFICATION Spec
+INVARIANT AckNeverAheadOfDestination
+
+==== BadFoldOnCutoverReady spec=ShardSplitMC
+\* Metadata publishes the child route from a cutover_ready observation, before finalize applies.
+CONSTANTS
+    l = l
+    r1 = r1
+    r2 = r2
+    LeftKey <- MCLeftKey
+    RightKeys <- MCRightKeys1
+    MaxWrites = 2
+    MaxAttempts = 1
+    MaxFaults = 1
+    MaxAborts = 1
+    BuggyFinalizeWithoutAckCheck = FALSE
+    BuggyRollbackNoopWithoutSourceState = FALSE
+    BuggyReplayDuplicates = FALSE
+    BuggyAckBeforePush = FALSE
+    BuggyFoldOnCutoverReady = TRUE
+    BuggyRecordRollbackOnRequest = FALSE
+    BuggyBootstrapUnready = FALSE
+    BuggySeedDropsTerminal = FALSE
+    BuggyReadIgnoresOwnership = FALSE
+    BuggyCatchUpNeverAcks = FALSE
+SPECIFICATION Spec
+INVARIANT RouteChildRequiresFinalizedCaughtUp
+
+==== BadRecordRollbackOnRequest spec=ShardSplitMC
+\* Metadata records rolled_back on the abort request instead of the source terminal; an
+\* in-flight finalize then lands.
+CONSTANTS
+    l = l
+    r1 = r1
+    r2 = r2
+    LeftKey <- MCLeftKey
+    RightKeys <- MCRightKeys1
+    MaxWrites = 2
+    MaxAttempts = 1
+    MaxFaults = 1
+    MaxAborts = 1
+    BuggyFinalizeWithoutAckCheck = FALSE
+    BuggyRollbackNoopWithoutSourceState = FALSE
+    BuggyReplayDuplicates = FALSE
+    BuggyAckBeforePush = FALSE
+    BuggyFoldOnCutoverReady = FALSE
+    BuggyRecordRollbackOnRequest = TRUE
+    BuggyBootstrapUnready = FALSE
+    BuggySeedDropsTerminal = FALSE
+    BuggyReadIgnoresOwnership = FALSE
+    BuggyCatchUpNeverAcks = FALSE
+SPECIFICATION Spec
+INVARIANT RollbackKeepsParentOwner
+
+==== BadBootstrapUnready spec=ShardSplitMC
+\* Bootstrap copy without requireGroupReadyForTransition.
+CONSTANTS
+    l = l
+    r1 = r1
+    r2 = r2
+    LeftKey <- MCLeftKey
+    RightKeys <- MCRightKeys1
+    MaxWrites = 2
+    MaxAttempts = 1
+    MaxFaults = 1
+    MaxAborts = 1
+    BuggyFinalizeWithoutAckCheck = FALSE
+    BuggyRollbackNoopWithoutSourceState = FALSE
+    BuggyReplayDuplicates = FALSE
+    BuggyAckBeforePush = FALSE
+    BuggyFoldOnCutoverReady = FALSE
+    BuggyRecordRollbackOnRequest = FALSE
+    BuggyBootstrapUnready = TRUE
+    BuggySeedDropsTerminal = FALSE
+    BuggyReadIgnoresOwnership = FALSE
+    BuggyCatchUpNeverAcks = FALSE
+SPECIFICATION Spec
+INVARIANT BootstrapOnlyOnReadyDestination
+
+==== BadSeedDropsTerminal spec=ShardSplitMC
+\* Leader seed drops a finalized split intent without materializing the child route.
+CONSTANTS
+    l = l
+    r1 = r1
+    r2 = r2
+    LeftKey <- MCLeftKey
+    RightKeys <- MCRightKeys1
+    MaxWrites = 2
+    MaxAttempts = 1
+    MaxFaults = 1
+    MaxAborts = 1
+    BuggyFinalizeWithoutAckCheck = FALSE
+    BuggyRollbackNoopWithoutSourceState = FALSE
+    BuggyReplayDuplicates = FALSE
+    BuggyAckBeforePush = FALSE
+    BuggyFoldOnCutoverReady = FALSE
+    BuggyRecordRollbackOnRequest = FALSE
+    BuggyBootstrapUnready = FALSE
+    BuggySeedDropsTerminal = TRUE
+    BuggyReadIgnoresOwnership = FALSE
+    BuggyCatchUpNeverAcks = FALSE
+SPECIFICATION Spec
+INVARIANT TerminalTopologyPublished
+
+==== BadReadIgnoresOwnership spec=ShardSplitMC
+\* Group read does not fail when the group no longer owns the key (finalized source, route not yet folded).
+CONSTANTS
+    l = l
+    r1 = r1
+    r2 = r2
+    LeftKey <- MCLeftKey
+    RightKeys <- MCRightKeys1
+    MaxWrites = 2
+    MaxAttempts = 1
+    MaxFaults = 1
+    MaxAborts = 1
+    BuggyFinalizeWithoutAckCheck = FALSE
+    BuggyRollbackNoopWithoutSourceState = FALSE
+    BuggyReplayDuplicates = FALSE
+    BuggyAckBeforePush = FALSE
+    BuggyFoldOnCutoverReady = FALSE
+    BuggyRecordRollbackOnRequest = FALSE
+    BuggyBootstrapUnready = FALSE
+    BuggySeedDropsTerminal = FALSE
+    BuggyReadIgnoresOwnership = TRUE
+    BuggyCatchUpNeverAcks = FALSE
+SPECIFICATION Spec
+INVARIANT QueryNeverMissesDocs
+
+==== BadCatchUpNeverAcks spec=ShardSplitMC
+\* Catch-up replays deltas but never persists the source acknowledgement: stall.
+CONSTANTS
+    l = l
+    r1 = r1
+    r2 = r2
+    LeftKey <- MCLeftKey
+    RightKeys <- MCRightKeys1
+    MaxWrites = 2
+    MaxAttempts = 1
+    MaxFaults = 1
+    MaxAborts = 1
+    BuggyFinalizeWithoutAckCheck = FALSE
+    BuggyRollbackNoopWithoutSourceState = FALSE
+    BuggyReplayDuplicates = FALSE
+    BuggyAckBeforePush = FALSE
+    BuggyFoldOnCutoverReady = FALSE
+    BuggyRecordRollbackOnRequest = FALSE
+    BuggyBootstrapUnready = FALSE
+    BuggySeedDropsTerminal = FALSE
+    BuggyReadIgnoresOwnership = FALSE
+    BuggyCatchUpNeverAcks = TRUE
+SPECIFICATION FairSpec
+PROPERTY EventuallyTerminal
