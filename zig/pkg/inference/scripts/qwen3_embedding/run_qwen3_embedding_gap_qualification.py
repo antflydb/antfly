@@ -83,6 +83,38 @@ def server(executable, argv, env, health, log_path):
                     process.wait(timeout=20)
 
 
+# Benchmark controls recorded in reports. Only these families are written;
+# credentials and other process settings never reach report files.
+REPORTED_CONTROL_PREFIXES = (
+    "ANTFLY_METAL_",
+    "ANTFLY_INFERENCE_",
+    "ANTFLY_EMBED_",
+    "TERMITE_METAL_",
+    "TERMITE_INFERENCE_",
+    "TERMITE_EMBED_",
+)
+SECRET_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "AUTH")
+
+
+def reported_controls(env):
+    return {
+        k: v
+        for k, v in sorted(env.items())
+        if k.startswith(REPORTED_CONTROL_PREFIXES)
+        and not any(marker in k for marker in SECRET_MARKERS)
+    }
+
+
+def with_legacy_spellings(env, names):
+    # A fixed baseline built before the rename reads TERMITE_* names. Give it
+    # both spellings so its recorded configuration is the one it runs.
+    result = dict(env)
+    for name in names:
+        if name.startswith("ANTFLY_") and name in result:
+            result["TERMITE_" + name[len("ANTFLY_") :]] = result[name]
+    return result
+
+
 def process_tree_memory(pid):
     # The serving executable supervises a replaceable child. Measuring only
     # Popen.pid would report the idle supervisor instead of the model worker.
@@ -678,11 +710,7 @@ def main():
                 "query_fixture_sha256": benchmark.sha256_file(args.query_fixture)
                 if args.query_fixture
                 else None,
-                "controls": {
-                    k: v
-                    for k, v in env.items()
-                    if k.startswith(("ANTFLY_", "ANTFLY_INFERENCE_"))
-                },
+                "controls": reported_controls(env),
             },
             indent=2,
         )
@@ -723,15 +751,24 @@ def main():
         baseline_args[baseline_args.index("--port") + 1] = str(args.reference_port)
         if args.baseline_antfly:
             baseline_env = dict(env)
-            for flag in (
+            disabled = (
                 "ANTFLY_METAL_ENABLE_Q8_0_SMALL_ROWS",
                 "ANTFLY_METAL_ENABLE_Q8_0_SMALL_ROWS_M64",
                 "ANTFLY_METAL_ENABLE_QWEN3_EMBED_BATCHING",
                 "ANTFLY_METAL_ENABLE_QWEN3_HEAD_NORM_SG",
-            ):
+            )
+            for flag in disabled:
                 # Unset flags now select qualified device defaults. The fixed
                 # comparison must explicitly disable these serving changes.
                 baseline_env[flag] = "0"
+            baseline_env = with_legacy_spellings(
+                baseline_env,
+                disabled
+                + (
+                    "ANTFLY_INFERENCE_REQUIRED_BACKEND",
+                    "ANTFLY_EMBED_RESIDENT_FAIL_CLOSED",
+                ),
+            )
             paired_baseline = stack.enter_context(
                 server(
                     args.baseline_antfly.resolve(),
@@ -748,11 +785,7 @@ def main():
                             args.baseline_antfly
                         ),
                         "argv": baseline_args,
-                        "controls": {
-                            k: v
-                            for k, v in baseline_env.items()
-                            if k.startswith(("ANTFLY_", "ANTFLY_INFERENCE_"))
-                        },
+                        "controls": reported_controls(baseline_env),
                         "method": "same-host alternating AB/BA, fixed baseline and candidate; no simultaneous GPU requests",
                         "threshold": 0.95,
                     },
