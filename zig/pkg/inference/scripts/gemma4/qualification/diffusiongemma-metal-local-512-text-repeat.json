@@ -1,0 +1,117 @@
+{
+  "assets": {
+    "host": "local M4 Max",
+    "assets": [
+      {
+        "asset": "generators/diffusiongemma/model.gguf",
+        "size": 50540836096,
+        "sha256": "e7f31d2c3be95fab113bbf7ee6b42241e21e457403de19b84f4efb11f835a066"
+      },
+      {
+        "asset": "generators/diffusiongemma/mmproj.gguf",
+        "size": 1194827616,
+        "sha256": "9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e"
+      },
+      {
+        "asset": "antfly",
+        "size": 68029848,
+        "sha256": "dab92a928b70afb57c69ad30231161733c19a57a3d61a896d5f404c2a75b78b4"
+      },
+      {
+        "asset": "antfly-fork-raw-media",
+        "size": 17169960,
+        "sha256": "3e6f295ad2e80d14fc44be1686eec606cdb26ba8bf288bbc1429124889541ed6"
+      }
+    ]
+  },
+  "prompt": "Write a detailed 500-word explanation of how a log-structured merge tree handles writes, flushes, compaction, reads and tombstones. Use complete sentences.",
+  "prompt_sha256": "15132a898f72091a99c9fe852617e17319f510376c58154c1fb50f475ea09bdf",
+  "runs": [
+    {
+      "engine": "native",
+      "code": 0,
+      "fresh_s": 572.6548827500001,
+      "ready_s": null,
+      "first_output_s": 292.8492161250001,
+      "first_commit_s": 292.82163,
+      "max_rss_bytes": 8348286976,
+      "warm_s": 7.915276042000187,
+      "other_compute_before": [],
+      "other_compute_after": [
+        {
+          "name": "zig",
+          "cpu_pct": 100.7
+        }
+      ],
+      "timing": {
+        "peak_cuda_owned_device_buffer_bytes": null,
+        "peak_metal_owned_tensor_bytes": 10338898160,
+        "peak_process_rss_bytes": 8348286976,
+        "architecture": "diffusion-gemma",
+        "prompt_tokens": 45,
+        "output_tokens": 512,
+        "committed_blocks": 2,
+        "decoder_passes": 28,
+        "finish_reason": "length",
+        "load_and_prompt_ns": 7750015000,
+        "media_projection_ns": 0,
+        "prompt_prefill_ns": 11119652000,
+        "refinement_ns": 533792178000,
+        "committed_block_encode_ns": 19802727000,
+        "request_ns": 564719298000,
+        "total_ns": 572469313000,
+        "first_commit_ns": 292821630000,
+        "first_visible_ns": 292823199000
+      },
+      "prompt_matches": true,
+      "output_tokens": 512,
+      "output_sha256": "29f8311f2363043d5d61363a5a3734c1831f2b7cef7ee70577a1c46eb551d228",
+      "block_sha256": [
+        "3df58e31184c5b85579b45ece6845a7affa10505c5acec39e3e755c20788b811",
+        "5ce671ce437de52d2f4f66b749d13c29907158690f52f562d4d6179dfdc36d4e"
+      ],
+      "loaded_s": 564.719298,
+      "clear_endpoint_census": false
+    },
+    {
+      "engine": "fork",
+      "code": 0,
+      "fresh_s": 824.9557987909998,
+      "ready_s": 248.06316391600058,
+      "first_output_s": 491.2196446660005,
+      "first_commit_s": 491.2196446660005,
+      "max_rss_bytes": 23121248256,
+      "warm_s": 8.077201292000154,
+      "other_compute_before": [],
+      "other_compute_after": [
+        {
+          "name": "zig",
+          "cpu_pct": 86.2
+        },
+        {
+          "name": "zig",
+          "cpu_pct": 99.8
+        }
+      ],
+      "placement": "31/31",
+      "stats": {
+        "prompt_n": "45",
+        "predicted_n": "512",
+        "prompt_prepare_ms": "1.012",
+        "wall_ms": "530669.389",
+        "decode_ms": "530585.987",
+        "blocks": "2",
+        "steps": "24",
+        "canvas": "256",
+        "n_ctx": "1024"
+      },
+      "ready_through_exit_s": 576.8926348749992,
+      "clear_endpoint_census": false,
+      "commit_text_sha256": [
+        "4c370c66a545f572ec1ca819dea6b2e1b269e9f2b564ede791e8b88a6dc33c2f",
+        "e51c19b975b9f8a8f44e49936b7cd1257c27de4d805b1b95cb9d726cfd74b547"
+      ]
+    }
+  ],
+  "scope": "Opposite-order repeat of the logged local M4 Max BF16 text pair. The request uses 45 prompt token IDs and a 512-token cap. Each engine ran with no unrelated compute visible at launch, but both overlapped later compilation. The native run preserved the first pair\u2019s frozen 512 IDs and both block hashes. Fork commit hashes are over decoded text. Native and fork have different continuations and refinement trajectories. Compare common fresh-process and first-commit boundaries. Internal timers are recorded for attribution and use different phase boundaries."
+}
