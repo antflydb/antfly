@@ -38403,6 +38403,10 @@ const RemoteMetadataSource = struct {
                     };
                     switch (err) {
                         error.InvalidCatalogName, error.CatalogNotFound, error.CatalogGenerationChanged, error.GenerationPublicationNotFound, error.GenerationPublicationChanged, error.InvalidGenerationPublication, error.UnsupportedNativeIndexOwner, error.CatalogPublicationProofPending, error.CatalogCommandTooLarge, error.OutOfMemory, error.Cancelled, error.Canceled => return err,
+                        // A failed connection or handshake has no catalog
+                        // response. Keep trying the configured peers within
+                        // the same read deadline and identity checks.
+                        error.TlsError => continue,
                         else => {
                             if (!antfly.metadata.authority.isRetryableError(err) and
                                 !isRetryableControlPlaneTransportError(err) and err != error.RemoteUnavailable)
@@ -46723,6 +46727,7 @@ fn consumerTests() type {
                     }
                     self.calls += 1;
                     if (self.cancel) |signal| signal.cancel();
+                    if (self.source != null and self.calls == 1) return error.TlsError;
                     if (self.calls <= self.unavailable) return .{ .status = 503 };
                     if (self.status != 200) return .{ .status = self.status };
                     const headers = try a.alloc(Http.Header, 2);
