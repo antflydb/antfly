@@ -4844,6 +4844,7 @@ pub const ManagedCohortMount = struct {
     reporter: u64,
     physical_file: ?FileOwner = null,
     readers: usize = 0,
+    activating_conditional_rows: bool = false,
     grant_revision: u64 = 1,
 
     fn pending(_: *anyopaque, _: @import("../metadata/store_root_enrollment.zig").Identity, _: raft_engine.runtime.transport_iface.PeerBatch) anyerror!void {
@@ -4868,6 +4869,7 @@ pub const ManagedCohortMount = struct {
         mount.reporter = request.reporter;
         mount.physical_file = file;
         mount.readers = 0;
+        mount.activating_conditional_rows = false;
         mount.grant_revision = 1;
         mount.link = try cohort.Link.init(a, io, cfg.replica_root_dir, ticket, request, destinations, executor, .{ .ptr = mount, .accept = pending }, max_bytes);
         errdefer mount.link.deinit();
@@ -5164,6 +5166,7 @@ pub const ManagedRaftRanges = struct {
         index: u64,
         serial: u64,
         digest: [32]u8,
+        conditional: bool,
     };
 
     fn beginPointWrite(self: *ManagedRaftRanges, route: PointRoute, token: []const u8, rows: []const @import("managed_row_log.zig").Row, document_batch: bool) !PendingWrite {
@@ -5182,17 +5185,94 @@ pub const ManagedRaftRanges = struct {
             // Local append already assigned a position. Replication can
             // still succeed even if the proposing call returned an error.
         };
-        return .{ .group = group, .term = status.hard.current_term, .index = index orelse return error.ReadUnavailable, .serial = mount.registration.serial, .digest = digest };
+        return .{
+            .group = group,
+            .term = status.hard.current_term,
+            .index = index orelse return error.ReadUnavailable,
+            .serial = mount.registration.serial,
+            .digest = digest,
+            .conditional = rows[0].condition != null,
+        };
     }
 
-    fn pollPointWrite(self: *ManagedRaftRanges, pending: PendingWrite) !bool {
+    fn pollPointWrite(self: *ManagedRaftRanges, pending: PendingWrite) !?@import("managed_row_log.zig").Outcome {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         const mount = self.mounts.get(pending.group) orelse return error.ManagedWriteOutcomeUnknown;
         if (mount.registration.serial != pending.serial) return error.ManagedWriteOutcomeUnknown;
-        if (mount.host.replica.wal.completedAppliedIndex() < pending.index) return false;
-        try mount.host.replica.verifyCommittedRow(self.alloc, pending.term, pending.index, pending.digest);
-        return true;
+        if (mount.host.replica.wal.completedAppliedIndex() < pending.index) return null;
+        return try mount.host.replica.verifyCommittedRow(self.alloc, pending.term, pending.index, pending.digest, pending.conditional);
+    }
+
+    fn activateConditionalRows(self: *ManagedRaftRanges, route: PointRoute, token: []const u8, rows: []const @import("managed_row_log.zig").Row, deadline: i96, context: antfly.public_api.operation.RequestContext) !void {
+        const group = route.range.group_id;
+        const retained = acquire: {
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            const mount = self.mounts.get(group) orelse return error.UnknownGroup;
+            try requirePointMount(mount, route);
+            if (mount.host.replica.row_activation_index != null) return;
+            if (!mount.host.raft.host.isLocalLeader(group)) return error.NotLeader;
+            if (mount.activating_conditional_rows) return error.ReadUnavailable;
+            const owner = mount.physical_file orelse return error.ManagedPrimaryKeyPolicyUnavailable;
+            const scope = mount.host.replica.row_scope orelse return error.InvalidManagedApplyIdentity;
+            for (rows) |row| try mount.host.replica.requireRowKey(row.key);
+            const preview = try @import("managed_row_log.zig").encode(self.alloc, scope.cohort_digest, 1, scope.kind, rows);
+            defer {
+                std.crypto.secureZero(u8, preview);
+                self.alloc.free(preview);
+            }
+            try owner.authorizeRows(token, preview);
+            const status = mount.host.raft.host.raftStatus(group) orelse return error.UnknownGroup;
+            mount.activating_conditional_rows = true;
+            mount.readers += 1;
+            break :acquire .{ .mount = mount, .term = status.hard.current_term };
+        };
+        defer {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            retained.mount.activating_conditional_rows = false;
+            retained.mount.readers -= 1;
+            if (retained.mount.readers == 0) self.readers_drained.broadcast(self.io);
+        }
+
+        const activation = retained.mount.link.collectRowActivation(self.alloc, retained.term, deadline) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled, error.Cancelled, error.DeadlineExceeded, error.Forbidden, error.TableTopologyProtocolUpgradeRequired => return err,
+            else => return error.ReadUnavailable,
+        };
+        defer self.alloc.free(activation);
+        {
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            try context.ensureActive();
+            if (std.Io.Clock.awake.now(self.io).nanoseconds >= deadline) return error.DeadlineExceeded;
+            const mount = self.mounts.get(group) orelse return error.NotLeader;
+            if (mount != retained.mount) return error.NotLeader;
+            if (mount.host.replica.row_activation_index != null) return;
+            const status = mount.host.raft.host.raftStatus(group) orelse return error.UnknownGroup;
+            if (!mount.host.raft.host.isLocalLeader(group) or status.hard.current_term != retained.term) return error.NotLeader;
+            var accepted: ?u64 = null;
+            std.debug.assert(mount.host.replica.admitted_activation_term == null);
+            mount.host.replica.admitted_activation_term = retained.term;
+            defer mount.host.replica.admitted_activation_term = null;
+            mount.host.raft.host.proposeWithReceipt(group, activation, &accepted) catch |err| {
+                if (accepted == null) return err;
+            };
+        }
+        while (std.Io.Clock.awake.now(self.io).nanoseconds < deadline) {
+            try context.ensureActive();
+            {
+                try self.mutex.lock(self.io);
+                defer self.mutex.unlock(self.io);
+                const mount = self.mounts.get(group) orelse return error.NotLeader;
+                if (mount != retained.mount) return error.NotLeader;
+                if (mount.host.replica.row_activation_index != null) return;
+                const status = mount.host.raft.host.raftStatus(group) orelse return error.UnknownGroup;
+                if (!mount.host.raft.host.isLocalLeader(group) or status.hard.current_term != retained.term) return error.NotLeader;
+            }
+            try self.io.sleep(.fromMilliseconds(2), .awake);
+        }
+        return error.DeadlineExceeded;
     }
 
     pub fn writePointRows(self: *ManagedRaftRanges, route: PointRoute, token: []const u8, rows: []const @import("managed_row_log.zig").Row, document_batch: bool, context: antfly.public_api.operation.RequestContext) !@import("../api/managed_point_operations.zig").WriteReceipt {
@@ -5200,11 +5280,16 @@ pub const ManagedRaftRanges = struct {
         const timeout = @min(try context.remainingTimeoutMs() orelse 1000, 1000);
         const deadline = now + @as(i96, timeout) * std.time.ns_per_ms;
         try context.ensureActive();
+        if (rows.len > 0 and rows[0].condition != null) try self.activateConditionalRows(route, token, rows, deadline, context);
+        try context.ensureActive();
         const pending = try self.beginPointWrite(route, token, rows, document_batch);
         while (std.Io.Clock.awake.now(self.io).nanoseconds < deadline) {
             context.ensureActive() catch return error.ManagedWriteOutcomeUnknown;
-            if (self.pollPointWrite(pending) catch return error.ManagedWriteOutcomeUnknown)
-                return .{ .term = pending.term, .index = pending.index };
+            if (self.pollPointWrite(pending) catch return error.ManagedWriteOutcomeUnknown) |outcome| return switch (outcome) {
+                .applied => .{ .term = pending.term, .index = pending.index },
+                .version_conflict => error.VersionConflict,
+                .duplicate_key => error.UniqueConstraintViolation,
+            };
             self.io.sleep(.fromMilliseconds(2), .awake) catch return error.ManagedWriteOutcomeUnknown;
         }
         return error.ManagedWriteOutcomeUnknown;
@@ -5415,6 +5500,7 @@ pub const DataServerConfig = struct {
         result.alloc = a;
         result.replica = opened;
         errdefer result.replica.deinit();
+        try result.replica.restoreRowState();
         result.fallback = raft_engine.core.MemoryStorage.init(a);
         errdefer result.fallback.deinit();
         result.factory = DataDescriptorFactory.init(a, &result.fallback);

@@ -57,7 +57,14 @@ pub const Client = struct {
         defer response.deinit(a);
         const status = response.header(outcome.raft_mutation_outcome_header) orelse return error.ManagedWriteOutcomeUnknown;
         if (response.status != 200) {
+            if (request.condition != null and response.status == 409 and std.mem.eql(u8, status, outcome.raft_mutation_outcome_committed)) {
+                if (std.mem.eql(u8, response.body, @errorName(error.VersionConflict))) return error.VersionConflict;
+                if (std.mem.eql(u8, response.body, @errorName(error.UniqueConstraintViolation))) return error.UniqueConstraintViolation;
+            }
             if (!std.mem.eql(u8, status, outcome.raft_mutation_outcome_not_proposed)) return error.ManagedWriteOutcomeUnknown;
+            if (request.condition != null and response.status == 409 and
+                std.mem.eql(u8, response.body, @errorName(error.TableTopologyProtocolUpgradeRequired)))
+                return error.TableTopologyProtocolUpgradeRequired;
             return responseFailure(response.status);
         }
         if (!std.mem.eql(u8, status, outcome.raft_mutation_outcome_committed)) return error.ManagedWriteOutcomeUnknown;
@@ -93,6 +100,7 @@ pub const Client = struct {
             a.free(token);
         }
         const cancellation = http.RequestCancellation.fromToken(context.cancellation);
+        var preproposal_timeout = false;
         for (route.data_urls) |candidate| {
             const base = candidate orelse continue;
             if (!validDataUrl(base)) continue;
@@ -121,13 +129,17 @@ pub const Client = struct {
                 std.mem.eql(u8, value, outcome.raft_mutation_outcome_not_proposed)
             else
                 false;
-            if (response.status == 503 and (!is_write or not_proposed)) {
+            if ((response.status == 503 and (!is_write or not_proposed)) or
+                (is_write and response.status == 504 and not_proposed))
+            {
+                preproposal_timeout = preproposal_timeout or response.status == 504;
                 std.crypto.secureZero(u8, response.body);
                 response.deinit(a);
                 continue;
             }
             return response;
         }
+        if (preproposal_timeout) return error.DeadlineExceeded;
         return error.ReadUnavailable;
     }
 };
@@ -154,7 +166,7 @@ fn responseFailure(status: u16) anyerror {
 test "managed coordinator retries only definitely unsubmitted writes" {
     const a = std.testing.allocator;
     const Fixture = struct {
-        const Scenario = enum { not_sent, rejected_by_follower, lost_reply, no_outcome, invalid_commit, denied, read };
+        const Scenario = enum { not_sent, rejected_by_follower, preproposal_timeout, ambiguous_timeout, lost_reply, no_outcome, invalid_commit, denied, stale, duplicate, upgrade, read };
         mode: Scenario,
         calls: usize = 0,
 
@@ -187,8 +199,19 @@ test "managed coordinator retries only definitely unsubmitted writes" {
                         return error.ConnectionResetByPeer;
                     },
                     .no_outcome => return .{ .status = 503 },
+                    .preproposal_timeout => return reply(alloc, 504, outcome.raft_mutation_outcome_not_proposed, "DeadlineExceeded"),
+                    .ambiguous_timeout => return reply(alloc, 504, outcome.raft_mutation_outcome_unknown, "ManagedWriteOutcomeUnknown"),
                     .invalid_commit => return reply(alloc, 200, outcome.raft_mutation_outcome_committed, "{}"),
                     .denied => return reply(alloc, 403, outcome.raft_mutation_outcome_not_proposed, ""),
+                    .stale => {
+                        try std.testing.expectEqual(@as(u64, 814), input.value.condition.?.preserve_private);
+                        return reply(alloc, 409, outcome.raft_mutation_outcome_committed, "VersionConflict");
+                    },
+                    .duplicate => {
+                        try std.testing.expect(input.value.condition.? == .absent);
+                        return reply(alloc, 409, outcome.raft_mutation_outcome_committed, "UniqueConstraintViolation");
+                    },
+                    .upgrade => return reply(alloc, 409, outcome.raft_mutation_outcome_not_proposed, "TableTopologyProtocolUpgradeRequired"),
                     .rejected_by_follower => return reply(alloc, 503, outcome.raft_mutation_outcome_not_proposed, ""),
                     .read => unreachable,
                 }
@@ -241,23 +264,45 @@ test "managed coordinator retries only definitely unsubmitted writes" {
     route.replicas = &identities;
     route.data_urls = &.{ "http://user@rejected.invalid", "https://follower.invalid", "https://leader.invalid/" };
     const put: ops.WriteRequest = .{ .lookup = lookup, .expected = binding, .grant = @constCast("grant"), .row = .{ .json = @constCast("{}") } };
-    for ([_]Fixture.Scenario{ .not_sent, .rejected_by_follower }) |mode| {
+    for ([_]Fixture.Scenario{ .not_sent, .rejected_by_follower, .preproposal_timeout }) |mode| {
         fixture = .{ .mode = mode };
         const written = try client.write(a, route, put, .{});
         try std.testing.expectEqual(@as(u64, 22), written.index);
         try std.testing.expectEqual(@as(usize, 2), fixture.calls);
     }
-    for ([_]Fixture.Scenario{ .lost_reply, .no_outcome, .invalid_commit }) |mode| {
+    for ([_]Fixture.Scenario{ .lost_reply, .no_outcome, .invalid_commit, .ambiguous_timeout }) |mode| {
         fixture = .{ .mode = mode };
         try std.testing.expectError(error.ManagedWriteOutcomeUnknown, client.write(a, route, put, .{}));
         try std.testing.expectEqual(@as(usize, 1), fixture.calls);
     }
+    fixture = .{ .mode = .preproposal_timeout };
+    var one_voter = route;
+    one_voter.replicas = route.replicas[0..1];
+    one_voter.data_urls = &.{"https://follower.invalid"};
+    try std.testing.expectError(error.DeadlineExceeded, client.write(a, one_voter, put, .{}));
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
     fixture = .{ .mode = .denied };
     try std.testing.expectError(error.Forbidden, client.write(a, route, put, .{}));
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
     var wrong = put;
     wrong.expected.metadata_group_id += 1;
     try std.testing.expectError(error.CatalogGenerationChanged, client.write(a, route, wrong, .{}));
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+
+    var conditional = put;
+    conditional.condition = .{ .preserve_private = 814 };
+    fixture = .{ .mode = .lost_reply };
+    try std.testing.expectError(error.ManagedWriteOutcomeUnknown, client.write(a, route, conditional, .{}));
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+    fixture = .{ .mode = .stale };
+    try std.testing.expectError(error.VersionConflict, client.write(a, route, conditional, .{}));
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+    conditional.condition = .absent;
+    fixture = .{ .mode = .duplicate };
+    try std.testing.expectError(error.UniqueConstraintViolation, client.write(a, route, conditional, .{}));
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+    fixture = .{ .mode = .upgrade };
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, client.write(a, route, conditional, .{}));
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
 
     fixture = .{ .mode = .read };

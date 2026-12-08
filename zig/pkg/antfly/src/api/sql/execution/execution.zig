@@ -721,6 +721,7 @@ pub const Adapter = struct {
     missing_target_epoch: ?@import("antfly_local_sources").system_catalog_relation_reconciliation.Epoch = null,
     target: ?system_catalog.Target = null,
     managed_plaintext_projections: []const ast.Projection = &.{},
+    managed_point_write: ?@import("managed_relation.zig").PointWrite = null,
     outcome_transaction_id: ?[32]u8 = null,
     reports_existing_commit: bool = false,
     durable_http_session: bool = false,
@@ -1127,7 +1128,7 @@ pub const Adapter = struct {
         // whether this command needs the existing transaction-owned read set.
         // Resolve through the same authenticated/prepared-name backend used
         // by describe; no candidate/default/VM effect occurs before admission.
-        const protected_mutation = admission: {
+        const mutation_coordination = admission: {
             var probe = std.heap.ArenaAllocator.init(alloc);
             defer probe.deinit();
             const previous_target = self.target;
@@ -1153,15 +1154,17 @@ pub const Adapter = struct {
                 self.sql_authority = previous_authority;
                 self.collect_prepared_bindings = previous_collector;
             }
-            break :admission @import("antfly_local_sources").sql_describe.requiresMutationCoordination(probe.allocator(), guarded_backend orelse self.backend(), compiled.statement) catch |err| {
+            break :admission @import("antfly_local_sources").sql_describe.mutationCoordination(probe.allocator(), guarded_backend orelse self.backend(), compiled.statement) catch |err| {
                 zig017_return_error = err;
                 return err;
             };
         };
+        const protected_mutation = mutation_coordination.required;
+        const managed_point_mutation = mutation_coordination.managed_relational and self.managed_point_write != null and session.transaction_id == null;
         const captured_conflict = compiled.statement == .insert and compiled.statement.insert.conflict != null and compiled.statement.insert.conflict.?.capture_count != 0;
         const deferred_conflict = compiled.statement == .insert and compiled.statement.insert.conflict != null and compiled.statement.insert.conflict.?.deferred_count != 0;
         const versioned_returning = ast.returningWriteVersion(compiled.statement);
-        const scoped_mutation = self.context.sql_command_fence != null and switch (compiled.statement) {
+        const scoped_mutation = self.context.sql_command_fence != null and !managed_point_mutation and switch (compiled.statement) {
             .insert, .update, .delete, .merge, .effect_block => true,
             else => false,
         };
@@ -1225,7 +1228,9 @@ pub const Adapter = struct {
         statement_backend.transaction_start = statement_instant;
         statement_backend.decision_provider = self.decision_provider;
         if (compiled.uses_current_setting and statement_backend.setting_capture == null) statement_backend.setting_capture = self.settingCapture();
-        return self.executeImplicit(alloc, compiled, parameters, limits, statement_backend, &advisory_scope) catch |err| {
+        var statement_limits = limits;
+        if (managed_point_mutation) statement_limits.spill_bytes = 0;
+        return self.executeImplicit(alloc, compiled, parameters, statement_limits, statement_backend, &advisory_scope) catch |err| {
             // This owner has either proved cleanup or retained its exact
             // uncertain decision. Do not run a second statement-failure effect.
             statement_failure_handled = true;
@@ -2056,8 +2061,9 @@ pub const Adapter = struct {
 
     fn bindResolvedTableImpl(self: *Adapter, alloc: std.mem.Allocator, target: system_catalog.Target, table: system_catalog.ResolvedTable, revision: u64, action: catalog.Action, capture_prepared: bool) !catalog.Table {
         if (table.managed_relational != null) {
-            if (action != .read or !capture_prepared or self.copy_input) return error.UnsupportedSqlExecution;
-            return @import("managed_relation.zig").bind(self, alloc, target, table, revision);
+            if (!capture_prepared or self.copy_input or action == .admin or
+                (action != .read and self.managed_point_write == null)) return error.UnsupportedSqlExecution;
+            return @import("managed_relation.zig").bind(self, alloc, target, table, revision, action);
         }
         try table.requireRequestAccess(self.context.native_service, self.context.sql_relation_owner);
         const logical = try target.resourceNameAlloc(alloc);
@@ -4487,6 +4493,10 @@ pub const Adapter = struct {
         if (table.materialized_view_id != null) return error.MaterializedViewReadOnly;
         if (table.read_authority != null) return error.Forbidden;
         const self: *Adapter = @ptrCast(@alignCast(ptr));
+        if (table.managed_relational != null) {
+            if (already_prepared) return error.UnsupportedSqlExecution;
+            return @import("managed_relation.zig").mutatePoint(self, alloc, table, raw_input);
+        }
         if (table.partition_family != null) return self.insertPartitions(alloc, scratch, table, raw_input);
         if (raw_input.len != 0) self.notePopulationTransactionalEffect();
         try self.verify(alloc, table);

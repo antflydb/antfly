@@ -40,10 +40,18 @@ from conftest import (
 
 ZIG_ROOT = Path(__file__).resolve().parents[2]
 
-pytestmark = pytest.mark.skipif(
+requires_pre_managed_server = pytest.mark.skipif(
     "ANTFLY_PRE_MANAGED_RAFT_BIN" not in os.environ,
     reason="set ANTFLY_PRE_MANAGED_RAFT_BIN to a preserved pre-managed data binary",
 )
+
+
+def wal_fingerprint(group):
+    return {
+        file.relative_to(group): hashlib.sha256(file.read_bytes()).hexdigest()
+        for file in group.rglob("*")
+        if file.is_file()
+    }
 
 
 @pytest.fixture(scope="module")
@@ -127,6 +135,7 @@ def record_traffic(cleanup, port, capture_json_path, deny=None):
     return f"http://127.0.0.1:{recorder.server_port}", traffic
 
 
+@requires_pre_managed_server
 def test_managed_upload_and_bootstrap_refuse_pre_managed_data_peer(managed_raft_driver):
     historical = resolve_binary_path(os.environ["ANTFLY_PRE_MANAGED_RAFT_BIN"])
     caps_route = "/internal/v1/capabilities"
@@ -186,6 +195,7 @@ def test_managed_upload_and_bootstrap_refuse_pre_managed_data_peer(managed_raft_
         requests.get(data_raft + caps_route, timeout=5).raise_for_status()
 
 
+@requires_pre_managed_server
 def test_ordinary_raft_table_recovers_across_mixed_upgrade_and_rollback(
     managed_raft_driver,
 ):
@@ -331,6 +341,7 @@ def test_ordinary_raft_table_recovers_across_mixed_upgrade_and_rollback(
                 }, stage
 
 
+@requires_pre_managed_server
 @pytest.mark.parametrize("managed", [False, True], ids=["plain", "encrypted"])
 def test_previous_package_opens_only_plain_consensus_wal(managed_raft_driver, managed):
     old = resolve_binary_path(os.environ["ANTFLY_PRE_MANAGED_RAFT_BIN"])
@@ -354,16 +365,9 @@ def test_previous_package_opens_only_plain_consensus_wal(managed_raft_driver, ma
         subprocess.run(fixture, env=env, cwd=ZIG_ROOT, check=True, timeout=30)
         offline = peer.root / "offline-wrapping-key.json"
 
-        def fingerprint():
-            return {
-                file.relative_to(group): hashlib.sha256(file.read_bytes()).hexdigest()
-                for file in group.rglob("*")
-                if file.is_file()
-            }
-
         if managed:
             (root / "wrap.json").rename(offline)
-            before = fingerprint()
+            before = wal_fingerprint(group)
             assert any(path.name == "directory.key" for path in before)
         args = _data_command(
             old,
@@ -391,7 +395,7 @@ def test_previous_package_opens_only_plain_consensus_wal(managed_raft_driver, ma
                 assert "startup failed" in diagnostics, diagnostics
                 assert "StorageKernelFailure" in diagnostics, diagnostics
                 assert "data api listening" not in diagnostics, diagnostics
-                assert fingerprint() == before
+                assert wal_fingerprint(group) == before
                 offline.rename(root / "wrap.json")
                 subprocess.run(
                     fixture,
@@ -419,3 +423,58 @@ def test_previous_package_opens_only_plain_consensus_wal(managed_raft_driver, ma
                         pass
                     assert time.monotonic() < deadline
                     time.sleep(0.1)
+
+
+@pytest.mark.skipif(
+    "ANTFLY_PRE_ROW_DECODER_RAFT_TEST_BIN" not in os.environ,
+    reason="set ANTFLY_PRE_ROW_DECODER_RAFT_TEST_BIN to an encrypted WAL driver without the conditional decoder floor",
+)
+@pytest.mark.parametrize("wal_format", ["unchanged", "delta", "checkpoint"])
+def test_previous_encrypted_wal_reader_obeys_conditional_decoder_floor(
+    managed_raft_driver, tmp_path, wal_format
+):
+    previous = resolve_binary_path(os.environ["ANTFLY_PRE_ROW_DECODER_RAFT_TEST_BIN"])
+    fixture_args = [
+        "--test-filter",
+        "managed Raft rollback fixture",
+        "--require-no-skips",
+    ]
+    env = {**os.environ, "ANTFLY_TEST_RAFT_ROLLBACK_ROOT": str(tmp_path)}
+    if wal_format != "unchanged":
+        env["ANTFLY_TEST_RAFT_ROLLBACK_FENCED"] = "1"
+    if wal_format == "delta":
+        env["ANTFLY_TEST_RAFT_ROLLBACK_DELTA"] = "1"
+    subprocess.run(
+        [managed_raft_driver, *fixture_args],
+        env=env,
+        cwd=ZIG_ROOT,
+        check=True,
+        timeout=30,
+    )
+    group = tmp_path / "group-31"
+
+    before = wal_fingerprint(group)
+    assert any(path.name == "directory.key" for path in before)
+    env["ANTFLY_TEST_RAFT_ROLLBACK_VERIFY"] = "1"
+    observed = subprocess.run(
+        [previous, *fixture_args],
+        env=env,
+        cwd=ZIG_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    diagnostics = observed.stdout + observed.stderr
+    if wal_format == "unchanged":
+        assert observed.returncode == 0, diagnostics
+    else:
+        assert observed.returncode != 0, diagnostics
+        assert "UnsupportedReplicaStateVersion" in diagnostics
+    assert wal_fingerprint(group) == before
+    subprocess.run(
+        [managed_raft_driver, *fixture_args],
+        env=env,
+        cwd=ZIG_ROOT,
+        check=True,
+        timeout=30,
+    )

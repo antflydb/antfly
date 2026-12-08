@@ -4032,8 +4032,14 @@ const Job = struct {
             .setting_overlay_source = .connection,
             .expected_setting_epoch = self.request.setting_epoch,
         };
-        if (self.request.session_id == null and self.request.capture_cursor_authority == .none and self.request.retained_result_allocator == null)
-            native_adapter.managed_plaintext_projections = @import("../execution/managed_relation.zig").plaintextProjections(compiled.statement);
+        if (self.request.session_id == null and self.request.capture_cursor_authority == .none) {
+            const managed_relation = @import("../execution/managed_relation.zig");
+            if (self.request.retained_result_allocator == null)
+                native_adapter.managed_plaintext_projections = managed_relation.plaintextProjections(compiled.statement);
+            // Execute uses the portal allocator even for a mutation that
+            // produces only a completion tag. No protected rows are retained.
+            native_adapter.managed_point_write = managed_relation.pointWrite(compiled.statement);
+        }
         defer native_adapter.releaseExecutionOwners();
         if (native_connection) |id| {
             var connection = try @import("../session/connections.zig").loadWithCommand(server.txn_sessions.durable.?, server.alloc, id, self.credential.sessionPrincipal(), server.localSessionNodeId(), @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, context.sql_command_fence);
@@ -5520,7 +5526,10 @@ const GuardedCatalog = struct {
     fn mutate(raw: *anyopaque, alloc: std.mem.Allocator, scratch_alloc: std.mem.Allocator, table: catalog.Table, input: []const catalog.Mutation) !catalog.MutationOutcome {
         const self: *GuardedCatalog = @ptrCast(@alignCast(raw));
         try checkpoint(raw);
-        if (!Authority.allowsWrite(self.authority, table.physical_name)) return error.Forbidden;
+        if (table.managed_relational != null) {
+            try self.authority.credential.validate();
+            if (self.authority.importedSnapshot() != null) return error.Forbidden;
+        } else if (!Authority.allowsWrite(self.authority, table.physical_name)) return error.Forbidden;
         return self.native.vtable.mutate(self.native.ptr, alloc, scratch_alloc, table, input);
     }
 

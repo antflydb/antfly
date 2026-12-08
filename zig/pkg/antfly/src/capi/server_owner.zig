@@ -4033,6 +4033,25 @@ pub fn managedFileApplyRows(owner: ?*anyopaque, request: *const kernel_owner_abi
     return .ok;
 }
 
+pub fn managedFileApplyVersionedRows(owner: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileApplyRowsRequest, durable_applied: u64, out_result: *kernel_owner_abi.ManagedFileApplyResult) callconv(.c) kernel_owner_abi.Status {
+    out_result.* = .{};
+    if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    if (request.command.ptr == null or request.command.len == 0 or request.term == 0 or request.index == 0)
+        return .invalid_argument;
+    const handle: *ManagedFileHandle = @ptrCast(@alignCast(owner orelse return .invalid_argument));
+    const result = handle.owner.applyVersionedRows(request.term, request.index, request.command.slice(), durable_applied) catch |err| return storageOwnerStatusFromError(err);
+    out_result.* = .{ .digest = result.digest, .outcome = if (result.outcome) |outcome| @backingInt(outcome) else 0 };
+    return .ok;
+}
+
+pub fn managedFileAppliedPosition(owner: ?*anyopaque, out_position: *kernel_owner_abi.ManagedFileAppliedPosition) callconv(.c) kernel_owner_abi.Status {
+    out_position.* = .{};
+    const handle: *ManagedFileHandle = @ptrCast(@alignCast(owner orelse return .invalid_argument));
+    const position = handle.owner.appliedPosition() catch |err| return storageOwnerStatusFromError(err);
+    if (position) |value| out_position.* = .{ .term = value.term, .index = value.index };
+    return .ok;
+}
+
 pub fn managedFileRead(owner: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileReadRequest, out_row: *kernel_owner_abi.ManagedFileReadResult) callconv(.c) kernel_owner_abi.Status {
     return managedFileReadImpl(owner, request, out_row, null);
 }

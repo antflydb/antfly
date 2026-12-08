@@ -26000,7 +26000,13 @@ pub const DB = struct {
         };
         errdefer output.free(stored);
         try checkLookupOptionsActive(opts);
-        var version: ?u64 = if (ordinal_row) |row| row.writeTimestampNs() else null;
+        var version: ?u64 = if (ordinal_row) |row|
+            if (opts.prefer_stored_relational_version)
+                try lookupSnapshotTimestamp(alloc, key, probe)
+            else
+                row.writeTimestampNs()
+        else
+            null;
         var digest: ?[32]u8 = null;
         if (opts.include_primary_digest) {
             var primary_digest: [32]u8 = undefined;

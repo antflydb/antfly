@@ -850,17 +850,70 @@ that voter, and verifies that a live decrypt-role revocation blocks both
 literal and prepared private reads while public reads still succeed.
 [Relational enrollment test](e2e/antfly/test_managed_enrollment.py)
 
-Protected predicates and expressions, range and multi-source snapshots, and
-SQL row mutations remain open. SQL writes need to carry the expected row
-version or an absence condition to the enrolled Raft owner. The committed
-command must check that condition against the ordered state and record
+Protected predicates and expressions and range and multi-source snapshots
+remain open. The current SQL write implementation handles autocommit
+single-row `INSERT` with an explicit `_id`, and exact-`_id` `UPDATE` and
+`DELETE`. Cluster qualification is pending. These commands require the
+enrolled writer role and disable statement spill. Updates and deletes read
+the public row with reader and writer authority before submitting its
+version. A public-only update preserves the sealed value. The committed
+command checks the absence or version against the ordered state and records
 whether it changed the row. A conflicting command advances the applied
-position without changing the row. Replay and follower promotion must
-recover the same outcome, and a client that loses its reply must be able to
-distinguish that conflict from a successful write. Keep the row mutation
-and its outcome in the same protected primary commit. An update to a public
-column should preserve the sealed private value. The write grant can replace
-a private value, and reading the previous value requires the decrypt grant.
+position without changing the row. The first failing predicate determines the
+conflict even if a field key is unavailable during preparation. A write that
+passes its predicates still needs its field key to seal a replacement value.
+The protected primary commits the row change and its outcome together so
+replay and follower promotion recover the same result. A write grant allows
+private value replacement, and reading the previous value requires a
+decrypt grant.
+Public point reads project only the public columns from the packed row.
+Public update preimages read that projection and the optimistic version in
+one snapshot. They can do so while the field key provider is unavailable.
+The conditional Raft encoding distinguishes insert-if-absent, a write or
+delete at a specific version, and a public-only update. The existing
+unconditional encoding remains readable. The Raft projection record can
+carry the command digest and terminal outcome without row values. Before
+enabling conditional writes, require every eligible voter to support this
+encoding. The leader collects signatures from the enrolled roots over one
+challenge for its election term and commits the proof to the encrypted
+Raft projection. The encrypted WAL first records the activation using a
+version that older readers reject. Later checkpoints retain that version
+floor, including when an uncommitted activation is superseded by a new
+leader. Reopening a legacy WAL upgrades the format when its retained
+records contain a conditional entry, even if a later retained delta
+supersedes it. The mixed-package test gives the previous encrypted WAL reader the
+original wrapping key and checks that it can open the pre-activation WAL.
+It must reject both the new delta and the checkpoint after supersession,
+leave the encrypted WAL unchanged, and allow a current reader to reopen it.
+Set `ANTFLY_PRE_ROW_DECODER_RAFT_TEST_BIN` to the previous
+`managed-raft-recovery-tests` driver to run these cases.
+[Mixed-package WAL tests](e2e/antfly/test_managed_raft_upgrade.py)
+
+A cold reopen checks the proof against the activation entry in the encrypted
+WAL. It rejects an apply projection older than the
+WAL's durable completed cursor because replay would skip the missing entries.
+It also rejects an applied activation or conditional command in the WAL if
+the projection lacks its activation proof.
+Recovery also checks the native table's ordered receipt against its
+authenticated Raft entry. It rejects an older table file if the projection
+contains a row command beyond that receipt. A table file ahead of the
+projection can replay from its receipt after a crash.
+Keep each owner's outcome until the projection durably carries it and
+recovery can use that projection through the replay boundary. An
+owner can then reclaim outcomes in bounded batches during writes. The
+reclamation cut comes from the persisted Raft applied watermark, since an
+in-memory watermark can advance before the recovery boundary is durable.
+Activated ranges identify each new row version by its Raft position and
+retain the admitted source timestamp separately. Older rows keep their
+original tokens until their first post-activation write. Compare versions
+only within the row's pinned range and treat the token as opaque.
+An authenticated write response distinguishes a committed uniqueness or
+version conflict from a failed proposal or unknown outcome. Coordinators
+report committed conflicts to the caller. A timeout explicitly returned
+before proposal can try another voter within the original deadline.
+A missing reply after possible submission returns an unknown outcome.
+Reconciliation by an operation identifier that survives a lost reply
+remains open.
 
 Cluster pgwire supports autocommit managed
 `CREATE TABLE` when durable SQL sessions and the managed grant key are

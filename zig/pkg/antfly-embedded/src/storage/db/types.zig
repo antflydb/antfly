@@ -1670,6 +1670,9 @@ pub const LookupOptions = struct {
     /// Private optimistic observation: captures version and SHA256 of the
     /// exact primary bytes from one snapshot, regardless of JSON projection.
     include_primary_digest: bool = false,
+    /// Internal managed SQL reads use the persisted optimistic version,
+    /// which can differ from the relational row's source clock.
+    prefer_stored_relational_version: bool = false,
     /// Internal typed observation only; the outer owner job carries provenance in its bounded body.
     include_json_null_fields: bool = false,
     restore_staging_scope: ?[32]u8 = null,

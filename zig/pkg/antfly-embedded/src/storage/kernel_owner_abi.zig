@@ -507,6 +507,16 @@ pub const ManagedFileApplyRowsRequest = extern struct {
     command: BorrowedBytes,
 };
 
+pub const ManagedFileApplyResult = extern struct {
+    digest: [32]u8 = @splat(0),
+    outcome: u8 = 0,
+};
+
+pub const ManagedFileAppliedPosition = extern struct {
+    term: u64 = 0,
+    index: u64 = 0,
+};
+
 /// Process-owned metadata-Raft apply/projection store. Projection requests are
 /// complete control-plane reads (one list/get/stats operation), never backend
 /// cursor or record-level calls.
@@ -2445,6 +2455,18 @@ pub extern fn antfly_managed_file_authorize_rows(
 pub extern fn antfly_managed_file_apply_rows(
     owner: ?*anyopaque,
     request: *const ManagedFileApplyRowsRequest,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_apply_versioned_rows(
+    owner: ?*anyopaque,
+    request: *const ManagedFileApplyRowsRequest,
+    durable_applied: u64,
+    out_result: *ManagedFileApplyResult,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_applied_position(
+    owner: ?*anyopaque,
+    out_position: *ManagedFileAppliedPosition,
 ) callconv(.c) Status;
 
 pub extern fn antfly_managed_file_read(

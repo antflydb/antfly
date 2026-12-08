@@ -398,6 +398,8 @@ pub const ManagedReadRow = struct {
     }
 };
 
+pub const AppliedPosition = struct { term: u64, index: u64 };
+
 /// Physical owner for the exact file selected by an authenticated ticket.
 /// The protecting engine copies policy, schema and secret bytes. The owner
 /// keeps both key-provider paths and its authorization counters alive.
@@ -447,6 +449,7 @@ pub const ManagedFileOwner = struct {
     const RowOperation = union(enum) {
         authorize: []const u8,
         apply: local.storage_lite_protected_documents.CommittedPosition,
+        apply_versioned: local.storage_lite_protected_documents.CommittedPosition,
     };
 
     pub fn readRow(self: *ManagedFileOwner, a: std.mem.Allocator, token: []const u8, key: []const u8, decrypt: bool, versioned: bool) !?ManagedReadRow {
@@ -473,7 +476,19 @@ pub const ManagedFileOwner = struct {
     }
 
     pub fn authorizeRows(self: *ManagedFileOwner, token: []const u8, bytes: []const u8) !void {
-        try self.dispatchRows(try row_log.decode(bytes), .{ .authorize = token });
+        const command = try row_log.decode(bytes);
+        if (!command.conditional) return self.dispatchRows(command, .{ .authorize = token });
+        const mutations = try self.conditionalRows(command);
+        defer self.fields.alloc.free(mutations);
+        try self.selected.owner.relational.authorizeCommittedConditional(token, mutations);
+    }
+
+    pub fn appliedPosition(self: *ManagedFileOwner) !?AppliedPosition {
+        const receipt = (try switch (self.selected.owner) {
+            .document => |owner| owner.orderedApplyReceipt(),
+            .relational => |owner| owner.orderedApplyReceipt(),
+        }) orelse return null;
+        return .{ .term = receipt.term, .index = receipt.index };
     }
 
     pub fn applyRows(self: *ManagedFileOwner, term: u64, index: u64, bytes: []const u8) !void {
@@ -481,7 +496,55 @@ pub const ManagedFileOwner = struct {
         try self.dispatchRows(command, .{ .apply = .{ .term = term, .index = index, .committed_at_ns = command.committed_at_ns } });
     }
 
+    pub fn applyVersionedRows(self: *ManagedFileOwner, term: u64, index: u64, bytes: []const u8, durable_applied: u64) !row_log.Projection {
+        const command = try row_log.decode(bytes);
+        const position: local.storage_lite_protected_documents.CommittedPosition = .{
+            .term = term,
+            .index = index,
+            .committed_at_ns = command.committed_at_ns,
+        };
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(bytes, &digest, .{});
+        if (!command.conditional) {
+            try self.dispatchRows(command, .{ .apply_versioned = position });
+            return .{ .digest = digest };
+        }
+        const mutations = try self.conditionalRows(command);
+        defer self.fields.alloc.free(mutations);
+        const outcome = try self.selected.owner.relational.applyCommittedConditional(position, digest, mutations, durable_applied);
+        return .{ .digest = digest, .outcome = switch (outcome) {
+            .applied => .applied,
+            .version_conflict => .version_conflict,
+            .duplicate_key => .duplicate_key,
+        } };
+    }
+
+    fn conditionalRows(self: *ManagedFileOwner, command: row_log.Command) ![]local.storage_lite_protected_documents.ColumnTable.ConditionalMutation {
+        if (!command.conditional or self.selected.owner != .relational) return error.InvalidManagedRowCommand;
+        try command.requireOwner(self.plan.cohort_digest orelse return error.InvalidManagedApplyIdentity, .relational);
+        const a = self.fields.alloc;
+        const mutations = try a.alloc(local.storage_lite_protected_documents.ColumnTable.ConditionalMutation, command.count);
+        errdefer a.free(mutations);
+        var rows = command.iterator();
+        for (mutations) |*mutation| {
+            const row = (try rows.next()).?;
+            mutation.* = .{
+                .key = row.key,
+                .public_json = row.json,
+                .private_value = row.private,
+                .condition = switch (row.condition.?) {
+                    .absent => .absent,
+                    .version => |version| .{ .version = version },
+                    .preserve_private => |version| .{ .preserve_private = version },
+                },
+            };
+        }
+        return mutations;
+    }
+
     fn dispatchRows(self: *ManagedFileOwner, command: row_log.Command, op: RowOperation) !void {
+        // The legacy apply entry point cannot return a terminal outcome.
+        if (command.conditional) return error.TableTopologyProtocolUpgradeRequired;
         const protected = local.storage_lite_protected_documents;
         var rows = command.iterator();
         const a = self.fields.alloc;
@@ -498,6 +561,7 @@ pub const ManagedFileOwner = struct {
                 switch (op) {
                     .authorize => |token| try owner.authorizeCommitted(token, mutations),
                     .apply => |position| try owner.applyCommitted(position, mutations),
+                    .apply_versioned => return error.InvalidManagedApplyIdentity,
                 }
             },
             .relational => |owner| {
@@ -511,6 +575,7 @@ pub const ManagedFileOwner = struct {
                 switch (op) {
                     .authorize => |token| try owner.authorizeCommitted(token, mutations),
                     .apply => |position| try owner.applyCommitted(position, mutations),
+                    .apply_versioned => |position| try owner.applyCommittedVersioned(position, mutations),
                 }
             },
         }
@@ -614,6 +679,32 @@ pub const ManagedFileOwnerRef = struct {
         }));
     }
 
+    pub fn applyVersionedRows(self: ManagedFileOwnerRef, term: u64, index: u64, bytes: []const u8, durable_applied: u64) !row_log.Projection {
+        if (!linked) return self.native.applyVersionedRows(term, index, bytes, durable_applied);
+        const abi = @import("kernel_owner_abi");
+        var result: abi.ManagedFileApplyResult = .{};
+        try @import("kernel_error_identity").statusToError(abi.antfly_managed_file_apply_versioned_rows(self.native, &.{
+            .term = term,
+            .index = index,
+            .command = .fromSlice(bytes),
+        }, durable_applied, &result));
+        if ((result.outcome != 0) != row_log.hasConditions(bytes)) return error.InvalidManagedApplyIdentity;
+        return .{
+            .digest = result.digest,
+            .outcome = if (result.outcome == 0) null else std.enums.fromInt(row_log.Outcome, result.outcome) orelse return error.InvalidManagedApplyIdentity,
+        };
+    }
+
+    pub fn appliedPosition(self: ManagedFileOwnerRef) !?AppliedPosition {
+        if (!linked) return self.native.appliedPosition();
+        const abi = @import("kernel_owner_abi");
+        var result: abi.ManagedFileAppliedPosition = .{};
+        try @import("kernel_error_identity").statusToError(abi.antfly_managed_file_applied_position(self.native, &result));
+        if (result.index == 0 and result.term == 0) return null;
+        if (result.index == 0 or result.term == 0) return error.InvalidManagedApplyIdentity;
+        return .{ .term = result.term, .index = result.index };
+    }
+
     pub fn selectedAcknowledgment(self: ManagedFileOwnerRef, a: std.mem.Allocator, node: Node, ticket: managed_file.Ticket, secret: []const u8) !managed_file.Acknowledgment {
         if (!linked) return self.native.acknowledgment(node, ticket, secret, root_selection);
         const abi = @import("kernel_owner_abi");
@@ -654,9 +745,13 @@ pub fn prepareManagedFileWithKeyring(a: std.mem.Allocator, io: std.Io, node: Nod
 pub fn requireProjectionEntry(entry: raft.Entry) !void {
     if (entry.entry_type == .normal) {
         if (entry.data.len == 0) return;
-        if (std.mem.startsWith(u8, entry.data, "del:") and entry.data.len > 4) return;
+        if (std.mem.startsWith(u8, entry.data, "del:") and entry.data.len > 4 and
+            !std.mem.eql(u8, entry.data[4..], Replica.activation_key)) return;
         if (std.mem.startsWith(u8, entry.data, "put:")) {
-            if (std.mem.indexOfScalar(u8, entry.data[4..], '=')) |key_len| if (key_len != 0) return;
+            if (std.mem.indexOfScalar(u8, entry.data[4..], '=')) |key_len| {
+                const key = entry.data[4..][0..key_len];
+                if (key.len != 0 and !std.mem.eql(u8, key, Replica.activation_key)) return;
+            }
         }
     }
     return error.ManagedPrimaryKeyPolicyUnavailable;
@@ -664,6 +759,8 @@ pub fn requireProjectionEntry(entry: raft.Entry) !void {
 
 pub const Replica = struct {
     const CohortReplica = @import("../metadata/managed_replica_cohort.zig").Replica;
+    const activation_key = "\x00managed/conditional-decoder";
+    const activation_put_prefix = "put:" ++ activation_key ++ "=";
     pub const PeerIdentity = @import("../metadata/store_root_enrollment.zig").Identity;
 
     placement: StoragePlacement,
@@ -673,6 +770,8 @@ pub const Replica = struct {
     row_scope: ?struct { cohort_digest: [32]u8, kind: row_log.Kind, bounds: ?ByteRange } = null,
     row_owner: ?ManagedFileOwnerRef = null,
     admitted_row_digest: ?[32]u8 = null,
+    admitted_activation_term: ?u64 = null,
+    row_activation_index: ?u64 = null,
 
     pub fn voterIds(self: *const Replica) ?[]const u64 {
         return if (self.cohort) |cohort| cohort.voters else null;
@@ -813,7 +912,7 @@ pub const Replica = struct {
         // Retry the directory barrier on reopen if the previous initializer
         // published the name but could not confirm its durability.
         if (!legacy) try fs_paths.syncDirPortable(io, std.fs.path.dirname(layout.root_dir).?);
-        var replica = try openOwners(a, io, node, placement, layout, apply_root, &keys, scope, snapshot_keys, false);
+        var replica = try openOwners(a, io, node, placement, layout, apply_root, &keys, scope, snapshot_keys, .{ .managed_row_log = voters != null });
         errdefer replica.deinit();
         if (voters) |expected| {
             const conf = replica.wal.store.conf_state;
@@ -824,19 +923,20 @@ pub const Replica = struct {
         return replica;
     }
 
-    fn openOwners(a: std.mem.Allocator, io: std.Io, node: Node, placement: StoragePlacement, layout: storage.ReplicaPathLayout, apply_root: []const u8, keys: *const policy.Resolved, scope: [16]u8, snapshot_keys: ?policy.SnapshotKeyring, create: bool) !Replica {
+    fn openOwners(a: std.mem.Allocator, io: std.Io, node: Node, placement: StoragePlacement, layout: storage.ReplicaPathLayout, apply_root: []const u8, keys: *const policy.Resolved, scope: [16]u8, snapshot_keys: ?policy.SnapshotKeyring, options: struct { create: bool = false, managed_row_log: bool }) !Replica {
         const group = placement.record.group_id;
         const cfg: apply.RaftApplyStoreConfig = if (linked)
-            .{ .root_dir = apply_root, .create_if_missing = create, .context = node.storage_context }
+            .{ .root_dir = apply_root, .create_if_missing = options.create, .context = node.storage_context }
         else
-            .{ .root_dir = apply_root, .create_if_missing = create, .io = io };
+            .{ .root_dir = apply_root, .create_if_missing = options.create, .io = io };
         var projection = if (snapshot_keys) |transfer|
             try apply.RaftApplyStore.initManagedKeyringWithSnapshot(a, cfg, group, scope, keys.keyring_path, transfer)
         else
             try apply.RaftApplyStore.initManagedKeyring(a, cfg, group, scope, keys.keyring_path);
         errdefer projection.deinit();
         const wal = try storage.WalReplicaState.init(a, layout, .{
-            .wal = .{ .backend = .lsm, .directory_keyring = .{ .owner = &keys.owner, .keyring_path = keys.keyring_path, .create_if_missing = create } },
+            .wal = .{ .backend = .lsm, .directory_keyring = .{ .owner = &keys.owner, .keyring_path = keys.keyring_path, .create_if_missing = options.create } },
+            .managed_row_log = options.managed_row_log,
         });
         return .{ .placement = placement, .wal = wal, .projection = projection };
     }
@@ -882,7 +982,7 @@ pub const Replica = struct {
                 .root_dir = staging,
                 .log_dir = stage_log,
                 .snapshot_dir = stage_snapshots,
-            }, stage_apply, keys, scope, snapshot_keys, true);
+            }, stage_apply, keys, scope, snapshot_keys, .{ .create = true, .managed_row_log = voters != null });
             // No owner may retain a handle whose paths point into staging.
             defer prepared.deinit();
             if (voters) |expected| try prepared.wal.seedConfStateIfEmpty(expected);
@@ -898,6 +998,11 @@ pub const Replica = struct {
     }
 
     pub fn requireEntry(self: *const Replica, entry: raft.Entry) !void {
+        if (row_log.Activation.hasPrefix(entry.data)) {
+            if (entry.entry_type != .normal or entry.index == 0) return error.InvalidManagedApplyIdentity;
+            try self.verifyActivation(try row_log.Activation.decode(entry.data), entry.term);
+            return;
+        }
         if (!row_log.looksLike(entry.data)) return requireProjectionEntry(entry);
         if (entry.entry_type != .normal or self.row_owner == null) return error.ManagedPrimaryKeyPolicyUnavailable;
         const scope = self.row_scope orelse return error.InvalidManagedApplyIdentity;
@@ -905,20 +1010,103 @@ pub const Replica = struct {
         try command.requireOwner(scope.cohort_digest, scope.kind);
     }
 
-    pub fn verifyCommittedRow(self: *Replica, a: std.mem.Allocator, term: u64, index: u64, digest: [32]u8) !void {
+    fn verifyActivation(self: *const Replica, activation: row_log.Activation, term: u64) !void {
+        const cohort = self.cohort orelse return error.InvalidManagedApplyIdentity;
+        const scope = self.row_scope orelse return error.InvalidManagedApplyIdentity;
+        if (scope.kind != .relational or scope.bounds == null or cohort.members.len > row_log.Activation.max_voters)
+            return error.InvalidManagedApplyIdentity;
+        var keys: [row_log.Activation.max_voters][32]u8 = undefined;
+        for (cohort.members, keys[0..cohort.members.len]) |member, *key| key.* = member.identity.public_key;
+        try activation.verify(scope.cohort_digest, term, keys[0..cohort.members.len]);
+    }
+
+    pub fn restoreRowState(self: *Replica) !void {
+        self.row_activation_index = null;
+        const scope = self.row_scope orelse return;
+        const a = self.cohort.?.alloc;
         const group = self.placement.record.group_id;
-        var expected: [row_log.projection_bytes]u8 = undefined;
-        @memcpy(expected[0..row_log.projection_prefix.len], row_log.projection_prefix);
-        expected[row_log.projection_prefix.len..].* = digest;
-        if (linked) {
-            var committed = try self.projection.committedNormalEntry(group, term, index, expected.len);
-            defer committed.deinit();
-            if (!std.mem.eql(u8, &expected, committed.bytes())) return error.InvalidManagedApplyIdentity;
-        } else {
-            const committed = try self.projection.committedNormalEntry(a, group, term, index, expected.len);
-            defer a.free(committed);
-            if (!std.mem.eql(u8, &expected, committed)) return error.InvalidManagedApplyIdentity;
+        const storage_iface = self.wal.store.storage();
+        const projected = try self.projection.latestBatch(group);
+        const projected_index = if (projected) |batch| batch.commit_index else 0;
+        // Accept a projection that committed before the WAL's applied cursor
+        // was flushed. An older projection paired with a newer completed
+        // cursor would silently skip entries during replay.
+        if (projected_index < self.wal.durableCompletedAppliedIndex() or
+            projected_index > try storage_iface.lastIndex()) return error.InvalidManagedApplyIdentity;
+        if (projected) |batch| {
+            if (batch.last_entry_index != projected_index or
+                batch.last_entry_term != try storage_iface.term(projected_index)) return error.InvalidManagedApplyIdentity;
         }
+        // Managed row owners retain their complete WAL. The borrowed suffix
+        // lets recovery verify the native receipt without copying row values
+        // or persisting an additional metadata record on each write.
+        if (self.wal.store.compactedIndex() != 0) return error.InvalidManagedApplyIdentity;
+        const retained_entries = self.wal.store.entries_state.items;
+        const primary = if (self.row_owner) |owner| try owner.appliedPosition() else null;
+        try requirePrimaryCut(retained_entries, projected_index, primary);
+        if (scope.kind != .relational) return;
+        var page = try self.projection.groupStatePageInRange(a, group, .{
+            .start = activation_key,
+            .end = activation_key ++ "\x00",
+        }, null, 1, row_log.Activation.max_encoded_bytes + 128);
+        defer page.deinit(a);
+        if (page.entries.len == 0) {
+            return requireLegacyRowEncoding(retained_entries[0..@intCast(projected_index)]);
+        }
+        const record = page.entries[0];
+        if (!std.mem.eql(u8, record.key, activation_key) or record.value.len <= 8) return error.InvalidManagedApplyIdentity;
+        const index = std.mem.readInt(u64, record.value[0..8], .big);
+        // The committed projection can survive a crash before the WAL's
+        // commit cursor is checkpointed. The activation entry itself must
+        // already be present in the WAL and match the projected proof.
+        if (index == 0 or index == std.math.maxInt(u64) or index > projected_index) return error.InvalidManagedApplyIdentity;
+        try requireLegacyRowEncoding(retained_entries[0..@intCast(index - 1)]);
+        const activation = try row_log.Activation.decode(record.value[8..]);
+        const entries = try storage_iface.entries(a, index, index + 1, row_log.Activation.max_encoded_bytes);
+        defer raft.types.freeEntries(a, entries);
+        if (entries.len != 1 or entries[0].entry_type != .normal or !std.mem.eql(u8, entries[0].data, record.value[8..]))
+            return error.InvalidManagedApplyIdentity;
+        try self.verifyActivation(activation, entries[0].term);
+        self.row_activation_index = index;
+    }
+
+    fn requireLegacyRowEncoding(entries: []const raft.Entry) !void {
+        for (entries) |entry| {
+            if (row_log.hasConditions(entry.data) or row_log.Activation.hasPrefix(entry.data))
+                return error.InvalidManagedApplyIdentity;
+        }
+    }
+
+    fn requirePrimaryCut(entries: []const raft.Entry, projected: u64, primary: ?AppliedPosition) !void {
+        if (projected > entries.len) return error.InvalidManagedApplyIdentity;
+        const applied = if (primary) |position| entry: {
+            if (position.index == 0 or position.index > entries.len or position.term == 0)
+                return error.InvalidManagedApplyIdentity;
+            const entry = entries[@intCast(position.index - 1)];
+            if (entry.index != position.index or entry.term != position.term or entry.entry_type != .normal or
+                !row_log.looksLike(entry.data)) return error.InvalidManagedApplyIdentity;
+            break :entry position.index;
+        } else 0;
+        if (applied >= projected) return;
+        for (entries[@intCast(applied)..@intCast(projected)]) |entry| {
+            if (row_log.looksLike(entry.data)) return error.InvalidManagedApplyIdentity;
+        }
+    }
+
+    pub fn verifyCommittedRow(self: *Replica, a: std.mem.Allocator, term: u64, index: u64, digest: [32]u8, conditional: bool) !row_log.Outcome {
+        const group = self.placement.record.group_id;
+        const max_bytes = if (conditional) row_log.Projection.max_encoded_bytes else row_log.Projection.legacy_bytes;
+        const receipt = if (linked) native: {
+            var committed = try self.projection.committedNormalEntry(group, term, index, max_bytes);
+            defer committed.deinit();
+            break :native try row_log.Projection.decode(committed.bytes());
+        } else local: {
+            const committed = try self.projection.committedNormalEntry(a, group, term, index, max_bytes);
+            defer a.free(committed);
+            break :local try row_log.Projection.decode(committed);
+        };
+        if ((receipt.outcome != null) != conditional or !std.crypto.timing_safe.eql([32]u8, digest, receipt.digest)) return error.InvalidManagedApplyIdentity;
+        return receipt.outcome orelse .applied;
     }
 
     pub fn validateRecoveredEntry(ptr: *anyopaque, entry: raft.Entry) !void {
@@ -934,7 +1122,19 @@ pub const Replica = struct {
         const self: *Replica = @ptrCast(@alignCast(ptr));
         if (ctx.group_id != self.placement.record.group_id) return error.InvalidManagedApplyIdentity;
         for (ctx.proposed_entries) |entry| {
+            if (row_log.Activation.hasPrefix(entry.data)) {
+                if (entry.entry_type != .normal or ctx.proposed_entries.len != 1) return error.Forbidden;
+                const term = self.admitted_activation_term orelse return error.Forbidden;
+                const proof = try row_log.Activation.decode(entry.data);
+                if (proof.challenge.protocol != .protected_wal) return error.TableTopologyProtocolUpgradeRequired;
+                try self.verifyActivation(proof, term);
+                continue;
+            }
             try self.requireEntry(entry);
+            if (row_log.hasConditions(entry.data)) {
+                const activation = self.row_activation_index orelse return error.TableTopologyProtocolUpgradeRequired;
+                if (activation > ctx.applied_index) return error.TableTopologyProtocolUpgradeRequired;
+            }
             if (!row_log.looksLike(entry.data)) continue;
             const expected = self.admitted_row_digest orelse return error.Forbidden;
             var actual: [32]u8 = undefined;
@@ -965,14 +1165,22 @@ pub const Replica = struct {
         const entries = try state_machine.decodeCommittedEntries(a, batch.entries_bytes);
         defer a.free(entries);
         var native: usize = 0;
+        var activation_index = self.row_activation_index;
+        var activation_entry: ?usize = null;
         if (entries.len == 0 or entries[entries.len - 1].index != batch.commit_index) return error.InvalidCommittedEntriesEncoding;
         for (entries, 0..) |entry, i| {
             if (entry.index == 0 or entry.term == 0 or (i > 0 and entry.index - 1 != entries[i - 1].index))
                 return error.InvalidCommittedEntriesEncoding;
             try self.requireEntry(.{ .term = entry.term, .index = entry.index, .entry_type = entry.entry_type, .data = @constCast(entry.data) });
             if (row_log.looksLike(entry.data)) native += 1;
+            if (row_log.hasConditions(entry.data) and (activation_index orelse entry.index) >= entry.index)
+                return error.TableTopologyProtocolUpgradeRequired;
+            if (row_log.Activation.hasPrefix(entry.data) and (activation_index == null or activation_index.? == entry.index)) {
+                activation_index = entry.index;
+                activation_entry = i;
+            }
         }
-        if (native == 0) return self.applyProjection(batch);
+        if (native == 0 and activation_entry == null) return self.applyProjection(batch);
 
         // The private store commits the rows and Raft position together.
         // Its durable receipt makes replay safe if projection publication
@@ -980,17 +1188,30 @@ pub const Replica = struct {
         const projected = try a.alloc(raft.Entry, entries.len);
         defer a.free(projected);
         const Digest = std.crypto.hash.Blake3;
-        const projection_prefix = row_log.projection_prefix;
-        const redacted = try a.alloc([row_log.projection_bytes]u8, native);
+        const redacted = try a.alloc([row_log.Projection.max_encoded_bytes]u8, native);
         defer a.free(redacted);
+        var projected_activation: [activation_put_prefix.len + 8 + row_log.Activation.max_encoded_bytes]u8 = undefined;
         var next: usize = 0;
-        for (entries, projected) |entry, *projection| {
+        const durable_applied = self.wal.durableCompletedAppliedIndex();
+        for (entries, projected, 0..) |entry, *projection, i| {
             var data = entry.data;
-            if (row_log.looksLike(data)) {
-                try self.row_owner.?.applyRows(entry.term, entry.index, data);
-                @memcpy(redacted[next][0..projection_prefix.len], projection_prefix);
-                Digest.hash(data, redacted[next][projection_prefix.len..], .{});
-                data = &redacted[next];
+            if (activation_entry == i) {
+                @memcpy(projected_activation[0..activation_put_prefix.len], activation_put_prefix);
+                std.mem.writeInt(u64, projected_activation[activation_put_prefix.len..][0..8], entry.index, .big);
+                const end = activation_put_prefix.len + 8 + data.len;
+                @memcpy(projected_activation[activation_put_prefix.len + 8 .. end], data);
+                data = projected_activation[0..end];
+            } else if (row_log.looksLike(data)) {
+                const activated = if (activation_index) |cut| cut < entry.index else false;
+                const receipt = if (activated)
+                    try self.row_owner.?.applyVersionedRows(entry.term, entry.index, data, durable_applied)
+                else legacy: {
+                    try self.row_owner.?.applyRows(entry.term, entry.index, data);
+                    var digest: [32]u8 = undefined;
+                    Digest.hash(data, &digest, .{});
+                    break :legacy row_log.Projection{ .digest = digest };
+                };
+                data = receipt.encode(&redacted[next]);
                 next += 1;
             }
             projection.* = .{ .term = entry.term, .index = entry.index, .entry_type = entry.entry_type, .data = @constCast(data) };
@@ -998,6 +1219,7 @@ pub const Replica = struct {
         const bytes = try state_machine.encodeCommittedEntries(a, projected);
         defer a.free(bytes);
         try self.applyProjection(.{ .group_id = batch.group_id, .commit_index = batch.commit_index, .entries_bytes = bytes });
+        self.row_activation_index = activation_index;
     }
 
     fn applyProjection(self: *Replica, batch: state_machine.ApplyBatch) !void {
@@ -1276,11 +1498,131 @@ test "controlled data replica requires catalog and physical authority for both d
     }
     try std.testing.expectError(error.InvalidReplicaState, config.openControlledReplica(a, io, authority, &cut, 31));
     try tmp.dir.deleteDir(io, apply_root);
-    var legacy = try config.openControlledReplica(a, io, authority, &cut, 31);
-    defer legacy.deinit();
-    try std.testing.expectEqual(accepted + 1, legacy.wal.completedAppliedIndex());
-    try std.testing.expectEqual(accepted + 1, (try legacy.projection.latestBatch(31)).?.commit_index);
-    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, apply_root, .{}));
+}
+
+test "managed relational activation survives cold reopen and rejects mismatched stores" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const identity = try local.storage_db_root_identity.loadOrCreate(a, io, root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "00112233445566778899aabbccddeeff.json", .data =
+        \\{"active":"k","keys":[{"id":"k","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const node: Node = .{ .node_id = 4, .store_id = 19, .replica_root_dir = root, .registry = .{ .directory = root } };
+    const placement: StoragePlacement = .{
+        .authority = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('a') },
+        .metadata_epoch = 0,
+        .store_id = node.store_id,
+        .root_incarnation = identity.incarnation,
+        .record = .{ .group_id = 31, .replica_id = 2, .local_node_id = node.node_id, .bootstrap_mode = .empty },
+        .serving_state = .bootstrapping,
+        .namespace = .{ .table_id = 7, .shard_id = 31, .range_id = 9 },
+        .policy_id = try policy.PolicyId.parse("00112233445566778899aabbccddeeff"),
+    };
+    const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(7));
+    var members: [1]Replica.CohortReplica = undefined;
+    members[0].identity.public_key = pair.public_key.toBytes();
+    var voters = [_]u64{4};
+    const cohort_digest: [32]u8 = @splat(8);
+    const activation_index = 1;
+    {
+        var legacy = try Replica.openBoundPlacement(a, io, node, placement, &voters);
+        defer legacy.deinit();
+        try std.testing.expectEqual(@as(u64, 0), legacy.wal.completedAppliedIndex());
+        try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, requireProjectionEntry(.{ .data = @constCast(Replica.activation_put_prefix ++ "injected") }));
+        try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, requireProjectionEntry(.{ .data = @constCast("del:" ++ Replica.activation_key) }));
+
+        legacy.cohort = .{ .alloc = a, .members = &members, .voters = &voters };
+        defer legacy.cohort = null;
+        legacy.row_scope = .{ .cohort_digest = cohort_digest, .kind = .relational, .bounds = .{ .start = "", .end = "" } };
+        var hard = legacy.wal.store.hard_state;
+        hard.current_term = 2;
+        hard.commit_index = activation_index;
+        const challenge: row_log.Activation.Challenge = .{ .term = hard.current_term, .cohort_digest = cohort_digest, .nonce = @splat(9) };
+        const proof = try (row_log.Activation{ .challenge = challenge, .signatures = &.{(try pair.sign(&try challenge.transcript(), null)).toBytes()} }).encode(a);
+        defer a.free(proof);
+        const entry: raft.Entry = .{ .index = activation_index, .term = hard.current_term, .data = proof };
+        try legacy.wal.groupStorage().persistReady(31, .{ .hard_state = hard, .entries = &.{entry} });
+        try std.testing.expect(legacy.wal.requires_conditional_decoder);
+        const encoded = try state_machine.encodeCommittedEntries(a, &.{entry});
+        defer a.free(encoded);
+        try legacy.projectionBuilder().applyBatch(.{ .group_id = 31, .commit_index = activation_index, .entries_bytes = encoded });
+        try std.testing.expectEqual(@as(?u64, activation_index), legacy.row_activation_index);
+        try std.testing.expectEqual(@as(u64, 0), legacy.wal.completedAppliedIndex());
+    }
+    {
+        var reopened = try Replica.openBoundPlacement(a, io, node, placement, &voters);
+        defer reopened.deinit();
+        try std.testing.expect(reopened.wal.requires_conditional_decoder);
+        reopened.cohort = .{ .alloc = a, .members = &members, .voters = &voters };
+        defer reopened.cohort = null;
+        reopened.row_scope = .{ .cohort_digest = cohort_digest, .kind = .relational, .bounds = .{ .start = "", .end = "" } };
+        try reopened.restoreRowState();
+        try std.testing.expectEqual(@as(?u64, activation_index), reopened.row_activation_index);
+        members[0].identity.public_key[0] ^= 1;
+        try std.testing.expectError(error.InvalidManagedApplyIdentity, reopened.restoreRowState());
+        try std.testing.expect(reopened.row_activation_index == null);
+        members[0].identity.public_key[0] ^= 1;
+
+        // Reproduce a recovery assembled from an older apply projection and
+        // a WAL whose completed cursor has already passed that projection.
+        var hard = reopened.wal.store.hard_state;
+        hard.commit_index = activation_index + 1;
+        const next: raft.Entry = .{ .index = hard.commit_index, .term = hard.current_term };
+        try reopened.wal.groupStorage().persistReady(31, .{ .hard_state = hard, .entries = &.{next} });
+        try reopened.wal.setAppliedIndex(next.index);
+        try reopened.wal.flushForShutdown();
+    }
+    {
+        var mismatched = try Replica.openBoundPlacement(a, io, node, placement, &voters);
+        defer mismatched.deinit();
+        try std.testing.expect(mismatched.wal.requires_conditional_decoder);
+        mismatched.cohort = .{ .alloc = a, .members = &members, .voters = &voters };
+        defer mismatched.cohort = null;
+        mismatched.row_scope = .{ .cohort_digest = cohort_digest, .kind = .relational, .bounds = .{ .start = "", .end = "" } };
+        try std.testing.expectEqual(activation_index + 1, mismatched.wal.durableCompletedAppliedIndex());
+        try std.testing.expectError(error.InvalidManagedApplyIdentity, mismatched.restoreRowState());
+        try std.testing.expect(mismatched.row_activation_index == null);
+
+        const entry: raft.Entry = .{
+            .index = activation_index + 1,
+            .term = mismatched.wal.store.hard_state.current_term,
+            .data = @constCast("del:" ++ Replica.activation_key),
+        };
+        const encoded = try state_machine.encodeCommittedEntries(a, &.{entry});
+        defer a.free(encoded);
+        // Inject a projection that has reached the durable cut but lacks
+        // the activation. The normal reducer forbids this mutation.
+        try mismatched.applyProjection(.{ .group_id = 31, .commit_index = entry.index, .entries_bytes = encoded });
+        try std.testing.expectError(error.InvalidManagedApplyIdentity, mismatched.restoreRowState());
+        try std.testing.expect(mismatched.row_activation_index == null);
+    }
+}
+
+test "managed row recovery reconciles the primary receipt with the encrypted WAL projection" {
+    const a = std.testing.allocator;
+    const command = try row_log.encode(a, @splat(1), 10, .document, &.{.{ .key = "row", .json = "{}" }});
+    defer a.free(command);
+    const entries = [_]raft.Entry{
+        .{ .index = 1, .term = 1 },
+        .{ .index = 2, .term = 1, .data = command },
+        .{ .index = 3, .term = 2 },
+        .{ .index = 4, .term = 2, .data = command },
+    };
+    try Replica.requirePrimaryCut(&entries, 1, null);
+    try Replica.requirePrimaryCut(&entries, 3, .{ .term = 1, .index = 2 });
+    try Replica.requirePrimaryCut(&entries, 3, .{ .term = 2, .index = 4 });
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, Replica.requirePrimaryCut(&entries, 2, null));
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, Replica.requirePrimaryCut(&entries, 4, .{ .term = 1, .index = 2 }));
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, Replica.requirePrimaryCut(&entries, 3, .{ .term = 1, .index = 4 }));
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, Replica.requirePrimaryCut(&entries, 3, .{ .term = 2, .index = 3 }));
+    try Replica.requireLegacyRowEncoding(&entries);
+    const conditional = try row_log.encode(a, @splat(1), 11, .relational, &.{.{ .key = "row", .json = "{}", .condition = .absent }});
+    defer a.free(conditional);
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, Replica.requireLegacyRowEncoding(&.{.{ .index = 5, .term = 2, .data = conditional }}));
 }
 
 test "controlled data replica isolates two encrypted groups beside an ordinary projection" {

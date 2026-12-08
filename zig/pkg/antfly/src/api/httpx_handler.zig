@@ -4920,8 +4920,12 @@ pub const AntflyApiHandler = struct {
             const wire = metadata_http_routes.Routes;
             try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_unknown);
             const receipt = operations.executeWrite(self.api_server.cfg.managed_point_write, ctx.allocator, body, context) catch |err| {
-                if (err != error.ManagedWriteOutcomeUnknown)
-                    try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_not_proposed);
+                const outcome = switch (err) {
+                    error.VersionConflict, error.UniqueConstraintViolation => wire.raft_mutation_outcome_committed,
+                    error.ManagedWriteOutcomeUnknown => wire.raft_mutation_outcome_unknown,
+                    else => wire.raft_mutation_outcome_not_proposed,
+                };
+                try ctx.setHeader(wire.raft_mutation_outcome_header, outcome);
                 return managedPointFailure(ctx, err);
             };
             var response = try ctx.json(receipt);
@@ -4943,11 +4947,11 @@ pub const AntflyApiHandler = struct {
     fn managedPointFailure(ctx: *httpx.Context, err: anyerror) !httpx.Response {
         const status: u16 = switch (err) {
             error.Forbidden, error.RowPolicyAuthenticationRequired, error.RowPolicyDenied => 403,
-            error.InvalidCatalogMutation, error.InvalidCatalogName, error.InvalidManagedRowCommand, error.InvalidProtectedRow, error.InvalidProtectedDocumentKey, error.ProtectedFieldRequired, error.UnsupportedProtectedDocument => 400,
+            error.InvalidCatalogMutation, error.InvalidCatalogName, error.InvalidManagedRowCommand, error.InvalidProtectedRow, error.InvalidProtectedDocumentKey, error.ProtectedFieldRequired, error.UnsupportedProtectedDocument, error.InvalidBatchRequest => 400,
             error.ProtectedFieldTooLarge => 413,
-            error.NotLeader, error.UnknownGroup, error.ReadUnavailable, error.CatalogRoutingUnavailable, error.ManagedPrimaryKeyPolicyUnavailable => 503,
-            error.CatalogGenerationChanged, error.InvalidManagedApplyIdentity, error.ManagedRowOutsideRange, error.RowPolicyCatalogChanged => 409,
-            error.Canceled, error.Cancelled, error.DeadlineExceeded, error.ManagedWriteOutcomeUnknown => 504,
+            error.NotLeader, error.UnknownGroup, error.ReadUnavailable, error.CatalogRoutingUnavailable, error.CatalogPublicationProofPending, error.ManagedPrimaryKeyPolicyUnavailable => 503,
+            error.CatalogGenerationChanged, error.InvalidManagedApplyIdentity, error.ManagedRowOutsideRange, error.RowPolicyCatalogChanged, error.VersionConflict, error.UniqueConstraintViolation, error.TableTopologyProtocolUpgradeRequired => 409,
+            error.Canceled, error.Cancelled, error.DeadlineExceeded, error.Timeout, error.ManagedWriteOutcomeUnknown => 504,
             else => return err,
         };
         return textResponse(ctx, status, @errorName(err));
@@ -29169,7 +29173,14 @@ test "managed point read requires a service credential and forwards the scoped g
             const row = rows[0];
             try std.testing.expectEqualStrings("\xff", row.key);
             if (std.mem.eql(u8, input.grant, "unknown")) return error.ManagedWriteOutcomeUnknown;
+            if (std.mem.eql(u8, input.grant, "catalog-timeout")) return error.Timeout;
             if (!std.mem.eql(u8, input.grant, "writer")) return error.Forbidden;
+            if (row.condition) |condition| {
+                try std.testing.expectEqual(@as(u64, 41), condition.preserve_private);
+                try std.testing.expectEqualStrings("{}", row.json.?);
+                try std.testing.expectEqual(@as(usize, 0), row.private.len);
+                return error.VersionConflict;
+            }
             if (row.json) |json| {
                 try std.testing.expectEqualStrings("{}", json);
                 try std.testing.expectEqualStrings("\x00\xff", row.private);
@@ -29230,14 +29241,15 @@ test "managed point read requires a service credential and forwards the scoped g
     const wire = metadata_http_routes.Routes;
     try std.testing.expectEqual(.reject, AntflyApiHandler.classifyHotStandbyMutation(.POST, operations.write_path).?.disposition);
     var write_input: operations.WriteRequest = .{ .lookup = .{ .target = .{ .table = "records" }, .key_hex = "ff" }, .expected = input.expected, .grant = @constCast("writer"), .row = .{ .json = @constCast("{}"), .private_base64 = @constCast("AP8=") } };
-    for ([_]u16{ 401, 403, 504, 200, 200, 400 }, 0..) |status, i| {
+    for ([_]u16{ 401, 403, 504, 504, 200, 200, 400 }, 0..) |status, i| {
         write_input.grant = @constCast(switch (i) {
             1 => "reader",
             2 => "unknown",
+            3 => "catalog-timeout",
             else => "writer",
         });
-        if (i == 4) write_input.row = null;
-        if (i == 5) write_input.row = .{ .json = @constCast("{}"), .private_base64 = @constCast("===") };
+        if (i == 5) write_input.row = null;
+        if (i == 6) write_input.row = .{ .json = @constCast("{}"), .private_base64 = @constCast("===") };
         const body = try std.json.Stringify.valueAlloc(a, write_input, .{});
         defer a.free(body);
         var request = try httpx.Request.init(a, .POST, "http://localhost" ++ operations.write_path);
@@ -29257,11 +29269,11 @@ test "managed point read requires a service credential and forwards the scoped g
                 try std.testing.expectEqualStrings(wire.raft_mutation_outcome_committed, response.headers.get(wire.raft_mutation_outcome_header).?);
             },
             403, 400 => try std.testing.expectEqualStrings(wire.raft_mutation_outcome_not_proposed, response.headers.get(wire.raft_mutation_outcome_header).?),
-            504 => try std.testing.expectEqualStrings(wire.raft_mutation_outcome_unknown, response.headers.get(wire.raft_mutation_outcome_header).?),
+            504 => try std.testing.expectEqualStrings(if (i == 2) wire.raft_mutation_outcome_unknown else wire.raft_mutation_outcome_not_proposed, response.headers.get(wire.raft_mutation_outcome_header).?),
             else => {},
         }
     }
-    try std.testing.expectEqual(@as(usize, 4), fixture.writes);
+    try std.testing.expectEqual(@as(usize, 5), fixture.writes);
 
     const mutations: []const operations.DocumentMutation = &.{
         .{ .key_hex = "ff", .json = @constCast("{}") },
@@ -29286,7 +29298,25 @@ test "managed point read requires a service credential and forwards the scoped g
         try std.testing.expectEqual(status, response.status.code);
         try std.testing.expectEqualStrings(if (status == 200) wire.raft_mutation_outcome_committed else wire.raft_mutation_outcome_not_proposed, response.headers.get(wire.raft_mutation_outcome_header).?);
     }
-    try std.testing.expectEqual(@as(usize, 5), fixture.writes);
+    try std.testing.expectEqual(@as(usize, 6), fixture.writes);
+    write_input.rows = null;
+    write_input.condition = .{ .preserve_private = 41 };
+    for ([_]u16{ 400, 409 }, 0..) |status, i| {
+        write_input.row = .{ .json = @constCast("{}"), .private_base64 = if (i == 0) @constCast("AP8=") else &.{} };
+        const body = try std.json.Stringify.valueAlloc(a, write_input, .{});
+        defer a.free(body);
+        var request = try httpx.Request.init(a, .POST, operations.write_path);
+        defer request.deinit();
+        try request.headers.set(internal_service_auth.header_name, token);
+        request.body = body;
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try handler.internalManagedPointWrite(&ctx);
+        defer response.deinit();
+        try std.testing.expectEqual(status, response.status.code);
+        try std.testing.expectEqualStrings(if (status == 409) wire.raft_mutation_outcome_committed else wire.raft_mutation_outcome_not_proposed, response.headers.get(wire.raft_mutation_outcome_header).?);
+    }
+    try std.testing.expectEqual(@as(usize, 7), fixture.writes);
     const omitted_mutation = try std.json.Stringify.valueAlloc(a, .{ .lookup = write_input.lookup, .expected = write_input.expected, .grant = "writer" }, .{});
     defer a.free(omitted_mutation);
     try std.testing.expectError(error.InvalidCatalogMutation, operations.executeWrite(null, a, omitted_mutation, .{}));

@@ -10107,6 +10107,18 @@ pub const ApiHttpServer = struct {
     const managed_birth = @import("../metadata/managed_table_birth.zig");
     const managed_points = @import("managed_point_operations.zig");
     const managed_client = @import("managed_point_client.zig");
+    const ManagedSqlPoint = struct {
+        alloc: std.mem.Allocator,
+        route: std.json.Parsed(?managed_birth.PointRoute),
+        lookup: managed_birth.PointRouteRequest,
+        grant: []u8,
+
+        fn deinit(self: *ManagedSqlPoint) void {
+            std.crypto.secureZero(u8, self.grant);
+            self.alloc.free(self.grant);
+            self.route.deinit();
+        }
+    };
 
     /// Called with an authoritative route and an admitted local identity.
     /// Managed document grants use the durable per-table revision. SQL
@@ -10225,7 +10237,63 @@ pub const ApiHttpServer = struct {
         decrypt: bool,
         context: api_operation.RequestContext,
     ) !?managed_client.OwnedRow {
+        return self.readManagedSqlPoint(alloc, identity, lookup, table_id, physical_table, expected_policy, minimum_index, decrypt, null, context);
+    }
+
+    pub fn readManagedRelationalPreimage(self: *ApiHttpServer, alloc: std.mem.Allocator, identity: *const AuthenticatedIdentity, lookup: managed_birth.PointRouteRequest, table_id: u64, physical_table: []const u8, expected_policy: system_catalog.ManagedRelationalVersion, mutation: @import("antfly_local_sources").system_catalog_privileges.Privilege, context: api_operation.RequestContext) !?managed_client.OwnedRow {
+        if (mutation != .update and mutation != .delete) return error.InvalidManagedRowCommand;
+        return self.readManagedSqlPoint(alloc, identity, lookup, table_id, physical_table, expected_policy, 0, false, mutation, context);
+    }
+
+    fn readManagedSqlPoint(self: *ApiHttpServer, alloc: std.mem.Allocator, identity: *const AuthenticatedIdentity, lookup: managed_birth.PointRouteRequest, table_id: u64, physical_table: []const u8, expected_policy: ?system_catalog.ManagedRelationalVersion, minimum_index: u64, decrypt: bool, mutation: ?@import("antfly_local_sources").system_catalog_privileges.Privilege, context: api_operation.RequestContext) !?managed_client.OwnedRow {
+        var admitted = try self.admitManagedSqlPoint(alloc, identity, lookup, table_id, physical_table, expected_policy, .select, mutation, decrypt, context);
+        defer admitted.deinit();
+        const route = admitted.route.value.?;
+        const client = try self.managedPointClient();
+        var result = (try client.read(alloc, route, .{
+            .lookup = admitted.lookup,
+            .expected = route.range,
+            .grant = admitted.grant,
+            .minimum_index = minimum_index,
+            .decrypt = decrypt,
+        }, context)) orelse return null;
+        errdefer result.deinit();
+        if (result.row.version == null or (decrypt and result.row.private_value == null)) return error.InvalidManagedReadResult;
+        return result;
+    }
+
+    pub fn writeManagedRelationalPoint(
+        self: *ApiHttpServer,
+        alloc: std.mem.Allocator,
+        identity: *const AuthenticatedIdentity,
+        lookup: managed_birth.PointRouteRequest,
+        table_id: u64,
+        physical_table: []const u8,
+        expected_policy: system_catalog.ManagedRelationalVersion,
+        row: @FieldType(managed_points.WriteRequest, "row"),
+        condition: @import("../data/managed_row_log.zig").Condition,
+        context: api_operation.RequestContext,
+    ) !managed_points.WriteReceipt {
+        const privilege: @import("antfly_local_sources").system_catalog_privileges.Privilege = switch (condition) {
+            .absent => .insert,
+            .version => if (row == null) .delete else .update,
+            .preserve_private => .update,
+        };
+        var admitted = try self.admitManagedSqlPoint(alloc, identity, lookup, table_id, physical_table, expected_policy, privilege, null, false, context);
+        defer admitted.deinit();
+        const route = admitted.route.value.?;
+        return (try self.managedPointClient()).write(alloc, route, .{
+            .lookup = admitted.lookup,
+            .expected = route.range,
+            .grant = admitted.grant,
+            .row = row,
+            .condition = condition,
+        }, context);
+    }
+
+    fn admitManagedSqlPoint(self: *ApiHttpServer, alloc: std.mem.Allocator, identity: *const AuthenticatedIdentity, lookup: managed_birth.PointRouteRequest, table_id: u64, physical_table: []const u8, expected_policy: ?system_catalog.ManagedRelationalVersion, privilege: @import("antfly_local_sources").system_catalog_privileges.Privilege, mutation: ?@import("antfly_local_sources").system_catalog_privileges.Privilege, decrypt: bool, context: api_operation.RequestContext) !ManagedSqlPoint {
         const sql = @import("antfly_local_sources").system_catalog_privileges;
+        const access: usermgr.row_policy_authority.Access = if (privilege == .select) .read else .write;
         const manager = identity.live_user_manager orelse return error.RowPolicyAuthenticationRequired;
         const instance = identity.user_instance_id orelse return error.RowPolicyAuthenticationRequired;
         if (identity.is_internal_service or manager != self.cfg.user_manager) return error.RowPolicyAuthenticationRequired;
@@ -10236,11 +10304,11 @@ pub const ApiHttpServer = struct {
         serving.require_serving = true;
         serving.sql_principal = principal;
         var parsed = try self.resolveManagedPointRoute(alloc, serving, context);
-        defer parsed.deinit();
+        errdefer parsed.deinit();
         const route = parsed.value orelse return error.ReadUnavailable;
         const authority = route.grant_authority orelse return error.ReadUnavailable;
         if (authority.kind != .relational) return error.Forbidden;
-        const scope = try managedPointGrantScope(lookup.target, route, .read);
+        const scope = try managedPointGrantScope(lookup.target, route, access);
         const enrolled = scope.managed_table orelse return error.InvalidCatalogRecord;
         if (scope.table_id != table_id or !std.mem.eql(u8, enrolled.physical_name, physical_table))
             return error.CatalogGenerationChanged;
@@ -10256,37 +10324,31 @@ pub const ApiHttpServer = struct {
         try membership.validate(alloc, principal);
         const logical = try lookup.target.resourceNameAlloc(alloc);
         defer alloc.free(logical);
+        if (mutation) |write| {
+            var role_id: [16]u8 = undefined;
+            _ = std.fmt.hexToBytes(&role_id, authority.write_role) catch return error.InvalidCatalogRecord;
+            for (membership.roles) |role| {
+                if (std.mem.eql(u8, &role.instance, &role_id)) break;
+            } else return error.Forbidden;
+            if (!try manager.sqlCredentialPermits(identity.username, instance, identity.credential_principal, logical, sql.Access.bit(write))) return error.Forbidden;
+        }
         const grant = try manager.signManagedSqlGrant(
             alloc,
             identity.username,
             identity.credential_principal,
             logical,
-            .{ .principal_instance = instance, .required = sql.Access.bit(.select), .roles = membership.roles },
+            .{ .principal_instance = instance, .required = sql.Access.bit(privilege), .roles = membership.roles },
             secret,
             authority.issuer,
             scope,
             @intCast(@divFloor(self.internalAuthRealtimeNs(), std.time.ns_per_s)),
             .{
                 .revision = route.publication.grant_revision,
-                .required_role = authority.read_role,
+                .required_role = if (access == .read) authority.read_role else authority.write_role,
                 .decrypt_role = if (decrypt) authority.decrypt_role else null,
             },
         );
-        defer {
-            std.crypto.secureZero(u8, grant);
-            alloc.free(grant);
-        }
-        const client = try self.managedPointClient();
-        var result = (try client.read(alloc, route, .{
-            .lookup = serving,
-            .expected = route.range,
-            .grant = grant,
-            .minimum_index = minimum_index,
-            .decrypt = decrypt,
-        }, context)) orelse return null;
-        errdefer result.deinit();
-        if (result.row.version == null or (decrypt and result.row.private_value == null)) return error.InvalidManagedReadResult;
-        return result;
+        return .{ .alloc = alloc, .route = parsed, .lookup = serving, .grant = grant };
     }
 
     pub fn writeManagedDocumentPoint(
@@ -42631,6 +42693,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
     const Fixture = struct {
         const secret = "0123456789abcdef0123456789abcdef";
         const issuer = "hospital";
+        const observed_version: u64 = (1 << 63) | 9007199254740993;
         const target: system_catalog.Target = .{ .database = "medical", .namespace = "research", .table = "records" };
         const relational_schema =
             \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"visits":{"type":"integer"},"notes":{"type":"blob"}},"required":["visits","notes"],"additionalProperties":false}}}}
@@ -42639,6 +42702,8 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         delivered: usize = 0,
         transport_error: ?anyerror = null,
         decrypted: usize = 0,
+        managed_row_exists: bool = true,
+        write_result: enum { applied, version_conflict, lost_reply } = .applied,
 
         fn status(_: *anyopaque) !metadata_api.MetadataStatus {
             return .{ .metadata_group_id = 1, .metrics = .{} };
@@ -42691,7 +42756,8 @@ test "HTTP managed table principal issues live document and typed SQL point gran
             try std.testing.expectEqual(self.route.publication.grant_revision, verified.value.auth_revision);
             try std.testing.expectEqualStrings("clinician", verified.value.principal);
             if (self.route.grant_authority.?.kind == .relational) {
-                try std.testing.expectEqualStrings(self.route.grant_authority.?.read_role, verified.value.sql_roles[0]);
+                const grant_roles = self.route.grant_authority.?;
+                try std.testing.expectEqualStrings(if (access == .write) grant_roles.write_role else grant_roles.read_role, verified.value.sql_roles[0]);
                 try std.testing.expectEqual(@as(usize, if (decrypt) 2 else 1), verified.value.sql_roles.len);
                 if (decrypt) try std.testing.expectEqualStrings(self.route.grant_authority.?.decrypt_role, verified.value.sql_roles[1]);
             }
@@ -42714,9 +42780,10 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                 try self.check(alloc, parsed.value.lookup, parsed.value.grant, .read, parsed.value.decrypt);
                 try std.testing.expect(parsed.value.minimum_index == 8 or (parsed.value.minimum_index == 0 and self.route.grant_authority.?.kind == .relational));
                 if (parsed.value.decrypt) self.decrypted += 1;
+                if (!self.managed_row_exists) return .{ .status = 404, .body = try alloc.dupe(u8, "row not found") };
                 return .{ .status = 200, .body = try (points.Row{
                     .json = if (self.route.grant_authority.?.kind == .relational) "{\"visits\":3}" else "{}",
-                    .version = 9007199254740993,
+                    .version = observed_version,
                     .private_value = if (parsed.value.decrypt) "notes\x00\xff" else null,
                 }).encode(alloc) };
             }
@@ -42724,15 +42791,37 @@ test "HTTP managed table principal issues live document and typed SQL point gran
             var parsed = try std.json.parseFromSlice(points.WriteRequest, alloc, request.body, .{});
             defer parsed.deinit();
             try self.check(alloc, parsed.value.lookup, parsed.value.grant, .write, false);
-            try std.testing.expect(parsed.value.row == null);
-            const body = try alloc.dupe(u8, "{\"term\":3,\"index\":9}");
+            if (self.route.grant_authority.?.kind == .relational) {
+                switch (parsed.value.condition orelse return error.TestUnexpectedResult) {
+                    .absent => {
+                        try std.testing.expectEqualStrings("{\"visits\":3}", parsed.value.row.?.json);
+                        try std.testing.expectEqualStrings("bm90ZXMA/w==", parsed.value.row.?.private_base64);
+                    },
+                    .preserve_private => |version| {
+                        try std.testing.expectEqual(observed_version, version);
+                        try std.testing.expectEqualStrings("{\"visits\":4}", parsed.value.row.?.json);
+                        try std.testing.expectEqual(@as(usize, 0), parsed.value.row.?.private_base64.len);
+                    },
+                    .version => |version| {
+                        try std.testing.expectEqual(observed_version, version);
+                        try std.testing.expect(parsed.value.row == null);
+                        self.managed_row_exists = false;
+                    },
+                }
+            } else try std.testing.expect(parsed.value.row == null);
+            if (self.write_result == .lost_reply) {
+                (request.delivery_tracker orelse return error.TestUnexpectedResult).markMayHaveBeenSent();
+                return error.ConnectionResetByPeer;
+            }
+            const conflict = self.write_result == .version_conflict;
+            const body = try alloc.dupe(u8, if (conflict) @errorName(error.VersionConflict) else "{\"term\":3,\"index\":9}");
             errdefer alloc.free(body);
             const headers = try alloc.alloc(http.Header, 1);
             errdefer alloc.free(headers);
             const name = try alloc.dupe(u8, metadata_routes.raft_mutation_outcome_header);
             errdefer alloc.free(name);
             headers[0] = .{ .name = name, .value = try alloc.dupe(u8, metadata_routes.raft_mutation_outcome_committed) };
-            return .{ .status = 200, .headers = headers, .body = body };
+            return .{ .status = if (conflict) 409 else 200, .headers = headers, .body = body };
         }
     };
 
@@ -42830,7 +42919,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         var row = (try server.readManagedRelationalPoint(a, &identity, lookup, 7, "table:7", null, 8, false, .{})).?;
         defer row.deinit();
         try std.testing.expect(row.row.private_value == null);
-        try std.testing.expectEqual(@as(u64, 9007199254740993), row.row.version.?);
+        try std.testing.expectEqual(Fixture.observed_version, row.row.version.?);
     }
     fixture.route.sql_authority.?.roles = &.{ reader, decryptor };
     {
@@ -42925,6 +43014,66 @@ test "HTTP managed table principal issues live document and typed SQL point gran
     try std.testing.expectError(error.Forbidden, stream.next(stream.context, ra, req, 1));
     try std.testing.expectError(error.Forbidden, pg_backend.vtable.execute(pg_backend.context, ra, login, req));
     try std.testing.expectEqual(delivered, fixture.delivered);
+    const decrypted_before_writes = fixture.decrypted;
+    const policy_version: system_catalog.ManagedRelationalVersion = .{ .policy_id = @splat(8), .generation = 2, .catalog_epoch = 3 };
+    const insert_row: @FieldType(points.WriteRequest, "row") = .{
+        .json = @constCast("{\"visits\":3}"),
+        .private_base64 = @constCast("bm90ZXMA/w=="),
+    };
+    try std.testing.expectError(error.Forbidden, server.writeManagedRelationalPoint(a, &identity, lookup, 7, "table:7", policy_version, insert_row, .absent, .{}));
+    const writer: sql.Role = .{ .id = 5, .instance = @splat(34), .name = "writer", .creator = .bootstrap };
+    fixture.route.sql_authority.?.roles = &.{writer};
+    try std.testing.expectError(error.CatalogGenerationChanged, server.writeManagedRelationalPoint(a, &identity, lookup, 7, "table:8", policy_version, insert_row, .absent, .{}));
+    try std.testing.expectEqual(delivered, fixture.delivered);
+    const written = try server.writeManagedRelationalPoint(a, &identity, lookup, 7, "table:7", policy_version, insert_row, .absent, .{});
+    try std.testing.expectEqual(@as(u64, 9), written.index);
+    req.statement = "INSERT INTO research.records (_id, visits, notes) VALUES ('row', 3, $1)";
+    req.retained_result_allocator = ra;
+    const scalar = @import("antfly_local_sources").sql_scalar;
+    const bytes: scalar.ByteaValue = .{ .bytes = "notes\x00\xff" };
+    req.parameters = &.{.null};
+    req.parameter_cells = &.{scalar.Datum.typedBytes(&bytes)};
+    req.parameter_types = &.{.bytea};
+    req.parameter_descriptors = &.{.{ .kind = .bytea }};
+    req.parameter_oids = &.{17};
+    {
+        var result = pg_backend.vtable.execute(pg_backend.context, ra, login, req) catch |err| return fixture.transport_error orelse err;
+        defer result.deinit();
+        try std.testing.expectEqualStrings("INSERT 0 1", result.command_tag);
+        try std.testing.expectEqual(@as(@TypeOf(result.rows_affected), 1), result.rows_affected);
+    }
+    try std.testing.expectEqual(delivered + 2, fixture.delivered);
+    req.parameters = &.{};
+    req.parameter_cells = null;
+    req.parameter_types = &.{};
+    req.parameter_descriptors = &.{};
+    req.parameter_oids = &.{};
+    req.statement = "UPDATE research.records SET visits = 4 WHERE _id = 'row'";
+    fixture.route.sql_authority.?.roles = &.{reader};
+    try std.testing.expectError(error.Forbidden, pg_backend.vtable.execute(pg_backend.context, ra, login, req));
+    try std.testing.expectEqual(delivered + 2, fixture.delivered);
+    fixture.route.sql_authority.?.roles = &.{ reader, writer };
+    {
+        var result = pg_backend.vtable.execute(pg_backend.context, ra, login, req) catch |err| return fixture.transport_error orelse err;
+        defer result.deinit();
+        try std.testing.expectEqualStrings("UPDATE 1", result.command_tag);
+        try std.testing.expectEqual(@as(@TypeOf(result.rows_affected), 1), result.rows_affected);
+    }
+    fixture.write_result = .version_conflict;
+    try std.testing.expectError(error.VersionConflict, pg_backend.vtable.execute(pg_backend.context, ra, login, req));
+    fixture.write_result = .lost_reply;
+    try std.testing.expectError(error.SqlMutationOutcomeUnknown, pg_backend.vtable.execute(pg_backend.context, ra, login, req));
+    fixture.write_result = .applied;
+    fixture.transport_error = null;
+    req.statement = "DELETE FROM research.records WHERE _id = 'row'";
+    for ([_]u32{ 1, 0 }) |affected| {
+        var result = pg_backend.vtable.execute(pg_backend.context, ra, login, req) catch |err| return fixture.transport_error orelse err;
+        defer result.deinit();
+        try std.testing.expectEqualStrings(if (affected == 1) "DELETE 1" else "DELETE 0", result.command_tag);
+        try std.testing.expectEqual(@as(@TypeOf(result.rows_affected), affected), result.rows_affected);
+    }
+    try std.testing.expectEqual(delivered + 11, fixture.delivered);
+    try std.testing.expectEqual(decrypted_before_writes, fixture.decrypted);
 }
 
 test "api http server authenticates trusted principal" {

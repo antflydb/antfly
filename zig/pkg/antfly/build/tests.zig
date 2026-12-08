@@ -3841,6 +3841,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     managed_raft_recovery_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const managed_raft_recovery_tests = b.addTest(.{
         .root_module = managed_raft_recovery_mod,
+        // The macOS Debug pgwire and storage fixtures peaked at 16.89 GB.
+        .max_rss = if (b.graph.host.result.os.tag == .macos and target.result.os.tag == .macos and optimize == .debug) 18 * 1024 * 1024 * 1024 else 0,
         .filters = &.{
             "http host negotiates managed snapshots with enrolled peer roots",
             "managed bootstrap placement checks the local storage owner",
@@ -3852,7 +3854,12 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "linked metadata owner resolves a Raft snapshot format",
             "managed hidden table staging rolls back",
             "HTTP managed public document lookup",
+            "HTTP managed table principal issues live document and typed SQL point grants",
             "managed point read requires a service credential",
+            "managed coordinator retries only definitely unsubmitted writes",
+            "managed cohort activation requires a valid response from every voter",
+            "managed relational activation survives cold reopen and rejects mismatched stores",
+            "managed row recovery reconciles the primary receipt with the encrypted WAL projection",
             "httpx antfly lookup route preserves projection and headers",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },

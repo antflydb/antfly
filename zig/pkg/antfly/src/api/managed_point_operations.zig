@@ -44,6 +44,13 @@ pub const Request = struct {
 pub const Port = struct {
     ptr: *anyopaque,
     read_fn: *const fn (*anyopaque, std.mem.Allocator, Request, Context) anyerror!?[]u8,
+    boundary_dispatch: Boundary.Dispatch = Boundary.local_dispatch,
+    const VTable = struct { read: @FieldType(Port, "read_fn") };
+    const Boundary = local.runtime_callback_abi.Boundary(VTable);
+
+    fn read(self: Port, a: std.mem.Allocator, request: Request, context: Context) !?[]u8 {
+        return Boundary.call("read", self.boundary_dispatch, self.read_fn, .{ self.ptr, a, request, context });
+    }
 };
 
 pub fn execute(port: ?Port, a: std.mem.Allocator, body: []const u8, context: Context) !?[]u8 {
@@ -57,7 +64,7 @@ pub fn execute(port: ?Port, a: std.mem.Allocator, body: []const u8, context: Con
     try request.value.validate();
     try context.ensureActive();
     const read = port orelse return error.ReadUnavailable;
-    return read.read_fn(read.ptr, a, request.value, context);
+    return read.read(a, request.value, context);
 }
 
 pub const DocumentMutation = struct {
@@ -76,6 +83,7 @@ pub const WriteRequest = struct {
     },
     /// Published document mutations committed in one range and one Raft entry.
     rows: ?[]const DocumentMutation = null,
+    condition: ?row_log.Condition = null,
 
     pub fn jsonStringify(self: WriteRequest, writer: anytype) !void {
         try writer.beginObject();
@@ -91,6 +99,10 @@ pub const WriteRequest = struct {
             try writer.objectField("rows");
             try writer.write(rows);
         }
+        if (self.condition) |condition| {
+            try writer.objectField("condition");
+            try writer.write(condition);
+        }
         try writer.endObject();
     }
 };
@@ -100,6 +112,13 @@ pub const WriteReceipt = struct { term: u64, index: u64 };
 pub const WritePort = struct {
     ptr: *anyopaque,
     write_fn: *const fn (*anyopaque, std.mem.Allocator, WriteRequest, []const row_log.Row, Context) anyerror!WriteReceipt,
+    boundary_dispatch: Boundary.Dispatch = Boundary.local_dispatch,
+    const VTable = struct { write: @FieldType(WritePort, "write_fn") };
+    const Boundary = local.runtime_callback_abi.Boundary(VTable);
+
+    fn write(self: WritePort, a: std.mem.Allocator, request: WriteRequest, rows: []const row_log.Row, context: Context) !WriteReceipt {
+        return Boundary.call("write", self.boundary_dispatch, self.write_fn, .{ self.ptr, a, request, rows, context });
+    }
 };
 
 fn validateBinding(lookup: birth.PointRouteRequest, expected: Binding, grant: []const u8) !void {
@@ -135,7 +154,7 @@ pub fn executeWrite(port: ?WritePort, a: std.mem.Allocator, body: []const u8, co
     var key_buf: [birth.PointRouteRequest.max_key_bytes]u8 = undefined;
     const anchor = try input.lookup.key(&key_buf);
     if (input.rows) |mutations| {
-        if (input.row != null or !input.lookup.require_serving or mutations.len == 0 or mutations.len > row_log.max_rows)
+        if (input.row != null or input.condition != null or !input.lookup.require_serving or mutations.len == 0 or mutations.len > row_log.max_rows)
             return error.InvalidCatalogMutation;
         var key_bytes: usize = 0;
         for (mutations) |mutation| {
@@ -158,9 +177,9 @@ pub fn executeWrite(port: ?WritePort, a: std.mem.Allocator, body: []const u8, co
         }
         if (!std.mem.eql(u8, rows[0].key, anchor)) return error.InvalidCatalogMutation;
         try context.ensureActive();
-        return write.write_fn(write.ptr, a, input, rows, context);
+        return write.write(a, input, rows, context);
     }
-    var row: row_log.Row = .{ .key = anchor, .json = null };
+    var row: row_log.Row = .{ .key = anchor, .json = null, .condition = input.condition };
     var private: ?[]u8 = null;
     defer if (private) |owned| {
         std.crypto.secureZero(u8, owned);
@@ -179,8 +198,13 @@ pub fn executeWrite(port: ?WritePort, a: std.mem.Allocator, body: []const u8, co
             row.private = decoded;
         } else if (put.private_base64.len != 0) return error.InvalidCatalogMutation;
     }
+    if (row.condition) |condition| switch (condition) {
+        .absent => if (row.json == null) return error.InvalidCatalogMutation,
+        .version => |version| if (version == 0) return error.InvalidCatalogMutation,
+        .preserve_private => |version| if (version == 0 or row.json == null or row.private.len != 0) return error.InvalidCatalogMutation,
+    };
     try context.ensureActive();
-    return write.write_fn(write.ptr, a, input, &.{row}, context);
+    return write.write(a, input, &.{row}, context);
 }
 
 const magic = "AFMREAD1";

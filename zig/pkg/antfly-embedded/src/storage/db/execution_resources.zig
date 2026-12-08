@@ -1364,6 +1364,9 @@ pub const BatchExecutionOptions = struct {
     online_source_applied_index: ?u64 = null,
     ordered_apply_receipt: ?OrderedApplyReceipt = null,
     ordered_history_commit_time_ns: i64 = 0,
+    /// Use the ordered position as the optimistic version of a relational
+    /// row. Its stored write time and TTL instant still use the source clock.
+    ordered_relational_version: bool = false,
     /// Trusted native ingress classification; missing old transport stays unlabelled.
     source_producer: @import("../source_producer_policy.zig").Producer = .unlabelled,
     /// Metadata-authorized native hidden-child receipt identity. Never

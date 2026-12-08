@@ -237,6 +237,7 @@ const State = struct {
     frozen: std.atomic.Value(bool) = .init(false),
     wrapped: []u8 = &.{},
     mutex: std.Io.Mutex = .init,
+    pruned_conditional_outcomes_through: u64 = 0,
     field_key: ?record.DataKey = null,
     column_schema: ?ColumnSchema.Schema = null,
     schema_bytes: ?[]const u8 = null,
@@ -1039,7 +1040,13 @@ pub const Table = opaque {
     /// Apply an already authorized Raft entry through a managed file owner.
     /// The row mutations and the ordered receipt share one primary commit.
     pub fn applyCommitted(self: *Table, position: CommittedPosition, mutations: []const Mutation) !void {
-        try applyCommittedMutations(self.state(), position, mutations);
+        try applyCommittedMutations(self.state(), position, mutations, false);
+    }
+
+    pub fn orderedApplyReceipt(self: *Table) !?db_types.OrderedApplyReceipt {
+        const s = self.state();
+        if (s.config.replica == null or s.config.enrollment != .confirmed) return error.InvalidProtectedFieldPolicy;
+        return s.connection.db.orderedApplyReceipt();
     }
 
     /// Accept the scalar subset of the public document transform operations.
@@ -1328,6 +1335,18 @@ pub const ColumnTable = opaque {
         const s = self.table().state();
         const grant = try s.admit(token, .write, false);
         if (!db.openModeCanWrite(s.connection.open_mode)) return error.ReadOnly;
+        const replacement = try preparePublicReplacement(s, row, public_json, expected_version);
+        defer s.alloc.free(replacement.value);
+        try s.commitGranted(grant, .{
+            .writes = &.{.{ .key = row, .value = replacement.value }},
+            .predicates = &.{.{ .key = row, .expected_version = expected_version, .expected_content_digest = replacement.digest }},
+            .sync_level = .write,
+        });
+    }
+
+    const PublicReplacement = struct { value: []u8, digest: [32]u8 };
+
+    fn preparePublicReplacement(s: *State, row: []const u8, public_json: []const u8, expected_version: u64) !PublicReplacement {
         try checkRow(row);
         var public = try parseDocument(s.alloc, public_json, max_document, false);
         defer public.deinit();
@@ -1336,6 +1355,7 @@ pub const ColumnTable = opaque {
         var previous = (try s.connection.db.lookup(s.alloc, row, .{
             .fields = &.{name},
             .include_primary_digest = true,
+            .prefer_stored_relational_version = s.config.replica != null,
         })) orelse return error.VersionConflict;
         defer previous.deinit(s.alloc);
         const version = previous.version orelse return error.CorruptInput;
@@ -1347,13 +1367,7 @@ pub const ColumnTable = opaque {
         if (sealed != .string) return error.CorruptInput;
         const sealed_size = std.base64.standard.Decoder.calcSizeForSlice(sealed.string) catch return error.CorruptInput;
         if (sealed_size < field_overhead or sealed_size - field_overhead > max_string) return error.CorruptInput;
-        const encoded = try encodeSealedRow(s, &public, sealed.string);
-        defer s.alloc.free(encoded);
-        try s.commitGranted(grant, .{
-            .writes = &.{.{ .key = row, .value = encoded }},
-            .predicates = &.{.{ .key = row, .expected_version = version, .expected_content_digest = digest }},
-            .sync_level = .write,
-        });
+        return .{ .value = try encodeSealedRow(s, &public, sealed.string), .digest = digest };
     }
 
     pub fn authorizeCommitted(self: *ColumnTable, token: []const u8, mutations: []const Mutation) !void {
@@ -1361,7 +1375,246 @@ pub const ColumnTable = opaque {
     }
 
     pub fn applyCommitted(self: *ColumnTable, position: CommittedPosition, mutations: []const Mutation) !void {
-        try applyCommittedMutations(self.table().state(), position, mutations);
+        try applyCommittedMutations(self.table().state(), position, mutations, false);
+    }
+
+    pub fn applyCommittedVersioned(self: *ColumnTable, position: CommittedPosition, mutations: []const Mutation) !void {
+        try applyCommittedMutations(self.table().state(), position, mutations, true);
+    }
+
+    pub fn orderedApplyReceipt(self: *ColumnTable) !?db_types.OrderedApplyReceipt {
+        return self.table().orderedApplyReceipt();
+    }
+
+    pub const ConditionalMutation = struct {
+        key: []const u8,
+        public_json: ?[]const u8,
+        private_value: []const u8 = "",
+        condition: union(enum) { absent, version: u64, preserve_private: u64 },
+
+        fn payload(self: ConditionalMutation) ?MutationPayload {
+            return .{
+                .json = self.public_json orelse return null,
+                .private_value = self.private_value,
+            };
+        }
+
+        fn versionPredicate(self: ConditionalMutation) !db_types.TransactionVersionPredicate {
+            const present = self.public_json != null;
+            return switch (self.condition) {
+                .absent => if (present)
+                    .{ .key = self.key, .expected_version = 0, .unique_absence = true }
+                else
+                    error.InvalidBatchRequest,
+                .version => |version| if (version != 0 and (present or self.private_value.len == 0))
+                    .{ .key = self.key, .expected_version = version }
+                else
+                    error.InvalidBatchRequest,
+                .preserve_private => |version| if (version != 0 and present and self.private_value.len == 0)
+                    .{ .key = self.key, .expected_version = version }
+                else
+                    error.InvalidBatchRequest,
+            };
+        }
+    };
+
+    pub const CommittedOutcome = enum(u8) { applied = 1, version_conflict = 2, duplicate_key = 3 };
+    const outcome_key_prefix = "\x00\x00__metadata__:managed-conditional/";
+    const OutcomeKey = [outcome_key_prefix.len + 8]u8;
+    const OutcomeValue = [8 + 32 + 1]u8;
+    const max_pruned_outcomes = 32;
+
+    pub fn authorizeCommittedConditional(self: *ColumnTable, token: []const u8, mutations: []const ConditionalMutation) !void {
+        try authorizeCommittedMutations(self.table().state(), token, mutations);
+        for (mutations) |mutation| _ = try mutation.versionPredicate();
+    }
+
+    /// Apply one admitted command, or advance its position with a durable
+    /// conflict. The Raft host supplies the durable applied watermark. Its
+    /// projection owns outcomes at or below that watermark, so this commit
+    /// can reclaim those private copies while preserving replay of newer ones.
+    pub fn applyCommittedConditional(self: *ColumnTable, position: CommittedPosition, command_digest: [32]u8, mutations: []const ConditionalMutation, durable_applied: u64) !CommittedOutcome {
+        const s = self.table().state();
+        if (s.config.replica == null or s.config.enrollment != .confirmed) return error.InvalidProtectedFieldPolicy;
+        if (!db.openModeCanWrite(s.connection.open_mode)) return error.ReadOnly;
+        if (position.term == 0 or position.index == 0 or position.committed_at_ns <= 0 or mutations.len == 0) return error.InvalidBatchRequest;
+        if (durable_applied >= position.index) return error.InvalidManagedApplyIdentity;
+        var marker_key: OutcomeKey = undefined;
+        @memcpy(marker_key[0..outcome_key_prefix.len], outcome_key_prefix);
+        std.mem.writeInt(u64, marker_key[outcome_key_prefix.len..][0..8], position.index, .big);
+        if (try readOutcome(s, &marker_key, position.term, command_digest)) |outcome| return outcome;
+        const receipt: db_types.OrderedApplyReceipt = .{ .term = position.term, .index = position.index };
+        if (try s.connection.db.orderedMutationAlreadyApplied(receipt))
+            return (try readOutcome(s, &marker_key, position.term, command_digest)) orelse error.InvalidManagedApplyIdentity;
+        if (s.frozen.load(.acquire)) return error.FileBusy;
+
+        const insert_count = try validateMutationLimits(s, mutations);
+        const writes = try s.alloc.alloc(db_types.BatchWrite, insert_count);
+        defer s.alloc.free(writes);
+        @memset(writes, .{ .key = "", .value = "" });
+        defer for (writes) |write| {
+            if (write.value.len != 0) s.alloc.free(write.value);
+        };
+        const deletes = try s.alloc.alloc([]const u8, mutations.len - insert_count);
+        defer s.alloc.free(deletes);
+        var deleted: usize = 0;
+        const predicates = try s.alloc.alloc(db_types.TransactionVersionPredicate, mutations.len);
+        defer s.alloc.free(predicates);
+        for (mutations, predicates) |mutation, *predicate| predicate.* = try mutation.versionPredicate();
+
+        // Resolve the public-only preimages first. A stale preimage rejects
+        // the entire ordered batch without resolving a field key or sealing
+        // values from any other row in that batch.
+        var preparation_error: ?anyerror = null;
+        var insert_at: usize = 0;
+        for (mutations, predicates) |mutation, *predicate| {
+            const public_json = mutation.public_json orelse {
+                deletes[deleted] = mutation.key;
+                deleted += 1;
+                continue;
+            };
+            const write = &writes[insert_at];
+            insert_at += 1;
+            write.key = mutation.key;
+            if (mutation.condition == .preserve_private) {
+                const replacement = preparePublicReplacement(s, mutation.key, public_json, predicate.expected_version) catch |err| switch (err) {
+                    error.VersionConflict => {
+                        preparation_error = err;
+                        break;
+                    },
+                    else => return err,
+                };
+                predicate.expected_content_digest = replacement.digest;
+                write.value = replacement.value;
+            }
+        }
+        if (preparation_error == null) {
+            insert_at = 0;
+            for (mutations) |mutation| if (mutation.public_json) |public_json| {
+                const write = &writes[insert_at];
+                insert_at += 1;
+                if (mutation.condition == .preserve_private) continue;
+                write.value = encodeRow(s, mutation.key, public_json, mutation.private_value) catch |err| {
+                    preparation_error = err;
+                    break;
+                };
+            };
+        }
+
+        s.mutex.lockUncancelable(s.io);
+        defer s.mutex.unlock(s.io);
+        if (try readOutcome(s, &marker_key, position.term, command_digest)) |outcome| return outcome;
+        if (try s.connection.db.orderedMutationAlreadyApplied(receipt)) return error.InvalidManagedApplyIdentity;
+        if (s.frozen.load(.acquire)) return error.FileBusy;
+        var obsolete: [max_pruned_outcomes]OutcomeKey = undefined;
+        var prune_keys: [max_pruned_outcomes][]const u8 = undefined;
+        const prune_count = if (durable_applied > s.pruned_conditional_outcomes_through)
+            try gatherObsoleteOutcomes(s, durable_applied, &obsolete)
+        else
+            0;
+        for (prune_keys[0..prune_count], obsolete[0..prune_count]) |*key, *stored| key.* = stored;
+        var marker: OutcomeValue = undefined;
+        std.mem.writeInt(u64, marker[0..8], position.term, .big);
+        marker[8..40].* = command_digest;
+        var primary_committed = false;
+        const options: @import("../db/execution_resources.zig").BatchExecutionOptions = .{
+            .validate_range_ownership = false,
+            .wait_for_sync_level = false,
+            .bypass_replication_write_gate = true,
+            .ordered_apply_receipt = receipt,
+            .ordered_history_commit_time_ns = position.committed_at_ns,
+            .ordered_relational_version = true,
+            .source_producer = .ordinary,
+            .outcome_marker_write = .{ .key = &marker_key, .value = &marker },
+            .extra_store_deletes = prune_keys[0..prune_count],
+            .primary_committed = &primary_committed,
+        };
+        const outcome = if (preparation_error) |err|
+            try resolvePreparationConflict(s, predicates, err)
+        else result: {
+            marker[40] = @backingInt(CommittedOutcome.applied);
+            s.connection.db.batchInternal(.{
+                .writes = writes,
+                .deletes = deletes,
+                .predicates = predicates,
+                .sync_level = .write,
+                .timestamp_ns = @intCast(position.committed_at_ns),
+                .source_producer = .ordinary,
+            }, null, options) catch |err| {
+                if (!primary_committed) break :result switch (err) {
+                    error.VersionConflict => CommittedOutcome.version_conflict,
+                    error.UniqueConstraintViolation => CommittedOutcome.duplicate_key,
+                    else => return err,
+                };
+            };
+            break :result CommittedOutcome.applied;
+        };
+        if (outcome != .applied) {
+            marker[40] = @backingInt(outcome);
+            s.connection.db.batchInternal(.{ .sync_level = .write, .source_producer = .ordinary }, null, options) catch |err| {
+                if (!primary_committed) return err;
+            };
+        }
+        if (primary_committed) {
+            if (prune_count < max_pruned_outcomes)
+                s.pruned_conditional_outcomes_through = @max(durable_applied, s.pruned_conditional_outcomes_through);
+            return outcome;
+        }
+        return (try readOutcome(s, &marker_key, position.term, command_digest)) orelse error.InvalidManagedApplyIdentity;
+    }
+
+    /// Resolve the first failing predicate in the same order as a full commit.
+    /// A missing field key can delay a mutation that passes the predicates.
+    fn resolvePreparationConflict(s: *State, predicates: []const db_types.TransactionVersionPredicate, cause: anyerror) !CommittedOutcome {
+        const native = try s.alloc.alloc(@import("../transactions.zig").VersionPredicate, predicates.len);
+        defer s.alloc.free(native);
+        for (predicates, native) |predicate, *check| check.* = .{
+            .key = predicate.key,
+            .expected_version = predicate.expected_version,
+            .expected_content_digest = predicate.expected_content_digest,
+            .unique_absence = predicate.unique_absence,
+        };
+        s.connection.db.core.checkVersionPredicates(native, null) catch |err| switch (err) {
+            error.VersionConflict => return .version_conflict,
+            error.UniqueConstraintViolation => return .duplicate_key,
+            else => return err,
+        };
+        if (cause == error.VersionConflict) return error.InvalidManagedApplyIdentity;
+        return cause;
+    }
+
+    fn gatherObsoleteOutcomes(s: *State, durable_applied: u64, obsolete: *[max_pruned_outcomes]OutcomeKey) !usize {
+        if (durable_applied == 0) return 0;
+        var read = try s.connection.backend.native_docstore.?.beginRead();
+        defer read.abort();
+        var cursor = try read.openKeyCursor();
+        defer cursor.close();
+        var count: usize = 0;
+        var next = cursor.seekAtOrAfter(outcome_key_prefix);
+        while (count < obsolete.len) : (next = cursor.next()) {
+            const key = next catch |err| switch (err) {
+                error.NotFound => break,
+                else => return err,
+            };
+            if (!std.mem.startsWith(u8, key, outcome_key_prefix)) break;
+            if (key.len != @sizeOf(OutcomeKey)) return error.InvalidManagedApplyIdentity;
+            if (std.mem.readInt(u64, key[outcome_key_prefix.len..][0..8], .big) > durable_applied) break;
+            obsolete[count] = key[0..@sizeOf(OutcomeKey)].*;
+            count += 1;
+        }
+        return count;
+    }
+
+    fn readOutcome(s: *State, key: []const u8, term: u64, command_digest: [32]u8) !?CommittedOutcome {
+        var read = try s.connection.backend.native_docstore.?.beginRead();
+        defer read.abort();
+        const value = read.get(key) catch |err| switch (err) {
+            error.NotFound => return null,
+            else => return err,
+        };
+        if (value.len != @sizeOf(OutcomeValue) or std.mem.readInt(u64, value[0..8], .big) != term or
+            !std.crypto.timing_safe.eql([32]u8, value[8..40].*, command_digest)) return error.InvalidManagedApplyIdentity;
+        return std.enums.fromInt(CommittedOutcome, value[40]) orelse return error.InvalidManagedApplyIdentity;
     }
 
     pub const Row = struct {
@@ -1376,38 +1629,51 @@ pub const ColumnTable = opaque {
     };
 
     pub fn get(self: *ColumnTable, a: A, token: []const u8, row: []const u8, decrypt: bool) !?Row {
-        const s = self.table().state();
-        try s.authorized(token, .read, decrypt);
-        try checkRow(row);
-        const stored = (try s.connection.db.get(a, row)) orelse return null;
-        defer a.free(stored);
-        return try revealRow(s, a, token, row, decrypt, stored);
+        return self.lookupRow(a, token, row, decrypt, null);
     }
 
     pub fn getVersioned(self: *ColumnTable, a: A, token: []const u8, row: []const u8, decrypt: bool, version: *u64) !?Row {
+        return self.lookupRow(a, token, row, decrypt, version);
+    }
+
+    fn lookupRow(self: *ColumnTable, a: A, token: []const u8, row: []const u8, decrypt: bool, version: ?*u64) !?Row {
         const s = self.table().state();
         try s.authorized(token, .read, decrypt);
         try checkRow(row);
-        var saved = (try s.connection.db.lookup(a, row, .{ .include_all_fields = true, .include_primary_digest = true })) orelse return null;
-        defer saved.deinit(a);
-        const observed = saved.version orelse return error.CorruptInput;
-        const output = try revealRow(s, a, token, row, decrypt, saved.json);
-        version.* = observed;
-        return output;
-    }
-
-    fn revealRow(s: *State, a: A, token: []const u8, row: []const u8, decrypt: bool, stored: []const u8) !Row {
-        var parsed = try parseDocument(a, stored, 2 * max_document, false);
-        defer parsed.deinit();
         const name = s.config.policy.field;
-        const removed = parsed.value.object.fetchOrderedRemove(name) orelse return error.CorruptInput;
-        if (removed.value != .string) return error.CorruptInput;
-        try s.column_schema.?.checkPublic(parsed.value, name);
-        const public = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
-        errdefer a.free(public);
-        var private = if (decrypt) try s.unseal(a, row, removed.value.string) else null;
+        const schema = s.column_schema.?;
+        var public_names: [ColumnSchema.max_columns][]const u8 = undefined;
+        var count: usize = 0;
+        if (!decrypt) {
+            for (schema.columns.keys()) |column| {
+                if (std.mem.eql(u8, column, name)) continue;
+                public_names[count] = column;
+                count += 1;
+            }
+        }
+        var saved = (try s.connection.db.lookup(a, row, .{
+            .fields = public_names[0..count],
+            .include_all_fields = decrypt,
+            .prefer_stored_relational_version = version != null and s.config.replica != null,
+        })) orelse return null;
+        defer saved.deinit(a);
+        const observed = if (version != null) saved.version orelse return error.CorruptInput else 0;
+        if (version != null and observed == 0 and s.config.replica != null) return error.CorruptInput;
+
+        var parsed = try parseDocument(a, saved.json, 2 * max_document, false);
+        defer parsed.deinit();
+        const seal = if (decrypt) blk: {
+            const removed = parsed.value.object.fetchOrderedRemove(name) orelse return error.CorruptInput;
+            if (removed.value != .string) return error.CorruptInput;
+            break :blk removed.value.string;
+        } else null;
+        try schema.checkPublic(parsed.value, name);
+        var private = if (seal) |ciphertext| try s.unseal(a, row, ciphertext) else null;
         errdefer if (private) |*value| value.deinit(a);
         try s.authorized(token, .read, decrypt);
+        const public = if (decrypt) try std.json.Stringify.valueAlloc(a, parsed.value, .{}) else saved.json;
+        if (!decrypt) saved.json = &.{};
+        if (version) |out| out.* = observed;
         return .{ .public_json = public, .private_value = private };
     }
 
@@ -1596,7 +1862,7 @@ fn authorizeCommittedMutations(s: *State, token: []const u8, mutations: anytype)
     try grant.check(s);
 }
 
-fn applyCommittedMutations(s: *State, position: CommittedPosition, mutations: anytype) !void {
+fn applyCommittedMutations(s: *State, position: CommittedPosition, mutations: anytype, ordered_relational_version: bool) !void {
     if (s.config.replica == null or s.config.enrollment != .confirmed) return error.InvalidProtectedFieldPolicy;
     if (!db.openModeCanWrite(s.connection.open_mode)) return error.ReadOnly;
     if (position.committed_at_ns <= 0) return error.InvalidBatchRequest;
@@ -1611,7 +1877,16 @@ fn applyCommittedMutations(s: *State, position: CommittedPosition, mutations: an
     var request = prepared.request();
     request.source_producer = .ordinary;
     request.timestamp_ns = @intCast(position.committed_at_ns);
-    try s.connection.db.applyOrderedTimestampedMutation(request, receipt, position.committed_at_ns, true);
+    if (!ordered_relational_version) return s.connection.db.applyOrderedTimestampedMutation(request, receipt, position.committed_at_ns, true);
+    try s.connection.db.batchInternal(request, null, .{
+        .validate_range_ownership = false,
+        .wait_for_sync_level = false,
+        .bypass_replication_write_gate = true,
+        .ordered_apply_receipt = receipt,
+        .ordered_history_commit_time_ns = position.committed_at_ns,
+        .ordered_relational_version = true,
+        .source_producer = .ordinary,
+    });
 }
 
 test "protected Lite documents encrypt the actual document field and enforce scoped role proofs" {
@@ -2047,6 +2322,148 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
     const native = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{ .principal = "native", .roles = &.{ rdr, priv }, .auth_revision = 7 }, policy.principalScope(.read), now);
     const marker = "private-binary-value\x00\xff\x01";
     const pubrow = "{\"visits\":3}";
+    {
+        var replica_cfg = cfg;
+        replica_cfg.policy.proof_binding = .{ .namespace = "public", .physical_name = "table:8" };
+        const replica: Replica = .{
+            .group = .{
+                .metadata_incarnation = "0123456789abcdef0123456789abcdef".*,
+                .metadata_group_id = 1,
+                .group_id = 11,
+                .namespace = .{ .table_id = 8, .shard_id = 9, .range_id = 11 },
+            },
+            .store_enrollment = @splat(4),
+        };
+        replica_cfg.replica = replica;
+        replica_cfg.enrollment = .{ .reserved = try EnrollmentReservation.createForOwner(a, io, replica_cfg.policy, cfg.issuer, schema, cfg.signing_secret, replica) };
+        const replica_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "conditional-relational.aflite" });
+        const initial: []const ColumnTable.ConditionalMutation = &.{.{
+            .key = "visit",
+            .public_json = pubrow,
+            .private_value = marker,
+            .condition = .absent,
+        }};
+        const pre_upgrade: CommittedPosition = .{ .term = 1, .index = 1, .committed_at_ns = 99 };
+        const first: CommittedPosition = .{ .term = 1, .index = 2, .committed_at_ns = 100 };
+        const duplicate: CommittedPosition = .{ .term = 1, .index = 3, .committed_at_ns = 200 };
+        // Admission clocks may go backward when leadership changes. The
+        // version still advances and the actual source time is preserved.
+        const update: CommittedPosition = .{ .term = 2, .index = 4, .committed_at_ns = 90 };
+        const stale: CommittedPosition = .{ .term = 2, .index = 5, .committed_at_ns = 400 };
+        const first_version = try @import("../ttl.zig").orderedRelationalVersion(first.index);
+        const stale_delete: []const ColumnTable.ConditionalMutation = &.{.{ .key = "visit", .public_json = null, .condition = .{ .version = first_version } }};
+        const stale_update: []const ColumnTable.ConditionalMutation = &.{
+            .{ .key = "unpublished", .public_json = pubrow, .private_value = marker, .condition = .absent },
+            .{ .key = "visit", .public_json = pubrow, .condition = .{ .preserve_private = first_version } },
+        };
+        const stale_batch: CommittedPosition = .{ .term = 2, .index = 6, .committed_at_ns = 500 };
+        {
+            const owner = try ColumnTable.provision(a, io, replica_path, replica_cfg, schema);
+            defer owner.close();
+            try owner.applyCommitted(pre_upgrade, &.{.{ .key = "legacy", .row = .{ .public_json = pubrow, .private_value = marker } }});
+            try std.testing.expectEqual(ColumnTable.CommittedOutcome.applied, try owner.applyCommittedConditional(first, @splat(1), initial, 0));
+            try std.testing.expectEqual(ColumnTable.CommittedOutcome.duplicate_key, try owner.applyCommittedConditional(duplicate, @splat(2), initial, 0));
+            try std.testing.expectEqual(ColumnTable.CommittedOutcome.applied, try owner.applyCommittedConditional(update, @splat(3), &.{.{
+                .key = "visit",
+                .public_json = "{\"visits\":7}",
+                .condition = .{ .preserve_private = first_version },
+            }}, 0));
+            try std.testing.expectEqual(ColumnTable.CommittedOutcome.version_conflict, try owner.applyCommittedConditional(stale, @splat(4), stale_delete, 0));
+            try std.testing.expectEqual(ColumnTable.CommittedOutcome.version_conflict, try owner.applyCommittedConditional(stale_batch, @splat(5), stale_update, 0));
+            const receipt = try owner.signedEnrollment(cfg.signing_secret);
+            replica_cfg.enrollment = .{ .confirmed = receipt.tag };
+            replica_cfg.enrolled_file_id = receipt.file_id;
+        }
+        const reopened = try ColumnTable.open(a, io, replica_path, replica_cfg, schema, false);
+        defer reopened.close();
+        try std.testing.expectEqual(ColumnTable.CommittedOutcome.applied, try reopened.applyCommittedConditional(first, @splat(1), initial, 0));
+        try std.testing.expectEqual(ColumnTable.CommittedOutcome.duplicate_key, try reopened.applyCommittedConditional(duplicate, @splat(2), initial, 0));
+        try std.testing.expectEqual(ColumnTable.CommittedOutcome.version_conflict, try reopened.applyCommittedConditional(stale, @splat(4), stale_delete, 0));
+        try std.testing.expectEqual(ColumnTable.CommittedOutcome.version_conflict, try reopened.applyCommittedConditional(stale_batch, @splat(5), stale_update, 0));
+        try std.testing.expectError(error.InvalidManagedApplyIdentity, reopened.applyCommittedConditional(duplicate, @splat(6), initial, 0));
+        const retire: CommittedPosition = .{ .term = 2, .index = 7, .committed_at_ns = 600 };
+        try std.testing.expectEqual(ColumnTable.CommittedOutcome.version_conflict, try reopened.applyCommittedConditional(retire, @splat(6), stale_delete, 3));
+        try std.testing.expectError(error.InvalidManagedApplyIdentity, reopened.applyCommittedConditional(duplicate, @splat(2), initial, 0));
+        try std.testing.expectEqual(ColumnTable.CommittedOutcome.version_conflict, try reopened.applyCommittedConditional(stale, @splat(4), stale_delete, 3));
+        const replica_reader = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{
+            .principal = "bob",
+            .roles = &.{alias ++ rdr},
+            .sql_roles = &.{rdr},
+            .auth_revision = 7,
+        }, replica_cfg.policy.principalScope(.read), now);
+        const deferred_insert: CommittedPosition = .{ .term = 2, .index = 11, .committed_at_ns = 703 };
+        const new_row: []const ColumnTable.ConditionalMutation = &.{.{
+            .key = "new",
+            .public_json = "{\"visits\":8}",
+            .private_value = marker,
+            .condition = .absent,
+        }};
+        {
+            // After reopening, no key has been loaded into the column owner.
+            // The stale public update can reject the whole batch while the
+            // private key provider is offline.
+            try tmp.dir.rename("private", tmp.dir, "private-offline", io);
+            defer tmp.dir.rename("private-offline", tmp.dir, "private", io) catch unreachable;
+            const offline: CommittedPosition = .{ .term = 2, .index = 8, .committed_at_ns = 700 };
+            try std.testing.expectEqual(ColumnTable.CommittedOutcome.version_conflict, try reopened.applyCommittedConditional(offline, @splat(7), stale_update, 3));
+            const mixed: CommittedPosition = .{ .term = 2, .index = 9, .committed_at_ns = 701 };
+            try std.testing.expectEqual(ColumnTable.CommittedOutcome.duplicate_key, try reopened.applyCommittedConditional(mixed, @splat(8), &.{
+                initial[0],
+                .{ .key = "legacy", .public_json = pubrow, .condition = .{ .preserve_private = first_version } },
+            }, 3));
+            const offline_duplicate: CommittedPosition = .{ .term = 2, .index = 10, .committed_at_ns = 702 };
+            try std.testing.expectEqual(ColumnTable.CommittedOutcome.duplicate_key, try reopened.applyCommittedConditional(offline_duplicate, @splat(9), initial, 3));
+            try std.testing.expectError(error.Unavailable, reopened.applyCommittedConditional(deferred_insert, @splat(10), new_row, 3));
+            try std.testing.expect((try reopened.get(a, replica_reader, "new", false)) == null);
+            var public_version: u64 = undefined;
+            var public_row = (try reopened.getVersioned(a, replica_reader, "visit", false, &public_version)).?;
+            defer public_row.deinit(a);
+            try std.testing.expectEqualStrings("{\"visits\":7}", public_row.public_json);
+            try std.testing.expect(public_row.private_value == null);
+            try std.testing.expectEqual(try @import("../ttl.zig").orderedRelationalVersion(update.index), public_version);
+            for ([_]i64{ 3, 7 }, [_][]const u8{ "legacy", "visit" }) |visits, key| {
+                const matches = try reopened.publicEqual(replica_reader, "by_visits", .{ .integer = visits });
+                defer matches.close();
+                var page = try matches.next(a, replica_reader, 10);
+                defer page.deinit();
+                try std.testing.expectEqual(@as(usize, 1), page.keys.len);
+                try std.testing.expectEqualStrings(key, page.keys[0]);
+                try std.testing.expect(!page.more);
+            }
+            try std.testing.expectError(error.IndexNotFound, reopened.publicEqual(replica_reader, "notes", .{ .keyword = marker }));
+        }
+        try std.testing.expectEqual(ColumnTable.CommittedOutcome.applied, try reopened.applyCommittedConditional(deferred_insert, @splat(10), new_row, 3));
+        const replica_doctor = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{ .principal = "alice", .roles = &.{ alias ++ rdr, alias ++ priv }, .sql_roles = &.{ rdr, priv }, .auth_revision = 7 }, replica_cfg.policy.principalScope(.read), now);
+        var version: u64 = undefined;
+        var recovered = (try reopened.getVersioned(a, replica_doctor, "visit", true, &version)).?;
+        defer recovered.deinit(a);
+        try std.testing.expectEqual(try @import("../ttl.zig").orderedRelationalVersion(update.index), version);
+        try std.testing.expectEqualStrings("{\"visits\":7}", recovered.public_json);
+        try std.testing.expectEqualSlices(u8, marker, recovered.private_value.?.bytes);
+        try std.testing.expect((try reopened.getVersioned(a, replica_doctor, "unpublished", true, &version)) == null);
+        var source_lookup = (try reopened.table().state().connection.db.lookup(a, "visit", .{ .include_all_fields = true })) orelse return error.TestUnexpectedResult;
+        defer source_lookup.deinit(a);
+        try std.testing.expectEqual(update.committed_at_ns, @as(i64, @intCast(source_lookup.version.?)));
+
+        const legacy_wire: CommittedPosition = .{ .term = 2, .index = 12, .committed_at_ns = 90 };
+        try reopened.applyCommittedVersioned(legacy_wire, &.{.{ .key = "visit", .row = .{ .public_json = pubrow, .private_value = marker } }});
+        var refreshed = (try reopened.getVersioned(a, replica_doctor, "visit", false, &version)).?;
+        defer refreshed.deinit(a);
+        try std.testing.expectEqual(try @import("../ttl.zig").orderedRelationalVersion(legacy_wire.index), version);
+        var legacy = (try reopened.getVersioned(a, replica_doctor, "legacy", false, &version)).?;
+        defer legacy.deinit(a);
+        try std.testing.expectEqual(@as(u64, 99), version);
+        const migrate: CommittedPosition = .{ .term = 2, .index = 13, .committed_at_ns = 90 };
+        try std.testing.expectEqual(ColumnTable.CommittedOutcome.applied, try reopened.applyCommittedConditional(migrate, @splat(10), &.{.{
+            .key = "legacy",
+            .public_json = pubrow,
+            .condition = .{ .preserve_private = version },
+        }}, 3));
+        var migrated = (try reopened.getVersioned(a, replica_doctor, "legacy", true, &version)).?;
+        defer migrated.deinit(a);
+        try std.testing.expectEqual(try @import("../ttl.zig").orderedRelationalVersion(migrate.index), version);
+        try std.testing.expectEqualSlices(u8, marker, migrated.private_value.?.bytes);
+    }
     for ([_][]const u8{ "relational_indexes", "primary_key", "unique_constraints", "foreign_keys", "checks", "generated", "ttl", "triggers" }) |kind| {
         const unsupported = try std.fmt.allocPrint(scratch, "{{\"{s}\":[\"notes\"],{s}", .{ kind, schema[1..] });
         try std.testing.expectError(error.InvalidProtectedColumnPolicy, ColumnTable.create(a, io, path, cfg, unsupported));

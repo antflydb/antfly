@@ -191,7 +191,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             "sha256",
         )
 
-        def write():
+        def write(*, delete_stale=False, expected_conflict=None):
             payload = {
                 "principal": "enrollment_fixture",
                 "roles": [f"$antfly.sql.role:{role}"],
@@ -231,7 +231,10 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                         "lookup": lookup,
                         "expected": route["range"],
                         "grant": f"m1:{encoded.decode()}:{mac}",
-                        "row": {
+                        "condition": {"version": 1} if delete_stale else {"absent": {}},
+                        "row": None
+                        if delete_stale
+                        else {
                             "json": json.dumps({"visits": visits}),
                             "private_base64": base64.b64encode(notes).decode(),
                         },
@@ -239,8 +242,13 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                     timeout=5,
                 )
                 outcome = response.headers.get("X-Antfly-Raft-Mutation-Outcome")
-                if response.status_code == 503 and outcome == "not-proposed-v1":
+                if response.status_code in (503, 504) and outcome == "not-proposed-v1":
                     continue
+                if expected_conflict:
+                    assert response.status_code == 409, response.text
+                    assert outcome == "committed-v1"
+                    assert response.text == expected_conflict
+                    return url
                 response.raise_for_status()
                 assert outcome == "committed-v1"
                 return url, response.json()
@@ -250,6 +258,13 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         assert committed is not None, self.debug_logs()
         url, receipt = committed
         assert receipt["term"] > 0 and receipt["index"] > 0
+        assert wait_until(
+            lambda: write(expected_conflict="UniqueConstraintViolation"), timeout_s=20
+        ), self.debug_logs()
+        assert wait_until(
+            lambda: write(delete_stale=True, expected_conflict="VersionConflict"),
+            timeout_s=20,
+        ), self.debug_logs()
         return self.data_api_urls.index(url + "/db/v1")
 
     def exercise_document_access(self, roles: tuple[str, ...], notes: str) -> None:
@@ -516,27 +531,28 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
 
     if storage_mode == "protected_relational":
         reader = "enrollment_test_reader"
+        writer = "enrollment_test_writer"
         password = secrets.token_hex(16)
-        response = requests.post(
-            cluster.metadata_admin_urls[origin - 1] + f"/auth/v1/users/{reader}",
-            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
-            json={
-                "password": password,
-                "initial_policies": [
-                    {
-                        "resource_type": "table",
-                        "table_target": {
-                            "database": "default",
-                            "namespace": "public",
-                            "table": "enrolled_records",
-                        },
-                        "type": "read",
-                    }
-                ],
-            },
-            timeout=10,
-        )
-        response.raise_for_status()
+        for username, access in ((reader, "read"), (writer, "write")):
+            requests.post(
+                cluster.metadata_admin_urls[origin - 1] + f"/auth/v1/users/{username}",
+                auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+                json={
+                    "password": password,
+                    "initial_policies": [
+                        {
+                            "resource_type": "table",
+                            "table_target": {
+                                "database": "default",
+                                "namespace": "public",
+                                "table": "enrolled_records",
+                            },
+                            "type": access,
+                        }
+                    ],
+                },
+                timeout=10,
+            ).raise_for_status()
         notes = b"protected-note\x00\xff" + secrets.token_bytes(8)
         data_writer = cluster.seed_relational_row(
             "enrolled_records", "visit-1", 7, notes
@@ -562,8 +578,33 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
 
         with (
             connect(origin, reader, password) as reader_conn,
+            connect(origin, writer, password) as writer_conn,
             connect(origin) as admin_conn,
         ):
+            pg_insert = (
+                "INSERT INTO enrolled_records (_id, visits, notes) VALUES (%s, %s, %s)"
+            )
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                writer_conn.execute(pg_insert, ("pgwire-visit", 9, notes), prepare=True)
+            assert (
+                admin_conn.execute(f"GRANT {role_names[1]} TO {writer}").statusmessage
+                == "GRANT ROLE"
+            )
+            assert (
+                writer_conn.execute(
+                    pg_insert, ("pgwire-visit", 9, notes), prepare=True
+                ).statusmessage
+                == "INSERT 0 1"
+            )
+            with pytest.raises(psycopg.errors.UniqueViolation):
+                writer_conn.execute(
+                    pg_insert, ("pgwire-visit", 99, notes), prepare=True
+                )
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                select(writer_conn, private_query)
+            pg_update = "UPDATE enrolled_records SET visits = %s WHERE _id = %s"
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                writer_conn.execute(pg_update, (12, "pgwire-visit"), prepare=True)
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 select(reader_conn, public_query)
             assert (
@@ -580,6 +621,50 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             result = select(reader_conn, private_query)
             assert result.description[0].type_code == 17
             assert result.fetchall() == [(notes,)]
+            assert select(
+                reader_conn,
+                "SELECT visits, notes FROM enrolled_records WHERE _id = 'pgwire-visit'",
+            ).fetchall() == [(9, notes)]
+            assert (
+                admin_conn.execute(f"GRANT {role_names[0]} TO {writer}").statusmessage
+                == "GRANT ROLE"
+            )
+            assert (
+                writer_conn.execute(
+                    pg_update, (12, "pgwire-visit"), prepare=True
+                ).statusmessage
+                == "UPDATE 1"
+            )
+            pg_readback = (
+                "SELECT visits, notes FROM enrolled_records WHERE _id = 'pgwire-visit'"
+            )
+            assert select(reader_conn, pg_readback).fetchall() == [(12, notes)]
+            replacement = notes + b"\xfe"
+            assert (
+                writer_conn.execute(
+                    "UPDATE enrolled_records SET notes = %s WHERE _id = %s",
+                    (replacement, "pgwire-visit"),
+                    prepare=True,
+                ).statusmessage
+                == "UPDATE 1"
+            )
+            assert select(reader_conn, pg_readback).fetchall() == [(12, replacement)]
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                select(writer_conn, pg_readback)
+            pg_delete = "DELETE FROM enrolled_records WHERE _id = %s"
+            assert (
+                writer_conn.execute(
+                    pg_delete, ("pgwire-visit",), prepare=True
+                ).statusmessage
+                == "DELETE 1"
+            )
+            assert (
+                writer_conn.execute(
+                    pg_delete, ("pgwire-visit",), prepare=True
+                ).statusmessage
+                == "DELETE 0"
+            )
+            assert select(reader_conn, pg_readback).fetchall() == []
             wildcard = select(
                 reader_conn, "SELECT * FROM enrolled_records WHERE _id = 'visit-1'"
             )
@@ -608,6 +693,16 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 reader_conn, prepared_query, ("visit-1",), prepare=True
             ).fetchall() == [(notes,)]
             assert select(reader_conn, public_query).fetchall() == [(7,)]
+            assert (
+                writer_conn.execute(
+                    pg_update, (8, "visit-1"), prepare=True
+                ).statusmessage
+                == "UPDATE 1"
+            )
+            assert select(reader_conn, public_query).fetchall() == [(8,)]
+            assert select(
+                reader_conn, prepared_query, ("visit-1",), prepare=True
+            ).fetchall() == [(notes,)]
             cluster.restart_crashed_node(metadata=False, index=data_writer)
             assert (
                 admin_conn.execute(
@@ -615,7 +710,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 ).statusmessage
                 == "REVOKE ROLE"
             )
-            assert select(reader_conn, public_query).fetchall() == [(7,)]
+            assert select(reader_conn, public_query).fetchall() == [(8,)]
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 select(reader_conn, private_query)
             with pytest.raises(psycopg.errors.InsufficientPrivilege):

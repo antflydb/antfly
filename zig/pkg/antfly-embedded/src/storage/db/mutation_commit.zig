@@ -520,6 +520,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 } else try manager.awaitAdmission(.lsm_in_memory_state, projectedBatchLsmAdmissionBytes(req));
             }
             const preparation_timestamp_ns = if (req.document_version_scheme == .revision_v1 or req.timestamp_ns != 0) req.timestamp_ns else S.ownerField(self, "backend_runtime").*.clock().nowRealtimeNs();
+            const ordered_relational_version = if (opts.ordered_relational_version)
+                try @import("../ttl.zig").orderedRelationalVersion((opts.ordered_apply_receipt orelse return error.InvalidOrderedApplyReceipt).index)
+            else
+                null;
             const preparation_alloc = prepared_row_allocator.allocator();
             var reserved_document_versions = std.StringHashMapUnmanaged(u64).empty;
             defer reserved_document_versions.deinit(preparation_alloc);
@@ -916,7 +920,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                     if (shouldWriteTimestamp(write.key)) {
                                         const write_timestamp_ns = try relational_row_codec.rowWriteTimestampNsTrusted(row.packed_row);
                                         effect.timestamp_key = try makeTimestampKey(effects_alloc, write.key);
-                                        effect.timestamp_value = try encodeTimestampValue(effects_alloc, write_timestamp_ns);
+                                        effect.timestamp_value = try @import("../ttl.zig").encodeTimestampAlloc(effects_alloc, ordered_relational_version orelse write_timestamp_ns, write_timestamp_ns);
                                     }
                                 }
                                 // Receipt validation ran against the pinned plan
@@ -2269,7 +2273,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         errdefer if (!use_preprepared_rows) S.ownerField(self, "alloc").*.free(timestamp_key);
                         const timestamp_value = if (use_preprepared_rows) preparation.effects.?[i].timestamp_value.? else blk: {
                             break :blk if (prepared_relational != null)
-                                try encodeTimestampValue(S.ownerField(self, "alloc").*, @intCast(resolved_write_timestamp_ns.?))
+                                try @import("../ttl.zig").encodeTimestampAlloc(S.ownerField(self, "alloc").*, ordered_relational_version orelse @intCast(resolved_write_timestamp_ns.?), resolved_write_timestamp_ns.?)
                             else if (!document_revisions and restored_version == null)
                                 try encodeTimestampValue(S.ownerField(self, "alloc").*, std.math.cast(u64, resolved_write_timestamp_ns.?) orelse return error.InvalidArgument)
                             else

@@ -295,16 +295,20 @@ fn typedValuesSource(allocator: std.mem.Allocator, source: *const ast.Select, in
 /// Read only the authenticated target binding before choosing the existing
 /// SQL session/read-set owner. No scalar, default or trigger executes here.
 pub fn requiresMutationCoordination(a: std.mem.Allocator, backend: catalog.Backend, statement: ast.Statement) !bool {
+    return (try mutationCoordination(a, backend, statement)).required;
+}
+
+pub fn mutationCoordination(a: std.mem.Allocator, backend: catalog.Backend, statement: ast.Statement) !struct { required: bool = false, managed_relational: bool = false } {
     const target: ast.Name = switch (statement) {
         .insert => |v| v.table,
         .update => |v| v.table,
         .delete => |v| v.table,
         .merge => |v| v.table,
-        else => return false,
+        else => return .{},
     };
     const action: catalog.Action = if (statement == .merge or @import("mutation_policy.zig").selectRequired(statement)) .read_write else .write;
     const table = try backend.vtable.resolve(backend.ptr, a, target, action);
-    return @import("statement_effects.zig").requiresCoordination(table);
+    return .{ .required = @import("statement_effects.zig").requiresCoordination(table), .managed_relational = table.managed_relational != null };
 }
 
 pub fn bind(allocator: std.mem.Allocator, backend: catalog.Backend, compiled: *const compiler.Compiled, explicit_parameter_types: []const ?ast.ColumnType) anyerror!BoundStatement {

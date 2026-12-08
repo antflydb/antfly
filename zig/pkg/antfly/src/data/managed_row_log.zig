@@ -18,21 +18,156 @@ const std = @import("std");
 const ByteRange = @import("antfly_local_sources").storage_byte_range.ByteRange;
 
 const magic = "AFMLROW1";
+const conditional_magic = "AFMLROW2";
 const header_len = magic.len + 32 + 8 + 1 + 2;
 const mutation_header_len = 2 + 4 + 4;
+const condition_len = 1 + 8;
 const deleted = std.math.maxInt(u32);
 pub const max_rows = 1024;
 pub const max_document = 256 * 1024;
 pub const max_private_value = 64 * 1024;
-pub const projection_prefix = "\x00managed-row-digest:";
-pub const projection_bytes = projection_prefix.len + 32;
+const projection_prefix = "\x00managed-row-digest:";
+const outcome_prefix = "\x00managed-row-result:";
 pub const max_bytes = 16 * 1024 * 1024;
 
+/// Capability proof for enabling the conditional decoder on an existing
+/// cohort. The enrolled root keys sign one fresh challenge in Raft term
+/// order. Signatures are encoded in the immutable cohort's voter order.
+pub const Activation = struct {
+    const magic_bytes = "AFMLACT2";
+    const legacy_magic_bytes = "AFMLACT1";
+    const transcript_domain = "antfly/managed-conditional-row-decoder/v2";
+    const legacy_transcript_domain = "antfly/managed-conditional-row-decoder/v1";
+    const transcript_len = transcript_domain.len + 32 + 8 + 32;
+    const header_bytes = magic_bytes.len + 32 + 8 + 32 + 1;
+    const signature_bytes = 64;
+    pub const max_voters = std.math.maxInt(u8);
+    pub const max_encoded_bytes = header_bytes + @as(usize, max_voters) * signature_bytes;
+    pub const Protocol = enum { legacy, protected_wal };
+
+    pub const Challenge = struct {
+        cohort_digest: [32]u8,
+        term: u64,
+        nonce: [32]u8,
+        protocol: Protocol = .protected_wal,
+
+        pub fn transcript(self: Challenge) ![transcript_len]u8 {
+            if (self.term == 0 or std.mem.allEqual(u8, &self.cohort_digest, 0) or std.mem.allEqual(u8, &self.nonce, 0))
+                return error.InvalidManagedApplyIdentity;
+            var output: [transcript_len]u8 = undefined;
+            output[0..transcript_domain.len].* = switch (self.protocol) {
+                .legacy => legacy_transcript_domain.*,
+                .protected_wal => transcript_domain.*,
+            };
+            self.write(output[transcript_domain.len..][0..72]);
+            return output;
+        }
+
+        fn write(self: Challenge, bytes: *[72]u8) void {
+            bytes[0..32].* = self.cohort_digest;
+            std.mem.writeInt(u64, bytes[32..40], self.term, .big);
+            bytes[40..72].* = self.nonce;
+        }
+    };
+
+    challenge: Challenge,
+    signatures: []const [signature_bytes]u8,
+
+    pub fn hasPrefix(bytes: []const u8) bool {
+        return std.mem.startsWith(u8, bytes, magic_bytes) or std.mem.startsWith(u8, bytes, legacy_magic_bytes);
+    }
+
+    pub fn encode(self: Activation, a: std.mem.Allocator) ![]u8 {
+        _ = try self.challenge.transcript();
+        if (self.signatures.len == 0 or self.signatures.len > max_voters) return error.InvalidManagedApplyIdentity;
+        const output = try a.alloc(u8, header_bytes + self.signatures.len * signature_bytes);
+        output[0..magic_bytes.len].* = switch (self.challenge.protocol) {
+            .legacy => legacy_magic_bytes.*,
+            .protected_wal => magic_bytes.*,
+        };
+        self.challenge.write(output[magic_bytes.len..][0..72]);
+        output[header_bytes - 1] = @intCast(self.signatures.len);
+        @memcpy(output[header_bytes..], std.mem.sliceAsBytes(self.signatures));
+        return output;
+    }
+
+    pub fn decode(bytes: []const u8) !Activation {
+        if (bytes.len < header_bytes or bytes.len > max_encoded_bytes or !hasPrefix(bytes)) return error.InvalidManagedApplyIdentity;
+        const count = bytes[header_bytes - 1];
+        if (count == 0 or bytes.len != header_bytes + @as(usize, count) * signature_bytes) return error.InvalidManagedApplyIdentity;
+        const body = bytes[magic_bytes.len..];
+        const result: Activation = .{
+            .challenge = .{
+                .cohort_digest = body[0..32].*,
+                .term = std.mem.readInt(u64, body[32..40], .big),
+                .nonce = body[40..72].*,
+                .protocol = if (std.mem.startsWith(u8, bytes, legacy_magic_bytes)) .legacy else .protected_wal,
+            },
+            .signatures = std.mem.bytesAsSlice([signature_bytes]u8, bytes[header_bytes..]),
+        };
+        _ = try result.challenge.transcript();
+        return result;
+    }
+
+    pub fn verify(self: Activation, cohort_digest: [32]u8, term: u64, voter_keys: []const [32]u8) !void {
+        if (self.challenge.term != term or self.signatures.len == 0 or self.signatures.len != voter_keys.len or
+            !std.crypto.timing_safe.eql([32]u8, self.challenge.cohort_digest, cohort_digest)) return error.InvalidManagedApplyIdentity;
+        const transcript = try self.challenge.transcript();
+        const Ed25519 = std.crypto.sign.Ed25519;
+        for (self.signatures, voter_keys) |signature, key| {
+            const verifier = Ed25519.PublicKey.fromBytes(key) catch return error.InvalidManagedApplyIdentity;
+            Ed25519.Signature.fromBytes(signature).verify(&transcript, verifier) catch return error.InvalidManagedApplyIdentity;
+        }
+    }
+};
+
+pub const Outcome = enum(u8) { applied = 1, version_conflict = 2, duplicate_key = 3 };
+pub const Projection = struct {
+    digest: [32]u8,
+    outcome: ?Outcome = null,
+
+    pub const legacy_bytes = projection_prefix.len + 32;
+    pub const max_encoded_bytes = outcome_prefix.len + 32 + 1;
+
+    /// Publish only a command digest and an optional terminal outcome. The
+    /// owner, term and index come from the surrounding projection entry.
+    pub fn encode(self: Projection, output: *[max_encoded_bytes]u8) []const u8 {
+        const prefix = if (self.outcome == null) projection_prefix else outcome_prefix;
+        @memcpy(output[0..prefix.len], prefix);
+        output[prefix.len..][0..32].* = self.digest;
+        const end = prefix.len + 32;
+        if (self.outcome) |outcome| {
+            output[end] = @backingInt(outcome);
+            return output[0 .. end + 1];
+        }
+        return output[0..end];
+    }
+
+    pub fn decode(bytes: []const u8) !Projection {
+        if (bytes.len == legacy_bytes and std.mem.startsWith(u8, bytes, projection_prefix))
+            return .{ .digest = bytes[projection_prefix.len..][0..32].* };
+        if (bytes.len == max_encoded_bytes and std.mem.startsWith(u8, bytes, outcome_prefix))
+            return .{
+                .digest = bytes[outcome_prefix.len..][0..32].*,
+                .outcome = std.enums.fromInt(Outcome, bytes[max_encoded_bytes - 1]) orelse return error.InvalidManagedApplyIdentity,
+            };
+        return error.InvalidManagedApplyIdentity;
+    }
+};
+
 pub const Kind = enum(u8) { document = 1, relational = 2 };
+pub const Condition = union(enum(u8)) {
+    absent = 1,
+    version: u64 = 2,
+    preserve_private: u64 = 3,
+};
+const ConditionTag = std.meta.Tag(Condition);
+
 pub const Row = struct {
     key: []const u8,
     json: ?[]const u8,
     private: []const u8 = "",
+    condition: ?Condition = null,
 };
 
 pub const Command = struct {
@@ -41,9 +176,10 @@ pub const Command = struct {
     kind: Kind,
     count: u16,
     encoded_rows: []const u8,
+    conditional: bool,
 
     pub fn iterator(self: Command) Iterator {
-        return .{ .bytes = self.encoded_rows, .count = self.count };
+        return .{ .bytes = self.encoded_rows, .count = self.count, .conditional = self.conditional };
     }
 
     pub fn requireOwner(self: Command, cohort_digest: [32]u8, kind: Kind) !void {
@@ -55,13 +191,15 @@ pub const Command = struct {
 pub const Iterator = struct {
     bytes: []const u8,
     count: u16,
+    conditional: bool,
 
     pub fn next(self: *Iterator) !?Row {
         if (self.count == 0) {
             if (self.bytes.len != 0) return error.InvalidManagedRowCommand;
             return null;
         }
-        if (self.bytes.len < mutation_header_len) return error.InvalidManagedRowCommand;
+        const prefix_len = mutation_header_len + if (self.conditional) condition_len else @as(usize, 0);
+        if (self.bytes.len < prefix_len) return error.InvalidManagedRowCommand;
         const key_len = std.mem.readInt(u16, self.bytes[0..2], .big);
         const json_len = std.mem.readInt(u32, self.bytes[2..6], .big);
         const private_len = std.mem.readInt(u32, self.bytes[6..10], .big);
@@ -70,7 +208,19 @@ pub const Iterator = struct {
             return error.InvalidManagedRowCommand;
         const json_end: usize = @as(usize, key_len) + if (json_len == deleted) @as(usize, 0) else json_len;
         const row_end = json_end + private_len;
-        const body = self.bytes[mutation_header_len..];
+        const condition: ?Condition = if (self.conditional) blk: {
+            const version = std.mem.readInt(u64, self.bytes[mutation_header_len + 1 ..][0..8], .big);
+            break :blk switch (self.bytes[mutation_header_len]) {
+                @backingInt(ConditionTag.absent) => if (version == 0 and json_len != deleted) .absent else return error.InvalidManagedRowCommand,
+                @backingInt(ConditionTag.version) => if (version != 0) .{ .version = version } else return error.InvalidManagedRowCommand,
+                @backingInt(ConditionTag.preserve_private) => if (version != 0 and json_len != deleted and private_len == 0)
+                    .{ .preserve_private = version }
+                else
+                    return error.InvalidManagedRowCommand,
+                else => return error.InvalidManagedRowCommand,
+            };
+        } else null;
+        const body = self.bytes[prefix_len..];
         if (row_end > body.len) return error.InvalidManagedRowCommand;
         self.count -= 1;
         self.bytes = body[row_end..];
@@ -78,12 +228,17 @@ pub const Iterator = struct {
             .key = body[0..key_len],
             .json = if (json_len == deleted) null else body[key_len..json_end],
             .private = body[json_end..row_end],
+            .condition = condition,
         };
     }
 };
 
 pub fn looksLike(bytes: []const u8) bool {
-    return std.mem.startsWith(u8, bytes, magic);
+    return std.mem.startsWith(u8, bytes, magic) or hasConditions(bytes);
+}
+
+pub fn hasConditions(bytes: []const u8) bool {
+    return std.mem.startsWith(u8, bytes, conditional_magic);
 }
 
 pub fn decode(bytes: []const u8) !Command {
@@ -95,9 +250,11 @@ pub fn decodeBounded(bytes: []const u8, bounds: ?ByteRange) !Command {
     const binding = bytes[magic.len..][0..32].*;
     const time = std.mem.readInt(i64, bytes[magic.len + 32 ..][0..8], .big);
     const kind = std.enums.fromInt(Kind, bytes[header_len - 3]) orelse return error.InvalidManagedRowCommand;
+    const conditional = hasConditions(bytes);
+    if (conditional and kind != .relational) return error.InvalidManagedRowCommand;
     const count = std.mem.readInt(u16, bytes[header_len - 2 ..][0..2], .big);
     if (time <= 0 or count == 0 or count > max_rows or std.mem.allEqual(u8, &binding, 0)) return error.InvalidManagedRowCommand;
-    const result: Command = .{ .cohort_digest = binding, .committed_at_ns = time, .kind = kind, .count = count, .encoded_rows = bytes[header_len..] };
+    const result: Command = .{ .cohort_digest = binding, .committed_at_ns = time, .kind = kind, .count = count, .encoded_rows = bytes[header_len..], .conditional = conditional };
     var rows = result.iterator();
     while (try rows.next()) |row| {
         if (row.key[0] == 0 or (kind == .document and row.private.len != 0)) return error.InvalidManagedRowCommand;
@@ -108,12 +265,15 @@ pub fn decodeBounded(bytes: []const u8, bounds: ?ByteRange) !Command {
 
 pub fn encode(a: std.mem.Allocator, digest: [32]u8, time: i64, kind: Kind, rows: []const Row) ![]u8 {
     if (rows.len == 0 or rows.len > max_rows) return error.InvalidManagedRowCommand;
+    const conditional = rows[0].condition != null;
+    const prefix_len = mutation_header_len + if (conditional) condition_len else @as(usize, 0);
     var size: usize = header_len;
     for (rows) |row| {
+        if ((row.condition != null) != conditional) return error.InvalidManagedRowCommand;
         const json_len = if (row.json) |json| json.len else 0;
         if (row.key.len == 0 or row.key.len > 1024 or json_len > max_document or row.private.len > max_private_value)
             return error.InvalidManagedRowCommand;
-        size += mutation_header_len + row.key.len + json_len + row.private.len;
+        size += prefix_len + row.key.len + json_len + row.private.len;
         if (size > max_bytes) return error.InvalidManagedRowCommand;
     }
     const output = try a.alloc(u8, size);
@@ -121,7 +281,7 @@ pub fn encode(a: std.mem.Allocator, digest: [32]u8, time: i64, kind: Kind, rows:
         std.crypto.secureZero(u8, output);
         a.free(output);
     }
-    @memcpy(output[0..magic.len], magic);
+    @memcpy(output[0..magic.len], if (conditional) conditional_magic else magic);
     output[magic.len..][0..32].* = digest;
     std.mem.writeInt(i64, output[magic.len + 32 ..][0..8], time, .big);
     output[header_len - 3] = @backingInt(kind);
@@ -132,7 +292,15 @@ pub fn encode(a: std.mem.Allocator, digest: [32]u8, time: i64, kind: Kind, rows:
         std.mem.writeInt(u16, next[0..2], @intCast(row.key.len), .big);
         std.mem.writeInt(u32, next[2..6], if (row.json != null) @intCast(json.len) else deleted, .big);
         std.mem.writeInt(u32, next[6..10], @intCast(row.private.len), .big);
-        next = next[mutation_header_len..];
+        if (row.condition) |condition| {
+            next[mutation_header_len] = @backingInt(std.meta.activeTag(condition));
+            const version = switch (condition) {
+                .absent => 0,
+                .version, .preserve_private => |value| value,
+            };
+            std.mem.writeInt(u64, next[mutation_header_len + 1 ..][0..8], version, .big);
+        }
+        next = next[prefix_len..];
         @memcpy(next[0..row.key.len], row.key);
         next = next[row.key.len..];
         @memcpy(next[0..json.len], json);
@@ -152,6 +320,7 @@ test "managed row command preserves binary values and fences other cohorts" {
         .{ .key = "old", .json = null },
     });
     defer a.free(encoded);
+    try std.testing.expectEqualStrings(magic, encoded[0..magic.len]);
     const command = try decode(encoded);
     try command.requireOwner(digest, .relational);
     try std.testing.expectError(error.InvalidManagedApplyIdentity, command.requireOwner(@splat(3), .relational));
@@ -164,4 +333,83 @@ test "managed row command preserves binary values and fences other cohorts" {
     try std.testing.expect((try rows.next()) == null);
     try std.testing.expectError(error.InvalidManagedRowCommand, decode(encoded[0 .. encoded.len - 1]));
     try std.testing.expectError(error.InvalidManagedRowCommand, encode(a, digest, 36, .document, &.{.{ .key = "r", .json = "{}", .private = "private" }}));
+}
+
+test "managed conditional row command preserves write preconditions and rejects inconsistent operations" {
+    const a = std.testing.allocator;
+    const digest: [32]u8 = @splat(4);
+    const mutations: []const Row = &.{
+        .{ .key = "new", .json = "{}", .condition = .absent },
+        .{ .key = "update", .json = "{}", .condition = .{ .preserve_private = 25 } },
+        .{ .key = "delete", .json = null, .condition = .{ .version = 33 } },
+        .{ .key = "replace", .json = "{}", .private = "\x00\xff", .condition = .{ .version = 42 } },
+    };
+    const encoded = try encode(a, digest, 50, .relational, mutations);
+    defer a.free(encoded);
+    try std.testing.expectEqualStrings(conditional_magic, encoded[0..magic.len]);
+    const command = try decode(encoded);
+    try std.testing.expect(command.conditional);
+    var rows = command.iterator();
+    for (mutations) |expected| try std.testing.expectEqualDeep(expected, (try rows.next()).?);
+    try std.testing.expect((try rows.next()) == null);
+    try std.testing.expectError(error.InvalidManagedRowCommand, decode(encoded[0 .. encoded.len - 1]));
+    try std.testing.expectError(error.InvalidManagedRowCommand, encode(a, digest, 50, .document, mutations));
+    for ([_]Row{
+        .{ .key = "bad", .json = null, .condition = .absent },
+        .{ .key = "bad", .json = "{}", .condition = .{ .version = 0 } },
+        .{ .key = "bad", .json = null, .condition = .{ .preserve_private = 37 } },
+        .{ .key = "bad", .json = "{}", .private = "replacement", .condition = .{ .preserve_private = 37 } },
+        .{ .key = "bad", .json = "{}" },
+    }) |bad| try std.testing.expectError(error.InvalidManagedRowCommand, encode(a, digest, 50, .relational, &.{ mutations[0], bad }));
+}
+
+test "managed row projections preserve legacy digests and conditional outcomes" {
+    const digest: [32]u8 = @splat(42);
+    var buffer: [Projection.max_encoded_bytes]u8 = undefined;
+    const old: Projection = .{ .digest = digest };
+    const legacy = old.encode(&buffer);
+    try std.testing.expectEqualSlices(u8, projection_prefix ++ digest, legacy);
+    try std.testing.expectEqualDeep(old, try Projection.decode(legacy));
+    for (std.enums.values(Outcome)) |outcome| {
+        const projection: Projection = .{ .digest = digest, .outcome = outcome };
+        const encoded = projection.encode(&buffer);
+        try std.testing.expectEqualDeep(projection, try Projection.decode(encoded));
+        try std.testing.expectError(error.InvalidManagedApplyIdentity, Projection.decode(encoded[0 .. encoded.len - 1]));
+    }
+    buffer[Projection.max_encoded_bytes - 1] = 0;
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, Projection.decode(&buffer));
+}
+
+test "managed conditional decoder activation requires every enrolled voter in the elected term" {
+    const a = std.testing.allocator;
+    const Ed25519 = std.crypto.sign.Ed25519;
+    const first = try Ed25519.KeyPair.generateDeterministic(@splat(1));
+    const second = try Ed25519.KeyPair.generateDeterministic(@splat(2));
+    const voters = [_][32]u8{ first.public_key.toBytes(), second.public_key.toBytes() };
+    const challenge: Activation.Challenge = .{ .cohort_digest = @splat(3), .term = 19, .nonce = @splat(4) };
+    const transcript = try challenge.transcript();
+    const signatures = [_][64]u8{ (try first.sign(&transcript, null)).toBytes(), (try second.sign(&transcript, null)).toBytes() };
+    const encoded = try (Activation{ .challenge = challenge, .signatures = &signatures }).encode(a);
+    defer a.free(encoded);
+    const decoded = try Activation.decode(encoded);
+    try decoded.verify(challenge.cohort_digest, challenge.term, &voters);
+    try std.testing.expectEqual(Activation.Protocol.protected_wal, decoded.challenge.protocol);
+    var legacy = challenge;
+    legacy.protocol = .legacy;
+    const legacy_transcript = try legacy.transcript();
+    const legacy_signatures = [_][64]u8{ (try first.sign(&legacy_transcript, null)).toBytes(), (try second.sign(&legacy_transcript, null)).toBytes() };
+    const old = try (Activation{ .challenge = legacy, .signatures = &legacy_signatures }).encode(a);
+    defer a.free(old);
+    const recovered = try Activation.decode(old);
+    try recovered.verify(challenge.cohort_digest, challenge.term, &voters);
+    try std.testing.expectEqual(Activation.Protocol.legacy, recovered.challenge.protocol);
+    @memcpy(old[0..Activation.magic_bytes.len], Activation.magic_bytes);
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, (try Activation.decode(old)).verify(challenge.cohort_digest, challenge.term, &voters));
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, decoded.verify(challenge.cohort_digest, 20, &voters));
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, decoded.verify(@splat(5), challenge.term, &voters));
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, decoded.verify(challenge.cohort_digest, challenge.term, voters[0..1]));
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, decoded.verify(challenge.cohort_digest, challenge.term, &.{ voters[1], voters[0] }));
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, Activation.decode(encoded[0 .. encoded.len - 1]));
+    encoded[Activation.header_bytes - 2] ^= 1;
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, (try Activation.decode(encoded)).verify(challenge.cohort_digest, challenge.term, &voters));
 }

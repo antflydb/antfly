@@ -22,15 +22,19 @@ const sender_driver = @import("http_driver.zig");
 const Identity = @import("../../metadata/store_root_enrollment.zig").Identity;
 const wire = @import("../../metadata/managed_table_file.zig");
 const signing = local.storage_db_root_signing_identity;
+const RowActivation = @import("../../data/managed_row_log.zig").Activation;
 
 pub const open_path = "/raft/v2/managed-cohort/open";
 pub const batch_path = "/raft/v2/managed-cohort/batch";
+pub const row_activation_path = "/raft/v2/managed-cohort/conditional-row-activation";
+const row_activation_request_domain = "antfly/raft/cohort/conditional-request/v2";
 const media_type = "application/octet-stream";
 const Token = [32]u8;
 const Signature = [64]u8;
 const open_prefix_size = 24 + @sizeOf(Token);
 const batch_prefix_size = open_prefix_size + 8;
 const envelope_size = batch_prefix_size + @sizeOf(Signature);
+const activation_request_size = open_prefix_size + 8 + @sizeOf(Signature);
 
 /// Link initialization copies each endpoint address.
 pub const Endpoint = struct { node_id: u64, base_uri: []const u8 };
@@ -40,7 +44,7 @@ pub const Receiver = struct {
     accept: *const fn (*anyopaque, Identity, raft.runtime.transport_iface.PeerBatch) anyerror!void,
 };
 
-/// Dispatches the two private cohort operations on a shared node listener.
+/// Dispatches private cohort operations on a shared node listener.
 /// The group ID in the frame selects a candidate only. The link verifies the
 /// destination, group, cohort and signature before accepting that frame.
 pub const Router = struct {
@@ -118,6 +122,8 @@ pub const Router = struct {
             open_prefix_size + @sizeOf(Signature)
         else if (std.mem.eql(u8, req.uri, batch_path))
             envelope_size + 1
+        else if (std.mem.eql(u8, req.uri, row_activation_path))
+            activation_request_size
         else
             return response(a, 404, "");
         if (req.body.len < min_size) return response(a, 403, "");
@@ -315,6 +321,20 @@ pub const Link = struct {
         if (matches_pending) peer.inbound.pending = null;
     }
 
+    fn acceptRowActivation(self: *Link, body: []const u8) !Signature {
+        if (body.len != activation_request_size) return error.Forbidden;
+        const header = body[0..open_prefix_size];
+        const peer = try self.sender(header);
+        const term_bytes = body[open_prefix_size..][0..8];
+        signing.verify(peer.identity.public_key, &self.transcript(row_activation_request_domain, header, term_bytes), body[open_prefix_size + 8 ..][0..64].*) catch return error.Forbidden;
+        const challenge: RowActivation.Challenge = .{
+            .cohort_digest = self.commitment,
+            .term = std.mem.readInt(u64, term_bytes, .big),
+            .nonce = header[24..].*,
+        };
+        return self.signer.sign(&try challenge.transcript());
+    }
+
     pub fn handle(self: *Link, a: std.mem.Allocator, req: http.HttpRequest) !http.HttpResponse {
         if (req.method != .POST) return response(a, 405, "");
         if (req.body.len > self.max_bytes) return response(a, 413, "");
@@ -323,6 +343,10 @@ pub const Link = struct {
                 error.Forbidden => return response(a, 403, ""),
                 else => return err,
             };
+            return response(a, 200, &result);
+        }
+        if (std.mem.eql(u8, req.uri, row_activation_path)) {
+            const result = self.acceptRowActivation(req.body) catch return response(a, 403, "");
             return response(a, 200, &result);
         }
         if (!std.mem.eql(u8, req.uri, batch_path)) return response(a, 404, "");
@@ -360,6 +384,38 @@ pub const Link = struct {
         const channel = received.body[0..32];
         signing.verify(peer.identity.public_key, &self.transcript("antfly/raft/cohort/accept/v1", &header, channel), received.body[32..96].*) catch return error.Forbidden;
         peer.outbound = .{ .channel = channel.*, .sequence = 0 };
+    }
+
+    /// Run the version preflight off the Raft progress lane. Each request is
+    /// authenticated to the exact enrolled root and shares one read deadline.
+    pub fn collectRowActivation(self: *Link, a: std.mem.Allocator, term: u64, deadline_ns: i96) ![]u8 {
+        var nonce: Token = undefined;
+        try self.io.randomSecure(&nonce);
+        const challenge: RowActivation.Challenge = .{ .cohort_digest = self.commitment, .term = term, .nonce = nonce };
+        const signed_challenge = try challenge.transcript();
+        var signatures: [RowActivation.max_voters]Signature = undefined;
+        if (self.peers.len > signatures.len) return error.InvalidManagedApplyIdentity;
+        for (self.peers, signatures[0..self.peers.len]) |peer, *signature| {
+            const remaining_ns = deadline_ns - std.Io.Clock.awake.now(self.io).nanoseconds;
+            if (remaining_ns <= 0) return error.DeadlineExceeded;
+            if (peer.identity.node_id == self.local_node) {
+                signature.* = try self.signer.sign(&signed_challenge);
+                continue;
+            }
+            const endpoint = peer.endpoint orelse return error.MissingPeerEndpoint;
+            const header = self.prefix(peer.identity.node_id, nonce);
+            var term_bytes: [8]u8 = undefined;
+            std.mem.writeInt(u64, &term_bytes, term, .big);
+            const proof = try self.signer.sign(&self.transcript(row_activation_request_domain, &header, &term_bytes));
+            const body = header ++ term_bytes ++ proof;
+            const timeout_ms: u32 = @intCast(@min(std.math.maxInt(u32), @divFloor(remaining_ns - 1, std.time.ns_per_ms) + 1));
+            var received = try self.sendRequest(self.executor, timeout_ms, endpoint, row_activation_path, &body, @sizeOf(Signature));
+            defer received.deinit(self.alloc);
+            if (received.status != 200 or received.body.len != @sizeOf(Signature)) return error.TableTopologyProtocolUpgradeRequired;
+            signature.* = received.body[0..64].*;
+            signing.verify(peer.identity.public_key, &signed_challenge, signature.*) catch return error.Forbidden;
+        }
+        return (RowActivation{ .challenge = challenge, .signatures = signatures[0..self.peers.len] }).encode(a);
     }
 
     fn sendBatch(self: *Link, batch: raft.runtime.transport_iface.PeerBatch) !void {
@@ -497,4 +553,68 @@ test "managed cohort router drains one registration while another stays availabl
     defer _ = router.unregister(replacement);
     try std.testing.expect(!router.unregister(first_registration));
     try std.testing.expect(router.unregister(replacement));
+}
+
+test "managed cohort activation requires a valid response from every voter" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const Fixture = struct {
+        router: *Router,
+        supports_activation: bool = true,
+        corrupt_signature: bool = false,
+
+        fn execute(raw: *anyopaque, alloc: std.mem.Allocator, request: http.HttpRequest) !http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (!self.supports_activation) return response(alloc, 404, "");
+            try std.testing.expectEqualStrings("https://voter.invalid" ++ row_activation_path, request.uri);
+            var incoming = request;
+            incoming.uri = row_activation_path;
+            const reply = try self.router.handle(alloc, incoming);
+            if (self.corrupt_signature and reply.status == 200) reply.body[0] ^= 1;
+            return reply;
+        }
+    };
+    const Ed25519 = std.crypto.sign.Ed25519;
+    var peers: [2]Link.Peer = undefined;
+    var signers: [2]signing.State = undefined;
+    var voter_ids = [_]u64{ 3, 5 };
+    for (&peers, &signers, voter_ids, 1..) |*peer, *signer, node, n| {
+        const seed: [32]u8 = @splat(@intCast(n));
+        const key = (try Ed25519.KeyPair.generateDeterministic(seed)).public_key.toBytes();
+        signer.* = .{ .root_incarnation = node, .public_key = key, .seed = seed };
+        peer.* = .{ .identity = undefined, .endpoint = "https://voter.invalid" };
+        peer.identity.node_id = node;
+        peer.identity.public_key = key;
+    }
+    var router = Router.init(a, io, 5);
+    defer router.deinit();
+    var leader: Link = .{
+        .alloc = a,
+        .io = io,
+        .signer = signers[0],
+        .group = 42,
+        .local_node = 3,
+        .commitment = @splat(22),
+        .peers = &peers,
+        .voter_ids = &voter_ids,
+        .executor = undefined,
+        .receiver = undefined,
+        .max_bytes = 1024,
+    };
+    var follower = leader;
+    follower.local_node = 5;
+    follower.signer = signers[1];
+    const registration = try router.register(&follower);
+    defer _ = router.unregister(registration);
+    var fixture: Fixture = .{ .router = &router };
+    leader.executor = .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } };
+    const deadline = std.Io.Clock.awake.now(io).nanoseconds + 30 * std.time.ns_per_s;
+    const proof = try leader.collectRowActivation(a, 7, deadline);
+    defer a.free(proof);
+    try (try RowActivation.decode(proof)).verify(leader.commitment, 7, &.{ signers[0].public_key, signers[1].public_key });
+    fixture.supports_activation = false;
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, leader.collectRowActivation(a, 8, deadline));
+    fixture.supports_activation = true;
+    fixture.corrupt_signature = true;
+    try std.testing.expectError(error.Forbidden, leader.collectRowActivation(a, 8, deadline));
 }

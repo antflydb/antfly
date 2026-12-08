@@ -20,6 +20,7 @@ const Kind = enum { keyword, integer, boolean, blob };
 pub const Index = struct { name: []const u8, column: []const u8 };
 const Value = std.json.Value;
 const Object = std.json.ObjectMap;
+pub const max_columns = 64;
 
 pub const Schema = struct {
     columns: std.array_hash_map.String(Kind),
@@ -79,7 +80,7 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, private: []const u8) !Sche
     if (!std.mem.eql(u8, try text(def, "type"), "object") or extras != .bool or extras.bool) return error.InvalidProtectedColumnPolicy;
     const props = try field(def, "properties");
     const required = try field(def, "required");
-    if (props != .object or props.object.count() == 0 or props.object.count() > 64 or
+    if (props != .object or props.object.count() == 0 or props.object.count() > max_columns or
         required != .array or required.array.items.len != props.object.count()) return error.InvalidProtectedColumnPolicy;
     var columns: std.array_hash_map.String(Kind) = .empty;
     for (required.array.items) |req| {

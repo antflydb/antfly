@@ -1319,6 +1319,16 @@ pub const Detail = enum(c_int) {
     transaction_prepare_aborted_graph_cycle = 1227,
     external_transaction_decision_changed = 1228,
     body_buffer_allocation_failed = 1229,
+    managed_write_outcome_unknown = 1230,
+    invalid_managed_apply_identity = 1231,
+    managed_row_outside_range = 1232,
+    invalid_managed_row_command = 1233,
+    invalid_protected_row = 1234,
+    invalid_protected_document_key = 1235,
+    protected_field_required = 1236,
+    unsupported_protected_document = 1237,
+    protected_field_too_large = 1238,
+    managed_primary_key_policy_unavailable = 1239,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2390,6 +2400,16 @@ pub fn statusFromError(err: anyerror) Status {
         error.BodyTooLarge => status(.invalid_argument, .body_too_large),
         error.BodyCapacityExceeded => status(.retryable, .body_capacity_exceeded),
         error.BodyBufferAllocationFailed => status(.unavailable, .body_buffer_allocation_failed),
+        error.ManagedWriteOutcomeUnknown => status(.unavailable, .managed_write_outcome_unknown),
+        error.InvalidManagedApplyIdentity => status(.conflict, .invalid_managed_apply_identity),
+        error.ManagedRowOutsideRange => status(.conflict, .managed_row_outside_range),
+        error.InvalidManagedRowCommand => status(.invalid_argument, .invalid_managed_row_command),
+        error.InvalidProtectedRow => status(.invalid_argument, .invalid_protected_row),
+        error.InvalidProtectedDocumentKey => status(.invalid_argument, .invalid_protected_document_key),
+        error.ProtectedFieldRequired => status(.invalid_argument, .protected_field_required),
+        error.UnsupportedProtectedDocument => status(.invalid_argument, .unsupported_protected_document),
+        error.ProtectedFieldTooLarge => status(.invalid_argument, .protected_field_too_large),
+        error.ManagedPrimaryKeyPolicyUnavailable => status(.unavailable, .managed_primary_key_policy_unavailable),
         error.BodyReadFailed => status(.unavailable, .body_read_failed),
         error.InferenceProviderFailure => status(.internal, .inference_provider_failure),
         error.InferenceWorkerExecutableNotConfigured => status(.invalid_argument, .inference_worker_executable_not_configured),
@@ -3735,6 +3755,16 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .body_too_large => "BodyTooLarge",
         .body_capacity_exceeded => "BodyCapacityExceeded",
         .body_buffer_allocation_failed => "BodyBufferAllocationFailed",
+        .managed_write_outcome_unknown => "ManagedWriteOutcomeUnknown",
+        .invalid_managed_apply_identity => "InvalidManagedApplyIdentity",
+        .managed_row_outside_range => "ManagedRowOutsideRange",
+        .invalid_managed_row_command => "InvalidManagedRowCommand",
+        .invalid_protected_row => "InvalidProtectedRow",
+        .invalid_protected_document_key => "InvalidProtectedDocumentKey",
+        .protected_field_required => "ProtectedFieldRequired",
+        .unsupported_protected_document => "UnsupportedProtectedDocument",
+        .protected_field_too_large => "ProtectedFieldTooLarge",
+        .managed_primary_key_policy_unavailable => "ManagedPrimaryKeyPolicyUnavailable",
         .body_read_failed => "BodyReadFailed",
         .inference_provider_failure => "InferenceProviderFailure",
         .inference_worker_executable_not_configured => "InferenceWorkerExecutableNotConfigured",
@@ -4324,6 +4354,28 @@ test "native normalization failures retain exact stable identities without accep
     try std.testing.expectEqual(@backingInt(Code.unauthorized), statusFromError(error.RowPolicyAuthenticationRequired).code);
     try std.testing.expectEqual(@backingInt(Detail.partial_index_predicate_not_implied) + 1, @backingInt(Detail.relational_check_violation));
     for ([_][]const u8{ "RelationalCheckViolation\n", "relationalcheckviolation", "PrivateProviderSecret", "RuntimeBoundaryFailure" }) |name| try std.testing.expect(errorFromStableName(name) == null);
+}
+
+test "managed point errors preserve conflicts and ambiguous outcomes across callbacks" {
+    const cases = .{
+        .{ error.VersionConflict, Code.conflict },
+        .{ error.UniqueConstraintViolation, Code.conflict },
+        .{ error.ManagedWriteOutcomeUnknown, Code.unavailable },
+        .{ error.InvalidManagedApplyIdentity, Code.conflict },
+        .{ error.ManagedRowOutsideRange, Code.conflict },
+        .{ error.InvalidManagedRowCommand, Code.invalid_argument },
+        .{ error.InvalidProtectedRow, Code.invalid_argument },
+        .{ error.InvalidProtectedDocumentKey, Code.invalid_argument },
+        .{ error.ProtectedFieldRequired, Code.invalid_argument },
+        .{ error.UnsupportedProtectedDocument, Code.invalid_argument },
+        .{ error.ProtectedFieldTooLarge, Code.invalid_argument },
+        .{ error.ManagedPrimaryKeyPolicyUnavailable, Code.unavailable },
+    };
+    inline for (cases) |entry| {
+        const wire = statusFromError(entry[0]);
+        try std.testing.expectEqual(@backingInt(entry[1]), wire.code);
+        try std.testing.expectEqual(entry[0], errorFromStatus(wire));
+    }
 }
 
 test "grouped and constrained producer failures preserve callback identity and behavior" {
