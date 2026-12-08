@@ -530,5 +530,398 @@
         "router_dispatches": 120
       }
     ]
+  },
+  "corrected_package": {
+    "host": "Wolfspider",
+    "package": {
+      "sha256": "c80bb77048d0fcf98d8ccaf91ce2da0ebff24170441917fb829f4d4b72e7d528",
+      "revision": "99e75b86f51690b1f4dbdc560afa8004fe089ac8",
+      "compiler": "0.17.0"
+    },
+    "runs": [
+      {
+        "case": "original",
+        "arm": "control",
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 10.502823209157214,
+        "diagnostics": [
+          "gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128",
+          "metal_a4b_resident_decode: enabled",
+          "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+        ],
+        "exact": true,
+        "timings": {
+          "load_model": 4602,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 5011,
+          "total": 9617,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4558,
+          "decode_inner": 452,
+          "text_decode_inner": 0,
+          "total_inner": 9617
+        },
+        "output_sha256": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c"
+      },
+      {
+        "case": "original",
+        "arm": "paired",
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 5.167716291965917,
+        "diagnostics": [
+          "gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128",
+          "metal_a4b_resident_decode: enabled",
+          "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+        ],
+        "exact": true,
+        "timings": {
+          "load_model": 181,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 3,
+          "decode_setup": 0,
+          "generate": 4796,
+          "total": 4982,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 3,
+          "prefill_inner": 4345,
+          "decode_inner": 451,
+          "text_decode_inner": 0,
+          "total_inner": 4982
+        },
+        "output_sha256": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c"
+      },
+      {
+        "case": "alternate",
+        "arm": "paired",
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 5.150210666935891,
+        "diagnostics": [
+          "gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128",
+          "metal_a4b_resident_decode: enabled",
+          "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+        ],
+        "exact": true,
+        "timings": {
+          "load_model": 181,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 3,
+          "decode_setup": 0,
+          "generate": 4761,
+          "total": 4946,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 3,
+          "prefill_inner": 4310,
+          "decode_inner": 450,
+          "text_decode_inner": 0,
+          "total_inner": 4946
+        },
+        "output_sha256": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8"
+      },
+      {
+        "case": "alternate",
+        "arm": "control",
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 5.4050867080222815,
+        "diagnostics": [
+          "gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128",
+          "metal_a4b_resident_decode: enabled",
+          "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+        ],
+        "exact": true,
+        "timings": {
+          "load_model": 184,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 3,
+          "decode_setup": 0,
+          "generate": 4975,
+          "total": 5163,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 3,
+          "prefill_inner": 4522,
+          "decode_inner": 453,
+          "text_decode_inner": 0,
+          "total_inner": 5163
+        },
+        "output_sha256": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8"
+      },
+      {
+        "case": "original",
+        "arm": "paired-reachability",
+        "cap": 1,
+        "code": 0,
+        "fresh_s": 4.75864312518388,
+        "diagnostics": [
+          "gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128",
+          "metal_a4b_resident_decode: enabled",
+          "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+        ],
+        "exact": true,
+        "timings": {
+          "load_model": 170,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 4267,
+          "total": 4442,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4266,
+          "decode_inner": 1,
+          "text_decode_inner": 0,
+          "total_inner": 4442
+        },
+        "output_sha256": "2abc85fb8f3c6d081899bc8d5c08904e0a129a4c6099c4b0d1451cf2611713b0",
+        "observed_native_dispatches": {
+          "paged_flash_f16_q8_pair_heads_hd256": 125,
+          "paged_flash_f16_q8_pair_heads_hd512": 25
+        }
+      },
+      {
+        "case": "original",
+        "arm": "paired-sustained",
+        "cap": 512,
+        "code": 0,
+        "fresh_s": 11.375178375048563,
+        "diagnostics": [
+          "gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128",
+          "metal_a4b_resident_decode: enabled",
+          "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+        ],
+        "exact": true,
+        "timings": {
+          "load_model": 180,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 11053,
+          "total": 11237,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4309,
+          "decode_inner": 6744,
+          "text_decode_inner": 0,
+          "total_inner": 11237
+        },
+        "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf"
+      },
+      {
+        "case": "alternate",
+        "arm": "paired-sustained",
+        "cap": 512,
+        "code": 0,
+        "fresh_s": 11.377016957849264,
+        "diagnostics": [
+          "gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128",
+          "metal_a4b_resident_decode: enabled",
+          "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+        ],
+        "exact": true,
+        "timings": {
+          "load_model": 182,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 11030,
+          "total": 11217,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4304,
+          "decode_inner": 6725,
+          "text_decode_inner": 0,
+          "total_inner": 11217
+        },
+        "output_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa"
+      }
+    ]
+  },
+  "matched_history_pilots": {
+    "host": "Wolfspider",
+    "package": {
+      "sha256": "c80bb77048d0fcf98d8ccaf91ce2da0ebff24170441917fb829f4d4b72e7d528",
+      "revision": "99e75b86f51690b1f4dbdc560afa8004fe089ac8",
+      "compiler": "0.17.0"
+    },
+    "runs": [
+      {
+        "case": "original",
+        "arm": "paired",
+        "cap": 512,
+        "code": 0,
+        "fresh_s": 11.457460291916505,
+        "diagnostics": [
+          "gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128",
+          "metal_a4b_resident_decode: enabled",
+          "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+        ],
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "exact": true,
+        "timings": {
+          "load_model": 182,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 11059,
+          "total": 11247,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4320,
+          "decode_inner": 6739,
+          "text_decode_inner": 0,
+          "total_inner": 11247
+        },
+        "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf"
+      },
+      {
+        "case": "original",
+        "arm": "paired-router",
+        "cap": 512,
+        "code": 0,
+        "fresh_s": 11.194720250088722,
+        "diagnostics": [
+          "gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128",
+          "metal_a4b_resident_decode: enabled",
+          "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+        ],
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "exact": true,
+        "timings": {
+          "load_model": 227,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 10777,
+          "total": 11009,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4331,
+          "decode_inner": 6445,
+          "text_decode_inner": 0,
+          "total_inner": 11009
+        },
+        "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf"
+      },
+      {
+        "case": "original",
+        "arm": "pinned-fixed",
+        "cap": 512,
+        "exact": true,
+        "fresh_s": 9.729158041998744,
+        "prefill_ms": 3124.87,
+        "decode_ms": 5466.29,
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf"
+      },
+      {
+        "case": "alternate",
+        "arm": "pinned-fixed",
+        "cap": 512,
+        "exact": true,
+        "fresh_s": 9.68594824988395,
+        "prefill_ms": 3111.62,
+        "decode_ms": 5450.95,
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "output_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa"
+      },
+      {
+        "case": "alternate",
+        "arm": "paired-router",
+        "cap": 512,
+        "code": 0,
+        "fresh_s": 11.079145167022943,
+        "diagnostics": [
+          "gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128",
+          "metal_a4b_resident_decode: enabled",
+          "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+        ],
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "exact": true,
+        "timings": {
+          "load_model": 180,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 10767,
+          "total": 10952,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4310,
+          "decode_inner": 6456,
+          "text_decode_inner": 0,
+          "total_inner": 10952
+        },
+        "output_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa"
+      },
+      {
+        "case": "alternate",
+        "arm": "paired",
+        "cap": 512,
+        "code": 0,
+        "fresh_s": 11.3953027499374,
+        "diagnostics": [
+          "gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128",
+          "metal_a4b_resident_decode: enabled",
+          "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+        ],
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "exact": true,
+        "timings": {
+          "load_model": 184,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 11055,
+          "total": 11244,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4300,
+          "decode_inner": 6755,
+          "text_decode_inner": 0,
+          "total_inner": 11244
+        },
+        "output_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa"
+      }
+    ],
+    "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+    "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d"
   }
 }
