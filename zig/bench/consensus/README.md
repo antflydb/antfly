@@ -82,6 +82,8 @@ python3 bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
 The SQL row check reads an acknowledged value from a cold majority and
 requires a retryable failure when only one QuePaxa voter remains. Omit
 `--quepaxa-data` to check the same SQL projection through Raft data voters.
+Add `--sql-ddl` with `--quepaxa-data` to exercise public `CREATE TABLE` with a
+primary key and verify its catalog identity after a cold metadata restart.
 
 ## Measured results
 

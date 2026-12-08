@@ -1251,9 +1251,15 @@ pub fn runFromIterator(
         defer freeMetadataClusterPeers(alloc, peers);
         const peer = resolveRaftListener(cli, cfg);
         const admin = resolveAdminListener(cli, cfg, node, peer.bind_host);
-        const host = try catalog_runtime.Server.Host.open(alloc, setup_io.io(), profile.value, node, peers, resolved.replica_root_dir, key, storageKernelContextHandle(storage_kernel_context));
+        // HTTP operations can apply arbitrary retained catalog commands on
+        // this pool while waiting for a receipt or catching up a read.
+        var catalog_io = std.Io.Threaded.init(alloc, .{
+            .stack_size = @import("antfly_local_sources").common_http_std_http_listener.default_request_stack_size,
+        });
+        defer catalog_io.deinit();
+        const host = try catalog_runtime.Server.Host.open(alloc, catalog_io.io(), profile.value, node, peers, resolved.replica_root_dir, key, storageKernelContextHandle(storage_kernel_context));
         defer host.deinit();
-        const server = try catalog_runtime.Server.start(alloc, setup_io.io(), host, .{ .host = peer.bind_host, .port = peer.bind_port }, .{ .host = admin.bind_host, .port = admin.bind_port }, .{
+        const server = try catalog_runtime.Server.start(alloc, catalog_io.io(), host, .{ .host = peer.bind_host, .port = peer.bind_port }, .{ .host = admin.bind_host, .port = admin.bind_port }, .{
             .primary = .{ .secret = internal_service_secret.?, .issuer = internal_service_issuer.? },
             .verification_secret = internal_service_verification_secret,
             .setting_authority_secret = setting_authority_secret,
@@ -1263,7 +1269,7 @@ pub fn runFromIterator(
         const admin_uri = try server.baseUri(alloc);
         defer alloc.free(admin_uri);
         std.debug.print("metadata QuePaxa peer listening on {s}\nmetadata admin api listening on {s}\n", .{ server.peer_listener.base_uri, admin_uri });
-        return runCatalog(server, setup_io.io(), &supervisor, &termination_signals);
+        return runCatalog(server, catalog_io.io(), &supervisor, &termination_signals);
     }
 
     var auth_backend: ?LegacyAuthBackend = null;

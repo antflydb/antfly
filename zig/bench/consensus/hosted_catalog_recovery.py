@@ -222,8 +222,72 @@ def assert_definition_changes(cluster, node, table, admin_route, head, other_nod
     return final
 
 
+def assert_public_sql_table_create_recovery(cluster, api):
+    name = "sql_qualification"
+    statement = f"CREATE TABLE {name} (id TEXT PRIMARY KEY, score BIGINT NOT NULL)"
+    deadline = time.monotonic() + 25
+    while True:
+        status, body = json_request(
+            api + "/db/v1/sql", "POST", {"statement": statement}, timeout=20
+        )
+        reply = json.loads(body)
+        if status == 200:
+            break
+        # Only retry the explicit refusal to admit the DDL while the relation
+        # name and constraint occupancy index is still being published.
+        assert (
+            status == 503
+            and reply.get("code") == "53300"
+            and "No schema change was admitted." in reply.get("message", "")
+            and time.monotonic() < deadline
+        ), (status, reply)
+        time.sleep(0.5)
+    assert reply["catalog_receipt"]["state"] == "committed", reply
+    table_id = int(reply["ddl_receipt"]["table_id"])
+
+    def resolve(voter):
+        status, body = request(
+            cluster,
+            voter,
+            "POST",
+            "/internal/v1/system-catalog",
+            {"resolve": {"table": name}},
+            headers={
+                "X-Antfly-Raft-Mutation-Remaining-Ms": "5000",
+                "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
+                "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+            },
+        )
+        assert status == 200, (voter, status, body)
+        result = json.loads(body)
+        assert result is not None and result["table_id"] == table_id, result
+        return result
+
+    original = resolve(2)
+    assert resolve(3) == original
+    for voter in (2, 3):
+        cluster.stop(voter)
+    for voter in (2, 3):
+        cluster.start(
+            voter,
+            "recover",
+            catalog=True,
+            initial_placement=True,
+            placement_backend="quepaxa",
+        )
+    await_ready(cluster, (2, 3))
+    assert resolve(2) == original == resolve(3)
+
+
 def assert_initial_placement(
-    cluster, binary, node, admin_route, quepaxa_data, worker_probe=None
+    cluster,
+    binary,
+    node,
+    admin_route,
+    quepaxa_data,
+    worker_probe=None,
+    *,
+    sql_ddl=False,
 ):
     processes = {}
     logs = {}
@@ -524,6 +588,11 @@ def assert_initial_placement(
                     if all(
                         any((cluster.root / f"data-{i}").rglob(marker)) for i in ids
                     ):
+                        if sql_ddl:
+                            assert_public_sql_table_create_recovery(
+                                cluster, stores[100]["api_url"]
+                            )
+                            return intents
                         if worker_probe is not None:
                             worker_probe.run(
                                 processes,
@@ -716,7 +785,15 @@ def assert_initial_placement(
             proc.wait(timeout=15)
 
 
-def exercise(binary, root, data_binary=None, quepaxa_data=False, worker_probe=None):
+def exercise(
+    binary,
+    root,
+    data_binary=None,
+    quepaxa_data=False,
+    worker_probe=None,
+    *,
+    sql_ddl=False,
+):
     with MetadataCluster(str(binary), root) as cluster:
         cluster.credentials.update(
             ANTFLY_INTERNAL_SERVICE_ROLLOUT_MODE="enforce",
@@ -863,8 +940,16 @@ def exercise(binary, root, data_binary=None, quepaxa_data=False, worker_probe=No
         assert status == 200 and json.loads(body)["tables"] == [], (status, body)
         if data_binary is not None:
             placement = assert_initial_placement(
-                cluster, data_binary, 2, admin_route, quepaxa_data, worker_probe
+                cluster,
+                data_binary,
+                2,
+                admin_route,
+                quepaxa_data,
+                worker_probe,
+                sql_ddl=sql_ddl,
             )
+            if sql_ddl:
+                return
             for node in (2, 3):
                 cluster.stop(node)
             for node in (2, 3):
@@ -951,7 +1036,14 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("--data-binary", type=Path)
     parser.add_argument("--quepaxa-data", action="store_true")
+    parser.add_argument(
+        "--sql-ddl",
+        action="store_true",
+        help="Verify public SQL table creation and cold metadata recovery after shard bootstrap",
+    )
     args = parser.parse_args()
+    if args.sql_ddl and not args.quepaxa_data:
+        parser.error("--sql-ddl requires --quepaxa-data")
     if args.quepaxa_data and args.data_binary is None:
         parser.error("--quepaxa-data requires --data-binary")
     with tempfile.TemporaryDirectory(prefix="quepaxa-catalog-") as root:
@@ -960,12 +1052,18 @@ if __name__ == "__main__":
             Path(root),
             args.data_binary.resolve() if args.data_binary else None,
             args.quepaxa_data,
+            sql_ddl=args.sql_ddl,
         )
         exercise_raft_definitions(args.binary.resolve(), Path(root) / "raft")
     print(
         "Both metadata engines verified schema admission, stamped replacements and named index mutations. QuePaxa also verified signed requests, store report replay, engine exclusion and cold quorum recovery."
     )
-    if args.quepaxa_data:
+    if args.sql_ddl:
+        print(
+            "Public SQL CREATE TABLE committed with a primary key and recovered "
+            "on a cold QuePaxa metadata majority."
+        )
+    elif args.quepaxa_data:
         print(
             "Production QuePaxa data voters verified cold quorum recovery, row and schema mutations, full-text index search and recreation, point reads, scans, queries, SQL reads, and rejection of strong reads after quorum loss."
         )
