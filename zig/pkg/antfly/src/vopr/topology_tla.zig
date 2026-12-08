@@ -46,11 +46,15 @@ pub fn export_(
     var replayed = try replay(alloc, recorded);
     replayed.deinit();
     antfly.topology_trace.install(null);
+    return filter(raw.written(), domain, out);
+}
 
+/// Keeps the events of one domain (plus faults); `topology` keeps all.
+pub fn filter(raw: []const u8, domain: []const u8, out: *std.Io.Writer) !usize {
     var prefix_buf: [32]u8 = undefined;
     const prefix = try std.fmt.bufPrint(&prefix_buf, "\"name\":\"{s}.", .{domain});
     var count: usize = 0;
-    var lines = std.mem.splitScalar(u8, raw.written(), '\n');
+    var lines = std.mem.splitScalar(u8, raw, '\n');
     while (lines.next()) |line| {
         if (line.len == 0) continue;
         if (!std.mem.eql(u8, domain, "topology") and

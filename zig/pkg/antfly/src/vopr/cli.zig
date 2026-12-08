@@ -56,12 +56,15 @@ fn runCommand(alloc: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
     var scenario: []const u8 = "metadata";
     var workload: antfly.metadata_vopr_harness.MetadataVoprWorkload = .smoke;
     var trace_out: ?[]const u8 = null;
+    var topology_out: ?[]const u8 = null;
     var index: usize = 0;
     while (index < args.len) {
         const arg = args[index];
         if (std.mem.eql(u8, arg, "--scenario")) {
             scenario = try nextValue(args, &index);
             _ = try defaultCampaignTransitions(scenario);
+        } else if (std.mem.eql(u8, arg, "--topology-out")) {
+            topology_out = try nextValue(args, &index);
         } else if (std.mem.eql(u8, arg, "--seed")) {
             seed = try std.fmt.parseInt(u64, try nextValue(args, &index), 0);
         } else if (std.mem.eql(u8, arg, "--transitions")) {
@@ -100,6 +103,12 @@ fn runCommand(alloc: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
     else
         3;
     if (transition_budget == 0) return error.InvalidTransitionBudget;
+    // Optional: capture split/merge trace events while recording, for
+    // histories whose exact replay is not available to `vopr tla`.
+    var topology_raw: std.Io.Writer.Allocating = .init(alloc);
+    defer topology_raw.deinit();
+    if (topology_out != null) antfly.topology_trace.install(&topology_raw.writer);
+    defer antfly.topology_trace.install(null);
     var artifact = if (std.mem.eql(u8, scenario, "metadata")) blk: {
         const base_id = 10_000 + seed % 1_000_000;
         break :blk try antfly.metadata_vopr_harness.recordMetadataVoprCampaign(alloc, .{
@@ -157,6 +166,14 @@ fn runCommand(alloc: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
         if (!std.fs.path.isAbsolute(parent)) try std.Io.Dir.cwd().createDirPath(io, parent);
     }
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = output_path, .data = encoded });
+    if (topology_out) |path| {
+        antfly.topology_trace.install(null);
+        var filtered: std.Io.Writer.Allocating = .init(alloc);
+        defer filtered.deinit();
+        const count = try topology_tla.filter(topology_raw.written(), "topology", &filtered.writer);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = filtered.written() });
+        std.debug.print("VOPR topology events recorded count={d} out={s}\n", .{ count, path });
+    }
     report("recorded", output_path, &artifact);
 }
 
@@ -2635,7 +2652,7 @@ fn report(action: []const u8, path: []const u8, artifact: *const vopr.trace.Trac
 fn usage() error{InvalidUsage} {
     std.debug.print(
         \\usage:
-        \\  vopr run --scenario metadata|transaction|distributed-data|distributed-transaction|data-plane|derived-workflow|backup-restore|clock-fault|wal|persistent|index-manager|db-split|raft|lsm|standby|standby-scaling --seed <u64> [--transitions <n>] [--workload smoke|expanded] --trace-out <path>
+        \\  vopr run --scenario metadata|transaction|distributed-data|distributed-transaction|data-plane|derived-workflow|backup-restore|clock-fault|wal|persistent|index-manager|db-split|raft|lsm|standby|standby-scaling --seed <u64> [--transitions <n>] [--workload smoke|expanded] --trace-out <path> [--topology-out <path.ndjson>]
         \\  vopr replay --trace <path>
         \\  vopr campaign --scenario metadata|transaction|distributed-data|distributed-transaction|data-plane|derived-workflow|backup-restore|clock-fault|wal|persistent|index-manager|db-split|raft|lsm|standby|standby-scaling --histories <n> [--transitions <n>] --workers <n> --artifact-dir <path> [--fail-on-findings] [--defer-diagnostics] [--exploration-policy cooperative|bounded-fair|adversarial]
         \\  vopr reduce --trace <path> --out <path> [--attempts <n>]
