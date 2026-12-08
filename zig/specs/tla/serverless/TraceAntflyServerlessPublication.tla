@@ -189,7 +189,7 @@ WriteActs == AcqActs \cup {"Prepare", "Heartbeat", "CasPut", "Release", "VacBarr
 HeadWrite ==
     /\ By(Proc, WriteActs)
     \* the writing branch: a renew may leave rec unchanged, but only a holder writes
-    /\ rec' # rec \/ (act' \in {"Prepare", "Heartbeat"} /\ Holder(Proc))
+    /\ rec' # rec \/ (act' \in {"Prepare", "Heartbeat", "LateRenew"} /\ Holder(Proc))
     /\ rec'.head = ev.head
     /\ rec'.owner = Own(ev.owner)
     /\ rec'.released = ev.released

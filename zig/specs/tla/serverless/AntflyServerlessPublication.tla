@@ -267,6 +267,11 @@ ResetPub(p) ==
     /\ pbase' = [pbase EXCEPT ![p] = 0]
     /\ pver' = [pver EXCEPT ![p] = 0]
 
+\* acquire also derives expires_at from an earlier clock read, so a new lease
+\* may land already expired after time passed (an expiry folded into the
+\* acquisition). The vacuum barrier only where BarrierMayExpire.
+AcqExpired(o) == IF o = Vac /\ ~BarrierMayExpire THEN {FALSE} ELSE BOOLEAN
+
 \* ObjectWorkLeaseStore.acquire: read the record; only a released or expired
 \* lease may be taken.
 AcqRead(p) ==
@@ -284,8 +289,10 @@ AcqPut(p) ==
     /\ IF snap[p] /\ nextAtt < MaxAttempts   \* second conjunct: model bound only
          THEN LET t == nextTok + 1
                   a == nextAtt + 1
-              IN /\ Write([head |-> rec.head, owner |-> p, tok |-> t,
-                           released |-> FALSE, expired |-> FALSE])
+              IN /\ \E e \in AcqExpired(p) :
+                      /\ Write([head |-> rec.head, owner |-> p, tok |-> t,
+                                released |-> FALSE, expired |-> e])
+                      /\ disturbed' = IF e THEN disturbed \cup {a} ELSE disturbed
                  /\ nextTok' = t
                  /\ nextAtt' = a
                  /\ ptok' = [ptok EXCEPT ![p] = t]
@@ -294,8 +301,10 @@ AcqPut(p) ==
                  /\ ascope' = [ascope EXCEPT ![a] = t]
                  /\ SetPc(p, IF BuggyManifestBeforeArtifacts THEN "manifest" ELSE "upload")
          ELSE /\ SetPc(p, "idle")
-              /\ UNCHANGED <<rec, snap, nextTok, nextAtt, ptok, patt, pbase, ascope>>
-    /\ UNCHANGED <<pver, art, mv, floor, pins, readerVars, vacVars, ghostVars>>
+              /\ UNCHANGED <<rec, snap, nextTok, nextAtt, ptok, patt, pbase, ascope,
+                             disturbed>>
+    /\ UNCHANGED <<pver, art, mv, floor, pins, readerVars, vacVars, commitLog,
+                   adopted, collected>>
 
 \* Scoped artifact upload (may land after a sweep: "late upload").
 Upload(p) ==
@@ -326,7 +335,15 @@ PutManifest(p) ==
     /\ UNCHANGED <<leaseVars, ptok, patt, pbase, nextAtt, art, ascope, floor,
                    pins, readerVars, vacVars, ghostVars>>
 
-RenewWrite == Write([rec EXCEPT !.expired = FALSE])
+\* ObjectWorkLeaseStore.renew computes expires_at from a clock read taken
+\* before its HEAD read and compareAndPut; if the old deadline passes in
+\* between, the renewal lands already expired (never fresher than "now").
+\* A renewal whose bytes equal the stored record (same expires_at: the clock
+\* did not move since the last write) leaves the content-derived revision
+\* unchanged, so it is a no-op for every conditional writer.
+RenewWrite ==
+    \/ \E e \in {FALSE, rec.expired} : Write([rec EXCEPT !.expired = e])
+    \/ UNCHANGED <<rec, snap>>
 
 \* HeldLease.preparePublication renews before the fenced CAS reads HEAD.
 Prepare(p) ==
@@ -559,8 +576,9 @@ VacBarrierPut ==
     /\ vpc = "barrier"
     /\ IF snap[Vac]
          THEN LET t == nextTok + 1 IN
-              /\ Write([head |-> rec.head, owner |-> Vac, tok |-> t,
-                        released |-> FALSE, expired |-> FALSE])
+              /\ \E e \in AcqExpired(Vac) :
+                   Write([head |-> rec.head, owner |-> Vac, tok |-> t,
+                          released |-> FALSE, expired |-> e])
               /\ nextTok' = t
               /\ vT' = t
               /\ vbarriers' = vbarriers + 1
