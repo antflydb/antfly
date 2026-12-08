@@ -87,6 +87,7 @@ def environment(url=None, **updates):
         "ANTFLY_TOKEN",
         "ANTFLY_USERNAME",
         "ANTFLY_PASSWORD",
+        "ANTFLY_TLS_KEY_EXCHANGE",
         "ANTFLY_DATABASE",
         "ANTFLY_NAMESPACE",
     ):
@@ -648,6 +649,21 @@ def run(binary):
             len(lines(result.stderr)) == 1 and "error" in lines(result.stderr)[0],
             str(result.stderr),
         )
+
+    with server(sql([[1]])) as (url, calls):
+        arguments = ["--agent", "sql", "--statement", "SELECT 1"]
+        for policy in ("require_hybrid", "require_mlkem1024", "invalid"):
+            result, _ = invoke(
+                binary, arguments, environment(url, ANTFLY_TLS_KEY_EXCHANGE=policy)
+            )
+            require(
+                result.returncode != 0 and not calls,
+                f"{policy} must stop the request before sending SQL over HTTP",
+            )
+        result, _ = invoke(
+            binary, arguments, environment(url, ANTFLY_TLS_KEY_EXCHANGE="compatible")
+        )
+        require(result.returncode == 0 and len(calls) == 1, str(result.stderr))
 
     with server(
         {

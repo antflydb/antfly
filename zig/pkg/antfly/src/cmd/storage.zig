@@ -272,7 +272,9 @@ fn runOnline(init: std.process.Init, base: []const u8, table: []const u8, reques
     const authorization = if (token) |key| try std.fmt.allocPrint(alloc, "Bearer {s}", .{key}) else null;
     defer if (authorization) |value| alloc.free(value);
     const headers: [1][2][]const u8 = .{.{ "Authorization", authorization orelse "" }};
-    var http = @import("httpx").Client.initWithConfig(alloc, init.io, .{});
+    var http = @import("httpx").Client.initWithConfig(alloc, init.io, .{
+        .tls_key_exchange = try @import("antfly_local_sources").cmd_cli_io.apiTlsKeyExchange(),
+    });
     defer http.deinit();
     while (true) {
         // Free each response before the next bounded step: a long migration

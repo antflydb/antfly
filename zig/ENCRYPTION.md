@@ -381,12 +381,13 @@ accelerating adoption of NIST's post-quantum standards.
 [Joint statement](https://www.anthropic.com/news/joint-statement-post-quantum-cryptography) · [NIST transition guidance](https://csrc.nist.gov/pubs/ir/8547/final)
 
 Use the native S3 and KMS policies to require ML-KEM on backup traffic.
+Set the native CLI policy separately for administration and SQL.
 Deployment qualification must also cover public HTTPS, PostgreSQL,
 Raft and service links, SDK transports, and their respective certificate
 chains. The separate store-root migration adds an ML-DSA-87 verifier
 for initial foreign-key retirement proofs. Schema and audit attestations,
 deployment PKI and externally issued signatures need their own migration
-and recovery checks. [S3 TLS policy](../docs/reference/s3-storage.md#tls-key-exchange) · [TLS hybrid groups](https://www.rfc-editor.org/rfc/rfc10024.html) · [Store-root migration](https://github.com/antflydb/antfly/pull/2007)
+and recovery checks. [S3 TLS policy](../docs/reference/s3-storage.md#tls-key-exchange) · [CLI TLS policy](../docs/reference/cli-packaging.md#connecting-to-the-antfly-api) · [TLS hybrid groups](https://www.rfc-editor.org/rfc/rfc10024.html) · [Store-root migration](https://github.com/antflydb/antfly/pull/2007)
 
 CNSA 2.0 specifies AES-256 for symmetric encryption. That deployment
 profile also requires qualification of the Lite and archive cipher

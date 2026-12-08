@@ -200,6 +200,7 @@ fn runConfigured(init: std.process.Init, command: []const u8, args: *std.process
         header_count += 1;
     };
     var http = httpx.Client.initWithConfig(init.gpa, io, .{
+        .tls_key_exchange = cli.output.apiTlsKeyExchange() catch |err| return cli.output.argumentFailure(err),
         .retry_policy = .{ .max_retries = 0 },
         .redirect_policy = .{ .follow_redirects = false },
         .default_headers = header_storage[0..header_count],

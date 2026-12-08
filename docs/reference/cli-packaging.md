@@ -78,6 +78,28 @@ cc example.c -o example $(pkg-config --cflags --libs libantfly)
 The installed pkg-config file describes this layout; archive metadata retains
 the archive's own prefix-relative `lib` and `include` paths.
 
+## Connecting to the Antfly API
+
+Set `ANTFLY_TLS_KEY_EXCHANGE` for native CLI requests to your Antfly server.
+The setting applies to remote client commands such as `sql` and `internal
+store-root enroll`, as well as `lite promote`, online `storage migrate`, and
+remote `standby` administration.
+
+| Value | Connection policy |
+| --- | --- |
+| `compatible` (default) | Permits HTTP, classical TLS key exchange, and TLS 1.2. |
+| `require_hybrid` | Requires HTTPS and TLS 1.3 with X25519MLKEM768 or SecP384r1MLKEM1024. |
+| `require_mlkem1024` | Requires HTTPS and TLS 1.3 with SecP384r1MLKEM1024. |
+
+This command requires SecP384r1MLKEM1024 for a SQL request.
+
+```sh
+ANTFLY_TLS_KEY_EXCHANGE=require_mlkem1024 ANTFLY_URL=https://db.example.org antfly sql --statement 'SELECT 1'
+```
+
+A strict client fails if the endpoint cannot negotiate the required group.
+An empty or unrecognized setting fails client initialization.
+
 ## Release Flow
 
 1. Push a stable or RC Antfly tag, or manually dispatch the `Nightly request`
