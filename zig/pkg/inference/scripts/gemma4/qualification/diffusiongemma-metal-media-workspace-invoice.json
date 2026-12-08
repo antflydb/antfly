@@ -1,0 +1,62 @@
+{
+  "package": {
+    "sha256": "dab92a928b70afb57c69ad30231161733c19a57a3d61a896d5f404c2a75b78b4",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+    "patch_sha256": [
+      "c4174d989b8740caf5655bb1c685ee18907aa268b8a037510abdeb2eac84c931"
+    ]
+  },
+  "invoice": {
+    "case": "invoice",
+    "media_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+    "code": 0,
+    "wall_s": 238.4722301249858,
+    "output_ids": [
+      100,
+      45518,
+      107,
+      101,
+      818,
+      43189,
+      1548,
+      563,
+      236743,
+      236770,
+      236778,
+      236800,
+      236812,
+      236810,
+      236761
+    ],
+    "first_pass_sha256": "773ac06c23b35a3552157379a00816c0154e7353c595a70d35a1b6d5de26d534",
+    "exact": true,
+    "timing": {
+      "peak_cuda_owned_device_buffer_bytes": null,
+      "peak_metal_owned_tensor_bytes": 10332590320,
+      "peak_process_rss_bytes": 10142285824,
+      "model_dir": "/Volumes/T9/antfly-models/diffusiongemma-public-bf16-qualification/generators/diffusiongemma",
+      "architecture": "diffusion-gemma",
+      "prompt_tokens": 287,
+      "output_tokens": 15,
+      "committed_blocks": 1,
+      "decoder_passes": 2,
+      "finish_reason": "eos",
+      "load_and_prompt_ns": 73778559000,
+      "media_projection_ns": 25929880000,
+      "prompt_prefill_ns": 61839064000,
+      "refinement_ns": 101627212000,
+      "committed_block_encode_ns": 0,
+      "request_ns": 163466831000,
+      "total_ns": 237245390000,
+      "first_commit_ns": 237244867000,
+      "first_commit_monotonic_ns": 1753173408734000,
+      "first_visible_ns": 237245228000
+    },
+    "prompt_ids_sha256_le_i32": "e067e82889058a3867f8801bfce780ce23273eb5e0f1df082be0284fab9d7fb2",
+    "answer": "12345",
+    "exact_first_pass_words": 67108864
+  },
+  "host": "Wolfspider",
+  "scope": "One instrumented CLI process on original PNG bytes, with automatic backend and built-in MPS profile selection, default memory limits and first-pass logit export. The checkpoint was on external T9 with uncontrolled file cache."
+}
