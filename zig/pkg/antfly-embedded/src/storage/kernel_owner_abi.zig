@@ -85,7 +85,8 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // The immutable state header and DB maintenance owners have new lifetime metadata.
 // Version 144 adds replica-local repair controls and the storage-owner table point projection.
 // Version 145 adds the committed work assignment for a QuePaxa data shard.
-pub const abi_version: u32 = 145;
+// Version 146 carries pre-compute artifact work authority across the owner ABI.
+pub const abi_version: u32 = 146;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -1142,6 +1143,14 @@ pub const ArtifactDispatchReceipt = extern struct {
     }
 };
 
+/// Opaque copy of the assignment observed by the server. An all-zero value
+/// signals a shard whose producer follows the existing Raft admission path.
+pub const ArtifactWorkToken = [104]u8;
+pub const ArtifactWorkHooks = extern struct {
+    acquire: ?*const fn (?*anyopaque, u64, *ArtifactWorkToken) callconv(.c) Status = null,
+    enqueue: ?*const fn (?*anyopaque, u64, *const [24]u8, BorrowedBytes, *const ArtifactWorkToken, *ArtifactDispatchReceipt) callconv(.c) Status = null,
+};
+
 pub const RuntimeHooksConfig = extern struct {
     artifact_publication_ctx: ?*anyopaque = null,
     /// Zero means queue admission only. Native producers must observe their
@@ -1162,6 +1171,7 @@ pub const RuntimeHooksConfig = extern struct {
     coordinated_ttl_enqueue_fn: ?CoordinatedTtlEnqueueFn = null,
     /// Context-source dependencies across groups and tables (Raft owners).
     context: ContextHooksConfig = .{},
+    artifact_work: ArtifactWorkHooks = .{},
 };
 
 /// Unspecified legacy callers retain the persisted table policy. Explicit

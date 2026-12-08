@@ -26,6 +26,32 @@ pub const Token = struct {
     /// The value chosen for the assignment, including its unique request ID.
     decision: u256,
 
+    pub const Encoded = [104]u8;
+
+    pub fn encode(self: Token) Encoded {
+        var bytes: Encoded = undefined;
+        std.mem.writeInt(u64, bytes[0..8], self.group, .big);
+        std.mem.writeInt(u64, bytes[8..16], self.application, .big);
+        bytes[16..48].* = self.incarnation;
+        std.mem.writeInt(u64, bytes[48..56], self.configuration, .big);
+        std.mem.writeInt(u64, bytes[56..64], self.node, .big);
+        std.mem.writeInt(u64, bytes[64..72], self.generation, .big);
+        std.mem.writeInt(u256, bytes[72..104], self.decision, .big);
+        return bytes;
+    }
+
+    pub fn decode(bytes: Encoded) Token {
+        return .{
+            .group = std.mem.readInt(u64, bytes[0..8], .big),
+            .application = std.mem.readInt(u64, bytes[8..16], .big),
+            .incarnation = bytes[16..48].*,
+            .configuration = std.mem.readInt(u64, bytes[48..56], .big),
+            .node = std.mem.readInt(u64, bytes[56..64], .big),
+            .generation = std.mem.readInt(u64, bytes[64..72], .big),
+            .decision = std.mem.readInt(u256, bytes[72..104], .big),
+        };
+    }
+
     pub fn equals(self: Token, other: Token) bool {
         return std.meta.eql(self, other);
     }

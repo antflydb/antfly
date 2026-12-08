@@ -1058,6 +1058,9 @@ const QuePaxaWorkHandoff = struct {
         try original_dispatch.server.artifactPublicationPort().enqueue(group, namespace, proposal);
         var write: [1]app.db.types.BatchWrite = undefined;
         const suspended = try original.acquireWork(group, .none);
+        const original_port = original_dispatch.server.artifactPublicationPort();
+        const producer_before = (try original_port.acquire_work_fn.?(original_port.ptr, group)).?;
+        try std.testing.expectEqual(suspended.encode(), producer_before);
         try original.batchOwned(a, fence, binding.table, batch("{\"count\":1}", &write), .none, suspended);
 
         network.isolated.store(members[0].node_id, .release);
@@ -1123,8 +1126,21 @@ const QuePaxaWorkHandoff = struct {
         validation.publication_digest = validation.digest();
         const payload = try codec.encodeAlloc(a, validation);
         defer a.free(payload);
-        try std.testing.expectError(error.ArtifactPublicationPending, publication_port.enqueue(group, namespace, payload));
-        try std.testing.expect(successor_dispatch.pending == null);
+        var rejected: @import("storage/artifact_publication_dispatch.zig").Receipt = .{};
+        defer rejected.release();
+        try original_port.enqueue_owned_fn.?(original_port.ptr, group, namespace, payload, producer_before, &rejected);
+        try std.testing.expectError(error.ShardWorkChanged, original_dispatch.run());
+        try std.testing.expect(rejected.abandoned());
+
+        const producer_after = (try publication_port.acquire_work_fn.?(publication_port.ptr, group)).?;
+        try std.testing.expectEqual(replacement.encode(), producer_after);
+        var accepted: @import("storage/artifact_publication_dispatch.zig").Receipt = .{};
+        defer accepted.release();
+        try publication_port.enqueue_owned_fn.?(publication_port.ptr, group, namespace, payload, producer_after, &accepted);
+        try successor_dispatch.run();
+        const scoped = accepted.observe() orelse return error.MissingPublicationReceipt;
+        try std.testing.expectEqual(.ordered, scoped.state);
+        try std.testing.expectEqual(before_artifact + 4, scoped.index);
         const begin: upload.Request = .{
             .action = .begin,
             .namespace = namespace,
@@ -1155,7 +1171,7 @@ const QuePaxaWorkHandoff = struct {
         try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, finalize, .none, suspended));
         try successor.batchOwned(a, fence, binding.table, finalize, .none, replacement);
         const applied = try voters[1].replica.appliedIndex();
-        try std.testing.expectEqual(before_artifact + 6, applied);
+        try std.testing.expectEqual(before_artifact + 7, applied);
         for (&voters) |*voter| {
             try voter.expectRow(io, "{\"count\":2}");
             try std.testing.expectEqual(applied, try voter.replica.appliedIndex());

@@ -9553,18 +9553,49 @@ pub const DataServer = struct {
     }
 
     pub fn artifactPublicationPort(self: *DataServer) artifact_publication_dispatch.Port {
-        return .{ .ptr = self, .enqueue_fn = enqueueArtifactPublication, .enqueue_tracked_fn = enqueueTrackedArtifactPublication, .applied_fn = artifactPublicationApplied };
+        return .{
+            .ptr = self,
+            .enqueue_fn = enqueueArtifactPublication,
+            .enqueue_tracked_fn = enqueueTrackedArtifactPublication,
+            .applied_fn = artifactPublicationApplied,
+            .acquire_work_fn = if (self.quepaxa_shards != null) acquireArtifactWork else null,
+            .enqueue_owned_fn = if (self.quepaxa_shards != null) enqueueOwnedArtifactPublication else null,
+        };
     }
 
     fn enqueueArtifactPublication(ptr: *anyopaque, group_id: u64, namespace: [24]u8, command: []const u8) !void {
-        return enqueueArtifactPublicationObserved(ptr, group_id, namespace, command, null);
+        return enqueueArtifactPublicationObserved(ptr, group_id, namespace, command, null, null);
     }
 
     fn enqueueTrackedArtifactPublication(ptr: *anyopaque, group_id: u64, namespace: [24]u8, command: []const u8, receipt: *artifact_publication_dispatch.Receipt) !void {
-        return enqueueArtifactPublicationObserved(ptr, group_id, namespace, command, receipt);
+        return enqueueArtifactPublicationObserved(ptr, group_id, namespace, command, receipt, null);
     }
 
-    fn enqueueArtifactPublicationObserved(ptr: *anyopaque, group_id: u64, namespace: [24]u8, command: []const u8, receipt: ?*artifact_publication_dispatch.Receipt) !void {
+    fn acquireArtifactWork(ptr: *anyopaque, group_id: u64) !?artifact_publication_dispatch.WorkToken {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
+        if (self.hotStandbyWriteGate()) |gate| try gate.check();
+        const host = self.quepaxa_shards orelse return null;
+        const mounted = switch (host.route(group_id)) {
+            .raft => return null,
+            .unavailable => return error.NotLeader,
+            .mounted => |value| value,
+        };
+        const cancellation: antfly.raft.transport.http_common.RequestCancellation = .{ .borrowed = &self.background_jobs_shutdown };
+        const token = mounted.acquireWork(group_id, cancellation.token()) catch |err| switch (err) {
+            error.ShardWorkChanged, error.TableNotMounted, error.QuorumUnavailable, error.ReadSlotUnavailable, error.CatalogRoutingSnapshotTimeout => return error.NotLeader,
+            else => return err,
+        };
+        return token.encode();
+    }
+
+    fn enqueueOwnedArtifactPublication(ptr: *anyopaque, group_id: u64, namespace: [24]u8, command: []const u8, wire_token: artifact_publication_dispatch.WorkToken, receipt: *artifact_publication_dispatch.Receipt) !void {
+        const token = @import("quepaxa_table.zig").WorkToken.decode(wire_token);
+        if (token.group != group_id) return error.NotLeader;
+        try enqueueArtifactPublicationObserved(ptr, group_id, namespace, command, receipt, token);
+    }
+
+    fn enqueueArtifactPublicationObserved(ptr: *anyopaque, group_id: u64, namespace: [24]u8, command: []const u8, receipt: ?*artifact_publication_dispatch.Receipt, authored_work: ?@import("quepaxa_table.zig").WorkToken) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
         try self.write_source.catalog.requireArtifactPublicationRouting();
@@ -9574,8 +9605,11 @@ pub const DataServer = struct {
         if (self.hotStandbyWriteGate()) |gate| try gate.check();
         const route = if (self.quepaxa_shards) |host| host.route(group_id) else .raft;
         switch (route) {
-            .raft => if (self.group_leadership_source) |leadership| {
-                if (!leadership.isLocalLeader(group_id)) return error.NotLeader;
+            .raft => {
+                if (authored_work != null) return error.NotLeader;
+                if (self.group_leadership_source) |leadership| {
+                    if (!leadership.isLocalLeader(group_id)) return error.NotLeader;
+                }
             },
             .unavailable => return error.NotLeader,
             .mounted => {},
@@ -9594,14 +9628,18 @@ pub const DataServer = struct {
             .raft => null,
             .unavailable => unreachable,
             .mounted => |host| work: {
-                // Only the catalog bootstrap operations may enter without a
-                // proof from the native producer's original computation.
+                if (authored_work) |token| break :work token;
+                // Catalog and receipt-guarded control pages can take a fresh
+                // assignment here. Inference results carry their own proof.
                 if (!catalog_proposal and !legacy_catalog) {
                     if (class != .control or recovery != null or command.len > local.storage_db_artifact_publication_transport_codec.chunk_bytes)
                         return error.ArtifactPublicationPending;
                     var decoded = try local.storage_db_artifact_publication_transport_codec.decodeBorrowed(self.alloc, command);
                     defer decoded.deinit();
-                    if (decoded.command.mode != .activate) return error.ArtifactPublicationPending;
+                    switch (decoded.command.mode) {
+                        .activate, .baseline, .validate_inputs, .complete_streams => {},
+                        else => return error.ArtifactPublicationPending,
+                    }
                     if (!std.mem.eql(u8, &namespace, &decoded.command.namespace)) return error.IdentityNamespaceMismatch;
                 }
                 const cancellation: antfly.raft.transport.http_common.RequestCancellation = .{ .borrowed = &self.background_jobs_shutdown };

@@ -5352,6 +5352,10 @@ pub const ProvisionedKernelOwnerSource = struct {
             .artifact_publication_enqueue_fn = if (self.artifact_publications != null) enqueueArtifactPublication else null,
             .artifact_publication_enqueue_tracked_fn = if (self.artifact_publications) |port| if (port.enqueue_tracked_fn != null) enqueueTrackedArtifactPublication else null else null,
             .artifact_publication_applied_fn = if (self.artifact_publications) |port| if (port.applied_fn != null) artifactPublicationApplied else null else null,
+            .artifact_work = if (self.artifact_publications) |port| .{
+                .acquire = if (port.acquire_work_fn != null) acquireArtifactWork else null,
+                .enqueue = if (port.enqueue_owned_fn != null) enqueueOwnedArtifactPublication else null,
+            } else .{},
             .coordinated_ttl_ctx = if (self.coordinated_ttl != null) self else null,
             .coordinated_ttl_enqueue_fn = if (self.coordinated_ttl != null) enqueueCoordinatedTtl else null,
             .native_authority_ctx = if (self.native_migration_policy != null) self else null,
@@ -5415,6 +5419,25 @@ pub const ProvisionedKernelOwnerSource = struct {
         const enqueue = port.enqueue_tracked_fn orelse return .invalid_argument;
         if (command.len == 0 or command.ptr == null) return .invalid_argument;
         enqueue(port.ptr, group_id, namespace.*, command.slice(), receipt) catch |err|
+            return kernel_error_identity.statusFromError(err);
+        return .ok;
+    }
+
+    fn acquireArtifactWork(ptr: ?*anyopaque, group_id: u64, out: *abi.ArtifactWorkToken) callconv(.c) abi.Status {
+        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const port = self.artifact_publications orelse return .invalid_argument;
+        const capture = port.acquire_work_fn orelse return .invalid_argument;
+        const token = capture(port.ptr, group_id) catch |err| return kernel_error_identity.statusFromError(err);
+        out.* = token orelse @splat(0);
+        return .ok;
+    }
+
+    fn enqueueOwnedArtifactPublication(ptr: ?*anyopaque, group_id: u64, namespace: *const [24]u8, command: abi.BorrowedBytes, token: *const abi.ArtifactWorkToken, receipt: *abi.ArtifactDispatchReceipt) callconv(.c) abi.Status {
+        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        const port = self.artifact_publications orelse return .invalid_argument;
+        const enqueue = port.enqueue_owned_fn orelse return .invalid_argument;
+        if (command.len == 0 or command.ptr == null) return .invalid_argument;
+        enqueue(port.ptr, group_id, namespace.*, command.slice(), token.*, receipt) catch |err|
             return kernel_error_identity.statusFromError(err);
         return .ok;
     }

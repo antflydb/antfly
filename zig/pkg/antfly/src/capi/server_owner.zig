@@ -659,6 +659,8 @@ pub const StorageOwnerRuntimeHooks = struct {
             .enqueue_status = enqueueArtifactPublicationStatus,
             .enqueue_tracked_status = if (self.config.artifact_publication_enqueue_tracked_fn != null) enqueueTrackedArtifactPublicationStatus else null,
             .applied_fn = if (self.config.artifact_publication_applied_fn != null) artifactPublicationApplied else null,
+            .acquire_work_status = if (self.config.artifact_work.acquire != null) acquireArtifactWorkStatus else null,
+            .enqueue_owned_status = if (self.config.artifact_work.enqueue != null) enqueueOwnedArtifactPublicationStatus else null,
             .upload_recovery = .{ .recover = recoverArtifactUploads, .should_poll = shouldRecoverArtifactUploads },
         };
     }
@@ -687,6 +689,18 @@ pub const StorageOwnerRuntimeHooks = struct {
         const self: *StorageOwnerRuntimeHooks = @ptrCast(@alignCast(ptr));
         const enqueue = self.config.artifact_publication_enqueue_tracked_fn orelse return .artifact_catalog_drift;
         return enqueue(self.config.artifact_publication_ctx, self.group_id, namespace, .fromSlice(command[0..command_len]), receipt);
+    }
+
+    fn acquireArtifactWorkStatus(ptr: *anyopaque, out: *kernel_owner_abi.ArtifactWorkToken) callconv(.c) kernel_owner_abi.Status {
+        const self: *StorageOwnerRuntimeHooks = @ptrCast(@alignCast(ptr));
+        const capture = self.config.artifact_work.acquire orelse return .invalid_argument;
+        return capture(self.config.artifact_publication_ctx, self.group_id, out);
+    }
+
+    fn enqueueOwnedArtifactPublicationStatus(ptr: *anyopaque, namespace: *const [24]u8, command: [*]const u8, command_len: usize, token: *const kernel_owner_abi.ArtifactWorkToken, receipt: *kernel_owner_abi.ArtifactDispatchReceipt) callconv(.c) kernel_owner_abi.Status {
+        const self: *StorageOwnerRuntimeHooks = @ptrCast(@alignCast(ptr));
+        const enqueue = self.config.artifact_work.enqueue orelse return .invalid_argument;
+        return enqueue(self.config.artifact_publication_ctx, self.group_id, namespace, .fromSlice(command[0..command_len]), token, receipt);
     }
 
     fn artifactPublicationApplied(ptr: *anyopaque, out: *kernel_owner_abi.ArtifactDispatchReceipt.Applied) callconv(.c) void {
@@ -4772,6 +4786,9 @@ pub fn storageOwnerOpen(
     if ((runtime_hooks_config.artifact_publication_ctx == null) != (runtime_hooks_config.artifact_publication_enqueue_fn == null) or
         ((runtime_hooks_config.artifact_publication_enqueue_tracked_fn != null or runtime_hooks_config.artifact_publication_applied_fn != null) and
             runtime_hooks_config.artifact_publication_enqueue_fn == null))
+        return .invalid_argument;
+    if ((runtime_hooks_config.artifact_work.acquire == null) != (runtime_hooks_config.artifact_work.enqueue == null) or
+        (runtime_hooks_config.artifact_work.acquire != null and runtime_hooks_config.artifact_publication_enqueue_fn == null))
         return .invalid_argument;
     if ((runtime_hooks_config.coordinated_ttl_ctx == null) != (runtime_hooks_config.coordinated_ttl_enqueue_fn == null))
         return .invalid_argument;
