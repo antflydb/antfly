@@ -43,9 +43,16 @@
   scripts/tla-conformance.py); see "Trace conformance" in
   zig/specs/tla/README.md. The metadata lane has no exporter.
 
-  Known limits of the mapping: the scenario logs no driver, crash, lease,
-  or network steps, so those are inferred (an abort decision is usually
-  explained as LocalAutoAbort). The base model never deletes a coord-lane
+  The scenario also logs its own driver and fault steps (traceDriver in
+  domain_vopr.zig): DriverAbort, PhaseTwoDelivered, RecoveryPushed and
+  PhaseTwoRetried pin which model action explained the record change just
+  before them (CAbortC, CPhase2/CAbortF, RecoverPush); ParticipantRestart,
+  AmbiguousResponse, LeaseAdopt and StaleOwnerAttempt change no record.
+
+  Known limits of the mapping: the model has no voluntary driver abort, so
+  DriverAbort is explained by a failure path that reaches CAbortC (usually
+  a lost PREPARE reply). The scenario never crashes the driver itself, runs
+  no TxnManager recovery, and delays no proposal. The base model never deletes a coord-lane
   follower record, so a CleanupTxnRecord on a follower would be rejected;
   the scenario never emits one. RecoveryResolve is emitted after the abort
   it performed, so it is checked against lastObs rather than replayed.
@@ -161,6 +168,27 @@ Observed ==
       [] ev.name = "CleanupTxnRecord" ->
             RecStep(Shard, Terminals, "deleted")
       [] ev.name \in {"CheckPredicates", "WriteIntentFails"} -> Noop
+      \* Scenario driver/fault events (DistributedTransactionScenario.traceDriver),
+      \* each emitted after the step it names.
+      [] ev.name = "DriverAbort" ->
+            \* the coordinator abort the driver just made durable
+            lastObs = <<"CAbortC", Coord>> /\ Noop
+      [] ev.name = "PhaseTwoDelivered" ->
+            \* driver phase two (commit or abort fan-out) to Shard
+            lastObs \in {<<"CPhase2", Shard>>, <<"CAbortF", Shard>>} /\ Noop
+      [] ev.name = "RecoveryPushed" ->
+            \* recovery repair pushed the coordinator decision to Shard
+            lastObs = <<"RecoverPush", Shard>> /\ Noop
+      [] ev.name = "PhaseTwoRetried" ->
+            \* idempotent re-delivery to an already resolved participant
+            rec[Shard] \in Terminals /\ Noop
+      [] ev.name = "StaleOwnerAttempt" ->
+            \* a stale owner's conflicting decision, rejected by the CAS
+            rec[Shard] \in Terminals /\ Noop
+      [] ev.name \in {"ParticipantRestart", "AmbiguousResponse", "LeaseAdopt"} ->
+            \* TxnManager reopen over its durable store, a lost reply flag, a
+            \* coordinator-lease handoff: none changes a participant record
+            Noop
       [] OTHER -> FALSE
 
 Silent == Step /\ UNCHANGED <<rec, lastObs>>
