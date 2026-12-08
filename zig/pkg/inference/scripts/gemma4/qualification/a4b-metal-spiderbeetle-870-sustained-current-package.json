@@ -1,0 +1,146 @@
+{
+  "host": "Spiderbeetle",
+  "native_package": {
+    "sha256": "dd718949d5802c1a2133531d964442b7fcfad2af5472675e0f96148377b79c91",
+    "revision": "28a9eefd86bb750d1a0167d6e2d56e763d04abc6",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig"
+  },
+  "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+  "runs": [
+    {
+      "arm": "pinned",
+      "prompt_tokens": 870,
+      "output_tokens": 128,
+      "code": 0,
+      "fresh_s": 88.698670792,
+      "prefill_ms": 29176.13,
+      "decode_ms": 15854.43,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "315165ec9dd5ab6c7c413fbb0566dbd6a7476200d26c4713d64a017b24aa1f66",
+      "peak_rss_bytes": 8496693248,
+      "trial": 0,
+      "exact": true,
+      "peak_physical_footprint_bytes": 4625135704,
+      "pinned_cpu_override_logged": true
+    },
+    {
+      "arm": "native",
+      "prompt_tokens": 870,
+      "output_tokens": 128,
+      "code": 0,
+      "fresh_s": 39.411050583000005,
+      "prefill_ms": 12356,
+      "decode_ms": 20520,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "315165ec9dd5ab6c7c413fbb0566dbd6a7476200d26c4713d64a017b24aa1f66",
+      "residency": "mode=streamed budget_mb=2048 kv_mb=512 safety_mb=64 expert_slots=8",
+      "peak_rss_bytes": 462372864,
+      "trial": 0,
+      "exact": true,
+      "peak_physical_footprint_bytes": 1458441696
+    },
+    {
+      "arm": "native",
+      "prompt_tokens": 870,
+      "output_tokens": 512,
+      "code": 0,
+      "fresh_s": 92.893961542,
+      "prefill_ms": 13068,
+      "decode_ms": 79172,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+      "residency": "mode=streamed budget_mb=2048 kv_mb=512 safety_mb=64 expert_slots=8",
+      "peak_rss_bytes": 537214976,
+      "trial": 0,
+      "exact": true,
+      "peak_physical_footprint_bytes": 1440304608
+    },
+    {
+      "arm": "pinned",
+      "prompt_tokens": 870,
+      "output_tokens": 512,
+      "code": 0,
+      "fresh_s": 94.02876254199998,
+      "prefill_ms": 25874.51,
+      "decode_ms": 30844.13,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+      "peak_rss_bytes": 12829868032,
+      "trial": 0,
+      "exact": true,
+      "peak_physical_footprint_bytes": 4624857200,
+      "pinned_cpu_override_logged": true
+    },
+    {
+      "arm": "pinned",
+      "prompt_tokens": 870,
+      "output_tokens": 512,
+      "code": 0,
+      "fresh_s": 81.07147804200002,
+      "prefill_ms": 24470.04,
+      "decode_ms": 31392.72,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+      "peak_rss_bytes": 13751386112,
+      "trial": 1,
+      "exact": true,
+      "peak_physical_footprint_bytes": 4625168544,
+      "pinned_cpu_override_logged": true
+    },
+    {
+      "arm": "native",
+      "prompt_tokens": 870,
+      "output_tokens": 512,
+      "code": 0,
+      "fresh_s": 92.46088279099996,
+      "prefill_ms": 12349,
+      "decode_ms": 78931,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+      "residency": "mode=streamed budget_mb=2048 kv_mb=512 safety_mb=64 expert_slots=8",
+      "peak_rss_bytes": 376602624,
+      "trial": 1,
+      "exact": true,
+      "peak_physical_footprint_bytes": 1441861088
+    }
+  ],
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "scope": "Default streamed Metal execution on the 16 GiB Spiderbeetle with the current Nix Zig package. The pinned binary uses its normal automatic CPU/GPU placement. Advance from 128 to 512 outputs after at least a 5% whole-process gain.",
+  "gate": {
+    "fresh_gain": 0.5556748457322473,
+    "passed": true
+  },
+  "sustained_medians": {
+    "native": {
+      "prefill_ms": 12708.5,
+      "decode_ms": 79051.5,
+      "fresh_s": 92.67742216649998,
+      "peak_rss_bytes": 456908800.0,
+      "peak_physical_footprint_bytes": 1441082848.0
+    },
+    "pinned": {
+      "prefill_ms": 25172.275,
+      "decode_ms": 31118.425000000003,
+      "fresh_s": 87.550120292,
+      "peak_rss_bytes": 13290627072.0,
+      "peak_physical_footprint_bytes": 4625012872.0
+    }
+  },
+  "verified_512_history": {
+    "i32le_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+    "prior_receipt": "a4b-metal-wolfspider-combined-prefill-package.json"
+  },
+  "pinned_settings": {
+    "automatic_cpu_gpu_fit": true,
+    "context_tokens": 4096,
+    "prefill_batch": 512,
+    "microbatch": 512,
+    "kv": "f16"
+  },
+  "native_settings": {
+    "streamed_model_envelope_mib": 2048,
+    "kv_reservation_mib": 512,
+    "kv": "f16"
+  }
+}
