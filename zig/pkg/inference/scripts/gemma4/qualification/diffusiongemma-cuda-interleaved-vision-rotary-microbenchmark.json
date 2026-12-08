@@ -1,0 +1,252 @@
+{
+  "device": "Glowworm, CUDA SM121",
+  "compiler": "/usr/local/cuda-13.2/bin/nvcc",
+  "scope": "Synthetic source-equivalent BF16 arithmetic, alternating CUDA events. No projector process timing.",
+  "iterations_per_arm": 75,
+  "alternating_pairs_per_shape": 7,
+  "medians": [
+    {
+      "batch": 1,
+      "positions": 2430,
+      "heads": 16,
+      "dim": 72,
+      "exact_words": 2799360,
+      "transpose_median_us": 227.890778,
+      "direct_median_us": 75.970558,
+      "saving_for_54_rotations_ms": 8.203691880000003
+    },
+    {
+      "batch": 3,
+      "positions": 35,
+      "heads": 3,
+      "dim": 16,
+      "exact_words": 5040,
+      "transpose_median_us": 6.143573,
+      "direct_median_us": 2.080853,
+      "saving_for_54_rotations_ms": 0.21938688
+    },
+    {
+      "batch": 4,
+      "positions": 576,
+      "heads": 16,
+      "dim": 72,
+      "exact_words": 2654208,
+      "transpose_median_us": 225.963959,
+      "direct_median_us": 56.056744,
+      "saving_for_54_rotations_ms": 9.174989609999999
+    }
+  ],
+  "runs": [
+    {
+      "batch": "1",
+      "positions": "2430",
+      "heads": "16",
+      "dim": "72",
+      "exact_words": "2799360",
+      "repetition": "0",
+      "transpose_rotary_us": "227.707321",
+      "interleaved_rotary_us": "82.884697"
+    },
+    {
+      "batch": "1",
+      "positions": "2430",
+      "heads": "16",
+      "dim": "72",
+      "exact_words": "2799360",
+      "repetition": "1",
+      "transpose_rotary_us": "239.164139",
+      "interleaved_rotary_us": "81.014618"
+    },
+    {
+      "batch": "1",
+      "positions": "2430",
+      "heads": "16",
+      "dim": "72",
+      "exact_words": "2799360",
+      "repetition": "2",
+      "transpose_rotary_us": "230.609924",
+      "interleaved_rotary_us": "75.762352"
+    },
+    {
+      "batch": "1",
+      "positions": "2430",
+      "heads": "16",
+      "dim": "72",
+      "exact_words": "2799360",
+      "repetition": "3",
+      "transpose_rotary_us": "227.522141",
+      "interleaved_rotary_us": "75.181221"
+    },
+    {
+      "batch": "1",
+      "positions": "2430",
+      "heads": "16",
+      "dim": "72",
+      "exact_words": "2799360",
+      "repetition": "4",
+      "transpose_rotary_us": "228.097702",
+      "interleaved_rotary_us": "75.970558"
+    },
+    {
+      "batch": "1",
+      "positions": "2430",
+      "heads": "16",
+      "dim": "72",
+      "exact_words": "2799360",
+      "repetition": "5",
+      "transpose_rotary_us": "227.805862",
+      "interleaved_rotary_us": "75.359146"
+    },
+    {
+      "batch": "1",
+      "positions": "2430",
+      "heads": "16",
+      "dim": "72",
+      "exact_words": "2799360",
+      "repetition": "6",
+      "transpose_rotary_us": "227.890778",
+      "interleaved_rotary_us": "76.214188"
+    },
+    {
+      "batch": "4",
+      "positions": "576",
+      "heads": "16",
+      "dim": "72",
+      "exact_words": "2654208",
+      "repetition": "0",
+      "transpose_rotary_us": "224.375473",
+      "interleaved_rotary_us": "57.547520"
+    },
+    {
+      "batch": "4",
+      "positions": "576",
+      "heads": "16",
+      "dim": "72",
+      "exact_words": "2654208",
+      "repetition": "1",
+      "transpose_rotary_us": "231.380493",
+      "interleaved_rotary_us": "61.434875"
+    },
+    {
+      "batch": "4",
+      "positions": "576",
+      "heads": "16",
+      "dim": "72",
+      "exact_words": "2654208",
+      "repetition": "2",
+      "transpose_rotary_us": "224.651505",
+      "interleaved_rotary_us": "56.056744"
+    },
+    {
+      "batch": "4",
+      "positions": "576",
+      "heads": "16",
+      "dim": "72",
+      "exact_words": "2654208",
+      "repetition": "3",
+      "transpose_rotary_us": "225.963959",
+      "interleaved_rotary_us": "55.041283"
+    },
+    {
+      "batch": "4",
+      "positions": "576",
+      "heads": "16",
+      "dim": "72",
+      "exact_words": "2654208",
+      "repetition": "4",
+      "transpose_rotary_us": "224.234665",
+      "interleaved_rotary_us": "55.897598"
+    },
+    {
+      "batch": "4",
+      "positions": "576",
+      "heads": "16",
+      "dim": "72",
+      "exact_words": "2654208",
+      "repetition": "5",
+      "transpose_rotary_us": "230.407684",
+      "interleaved_rotary_us": "55.082241"
+    },
+    {
+      "batch": "4",
+      "positions": "576",
+      "heads": "16",
+      "dim": "72",
+      "exact_words": "2654208",
+      "repetition": "6",
+      "transpose_rotary_us": "227.115936",
+      "interleaved_rotary_us": "62.120956"
+    },
+    {
+      "batch": "3",
+      "positions": "35",
+      "heads": "3",
+      "dim": "16",
+      "exact_words": "5040",
+      "repetition": "0",
+      "transpose_rotary_us": "6.200320",
+      "interleaved_rotary_us": "2.086400"
+    },
+    {
+      "batch": "3",
+      "positions": "35",
+      "heads": "3",
+      "dim": "16",
+      "exact_words": "5040",
+      "repetition": "1",
+      "transpose_rotary_us": "6.202027",
+      "interleaved_rotary_us": "2.169600"
+    },
+    {
+      "batch": "3",
+      "positions": "35",
+      "heads": "3",
+      "dim": "16",
+      "exact_words": "5040",
+      "repetition": "2",
+      "transpose_rotary_us": "6.141440",
+      "interleaved_rotary_us": "2.079147"
+    },
+    {
+      "batch": "3",
+      "positions": "35",
+      "heads": "3",
+      "dim": "16",
+      "exact_words": "5040",
+      "repetition": "3",
+      "transpose_rotary_us": "6.174720",
+      "interleaved_rotary_us": "2.087253"
+    },
+    {
+      "batch": "3",
+      "positions": "35",
+      "heads": "3",
+      "dim": "16",
+      "exact_words": "5040",
+      "repetition": "4",
+      "transpose_rotary_us": "6.127360",
+      "interleaved_rotary_us": "2.080853"
+    },
+    {
+      "batch": "3",
+      "positions": "35",
+      "heads": "3",
+      "dim": "16",
+      "exact_words": "5040",
+      "repetition": "5",
+      "transpose_rotary_us": "6.135893",
+      "interleaved_rotary_us": "2.075307"
+    },
+    {
+      "batch": "3",
+      "positions": "35",
+      "heads": "3",
+      "dim": "16",
+      "exact_words": "5040",
+      "repetition": "6",
+      "transpose_rotary_us": "6.143573",
+      "interleaved_rotary_us": "2.079573"
+    }
+  ],
+  "microbenchmark_source_sha256": "8ca9a0620b2fd35bd2f9ee97308a843b9262eb2d56855452d8b4bf7056eda005"
+}
