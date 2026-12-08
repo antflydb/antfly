@@ -955,8 +955,14 @@ cut alongside the original term, index and outcome or a status for an
 unknown, expired or conflicting identifier. A new operation can use that
 cut as its starting position. A node rejects a claimed cut ahead of its
 durable applied position before appending a row command or activating a new
-WAL format. Public SQL admission still needs to issue the operation identity
-and bind it to the original statement and typed parameters.
+WAL format. The coordinator can issue a signed ticket after checking the
+current SQL write privilege and obtaining this cut. The ticket binds the
+principal instance, enrolled range, exact row key, action and write intent.
+Submissions and receipt lookups check current SQL privileges again.
+Coordinators must use the same managed grant signing secret while tickets
+are outstanding. The SQL transport still needs to derive the intent from
+the original statement and typed parameters and return the ticket before
+the first write.
 
 Cluster pgwire supports autocommit managed
 `CREATE TABLE` when durable SQL sessions and the managed grant key are

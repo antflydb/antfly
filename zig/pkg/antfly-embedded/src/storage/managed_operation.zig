@@ -55,6 +55,68 @@ pub const Operation = struct {
     }
 };
 
+/// A client can retain this token across reconnects without learning its
+/// principal incarnation or obtaining an offline hash of the write input.
+pub const Ticket = struct {
+    pub const Action = enum(u8) { insert = 1, update = 2, delete = 3 };
+    pub const Scope = struct {
+        range: [16]u8,
+        row_digest: [32]u8,
+        action: Action,
+    };
+
+    const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
+    const b64 = std.base64.url_safe_no_pad;
+    const prefix = "AFMOT001";
+    const body_len = prefix.len + 8 + 16;
+    const wire_len = body_len + Hmac.mac_length;
+    pub const encoded_len = b64.Encoder.calcSize(wire_len);
+    pub const Encoded = [encoded_len]u8;
+
+    pub fn issue(secret: []const u8, scope: Scope, operation: Operation) !Encoded {
+        try operation.validate();
+        if (secret.len == 0 or operation.observed_index == 0) return error.InvalidManagedApplyIdentity;
+        var wire: [wire_len]u8 = undefined;
+        wire[0..prefix.len].* = prefix.*;
+        std.mem.writeInt(u64, wire[prefix.len..][0..8], operation.observed_index, .big);
+        wire[prefix.len + 8 .. body_len].* = operation.id;
+        wire[body_len..].* = tag(secret, scope, operation);
+        var encoded: Encoded = undefined;
+        _ = b64.Encoder.encode(&encoded, &wire);
+        return encoded;
+    }
+
+    pub fn verify(secret: []const u8, scope: Scope, principal: [16]u8, intent_digest: [32]u8, token: []const u8) !Operation {
+        if (secret.len == 0 or token.len != encoded_len) return error.Forbidden;
+        var wire: [wire_len]u8 = undefined;
+        b64.Decoder.decode(&wire, token) catch return error.Forbidden;
+        if (!std.mem.startsWith(u8, &wire, prefix)) return error.Forbidden;
+        const result: Operation = .{
+            .observed_index = std.mem.readInt(u64, wire[prefix.len..][0..8], .big),
+            .id = wire[prefix.len + 8 .. body_len].*,
+            .principal = principal,
+            .intent_digest = intent_digest,
+        };
+        result.validate() catch return error.Forbidden;
+        if (result.observed_index == 0 or !std.crypto.timing_safe.eql([Hmac.mac_length]u8, wire[body_len..].*, tag(secret, scope, result))) return error.Forbidden;
+        return result;
+    }
+
+    fn tag(secret: []const u8, scope: Scope, operation: Operation) [Hmac.mac_length]u8 {
+        var encoded: [Operation.wire_len]u8 = undefined;
+        operation.encode(&encoded);
+        var signer = Hmac.init(secret);
+        signer.update("antfly/managed-sql-operation-ticket/v1\x00");
+        signer.update(&encoded);
+        signer.update(&scope.range);
+        signer.update(&scope.row_digest);
+        signer.update(&.{@backingInt(scope.action)});
+        var mac: [Hmac.mac_length]u8 = undefined;
+        signer.final(&mac);
+        return mac;
+    }
+};
+
 pub const Outcome = enum(u8) {
     applied = 1,
     version_conflict = 2,
@@ -167,4 +229,29 @@ test "quorum observations include the exact authenticated cut" {
     try std.testing.expectError(error.InvalidManagedReadResult, QualifiedObservation.decode(bytes[0..Observation.wire_len]));
     @memset(bytes[Observation.wire_len..], 0);
     try std.testing.expectError(error.InvalidManagedReadResult, QualifiedObservation.decode(&bytes));
+}
+
+test "managed SQL tickets bind the cut, principal, range, row, action and intent" {
+    const secret = "managed-grant-signing-key";
+    const scope: Ticket.Scope = .{ .range = @splat(2), .row_digest = @splat(3), .action = .update };
+    const operation: Operation = .{ .observed_index = (1 << 53) + 77, .principal = @splat(5), .id = @splat(7), .intent_digest = @splat(9) };
+    const token = try Ticket.issue(secret, scope, operation);
+    try std.testing.expectEqualDeep(operation, try Ticket.verify(secret, scope, operation.principal, operation.intent_digest, &token));
+    try std.testing.expectError(error.Forbidden, Ticket.verify("other signing key", scope, operation.principal, operation.intent_digest, &token));
+    try std.testing.expectError(error.Forbidden, Ticket.verify(secret, scope, @splat(6), operation.intent_digest, &token));
+    try std.testing.expectError(error.Forbidden, Ticket.verify(secret, scope, operation.principal, @splat(10), &token));
+    for ([_]Ticket.Scope{
+        .{ .range = @splat(4), .row_digest = scope.row_digest, .action = scope.action },
+        .{ .range = scope.range, .row_digest = @splat(4), .action = scope.action },
+        .{ .range = scope.range, .row_digest = scope.row_digest, .action = .delete },
+    }) |modified| {
+        try std.testing.expectError(error.Forbidden, Ticket.verify(secret, modified, operation.principal, operation.intent_digest, &token));
+    }
+    try std.testing.expectError(error.Forbidden, Ticket.verify(secret, scope, operation.principal, operation.intent_digest, token[1..]));
+    var wire: [Ticket.wire_len]u8 = undefined;
+    try Ticket.b64.Decoder.decode(&wire, &token);
+    wire[Ticket.prefix.len + 7] ^= 1;
+    var altered: Ticket.Encoded = undefined;
+    _ = Ticket.b64.Encoder.encode(&altered, &wire);
+    try std.testing.expectError(error.Forbidden, Ticket.verify(secret, scope, operation.principal, operation.intent_digest, &altered));
 }
