@@ -2443,10 +2443,21 @@ pub const GraphQueryDiagnosticSink = struct {
 
 pub const IndexAliasFence = struct { name: []const u8, incarnation: u64 };
 pub const RecordedContextAudience = struct {
+    pub const wire_field = "_recorded_context_audience";
+
     artifacts: []const []const u8,
     /// Immutable source identities the coordinator has authorized for an
     /// unrestricted read, in strictly increasing byte order.
     allowed_source_ids: []const []const u8,
+
+    pub fn validate(self: @This()) !void {
+        if (self.artifacts.len == 0) return error.InvalidQueryRequest;
+        for (self.artifacts) |artifact| if (artifact.len == 0) return error.InvalidQueryRequest;
+        for (self.allowed_source_ids, 0..) |id, i| {
+            if (i != 0 and std.mem.order(u8, self.allowed_source_ids[i - 1], id) != .lt)
+                return error.InvalidQueryRequest;
+        }
+    }
 };
 
 pub const QueryInferenceBinding = struct {

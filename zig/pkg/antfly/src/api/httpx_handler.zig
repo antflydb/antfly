@@ -3279,6 +3279,7 @@ pub const AntflyApiHandler = struct {
             return textResponse(ctx, spec.status, spec.message);
         return switch (err) {
             error.InvalidArgument => textResponse(ctx, 400, "InvalidArgument"),
+            error.Forbidden => textResponse(ctx, 403, "forbidden"),
             error.NotFound => textResponse(ctx, 404, "not found"),
             error.Unsupported => textResponse(ctx, 405, "method not allowed"),
             error.TopologyChanged => textResponse(ctx, 409, "topology changed"),
@@ -5249,6 +5250,8 @@ pub const AntflyApiHandler = struct {
         var query_request = query_context.planQuery(ctx.allocator, params.table_name, body) catch |err|
             return internalQueryPlanningErrorResponse(ctx, err);
         defer query_request.deinit(ctx.allocator);
+        if (query_request.req.recorded_context_audience != null and ctx.header(internal_service_auth.header_name) == null)
+            return unauthorizedResponse(ctx);
         query_request.req.cancellation = operationContext(ctx, null).cancellation;
         if (try routeInternalQuery(query_context, ctx, params.table_name, &query_request.req)) |response| return response;
         var result = self.internalGroupOperations().query(
@@ -5263,6 +5266,8 @@ pub const AntflyApiHandler = struct {
             internalGroupErrorResponse(ctx, err);
         defer result.deinit(ctx.allocator);
         try privacyFenceAck(ctx, query_request.req.privacy_policy_version);
+        if (query_request.req.recorded_context_audience) |audience|
+            try ctx.setHeader(http_client.context_audience_ack_header, &try http_client.contextAudienceDigest(ctx.allocator, audience));
         return internalQueryResponse(ctx, &result);
     }
 
@@ -5298,6 +5303,8 @@ pub const AntflyApiHandler = struct {
         var query_request = query_context.planQuery(ctx.allocator, params.table_name, preflight.query_request_body) catch |err|
             return internalQueryPlanningErrorResponse(ctx, err);
         defer query_request.deinit(ctx.allocator);
+        if (query_request.req.recorded_context_audience != null and ctx.header(internal_service_auth.header_name) == null)
+            return unauthorizedResponse(ctx);
         query_request.req.cancellation = operationContext(ctx, null).cancellation;
         if (try routeInternalQuery(query_context, ctx, params.table_name, &query_request.req)) |response| return response;
         var summary = self.internalGroupOperations().queryPreflight(
@@ -5313,6 +5320,8 @@ pub const AntflyApiHandler = struct {
             internalGroupErrorResponse(ctx, err);
         defer summary.deinit(ctx.allocator);
         try privacyFenceAck(ctx, query_request.req.privacy_policy_version);
+        if (query_request.req.recorded_context_audience) |audience|
+            try ctx.setHeader(http_client.context_audience_ack_header, &try http_client.contextAudienceDigest(ctx.allocator, audience));
         return ctx.json(summary);
     }
 
@@ -5599,10 +5608,16 @@ pub const AntflyApiHandler = struct {
         var params = (try internalGroupTableParams(ctx)) orelse return textResponse(ctx, 400, "invalid path parameter");
         defer params.deinit(ctx.allocator);
         const body = (try ctx.body()) orelse "";
+        const audience = http_client.contextAudienceDigestFromBody(ctx.allocator, body) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return textResponse(ctx, 400, "invalid text stats request"),
+        };
+        if (audience != null and ctx.header(internal_service_auth.header_name) == null) return unauthorizedResponse(ctx);
         var result = self.internalGroupOperations().textStats(ctx.allocator, operationContext(ctx, null), params.group_id, params.table_name, body) catch |err|
             return if (err == error.InvalidArgument) textResponse(ctx, 400, "invalid text stats request") else internalGroupErrorResponse(ctx, err);
         defer result.deinit(ctx.allocator);
         try privacyFenceAck(ctx, try @import("http_client.zig").privacyVersionFromBody(ctx.allocator, body));
+        if (audience) |digest| try ctx.setHeader(http_client.context_audience_ack_header, &digest);
         return jsonResponse(ctx, 200, result.json);
     }
 

@@ -1846,7 +1846,8 @@ pub fn publicationAudienceAlloc(alloc: Allocator, reader: Reader, artifacts: []c
 }
 
 /// Check membership without allocating an audience list or inspecting any
-/// document rows. The caller pins the snapshot used by the index read.
+/// document rows. The caller validates the scope and pins the snapshot used
+/// by the index read.
 pub fn requirePublicationAudience(
     alloc: Allocator,
     reader: Reader,
@@ -1866,12 +1867,6 @@ pub fn requirePublicationAudience(
                 return error.Forbidden;
         }
     };
-    if (artifacts.len == 0) return error.InvalidQueryRequest;
-    for (artifacts) |artifact| if (artifact.len == 0) return error.InvalidQueryRequest;
-    for (allowed_source_ids, 0..) |id, i| {
-        if (i != 0 and std.mem.order(u8, allowed_source_ids[i - 1], id) != .lt)
-            return error.InvalidQueryRequest;
-    }
     var check: Check = .{ .allowed = allowed_source_ids };
     try visitPublicationAudience(alloc, reader, artifacts, &check, Check.visit);
 }
@@ -2622,7 +2617,6 @@ test "publication audience survives replacement and split without recording reje
     for (audience, &[_][]const u8{ "t:1", "t:2", "t:3", "t:4" }) |actual, expected| try testing.expectEqualStrings(expected, actual);
     try requirePublicationAudience(alloc, child.reader(), &.{ "summary", "second" }, audience);
     try testing.expectError(error.Forbidden, requirePublicationAudience(alloc, child.reader(), &.{ "summary", "second" }, audience[0..3]));
-    try testing.expectError(error.InvalidQueryRequest, requirePublicationAudience(alloc, child.reader(), &.{"summary"}, &.{ "t:2", "t:1" }));
 }
 
 test "split copies delivered inbox notices and publish intents for the moved range" {

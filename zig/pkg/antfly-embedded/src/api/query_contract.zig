@@ -2425,6 +2425,7 @@ pub const OwnedQueryRequest = struct {
     fields: [][]const u8 = &.{},
     req: db_mod.types.SearchRequest = .{},
     alias_fences: ?std.json.Parsed([]const db_mod.types.IndexAliasFence) = null,
+    recorded_context_audience: ?std.json.Parsed(db_mod.types.RecordedContextAudience) = null,
     native_cut: ?std.json.Parsed(@typeInfo(@FieldType(db_mod.types.SearchRequest, "native_query_cut")).optional.child) = null,
 
     /// Physical preparation for a consumer borrowing encoded native sources.
@@ -2445,6 +2446,7 @@ pub const OwnedQueryRequest = struct {
         freeSearchRequest(alloc, &self.req);
         if (self.native_cut) |*cut| cut.deinit();
         if (self.alias_fences) |*fences| fences.deinit();
+        if (self.recorded_context_audience) |*audience| audience.deinit();
         self.* = undefined;
     }
 };
@@ -3128,7 +3130,10 @@ pub fn parseQueryRequestWithDeadline(
     // generated public contract strips private shard fields. Public admission
     // rejects this control before entering the shared parser. Escaped member
     // names still receive semantic parsing rather than bypassing retention.
-    if (std.mem.indexOf(u8, body, "_native_cut") != null or std.mem.indexOf(u8, body, "_response_live_read") != null or std.mem.indexOfScalar(u8, body, '\\') != null) {
+    const audience_field = db_mod.types.RecordedContextAudience.wire_field;
+    if (std.mem.indexOf(u8, body, "_native_cut") != null or std.mem.indexOf(u8, body, "_response_live_read") != null or
+        std.mem.indexOf(u8, body, audience_field) != null or std.mem.indexOfScalar(u8, body, '\\') != null)
+    {
         var raw = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
         defer raw.deinit();
         if (raw.value == .object) if (raw.value.object.get("_native_cut")) |value| {
@@ -3139,6 +3144,15 @@ pub fn parseQueryRequestWithDeadline(
         if (raw.value == .object) if (raw.value.object.get("_response_live_read")) |value| {
             if (value != .bool) return error.InvalidQueryRequest;
             owned.req.response_live_read = value.bool;
+        };
+        if (raw.value == .object) if (raw.value.object.get(audience_field)) |value| {
+            owned.recorded_context_audience = std.json.parseFromValue(db_mod.types.RecordedContextAudience, alloc, value, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.InvalidQueryRequest,
+            };
+            const audience = owned.recorded_context_audience.?.value;
+            try audience.validate();
+            owned.req.recorded_context_audience = audience;
         };
     }
     if (std.mem.indexOf(u8, body, "_document_authority") != null or std.mem.indexOfScalar(u8, body, '\\') != null) {
@@ -3418,6 +3432,35 @@ test "api query contract live read annotation is trusted and survives worker tra
         try std.testing.expectError(error.InvalidQueryRequest, parsePublicQueryRequest(a, null, "docs", body));
     }
     try std.testing.expectError(error.InvalidQueryRequest, parseQueryRequest(a, null, "docs", "{\"_response_live_read\":1}"));
+}
+
+test "api query contract recorded context audience survives private worker transport" {
+    const a = std.testing.allocator;
+    const request: db_mod.types.SearchRequest = .{ .recorded_context_audience = .{
+        .artifacts = &.{ "summary", "chunks" },
+        .allowed_source_ids = &.{ "", "t:1", "t:7" },
+    } };
+    const wire = try @import("query_execution_contract.zig").encodeQueryRequest(a, request);
+    defer a.free(wire);
+    var worker = try parseQueryRequest(a, null, "docs", wire);
+    defer worker.deinit(a);
+    const scope = worker.req.recorded_context_audience.?;
+    try std.testing.expectEqualDeep(request.recorded_context_audience.?.artifacts, scope.artifacts);
+    try std.testing.expectEqualDeep(request.recorded_context_audience.?.allowed_source_ids, scope.allowed_source_ids);
+    try std.testing.expectError(error.InvalidQueryRequest, parsePublicQueryRequest(a, null, "docs", wire));
+    try std.testing.expectError(error.InvalidQueryRequest, parsePublicQueryRequest(a, null, "docs",
+        \\{"\u005frecorded_context_audience":{"artifacts":["summary"],"allowed_source_ids":["t:1"]}}
+    ));
+    for ([_][]const u8{
+        \\{"_recorded_context_audience":null}
+        ,
+        \\{"_recorded_context_audience":{"artifacts":[],"allowed_source_ids":[]}}
+        ,
+        \\{"_recorded_context_audience":{"artifacts":["summary"],"allowed_source_ids":["t:7","t:1"]}}
+        ,
+        \\{"_recorded_context_audience":{"artifacts":["summary"],"allowed_source_ids":["t:1","t:1"]}}
+        ,
+    }) |malformed| try std.testing.expectError(error.InvalidQueryRequest, parseQueryRequest(a, null, "docs", malformed));
 }
 
 fn liveReadEncodingScenario(a: std.mem.Allocator) !void {
@@ -12518,6 +12561,7 @@ const internal_shard_field_names = [_][]const u8{
     "_identity_read_generation",
     "_native_cut",
     "_index_alias_fences",
+    db_mod.types.RecordedContextAudience.wire_field,
     "_response_live_read",
     "_document_authority",
     "_privacy_policy_version",
@@ -12831,6 +12875,7 @@ fn removeInternalShardFields(object: *std.json.ObjectMap) void {
         "_identity_read_generation",
         "_native_cut",
         "_index_alias_fences",
+        db_mod.types.RecordedContextAudience.wire_field,
         "_response_live_read",
         "_document_authority",
         "_privacy_policy_version",

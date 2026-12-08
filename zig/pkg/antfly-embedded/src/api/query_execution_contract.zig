@@ -3459,6 +3459,13 @@ pub fn encodeQueryRequestWithOptions(
         defer alloc.free(encoded);
         try out.appendSlice(alloc, encoded);
     }
+    if (req.recorded_context_audience) |audience| {
+        try audience.validate();
+        try appendJsonFieldName(alloc, &out, &first, db_mod.types.RecordedContextAudience.wire_field);
+        const encoded = try std.json.Stringify.valueAlloc(alloc, audience, .{});
+        defer alloc.free(encoded);
+        try out.appendSlice(alloc, encoded);
+    }
     if (req.native_query_cut) |cut| {
         try appendJsonFieldName(alloc, &out, &first, "_native_cut");
         const encoded = try std.json.Stringify.valueAlloc(alloc, cut.forDeadline(req.execution_deadline_ns), .{});

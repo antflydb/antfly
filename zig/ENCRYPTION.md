@@ -472,10 +472,13 @@ artifact names in one storage snapshot. A missing entry provides no
 evidence about outputs produced before audience recording began. Native
 search and its statistics paths can check the recorded identities against
 a supplied set of unrestricted source grants under the apply read lease.
-Public search admission still uses the declared audience. Sending those
-grants to all participating owners, qualifying pre-81 and portable
-restore coverage, and carrying inherited field grants through producers
-remain open.
+The internal query, preflight, and query-form text statistics routes can
+carry these grants. Their clients require the peer to acknowledge the
+exact scope before accepting a response. Public search admission still
+uses the declared audience. Sending grants from the public coordinator,
+covering specialized distributed query routes, qualifying pre-81 and
+portable restore coverage, and carrying inherited field grants through
+producers remain open.
 
 Randomized ciphertext does not support ordinary equality, range, sort or vector operations on the original value. An optional keyed equality index could support exact lookup of a normalized email address. Use a separate lookup key and explicitly disclose equality and frequency leakage. Range queries, uniqueness checks, foreign keys and joins over protected values each need an explicit supported policy. Reject unsupported definitions before accepting writes. For nested documents, define path and array semantics across whole-document writes, patches and bulk imports so a different write path cannot bypass protection.
 

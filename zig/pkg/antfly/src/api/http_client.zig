@@ -2006,7 +2006,8 @@ pub const ApiHttpClient = struct {
         });
         defer resp.deinit(self.alloc);
         switch (resp.status) {
-            200 => try requirePrivacyAck(resp, try privacyVersionFromBody(self.alloc, body)),
+            200 => try requireQueryScopeAcks(self.alloc, resp, body),
+            403 => return error.Forbidden,
             400 => return remotePreflightError(resp.body),
             408 => return error.Timeout,
             409 => return remoteGroupConflictError(resp.body),
@@ -2076,7 +2077,8 @@ pub const ApiHttpClient = struct {
         });
         defer resp.deinit(self.alloc);
         switch (resp.status) {
-            200 => try requirePrivacyAck(resp, try privacyVersionFromBody(self.alloc, body)),
+            200 => try requireQueryScopeAcks(self.alloc, resp, body),
+            403 => return error.Forbidden,
             408 => return error.Timeout,
             400 => return remotePreflightError(resp.body),
             404 => return remotePreflightError(resp.body),
@@ -2340,7 +2342,8 @@ pub const ApiHttpClient = struct {
         });
         defer resp.deinit(self.alloc);
         switch (resp.status) {
-            200 => try requirePrivacyAck(resp, try privacyVersionFromBody(self.alloc, body)),
+            200 => try requireQueryScopeAcks(self.alloc, resp, body),
+            403 => return error.Forbidden,
             408 => return error.Timeout,
             409 => return remoteGroupConflictError(resp.body),
             503 => return remoteStorageReadUnavailableError(resp.body),
@@ -6119,6 +6122,37 @@ fn remoteStorageReadUnavailableError(body: []const u8) anyerror {
 }
 
 const privacy_ack_header = "X-Antfly-Privacy-Fence";
+pub const context_audience_ack_header = "X-Antfly-Context-Audience";
+
+pub fn contextAudienceDigest(a: std.mem.Allocator, audience: db_mod.types.RecordedContextAudience) ![64]u8 {
+    const encoded = try std.json.Stringify.valueAlloc(a, audience, .{});
+    defer a.free(encoded);
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(encoded, &hash, .{});
+    return std.fmt.bytesToHex(hash, .lower);
+}
+
+pub fn contextAudienceDigestFromBody(a: std.mem.Allocator, body: []const u8) !?[64]u8 {
+    const field = db_mod.types.RecordedContextAudience.wire_field;
+    if (std.mem.indexOf(u8, body, field) == null and std.mem.indexOfScalar(u8, body, '\\') == null) return null;
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const query = parsed.value.object.get("query_request") orelse parsed.value;
+    if (query != .object) return null;
+    const value = query.object.get(field) orelse return null;
+    var audience = try std.json.parseFromValue(db_mod.types.RecordedContextAudience, a, value, .{});
+    defer audience.deinit();
+    try audience.value.validate();
+    return try contextAudienceDigest(a, audience.value);
+}
+
+fn requireQueryScopeAcks(a: std.mem.Allocator, resp: http_common.HttpResponse, body: []const u8) !void {
+    try requirePrivacyAck(resp, try privacyVersionFromBody(a, body));
+    const expected = (try contextAudienceDigestFromBody(a, body)) orelse return;
+    const actual = resp.header(context_audience_ack_header) orelse return error.StorageReadTemporarilyUnavailable;
+    if (!std.mem.eql(u8, actual, &expected)) return error.StorageReadTemporarilyUnavailable;
+}
 
 pub fn privacyVersionFromBody(a: std.mem.Allocator, body: ?[]const u8) !?[64]u8 {
     const bytes = body orelse return null;

@@ -54626,6 +54626,7 @@ pub const DB = struct {
     }
 
     fn requireRecordedContextAudience(self: *DB, audience: types.RecordedContextAudience) !void {
+        try audience.validate();
         var txn = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
         defer txn.abort();
         var reader: context_dependency_store.TxnReader(@TypeOf(txn)) = .{ .txn = &txn };

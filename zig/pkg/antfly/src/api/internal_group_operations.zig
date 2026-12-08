@@ -326,6 +326,7 @@ pub const Operations = struct {
         if (@import("relational_row_errors.zig").classify(err)) |reason| return reason;
         if (@import("relational_integrity_errors.zig").classify(err)) |reason| return reason;
         return switch (err) {
+            error.Forbidden => error.Forbidden,
             error.Timeout,
             error.DeadlineExceeded,
             error.CatalogRoutingSnapshotTimeout,
