@@ -912,7 +912,7 @@ fn applyPortableRestore(
 ) !void {
     const embedding_source_fields = try portableEmbeddingSourceFieldsFromIndexesJson(alloc, manifest.indexes_json);
     defer freePortableEmbeddingSourceFields(alloc, embedding_source_fields);
-    const context_producers = try @import("../api/indexes.zig").contextProducerNamesFromIndexesJson(alloc, manifest.indexes_json);
+    const context_producers = try @import("../system_catalog/index_metadata.zig").contextProducerNamesFromIndexesJson(alloc, manifest.indexes_json);
     defer {
         for (context_producers) |name| alloc.free(name);
         alloc.free(context_producers);

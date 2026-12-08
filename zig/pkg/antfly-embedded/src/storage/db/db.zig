@@ -51813,7 +51813,7 @@ pub const DB = struct {
             defer companion.deinit(alloc);
             try backups.verifyPortableCompanion(&companion, source.size, &std.fmt.bytesToHex(source.sha256.?, .lower));
             if (companion.read_schema_json.len != 0) return error.UnsupportedBackupMigrationState;
-            break :names try @import("../../api/indexes.zig").contextProducerNamesFromIndexesJson(companion_arena.allocator(), companion.indexes_json);
+            break :names try @import("../../system_catalog/index_metadata.zig").contextProducerNamesFromIndexesJson(companion_arena.allocator(), companion.indexes_json);
         } else &.{};
         try self.importPortableLogicalSourceFile(alloc, io, file, source.size, target_identity, null, .none, &source, context_producers);
         try source.checkUnchanged();

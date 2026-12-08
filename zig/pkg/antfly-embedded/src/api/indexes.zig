@@ -254,27 +254,6 @@ pub fn collectArtifactEnrichmentsFromTableIndexesJsonWithOptions(
     return try out.toOwnedSlice(alloc);
 }
 
-/// Returned names and their slice belong to the caller.
-pub fn contextProducerNamesFromIndexesJson(alloc: std.mem.Allocator, indexes_json: []const u8) ![][]const u8 {
-    const producers = try collectArtifactEnrichmentsFromTableIndexesJsonWithOptions(alloc, indexes_json, .{});
-    defer {
-        for (producers) |*producer| producer.deinit(alloc);
-        alloc.free(producers);
-    }
-    var names: std.ArrayList([]const u8) = .empty;
-    errdefer {
-        for (names.items) |name| alloc.free(name);
-        names.deinit(alloc);
-    }
-    for (producers) |producer| {
-        if (producer.context_sources_json.len == 0) continue;
-        const name = try alloc.dupe(u8, producer.name);
-        errdefer alloc.free(name);
-        try names.append(alloc, name);
-    }
-    return names.toOwnedSlice(alloc);
-}
-
 pub fn validateArtifactEnrichmentConfigs(
     alloc: std.mem.Allocator,
     configs: []const db_mod.types.EnrichmentConfig,
