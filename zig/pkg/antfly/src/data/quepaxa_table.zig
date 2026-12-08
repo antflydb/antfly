@@ -287,6 +287,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         binding: Binding,
         max_rounds: usize = 128,
         max_entries: usize = 128,
+        max_local_batch: usize = 1,
         write_queue: WriteQueue = .{},
 
         pub fn batcher(self: *@This()) writes.RaftBatcher {
@@ -392,9 +393,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const quorum = ConsensusWait{ .io = self.peer.io, .clock = clock, .cancellation = cancellation };
 
             {
-                try self.write_queue.acquire(quorum);
+                var waiter: WriteQueue.Waiter = .{ .work = .{ .req = req, .fence = fence, .deadline = deadline, .quorum = quorum } };
+                if (!try self.write_queue.acquire(&waiter)) return;
                 defer self.write_queue.release(self.peer.io);
-                try self.submitRows(a, fence, table, req, deadline, quorum);
+                try self.submitQueuedRows(a, table, waiter.work);
             }
             if (req.sync_level == .propose or req.sync_level == .write) return;
             if (comptime linked_storage) {
@@ -404,7 +406,40 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             } else source.syncReplicatedBatchGroupLocalWithCancellation(a, group, table, req.sync_level, cancellation) catch |err| return visibilityError(err);
         }
 
-        fn submitRows(self: *@This(), a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, deadline: u64, quorum: ConsensusWait) !void {
+        fn submitQueuedRows(self: *@This(), a: std.mem.Allocator, table: []const u8, first: QueuedRows) !void {
+            var batch = RowBatch.init(first);
+            self.write_queue.collect(self.peer.io, &batch, @min(self.max_local_batch, RowBatch.capacity));
+            if (batch.count == 0) return self.submitRows(a, table, first, null);
+
+            // The owner borrowed other callers' work. Their deadlines bound
+            // the shared submission even if this owner's task is canceled.
+            const protection = self.peer.io.swapCancelProtection(.blocked);
+            defer _ = self.peer.io.swapCancelProtection(protection);
+            var dispatched = false;
+            const shared = self.submitRows(a, table, batch.combined(), &dispatched);
+            if (shared) |_| {
+                for (batch.followers[0..batch.count]) |waiter| self.write_queue.complete(self.peer.io, waiter, null);
+            } else |_| {
+                if (dispatched) {
+                    for (batch.followers[0..batch.count]) |waiter| self.write_queue.complete(self.peer.io, waiter, error.RaftBatchWriteOutcomeUnknown);
+                    return error.RaftBatchWriteOutcomeUnknown;
+                }
+                // Each original request gets its own route, budget and
+                // outcome whenever the combined proposal could not start.
+                const first_result = self.submitRows(a, table, first, null);
+                for (batch.followers[0..batch.count]) |waiter| {
+                    const result = self.submitRows(a, table, waiter.work, null);
+                    self.write_queue.complete(self.peer.io, waiter, if (result) |_| null else |err| err);
+                }
+                return first_result;
+            }
+        }
+
+        fn submitRows(self: *@This(), a: std.mem.Allocator, table: []const u8, work: QueuedRows, dispatched: ?*bool) !void {
+            const fence = work.fence;
+            const req = work.req;
+            const deadline = work.deadline;
+            const quorum = work.quorum;
             const group = self.peer.log.config.group;
             const source = &self.apply.write_source;
             const cancellation = quorum.cancellation;
@@ -437,7 +472,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 const index = blk: {
                     var admission = try source.acquireRoutedWriteAdmission(a, table, fence, deadline, cancellation);
                     defer admission.deinit();
-                    const catalog_cut = try self.checkRouting(a, table, fence, deadline, req);
+                    const catalog_cut = try self.checkRouting(a, table, fence, deadline, req, dispatched != null);
                     const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
                     if (prefix == 0) {
                         // Every voter in this application understands this exact row
@@ -473,10 +508,15 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         a.free(encoded);
                         return err;
                     };
-                    break :blk quorum.run(.row, Peer.submitAfter, .{ self.peer, prefix, id, encoded, random, self.max_rounds }) catch |err| {
+                    if (dispatched != null) self.peer.validateProposalSize(encoded.len) catch |err| {
+                        a.free(encoded);
+                        return err;
+                    };
+                    break :blk quorum.runTracked(.row, Peer.submitAfter, .{ self.peer, prefix, id, encoded, random, self.max_rounds }, dispatched) catch |err| {
                         a.free(encoded);
                         switch (err) {
                             error.PrefixChanged => {
+                                if (dispatched) |flag| flag.* = false;
                                 repair_prefix = true;
                                 continue;
                             },
@@ -524,13 +564,15 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return runtime.DataServer.encodeAdmittedTableBatch(a, table, proposal, row_protocol, time, if (owner) |*v| v.view() else null);
         }
 
-        fn checkRouting(self: *@This(), a: std.mem.Allocator, table: []const u8, fence: metadata.CatalogRouteFence, deadline: u64, req: types.BatchRequest) !metadata.CatalogRoutingChangeToken {
+        fn checkRouting(self: *@This(), a: std.mem.Allocator, table: []const u8, fence: metadata.CatalogRouteFence, deadline: u64, req: types.BatchRequest, grouped: bool) !metadata.CatalogRoutingChangeToken {
             const group = self.peer.log.config.group;
             var routing = (try catalog.authoritativeTableRoutingSnapshot(a, self.apply.write_source.catalog, table, deadline)) orelse return error.TopologyChanged;
             defer routing.deinit(a);
             const record = catalog.findTableByName(routing.snapshot.value.tables, table) orelse return error.TopologyChanged;
             if (routing.has_dag or record.sql_persistence != null or record.sql_materialized_view_id != null or
                 record.storage.engine != .local or record.storage_migration != null) return error.UnsupportedTableCommand;
+            if (grouped and (record.schema_json.len != 0 or record.read_schema_json.len != 0 or !std.mem.eql(u8, record.indexes_json, "{}") or
+                !std.mem.eql(u8, record.replication_sources_json, "[]") or record.restore_backup_id.len != 0)) return error.IncompatibleQueuedRows;
             const current = routing.fenceForRoute(fence.route);
             if (current.table_id != fence.table_id or current.metadata_group_id != fence.metadata_group_id or
                 !std.meta.eql(current.metadata_incarnation, fence.metadata_incarnation) or current.topology_epoch != fence.topology_epoch) return error.TopologyChanged;
@@ -555,51 +597,177 @@ const WriteQueue = struct {
     const Waiter = struct {
         node: std.DoublyLinkedList.Node = .{},
         ready: std.Io.Event = .unset,
+        work: QueuedRows,
+        state: enum { pending, owner, selected, completed } = .pending,
+        failure: ?anyerror = null,
     };
 
-    fn acquire(self: *WriteQueue, budget: ConsensusWait) !void {
+    /// Only queue owners propose. A selected follower stays parked until
+    /// the owner has released all borrowed request memory and set its result.
+    fn acquire(self: *WriteQueue, waiter: *Waiter) !bool {
+        const budget = waiter.work.quorum;
         _ = try budget.nextWait();
         const io = budget.io;
         try self.mutex.lock(io);
         if (!self.held) {
             self.held = true;
+            waiter.state = .owner;
             self.mutex.unlock(io);
-            return;
+            return true;
         }
-
-        var waiter: Waiter = .{};
         self.pending.append(&waiter.node);
         self.mutex.unlock(io);
-        errdefer {
-            self.mutex.lockUncancelable(io);
-            defer self.mutex.unlock(io);
-            if (waiter.ready.isSet()) {
-                // A release handed this turn to us while cancellation won.
-                self.releaseLocked(io);
-            } else {
-                self.pending.remove(&waiter.node);
-            }
-        }
-        try budget.wait(&waiter.ready);
-        _ = try budget.nextWait();
-        // Join the handoff before the stack waiter leaves scope. The event
-        // may become visible before release completes its wake operation.
+        const woke = budget.wait(&waiter.ready);
         self.mutex.lockUncancelable(io);
-        self.mutex.unlock(io);
+        switch (waiter.state) {
+            .pending => {
+                self.pending.remove(&waiter.node);
+                self.mutex.unlock(io);
+                try woke;
+                unreachable;
+            },
+            .owner => {
+                self.mutex.unlock(io);
+                errdefer self.release(io);
+                try woke;
+                _ = try budget.nextWait();
+                return true;
+            },
+            .selected => {
+                self.mutex.unlock(io);
+                waiter.ready.waitUncancelable(io);
+                self.mutex.lockUncancelable(io);
+            },
+            .completed => {},
+        }
+        defer self.mutex.unlock(io);
+        std.debug.assert(waiter.state == .completed);
+        if (waiter.failure) |failure| return failure;
+        return false;
+    }
+
+    fn collect(self: *WriteQueue, io: std.Io, batch: *RowBatch, limit: usize) void {
+        if (limit <= 1 or batch.first.singleKey() == null) return;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        while (batch.count + 1 < limit) {
+            const node = self.pending.first orelse return;
+            const next: *Waiter = @alignCast(@fieldParentPtr("node", node));
+            if (!batch.tryAppend(next)) return;
+            self.pending.remove(node);
+            next.state = .selected;
+        }
+    }
+
+    fn complete(self: *WriteQueue, io: std.Io, waiter: *Waiter, failure: ?anyerror) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        std.debug.assert(waiter.state == .selected);
+        waiter.failure = failure;
+        waiter.state = .completed;
+        waiter.ready.set(io);
     }
 
     fn release(self: *WriteQueue, io: std.Io) void {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        self.releaseLocked(io);
-    }
-
-    fn releaseLocked(self: *WriteQueue, io: std.Io) void {
         std.debug.assert(self.held);
         if (self.pending.popFirst()) |node| {
-            const next: *Waiter = @fieldParentPtr("node", node);
+            const next: *Waiter = @alignCast(@fieldParentPtr("node", node));
+            next.state = .owner;
             next.ready.set(io);
         } else self.held = false;
+    }
+};
+
+const QueuedRows = struct {
+    req: types.BatchRequest,
+    fence: metadata.CatalogRouteFence,
+    deadline: u64,
+    quorum: ConsensusWait,
+
+    fn singleKey(self: QueuedRows) ?[]const u8 {
+        const req = self.req;
+        const fence = self.fence;
+        if (req.sync_level != .write or req.timestamp_ns != 0 or req.commit_requires != null or
+            self.quorum.cancellation.ptr != null or fence.admission_cancellation.ptr != null or
+            fence.native_participant != null or fence.admission_sql_relation_owner != null or
+            fence.admission_relation_minter != null or fence.admission_relation_grant.len != 0 or
+            fence.admission_trigger_minter != null or fence.admission_trigger_grant.len != 0 or
+            fence.admission_body_digest != null or fence.admission_command_digest != null) return null;
+        if (req.writes.len + req.transforms.len + req.deletes.len != 1) return null;
+        if (req.writes.len == 1) {
+            if (req.writes[0].prepared_domain != null or req.writes[0].json_null_fields.len != 0) return null;
+            return req.writes[0].key;
+        }
+        if (req.transforms.len == 1) return req.transforms[0].key;
+        return req.deletes[0];
+    }
+
+    fn matches(self: QueuedRows, other: QueuedRows) bool {
+        const a = self.fence;
+        const b = other.fence;
+        return self.req.source_producer == other.req.source_producer and
+            self.req.document_version_scheme == other.req.document_version_scheme and
+            a.protocol == b.protocol and a.metadata_group_id == b.metadata_group_id and
+            std.meta.eql(a.metadata_incarnation, b.metadata_incarnation) and
+            a.catalog_revision == b.catalog_revision and a.table_id == b.table_id and
+            a.topology_epoch == b.topology_epoch and std.meta.eql(a.route, b.route);
+    }
+};
+
+const RowBatch = struct {
+    const capacity = 4;
+    first: QueuedRows,
+    followers: [capacity - 1]*WriteQueue.Waiter = undefined,
+    keys: [capacity][]const u8 = undefined,
+    count: usize = 0,
+    rows: [capacity]types.BatchWrite = undefined,
+    transforms: [capacity]types.DocumentTransform = undefined,
+    deletes: [capacity][]const u8 = undefined,
+
+    fn init(first: QueuedRows) RowBatch {
+        var batch: RowBatch = .{ .first = first };
+        if (first.singleKey()) |key| batch.keys[0] = key;
+        return batch;
+    }
+
+    fn tryAppend(self: *RowBatch, candidate: *WriteQueue.Waiter) bool {
+        const key = candidate.work.singleKey() orelse return false;
+        if (!self.first.matches(candidate.work)) return false;
+        for (self.keys[0 .. self.count + 1]) |existing| {
+            if (std.mem.eql(u8, key, existing)) return false;
+        }
+        self.keys[self.count + 1] = key;
+        self.followers[self.count] = candidate;
+        self.count += 1;
+        return true;
+    }
+
+    fn combined(self: *RowBatch) QueuedRows {
+        var work = self.first;
+        var num_rows: usize = 0;
+        var num_transforms: usize = 0;
+        var num_deletes: usize = 0;
+        for (0..self.count + 1) |i| {
+            const next = if (i == 0) self.first else self.followers[i - 1].work;
+            if (next.req.writes.len > 0) {
+                self.rows[num_rows] = next.req.writes[0];
+                num_rows += 1;
+            } else if (next.req.transforms.len > 0) {
+                self.transforms[num_transforms] = next.req.transforms[0];
+                num_transforms += 1;
+            } else {
+                self.deletes[num_deletes] = next.req.deletes[0];
+                num_deletes += 1;
+            }
+            work.deadline = @min(work.deadline, next.deadline);
+            work.quorum.clock.deadline_ns = @min(work.quorum.clock.deadline_ns.?, next.quorum.clock.deadline_ns.?);
+        }
+        work.req.writes = self.rows[0..num_rows];
+        work.req.transforms = self.transforms[0..num_transforms];
+        work.req.deletes = self.deletes[0..num_deletes];
+        return work;
     }
 };
 
@@ -611,7 +779,13 @@ const ConsensusWait = struct {
     /// Peer RPC timeouts are independent of the caller's routing budget.
     /// Wait on that budget and join the peer task before releasing its
     /// borrowed command bytes or the structural admission held by routed.
-    fn run(self: ConsensusWait, comptime phase: enum { admission, row }, comptime call: anytype, args: anytype) !u64 {
+    const Phase = enum { admission, row };
+
+    fn run(self: ConsensusWait, comptime phase: Phase, comptime call: anytype, args: anytype) !u64 {
+        return self.runTracked(phase, call, args, null);
+    }
+
+    fn runTracked(self: ConsensusWait, comptime phase: Phase, comptime call: anytype, args: anytype, dispatched: ?*bool) !u64 {
         const Task = struct {
             fn run(io: std.Io, arguments: @TypeOf(args), done: *std.Io.Event) anyerror!u64 {
                 defer done.set(io);
@@ -621,6 +795,7 @@ const ConsensusWait = struct {
         const io = self.io;
         var done: std.Io.Event = .unset;
         var task = io.concurrent(Task.run, .{ io, args, &done }) catch return error.PreDispatchDecisionAdmissionUnavailable;
+        if (dispatched) |flag| flag.* = true;
         defer _ = task.cancel(io) catch {};
         self.wait(&done) catch |err| {
             // Only a reply from the peer can prove another row won the

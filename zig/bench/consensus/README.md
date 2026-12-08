@@ -471,3 +471,17 @@ Four interleaved trials per batch size used the same queued QuePaxa executable w
 | 8 | 2,255.8 | 2,171.6 | 66.1 ms | 68.4 ms |
 
 Relative to one-row requests, the median matched throughput multipliers were 1.90× for inserts and 1.87× for updates at two rows, 3.69× and 3.79× at four rows, and 7.14× and 7.18× at eight rows. These measurements use client-side batching. A server-side batching benchmark must submit independent requests and verify each acknowledgement and durable outcome.
+
+#### Server-side local batching
+
+The opt-in mount limit lets a queued proposer share one native command among up to four waiting single-row writes with the same route and distinct keys. The fixture enables it with `ANTFLY_TEST_QUEPAXA_LOCAL_BATCH=4`. The experiment admits simple local tables and uses the earliest caller deadline. Each caller gets a success response after shared durable application. A proposal that may have entered consensus can produce an unknown outcome for the whole cohort. Replaying richer table profiles and delivering individual semantic rejections still need qualification.
+
+Four interleaved trials per load sent 96 independent inserts and 96 independent increment updates through the candidate, its prior QuePaxa build, and both Raft fixture modes. The thirty-two trials recovered all 3,072 documents on cold majorities. At sixteen clients the candidate used 49 or 50 proposer slots for 192 requests. The median matched gains were 3.69× on inserts and 3.85× on updates, with p99 down 69.2% and 68.0%. The one-client trials used one slot per request and changed throughput by +1.0% and −1.4%. [Per-trial results and executable digests](results/native-rows-local-batching-experiment-macos-arm64.jsonl)
+
+| Sixteen-client path | Inserts/s | Updates/s | Insert p99 | Update p99 |
+| --- | ---: | ---: | ---: | ---: |
+| Prior QuePaxa | 336.9 | 322.1 | 52.0 ms | 56.4 ms |
+| QuePaxa with local batching | 1,255.7 | 1,239.1 | 15.9 ms | 18.0 ms |
+| Routed Raft | 1,379.2 | 1,458.0 | 22.0 ms | 26.7 ms |
+
+The opt-in process test recovered 64 same-key updates and 64 independent inserts from a cold majority running the previous executable. The updates each used their own slot, and the inserts used 17 slots. The `quepaxa-local-batch-recovery-test` target also withholds both follower vote replies for a cohort, kills its proposer, and verifies every row of that cohort from the cold majority. Pass `-- --previous-binary /path/to/quepaxa-test-replica` to exercise cold recovery with an older executable.

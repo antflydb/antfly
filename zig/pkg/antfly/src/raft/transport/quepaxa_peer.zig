@@ -246,9 +246,14 @@ pub fn Peer(comptime Log: type) type {
             return self.startAfter(null, request_id, bytes, false);
         }
 
-        fn startAfter(self: *Self, prefix: ?u64, request_id: u128, bytes: []const u8, control: bool) !Start {
-            if (self.config.max_frame_bytes < @max(Wire.vote_frame_size, Wire.record_with_content_overhead) or bytes.len > self.config.max_frame_bytes - Wire.record_with_content_overhead)
+        /// Validate local admission before retaining payload or contacting a voter.
+        pub fn validateProposalSize(self: *const Self, bytes: usize) !void {
+            if (self.config.max_frame_bytes < @max(Wire.vote_frame_size, Wire.record_with_content_overhead) or bytes > self.config.max_frame_bytes - Wire.record_with_content_overhead)
                 return error.FrameTooLarge;
+        }
+
+        fn startAfter(self: *Self, prefix: ?u64, request_id: u128, bytes: []const u8, control: bool) !Start {
+            try self.validateProposalSize(bytes.len);
             const value = if (control) Log.sealDigest(bytes) else Log.digest(request_id, bytes);
             const protection = try self.lockForMutation();
             defer self.unlockAfterMutation(protection);

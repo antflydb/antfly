@@ -1714,6 +1714,68 @@ def exercise_mixed_votes(binary, previous, directory):
             node.kill(verify=False)
 
 
+def exercise_local_write_batches(binary, previous, directory):
+    root = directory / "local-write-batches"
+    root.mkdir()
+    nodes = [Replica(binary, root, i) for i in range(3)]
+    leader = nodes[0]
+
+    def start(voters, mode):
+        for voter in voters:
+            nodes[voter].start(mode)
+        routes = " ".join(node.url for node in nodes)
+        for voter in voters:
+            nodes[voter].check(routes, "configured")
+
+    def stream(payloads):
+        leader.send(f"batch-stream docs 16 {len(payloads)}")
+        for payload in payloads:
+            leader.send(json.dumps({"sync_level": "write", **payload}))
+        samples = json.loads(leader.receive())["samples"]
+        expect(len(samples), len(payloads))
+        expect([item["failure"] for item in samples if item["failure"]], [])
+
+    try:
+        start((0, 1, 2), "table-create")
+        leader.check('batch docs {"inserts":{"a-tally":{"count":0}}}', "ok")
+        count = 64
+        increment = {
+            "transforms": [
+                {
+                    "key": "a-tally",
+                    "operations": [{"op": "$inc", "path": "count", "value": 1}],
+                }
+            ]
+        }
+        before = int(leader.request("wal-pairs"))
+        stream([increment] * count)
+        # Every request overlaps on a key, so each consumes its own slot.
+        expect(int(leader.request("wal-pairs")) - before, count)
+
+        inserts = {f"b-{index:04d}": {"count": index} for index in range(count)}
+        before = int(leader.request("wal-pairs"))
+        stream([{"inserts": {key: value}} for key, value in inserts.items()])
+        slots = int(leader.request("wal-pairs")) - before
+        if not 0 < slots < count:
+            raise AssertionError(f"{count} independent writes consumed {slots} slots")
+        for node in nodes:
+            node.kill()
+        if previous:
+            for node in nodes[1:]:
+                node.binary = previous
+        start((1, 2), "table-recover")
+        json.loads(nodes[1].request("read", retry_writer=True))
+        for key, row in {**inserts, "a-tally": {"count": count}}.items():
+            expect(json.loads(nodes[1].request(f"lookup read_index {key}")), row)
+        print(
+            f"Local write batching recovered {count} overlapping updates and "
+            f"{count} independent inserts chosen in {slots} slots on a cold majority."
+        )
+    finally:
+        for node in nodes:
+            node.kill(verify=False)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("binary", type=Path)
@@ -1740,6 +1802,8 @@ if __name__ == "__main__":
         if args.previous_binary:
             exercise_mixed_votes(binary, args.previous_binary.resolve(), directory)
             print("Mixed-version native votes and cold recovery passed.")
+        if int(os.environ.get("ANTFLY_TEST_QUEPAXA_LOCAL_BATCH", "1")) > 1:
+            exercise_local_write_batches(binary, args.previous_binary, directory)
     print(
         "Process recovery passed at reciprocal agent placement, metadata host placement, metadata and table voter enrollment, fenced metadata publication, vote, decision, application, document projection, native mutation, cross-shard decision delivery, history import and epoch activation boundaries."
     )

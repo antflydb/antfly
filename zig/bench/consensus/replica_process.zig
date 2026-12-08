@@ -676,7 +676,11 @@ pub fn main(init: std.process.Init) !void {
     if (documents_enabled) {
         recipient = .initWithBackendRuntime(root, documents.delegate.write_source.catalog, documents.delegate.write_source.backend_runtime);
         if (table_mode) {
-            mounted = .{ .peer = &peer, .sink = &sink, .binding = table_binding, .apply = &documents.delegate };
+            const local_batch = if (init.environ_map.get("ANTFLY_TEST_QUEPAXA_LOCAL_BATCH")) |value|
+                try std.fmt.parseInt(usize, value, 10)
+            else
+                1;
+            mounted = .{ .peer = &peer, .sink = &sink, .binding = table_binding, .apply = &documents.delegate, .max_local_batch = local_batch };
             registration = try table_host.mountReplica(&router, &mounted);
             _ = recipient.withRaftBatcher(table_host.batcher());
             table_reads = .init(root, recipient.catalog, table_host.readSafetyBarrier());

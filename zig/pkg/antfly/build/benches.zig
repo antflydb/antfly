@@ -346,6 +346,14 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     crash_test.has_side_effects = true;
     b.step("quepaxa-process-test", "Kill and cold-restart independent QuePaxa voting processes").dependOn(&crash_test.step);
 
+    const local_batch_recovery = b.addSystemCommand(&.{"python3"});
+    local_batch_recovery.addFileArg(b.path("bench/consensus/local_batch_recovery.py"));
+    local_batch_recovery.addArtifactArg(replica_exe);
+    local_batch_recovery.addPassthruArgs();
+    local_batch_recovery.setCwd(b.path("."));
+    local_batch_recovery.has_side_effects = true;
+    b.step("quepaxa-local-batch-recovery-test", "Recover a chosen write cohort after losing all proposer replies").dependOn(&local_batch_recovery.step);
+
     const raft_replica_module = b.createModule(.{
         .root_source_file = b.path("bench/consensus/raft_replica_process.zig"),
         .target = target,
