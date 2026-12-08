@@ -57429,7 +57429,7 @@ test "audio read HTTP leaf shares request admission and releases work on decode 
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model_manifest.json", .data = "{\"type\":\"generator\"}" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model_manifest.json", .data = "{\"type\":\"generator\",\"inputs\":[\"text\",\"audio\"]}" });
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
     defer a.free(path);
     var node = try Node.init(a, .{ .max_concurrent_requests = 1, .max_work_units = 256 });
