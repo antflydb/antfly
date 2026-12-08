@@ -480,8 +480,13 @@ memberships in the same transaction as publication. Repeated publications
 with the same artifact and source table require no additional audience
 record. Upgrades preserve the negotiated format of merges already in
 progress.
-An ordinary portable backup may be restored into a catalog with different
-table identities. Its restore requires independent source qualification.
+Ordinary AFB2 backups that contain recorded audiences require reader
+version 11. Restore preserves each recorded source under the archive
+manifest's SHA-256 digest. Native search denies use of a selected
+artifact while its restored sources remain unqualified. Re-export
+preserves the original archive scope. Installing destination bindings
+for those sources and qualifying older archives without audience
+records remain open.
 
 The owner can return the union of recorded source identities for selected
 artifact names in one storage snapshot. A missing entry provides no

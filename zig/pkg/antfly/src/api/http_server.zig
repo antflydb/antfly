@@ -19202,6 +19202,8 @@ pub const ApiHttpServer = struct {
                 defer result.deinit(a);
                 const ids = try std.json.parseFromSliceLeaky([]const []const u8, a, result.json, .{ .allocate = .alloc_always });
                 for (ids) |id| {
+                    if (@import("antfly_local_sources").storage_db_enrichment_context_dependency_store.isUnqualifiedRestoredAudience(id))
+                        return error.Forbidden;
                     if (allowed.contains(id)) continue;
                     if (id.len == 0) {
                         try lineage.sources.put(a, owner.name, .{});

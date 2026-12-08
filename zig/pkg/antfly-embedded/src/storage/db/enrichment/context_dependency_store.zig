@@ -82,6 +82,11 @@ pub const pivot_family: u8 = 0x06;
 /// Cumulative source identities of successfully published context assets.
 pub const publication_audience_family: u8 = 0x0b;
 pub const publication_audience_prefix = familyPrefix(publication_audience_family);
+pub const restored_audience_identity_prefix = "restore:";
+
+pub fn isUnqualifiedRestoredAudience(identity: []const u8) bool {
+    return std.mem.startsWith(u8, identity, restored_audience_identity_prefix);
+}
 
 pub const max_reasons: usize = 8;
 pub const default_retain_versions: u32 = 16;
@@ -1804,16 +1809,31 @@ fn publicationAudiencePrefixAlloc(alloc: Allocator, artifact: []const u8) ![]u8 
 }
 
 pub fn validatePublicationAudienceEntry(key: []const u8, value: []const u8) !void {
-    if (value.len != 0 or !std.mem.startsWith(u8, key, &publication_audience_prefix)) return error.InvalidDependencyState;
+    if (value.len != 0) return error.InvalidDependencyState;
+    _ = try publicationAudienceIdentityOffset(key);
+}
+
+pub fn publicationAudienceIdentityOffset(key: []const u8) !usize {
+    if (!std.mem.startsWith(u8, key, &publication_audience_prefix)) return error.InvalidDependencyState;
     const start = publication_audience_prefix.len;
     var i = start;
     while (i + 1 < key.len) : (i += 1) {
         if (key[i] != 0) continue;
-        if (key[i + 1] == 0 and i != start) return;
+        if (key[i + 1] == 0 and i != start) return i + 2;
         if (key[i + 1] != 0xff) break;
         i += 1;
     }
     return error.InvalidDependencyState;
+}
+
+/// Keep the original source identity under its archive's manifest digest.
+/// Re-exporting a restored record preserves its original qualification scope.
+pub fn rebindPublicationAudienceToArchive(alloc: Allocator, key: []const u8, manifest_digest: Digest) ![]const u8 {
+    const offset = try publicationAudienceIdentityOffset(key);
+    const identity = key[offset..];
+    if (isUnqualifiedRestoredAudience(identity)) return key;
+    const hex = std.fmt.bytesToHex(manifest_digest, .lower);
+    return std.mem.concat(alloc, u8, &.{ key[0..offset], restored_audience_identity_prefix, &hex, ":", identity });
 }
 
 /// The frontier includes every declared source, even an empty result.
@@ -1877,7 +1897,7 @@ pub fn requirePublicationAudience(
 
         fn visit(ptr: *anyopaque, identity: []const u8) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (std.sort.binarySearch([]const u8, self.allowed, identity, compare) == null)
+            if (isUnqualifiedRestoredAudience(identity) or std.sort.binarySearch([]const u8, self.allowed, identity, compare) == null)
                 return error.Forbidden;
         }
     };

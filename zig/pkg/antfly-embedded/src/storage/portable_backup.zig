@@ -1199,9 +1199,10 @@ fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableO
     metadata_batch_bytes = 0;
 
     if (source_copy) |proof| {
-        if (proof.scope.fence.role == .merge_source) try exportSourceContextAudience(alloc, scan, out);
+        if (proof.scope.fence.role == .merge_source)
+            try exportSourceContextAudience(alloc, scan, out, backup_bundle.context_audience_source_copy_reader_version);
         try exportSourceProofs(alloc, scan, out, source_range.?, proof.scope.namespace());
-    }
+    } else try exportSourceContextAudience(alloc, scan, out, backup_bundle.context_audience_restore_reader_version);
 
     // These owner-routed records are excluded from general metadata/data
     // traversal. Only the certified source-copy format may carry them; cohort
@@ -1791,7 +1792,7 @@ fn deinitKeyValueBatch(alloc: Allocator, batch: *std.ArrayListUnmanaged(backup_c
 /// A merge rebuilds indexes over the donor's copied records in the same
 /// catalog. The entire audience can affect those indexes after the transfer,
 /// even when a source no longer appears in the donor's retained rows.
-fn exportSourceContextAudience(alloc: Allocator, scan: anytype, out: *PortableOutput) !void {
+fn exportSourceContextAudience(alloc: Allocator, scan: anytype, out: *PortableOutput, reader_version: u32) !void {
     var cursor = try scan.openCursor();
     defer cursor.close();
     var batch: std.ArrayListUnmanaged(backup_codec.KeyValueEntry) = .empty;
@@ -1808,7 +1809,7 @@ fn exportSourceContextAudience(alloc: Allocator, scan: anytype, out: *PortableOu
             errdefer alloc.free(key);
             try batch.append(alloc, .{ .key = key, .value = &.{} });
         }
-        out.min_reader_version = @max(out.min_reader_version, backup_bundle.context_audience_source_copy_reader_version);
+        out.min_reader_version = @max(out.min_reader_version, reader_version);
         batch_bytes += entry.key.len + 8;
         if (batch_bytes >= batch_target_bytes) {
             try flushMetadataBatch(alloc, out, &batch);
@@ -1866,6 +1867,7 @@ pub fn isPortableStoreKey(key: []const u8) bool {
     if (key.len == 0) return false;
     return key[0] == internal_keys.user_namespace or
         key[0] == internal_keys.identity_namespace or
+        std.mem.startsWith(u8, key, &context_dependency.publication_audience_prefix) or
         std.mem.startsWith(u8, key, source_proof_batch.import_prefix) or
         isPortableMetadataKey(key);
 }
@@ -2570,6 +2572,7 @@ const CohortImportCheckpoint = struct {
     scope: [32]u8,
     proof_digest: [32]u8,
     min_afb_reader: u32 = backup_bundle.base_afb_reader_version,
+    audience_archive_scope: ?[32]u8 = null,
     object_count: u32 = 0,
     footer_offset: u64 = 0,
     ordinal: u32 = 0,
@@ -2658,6 +2661,7 @@ const StagedImportProof = union(enum) {
 fn loadCohortArchive(alloc: Allocator, store: *DocStore, proof: StagedImportProof, state: CohortImportCheckpoint) !PortableArchiveValidation {
     var archive: PortableArchiveValidation = .{ .format_version = 2, .min_afb_reader = state.min_afb_reader, .cohort = if (proof == .cohort) proof.cohort else null, .source_copy = if (proof == .source_copy) proof.source_copy else null, .staging_store = store, .snapshot_alloc = alloc, .durable_schemas = true, .document_row_count = state.rows, .saw_document_block = state.saw_rows, .saw_relational_rows = state.saw_relational, .saw_document_rows = state.saw_document };
     errdefer archive.deinit(alloc);
+    archive.audience_archive_scope = state.audience_archive_scope;
     if (state.source_integrity_last_key.len > archive.source_integrity_last_key.len) return error.InvalidRestoreSourceCheckpoint;
     @memcpy(archive.source_integrity_last_key[0..state.source_integrity_last_key.len], state.source_integrity_last_key);
     archive.source_integrity_last_key_len = state.source_integrity_last_key.len;
@@ -2797,6 +2801,8 @@ fn importStagedFilePage(alloc: Allocator, store: *DocStore, io: std.Io, file: st
         var locators: std.ArrayListUnmanaged(KVPair) = .empty;
         const manifest = reader.manifest.?.value;
         state.min_afb_reader = manifest.compatibility.min_afb_reader;
+        if (proof != .source_copy and state.min_afb_reader >= backup_bundle.context_audience_restore_reader_version)
+            state.audience_archive_scope = audienceArchiveScope(block.payload);
         for (manifest.objects, 0..) |object, ordinal| {
             try cancellation.check();
             const index = backup_bundle.blobIndex(manifest.blobs, object.sha256) orelse return error.InvalidBackupManifest;
@@ -2937,15 +2943,16 @@ fn importStagedFilePage(alloc: Allocator, store: *DocStore, io: std.Io, file: st
         if (block.block_type == .metadata_batch) {
             if (state.saw_rows) return error.InvalidBackupManifest;
             const entries = try backup_codec.decodeKeyValueBatch(owned, block.payload);
+            try validateMetadataEntries(alloc, entries, &archive);
             for (entries) |entry| {
-                const previous = store.get(owned, entry.key) catch |err| switch (err) {
+                const key = try restoreMetadataKey(owned, entry.key, &archive);
+                const previous = store.get(owned, key) catch |err| switch (err) {
                     error.NotFound => null,
                     else => return err,
                 };
                 if (previous != null) return error.InvalidMetadataBatch;
+                try writes.append(owned, .{ .key = key, .value = entry.value });
             }
-            try validateMetadataEntries(alloc, entries, &archive);
-            for (entries) |entry| try writes.append(owned, .{ .key = entry.key, .value = entry.value });
         } else {
             // Validate framing for other objects, but neither source document
             // IDs nor derived artifact data is part of the logical decoder.
@@ -3625,6 +3632,8 @@ fn validateAndImportPortableStagingAfterHeader(
             defer manifest.deinit();
             if (manifest.value.representation != .portable) return error.BackupArtifactFormatMismatch;
             archive.min_afb_reader = manifest.value.compatibility.min_afb_reader;
+            if (opts.source_copy == null and archive.min_afb_reader >= backup_bundle.context_audience_restore_reader_version)
+                archive.audience_archive_scope = audienceArchiveScope(block.payload);
             saw_bundle_manifest = true;
         }
         if (!probe.metadata_primed and block.block_type == .metadata_batch and archive.saw_document_block)
@@ -3795,6 +3804,8 @@ fn validatePortableImportReader(alloc: Allocator, reader: anytype, opts: ImportO
             defer manifest.deinit();
             if (manifest.value.representation != .portable) return error.BackupArtifactFormatMismatch;
             archive.min_afb_reader = manifest.value.compatibility.min_afb_reader;
+            if (opts.source_copy == null and archive.min_afb_reader >= backup_bundle.context_audience_restore_reader_version)
+                archive.audience_archive_scope = audienceArchiveScope(block.payload);
             saw_bundle_manifest = true;
         }
         if (!probe.metadata_primed and header.format_version == backup_codec.format_version and
@@ -3888,6 +3899,7 @@ const ArchiveSchemaLayout = struct {
 const PortableArchiveValidation = struct {
     format_version: u32,
     min_afb_reader: u32 = backup_bundle.base_afb_reader_version,
+    audience_archive_scope: ?[32]u8 = null,
     cohort: ?CohortProof = null,
     saw_cohort: bool = false,
     detach_uncoordinated_cohort: bool = false,
@@ -4573,6 +4585,29 @@ test "portable merge source copy preserves recorded context audiences" {
     try exportPortableToWriter(alloc, &donor, &ordinary.writer);
     try importPortable(alloc, &decoder, ordinary.written());
     try std.testing.expectError(error.NotFound, decoder.get(alloc, key));
+    {
+        var raw = backup_codec.SliceReader.init(ordinary.written());
+        var reader = try PortableArchiveReader(backup_codec.SliceReader).init(&raw);
+        defer reader.deinit(alloc);
+        const manifest = try reader.readBlock(alloc);
+        defer alloc.free(manifest.payload);
+        try std.testing.expectEqual(backup_codec.BlockType.bundle_manifest, manifest.block_type);
+        try std.testing.expectEqual(backup_bundle.context_audience_restore_reader_version, reader.manifest.?.value.compatibility.min_afb_reader);
+        const manifest_digest = std.fmt.bytesToHex(audienceArchiveScope(manifest.payload), .lower);
+        const expected = try std.fmt.allocPrint(alloc, "restore:{s}:srv:123", .{manifest_digest});
+        defer alloc.free(expected);
+        var snapshot = try decoder.beginReadTxn();
+        defer snapshot.abort();
+        var source_reader: context_dependency.TxnReader(@TypeOf(snapshot)) = .{ .txn = &snapshot };
+        const audience = try context_dependency.publicationAudienceAlloc(alloc, source_reader.reader(), &.{"summary"});
+        defer {
+            for (audience) |member| alloc.free(member);
+            alloc.free(audience);
+        }
+        try std.testing.expectEqualDeep(@as([]const []const u8, &.{expected}), audience);
+        try std.testing.expectError(error.Forbidden, context_dependency.requirePublicationAudience(alloc, source_reader.reader(), &.{"summary"}, &.{"srv:123"}));
+        try std.testing.expectError(error.Forbidden, context_dependency.requirePublicationAudience(alloc, source_reader.reader(), &.{"summary"}, audience));
+    }
 
     var legacy: PortableArchiveValidation = .{ .format_version = 2, .min_afb_reader = backup_bundle.portable_shards_reader_version, .source_copy = proof, .saw_source_copy = true };
     defer legacy.deinit(alloc);
@@ -5104,9 +5139,11 @@ fn validateMetadataEntries(
 ) !void {
     for (entries) |entry| {
         if (std.mem.startsWith(u8, entry.key, &context_dependency.publication_audience_prefix)) {
-            const proof = archive.source_copy orelse return error.SourceCopyRestoreUnsupported;
-            if (!archive.saw_source_copy or proof.scope.fence.role != .merge_source or
-                archive.min_afb_reader < backup_bundle.context_audience_source_copy_reader_version)
+            if (archive.source_copy) |proof| {
+                if (!archive.saw_source_copy or proof.scope.fence.role != .merge_source or
+                    archive.min_afb_reader < backup_bundle.context_audience_source_copy_reader_version)
+                    return error.SourceCopyRestoreUnsupported;
+            } else if (archive.min_afb_reader < backup_bundle.context_audience_restore_reader_version)
                 return error.SourceCopyRestoreUnsupported;
             try context_dependency.validatePublicationAudienceEntry(entry.key, entry.value);
             continue;
@@ -5362,6 +5399,18 @@ fn validateMetadataEntries(
     }
 }
 
+fn audienceArchiveScope(manifest_payload: []const u8) [32]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(manifest_payload, &digest, .{});
+    return digest;
+}
+
+fn restoreMetadataKey(alloc: Allocator, key: []const u8, archive: *const PortableArchiveValidation) ![]const u8 {
+    if (std.mem.startsWith(u8, key, &context_dependency.publication_audience_prefix) and archive.source_copy == null)
+        return try context_dependency.rebindPublicationAudienceToArchive(alloc, key, archive.audience_archive_scope orelse return error.SourceCopyRestoreUnsupported);
+    return key;
+}
+
 fn validateAndImportMetadataBatchPayload(
     alloc: Allocator,
     store: *DocStore,
@@ -5372,9 +5421,11 @@ fn validateAndImportMetadataBatchPayload(
     defer freeKeyValueEntries(alloc, entries);
     try validateMetadataEntries(alloc, entries, archive);
 
-    const writes = try alloc.alloc(KVPair, entries.len);
-    defer alloc.free(writes);
-    for (entries, 0..) |entry, i| writes[i] = .{ .key = entry.key, .value = entry.value };
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    const writes = try owned.alloc(KVPair, entries.len);
+    for (entries, 0..) |entry, i| writes[i] = .{ .key = try restoreMetadataKey(owned, entry.key, archive), .value = entry.value };
     if (writes.len > 0) try store.putBatch(writes, &.{});
 }
 
