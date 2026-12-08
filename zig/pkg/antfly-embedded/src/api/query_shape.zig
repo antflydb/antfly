@@ -93,7 +93,7 @@ pub fn lowerAlloc(alloc: std.mem.Allocator, body: []const u8) Error!?[]u8 {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var root = std.json.parseFromSliceLeaky(Value, arena, body, .{}) catch |err| switch (err) {
+    var root = std.json.parseFromSliceLeaky(Value, arena, body, .{ .parse_numbers = false }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         // Malformed bodies keep their existing diagnostics in the parser.
         else => return null,
@@ -217,7 +217,7 @@ const Lowering = struct {
     // -- computed values, rerank stages and post-ranking evaluation --------
 
     fn collectPrePageRefs(self: *Lowering) Error!void {
-        if (self.root.get("post_filter")) |filter| try self.collectRefs(filter);
+        if (self.root.get("post_filter")) |filter| try self.collectRefs(filter, 0);
         if (self.root.get("order_by")) |order| if (order == .array) for (order.array.items) |item| {
             if (computedPath(item)) |path| try self.addRef(.{ .string = path });
         };
@@ -228,19 +228,24 @@ const Lowering = struct {
             var it = computed.object.iterator();
             while (it.next()) |entry| if (isInferenceExpression(entry.value_ptr.*)) {
                 try self.pre_page.put(self.arena, entry.key_ptr.*, {});
+                const call = entry.value_ptr.object;
+                if (call.get("input")) |input| try self.collectRefs(input, 0);
+                if (call.get("args")) |args| if (args == .array and args.array.items.len > 0) try self.collectRefs(args.array.items[0], 0);
             };
         };
     }
 
-    fn collectRefs(self: *Lowering, value: Value) Error!void {
+    fn collectRefs(self: *Lowering, value: Value, depth: usize) Error!void {
+        if (depth > 128) return error.InvalidQueryRequest;
         switch (value) {
             .object => |object| {
                 var it = object.iterator();
                 while (it.next()) |entry| {
-                    if (std.mem.eql(u8, entry.key_ptr.*, "ref")) try self.addRef(entry.value_ptr.*) else try self.collectRefs(entry.value_ptr.*);
+                    if (std.mem.eql(u8, entry.key_ptr.*, "literal")) continue;
+                    if (std.mem.eql(u8, entry.key_ptr.*, "ref")) try self.addRef(entry.value_ptr.*) else try self.collectRefs(entry.value_ptr.*, depth + 1);
                 }
             },
-            .array => |array| for (array.items) |item| try self.collectRefs(item),
+            .array => |array| for (array.items) |item| try self.collectRefs(item, depth + 1),
             else => {},
         }
     }
@@ -887,6 +892,7 @@ fn isSemanticKey(key: []const u8) bool {
 fn isInferenceExpression(value: Value) bool {
     switch (value) {
         .object => |object| {
+            if (object.contains("literal")) return false;
             if (object.get("call")) |call| if (call == .string and std.mem.startsWith(u8, call.string, "ai_")) return true;
             for (object.values()) |child| if (isInferenceExpression(child)) return true;
             return false;
@@ -976,6 +982,15 @@ test "api query contract shape leaves legacy requests untouched" {
     try std.testing.expect((try lowerAlloc(alloc, "{\"full_text_search\":{\"match_all\":{}},\"limit\":3}")) == null);
     try std.testing.expect((try lowerAlloc(alloc, "{\"query\":{\"term\":{\"field\":\"status\",\"value\":\"x\"}}}")) == null);
     try std.testing.expect((try lowerAlloc(alloc, "not json")) == null);
+}
+
+test "api query contract stage lowering preserves numeric literals exactly" {
+    const a = std.testing.allocator;
+    const lowered = (try lowerAlloc(a,
+        \\{"execution":{"profile":true},"query":{"range":{"amount":{"gte":9007199254740993.1250}}}}
+    )).?;
+    defer a.free(lowered);
+    try std.testing.expect(std.mem.indexOf(u8, lowered, "9007199254740993.1250") != null);
 }
 
 test "api query contract shape preserves graph literals and nested execution settings" {
@@ -1073,6 +1088,14 @@ test "api query contract shape runs pure computed values inside evaluation when 
         \\   "where":{"gt":[{"ref":"length"},{"literal":100}]},
         \\   "aggregation_scope":"evaluated"},
         \\ "select":{"title_lc":{"call":"lower","args":[{"field":"title"}]}}}
+    );
+}
+
+test "api query contract inference inputs can reference pure computed fields" {
+    try expectLowered(
+        \\{"rerank":[{"evaluate":{"candidate_count":4}}],"computed":{"evidence":{"field":"body"},"score":{"call":"ai_probability","input":{"ref":"evidence"},"statement":"yes","decider":"model"}}}
+    ,
+        \\{"evaluate":{"candidate_count":4,"projection":{"evidence":{"field":"body"}},"compute":{"score":{"call":"ai_probability","input":{"ref":"evidence"},"statement":"yes","decider":"model"}}}}
     );
 }
 

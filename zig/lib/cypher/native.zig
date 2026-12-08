@@ -1685,9 +1685,11 @@ pub fn Adapter(comptime DB: type, comptime GraphIndex: type, comptime EdgeScanCu
                 try checkpoint(ptr);
                 const db = try self.selected(identity.table);
                 const authorization = try self.readAuthorization(temporary, identity.table);
-                var document = (try db.getCypherArtifactDocument(temporary, identity.key, try pointOptions(.{ .row_policy_principal_proof = authorization.proof, .row_policy_database = authorization.database, .execution_deadline_ns = authorization.deadline_ns }, authorization.privacy_policy_version))) orelse return null;
-                defer document.deinit(temporary);
-                return self.node(a, identity.table, identity.key, document.json);
+                if (try db.getCypherArtifactDocument(temporary, identity.key, try pointOptions(.{ .row_policy_principal_proof = authorization.proof, .row_policy_database = authorization.database, .execution_deadline_ns = authorization.deadline_ns }, authorization.privacy_policy_version))) |artifact| {
+                    var document = artifact;
+                    defer document.deinit(temporary);
+                    return self.node(a, identity.table, identity.key, document.json);
+                }
             };
             if (comptime @hasDecl(DB, "cypherDocumentKeyAllowed")) {
                 if (!DB.cypherDocumentKeyAllowed(identity.key)) return null;

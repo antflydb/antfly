@@ -39187,7 +39187,7 @@ pub const DB = struct {
     /// An artifact's public payload as a Cypher node, readable exactly when
     /// its source document is readable under `opts` (row policy, privacy).
     pub fn getCypherArtifactDocument(self: *DB, alloc: Allocator, key: []const u8, opts: types.LookupOptions) !?types.LookupResult {
-        var ref = (try artifact_ids.decodeArtifactPublicIdAlloc(alloc, key)) orelse return null;
+        var ref = (try artifact_ids.graphArtifactRef(alloc, key)) orelse return null;
         defer ref.deinit(alloc);
         var source = (try self.getDocument(alloc, ref.document_id, opts)) orelse return null;
         source.deinit(alloc);
@@ -101599,6 +101599,9 @@ test "db _hierarchy graph traverses _contains edges in position order with edge 
     try std.testing.expectEqual(@as(usize, 1), up.graph_results[0].nodes.len);
     try std.testing.expectEqualStrings("doc:h", up.graph_results[0].nodes[0].key);
 
+    try db.batch(.{ .writes = &.{.{ .key = "af1:report", .value = "{}" }}, .sync_level = .write });
+    try testing_fixtures.installDocumentUnits(&db, alloc, "af1:report", "document_units_v1", 1);
+
     // Republish between capture and traversal. Each reader sees its own revision.
     var fence = (try db.tryStatementReadFence()) orelse return error.CypherSnapshotNotReady;
     defer fence.release();
@@ -101608,6 +101611,9 @@ test "db _hierarchy graph traverses _contains edges in position order with edge 
     try testing_fixtures.installDocumentUnits(&db, alloc, "doc:h", "document_units_v1", 1);
     var pinned = try db.graphEdgesForCypherPinnedSnapshot(alloc, &cut, "_hierarchy", "doc:h", &.{}, .out, null, .{ .max_edges = 10, .max_owned_bytes = 1 << 20 });
     defer pinned.deinit(alloc);
+    var prefixed = try db.graphEdgesForCypherPinnedSnapshot(alloc, &cut, "_hierarchy", "af1:report", &.{}, .out, null, .{ .max_edges = 10, .max_owned_bytes = 1 << 20 });
+    defer prefixed.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), prefixed.edges.len);
     try std.testing.expectEqual(@as(usize, 3), pinned.edges.len);
     var current = try db.search(alloc, .{ .graph_queries = &children, .limit = 0 });
     defer current.deinit();

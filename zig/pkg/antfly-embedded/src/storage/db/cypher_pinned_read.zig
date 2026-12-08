@@ -451,7 +451,7 @@ pub fn Database(comptime DB: type) type {
         }
         /// Readable exactly when the source document is readable in this cut.
         pub fn getCypherArtifactDocument(self: *@This(), a: A, key: []const u8, opts: types.LookupOptions) !?types.LookupResult {
-            var ref = (try @import("artifact_ids.zig").decodeArtifactPublicIdAlloc(a, key)) orelse return null;
+            var ref = (try @import("artifact_ids.zig").graphArtifactRef(a, key)) orelse return null;
             defer ref.deinit(a);
             var source = (try self.getDocument(a, ref.document_id, opts)) orelse return null;
             source.deinit(a);

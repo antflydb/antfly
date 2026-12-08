@@ -147,7 +147,7 @@ pub fn Source(comptime DB: type) type {
             if (self.children.get(key)) |cached| return cached;
             const arena = self.arena.allocator();
             var out = std.ArrayListUnmanaged(Child).empty;
-            const ref = try artifact_ids.decodeArtifactPublicIdAlloc(arena, key);
+            const ref = try artifact_ids.graphArtifactRef(arena, key);
             const enrichments = if (self.pinned) |cut| cut.hierarchy_enrichments else self.db.core.index_manager.enrichments.items;
             if (ref) |artifact| {
                 // Units contain the chunks derived from them; other
@@ -183,7 +183,7 @@ pub fn Source(comptime DB: type) type {
         /// The parent of `key`, or null for a source document.
         pub fn parentOf(self: *Self, key: []const u8) !?[]const u8 {
             const arena = self.arena.allocator();
-            const artifact = (try artifact_ids.decodeArtifactPublicIdAlloc(arena, key)) orelse return null;
+            const artifact = (try artifact_ids.graphArtifactRef(arena, key)) orelse return null;
             if (artifact.kind == .chunk) if (artifact.unit_id) |unit_id| {
                 if (artifact.source) |source| if (source.kind == .asset) {
                     return try artifact_ids.artifactPublicIdAlloc(arena, .{
@@ -453,7 +453,7 @@ pub const SourceDocumentAdmission = struct {
         for (nodes, sources) |node, *source| {
             source.* = node;
             if (node.table != null) continue;
-            if (try artifact_ids.decodeArtifactPublicIdAlloc(arena, node.key)) |artifact| source.key = artifact.document_id;
+            if (try artifact_ids.graphArtifactRef(arena, node.key)) |artifact| source.key = artifact.document_id;
         }
         return try self.inner.filterAlloc(alloc, sources);
     }
