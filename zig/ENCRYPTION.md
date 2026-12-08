@@ -420,7 +420,7 @@ for a proxy on the same host as Antfly. Use a build linked to OpenSSL
 3.5 or later with the selected hybrid group enabled. Both listeners
 require TLS 1.3 with AES-256-GCM and default to `X25519MLKEM768`. Set
 `ANTFLY_PQ_TLS_GROUP=SecP384r1MLKEM1024` to require the hybrid group with
-ML-KEM-1024. Use a single group to enforce that choice. Keep the
+ML-KEM-1024. The configuration accepts only these two values. Keep the
 Antfly HTTP listener and `pgwire.bind_host` on `127.0.0.1` and point
 the proxy's backend ports at those listeners. Enable Antfly
 authentication and provision a certificate whose names cover both
@@ -484,9 +484,17 @@ actual group on each endpoint and require a classical-only handshake
 to fail before enabling the policy in production.
 [Go SDK](../go/pkg/sdk/README.md#require-hybrid-post-quantum-tls) · [S3 TLS policy](../docs/reference/s3-storage.md#tls-key-exchange) · [CLI TLS policy](../docs/reference/cli-packaging.md#connecting-to-the-antfly-api) · [TLS hybrid groups](https://www.rfc-editor.org/rfc/rfc10024.html) · [NIST ML-KEM](https://csrc.nist.gov/pubs/fips/203/final)
 
-Hybrid key establishment protects session confidentiality. The server
-certificate and handshake signature have their own migration
-requirements. The separate store-root migration adds an ML-DSA-87
+Hybrid key establishment protects session confidentiality. For
+post-quantum server authentication, supply a PEM with an ML-DSA-87 leaf
+key and a chain issued and trusted under your post-quantum PKI. Use a
+single server identity on the listener when clients must authenticate
+with ML-DSA-87. The ingress qualification also tests an ML-DSA-87
+certificate with OpenSSL and libpq, and confirms both listeners reject
+clients that accept only a classical handshake signature. Qualify
+certificate issuance, rotation and trust for every deployed client.
+[OpenSSL post-quantum TLS](https://openssl-corporation.org/post/2026-04-22-icmc26-day-2/)
+
+The separate store-root migration adds an ML-DSA-87
 verifier for initial foreign-key retirement proofs. Schema and audit
 attestations, deployment PKI and externally issued signatures need
 their own migration and recovery checks. For each durable signature
