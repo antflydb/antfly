@@ -1,0 +1,273 @@
+{
+  "host": "Stinkbug",
+  "package": {
+    "sha256": "d57a121a00b1530ddeee75577b8cd8fc3fcbd560acf980ed6a65acdfa7704cb3",
+    "revision": "97945de092d8fd148b37e708d2b4559f02123904",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig"
+  },
+  "runs": [
+    {
+      "case": "short",
+      "arm": "automatic-trace",
+      "cap": 1,
+      "code": 0,
+      "fresh_s": 4.9778855830663815,
+      "diagnostics": [
+        "+2026-12-08T13:47:15Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b-rpc/gemma-4-26B_q4_0-it.gguf",
+        "metal_a4b_resident_decode: enabled"
+      ],
+      "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "exact": true,
+      "timings": {
+        "load_model": 4100,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 198,
+        "total": 4299,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 197,
+        "decode_inner": 0,
+        "text_decode_inner": 0,
+        "total_inner": 4299
+      },
+      "output_sha256": "2abc85fb8f3c6d081899bc8d5c08904e0a129a4c6099c4b0d1451cf2611713b0",
+      "common_prefix_tokens": 1,
+      "indexed_gate_up_calls": 30,
+      "indexed_down_calls": 30,
+      "matrix_calls": 0
+    },
+    {
+      "case": "short",
+      "arm": "rollback",
+      "cap": 512,
+      "code": 0,
+      "fresh_s": 6.960703749908134,
+      "diagnostics": [
+        "+2026-12-08T13:47:20Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b-rpc/gemma-4-26B_q4_0-it.gguf",
+        "metal_a4b_resident_decode: enabled"
+      ],
+      "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "exact": true,
+      "timings": {
+        "load_model": 169,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 6610,
+        "total": 6780,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 237,
+        "decode_inner": 6372,
+        "text_decode_inner": 0,
+        "total_inner": 6780
+      },
+      "output_sha256": "a37e23913e0179daa9b33bf3194aa794099f870c20d85edf91b039e272d06641",
+      "common_prefix_tokens": 512
+    },
+    {
+      "case": "short",
+      "arm": "automatic",
+      "cap": 512,
+      "code": 0,
+      "fresh_s": 6.8837891248986125,
+      "diagnostics": [
+        "+2026-12-08T13:47:28Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b-rpc/gemma-4-26B_q4_0-it.gguf",
+        "metal_a4b_resident_decode: enabled"
+      ],
+      "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "exact": true,
+      "timings": {
+        "load_model": 170,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 6568,
+        "total": 6738,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 191,
+        "decode_inner": 6376,
+        "text_decode_inner": 0,
+        "total_inner": 6738
+      },
+      "output_sha256": "a37e23913e0179daa9b33bf3194aa794099f870c20d85edf91b039e272d06641",
+      "common_prefix_tokens": 512
+    },
+    {
+      "case": "alternate-short",
+      "arm": "automatic",
+      "cap": 512,
+      "code": 0,
+      "fresh_s": 7.0065591669408605,
+      "diagnostics": [
+        "+2026-12-08T13:47:35Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b-rpc/gemma-4-26B_q4_0-it.gguf",
+        "metal_a4b_resident_decode: enabled"
+      ],
+      "prompt_sha256": "029fd5f9e7646f8edb15aeba856fc081c8cfd5dc67e32d24b50662600897d78b",
+      "exact": true,
+      "timings": {
+        "load_model": 168,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 6570,
+        "total": 6739,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 186,
+        "decode_inner": 6383,
+        "text_decode_inner": 0,
+        "total_inner": 6739
+      },
+      "output_sha256": "1a8c5b023cc8f0411c189dd50fd5e900638d09831c8a771f501e0d3abcf26552",
+      "common_prefix_tokens": 512
+    },
+    {
+      "case": "alternate-short",
+      "arm": "rollback",
+      "cap": 512,
+      "code": 0,
+      "fresh_s": 6.933693958912045,
+      "diagnostics": [
+        "+2026-12-08T13:47:43Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b-rpc/gemma-4-26B_q4_0-it.gguf",
+        "metal_a4b_resident_decode: enabled"
+      ],
+      "prompt_sha256": "029fd5f9e7646f8edb15aeba856fc081c8cfd5dc67e32d24b50662600897d78b",
+      "exact": true,
+      "timings": {
+        "load_model": 170,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 6629,
+        "total": 6800,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 251,
+        "decode_inner": 6378,
+        "text_decode_inner": 0,
+        "total_inner": 6800
+      },
+      "output_sha256": "1a8c5b023cc8f0411c189dd50fd5e900638d09831c8a771f501e0d3abcf26552",
+      "common_prefix_tokens": 512
+    },
+    {
+      "case": "short-four",
+      "arm": "automatic",
+      "cap": 512,
+      "code": 0,
+      "fresh_s": 6.971362083102576,
+      "diagnostics": [
+        "+2026-12-08T13:47:50Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b-rpc/gemma-4-26B_q4_0-it.gguf",
+        "metal_a4b_resident_decode: enabled"
+      ],
+      "prompt_sha256": "ea73546bb0dba12aa0d96d0159dfbd84512afccb92b4d52741d9be96b11089b4",
+      "exact": true,
+      "timings": {
+        "load_model": 169,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 6548,
+        "total": 6717,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 187,
+        "decode_inner": 6360,
+        "text_decode_inner": 0,
+        "total_inner": 6717
+      },
+      "output_sha256": "e428fdecba3d3027e554d45cb7d71211e5d1c709274b8b2792faefae1aff8144",
+      "common_prefix_tokens": 512
+    },
+    {
+      "case": "short-reads",
+      "arm": "automatic",
+      "cap": 512,
+      "code": 0,
+      "fresh_s": 6.885034249979071,
+      "diagnostics": [
+        "+2026-12-08T13:47:58Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b-rpc/gemma-4-26B_q4_0-it.gguf",
+        "metal_a4b_resident_decode: enabled"
+      ],
+      "prompt_sha256": "4b27e60778b7fb8765857befddff5a4be9aec7d0b7034add33c5f34d434fe154",
+      "exact": true,
+      "timings": {
+        "load_model": 170,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 6560,
+        "total": 6731,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 194,
+        "decode_inner": 6366,
+        "text_decode_inner": 0,
+        "total_inner": 6731
+      },
+      "output_sha256": "9697601b99300b0d22d5e3fdfe99ec47bedc398baba0575c37a1ccdc8635e205",
+      "common_prefix_tokens": 512
+    },
+    {
+      "case": "short-when",
+      "arm": "automatic",
+      "cap": 512,
+      "code": 0,
+      "fresh_s": 6.86250425002072,
+      "diagnostics": [
+        "+2026-12-08T13:48:05Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b-rpc/gemma-4-26B_q4_0-it.gguf",
+        "metal_a4b_resident_decode: enabled"
+      ],
+      "prompt_sha256": "718b9e4c40879d0e9e520f0e07975f8285ce14619ab6d39324077f011bf5b6c8",
+      "exact": true,
+      "timings": {
+        "load_model": 169,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 6572,
+        "total": 6741,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 188,
+        "decode_inner": 6383,
+        "text_decode_inner": 0,
+        "total_inner": 6741
+      },
+      "output_sha256": "5d2eee08aca061eca4d941bb54a32364c5c32b5a5c51677114982601a569a7bd",
+      "common_prefix_tokens": 512
+    }
+  ],
+  "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "scope": "One traced single-output launch checks the automatic route. Two 512-output prompts are paired against the rollback on the same package in opposite order. Three more 512-output prompts check automatic output against the frozen reference."
+}

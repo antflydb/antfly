@@ -395,7 +395,77 @@
           "exact_words": 3563520
         }
       }
-    ]
+    ],
+    "cli_screen": {
+      "host": "Stinkbug",
+      "package": {
+        "sha256": "438d37173c92ec05b6e28dbd8d670b0829fc391bb60f4e93d7d79b7d37840440",
+        "compiler": "0.17.0",
+        "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+        "patch_sha256": [
+          "9ed563d432ad0180f304f10c04ecde582625dfb163cd7826b97554929616cc6f"
+        ]
+      },
+      "runs": [
+        {
+          "case": "medium",
+          "arm": "control",
+          "cap": 32,
+          "wall_s": 2.166754583013244,
+          "dispatch": [
+            "metal_ordered_gqa2_prefill: rows=870 kv_rows=870 scratch_bytes=12496 policy=auto"
+          ],
+          "hook": false,
+          "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+          "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+          "prefill_ms": 1103,
+          "decode_ms": 445
+        },
+        {
+          "case": "medium",
+          "arm": "combined",
+          "cap": 32,
+          "wall_s": 3.9010170829715207,
+          "dispatch": [
+            "metal_ordered_gqa2_prefill: rows=870 kv_rows=870 scratch_bytes=12496 policy=auto"
+          ],
+          "hook": true,
+          "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+          "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+          "prefill_ms": 1070,
+          "decode_ms": 455
+        },
+        {
+          "case": "medium",
+          "arm": "adjacent",
+          "cap": 32,
+          "wall_s": 3.857684582937509,
+          "dispatch": [
+            "metal_ordered_gqa2_prefill: rows=870 kv_rows=870 scratch_bytes=12496 policy=auto"
+          ],
+          "hook": true,
+          "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+          "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+          "prefill_ms": 1073,
+          "decode_ms": 460
+        },
+        {
+          "case": "medium",
+          "arm": "control-repeat",
+          "cap": 32,
+          "wall_s": 1.9291250839596614,
+          "dispatch": [
+            "metal_ordered_gqa2_prefill: rows=870 kv_rows=870 scratch_bytes=12496 policy=auto"
+          ],
+          "hook": false,
+          "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+          "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+          "prefill_ms": 1095,
+          "decode_ms": 454
+        }
+      ],
+      "scope": "Medium-prompt 32-output screen using an earlier Nix Zig package with the diagnostic shader hook. Controls bracket the adjacent-row and combined programs. Wall time includes diagnostic shader compilation."
+    }
   },
   "projection": {
     "host": "Wolfspider",
