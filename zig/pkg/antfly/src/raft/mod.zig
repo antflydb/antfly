@@ -25,6 +25,7 @@ pub const feature_db_reads = @import("feature_db_reads.zig");
 pub const leader_runtime = @import("leader_runtime.zig");
 pub const managed_host = @import("managed_host.zig");
 pub const read_gate = @import("read_gate.zig");
+pub const return_admission = @import("return_admission.zig");
 pub const runtime_loop = @import("runtime_loop.zig");
 pub const transition_checker = @import("transition_checker.zig");
 pub const shard_ops = @import("shard_ops.zig");

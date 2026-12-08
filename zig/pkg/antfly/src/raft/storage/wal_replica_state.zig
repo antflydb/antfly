@@ -238,6 +238,17 @@ pub const WalReplicaState = struct {
         try self.recoverStateWithReturnGuard(&guard);
         if (self.durable_snapshot.index < plan.cut or self.completed_applied_index < plan.cut)
             return error.IncompleteHandoff;
+        const configurations = [_]raft_engine.core.ConfState{ self.store.conf_state, self.store.snapshot_state.metadata.conf_state };
+        for (configurations) |current| {
+            if (!std.mem.eql(u64, current.voters, plan.target_voters) or current.auto_leave or
+                current.voters_outgoing.len != 0 or current.learners.len != 0 or current.learners_next.len != 0)
+                return error.ConflictingHandoff;
+        }
+        // An older return-capable binary could have retained a membership
+        // proposal that a later leader would commit even after the upgrade.
+        for (self.store.entries_state.items) |entry| {
+            if (entry.entry_type != .normal) return error.ConflictingHandoff;
+        }
         try application.verifyRaftReturn(plan.target_group, plan.cut, authorized, self.completed_applied_index);
         return self;
     }

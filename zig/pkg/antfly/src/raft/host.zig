@@ -233,6 +233,7 @@ pub const HostMetrics = struct {
     inbound_message_enqueues: usize = 0,
     inbound_message_drains: usize = 0,
     quarantined_inbound_message_drops: usize = 0,
+    returned_inbound_proposal_drops: usize = 0,
     pending_inbound_messages: usize = 0,
     pending_inbound_snapshot_bytes: usize = 0,
     inbound_snapshot_admission_denials: usize = 0,
@@ -1210,13 +1211,22 @@ pub const Host = struct {
 
         var drained: usize = 0;
         for (pending.items) |item| {
+            drained += 1;
+            if (item.message.msg_type == .propose) {
+                const group = self.runtime_host.group(item.group_id) orelse continue;
+                // Forwarded proposals have no replay identity on this wire.
+                // Drop them before they can interrupt progress for the batch.
+                if (returned.Guard.fromAdmission(group.cfg.raft_config.proposal_admission) != null) {
+                    self.metrics.returned_inbound_proposal_drops +|= 1;
+                    continue;
+                }
+            }
             const disposition = self.runtime_host.stepWithDisposition(item.group_id, item.message) catch |err| switch (err) {
                 error.UnknownGroup => null,
                 else => return err,
             };
             if (disposition == .quarantined)
                 self.metrics.quarantined_inbound_message_drops +|= 1;
-            drained += 1;
         }
         self.metrics.inbound_message_drains += drained;
         return drained;

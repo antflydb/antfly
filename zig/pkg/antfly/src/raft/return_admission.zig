@@ -76,7 +76,12 @@ pub const Guard = struct {
         const self: *Guard = @ptrCast(@alignCast(ptr));
         if (context.group_id != self.group) return error.ConflictingHandoff;
         for (context.proposed_entries) |entry| {
-            if (entry.entry_type != .normal or entry.data.len == 0) continue;
+            switch (entry.entry_type) {
+                // A new member must have a durable guard before it can vote.
+                // Only the voters staged by the authorized plan have one.
+                .conf_change, .conf_change_v2 => return error.MembershipChangeFenced,
+                .normal => if (entry.data.len == 0) continue,
+            }
             const id = context.request_id orelse return error.ReturnRequestIdentityRequired;
             if (context.proposed_entries.len != 1) return error.ReturnRequestIdentityRequired;
             if (try self.outcome(.{ .request_id = id, .bytes = entry.data }) != null)

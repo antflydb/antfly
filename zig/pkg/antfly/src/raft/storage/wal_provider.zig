@@ -168,6 +168,7 @@ pub const WalReplicaProvider = struct {
                 state.return_admission = .{ .alloc = self.alloc, .group = record.group_id, .plan = binding.authorized, .application = binding.application, .downstream = downstream };
             }
             desc.group.raft_config.proposal_admission = state.return_admission.?.admission();
+            desc.group.raft_config.disable_proposal_forwarding = true;
         }
         return desc;
     }

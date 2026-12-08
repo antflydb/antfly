@@ -421,7 +421,7 @@ test "QuePaxa HTTP an optimistic predecessor cannot skip an intervening decision
     try std.testing.expectEqual(@as(?u64, 2), try preferred.locallyAppliedPredecessor(sink{ .cursor = 2 }));
 }
 
-test "QuePaxa HTTP old majority recovers a Raft return seal before admitting another write" {
+test "QuePaxa HTTP old majority recovers a return seal and cold Raft majority preserves replay admission" {
     try checkRaftReturn(.recover);
 }
 
@@ -469,7 +469,7 @@ fn checkRaftReturn(comptime scenario: enum { recover, crossed_image, intervening
         .migration = 64,
         .group = group_id,
         .incarnation = "22222222222222222222222222222222".*,
-        .voters = &.{21},
+        .voters = &.{ 21, 22, 23 },
     };
     var draft = blk: {
         var store = try Store.init(a, .{ .root_dir = source_root });
@@ -565,19 +565,93 @@ fn checkRaftReturn(comptime scenario: enum { recover, crossed_image, intervening
     if (scenario == .crossed_image) return;
 
     const authorization: Handoff.Authorization = .{ .verification_root = verification_root, .plan_digest = plan.plan_digest };
-    const target_root = try std.fmt.allocPrint(a, "{s}/returned", .{root});
-    defer a.free(target_root);
-    const target_node = migration.target_voters[0];
-    {
-        var returned = try Store.init(a, .{ .root_dir = target_root });
-        defer returned.deinit();
-        try storage.WalReplicaState.stageRaftReturn(a, root, target_node, migration, authorization, &seals, snapshot, receipts, &returned);
+    const raft_voters = migration.target_voters;
+    var returned: [3]ReturnedRaftVoter = @splat(.{});
+    defer for (&returned) |*voter| voter.deinit();
+
+    for (&returned, raft_voters) |*voter, id| {
+        voter.root = try std.fmt.allocPrint(a, "{s}/returned-{d}", .{ root, id });
+        voter.catalog_path = try std.fmt.allocPrint(a, "{s}/catalog", .{voter.root.?});
+        {
+            var store = try antfly.data.ApplyStore.init(a, .{ .root_dir = voter.root.? });
+            defer store.deinit();
+            try storage.WalReplicaState.stageRaftReturn(a, voter.root.?, id, migration, authorization, &seals, snapshot, receipts, &store);
+        }
+        try voter.open(id, migration, authorization.plan_digest, true);
     }
+
+    try connectReturnedRaftVoters(&returned);
+    try electReturnedRaftLeader(&returned, 0);
+    try expectReturnedRaftReplay(&returned[0], command);
+    for (returned[1..]) |*voter| {
+        try std.testing.expectError(error.ProposalDropped, voter.managed.?.http_host.host.propose(group_id, command));
+        try std.testing.expectError(error.NotLeader, voter.managed.?.http_host.host.proposeIdentified(group_id, .{
+            .request_id = 11,
+            .bytes = command,
+        }));
+    }
+
+    const leader = returned[0].managed.?.http_host.host;
+    try std.testing.expectError(error.TestApplicationAdmissionDenied, leader.proposeIdentified(group_id, .{ .request_id = 12, .bytes = "put:denied=yes" }));
+    const first_write = try leader.proposeIdentified(group_id, .{ .request_id = 13, .bytes = "put:retained=updated" });
+    try applyReturnedRaftThrough(&returned, first_write.accepted.accepted_index);
+    for (&returned) |*voter| try voter.expectRow("updated");
+
+    // Reopen just the other two voters from their durable catalogs and WALs.
+    // The former leader's listener and disk stay closed during the election.
+    for (&returned) |*voter| voter.close();
+    for (returned[1..], raft_voters[1..]) |*voter, id| {
+        try voter.open(id, migration, authorization.plan_digest, false);
+    }
+    try connectReturnedRaftVoters(&returned);
+    try electReturnedRaftLeader(&returned, 1);
+    try expectReturnedRaftReplay(&returned[1], command);
+    const successor = returned[1].managed.?.http_host.host;
+    const second_write = try successor.proposeIdentified(group_id, .{ .request_id = 14, .bytes = "put:retained=after-failover" });
+    try applyReturnedRaftThrough(&returned, second_write.accepted.accepted_index);
+    for (returned[1..]) |*voter| try voter.expectRow("after-failover");
+
+    // The returning voter must use the new leader's append path to catch up.
+    try returned[0].open(raft_voters[0], migration, authorization.plan_digest, false);
+    try returned[0].expectRow("updated");
+    try connectReturnedRaftVoters(&returned);
+    const final_write = try successor.proposeIdentified(group_id, .{ .request_id = 15, .bytes = "put:retained=converged" });
+    try applyReturnedRaftThrough(&returned, final_write.accepted.accepted_index);
+    for (&returned) |*voter| try voter.expectRow("converged");
+
+    // Simulate an older binary accepting a proposal that a subsequent
+    // leader could commit even if its own admission hook rejects new ones.
+    const durable = returned[0].durable();
+    const last_index = try durable.storage().lastIndex();
+    const learner: raft_engine.core.ConfChange = .{ .change_type = .add_learner_node, .node_id = 24 };
+    const encoded = try learner.encode(a);
+    defer a.free(encoded);
+    try durable.groupStorage().persistReady(group_id, .{ .entries = &.{.{
+        .term = try durable.storage().term(last_index),
+        .index = last_index + 1,
+        .entry_type = .conf_change,
+        .data = encoded,
+    }} });
+    returned[0].close();
+    try std.testing.expectError(error.ConflictingHandoff, returned[0].open(raft_voters[0], migration, authorization.plan_digest, false));
+}
+
+const raft_engine = @import("raft_engine");
+
+const ReturnedRaftVoter = struct {
+    root: ?[]u8 = null,
+    catalog_path: ?[]u8 = null,
+    factory: Factory = undefined,
+    store: antfly.data.ApplyStore = undefined,
+    bindings: [1]antfly.raft.return_admission.Binding = undefined,
+    managed: ?antfly.raft.ManagedHttpHost = null,
+    endpoint: ?[]u8 = null,
+
     const Factory = struct {
-        fallback: *raft.core.MemoryStorage,
+        fallback: raft_engine.core.MemoryStorage,
         voters: []const u64,
 
-        fn build(ptr: *anyopaque, record: storage.ReplicaRecord) !raft.runtime.ReplicaDescriptor {
+        fn build(ptr: *anyopaque, record: antfly.raft.storage.ReplicaRecord) !raft_engine.runtime.ReplicaDescriptor {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             return .{
                 .group = .{
@@ -597,63 +671,70 @@ fn checkRaftReturn(comptime scenario: enum { recover, crossed_image, intervening
             };
         }
 
-        fn downstream(_: *anyopaque, context: raft.core.ProposalAdmission.Context) !void {
+        fn downstream(_: *anyopaque, context: raft_engine.core.ProposalAdmission.Context) !void {
             for (context.proposed_entries) |entry| {
                 if (std.mem.eql(u8, entry.data, "put:denied=yes")) return error.TestApplicationAdmissionDenied;
             }
         }
     };
-    const catalog_path = try std.fmt.allocPrint(a, "{s}/returned-catalog", .{root});
-    defer a.free(catalog_path);
-    var fallback = raft.core.MemoryStorage.init(a);
-    defer fallback.deinit();
-    var factory: Factory = .{ .fallback = &fallback, .voters = migration.target_voters };
-    for (0..2) |pass| {
-        var returned = try Store.init(a, .{ .root_dir = target_root });
-        defer returned.deinit();
-        var managed = try antfly.raft.ManagedHost.init(a, .{
-            .host = .{ .local_node_id = target_node, .replica_root_dir = root, .replica_catalog_path = catalog_path, .replica_state_backend = .wal },
+
+    fn open(self: *ReturnedRaftVoter, id: u64, migration: antfly.replication.handoff.ReturnPlan, authorized: [32]u8, create: bool) !void {
+        self.factory = .{ .fallback = raft_engine.core.MemoryStorage.init(a), .voters = migration.target_voters };
+        errdefer self.factory.fallback.deinit();
+        self.store = try antfly.data.ApplyStore.init(a, .{ .root_dir = self.root.? });
+        errdefer self.store.deinit();
+        self.bindings[0] = .{ .plan = migration, .authorized = authorized, .application = antfly.data.raft_return_writer.application(&self.store) };
+        self.managed = try antfly.raft.ManagedHttpHost.init(a, .{
+            .http = .{
+                .host = .{ .local_node_id = id, .replica_root_dir = self.root.?, .replica_catalog_path = self.catalog_path.?, .replica_state_backend = .wal },
+                .transport = .{
+                    .driver = .{ .async_send_worker_count = 0 },
+                    .snapshot = .{ .root_dir = self.root.? },
+                },
+            },
         }, .{
-            .host = .{ .descriptor_factory = .{ .ptr = &factory, .vtable = &.{ .build_descriptor = Factory.build } }, .data_proposal_admission = .{ .ptr = &factory, .check = Factory.downstream } },
-            .data_snapshot_builder = returned.snapshotBuilder(),
-            .raft_returns = &.{.{ .plan = migration, .authorized = authorization.plan_digest, .application = antfly.data.raft_return_writer.application(&returned) }},
+            .http = .{ .host = .{
+                .io = std.testing.io,
+                .descriptor_factory = .{ .ptr = &self.factory, .vtable = &.{ .build_descriptor = Factory.build } },
+                .data_proposal_admission = .{ .ptr = &self.factory, .check = Factory.downstream },
+            } },
+            .data_snapshot_builder = self.store.snapshotBuilder(),
+            .raft_returns = &self.bindings,
         });
-        defer managed.deinit();
-        const host = managed.host;
-        if (pass == 0) _ = try host.ensureReplica(.{ .local_node_id = target_node, .group_id = group_id, .replica_id = 1 });
-        try std.testing.expect(host.hasReplica(group_id));
-        try host.campaignGroup(group_id);
-        _ = try managed.runRound(1, 32);
-        const durable = managed.owned_wal_replica_provider.?.stateForGroup(group_id).?;
-        const before = try durable.storage().lastIndex();
-        const replay = try host.proposeIdentified(group_id, .{ .request_id = 11, .bytes = command });
-        try std.testing.expectEqual(1, try replay.replayed.requireSuccess());
-        try std.testing.expectError(error.RequestConflict, host.proposeIdentified(group_id, .{ .request_id = 11, .bytes = "put:retained=bad" }));
-        try std.testing.expectError(error.ReturnRequestIdentityRequired, host.propose(group_id, command));
-        var first: ?u64 = null;
-        var last: ?u64 = null;
-        try std.testing.expectError(error.ReturnRequestIdentityRequired, host.proposeBatchWithReceipt(group_id, &.{command}, &first, &last));
-        const raft_group = host.runtime_host.group(group_id).?;
-        var forwarded = [_]raft.core.Entry{.{ .data = @constCast(command) }};
-        try std.testing.expectError(error.ReturnRequestIdentityRequired, raft_group.raw_node.step(.{
-            .msg_type = .propose,
-            .to = target_node,
-            .from = target_node,
-            .entries = &forwarded,
-        }));
-        try std.testing.expectError(error.ReturnRequestAlreadyApplied, host.runtime_host.proposeIdentifiedWithReceipt(group_id, 11, command, &first));
-        try std.testing.expectEqual(before, try durable.storage().lastIndex());
-        if (pass == 0) {
-            try std.testing.expectError(error.TestApplicationAdmissionDenied, host.proposeIdentified(group_id, .{ .request_id = 12, .bytes = "put:denied=yes" }));
-            const fresh = try host.proposeIdentified(group_id, .{ .request_id = 13, .bytes = "put:retained=updated" });
-            try std.testing.expectEqual(before + 1, fresh.accepted.accepted_index);
-            for (0..32) |_| {
-                _ = try managed.runRound(1, 32);
-                if (durable.completedAppliedIndex() >= fresh.accepted.accepted_index) break;
-            }
-            try std.testing.expectEqual(fresh.accepted.accepted_index, durable.completedAppliedIndex());
+        errdefer {
+            self.managed.?.deinit();
+            self.managed = null;
         }
-        const rows = try returned.groupState(a, group_id);
+        const host = self.managed.?.http_host.host;
+        if (create) _ = try host.ensureReplica(.{ .local_node_id = id, .group_id = group_id, .replica_id = id });
+        try std.testing.expect(host.hasReplica(group_id));
+        try self.managed.?.start();
+        self.endpoint = try self.managed.?.baseUri(a);
+    }
+
+    fn close(self: *ReturnedRaftVoter) void {
+        if (self.managed) |*host| {
+            host.deinit();
+            self.managed = null;
+            self.store.deinit();
+            self.factory.fallback.deinit();
+        }
+        if (self.endpoint) |uri| a.free(uri);
+        self.endpoint = null;
+    }
+
+    fn deinit(self: *ReturnedRaftVoter) void {
+        self.close();
+        if (self.catalog_path) |path| a.free(path);
+        if (self.root) |root| a.free(root);
+    }
+
+    fn durable(self: *const ReturnedRaftVoter) *antfly.raft.storage.WalReplicaState {
+        return self.managed.?.owned_wal_replica_provider.?.stateForGroup(group_id).?;
+    }
+
+    fn expectRow(self: *ReturnedRaftVoter, value: []const u8) !void {
+        const rows = try self.store.groupState(a, group_id);
         defer {
             for (rows) |row| {
                 a.free(row.key);
@@ -663,8 +744,82 @@ fn checkRaftReturn(comptime scenario: enum { recover, crossed_image, intervening
         }
         try std.testing.expectEqual(1, rows.len);
         try std.testing.expectEqualStrings("retained", rows[0].key);
-        try std.testing.expectEqualStrings("updated", rows[0].value);
+        try std.testing.expectEqualStrings(value, rows[0].value);
     }
+};
+
+fn connectReturnedRaftVoters(voters: []ReturnedRaftVoter) !void {
+    for (voters) |*local| {
+        const managed = if (local.managed) |*host| host else continue;
+        for (voters, local.bindings[0].plan.target_voters) |*peer, id| {
+            if (peer == local) continue;
+            const uri = peer.endpoint orelse continue;
+            _ = try managed.http_host.upsertResolvedPeerEndpoints(group_id, id, &.{.{ .protocol = .http, .address = uri, .metadata = "" }});
+        }
+    }
+}
+
+fn progressReturnedRaftVoters(voters: []ReturnedRaftVoter) !void {
+    for (voters) |*voter| {
+        if (voter.managed) |*host| _ = try host.runProgressRoundBounded(32, 32);
+    }
+}
+
+fn electReturnedRaftLeader(voters: []ReturnedRaftVoter, index: usize) !void {
+    const candidate = voters[index].managed.?.http_host.host;
+    try candidate.campaignGroup(group_id);
+    for (0..48) |_| {
+        try progressReturnedRaftVoters(voters);
+        if (candidate.isLocalLeader(group_id)) return;
+    }
+    return error.RaftReturnElectionDidNotFinish;
+}
+
+fn applyReturnedRaftThrough(voters: []ReturnedRaftVoter, index: u64) !void {
+    for (0..48) |_| {
+        for (voters) |*voter| {
+            const host = if (voter.managed) |*managed| managed.http_host.host else continue;
+            if (host.isLocalLeader(group_id)) try host.runtime_host.tickGroup(group_id);
+        }
+        try progressReturnedRaftVoters(voters);
+        for (voters) |*voter| {
+            if (voter.managed != null and voter.durable().completedAppliedIndex() < index) break;
+        } else return;
+    }
+    return error.RaftReturnApplyDidNotFinish;
+}
+
+fn expectReturnedRaftReplay(voter: *ReturnedRaftVoter, command: []const u8) !void {
+    const host = voter.managed.?.http_host.host;
+    const before = try voter.durable().storage().lastIndex();
+    const replay = try host.proposeIdentified(group_id, .{ .request_id = 11, .bytes = command });
+    try std.testing.expectEqual(1, try replay.replayed.requireSuccess());
+    try std.testing.expectError(error.RequestConflict, host.proposeIdentified(group_id, .{ .request_id = 11, .bytes = "put:retained=bad" }));
+    try std.testing.expectError(error.ReturnRequestIdentityRequired, host.propose(group_id, command));
+    var first: ?u64 = null;
+    var last: ?u64 = null;
+    try std.testing.expectError(error.ReturnRequestIdentityRequired, host.proposeBatchWithReceipt(group_id, &.{command}, &first, &last));
+    const raft_group = host.runtime_host.group(group_id).?;
+    var forwarded = [_]raft_engine.core.Entry{.{ .data = @constCast(command) }};
+    const proposal: raft_engine.core.Message = .{
+        .msg_type = .propose,
+        .to = host.cfg.local_node_id,
+        .from = voter.bindings[0].plan.target_voters[2],
+        .entries = &forwarded,
+    };
+    try std.testing.expectError(error.ReturnRequestIdentityRequired, raft_group.raw_node.step(proposal));
+    const drops = host.metrics.returned_inbound_proposal_drops;
+    try host.enqueueInboundBatch(.{
+        .peer_id = host.cfg.local_node_id,
+        .groups = &.{.{ .group_id = group_id, .messages = &.{proposal} }},
+    });
+    _ = try voter.managed.?.runProgressRoundBounded(32, 32);
+    try std.testing.expectEqual(drops + 1, host.metrics.returned_inbound_proposal_drops);
+    try std.testing.expectError(error.ReturnRequestAlreadyApplied, host.runtime_host.proposeIdentifiedWithReceipt(group_id, 11, command, &first));
+    try std.testing.expectError(error.MembershipChangeFenced, host.proposeConfChange(group_id, .{ .change_type = .add_node, .node_id = 24 }));
+    var learner = [_]raft_engine.core.types.ConfChangeSingle{.{ .change_type = .add_learner_node, .node_id = 24 }};
+    try std.testing.expectError(error.MembershipChangeFenced, host.proposeConfChangeV2(group_id, .{ .changes = &learner }));
+    try std.testing.expectEqual(before, try voter.durable().storage().lastIndex());
 }
 
 test "QuePaxa HTTP disjoint voters inherit shard history and a restarted old majority stays fenced" {
