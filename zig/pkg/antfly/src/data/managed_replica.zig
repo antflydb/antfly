@@ -771,11 +771,13 @@ pub fn requireProjectionEntry(entry: raft.Entry) !void {
     if (entry.entry_type == .normal) {
         if (entry.data.len == 0) return;
         if (std.mem.startsWith(u8, entry.data, "del:") and entry.data.len > 4 and
-            !std.mem.eql(u8, entry.data[4..], Replica.activation_key)) return;
+            !std.mem.eql(u8, entry.data[4..], Replica.activation_key) and
+            !std.mem.eql(u8, entry.data[4..], Replica.reaffirmation_key)) return;
         if (std.mem.startsWith(u8, entry.data, "put:")) {
             if (std.mem.indexOfScalar(u8, entry.data[4..], '=')) |key_len| {
                 const key = entry.data[4..][0..key_len];
-                if (key.len != 0 and !std.mem.eql(u8, key, Replica.activation_key)) return;
+                if (key.len != 0 and !std.mem.eql(u8, key, Replica.activation_key) and
+                    !std.mem.eql(u8, key, Replica.reaffirmation_key)) return;
             }
         }
     }
@@ -786,7 +788,8 @@ pub const Replica = struct {
     const CohortReplica = @import("../metadata/managed_replica_cohort.zig").Replica;
     const activation_key = "\x00managed/conditional-decoder";
     const activation_put_prefix = "put:" ++ activation_key ++ "=";
-    const ConditionalActivation = struct { index: u64, protocol: row_log.Activation.Protocol };
+    const reaffirmation_key = "\x00managed/conditional-reaffirm";
+    const reaffirmation_put_prefix = "put:" ++ reaffirmation_key ++ "=";
     pub const PeerIdentity = @import("../metadata/store_root_enrollment.zig").Identity;
 
     placement: StoragePlacement,
@@ -797,14 +800,17 @@ pub const Replica = struct {
     row_owner: ?ManagedFileOwnerRef = null,
     admitted_row_digest: ?[32]u8 = null,
     admitted_activation_term: ?u64 = null,
-    row_activation: ?ConditionalActivation = null,
+    row_activation: ?ProjectedActivation = null,
+    row_reaffirmation: ?u64 = null,
 
-    /// Legacy activation proves the decoder for replay. New proposals need
-    /// a proof that every enrolled voter also protects its encrypted WAL.
-    pub fn conditionalActivationIndex(self: *const Replica) !?u64 {
+    pub fn conditionalActivationIndex(self: *const Replica) ?u64 {
         const activation = self.row_activation orelse return null;
-        if (activation.protocol != .protected_wal) return error.TableTopologyProtocolUpgradeRequired;
+        if (activation.protocol == .legacy) return self.row_reaffirmation;
         return activation.index;
+    }
+
+    pub fn conditionalActivationProtocol(self: *const Replica) row_log.Activation.Protocol {
+        return if (self.row_activation == null) .protected_wal else .reaffirmed_wal;
     }
 
     pub fn voterIds(self: *const Replica) ?[]const u64 {
@@ -1056,6 +1062,7 @@ pub const Replica = struct {
 
     pub fn restoreRowState(self: *Replica) !void {
         self.row_activation = null;
+        self.row_reaffirmation = null;
         const scope = self.row_scope orelse return;
         const a = self.cohort.?.alloc;
         const group = self.placement.record.group_id;
@@ -1086,29 +1093,53 @@ pub const Replica = struct {
             }
         }
         if (scope.kind != .relational) return;
+        const applied_entries = retained_entries[0..@intCast(projected_index)];
+        const reaffirmation = try self.projectedActivation(a, group, reaffirmation_key, applied_entries);
+        const activation = (try self.projectedActivation(a, group, activation_key, applied_entries)) orelse {
+            if (reaffirmation != null) return error.InvalidManagedApplyIdentity;
+            return requireLegacyRowEncoding(applied_entries);
+        };
+        if (activation.protocol == .reaffirmed_wal) return error.InvalidManagedApplyIdentity;
+        try requireLegacyRowEncoding(applied_entries[0..@intCast(activation.index - 1)]);
+        if (reaffirmation) |proof| {
+            if (activation.protocol != .legacy or proof.protocol != .reaffirmed_wal or proof.index <= activation.index)
+                return error.InvalidManagedApplyIdentity;
+        }
+        // The first committed reaffirmation must be represented in the
+        // projection, even if a later leader submitted another valid proof.
+        if (self.wal.row_decoder_floor == .reaffirmed) {
+            for (applied_entries[@intCast(activation.index)..]) |entry| {
+                if (!row_log.Activation.isReaffirmation(entry.data)) continue;
+                if (reaffirmation == null or entry.index != reaffirmation.?.index) return error.InvalidManagedApplyIdentity;
+                break;
+            }
+        }
+        self.row_activation = .{ .index = activation.index, .protocol = activation.protocol };
+        self.row_reaffirmation = if (reaffirmation) |proof| proof.index else null;
+    }
+
+    const ProjectedActivation = struct { index: u64, protocol: row_log.Activation.Protocol };
+
+    fn projectedActivation(self: *Replica, a: std.mem.Allocator, group: u64, comptime key: []const u8, entries: []const raft.Entry) !?ProjectedActivation {
         var page = try self.projection.groupStatePageInRange(a, group, .{
-            .start = activation_key,
-            .end = activation_key ++ "\x00",
+            .start = key,
+            .end = key ++ "\x00",
         }, null, 1, row_log.Activation.max_encoded_bytes + 128);
         defer page.deinit(a);
-        if (page.entries.len == 0) {
-            return requireLegacyRowEncoding(retained_entries[0..@intCast(projected_index)]);
-        }
+        if (page.entries.len == 0) return null;
         const record = page.entries[0];
-        if (!std.mem.eql(u8, record.key, activation_key) or record.value.len <= 8) return error.InvalidManagedApplyIdentity;
+        if (!std.mem.eql(u8, record.key, key) or record.value.len <= 8) return error.InvalidManagedApplyIdentity;
         const index = std.mem.readInt(u64, record.value[0..8], .big);
         // The committed projection can survive a crash before the WAL's
         // commit cursor is checkpointed. The activation entry itself must
         // already be present in the WAL and match the projected proof.
-        if (index == 0 or index == std.math.maxInt(u64) or index > projected_index) return error.InvalidManagedApplyIdentity;
-        try requireLegacyRowEncoding(retained_entries[0..@intCast(index - 1)]);
+        if (index == 0 or index > entries.len) return error.InvalidManagedApplyIdentity;
         const activation = try row_log.Activation.decode(record.value[8..]);
-        const entries = try storage_iface.entries(a, index, index + 1, row_log.Activation.max_encoded_bytes);
-        defer raft.types.freeEntries(a, entries);
-        if (entries.len != 1 or entries[0].entry_type != .normal or !std.mem.eql(u8, entries[0].data, record.value[8..]))
+        const entry = entries[@intCast(index - 1)];
+        if (entry.index != index or entry.entry_type != .normal or !std.mem.eql(u8, entry.data, record.value[8..]))
             return error.InvalidManagedApplyIdentity;
-        try self.verifyActivation(activation, entries[0].term);
-        self.row_activation = .{ .index = index, .protocol = activation.challenge.protocol };
+        try self.verifyActivation(activation, entry.term);
+        return .{ .index = index, .protocol = activation.challenge.protocol };
     }
 
     fn requireLegacyRowEncoding(entries: []const raft.Entry) !void {
@@ -1175,13 +1206,14 @@ pub const Replica = struct {
                 if (entry.entry_type != .normal or ctx.proposed_entries.len != 1) return error.Forbidden;
                 const term = self.admitted_activation_term orelse return error.Forbidden;
                 const proof = try row_log.Activation.decode(entry.data);
-                if (proof.challenge.protocol != .protected_wal) return error.TableTopologyProtocolUpgradeRequired;
+                if (self.conditionalActivationIndex() != null or proof.challenge.protocol != self.conditionalActivationProtocol())
+                    return error.TableTopologyProtocolUpgradeRequired;
                 try self.verifyActivation(proof, term);
                 continue;
             }
             try self.requireEntry(entry);
             if (row_log.hasConditions(entry.data)) {
-                const activation = (try self.conditionalActivationIndex()) orelse return error.TableTopologyProtocolUpgradeRequired;
+                const activation = self.conditionalActivationIndex() orelse return error.TableTopologyProtocolUpgradeRequired;
                 if (activation > ctx.applied_index) return error.TableTopologyProtocolUpgradeRequired;
             }
             if (!row_log.looksLike(entry.data)) continue;
@@ -1215,7 +1247,8 @@ pub const Replica = struct {
         defer a.free(entries);
         var native: usize = 0;
         var activation = self.row_activation;
-        var activation_entry: ?usize = null;
+        var reaffirmation = self.row_reaffirmation;
+        var projected_proofs: usize = 0;
         if (entries.len == 0 or entries[entries.len - 1].index != batch.commit_index) return error.InvalidCommittedEntriesEncoding;
         for (entries, 0..) |entry, i| {
             if (entry.index == 0 or entry.term == 0 or (i > 0 and entry.index - 1 != entries[i - 1].index))
@@ -1225,13 +1258,20 @@ pub const Replica = struct {
             const activation_index = if (activation) |current| current.index else entry.index;
             if (row_log.hasConditions(entry.data) and activation_index >= entry.index)
                 return error.TableTopologyProtocolUpgradeRequired;
-            if (row_log.Activation.hasPrefix(entry.data) and (activation == null or activation_index == entry.index)) {
+            if (row_log.Activation.hasPrefix(entry.data)) {
                 const proof = try row_log.Activation.decode(entry.data);
-                activation = .{ .index = entry.index, .protocol = proof.challenge.protocol };
-                activation_entry = i;
+                if (proof.challenge.protocol == .reaffirmed_wal) {
+                    if (activation == null or activation.?.protocol != .legacy or entry.index <= activation_index)
+                        return error.InvalidManagedApplyIdentity;
+                    if (reaffirmation == null) reaffirmation = entry.index;
+                    if (reaffirmation.? == entry.index) projected_proofs += 1;
+                } else {
+                    if (activation == null) activation = .{ .index = entry.index, .protocol = proof.challenge.protocol };
+                    if (activation.?.index == entry.index) projected_proofs += 1;
+                }
             }
         }
-        if (native == 0 and activation_entry == null) return self.applyProjection(batch);
+        if (native == 0 and projected_proofs == 0) return self.applyProjection(batch);
 
         // The private store commits the rows and Raft position together.
         // Its durable receipt makes replay safe if projection publication
@@ -1241,17 +1281,30 @@ pub const Replica = struct {
         const Digest = std.crypto.hash.Blake3;
         const redacted = try a.alloc([row_log.Projection.max_encoded_bytes]u8, native);
         defer a.free(redacted);
-        var projected_activation: [activation_put_prefix.len + 8 + row_log.Activation.max_encoded_bytes]u8 = undefined;
+        const max_projected_proof_bytes = @max(activation_put_prefix.len, reaffirmation_put_prefix.len) + 8 + row_log.Activation.max_encoded_bytes;
+        const projected_activations = try a.alloc([max_projected_proof_bytes]u8, projected_proofs);
+        defer a.free(projected_activations);
+        var next_proof: usize = 0;
         var next: usize = 0;
         const durable_applied = self.wal.durableCompletedAppliedIndex();
-        for (entries, projected, 0..) |entry, *projection, i| {
+        for (entries, projected) |entry, *projection| {
             var data = entry.data;
-            if (activation_entry == i) {
-                @memcpy(projected_activation[0..activation_put_prefix.len], activation_put_prefix);
-                std.mem.writeInt(u64, projected_activation[activation_put_prefix.len..][0..8], entry.index, .big);
-                const end = activation_put_prefix.len + 8 + data.len;
-                @memcpy(projected_activation[activation_put_prefix.len + 8 .. end], data);
-                data = projected_activation[0..end];
+            const prefix: ?[]const u8 = if (!row_log.Activation.hasPrefix(data))
+                null
+            else if (activation != null and activation.?.index == entry.index)
+                activation_put_prefix
+            else if (reaffirmation != null and reaffirmation.? == entry.index)
+                reaffirmation_put_prefix
+            else
+                null;
+            if (prefix) |put| {
+                const output = &projected_activations[next_proof];
+                next_proof += 1;
+                @memcpy(output[0..put.len], put);
+                std.mem.writeInt(u64, output[put.len..][0..8], entry.index, .big);
+                const end = put.len + 8 + data.len;
+                @memcpy(output[put.len + 8 .. end], data);
+                data = output[0..end];
             } else if (row_log.looksLike(data)) {
                 const activated = if (activation) |current| current.index < entry.index else false;
                 const receipt = if (activated)
@@ -1271,6 +1324,7 @@ pub const Replica = struct {
         defer a.free(bytes);
         try self.applyProjection(.{ .group_id = batch.group_id, .commit_index = batch.commit_index, .entries_bytes = bytes });
         self.row_activation = activation;
+        self.row_reaffirmation = reaffirmation;
     }
 
     fn applyProjection(self: *Replica, batch: state_machine.ApplyBatch) !void {
@@ -1552,7 +1606,8 @@ test "controlled data replica requires catalog and physical authority for both d
 }
 
 test "managed relational activation survives cold reopen and rejects mismatched stores" {
-    for (std.enums.values(row_log.Activation.Protocol)) |protocol| try exerciseActivationRecovery(protocol);
+    try exerciseActivationRecovery(.legacy);
+    try exerciseActivationRecovery(.protected_wal);
 }
 
 fn exerciseActivationRecovery(protocol: row_log.Activation.Protocol) !void {
@@ -1583,12 +1638,15 @@ fn exerciseActivationRecovery(protocol: row_log.Activation.Protocol) !void {
     var voters = [_]u64{4};
     const cohort_digest: [32]u8 = @splat(8);
     const activation_index = 1;
+    const projected_index: u64 = if (protocol == .legacy) activation_index + 1 else activation_index;
     {
         var legacy = try Replica.openBoundPlacement(a, io, node, placement, &voters);
         defer legacy.deinit();
         try std.testing.expectEqual(@as(u64, 0), legacy.wal.completedAppliedIndex());
         try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, requireProjectionEntry(.{ .data = @constCast(Replica.activation_put_prefix ++ "injected") }));
         try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, requireProjectionEntry(.{ .data = @constCast("del:" ++ Replica.activation_key) }));
+        try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, requireProjectionEntry(.{ .data = @constCast(Replica.reaffirmation_put_prefix ++ "injected") }));
+        try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, requireProjectionEntry(.{ .data = @constCast("del:" ++ Replica.reaffirmation_key) }));
 
         legacy.cohort = .{ .alloc = a, .members = &members, .voters = &voters };
         defer legacy.cohort = null;
@@ -1606,26 +1664,58 @@ fn exerciseActivationRecovery(protocol: row_log.Activation.Protocol) !void {
         defer a.free(proof);
         const entry: raft.Entry = .{ .index = activation_index, .term = hard.current_term, .data = proof };
         try legacy.wal.groupStorage().persistReady(31, .{ .hard_state = hard, .entries = &.{entry} });
-        try std.testing.expect(legacy.wal.requires_conditional_decoder);
+        try std.testing.expectEqual(.conditional, legacy.wal.row_decoder_floor);
         const encoded = try state_machine.encodeCommittedEntries(a, &.{entry});
         defer a.free(encoded);
         try legacy.projectionBuilder().applyBatch(.{ .group_id = 31, .commit_index = activation_index, .entries_bytes = encoded });
-        try std.testing.expectEqualDeep(Replica.ConditionalActivation{ .index = activation_index, .protocol = protocol }, legacy.row_activation.?);
+        try std.testing.expectEqualDeep(Replica.ProjectedActivation{ .index = activation_index, .protocol = protocol }, legacy.row_activation.?);
         try std.testing.expectEqual(@as(u64, 0), legacy.wal.completedAppliedIndex());
     }
     {
         var reopened = try Replica.openBoundPlacement(a, io, node, placement, &voters);
         defer reopened.deinit();
-        try std.testing.expect(reopened.wal.requires_conditional_decoder);
+        try std.testing.expectEqual(.conditional, reopened.wal.row_decoder_floor);
         reopened.cohort = .{ .alloc = a, .members = &members, .voters = &voters };
         defer reopened.cohort = null;
         reopened.row_scope = .{ .cohort_digest = cohort_digest, .kind = .relational, .bounds = .{ .start = "", .end = "" } };
         try reopened.restoreRowState();
-        try std.testing.expectEqualDeep(Replica.ConditionalActivation{ .index = activation_index, .protocol = protocol }, reopened.row_activation.?);
-        switch (protocol) {
-            .legacy => try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, reopened.conditionalActivationIndex()),
-            .protected_wal => try std.testing.expectEqual(@as(?u64, activation_index), try reopened.conditionalActivationIndex()),
+        try std.testing.expectEqualDeep(Replica.ProjectedActivation{ .index = activation_index, .protocol = protocol }, reopened.row_activation.?);
+        if (protocol == .legacy) {
+            try std.testing.expect(reopened.conditionalActivationIndex() == null);
+            try std.testing.expectEqual(row_log.Activation.Protocol.reaffirmed_wal, reopened.conditionalActivationProtocol());
+            var hard = reopened.wal.store.hard_state;
+            hard.current_term += 1;
+            hard.commit_index = projected_index;
+            const challenge: row_log.Activation.Challenge = .{ .term = hard.current_term, .cohort_digest = cohort_digest, .nonce = @splat(10), .protocol = .reaffirmed_wal };
+            const proof = try (row_log.Activation{ .challenge = challenge, .signatures = &.{(try pair.sign(&try challenge.transcript(), null)).toBytes()} }).encode(a);
+            defer a.free(proof);
+            const upgrade: raft.Entry = .{ .index = projected_index, .term = hard.current_term, .data = proof };
+            reopened.admitted_activation_term = hard.current_term;
+            try Replica.checkProposals(&reopened, .{
+                .group_id = 31,
+                .conf_state = .{},
+                .applied_index = activation_index,
+                .first_index = 1,
+                .pending_conf_index = 0,
+                .retained_entries = &.{},
+                .proposed_entries = &.{upgrade},
+            });
+            try reopened.wal.groupStorage().persistReady(31, .{ .hard_state = hard, .entries = &.{upgrade} });
+            const encoded = try state_machine.encodeCommittedEntries(a, &.{upgrade});
+            defer a.free(encoded);
+            try reopened.projectionBuilder().applyBatch(.{ .group_id = 31, .commit_index = projected_index, .entries_bytes = encoded });
+            try std.testing.expectEqual(.reaffirmed, reopened.wal.row_decoder_floor);
         }
+        try std.testing.expectEqual(@as(?u64, projected_index), reopened.conditionalActivationIndex());
+    }
+    {
+        var reopened = try Replica.openBoundPlacement(a, io, node, placement, &voters);
+        defer reopened.deinit();
+        reopened.cohort = .{ .alloc = a, .members = &members, .voters = &voters };
+        defer reopened.cohort = null;
+        reopened.row_scope = .{ .cohort_digest = cohort_digest, .kind = .relational, .bounds = .{ .start = "", .end = "" } };
+        try reopened.restoreRowState();
+        try std.testing.expectEqual(@as(?u64, projected_index), reopened.conditionalActivationIndex());
         members[0].identity.public_key[0] ^= 1;
         try std.testing.expectError(error.InvalidManagedApplyIdentity, reopened.restoreRowState());
         try std.testing.expect(reopened.row_activation == null);
@@ -1634,7 +1724,7 @@ fn exerciseActivationRecovery(protocol: row_log.Activation.Protocol) !void {
         // Reproduce a recovery assembled from an older apply projection and
         // a WAL whose completed cursor has already passed that projection.
         var hard = reopened.wal.store.hard_state;
-        hard.commit_index = activation_index + 1;
+        hard.commit_index = projected_index + 1;
         const next: raft.Entry = .{ .index = hard.commit_index, .term = hard.current_term };
         try reopened.wal.groupStorage().persistReady(31, .{ .hard_state = hard, .entries = &.{next} });
         try reopened.wal.setAppliedIndex(next.index);
@@ -1643,18 +1733,18 @@ fn exerciseActivationRecovery(protocol: row_log.Activation.Protocol) !void {
     {
         var mismatched = try Replica.openBoundPlacement(a, io, node, placement, &voters);
         defer mismatched.deinit();
-        try std.testing.expect(mismatched.wal.requires_conditional_decoder);
+        try std.testing.expect(mismatched.wal.row_decoder_floor != .ordinary);
         mismatched.cohort = .{ .alloc = a, .members = &members, .voters = &voters };
         defer mismatched.cohort = null;
         mismatched.row_scope = .{ .cohort_digest = cohort_digest, .kind = .relational, .bounds = .{ .start = "", .end = "" } };
-        try std.testing.expectEqual(activation_index + 1, mismatched.wal.durableCompletedAppliedIndex());
+        try std.testing.expectEqual(projected_index + 1, mismatched.wal.durableCompletedAppliedIndex());
         try std.testing.expectError(error.InvalidManagedApplyIdentity, mismatched.restoreRowState());
         try std.testing.expect(mismatched.row_activation == null);
 
         const entry: raft.Entry = .{
-            .index = activation_index + 1,
+            .index = projected_index + 1,
             .term = mismatched.wal.store.hard_state.current_term,
-            .data = @constCast("del:" ++ Replica.activation_key),
+            .data = @constCast(if (protocol == .legacy) "del:" ++ Replica.reaffirmation_key else "del:" ++ Replica.activation_key),
         };
         const encoded = try state_machine.encodeCommittedEntries(a, &.{entry});
         defer a.free(encoded);

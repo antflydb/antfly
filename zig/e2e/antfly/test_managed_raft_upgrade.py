@@ -433,19 +433,50 @@ def test_previous_package_opens_only_plain_consensus_wal(managed_raft_driver, ma
 def test_previous_encrypted_wal_reader_obeys_conditional_decoder_floor(
     managed_raft_driver, tmp_path, wal_format
 ):
-    previous = resolve_binary_path(os.environ["ANTFLY_PRE_ROW_DECODER_RAFT_TEST_BIN"])
+    check_managed_wal_floor(
+        managed_raft_driver,
+        os.environ["ANTFLY_PRE_ROW_DECODER_RAFT_TEST_BIN"],
+        tmp_path,
+        wal_format,
+        reaffirmation=False,
+    )
+
+
+@pytest.mark.skipif(
+    "ANTFLY_PRE_REAFFIRMED_RAFT_TEST_BIN" not in os.environ,
+    reason="set ANTFLY_PRE_REAFFIRMED_RAFT_TEST_BIN to a conditional WAL driver without the reaffirmation floor",
+)
+@pytest.mark.parametrize("wal_format", ["unchanged", "delta", "checkpoint"])
+def test_previous_conditional_wal_reader_obeys_reaffirmation_floor(
+    managed_raft_driver, tmp_path, wal_format
+):
+    check_managed_wal_floor(
+        managed_raft_driver,
+        os.environ["ANTFLY_PRE_REAFFIRMED_RAFT_TEST_BIN"],
+        tmp_path,
+        wal_format,
+        reaffirmation=True,
+    )
+
+
+def check_managed_wal_floor(
+    current, previous_binary, tmp_path, wal_format, reaffirmation
+):
+    previous = resolve_binary_path(previous_binary)
     fixture_args = [
         "--test-filter",
         "managed Raft rollback fixture",
         "--require-no-skips",
     ]
     env = {**os.environ, "ANTFLY_TEST_RAFT_ROLLBACK_ROOT": str(tmp_path)}
-    if wal_format != "unchanged":
+    if reaffirmation or wal_format != "unchanged":
         env["ANTFLY_TEST_RAFT_ROLLBACK_FENCED"] = "1"
+    if reaffirmation and wal_format != "unchanged":
+        env["ANTFLY_TEST_RAFT_ROLLBACK_REAFFIRMED"] = "1"
     if wal_format == "delta":
         env["ANTFLY_TEST_RAFT_ROLLBACK_DELTA"] = "1"
     subprocess.run(
-        [managed_raft_driver, *fixture_args],
+        [current, *fixture_args],
         env=env,
         cwd=ZIG_ROOT,
         check=True,
@@ -472,7 +503,7 @@ def test_previous_encrypted_wal_reader_obeys_conditional_decoder_floor(
         assert "UnsupportedReplicaStateVersion" in diagnostics
     assert wal_fingerprint(group) == before
     subprocess.run(
-        [managed_raft_driver, *fixture_args],
+        [current, *fixture_args],
         env=env,
         cwd=ZIG_ROOT,
         check=True,

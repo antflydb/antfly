@@ -883,15 +883,19 @@ version that older readers reject. Later checkpoints retain that version
 floor, including when an uncommitted activation is superseded by a new
 leader. Reopening a legacy WAL upgrades the format when its retained
 records contain a conditional entry, even if a later retained delta
-supersedes it. An earlier activation proof enables replay of committed
-writes. A new conditional proposal requires proof that every enrolled voter
-protects the WAL format. Reaffirming a legacy cohort in place remains open.
+supersedes it. The original activation proof still governs replay of writes
+committed under it. Before admitting a new conditional write on a legacy
+cohort, the leader collects a fresh proof from every enrolled voter and
+commits it separately. The new authenticated WAL versions fence readers
+that support the first downgrade guard but lack reaffirmation support.
 The mixed-package test gives the previous encrypted WAL reader the
 original wrapping key and checks that it can open the pre-activation WAL.
 It must reject both the new delta and the checkpoint after supersession,
 leave the encrypted WAL unchanged, and allow a current reader to reopen it.
 Set `ANTFLY_PRE_ROW_DECODER_RAFT_TEST_BIN` to the previous
-`managed-raft-recovery-tests` driver to run these cases.
+`managed-raft-recovery-tests` driver to run these cases. Set
+`ANTFLY_PRE_REAFFIRMED_RAFT_TEST_BIN` to a driver that supports conditional
+rows and the first WAL fence to test both reaffirmation formats.
 [Mixed-package WAL tests](e2e/antfly/test_managed_raft_upgrade.py)
 
 A cold reopen checks the proof against the activation entry in the encrypted

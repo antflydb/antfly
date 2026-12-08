@@ -5211,7 +5211,7 @@ pub const ManagedRaftRanges = struct {
             defer self.mutex.unlock(self.io);
             const mount = self.mounts.get(group) orelse return error.UnknownGroup;
             try requirePointMount(mount, route);
-            if (try mount.host.replica.conditionalActivationIndex() != null) return;
+            if (mount.host.replica.conditionalActivationIndex() != null) return;
             if (!mount.host.raft.host.isLocalLeader(group)) return error.NotLeader;
             if (mount.activating_conditional_rows) return error.ReadUnavailable;
             const owner = mount.physical_file orelse return error.ManagedPrimaryKeyPolicyUnavailable;
@@ -5226,7 +5226,7 @@ pub const ManagedRaftRanges = struct {
             const status = mount.host.raft.host.raftStatus(group) orelse return error.UnknownGroup;
             mount.activating_conditional_rows = true;
             mount.readers += 1;
-            break :acquire .{ .mount = mount, .term = status.hard.current_term };
+            break :acquire .{ .mount = mount, .term = status.hard.current_term, .protocol = mount.host.replica.conditionalActivationProtocol() };
         };
         defer {
             self.mutex.lockUncancelable(self.io);
@@ -5236,7 +5236,7 @@ pub const ManagedRaftRanges = struct {
             if (retained.mount.readers == 0) self.readers_drained.broadcast(self.io);
         }
 
-        const activation = retained.mount.link.collectRowActivation(self.alloc, retained.term, deadline) catch |err| switch (err) {
+        const activation = retained.mount.link.collectRowActivation(self.alloc, retained.term, deadline, retained.protocol) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled, error.Cancelled, error.DeadlineExceeded, error.Forbidden, error.TableTopologyProtocolUpgradeRequired => return err,
             else => return error.ReadUnavailable,
         };
@@ -5248,7 +5248,8 @@ pub const ManagedRaftRanges = struct {
             if (std.Io.Clock.awake.now(self.io).nanoseconds >= deadline) return error.DeadlineExceeded;
             const mount = self.mounts.get(group) orelse return error.NotLeader;
             if (mount != retained.mount) return error.NotLeader;
-            if (try mount.host.replica.conditionalActivationIndex() != null) return;
+            if (mount.host.replica.conditionalActivationIndex() != null) return;
+            if (mount.host.replica.conditionalActivationProtocol() != retained.protocol) return error.ReadUnavailable;
             const status = mount.host.raft.host.raftStatus(group) orelse return error.UnknownGroup;
             if (!mount.host.raft.host.isLocalLeader(group) or status.hard.current_term != retained.term) return error.NotLeader;
             var accepted: ?u64 = null;
@@ -5266,7 +5267,7 @@ pub const ManagedRaftRanges = struct {
                 defer self.mutex.unlock(self.io);
                 const mount = self.mounts.get(group) orelse return error.NotLeader;
                 if (mount != retained.mount) return error.NotLeader;
-                if (try mount.host.replica.conditionalActivationIndex() != null) return;
+                if (mount.host.replica.conditionalActivationIndex() != null) return;
                 const status = mount.host.raft.host.raftStatus(group) orelse return error.UnknownGroup;
                 if (!mount.host.raft.host.isLocalLeader(group) or status.hard.current_term != retained.term) return error.NotLeader;
             }

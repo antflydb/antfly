@@ -36,14 +36,16 @@ pub const max_bytes = 16 * 1024 * 1024;
 pub const Activation = struct {
     const magic_bytes = "AFMLACT2";
     const legacy_magic_bytes = "AFMLACT1";
+    const reaffirmed_magic_bytes = "AFMLACT3";
     const transcript_domain = "antfly/managed-conditional-row-decoder/v2";
     const legacy_transcript_domain = "antfly/managed-conditional-row-decoder/v1";
+    const reaffirmed_transcript_domain = "antfly/managed-conditional-row-decoder/v3";
     const transcript_len = transcript_domain.len + 32 + 8 + 32;
     const header_bytes = magic_bytes.len + 32 + 8 + 32 + 1;
     const signature_bytes = 64;
     pub const max_voters = std.math.maxInt(u8);
     pub const max_encoded_bytes = header_bytes + @as(usize, max_voters) * signature_bytes;
-    pub const Protocol = enum { legacy, protected_wal };
+    pub const Protocol = enum { legacy, protected_wal, reaffirmed_wal };
 
     pub const Challenge = struct {
         cohort_digest: [32]u8,
@@ -58,6 +60,7 @@ pub const Activation = struct {
             output[0..transcript_domain.len].* = switch (self.protocol) {
                 .legacy => legacy_transcript_domain.*,
                 .protected_wal => transcript_domain.*,
+                .reaffirmed_wal => reaffirmed_transcript_domain.*,
             };
             self.write(output[transcript_domain.len..][0..72]);
             return output;
@@ -74,7 +77,11 @@ pub const Activation = struct {
     signatures: []const [signature_bytes]u8,
 
     pub fn hasPrefix(bytes: []const u8) bool {
-        return std.mem.startsWith(u8, bytes, magic_bytes) or std.mem.startsWith(u8, bytes, legacy_magic_bytes);
+        return std.mem.startsWith(u8, bytes, magic_bytes) or std.mem.startsWith(u8, bytes, legacy_magic_bytes) or isReaffirmation(bytes);
+    }
+
+    pub fn isReaffirmation(bytes: []const u8) bool {
+        return std.mem.startsWith(u8, bytes, reaffirmed_magic_bytes);
     }
 
     pub fn encode(self: Activation, a: std.mem.Allocator) ![]u8 {
@@ -84,6 +91,7 @@ pub const Activation = struct {
         output[0..magic_bytes.len].* = switch (self.challenge.protocol) {
             .legacy => legacy_magic_bytes.*,
             .protected_wal => magic_bytes.*,
+            .reaffirmed_wal => reaffirmed_magic_bytes.*,
         };
         self.challenge.write(output[magic_bytes.len..][0..72]);
         output[header_bytes - 1] = @intCast(self.signatures.len);
@@ -101,7 +109,7 @@ pub const Activation = struct {
                 .cohort_digest = body[0..32].*,
                 .term = std.mem.readInt(u64, body[32..40], .big),
                 .nonce = body[40..72].*,
-                .protocol = if (std.mem.startsWith(u8, bytes, legacy_magic_bytes)) .legacy else .protected_wal,
+                .protocol = if (isReaffirmation(bytes)) .reaffirmed_wal else if (std.mem.startsWith(u8, bytes, legacy_magic_bytes)) .legacy else .protected_wal,
             },
             .signatures = std.mem.bytesAsSlice([signature_bytes]u8, bytes[header_bytes..]),
         };
@@ -405,6 +413,18 @@ test "managed conditional decoder activation requires every enrolled voter in th
     try std.testing.expectEqual(Activation.Protocol.legacy, recovered.challenge.protocol);
     @memcpy(old[0..Activation.magic_bytes.len], Activation.magic_bytes);
     try std.testing.expectError(error.InvalidManagedApplyIdentity, (try Activation.decode(old)).verify(challenge.cohort_digest, challenge.term, &voters));
+    @memcpy(old[0..Activation.magic_bytes.len], Activation.reaffirmed_magic_bytes);
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, (try Activation.decode(old)).verify(challenge.cohort_digest, challenge.term, &voters));
+    var upgrade = challenge;
+    upgrade.protocol = .reaffirmed_wal;
+    const upgrade_transcript = try upgrade.transcript();
+    const upgrade_signatures = [_][64]u8{ (try first.sign(&upgrade_transcript, null)).toBytes(), (try second.sign(&upgrade_transcript, null)).toBytes() };
+    const renewed = try (Activation{ .challenge = upgrade, .signatures = &upgrade_signatures }).encode(a);
+    defer a.free(renewed);
+    try std.testing.expect(Activation.isReaffirmation(renewed));
+    try (try Activation.decode(renewed)).verify(challenge.cohort_digest, challenge.term, &voters);
+    @memcpy(renewed[0..Activation.magic_bytes.len], Activation.magic_bytes);
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, (try Activation.decode(renewed)).verify(challenge.cohort_digest, challenge.term, &voters));
     try std.testing.expectError(error.InvalidManagedApplyIdentity, decoded.verify(challenge.cohort_digest, 20, &voters));
     try std.testing.expectError(error.InvalidManagedApplyIdentity, decoded.verify(@splat(5), challenge.term, &voters));
     try std.testing.expectError(error.InvalidManagedApplyIdentity, decoded.verify(challenge.cohort_digest, challenge.term, voters[0..1]));

@@ -31,12 +31,14 @@ const legacy_external_snapshot_version: u32 = 3;
 // persistence. Older checkpoints have no completion proof.
 const version: u32 = 5;
 const conditional_row_checkpoint_version: u32 = 6;
+const reaffirmed_row_checkpoint_version: u32 = 7;
 const delta_magic: u32 = 0x4152444c; // ARDL
 // Delta versions 1 and 2 embed snapshot payloads. Version 1 predates the
 // optional ready-level ConfState tail; version 3 externalizes payloads.
 const legacy_inline_delta_version: u32 = 2;
 const delta_version: u32 = 3;
 const conditional_row_delta_version: u32 = 4;
+const reaffirmed_row_delta_version: u32 = 5;
 const applied_watermark_magic: u32 = 0x4152574d; // ARWM
 const applied_watermark_version: u32 = 3;
 const applied_watermark_payload_len = 28;
@@ -112,7 +114,7 @@ pub const WalReplicaState = struct {
     applied_watermark_path: []u8,
     wal: wal_mod.WAL,
     managed_wal: bool,
-    requires_conditional_decoder: bool = false,
+    row_decoder_floor: RowDecoderFloor = .ordinary,
     /// A requested pin only supplies a comparison target. Its exact image
     /// must be committed to the local encrypted WAL before it is reusable.
     requested_bootstrap: ?BootstrapPin = null,
@@ -792,21 +794,17 @@ pub const WalReplicaState = struct {
         }
 
         var requires_migration = false;
-        var persisted_conditional_floor = false;
+        var persisted_floor: RowDecoderFloor = .ordinary;
         for (entries[replay_from..]) |entry| {
             var header_cursor: usize = @sizeOf(u32);
             const record_magic = try peekRecordMagic(entry.data);
             const record_version = try readInt(u32, entry.data, &header_cursor);
             requires_migration = requires_migration or switch (record_magic) {
-                magic => record_version != version and record_version != conditional_row_checkpoint_version,
-                delta_magic => record_version != delta_version and record_version != conditional_row_delta_version,
+                magic => record_version < version,
+                delta_magic => record_version < delta_version,
                 else => false,
             };
-            persisted_conditional_floor = persisted_conditional_floor or switch (record_magic) {
-                magic => record_version == conditional_row_checkpoint_version,
-                delta_magic => record_version == conditional_row_delta_version,
-                else => false,
-            };
+            persisted_floor = persisted_floor.merge(RowDecoderFloor.fromHeader(record_magic, record_version));
             try self.decodeWalRecord(entry.data);
         }
         if (!self.managed_wal) try self.loadAppliedWatermark();
@@ -822,7 +820,7 @@ pub const WalReplicaState = struct {
         self.durable_applied_index = self.applied_index;
         self.durable_completed_applied_index = self.completed_applied_index;
         try self.refreshLastCompactedIndex();
-        if (requires_migration or (self.requires_conditional_decoder and !persisted_conditional_floor)) {
+        if (requires_migration or self.row_decoder_floor != persisted_floor) {
             // Validate the sidecar before retiring any self-contained legacy
             // checkpoint. Inline v1/v2 payloads have already been published by
             // the decoders; v3 records must already have a durable sidecar.
@@ -975,7 +973,7 @@ pub const WalReplicaState = struct {
         errdefer buffer.deinit(self.alloc);
 
         try appendInt(u32, self.alloc, &buffer, magic);
-        try appendInt(u32, self.alloc, &buffer, if (self.requires_conditional_decoder) conditional_row_checkpoint_version else version);
+        try appendInt(u32, self.alloc, &buffer, self.row_decoder_floor.checkpointVersion());
 
         var initial_state = try self.store.storage().initialState(self.alloc);
         defer initial_state.deinit(self.alloc);
@@ -1035,8 +1033,7 @@ pub const WalReplicaState = struct {
         const wal_stats_before = if (diagnostics != null) self.wal.statsSnapshot() else null;
         const append_started_ns = nowNs();
         _ = try self.wal.append(encoded);
-        self.requires_conditional_decoder = self.requires_conditional_decoder or
-            std.mem.readInt(u32, encoded[4..8], .little) == conditional_row_delta_version;
+        self.row_decoder_floor = RowDecoderFloor.fromHeader(delta_magic, std.mem.readInt(u32, encoded[4..8], .little));
         const wal_append_elapsed_ns = elapsedSince(append_started_ns);
         self.stats.wal_append_ns += wal_append_elapsed_ns;
         if (diagnostics) |diag| {
@@ -1220,9 +1217,9 @@ pub const WalReplicaState = struct {
         var cursor: usize = 0;
         if (try readInt(u32, bytes, &cursor) != magic) return error.InvalidReplicaState;
         const file_version = try readInt(u32, bytes, &cursor);
-        if (file_version < 1 or file_version > conditional_row_checkpoint_version) return error.UnsupportedReplicaStateVersion;
-        const requires_decoder = file_version == conditional_row_checkpoint_version;
-        if (requires_decoder and !self.cfg.managed_row_log) return error.InvalidReplicaState;
+        if (file_version < 1 or file_version > reaffirmed_row_checkpoint_version) return error.UnsupportedReplicaStateVersion;
+        const floor = RowDecoderFloor.fromHeader(magic, file_version);
+        if (floor != .ordinary and !self.cfg.managed_row_log) return error.InvalidReplicaState;
 
         self.store.setHardState(.{
             .current_term = try readInt(u64, bytes, &cursor),
@@ -1268,17 +1265,62 @@ pub const WalReplicaState = struct {
             try self.store.append(entries);
         }
         if (cursor != bytes.len) return error.InvalidReplicaState;
-        self.requires_conditional_decoder = requires_decoder or self.containsConditionalRows(self.store.entries_state.items);
+        self.row_decoder_floor = self.requiredDecoderFloor(floor, self.store.entries_state.items);
     }
 
-    fn containsConditionalRows(self: *const WalReplicaState, entries: []const raft_engine.core.Entry) bool {
-        if (!self.cfg.managed_row_log) return false;
-        const row_log = @import("../../data/managed_row_log.zig");
-        for (entries) |entry| {
-            if (entry.entry_type == .normal and (row_log.Activation.hasPrefix(entry.data) or row_log.hasConditions(entry.data)))
-                return true;
+    const RowDecoderFloor = enum {
+        ordinary,
+        conditional,
+        reaffirmed,
+
+        fn merge(a: RowDecoderFloor, b: RowDecoderFloor) RowDecoderFloor {
+            return @fromBackingInt(@intCast(@max(@backingInt(a), @backingInt(b))));
         }
-        return false;
+
+        fn fromHeader(record_magic: u32, record_version: u32) RowDecoderFloor {
+            return switch (record_magic) {
+                magic => switch (record_version) {
+                    conditional_row_checkpoint_version => .conditional,
+                    reaffirmed_row_checkpoint_version => .reaffirmed,
+                    else => .ordinary,
+                },
+                delta_magic => switch (record_version) {
+                    conditional_row_delta_version => .conditional,
+                    reaffirmed_row_delta_version => .reaffirmed,
+                    else => .ordinary,
+                },
+                else => .ordinary,
+            };
+        }
+
+        fn checkpointVersion(self: RowDecoderFloor) u32 {
+            return switch (self) {
+                .ordinary => version,
+                .conditional => conditional_row_checkpoint_version,
+                .reaffirmed => reaffirmed_row_checkpoint_version,
+            };
+        }
+
+        fn deltaVersion(self: RowDecoderFloor) u32 {
+            return switch (self) {
+                .ordinary => delta_version,
+                .conditional => conditional_row_delta_version,
+                .reaffirmed => reaffirmed_row_delta_version,
+            };
+        }
+    };
+
+    fn requiredDecoderFloor(self: *const WalReplicaState, existing: RowDecoderFloor, entries: []const raft_engine.core.Entry) RowDecoderFloor {
+        if (!self.cfg.managed_row_log or existing == .reaffirmed) return existing;
+        const row_log = @import("../../data/managed_row_log.zig");
+        var floor = existing;
+        for (entries) |entry| {
+            if (entry.entry_type != .normal) continue;
+            if (row_log.Activation.isReaffirmation(entry.data)) return .reaffirmed;
+            if (floor == .ordinary and (row_log.Activation.hasPrefix(entry.data) or row_log.hasConditions(entry.data)))
+                floor = .conditional;
+        }
+        return floor;
     }
 
     fn encodeReadyDelta(self: *WalReplicaState, ready: raft_engine.core.Ready) ![]u8 {
@@ -1286,8 +1328,8 @@ pub const WalReplicaState = struct {
         errdefer buffer.deinit(self.alloc);
 
         try appendInt(u32, self.alloc, &buffer, delta_magic);
-        const requires_decoder = self.requires_conditional_decoder or self.containsConditionalRows(ready.entries);
-        try appendInt(u32, self.alloc, &buffer, if (requires_decoder) conditional_row_delta_version else delta_version);
+        const floor = self.requiredDecoderFloor(self.row_decoder_floor, ready.entries);
+        try appendInt(u32, self.alloc, &buffer, floor.deltaVersion());
         try buffer.append(self.alloc, @backingInt(DeltaRecordKind.ready));
 
         // Carry a deferred commit cursor even when this Ready changes only
@@ -1318,7 +1360,7 @@ pub const WalReplicaState = struct {
         errdefer buffer.deinit(self.alloc);
 
         try appendInt(u32, self.alloc, &buffer, delta_magic);
-        try appendInt(u32, self.alloc, &buffer, if (self.requires_conditional_decoder) conditional_row_delta_version else delta_version);
+        try appendInt(u32, self.alloc, &buffer, self.row_decoder_floor.deltaVersion());
         try buffer.append(self.alloc, @backingInt(DeltaRecordKind.conf_state));
 
         var initial_state = try self.store.storage().initialState(self.alloc);
@@ -1332,11 +1374,11 @@ pub const WalReplicaState = struct {
         var cursor: usize = 0;
         if (try readInt(u32, bytes, &cursor) != delta_magic) return error.InvalidReplicaState;
         const file_version = try readInt(u32, bytes, &cursor);
-        if (file_version < 1 or file_version > conditional_row_delta_version)
+        if (file_version < 1 or file_version > reaffirmed_row_delta_version)
             return error.UnsupportedReplicaStateVersion;
-        const requires_decoder = file_version == conditional_row_delta_version;
-        if (requires_decoder and !self.cfg.managed_row_log) return error.InvalidReplicaState;
-        var observed_decoder = self.requires_conditional_decoder or requires_decoder;
+        const floor = RowDecoderFloor.fromHeader(delta_magic, file_version);
+        if (floor != .ordinary and !self.cfg.managed_row_log) return error.InvalidReplicaState;
+        var observed_floor = self.row_decoder_floor.merge(floor);
 
         const kind_tag = if (cursor < bytes.len) bytes[cursor] else return error.InvalidReplicaState;
         cursor += 1;
@@ -1380,7 +1422,7 @@ pub const WalReplicaState = struct {
                     // Older encrypted WALs could record a conditional prefix
                     // without a format fence. Remember it before any later
                     // Ready replaces those entries.
-                    observed_decoder = observed_decoder or self.containsConditionalRows(entries);
+                    observed_floor = self.requiredDecoderFloor(observed_floor, entries);
                     try self.store.append(entries);
                 }
                 // Delta v1 ended after entries. Delta v2 added this optional
@@ -1398,7 +1440,7 @@ pub const WalReplicaState = struct {
             },
         }
         if (cursor != bytes.len) return error.InvalidReplicaState;
-        self.requires_conditional_decoder = observed_decoder;
+        self.row_decoder_floor = observed_floor;
     }
 
     fn appendInt(comptime T: type, alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), value: T) !void {
@@ -1810,7 +1852,7 @@ test "managed replica WAL authenticates consensus entries and applied progress a
     for (0..3) |i| {
         var state = try WalReplicaState.init(a, layout, options);
         defer state.deinit();
-        try std.testing.expect(!state.requires_conditional_decoder);
+        try std.testing.expect(state.row_decoder_floor == .ordinary);
         try std.testing.expectEqual(@as(u64, if (i == 0) 1 else 2), state.completed_applied_index);
         const entries = try state.storage().entries(a, 1, 2, 0);
         defer raft_engine.core.types.freeEntries(a, entries);
@@ -1837,7 +1879,7 @@ test "managed replica WAL authenticates consensus entries and applied progress a
         }, null)).?;
         defer activation.deinit();
         try awaitPersistence(activation);
-        try std.testing.expect(state.requires_conditional_decoder);
+        try std.testing.expect(state.row_decoder_floor == .conditional);
         const persisted = try state.wal.iterateFrom(a, 1);
         defer {
             for (persisted) |entry| a.free(@constCast(entry.data));
@@ -1848,7 +1890,7 @@ test "managed replica WAL authenticates consensus entries and applied progress a
     {
         var state = try WalReplicaState.init(a, layout, options);
         defer state.deinit();
-        try std.testing.expect(state.requires_conditional_decoder);
+        try std.testing.expect(state.row_decoder_floor == .conditional);
         // A new leader may replace the uncommitted activation. The durable
         // format floor must survive the overwrite and delta truncation.
         try state.groupStorage().persistReady(197, .{
@@ -1867,10 +1909,39 @@ test "managed replica WAL authenticates consensus entries and applied progress a
     {
         var state = try WalReplicaState.init(a, layout, options);
         defer state.deinit();
-        try std.testing.expect(state.requires_conditional_decoder);
+        try std.testing.expect(state.row_decoder_floor == .conditional);
         const entries = try state.storage().entries(a, 3, 4, 0);
         defer raft_engine.core.types.freeEntries(a, entries);
         try std.testing.expectEqualStrings(marker, entries[0].data);
+        const reaffirmation = (try WalReplicaState.beginReady(&state, 197, .{
+            .entries = &.{.{ .term = 3, .index = 4, .data = @constCast("AFMLACT3") }},
+        }, null)).?;
+        defer reaffirmation.deinit();
+        try awaitPersistence(reaffirmation);
+        try std.testing.expectEqual(.reaffirmed, state.row_decoder_floor);
+        const persisted = try state.wal.iterateFrom(a, 1);
+        defer {
+            for (persisted) |entry| a.free(@constCast(entry.data));
+            a.free(persisted);
+        }
+        try std.testing.expectEqual(reaffirmed_row_delta_version, std.mem.readInt(u32, persisted[persisted.len - 1].data[4..8], .little));
+    }
+    {
+        var state = try WalReplicaState.init(a, layout, options);
+        defer state.deinit();
+        try std.testing.expectEqual(.reaffirmed, state.row_decoder_floor);
+        try state.groupStorage().persistReady(197, .{
+            .hard_state = .{ .current_term = 4, .voted_for = 3, .commit_index = 2 },
+            .entries = &.{.{ .term = 4, .index = 4 }},
+        });
+        try state.flushForShutdown();
+        const persisted = try state.wal.iterateFrom(a, 1);
+        defer {
+            for (persisted) |entry| a.free(@constCast(entry.data));
+            a.free(persisted);
+        }
+        try std.testing.expectEqual(@as(usize, 1), persisted.len);
+        try std.testing.expectEqual(reaffirmed_row_checkpoint_version, std.mem.readInt(u32, persisted[0].data[4..8], .little));
     }
     const sidecar = try std.fs.path.join(a, &.{ layout.log_dir, "applied-watermark.bin" });
     defer a.free(sidecar);
@@ -1906,13 +1977,13 @@ test "managed replica WAL authenticates consensus entries and migrates a superse
             .hard_state = .{ .current_term = 3, .voted_for = 3, .commit_index = 0 },
             .entries = &.{.{ .term = 3, .index = 1 }},
         });
-        try std.testing.expect(!old.requires_conditional_decoder);
+        try std.testing.expect(old.row_decoder_floor == .ordinary);
     }
     config.managed_row_log = true;
     for (0..2) |_| {
         var current = try WalReplicaState.init(a, layout, config);
         defer current.deinit();
-        try std.testing.expect(current.requires_conditional_decoder);
+        try std.testing.expect(current.row_decoder_floor == .conditional);
         try std.testing.expectEqual(@as(u64, 3), try current.storage().term(1));
         try std.testing.expectEqual(@as(usize, 0), current.delta_records_since_checkpoint);
     }
