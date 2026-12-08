@@ -885,6 +885,11 @@ account and recovered the unchanged installation through metadata
 after the original node restarted. A separate steady run enrolled a
 protected relational table using the durable identities of three SQL
 roles and replayed its receipt after publication.
+The two document runs also exercised the public batch and lookup APIs.
+They checked write authorization, rejected artifact seeds before creating a
+row, and verified redacted and decrypting reads shared the same version.
+Revoking the decrypt role blocked plaintext in the same client session.
+The replica scan checked for both the raw private value and its base64 encoding.
 [Managed enrollment test](e2e/antfly/test_managed_enrollment.py)
 
 The private metadata enrollment lookup recovers the assigned catalog and
@@ -985,9 +990,10 @@ checked 96 values of 256 KiB in 33.3 ms median, down from 46.3 ms. For
 used nine alternating pairs after warmup, AES-256, SHA-256 and an S2K count
 of 1,024 to isolate message processing. These timings exclude SQL and disk
 I/O. Native and software AES builds each decrypted the same 18 messages
-from PostgreSQL 18.7, covering AES-128, AES-256 and partial packets. A live
-pgwire test also decrypts a fragmented PostgreSQL `unicode-mode=1` message
-as both UTF-8 text and the original bytes.
+from PostgreSQL 18.7, covering AES-128, AES-256 and partial packets. Through
+pgwire, Antfly decrypts a fragmented PostgreSQL `unicode-mode=1` message as
+both UTF-8 text and the original bytes. PostgreSQL also verifies the literal
+packet type emitted by Antfly for Unicode text and for binary values.
 [Pgcrypto interoperability test](e2e/antfly/test_pgcrypto.py)
 
 Keep two explicit interfaces. Offer PostgreSQL function names only for a documented subset with compatible argument types, return types, options and OpenPGP ciphertext. Test PostgreSQL-to-Antfly and Antfly-to-PostgreSQL decryption, including binary values, wrong passphrases and damaged input. Expose Antfly-managed keys and decrypt grants through a separate policy interface shared by SQL and document clients. Keep passphrases, keys and decrypted values out of query logs, traces and error messages.

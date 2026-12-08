@@ -61,6 +61,8 @@ def _write_keyring(path: Path) -> None:
 
 
 class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
+    auth_enabled = True
+
     def _write_config(self):
         super()._write_config()
         self.primary_keyrings = self.root / "primary-keyrings"
@@ -111,6 +113,9 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         command = super()._metadata_command(node_id)
         command[command.index("--config") + 1] = str(self.metadata_configs[node_id - 1])
         return command
+
+    def _data_command(self, index):
+        return [*super()._data_command(index), "--auth", "true"]
 
     def catalog_read(self, call: dict) -> dict | None:
         leader = self.metadata_leader_id_once(request_timeout_s=2)
@@ -244,16 +249,101 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             self.debug_logs()
         )
 
+    def exercise_document_access(self, roles: tuple[str, ...], notes: str) -> None:
+        api = self.data_api_urls[0]
+        admin = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        reader = "managed_document_client"
+        password = secrets.token_hex(20)
+        target = {
+            "database": "default",
+            "namespace": "public",
+            "table": "enrolled_records",
+        }
+        tables = api + "/databases/default/namespaces/public/tables/enrolled_records"
+        users = api.removesuffix("/db/v1") + f"/auth/v1/users/{reader}"
+        membership = users + "/roles"
+        requests.post(
+            users,
+            auth=admin,
+            json={
+                "password": password,
+                "initial_policies": [
+                    {"resource_type": "table", "table_target": target, "type": access}
+                    for access in ("read", "write")
+                ],
+            },
+            timeout=10,
+        ).raise_for_status()
+        reader_role, writer_role, decrypt_role = roles
+        with requests.Session() as session:
+            session.auth = (reader, password)
+            document = tables + "/documents/visit-a"
+            batch = tables + "/batch"
+            rows = {"inserts": {"visit-a": {"visits": 7, "notes": notes}}}
+
+            def put():
+                response = session.post(batch, json=rows, timeout=5)
+                return None if response.status_code == 503 else response
+
+            assert session.get(document, timeout=5).status_code == 403
+            assert session.post(batch, json=rows, timeout=5).status_code == 403
+            for role in (reader_role, writer_role):
+                requests.post(
+                    membership, auth=admin, json={"role": role}, timeout=5
+                ).raise_for_status()
+            artifact_seed = session.post(
+                batch,
+                json={"inserts": {"visit-a": {"notes": notes, "_artifacts": {}}}},
+                timeout=5,
+            )
+            assert artifact_seed.status_code == 400
+            assert "artifact seeds are unsupported" in artifact_seed.text
+            assert session.get(document, timeout=5).status_code == 404
+            written = wait_until(put, timeout_s=20, interval_s=0.25)
+            assert written is not None, self.debug_logs()
+            assert written.status_code == 201, written.text
+            assert written.json()["inserted"] == 1
+
+            public = session.get(document, timeout=5)
+            assert public.status_code == 200
+            assert public.json() == {"visits": 7}
+            assert public.headers["Cache-Control"] == "private, no-store"
+            assert int(public.headers["X-Antfly-Version"]) > 0
+            assert (
+                session.get(document, params={"decrypt": "true"}, timeout=5).status_code
+                == 403
+            )
+            requests.post(
+                membership, auth=admin, json={"role": decrypt_role}, timeout=5
+            ).raise_for_status()
+            private = session.get(document, params={"decrypt": "true"}, timeout=5)
+            assert private.status_code == 200
+            assert private.json() == {"visits": 7, "notes": notes}
+            assert private.headers["Cache-Control"] == "private, no-store"
+            assert (
+                private.headers["X-Antfly-Version"]
+                == public.headers["X-Antfly-Version"]
+            )
+            requests.delete(
+                membership, auth=admin, params={"role": decrypt_role}, timeout=5
+            ).raise_for_status()
+            assert (
+                session.get(document, params={"decrypt": "true"}, timeout=5).status_code
+                == 403
+            )
+            assert session.get(document, timeout=5).json() == {"visits": 7}
+
 
 @pytest.fixture
 @e2e_resource("antfly_process")
-def managed_enrollment_cluster(request, tmp_path):
+def managed_enrollment_cluster(request, tmp_path, monkeypatch):
     pytest.importorskip("psycopg")
     binary = Path(
         resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     )
     if binary.name != "antfly" or not binary.exists():
         pytest.skip(f"managed enrollment e2e requires the antfly binary: {binary}")
+    monkeypatch.setenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD", AUTH_BOOTSTRAP_PASSWORD)
     cluster = ManagedEnrollmentCluster(str(binary), root_parent=tmp_path)
     try:
         yield cluster
@@ -494,6 +584,10 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             assert select(reader_conn, public_query).fetchall() == [(7,)]
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 select(reader_conn, private_query)
+    else:
+        document_notes = "protected-note-" + secrets.token_hex(12)
+        cluster.exercise_document_access(role_names, document_notes)
+        notes = document_notes.encode()
 
     cluster.assert_processes_alive()
     for node_id in range(4, 7):
@@ -501,5 +595,4 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
         primary_files = list(replica_root.glob("managed-tables/group-*/primary.aflite"))
         assert len(primary_files) == ranges, cluster.debug_logs()
         assert all(path.stat().st_size > 0 for path in primary_files)
-        if storage_mode == "protected_relational":
-            assert_no_cleartext(replica_root, (notes, base64.b64encode(notes)))
+        assert_no_cleartext(replica_root, (notes, base64.b64encode(notes)))
