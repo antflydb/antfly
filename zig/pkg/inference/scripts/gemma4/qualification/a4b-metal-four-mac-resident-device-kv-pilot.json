@@ -1,0 +1,467 @@
+{
+  "placement": [
+    "Spiderbeetle:0\u20131",
+    "local:1\u201311",
+    "Stinkbug:11\u201321",
+    "Wolfspider:21\u201330"
+  ],
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "package": {
+    "sha256": "8063eb518199e37a474159052705f11c43b044d98fa90889135ce92cffb8396a",
+    "revision": "5407cc70652afa333c73461c8698cdfdfee2cd7c",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+    "baseline_focused_test": {
+      "revision": "dbf9786acbc80607f64c72b7e75ab2e262af16b9",
+      "returncode": 1,
+      "signal_bus": true
+    },
+    "candidate_focused_test": "SIGBUS"
+  },
+  "model_budget_resident_mib": 13440,
+  "model_kv_resident_mib": 64,
+  "host_kv_compact": true,
+  "runs": [
+    {
+      "arm": "resident-device-kv",
+      "cap": 16,
+      "returncode": 0,
+      "exact": true,
+      "output_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "prompt_tokens": 3750,
+      "prefill_s": 36.810711624999996,
+      "decode_s": 16.569821124999997,
+      "fresh_s": 63.664073167,
+      "boundary_traffic": [
+        {
+          "prefill": {
+            "frames": 2,
+            "worker_to_coordinator_bytes": 42240016,
+            "coordinator_to_next_bytes": 42240016,
+            "coordinator_header_wait_ns": 3321626042,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 14418322917,
+            "coordinator_send_ns": 10370636079,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          },
+          "decode": {
+            "frames": 15,
+            "worker_to_coordinator_bytes": 169080,
+            "coordinator_to_next_bytes": 169080,
+            "coordinator_header_wait_ns": 0,
+            "coordinator_packet_wait_ns": 34633606249,
+            "activation_forward_ns": 609000,
+            "coordinator_send_ns": 530834,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          }
+        },
+        {
+          "prefill": {
+            "frames": 2,
+            "worker_to_coordinator_bytes": 42240016,
+            "coordinator_to_next_bytes": 42240016,
+            "coordinator_header_wait_ns": 25781765876,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 3531771583,
+            "coordinator_send_ns": 3520707252,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          },
+          "decode": {
+            "frames": 15,
+            "worker_to_coordinator_bytes": 169080,
+            "coordinator_to_next_bytes": 169080,
+            "coordinator_header_wait_ns": 0,
+            "coordinator_packet_wait_ns": 23712061499,
+            "activation_forward_ns": 799291,
+            "coordinator_send_ns": 712166,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          }
+        },
+        {
+          "prefill": {
+            "frames": 2,
+            "worker_to_coordinator_bytes": 42240016,
+            "coordinator_to_next_bytes": 42240016,
+            "coordinator_header_wait_ns": 30547772250,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 3595208291,
+            "coordinator_send_ns": 2303102301,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          },
+          "decode": {
+            "frames": 15,
+            "worker_to_coordinator_bytes": 169080,
+            "coordinator_to_next_bytes": 169080,
+            "coordinator_header_wait_ns": 0,
+            "coordinator_packet_wait_ns": 19086890333,
+            "activation_forward_ns": 729500,
+            "coordinator_send_ns": 631291,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          }
+        },
+        {
+          "prefill": {
+            "frames": 2,
+            "worker_to_coordinator_bytes": 20,
+            "coordinator_to_next_bytes": 4,
+            "coordinator_header_wait_ns": 36810440000,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 0,
+            "coordinator_send_ns": 14166,
+            "token_feedback_messages": 1,
+            "stop_messages": 0
+          },
+          "decode": {
+            "frames": 15,
+            "worker_to_coordinator_bytes": 180,
+            "coordinator_to_next_bytes": 56,
+            "coordinator_header_wait_ns": 16569502167,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 0,
+            "coordinator_send_ns": 154997,
+            "token_feedback_messages": 14,
+            "stop_messages": 0
+          }
+        }
+      ],
+      "resident_input_stages": [
+        2,
+        3
+      ],
+      "text_device_kv_stages": [
+        2,
+        3
+      ],
+      "compact_stages": [
+        1
+      ],
+      "worker_decode": [
+        {
+          "stage": 0,
+          "frames": 15,
+          "median_compute_readback_ms": 16.759,
+          "sum_compute_readback_ms": 424.464
+        },
+        {
+          "stage": 1,
+          "frames": 15,
+          "median_compute_readback_ms": 643.082,
+          "sum_compute_readback_ms": 9935.617
+        },
+        {
+          "stage": 2,
+          "frames": 15,
+          "median_compute_readback_ms": 25.884,
+          "sum_compute_readback_ms": 863.932
+        },
+        {
+          "stage": 3,
+          "frames": 15,
+          "median_compute_readback_ms": 35.799,
+          "sum_compute_readback_ms": 855.103
+        }
+      ]
+    },
+    {
+      "arm": "control",
+      "cap": 16,
+      "returncode": 0,
+      "exact": true,
+      "output_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "prompt_tokens": 3750,
+      "prefill_s": 45.935152166,
+      "decode_s": 34.488481834000005,
+      "fresh_s": 88.857201833,
+      "boundary_traffic": [
+        {
+          "prefill": {
+            "frames": 2,
+            "worker_to_coordinator_bytes": 42240016,
+            "coordinator_to_next_bytes": 42240016,
+            "coordinator_header_wait_ns": 3390828542,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 13690536458,
+            "coordinator_send_ns": 9806411834,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          },
+          "decode": {
+            "frames": 15,
+            "worker_to_coordinator_bytes": 169080,
+            "coordinator_to_next_bytes": 169080,
+            "coordinator_header_wait_ns": 0,
+            "coordinator_packet_wait_ns": 61190919915,
+            "activation_forward_ns": 824710,
+            "coordinator_send_ns": 715125,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          }
+        },
+        {
+          "prefill": {
+            "frames": 2,
+            "worker_to_coordinator_bytes": 42240016,
+            "coordinator_to_next_bytes": 42240016,
+            "coordinator_header_wait_ns": 23910273083,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 3125760125,
+            "coordinator_send_ns": 3114651096,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          },
+          "decode": {
+            "frames": 15,
+            "worker_to_coordinator_bytes": 169080,
+            "coordinator_to_next_bytes": 169080,
+            "coordinator_header_wait_ns": 0,
+            "coordinator_packet_wait_ns": 52079640751,
+            "activation_forward_ns": 805207,
+            "coordinator_send_ns": 706790,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          }
+        },
+        {
+          "prefill": {
+            "frames": 2,
+            "worker_to_coordinator_bytes": 42240016,
+            "coordinator_to_next_bytes": 42240016,
+            "coordinator_header_wait_ns": 33242216334,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 4250636750,
+            "coordinator_send_ns": 1341464698,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          },
+          "decode": {
+            "frames": 15,
+            "worker_to_coordinator_bytes": 169080,
+            "coordinator_to_next_bytes": 169080,
+            "coordinator_header_wait_ns": 0,
+            "coordinator_packet_wait_ns": 42423555916,
+            "activation_forward_ns": 845875,
+            "coordinator_send_ns": 743208,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          }
+        },
+        {
+          "prefill": {
+            "frames": 2,
+            "worker_to_coordinator_bytes": 20,
+            "coordinator_to_next_bytes": 4,
+            "coordinator_header_wait_ns": 45934835917,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 0,
+            "coordinator_send_ns": 10708,
+            "token_feedback_messages": 1,
+            "stop_messages": 0
+          },
+          "decode": {
+            "frames": 15,
+            "worker_to_coordinator_bytes": 180,
+            "coordinator_to_next_bytes": 56,
+            "coordinator_header_wait_ns": 34488128957,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 0,
+            "coordinator_send_ns": 184041,
+            "token_feedback_messages": 14,
+            "stop_messages": 0
+          }
+        }
+      ],
+      "resident_input_stages": [
+        2,
+        3
+      ],
+      "text_device_kv_stages": [],
+      "compact_stages": [
+        1,
+        2,
+        3
+      ],
+      "worker_decode": [
+        {
+          "stage": 0,
+          "frames": 15,
+          "median_compute_readback_ms": 47.929,
+          "sum_compute_readback_ms": 710.551
+        },
+        {
+          "stage": 1,
+          "frames": 15,
+          "median_compute_readback_ms": 820.47,
+          "sum_compute_readback_ms": 12199.746
+        },
+        {
+          "stage": 2,
+          "frames": 15,
+          "median_compute_readback_ms": 639.833,
+          "sum_compute_readback_ms": 9583.339
+        },
+        {
+          "stage": 3,
+          "frames": 15,
+          "median_compute_readback_ms": 508.222,
+          "sum_compute_readback_ms": 7737.851
+        }
+      ]
+    },
+    {
+      "arm": "resident-device-kv",
+      "cap": 16,
+      "returncode": 0,
+      "exact": true,
+      "output_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "prompt_tokens": 3750,
+      "prefill_s": 34.671978459,
+      "decode_s": 13.650156624999994,
+      "fresh_s": 56.361227459,
+      "boundary_traffic": [
+        {
+          "prefill": {
+            "frames": 2,
+            "worker_to_coordinator_bytes": 42240016,
+            "coordinator_to_next_bytes": 42240016,
+            "coordinator_header_wait_ns": 3319349876,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 13423670249,
+            "coordinator_send_ns": 9186395238,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          },
+          "decode": {
+            "frames": 15,
+            "worker_to_coordinator_bytes": 169080,
+            "coordinator_to_next_bytes": 169080,
+            "coordinator_header_wait_ns": 0,
+            "coordinator_packet_wait_ns": 30732330247,
+            "activation_forward_ns": 1247795,
+            "coordinator_send_ns": 1107502,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          }
+        },
+        {
+          "prefill": {
+            "frames": 2,
+            "worker_to_coordinator_bytes": 42240016,
+            "coordinator_to_next_bytes": 42240016,
+            "coordinator_header_wait_ns": 23893378500,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 2589981333,
+            "coordinator_send_ns": 2574133957,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          },
+          "decode": {
+            "frames": 15,
+            "worker_to_coordinator_bytes": 169080,
+            "coordinator_to_next_bytes": 169080,
+            "coordinator_header_wait_ns": 0,
+            "coordinator_packet_wait_ns": 21646410624,
+            "activation_forward_ns": 1118918,
+            "coordinator_send_ns": 920501,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          }
+        },
+        {
+          "prefill": {
+            "frames": 2,
+            "worker_to_coordinator_bytes": 42240016,
+            "coordinator_to_next_bytes": 42240016,
+            "coordinator_header_wait_ns": 24047715750,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 7868688625,
+            "coordinator_send_ns": 3902272627,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          },
+          "decode": {
+            "frames": 15,
+            "worker_to_coordinator_bytes": 169080,
+            "coordinator_to_next_bytes": 169080,
+            "coordinator_header_wait_ns": 0,
+            "coordinator_packet_wait_ns": 16269862126,
+            "activation_forward_ns": 904788,
+            "coordinator_send_ns": 794333,
+            "token_feedback_messages": 0,
+            "stop_messages": 0
+          }
+        },
+        {
+          "prefill": {
+            "frames": 2,
+            "worker_to_coordinator_bytes": 20,
+            "coordinator_to_next_bytes": 4,
+            "coordinator_header_wait_ns": 34671602000,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 0,
+            "coordinator_send_ns": 12791,
+            "token_feedback_messages": 1,
+            "stop_messages": 0
+          },
+          "decode": {
+            "frames": 15,
+            "worker_to_coordinator_bytes": 180,
+            "coordinator_to_next_bytes": 56,
+            "coordinator_header_wait_ns": 13649485917,
+            "coordinator_packet_wait_ns": 0,
+            "activation_forward_ns": 0,
+            "coordinator_send_ns": 380208,
+            "token_feedback_messages": 14,
+            "stop_messages": 0
+          }
+        }
+      ],
+      "resident_input_stages": [
+        2,
+        3
+      ],
+      "text_device_kv_stages": [
+        2,
+        3
+      ],
+      "compact_stages": [
+        1
+      ],
+      "worker_decode": [
+        {
+          "stage": 0,
+          "frames": 15,
+          "median_compute_readback_ms": 15.57,
+          "sum_compute_readback_ms": 264.613
+        },
+        {
+          "stage": 1,
+          "frames": 15,
+          "median_compute_readback_ms": 643.174,
+          "sum_compute_readback_ms": 9800.569
+        },
+        {
+          "stage": 2,
+          "frames": 15,
+          "median_compute_readback_ms": 25.781,
+          "sum_compute_readback_ms": 529.968
+        },
+        {
+          "stage": 3,
+          "frames": 15,
+          "median_compute_readback_ms": 32.982,
+          "sum_compute_readback_ms": 761.547
+        }
+      ]
+    }
+  ],
+  "scope": "Two device-KV scouts bracketing one native control on the 1/10/10/9 layer placement. Both 13,440 MiB resident workers used explicit device KV in the candidate, while the local streamed worker used the same compact host KV in every run. This checks a 16-token continuation with the full 3,750-token history."
+}
