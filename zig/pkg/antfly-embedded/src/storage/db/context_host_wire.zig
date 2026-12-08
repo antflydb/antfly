@@ -56,7 +56,7 @@ pub const Op = enum(u32) {
 /// `impact`: this group's reverse lineage rows for input `key` of
 /// `input_table_id`, reported under `own_table_id`.
 pub const ReadRequest = struct {
-    op: enum { edges, artifacts, dependencies, outbox_pending, impact },
+    op: enum { edges, artifacts, dependencies, outbox_pending, impact, artifact_projection_evidence },
     key: []const u8,
     graph_index: []const u8 = "",
     edge_types: []const []const u8 = &.{},
@@ -64,6 +64,9 @@ pub const ReadRequest = struct {
     limit: u32 = 0,
     include_generated: bool = false,
     names: []const []const u8 = &.{},
+    fields: []const []const u8 = &.{},
+    include_all_fields: bool = true,
+    artifact_view: enum { descriptive, seed } = .descriptive,
     dependent_table_id: []const u8 = "",
     input_table_id: []const u8 = "",
     own_table_id: []const u8 = "",
@@ -71,6 +74,44 @@ pub const ReadRequest = struct {
     transitive: bool = false,
     max_depth: u32 = 8,
 };
+
+pub const ArtifactProjectionEvidence = union(enum) {
+    ordinary: [32]u8,
+    unavailable,
+    bound: struct {
+        projection_digest: [32]u8,
+        manifest: []const u8,
+    },
+};
+
+pub const max_artifact_projection_evidence = 64;
+
+pub fn artifactProjectionDigest(alloc: Allocator, value: std.json.Value) ![32]u8 {
+    const encoded = try std.json.Stringify.valueAlloc(alloc, value, .{});
+    defer alloc.free(encoded);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(encoded, &digest, .{});
+    return digest;
+}
+
+/// Unlike the older context controls, this read returns publication evidence
+/// for a projected payload and is available only to authenticated services.
+pub fn isPrivateArtifactProjectionRead(alloc: Allocator, raw: []const u8) !bool {
+    if (raw.len == 0) return false;
+    const Header = struct {
+        mode: ?[]const u8 = null,
+        context: ?struct { op: ?[]const u8 = null } = null,
+    };
+    var header = std.json.parseFromSlice(Header, alloc, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
+    defer header.deinit();
+    const mode = header.value.mode orelse return false;
+    const context = header.value.context orelse return false;
+    const op = context.op orelse return false;
+    return std.mem.eql(u8, mode, "context_read") and std.mem.eql(u8, op, "artifact_projection_evidence");
+}
 
 /// Page response: `{"rows":[{"key","value"}],"exhausted":bool}`.
 pub const WirePage = struct {

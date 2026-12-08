@@ -443,8 +443,13 @@ older log entries replay with their original manifest format. The
 standby mutation format also carries the selection. Upgrade standby
 readers before the primary emits bound publications. Outputs produced
 before activation need a fresh publication before they can serve through
-the verified read. Inherited field grants for public artifact reads,
-search and enrichment producers still need their own enforcement.
+the verified read. Authenticated document point lookups verify the
+requested projection of a context asset against its bound publication
+before applying source table read permissions and row filters. The owner
+returns only evidence and lineage to the authenticated coordinator.
+Point lookups omit context assets when the evidence is missing, the
+projection differs, or a source is inaccessible. Inherited field grants,
+search and enrichment producer enforcement remain open.
 
 Randomized ciphertext does not support ordinary equality, range, sort or vector operations on the original value. An optional keyed equality index could support exact lookup of a normalized email address. Use a separate lookup key and explicitly disclose equality and frequency leakage. Range queries, uniqueness checks, foreign keys and joins over protected values each need an explicit supported policy. Reject unsupported definitions before accepting writes. For nested documents, define path and array semantics across whole-document writes, patches and bulk imports so a different write path cannot bypass protection.
 

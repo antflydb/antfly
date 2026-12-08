@@ -3969,7 +3969,8 @@ pub const AntflyApiHandler = struct {
             lookup_options.opts.row_policy_principal_proof = token;
             lookup_options.opts.row_policy_database = decoded_policy_database.?;
         }
-        if (lookup_options.opts.include_json_null_fields or lookup_options.opts.privacy_original or lookup_options.opts.privacy_policy_version != null or @import("antfly_local_sources").storage_db_dag_activation_contract.isLookupControl(lookup_options.opts.relational_topology_json) or std.mem.eql(u8, lookup_options.opts.relational_topology_json, "{\"mode\":\"generation_handoff_install\"}") or
+        const private_artifact_evidence = try @import("antfly_local_sources").storage_db_context_host_wire.isPrivateArtifactProjectionRead(ctx.allocator, lookup_options.opts.relational_topology_json);
+        if (private_artifact_evidence or lookup_options.opts.include_json_null_fields or lookup_options.opts.privacy_original or lookup_options.opts.privacy_policy_version != null or @import("antfly_local_sources").storage_db_dag_activation_contract.isLookupControl(lookup_options.opts.relational_topology_json) or std.mem.eql(u8, lookup_options.opts.relational_topology_json, "{\"mode\":\"generation_handoff_install\"}") or
             std.mem.eql(u8, lookup_options.opts.relational_topology_json, "{\"mode\":\"generation_handoff_identity\"}"))
         {
             // These controls require a service credential even on the legacy
@@ -13136,15 +13137,18 @@ pub const AntflyApiHandler = struct {
         };
         defer result.deinit(alloc);
 
+        const filtered = try self.api_server.filterPublicLookupArtifactProjection(alloc, tableReadContext(ctx, &authenticated_identity), decoded_table_name, decoded_key, lookup_opts.opts, result.json);
+        defer if (filtered) |json| alloc.free(json);
+        const visible_json = filtered orelse result.json;
         const row_filter_json = try http_server_mod.resolveEffectiveRowFilterJson(alloc, authenticated_identity, decoded_table_name);
         defer if (row_filter_json) |value| alloc.free(value);
         if (row_filter_json) |value| {
-            if (!(try self.api_server.docJsonMatchesRowFilter(decoded_key, result.json, value))) {
+            if (!(try self.api_server.docJsonMatchesRowFilter(decoded_key, visible_json, value))) {
                 _ = ctx.status(404);
                 return ctx.text("not found");
             }
         }
-        return formatDocumentLookup(ctx, result.json, result.version);
+        return formatDocumentLookup(ctx, visible_json, result.version);
     }
 
     fn lookupManagedDocument(

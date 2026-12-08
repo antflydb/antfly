@@ -6434,6 +6434,7 @@ pub const IndexManager = struct {
             content_type: []u8,
             /// `enrichment_catalog.externallyMaintained`.
             external: bool = false,
+            has_context_sources: bool = false,
         };
 
         alloc: Allocator,
@@ -6460,6 +6461,11 @@ pub const IndexManager = struct {
                 }
             }
             return try alloc.dupe(u8, "application/octet-stream");
+        }
+
+        pub fn hasContextSources(self: AssetContentTypeSnapshot, name: []const u8) bool {
+            for (self.entries) |entry| if (std.mem.eql(u8, entry.name, name)) return entry.has_context_sources;
+            return false;
         }
 
         pub fn isExternal(self: AssetContentTypeSnapshot, name: []const u8) bool {
@@ -6496,7 +6502,12 @@ pub const IndexManager = struct {
                 u8,
                 if (entry.content_type.len > 0) entry.content_type else "text/plain",
             );
-            entries[initialized] = .{ .name = name, .content_type = content_type, .external = enrichment_catalog.externallyMaintained(entry) };
+            entries[initialized] = .{
+                .name = name,
+                .content_type = content_type,
+                .external = enrichment_catalog.externallyMaintained(entry),
+                .has_context_sources = entry.context_sources_json.len != 0,
+            };
             initialized += 1;
         }
         std.mem.sort(AssetContentTypeSnapshot.Entry, entries, {}, struct {

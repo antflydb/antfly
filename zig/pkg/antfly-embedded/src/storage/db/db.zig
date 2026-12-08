@@ -15296,6 +15296,83 @@ pub const DB = struct {
         return .{ .payload = try alloc.dupe(u8, raw), .manifest = manifest };
     }
 
+    fn writeArtifactProjectionEvidence(self: *DB, alloc: Allocator, request: @import("context_host_wire.zig").ReadRequest, writer: anytype) !void {
+        const wire = @import("context_host_wire.zig");
+        if (request.key.len == 0 or request.names.len == 0 or request.names.len > wire.max_artifact_projection_evidence)
+            return error.InvalidArgument;
+        const range = self.core.byteRange();
+        if (!context_dependency_store.inRange(request.key, range.start, range.end)) return error.TopologyChanged;
+        var catalog = try self.core.index_manager.assetContentTypeSnapshotAlloc(alloc);
+        defer catalog.deinit();
+        var read = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
+        defer read.abort();
+        var reader: context_dependency_store.TxnReader(@TypeOf(read)) = .{ .txn = &read };
+        const document_key = try internal_keys.documentKeyAlloc(alloc, request.key);
+        defer alloc.free(document_key);
+        const document = read.get(document_key) catch |err| switch (err) {
+            error.NotFound => "{}",
+            else => return err,
+        };
+        var projection_context: read_projection.TransactionProjectionContext = .{
+            .source = .{ .core = self.core },
+            .read_txn = &read,
+            .artifact_catalog = &catalog,
+        };
+        const projected = try read_projection.projectLookupStoredBytesTxn(&projection_context, alloc, request.key, document, .{
+            .fields = request.fields,
+            .include_all_fields = request.include_all_fields,
+            .artifact_view = switch (request.artifact_view) {
+                .descriptive => .descriptive,
+                .seed => .seed,
+            },
+        });
+        defer alloc.free(projected);
+        var shape = try std.json.parseFromSlice(std.json.Value, alloc, projected, .{ .parse_numbers = false });
+        defer shape.deinit();
+        if (shape.value != .object) return error.InvalidDependencyState;
+        const artifacts = shape.value.object.get("_artifacts") orelse .null;
+        if (artifacts != .null and artifacts != .object) return error.InvalidDependencyState;
+
+        try writer.beginArray();
+        for (request.names) |name| {
+            const value = if (artifacts == .object) artifacts.object.get(name) else null;
+            if (value == null) {
+                try writer.write(@as(wire.ArtifactProjectionEvidence, .unavailable));
+                continue;
+            }
+            const state_key = try context_dependency_store.stateKeyAlloc(alloc, request.key, name);
+            defer alloc.free(state_key);
+            const has_state = if (read.get(state_key)) |_| true else |err| switch (err) {
+                error.NotFound => false,
+                else => return err,
+            };
+            const digest = try wire.artifactProjectionDigest(alloc, value.?);
+            if (!has_state and !catalog.hasContextSources(name)) {
+                try writer.write(@as(wire.ArtifactProjectionEvidence, .{ .ordinary = digest }));
+                continue;
+            }
+            const key = try internal_keys.artifactNamedPrefixAlloc(alloc, request.key, "asset", name);
+            defer alloc.free(key);
+            const raw = read.get(key) catch |err| switch (err) {
+                error.NotFound => {
+                    try writer.write(@as(wire.ArtifactProjectionEvidence, .unavailable));
+                    continue;
+                },
+                else => return err,
+            };
+            const manifest = (try context_dependency_store.loadBoundManifest(alloc, reader.reader(), request.key, name, raw)) orelse {
+                try writer.write(@as(wire.ArtifactProjectionEvidence, .unavailable));
+                continue;
+            };
+            defer alloc.free(manifest);
+            try writer.write(@as(wire.ArtifactProjectionEvidence, .{ .bound = .{
+                .projection_digest = digest,
+                .manifest = manifest,
+            } }));
+        }
+        try writer.endArray();
+    }
+
     /// Direct reverse lineage of an input revision on this shard.
     pub fn contextImpact(self: *DB, alloc: Allocator, table_id: []const u8, input_key: []const u8, revision: ?context_dependency_store.Digest, resume_after: []const u8, limit: usize) !context_dependency_store.ImpactPage {
         var reader = try context_dependency_db.StoreReader.init(self.core.store);
@@ -36211,6 +36288,7 @@ pub const DB = struct {
                         try stream.writer.writeAll(values);
                         stream.endWriteRaw();
                     },
+                    .artifact_projection_evidence => try self.writeArtifactProjectionEvidence(alloc, read, &stream),
                     .dependencies => {
                         if (read.names.len != 1) return error.InvalidArgument;
                         const report = try @import("context_api.zig").dependenciesJsonAlloc(alloc, self, read.key, read.names[0], context_dependency_store.default_retain_versions);
@@ -174778,6 +174856,23 @@ test "db context sources evaluate antfly filter trees with storage row filters" 
     defer publication.deinit(alloc);
     try std.testing.expect(publication.payload.len != 0);
     try std.testing.expectEqualStrings(manifest, publication.manifest);
+    const wire = @import("context_host_wire.zig");
+    const control = "{\"mode\":\"context_read\",\"context\":{\"op\":\"artifact_projection_evidence\",\"key\":\"doc:a\",\"names\":[\"summary\",\"missing\"],\"fields\":[\"_artifacts\"],\"include_all_fields\":false}}";
+    try std.testing.expect(try wire.isPrivateArtifactProjectionRead(alloc, control));
+    try std.testing.expect(!try wire.isPrivateArtifactProjectionRead(alloc, "{\"mode\":\"context_read\",\"context\":{\"op\":\"dependencies\"}}"));
+    const attested = (try db.lookupRelationalTopology(alloc, control, .{})).?;
+    defer alloc.free(attested.json);
+    var evidence = try std.json.parseFromSlice([]const wire.ArtifactProjectionEvidence, alloc, attested.json, .{});
+    defer evidence.deinit();
+    try std.testing.expect(evidence.value[1] == .unavailable);
+    try std.testing.expectEqualStrings(manifest, evidence.value[0].bound.manifest);
+    var lookup = (try db.lookup(alloc, "doc:a", .{ .fields = &.{"_artifacts"}, .include_all_fields = false })).?;
+    defer lookup.deinit(alloc);
+    var projection = try std.json.parseFromSlice(std.json.Value, alloc, lookup.json, .{ .parse_numbers = false });
+    defer projection.deinit();
+    const summary = projection.value.object.get("_artifacts").?.object.get("summary").?;
+    try std.testing.expectEqual(evidence.value[0].bound.projection_digest, try wire.artifactProjectionDigest(alloc, summary));
+
     const artifact_key = try internal_keys.artifactNamedPrefixAlloc(alloc, "doc:a", "asset", "summary");
     defer alloc.free(artifact_key);
     var rewrite = try db.core.store.beginWriteTxn();
@@ -174785,6 +174880,11 @@ test "db context sources evaluate antfly filter trees with storage row filters" 
     try rewrite.put(artifact_key, "a replacement without lineage");
     try rewrite.commit();
     try std.testing.expectError(error.ArtifactLineageUnavailable, db.readContextArtifactPublication(alloc, "doc:a", "summary"));
+    const replaced = (try db.lookupRelationalTopology(alloc, control, .{})).?;
+    defer alloc.free(replaced.json);
+    var rejected = try std.json.parseFromSlice([]const wire.ArtifactProjectionEvidence, alloc, replaced.json, .{});
+    defer rejected.deinit();
+    try std.testing.expect(rejected.value[0] == .unavailable);
 }
 
 const ContextReplicaPair = struct {

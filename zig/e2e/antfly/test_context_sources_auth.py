@@ -62,6 +62,81 @@ def _create_user(api: AuthApi, name: str, policies: list[tuple[str, ...]]) -> No
 
 
 @pytest.mark.e2e_resource("antfly_process")
+def test_context_asset_point_projection_requires_source_access(
+    stateful_auth_api: AuthApi, echo_generator
+):
+    api = stateful_auth_api
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.create_table("proof_sources", {"num_shards": NUM_SHARDS})
+    api.create_table("proof_outputs", {"num_shards": NUM_SHARDS})
+    api.batch_write(
+        "proof_sources",
+        {"inserts": {"source:1": {"org": "one", "title": "Protected source"}}},
+    )
+    api.put(
+        "/tables/proof_outputs/artifacts/brief/enrichment",
+        _enrichment(
+            echo_generator,
+            {
+                "related": {
+                    "query": {
+                        "table": "proof_sources",
+                        "filter_query": {"field": "org", "term": {"$source": "/org"}},
+                    },
+                    "fields": ["title"],
+                    "max_documents": 10,
+                }
+            },
+        ),
+    )
+    _create_user(api, "proof_output_reader", [("proof_outputs", "read")])
+    _create_user(
+        api,
+        "proof_source_reader",
+        [("proof_outputs", "read"), ("proof_sources", "read")],
+    )
+    api.batch_write(
+        "proof_outputs",
+        {
+            "inserts": {"out:1": {"org": "one", "body": "public document"}},
+            "sync_level": "enrichments",
+        },
+    )
+    path = "/tables/proof_outputs/documents/out%3A1?fields=body,_artifacts"
+    # Exercise the new publication triggered by a source update.
+    api.batch_write(
+        "proof_sources",
+        {"inserts": {"source:1": {"org": "one", "title": "Updated protected source"}}},
+    )
+    _as(api, "proof_source_reader", "proof_source_reader")
+
+    def verified():
+        asset = api.get(path).get("_artifacts", {}).get("brief")
+        return asset if asset and "Updated protected source" in str(asset) else None
+
+    assert _wait_until(verified, timeout=60), api.get(path)
+    partial_path = path + ".brief.value"
+    partial = api.get(partial_path)
+    assert "Updated protected source" in str(partial["_artifacts"]["brief"]["value"])
+
+    _as(api, "proof_output_reader", "proof_output_reader")
+    for target in (path, partial_path):
+        hidden = api.get(target)
+        assert hidden["body"] == "public document", hidden
+        assert "brief" not in hidden.get("_artifacts", {}), hidden
+
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.put(
+        "/auth/v1/users/proof_source_reader/row-filters/proof_sources",
+        {"term": {"org": "other"}},
+    )
+    _as(api, "proof_source_reader", "proof_source_reader")
+    filtered = api.get(path)
+    assert filtered["body"] == "public document", filtered
+    assert "brief" not in filtered.get("_artifacts", {}), filtered
+
+
+@pytest.mark.e2e_resource("antfly_process")
 def test_context_sources_honor_auth_and_row_policies(
     stateful_auth_api: AuthApi, echo_generator
 ):
