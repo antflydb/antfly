@@ -123,7 +123,11 @@
       "offload": "offloaded 31/31 layers to GPU",
       "matched_replay": true,
       "matching_native_prefix": 512,
-      "output_sha256": "1a58903b3df73b41a2b525c28411b7a205f4b92ac7c6ecd74091533fcd6067f0"
+      "output_sha256": "1a58903b3df73b41a2b525c28411b7a205f4b92ac7c6ecd74091533fcd6067f0",
+      "vision_encode_batches": 24,
+      "vision_encode_batch_total_ms": 2779,
+      "diagnostic_sha256": "392924875dac359162148ea8aa1d31aa496ce6ab434cc9f5a277600ec9fa462e",
+      "trace_sha256": "fd0b351e44d396e59fab1d1d878d0e58d42561f0c53ab2659a9c03fa7d24705e"
     },
     {
       "arm": "pinned-natural",
@@ -139,7 +143,11 @@
       "offload": "offloaded 31/31 layers to GPU",
       "matched_replay": false,
       "matching_native_prefix": 4,
-      "output_sha256": "2d32934c0e39c899ee7d5e2ca414a4fbb2acee6d0fa771b87cdbd179b7215bd5"
+      "output_sha256": "2d32934c0e39c899ee7d5e2ca414a4fbb2acee6d0fa771b87cdbd179b7215bd5",
+      "vision_encode_batches": 24,
+      "vision_encode_batch_total_ms": 2754,
+      "diagnostic_sha256": "1a638e590b0c749732de879684dca816520cad853666fb74d13bc4af30f0ff3f",
+      "trace_sha256": "fe3ee87297cc1f37205c43c44def8287680ea27bc8f5a2d6e48be8342451961b"
     }
   ],
   "native_prompt_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",

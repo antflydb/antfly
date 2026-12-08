@@ -111,7 +111,7 @@ def llama_timestamp_us(log, event):
         return ((60 * minutes + seconds) * 1000 + millis) * 1000 + micros
 
 
-def llama_receipt(log, modality, expected_prompt_sha256=None):
+def llama_receipt(log, modality, expected_prompt_sha256=None, diagnostic=None):
     header = log.split("qualify expanded_positions", 1)[0]
     ids = token_lines(header)
     expanded = []
@@ -151,7 +151,11 @@ def llama_receipt(log, modality, expected_prompt_sha256=None):
             prompt_eval_tokens=int(stages[4]),
         )
     batch_ms = [
-        int(value) for value in re.findall(r"mtmd batch encoding done in (\d+) ms", log)
+        int(value)
+        for value in re.findall(
+            r"mtmd batch encoding done in (\d+) ms",
+            log if diagnostic is None else diagnostic,
+        )
     ]
     if batch_ms:
         stage_timings["vision_encode_batches"] = len(batch_ms)
@@ -702,6 +706,11 @@ def main():
                         log = logfile.read_text(errors="replace")
                         if engine == "llama":
                             trace_text = trace.read_text(errors="replace")
+                            diagnostic_text = (
+                                diagnostic.read_text(errors="replace")
+                                if trace != diagnostic
+                                else trace_text
+                            )
                             if replay_path is not None and not re.search(
                                 rf"(?m)^qualify forced_tokens={n}$", trace_text
                             ):
@@ -712,11 +721,12 @@ def main():
                                 trace_text,
                                 kind,
                                 args.video_prompt_sha256 if kind == "video" else None,
+                                diagnostic_text,
                             )
                             if replay_path is not None:
                                 placement = re.search(
                                     r"offloaded (\d+)/(\d+) layers to GPU",
-                                    diagnostic.read_text(errors="replace"),
+                                    diagnostic_text,
                                 )
                                 if placement is None or (
                                     args.llama_gpu_layers is None
