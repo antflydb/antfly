@@ -11557,6 +11557,14 @@ test "canceled hidden reservation permits only exact tagged placement removal" {
 }
 
 test "system catalog relation namespace transaction FK generation publication initial create reserves hidden identity before any public route" {
+    try testInitialFkHiddenPlacement(false);
+}
+
+test "system catalog relation namespace transaction FK generation publication initial create reserves hidden identity for QuePaxa placement" {
+    try testInitialFkHiddenPlacement(true);
+}
+
+fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -11796,6 +11804,162 @@ test "system catalog relation namespace transaction FK generation publication in
     defer decision.deinit();
     try std.testing.expect(!decision.value.routable);
     try std.testing.expectEqual(candidate.child.table_id, decision.value.child.table_id);
+    if (quepaxa) {
+        var intents: [3]raft_reconciler.PlacementIntent = undefined;
+        const nodes = [_]u64{ 8, 9, 10 };
+        const shard = candidate.child_ranges[0].group_id;
+        const command: initial_placement.Command = .{
+            .table_id = candidate.child.table_id,
+            .group_id = shard,
+            .placements = &intents,
+            .fk_reservation = hidden_proof,
+        };
+        for (nodes, &intents, 0..) |node, *intent, index| {
+            intent.* = .{
+                .record = .{ .group_id = shard, .replica_id = @intCast(index + 1), .local_node_id = node, .bootstrap_mode = .quepaxa_genesis },
+                .store_id = node + 20,
+                .peer_node_ids = &nodes,
+            };
+            try store.applyStandaloneCommand(group_id, .{ .register_node = .{ .node_id = node, .role = "data", .lifecycle = metadata_table_manager.node_lifecycle_active } });
+            try store.applyStandaloneCommand(group_id, .{ .register_store = .{
+                .node_id = node,
+                .store_id = intent.store_id,
+                .reporter_incarnation = 17,
+                .replica_root_incarnation = node + 30,
+                .replica_root_public_key = if (index == nodes.len - 1) @splat(0) else @splat(@as(u8, @intCast(node))),
+                .raft_url = "http://data.local:10000",
+                .api_url = "http://data.local:10001",
+                .role = "data",
+                .live = true,
+            } });
+        }
+        const bytes = try std.json.Stringify.valueAlloc(alloc, command, .{});
+        defer alloc.free(bytes);
+        try store.applyStandaloneCommand(group_id, .{ .apply_initial_placements = bytes });
+        try std.testing.expect((try store.quepaxaPlacementGenesis(alloc, group_id, shard)) == null);
+        const partial = try store.listPlacementIntents(alloc, group_id);
+        defer store.freePlacementIntents(alloc, partial);
+        try std.testing.expectEqual(@as(usize, 0), partial.len);
+        try store.applyStandaloneCommand(group_id, .{ .register_store = .{
+            .node_id = 10,
+            .store_id = 30,
+            .reporter_incarnation = 17,
+            .replica_root_incarnation = 40,
+            .replica_root_public_key = @splat(10),
+            .raft_url = "http://data.local:10000",
+            .api_url = "http://data.local:10001",
+            .role = "data",
+            .live = true,
+        } });
+        var stale = command;
+        stale.fk_reservation.?.plan_digest[0] ^= 1;
+        const forged = try std.json.Stringify.valueAlloc(alloc, stale, .{});
+        defer alloc.free(forged);
+        try store.applyStandaloneCommand(group_id, .{ .apply_initial_placements = forged });
+        try std.testing.expect((try store.quepaxaPlacementGenesis(alloc, group_id, shard)) == null);
+        {
+            // A whole roster needs room in the plan retirement index.
+            var key: [256]u8 = undefined;
+            const count_key = try fk_initial_retirement.planCountKey(&key, group_id, command.table_id);
+            var count: [8]u8 = undefined;
+            std.mem.writeInt(u64, &count, fk_initial_retirement.max_replicas_per_group - 1, .little);
+            {
+                var txn = try store.store.beginWriteTxn();
+                errdefer txn.abort();
+                try txn.put(count_key, &count);
+                try txn.commit();
+            }
+            try store.applyStandaloneCommand(group_id, .{ .apply_initial_placements = bytes });
+            try std.testing.expect((try store.quepaxaPlacementGenesis(alloc, group_id, shard)) == null);
+            var txn = try store.store.beginWriteTxn();
+            errdefer txn.abort();
+            try txn.delete(count_key);
+            try txn.commit();
+        }
+        // Run the real planner over the private catalog, with the test
+        // store as its committed-command sink.
+        const Driver = struct {
+            const Cut = struct { index: u64 };
+            const Peer = struct {
+                alloc: std.mem.Allocator,
+                io: std.Io,
+                log: struct { config: struct { group: u64 } },
+            };
+
+            peer: *const Peer,
+            store: *RaftApplyStore,
+
+            pub fn captureReadCut(_: *@This(), capture: anytype) !Cut {
+                try capture.open(1);
+                return .{ .index = 1 };
+            }
+
+            pub fn proposeAfter(self: *@This(), cut: Cut, _: u128, transition: TransitionCommand) !u64 {
+                try std.testing.expectEqual(@as(u64, 1), cut.index);
+                try self.store.applyStandaloneCommand(self.peer.log.config.group, transition);
+                return cut.index + 1;
+            }
+
+            pub fn waitForApplied(_: *@This(), receipt: u64) !u64 {
+                return receipt;
+            }
+        };
+        const peer: Driver.Peer = .{ .alloc = alloc, .io = std.testing.io, .log = .{ .config = .{ .group = group_id } } };
+        var driver: Driver = .{ .peer = &peer, .store = &store };
+        for (0..16) |_| {
+            _ = try @import("../quepaxa_initial_placement.zig").run(&driver, null, .quepaxa);
+            if (try store.quepaxaPlacementGenesis(alloc, group_id, shard)) |found| {
+                var placed = found;
+                placed.deinit();
+                break;
+            }
+        } else return error.TestUnexpectedResult;
+        try store.applyStandaloneCommand(group_id, .{ .apply_initial_placements = bytes });
+
+        store.deinit();
+        store_open = false;
+        store = try RaftApplyStore.init(alloc, .{ .root_dir = root });
+        store_open = true;
+        var genesis = (try store.quepaxaPlacementGenesis(alloc, group_id, shard)) orelse return error.TestUnexpectedResult;
+        defer genesis.deinit();
+        try std.testing.expectEqualDeep(hidden_proof, genesis.value.fk_reservation.?);
+        const admitted = try store.listPlacementIntents(alloc, group_id);
+        defer store.freePlacementIntents(alloc, admitted);
+        var hidden_count: usize = 0;
+        for (admitted) |intent| {
+            if (intent.record.group_id != shard) continue;
+            hidden_count += 1;
+            try std.testing.expect(genesis.value.matchesPlacement(intent));
+            const query: initial_placement.AdmissionRequest = .{ .group_id = shard, .node_id = intent.record.local_node_id, .store_id = intent.store_id };
+            const admission = try store.quepaxaReplicaAdmissionJson(alloc, group_id, query);
+            defer alloc.free(admission);
+            var parsed_admission = try std.json.parseFromSlice(initial_placement.Admission, alloc, admission, .{});
+            defer parsed_admission.deinit();
+            try std.testing.expectEqualDeep(hidden_proof, parsed_admission.value.genesis.fk_reservation.?);
+            var txn = try store.store.beginReadTxn();
+            defer txn.abort();
+            var key: [256]u8 = undefined;
+            const live = try fk_initial_retirement.Replica.decode(try txn.get(try fk_initial_retirement.liveKey(&key, group_id, shard, query.node_id)));
+            try std.testing.expectEqual(@as(u64, 1), live.root_generation);
+            try std.testing.expectEqualDeep(hidden_proof.plan_digest, live.plan_digest);
+        }
+        try std.testing.expectEqual(nodes.len, hidden_count);
+        try std.testing.expect((try store.getTable(alloc, group_id, candidate.child.table_id)) == null);
+        var canceled = (try store.initialGroupReservation(group_id, shard)) orelse return error.TestUnexpectedResult;
+        canceled.canceled = true;
+        {
+            var txn = try store.store.beginWriteTxn();
+            errdefer txn.abort();
+            var key: [256]u8 = undefined;
+            try txn.put(try fk_generation_publication.initialGroupKey(&key, group_id, shard), &canceled.encode());
+            try txn.commit();
+        }
+        const after_cancel = try store.quepaxaReplicaAdmissionJson(alloc, group_id, .{ .group_id = shard, .node_id = 8, .store_id = 28 });
+        defer alloc.free(after_cancel);
+        try std.testing.expectEqualStrings("null", after_cancel);
+
+        return;
+    }
     // The owner may disappear from current placement before cancel. Its
     // admission history and eventual retirement work must survive removal.
     try store.applyStandaloneCommand(group_id, .{ .register_node = .{ .node_id = 8, .role = "data", .lifecycle = metadata_table_manager.node_lifecycle_active } });
@@ -37880,7 +38044,10 @@ pub const RaftApplyStore = struct {
             .request_node_shutdown, .cancel_node_shutdown, .finalize_node_shutdown => metadataSnapshotProjectionBit(.node) | metadataSnapshotProjectionBit(.store),
             .upsert_store, .upsert_store_heartbeat, .apply_store_report_update, .register_store, .remove_store => metadataSnapshotProjectionBit(.store) | metadataSnapshotProjectionBit(.store_report_cursor),
             .apply_initial_placements => metadataSnapshotProjectionBit(.placement) | metadataSnapshotProjectionBit(.placement_version) |
-                metadataSnapshotProjectionBit(.quepaxa_placement_genesis),
+                metadataSnapshotProjectionBit(.quepaxa_placement_genesis) |
+                metadataSnapshotProjectionBit(.fk_initial_replica) | metadataSnapshotProjectionBit(.fk_initial_replica_live) |
+                metadataSnapshotProjectionBit(.fk_initial_replica_live_count) | metadataSnapshotProjectionBit(.fk_initial_retire) |
+                metadataSnapshotProjectionBit(.fk_initial_replica_count),
             .upsert_replica_intent, .upsert_fk_initial_replica_intent => metadataSnapshotProjectionBit(.placement) |
                 metadataSnapshotProjectionBit(.placement_version) | metadataSnapshotProjectionBit(.restore_staging) |
                 metadataSnapshotProjectionBit(.fk_initial_replica) | metadataSnapshotProjectionBit(.fk_initial_replica_live) | metadataSnapshotProjectionBit(.fk_initial_replica_live_count) | metadataSnapshotProjectionBit(.fk_initial_retire) | metadataSnapshotProjectionBit(.fk_initial_replica_count),
@@ -42675,6 +42842,10 @@ pub const RaftApplyStore = struct {
     /// catalog and routing projections remain strictly publication-only.
     pub fn captureProvisioningCatalog(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) !restore_staging.ProvisioningProjection {
         return self.captureProvisioningCatalogWithScope(alloc, group_id, .all);
+    }
+
+    pub fn capturePrivateProvisioningCatalog(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) !restore_staging.ProvisioningProjection {
+        return self.captureProvisioningCatalogWithScope(alloc, group_id, .private);
     }
 
     pub fn captureProvisioningCatalogWithScope(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, scope: enum { all, private }) !restore_staging.ProvisioningProjection {
@@ -54603,13 +54774,34 @@ pub const RaftApplyStore = struct {
         defer parsed.deinit();
         const command = parsed.value;
         var key: [256]u8 = undefined;
-        const range_bytes = (try stagingGet(txn, try rangeKeyForGroup(&key, group, command.group_id))) orelse return;
-        const range = try decodeRangeRecord(self.alloc, range_bytes);
-        defer metadata_table_manager.freeRange(self.alloc, range);
-        if (range.table_id != command.table_id) return;
-        const table_bytes = (try stagingGet(txn, try tableKeyForGroup(&key, group, command.table_id))) orelse return;
-        const table = try decodeTableRecord(self.alloc, table_bytes);
-        defer metadata_table_manager.freeTable(self.alloc, table);
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        if (!try initialPlacementProofMatchesTxn(txn, group, command.group_id, command.fk_reservation, false)) return;
+        const table, const range = if (command.fk_reservation) |proof| hidden: {
+            const limit = fk_initial_retirement.max_replicas_per_group;
+            const group_count = try initialFkReplicaCountTxn(txn, try fk_initial_retirement.groupCountKey(&key, group, command.group_id));
+            const plan_count = try initialFkReplicaCountTxn(txn, try fk_initial_retirement.planCountKey(&key, group, proof.child_table_id));
+            if (@max(group_count, plan_count) > limit -| @as(u64, @intCast(command.placements.len))) return;
+            const publication_bytes = (try stagingGet(txn, try fk_generation_publication.initialKey(&key, group, proof.child_table_id))) orelse return;
+            const publication = try std.json.parseFromSliceLeaky(fk_generation_publication.InitialPublication, a, publication_bytes, .{});
+            if (publication.phase != .provisioning_child or publication.plan.retirement_scope != .hosted_store or
+                !std.mem.eql(u8, &publication.plan.id, &proof.plan_id) or
+                !std.mem.eql(u8, &publication.plan_digest, &proof.plan_digest) or
+                publication.plan.child.table_id != proof.child_table_id) return;
+            try publication.validateState(a);
+            const range = for (publication.plan.child_ranges) |candidate| {
+                if (candidate.group_id == command.group_id and candidate.range_id == proof.range_id and candidate.table_id == command.table_id)
+                    break candidate;
+            } else return;
+            break :hidden .{ publication.plan.child, range };
+        } else public: {
+            const range_bytes = (try stagingGet(txn, try rangeKeyForGroup(&key, group, command.group_id))) orelse return;
+            const range = try decodeRangeRecord(a, range_bytes);
+            if (range.table_id != command.table_id) return;
+            const table_bytes = (try stagingGet(txn, try tableKeyForGroup(&key, group, command.table_id))) orelse return;
+            break :public .{ try decodeTableRecord(a, table_bytes), range };
+        };
         if (!initial_placement.eligible(table, range) or table.desired_replica_count != command.placements.len or
             (try self.loadTableTransitionFenceTxn(txn, group, table.table_id)).active()) return;
 
@@ -54617,7 +54809,8 @@ pub const RaftApplyStore = struct {
         // placement. Replaying this command cannot bootstrap old data anew.
         if (try txn.hasPrefix(try std.fmt.bufPrint(&key, "\x00\x00__metadata__:metadata_placement_version:{d}:{d}:", .{ group, command.group_id }))) return;
         if (try txn.hasPrefix(try std.fmt.bufPrint(&key, "\x00\x00__metadata__:metadata_placement:{d}:{d}:", .{ group, command.group_id }))) return;
-        if (try stagingGet(txn, try fk_generation_publication.initialGroupKey(&key, group, command.group_id)) != null) return;
+        if (command.fk_reservation == null and
+            try stagingGet(txn, try fk_generation_publication.initialGroupKey(&key, group, command.group_id)) != null) return;
         if (try stagingGet(txn, try placementGenesisKeyForGroup(&key, group, command.group_id)) != null) return;
         const quepaxa = command.placements[0].record.bootstrap_mode == .quepaxa_genesis;
         const members = if (quepaxa) try self.alloc.alloc(initial_placement.Genesis.Member, command.placements.len) else null;
@@ -54631,7 +54824,8 @@ pub const RaftApplyStore = struct {
                 store.node_id != node.node_id or store.raft_url.len == 0 or store.api_url.len == 0 or
                 !metadata_table_manager.placementRoleCompatible(table.placement_role, store.role)) return;
             if ((try self.placementTargetDrainRequestedTxn(txn, group, placement)) != false or
-                !try self.initialFkPhysicalSlotReusableTxn(txn, group, placement, null)) return;
+                !try self.initialFkPhysicalSlotReusableTxn(txn, group, placement, null) or
+                !try self.initialPlacementAuthorizedTxn(txn, group, placement)) return;
             if (members) |roster| roster[i] = .{
                 .node_id = node.node_id,
                 .store_id = store.store_id,
@@ -54640,7 +54834,7 @@ pub const RaftApplyStore = struct {
             };
         }
         if (members) |roster| {
-            const genesis: initial_placement.Genesis = .{ .table_id = command.table_id, .group_id = command.group_id, .members = roster };
+            const genesis: initial_placement.Genesis = .{ .table_id = command.table_id, .group_id = command.group_id, .members = roster, .fk_reservation = command.fk_reservation };
             genesis.validate() catch return;
             const encoded = try std.json.Stringify.valueAlloc(self.alloc, genesis, .{});
             defer self.alloc.free(encoded);
@@ -54649,7 +54843,7 @@ pub const RaftApplyStore = struct {
         // All rows share one write transaction and the same bootstrap voter
         // set. The ordinary placement path issues the per-replica version.
         for (command.placements) |placement| {
-            try self.applyPlacementCompareAndUpsertTxn(txn, group, null, 0, false, placement, null, .initial);
+            try self.applyPlacementCompareAndUpsertTxn(txn, group, null, 0, false, placement, command.fk_reservation, .initial);
             if (try self.loadPlacementVersionFenceTxn(txn, group, command.group_id, placement.record.local_node_id) != 1)
                 return error.InvalidInitialPlacement;
         }
@@ -54682,6 +54876,19 @@ pub const RaftApplyStore = struct {
         const intent = (try self.loadPlacementIntentTxn(&txn, try placementKeyForGroup(&key, metadata_group, request.group_id, request.node_id))) orelse return a.dupe(u8, "null");
         defer raft_reconciler.freeIntentOwned(self.alloc, intent);
         if (intent.store_id != request.store_id) return a.dupe(u8, "null");
+        if (genesis.value.fk_reservation) |proof| {
+            const reservation = try stagingGet(&txn, try fk_generation_publication.initialGroupKey(&key, metadata_group, request.group_id));
+            if (reservation) |raw| {
+                if (!proof.activeMatches(try fk_generation_publication.InitialGroupReservation.decode(raw))) return a.dupe(u8, "null");
+            } else {
+                // Release removes the private reservation atomically with
+                // public routing. Keep the same genesis for that exact range.
+                const raw = (try stagingGet(&txn, try rangeKeyForGroup(&key, metadata_group, request.group_id))) orelse return a.dupe(u8, "null");
+                const range = try decodeRangeRecord(a, raw);
+                defer metadata_table_manager.freeRange(a, range);
+                if (range.table_id != proof.child_table_id or range.range_id != proof.range_id) return a.dupe(u8, "null");
+            }
+        }
         if (!genesis.value.matchesPlacement(intent)) return error.InvalidInitialPlacement;
         const member = genesis.value.members[@intCast(intent.record.replica_id - 1)];
         const store = (try self.loadStoreHeaderTxn(&txn, metadata_group, request.store_id)) orelse return a.dupe(u8, "null");
@@ -54821,6 +55028,12 @@ pub const RaftApplyStore = struct {
         }
     }
 
+    fn initialFkReplicaCountTxn(txn: *docstore.DocStore.Txn, key: []const u8) !u64 {
+        const raw = (try stagingGet(txn, key)) orelse return 0;
+        if (raw.len != @sizeOf(u64)) return error.InvalidInitialFkRetirement;
+        return std.mem.readInt(u64, raw[0..8], .little);
+    }
+
     fn recordInitialFkReplicaTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, metadata_group_id: u64, intent: raft_reconciler.PlacementIntent, existing: ?raft_reconciler.PlacementIntent) !void {
         var key_buf: [256]u8 = undefined;
         const raw_reservation = (try stagingGet(txn, try fk_generation_publication.initialGroupKey(&key_buf, metadata_group_id, intent.record.group_id))) orelse return error.InvalidInitialFkRetirement;
@@ -54893,16 +55106,10 @@ pub const RaftApplyStore = struct {
         }
         var count_buf: [160]u8 = undefined;
         const count_key = try fk_initial_retirement.groupCountKey(&count_buf, metadata_group_id, replica.group_id);
-        const previous = if (try stagingGet(txn, count_key)) |value| blk: {
-            if (value.len != 8) return error.InvalidInitialFkRetirement;
-            break :blk std.mem.readInt(u64, value[0..8], .little);
-        } else @as(u64, 0);
+        const previous = try initialFkReplicaCountTxn(txn, count_key);
         var plan_count_buf: [160]u8 = undefined;
         const plan_count_key = try fk_initial_retirement.planCountKey(&plan_count_buf, metadata_group_id, replica.child_table_id);
-        const plan_previous = if (try stagingGet(txn, plan_count_key)) |value| blk: {
-            if (value.len != 8) return error.InvalidInitialFkRetirement;
-            break :blk std.mem.readInt(u64, value[0..8], .little);
-        } else @as(u64, 0);
+        const plan_previous = try initialFkReplicaCountTxn(txn, plan_count_key);
         if (previous >= fk_initial_retirement.max_replicas_per_group or
             plan_previous >= fk_initial_retirement.max_replicas_per_group) return error.InitialFkRetirementHistoryFull;
         var next: [8]u8 = undefined;

@@ -739,6 +739,15 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("antfly-graph-resolver-activation-test", "Verify targeted graph index resolver activation and sibling isolation").dependOn(&graph_resolver_activation_run.step);
     const initial_fk_admission_step = b.step("antfly-metadata-initial-fk-admission-test", "Run initial-FK preflight and stale-begin metadata fault regressions");
     initial_fk_admission_step.dependOn(&addFilteredTestRunArtifact(b, initial_fk_admission_tests).step);
+    const hidden_quepaxa_placement_filters = &.{"reserves hidden identity for QuePaxa placement"};
+    const hidden_quepaxa_placement_tests = b.addTest(.{
+        .root_module = initial_fk_admission_tests.root_module,
+        .filters = hidden_quepaxa_placement_filters,
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    const hidden_quepaxa_placement_run = addFilteredTestRunArtifactWithRuntimeFilters(b, hidden_quepaxa_placement_tests, hidden_quepaxa_placement_filters);
+    hidden_quepaxa_placement_run.addArg("--require-no-skips");
+    b.step("quepaxa-hidden-fk-placement-test", "Verify private QuePaxa placement admission and recovery").dependOn(&hidden_quepaxa_placement_run.step);
     const initial_counter_run = addFilteredTestRunArtifactWithRuntimeFilters(b, initial_fk_admission_tests, &.{ "initial FK counter effects stay hidden", "initial FK counter cancellation" });
     initial_counter_run.addArg("--require-no-skips");
     b.step("antfly-metadata-initial-counter-test", "Verify atomic initial FK/counter visibility cancellation and cold namespace ownership").dependOn(&initial_counter_run.step);

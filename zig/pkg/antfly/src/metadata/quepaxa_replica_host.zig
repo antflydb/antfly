@@ -91,6 +91,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
                 .peer_resolver = self.resolver.resolver(),
                 .max_frame_bytes = if (@hasDecl(Application, "max_frame_bytes")) Application.max_frame_bytes else 1 << 20,
                 .request_timeout_ms = 2000,
+                .decoder_version = if (@hasDecl(Application, "decoder_version")) Application.decoder_version else 0,
             });
             self.owns_router = shared == null;
             self.router = shared orelse blk: {

@@ -35,6 +35,7 @@ const Application = struct {
     pub const Profile = CatalogProfile;
     pub const Voter = catalog.Voter;
     pub const id = catalog.application_id;
+    pub const decoder_version = catalog.hidden_placement_decoder_version;
     pub const invalid_profile = error.InvalidConfiguration;
     pub const activate = activateCatalog;
 };

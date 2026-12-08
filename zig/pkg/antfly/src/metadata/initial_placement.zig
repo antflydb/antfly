@@ -17,6 +17,7 @@ const std = @import("std");
 const PlacementIntent = @import("../raft/reconciler.zig").PlacementIntent;
 const group_ids = @import("antfly_local_sources").common_group_ids;
 const manager = @import("table_manager.zig");
+const InitialPlacementProof = @import("fk_generation_publication.zig").InitialPlacementProof;
 
 pub const max_bytes = 1024 * 1024;
 pub const Backend = enum { raft, quepaxa };
@@ -44,6 +45,11 @@ pub const Genesis = struct {
     group_id: u64,
     /// Same order as the voter roster in every published placement.
     members: []const Member,
+    fk_reservation: ?InitialPlacementProof = null,
+
+    pub fn jsonStringify(self: Genesis, writer: anytype) !void {
+        try writePlacementJson(self, writer);
+    }
 
     pub const Member = struct {
         node_id: u64,
@@ -56,6 +62,7 @@ pub const Genesis = struct {
         try group_ids.requireDataGroupId(self.group_id);
         if (self.table_id == 0 or self.members.len == 0 or self.members.len > 255)
             return error.InvalidInitialPlacement;
+        try validateReservation(self.table_id, self.fk_reservation);
         for (self.members, 0..) |member, i| {
             if (member.node_id == 0 or member.store_id == 0 or member.root_incarnation == 0 or
                 std.mem.allEqual(u8, &member.root_public_key, 0)) return error.InvalidInitialPlacement;
@@ -79,7 +86,7 @@ pub const Genesis = struct {
         const record = placement.record;
         if (record.group_id != self.group_id or record.bootstrap_mode != .quepaxa_genesis or
             record.replica_id == 0 or record.replica_id > self.members.len or
-            record.metadata_version != 1 or record.initial_fk_root_generation != 0 or
+            record.metadata_version != 1 or record.initial_fk_root_generation != @as(u64, @intFromBool(self.fk_reservation != null)) or
             record.snapshot_bootstrap != null or record.backup_restore_bootstrap != null or
             placement.peer_node_ids.len != self.members.len or placement.learner_node_ids.len != 0 or
             placement.serving_state != .serving or placement.relocation_generation != 0)
@@ -97,6 +104,11 @@ pub const Command = struct {
     table_id: u64,
     group_id: u64,
     placements: []const PlacementIntent,
+    fk_reservation: ?InitialPlacementProof = null,
+
+    pub fn jsonStringify(self: Command, writer: anytype) !void {
+        try writePlacementJson(self, writer);
+    }
 
     pub fn validate(self: Command) !void {
         try group_ids.requireDataGroupId(self.group_id);
@@ -104,6 +116,8 @@ pub const Command = struct {
             return error.InvalidInitialPlacement;
         const mode = self.placements[0].record.bootstrap_mode;
         if (mode != .empty and mode != .quepaxa_genesis) return error.InvalidInitialPlacement;
+        try validateReservation(self.table_id, self.fk_reservation);
+        if (self.fk_reservation != null and mode != .quepaxa_genesis) return error.InvalidInitialPlacement;
         if (mode == .quepaxa_genesis and self.placements.len > 255) return error.InvalidInitialPlacement;
         for (self.placements, 0..) |placement, i| {
             const record = placement.record;
@@ -126,6 +140,25 @@ pub const Command = struct {
         }
     }
 };
+
+fn validateReservation(table: u64, proof: ?InitialPlacementProof) !void {
+    if (proof) |value| {
+        if (value.child_table_id != table or value.range_id == 0 or
+            std.mem.allEqual(u8, &value.plan_id, 0) or std.mem.allEqual(u8, &value.plan_digest, 0))
+            return error.InvalidInitialPlacement;
+    }
+}
+
+fn writePlacementJson(value: anytype, writer: anytype) !void {
+    try writer.beginObject();
+    inline for (@typeInfo(@TypeOf(value)).@"struct".field_names) |name| {
+        if (!std.mem.eql(u8, name, "fk_reservation") or value.fk_reservation != null) {
+            try writer.objectField(name);
+            try writer.write(@field(value, name));
+        }
+    }
+    try writer.endObject();
+}
 
 pub fn eligible(table: manager.TableRecord, range: manager.RangeRecord) bool {
     return table.sql_persistence == null and table.desired_replica_count != 0 and

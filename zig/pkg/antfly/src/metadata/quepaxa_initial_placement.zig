@@ -19,6 +19,7 @@ const placement = @import("placement_planner.zig");
 const manager = @import("table_manager.zig");
 const storage = @import("storage/mod.zig");
 const initial = @import("initial_placement.zig");
+const fk = @import("fk_generation_publication.zig");
 const relations = @import("antfly_local_sources").system_catalog_relation_reconciliation;
 const relation_command = @import("relation_reconciliation_command.zig");
 const PlacementIntent = @import("../raft/reconciler.zig").PlacementIntent;
@@ -28,6 +29,10 @@ const Capture = struct {
     store: *storage.ApplyStore,
     group: u64,
     previous: ?u64,
+    backend: initial.Backend,
+    hidden: std.AutoHashMapUnmanaged(u64, fk.InitialPlacementProof) = .empty,
+    private_tables: []const manager.TableRecord = &.{},
+    private_ranges: []const manager.RangeRecord = &.{},
     tables: []manager.TableRecord = &.{},
     ranges: []manager.RangeRecord = &.{},
     stores: []manager.StoreRecord = &.{},
@@ -58,9 +63,55 @@ const Capture = struct {
             eligible_count += 1;
         }
         self.ranges = self.ranges[0..eligible_count];
-        if (self.ranges.len == 0) return;
+        if (self.backend == .quepaxa) try self.captureHiddenOwners(&used);
+        if (self.ranges.len == 0 and self.private_ranges.len == 0) return;
         self.stores = try self.store.listStores(self.a, self.group);
         self.nodes = try self.store.listNodes(self.a, self.group);
+    }
+
+    fn captureHiddenOwners(self: *Capture, used: *const std.AutoHashMapUnmanaged(u64, void)) !void {
+        const work = try self.store.fkInitialCreateWorkJson(self.a, self.group, 0);
+        defer self.a.free(work);
+        if (std.mem.eql(u8, work, "null")) return;
+
+        // Keep the ordinary topology projection public. These records are
+        // local to the planner and must carry the exact hidden reservation.
+        const private = try self.store.capturePrivateProvisioningCatalog(self.a, self.group);
+        var tables: std.ArrayList(manager.TableRecord) = .empty;
+        var ranges: std.ArrayList(manager.RangeRecord) = .empty;
+        var collected_tables: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        for (private.initial_fk_owners) |owner| {
+            if (used.contains(owner.child_group_id)) continue;
+            const reservation = (try self.store.initialGroupReservation(self.group, owner.child_group_id)) orelse continue;
+            const proof = fk.InitialPlacementProof.fromReservation(reservation);
+            if (!proof.activeMatches(reservation) or proof.child_table_id != owner.child_table_id or
+                !std.mem.eql(u8, &proof.plan_id, &owner.plan_id) or
+                !std.mem.eql(u8, &proof.plan_digest, &owner.plan_digest)) continue;
+            const table = for (private.tables) |table| {
+                if (table.table_id == owner.child_table_id) break table;
+            } else return error.InvalidGenerationPublication;
+            const range = for (private.ranges) |range| {
+                if (range.group_id == owner.child_group_id and range.table_id == owner.child_table_id and range.range_id == proof.range_id)
+                    break range;
+            } else return error.InvalidGenerationPublication;
+            if (!initial.eligible(table, range) or table.desired_replica_count != 3) continue;
+            const decision = self.store.fkInitialChildDecisionJson(self.a, self.group, .{
+                .plan_id = proof.plan_id,
+                .child_table_id = proof.child_table_id,
+                .child_group_id = owner.child_group_id,
+                .action = .provision,
+            }) catch |err| switch (err) {
+                error.GenerationPublicationChanged, error.GenerationPublicationNotFound => continue,
+                else => return err,
+            };
+            self.a.free(decision);
+            const collected = try collected_tables.getOrPut(self.a, table.table_id);
+            if (!collected.found_existing) try tables.append(self.a, table);
+            try ranges.append(self.a, range);
+            try self.hidden.put(self.a, range.group_id, proof);
+        }
+        self.private_tables = tables.items;
+        self.private_ranges = ranges.items;
     }
 };
 
@@ -72,14 +123,14 @@ pub fn run(group: anytype, previous: ?u64, backend: initial.Backend) !?u64 {
     var arena = std.heap.ArenaAllocator.init(group.peer.alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    var capture: Capture = .{ .a = a, .store = group.store, .group = cfg.group, .previous = previous };
+    var capture: Capture = .{ .a = a, .store = group.store, .group = cfg.group, .previous = previous, .backend = backend };
     const cut = try group.captureReadCut(&capture);
     if (capture.foreign_keys) |expected| {
         const bytes = try (relation_command.Command{ .foreign_keys = expected }).encodeAlloc(a);
         try publish(group, cut, .{ .apply_relation_reconciliation = bytes });
         return null;
     }
-    if (capture.ranges.len == 0) return cut.index;
+    if (capture.ranges.len == 0 and capture.private_ranges.len == 0) return cut.index;
 
     var active_nodes: std.AutoHashMapUnmanaged(u64, void) = .empty;
     for (capture.nodes) |node| {
@@ -102,7 +153,16 @@ pub fn run(group: anytype, previous: ?u64, backend: initial.Backend) !?u64 {
     var topology = manager.TableManager.init(a);
     try topology.replaceTopology(capture.tables, capture.ranges);
     const planner = placement.PlacementPlanner.init(a);
-    const intents = try planner.planAllIntentsWithCurrentAndDomains(&topology, node_ids, capture.placements, domains);
+    const intents = try planner.planAllIntentsWithPrivate(
+        &topology,
+        node_ids,
+        capture.placements,
+        domains,
+        &.{},
+        &.{},
+        capture.private_tables,
+        capture.private_ranges,
+    );
     var start: usize = 0;
     while (start < intents.len) {
         const shard = intents[start].record.group_id;
@@ -110,10 +170,13 @@ pub fn run(group: anytype, previous: ?u64, backend: initial.Backend) !?u64 {
         while (end < intents.len and intents[end].record.group_id == shard) : (end += 1) {}
         const owned = intents[start..end];
         start = end;
-        const range = for (capture.ranges) |range| {
+        const proof = capture.hidden.get(shard);
+        const ranges = if (proof == null) capture.ranges else capture.private_ranges;
+        const tables = if (proof == null) capture.tables else capture.private_tables;
+        const range = for (ranges) |range| {
             if (range.group_id == shard) break range;
         } else continue;
-        const table = for (capture.tables) |table| {
+        const table = for (tables) |table| {
             if (table.table_id == range.table_id) break table;
         } else continue;
         // Freeze a full initial voter set. Membership repair handles later
@@ -123,7 +186,7 @@ pub fn run(group: anytype, previous: ?u64, backend: initial.Backend) !?u64 {
             if (owned.len != 3) continue;
             for (owned) |*intent| intent.record.bootstrap_mode = .quepaxa_genesis;
         }
-        const command: initial.Command = .{ .table_id = table.table_id, .group_id = shard, .placements = owned };
+        const command: initial.Command = .{ .table_id = table.table_id, .group_id = shard, .placements = owned, .fk_reservation = proof };
         const bytes = try std.json.Stringify.valueAlloc(a, command, .{});
         try publish(group, cut, .{ .apply_initial_placements = bytes });
         return null;

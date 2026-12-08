@@ -101,6 +101,63 @@ test "QuePaxa HTTP metadata recovers the table and range lifecycle on a survivin
     try std.testing.expectEqual(null, try store.getRange(tmp, group, range_id));
 }
 
+test "QuePaxa HTTP private placement requires every catalog voter to decode it" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const Catalog = catalog.Group(fixture.Group);
+    const group = 49;
+    const shard = 701;
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, @splat('5'));
+    defer cluster.deinit();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/catalog", .{cluster.dir.sub_path});
+    defer a.free(path);
+    var store = try MetadataStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    var mounted = try Catalog.open(&cluster.peers[0], &store, .enroll);
+    try mounted.activate();
+    const cut = try mounted.readCut();
+    const placements = try a.alloc(antfly.raft.reconciler.PlacementIntent, fixture.members.len);
+    defer a.free(placements);
+    for (fixture.members, placements, 1..) |node, *item, replica| {
+        item.* = .{
+            .record = .{ .group_id = shard, .replica_id = @intCast(replica), .local_node_id = node, .bootstrap_mode = .quepaxa_genesis },
+            .peer_node_ids = &fixture.members,
+            .store_id = node,
+        };
+    }
+    const bytes = try std.json.Stringify.valueAlloc(a, .{
+        .table_id = @as(u64, 17),
+        .group_id = @as(u64, shard),
+        .placements = placements,
+        .fk_reservation = .{
+            .plan_id = @as([16]u8, @splat(6)),
+            .plan_digest = @as([32]u8, @splat(7)),
+            .child_table_id = @as(u64, 17),
+            .range_id = @as(u64, shard),
+        },
+    }, .{});
+    defer a.free(bytes);
+    const command: antfly.metadata.TransitionCommand = .{ .apply_initial_placements = bytes };
+    try std.testing.expectError(error.WrongCatalogCut, mounted.propose(1, command));
+    const Set = struct {
+        fn decoder(peer: *fixture.Group, version: u16) void {
+            peer.mutex.lockUncancelable(peer.io);
+            defer peer.mutex.unlock(peer.io);
+            peer.config.decoder_version = version;
+        }
+    };
+    for (cluster.peers[0..2]) |*peer| Set.decoder(peer, catalog.hidden_placement_decoder_version);
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, mounted.proposeAfter(cut, 1, command));
+    try std.testing.expectEqualDeep(cut, try mounted.readCut());
+
+    Set.decoder(&cluster.peers[2], catalog.hidden_placement_decoder_version);
+    const receipt = try mounted.proposeAfter(cut, 1, command);
+    _ = try mounted.waitForApplied(receipt);
+    // A decoder quorum grants no placement authority by itself.
+    try std.testing.expect((try store.quepaxaPlacementGenesis(a, group, shard)) == null);
+}
+
 test "QuePaxa HTTP catalog work publication fences a resumed owner after handoff" {
     const fixture = @import("http_cluster.zig");
     const catalog = antfly.metadata.quepaxa_catalog;

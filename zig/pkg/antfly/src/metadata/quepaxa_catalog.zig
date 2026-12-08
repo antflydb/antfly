@@ -23,11 +23,15 @@ const adapter = @import("../raft/state_machine/quepaxa_apply.zig");
 const jobs = @import("job_state.zig");
 const Owner = @import("quepaxa_owner.zig").Owner;
 const topology_protocol = @import("topology_protocol.zig");
+const placement = @import("initial_placement.zig");
 
 pub const application_id = std.mem.readInt(u64, "AFMCATL1", .big);
 /// The catalog application's baseline includes table lifecycle decoding and
 /// lake index catalog cleanup, which every table drop must understand.
 pub const table_topology_version = topology_protocol.lake_index_catalog_version;
+/// Application decoder capability. SQL admission still uses the catalog's
+/// independent table topology ceiling.
+pub const hidden_placement_decoder_version: u16 = 268;
 const activation_request = 0;
 const owner_key = "quepaxa/catalog-owner-v1";
 
@@ -312,6 +316,14 @@ pub fn Group(comptime Peer: type) type {
             const cfg = self.peer.log.config;
             try self.store.requireMetadataIncarnation(cfg.group, cfg.incarnation);
             try storage.validateTransitionCommandDataGroupIds(command);
+            if (command == .apply_initial_placements) {
+                var decoded = try placement.decode(self.peer.alloc, command.apply_initial_placements);
+                defer decoded.deinit();
+                if (decoded.value.fk_reservation != null) {
+                    if (prefix == null) return error.WrongCatalogCut;
+                    try self.peer.requireDecoderVersion(hidden_placement_decoder_version);
+                }
+            }
             const encoded = try storage.encodeTransitionCommand(self.peer.alloc, command);
             defer self.peer.alloc.free(encoded);
             if (command == .apply_table_topology and encoded.len > topology_protocol.max_transition_command_bytes) return error.MetadataTopologyCommandTooLarge;
