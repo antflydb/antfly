@@ -1,0 +1,5 @@
+modality,executable,media_prepare_ms,prefill_ms,decode_ms,native_ids_sha256
+image,goal-native-host-map-cli,1422,389,242,a8f2ca3f5d8d106c0c92ab961baad496af82b73677df4646ced7fd0f51a573a8
+image,goal-package-values-q4-cli,1430,389,242,a8f2ca3f5d8d106c0c92ab961baad496af82b73677df4646ced7fd0f51a573a8
+video,goal-native-host-map-cli,628,299,234,1e3fd50dc0eac34ef39dc36c586af2cd20848cc26a104ecfdb029e39d4cb1526
+video,goal-package-values-q4-cli,626,300,233,1e3fd50dc0eac34ef39dc36c586af2cd20848cc26a104ecfdb029e39d4cb1526

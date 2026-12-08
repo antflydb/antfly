@@ -79,22 +79,22 @@ using namespace nvcuda;
 
 // One source owner, with compile-time geometry per instantiation. A bundle
 // may contain both E2B and E4B; the first wrapper must not fix all later layouts.
-template <unsigned KvHeads>
+template <unsigned KvHeads, unsigned Heads = 8u>
 struct Geometry {
-static constexpr unsigned kHeads = 8u;
+static constexpr unsigned kHeads = Heads;
 static constexpr unsigned kKvHeads = KvHeads;
-static_assert(kKvHeads == 1u || kKvHeads == 2u, "Invalid paged Flash geometry");
+static_assert((Heads == 8u && (KvHeads == 1u || KvHeads == 2u)) || (Heads == 16u && (KvHeads == 8u || KvHeads == 2u)), "Invalid paged Flash geometry");
 static constexpr unsigned kPageTokens = 16u;
-static constexpr unsigned kQueryTile = kKvHeads == 2u ? 64u : 16u;
+static constexpr unsigned kQueryTile = kKvHeads != 1u ? 64u : 16u;
 static constexpr unsigned kKeyTile = 16u;
 static constexpr unsigned kThreads = 256u;
 static constexpr unsigned kWarps = kThreads / 32u;
 // The shared ABI retains the existing L4 envelope. Host dispatch further
 // restricts the expanded SM12 image to the physically qualified GB10 target.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && __CUDA_ARCH__ < 1300
-static constexpr unsigned kMaxKvTokens = kKvHeads == 2u ? 131072u : 4096u;
+static constexpr unsigned kMaxKvTokens = kHeads == 16u ? 4096u : kKvHeads != 1u ? 131072u : 4096u;
 #else
-static constexpr unsigned kMaxKvTokens = kKvHeads == 2u ? 32768u : 4096u;
+static constexpr unsigned kMaxKvTokens = kHeads == 16u ? 4096u : kKvHeads != 1u ? 32768u : 4096u;
 #endif
 static constexpr unsigned kInvalidToken = 0xffffffffu;
 static constexpr float kNegativeInfinity = -3.402823466e+38F;
@@ -217,7 +217,7 @@ static __device__ bool validate_launch(
             bool supported_heads = num_kv_heads == kKvHeads;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && __CUDA_ARCH__ < 1300
             // On GB10 the 64-row schedule accepts either physical KV stride.
-            if constexpr (Flash && kKvHeads == 2u) {
+            if constexpr (Flash && kHeads == 8u && kKvHeads == 2u) {
                 supported_heads |= num_kv_heads == 1u;
             }
 #endif
@@ -227,11 +227,11 @@ static __device__ bool validate_launch(
             } else if (batch != 1u || num_heads != kHeads || !supported_heads ||
                 head_dim != static_cast<unsigned>(HeadDim) ||
                 (kKvHeads == 1u ? (q_seq_len != 512u && q_seq_len != 3u)
-                                  : (q_seq_len < 2u || q_seq_len > 8192u)) ||
+                                  : (q_seq_len < 2u || q_seq_len > (kHeads == 16u ? 2048u : 8192u))) ||
                 kv_seq_len == 0u || kv_seq_len > kMaxKvTokens) {
                 error = kStatusUnsupportedShape;
             } else {
-                const bool supported_prefix = kKvHeads == 2u ?
+                const bool supported_prefix = kKvHeads != 1u ?
                     (query_position_offset <= kMaxKvTokens - q_seq_len) : q_seq_len == 512u
                     ? (query_position_offset == 0u || query_position_offset == 512u ||
                           query_position_offset == 1024u || query_position_offset == 1536u)
@@ -286,7 +286,9 @@ static __device__ bool validate_launch(
         return false;
     }
 
-    if (block_table != nullptr) {
+    // Q16 follows the paged two-pass ABI: an absent or out-of-capacity
+    // page contributes neither a score nor a value for that logical token.
+    if (kHeads != 16u && block_table != nullptr) {
         const unsigned required_blocks = ceil_div_u32(kv_seq_len, kPageTokens);
         for (unsigned logical_block = threadIdx.x;
              logical_block < required_blocks;
@@ -307,6 +309,19 @@ static __device__ bool validate_launch(
     return true;
 }
 
+
+// Each fragment holds the lane's packed FP16 operands for an m16n8k16 MMA.
+static __device__ __forceinline__ void load_half_fragments(const half* shared, unsigned (&a)[4]) {
+    const unsigned address = __cvta_generic_to_shared(shared);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(address));
+}
+
+static __device__ __forceinline__ void accumulate_half_product(const unsigned (&a)[4], const unsigned (&b)[2], float (&sum)[4]) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(sum[0]), "+f"(sum[1]), "+f"(sum[2]), "+f"(sum[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
 
 template <int HeadDim, int SlidingWindow>
 static __device__ void flash_prefill_body(
@@ -338,7 +353,7 @@ static __device__ void flash_prefill_body(
     const unsigned* decode_scalars,
     unsigned char* storage
 ) {
-    if constexpr (kKvHeads == 2u) {
+    if constexpr (kKvHeads != 1u) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         // Keep a compatibility symbol in the compute_75 bundle, but never
         // emit Ampere MMA instructions there. Host routing requires SM89.
@@ -347,7 +362,9 @@ static __device__ void flash_prefill_body(
         // without padding; this fits separate K/V tiles below 99 KiB.
         constexpr unsigned pitch = HeadDim;
         half* q_shared = reinterpret_cast<half*>(storage);
-        half* kv_shared = q_shared + kQueryTile * pitch;
+        constexpr bool compensate = kHeads == 16u && kKvHeads == 8u && HeadDim == 256;
+        half* q_residual = q_shared + kQueryTile * pitch;
+        half* kv_shared = q_residual + (compensate ? kQueryTile * pitch : 0u);
         half* v_shared = kv_shared + kKeyTile * pitch;
         half* probabilities = v_shared + kKeyTile * pitch;
         unsigned* physical = reinterpret_cast<unsigned*>(probabilities + kQueryTile * kKeyTile);
@@ -361,7 +378,7 @@ static __device__ void flash_prefill_body(
                 block_count, page_size_tokens, format, value_format,
                 physical_token_capacity, decode_scalars, shared_error)) return;
         const unsigned tid = threadIdx.x, warp = tid / 32u, lane = tid % 32u;
-        const unsigned head = blockIdx.x, kv_head = num_kv_heads == 1u ? 0u : head / (kHeads / 2u);
+        const unsigned head = blockIdx.x, kv_head = num_kv_heads == 1u ? 0u : head / (kHeads / kKvHeads);
         const unsigned tile_begin = blockIdx.y * kQueryTile;
         const unsigned valid_rows = min(kQueryTile, q_seq_len - tile_begin);
         const unsigned query_group = warp / 2u;
@@ -372,7 +389,10 @@ static __device__ void flash_prefill_body(
         float running_denom[2] = {};
         for (unsigned i = tid; i < kQueryTile * HeadDim; i += kThreads) {
             const unsigned row = i / HeadDim, column = i % HeadDim;
-            q_shared[row * pitch + (column ^ ((row % 8u) * 8u))] = row < valid_rows ? __float2half_rn(q[size_t(tile_begin + row) * kHeads * HeadDim + head * HeadDim + column]) : __float2half_rn(0.0f);
+            const unsigned index = row * pitch + (column ^ ((row % 8u) * 8u));
+            const float value = row < valid_rows ? q[size_t(tile_begin + row) * kHeads * HeadDim + head * HeadDim + column] : 0.0f;
+            q_shared[index] = __float2half_rn(value);
+            if constexpr (compensate) q_residual[index] = __float2half_rn(value - __half2float(q_shared[index]));
         }
         __syncthreads();
         const unsigned first_pos = query_position_offset + tile_begin;
@@ -404,23 +424,28 @@ static __device__ void flash_prefill_body(
             }
             __syncthreads();
             float alpha[2], beta[2];
+            float scores[2][4] = {};
             if (output_half == 0u) {
-                float scores[2][4] = {};
         #pragma unroll
                 for (unsigned dim = 0; dim < HeadDim; dim += 16u) {
                     unsigned qa[4];
-                    const unsigned qa_addr = __cvta_generic_to_shared(q_shared + (query_group * 16u + lane % 16u) * pitch + ((dim + (lane / 16u) * 8u) ^ ((lane % 8u) * 8u)));
-                    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(qa[0]),"=r"(qa[1]),"=r"(qa[2]),"=r"(qa[3]) : "r"(qa_addr));
+                    const unsigned q_index = (query_group * 16u + lane % 16u) * pitch + ((dim + (lane / 16u) * 8u) ^ ((lane % 8u) * 8u));
+                    load_half_fragments(q_shared + q_index, qa);
+                    unsigned q_low[4];
+                    if constexpr (compensate) load_half_fragments(q_residual + q_index, q_low);
         #pragma unroll
                     for (unsigned half = 0; half < 2u; ++half) {
                         unsigned kb[2];
                         const unsigned kb_addr = __cvta_generic_to_shared(kv_shared + (half * 8u + lane % 8u) * pitch + ((dim + ((lane / 8u) % 2u) * 8u) ^ ((lane % 8u) * 8u)));
                         asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];" : "=r"(kb[0]),"=r"(kb[1]) : "r"(kb_addr));
-                        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                            : "+f"(scores[half][0]),"+f"(scores[half][1]),"+f"(scores[half][2]),"+f"(scores[half][3])
-                            : "r"(qa[0]),"r"(qa[1]),"r"(qa[2]),"r"(qa[3]),"r"(kb[0]),"r"(kb[1]));
+                        accumulate_half_product(qa, kb, scores[half]);
+                        if constexpr (compensate) accumulate_half_product(q_low, kb, scores[half]);
                     }
                 }
+            }
+            // The probability residual reuses the key tile after every warp finishes QK.
+            if constexpr (compensate) __syncthreads();
+            if (output_half == 0u) {
         #pragma unroll
                 for (unsigned r = 0; r < 2u; ++r) {
                     const unsigned row = query_group * 16u + lane / 4u + r * 8u;
@@ -431,6 +456,7 @@ static __device__ void flash_prefill_body(
                         const unsigned column = (c / 2u) * 8u + (lane % 4u) * 2u + c % 2u;
                         const unsigned token = key_begin + column;
                         visible[c] = row < valid_rows && token <= pos && token < kv_seq_len &&
+                            (kHeads != 16u || physical[column] != kInvalidToken) &&
                             (!SlidingWindow || pos - token < SlidingWindow);
                         value[c] = scores[c / 2u][r * 2u + c % 2u] * rsqrtf(float(HeadDim));
                         maximum = fmaxf(maximum, visible[c] ? value[c] : kNegativeInfinity);
@@ -444,7 +470,9 @@ static __device__ void flash_prefill_body(
                         denom += probability;
                         if (output_half == 0u) {
                             const unsigned column = (c / 2u) * 8u + (lane % 4u) * 2u + c % 2u;
-                            probabilities[row * 16u + column] = __float2half_rn(probability);
+                            const unsigned index = row * 16u + column;
+                            probabilities[index] = __float2half_rn(probability);
+                            if constexpr (compensate) kv_shared[index] = __float2half_rn(probability - __half2float(probabilities[index]));
                         }
                     }
                     denom += __shfl_xor_sync(0xffffffffu, denom, 2, 4);
@@ -472,8 +500,10 @@ static __device__ void flash_prefill_body(
                 running_denom[r] = row_state[row * 3u + 2u];
             }
             unsigned pa[4];
-            const unsigned pa_addr = __cvta_generic_to_shared(probabilities + (query_group * 16u + lane % 16u) * 16u + (lane / 16u) * 8u);
-            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(pa[0]),"=r"(pa[1]),"=r"(pa[2]),"=r"(pa[3]) : "r"(pa_addr));
+            const unsigned p_index = (query_group * 16u + lane % 16u) * 16u + (lane / 16u) * 8u;
+            load_half_fragments(probabilities + p_index, pa);
+            unsigned p_low[4];
+            if constexpr (compensate) load_half_fragments(kv_shared + p_index, p_low);
     #pragma unroll
             for (unsigned f = 0; f < fragments; ++f) {
                 unsigned vb[2]; float tile[4];
@@ -483,6 +513,7 @@ static __device__ void flash_prefill_body(
                 asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
                     : "=f"(tile[0]),"=f"(tile[1]),"=f"(tile[2]),"=f"(tile[3])
                     : "r"(pa[0]),"r"(pa[1]),"r"(pa[2]),"r"(pa[3]),"r"(vb[0]),"r"(vb[1]),"f"(0.0f));
+                if constexpr (compensate) accumulate_half_product(p_low, vb, tile);
     #pragma unroll
                 for (unsigned e = 0; e < 4u; ++e) output[f][e] = output[f][e] * alpha[e / 2u] + tile[e] * beta[e / 2u];
             }
@@ -885,11 +916,12 @@ static __device__ void reference_prefill_body(
     for (unsigned logical_token = range.begin;
          logical_token < range.end;
          ++logical_token) {
+        if (kHeads == 16u && physical_token(logical_token, block_table, block_count, page_size_tokens, physical_token_capacity) == kInvalidToken) continue;
         if (tid == 0u) {
             *shared_physical = physical_token(
                 logical_token, block_table, block_count,
                 page_size_tokens, physical_token_capacity);
-            if (*shared_physical == kInvalidToken) {
+            if (kHeads != 16u && *shared_physical == kInvalidToken) {
                 *shared_error = kStatusMappedPageOutOfBounds;
             }
         }
@@ -945,7 +977,10 @@ static __device__ void reference_prefill_body(
 #ifndef ANTFLY_FLASH_KV_HEADS
 #define ANTFLY_FLASH_KV_HEADS 1
 #endif
-using ANTFLY_FLASH_NAMESPACE = antfly_flash_common::Geometry<ANTFLY_FLASH_KV_HEADS>;
+#ifndef ANTFLY_FLASH_QUERY_HEADS
+#define ANTFLY_FLASH_QUERY_HEADS 8
+#endif
+using ANTFLY_FLASH_NAMESPACE = antfly_flash_common::Geometry<ANTFLY_FLASH_KV_HEADS, ANTFLY_FLASH_QUERY_HEADS>;
 
 #define ANTFLY_FLASH_ARGUMENTS \
     float* dst, \

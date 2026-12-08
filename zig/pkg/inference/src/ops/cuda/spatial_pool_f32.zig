@@ -21,9 +21,12 @@ const std = @import("std");
 const ops = @import("../ops.zig");
 const Blas = @import("libraries.zig");
 pub const Phase = enum(u32) { weights, input, publish };
+/// `bytes` describes one image plane. The bank reserves consecutive planes
+/// for a source batched GEMM and one plane for each rolling single GEMM.
 pub const Region = struct { offset: usize, bytes: usize };
 pub const Plan = struct {
     params: ops.SpatialPoolParams,
+    batches: usize,
     physical: usize,
     pooled: usize,
     weights: Region,
@@ -43,24 +46,25 @@ pub const Plan = struct {
         const weight_elements = try std.math.mul(usize, physical, pooled);
         if (weight_elements > std.math.maxInt(u32)) return error.InvalidShape;
         var cursor: usize = 0;
-        const weights = try region(&cursor, weight_elements);
-        const input = try region(&cursor, try std.math.mul(usize, physical, params.dim));
-        const result = try region(&cursor, try std.math.mul(usize, pooled, params.dim));
-        const workspace = try region(&cursor, Blas.Cublas.f32_source_workspace_bytes / 4);
-        const plan = Plan{ .params = params, .physical = physical, .pooled = pooled, .weights = weights, .input = input, .result = result, .workspace = workspace, .bytes = cursor };
+        const batches: usize = if (params.batched_source_gemm) params.batch else 1;
+        const weights = try region(&cursor, weight_elements, batches);
+        const input = try region(&cursor, try std.math.mul(usize, physical, params.dim), batches);
+        const result = try region(&cursor, try std.math.mul(usize, pooled, params.dim), batches);
+        const workspace = try region(&cursor, Blas.Cublas.f32_source_workspace_bytes / 4, 1);
+        const plan = Plan{ .params = params, .batches = batches, .physical = physical, .pooled = pooled, .weights = weights, .input = input, .result = result, .workspace = workspace, .bytes = cursor };
         try plan.layout().validate();
         return plan;
     }
-    fn region(cursor: *usize, elements: usize) !Region {
+    fn region(cursor: *usize, elements: usize, batches: usize) !Region {
         const bytes = try std.math.mul(usize, elements, 4);
         const offset = try std.math.add(usize, cursor.*, 255) & ~@as(usize, 255);
-        cursor.* = try std.math.add(usize, offset, bytes);
+        cursor.* = try std.math.add(usize, offset, try std.math.mul(usize, bytes, batches));
         return .{ .offset = offset, .bytes = bytes };
     }
     pub fn layout(p: Plan) Blas.F32StridedBatchedLayout {
-        // Captured source: cublasSgemm_v2 N/T, M=dim,N=pooled,K=physical;
+        // Source SGEMM and strided-batched SGEMM both use N/T dimensions.
         // one-hot weights stay token-major[physical,pooled], ldb=pooled.
-        return .{ .m = p.params.dim, .n = p.pooled, .k = p.physical, .batches = 1, .transpose_b = true, .lda = p.params.dim, .ldb = p.pooled, .ldc = p.params.dim, .stride_a = p.input.bytes / 4, .stride_b = p.weights.bytes / 4, .stride_c = p.result.bytes / 4, .a_elements = p.input.bytes / 4, .b_elements = p.weights.bytes / 4, .c_elements = p.result.bytes / 4 };
+        return .{ .m = p.params.dim, .n = p.pooled, .k = p.physical, .batches = p.batches, .transpose_b = true, .lda = p.params.dim, .ldb = p.pooled, .ldc = p.params.dim, .stride_a = p.input.bytes / 4, .stride_b = p.weights.bytes / 4, .stride_c = p.result.bytes / 4, .a_elements = p.input.bytes / 4 * p.batches, .b_elements = p.weights.bytes / 4 * p.batches, .c_elements = p.result.bytes / 4 * p.batches };
     }
     pub fn phaseElements(p: Plan, phase: Phase) usize {
         return switch (phase) {
@@ -87,6 +91,20 @@ test "F32 spatial GEMM keeps physical padding and exact source reduction geometr
     try std.testing.expect(p.workspace.offset >= p.result.offset + p.result.bytes);
     try std.testing.expectEqual(@as(usize, 0), p.workspace.offset % 256);
     try std.testing.expectError(error.InvalidTensorShape, Plan.resolve(.{ .batch = 1, .grid_x = 60, .grid_y = 39, .merge = 3, .dim = 768, .physical_rows = 2341, .publication = .bf16_mean_scaled }));
+}
+
+test "source four-frame pooling funds separate strided SGEMM operands" {
+    const plan = try Plan.resolve(.{ .batch = 4, .grid_x = 24, .grid_y = 24, .merge = 3, .dim = 1152, .physical_rows = 630, .publication = .bf16_mean_scaled, .batched_source_gemm = true });
+    const layout = plan.layout();
+    try std.testing.expectEqual(@as(usize, 4), layout.batches);
+    try std.testing.expectEqual(@as(usize, 630 * 1152), layout.stride_a);
+    try std.testing.expectEqual(@as(usize, 630 * 70), layout.stride_b);
+    try std.testing.expectEqual(@as(usize, 70 * 1152), layout.stride_c);
+    try std.testing.expect(plan.input.offset >= plan.weights.offset + 4 * plan.weights.bytes);
+    try std.testing.expect(plan.result.offset >= plan.input.offset + 4 * plan.input.bytes);
+    try std.testing.expect(plan.workspace.offset >= plan.result.offset + 4 * plan.result.bytes);
+    try std.testing.expectEqual(layout.stride_a, plan.phaseElements(.input));
+    try std.testing.expectEqual(@as(usize, 64 * 1152), plan.phaseElements(.publish));
 }
 
 test "spatial source pooling rejects overflow and nonintegral physical reductions" {

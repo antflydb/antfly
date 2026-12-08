@@ -1,0 +1,316 @@
+{
+  "balanced": {
+    "placement": [
+      1,
+      10,
+      10,
+      9
+    ],
+    "hosts": [
+      "Spiderbeetle",
+      "local",
+      "Stinkbug",
+      "Wolfspider"
+    ],
+    "prompt_positions": 3750,
+    "output_tokens": 512,
+    "frozen_ids_match": true,
+    "native_i32le_sha256": "724a55b067711fca73cec9c6c1bf0c16aac475d80fc72364efe80364a6e142b9",
+    "seconds": {
+      "time_to_first_token_seconds": 142.85108787500002,
+      "time_to_last_token_seconds": 680.965893792,
+      "end_to_end_seconds": 681.19700625,
+      "verify_through_worker_exit_seconds": 688.413046583,
+      "ready_to_last_token_seconds": 679.013925708,
+      "last_token_to_worker_exit_seconds": 0.23111245799998414,
+      "verify_seconds": 7.216040332999995,
+      "startup_seconds": 1.9519680840000149,
+      "prefill_seconds": 140.899119791,
+      "decode_seconds": 538.114805917,
+      "decode_stage_and_transport_seconds": [
+        155.94820020399936,
+        37.89355157200015,
+        242.5406447049997,
+        101.73240943600075
+      ]
+    },
+    "worker_phase_nanoseconds": [
+      {
+        "prefill": {
+          "wait_ns": 0,
+          "compute_readback_ns": 2980083000,
+          "write_ns": 56942283000
+        },
+        "decode": {
+          "wait_ns": 604620207000,
+          "compute_readback_ns": 12550153000,
+          "write_ns": 10433000
+        }
+      },
+      {
+        "prefill": {
+          "wait_ns": 38427846000,
+          "compute_readback_ns": 7599672000,
+          "write_ns": 76573009000
+        },
+        "decode": {
+          "wait_ns": 517984709000,
+          "compute_readback_ns": 37795877000,
+          "write_ns": 3522000
+        }
+      },
+      {
+        "prefill": {
+          "wait_ns": 87607053000,
+          "compute_readback_ns": 7911721000,
+          "write_ns": 42133159000
+        },
+        "decode": {
+          "wait_ns": 502300240000,
+          "compute_readback_ns": 38541549000,
+          "write_ns": 6473000
+        }
+      },
+      {
+        "prefill": {
+          "wait_ns": 135287385000,
+          "compute_readback_ns": 5421912000,
+          "write_ns": 12000
+        },
+        "decode": {
+          "wait_ns": 465734371000,
+          "compute_readback_ns": 72270077000,
+          "write_ns": 8428000
+        }
+      }
+    ],
+    "stage_boundary_counts": [
+      {
+        "prefill": {
+          "frames": 2,
+          "worker_to_coordinator_bytes": 42240016,
+          "coordinator_to_next_bytes": 42240016,
+          "token_feedback_messages": 0,
+          "stop_messages": 0
+        },
+        "decode": {
+          "frames": 511,
+          "worker_to_coordinator_bytes": 5759992,
+          "coordinator_to_next_bytes": 5759992,
+          "token_feedback_messages": 0,
+          "stop_messages": 0
+        }
+      },
+      {
+        "prefill": {
+          "frames": 2,
+          "worker_to_coordinator_bytes": 42240016,
+          "coordinator_to_next_bytes": 42240016,
+          "token_feedback_messages": 0,
+          "stop_messages": 0
+        },
+        "decode": {
+          "frames": 511,
+          "worker_to_coordinator_bytes": 5759992,
+          "coordinator_to_next_bytes": 5759992,
+          "token_feedback_messages": 0,
+          "stop_messages": 0
+        }
+      },
+      {
+        "prefill": {
+          "frames": 2,
+          "worker_to_coordinator_bytes": 42240016,
+          "coordinator_to_next_bytes": 42240016,
+          "token_feedback_messages": 0,
+          "stop_messages": 0
+        },
+        "decode": {
+          "frames": 511,
+          "worker_to_coordinator_bytes": 5759992,
+          "coordinator_to_next_bytes": 5759992,
+          "token_feedback_messages": 0,
+          "stop_messages": 0
+        }
+      },
+      {
+        "prefill": {
+          "frames": 2,
+          "worker_to_coordinator_bytes": 20,
+          "coordinator_to_next_bytes": 4,
+          "token_feedback_messages": 1,
+          "stop_messages": 0
+        },
+        "decode": {
+          "frames": 511,
+          "worker_to_coordinator_bytes": 6132,
+          "coordinator_to_next_bytes": 2040,
+          "token_feedback_messages": 510,
+          "stop_messages": 0
+        }
+      }
+    ]
+  },
+  "asymmetric": {
+    "placement": [
+      27,
+      1,
+      1,
+      1
+    ],
+    "hosts": [
+      "Wolfspider",
+      "local",
+      "Spiderbeetle",
+      "Stinkbug"
+    ],
+    "prompt_positions": 3750,
+    "output_tokens": 512,
+    "frozen_ids_match": true,
+    "native_i32le_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+    "seconds": {
+      "time_to_first_token_seconds": 125.79138179100005,
+      "time_to_last_token_seconds": 461.2167449159999,
+      "end_to_end_seconds": 461.5018044159999,
+      "verify_through_worker_exit_seconds": 469.4512448329999,
+      "ready_to_last_token_seconds": 458.5819805829999,
+      "last_token_to_worker_exit_seconds": 0.2850594999999885,
+      "verify_seconds": 7.949440417000005,
+      "startup_seconds": 2.634764333000021,
+      "prefill_seconds": 123.15661745800003,
+      "decode_seconds": 335.4253631249999,
+      "decode_stage_and_transport_seconds": [
+        72.55192220300387,
+        7.7180269249986395,
+        149.48095353399867,
+        105.6744604629987
+      ]
+    },
+    "worker_phase_nanoseconds": [
+      {
+        "prefill": {
+          "wait_ns": 0,
+          "compute_readback_ns": 13197172000,
+          "write_ns": 20056716000
+        },
+        "decode": {
+          "wait_ns": 382724941000,
+          "compute_readback_ns": 41703581000,
+          "write_ns": 13811000
+        }
+      },
+      {
+        "prefill": {
+          "wait_ns": 12081776000,
+          "compute_readback_ns": 674504000,
+          "write_ns": 63779851000
+        },
+        "decode": {
+          "wait_ns": 373593802000,
+          "compute_readback_ns": 7611256000,
+          "write_ns": 3392000
+        }
+      },
+      {
+        "prefill": {
+          "wait_ns": 44702333000,
+          "compute_readback_ns": 2174578000,
+          "write_ns": 68663781000
+        },
+        "decode": {
+          "wait_ns": 334914926000,
+          "compute_readback_ns": 7035966000,
+          "write_ns": 10216000
+        }
+      },
+      {
+        "prefill": {
+          "wait_ns": 119568224000,
+          "compute_readback_ns": 3445723000,
+          "write_ns": 12000
+        },
+        "decode": {
+          "wait_ns": 308535309000,
+          "compute_readback_ns": 26820236000,
+          "write_ns": 7478000
+        }
+      }
+    ],
+    "stage_boundary_counts": [
+      {
+        "prefill": {
+          "frames": 2,
+          "worker_to_coordinator_bytes": 42240016,
+          "coordinator_to_next_bytes": 42240016,
+          "token_feedback_messages": 0,
+          "stop_messages": 0
+        },
+        "decode": {
+          "frames": 511,
+          "worker_to_coordinator_bytes": 5759992,
+          "coordinator_to_next_bytes": 5759992,
+          "token_feedback_messages": 0,
+          "stop_messages": 0
+        }
+      },
+      {
+        "prefill": {
+          "frames": 2,
+          "worker_to_coordinator_bytes": 42240016,
+          "coordinator_to_next_bytes": 42240016,
+          "token_feedback_messages": 0,
+          "stop_messages": 0
+        },
+        "decode": {
+          "frames": 511,
+          "worker_to_coordinator_bytes": 5759992,
+          "coordinator_to_next_bytes": 5759992,
+          "token_feedback_messages": 0,
+          "stop_messages": 0
+        }
+      },
+      {
+        "prefill": {
+          "frames": 2,
+          "worker_to_coordinator_bytes": 42240016,
+          "coordinator_to_next_bytes": 42240016,
+          "token_feedback_messages": 0,
+          "stop_messages": 0
+        },
+        "decode": {
+          "frames": 511,
+          "worker_to_coordinator_bytes": 5759992,
+          "coordinator_to_next_bytes": 5759992,
+          "token_feedback_messages": 0,
+          "stop_messages": 0
+        }
+      },
+      {
+        "prefill": {
+          "frames": 2,
+          "worker_to_coordinator_bytes": 20,
+          "coordinator_to_next_bytes": 4,
+          "token_feedback_messages": 1,
+          "stop_messages": 0
+        },
+        "decode": {
+          "frames": 511,
+          "worker_to_coordinator_bytes": 6132,
+          "coordinator_to_next_bytes": 2040,
+          "token_feedback_messages": 510,
+          "stop_messages": 0
+        }
+      }
+    ]
+  },
+  "single_mac_control": {
+    "host": "Wolfspider",
+    "workload": "original 3750/512 long prompt",
+    "schedule": "two activation rows, 8x8 threads and half unpack",
+    "alternating_pairs": 3,
+    "median_fresh_s": 12.104003416141495,
+    "receipt": "a4b-metal-q4-prefill-schedule-trials.json",
+    "section": "wolfspider_combined_q4",
+    "matched_frozen_ids": 512
+  }
+}

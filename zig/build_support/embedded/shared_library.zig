@@ -109,6 +109,13 @@ pub fn linuxBaselineCx16(target: std.Target) bool {
 
 pub fn nativeStorageCompileMaxRss(host: std.Target, target: std.Target, optimize: std.lang.Optimize, strip: bool, fallback: u64) u64 {
     if (Arm64GnuRelease.matches(host, target, optimize, strip)) return @max(fallback, Arm64GnuRelease.storage);
+    // Wolfspider's native ReleaseFast storage provider peaked at 26,524,614,656
+    // bytes. Keep the stripped, baseline and cross-target claims independent.
+    if (!strip and optimize == .fast and host.os.tag == .macos and target.os.tag == .macos and
+        host.cpu.arch == .aarch64 and target.cpu.arch == .aarch64 and
+        target.cpu.model != std.Target.Cpu.baseline(.aarch64, target.os).model and
+        target.cpu.model == host.cpu.model and target.cpu.features.eql(host.cpu.features))
+        return @max(fallback, 28 * 1024 * 1024 * 1024);
     if (!nativeLinuxX86Debug(host, target, optimize)) return fallback;
     const gib: u64 = 1024 * 1024 * 1024;
     if (strip) return @max(fallback, 18 * gib);
@@ -118,6 +125,14 @@ pub fn nativeStorageCompileMaxRss(host: std.Target, target: std.Target, optimize
     else
         20 * gib;
     return @max(fallback, claim);
+}
+
+test "native M4 storage archive reserves its measured ReleaseFast compiler peak" {
+    const m4 = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .macos, .cpu_model = .{ .explicit = &std.Target.aarch64.cpu.apple_m4 } });
+    const gib: u64 = 1024 * 1024 * 1024;
+    const peak: u64 = 26_524_614_656;
+    try std.testing.expect(nativeStorageCompileMaxRss(m4, m4, .fast, false, 24 * gib) >= peak + peak / 10);
+    try std.testing.expectEqual(24 * gib, nativeStorageCompileMaxRss(m4, m4, .fast, true, 24 * gib));
 }
 
 test "native Linux Debug provider claims cover archive peaks and fit the heavy runner" {

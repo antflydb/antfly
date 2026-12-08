@@ -546,6 +546,23 @@ extern "C" __global__ void termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b
 #pragma unroll
     for (unsigned int c = 0u; c < cols; ++c) acc[c] = 0.0f;
 
+    // A GB10 launch can stage eight consecutive Q6_K rows with coalesced loads.
+    // Other launches read the same tile directly from device memory.
+    constexpr unsigned int tile_bytes = 8u * 11u * 210u;
+    extern __shared__ __align__(16) unsigned char staged_weights[];
+    const unsigned char* tile_weights = weight + (size_t)global_tile * tile_bytes;
+    unsigned int shared_bytes;
+    asm("mov.u32 %0, %%dynamic_smem_size;" : "=r"(shared_bytes));
+    if (shared_bytes == tile_bytes) {
+        const uint4* source = reinterpret_cast<const uint4*>(tile_weights);
+        uint4* destination = reinterpret_cast<uint4*>(staged_weights);
+        for (unsigned int i = tid; i < tile_bytes / sizeof(uint4); i += blockDim.x) {
+            destination[i] = source[i];
+        }
+        __syncthreads();
+        tile_weights = staged_weights;
+    }
+
     if (tid < 176u) {
         const unsigned int block = tid >> 4u;
         const unsigned int sub = tid & 15u;
@@ -560,7 +577,7 @@ extern "C" __global__ void termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b
         const int q8_pack3 = termite_load_i8x4_aligned(q8_values + q8_lane_base + 12u);
 #pragma unroll
         for (unsigned int c = 0u; c < cols; ++c) {
-            const unsigned char* bp = weight + ((size_t)(col_tile + c) * row_blocks + block) * 210u;
+            const unsigned char* bp = tile_weights + ((size_t)c * row_blocks + block) * 210u;
             const int sumi = termite_q6k_q8_1_dot16_exact_2816(
                 bp,
                 sub,

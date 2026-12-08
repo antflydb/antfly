@@ -1,0 +1,167 @@
+--- a/tools/mtmd/mtmd-cli.cpp
++++ b/tools/mtmd/mtmd-cli.cpp
+@@ -74,6 +74,12 @@
+ }
+
+ struct mtmd_cli_context {
++    int64_t qualify_prompt_start_us = 0;
++    int64_t qualify_vision_us = 0;
++    int64_t qualify_language_us = 0;
++    const bool qualify_sync = std::getenv("ANTFLY_QUALIFY_SYNC_PREFILL") != nullptr;
++    llama_perf_context_data qualify_prompt_before{};
++
+     mtmd::context_ptr ctx_vision;
+     mtmd_helper_cap   mtmd_cap = {};
+     common_init_result_ptr llama_init;
+@@ -217,6 +223,10 @@
+
+ static int generate_response(mtmd_cli_context & ctx, int n_predict) {
+     llama_tokens generated_tokens;
++    LOG_INF("qualify expanded_positions=%d requested=%d\n", ctx.n_past, n_predict);
++    const int64_t start_us = ggml_time_us();
++    int64_t first_sample_us = 0;
++    llama_perf_context_data prompt_after{};
+     for (int i = 0; i < n_predict; i++) {
+         if (i > n_predict || !g_is_generating || g_is_interrupted) {
+             LOG("\n");
+@@ -224,6 +234,10 @@
+         }
+
+         llama_token token_id = common_sampler_sample(ctx.smpl, ctx.lctx, -1);
++        if (generated_tokens.empty()) {
++            first_sample_us = ggml_time_us();
++            prompt_after = llama_perf_context(ctx.lctx);
++        }
+         generated_tokens.push_back(token_id);
+         common_sampler_accept(ctx.smpl, token_id, true);
+
+@@ -249,6 +263,17 @@
+         }
+     }
+
++    const int64_t stop_us = ggml_time_us();
++    LOG_INF("qualify prompt_us=%lld vision_us=%lld prompt_eval_ms=%.3f prompt_eval_tokens=%d\n",
++            (long long)(first_sample_us - ctx.qualify_prompt_start_us), (long long)ctx.qualify_vision_us,
++            prompt_after.t_p_eval_ms - ctx.qualify_prompt_before.t_p_eval_ms,
++            prompt_after.n_p_eval - (ctx.qualify_prompt_before.t_p_eval_ms == 0.0 ? 0 : ctx.qualify_prompt_before.n_p_eval));
++    if (ctx.qualify_sync) {
++        LOG_INF("qualify language_sync_us=%lld\n", (long long) ctx.qualify_language_us);
++    }
++    LOG_INF("qualify sampled=%zu first_sample_us=%lld decode_us=%lld\n", generated_tokens.size(), (long long)(first_sample_us-start_us), (long long)(stop_us-first_sample_us));
++    for (auto id : generated_tokens) fprintf(stderr, "%d ", id);
++    fprintf(stderr, "\n");
+     std::string generated_text = common_detokenize(ctx.lctx, generated_tokens);
+     common_chat_msg msg;
+     msg.role    = "assistant";
+@@ -362,6 +387,10 @@
+ }
+
+ static int eval_message(mtmd_cli_context & ctx, common_chat_msg & msg) {
++    ctx.qualify_vision_us = 0;
++    ctx.qualify_language_us = 0;
++    ctx.qualify_prompt_before = llama_perf_context(ctx.lctx);
++    ctx.qualify_prompt_start_us = ggml_time_us();
+     inject_test_response_marker();
+
+     bool add_bos = ctx.chat_history.empty();
+@@ -384,6 +413,33 @@
+     }
+     segments.push_back(formatted_chat.substr(start));
+
++    if (!ctx.videos.empty()) {
++        if (segments.size() != 2 || ctx.videos.size() != 1 || ctx.bitmaps.entries.size() != 1) return 1;
++        auto * video = ctx.videos.front().get();
++        const auto info = mtmd_helper_video_get_info(video);
++        if (info.fps != 1.0f) return 1;
++        std::vector<std::string> expanded{segments.front()};
++        mtmd::bitmaps frames;
++        while (true) {
++            mtmd_bitmap *frame = nullptr;
++            char *text = nullptr;
++            const int status = mtmd_helper_video_read_next(video, &frame, &text);
++            free(text);
++            if (status == -1) break;
++            if (status != 0) return 1;
++            if (!frame) continue;
++            const int index = static_cast<int>(frames.entries.size());
++            char stamp[32];
++            snprintf(stamp, sizeof(stamp), "%s%02d:%02d ", index ? " " : "", index / 60, index % 60);
++            expanded.back() += stamp;
++            expanded.emplace_back();
++            frames.entries.emplace_back(frame);
++        }
++        if (frames.entries.empty()) return 1;
++        expanded.back() += segments.back();
++        segments.swap(expanded);
++        ctx.bitmaps.entries.swap(frames.entries);
++    }
+     auto bitmaps_c_ptr = ctx.bitmaps.c_ptr();
+     if (segments.size() - 1 != bitmaps_c_ptr.size()) {
+         LOG_ERR("Number of media markers (%zu) does not match number of loaded media (%zu)\n",
+@@ -427,10 +483,22 @@
+     for (size_t i = 0; i < n_chunks; i++) {
+         auto chunk = mtmd_input_chunks_get(chunks.ptr.get(), i);
+         auto chunk_type = mtmd_input_chunk_get_type(chunk);
++        LOG_INF("qualify chunk=%zu type=%d tokens=%zu positions=%d\n", i, int(chunk_type), mtmd_input_chunk_get_n_tokens(chunk), int(mtmd_input_chunk_get_n_pos(chunk)));
++        if (chunk_type == MTMD_INPUT_CHUNK_TYPE_TEXT) {
++            size_t count = 0;
++            const auto *ids = mtmd_input_chunk_get_tokens_text(chunk, &count);
++            for (size_t j=0;j<count;j++) fprintf(stderr,"%d ",ids[j]);
++            fprintf(stderr,"\n");
++        }
+
+         if (chunk_type == MTMD_INPUT_CHUNK_TYPE_TEXT) {
+             // decode text chunk
+             llama_pos new_n_past = ctx.n_past;
++            int64_t begin_language_us = 0;
++            if (ctx.qualify_sync) {
++                llama_synchronize(ctx.lctx);
++                begin_language_us = ggml_time_us();
++            }
+             res = mtmd_helper_eval_chunk_single(ctx.ctx_vision.get(),
+                         ctx.lctx,
+                         chunk,
+@@ -439,6 +507,10 @@
+                         ctx.n_batch,
+                         i == n_chunks - 1, // logits_last
+                         &new_n_past);
++            if (ctx.qualify_sync) {
++                llama_synchronize(ctx.lctx);
++                ctx.qualify_language_us += ggml_time_us() - begin_language_us;
++            }
+             if (res != 0) {
+                 LOG_ERR("Unable to eval text chunk %zu\n", i);
+                 return 1;
+@@ -480,7 +552,9 @@
+
+                 int64_t time_start = ggml_time_ms();
+                 LOG_INF("encoding mtmd batch, n_chunks = %d (done = %zu, total = %zu)\n", n_added, i, n_chunks);
++                const int64_t encode_start_us = ggml_time_us();
+                 res = mtmd_batch_encode(mbatch.get());
++                ctx.qualify_vision_us += ggml_time_us() - encode_start_us;
+                 if (res != 0) {
+                     LOG_ERR("Failed to encode mtmd batch, res = %d\n", res);
+                     return 1;
+@@ -493,6 +567,11 @@
+             GGML_ASSERT(embd != nullptr);
+
+             llama_pos new_n_past = ctx.n_past;
++            int64_t begin_language_us = 0;
++            if (ctx.qualify_sync) {
++                llama_synchronize(ctx.lctx);
++                begin_language_us = ggml_time_us();
++            }
+             res = mtmd_helper_decode_image_chunk(ctx.ctx_vision.get(),
+                         ctx.lctx,
+                         chunk,
+@@ -504,6 +583,10 @@
+                         nullptr, // callback
+                         nullptr  // user_data
+                     );
++            if (ctx.qualify_sync) {
++                llama_synchronize(ctx.lctx);
++                ctx.qualify_language_us += ggml_time_us() - begin_language_us;
++            }
+             if (res != 0) {
+                 LOG_ERR("Unable to decode media chunk %zu\n", i);
+                 return 1;

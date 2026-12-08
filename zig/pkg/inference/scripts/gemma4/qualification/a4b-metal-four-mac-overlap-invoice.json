@@ -1,0 +1,270 @@
+{
+  "control": {
+    "verify_seconds": 12.645015666996187,
+    "startup_seconds": 10.436641500004043,
+    "shard_verify_seconds": [
+      12.64429520900012,
+      9.139437416000874,
+      5.728574417000345,
+      6.248667249994469
+    ],
+    "prefill_seconds": 8.181375791995379,
+    "decode_seconds": 4.4468969580048,
+    "verify_through_worker_exit_seconds": 36.08148933399934,
+    "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "media_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+    "prompt_sha256_le_i32": "29bd4beab5b8f50989e94a435a871123dc9ec0ea159888da9ca2df16f75f8315",
+    "token_ids": [
+      818,
+      43189,
+      1548,
+      563,
+      236743,
+      236770,
+      236778,
+      236800,
+      236812,
+      236810,
+      236761
+    ],
+    "text": "The invoice number is 12345.",
+    "overlap_verified_startup": false,
+    "layer_boundaries": [
+      1,
+      2,
+      3,
+      30
+    ],
+    "binary_sha256": "bb87b251077ef1634634ed2db3fb155fb7516b60f6d3a755f50ce799ebde1e61"
+  },
+  "overlap": {
+    "verify_seconds": 9.166034792004211,
+    "startup_seconds": 6.8704977499946835,
+    "shard_verify_seconds": [
+      7.015295666999009,
+      9.164055375003954,
+      5.845113957999274,
+      5.814165750001848
+    ],
+    "prefill_seconds": 5.995462040998973,
+    "decode_seconds": 3.987370875001943,
+    "verify_through_worker_exit_seconds": 26.14054304199817,
+    "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "media_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+    "prompt_sha256_le_i32": "29bd4beab5b8f50989e94a435a871123dc9ec0ea159888da9ca2df16f75f8315",
+    "token_ids": [
+      818,
+      43189,
+      1548,
+      563,
+      236743,
+      236770,
+      236778,
+      236800,
+      236812,
+      236810,
+      236761
+    ],
+    "text": "The invoice number is 12345.",
+    "overlap_verified_startup": true,
+    "layer_boundaries": [
+      1,
+      2,
+      3,
+      30
+    ],
+    "binary_sha256": "bb87b251077ef1634634ed2db3fb155fb7516b60f6d3a755f50ce799ebde1e61"
+  },
+  "fixture": "invoice",
+  "host_order": [
+    "Spiderbeetle",
+    "local Mac",
+    "Stinkbug",
+    "Wolfspider"
+  ],
+  "streamed_local_budget_mib": 4096,
+  "local_stage_admission_failures_on_second_overlap_trial": [
+    {
+      "requested_bytes": 4294967296,
+      "available_bytes": 13142599925,
+      "reserve_bytes": 9663676416,
+      "capacity_bytes": 3478923509
+    },
+    {
+      "requested_bytes": 4294967296,
+      "available_bytes": 13142599925,
+      "reserve_bytes": 9663676416,
+      "capacity_bytes": 3478923509
+    },
+    {
+      "requested_bytes": 4294967296,
+      "available_bytes": 12756052869,
+      "reserve_bytes": 9663676416,
+      "capacity_bytes": 3092376453
+    }
+  ],
+  "reduced_budget_pilot": {
+    "streamed_local_budget_mib": 3072,
+    "local_expert_slots": 16,
+    "control": {
+      "verify_seconds": 15.433233374998963,
+      "startup_seconds": 10.28399933399487,
+      "shard_verify_seconds": [
+        7.075479791994439,
+        15.429340333001164,
+        5.747511333000148,
+        5.612486167003226
+      ],
+      "prefill_seconds": 10.598605125000176,
+      "decode_seconds": 3.601425583001401,
+      "verify_through_worker_exit_seconds": 40.202218041995366,
+      "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "media_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+      "prompt_sha256_le_i32": "29bd4beab5b8f50989e94a435a871123dc9ec0ea159888da9ca2df16f75f8315",
+      "token_ids": [
+        818,
+        43189,
+        1548,
+        563,
+        236743,
+        236770,
+        236778,
+        236800,
+        236812,
+        236810,
+        236761
+      ],
+      "text": "The invoice number is 12345.",
+      "overlap_verified_startup": false
+    },
+    "overlap": {
+      "verify_seconds": 9.673006791999796,
+      "startup_seconds": 6.385016666994488,
+      "shard_verify_seconds": [
+        6.914431249999325,
+        9.670067541999742,
+        5.956630833999952,
+        5.738041958997201
+      ],
+      "prefill_seconds": 13.22975658300129,
+      "decode_seconds": 6.206316583004082,
+      "verify_through_worker_exit_seconds": 35.633698416997504,
+      "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "media_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+      "prompt_sha256_le_i32": "29bd4beab5b8f50989e94a435a871123dc9ec0ea159888da9ca2df16f75f8315",
+      "token_ids": [
+        818,
+        43189,
+        1548,
+        563,
+        236743,
+        236770,
+        236778,
+        236800,
+        236812,
+        236810,
+        236761
+      ],
+      "text": "The invoice number is 12345.",
+      "overlap_verified_startup": true
+    }
+  },
+  "completion_order_pilot": {
+    "streamed_local_budget_mib": 3072,
+    "local_expert_slots": 16,
+    "wolfspider_ssh_route": "Glowworm ProxyJump for both arms",
+    "worker_binary_sha256": "bb87b251077ef1634634ed2db3fb155fb7516b60f6d3a755f50ce799ebde1e61",
+    "coordinator_revisions": [
+      "4006f590e1^",
+      "4006f590e1"
+    ],
+    "stage_order": {
+      "verify_seconds": 11.852253290999215,
+      "startup_seconds": 5.144051125003898,
+      "shard_verify_seconds": [
+        6.93865654199908,
+        11.848586374995648,
+        5.7493371659948025,
+        6.421598542001448
+      ],
+      "prefill_seconds": 11.15341954199539,
+      "decode_seconds": 3.8013918330034357,
+      "verify_through_worker_exit_seconds": 32.08149683300144,
+      "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "media_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+      "prompt_sha256_le_i32": "29bd4beab5b8f50989e94a435a871123dc9ec0ea159888da9ca2df16f75f8315",
+      "token_ids": [
+        818,
+        43189,
+        1548,
+        563,
+        236743,
+        236770,
+        236778,
+        236800,
+        236812,
+        236810,
+        236761
+      ],
+      "text": "The invoice number is 12345.",
+      "overlap_verified_startup": true,
+      "verify_through_ready_seconds": 16.996304416003113,
+      "launch_order_from_stage_log_creation": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "terminal_frame_round_trip_seconds_by_stage": [
+        0.105793084,
+        0.019449709,
+        0.033553333,
+        0.115119208
+      ]
+    },
+    "verification_completion_order": {
+      "verify_seconds": 13.411762042000191,
+      "startup_seconds": 3.2620707919995766,
+      "shard_verify_seconds": [
+        6.915948374997242,
+        13.407624166997266,
+        5.683461000000534,
+        5.6839038749967585
+      ],
+      "prefill_seconds": 6.427575582994905,
+      "decode_seconds": 3.179919542002608,
+      "verify_through_worker_exit_seconds": 26.405863374995533,
+      "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "media_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+      "prompt_sha256_le_i32": "29bd4beab5b8f50989e94a435a871123dc9ec0ea159888da9ca2df16f75f8315",
+      "token_ids": [
+        818,
+        43189,
+        1548,
+        563,
+        236743,
+        236770,
+        236778,
+        236800,
+        236812,
+        236810,
+        236761
+      ],
+      "text": "The invoice number is 12345.",
+      "overlap_verified_startup": true,
+      "verify_through_ready_seconds": 16.673832833999768,
+      "launch_order_from_stage_log_creation": [
+        0,
+        2,
+        3,
+        1
+      ],
+      "terminal_frame_round_trip_seconds_by_stage": [
+        0.116795667,
+        0.010685125,
+        0.040870208,
+        0.219665625
+      ]
+    }
+  }
+}

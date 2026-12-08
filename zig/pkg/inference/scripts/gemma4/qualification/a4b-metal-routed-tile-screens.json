@@ -1,0 +1,662 @@
+{
+  "host": "Wolfspider M4 Max",
+  "scope": "Layer 15 captured from a 896-row prefill, 7168 routes. Each measured arm includes device routing, direct-input matrix projection and the short-row projection. Ten rotations following two warmups. Gate and down measured independently. Every output byte checked against the prepared control. Up and the whole CLI were outside this screen.",
+  "matrix_tiles": 258,
+  "tiles_with_at_most_16_valid_rows": 36,
+  "first_layer_870": {
+    "capture": {
+      "host": "Stinkbug",
+      "package_sha256": "96eae4af93c5c2125649f3922bccf9fc0e4e69fb694231d6cc47bb99d2784d14",
+      "prompt_tokens": 870,
+      "output_tokens": 1,
+      "runs": [
+        {
+          "arm": "capture",
+          "prefill_ms": 1160,
+          "token_ids": [
+            236798
+          ]
+        }
+      ]
+    },
+    "ids_sha256": "c9298382c19d611be473bb74b6a0b427afbdb9e98e455c2d9e1831379964a247",
+    "expert_rows": [
+      141,
+      5,
+      0,
+      62,
+      0,
+      71,
+      2,
+      70,
+      0,
+      0,
+      70,
+      0,
+      1,
+      0,
+      0,
+      4,
+      116,
+      68,
+      72,
+      1,
+      174,
+      2,
+      77,
+      1,
+      4,
+      70,
+      77,
+      0,
+      4,
+      0,
+      0,
+      492,
+      411,
+      167,
+      0,
+      0,
+      0,
+      1,
+      0,
+      502,
+      0,
+      1,
+      0,
+      0,
+      0,
+      0,
+      212,
+      370,
+      145,
+      1,
+      75,
+      2,
+      75,
+      568,
+      77,
+      80,
+      0,
+      0,
+      2,
+      0,
+      6,
+      0,
+      0,
+      48,
+      141,
+      0,
+      0,
+      47,
+      214,
+      3,
+      1,
+      0,
+      0,
+      3,
+      213,
+      70,
+      283,
+      8,
+      71,
+      2,
+      0,
+      6,
+      0,
+      3,
+      2,
+      0,
+      1,
+      2,
+      0,
+      0,
+      73,
+      72,
+      5,
+      0,
+      4,
+      0,
+      0,
+      0,
+      0,
+      144,
+      1,
+      0,
+      29,
+      137,
+      2,
+      3,
+      71,
+      141,
+      1,
+      0,
+      0,
+      2,
+      1,
+      2,
+      8,
+      70,
+      1,
+      0,
+      0,
+      0,
+      1,
+      71,
+      2,
+      0,
+      503,
+      71,
+      144,
+      4
+    ],
+    "tiles": 239,
+    "clippable": 31
+  },
+  "projections": [
+    {
+      "candidate": "clipped",
+      "projection": "gate",
+      "measurements": [
+        {
+          "rep": 1,
+          "arm": "device_direct_input",
+          "gpu_us": 3227.792,
+          "wall_us": 3403.125
+        },
+        {
+          "rep": 1,
+          "arm": "clipped",
+          "gpu_us": 3102.125,
+          "wall_us": 3287.375
+        },
+        {
+          "rep": 2,
+          "arm": "device_direct_input",
+          "gpu_us": 3289.208,
+          "wall_us": 3441.875
+        },
+        {
+          "rep": 2,
+          "arm": "clipped",
+          "gpu_us": 3082.75,
+          "wall_us": 3268.25
+        },
+        {
+          "rep": 3,
+          "arm": "clipped",
+          "gpu_us": 3248.208,
+          "wall_us": 3868.083
+        },
+        {
+          "rep": 3,
+          "arm": "device_direct_input",
+          "gpu_us": 3312.042,
+          "wall_us": 3514.458
+        },
+        {
+          "rep": 4,
+          "arm": "device_direct_input",
+          "gpu_us": 3405.25,
+          "wall_us": 4107.708
+        },
+        {
+          "rep": 4,
+          "arm": "clipped",
+          "gpu_us": 3155.458,
+          "wall_us": 3335.25
+        },
+        {
+          "rep": 5,
+          "arm": "device_direct_input",
+          "gpu_us": 3282.0,
+          "wall_us": 3475.083
+        },
+        {
+          "rep": 5,
+          "arm": "clipped",
+          "gpu_us": 3083.958,
+          "wall_us": 3291.292
+        },
+        {
+          "rep": 6,
+          "arm": "device_direct_input",
+          "gpu_us": 3228.375,
+          "wall_us": 3432.584
+        },
+        {
+          "rep": 6,
+          "arm": "clipped",
+          "gpu_us": 3087.625,
+          "wall_us": 3276.708
+        },
+        {
+          "rep": 7,
+          "arm": "device_direct_input",
+          "gpu_us": 3229.333,
+          "wall_us": 3405.708
+        },
+        {
+          "rep": 7,
+          "arm": "clipped",
+          "gpu_us": 3079.875,
+          "wall_us": 3259.5
+        },
+        {
+          "rep": 8,
+          "arm": "clipped",
+          "gpu_us": 3137.375,
+          "wall_us": 3301.916
+        },
+        {
+          "rep": 8,
+          "arm": "device_direct_input",
+          "gpu_us": 3228.0,
+          "wall_us": 3430.541
+        },
+        {
+          "rep": 9,
+          "arm": "device_direct_input",
+          "gpu_us": 3226.75,
+          "wall_us": 3423.959
+        },
+        {
+          "rep": 9,
+          "arm": "clipped",
+          "gpu_us": 3087.167,
+          "wall_us": 3261.25
+        },
+        {
+          "rep": 10,
+          "arm": "device_direct_input",
+          "gpu_us": 3227.0,
+          "wall_us": 3426.208
+        },
+        {
+          "rep": 10,
+          "arm": "clipped",
+          "gpu_us": 3076.708,
+          "wall_us": 3243.25
+        }
+      ]
+    },
+    {
+      "candidate": "clipped",
+      "projection": "down",
+      "measurements": [
+        {
+          "rep": 1,
+          "arm": "device_direct_input",
+          "gpu_us": 3534.5,
+          "wall_us": 4211.25
+        },
+        {
+          "rep": 1,
+          "arm": "clipped",
+          "gpu_us": 3203.125,
+          "wall_us": 3403.334
+        },
+        {
+          "rep": 2,
+          "arm": "device_direct_input",
+          "gpu_us": 3303.5,
+          "wall_us": 3474.625
+        },
+        {
+          "rep": 2,
+          "arm": "clipped",
+          "gpu_us": 3307.375,
+          "wall_us": 3920.083
+        },
+        {
+          "rep": 3,
+          "arm": "clipped",
+          "gpu_us": 3286.958,
+          "wall_us": 4037.334
+        },
+        {
+          "rep": 3,
+          "arm": "device_direct_input",
+          "gpu_us": 3463.125,
+          "wall_us": 3655.208
+        },
+        {
+          "rep": 4,
+          "arm": "device_direct_input",
+          "gpu_us": 3422.875,
+          "wall_us": 4150.833
+        },
+        {
+          "rep": 4,
+          "arm": "clipped",
+          "gpu_us": 3463.167,
+          "wall_us": 4219.084
+        },
+        {
+          "rep": 5,
+          "arm": "device_direct_input",
+          "gpu_us": 3527.875,
+          "wall_us": 3696.167
+        },
+        {
+          "rep": 5,
+          "arm": "clipped",
+          "gpu_us": 3221.375,
+          "wall_us": 3911.833
+        },
+        {
+          "rep": 6,
+          "arm": "device_direct_input",
+          "gpu_us": 3292.5,
+          "wall_us": 3463.625
+        },
+        {
+          "rep": 6,
+          "arm": "clipped",
+          "gpu_us": 3544.375,
+          "wall_us": 4172.541
+        },
+        {
+          "rep": 7,
+          "arm": "device_direct_input",
+          "gpu_us": 3564.708,
+          "wall_us": 4257.666
+        },
+        {
+          "rep": 7,
+          "arm": "clipped",
+          "gpu_us": 3355.5,
+          "wall_us": 3544.166
+        },
+        {
+          "rep": 8,
+          "arm": "clipped",
+          "gpu_us": 3259.458,
+          "wall_us": 3925.458
+        },
+        {
+          "rep": 8,
+          "arm": "device_direct_input",
+          "gpu_us": 3333.125,
+          "wall_us": 4294.208
+        },
+        {
+          "rep": 9,
+          "arm": "device_direct_input",
+          "gpu_us": 3333.542,
+          "wall_us": 3527.291
+        },
+        {
+          "rep": 9,
+          "arm": "clipped",
+          "gpu_us": 3242.25,
+          "wall_us": 3929.125
+        },
+        {
+          "rep": 10,
+          "arm": "device_direct_input",
+          "gpu_us": 3460.0,
+          "wall_us": 4198.334
+        },
+        {
+          "rep": 10,
+          "arm": "clipped",
+          "gpu_us": 3137.625,
+          "wall_us": 3314.709
+        }
+      ]
+    },
+    {
+      "candidate": "striped",
+      "projection": "gate",
+      "measurements": [
+        {
+          "rep": 1,
+          "arm": "device_direct_input",
+          "gpu_us": 3298.625,
+          "wall_us": 4051.167
+        },
+        {
+          "rep": 1,
+          "arm": "striped",
+          "gpu_us": 3406.542,
+          "wall_us": 4011.0
+        },
+        {
+          "rep": 2,
+          "arm": "device_direct_input",
+          "gpu_us": 3303.125,
+          "wall_us": 4148.708
+        },
+        {
+          "rep": 2,
+          "arm": "striped",
+          "gpu_us": 3271.833,
+          "wall_us": 3887.625
+        },
+        {
+          "rep": 3,
+          "arm": "striped",
+          "gpu_us": 3381.458,
+          "wall_us": 4052.417
+        },
+        {
+          "rep": 3,
+          "arm": "device_direct_input",
+          "gpu_us": 3233.75,
+          "wall_us": 3429.25
+        },
+        {
+          "rep": 4,
+          "arm": "device_direct_input",
+          "gpu_us": 3231.333,
+          "wall_us": 3437.583
+        },
+        {
+          "rep": 4,
+          "arm": "striped",
+          "gpu_us": 3243.25,
+          "wall_us": 3453.458
+        },
+        {
+          "rep": 5,
+          "arm": "device_direct_input",
+          "gpu_us": 3226.292,
+          "wall_us": 3426.459
+        },
+        {
+          "rep": 5,
+          "arm": "striped",
+          "gpu_us": 3465.125,
+          "wall_us": 3652.875
+        },
+        {
+          "rep": 6,
+          "arm": "device_direct_input",
+          "gpu_us": 3525.833,
+          "wall_us": 4274.375
+        },
+        {
+          "rep": 6,
+          "arm": "striped",
+          "gpu_us": 3372.5,
+          "wall_us": 3560.917
+        },
+        {
+          "rep": 7,
+          "arm": "device_direct_input",
+          "gpu_us": 3502.875,
+          "wall_us": 4154.25
+        },
+        {
+          "rep": 7,
+          "arm": "striped",
+          "gpu_us": 3357.792,
+          "wall_us": 3518.458
+        },
+        {
+          "rep": 8,
+          "arm": "striped",
+          "gpu_us": 3301.75,
+          "wall_us": 3448.834
+        },
+        {
+          "rep": 8,
+          "arm": "device_direct_input",
+          "gpu_us": 3257.125,
+          "wall_us": 3421.125
+        },
+        {
+          "rep": 9,
+          "arm": "device_direct_input",
+          "gpu_us": 3293.375,
+          "wall_us": 3483.75
+        },
+        {
+          "rep": 9,
+          "arm": "striped",
+          "gpu_us": 3241.917,
+          "wall_us": 3423.958
+        },
+        {
+          "rep": 10,
+          "arm": "device_direct_input",
+          "gpu_us": 3256.5,
+          "wall_us": 3448.583
+        },
+        {
+          "rep": 10,
+          "arm": "striped",
+          "gpu_us": 3241.875,
+          "wall_us": 3421.917
+        }
+      ]
+    },
+    {
+      "candidate": "striped",
+      "projection": "down",
+      "measurements": [
+        {
+          "rep": 1,
+          "arm": "device_direct_input",
+          "gpu_us": 3293.833,
+          "wall_us": 3494.667
+        },
+        {
+          "rep": 1,
+          "arm": "striped",
+          "gpu_us": 3523.375,
+          "wall_us": 4133.666
+        },
+        {
+          "rep": 2,
+          "arm": "device_direct_input",
+          "gpu_us": 3519.083,
+          "wall_us": 4130.458
+        },
+        {
+          "rep": 2,
+          "arm": "striped",
+          "gpu_us": 3296.375,
+          "wall_us": 3466.0
+        },
+        {
+          "rep": 3,
+          "arm": "striped",
+          "gpu_us": 3323.5,
+          "wall_us": 4025.583
+        },
+        {
+          "rep": 3,
+          "arm": "device_direct_input",
+          "gpu_us": 3602.125,
+          "wall_us": 4351.75
+        },
+        {
+          "rep": 4,
+          "arm": "device_direct_input",
+          "gpu_us": 3522.0,
+          "wall_us": 3708.792
+        },
+        {
+          "rep": 4,
+          "arm": "striped",
+          "gpu_us": 3405.458,
+          "wall_us": 4114.833
+        },
+        {
+          "rep": 5,
+          "arm": "device_direct_input",
+          "gpu_us": 3715.25,
+          "wall_us": 4443.25
+        },
+        {
+          "rep": 5,
+          "arm": "striped",
+          "gpu_us": 3518.292,
+          "wall_us": 3729.542
+        },
+        {
+          "rep": 6,
+          "arm": "device_direct_input",
+          "gpu_us": 3521.458,
+          "wall_us": 3722.333
+        },
+        {
+          "rep": 6,
+          "arm": "striped",
+          "gpu_us": 3632.625,
+          "wall_us": 4389.125
+        },
+        {
+          "rep": 7,
+          "arm": "device_direct_input",
+          "gpu_us": 3414.375,
+          "wall_us": 4087.958
+        },
+        {
+          "rep": 7,
+          "arm": "striped",
+          "gpu_us": 3434.625,
+          "wall_us": 4080.625
+        },
+        {
+          "rep": 8,
+          "arm": "striped",
+          "gpu_us": 3304.0,
+          "wall_us": 3473.167
+        },
+        {
+          "rep": 8,
+          "arm": "device_direct_input",
+          "gpu_us": 3294.625,
+          "wall_us": 3498.083
+        },
+        {
+          "rep": 9,
+          "arm": "device_direct_input",
+          "gpu_us": 3408.0,
+          "wall_us": 4156.625
+        },
+        {
+          "rep": 9,
+          "arm": "striped",
+          "gpu_us": 3372.958,
+          "wall_us": 4123.0
+        },
+        {
+          "rep": 10,
+          "arm": "device_direct_input",
+          "gpu_us": 3290.083,
+          "wall_us": 3457.833
+        },
+        {
+          "rep": 10,
+          "arm": "striped",
+          "gpu_us": 3288.833,
+          "wall_us": 3491.666
+        }
+      ]
+    }
+  ]
+}

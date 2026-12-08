@@ -205,6 +205,11 @@ inference. For a throughput pilot, pass
 changes the extraction recipe. Use a separate pilot table or corpus before
 promoting it to a production profile. Qualify both sizes on the deployed pool
 and compare extraction quality across representative PDFs before backfill.
+On continuous Metal or CUDA workers, check a representative rendered page with
+the [reader admission preflight](../../docs/reference/inference-runtime.md#qualify-a-lightonocr-gpu-reader-before-indexing)
+before starting the pilot. Use the pilot's model revision, render size and
+output allowance. The reported scratch floor is for one page; measure throughput
+and transcription quality separately.
 The native `/read` contract uses
 an image-only prompt; the extraction producer sends no prompt to readers.
 The profile permits up to 8192 output tokens per page, matching the native
@@ -414,6 +419,13 @@ export, derived-bucket upload, or source re-ingestion:
 grepaf --table-config ./grepstein-corpus/grep.json --json 'pattern'
 grepaf --table-config ./grepstein-corpus/grep.json --artifact chunks 'pattern'
 ```
+
+For a hosted table, supply the table's bearer credential through
+`GREPAF_TABLE_TOKEN` before running these commands. The older
+`ANTFLY_GREP_TABLE_TOKEN` variable belongs to the prerelease `antfly-grep` binary.
+With a hosted table binding, `IndexAuthorizationFailed` can occur on the
+index-readiness request before grep searches any text. Check the variable name
+and the credential's access to the configured table.
 
 ### Substring indexing for pages and transcripts
 

@@ -1,0 +1,4 @@
+prompt_tokens,batch,microbatch,trial,duration_ns,tokens_per_s
+29,2048,512,1,116714750,248.469
+29,2048,512,2,95775500,302.791
+29,2048,512,3,95459167,303.795

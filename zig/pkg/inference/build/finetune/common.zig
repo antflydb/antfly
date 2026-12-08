@@ -447,6 +447,9 @@ fn configureMetal(
     module.linkFramework("MetalPerformanceShaders", .{});
     if (owns_metal_kernels) {
         module.addCSourceFile(.{ .file = ctx.path("src/backends/metal_kernels.m"), .flags = &.{"-fobjc-arc"} });
+        module.linkFramework("MetalPerformanceShadersGraph", .{});
+        module.link_libcpp = true;
+        module.addCSourceFile(.{ .file = ctx.path("src/ops/metal/bf16_mps.mm"), .flags = &.{ "-fobjc-arc", "-std=c++17" } });
     }
 }
 

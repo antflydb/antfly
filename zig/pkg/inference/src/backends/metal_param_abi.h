@@ -45,7 +45,7 @@
     F(u32, has_expert_scale) F(u32, reserved0) F(u32, reserved1) F(u32, reserved2)
 
 #define TERMITE_METAL_ABI_FIELDS_moe_scatter(F) \
-    F(u32, base_rows) F(u32, route_rows) F(u32, dim) F(u32, reserved)
+    F(u32, base_rows) F(u32, route_rows) F(u32, dim) F(u32, zero_base)
 
 #define TERMITE_METAL_ABI_FIELDS_key_scores(F) \
     F(u32, q_len) F(u32, block_tokens) F(u32, num_heads) F(u32, num_kv_heads) F(u32, head_dim) \

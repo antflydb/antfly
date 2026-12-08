@@ -1,0 +1,19 @@
+kernel,calls,total_ms,percent_gpu_time
+"repack(unsigned char *, const unsigned char *, const unsigned char *, const unsigned char *, unsigned long, unsigned long, unsigned long)",30,388.0231,29.4
+"void bench_q4_q8_full_block<(bool)1>(float *, const unsigned char *, const unsigned char *, const unsigned int *, const unsigned int *, unsigned int, unsigned int, unsigned int, unsigned int)",120,206.1397,15.6
+"void bench_q4_q8_full_block<(bool)0>(float *, const unsigned char *, const unsigned char *, const unsigned int *, const unsigned int *, unsigned int, unsigned int, unsigned int, unsigned int)",120,125.0334,9.5
+nvjet_sm121_tss_mma_128x176x64_2_32x88x64_tmaAB_alignCD4_bz_TNNN,280,50.7527,3.8
+termite_gemma4_a4b_combine_rows_f32,150,49.5864,3.8
+"void flashinfer::SinglePrefillWithKVCacheKernel<flashinfer::KernelTraits<(flashinfer::MaskMode)2, (unsigned int)64, (unsigned int)1, (unsigned int)1, (unsigned int)16, (unsigned int)16, (unsigned int)4, (unsigned int)1, (flashinfer::PosEncodingMode)0, __half, __half, __half, float, int, flashinfer::DefaultAttention<(bool)1, (bool)0, (bool)0, (bool)0>, (bool)1, (bool)0, (bool)0>, flashinfer::SinglePrefillParams<__half, __half, __half>>(T2)",201,36.0785,2.7
+termite_f32_to_bf16,620,34.8209,2.6
+void cutlass::Kernel2<cutlass_80_tensorop_s16816gemm_bf16_128x256_32x3_tn_align8>(T1::Params),105,30.825,2.3
+termite_rms_norm_heads_rope_f32,300,30.4532,2.3
+nvjet_sm121_tss_mma_192x144x64_2_48x72x64_tmaAB_alignCD4_bz_TNNN,180,29.7422,2.3
+void cutlass::Kernel2<cutlass_80_tensorop_s1688gemm_256x64_16x4_tn_align4>(T1::Params),70,22.0594,1.7
+void cutlass::Kernel2<cutlass_80_tensorop_s1688gemm_256x64_16x4_nn_align4>(T1::Params),76,21.3036,1.6
+"causal_probs(float *, const unsigned int *, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int)",76,21.1312,1.6
+void cutlass::Kernel2<cutlass_80_simt_sgemm_64x64_8x5_tn_align1>(T1::Params),120,21.0045,1.6
+termite_dequant_q4_0_bf16,205,20.7847,1.6
+termite_gemma4_a4b_rms_norm_triple_f32,120,20.7111,1.6
+termite_gemma4_a4b_parallel_ffn_post_residual_f32,120,20.5734,1.6
+void cutlass::Kernel2<cutlass_80_tensorop_s16816gemm_bf16_256x128_32x3_tn_align8>(T1::Params),105,18.18,1.4

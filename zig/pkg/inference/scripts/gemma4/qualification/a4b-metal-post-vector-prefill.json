@@ -1,0 +1,344 @@
+{
+  "host": "Stinkbug, M4 Max",
+  "prompt_tokens": 870,
+  "output_tokens": 1,
+  "trace_method": "Encoder coalescing disabled for both diagnostic traces. Group elapsed GPU intervals by the complete set of kernels dispatched in each encoder. Mixed intervals cannot be attributed to individual kernels.",
+  "traces": [
+    {
+      "arm": "four-row control",
+      "binary_sha256": "18bbf2bac4327e200be5b07ebe04b62f45ce9698dfd0f6635868011b6aab9481",
+      "trace_sha256": "308a7ca5c38dbdab4df48a7ba4be720b90c4a1c026b28ac569f17e79ea32d8f4",
+      "calibration": [
+        542829313224000,
+        542829313224000,
+        542831023347083,
+        542831023347083,
+        125,
+        3
+      ],
+      "largest_encoder_groups": [
+        {
+          "kernels": [
+            "termite_apply_rms_norm_rows"
+          ],
+          "count": 181,
+          "gpu_ms": 290.745
+        },
+        {
+          "kernels": [
+            "termite_paged_attention_kv_1x"
+          ],
+          "count": 25,
+          "gpu_ms": 242.793
+        },
+        {
+          "kernels": [
+            "termite_apply_rms_norm_rows",
+            "termite_q4_0_linear_mm_sg_aligned_tail",
+            "termite_q4_0_pair_linear"
+          ],
+          "count": 24,
+          "gpu_ms": 204.212
+        },
+        {
+          "kernels": [
+            "q4_0_f32_routed_projection_32x64"
+          ],
+          "count": 60,
+          "gpu_ms": 176.863
+        },
+        {
+          "kernels": [
+            "termite_q4_0_linear_mm_sg_aligned_tail"
+          ],
+          "count": 116,
+          "gpu_ms": 153.509
+        },
+        {
+          "kernels": [
+            "q4_0_f32_grouped_projection_32x64"
+          ],
+          "count": 30,
+          "gpu_ms": 88.054
+        }
+      ]
+    },
+    {
+      "arm": "packed RMS and four-value attention",
+      "binary_sha256": "27dc557efbee1e9a5c1c7dadb455368e3e765ab3bfe351d541db2a930ead1a22",
+      "trace_sha256": "420b3a4666ed41f4631c09dac7c05d45348db544f55725546c15b6e2e973c33e",
+      "calibration": [
+        546258557749375,
+        546258557749375,
+        546260004851666,
+        546260004851666,
+        125,
+        3
+      ],
+      "largest_encoder_groups": [
+        {
+          "kernels": [
+            "termite_apply_rms_norm_rows",
+            "termite_q4_0_linear_mm_sg_aligned_tail",
+            "termite_q4_0_pair_linear"
+          ],
+          "count": 24,
+          "gpu_ms": 182.114
+        },
+        {
+          "kernels": [
+            "termite_paged_attention_kv_1x"
+          ],
+          "count": 25,
+          "gpu_ms": 180.584
+        },
+        {
+          "kernels": [
+            "q4_0_f32_routed_projection_32x64"
+          ],
+          "count": 60,
+          "gpu_ms": 176.858
+        },
+        {
+          "kernels": [
+            "termite_q4_0_linear_mm_sg_aligned_tail"
+          ],
+          "count": 116,
+          "gpu_ms": 153.552
+        },
+        {
+          "kernels": [
+            "termite_apply_rms_norm_rows"
+          ],
+          "count": 181,
+          "gpu_ms": 124.135
+        },
+        {
+          "kernels": [
+            "q4_0_f32_grouped_projection_32x64"
+          ],
+          "count": 30,
+          "gpu_ms": 87.96
+        }
+      ]
+    }
+  ],
+  "single_pair_screens": {
+    "omit SIMD-only barriers": {
+      "host": "Stinkbug",
+      "control_sha256": "27dc557efbee1e9a5c1c7dadb455368e3e765ab3bfe351d541db2a930ead1a22",
+      "candidate_sha256": "d08ca586d0561922e5c08e6f91e9d2b5203bc0daf8ab492549722c88f50c2818",
+      "prompt_tokens": 870,
+      "output_tokens": 1,
+      "runs": [
+        {
+          "arm": "control",
+          "prefill_ms": 1255,
+          "token_ids": [
+            236798
+          ]
+        },
+        {
+          "arm": "candidate",
+          "prefill_ms": 1309,
+          "token_ids": [
+            236798
+          ]
+        }
+      ]
+    },
+    "half unpack": {
+      "host": "Stinkbug",
+      "package_sha256": "27dc557efbee1e9a5c1c7dadb455368e3e765ab3bfe351d541db2a930ead1a22",
+      "prompt_tokens": 870,
+      "output_tokens": 1,
+      "runs": [
+        {
+          "arm": "control",
+          "prefill_ms": 1251,
+          "token_ids": [
+            236798
+          ]
+        },
+        {
+          "arm": "half",
+          "prefill_ms": 1245,
+          "token_ids": [
+            236798
+          ]
+        }
+      ]
+    },
+    "contiguous half-vector Q4 staging and transposed SIMD load": {
+      "host": "Stinkbug",
+      "control_sha256": "27dc557efbee1e9a5c1c7dadb455368e3e765ab3bfe351d541db2a930ead1a22",
+      "candidate_sha256": "029079a57708d2bfc6e7a3259b427fc4f2642cf08051da02b966ca11a59ff4de",
+      "prompt_tokens": 870,
+      "output_tokens": 1,
+      "runs": [
+        {
+          "arm": "control",
+          "prefill_ms": 1257,
+          "token_ids": [
+            236798
+          ]
+        },
+        {
+          "arm": "candidate",
+          "prefill_ms": 1311,
+          "token_ids": [
+            236798
+          ]
+        }
+      ]
+    }
+  },
+  "decision": "All three candidates fell below the 15% preliminary prefill improvement threshold. Stopped after one pair each.",
+  "attention_comparison": {
+    "case": "870 input, one output, resident Q4_0, M4 Max. Diagnostic llama.cpp build separates Q4, attention, router and other encoder families. Both pinned invocations emitted identical stdout. Native dispatches used one 870-row chunk; pinned used 512 and 358 rows.",
+    "pinned_trace_sha256": "53a17aa9c2ef4013cee0ccdfd65b5aaf376ef3e68b15040f1fee277f01d29306",
+    "pinned_runs": [
+      {
+        "arm": "control",
+        "sha256": "1501e9c7f78fbbc0c57fd554eccd0639c0d8c08f4ba78630a059fc487c40f63a",
+        "stdout_sha256": "b28504a8a8903cfaa6377f5d0ff6f6bd887d1bb35c20d9469183a30e48a79d6a",
+        "ms": 673.66
+      },
+      {
+        "arm": "families",
+        "sha256": "9796703e0fa45cb8d60ef55f3f6ecfc832dcb5cb9abec8a576fd46b84a10d3e7",
+        "stdout_sha256": "b28504a8a8903cfaa6377f5d0ff6f6bd887d1bb35c20d9469183a30e48a79d6a",
+        "ms": 718.59
+      }
+    ],
+    "pinned_attention": [
+      {
+        "kernels": [
+          "kernel_flash_attn_ext_blk",
+          "kernel_flash_attn_ext_f16_dk256_dv256"
+        ],
+        "encoder_count": 50,
+        "ms": 20.563
+      },
+      {
+        "kernels": [
+          "kernel_flash_attn_ext_blk",
+          "kernel_flash_attn_ext_f16_dk512_dv512"
+        ],
+        "encoder_count": 10,
+        "ms": 9.466
+      }
+    ],
+    "native_trace_sha256": "420b3a4666ed41f4631c09dac7c05d45348db544f55725546c15b6e2e973c33e",
+    "native_attention_only": [
+      {
+        "kernels": [
+          "termite_paged_attention_kv_1x"
+        ],
+        "encoder_count": 25,
+        "ms": 180.584
+      },
+      {
+        "kernels": [
+          "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1"
+        ],
+        "encoder_count": 5,
+        "ms": 22.957
+      }
+    ]
+  },
+  "local_attention_pilots": {
+    "workload": "Stinkbug, 870 input tokens and 32 frozen output IDs. One pair per candidate using isolated embedded-shader copies of the same executable. Times are prefill only.",
+    "control_sha256": "27dc557efbee1e9a5c1c7dadb455368e3e765ab3bfe351d541db2a930ead1a22",
+    "frozen_output_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+    "runs": {
+      "value-page-address": {
+        "control_ms": 1255,
+        "candidate_ms": 1257,
+        "candidate_sha256": "aedfa5dda77bd643ef6b141363f3b143a7e0cca9230b65f22429bfb1c81d3432"
+      },
+      "paired-query-head": {
+        "control_ms": 1258,
+        "candidate_ms": 1292,
+        "candidate_sha256": "0b06487b642305de51925e904fcd2100a7da4af2bb0b6e62d0bca962a229ea4a"
+      },
+      "register-query-four-values": {
+        "control_ms": 1253,
+        "candidate_ms": 1208,
+        "candidate_sha256": "c2974ec6f5a207422596c810f5f374836df78e0a9958eefe75ad3a389fabb5d3"
+      }
+    },
+    "decision": "Stopped each after the preliminary pair.",
+    "paired_head_operation_replay": {
+      "host": "Stinkbug",
+      "rows": 64,
+      "checks": "All 262144 FP32 output words per shape matched across three alternating pairs. Selected positions also checked against FP64. Includes sparse and permuted pages and an empty visible window.",
+      "max_abs_error_fp64": 4.70072718e-07,
+      "median_gpu_ms": [
+        {
+          "kv_tokens": 1024,
+          "query_offset": 0,
+          "kv_offset": 0,
+          "control": 0.117042,
+          "candidate": 0.157833
+        },
+        {
+          "kv_tokens": 2048,
+          "query_offset": 1024,
+          "kv_offset": 0,
+          "control": 3.985875,
+          "candidate": 3.487542
+        },
+        {
+          "kv_tokens": 3072,
+          "query_offset": 2048,
+          "kv_offset": 0,
+          "control": 2.975958,
+          "candidate": 2.021333
+        },
+        {
+          "kv_tokens": 3750,
+          "query_offset": 3072,
+          "kv_offset": 0,
+          "control": 3.812875,
+          "candidate": 2.85075
+        },
+        {
+          "kv_tokens": 3750,
+          "query_offset": 3686,
+          "kv_offset": 0,
+          "control": 3.909833,
+          "candidate": 2.925542
+        },
+        {
+          "kv_tokens": 3750,
+          "query_offset": 2309,
+          "kv_offset": 0,
+          "control": 3.125875,
+          "candidate": 2.586458
+        },
+        {
+          "kv_tokens": 3750,
+          "query_offset": 1023,
+          "kv_offset": 0,
+          "control": 3.808875,
+          "candidate": 2.95075
+        },
+        {
+          "kv_tokens": 3750,
+          "query_offset": 0,
+          "kv_offset": 0,
+          "control": 0.14625,
+          "candidate": 0.11425
+        },
+        {
+          "kv_tokens": 3750,
+          "query_offset": 4,
+          "kv_offset": 100,
+          "control": 0.0225,
+          "candidate": 0.021625
+        }
+      ]
+    }
+  }
+}

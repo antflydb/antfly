@@ -386,6 +386,34 @@ pub fn preflightInstalled(
     return true;
 }
 
+fn checkShardDigest(bytes: []const u8, expected: []const u8, valid: *bool) void {
+    const actual = digestHex(bytes);
+    valid.* = std.ascii.eqlIgnoreCase(&actual, expected);
+}
+
+// Each digest covers the exact mapping published to CUDA. The caller hashes
+// the last shard while the other shards run and joins all readers before any
+// mapping can be released, including on a checksum failure.
+fn verifyMappedShards(regions: []const c_file.MmapRegion, shards: []const ManifestShard) !void {
+    var valid: [max_shards]bool = undefined;
+    var threads: [max_shards - 1]std.Thread = undefined;
+    var started: usize = 0;
+    for (regions, shards, 0..) |region, shard, i| {
+        if (!builtin.single_threaded and i + 1 < regions.len) {
+            if (std.Thread.spawn(.{}, checkShardDigest, .{ region.data, shard.sha256, &valid[i] })) |thread| {
+                threads[started] = thread;
+                started += 1;
+                continue;
+            } else |_| {}
+        }
+        checkShardDigest(region.data, shard.sha256, &valid[i]);
+    }
+    if (!builtin.single_threaded) {
+        for (threads[0..started]) |thread| thread.join();
+    }
+    for (valid[0..regions.len]) |ok| if (!ok) return error.A4bPreparedPackChecksumMismatch;
+}
+
 pub fn load(
     allocator: std.mem.Allocator,
     model_path: []const u8,
@@ -428,13 +456,12 @@ pub fn load(
         // checking every byte, this avoids the identity-open / mmap-open race
         // that exists when a pathname is reopened after validation.
         c_file.MmapRegion.adviseBytesSequential(opened.region.data);
-        const actual = digestHex(opened.region.data);
-        if (!std.ascii.eqlIgnoreCase(&actual, shard.sha256))
-            return error.A4bPreparedPackChecksumMismatch;
         regions[index] = opened.region;
         opened_live = false;
         mapped += 1;
     }
+
+    try verifyMappedShards(regions, parsed.value.shards);
 
     const sources = try allocator.alloc(LoadedSource, parsed.value.sources.len);
     errdefer allocator.free(sources);
@@ -648,10 +675,10 @@ test "prepared pack hot load rejects corruption outside sampled identity windows
     const payload = try allocator.alloc(u8, 2 * 1024 * 1024);
     defer allocator.free(payload);
     @memset(payload, 0x5a);
-    _ = try write(allocator, std.testing.io, source_path, output_path, geometry, &.{.{
-        .name = "large-packed-source",
-        .bytes = payload,
-    }}, 1);
+    _ = try write(allocator, std.testing.io, source_path, output_path, geometry, &.{
+        .{ .name = "first-packed-source", .bytes = payload },
+        .{ .name = "second-packed-source", .bytes = payload },
+    }, 2);
     _ = try verify(allocator, root, source_path, geometry);
 
     const shard_path = try std.fs.path.join(allocator, &.{ output_path, "experts-00.bin" });

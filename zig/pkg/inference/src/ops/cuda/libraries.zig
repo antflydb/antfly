@@ -77,6 +77,7 @@ pub const CublasLtMatmulHeuristicResult = extern struct {
 const SetWorkspaceFn = *const fn (CublasHandle, ?*anyopaque, usize) callconv(.c) CublasStatus;
 const SgemmBatchedFn = *const fn (CublasHandle, c_int, c_int, c_int, c_int, c_int, *const f32, *const anyopaque, c_int, *const anyopaque, c_int, *const f32, *anyopaque, c_int, c_int) callconv(.c) CublasStatus;
 const GemmBatchedExFn = *const fn (CublasHandle, c_int, c_int, c_int, c_int, c_int, *const f32, *const anyopaque, c_int, c_int, *const anyopaque, c_int, c_int, *const f32, *anyopaque, c_int, c_int, c_int, c_int, c_int) callconv(.c) CublasStatus;
+const GemmStridedBatchedExFn = *const fn (CublasHandle, c_int, c_int, c_int, c_int, c_int, *const f32, *const anyopaque, c_int, c_int, i64, *const anyopaque, c_int, c_int, i64, *const f32, *anyopaque, c_int, c_int, i64, c_int, c_int, c_int) callconv(.c) CublasStatus;
 const GemmExFn = *const fn (CublasHandle, c_int, c_int, c_int, c_int, c_int, *const f32, *const anyopaque, c_int, c_int, *const anyopaque, c_int, c_int, *const f32, *anyopaque, c_int, c_int, c_int, c_int) callconv(.c) CublasStatus;
 /// Arithmetic contract is independent of geometry and model identity. BF16
 /// reduced partial accumulation matches eager BF16 vendor GEMM; the default
@@ -116,6 +117,7 @@ const CublasTable = struct {
     gemmGroupedBatchedEx: ?*const fn (CublasHandle, [*]const c_int, [*]const c_int, [*]const c_int, [*]const c_int, [*]const c_int, [*]const f32, *const anyopaque, c_int, [*]const c_int, *const anyopaque, c_int, [*]const c_int, [*]const f32, *anyopaque, c_int, [*]const c_int, c_int, [*]const c_int, c_int) callconv(.c) CublasStatus = null,
     gemmBatchedEx: ?GemmBatchedExFn = null,
     gemmEx: ?GemmExFn = null,
+    gemmStridedBatchedEx: ?GemmStridedBatchedExFn = null,
     sgemm: *const fn (CublasHandle, c_int, c_int, c_int, c_int, c_int, *const f32, *const anyopaque, c_int, *const anyopaque, c_int, *const f32, *anyopaque, c_int) callconv(.c) CublasStatus,
     sgemmStridedBatched: *const fn (CublasHandle, c_int, c_int, c_int, c_int, c_int, *const f32, *const anyopaque, c_int, i64, *const anyopaque, c_int, i64, *const f32, *anyopaque, c_int, i64, c_int) callconv(.c) CublasStatus,
 };
@@ -208,6 +210,7 @@ const CublasLibrary = struct {
                 .sgemmBatched = lib.lookup(SgemmBatchedFn, "cublasSgemmBatched"),
                 .gemmGroupedBatchedEx = lib.lookup(@typeInfo(@FieldType(CublasTable, "gemmGroupedBatchedEx")).optional.child, "cublasGemmGroupedBatchedEx"),
                 .gemmBatchedEx = lib.lookup(GemmBatchedExFn, "cublasGemmBatchedEx"),
+                .gemmStridedBatchedEx = lib.lookup(GemmStridedBatchedExFn, "cublasGemmStridedBatchedEx"),
                 .gemmEx = lib.lookup(GemmExFn, "cublasGemmEx"),
                 .sgemm = try lookup(&lib, @TypeOf(@as(CublasTable, undefined).sgemm), "cublasSgemm_v2"),
                 .sgemmStridedBatched = try lookup(&lib, @TypeOf(@as(CublasTable, undefined).sgemmStridedBatched), "cublasSgemmStridedBatched"),
@@ -450,6 +453,20 @@ pub const Cublas = struct {
 
     pub fn linear(self: *Cublas, stream: ?*anyopaque, output: *anyopaque, input: *const anyopaque, weight: *const anyopaque, rows: usize, width: usize, columns: usize, accumulate: bool) !void {
         return self.matrix(stream, output, input, weight, rows, width, columns, false, true, accumulate);
+    }
+
+    pub fn stridedBatchedBf16(self: *Cublas, stream: ?*anyopaque, output: *anyopaque, lhs: *const anyopaque, rhs: *const anyopaque, batches: usize, rows: usize, width: usize, columns: usize, transpose_rhs: bool) !void {
+        const gemm = self.library.fns.gemmStridedBatchedEx orelse return error.UnsupportedCublasBf16;
+        const batch = std.math.cast(c_int, batches) orelse return error.InvalidCublasShape;
+        const m = std.math.cast(c_int, rows) orelse return error.InvalidCublasShape;
+        const k = std.math.cast(c_int, width) orelse return error.InvalidCublasShape;
+        const n = std.math.cast(c_int, columns) orelse return error.InvalidCublasShape;
+        if (@min(batch, m, k, n) <= 0) return error.InvalidCublasShape;
+        try self.bindStream(stream);
+        const alpha: f32 = 1;
+        const beta: f32 = 0;
+        try check(gemm(self.handle, if (transpose_rhs) CUBLAS_OP_T else CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, &alpha, rhs, CUDA_R_16BF, if (transpose_rhs) k else n, @as(i64, n) * k, lhs, CUDA_R_16BF, k, @as(i64, m) * k, &beta, output, CUDA_R_16BF, n, @as(i64, m) * n, batch, CUBLAS_COMPUTE_32F, 99));
+        self.calls +|= 1;
     }
 
     /// BF16 linear without bias. Uses the classic cuBLAS reduction employed by

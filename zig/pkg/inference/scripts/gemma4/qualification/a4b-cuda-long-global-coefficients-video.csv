@@ -1,0 +1,7 @@
+outputs,rep,parallel_global_coefficients,frames,batches,actual_max_batch,video_ms,prefill_ms,decode_ms,wall_s,leading_control_ids,matching_control_ids
+512,0,off,,,,2646,740,10106,16.66423,512,512
+512,0,on,,,,2643,730,9654,16.47271,512,512
+512,1,on,,,,2704,741,9664,16.48457,512,512
+512,1,off,,,,2664,736,10190,16.95197,512,512
+512,2,off,,,,2725,735,10158,16.84724,512,512
+512,2,on,,,,2643,733,9700,16.4727,512,512

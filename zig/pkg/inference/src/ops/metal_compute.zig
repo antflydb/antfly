@@ -1719,6 +1719,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         /// freed buffer's address is reused, so the cache would serve a copy
         /// of an earlier step's weights.
         mutable_state: bool = false,
+        streamed_projection: bool = false,
     };
 
     /// The only resident tensors with a retained host representation are
@@ -2088,6 +2089,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (false) null else {},
     provider_impl: *ProviderImpl,
     owned_native_provider: bool = false,
+    upload_f32_inputs: bool = false,
     // The cached provider owns mutable command encoders, prepared slots and
     // frame resources. Its lease covers execution and teardown, not just lazy
     // creation. Fused model batches share this lane; other stores remain free.
@@ -4226,6 +4228,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     pub fn acceptsEmbeddingStage(cb: *const ops.ComputeBackend) bool {
         return cb.vtable == &vtable_impl or cb.vtable == &owned_vtable_impl;
     }
+    pub fn setGroupedFlashPrefill(cb: *const ops.ComputeBackend, enabled: bool) bool {
+        if (!acceptsEmbeddingStage(cb)) return false;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        const config = self.data.a4b_inference orelse return false;
+        if (!a4bConfigAllowsPreparedResidentMoe(config)) return false;
+        return metal_runtime_mod.antfly_metal_configure_grouped_flash_prefill(self.provider_impl.raw_decode_runtime, @intFromBool(enabled)) == 0;
+    }
+
     pub fn matchesColdRuntime(cb: *const ops.ComputeBackend, target: @import("../backends/cold_compute_target.zig").Target.Metal) bool {
         if (!acceptsEmbeddingStage(cb)) return false;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
@@ -6694,6 +6704,23 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         };
     }
 
+    pub fn copyBf16Matrix(cb: *const ops.ComputeBackend, payload: []const u8, rows: usize, cols: usize) !CT {
+        if (!acceptsEmbeddingStage(cb)) return error.UnsupportedBackend;
+        const elements = try std.math.mul(usize, rows, cols);
+        if (payload.len != try tensor_mod.DType.bf16.byteCount(elements)) return error.InvalidTensorShape;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        const shape = try self.allocator.dupe(i64, &.{ @intCast(rows), @intCast(cols) });
+        errdefer self.allocator.free(shape);
+        const bytes = try self.allocator.dupe(u8, payload);
+        errdefer self.allocator.free(bytes);
+        const handle = try self.makeWeightBuf(empty_f32[0..], false, shape, null, null, null);
+        const buf = toBuf(handle);
+        buf.native_dense_bytes = bytes;
+        buf.native_dense_dtype = .bf16;
+        buf.native_dense_bytes_owned = true;
+        return handle;
+    }
+
     fn makeWeightBuf(
         self: *MetalCompute,
         data: []f32,
@@ -8317,6 +8344,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return in_dim >= 64 and out_dim >= 64 and self.isImmutableGlinerF32Pair(weight, bias);
     }
 
+    pub fn markStreamedProjection(weight: CT) void {
+        toBuf(weight).streamed_projection = true;
+    }
+
     fn ensureDynamicLinearSlot(self: *MetalCompute, weight: CT, bias: CT, in_dim: usize, out_dim: usize) !?usize {
         return self.ensureDynamicLinearSlotForPreparation(weight, bias, in_dim, out_dim, 0);
     }
@@ -8330,6 +8361,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         preparation_scope: u64,
     ) !?usize {
         if (!self.provider_impl.hasDecoderRuntime()) return null;
+        // Paging expert slices through the finite slot pool would switch
+        // projection precision when a later request exhausts the pool.
+        if (toBuf(weight).streamed_projection) return null;
         // Slots hold a private copy of the weight, keyed by buffer identity.
         if (toBuf(weight).mutable_state or toBuf(bias).mutable_state) return null;
         if (try self.ensureEmbeddingGemma2LinearSlot(weight, bias, in_dim, out_dim)) |slot| return slot;
@@ -8922,8 +8956,39 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return result;
     }
 
+    fn groupedQ4RoutedPrefill(self: *MetalCompute, request: *const ops.RunMoeBlockRequest) !?CT {
+        if (request.total < 2 or request.total > 896 or request.hidden_size != 2816 or
+            request.inter_size != 704 or request.num_experts != 128 or request.top_k != 8 or
+            request.activation != .gelu_new) return null;
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        if (metal_runtime.antfly_metal_use_grouped_q4_routed_prefill(runtime, request.total) == 0) return null;
+        if (metal_runtime.antfly_metal_supports_grouped_q4_routed_prefill(runtime) == 0) return null;
+        const expert_scale = request.expert_scale orelse return null;
+        const gate = (try self.ensurePackedMoeLinearDescriptor(request.w1, 2816, 704)) orelse return null;
+        const up = (try self.ensurePackedMoeLinearDescriptor(request.w3, 2816, 704)) orelse return null;
+        const down = (try self.ensurePackedMoeLinearDescriptor(request.w2, 704, 2816)) orelse return null;
+        if (gate.format != .q4_0 or up.format != .q4_0 or down.format != .q4_0) return null;
+        const logits = toBuf(request.router_logits).metal_tensor orelse return null;
+        if (!logits.isDevice()) return null;
+        const cb = self.computeBackend();
+        var frame = try @import("../execution/submission.zig").Scope.begin(&cb);
+        defer frame.deinit();
+        if (frame.owns) try cb.decoderRuntimeSetActiveFrameRegime(.prefill);
+        var input = try self.ownedDeviceMetalTensorFromCt(request.input);
+        defer self.retireTemporaryWorkspaceValue(&input);
+        var scale = try self.ownedDeviceMetalTensorFromCt(expert_scale);
+        defer self.retireTemporaryWorkspaceValue(&scale);
+        if (!metal_runtime.decoderRuntimeSelectMoeRoutesBufferedDevice(self.provider_impl, request.layer_index, logits, request.total, 128, 8, request.router_logit_scale)) return error.A4bMetalRouteUnavailable;
+        var out = try metal_runtime.groupedQ4RoutedFfn(self.provider_impl, .{ gate, up, down }, request.total, request.activation, input, scale);
+        errdefer self.retireFailedWorkspaceTensor(&out);
+        try frame.finish();
+        return try self.ctFromOwnedMetalTensor(out);
+    }
+
     fn runMoeBlockOp(ctx: *anyopaque, request: *const ops.RunMoeBlockRequest) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        if (request.total > 1)
+            return self.groupedQ4RoutedPrefill(request);
         const config = self.data.a4b_inference orelse return null;
         const mapped_layer0 = getenvBool("TERMITE_METAL_ENABLE_A4B_LAYER0_DEVICE_MAPPED_MOE");
         const resident_mapped_requested = a4bHighMemoryFeatureEnabled(
@@ -10079,7 +10144,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     fn fromFloat32ShapeOp(ctx: *anyopaque, data: []const f32, shape: []const i32) anyerror!CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (uploadFloat32InputsToDevice() and shouldUploadFloat32ShapeToMetal(data.len, shape))
+        if ((self.upload_f32_inputs or uploadFloat32InputsToDevice()) and shouldUploadFloat32ShapeToMetal(data.len, shape))
             if (try self.uploadFloat32(data, shape)) |ct| return ct;
         const owned = try self.allocator.alloc(f32, data.len);
         @memcpy(owned, data);
@@ -10095,6 +10160,24 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         defer if (host == null) self.allocator.free(data);
         if (data.len != count) return error.InvalidShape;
         return self.uploadFloat32(data, shape);
+    }
+
+    /// The buffer is fresh and unpublished until every BF16 word has been
+    /// widened. Only the F32 Metal allocation survives the upload.
+    pub fn uploadBf16AsSharedF32(self: *MetalCompute, tensor: *const tensor_mod.Tensor) !CT {
+        if (tensor.dtype != .bf16 or tensor.shape.len > metal_tensor_mod.max_dims) return error.InvalidTensorShape;
+        const count = try tensor.denseElementCount();
+        const bytes = try std.math.mul(usize, count, @sizeOf(f32));
+        var dims: [metal_tensor_mod.max_dims]i32 = undefined;
+        for (tensor.shape, 0..) |dim, i| dims[i] = std.math.cast(i32, dim) orelse return error.InvalidTensorShape;
+        const runtime = self.provider_impl.raw_decode_runtime orelse return error.MetalRuntimeUnavailable;
+        var device = try MetalTensor.deviceAllocateFreshWithAllocator(self.allocator, @ptrCast(runtime), bytes, .shared, dims[0..tensor.shape.len]);
+        errdefer self.retireFailedWorkspaceTensor(&device);
+        const mapped = metal_runtime.termite_metal_buffer_contents(device.deviceHandle()) orelse return error.InvalidPhysicalAllocation;
+        const words: [*]f32 = @ptrCast(@alignCast(mapped));
+        tensor_mod.widenBf16LittleEndian(tensor.data, words[0..count]);
+        @import("../execution/transfer_audit.zig").upload(bytes);
+        return self.ctFromOwnedMetalTensor(device);
     }
 
     fn uploadFloat32(self: *MetalCompute, data: []const f32, shape: []const i32) !?CT {
@@ -11682,6 +11765,16 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const result = try self.takeTensor(output);
         toBuf(result).integer_storage = buf.integer_storage;
         return result;
+    }
+
+    fn roundBf16F32Op(ctx: *anyopaque, tensor: CT) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const buf = toBuf(tensor);
+        if (buf.integer_storage or buf.quantized_storage != null or buf.runtime_quantized_storage != null) return error.UnsupportedTensorType;
+        var input = try self.ownedDeviceMetalTensorFromCt(tensor);
+        defer self.retireTemporaryWorkspaceValue(&input);
+        const rounded = (try metal_runtime.decoderRuntimeApplyPrimitiveUnary(self.provider_impl, input, 19)) orelse return null;
+        return self.takeTensor(rounded);
     }
 
     fn convertDTypeOp(ctx: *anyopaque, tensor: CT, target: ops.GraphDType) anyerror!?CT {
@@ -22795,7 +22888,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
     fn spatialPoolPrepareOp(ctx: *anyopaque, input: CT, bias: ?CT, scale: ?CT, params: ops.SpatialPoolParams) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (params.publication != .full_f32) return null;
+        if (params.physical_rows != 0 or params.batched_source_gemm) return null;
         if (disableRuntimeElementwise()) return null;
         try params.validate();
         const x = denseDeviceF32(input) orelse return null;
@@ -22804,7 +22897,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const sc = if (scale) |value| denseDeviceF32(value) orelse return null else null;
         if ((b == null) != (sc == null)) return error.InvalidTensorShape;
         if (b) |value| if (value.elemCount() != params.dim or sc.?.elemCount() != params.dim) return error.InvalidTensorShape;
-        const result = (try metal_runtime.decoderRuntimeSpatialPoolPrepare(self.provider_impl, x, b, sc, params.batch, params.grid_x, params.grid_y, params.merge, params.dim)) orelse return null;
+        const result = (try metal_runtime.decoderRuntimeSpatialPoolPrepare(self.provider_impl, x, b, sc, params.batch, params.grid_x, params.grid_y, params.merge, params.dim, params.publication == .bf16_mean_scaled)) orelse return null;
         return self.takeTensor(result);
     }
 
@@ -43721,6 +43814,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.fromInt32Shape = fromInt32ShapeOp;
         vt.fromConstantBytes = fromConstantBytesOp;
         vt.embeddingLookupTensor = embeddingLookupTensorOp;
+        vt.roundBf16F32 = roundBf16F32Op;
         vt.convertDType = convertDTypeOp;
         vt.cumulativeSum = cumulativeSumOp;
         vt.regions.relative_boundary.device = glinerBoundaryDeviceOp;
@@ -55182,7 +55276,7 @@ test "embeddinggemma2 Metal audio storage admission survives wrappers and yields
         defer controller.deinit();
         var store = testMetalWeightStoreInit(a);
         store.tier_cache = runtime_root.tier.cache.SharedCache.init(.{ .backend_limit_bytes = limit });
-        store.tier_cache.?.configureHardBudget(.{ .backend_limit_bytes = limit });
+        try store.tier_cache.?.configureHardBudget(.{ .backend_limit_bytes = limit });
         try store.tier_cache.?.configureAdmission(a, &controller, .gpu, .{ .backend_limit_bytes = limit, .combined_limit_bytes = limit }, .{});
         defer store.tier_cache.?.deinitAdmission();
         defer store.lazy_weights.deinit(a);
@@ -57427,6 +57521,61 @@ test "metal_compute: K V cache append preserves history across geometry declines
     try std.testing.expect(try compute.updateBackendKvLayerCache(key, &.{ 9, 10, 11 }, &.{ 12, 13, 14 }, 3, 3, 0, 1, 1));
     try std.testing.expectEqualSlices(f32, &.{ 9, 10, 11 }, try entry.k.toHostSlice());
     try std.testing.expectEqualSlices(f32, &.{ 12, 13, 14 }, try entry.v.toHostSlice());
+}
+
+test "fresh shared BF16 weight widening preserves bits and unwinds failed publication" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var context = try @import("../backends/compute_context.zig").BackendContext.init(a, .metal, null);
+    defer context.deinit(a);
+    const cb = context.computeBackend();
+    const compute: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+    const Probe = struct {
+        fn run(allocator: std.mem.Allocator, target: *MetalCompute) !void {
+            const previous = target.allocator;
+            target.allocator = allocator;
+            defer target.allocator = previous;
+            const values = [_]u16{ 0x8000, 0, 1, 0x3f80, 0xbf81, 0x7f80, 0xff80, 0x7fc1, 0x0041, 0x4321 };
+            var bytes: [values.len * 2]u8 = undefined;
+            for (values, 0..) |value, i| std.mem.writeInt(u16, bytes[2 * i ..][0..2], value, .little);
+            const source = tensor_mod.Tensor{ .data = &bytes, .dtype = .bf16, .shape = &.{ 2, 5 }, .name = "weight", .allocator = allocator, .owns_shape = false, .owns_data = false };
+            const weight = try target.uploadBf16AsSharedF32(&source);
+            const backend = target.computeBackend();
+            defer backend.free(weight);
+            @memset(&bytes, 0xaa);
+            const output = try backend.toFloat32(weight, allocator);
+            defer allocator.free(output);
+            try std.testing.expectEqual(values.len, output.len);
+            for (values, output) |value, widened| try std.testing.expectEqual(@as(u32, value) << 16, @as(u32, @bitCast(widened)));
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Probe.run, .{compute});
+}
+
+test "Metal source BF16 rounding preserves shape and rounds ties to even" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var context = try @import("../backends/compute_context.zig").BackendContext.init(a, .metal, null);
+    defer context.deinit(a);
+    const cb = context.computeBackend();
+    const bits = [_]u32{ 0x80000000, 0x00018000, 0x3f808000, 0x3f818000, 0xbf808000, 0x7f7fffff, 0xff800000, 0x7f800001 };
+    const expected = [_]u32{ 0x80000000, 0x00020000, 0x3f800000, 0x3f820000, 0xbf800000, 0x7f800000, 0xff800000, 0x7fc00000 };
+    const values: [bits.len]f32 = @bitCast(bits);
+    const source = try cb.fromFloat32Shape(&values, &.{ 2, 4 });
+    defer cb.free(source);
+    const result = (try cb.tryRoundBf16F32(source)) orelse return error.MissingMetalBf16StorageRounding;
+    defer cb.free(result);
+    try std.testing.expectEqual([2]i64{ 2, 4 }, (try cb.tensorShapeFixed(2, result)).?);
+    const actual = try cb.toFloat32(result, a);
+    defer a.free(actual);
+    const original = try cb.toFloat32(source, a);
+    defer a.free(original);
+    for (actual, original, bits, expected) |value, input, raw, rounded| {
+        try std.testing.expectEqual(rounded, @as(u32, @bitCast(value)));
+        try std.testing.expectEqual(raw, @as(u32, @bitCast(input)));
+    }
 }
 
 test "Metal device row slices preserve typed offsets after parent retirement" {

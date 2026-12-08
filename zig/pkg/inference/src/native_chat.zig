@@ -352,38 +352,17 @@ fn resolveModelDir(allocator: std.mem.Allocator, io: std.Io, opts: Options) ![]c
     };
 
     const models_dir = opts.models_dir orelse defaultModelsDir(allocator);
-    const dest = try registry_mod.modelInstallDirAlloc(allocator, models_dir, ref);
-    errdefer allocator.free(dest);
-
-    const dir_exists = if (std.Io.Dir.cwd().access(io, dest, .{})) |_| true else |_| false;
-    const installed = switch (registry_mod.download.managedDownloadState(allocator, io, dest)) {
-        .complete => if (std.mem.eql(u8, ref.variant, "auto"))
-            true
-        else if (registry_mod.download.managedDownloadMatchesSource(
-            allocator,
-            io,
-            dest,
-            ref.owner,
-            ref.name,
-            ref.variant,
-        ))
-            true
-        else
-            return error.ManagedModelIdentityMismatch,
-        // Directories not created by `pull` (hand-placed models) have no
-        // receipt; trust them when they exist.
-        .unmanaged => dir_exists,
-        .incomplete => false,
-    };
-    if (!installed) {
-        const token = opts.hf_token orelse platform.env.getenv("HF_TOKEN");
-        print("pulling {s}...\n", .{ref_str});
-        var reg = registry_mod.ModelRegistry.init(allocator, models_dir);
-        defer reg.deinit();
-        try reg.pull(io, ref_str, .{ .token = token }, null, null, .auto);
-        print("pull complete.\n", .{});
-    }
-    return dest;
+    // An installation of exactly this reference, in the repository container
+    // or at its pre-container location. Hand-placed directories at the
+    // install location are trusted as before.
+    if (try registry_mod.installedModelDirAlloc(allocator, io, models_dir, ref)) |installed| return installed;
+    const token = opts.hf_token orelse platform.env.getenv("HF_TOKEN");
+    print("pulling {s}...\n", .{ref_str});
+    var reg = registry_mod.ModelRegistry.init(allocator, models_dir);
+    defer reg.deinit();
+    try reg.pull(io, ref_str, .{ .token = token }, null, null, .auto);
+    print("pull complete.\n", .{});
+    return (try registry_mod.installedModelDirAlloc(allocator, io, models_dir, ref)) orelse error.ModelNotFound;
 }
 
 pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {

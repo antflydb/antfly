@@ -449,14 +449,24 @@ class ZigValidationScopeTests(unittest.TestCase):
             ("zig-full", {"pr": "", "event": "merge_group"}),
             ("zig-full", {"pr": "", "event": "push"}),
             ("zig-full", {"pr": ""}),
-            ("zig-full", {"pr": "", "event": "schedule", "github.event.schedule": "0 8 * * *"}),
-            ("zig-base", {"pr": "", "event": "schedule", "github.event.schedule": "0 3 * * 0"}),
+            (
+                "zig-full",
+                {"pr": "", "event": "schedule", "github.event.schedule": "0 8 * * *"},
+            ),
+            (
+                "zig-base",
+                {"pr": "", "event": "schedule", "github.event.schedule": "0 3 * * 0"},
+            ),
         ):
             with self.subTest(wasm_selected=context):
                 self.assertTrue(selected(aggregate, **context))
                 self.assertTrue(selected("zig-base-wasm", **context))
                 self.assertFalse(
-                    selected("zig-base-wasm", **context, **{"needs.admission.result": "failure"})
+                    selected(
+                        "zig-base-wasm",
+                        **context,
+                        **{"needs.admission.result": "failure"},
+                    )
                 )
         for context in (
             {"github.run_attempt": 2},
@@ -748,7 +758,9 @@ class ZigValidationScopeTests(unittest.TestCase):
 
     def test_full_aggregate_requires_wasm_qualification(self):
         workflow = (ROOT / ".github/workflows/zig-tests.yml").read_text()
-        aggregate = workflow.split("\n  zig-full:\n", 1)[1].split("\n  e2e-base-build:\n", 1)[0]
+        aggregate = workflow.split("\n  zig-full:\n", 1)[1].split(
+            "\n  e2e-base-build:\n", 1
+        )[0]
         self.assertIn("zig-full-tests, zig-base-wasm, zig-build-cache-tests", aggregate)
         self.assertIn("WASM_RESULT: ${{ needs.zig-base-wasm.result }}", aggregate)
         command = textwrap.dedent(aggregate.split("run: |\n", 1)[1])
@@ -768,7 +780,9 @@ class ZigValidationScopeTests(unittest.TestCase):
                     capture_output=True,
                     check=False,
                 )
-                self.assertEqual(result.returncode == 0, wasm == "success", result.stderr)
+                self.assertEqual(
+                    result.returncode == 0, wasm == "success", result.stderr
+                )
 
     def test_codegen_and_laya_inputs_select_zig_validation(self):
         workflow = (ROOT / ".github/workflows/zig-tests.yml").read_text()

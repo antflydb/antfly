@@ -1,0 +1,7 @@
+configuration,case,gpu_samples,wall_s,prefill_ms,decode_ms,output_sha256
+package-value4-mirror-min256,0-antfly,57,13.93343610316515,2482,7168,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf
+package-value4-mirror-min256,0-llama,50,12.086300025926903,1200.24,7256.68,
+package-value4-mirror-min256,1-llama,51,12.500642291968688,1206.19,7240.42,
+package-value4-mirror-min256,1-antfly,56,14.008233320200816,2477,7154,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf
+package-value4-mirror-min256,2-antfly,56,13.998718501999974,2498,7140,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf
+package-value4-mirror-min256,2-llama,49,12.141554173082113,1206.89,7259.68,

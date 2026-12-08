@@ -265,6 +265,21 @@ fn shouldDeferStreamContentForReasoning(
         config.grammar == null;
 }
 
+test "DiffusionGemma direct and batch dispatch recognize the resident model" {
+    inline for (.{ backends_mod.BackendType.cuda, backends_mod.BackendType.metal }) |kind| {
+        if (comptime (kind == .cuda and build_options.enable_cuda) or (kind == .metal and build_options.enable_metal)) {
+            // These paths inspect the vtable and template before touching the device.
+            var runtime_stub: Node.DiffusionGemma.Runtime(kind) = undefined;
+            const resident = Node.ResidentGenerator.fromSession(runtime_stub.asSession()) orelse return error.TestExpectedResidentGenerator;
+            try std.testing.expect(if (kind == .cuda) resident == .diffusion_cuda else resident == .diffusion_metal);
+            try std.testing.expectEqual(@as(usize, 1), resident.maxActiveRequests());
+            var model: model_manager_mod.LoadedModel = undefined;
+            model.chat_tmpl = null;
+            try std.testing.expectError(error.MissingChatTemplate, resident.init(std.testing.allocator, &model, .{}, &.{}, .{}, null, 0));
+        }
+    }
+}
+
 test "channel streaming defers content only when reasoning can precede it" {
     const Probe = struct { gpt_config: gpt_model_mod.Config };
     const pipeline = Probe{ .gpt_config = .{
@@ -937,20 +952,23 @@ fn gemma4MtpAssistantSiblingPath(
     model_path: []const u8,
 ) ?[]const u8 {
     const suffix = "-gguf";
-    if (!std.mem.endsWith(u8, model_path, suffix)) return null;
-    const base_name = std.fs.path.basename(model_path);
+    // The checkpoint is an installation inside its repository container
+    // (`.../<repo>-gguf/<install>`); the companion drafter is pulled as the
+    // default installation of the sibling `-unquantized-assistant` repository.
+    // Pre-container installs sit directly at `.../<repo>-gguf`.
+    const parent = std.fs.path.dirname(model_path) orelse return null;
+    const repo_path = if (std.mem.endsWith(u8, parent, suffix) and registry_mod.install_layout.isInstallContainer(io, parent)) parent else model_path;
+    if (!std.mem.endsWith(u8, repo_path, suffix)) return null;
+    const base_name = std.fs.path.basename(repo_path);
     if (ascii_compat.indexOfIgnoreCase(base_name, "gemma-4-") == null) return null;
     if (ascii_compat.indexOfIgnoreCase(base_name, "-qat-") == null) return null;
-    const sibling = std.fmt.allocPrint(
-        allocator,
-        "{s}-unquantized-assistant",
-        .{model_path[0 .. model_path.len - suffix.len]},
-    ) catch return null;
-    _ = std.Io.Dir.cwd().statFile(io, sibling, .{}) catch {
-        allocator.free(sibling);
-        return null;
-    };
-    return sibling;
+    const sibling = std.fmt.allocPrint(allocator, "{s}-unquantized-assistant", .{repo_path[0 .. repo_path.len - suffix.len]}) catch return null;
+    defer allocator.free(sibling);
+    const current = std.fs.path.join(allocator, &.{ sibling, registry_mod.install_layout.default_install_name }) catch return null;
+    if (dirContainsModel(current)) return current;
+    allocator.free(current);
+    if (dirContainsModel(sibling)) return allocator.dupe(u8, sibling) catch null;
+    return null;
 }
 
 /// A discovered drafter must parse as a model before it may join the request:
@@ -6543,18 +6561,23 @@ pub const Node = struct {
 
     const InklingCuda = @import("../architectures/inkling2_session.zig");
     const InklingMetal = @import("../architectures/inkling2_session_metal.zig");
+    const DiffusionGemma = @import("../architectures/diffusion_gemma_session.zig");
 
     const Qwen4Cuda = @import("../architectures/qwen4_session.zig");
     const ResidentGenerator = union(enum) {
         qwen4: *Qwen4Cuda.Runtime,
         cuda: *InklingCuda.Runtime,
         metal: *InklingMetal.Runtime,
+        diffusion_cuda: *DiffusionGemma.Runtime(.cuda),
+        diffusion_metal: *DiffusionGemma.Runtime(.metal),
 
         fn fromSession(session: backends_mod.Session) ?ResidentGenerator {
             if (comptime build_options.enable_metal) {
+                if (DiffusionGemma.Runtime(.metal).fromSession(session)) |resident| return .{ .diffusion_metal = resident };
                 if (InklingMetal.Runtime.fromSession(session)) |resident| return .{ .metal = resident };
             }
             if (comptime build_options.enable_cuda) {
+                if (DiffusionGemma.Runtime(.cuda).fromSession(session)) |resident| return .{ .diffusion_cuda = resident };
                 if (Qwen4Cuda.Runtime.fromSession(session)) |model| return .{ .qwen4 = model };
                 if (InklingCuda.Runtime.fromSession(session)) |resident| return .{ .cuda = resident };
             }
@@ -6566,10 +6589,19 @@ pub const Node = struct {
                 .qwen4 => Qwen4Cuda.max_active_requests,
                 .cuda => InklingCuda.max_active_requests,
                 .metal => InklingMetal.max_active_requests,
+                .diffusion_cuda, .diffusion_metal => DiffusionGemma.max_active_requests,
             };
         }
 
-        fn init(self: ResidentGenerator, allocator: std.mem.Allocator, model: *model_manager_mod.LoadedModel, control: InferenceExecutionControl, input: []const generation.Message, config: generation.GenerationConfig, limit: ?usize) !ResidentPipeline {
+        fn unsupportedRequest(self: ResidentGenerator) anyerror {
+            return switch (self) {
+                .qwen4 => error.UnsupportedQwen4Request,
+                .cuda, .metal => error.UnsupportedInkling2Request,
+                .diffusion_cuda, .diffusion_metal => error.UnsupportedDiffusionOption,
+            };
+        }
+
+        fn init(self: ResidentGenerator, allocator: std.mem.Allocator, model: *model_manager_mod.LoadedModel, control: InferenceExecutionControl, input: []const generation.Message, config: generation.GenerationConfig, limit: ?usize, explicit_scratch_limit: usize) !ResidentPipeline {
             return switch (self) {
                 .qwen4 => |resident| if (comptime build_options.enable_cuda) .{ .qwen4 = try Qwen4Cuda.Pipeline.init(allocator, resident, model.session, model.getTokenizer(), control, input, config, limit) } else unreachable,
                 .cuda => |resident| if (comptime build_options.enable_cuda)
@@ -6584,20 +6616,46 @@ pub const Node = struct {
                     } }
                 else
                     unreachable,
+                .diffusion_cuda => |resident| if (comptime build_options.enable_cuda)
+                    .{ .diffusion_cuda = try initDiffusionPipeline(.cuda, allocator, model, resident, control, limit, explicit_scratch_limit) }
+                else
+                    unreachable,
+                .diffusion_metal => |resident| if (comptime build_options.enable_metal)
+                    .{ .diffusion_metal = try initDiffusionPipeline(.metal, allocator, model, resident, control, limit, explicit_scratch_limit) }
+                else
+                    unreachable,
             };
         }
     };
+
+    fn initDiffusionPipeline(comptime kind: backends_mod.BackendType, allocator: std.mem.Allocator, model: *model_manager_mod.LoadedModel, resident: *DiffusionGemma.Runtime(kind), control: InferenceExecutionControl, input_limit: ?usize, explicit_scratch_limit: usize) !DiffusionGemma.ServingPipeline(kind) {
+        const template = model.chat_tmpl orelse return error.MissingChatTemplate;
+        return .{
+            .allocator = allocator,
+            .session = model.session,
+            .resident = resident,
+            .tokenizer = model.getTokenizer(),
+            .manifest = &model.manifest,
+            .control = control,
+            .template = template,
+            .input_limit = input_limit,
+            .explicit_scratch_limit = explicit_scratch_limit,
+        };
+    }
 
     const ResidentPipeline = union(enum) {
         qwen4: Qwen4Cuda.Pipeline,
         cuda: InklingCuda.Pipeline,
         metal: InklingMetal.ServingPipeline,
+        diffusion_cuda: DiffusionGemma.ServingPipeline(.cuda),
+        diffusion_metal: DiffusionGemma.ServingPipeline(.metal),
 
         fn deinit(self: *ResidentPipeline) void {
             switch (self.*) {
                 .qwen4 => |*pipeline| if (comptime build_options.enable_cuda) pipeline.deinit() else unreachable,
                 .cuda => |*pipeline| if (comptime build_options.enable_cuda) pipeline.deinit() else unreachable,
                 .metal => |*pipeline| if (comptime build_options.enable_metal) pipeline.deinit() else unreachable,
+                .diffusion_cuda, .diffusion_metal => {},
             }
         }
 
@@ -6612,6 +6670,8 @@ pub const Node = struct {
                     generateWith(pipeline, input, config, stream)
                 else
                     unreachable,
+                .diffusion_cuda => |*pipeline| if (comptime build_options.enable_cuda) generateWith(pipeline, input, config, stream) else unreachable,
+                .diffusion_metal => |*pipeline| if (comptime build_options.enable_metal) generateWith(pipeline, input, config, stream) else unreachable,
             };
         }
 
@@ -6839,11 +6899,11 @@ pub const Node = struct {
         }
         if (ResidentGenerator.fromSession(model.session)) |resident| {
             if (a4b_request != null or prompt_cache_key != null or preflight.audio_transcription)
-                return if (resident == .qwen4) error.UnsupportedQwen4Request else error.UnsupportedInkling2Request;
+                return resident.unsupportedRequest();
             const slot = try model.generation_admission.acquire(execution_control, false, runtime.scheduler.generation_admission.Limits.forRequests(self.config.max_concurrent_requests, resident.maxActiveRequests()));
             defer slot.release();
             const config: generation.GenerationConfig = .{ .max_tokens = max_tokens };
-            var pipeline = try resident.init(allocator, model, execution_control, messages, config, executor_contract.batch.max_input_tokens_per_item);
+            var pipeline = try resident.init(allocator, model, execution_control, messages, config, executor_contract.batch.max_input_tokens_per_item, self.config.generation_budget_overrides.scratch_limit_bytes);
             defer pipeline.deinit();
             const setup_at_ns = embedTimingNowNs();
             var result = try pipeline.generate(messages, config, stream);
@@ -9189,6 +9249,7 @@ pub const Node = struct {
     }
 
     const Qwen3VlReadResult = struct {
+        grid: ?*ruled_form.Result = null,
         truncated: bool = false,
         text: []const u8,
         prompt_tokens: usize,
@@ -9197,6 +9258,7 @@ pub const Node = struct {
         max_native_step_items: usize = 0,
 
         pub fn deinit(self: *Qwen3VlReadResult, allocator: std.mem.Allocator) void {
+            if (self.grid) |grid| allocator.destroy(grid);
             allocator.free(self.text);
             self.* = undefined;
         }
@@ -9230,6 +9292,26 @@ pub const Node = struct {
         };
     }
 
+    fn structuredGridRead(a: std.mem.Allocator, result: Qwen3VlReadResult, index: usize) !api.ReadObject {
+        var item = try borrowApiReadObject(a, .{ .allocator = a, .text = result.text, .completion = if (result.truncated) .length else .complete }, index);
+        if (result.truncated) return item;
+        const grid = result.grid orelse return item;
+        const existing = item.tables orelse &.{};
+        const tables = try a.alloc(api.DocumentTable, existing.len + 1);
+        @memcpy(tables[0..existing.len], existing);
+        const cells = try a.alloc(api.DocumentTableCell, grid.count);
+        for (grid.cells[0..grid.count], cells) |span, *cell| cell.* = .{ .row = @intCast(span.cell.row), .column = @intCast(span.cell.column), .text = result.text[span.start..span.end] };
+        tables[existing.len] = .{ .id = @intCast(existing.len), .rows = @intCast(grid.rows), .columns = @intCast(grid.columns), .cells = cells, .origin = "native" };
+        item.tables = tables;
+        return item;
+    }
+
+    fn gridDocument(a: std.mem.Allocator, result: Qwen3VlReadResult, index: usize) ![]u8 {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        return std.json.Stringify.valueAlloc(a, try structuredGridRead(arena.allocator(), result, index), .{ .emit_null_optional_fields = false });
+    }
+
     fn qwen3VlEncodedReadBatchResult(
         allocator: std.mem.Allocator,
         results: []Qwen3VlReadResult,
@@ -9248,7 +9330,7 @@ pub const Node = struct {
             item.item_id = if (image.item_id.len > 0) try allocator.dupe(u8, image.item_id) else "";
             item.source_fingerprint = if (image.source_fingerprint) |value| try allocator.dupe(u8, value) else null;
             item.page_number = image.page_number;
-            if (!result.truncated) item.document_json = try @import("antfly_documents").tabular.reportAlloc(allocator, result.text, i);
+            if (!result.truncated) item.document_json = if (result.grid != null) try gridDocument(allocator, result, i) else try @import("antfly_documents").tabular.reportAlloc(allocator, result.text, i);
         }
         const usage = try readers_api.measuredUsage(out);
         const execution = try qwenReadExecution(allocator, results);
@@ -9598,6 +9680,7 @@ pub const Node = struct {
     // A pinned loaded generation is part of the grouping identity. Payloads
     // and caller control remain borrowed until submitBatchControlled rejoins.
     const LightOnReadPayload = struct {
+        allow_incomplete: bool = false,
         model: *model_manager_mod.LoadedModel,
         model_path: []const u8,
         image: []const u8,
@@ -10394,7 +10477,7 @@ pub const Node = struct {
         if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) std.debug.print("LIGHTONOCR3 vision_batch_items={d}\n", .{items.len});
     }
 
-    fn readLightOnContinuousPage(self: *Node, model: *model_manager_mod.LoadedModel, model_path: []const u8, image: []const u8, prompt: []const u8, max_tokens: i32, control: InferenceExecutionControl) !Qwen3VlReadResult {
+    fn readLightOnContinuousPage(self: *Node, model: *model_manager_mod.LoadedModel, model_path: []const u8, image: []const u8, prompt: []const u8, max_tokens: i32, control: InferenceExecutionControl, allow_incomplete: bool) !Qwen3VlReadResult {
         const Scope = struct {
             node: *Node,
             model: *model_manager_mod.LoadedModel,
@@ -10421,10 +10504,25 @@ pub const Node = struct {
         var scope = Scope{ .node = self, .model = model, .model_path = model_path, .image = image, .prompt = prompt, .max_tokens = max_tokens, .control = control };
         if (comptime build_options.enable_metal) metal_runtime.termite_metal_with_autorelease_pool(&scope, Scope.run) else Scope.run(&scope);
         if (scope.failure) |err| return err;
-        return scope.result.?;
+        var result = scope.result.?;
+        errdefer result.deinit(std.heap.smp_allocator);
+        if (result.truncated and !allow_incomplete) return readTruncation(result.completion_tokens);
+        return result;
     }
 
+    const ReadAdmissionFloor = struct {
+        prompt_tokens: usize,
+        required_scratch_bytes: usize,
+        domain_scratch_limit_bytes: usize,
+        shared_scratch_limit_bytes: ?usize,
+        denial: ?runtime.tier.memory.AdmissionAmounts.LimitExceeded,
+    };
+
     fn runLightOnContinuousPage(self: *Node, model: *model_manager_mod.LoadedModel, model_path: []const u8, image: []const u8, prompt: []const u8, max_tokens: i32, control: InferenceExecutionControl, excluded_epoch: *?u64) !Qwen3VlReadResult {
+        return self.lightOnPageFor(false, model, model_path, image, prompt, max_tokens, control, excluded_epoch);
+    }
+
+    fn lightOnPageFor(self: *Node, comptime preflight: bool, model: *model_manager_mod.LoadedModel, model_path: []const u8, image: []const u8, prompt: []const u8, max_tokens: i32, control: InferenceExecutionControl, excluded_epoch: *?u64) !(if (preflight) ReadAdmissionFloor else Qwen3VlReadResult) {
         try control.check();
         const a = std.heap.smp_allocator;
         var cfg = session_factory.getGptConfig(model.session) orelse return error.UnsupportedGeneratorProvider;
@@ -10570,6 +10668,10 @@ pub const Node = struct {
         // A matching bank covers the PAGE's KV. The provider checks its
         // actual physical bytes at cold reservation; a cold fallback checks
         // the full PAGE. Both share the same intrinsic generation validator.
+        if (preflight) {
+            const floor = try factory.inspectSolo();
+            return .{ .prompt_tokens = estimate.token_count, .required_scratch_bytes = floor.scratch_bytes, .domain_scratch_limit_bytes = floor.domain_scratch_limit_bytes, .shared_scratch_limit_bytes = floor.shared_scratch_limit_bytes, .denial = floor.denial };
+        }
         factory.validateSolo(if (factory.kv_descriptor != null) 0 else null) catch |err| {
             if (err == error.ResourceLimitExceeded) if (control.admission_failure) |failure| if (failure.snapshot()) |denial| {
                 var detail: [512]u8 = undefined;
@@ -10774,11 +10876,11 @@ pub const Node = struct {
         var result = try pipeline.generate(&messages, .{ .max_tokens = max_tokens, .prefill_chunk_size = chunk });
         defer result.deinit();
         try control.check();
-        if (std.mem.eql(u8, result.finish_reason, "length")) return error.ReadOutputTruncated;
+        const truncated = std.mem.eql(u8, result.finish_reason, "length");
         const text = result.text;
         result.text = "";
         cuda_profile_complete = true;
-        return .{ .text = text, .prompt_tokens = result.prompt_tokens, .completion_tokens = result.tokens_used, .native_execution_id = if (state.batched_decode_steps > 0) ctx.execution_id else 0, .max_native_step_items = state.max_native_step_items };
+        return .{ .truncated = truncated, .text = text, .prompt_tokens = result.prompt_tokens, .completion_tokens = result.tokens_used, .native_execution_id = if (state.batched_decode_steps > 0) ctx.execution_id else 0, .max_native_step_items = state.max_native_step_items };
     }
 
     // A multi-page read is atomic to its caller. Once any page is known to
@@ -10812,7 +10914,7 @@ pub const Node = struct {
         }
     };
 
-    fn readLightOnContinuousImages(self: *Node, allocator: std.mem.Allocator, model: *model_manager_mod.LoadedModel, model_path: []const u8, images: []const []const u8, prompt: []const u8, max_tokens: i32, control: InferenceExecutionControl) ![]Qwen3VlReadResult {
+    fn readLightOnContinuousImages(self: *Node, allocator: std.mem.Allocator, model: *model_manager_mod.LoadedModel, model_path: []const u8, images: []const []const u8, prompt: []const u8, max_tokens: i32, control: InferenceExecutionControl, allow_incomplete: bool) ![]Qwen3VlReadResult {
         const a = std.heap.smp_allocator;
         const values = try a.alloc(?Qwen3VlReadResult, images.len);
         defer a.free(values);
@@ -10827,6 +10929,7 @@ pub const Node = struct {
             prompt: []const u8,
             max_tokens: i32,
             control: InferenceExecutionControl,
+            allow_incomplete: bool,
             values: []?Qwen3VlReadResult,
             failures: *ReaderPageFailures,
             offset: usize,
@@ -10843,7 +10946,7 @@ pub const Node = struct {
                     var failure = runtime.tier.memory.AdmissionFailure.Capture.init(task.control.admission_failure);
                     var page_control = task.control;
                     page_control.admission_failure = failure.sink();
-                    task.values[i] = task.node.readLightOnContinuousPage(task.model, task.model_path, task.images[i], task.prompt, task.max_tokens, page_control) catch |err| {
+                    task.values[i] = task.node.readLightOnContinuousPage(task.model, task.model_path, task.images[i], task.prompt, task.max_tokens, page_control, task.allow_incomplete) catch |err| {
                         task.failures.report(i, err, &failure);
                         // This request cannot publish a partial response.
                         // Let active pages retire and leave the rest unplanned.
@@ -10864,7 +10967,7 @@ pub const Node = struct {
         const count = lightOnContinuousWorkerCount(images.len, self.lightOnReaderWindow());
         defer for (threads[0..spawned]) |thread| thread.join();
         for (0..count) |i| {
-            tasks[i] = .{ .node = self, .model = model, .model_path = model_path, .images = images, .prompt = prompt, .max_tokens = max_tokens, .control = control, .values = values, .failures = &failures, .offset = i, .stride = count, .next_image = &next_image, .capacity_refused = &capacity_refused, .static_assignment = platform.env.getenvBool("ANTFLY_LIGHTONOCR3_STATIC_PAGE_ASSIGNMENT") };
+            tasks[i] = .{ .node = self, .model = model, .model_path = model_path, .images = images, .prompt = prompt, .max_tokens = max_tokens, .control = control, .allow_incomplete = allow_incomplete, .values = values, .failures = &failures, .offset = i, .stride = count, .next_image = &next_image, .capacity_refused = &capacity_refused, .static_assignment = platform.env.getenvBool("ANTFLY_LIGHTONOCR3_STATIC_PAGE_ASSIGNMENT") };
             // The request thread owns one worker, including the singleton case.
             if (i + 1 == count) {
                 tasks[i].run();
@@ -10899,9 +11002,10 @@ pub const Node = struct {
         prompt: []const u8,
         max_tokens: i32,
         control: InferenceExecutionControl,
+        allow_incomplete: bool,
     ) ![]Qwen3VlReadResult {
         if (self.lightOnContinuousEnabled(model.session.backend()))
-            return self.readLightOnContinuousImages(allocator, model, model_path, images, prompt, max_tokens, control);
+            return self.readLightOnContinuousImages(allocator, model, model_path, images, prompt, max_tokens, control, allow_incomplete);
         if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
             std.debug.print("LIGHTONOCR3 reader_route=cohort backend={s} pages={d}\n", .{ @tagName(model.session.backend()), images.len });
         var owned_io: ?std.Io.Threaded = null;
@@ -10914,7 +11018,7 @@ pub const Node = struct {
         const identities = try allocator.alloc(executor_microbatch.Identity, images.len);
         defer allocator.free(identities);
         for (images, 0..) |image, index| {
-            payloads[index] = .{ .model = model, .model_path = model_path, .image = image, .prompt = prompt, .max_tokens = max_tokens, .control = control };
+            payloads[index] = .{ .allow_incomplete = allow_incomplete, .model = model, .model_path = model_path, .image = image, .prompt = prompt, .max_tokens = max_tokens, .control = control };
             shapes[index] = .{ .bytes = image.len, .pixels = try measureExecutorDecodedImages(&model.manifest, &.{image}), .tokens = @intCast(max_tokens) };
             identities[index] = .{};
         }
@@ -11028,9 +11132,10 @@ pub const Node = struct {
                 std.debug.print("LIGHTONOCR3 tokens prompt={d} completion={d}\n", .{ result.prompt_tokens, result.tokens_used });
                 if (result.timing_ms) |timing| std.debug.print("LIGHTONOCR3 phases vision_prepare={d} runtime_prepare={d} prefill={d} decode={d} total={d}\n", .{ timing.multimodal_prepare, timing.runtime_prepare, timing.prefill, timing.decode, timing.total });
             }
-            if (std.mem.eql(u8, result.finish_reason, "length")) return error.ReadOutputTruncated;
+            const truncated = std.mem.eql(u8, result.finish_reason, "length");
+            if (truncated and !self.payload.allow_incomplete) return readTruncation(result.tokens_used);
             try self.checkPage();
-            self.item.slot.setValue(Qwen3VlReadResult, .{ .text = try self.item.allocator.dupe(u8, result.text), .prompt_tokens = result.prompt_tokens, .completion_tokens = result.tokens_used, .max_native_step_items = self.pipeline.decode_state.?.max_native_step_items }, if (self.pipeline.decode_state.?.batched_decode_steps > 0) .native_batch else .serial);
+            self.item.slot.setValue(Qwen3VlReadResult, .{ .truncated = truncated, .text = try self.item.allocator.dupe(u8, result.text), .prompt_tokens = result.prompt_tokens, .completion_tokens = result.tokens_used, .max_native_step_items = self.pipeline.decode_state.?.max_native_step_items }, if (self.pipeline.decode_state.?.batched_decode_steps > 0) .native_batch else .serial);
         }
     };
 
@@ -11293,6 +11398,19 @@ pub const Node = struct {
         return results;
     }
 
+    fn validateReadCacheDType(model: *model_manager_mod.LoadedModel, cache_dtype: ?runtime.kv.pool.KvDType) !void {
+        if (cache_dtype) |dtype| {
+            if (!model.manifest.isLightOnOcr3()) return error.UnsupportedReadCacheDType;
+            const backend = model.session.backend();
+            if (backend != .cuda and (dtype != .f16 or backend != .metal)) return error.UnsupportedReadCacheDType;
+            if (dtype != .f16) {
+                const cfg = session_factory.getGptConfig(model.session) orelse return error.UnsupportedReadCacheDType;
+                if (platform.env.getenvBool("ANTFLY_CUDA_DISABLE_TURBOQUANT_KV") or
+                    !runtime.kv.turboquant.isSupportedHeadDim(cfg.maxHeadDim())) return error.UnsupportedReadCacheDType;
+            }
+        }
+    }
+
     fn readQwen3VlImagesRetained(
         self: *Node,
         allocator: std.mem.Allocator,
@@ -11313,29 +11431,142 @@ pub const Node = struct {
         defer resident_model_handle.release();
         const manifest = &resident_model_handle.get().manifest;
         if (!isGenerativeReadModel(manifest)) return error.InvalidModelForReading;
-        if (control.reader_cache_dtype) |dtype| {
-            const model = resident_model_handle.get();
-            if (!manifest.isLightOnOcr3()) return error.UnsupportedReadCacheDType;
-            const backend = model.session.backend();
-            if (backend != .cuda and (dtype != .f16 or backend != .metal)) return error.UnsupportedReadCacheDType;
-            if (dtype != .f16) {
-                const cfg = session_factory.getGptConfig(model.session) orelse return error.UnsupportedReadCacheDType;
-                if (platform.env.getenvBool("ANTFLY_CUDA_DISABLE_TURBOQUANT_KV") or
-                    !runtime.kv.turboquant.isSupportedHeadDim(cfg.maxHeadDim())) return error.UnsupportedReadCacheDType;
-            }
-        }
+        try validateReadCacheDType(resident_model_handle.get(), control.reader_cache_dtype);
         const contract = try resolvedInferenceExecutorContract(self, "read", manifest);
         const max_tokens: i32 = @intCast(resolveGenerativeReadMaxTokens(manifest, requested_max_tokens, contract.batch.max_output_tokens_per_item));
         try validateInferenceExecutorInvocation(contract, .{ .item_count = image_datas.len, .output_tokens_per_item = @intCast(max_tokens), .has_image = true });
 
         const prompt = try resolveGenerativeReadPrompt(&resident_model_handle.get().manifest, requested_prompt);
-        if (resident_model_handle.get().manifest.isLightOnOcr3() and (resident_model_handle.get().session.backend() == .metal or
-            (resident_model_handle.get().session.backend() == .cuda and self.lightOnCudaBatchEnabled())) and
+        return self.readGenerativePagesWithLayout(allocator, resident_model_handle.get(), model_path, image_datas, prompt, max_tokens, reserved_units, control, allow_incomplete, contract);
+    }
+
+    const ruled_form = @import("../readers/ruled_form.zig");
+
+    const GenerativeRead = struct {
+        node: *Node,
+        allocator: std.mem.Allocator,
+        model: *model_manager_mod.LoadedModel,
+        path: []const u8,
+        prompt: []const u8,
+        max_tokens: i32,
+        reserved_units: *usize,
+        control: InferenceExecutionControl,
+        allow_incomplete: bool,
+        native_batch: bool,
+
+        fn pages(read: GenerativeRead, images: []const []const u8, cap: i32, allow_incomplete: bool) ![]Qwen3VlReadResult {
+            return read.node.readPreparedGenerativePages(read.allocator, read.model, read.path, images, read.prompt, cap, read.reserved_units, read.control, allow_incomplete, read.native_batch);
+        }
+
+        fn copyRun(read: GenerativeRead, images: []const []const u8, out: []Qwen3VlReadResult) !void {
+            if (images.len == 0) return;
+            const results = try read.pages(images, read.max_tokens, read.allow_incomplete);
+            defer read.allocator.free(results);
+            @memcpy(out, results);
+        }
+
+        fn form(read: anytype, prepared: *const ruled_form.Prepared) !Qwen3VlReadResult {
+            const a = read.allocator;
+            const grid = try a.create(ruled_form.Result);
+            errdefer a.destroy(grid);
+            grid.* = .{ .rows = prepared.layout.rows, .columns = prepared.layout.columns };
+            var text: std.ArrayList(u8) = .empty;
+            defer text.deinit(a);
+            var prompt_tokens: usize = 0;
+            var completion: usize = 0;
+            var truncated = false;
+            var max_step: usize = 0;
+            var native_id: u64 = 0;
+            for (prepared.layout.regions[0..prepared.count], prepared.crops[0..prepared.count]) |region, crop| {
+                try read.control.check();
+                const remaining = @as(usize, @intCast(read.max_tokens)) -| completion;
+                if (remaining == 0) {
+                    truncated = true;
+                    break;
+                }
+                const results = try read.pages(&.{crop}, @intCast(remaining), true);
+                defer {
+                    results[0].deinit(a);
+                    a.free(results);
+                }
+                const item = results[0];
+                // The wire report counts requested pages. Only a single-crop
+                // page is itself one native batch item. Multi-crop pages run
+                // serially and still report the measured decoder step width.
+                if (prepared.count == 1) native_id = item.native_execution_id;
+                max_step = @max(max_step, item.max_native_step_items);
+                completion += item.completion_tokens;
+                prompt_tokens += item.prompt_tokens;
+                truncated = item.truncated;
+                const literal = std.mem.trim(u8, item.text, &std.ascii.whitespace);
+                if (literal.len == 0 and !truncated) return error.DocumentUnresolved;
+                if (text.items.len != 0) try text.append(a, '\n');
+                const start = text.items.len;
+                try text.appendSlice(a, literal);
+                if (region.cell) |cell| {
+                    grid.cells[grid.count] = .{ .cell = cell, .start = start, .end = text.items.len };
+                    grid.count += 1;
+                }
+                if (truncated) break;
+            }
+            if (truncated and !read.allow_incomplete) return readTruncation(completion);
+            try read.control.check();
+            const owned_text = try text.toOwnedSlice(a);
+            if (truncated) a.destroy(grid);
+            return .{ .text = owned_text, .truncated = truncated, .prompt_tokens = prompt_tokens, .completion_tokens = completion, .grid = if (truncated) null else grid, .native_execution_id = native_id, .max_native_step_items = max_step };
+        }
+    };
+
+    fn readTruncation(completion_tokens: usize) anyerror {
+        std.log.warn("OCR output truncated finish_reason=length completion_tokens={d}", .{completion_tokens});
+        return error.ReadOutputTruncated;
+    }
+
+    fn readGenerativePagesWithLayout(self: *Node, a: std.mem.Allocator, model: *model_manager_mod.LoadedModel, path: []const u8, images: []const []const u8, prompt: []const u8, cap: i32, units: *usize, control: InferenceExecutionControl, allow_incomplete: bool, contract: ResolvedInferenceExecutorContract) ![]Qwen3VlReadResult {
+        const read = GenerativeRead{ .node = self, .allocator = a, .model = model, .path = path, .prompt = prompt, .max_tokens = cap, .reserved_units = units, .control = control, .allow_incomplete = allow_incomplete, .native_batch = contract.batch.mode == .native };
+        if (!model.manifest.isLightOnOcr3() or prompt.len != 0 or !manifestAcceptsExecutorMime(&model.manifest, "image/png")) return read.pages(images, cap, allow_incomplete);
+        var out: ?[]Qwen3VlReadResult = null;
+        var filled: usize = 0;
+        errdefer if (out) |items| {
+            for (items[0..filled]) |*r| r.deinit(a);
+            a.free(items);
+        };
+        for (images, 0..) |bytes, i| {
+            if (!ruled_form.candidate(bytes)) continue;
+            try control.check();
+            var memory = @import("../pipelines/preprocessing_memory.zig").Scope.init(a, model.session.withAdmissionFailure(null), .{}, null);
+            defer memory.deinit();
+            const scratch = try memory.allocator();
+            var prepared = (ruled_form.prepare(scratch, bytes, @min(readInlineSourceByteCap(self), contract.batch.max_encoded_media_bytes), control.imageWorkControl()) catch |err| switch (memory.failure(err)) {
+                // Layout discovery is optional. Release its scratch and leave
+                // this page in the ordinary run if it cannot fit.
+                error.ImageTooLarge, error.ResourceLimitExceeded, error.ResourceTemporarilyUnavailable => continue,
+                else => |failure| return failure,
+            }) orelse continue;
+            defer prepared.deinit(scratch);
+            try memory.trim();
+            if (out == null) out = try a.alloc(Qwen3VlReadResult, images.len);
+            try read.copyRun(images[filled..i], out.?[filled..i]);
+            filled = i;
+            out.?[i] = try GenerativeRead.form(read, &prepared);
+            filled += 1;
+        }
+        if (out) |items| {
+            try read.copyRun(images[filled..], items[filled..]);
+            return items;
+        }
+        return read.pages(images, cap, allow_incomplete);
+    }
+
+    fn readPreparedGenerativePages(self: *Node, allocator: std.mem.Allocator, model: *model_manager_mod.LoadedModel, model_path: []const u8, image_datas: []const []const u8, prompt: []const u8, max_tokens: i32, reserved_units: *usize, control: InferenceExecutionControl, allow_incomplete: bool, native_batch: bool) ![]Qwen3VlReadResult {
+        const manifest = &model.manifest;
+        if (model.manifest.isLightOnOcr3() and (model.session.backend() == .metal or
+            (model.session.backend() == .cuda and self.lightOnCudaBatchEnabled())) and
             platform.env.getenvBoolDefault("ANTFLY_LIGHTONOCR3_BATCH", true) and
-            contract.batch.mode == .native)
-            return self.readLightOnImagesViaBroker(allocator, resident_model_handle.get(), model_path, image_datas, prompt, max_tokens, control);
+            native_batch)
+            return self.readLightOnImagesViaBroker(allocator, model, model_path, image_datas, prompt, max_tokens, control, allow_incomplete);
         if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
-            std.debug.print("LIGHTONOCR3 reader_route=direct backend={s} executor_mode={s} pages={d}\n", .{ @tagName(resident_model_handle.get().session.backend()), @tagName(contract.batch.mode), image_datas.len });
+            std.debug.print("LIGHTONOCR3 reader_route=direct backend={s} executor_mode={s} pages={d}\n", .{ @tagName(model.session.backend()), if (native_batch) "native" else "serial", image_datas.len });
         const out = try allocator.alloc(Qwen3VlReadResult, image_datas.len);
         var filled: usize = 0;
         errdefer {
@@ -11397,10 +11628,8 @@ pub const Node = struct {
                 .{ i, read_timing.resolve_ms, read_timing.load_ms, read_timing.setup_ms, read_timing.generate_ms, read_timing.total_ms },
             );
             if (generated.truncated and !allow_incomplete) {
-                if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
-                    std.debug.print("LIGHTONOCR3 truncated completion={d} text={s}\n", .{ generated.completion_tokens, generated.text });
                 allocator.free(generated.text);
-                return error.ReadOutputTruncated;
+                return readTruncation(generated.completion_tokens);
             }
             out[i] = .{
                 .text = generated.text,
@@ -11569,9 +11798,9 @@ pub const Node = struct {
             }
             for (qwen_results, 0..) |*result, i| {
                 out[i] = .{ .text = result.text, .completion = if (result.truncated) .length else .complete };
+                if (!result.truncated) out[i].document_json = if (result.grid != null) try gridDocument(allocator, result.*, i) else try @import("antfly_documents").tabular.reportAlloc(allocator, result.text, i);
                 result.text = "";
                 initialized += 1;
-                if (!result.truncated) out[i].document_json = try @import("antfly_documents").tabular.reportAlloc(allocator, out[i].text, i);
             }
             return out;
         }
@@ -13062,32 +13291,31 @@ pub const Node = struct {
     /// registry's variant leaf for the explicit `.onnx` file name, or that
     /// file directly under the repository directory. Caller frees.
     fn resolveSpeakerModelPath(self: *Node) ![]const u8 {
-        const ref = try registry_mod.ModelRef.parse(speaker_embedding_mod.default_model_ref);
-        const variant_dir = try registry_mod.modelInstallDirAlloc(self.allocator, self.config.models_dir, ref);
-        defer self.allocator.free(variant_dir);
-        const candidates = [_][]const u8{ variant_dir, self.config.models_dir };
-        for (candidates, 0..) |dir, i| {
-            const path = if (i == 0)
-                try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ dir, speaker_embedding_mod.default_model_file })
-            else
-                try std.fmt.allocPrint(self.allocator, "{s}/{s}/{s}/{s}", .{ dir, ref.owner, ref.name, speaker_embedding_mod.default_model_file });
-            if (dirExists(path)) return path;
-            self.allocator.free(path);
-        }
-        return error.SpeakerModelUnavailable;
+        return self.resolveChunkSpeakerPath(self.allocator, speaker_embedding_mod.default_model_ref);
     }
 
     fn resolveChunkSpeakerPath(self: *Node, a: std.mem.Allocator, name: []const u8) ![]const u8 {
         const ref = try registry_mod.ModelRef.parse(name);
         if (!std.mem.endsWith(u8, ref.variant, ".onnx")) return error.UnsupportedSpeakerModel;
-        const dir = try registry_mod.modelInstallDirAlloc(a, self.config.models_dir, ref);
-        defer a.free(dir);
-        const path = try std.fs.path.join(a, &.{ dir, ref.variant });
-        if (dirExists(path)) return path;
-        a.free(path);
-        const fallback = try std.fs.path.join(a, &.{ self.config.models_dir, ref.owner, ref.name, ref.variant });
-        if (dirExists(fallback)) return fallback;
-        a.free(fallback);
+        const io = std.Options.debug_io;
+        for ([_][]const u8{ ref.variant, "auto" }) |variant| {
+            const selection = registry_mod.ModelRef{ .owner = ref.owner, .name = ref.name, .variant = variant };
+            for ([_]registry_mod.install_layout.Location{ .alternate, .primary, .legacy }) |location| {
+                const dir = try location.path(a, self.config.models_dir, selection);
+                defer a.free(dir);
+                switch (try registry_mod.install_layout.receiptMatch(a, io, dir, selection)) {
+                    .different, .incomplete => continue,
+                    .unmanaged, .matching => {},
+                }
+                const path = try std.fs.path.join(a, &.{ dir, ref.variant });
+                const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch {
+                    a.free(path);
+                    continue;
+                };
+                if (stat.kind == .file) return path;
+                a.free(path);
+            }
+        }
         return error.SpeakerModelUnavailable;
     }
     fn chunkSpeakerRevision(self: *Node, path: []const u8, io: std.Io, control: InferenceExecutionControl) ![64]u8 {
@@ -15157,6 +15385,13 @@ pub const Node = struct {
                 return path;
             } else {
                 self.allocator.free(path);
+            }
+
+            // A repository container's default installation answers the bare
+            // repository name, as the flat pre-container path did.
+            if (try registry_mod.defaultModelDirAlloc(self.allocator, io, self.config.models_dir, name_without_variant)) |default_path| {
+                if (common_directory) |found| found.* = true;
+                return default_path;
             }
 
             // Try task-type subdirectory: models_dir/task_type/name
@@ -18349,6 +18584,25 @@ pub const Node = struct {
             .has_video = owned_messages.decoded_video.len > 0,
         }) catch |err| return inferenceExecutorContractFailureResponse(ctx, err);
 
+        inline for (.{ backends_mod.BackendType.cuda, backends_mod.BackendType.metal }) |kind| {
+            if (comptime (kind == .cuda and build_options.enable_cuda) or (kind == .metal and build_options.enable_metal)) {
+                if (DiffusionGemma.Runtime(kind).fromSession(model.session)) |resident| {
+                    if (owned_messages.decoded_audio.len != 0 or body.context_management != null or native_transfer != null or requested_draft_model_name != null or body.speculation_calibration != null or body.tools != null or wants_logprobs or backend_selection.graph_mode_requested or backend_selection.compiled_partition_backend != null)
+                        return generationErrorResponse(ctx, error.UnsupportedDiffusionOption);
+                    var pipeline = initDiffusionPipeline(kind, ctx.allocator, model, resident, execution_control, executor_contract.batch.max_input_tokens_per_item, self.config.generation_budget_overrides.scratch_limit_bytes) catch |err| return generationErrorResponse(ctx, err);
+                    const slot = model.generation_admission.acquire(execution_control, false, runtime.scheduler.generation_admission.Limits.forRequests(self.config.max_concurrent_requests, DiffusionGemma.max_active_requests)) catch |err| {
+                        if (err == error.GenerationQueueFull) return modelResourceBusyResponse(ctx);
+                        return inferenceFailureResponse(ctx, err);
+                    };
+                    defer slot.release();
+                    if (want_stream) return self.streamGenerate(ctx, body.model, &pipeline, null, messages.items, config, null, include_stream_usage, null, completion);
+                    var result = pipeline.generate(messages.items, config) catch |err| return generationErrorResponse(ctx, err);
+                    defer result.deinit();
+                    return self.finishGenerate(ctx, body, result, config, null, null, null);
+                }
+            }
+        }
+
         if (comptime build_options.enable_cuda) {
             if (Qwen4Cuda.Runtime.fromSession(model.session)) |resident| {
                 if (body.context_management != null or body.kv_cache != null or native_transfer != null or requested_draft_model_name != null or
@@ -18629,10 +18883,15 @@ pub const Node = struct {
                 });
             }
         }
-        const idle_prefill_ceiling = decoder_prefill.idleChunkCeiling(
-            backend_kind,
-            gpt_config,
-            self.config.generation_batching.schedulerPolicy().max_idle_prefill_chunk_size,
+        const idle_prefill_ceiling = @import("../execution/architecture_session.zig").cudaTextPrefillCeiling(
+            model.session,
+            prompt_tokens,
+            generateMessagesHaveMedia(effective_messages),
+            decoder_prefill.idleChunkCeiling(
+                backend_kind,
+                gpt_config,
+                self.config.generation_batching.schedulerPolicy().max_idle_prefill_chunk_size,
+            ),
         );
         const cooperative_cuda = native_transfer == null and !selected_kv and
             (!config.prompt_cache_enabled or (kv_dtype == .f16 and config.cache_compaction_ratio == null)) and
@@ -21260,7 +21519,7 @@ pub const Node = struct {
                             continue;
                         };
                         defer slot.release();
-                        var pipeline = resident.init(ctx.allocator, model, execution_control, input, cfg, executor_contract.batch.max_input_tokens_per_item) catch |err| {
+                        var pipeline = resident.init(ctx.allocator, model, execution_control, input, cfg, executor_contract.batch.max_input_tokens_per_item, self.config.generation_budget_overrides.scratch_limit_bytes) catch |err| {
                             results[idx].@"error" = batchGenerationError(err);
                             continue;
                         };
@@ -21339,7 +21598,7 @@ pub const Node = struct {
                     continue;
                 };
                 defer batch_generation_slot.release();
-                const idle_prefill_ceiling = decoder_prefill.idleChunkCeiling(
+                const model_prefill_ceiling = decoder_prefill.idleChunkCeiling(
                     backend_kind,
                     gpt_config,
                     self.config.generation_batching.schedulerPolicy().max_idle_prefill_chunk_size,
@@ -21450,7 +21709,10 @@ pub const Node = struct {
                             .requested_units = admission_item_units,
                             .prompt_bytes = prompt_bytes[pos],
                             .prompt_tokens = prompt_tokens[pos],
-                            .prefill_chunk_limit = if (configs[pos].prefill_chunk_size == 0) idle_prefill_ceiling else 0,
+                            .prefill_chunk_limit = if (configs[pos].prefill_chunk_size == 0)
+                                @import("../execution/architecture_session.zig").cudaTextPrefillCeiling(model.session, prompt_tokens[pos], generateMessagesHaveMedia(owned_messages[idx].messages), model_prefill_ceiling)
+                            else
+                                0,
                             .max_tokens = configs[pos].max_tokens,
                         }) catch |err| {
                             results[idx].@"error" = .{ .code = "QUEUE_FULL", .message = @errorName(err), .retryable = true };
@@ -21513,7 +21775,7 @@ pub const Node = struct {
                         @min(
                             prompt_tokens[pos],
                             if (configs[pos].prefill_chunk_size == 0)
-                                idle_prefill_ceiling
+                                @import("../execution/architecture_session.zig").cudaTextPrefillCeiling(model.session, prompt_tokens[pos], generateMessagesHaveMedia(owned_messages[idx].messages), model_prefill_ceiling)
                             else
                                 self.config.generation_batching.schedulerPolicy().max_idle_prefill_chunk_size,
                         );
@@ -25472,10 +25734,13 @@ pub const Node = struct {
             ) catch |err| switch (err) {
                 error.ReadOutputTruncated => return ctx.status(400).json(.{
                     .@"error" = "OUTPUT_TRUNCATED",
+                    .finish_reason = "length",
+                    .max_tokens = max_tokens.?,
                     .message = try std.fmt.allocPrint(ctx.allocator, "{s} reached max_tokens={d} before completing OCR; increase max_tokens within model and deployment limits, or inspect output for repetition if already at the limit", .{
                         if (admission_manifest.isLightOnOcr3()) @as([]const u8, "LightOnOCR-3") else "Qwen3-VL", max_tokens.?,
                     }),
                 }),
+                error.DocumentUnresolved => return documentFailureResponse(ctx, err),
                 error.ImageDecodeFailed => return readImageErrorResponse(ctx, err),
                 error.QueueFull => return transientCapacityFailureResponse(
                     ctx,
@@ -25502,11 +25767,7 @@ pub const Node = struct {
             for (qwen_results, 0..) |result, i| {
                 prompt_tokens = std.math.add(usize, prompt_tokens, result.prompt_tokens) catch std.math.maxInt(usize);
                 completion_tokens = std.math.add(usize, completion_tokens, result.completion_tokens) catch std.math.maxInt(usize);
-                results_out[i] = try borrowApiReadObject(alloc, .{
-                    .allocator = alloc,
-                    .text = result.text,
-                    .completion = if (result.truncated) .length else .complete,
-                }, i);
+                results_out[i] = try structuredGridRead(alloc, result, i);
                 filled = i + 1;
             }
             return ctx.json(api.ReadResponse{
@@ -28978,6 +29239,73 @@ pub const Node = struct {
         return try instances.toOwnedSlice(allocator);
     }
 
+    /// Qualify one full image against the deployed continuous reader's own
+    /// singleton planning path. Do not load weights, join an epoch, or decode.
+    pub fn estimateReadPlacement(self: *Node, ctx: *httpx.Context) !httpx.Response {
+        var initial = httpInferenceExecutionControl(self, ctx);
+        try initial.check();
+        const bytes = (try ctx.body()) orelse return ctx.status(400).json(.{ .@"error" = "missing_body" });
+        if (bytes.len > readInlineSourceByteCap(self)) return ctx.status(413).json(.{ .@"error" = "PLACEMENT_REQUEST_TOO_LARGE" });
+        var reserved_units = @max(@as(usize, 1), admissionUnitsFor(bytes.len *| 2, read_admission_bytes_per_unit));
+        if (try self.acquireSlotUnits(ctx, reserved_units)) |response| return response;
+        defer self.releaseSlotUnits(reserved_units);
+        const Request = struct { model: []const u8, image_base64: []const u8, max_tokens: u31, prompt: ?[]const u8 = null, cache_dtype: ?[]const u8 = null };
+        var parsed = std.json.parseFromSlice(Request, ctx.allocator, bytes, .{}) catch
+            return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST" });
+        defer parsed.deinit();
+        const body = parsed.value;
+        _ = validateReadMaxTokens(body.max_tokens) catch return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST" });
+        if (body.model.len == 0) return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST" });
+        if (body.cache_dtype) |dtype| initial.reader_cache_dtype = runtime.kv.pool.parseReaderKvDType(dtype) catch |err| return inferenceFailureResponse(ctx, err);
+        const decoder = std.base64.standard.Decoder;
+        const n = decoder.calcSizeForSlice(body.image_base64) catch return ctx.status(400).json(.{ .@"error" = "INVALID_IMAGE" });
+        if (n == 0) return ctx.status(400).json(.{ .@"error" = "INVALID_IMAGE" });
+        if (n > readInlineSourceByteCap(self)) return ctx.status(413).json(.{ .@"error" = "PLACEMENT_REQUEST_TOO_LARGE" });
+        const security = effectiveRequestContentSecurity(self);
+        if (security.max_download_size_bytes) |limit| if (n > limit) return ctx.status(413).json(.{ .@"error" = "PLACEMENT_REQUEST_TOO_LARGE" });
+        const image = try ctx.allocator.alloc(u8, n);
+        defer ctx.allocator.free(image);
+        decoder.decode(image, body.image_base64) catch return ctx.status(400).json(.{ .@"error" = "INVALID_IMAGE" });
+        const info = image_pipeline.inspectEncodedForInference(image, security.max_image_dimension) catch |err| switch (err) {
+            error.ImageTooLarge => return ctx.status(413).json(.{ .@"error" = "IMAGE_DIMENSION_LIMIT" }),
+            else => return ctx.status(400).json(.{ .@"error" = "INVALID_IMAGE" }),
+        };
+        const pixels = try info.pixels();
+        const admission = readResidentEncodedAdmissionForLimits(1, bytes.len +| n, self.inference_admission.capacity, security.max_image_dimension);
+        var image_budget = ReadDecodedImageBudget.init(admission, security.max_image_dimension);
+        image_budget.addPixels(std.math.cast(usize, pixels) orelse return readImageErrorResponse(ctx, error.ImageBatchTooLarge)) catch |err| return readImageErrorResponse(ctx, err);
+        const work_units = @max(reserved_units, image_budget.requiredUnits());
+        if (try self.growSlotUnits(ctx, reserved_units, work_units)) |response| return response;
+        reserved_units = work_units;
+        const selected = self.resolveReadRequestModelSelection(ctx.allocator, ctx.io, body.model) catch |err| return requestModelResolutionError(ctx, err);
+        defer ctx.allocator.free(selected.path);
+        if (try rejectDisallowedModel(self, ctx, selected.path)) |res| return res;
+        const control = self.bindModelSelection(selected, initial);
+        var handle = (self.model_manager.acquireCachedObservationFromDirWithControl(selected.path, control) catch |err| return modelLoadFailureResponse(ctx, err)) orelse return ctx.status(409).json(.{ .@"error" = "MODEL_NOT_LOADED" });
+        defer handle.release();
+        const model = handle.get();
+        const backend = model.session.backend();
+        if (!model.manifest.isLightOnOcr3() or !self.lightOnContinuousEnabled(backend) or !platform.env.getenvBoolDefault("ANTFLY_LIGHTONOCR3_BATCH", true)) return ctx.status(422).json(.{ .@"error" = "PLACEMENT_UNAVAILABLE" });
+        validateReadCacheDType(model, control.reader_cache_dtype) catch |err| return inferenceFailureResponse(ctx, err);
+        const contract = resolvedInferenceExecutorContract(self, "read", &model.manifest) catch |err| return inferenceExecutorContractFailureResponse(ctx, err);
+        if (contract.batch.mode != .native) return ctx.status(422).json(.{ .@"error" = "PLACEMENT_UNAVAILABLE" });
+        const mime = image_pipeline.mimeEssenceForEncoded(image) orelse return ctx.status(400).json(.{ .@"error" = "INVALID_IMAGE" });
+        if (!manifestAcceptsExecutorMime(&model.manifest, mime)) return inferenceExecutorContractFailureResponse(ctx, error.UnsupportedInferenceMimeType);
+        const prompt = resolveGenerativeReadPrompt(&model.manifest, body.prompt) catch return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST" });
+        validateInferenceExecutorInvocation(contract, .{ .item_count = 1, .text_bytes_per_item = prompt.len, .encoded_media_bytes = image.len, .decoded_pixels = pixels, .output_tokens_per_item = body.max_tokens, .media_parts_per_item = 1, .has_image = true }) catch |err| return inferenceExecutorContractFailureResponse(ctx, err);
+        var excluded_epoch: ?u64 = null;
+        const floor = self.lightOnPageFor(true, model, selected.path, image, prompt, @intCast(body.max_tokens), control, &excluded_epoch) catch |err| switch (err) {
+            error.MemoryBudgetExceeded, error.ResourceLimitExceeded => return ctx.status(422).json(.{
+                .@"error" = "PLACEMENT_PLAN_LIMIT",
+                .message = "A planning or reserved-workspace limit was reached before a full-page estimate was available",
+            }),
+            error.ImageDecodeFailed, error.ImageBatchTooLarge, error.ImageTooLarge => return readImageErrorResponse(ctx, err),
+            else => if (isInferenceExecutorContractError(err)) return inferenceExecutorContractFailureResponse(ctx, err) else return inferenceFailureResponse(ctx, err),
+        };
+        try control.check();
+        return ctx.json(.{ .version = @as(u8, 1), .backend = @tagName(backend), .width = info.width, .height = info.height, .max_tokens = body.max_tokens, .fits_single_page_floor = floor.denial == null, .floor = floor });
+    }
+
     /// Internal worker scheduling protocol, versioned independently of public
     /// inference schemas. It pins only an already loaded generation, tokenizes
     /// on the CPU and reads cache metadata; it never loads weights or creates KV.
@@ -30011,6 +30339,7 @@ pub const Node = struct {
         try prefixed.get("/_antfarm/readers", httpx.Handler.bind(self, antfarmReaders));
         try prefixed.post("/_antfarm/readers/apple", httpx.Handler.bind(self, antfarmAppleOcr));
         // Private worker scheduling metadata, under inference authentication.
+        try prefixed.post("/_placement/read", httpx.Handler.bind(self, estimateReadPlacement));
         try prefixed.post("/_placement/generate", httpx.Handler.bind(self, estimateGeneratePlacement));
         // Keep the retired endpoint deterministic when inference routes share
         // the standalone public server. Without an explicit tombstone, httpx
@@ -35240,6 +35569,7 @@ fn inferenceHttpRouteAdmission(comptime method: []const u8, comptime path: []con
             std.mem.eql(u8, path, "/generate/batch") or
             std.mem.eql(u8, path, "/models/instances") or
             std.mem.eql(u8, path, "/_antfarm/readers/apple") or
+            std.mem.eql(u8, path, "/_placement/read") or
             std.mem.eql(u8, path, "/_placement/generate") or
             std.mem.eql(u8, path, "/predict") or
             std.mem.eql(u8, path, "/read") or
@@ -41186,7 +41516,8 @@ test "HTTP model resolution is canonical and contained while trusted resolution 
     const model_root = try tmp.dir.realPathFileAlloc(std.testing.io, "models/owner/model", alloc);
     defer alloc.free(model_root);
     const explicit_ref = try registry_mod.ModelRef.parse("owner/model:gguf:Q4_K_M");
-    const explicit_variant_root = try registry_mod.modelInstallDirAlloc(alloc, models_root, explicit_ref);
+    // A pull beside a hand-placed flat model keeps the pre-container location.
+    const explicit_variant_root = try registry_mod.pullInstallDirAlloc(alloc, std.testing.io, models_root, explicit_ref);
     defer alloc.free(explicit_variant_root);
     try std.Io.Dir.cwd().createDirPath(std.testing.io, explicit_variant_root);
     const explicit_variant_config = try std.fs.path.join(alloc, &.{ explicit_variant_root, "config.json" });
@@ -41904,6 +42235,9 @@ test "chunk request input parser borrows exactly one framed attachment" {
 }
 
 fn dirContainsModel(path: []const u8) bool {
+    // A repository container holds installations; an installation named like
+    // model content (`onnx`) must not make the container look like a model.
+    if (registry_mod.install_layout.isInstallContainer(std.Options.debug_io, path)) return false;
     var buf: [4096]u8 = undefined;
     inline for ([_][]const u8{ "/tokenizer.json", "/config.json", "/genai_config.json", "/model.onnx", "/model_i8.onnx", "/onnx/model.onnx" }) |suffix| {
         if (path.len + suffix.len < buf.len) {
@@ -46987,6 +47321,7 @@ fn generationRequestFailure(err: anyerror) ?GenerationRequestFailure {
         error.InvalidInkling2Effort => .{ .status = 400, .code = "INVALID_REQUEST", .message = "reasoning_effort must be a supported effort name or a number between 0 and 0.99", .retryable = false },
         error.InvalidInkling2ToolHistory => .{ .status = 400, .code = "INVALID_REQUEST", .message = "invalid Inkling 2 tool definition or tool message history", .retryable = false },
         error.InvalidInkling2ToolOutput => .{ .status = 422, .code = "INVALID_TOOL_OUTPUT", .message = "Inkling 2 did not emit a complete call to a declared tool", .retryable = false },
+        error.UnsupportedDiffusionOption => .{ .status = 400, .code = "UNSUPPORTED_FEATURE", .message = "DiffusionGemma does not support the requested generation option", .retryable = false },
         error.InvalidQwen4Effort => .{ .status = 400, .code = "INVALID_REQUEST", .message = "Qwen4 reasoning_effort must be off, low, high, or xhigh", .retryable = false },
         error.ConflictingQwen4Effort => .{ .status = 400, .code = "INVALID_REQUEST", .message = "Qwen4 reasoning_effort conflicts with enable_thinking", .retryable = false },
         error.UnsupportedQwen4Request => .{ .status = 400, .code = "UNSUPPORTED_FEATURE", .message = "Qwen4 CUDA supports greedy text generation", .retryable = false },
@@ -61638,5 +61973,204 @@ test "reader OCR typed structure preserves the generated API wire representation
         const expected = try std.json.parseFromSliceLeaky(api.DocumentTableCell, alloc, raw, .{ .allocate = .alloc_always });
         const actual = try Node.transcriptionCell(alloc, a, cell);
         try std.testing.expectEqualStrings(try std.json.Stringify.valueAlloc(alloc, expected, .{}), try std.json.Stringify.valueAlloc(alloc, actual, .{}));
+    }
+}
+
+test "dense ruled form reports native shape and cell text through the read API" {
+    var grid = Node.ruled_form.Result{ .rows = 47, .columns = 6, .count = 1 };
+    grid.cells[0] = .{ .cell = .{ .row = 7, .column = 0 }, .start = 0, .end = 5 };
+    const transcript = "27.50\nFORM01234567".*;
+    const result = Node.Qwen3VlReadResult{ .grid = &grid, .text = &transcript, .prompt_tokens = 0, .completion_tokens = 0 };
+    const json = try Node.gridDocument(std.testing.allocator, result, 0);
+    defer std.testing.allocator.free(json);
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
+    defer parsed.deinit();
+    const table = parsed.value.object.get("tables").?.array.items[0].object;
+    try std.testing.expectEqual(@as(i64, 47), table.get("rows").?.integer);
+    try std.testing.expectEqual(@as(i64, 6), table.get("columns").?.integer);
+    try std.testing.expectEqualStrings("native", table.get("origin").?.string);
+    const cell = table.get("cells").?.array.items[0].object;
+    try std.testing.expectEqual(@as(i64, 7), cell.get("row").?.integer);
+    try std.testing.expectEqualStrings("27.50", cell.get("text").?.string);
+}
+
+test "dense ruled form shares one output budget across cell and footer and requires completed reads" {
+    const Fake = struct {
+        allocator: std.mem.Allocator = std.testing.allocator,
+        control: InferenceExecutionControl = .{},
+        max_tokens: i32 = 3,
+        allow_incomplete: bool = false,
+        calls: usize = 0,
+        empty: bool = false,
+        truncate_footer: bool = false,
+        fn pages(self: *@This(), images: []const []const u8, cap: i32, allow_incomplete: bool) ![]Node.Qwen3VlReadResult {
+            try std.testing.expect(allow_incomplete);
+            try std.testing.expectEqual(@as(usize, 1), images.len);
+            try std.testing.expectEqual(self.max_tokens - @as(i32, @intCast(self.calls * 2)), cap);
+            const result = try self.allocator.alloc(Node.Qwen3VlReadResult, 1);
+            errdefer self.allocator.free(result);
+            const literal: []const u8 = if (self.empty) "" else if (self.calls == 0) "27.50" else "footer";
+            self.calls += 1;
+            result[0] = .{ .text = try self.allocator.dupe(u8, literal), .prompt_tokens = 4, .completion_tokens = if (self.calls == 1) 2 else 1, .truncated = self.truncate_footer and self.calls == 2, .native_execution_id = self.calls, .max_native_step_items = 4 };
+            return result;
+        }
+    };
+    var read = Fake{};
+    var prepared = Node.ruled_form.Prepared{ .layout = .{ .rows = 47, .columns = 6, .len = 2 }, .count = 2 };
+    const bounds: @TypeOf(prepared.layout.regions[0].box) = .{ .left = 0, .top = 0, .right = 1, .bottom = 1 };
+    prepared.layout.regions[0] = .{ .box = bounds, .cell = .{ .row = 7, .column = 0 } };
+    prepared.layout.regions[1] = .{ .box = bounds, .cell = null };
+    var crop = [_]u8{1};
+    prepared.crops[0] = &crop;
+    prepared.crops[1] = &crop;
+    var result = try Node.GenerativeRead.form(&read, &prepared);
+    defer result.deinit(read.allocator);
+    try std.testing.expectEqualStrings("27.50\nfooter", result.text);
+    try std.testing.expectEqual(@as(usize, 3), result.completion_tokens);
+    try std.testing.expectEqual(@as(usize, 8), result.prompt_tokens);
+    const execution = try Node.qwenReadExecution(read.allocator, &.{result});
+    try execution.validate(1);
+    try std.testing.expectEqual(@as(usize, 1), execution.serial_items);
+    try std.testing.expectEqual(@as(usize, 4), execution.max_native_step_items);
+    read = .{ .max_tokens = 2 };
+    try std.testing.expectError(error.ReadOutputTruncated, Node.GenerativeRead.form(&read, &prepared));
+    try std.testing.expectEqual(@as(usize, 1), read.calls);
+    read = .{ .allow_incomplete = true, .max_tokens = 2 };
+    var partial = try Node.GenerativeRead.form(&read, &prepared);
+    defer partial.deinit(read.allocator);
+    try std.testing.expect(partial.truncated);
+    var arena = std.heap.ArenaAllocator.init(read.allocator);
+    defer arena.deinit();
+    try std.testing.expect((try Node.structuredGridRead(arena.allocator(), partial, 0)).tables == null);
+    read = .{ .truncate_footer = true, .allow_incomplete = true };
+    var limited = try Node.GenerativeRead.form(&read, &prepared);
+    defer limited.deinit(read.allocator);
+    try std.testing.expect(limited.truncated);
+    try std.testing.expectEqualStrings("27.50\nfooter", limited.text);
+    const partial_execution = try Node.qwenReadExecution(read.allocator, &.{limited});
+    try partial_execution.validate(1);
+    try std.testing.expectEqual(@as(usize, 1), partial_execution.serial_items);
+    read = .{ .truncate_footer = true };
+    try std.testing.expectError(error.ReadOutputTruncated, Node.GenerativeRead.form(&read, &prepared));
+    read = .{ .empty = true };
+    try std.testing.expectError(error.DocumentUnresolved, Node.GenerativeRead.form(&read, &prepared));
+    read = .{};
+    prepared.count = 1;
+    var single = try Node.GenerativeRead.form(&read, &prepared);
+    defer single.deinit(read.allocator);
+    const single_execution = try Node.qwenReadExecution(read.allocator, &.{single});
+    try single_execution.validate(1);
+    try std.testing.expectEqual(@as(usize, 1), single_execution.native_batches);
+}
+
+test "read admission preflight empty request cannot activate the model" {
+    var node = try Node.init(std.testing.allocator, .{});
+    defer node.deinit();
+    var request = try httpx.Request.init(std.testing.allocator, .POST, "/ai/v1/_placement/read");
+    defer request.deinit();
+    var ctx = httpx.Context.init(std.testing.allocator, std.testing.io, &request);
+    defer ctx.deinit();
+    var response = try node.estimateReadPlacement(&ctx);
+    defer response.deinit();
+    try std.testing.expectEqual(@as(u16, 400), response.status.code);
+    try std.testing.expectEqual(InferenceHttpRouteAdmission.inference, inferenceHttpRouteAdmission("POST", "/_placement/read"));
+}
+
+test "read admission preflight rejects invalid images and zero output before model selection" {
+    var node = try Node.init(std.testing.allocator, .{});
+    defer node.deinit();
+    for ([_][]const u8{
+        \\{"model":"absent","image_base64":"AQ==","max_tokens":0}
+        ,
+        \\{"model":"absent","image_base64":"!!!!","max_tokens":32}
+        ,
+        \\{"model":"absent","image_base64":"AQ==","max_tokens":32}
+        ,
+    }) |body| {
+        var request = try httpx.Request.init(std.testing.allocator, .POST, "/ai/v1/_placement/read");
+        defer request.deinit();
+        request.body = body;
+        var ctx = httpx.Context.init(std.testing.allocator, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try node.estimateReadPlacement(&ctx);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 400), response.status.code);
+    }
+}
+
+test "read admission preflight returns the decoded image budget failure" {
+    const a = std.testing.allocator;
+    var node = try Node.init(a, .{ .max_concurrent_requests = 1 });
+    defer node.deinit();
+    const image = @embedFile("../models/testdata/lightonocr3/dense-empty.png");
+    const encoder = std.base64.standard.Encoder;
+    const buffer = try a.alloc(u8, encoder.calcSize(image.len));
+    defer a.free(buffer);
+    const body = try std.json.Stringify.valueAlloc(a, .{ .model = "absent", .image_base64 = encoder.encode(buffer, image), .max_tokens = 1 }, .{});
+    defer a.free(body);
+    var request = try httpx.Request.init(a, .POST, "/ai/v1/_placement/read");
+    defer request.deinit();
+    request.body = body;
+    var ctx = httpx.Context.init(a, std.testing.io, &request);
+    defer ctx.deinit();
+    var response = try node.estimateReadPlacement(&ctx);
+    defer response.deinit();
+    try std.testing.expectEqual(@as(u16, 413), response.status.code);
+    try std.testing.expect(std.mem.indexOf(u8, response.body.?, "IMAGE_BATCH_TOO_LARGE") != null);
+}
+
+test "resident reader placement returns a measured floor without decoding" {
+    const model_root = platform.env.getenv("ANTFLY_TEST_LIGHTONOCR3_PLACEMENT_MODELS_DIR") orelse return error.SkipZigTest;
+    const ref = platform.env.getenv("ANTFLY_TEST_LIGHTONOCR3_PLACEMENT_MODEL") orelse return error.SkipZigTest;
+    const a = std.heap.smp_allocator;
+    const io = std.testing.io;
+    const scratch_gib = platform.env.getenvUsize("ANTFLY_TEST_LIGHTONOCR3_SCRATCH_LIMIT_GIB") orelse 4;
+    const cap = try std.math.mul(usize, scratch_gib, 1024 * 1024 * 1024);
+    var node = try Node.init(a, .{ .models_dir = model_root, .max_concurrent_requests = 64, .process_termination_available = true, .generation_budget_overrides = .{ .scratch_limit_bytes = cap } });
+    defer node.deinit();
+    try node.attachIo(io);
+    const selected = try node.resolveReadRequestModelSelection(a, io, ref);
+    defer a.free(selected.path);
+    const external = if (platform.env.getenv("ANTFLY_TEST_LIGHTONOCR3_IMAGE_PATH")) |path| try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(readInlineSourceByteCap(&node))) else null;
+    defer if (external) |bytes| a.free(bytes);
+    const image = external orelse @embedFile("../models/testdata/lightonocr3/invoice.png");
+    const encoder = std.base64.standard.Encoder;
+    const buffer = try a.alloc(u8, encoder.calcSize(image.len));
+    defer a.free(buffer);
+    const payload = try std.json.Stringify.valueAlloc(a, .{ .model = ref, .image_base64 = encoder.encode(buffer, image), .max_tokens = @as(u32, 8192) }, .{});
+    defer a.free(payload);
+    for ([_]bool{ false, true }) |activate| {
+        var handle = if (activate) try node.model_manager.acquireFromDirWithControl(selected.path, node.bindModelSelection(selected, .{ .io = io })) else null;
+        defer if (handle) |*pin| pin.release();
+        if (handle) |*pin| if (!node.lightOnContinuousEnabled(pin.get().session.backend())) return error.SkipZigTest;
+        var request = try httpx.Request.init(a, .POST, "/ai/v1/_placement/read");
+        defer request.deinit();
+        request.body = payload;
+        var ctx = httpx.Context.init(a, io, &request);
+        defer ctx.deinit();
+        var res = try node.estimateReadPlacement(&ctx);
+        defer res.deinit();
+        try std.testing.expectEqual(@as(u16, if (activate) 200 else 409), res.status.code);
+        if (activate) {
+            const Result = struct { fits_single_page_floor: bool, floor: Node.ReadAdmissionFloor };
+            const parsed = try std.json.parseFromSlice(Result, a, res.body.?, .{ .ignore_unknown_fields = true });
+            defer parsed.deinit();
+            try std.testing.expect(parsed.value.floor.prompt_tokens > 0 and parsed.value.floor.required_scratch_bytes > 0);
+            try std.testing.expectEqual(parsed.value.floor.denial == null, parsed.value.fits_single_page_floor);
+            std.debug.print("reader placement {s}\n", .{res.body.?});
+            if (handle.?.get().session.backend() == .metal) {
+                const unsupported = try std.json.Stringify.valueAlloc(a, .{ .model = ref, .image_base64 = encoder.encode(buffer, image), .max_tokens = @as(u32, 8192), .cache_dtype = "polar4" }, .{});
+                defer a.free(unsupported);
+                var invalid = try httpx.Request.init(a, .POST, "/ai/v1/_placement/read");
+                defer invalid.deinit();
+                invalid.body = unsupported;
+                var invalid_ctx = httpx.Context.init(a, io, &invalid);
+                defer invalid_ctx.deinit();
+                var rejected = try node.estimateReadPlacement(&invalid_ctx);
+                defer rejected.deinit();
+                try std.testing.expectEqual(@as(u16, 400), rejected.status.code);
+                try std.testing.expect(std.mem.indexOf(u8, rejected.body.?, "UnsupportedReadCacheDType") != null);
+            }
+        } else try std.testing.expectEqual(@as(usize, 0), node.model_manager.loaded.count());
     }
 }

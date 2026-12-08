@@ -17,6 +17,7 @@ const std = @import("std");
 const conformance_impl = @import("conformance.zig");
 const limits = @import("limits.zig");
 
+pub const ruled_grid = @import("ruled_grid.zig");
 pub const png = @import("png.zig");
 pub const jpeg = @import("jpeg.zig");
 pub const jpeg2000 = @import("jpeg2000/mod.zig");

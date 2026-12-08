@@ -1,0 +1,2 @@
+outputs,rep,four_frame_option,frames,batches,actual_max_batch,video_ms,prefill_ms,decode_ms,wall_s,leading_control_ids,matching_control_ids
+512,0,off,,,,2785,769,10092,16.78747,512,512

@@ -1,0 +1,381 @@
+[
+  {
+    "case": "resident-control",
+    "stages": [
+      {
+        "host": "stinkbug",
+        "layers": [
+          0,
+          30
+        ],
+        "mode": "resident",
+        "budget_mb": 14500,
+        "worker_sha256": "595a46e7e479834106a0c0d8e7e58415d80faf7b3e3e0d3ed48fc592ff7a5cf5"
+      }
+    ],
+    "prompt_sha256_le_i32": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+    "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "prompt_tokens": 29,
+    "prefill_chunk": 29,
+    "token_ids": [
+      236798,
+      13215,
+      7146,
+      659,
+      35813,
+      573,
+      4903,
+      236772,
+      53767,
+      112168,
+      1547,
+      901,
+      4959,
+      4940,
+      19874,
+      1131
+    ],
+    "prefill_read_ahead": true,
+    "compress_prefill": false,
+    "verify_seconds": 5.775774916,
+    "startup_seconds": 0.497999042,
+    "prefill_seconds": 0.2432264169999998,
+    "decode_seconds": 0.29693758300000006,
+    "time_to_first_token_seconds": 0.7412254589999998,
+    "end_to_end_seconds": 1.1547773340000003,
+    "decode_stage_and_transport_seconds": [
+      0.29693758300000006
+    ],
+    "prefill_frames_by_stage": [
+      [
+        {
+          "position": 29,
+          "rows": 29,
+          "header_seconds": 0.24322416700000016
+        }
+      ]
+    ],
+    "verify_plus_end_to_end_seconds": 6.93055225,
+    "output_sha256_le_i32": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8"
+  },
+  {
+    "case": "streamed-control",
+    "stages": [
+      {
+        "host": "spiderbeetle",
+        "layers": [
+          0,
+          30
+        ],
+        "mode": "streamed",
+        "budget_mb": 6144,
+        "worker_sha256": "595a46e7e479834106a0c0d8e7e58415d80faf7b3e3e0d3ed48fc592ff7a5cf5"
+      }
+    ],
+    "error": "Metal command buffer failed with insufficient memory",
+    "allocated_bytes": 12895666176
+  },
+  {
+    "case": "streamed-control-fixed",
+    "stages": [
+      {
+        "host": "spiderbeetle",
+        "layers": [
+          0,
+          30
+        ],
+        "mode": "streamed",
+        "budget_mb": 6144,
+        "worker_sha256": "595a46e7e479834106a0c0d8e7e58415d80faf7b3e3e0d3ed48fc592ff7a5cf5"
+      }
+    ],
+    "prompt_sha256_le_i32": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+    "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "prompt_tokens": 29,
+    "prefill_chunk": 29,
+    "token_ids": [
+      236798,
+      13215,
+      7146,
+      659,
+      35813,
+      573,
+      4903,
+      236772,
+      53767,
+      112168,
+      1547,
+      901,
+      4959,
+      4940,
+      19874,
+      1131
+    ],
+    "prefill_read_ahead": true,
+    "compress_prefill": false,
+    "verify_seconds": 6.921538917,
+    "startup_seconds": 0.5395428749999995,
+    "prefill_seconds": 3.13590925,
+    "decode_seconds": 2.6181479579999998,
+    "time_to_first_token_seconds": 3.6754521249999996,
+    "end_to_end_seconds": 6.369994541999999,
+    "decode_stage_and_transport_seconds": [
+      2.6181479579999998
+    ],
+    "prefill_frames_by_stage": [
+      [
+        {
+          "position": 29,
+          "rows": 29,
+          "header_seconds": 3.135904375
+        }
+      ]
+    ],
+    "verify_plus_end_to_end_seconds": 13.291533459,
+    "output_sha256_le_i32": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8"
+  },
+  {
+    "case": "four",
+    "stages": [
+      {
+        "host": "spiderbeetle",
+        "layers": [
+          0,
+          1
+        ],
+        "mode": "streamed",
+        "budget_mb": 6144,
+        "worker_sha256": "595a46e7e479834106a0c0d8e7e58415d80faf7b3e3e0d3ed48fc592ff7a5cf5"
+      },
+      {
+        "host": "local",
+        "layers": [
+          1,
+          11
+        ],
+        "mode": "resident",
+        "budget_mb": 14500,
+        "worker_sha256": "595a46e7e479834106a0c0d8e7e58415d80faf7b3e3e0d3ed48fc592ff7a5cf5"
+      },
+      {
+        "host": "stinkbug",
+        "layers": [
+          11,
+          21
+        ],
+        "mode": "resident",
+        "budget_mb": 14500,
+        "worker_sha256": "595a46e7e479834106a0c0d8e7e58415d80faf7b3e3e0d3ed48fc592ff7a5cf5"
+      },
+      {
+        "host": "wolfspider",
+        "layers": [
+          21,
+          30
+        ],
+        "mode": "resident",
+        "budget_mb": 14500,
+        "worker_sha256": "595a46e7e479834106a0c0d8e7e58415d80faf7b3e3e0d3ed48fc592ff7a5cf5"
+      }
+    ],
+    "prompt_sha256_le_i32": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+    "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "prompt_tokens": 29,
+    "prefill_chunk": 29,
+    "token_ids": [
+      236798,
+      13215,
+      7146,
+      659,
+      35813,
+      573,
+      4903,
+      236772,
+      53767,
+      112168,
+      1547,
+      901,
+      4959,
+      4940,
+      19874,
+      1131
+    ],
+    "prefill_read_ahead": true,
+    "compress_prefill": false,
+    "verify_seconds": 7.320240542,
+    "startup_seconds": 12.548925583,
+    "prefill_seconds": 7.576618582999998,
+    "decode_seconds": 3.831845209000001,
+    "time_to_first_token_seconds": 20.125544165999997,
+    "end_to_end_seconds": 24.086913000000003,
+    "decode_stage_and_transport_seconds": [
+      0.9943065840000109,
+      0.33132991800000156,
+      1.1707559149999973,
+      1.335452791999991
+    ],
+    "prefill_frames_by_stage": [
+      [
+        {
+          "position": 29,
+          "rows": 29,
+          "header_seconds": 1.0507543330000004,
+          "raw_payload_bytes": 326656,
+          "wire_payload_bytes": 326656,
+          "relay_finished_seconds": 1.0812079170000004
+        }
+      ],
+      [
+        {
+          "position": 29,
+          "rows": 29,
+          "header_seconds": 6.618341208,
+          "raw_payload_bytes": 326656,
+          "wire_payload_bytes": 326656,
+          "relay_finished_seconds": 6.619394291999999
+        }
+      ],
+      [
+        {
+          "position": 29,
+          "rows": 29,
+          "header_seconds": 6.976571874999998,
+          "raw_payload_bytes": 326656,
+          "wire_payload_bytes": 326656,
+          "relay_finished_seconds": 7.1119661669999985
+        }
+      ],
+      [
+        {
+          "position": 29,
+          "rows": 29,
+          "header_seconds": 7.576616083000001
+        }
+      ]
+    ],
+    "verify_plus_end_to_end_seconds": 31.407153542000003,
+    "output_sha256_le_i32": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8"
+  },
+  {
+    "case": "four-public-suffix",
+    "stages": [
+      {
+        "host": "spiderbeetle",
+        "layers": [
+          0,
+          1
+        ],
+        "mode": "streamed",
+        "budget_mb": 6144,
+        "worker_sha256": "595a46e7e479834106a0c0d8e7e58415d80faf7b3e3e0d3ed48fc592ff7a5cf5"
+      },
+      {
+        "host": "local",
+        "layers": [
+          1,
+          11
+        ],
+        "mode": "resident",
+        "budget_mb": 14500,
+        "worker_sha256": "595a46e7e479834106a0c0d8e7e58415d80faf7b3e3e0d3ed48fc592ff7a5cf5"
+      },
+      {
+        "host": "stinkbug",
+        "layers": [
+          11,
+          21
+        ],
+        "mode": "resident",
+        "budget_mb": 14500,
+        "worker_sha256": "595a46e7e479834106a0c0d8e7e58415d80faf7b3e3e0d3ed48fc592ff7a5cf5"
+      },
+      {
+        "host": "wolfspider",
+        "layers": [
+          21,
+          30
+        ],
+        "mode": "resident",
+        "budget_mb": 14500,
+        "worker_sha256": "e361575826d204afaa8aa8152b7541728db0bc4eeee666ae05cb269bdd42ac28"
+      }
+    ],
+    "prompt_sha256_le_i32": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+    "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "prompt_tokens": 29,
+    "prefill_chunk": 29,
+    "token_ids": [
+      236798,
+      13215,
+      7146,
+      659,
+      35813,
+      573,
+      4903,
+      236772,
+      53767,
+      112168,
+      1547,
+      901,
+      4959,
+      4940,
+      19874,
+      1131
+    ],
+    "prefill_read_ahead": true,
+    "compress_prefill": false,
+    "verify_seconds": 7.250932667,
+    "startup_seconds": 6.7202442079999996,
+    "prefill_seconds": 1.3222445829999998,
+    "decode_seconds": 3.276693584000002,
+    "time_to_first_token_seconds": 8.042488791,
+    "end_to_end_seconds": 11.380319457999999,
+    "decode_stage_and_transport_seconds": [
+      0.8541745839999937,
+      0.30998404199999996,
+      1.0898410430000034,
+      1.022693915000005
+    ],
+    "prefill_frames_by_stage": [
+      [
+        {
+          "position": 29,
+          "rows": 29,
+          "header_seconds": 0.15021091700000078,
+          "raw_payload_bytes": 326656,
+          "wire_payload_bytes": 326656,
+          "relay_finished_seconds": 0.17856566700000087
+        }
+      ],
+      [
+        {
+          "position": 29,
+          "rows": 29,
+          "header_seconds": 0.6822539170000006,
+          "raw_payload_bytes": 326656,
+          "wire_payload_bytes": 326656,
+          "relay_finished_seconds": 0.683100833000001
+        }
+      ],
+      [
+        {
+          "position": 29,
+          "rows": 29,
+          "header_seconds": 0.9609182920000006,
+          "raw_payload_bytes": 326656,
+          "wire_payload_bytes": 326656,
+          "relay_finished_seconds": 0.9976163329999999
+        }
+      ],
+      [
+        {
+          "position": 29,
+          "rows": 29,
+          "header_seconds": 1.3222407080000007
+        }
+      ]
+    ],
+    "verify_plus_end_to_end_seconds": 18.631252125,
+    "output_sha256_le_i32": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8"
+  }
+]

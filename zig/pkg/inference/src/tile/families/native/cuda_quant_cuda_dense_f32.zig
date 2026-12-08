@@ -45,7 +45,58 @@ pub const source_0 = program.render(
     \\    if (tid == 0u) dst[global] = partial[0];
     \\}
     \\
-, dots);
+, dots) ++
+    \\#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    \\__device__ __forceinline__ float termite_rms_sum_tree_256_f32(float value, float* partial);
+    \\extern "C" __global__ void antfly_linear_f32_tree_k2816(ANTFLY_CUDA_LINEAR_F32_PARAMS) {
+    \\    __shared__ float partial[256];
+    \\    float sum = 0.0f;
+    \\    #pragma unroll
+    \\    for (unsigned j = 0; j < 11; ++j) {
+    \\        const unsigned i = threadIdx.x + j * 256;
+    \\        sum += input[i] * weight[(size_t)blockIdx.x * 2816 + i];
+    \\    }
+    \\    sum = termite_rms_sum_tree_256_f32(sum, partial);
+    \\    if (threadIdx.x == 0) dst[blockIdx.x] = sum;
+    \\}
+    \\extern "C" __global__ void antfly_linear_f32_m32n32k32_k2816_n128(ANTFLY_CUDA_LINEAR_F32_PARAMS) {
+    \\    if (in_dim != 2816 || out_dim != 128 || blockDim.x != 256) return;
+    \\    constexpr unsigned width = 32;
+    \\    __shared__ float a[width][width + 1], b[width][width + 1];
+    \\    const unsigned tid = threadIdx.x;
+    \\    const unsigned row_tile = blockIdx.y * width;
+    \\    const unsigned col_tile = blockIdx.x * width;
+    \\    const unsigned row = (tid / 16) * 2, col = (tid % 16) * 2;
+    \\    float acc[2][2] = {};
+    \\    for (unsigned base = 0; base < 2816; base += width) {
+    \\#pragma unroll
+    \\        for (unsigned index = tid; index < width * width; index += 256) {
+    \\            const unsigned m = index / width, k = index % width;
+    \\            a[m][k] = row_tile + m < rows ? input[(size_t)(row_tile + m) * 2816 + base + k] : 0.0f;
+    \\            b[m][k] = weight[(size_t)(col_tile + m) * 2816 + base + k];
+    \\        }
+    \\        __syncthreads();
+    \\#pragma unroll
+    \\        for (unsigned k = 0; k < width; ++k) {
+    \\#pragma unroll
+    \\            for (unsigned i = 0; i < 2; ++i) {
+    \\#pragma unroll
+    \\                for (unsigned j = 0; j < 2; ++j)
+    \\                    acc[i][j] = __fmaf_rn(a[row + i][k], b[col + j][k], acc[i][j]);
+    \\            }
+    \\        }
+    \\        __syncthreads();
+    \\    }
+    \\#pragma unroll
+    \\    for (unsigned i = 0; i < 2; ++i) {
+    \\        if (row_tile + row + i >= rows) continue;
+    \\#pragma unroll
+    \\        for (unsigned j = 0; j < 2; ++j) dst[(size_t)(row_tile + row + i) * 128 + col_tile + col + j] = acc[i][j];
+    \\    }
+    \\}
+    \\#endif
+    \\
+;
 
 pub const source_1 =
     \\extern "C" __global__ void termite_linear_bf16_weight_f32_tiled(ANTFLY_CUDA_LINEAR_BF16_WEIGHT_F32_TILED_PARAMS) {

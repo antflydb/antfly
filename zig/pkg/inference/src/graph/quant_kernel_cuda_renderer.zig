@@ -768,8 +768,12 @@ pub const FlashPrefillKernelKind = enum {
     gqa_prefill_flash_sm89_e4b_hd512_global_f32,
     gqa_prefill_flash_sm89_hd256_swa512_f32,
     gqa_prefill_flash_sm89_hd512_global_f32,
+    gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32,
+    gqa_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32,
 };
 
+pub const generated_flash_prefill_q16_hd256_kernel_id = "antfly_gqa_attention_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32_v1";
+pub const generated_flash_prefill_q16_hd512_kernel_id = "antfly_gqa_attention_prefill_flash_sm121_q16_kv2_hd512_global_f32_v1";
 pub const generated_flash_prefill_hd256_kernel_id =
     "antfly_gqa_attention_prefill_flash_sm89_hd256_swa512_f32_v1";
 pub const generated_flash_prefill_hd512_kernel_id =
@@ -790,9 +794,11 @@ pub const FlashPrefillQueryLengthPolicy = enum {
     gemma4_q512_or_q3_v1,
     /// Two-KV-head paged F16 chunks through 128K; q1 stays on decode.
     paged_f16_q2_to_8192_128k_v2,
+    paged_f16_q2_to_2048_4k,
 
     pub fn maxQueryRows(self: FlashPrefillQueryLengthPolicy) usize {
         return switch (self) {
+            .paged_f16_q2_to_2048_4k => 2048,
             .paged_f16_q2_to_8192_128k_v2 => 8192,
             .gemma4_q512_or_q3_v1 => 512,
         };
@@ -800,6 +806,7 @@ pub const FlashPrefillQueryLengthPolicy = enum {
 
     pub fn maxContextTokens(self: FlashPrefillQueryLengthPolicy) usize {
         return switch (self) {
+            .paged_f16_q2_to_2048_4k => 4096,
             .paged_f16_q2_to_8192_128k_v2 => 131072,
             .gemma4_q512_or_q3_v1 => 4096,
         };
@@ -807,7 +814,7 @@ pub const FlashPrefillQueryLengthPolicy = enum {
 
     pub fn accepts(self: FlashPrefillQueryLengthPolicy, q_len: usize, query_position_offset: usize) bool {
         return switch (self) {
-            .paged_f16_q2_to_8192_128k_v2 => q_len >= 2 and q_len <= self.maxQueryRows() and
+            .paged_f16_q2_to_2048_4k, .paged_f16_q2_to_8192_128k_v2 => q_len >= 2 and q_len <= self.maxQueryRows() and
                 query_position_offset <= self.maxContextTokens() - q_len,
             .gemma4_q512_or_q3_v1 => (q_len == 512 and
                 (query_position_offset == 0 or query_position_offset == 512 or
@@ -838,6 +845,12 @@ pub fn generatedFlashPrefillE4bDynamicSharedBytes(head_dim: u16) ?u32 {
         query_rows * key_rows * @sizeOf(f16) + (key_rows + 1) * @sizeOf(u32) + 3 * query_rows * @sizeOf(f32);
 }
 
+pub fn generatedFlashPrefillQ16DynamicSharedBytes(head_dim: u16) ?u32 {
+    const base = generatedFlashPrefillE4bDynamicSharedBytes(head_dim) orelse return null;
+    const residual_bytes = if (head_dim == 256) @as(u32, generated_flash_prefill_e4b_query_tile) * head_dim * @sizeOf(f16) else 0;
+    return base + residual_bytes;
+}
+
 pub const FlashPrefillLowering = struct {
     kind: quant_kernel_op.AttentionKind,
     head_dim: u16,
@@ -858,19 +871,20 @@ pub const FlashPrefillLowering = struct {
     required_compute_minor: u8,
 
     pub fn validate(self: FlashPrefillLowering) !void {
+        const q16 = self.query_heads == 16;
         if (self.kind != .prefill_flash or
             (self.head_dim != 256 and self.head_dim != 512) or
-            self.query_heads != 8 or (self.kv_heads != 1 and self.kv_heads != 2) or
-            self.query_length_policy != @as(FlashPrefillQueryLengthPolicy, if (self.kv_heads == 2) .paged_f16_q2_to_8192_128k_v2 else .gemma4_q512_or_q3_v1) or
-            self.query_tile != (if (self.kv_heads == 2) generated_flash_prefill_e4b_query_tile else generated_flash_prefill_query_tile) or
+            (if (q16) self.kv_heads != @as(u8, if (self.head_dim == 256) 8 else 2) else self.query_heads != 8 or (self.kv_heads != 1 and self.kv_heads != 2)) or
+            self.query_length_policy != @as(FlashPrefillQueryLengthPolicy, if (q16) .paged_f16_q2_to_2048_4k else if (self.kv_heads == 2) .paged_f16_q2_to_8192_128k_v2 else .gemma4_q512_or_q3_v1) or
+            self.query_tile != (if (self.kv_heads != 1) generated_flash_prefill_e4b_query_tile else generated_flash_prefill_query_tile) or
             self.key_tile != generated_flash_prefill_key_tile or
             self.page_size_tokens != generated_flash_prefill_page_size_tokens or
-            self.sliding_window != @as(u16, if (self.head_dim == 256) 512 else 0) or
+            self.sliding_window != @as(u16, if (self.head_dim == 512) 0 else if (q16) 1024 else 512) or
             self.query_storage != .f32 or self.key_storage != .paged_f16 or
             self.value_storage != .paged_f16 or self.output_storage != .f32 or
             self.format != generated_flash_prefill_format_f16 or
             self.value_format != generated_flash_prefill_format_f16 or
-            self.required_compute_major != 8 or self.required_compute_minor != 9)
+            self.required_compute_major != @as(u8, if (q16) 12 else 8) or self.required_compute_minor != @as(u8, if (q16) 1 else 9))
         {
             return error.InvalidCudaFlashPrefillLowering;
         }
@@ -1718,6 +1732,14 @@ pub fn flashPrefillPlanFor(kind: FlashPrefillKernelKind) FlashPrefillRenderPlan 
             "antfly_flash_prefill_sm89_hd256_swa512_f32_v1",
             generated_flash_prefill_hd256_kernel_id,
         ),
+        .gqa_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32 => flashPrefillPlan(
+            kind,
+            256,
+            1024,
+            "antfly_gqa_attention_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32_v1",
+            "antfly_flash_prefill_sm121_q16_kv8_hd256_swa1024_f32_v1",
+            generated_flash_prefill_q16_hd256_kernel_id,
+        ),
         .gqa_prefill_flash_sm89_e4b_hd256_swa512_f32 => flashPrefillPlan(
             kind,
             256,
@@ -1733,6 +1755,14 @@ pub fn flashPrefillPlanFor(kind: FlashPrefillKernelKind) FlashPrefillRenderPlan 
             "antfly_gqa_attention_prefill_flash_sm89_hd512_global_f32_v1",
             "antfly_flash_prefill_sm89_hd512_global_f32_v1",
             generated_flash_prefill_hd512_kernel_id,
+        ),
+        .gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32 => flashPrefillPlan(
+            kind,
+            512,
+            0,
+            "antfly_gqa_attention_prefill_flash_sm121_q16_kv2_hd512_global_f32_v1",
+            "antfly_flash_prefill_sm121_q16_kv2_hd512_global_f32_v1",
+            generated_flash_prefill_q16_hd512_kernel_id,
         ),
         .gqa_prefill_flash_sm89_e4b_hd512_global_f32 => flashPrefillPlan(
             kind,
@@ -1753,50 +1783,51 @@ fn flashPrefillPlan(
     namespace_id: []const u8,
     kernel_id: []const u8,
 ) FlashPrefillRenderPlan {
-    const e4b = kind == .gqa_prefill_flash_sm89_e4b_hd256_swa512_f32 or
+    const q16 = kind == .gqa_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32 or kind == .gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32;
+    const wide = q16 or kind == .gqa_prefill_flash_sm89_e4b_hd256_swa512_f32 or
         kind == .gqa_prefill_flash_sm89_e4b_hd512_global_f32;
     return .{
         .kind = kind,
         .source_id = source_id,
         .namespace_id = namespace_id,
         .kernel_id = kernel_id,
-        .production_baseline = if (e4b)
+        .production_baseline = if (wide)
             "termite_gqa_attention_prefill_turboquant_fast_f32"
         else
             "termite_gqa_attention_prefill_tiled_f16_warp_f32",
-        .production_enabled = !e4b,
-        .runtime_default_enabled = !e4b,
+        .production_enabled = !wide,
+        .runtime_default_enabled = !wide,
         .exact_token_parity_required_for_default = true,
-        .exact_token_parity_qualified = !e4b,
+        .exact_token_parity_qualified = !wide,
         .launch = .{
             .grid = .query_heads_by_query_tiles,
             .threads_per_block = generated_flash_prefill_threads,
-            .output_rows_per_block = if (e4b) generated_flash_prefill_e4b_query_tile else generated_flash_prefill_query_tile,
+            .output_rows_per_block = if (wide) generated_flash_prefill_e4b_query_tile else generated_flash_prefill_query_tile,
             .output_cols_per_block = head_dim,
             .static_shared_memory_bytes = 0,
-            .dynamic_shared_memory_bytes = if (e4b) generatedFlashPrefillE4bDynamicSharedBytes(head_dim).? else generatedFlashPrefillDynamicSharedBytes(head_dim).?,
-            .rows = .{ .min = if (e4b) 2 else 3, .max = if (e4b) 8192 else 512 },
+            .dynamic_shared_memory_bytes = if (q16) generatedFlashPrefillQ16DynamicSharedBytes(head_dim).? else if (wide) generatedFlashPrefillE4bDynamicSharedBytes(head_dim).? else generatedFlashPrefillDynamicSharedBytes(head_dim).?,
+            .rows = .{ .min = if (wide) 2 else 3, .max = if (q16) 2048 else if (wide) 8192 else 512 },
             .input_dim = .{ .min = head_dim, .max = head_dim, .fixed = head_dim },
             .output_dim = .{},
         },
         .lowering = .{
             .kind = .prefill_flash,
             .head_dim = head_dim,
-            .query_heads = 8,
-            .kv_heads = if (e4b) 2 else 1,
-            .query_tile = if (e4b) generated_flash_prefill_e4b_query_tile else generated_flash_prefill_query_tile,
+            .query_heads = if (q16) 16 else 8,
+            .kv_heads = if (q16 and head_dim == 256) 8 else if (wide) 2 else 1,
+            .query_tile = if (wide) generated_flash_prefill_e4b_query_tile else generated_flash_prefill_query_tile,
             .key_tile = generated_flash_prefill_key_tile,
             .page_size_tokens = generated_flash_prefill_page_size_tokens,
             .sliding_window = sliding_window,
-            .query_length_policy = if (e4b) .paged_f16_q2_to_8192_128k_v2 else .gemma4_q512_or_q3_v1,
+            .query_length_policy = if (q16) .paged_f16_q2_to_2048_4k else if (wide) .paged_f16_q2_to_8192_128k_v2 else .gemma4_q512_or_q3_v1,
             .query_storage = .f32,
             .key_storage = .paged_f16,
             .value_storage = .paged_f16,
             .output_storage = .f32,
             .format = generated_flash_prefill_format_f16,
             .value_format = generated_flash_prefill_format_f16,
-            .required_compute_major = 8,
-            .required_compute_minor = 9,
+            .required_compute_major = if (q16) 12 else 8,
+            .required_compute_minor = if (q16) 1 else 9,
         },
     };
 }
@@ -2102,6 +2133,11 @@ const flash_prefill_f16_sm89_template = assembledAttentionTemplate(@embedFile("t
 
 pub fn flashPrefillPlanId(plan: FlashPrefillRenderPlan, allocator: std.mem.Allocator) ![]u8 {
     try plan.validate();
+    if (plan.lowering.query_heads == 16) return std.fmt.allocPrint(
+        allocator,
+        "cuda/attention/prefill_flash/sm121/hd{d}/gqa16-kv{d}/page16/q2-2048-kv4k/swa{d}/f32q-f16kv-hmma",
+        .{ plan.lowering.head_dim, plan.lowering.kv_heads, plan.lowering.sliding_window },
+    );
     if (plan.lowering.kv_heads == 2) return std.fmt.allocPrint(
         allocator,
         "cuda/attention/prefill_flash/sm89/e4b/hd{d}/gqa8-kv2/page16/q2-8192-kv128k/swa{d}/f32q-f16kv-hmma",
@@ -2157,9 +2193,11 @@ fn renderFlashPrefillPartsAlloc(
     try plan.validate();
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(allocator);
+    if (plan.lowering.query_heads == 16) try out.appendSlice(allocator, "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)\n");
     try appendFmt(allocator, &out,
         \\#define ANTFLY_FLASH_NAMESPACE {s}
         \\#define ANTFLY_FLASH_KERNEL {s}
+        \\#define ANTFLY_FLASH_QUERY_HEADS {d}
         \\#define ANTFLY_FLASH_KV_HEADS {d}
         \\#define ANTFLY_FLASH_HEAD_DIM {d}
         \\#define ANTFLY_FLASH_SLIDING_WINDOW {d}
@@ -2167,6 +2205,7 @@ fn renderFlashPrefillPartsAlloc(
     , .{
         plan.namespace_id,
         plan.kernel_id,
+        plan.lowering.query_heads,
         plan.lowering.kv_heads,
         plan.lowering.head_dim,
         plan.lowering.sliding_window,
@@ -2175,12 +2214,14 @@ fn renderFlashPrefillPartsAlloc(
     if (out.items.len == 0 or out.items[out.items.len - 1] != '\n') try out.append(allocator, '\n');
     try out.appendSlice(allocator,
         \\#undef ANTFLY_FLASH_SLIDING_WINDOW
+        \\#undef ANTFLY_FLASH_QUERY_HEADS
         \\#undef ANTFLY_FLASH_KV_HEADS
         \\#undef ANTFLY_FLASH_HEAD_DIM
         \\#undef ANTFLY_FLASH_KERNEL
         \\#undef ANTFLY_FLASH_NAMESPACE
         \\
     );
+    if (plan.lowering.query_heads == 16) try out.appendSlice(allocator, "#endif\n");
     return out.toOwnedSlice(allocator);
 }
 
@@ -2888,6 +2929,22 @@ fn renderAttentionScorePreworkBody(
         tiled_launch.threads_per_block,                  plan.lowering.query_heads_per_kv_head,         generated_attention_workspace_max_query_heads,
         tiled_capacity,
     });
+}
+
+pub fn longPagedScorePreworkSource() []const u8 {
+    return @embedFile("templates/cuda_paged_f16_warp_key_score.cuh") ++
+        \\// The long-prefix SM121 schedule shares the paged score and serial value
+        \\// programs above. Keep shorter contexts on their original shared-memory size.
+        \\#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+        \\extern "C" __global__ void termite_paged_score_hd512_cap5120(ANTFLY_GQA_SCORE_PARAMS) {
+        \\    antfly_gqa_score_prework<512u, 512u, 16u, 32u, 128u, 5120u>(ANTFLY_GQA_SCORE_ARGS);
+        \\}
+        \\extern "C" __global__ void termite_paged_value_serial_hd512_cap5120(ANTFLY_GQA_SCORE_CONSUMER_PARAMS) {
+        \\    antfly_gqa_score_consumer<512u, 512u, 16u, 32u, 5120u, false>(ANTFLY_GQA_SCORE_CONSUMER_ARGS);
+        \\}
+        \\#endif
+        \\
+    ;
 }
 
 const body_q4_k_small_batch_bias_gelu = SourceFragment{
@@ -4518,6 +4575,14 @@ pub fn splitkOnlineDecodeExecutionContract(kind: SplitkOnlineDecodeKernelKind) C
 
 pub fn flashPrefillExecutionContract(kind: FlashPrefillKernelKind) CudaExecutionContract {
     return switch (kind) {
+        .gqa_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32, .gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32 => .wmma_fragment_sm89,
         .gqa_prefill_flash_sm89_e4b_hd256_swa512_f32, .gqa_prefill_flash_sm89_e4b_hd512_global_f32, .gqa_prefill_flash_sm89_hd256_swa512_f32, .gqa_prefill_flash_sm89_hd512_global_f32 => .wmma_fragment_sm89,
     };
+}
+
+test "SM121 Q16 Flash accounts for the compensated query tile" {
+    const local = flashPrefillPlanFor(.gqa_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32);
+    const global = flashPrefillPlanFor(.gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32);
+    try std.testing.expectEqual(@as(u32, 84_804), local.launch.dynamic_shared_memory_bytes);
+    try std.testing.expectEqual(@as(u32, 101_188), global.launch.dynamic_shared_memory_bytes);
 }

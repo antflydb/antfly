@@ -15,6 +15,9 @@
 
 test {
     _ = @import("registry/download.zig");
+    _ = @import("registry/blob_store.zig");
+    _ = @import("registry/model_store.zig");
+    _ = @import("registry/install_layout.zig");
     _ = @import("registry/artifact_dependencies.zig");
     _ = @import("registry/embedding_gemma2_catalog.zig");
 }

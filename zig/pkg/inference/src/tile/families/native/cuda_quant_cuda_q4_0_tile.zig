@@ -126,6 +126,67 @@ pub const source_1 = program.join(&.{
     \\
     ,
     program.render(program_0, .{ .name = "termite_linear_q4_0_q8_1_f32_tile4_w8", .literal_5 = "8", .literal_10 = "8u" }),
+
+    \\
+    \\#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    \\#include "../kernels/routed_q4_q8_warp_columns.cuh"
+    \\
+    \\// Two output columns share the Q8 input correction. Keep the original
+    \\// half-block dot products and the original order of the inter-warp fold.
+    \\template<unsigned Warps>
+    \\__device__ __forceinline__ void antfly_q4_q8_two_columns(
+    \\    float* dst, const unsigned char* input, const unsigned char* weight,
+    \\    unsigned blocks, unsigned column) {
+    \\    const unsigned tid = threadIdx.x;
+    \\    const unsigned iqs = (tid & 1u) * 2u;
+    \\    float sums[2] = {};
+    \\    for (unsigned block = tid / 2; block < blocks; block += Warps * 16) {
+    \\        const unsigned char* q8_bp = input + block * 36u;
+    \\#include "../kernels/q4_q8_half_block_load.cuh"
+    \\        constexpr int ones = 0x01010101;
+    \\        int input_sum = __dp4a(q8_low0, ones, 0);
+    \\        input_sum = __dp4a(q8_high0, ones, input_sum);
+    \\        input_sum = __dp4a(q8_low1, ones, input_sum);
+    \\        const int correction = -8 * __dp4a(q8_high1, ones, input_sum);
+    \\        #pragma unroll
+    \\        for (unsigned c = 0; c < 2; ++c) {
+    \\            const unsigned char* bp = weight + ((size_t)(column + c) * blocks + block) * 18u;
+    \\            sums[c] += antfly_routed_q4_q8_dot_half_block(bp, q8_d, iqs,
+    \\                correction, q8_low0, q8_high0, q8_low1, q8_high1);
+    \\        }
+    \\    }
+    \\    __shared__ float partial[2][Warps];
+    \\    #pragma unroll
+    \\    for (unsigned c = 0; c < 2; ++c) {
+    \\        const float sum = termite_warp_reduce_sum(sums[c]);
+    \\        if ((tid & 31u) == 0) partial[c][tid / 32] = sum;
+    \\    }
+    \\    __syncthreads();
+    \\    if (tid < 2) {
+    \\        float sum = 0.0f;
+    \\        #pragma unroll
+    \\        for (unsigned w = 0; w < Warps; ++w) sum += partial[tid][w];
+    \\        dst[column + tid] = sum;
+    \\    }
+    \\}
+    \\
+    \\extern "C" __global__ void antfly_linear_q4_0_q8_1_f32_tile2_w8(ANTFLY_CUDA_Q8_INPUT_LINEAR_PARAMS) {
+    \\    antfly_q4_q8_two_columns<8>(dst, q8_input, weight, in_dim / 32u, blockIdx.x * 2u);
+    \\}
+    \\
+    \\extern "C" __global__ void antfly_linear_q4_0_qkv_q8_1_f32_tile2_w4(ANTFLY_CUDA_Q8_INPUT_QKV_PARAMS) {
+    \\    const unsigned column = blockIdx.x * 2u;
+    \\    if (column < q_out_dim) {
+    \\        antfly_q4_q8_two_columns<4>(dst_q, q8_input, weight_q, in_dim / 32u, column);
+    \\    } else if (column < q_out_dim + kv_out_dim) {
+    \\        antfly_q4_q8_two_columns<4>(dst_k, q8_input, weight_k, in_dim / 32u, column - q_out_dim);
+    \\    } else {
+    \\        antfly_q4_q8_two_columns<4>(dst_v, q8_input, weight_v, in_dim / 32u, column - q_out_dim - kv_out_dim);
+    \\    }
+    \\}
+    \\#endif
+    \\
+    ,
 });
 
 pub const source_2 = program.join(&.{

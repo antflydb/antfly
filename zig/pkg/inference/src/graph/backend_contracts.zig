@@ -93,6 +93,10 @@ pub const A4bInferenceRequest = struct {
     /// Total memory envelope in MiB. Zero selects the conservative 2 GiB
     /// streamed floor; an explicitly smaller value is rejected.
     memory_budget_mb: u32 = 0,
+    /// Optional KV reservation within the same envelope, in MiB.
+    kv_budget_mb: u32 = 0,
+    /// Scratch reserved inside the model envelope. Zero selects the 64 MiB default.
+    scratch_reserve_mb: u32 = 0,
     load_strategy: A4bLoadStrategy = .auto,
     /// Zero selects the production default. Explicit values are bounded so a
     /// model request cannot create an unbounded host thread pool.
@@ -234,15 +238,28 @@ pub fn buildA4bInferenceConfig(
     else
         request.memory_budget_mb;
     const budget_bytes = @as(u64, budget_mb) * 1024 * 1024;
-    const kv_budget_bytes = A4bInferenceConfig.kvBudgetBytesForBudget(budget_bytes);
+    const kv_budget_bytes = if (request.kv_budget_mb == 0)
+        A4bInferenceConfig.kvBudgetBytesForBudget(budget_bytes)
+    else
+        @as(u64, request.kv_budget_mb) * 1024 * 1024;
     const arena_bytes = std.mem.alignForward(
         u64,
         geometry.encoded_expert_bytes,
         A4bInferenceConfig.expert_arena_alignment,
     );
+    const reserve_bytes = if (request.scratch_reserve_mb == 0)
+        A4bInferenceConfig.default_safety_reserve_bytes
+    else
+        @as(u64, request.scratch_reserve_mb) * 1024 * 1024;
+    if (reserve_bytes < A4bInferenceConfig.default_safety_reserve_bytes)
+        return error.A4bBudgetTooSmall;
     const available = budget_bytes -| A4bInferenceConfig.static_overhead_bytes -|
-        kv_budget_bytes -| A4bInferenceConfig.default_safety_reserve_bytes;
+        kv_budget_bytes -| reserve_bytes;
     const per_slot_bytes = @as(u64, geometry.moe_layer_count) * arena_bytes;
+    // The minimum slot count must still fit after carving out a caller's KV
+    // reservation. Clamping it up would overcommit the model envelope.
+    if ((request.kv_budget_mb != 0 or request.scratch_reserve_mb != 0) and available / per_slot_bytes < A4bInferenceConfig.min_expert_cache_slots)
+        return error.A4bBudgetTooSmall;
     const slots: u8 = @intCast(std.math.clamp(
         available / per_slot_bytes,
         @as(u64, A4bInferenceConfig.min_expert_cache_slots),
@@ -253,6 +270,7 @@ pub fn buildA4bInferenceConfig(
         .residency_mode = .streamed,
         .memory_budget_bytes = budget_bytes,
         .kv_budget_bytes = kv_budget_bytes,
+        .safety_reserve_bytes = reserve_bytes,
         .expert_cache_slots = slots,
         .geometry = geometry,
         .load_strategy = request.load_strategy,
@@ -282,6 +300,25 @@ pub fn buildCudaA4bInferenceConfig(
     geometry: A4bExpertGeometry,
 ) A4bConfigError!A4bInferenceConfig {
     return buildA4bInferenceConfig(effectiveCudaA4bRequest(request), geometry);
+}
+
+test "A4B explicit KV reservation fits inside the resident or streamed envelope" {
+    const geometry = qualified_a4b_geometries[0];
+    const config = try buildA4bInferenceConfig(.{ .residency_mode = .resident, .memory_budget_mb = 18432, .kv_budget_mb = 2304 }, geometry);
+    try std.testing.expectEqual(@as(u64, 2304 * 1024 * 1024), config.kv_budget_bytes);
+    try std.testing.expect(config.fullResidencyFloorBytes() <= config.memory_budget_bytes);
+    try std.testing.expectError(error.A4bBudgetTooSmall, buildA4bInferenceConfig(.{ .residency_mode = .streamed, .memory_budget_mb = 2048, .kv_budget_mb = 2048 }, geometry));
+}
+
+test "A4B explicit scratch reserve stays inside the model envelope" {
+    const g = qualified_a4b_geometries[0];
+    const mib = 1024 * 1024;
+    const config = try buildCudaA4bInferenceConfig(.{ .memory_budget_mb = 18432, .kv_budget_mb = 2048, .scratch_reserve_mb = 256 }, g);
+    try std.testing.expectEqual(@as(u64, 256 * mib), config.safety_reserve_bytes);
+    try std.testing.expectEqual(A4bResidencyMode.resident, config.residency_mode);
+    try std.testing.expect(config.fullResidencyFloorBytes() <= config.memory_budget_bytes);
+    try std.testing.expectError(error.A4bBudgetTooSmall, buildA4bInferenceConfig(.{ .scratch_reserve_mb = 16 }, g));
+    try std.testing.expectError(error.A4bBudgetTooSmall, buildA4bInferenceConfig(.{ .scratch_reserve_mb = 2048 }, g));
 }
 
 test "A4B inference contract is qualified and budget derived" {
@@ -1022,6 +1059,9 @@ pub const ForwardKvReuse = struct {
 };
 
 pub const AttentionContext = struct {
+    /// Borrowed backend identity for a read-only donor. Backends compare it
+    /// with their verified storage owner and never dereference this field.
+    read_only_kv_owner: ?*anyopaque = null,
     forward_kv_reuse: ?ForwardKvReuse = null,
     dense_attention_rows: ?DenseAttentionRowsBinding = null,
     dense_attention_prefix: ?DenseAttentionPrefixBinding = null,

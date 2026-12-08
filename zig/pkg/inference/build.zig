@@ -94,6 +94,9 @@ fn configureMetal(
     module.linkFramework("Metal", .{});
     module.linkFramework("MetalPerformanceShaders", .{});
     module.addCSourceFile(.{ .file = b.path("src/backends/metal_kernels.m"), .flags = &.{"-fobjc-arc"} });
+    module.linkFramework("MetalPerformanceShadersGraph", .{});
+    module.link_libcpp = true;
+    module.addCSourceFile(.{ .file = b.path("src/ops/metal/bf16_mps.mm"), .flags = &.{ "-fobjc-arc", "-std=c++17" } });
 }
 
 fn configureNativeTool(

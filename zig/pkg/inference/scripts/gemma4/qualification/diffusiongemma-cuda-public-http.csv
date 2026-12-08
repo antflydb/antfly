@@ -1,0 +1,6 @@
+case,prompt_tokens,completion_tokens,text,finish_reason,elapsed_s,first_visible_s
+complete,22,5,Paris,stop,164.258,
+stream,22,5,Paris,stop,15.674,15.665
+retry,22,5,Paris,stop,45.748,
+limited,22,1,,length,15.835,
+invoice,287,15,The invoice number is 12345.,stop,27.819,

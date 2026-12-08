@@ -1,0 +1,5 @@
+sequence,upload,elapsed_s,max_rss_bytes,peak_physical_footprint_bytes,bit_exact_gathered_values
+1,fresh_shared,14.16,2186330112,3213905832,8448
+2,host_widen_then_upload,5.91,6257590272,12064727104,8448
+3,host_widen_then_upload,5.26,10488102912,12065759320,8448
+4,fresh_shared,1.27,4582948864,3208417192,8448

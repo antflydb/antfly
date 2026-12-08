@@ -514,7 +514,7 @@ def parse_log(
         detail = f"; drops: {' | '.join(drops)}" if drops else ""
         raise ProfileError(f"no complete roofline capture in {path}{detail}")
     if roofline and len(roofline["frames"]) == len(samples):
-        for sample, roofline_frame in zip(samples, roofline["frames"], strict=True):
+        for sample, roofline_frame in zip(samples, roofline["frames"]):
             if int(sample["frame_gpu"]) != int(roofline_frame["frame_gpu_ns"]):
                 raise ProfileError(
                     "roofline frame GPU time does not match legacy stage detail "

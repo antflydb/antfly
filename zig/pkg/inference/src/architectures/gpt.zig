@@ -703,6 +703,8 @@ pub const DecodeContext = struct {
     /// commits only the second inputs verified by greedy target selection.
     verified_greedy_transaction: ?*anyopaque = null,
     dense_ffn_program: ?*@import("../ops/cuda/cuda_compute.zig").CudaCompute.DenseFfnProgram = null,
+    /// Identity of the target backend lending read-only KV to a draft model.
+    read_only_kv_owner: ?*anyopaque = null,
     forward_kv_reuse: ?backend_contracts.ForwardKvReuse = null,
     attention_mode: AttentionMode = .full_recompute,
     total_sequence_len: usize,
@@ -3637,9 +3639,19 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
         gemma4_runtime.isQualifiedA4bArchitecture(config) and
         !getenvBool("TERMITE_METAL_DISABLE_A4B_LAYER_FRAME") and
         !getenvBool("TERMITE_METAL_DISABLE_A4B_FORWARD_FRAME");
-    var a4b_frame: Submission = if (frame_needed) try Submission.begin(cb) else .{ .backend = cb };
+    const a4b_metal_prefill = cb.kind() == .metal and batch == 1 and trace_sink == null and
+        decode_context != null and decode_context.?.attention_mode == .paged_prefill and query_seq_len > 1 and
+        gemma4_runtime.isQualifiedA4bArchitecture(config) and a4b_feature_flags.highMemoryFastPathEnabled() and
+        !getenvBool("TERMITE_METAL_DISABLE_A4B_PREFILL_LAYER_FRAME");
+    const prefill_frame_layers: usize = if (a4b_metal_prefill)
+        std.math.clamp(platform.env.getenvUsize("ANTFLY_INFERENCE_METAL_PREFILL_LAYERS_PER_FRAME") orelse
+            @as(usize, if (getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS")) 2 else 1), 1, 8)
+    else
+        1;
+    const group_prefill_layers = prefill_frame_layers > 1;
+    var a4b_frame: Submission = if (frame_needed or group_prefill_layers) try Submission.begin(cb) else .{ .backend = cb };
     defer a4b_frame.deinit();
-    if (a4b_frame.owns) try cb.decoderRuntimeSetActiveFrameRegime(.decode);
+    if (a4b_frame.owns) try cb.decoderRuntimeSetActiveFrameRegime(if (group_prefill_layers) .prefill else .decode);
 
     // Keep a frame active across eager Qwen3-VL decode layers. This coalesces
     // adjacent work around required runtime drains while preserving mRoPE,
@@ -3702,7 +3714,7 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
     }
 
     var a4b_moe_checkpoint_started = false;
-    if (a4b_frame.owns and pre_norm_out == null and trace_sink == null and
+    if (frame_needed and a4b_frame.owns and pre_norm_out == null and trace_sink == null and
         layer0DecoderOverridesEmpty(effective_overrides))
     {
         const top_k: usize = @intCast(config.num_experts_per_tok);
@@ -3724,7 +3736,11 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
     // layer. Let the naturally device-resident result flow directly instead.
     // A shared-KV suffix can change the row count. An unnormalized return
     // must also outlive reuse of both runtime-owned banks.
-    var reserved_hidden: ?ReservedHiddenCarrier = if (a4b_frame.owns or !final_norm or shared_boundary != null)
+    // Without an owned stack frame, direct handoff requires the per-layer
+    // frames to retire before the next layer can recycle the hidden buffer.
+    const direct_prefill_hidden = a4b_metal_prefill and getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_DIRECT_HIDDEN") and
+        !cb.decoderRuntimeHasActiveFrame() and !cb.decoderRuntimeHasSubmittedFrame();
+    var reserved_hidden: ?ReservedHiddenCarrier = if (a4b_frame.owns or direct_prefill_hidden or !final_norm or shared_boundary != null)
         null
     else
         try ReservedHiddenCarrier.init(cb, hidden, total, hidden_size);
@@ -3849,6 +3865,13 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
             }
             hidden = cloned_hidden;
             owns_hidden = true;
+        }
+        if (group_prefill_layers and a4b_frame.owns and (layer + 1) % prefill_frame_layers == 0 and layer + 1 < config.num_hidden_layers) {
+            try a4b_frame.finish();
+            for (deferred_a4b_hidden_frees.items) |tensor| cb.free(tensor);
+            deferred_a4b_hidden_frees.clearRetainingCapacity();
+            try cb.checkExecutionControl();
+            a4b_frame = try Submission.beginDecoder(cb, .prefill, false, false);
         }
         if (lightOnStreamBoundary(layer + 1, config.num_hidden_layers, stream_first_layers, stream_chunks)) {
             try cb.checkExecutionControl();
@@ -6719,6 +6742,44 @@ fn finishGemmaDenseNoPleFfnTail(
     return scaled;
 }
 
+/// Takes ownership of the incoming hidden rows. Each layer owns its KV on
+/// this backend. The stage protocol currently admits only independent A4B
+/// layers without per-layer inputs or shared KV donors.
+pub fn forwardA4bStage(
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    config: Config,
+    input: CT,
+    begin: usize,
+    end: usize,
+    context: *const DecodeContext,
+) !CT {
+    var hidden = input;
+    errdefer cb.free(hidden);
+    if (!gemma4_runtime.isQualifiedA4bArchitecture(config) or config.num_kv_shared_layers != 0 or
+        config.ple_hidden_size != 0 or begin >= end or end > config.num_hidden_layers) return error.UnsupportedShape;
+    const group_decode = cb.kind() == .metal and isDecodeStep(context) and end - begin > 1 and
+        getenvBool("TERMITE_METAL_ENABLE_A4B_STAGE_DECODE_FRAME");
+    var retained = std.ArrayListUnmanaged(CT).empty;
+    defer {
+        for (retained.items) |tensor| cb.free(tensor);
+        retained.deinit(allocator);
+    }
+    const Submission = @import("../execution/submission.zig").Scope;
+    var frame = if (group_decode) try Submission.beginDecoder(cb, .decode, false, false) else Submission{ .backend = cb };
+    defer frame.deinit();
+    if (frame.owns) try retained.ensureTotalCapacity(allocator, end - begin);
+    for (begin..end) |layer| {
+        const next = try decoderBlock(cb, allocator, config, hidden, 1, context.total_sequence_len, config.effectiveKVHeadsForLayer(layer), config.effectiveHeadDimForLayer(layer), layer, context, null, .{}, null, null, null, null, null, null);
+        if (next != hidden) {
+            if (frame.owns) retained.appendAssumeCapacity(hidden) else cb.free(hidden);
+        }
+        hidden = next;
+    }
+    try frame.finish();
+    return hidden;
+}
+
 fn decoderBlock(
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
@@ -6749,6 +6810,11 @@ fn decoderBlock(
         const decode = isDecodeStep(decode_context);
         if (decode and gemma4_runtime.isQualifiedA4bArchitecture(config) and
             !getenvBool("TERMITE_METAL_DISABLE_A4B_LAYER_FRAME")) break :regime .decode;
+        if (batch == 1 and decode_context != null and decode_context.?.attention_mode == .paged_prefill and
+            decode_context.?.query_sequence_len > 1 and gemma4_runtime.isQualifiedA4bArchitecture(config) and
+            !getenvBool("TERMITE_METAL_DISABLE_A4B_PREFILL_LAYER_FRAME") and
+            (getenvBool("TERMITE_METAL_ENABLE_A4B_PREFILL_LAYER_FRAME") or
+                a4b_feature_flags.highMemoryFastPathEnabled())) break :regime .prefill;
         if (config.family == .qwen3_vl) {
             if (decode and qwen3VlMetalDecodeFrameEnabled()) break :regime .decode;
             if (qwen3VlMetalPrefillFastPathEnabled() and
@@ -7225,6 +7291,9 @@ fn decoderBlockImpl(
             try attnProject(cb, allocator, config, normed, total, hidden_size, @intCast(q_projection_dim), layer, "q", &name_buf);
         var q_projected_owned = true;
         defer if (q_projected_owned) freeTensorWithCleanup(cb, q_projected, raw_overrides.cleanup);
+        const separate_kv_prefill = cb.kind() == .metal and a4b_feature_flags.resident_decode_request and
+            total > 1 and hidden_size == 2816 and num_kv_heads * head_dim == 2048 and
+            getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_SEPARATE_KV");
         const k: CT, const v_omitted_local: bool, const v_local: CT = if (shares_kv)
             .{ try createZeroCT(cb, allocator, total, kv_dim), false, try createZeroCT(cb, allocator, total, kv_dim) }
         else if (attn_k_slot != null and attn_v_slot != null and (config.family == .qwen3 or config.family == .qwen3_vl)) blk_kv: {
@@ -7253,7 +7322,7 @@ fn decoderBlockImpl(
                 .out_dim = num_kv_heads * head_dim,
             })) orelse try attnProjectPair(cb, config, normed, total, hidden_size, num_kv_heads * head_dim, layer, "k", "v", &name_buf);
             break :blk_kv .{ kv.first, false, kv.second };
-        } else if (config.family == .gemma and !config.layerOmitsVProj(layer)) blk_kv: {
+        } else if (config.family == .gemma and !config.layerOmitsVProj(layer) and !separate_kv_prefill) blk_kv: {
             if (attn_k_slot != null and attn_v_slot != null) {
                 const kv = (try cb.decoderRuntimeApplyLinearPair(&.{
                     .slot_a = attn_k_slot.?,
@@ -7762,6 +7831,17 @@ fn decoderBlockImpl(
                 defer freeTensorWithCleanup(cb, moe_out, raw_overrides.cleanup);
                 try maybeDumpGatedLayerStageStats(cb, allocator, layer, "a4b-routed", moe_out, hidden_size);
                 debug_timing_stats.ffn_nanos += @intCast(monotonicNowNs() - moe_started_at);
+
+                if (layer == 0 and cb.kind() == .metal and decode_context != null and
+                    decode_context.?.attention_mode == .paged_prefill and prefillTraceEnabled())
+                {
+                    debugPrint("prefill-trace: gpt layer0 host_us attention_to_ffn={d} shared_ffn={d} routed_ffn={d} rows={d}\n", .{
+                        (shared_ffn_started_at - attn_norm_started_at) / std.time.ns_per_us,
+                        shared_ffn_elapsed / std.time.ns_per_us,
+                        (monotonicNowNs() - moe_started_at) / std.time.ns_per_us,
+                        total,
+                    });
+                }
 
                 var layer_result_output_scaled = false;
                 const use_branch_output_scale = config.family == .gemma and branchGemma4LayerOutputScaleDebug();
@@ -11442,6 +11522,7 @@ fn attentionContext(seq_len: usize, decode_context: ?*const DecodeContext) ops.A
 
     return .{
         .forward_kv_reuse = dc.forward_kv_reuse,
+        .read_only_kv_owner = dc.read_only_kv_owner,
         .mode = switch (dc.attention_mode) {
             .full_recompute => .dense_causal,
             .paged_prefill => .paged_prefill,
@@ -11970,8 +12051,6 @@ fn moeFeedForwardInner(
         break :blk downloaded;
     } else null;
     defer if (router_logits) |downloaded| allocator.free(downloaded);
-    var input_data: ?[]f32 = null;
-    defer if (input_data) |downloaded| allocator.free(downloaded);
 
     // Gemma 4: per-expert output scale (ffn_down_exps.scale).
     // Folded into route weights: effective_weight = route_weight * expert_scale[expert_id].
@@ -11997,69 +12076,38 @@ fn moeFeedForwardInner(
     };
     defer if (expert_output_scale) |s| allocator.free(s);
 
-    const output = try allocator.alloc(f32, total * hidden_size);
-    errdefer allocator.free(output);
-    @memset(output, 0.0);
-
-    if (decode_context) |dc| {
-        if (dc.moe_runtime) |moe_runtime| {
-            const prepare_started_at = monotonicNowNs();
-            try moe_runtime.prepareLayer(layer, num_experts);
-            debug_timing_stats.moe_prepare_layer_nanos += @intCast(monotonicNowNs() - prepare_started_at);
-            for (0..total) |row| {
-                const selection = if (backend_routes) |routes|
-                    selectionFromFlatRoutes(routes, row)
-                else blk: {
-                    const downloaded = router_logits.?;
-                    const routing_logits = downloaded[row * num_experts ..][0..num_experts];
-                    break :blk try selectTopExperts(allocator, routing_logits, top_k, router_logit_scale);
-                };
-                for (0..selection.count) |i| {
-                    const append_started_at = monotonicNowNs();
-                    var weight = selection.weights[i];
-                    if (expert_output_scale) |eos| {
-                        const eid = selection.indices[i];
-                        if (eid < eos.len) weight *= eos[eid];
-                    }
-                    try moe_runtime.appendRoute(layer, selection.indices[i], @intCast(row), weight);
-                    debug_timing_stats.moe_append_route_nanos += @intCast(monotonicNowNs() - append_started_at);
+    const request_moe = if (decode_context) |dc| dc.moe_runtime else null;
+    const routed_output = if (request_moe) |moe_runtime| routed: {
+        const prepare_started_at = monotonicNowNs();
+        try moe_runtime.prepareLayer(layer, num_experts);
+        debug_timing_stats.moe_prepare_layer_nanos += @intCast(monotonicNowNs() - prepare_started_at);
+        for (0..total) |row| {
+            const selection = if (backend_routes) |routes|
+                selectionFromFlatRoutes(routes, row)
+            else blk: {
+                const downloaded = router_logits.?;
+                const routing_logits = downloaded[row * num_experts ..][0..num_experts];
+                break :blk try selectTopExperts(allocator, routing_logits, top_k, router_logit_scale);
+            };
+            const append_started_at = monotonicNowNs();
+            for (0..selection.count) |i| {
+                var weight = selection.weights[i];
+                if (expert_output_scale) |eos| {
+                    const eid = selection.indices[i];
+                    if (eid < eos.len) weight *= eos[eid];
                 }
+                try moe_runtime.appendRoute(layer, selection.indices[i], @intCast(row), weight);
             }
-            const finalize_started_at = monotonicNowNs();
-            try moe_runtime.finalizeLayer(layer, top_k);
-            debug_timing_stats.moe_finalize_layer_nanos += @intCast(monotonicNowNs() - finalize_started_at);
-            const prefetch_started_at = monotonicNowNs();
-            prefetchMoeExperts(cb, layer, moe_runtime.predictedExperts(layer), moe_runtime.predictedExpertScores(layer), name_buf);
-            debug_timing_stats.moe_prefetch_hint_nanos += @intCast(monotonicNowNs() - prefetch_started_at);
-            if (try runMoeWithRuntimeBatches(cb, allocator, config, moe_runtime, input, output, layer, hidden_size, inter_size, name_buf)) |grouped_output| {
-                allocator.free(output);
-                if (skip_shared_expert) return grouped_output;
-                return maybeAddSharedExpert(cb, allocator, config, input, grouped_output, total, layer, name_buf);
-            } else {
-                if (input_data == null) input_data = try downloadMoeInput(cb, allocator, input);
-                for (moe_runtime.activeExperts(layer)) |expert_index| {
-                    const batch = moe_runtime.batchView(layer, expert_index);
-                    try runExpertBatch(cb, allocator, config, input_data.?, output, layer, expert_index, batch, hidden_size, inter_size, name_buf);
-                }
-            }
-        } else {
-            if (try runMoeWithLocalBatches(cb, allocator, config, router_logits, backend_routes, input, output, layer, num_experts, top_k, hidden_size, inter_size, name_buf, expert_output_scale, router_logit_scale)) |grouped_output| {
-                allocator.free(output);
-                if (skip_shared_expert) return grouped_output;
-                return maybeAddSharedExpert(cb, allocator, config, input, grouped_output, total, layer, name_buf);
-            }
+            debug_timing_stats.moe_append_route_nanos += @intCast(monotonicNowNs() - append_started_at);
         }
-    } else {
-        if (try runMoeWithLocalBatches(cb, allocator, config, router_logits, backend_routes, input, output, layer, num_experts, top_k, hidden_size, inter_size, name_buf, expert_output_scale, router_logit_scale)) |grouped_output| {
-            allocator.free(output);
-            if (skip_shared_expert) return grouped_output;
-            return maybeAddSharedExpert(cb, allocator, config, input, grouped_output, total, layer, name_buf);
-        }
-    }
-
-    const shape = [_]i32{ @intCast(total), @intCast(hidden_size) };
-    const routed_output = try cb.fromFloat32Shape(output, &shape);
-    allocator.free(output);
+        const finalize_started_at = monotonicNowNs();
+        try moe_runtime.finalizeLayer(layer, top_k);
+        debug_timing_stats.moe_finalize_layer_nanos += @intCast(monotonicNowNs() - finalize_started_at);
+        const prefetch_started_at = monotonicNowNs();
+        prefetchMoeExperts(cb, layer, moe_runtime.predictedExperts(layer), moe_runtime.predictedExpertScores(layer), name_buf);
+        debug_timing_stats.moe_prefetch_hint_nanos += @intCast(monotonicNowNs() - prefetch_started_at);
+        break :routed try runMoeWithRuntimeBatches(cb, allocator, config, moe_runtime, input, total, layer, hidden_size, inter_size, name_buf);
+    } else try runMoeWithLocalBatches(cb, allocator, config, router_logits, backend_routes, input, total, layer, num_experts, top_k, hidden_size, inter_size, name_buf, expert_output_scale, router_logit_scale);
     if (skip_shared_expert) return routed_output;
     return maybeAddSharedExpert(cb, allocator, config, input, routed_output, total, layer, name_buf);
 }
@@ -12077,6 +12125,7 @@ fn maybeAddSharedExpert(
     name_buf: *[256]u8,
 ) !CT {
     if (!config.hasSharedExpert()) return routed_output;
+    errdefer cb.free(routed_output);
     const hidden_size = config.hidden_size;
     const shared_inter = if (config.shared_expert_intermediate_size > 0)
         config.shared_expert_intermediate_size
@@ -12131,7 +12180,7 @@ fn runMoeWithLocalBatches(
     router_logits: ?[]const f32,
     backend_routes: ?ops.MoeRouteSelection,
     input: CT,
-    output: []f32,
+    total: usize,
     layer: usize,
     num_experts: usize,
     top_k: usize,
@@ -12140,8 +12189,7 @@ fn runMoeWithLocalBatches(
     name_buf: *[256]u8,
     expert_output_scale: ?[]const f32,
     router_logit_scale: f32,
-) !?CT {
-    const total = output.len / hidden_size;
+) !CT {
     const selections = try allocator.alloc(MoeSelection, total);
     defer allocator.free(selections);
 
@@ -12163,123 +12211,102 @@ fn runMoeWithLocalBatches(
         }
     }
 
-    var expert_batches = try allocator.alloc(ExpertBatch, num_experts);
-    defer {
-        for (expert_batches) |batch| {
-            allocator.free(batch.rows);
-            allocator.free(batch.route_weights);
-        }
-        allocator.free(expert_batches);
-    }
-    for (expert_counts, 0..) |count, expert_index| {
-        expert_batches[expert_index] = .{
-            .rows = try allocator.alloc(u32, count),
-            .route_weights = try allocator.alloc(f32, count),
-        };
-    }
-
-    var cursors = try allocator.alloc(usize, num_experts);
+    const cursors = try allocator.alloc(usize, num_experts);
     defer allocator.free(cursors);
-    @memset(cursors, 0);
+    var grouped_count: usize = 0;
+    for (expert_counts, cursors) |count, *cursor| {
+        cursor.* = grouped_count;
+        grouped_count += count;
+    }
+    if (grouped_count == 0) return emptyMoeOutput(cb, allocator, total, hidden_size);
 
+    const grouped_rows = try allocator.alloc(u32, grouped_count);
+    defer allocator.free(grouped_rows);
+    const grouped_expert_ids = try allocator.alloc(u32, grouped_count);
+    defer allocator.free(grouped_expert_ids);
+    const grouped_route_weights = try allocator.alloc(f32, grouped_count);
+    defer allocator.free(grouped_route_weights);
     for (selections, 0..) |selection, row| {
         for (0..selection.count) |i| {
-            const expert_index: usize = selection.indices[i];
-            const cursor = cursors[expert_index];
-            expert_batches[expert_index].rows[cursor] = @intCast(row);
+            const expert = selection.indices[i];
+            const index = cursors[expert];
             var weight = selection.weights[i];
-            if (expert_output_scale) |eos| {
-                if (expert_index < eos.len) weight *= eos[expert_index];
+            if (expert_output_scale) |scales| {
+                if (expert < scales.len) weight *= scales[expert];
             }
-            expert_batches[expert_index].route_weights[cursor] = weight;
-            cursors[expert_index] = cursor + 1;
+            grouped_rows[index] = @intCast(row);
+            grouped_expert_ids[index] = expert;
+            grouped_route_weights[index] = weight;
+            cursors[expert] += 1;
         }
     }
+    const representative_expert = grouped_expert_ids[0];
+    const grouped_tiles = try buildGroupedExpertTiles(allocator, grouped_expert_ids, 4);
+    defer grouped_tiles.deinit(allocator);
 
-    var first_active_expert: ?usize = null;
-    var grouped_count: usize = 0;
-    for (expert_batches, 0..) |batch, expert_index| {
-        if (batch.rows.len == 0) continue;
-        if (first_active_expert == null) first_active_expert = expert_index;
-        grouped_count += batch.rows.len;
+    if (try runGroupedExpertBatchTensor(
+        cb,
+        allocator,
+        config,
+        input,
+        total,
+        layer,
+        representative_expert,
+        .{
+            .rows = grouped_rows,
+            .expert_ids = grouped_expert_ids,
+            .route_weights = grouped_route_weights,
+            .expert_tile_ids = grouped_tiles.expert_tile_ids,
+            .tile_row_starts = grouped_tiles.tile_row_starts,
+            .tile_row_counts = grouped_tiles.tile_row_counts,
+        },
+        hidden_size,
+        inter_size,
+        name_buf,
+    )) |result| {
+        return result;
     }
-    if (first_active_expert) |representative_expert| {
-        const grouped_rows = try allocator.alloc(u32, grouped_count);
-        defer allocator.free(grouped_rows);
-        const grouped_expert_ids = try allocator.alloc(u32, grouped_count);
-        defer allocator.free(grouped_expert_ids);
-        const grouped_route_weights = try allocator.alloc(f32, grouped_count);
-        defer allocator.free(grouped_route_weights);
-
-        var cursor: usize = 0;
-        for (expert_batches, 0..) |batch, expert_index| {
-            if (batch.rows.len == 0) continue;
-            for (batch.rows, batch.route_weights, 0..) |row_index, route_weight, batch_row| {
-                grouped_rows[cursor + batch_row] = row_index;
-                grouped_expert_ids[cursor + batch_row] = @intCast(expert_index);
-                grouped_route_weights[cursor + batch_row] = route_weight;
-            }
-            cursor += batch.rows.len;
-        }
-        const grouped_tiles = try buildGroupedExpertTiles(allocator, grouped_expert_ids, 4);
-        defer grouped_tiles.deinit(allocator);
-
-        if (try runGroupedExpertBatchTensor(
-            cb,
-            allocator,
-            config,
-            input,
-            output.len / hidden_size,
-            layer,
-            representative_expert,
-            .{
-                .rows = grouped_rows,
-                .expert_ids = grouped_expert_ids,
-                .route_weights = grouped_route_weights,
-                .expert_tile_ids = grouped_tiles.expert_tile_ids,
-                .tile_row_starts = grouped_tiles.tile_row_starts,
-                .tile_row_counts = grouped_tiles.tile_row_counts,
-            },
-            hidden_size,
-            inter_size,
-            name_buf,
-        )) |result| {
-            return result;
-        }
-        const input_data = try downloadMoeInput(cb, allocator, input);
-        defer allocator.free(input_data);
-        if (try runGroupedExpertBatch(
-            cb,
-            allocator,
-            config,
-            input_data,
-            output,
-            output.len / hidden_size,
-            layer,
-            representative_expert,
-            .{
-                .rows = grouped_rows,
-                .expert_ids = grouped_expert_ids,
-                .route_weights = grouped_route_weights,
-                .expert_tile_ids = grouped_tiles.expert_tile_ids,
-                .tile_row_starts = grouped_tiles.tile_row_starts,
-                .tile_row_counts = grouped_tiles.tile_row_counts,
-            },
-            hidden_size,
-            inter_size,
-            name_buf,
-        )) {
-            return null;
-        }
-    }
-
+    const output = try allocator.alloc(f32, total * hidden_size);
+    defer allocator.free(output);
+    @memset(output, 0.0);
     const input_data = try downloadMoeInput(cb, allocator, input);
     defer allocator.free(input_data);
-    for (expert_batches, 0..) |batch, expert_index| {
-        if (batch.rows.len == 0) continue;
-        try runExpertBatch(cb, allocator, config, input_data, output, layer, expert_index, batch, hidden_size, inter_size, name_buf);
+    if (try runGroupedExpertBatch(
+        cb,
+        allocator,
+        config,
+        input_data,
+        output,
+        total,
+        layer,
+        representative_expert,
+        .{
+            .rows = grouped_rows,
+            .expert_ids = grouped_expert_ids,
+            .route_weights = grouped_route_weights,
+            .expert_tile_ids = grouped_tiles.expert_tile_ids,
+            .tile_row_starts = grouped_tiles.tile_row_starts,
+            .tile_row_counts = grouped_tiles.tile_row_counts,
+        },
+        hidden_size,
+        inter_size,
+        name_buf,
+    )) {
+        return cb.fromFloat32Shape(output, &.{ @intCast(total), @intCast(hidden_size) });
     }
-    return null;
+    for (expert_counts, cursors, 0..) |count, end, expert| {
+        if (count == 0) continue;
+        const batch = ExpertBatch{ .rows = grouped_rows[end - count .. end], .route_weights = grouped_route_weights[end - count .. end] };
+        try runExpertBatch(cb, allocator, config, input_data, output, layer, expert, batch, hidden_size, inter_size, name_buf);
+    }
+    return cb.fromFloat32Shape(output, &.{ @intCast(total), @intCast(hidden_size) });
+}
+
+fn emptyMoeOutput(cb: *const ComputeBackend, allocator: std.mem.Allocator, total: usize, hidden_size: usize) !CT {
+    const output = try allocator.alloc(f32, total * hidden_size);
+    defer allocator.free(output);
+    @memset(output, 0.0);
+    return cb.fromFloat32Shape(output, &.{ @intCast(total), @intCast(hidden_size) });
 }
 
 fn runMoeWithRuntimeBatches(
@@ -12288,21 +12315,20 @@ fn runMoeWithRuntimeBatches(
     config: Config,
     moe_runtime: *runtime.moe.runtime.MoeRuntime,
     input: CT,
-    output: []f32,
+    total: usize,
     layer: usize,
     hidden_size: usize,
     inter_size: usize,
     name_buf: *[256]u8,
-) !?CT {
+) !CT {
     debug_timing_stats.moe_grouped_attempts += 1;
     const active_experts = moe_runtime.activeExperts(layer);
-    if (active_experts.len == 0) return null;
     var grouped_count: usize = 0;
     for (active_experts) |expert_index| {
         const batch = moe_runtime.batchView(layer, expert_index);
         grouped_count += batch.rows.len;
     }
-    if (grouped_count == 0) return null;
+    if (grouped_count == 0) return emptyMoeOutput(cb, allocator, total, hidden_size);
 
     const grouped = try allocator.alloc(u32, grouped_count);
     defer allocator.free(grouped);
@@ -12329,7 +12355,7 @@ fn runMoeWithRuntimeBatches(
         allocator,
         config,
         input,
-        output.len / hidden_size,
+        total,
         layer,
         @intCast(active_experts[0]),
         .{
@@ -12349,13 +12375,16 @@ fn runMoeWithRuntimeBatches(
     }
     const input_data = try downloadMoeInput(cb, allocator, input);
     defer allocator.free(input_data);
+    const output = try allocator.alloc(f32, total * hidden_size);
+    defer allocator.free(output);
+    @memset(output, 0.0);
     const ok = try runGroupedExpertBatch(
         cb,
         allocator,
         config,
         input_data,
         output,
-        output.len / hidden_size,
+        total,
         layer,
         @intCast(active_experts[0]),
         .{
@@ -12372,14 +12401,21 @@ fn runMoeWithRuntimeBatches(
     );
     if (ok) {
         debug_timing_stats.moe_grouped_successes += 1;
+    } else {
+        for (active_experts) |expert_index| {
+            const batch = moe_runtime.batchView(layer, expert_index);
+            try runExpertBatch(cb, allocator, config, input_data, output, layer, expert_index, batch, hidden_size, inter_size, name_buf);
+        }
     }
-    return null;
+    return cb.fromFloat32Shape(output, &.{ @intCast(total), @intCast(hidden_size) });
 }
 
-fn selectTopExperts(allocator: std.mem.Allocator, router_logits: []const f32, top_k: usize, logit_scale: f32) !MoeSelection {
+pub fn selectTopExperts(allocator: std.mem.Allocator, router_logits: []const f32, top_k: usize, logit_scale: f32) !MoeSelection {
     const num_experts = router_logits.len;
-    const probs_buf = try allocator.alloc(f32, num_experts);
-    defer allocator.free(probs_buf);
+    if (top_k == 0 or top_k > 8 or top_k > num_experts) return error.InvalidMoeConfig;
+    var local_probs: [128]f32 = undefined;
+    const probs_buf = if (num_experts <= local_probs.len) local_probs[0..num_experts] else try allocator.alloc(f32, num_experts);
+    defer if (num_experts > local_probs.len) allocator.free(probs_buf);
     if (logit_scale == 1.0) {
         @memcpy(probs_buf, router_logits);
     } else {
@@ -12394,22 +12430,18 @@ fn selectTopExperts(allocator: std.mem.Allocator, router_logits: []const f32, to
         .indices = @as([8]u32, @splat(0)),
         .weights = @as([8]f32, @splat(0.0)),
     };
-    const used = try allocator.alloc(bool, num_experts);
-    defer allocator.free(used);
-    @memset(used, false);
     var weight_sum: f32 = 0.0;
 
     for (0..top_k) |slot| {
         var best_index: usize = 0;
         var best_value: f32 = -std.math.inf(f32);
         for (probs_buf, 0..) |value, idx| {
-            if (used[idx]) continue;
             if (value > best_value) {
                 best_value = value;
                 best_index = idx;
             }
         }
-        used[best_index] = true;
+        probs_buf[best_index] = -std.math.inf(f32);
         selection.indices[slot] = @intCast(best_index);
         selection.weights[slot] = best_value;
         weight_sum += best_value;
@@ -14685,6 +14717,61 @@ test "Qwen3-VL DeepStack adds features only to visual rows" {
     try std.testing.expectError(error.InvalidDeepstackContext, applyQwen3VlDeepstack(&cb, allocator, config, hidden, 3, 0, &bad));
 }
 
+test "host grouped MoE result is accumulated once with and without request routing state" {
+    const allocator = std.testing.allocator;
+    var store = native_compute_mod.WeightStore{ .allocator = allocator, .resident_weights = .{}, .lazy_weights = .{} };
+    defer deinitDenseTestWeightStore(allocator, &store);
+    var compute = native_compute_mod.NativeCompute.init(allocator, &store, null);
+    defer compute.deinit();
+    var table = native_compute_mod.vtable_impl;
+    table.runMoeBlock = null;
+    table.moeScatterAdd = null;
+    table.moeLinearNoBiasPair = null;
+    table.moeLinearNoBias = struct {
+        fn project(ctx: *anyopaque, req: *const ops.MoeLinearNoBiasRequest) anyerror!?CT {
+            return try native_compute_mod.vtable_impl.linearNoBias(ctx, req.input, req.weight, req.rows, req.in_dim, req.out_dim);
+        }
+    }.project;
+    var cb = ComputeBackend{ .ptr = &compute, .vtable = &table };
+    for ([_][]const u8{ "gate", "experts.0.w1", "experts.0.w2", "experts.0.w3" }) |name| {
+        var buf: [128]u8 = undefined;
+        const key = try std.fmt.bufPrint(&buf, "model.layers.0.block_sparse_moe.{s}.weight", .{name});
+        try putDenseTestWeight(allocator, &store, key, &.{ 1, 1 }, &.{1});
+    }
+    const config = Config{ .family = .gemma, .hidden_size = 1, .intermediate_size = 1, .num_local_experts = 1, .num_experts_per_tok = 1, .activation = .relu };
+    const input = try cb.fromFloat32Shape(&.{ 2, 3 }, &.{ 2, 1 });
+    defer cb.free(input);
+    var routing = runtime.moe.runtime.MoeRuntime.init(allocator, null);
+    defer routing.deinit();
+    const dc = DecodeContext{ .moe_runtime = &routing, .total_sequence_len = 2, .query_sequence_len = 2, .kv_sequence_len = 2 };
+    for ([_]?*const DecodeContext{ null, &dc }) |context| {
+        var name_buf: [256]u8 = undefined;
+        const out = try moeFeedForwardRoutedOnly(&cb, allocator, config, input, input, input, 2, 0, &name_buf, context);
+        defer cb.free(out);
+        const values = try cb.toFloat32(out, allocator);
+        defer allocator.free(values);
+        try std.testing.expectEqualSlices(f32, &.{ 4, 9 }, values);
+    }
+
+    // Force per-expert fallback with a hole in the directory and a different
+    // expert order on the second row. Expert 2 triples its down projection.
+    table.moeLinearNoBias = null;
+    for ([_][]const u8{ "w1", "w2", "w3" }, [_]f32{ 1, 3, 1 }) |proj, value| {
+        var buf: [128]u8 = undefined;
+        const key = try std.fmt.bufPrint(&buf, "model.layers.0.block_sparse_moe.experts.2.{s}.weight", .{proj});
+        try putDenseTestWeight(allocator, &store, key, &.{ 1, 1 }, &.{value});
+    }
+    var ids = [_]u32{ 2, 0, 0, 2 };
+    var weights = [_]f32{ 0.25, 0.75, 0.5, 0.5 };
+    const routes = ops.MoeRouteSelection{ .expert_ids = &ids, .route_weights = &weights, .rows = 2, .top_k = 2 };
+    var name_buf: [256]u8 = undefined;
+    const out = try runMoeWithLocalBatches(&cb, allocator, config, null, routes, input, 2, 0, 3, 2, 1, 1, &name_buf, &.{ 1, 0, 2 }, 1);
+    defer cb.free(out);
+    const values = try cb.toFloat32(out, allocator);
+    defer allocator.free(values);
+    try std.testing.expectEqualSlices(f32, &.{ 9, 31.5 }, values);
+}
+
 test "selectTopExperts picks correct top-k from 8 experts" {
     const allocator = std.testing.allocator;
     const logits = [_]f32{ 1.0, 3.0, 0.5, 2.0, 4.0, 0.1, 0.2, 1.5 };
@@ -14706,6 +14793,17 @@ test "selectTopExperts applies a deferred positive router-logit scale" {
     try std.testing.expectEqual(@as(u32, 2), sel.indices[1]);
     try std.testing.expectApproxEqAbs(@as(f32, 0.62245935), sel.weights[0], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 0.37754068), sel.weights[1], 1e-6);
+}
+
+test "host top-k keeps tie order across stack and heap workspace sizes" {
+    const logits: [129]f32 = @splat(0);
+    for ([_]usize{ 128, 129 }) |count| {
+        const selected = try selectTopExperts(std.testing.allocator, logits[0..count], 8, 0.25);
+        for (0..8) |i| {
+            try std.testing.expectEqual(@as(u32, @intCast(i)), selected.indices[i]);
+            try std.testing.expectApproxEqAbs(@as(f32, 0.125), selected.weights[i], 1e-6);
+        }
+    }
 }
 
 test "selectTopExperts handles 128 experts with top_k=8" {

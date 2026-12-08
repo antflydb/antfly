@@ -2878,10 +2878,15 @@ def _models_dir() -> Path:
 
 
 def _embeddinggemma2_model_dir() -> Path:
-    # Match registry.modelInstallDirAlloc: explicit variants have separate installs.
+    # Match registry.modelInstallDirAlloc: <models>/<owner>/<name>/<install>,
+    # falling back to the pre-container `<repo>--antfly-<hash>` location.
     repo, variant = EMBEDDINGGEMMA2_MODEL.split(":", 1)
+    current = _models_dir() / repo / variant.replace("/", "%2F")
+    if current.exists():
+        return current
     suffix = hashlib.sha256(variant.encode()).hexdigest()[:16]
-    return _models_dir() / f"{repo}--antfly-{suffix}"
+    legacy = _models_dir() / f"{repo}--antfly-{suffix}"
+    return legacy if legacy.exists() else current
 
 
 def _embeddinggemma2_available(model_dir: Path) -> bool:

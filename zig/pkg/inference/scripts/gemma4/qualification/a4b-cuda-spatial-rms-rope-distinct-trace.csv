@@ -1,0 +1,7 @@
+fused,kernel,grid_x,block_x,launches,total_device_ms
+0,termite_primitive_transpose_f32,10206,256,648,203.358272
+0,termite_qwen3vl_vision_rope_f32,10206,256,324,25.477568
+0,termite_rms_norm_f32,36288,256,486,85.740928
+0,termite_scale_f32,10206,256,162,11.275648
+1,antfly_spatial_rms_rope_f32_hd72,9072,128,324,18.673024
+1,termite_rms_norm_f32,36288,256,162,28.68112
