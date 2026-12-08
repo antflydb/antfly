@@ -1,0 +1,857 @@
+{
+  "package": {
+    "sha256": "19287cd459f964f9ae5548fffee69bd98fcc014d087b89e7894c8f191f0a6f51",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+    "patches": {
+      "change.patch": "1e8c3070e6734048f272b1ee7b947296b0f7dfd3e772231f8eecacb71dc74000",
+      "shader-terminator-repair.patch": "c37fa85e621e5010b5d284f5c48d410118be5791e328dc5eed82acbff95d16a1",
+      "retired-page-owner.patch": "903737248e030844b7e18ca8463975411ef36fdd8d62360ba36b6489994444c2",
+      "retired-page-candidate.patch": "660ca143e1fe26b3abdbb5a9dce06470338c1a8a8aaadf02f275dcfbda3c3f1f"
+    }
+  },
+  "output_limit": 128,
+  "runs": {
+    "control": [
+      {
+        "request": 0,
+        "scope_enabled": false,
+        "text": "LSM trees optimize write performance by transforming random disk I/O into efficient, sequential writes through an in-memory buffer. This approach minimizes disk head movement and latency, allowing the database to handle high-velocity data ingestion much faster than traditional B-trees.",
+        "usage": {
+          "prompt_tokens": 29,
+          "completion_tokens": 52,
+          "total_tokens": 81
+        },
+        "first_visible_s": 0.6702599580166861,
+        "total_s": 7.700978874927387,
+        "request_timing_ms": {
+          "prompt_format": 0,
+          "tokenize": 0,
+          "multimodal_prepare": 0,
+          "runtime_prepare": 0,
+          "prefill": 633,
+          "decode": 7025,
+          "text_decode": 0,
+          "total": 7658
+        },
+        "residency_requests": [],
+        "concurrent_processes": []
+      },
+      {
+        "request": 1,
+        "scope_enabled": false,
+        "text": "LSM trees optimize write performance by transforming random disk I/O into efficient, sequential writes through an in-memory buffer. This approach minimizes disk head movement and latency, allowing the database to handle high-velocity data ingestion much faster than traditional B-trees.",
+        "usage": {
+          "prompt_tokens": 29,
+          "completion_tokens": 52,
+          "total_tokens": 81
+        },
+        "first_visible_s": 0.6585793329868466,
+        "total_s": 7.621344625018537,
+        "request_timing_ms": {
+          "prompt_format": 0,
+          "tokenize": 0,
+          "multimodal_prepare": 0,
+          "runtime_prepare": 0,
+          "prefill": 632,
+          "decode": 6958,
+          "text_decode": 0,
+          "total": 7590
+        },
+        "residency_requests": [],
+        "concurrent_processes": []
+      },
+      {
+        "request": 2,
+        "scope_enabled": false,
+        "text": "L",
+        "usage": {
+          "prompt_tokens": 29,
+          "completion_tokens": 1,
+          "total_tokens": 30
+        },
+        "first_visible_s": 0.6714952089823782,
+        "total_s": 0.6947946669533849,
+        "request_timing_ms": {
+          "prompt_format": 0,
+          "tokenize": 0,
+          "multimodal_prepare": 0,
+          "runtime_prepare": 0,
+          "prefill": 646,
+          "decode": 0,
+          "text_decode": 0,
+          "total": 646
+        },
+        "residency_requests": [],
+        "concurrent_processes": []
+      },
+      {
+        "request": 3,
+        "scope_enabled": false,
+        "text": "LSM trees optimize write performance by transforming random disk I/O into efficient, sequential writes through an in-memory buffer. This approach minimizes disk head movement and latency, allowing the database to handle high-velocity data ingestion much faster than traditional B-trees.",
+        "usage": {
+          "prompt_tokens": 29,
+          "completion_tokens": 52,
+          "total_tokens": 81
+        },
+        "first_visible_s": 0.6438726669875905,
+        "total_s": 7.598162124981172,
+        "request_timing_ms": {
+          "prompt_format": 0,
+          "tokenize": 0,
+          "multimodal_prepare": 0,
+          "runtime_prepare": 0,
+          "prefill": 617,
+          "decode": 6948,
+          "text_decode": 0,
+          "total": 7565
+        },
+        "residency_requests": [],
+        "concurrent_processes": []
+      }
+    ],
+    "scoped": [
+      {
+        "request": 0,
+        "scope_enabled": true,
+        "text": "LSM trees optimize write performance by transforming random disk I/O into efficient, sequential writes through an in-memory buffer. This approach minimizes disk head movement and latency, allowing the database to handle high-velocity data ingestion much faster than traditional B-trees.",
+        "usage": {
+          "prompt_tokens": 29,
+          "completion_tokens": 52,
+          "total_tokens": 81
+        },
+        "first_visible_s": 0.3478277500253171,
+        "total_s": 1.1147672910010442,
+        "request_timing_ms": {
+          "prompt_format": 0,
+          "tokenize": 0,
+          "multimodal_prepare": 0,
+          "runtime_prepare": 0,
+          "prefill": 307,
+          "decode": 766,
+          "text_decode": 0,
+          "total": 1073
+        },
+        "residency_requests": [
+          [
+            68286333,
+            28850864128
+          ],
+          [
+            1209,
+            28850864128
+          ],
+          [
+            1000,
+            28850864128
+          ],
+          [
+            875,
+            28850864128
+          ],
+          [
+            917,
+            28850864128
+          ],
+          [
+            709,
+            28850864128
+          ],
+          [
+            1084,
+            28850864128
+          ],
+          [
+            875,
+            28850864128
+          ],
+          [
+            875,
+            28850864128
+          ],
+          [
+            875,
+            28850864128
+          ],
+          [
+            792,
+            28850864128
+          ],
+          [
+            875,
+            28850864128
+          ],
+          [
+            792,
+            28850864128
+          ],
+          [
+            875,
+            28850864128
+          ],
+          [
+            791,
+            28850864128
+          ],
+          [
+            791,
+            28850864128
+          ],
+          [
+            875,
+            28850864128
+          ],
+          [
+            792,
+            28850864128
+          ],
+          [
+            834,
+            28850864128
+          ],
+          [
+            792,
+            28850864128
+          ],
+          [
+            875,
+            28850864128
+          ],
+          [
+            791,
+            28850864128
+          ],
+          [
+            792,
+            28850864128
+          ],
+          [
+            833,
+            28850864128
+          ],
+          [
+            833,
+            28850864128
+          ],
+          [
+            792,
+            28850864128
+          ],
+          [
+            834,
+            28850864128
+          ],
+          [
+            792,
+            28850864128
+          ],
+          [
+            791,
+            28850864128
+          ],
+          [
+            792,
+            28850864128
+          ],
+          [
+            792,
+            28850864128
+          ],
+          [
+            792,
+            28850864128
+          ],
+          [
+            709,
+            28850864128
+          ],
+          [
+            792,
+            28850864128
+          ],
+          [
+            833,
+            28850864128
+          ],
+          [
+            833,
+            28850864128
+          ],
+          [
+            834,
+            28850864128
+          ],
+          [
+            834,
+            28850864128
+          ],
+          [
+            708,
+            28850864128
+          ],
+          [
+            833,
+            28850864128
+          ],
+          [
+            792,
+            28850864128
+          ],
+          [
+            834,
+            28850864128
+          ],
+          [
+            791,
+            28850864128
+          ],
+          [
+            834,
+            28850864128
+          ],
+          [
+            833,
+            28850864128
+          ],
+          [
+            834,
+            28850864128
+          ],
+          [
+            833,
+            28850864128
+          ],
+          [
+            833,
+            28850864128
+          ],
+          [
+            792,
+            28850864128
+          ],
+          [
+            834,
+            28850864128
+          ],
+          [
+            791,
+            28850864128
+          ],
+          [
+            833,
+            28850864128
+          ],
+          [
+            833,
+            28850864128
+          ]
+        ],
+        "concurrent_processes": []
+      },
+      {
+        "request": 1,
+        "scope_enabled": true,
+        "text": "LSM trees optimize write performance by transforming random disk I/O into efficient, sequential writes through an in-memory buffer. This approach minimizes disk head movement and latency, allowing the database to handle high-velocity data ingestion much faster than traditional B-trees.",
+        "usage": {
+          "prompt_tokens": 29,
+          "completion_tokens": 52,
+          "total_tokens": 81
+        },
+        "first_visible_s": 0.25751729193143547,
+        "total_s": 1.0226586249191314,
+        "request_timing_ms": {
+          "prompt_format": 0,
+          "tokenize": 0,
+          "multimodal_prepare": 0,
+          "runtime_prepare": 0,
+          "prefill": 232,
+          "decode": 764,
+          "text_decode": 0,
+          "total": 996
+        },
+        "residency_requests": [
+          [
+            1292,
+            28850864128
+          ],
+          [
+            917,
+            28850864128
+          ],
+          [
+            917,
+            28850864128
+          ],
+          [
+            833,
+            28850864128
+          ],
+          [
+            875,
+            28850864128
+          ],
+          [
+            750,
+            28850864128
+          ],
+          [
+            875,
+            28850864128
+          ],
+          [
+            791,
+            28850864128
+          ],
+          [
+            875,
+            28850864128
+          ],
+          [
+            875,
+            28850864128
+          ],
+          [
+            875,
+            28850864128
+          ],
+          [
+            834,
+            28850864128
+          ],
+          [
+            792,
+            28850864128
+          ],
+          [
+            792,
+            28850864128
+          ],
+          [
+            792,
+            28850864128
+          ],
+          [
+            834,
+            28850864128
+          ],
+          [
+            833,
+            28850864128
+          ],
+          [
+            834,
+            28850864128
+          ],
+          [
+            833,
+            28850864128
+          ],
+          [
+            833,
+            28850864128
+          ],
+          [
+            792,
+            28850864128
+          ],
+          [
+            792,
+            28850864128
+          ],
+          [
+            667,
+            28850864128
+          ],
+          [
+            625,
+            28850864128
+          ],
+          [
+            1083,
+            28850864128
+          ],
+          [
+            1333,
+            28850864128
+          ],
+          [
+            1333,
+            28850864128
+          ],
+          [
+            1250,
+            28850864128
+          ],
+          [
+            1208,
+            28850864128
+          ],
+          [
+            1292,
+            28850864128
+          ],
+          [
+            958,
+            28850864128
+          ],
+          [
+            833,
+            28850864128
+          ],
+          [
+            833,
+            28850864128
+          ],
+          [
+            625,
+            28850864128
+          ],
+          [
+            708,
+            28850864128
+          ],
+          [
+            875,
+            28850864128
+          ],
+          [
+            1417,
+            28850864128
+          ],
+          [
+            1083,
+            28850864128
+          ],
+          [
+            834,
+            28850864128
+          ],
+          [
+            917,
+            28850864128
+          ],
+          [
+            583,
+            28850864128
+          ],
+          [
+            708,
+            28850864128
+          ],
+          [
+            625,
+            28850864128
+          ],
+          [
+            708,
+            28850864128
+          ],
+          [
+            833,
+            28850864128
+          ],
+          [
+            625,
+            28850864128
+          ],
+          [
+            959,
+            28850864128
+          ],
+          [
+            750,
+            28850864128
+          ],
+          [
+            875,
+            28850864128
+          ],
+          [
+            833,
+            28850864128
+          ],
+          [
+            792,
+            28850864128
+          ],
+          [
+            791,
+            28850864128
+          ]
+        ],
+        "concurrent_processes": []
+      },
+      {
+        "request": 2,
+        "scope_enabled": false,
+        "text": "L",
+        "usage": {
+          "prompt_tokens": 29,
+          "completion_tokens": 1,
+          "total_tokens": 30
+        },
+        "first_visible_s": 0.544629167066887,
+        "total_s": 0.5459957920247689,
+        "request_timing_ms": {
+          "prompt_format": 0,
+          "tokenize": 0,
+          "multimodal_prepare": 0,
+          "runtime_prepare": 0,
+          "prefill": 519,
+          "decode": 0,
+          "text_decode": 0,
+          "total": 519
+        },
+        "residency_requests": [],
+        "concurrent_processes": []
+      },
+      {
+        "request": 3,
+        "scope_enabled": true,
+        "text": "LSM trees optimize write performance by transforming random disk I/O into efficient, sequential writes through an in-memory buffer. This approach minimizes disk head movement and latency, allowing the database to handle high-velocity data ingestion much faster than traditional B-trees.",
+        "usage": {
+          "prompt_tokens": 29,
+          "completion_tokens": 52,
+          "total_tokens": 81
+        },
+        "first_visible_s": 0.2604740000097081,
+        "total_s": 1.0233217920176685,
+        "request_timing_ms": {
+          "prompt_format": 0,
+          "tokenize": 0,
+          "multimodal_prepare": 0,
+          "runtime_prepare": 0,
+          "prefill": 235,
+          "decode": 762,
+          "text_decode": 0,
+          "total": 997
+        },
+        "residency_requests": [
+          [
+            1334,
+            28850864128
+          ],
+          [
+            833,
+            28850864128
+          ],
+          [
+            917,
+            28850864128
+          ],
+          [
+            916,
+            28850864128
+          ],
+          [
+            750,
+            28850864128
+          ],
+          [
+            834,
+            28850864128
+          ],
+          [
+            792,
+            28850864128
+          ],
+          [
+            875,
+            28850864128
+          ],
+          [
+            833,
+            28850864128
+          ],
+          [
+            750,
+            28850864128
+          ],
+          [
+            834,
+            28850864128
+          ],
+          [
+            834,
+            28850864128
+          ],
+          [
+            792,
+            28850864128
+          ],
+          [
+            833,
+            28850864128
+          ],
+          [
+            834,
+            28850864128
+          ],
+          [
+            833,
+            28850864128
+          ],
+          [
+            791,
+            28850864128
+          ],
+          [
+            875,
+            28850864128
+          ],
+          [
+            750,
+            28850864128
+          ],
+          [
+            791,
+            28850864128
+          ],
+          [
+            667,
+            28850864128
+          ],
+          [
+            791,
+            28850864128
+          ],
+          [
+            833,
+            28850864128
+          ],
+          [
+            875,
+            28850864128
+          ],
+          [
+            833,
+            28850864128
+          ],
+          [
+            791,
+            28850864128
+          ],
+          [
+            792,
+            28850864128
+          ],
+          [
+            834,
+            28850864128
+          ],
+          [
+            833,
+            28850864128
+          ],
+          [
+            833,
+            28850864128
+          ],
+          [
+            916,
+            28850864128
+          ],
+          [
+            833,
+            28850864128
+          ],
+          [
+            833,
+            28850864128
+          ],
+          [
+            792,
+            28850864128
+          ],
+          [
+            791,
+            28850864128
+          ],
+          [
+            625,
+            28850864128
+          ],
+          [
+            625,
+            28850864128
+          ],
+          [
+            833,
+            28850864128
+          ],
+          [
+            834,
+            28850864128
+          ],
+          [
+            834,
+            28850864128
+          ],
+          [
+            792,
+            28850864128
+          ],
+          [
+            792,
+            28850864128
+          ],
+          [
+            834,
+            28850864128
+          ],
+          [
+            833,
+            28850864128
+          ],
+          [
+            834,
+            28850864128
+          ],
+          [
+            791,
+            28850864128
+          ],
+          [
+            834,
+            28850864128
+          ],
+          [
+            958,
+            28850864128
+          ],
+          [
+            791,
+            28850864128
+          ],
+          [
+            875,
+            28850864128
+          ],
+          [
+            833,
+            28850864128
+          ],
+          [
+            1000,
+            28850864128
+          ]
+        ],
+        "concurrent_processes": []
+      }
+    ]
+  },
+  "warm_prefill_ms": {
+    "control": 624.5,
+    "scoped": 233.5
+  },
+  "warm_decode_ms": {
+    "control": 6953.0,
+    "scoped": 763.0
+  },
+  "advance": true,
+  "input_tokens": 29,
+  "warm_request_s": {
+    "control": 7.609753374999855,
+    "scoped": 1.0229902084684
+  }
+}
