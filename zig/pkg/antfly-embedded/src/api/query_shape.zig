@@ -311,48 +311,22 @@ const Lowering = struct {
         if (select.count() > 0) try self.put("select", .{ .object = select });
     }
 
-    /// `computed` uses the SQL call form for inference,
+    /// `computed` accepts the SQL call form for inference,
     /// `{"call": "ai_score", "args": [input, instructions, levels, decider]}`,
-    /// with the positional signatures of the SQL `ai_*` functions. The
-    /// evaluation stage takes named members; the named form passes through.
+    /// with the positional signatures of the SQL `ai_*` functions, as well as
+    /// the evaluation stage's named form (`instructions`/`criteria`/`decider`
+    /// members). The evaluation stage (`functions/evaluate_compiler.zig`)
+    /// binds both shapes on the SQL scalar engine, which also resolves
+    /// inference nested in another call's input, so both pass straight through.
     fn decisionCall(self: *Lowering, value: Value) Error!Value {
+        _ = self;
         if (value != .object) return error.InvalidQueryRequest;
         const call = value.object.get("call") orelse return error.UnsupportedQueryRequest;
         if (call != .string or !std.mem.startsWith(u8, call.string, "ai_")) return error.UnsupportedQueryRequest;
-        const args = value.object.get("args") orelse return value;
-        if (args != .array or value.object.count() != 2) return error.InvalidQueryRequest;
-        const names: []const []const u8 = if (std.mem.eql(u8, call.string, "ai_decide"))
-            &.{ "input", "questions", "decider" }
-        else if (std.mem.eql(u8, call.string, "ai_probability"))
-            &.{ "input", "statement", "decider" }
-        else if (std.mem.eql(u8, call.string, "ai_choice") or std.mem.eql(u8, call.string, "ai_score"))
-            &.{ "input", "instructions", "criteria", "decider" }
-        else
-            return error.InvalidQueryRequest;
-        if (args.array.items.len != names.len) return error.InvalidQueryRequest;
-        var out = ObjectMap.empty;
-        try out.put(self.arena, "call", call);
-        for (names, args.array.items) |name, arg| {
-            if (std.mem.eql(u8, name, "input")) {
-                // Inference inside another expression has no batching plan.
-                if (isInferenceExpression(arg)) return error.UnsupportedQueryRequest;
-                try out.put(self.arena, name, arg);
-                continue;
-            }
-            // Specifications are statement constants, as in SQL.
-            if (arg != .object or arg.object.count() != 1) return error.InvalidQueryRequest;
-            const literal = arg.object.get("literal") orelse return error.InvalidQueryRequest;
-            const structured = std.mem.eql(u8, name, "questions") or std.mem.eql(u8, name, "criteria");
-            if (structured and literal == .string) {
-                // SQL passes JSON specifications as text.
-                const parsed = std.json.parseFromSliceLeaky(Value, self.arena, literal.string, .{}) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => return error.InvalidQueryRequest,
-                };
-                try out.put(self.arena, name, parsed);
-            } else try out.put(self.arena, name, literal);
-        }
-        return .{ .object = out };
+        if (value.object.get("args")) |args| {
+            if (args != .array or args.array.items.len == 0 or value.object.count() != 2) return error.InvalidQueryRequest;
+        } else if (value.object.get("input") == null) return error.InvalidQueryRequest;
+        return value;
     }
 
     fn lowerPostFilter(self: *Lowering) Error!void {
@@ -1082,9 +1056,18 @@ test "api query contract shape runs pure computed values inside evaluation when 
 }
 
 test "api query contract shape lowers SQL-form inference calls" {
+    // The evaluation stage binds the SQL call form natively, so lowering
+    // passes it straight through instead of translating it to named members.
     try expectLowered(
         \\{"rerank":[{"evaluate":{"scope":"candidates","candidate_count":5}}],
         \\ "computed":{"level":{"call":"ai_score","args":[{"field":"body"},{"literal":"Severity"},{"literal":"[\"low\",\"high\"]"},{"literal":"local"}]}}}
+    ,
+        \\{"evaluate":{"scope":"candidates","candidate_count":5,
+        \\   "compute":{"level":{"call":"ai_score","args":[{"field":"body"},{"literal":"Severity"},{"literal":"[\"low\",\"high\"]"},{"literal":"local"}]}}}}
+    );
+    try expectLowered(
+        \\{"rerank":[{"evaluate":{"scope":"candidates","candidate_count":5}}],
+        \\ "computed":{"level":{"call":"ai_score","input":{"field":"body"},"instructions":"Severity","criteria":["low","high"],"decider":"local"}}}
     ,
         \\{"evaluate":{"scope":"candidates","candidate_count":5,
         \\   "compute":{"level":{"call":"ai_score","input":{"field":"body"},"instructions":"Severity","criteria":["low","high"],"decider":"local"}}}}

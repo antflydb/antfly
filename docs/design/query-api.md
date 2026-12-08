@@ -666,12 +666,23 @@ Implemented:
   takes `text` for its search text.
 - `analyses` and `document_renderer` are removed from `QueryRequest`; `filter_prefix` is
   a plain string; embedded storage rejects `reranker` and `pruner`.
-
-Remaining:
-
-- Inference calls take the SQL call form but still run on the `evaluate` interpreter
-  (`functions/expressions.zig`); executing them through `sql/decision_eval.zig`
-  removes it. Inference nested inside another expression is rejected until then.
+- The `evaluate` interpreter is gone. `compute`, `where`, `order_by` and `aggregations`
+  compile onto the shared SQL scalar IR (`functions/evaluate_compiler.zig`, the same
+  `sql/ast.zig` `Scalar` nodes `select`/`computed` use) and run batched through
+  `sql/decision_eval.zig` against the `DecisionProvider`: each named `compute` binding,
+  `where`, every `order_by` expression and every aggregation expression is its own
+  `sql.Program`, evaluated over every candidate row at once so `ai_*` demands from
+  different rows (and, within one wave, different call sites) share one provider batch.
+  `evaluate.projection` keeps running first on the existing `select`-grammar SQL program
+  (`api/field_projection.zig`); its outputs are visible to the rest of the stage as plain
+  named values. `computed`'s SQL call form, `{"call": "ai_score", "args": [input,
+  instructions, criteria, decider]}`, is accepted by the evaluation stage natively, side
+  by side with the stage's named form (`instructions`/`criteria`/`decider` members), so
+  lowering (`api/query_shape.zig` `decisionCall`) passes it straight through instead of
+  translating it. Inference nested inside another expression is still accepted when the
+  nested call's result is text or JSON evidence, exactly as the old interpreter allowed;
+  `computed`'s own lowering still rejects it, since `computed` has no batching plan for it
+  yet.
 - Rerank stage orders other than graph metric, then model, then evaluate.
 - Traversals that cross shards: each shard traverses `retrievers.<name>.traverse` from
   its own seeds.
