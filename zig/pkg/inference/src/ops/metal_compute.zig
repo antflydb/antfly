@@ -10185,9 +10185,26 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return self.uploadFloat32(data, shape);
     }
 
-    /// The buffer is fresh and unpublished until every BF16 word has been
-    /// widened. Only the F32 Metal allocation survives the upload.
+    const Bf16FileExtent = struct {
+        fd: std.posix.fd_t,
+        offset: u64,
+        prefer_resident_mapping: bool,
+    };
+
     pub fn uploadBf16AsSharedF32(self: *MetalCompute, tensor: *const tensor_mod.Tensor) !CT {
+        return self.uploadBf16AsSharedF32FromSource(tensor, null);
+    }
+
+    pub fn readBf16AsSharedF32(self: *MetalCompute, tensor: *const tensor_mod.Tensor, fd: std.posix.fd_t, offset: u64, prefer_resident_mapping: bool) !CT {
+        return self.uploadBf16AsSharedF32FromSource(tensor, .{
+            .fd = fd,
+            .offset = offset,
+            .prefer_resident_mapping = prefer_resident_mapping,
+        });
+    }
+
+    /// Keep the allocation unpublished until every BF16 word has been widened.
+    fn uploadBf16AsSharedF32FromSource(self: *MetalCompute, tensor: *const tensor_mod.Tensor, file: ?Bf16FileExtent) !CT {
         if (tensor.dtype != .bf16 or tensor.shape.len > metal_tensor_mod.max_dims) return error.InvalidTensorShape;
         const count = try tensor.denseElementCount();
         const bytes = try std.math.mul(usize, count, @sizeOf(f32));
@@ -10198,7 +10215,35 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         errdefer self.retireFailedWorkspaceTensor(&device);
         const mapped = metal_runtime.termite_metal_buffer_contents(device.deviceHandle()) orelse return error.InvalidPhysicalAllocation;
         const words: [*]f32 = @ptrCast(@alignCast(mapped));
-        tensor_mod.widenBf16LittleEndian(tensor.data, words[0..count]);
+        if (file) |source| {
+            const io = @import("../util/c_file.zig");
+            const source_bytes = try tensor_mod.DType.bf16.byteCount(count);
+            if (tensor.data.len != source_bytes) return error.InvalidTensorShape;
+            _ = try std.math.add(u64, source.offset, source_bytes);
+            const chunk_bytes = @min(source_bytes, 4 * 1024 * 1024);
+            var scratch: ?[]u8 = null;
+            defer if (scratch) |buffer| self.allocator.free(buffer);
+            var mapped_bytes: usize = 0;
+            var offset: usize = 0;
+            while (offset < source_bytes) {
+                const chunk = tensor.data[offset..][0..@min(chunk_bytes, source_bytes - offset)];
+                const data = if (source.prefer_resident_mapping and io.mappedBytesResident(chunk)) resident: {
+                    mapped_bytes += chunk.len;
+                    break :resident chunk;
+                } else read: {
+                    if (scratch == null) scratch = try self.allocator.alloc(u8, chunk_bytes);
+                    const target = scratch.?[0..chunk.len];
+                    try io.readRegionFromFd(source.fd, target, source.offset + offset);
+                    break :read target;
+                };
+                tensor_mod.widenBf16LittleEndian(data, words[offset / @sizeOf(u16) ..][0 .. data.len / @sizeOf(u16)]);
+                offset += data.len;
+            }
+            if (source.prefer_resident_mapping and getenvBool("ANTFLY_DIFFUSIONGEMMA_TRACE_PHASES"))
+                std.log.info("BF16 weight read mapped_bytes={d} positional_bytes={d}", .{ mapped_bytes, source_bytes - mapped_bytes });
+        } else {
+            tensor_mod.widenBf16LittleEndian(tensor.data, words[0..count]);
+        }
         @import("../execution/transfer_audit.zig").upload(bytes);
         return self.ctFromOwnedMetalTensor(device);
     }

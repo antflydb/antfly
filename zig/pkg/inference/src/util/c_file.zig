@@ -80,6 +80,7 @@ const PosixC = struct {
 
     pub extern "c" fn open(path: [*:0]const u8, oflag: c_int, ...) c_int;
     pub extern "c" fn lstat(path: [*:0]const u8, buf: *struct_stat) c_int;
+    pub extern "c" fn mincore(address: [*]const u8, len: usize, residency: [*]u8) c_int;
     pub extern "c" fn posix_fadvise(fd: std.c.fd_t, offset: std.c.off_t, len: std.c.off_t, advice: c_int) c_int;
 
     pub const close = std.c.close;
@@ -121,6 +122,29 @@ pub fn mappedSliceOffset(full: []const u8, slice: []const u8) ?usize {
     const offset = slice_start - full_start;
     if (offset > full.len or slice.len > full.len - offset) return null;
     return offset;
+}
+
+/// Query a live Darwin mapping without touching its pages. Residency is a
+/// hint that can change immediately, so consumers must still allow VM faults.
+pub fn mappedBytesResident(bytes: []const u8) bool {
+    if (comptime builtin.os.tag != .macos or !builtin.link_libc) return false;
+    if (bytes.len == 0) return true;
+    const page_size = std.heap.pageSize();
+    const start = @intFromPtr(bytes.ptr);
+    const aligned = std.mem.alignBackward(usize, start, page_size);
+    var remaining = std.math.add(usize, start - aligned, bytes.len) catch return false;
+    var address: [*]const u8 = @ptrFromInt(aligned);
+    var status: [256]u8 = undefined;
+    while (remaining != 0) {
+        const len = @min(remaining, status.len * page_size);
+        if (c.mincore(address, len, &status) != 0) return false;
+        const pages = (len - 1) / page_size + 1;
+        const mincore_incore = 1;
+        for (status[0..pages]) |page| if (page & mincore_incore == 0) return false;
+        address += len;
+        remaining -= len;
+    }
+    return true;
 }
 
 /// Memory-mapped file region. The mapped bytes are valid until `deinit()` is called.
@@ -1050,6 +1074,19 @@ test "mmapTempCopy maps unlinked temp data" {
 
     try std.testing.expectEqual(payload.len, region.data.len);
     try std.testing.expectEqualSlices(u8, payload, region.data[0..payload.len]);
+}
+
+test "Darwin residency check covers an unaligned slice across batches" {
+    if (comptime builtin.os.tag != .macos or !builtin.link_libc) return error.SkipZigTest;
+    const page = std.heap.pageSize();
+    const data = try std.testing.allocator.alloc(u8, page * 258);
+    defer std.testing.allocator.free(data);
+    @memset(data, 0x5a);
+    var region = try mmapTempCopy(std.testing.allocator, "darwin-residency", data);
+    defer region.deinit();
+    const mapped: [*]const volatile u8 = region.data.ptr;
+    for (0..258) |index| try std.testing.expectEqual(@as(u8, 0x5a), mapped[index * page]);
+    try std.testing.expect(mappedBytesResident(region.data[page - 1 .. page * 257 + 1]));
 }
 
 test "parallel checkpoint reads preserve unaligned extents and join on short reads" {

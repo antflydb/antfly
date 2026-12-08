@@ -171,6 +171,23 @@ fn loadDeviceWeight(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator,
     }
     if (@import("build_options").enable_metal and cb.kind() == .metal and loaded.tensor.dtype == .bf16 and std.mem.eql(u8, name, "token_embd.weight")) {
         const compute: *@import("../ops/metal_compute.zig").MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        const io = @import("../util/c_file.zig");
+        if (store.primaryGgufMapping()) |primary| {
+            if (io.mappedSliceOffset(primary.bytes, loaded.tensor.data)) |offset| {
+                const strategy = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_METAL_EMBEDDING_READ") orelse "";
+                const adaptive = std.mem.eql(u8, strategy, "auto");
+                if (adaptive or std.mem.eql(u8, strategy, "pread")) {
+                    tracePhase("read", if (adaptive) "tied_embedding_adaptive_read" else "tied_embedding_pread");
+                    return compute.readBf16AsSharedF32(&loaded.tensor, primary.fd, offset, adaptive);
+                }
+                if (std.mem.eql(u8, strategy, "sequential")) {
+                    tracePhase("read", "tied_embedding_sequential_map");
+                    var span = io.MmapRegion.SequentialRead.begin(primary.bytes, loaded.tensor.data);
+                    defer span.deinit();
+                    return compute.uploadBf16AsSharedF32(&loaded.tensor);
+                }
+            }
+        }
         return compute.uploadBf16AsSharedF32(&loaded.tensor);
     }
     return uploadWeightF32(cb, allocator, &loaded.tensor);

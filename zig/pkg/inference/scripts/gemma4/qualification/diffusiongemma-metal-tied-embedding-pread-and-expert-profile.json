@@ -1,0 +1,212 @@
+{
+  "host": "Wolfspider",
+  "package_sha256": "f0bfdf04561fdfa17137b6cc4eaba0c6d0f98fcc09a530f402625d7ebaac6535",
+  "prompt": "What is the capital of France? Give just the city name.",
+  "checkpoint": "BF16 external T9 GGUF",
+  "scope": "One traced five-output process per read strategy with default memory reservations. The mapped control ran first. File page residency was uncontrolled. Only the positional trial dumped first-pass logits in this cohort.",
+  "mapped": {
+    "timing": {
+      "peak_cuda_owned_device_buffer_bytes": null,
+      "peak_metal_owned_tensor_bytes": 10213191920,
+      "peak_process_rss_bytes": 8486273024,
+      "model_dir": "/Volumes/T9/antfly-models/diffusiongemma-public-bf16-qualification/generators/diffusiongemma",
+      "architecture": "diffusion-gemma",
+      "prompt_tokens": 22,
+      "output_tokens": 5,
+      "committed_blocks": 1,
+      "decoder_passes": 2,
+      "finish_reason": "length",
+      "load_and_prompt_ns": 45819011000,
+      "media_projection_ns": 0,
+      "prompt_prefill_ns": 39217565000,
+      "refinement_ns": 86900433000,
+      "committed_block_encode_ns": 0,
+      "request_ns": 126118130000,
+      "total_ns": 171937141000,
+      "first_commit_ns": 171937030000,
+      "first_commit_monotonic_ns": 1750483323736000,
+      "first_visible_ns": 171937120000
+    },
+    "output_ids": [
+      100,
+      45518,
+      107,
+      101,
+      50429
+    ],
+    "embedding_ms": 26402.641
+  },
+  "pread": {
+    "sha256": "f0bfdf04561fdfa17137b6cc4eaba0c6d0f98fcc09a530f402625d7ebaac6535",
+    "returncode": 0,
+    "marks": [
+      [
+        1750484999234000,
+        "begin"
+      ],
+      [
+        1750484999239000,
+        "read"
+      ],
+      [
+        1750486484354000,
+        "end"
+      ]
+    ],
+    "wall_s": 144.64100454188883,
+    "embedding_ms": 1485.115,
+    "exact": true,
+    "output_ids": [
+      100,
+      45518,
+      107,
+      101,
+      50429
+    ],
+    "timing": {
+      "peak_cuda_owned_device_buffer_bytes": null,
+      "peak_metal_owned_tensor_bytes": 10213191920,
+      "peak_process_rss_bytes": 6338281472,
+      "model_dir": "/Volumes/T9/antfly-models/diffusiongemma-public-bf16-qualification/generators/diffusiongemma",
+      "architecture": "diffusion-gemma",
+      "prompt_tokens": 22,
+      "output_tokens": 5,
+      "committed_blocks": 1,
+      "decoder_passes": 2,
+      "finish_reason": "length",
+      "load_and_prompt_ns": 17759901000,
+      "media_projection_ns": 0,
+      "prompt_prefill_ns": 38899417000,
+      "refinement_ns": 87468916000,
+      "committed_block_encode_ns": 0,
+      "request_ns": 126368398000,
+      "total_ns": 144128299000,
+      "first_commit_ns": 144128245000,
+      "first_commit_monotonic_ns": 1750628901375000,
+      "first_visible_ns": 144128291000
+    },
+    "logits_sha256": "9480a2349bba10e96b4f527484752d86fa4b24ac06b3c3af45a0ceb2662ea971",
+    "logits_bytes": 268435456,
+    "first_pass_ids_sha256": "19db19aa312c7fa6830589701cc6b9122493e26fc36bf6fac5844ab4d5de6e0a",
+    "first_pass_prompt_tokens": 22,
+    "first_pass_canvas_tokens": 256
+  },
+  "frozen_native_first_pass_match": true,
+  "past_upstream_first_pass_reference": "diffusiongemma-metal-public-first-pass.json",
+  "cpu_samples": [
+    {
+      "start_s": 5,
+      "main_samples": 254,
+      "pread": 0,
+      "file_projection_reads": 0,
+      "gpu_wait": 0,
+      "mps_graph_submit": 0,
+      "sample_sha256": "6e420a939b7bb7168f48316bbcccd0dde60d9946019fa4c0a9f0b8996ab4e8c2"
+    },
+    {
+      "start_s": 15,
+      "main_samples": 254,
+      "pread": 0,
+      "file_projection_reads": 0,
+      "gpu_wait": 0,
+      "mps_graph_submit": 0,
+      "sample_sha256": "b2212c5506d500ecbfd13c96031f0c869c91bc0f860a4add4f36dd8a8a680bcf"
+    },
+    {
+      "start_s": 30,
+      "main_samples": 250,
+      "pread": 0,
+      "file_projection_reads": 0,
+      "gpu_wait": 10,
+      "mps_graph_submit": 0,
+      "sample_sha256": "86151cd9de3bc5aa36746498d6d5f294409e1ae62341f7add8def2d5dbebc498"
+    },
+    {
+      "start_s": 45,
+      "main_samples": 228,
+      "pread": 88,
+      "file_projection_reads": 88,
+      "gpu_wait": 15,
+      "mps_graph_submit": 13,
+      "sample_sha256": "668e9c0fabf64475180e8600f64f41e45418927dd7d37a0f1cb3bcf8e62f0ff1"
+    },
+    {
+      "start_s": 60,
+      "main_samples": 232,
+      "pread": 153,
+      "file_projection_reads": 153,
+      "gpu_wait": 33,
+      "mps_graph_submit": 38,
+      "sample_sha256": "95b3b8ca8eb5260d00c7e05ca262974a701ee28c5908f8fbbaf5e5bf87283f08"
+    },
+    {
+      "start_s": 75,
+      "main_samples": 234,
+      "pread": 183,
+      "file_projection_reads": 183,
+      "gpu_wait": 24,
+      "mps_graph_submit": 21,
+      "sample_sha256": "42d216f5a5562793ff681263b2947e2d9977d542e5d1926f013a97e4a6fdde4e"
+    },
+    {
+      "start_s": 90,
+      "main_samples": 218,
+      "pread": 139,
+      "file_projection_reads": 139,
+      "gpu_wait": 16,
+      "mps_graph_submit": 54,
+      "sample_sha256": "5bc2518c5ea12b487ccd136f672e68bfe5f5d42231cca02cbf508b728b7aac48"
+    },
+    {
+      "start_s": 105,
+      "main_samples": 239,
+      "pread": 158,
+      "file_projection_reads": 158,
+      "gpu_wait": 24,
+      "mps_graph_submit": 51,
+      "sample_sha256": "e407655ea701927d3cc94e4cf59bad3e909a84399a26639c78860878bc479a3b"
+    },
+    {
+      "start_s": 120,
+      "main_samples": 232,
+      "pread": 147,
+      "file_projection_reads": 147,
+      "gpu_wait": 28,
+      "mps_graph_submit": 54,
+      "sample_sha256": "7124702736ee688ed80671429699b2a13cc0e04c8d6d9e69290e3cce3fec76a8"
+    },
+    {
+      "start_s": 140,
+      "main_samples": 239,
+      "pread": 154,
+      "file_projection_reads": 154,
+      "gpu_wait": 28,
+      "mps_graph_submit": 47,
+      "sample_sha256": "5ea0b5c7c3a1e0830e7b9f38eecd30361ef7d6487f60ca675a8ed4841f90face"
+    },
+    {
+      "start_s": 160,
+      "main_samples": 236,
+      "pread": 150,
+      "file_projection_reads": 150,
+      "gpu_wait": 32,
+      "mps_graph_submit": 46,
+      "sample_sha256": "a00c6c01e4e2f23c3bf21c4f9f2dbb8284592bd7072927556eb6cdc107812a9b"
+    }
+  ],
+  "refinement_main_thread_samples": 1164,
+  "refinement_expert_pread_samples": 748,
+  "local_warm_tempfile_projection_probe": {
+    "scope": "Real expert projection shapes with generated BF16 data. Candidate reads one consecutive run into one shared buffer. Every output word and both untouched output guards matched; prior work drained after an injected later range failure. No checkpoint data or complete generation entered this probe.",
+    "medians_ms": {
+      "2816x1408": {
+        "batch": 7.649208,
+        "coalesced_staging": 7.927334
+      },
+      "704x2816": {
+        "batch": 4.610666,
+        "coalesced_staging": 4.053792
+      }
+    }
+  }
+}
