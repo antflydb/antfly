@@ -23393,22 +23393,7 @@ pub const ProvisionedTableWriteSource = struct {
         // The sibling shard projection mirrors puts and deletes. A transform
         // has no projected row mutation, so its missing primary receipt can
         // certify absence of row effects across both apply paths.
-        const rows: db_mod.types.BatchRequest = .{
-            .transforms = req.transforms,
-            .source_producer = req.source_producer,
-            .timestamp_ns = req.timestamp_ns,
-            .sync_level = req.sync_level,
-            .document_version_scheme = req.document_version_scheme,
-        };
-        if ((req.source_producer != .ordinary and req.source_producer != .unlabelled) or req.transforms.len == 0) return;
-        inline for (@typeInfo(db_mod.types.BatchRequest).@"struct".field_names) |name| {
-            const actual = @field(req, name);
-            const expected = @field(rows, name);
-            if (comptime @typeInfo(@TypeOf(actual)) == .pointer and @typeInfo(@TypeOf(actual)).pointer.size == .slice) {
-                // The decoder can supply empty slices with different backing addresses.
-                if (actual.len != expected.len) return;
-            } else if (!std.meta.eql(actual, expected)) return;
-        }
+        if (req.writes.len != 0 or req.deletes.len != 0 or !req.hasOnlyOrdinaryDocumentEffects()) return;
         const applied = db.orderedMutationAlreadyApplied(entry) catch return;
         evidence.* = !applied;
     }

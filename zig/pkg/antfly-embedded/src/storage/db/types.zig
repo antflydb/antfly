@@ -460,6 +460,30 @@ pub const BatchRequest = struct {
     logical_publication_control: ?@import("../../system_catalog/logical_replication_capture.zig").Control = null,
     logical_publication_gc: ?@import("../../system_catalog/logical_replication_publisher.zig").GcPermission = null,
 
+    /// Restrict application decisions that cover only the ordinary document
+    /// mutation. Private control or effect fields must use their own path.
+    pub fn hasOnlyOrdinaryDocumentEffects(self: @This()) bool {
+        if ((self.source_producer != .ordinary and self.source_producer != .unlabelled) or
+            (self.writes.len == 0 and self.deletes.len == 0 and self.transforms.len == 0)) return false;
+        const rows: @This() = .{
+            .writes = self.writes,
+            .deletes = self.deletes,
+            .transforms = self.transforms,
+            .source_producer = self.source_producer,
+            .timestamp_ns = self.timestamp_ns,
+            .sync_level = self.sync_level,
+            .document_version_scheme = self.document_version_scheme,
+        };
+        inline for (@typeInfo(@This()).@"struct".field_names) |name| {
+            const actual = @field(self, name);
+            const expected = @field(rows, name);
+            if (comptime @typeInfo(@TypeOf(actual)) == .pointer and @typeInfo(@TypeOf(actual)).pointer.size == .slice) {
+                if (actual.len != expected.len) return false;
+            } else if (!std.meta.eql(actual, expected)) return false;
+        }
+        return true;
+    }
+
     /// Freeze an ingress default only when the request carries row effects.
     /// Explicit replay/import schemes retain their original contract, while
     /// effect-free controls never acquire a document revision envelope.

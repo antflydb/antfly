@@ -61,6 +61,8 @@ pub const SplitHandoff = shard_state_store.SplitHandoff;
 pub const SplitHandoffMetadata = shard_state_store.SplitHandoffMetadata;
 pub const GroupStatePage = shard_state_store.GroupStatePage;
 
+pub const RowProjectionOutcome = enum(u8) { applied = 1, intent_conflict = 2 };
+
 pub const SplitControlObservation = struct {
     state: ?AppliedSplitState = null,
     terminal: ?shard_state_store.AppliedSplitTerminal = null,
@@ -1977,7 +1979,67 @@ pub const RaftApplyStore = struct {
         try self.writeBatch(batch.group_id, batch.commit_index, batch.entries_bytes);
     }
 
+    /// Publish one ordinary native row command after its owner resolved it.
+    /// A rejection advances the projection and preserves the original entry
+    /// identity in the same transaction, without applying the row operations.
+    pub fn projectResolvedRows(self: *RaftApplyStore, group_id: u64, entry: raft_engine.core.Entry, outcome: RowProjectionOutcome) !void {
+        if (group_id == 0 or entry.index == 0 or entry.term == 0 or entry.entry_type != .normal or !self.native_source_delegate or self.no_sync)
+            return error.InvalidResolvedRowProjection;
+        const bytes = try raft_state_machine.encodeCommittedEntries(self.alloc, &.{entry});
+        defer self.alloc.free(bytes);
+        try self.writeBatchWithRowOutcome(group_id, entry.index, bytes, outcome);
+    }
+
+    /// Look up the outcome for one exact command. A watermark that covers
+    /// the command without an outcome cannot authorize a replay decision.
+    pub fn resolvedRowOutcome(self: *RaftApplyStore, group_id: u64, entry: raft_engine.core.Entry) !?RowProjectionOutcome {
+        if (group_id == 0 or entry.index == 0 or entry.term == 0 or entry.entry_type != .normal or !self.native_source_delegate or self.no_sync)
+            return error.InvalidResolvedRowProjection;
+        const io = self.runtimeIo();
+        const shard = self.batchShard(group_id);
+        shard.mutex.lockUncancelable(io);
+        defer shard.mutex.unlock(io);
+        try self.requireTransitionReadyLocked(shard, group_id);
+        const progress = (try self.ensureLoaded(shard, group_id)) orelse return null;
+        if (progress.commit_index < entry.index) return null;
+        const group_store = (try self.readableGroupStoreLocked(shard, group_id)) orelse return error.ConflictingDataApplyBatch;
+        return try self.readResolvedRowOutcome(&group_store.store, group_id, .{
+            .term = entry.term,
+            .index = entry.index,
+            .entry_type = entry.entry_type,
+            .data = entry.data,
+        });
+    }
+
+    fn readResolvedRowOutcome(self: *RaftApplyStore, store: *docstore.DocStore, group_id: u64, entry: raft_state_machine.DecodedCommittedEntry) !RowProjectionOutcome {
+        var buf: [176]u8 = undefined;
+        const key = try resolvedRowOutcomeKey(&buf, group_id, entry.index);
+        const value = store.get(self.alloc, key) catch |err| switch (err) {
+            error.NotFound => return error.ConflictingDataApplyBatch,
+            else => return err,
+        };
+        defer self.alloc.free(value);
+        if (value.len != 1 or !try persistedEntryIdentityMatches(store, self.alloc, group_id, 0, entry))
+            return error.ConflictingDataApplyBatch;
+        return std.enums.fromInt(RowProjectionOutcome, value[0]) orelse error.ConflictingDataApplyBatch;
+    }
+
+    fn resolvedRowOutcomeKey(buf: []u8, group_id: u64, index: u64) ![]u8 {
+        const prefix = try resolvedRowOutcomePrefix(buf[0 .. buf.len - 8], group_id);
+        const suffix: *[8]u8 = @ptrCast(buf[prefix.len .. prefix.len + 8]);
+        std.mem.writeInt(u64, suffix, index, .big);
+        return buf[0 .. prefix.len + 8];
+    }
+
+    fn resolvedRowOutcomePrefix(buf: []u8, group_id: u64) ![]const u8 {
+        return std.fmt.bufPrint(buf, "\x00\x00__metadata__:native_row_projection:{d}:", .{group_id});
+    }
+
     fn writeBatch(self: *RaftApplyStore, group_id: u64, commit_index: u64, entries_bytes: []const u8) !void {
+        try self.writeBatchWithRowOutcome(group_id, commit_index, entries_bytes, null);
+    }
+
+    fn writeBatchWithRowOutcome(self: *RaftApplyStore, group_id: u64, commit_index: u64, entries_bytes: []const u8, row_outcome: ?RowProjectionOutcome) !void {
         const io = self.runtimeIo();
         const shard = self.batchShard(group_id);
         shard.mutex.lockUncancelable(io);
@@ -1988,7 +2050,7 @@ pub const RaftApplyStore = struct {
             error.SplitSourceProjectionNotReady => return error.RaftApplyWriterUnavailable,
             else => return err,
         };
-        self.writeBatchLocked(shard, group_id, commit_index, entries_bytes) catch |err| {
+        self.writeBatchLocked(shard, group_id, commit_index, entries_bytes, row_outcome) catch |err| {
             if (!builtin.is_test and err == error.ConflictingDataApplyBatch) {
                 self.logConflictingBatch(shard, group_id, commit_index, entries_bytes);
             }
@@ -2027,6 +2089,7 @@ pub const RaftApplyStore = struct {
         group_id: u64,
         commit_index: u64,
         entries_bytes: []const u8,
+        row_outcome: ?RowProjectionOutcome,
     ) !void {
         const decoded_entries = raft_state_machine.decodeCommittedEntries(self.alloc, entries_bytes) catch |err| switch (err) {
             error.InvalidCommittedEntriesEncoding => return error.ConflictingDataApplyBatch,
@@ -2045,12 +2108,21 @@ pub const RaftApplyStore = struct {
             // The durable state can be ahead when another state machine's applied watermark lags.
             if (commit_index <= existing.commit_index) {
                 try self.verifyPersistedBatch(group_id, commit_index, entries_bytes, decoded_entries);
+                if (row_outcome) |expected| {
+                    const group_store = (try self.readableGroupStoreLocked(shard, group_id)) orelse return error.ConflictingDataApplyBatch;
+                    if (expected != try self.readResolvedRowOutcome(&group_store.store, group_id, decoded_entries[0]))
+                        return error.ConflictingDataApplyBatch;
+                }
                 return;
             }
         } else {
             // Reserve before the durable write so cache publication cannot fail
             // after storage has advanced.
             try shard.batches.ensureUnusedCapacity(self.alloc, 1);
+        }
+        if (row_outcome != null) {
+            const predecessor = if (existing_batch) |batch| batch.last_entry_index else 0;
+            if (decoded_entries.len != 1 or commit_index - 1 != predecessor) return error.InvalidResolvedRowProjection;
         }
         const group_store = try self.writableGroupStoreLocked(shard, group_id);
         const identity_coverage_start = try ensureEntryIdentityCoverageStart(
@@ -2084,6 +2156,7 @@ pub const RaftApplyStore = struct {
             decoded_entries,
             if (existing_batch) |existing| existing.last_entry_index else 0,
             self.native_source_delegate,
+            row_outcome,
         );
         defer freeEntryMetadata(self.alloc, metadata);
         var writes = std.ArrayListUnmanaged(docstore.OwnedKVPair).empty;
@@ -2125,6 +2198,14 @@ pub const RaftApplyStore = struct {
             owned_value[8] = @backingInt(entry.entry_type);
             @memcpy(owned_value[9..], entry.data);
             try writes.append(self.alloc, .{ .key = owned_key, .value = owned_value });
+        }
+        if (row_outcome) |outcome| {
+            var outcome_buf: [176]u8 = undefined;
+            const outcome_key = try self.alloc.dupe(u8, try resolvedRowOutcomeKey(&outcome_buf, group_id, commit_index));
+            errdefer self.alloc.free(outcome_key);
+            const outcome_value = try self.alloc.dupe(u8, &.{@backingInt(outcome)});
+            errdefer self.alloc.free(outcome_value);
+            try writes.append(self.alloc, .{ .key = outcome_key, .value = outcome_value });
         }
         try shard_state_store.appendOperationEffects(&group_store.store, self.alloc, group_id, metadata.operations, &writes, &deletes);
         try shard_state_store.putOwnedBatch(&group_store.store, self.alloc, writes.items, deletes.items);
@@ -2371,7 +2452,7 @@ pub const RaftApplyStore = struct {
     fn describeEntries(alloc: std.mem.Allocator, entries_bytes: []const u8, after_index: u64) !EntryMetadata {
         const decoded = try raft_state_machine.decodeCommittedEntries(alloc, entries_bytes);
         defer alloc.free(decoded);
-        return try describeDecodedEntries(alloc, decoded, after_index, false);
+        return try describeDecodedEntries(alloc, decoded, after_index, false, null);
     }
 
     fn describeDecodedEntries(
@@ -2379,6 +2460,7 @@ pub const RaftApplyStore = struct {
         decoded: []const raft_state_machine.DecodedCommittedEntry,
         after_index: u64,
         native_source_delegate: bool,
+        row_outcome: ?RowProjectionOutcome,
     ) !EntryMetadata {
         var normal_entry_count: usize = 0;
         var admin_entry_count: usize = 0;
@@ -2428,7 +2510,7 @@ pub const RaftApplyStore = struct {
                         errdefer alloc.free(data);
                         try normal_entries.append(alloc, .{ .index = entry.index, .data = data });
                     }
-                    try appendDataOperations(alloc, entry.index, entry.data, &operations, native_source_delegate);
+                    try appendDataOperations(alloc, entry.index, entry.data, &operations, native_source_delegate, row_outcome);
                 },
                 .conf_change, .conf_change_v2 => admin_entry_count += 1,
             }
@@ -2563,6 +2645,16 @@ pub const RaftApplyStore = struct {
             }
             alloc.free(rejection_entries);
         }
+        var row_prefix_buf: [176]u8 = undefined;
+        const row_prefix = try resolvedRowOutcomePrefix(&row_prefix_buf, group_id);
+        const row_outcomes = try store.scanPrefix(alloc, row_prefix);
+        defer {
+            for (row_outcomes) |entry| {
+                alloc.free(entry.key);
+                alloc.free(entry.value);
+            }
+            alloc.free(row_outcomes);
+        }
         for (entries) |entry| {
             if (try parseEntryIdentityIndex(entry.key, prefix.len) <= applied_index) {
                 try deletes.append(alloc, entry.key);
@@ -2570,6 +2662,9 @@ pub const RaftApplyStore = struct {
         }
         for (rejection_entries) |entry| {
             if (try parseEntryIdentityIndex(entry.key, rejection_prefix.len) <= applied_index) try deletes.append(alloc, entry.key);
+        }
+        for (row_outcomes) |entry| {
+            if (try parseEntryIdentityIndex(entry.key, row_prefix.len) <= applied_index) try deletes.append(alloc, entry.key);
         }
         if (deletes.items.len == 0 and current_coverage_start != null and current_coverage_start.? == coverage_start) return;
         var coverage_key_buf: [176]u8 = undefined;
@@ -2682,10 +2777,12 @@ pub const RaftApplyStore = struct {
         data: []const u8,
         operations: *std.ArrayListUnmanaged(DataOperation),
         native_source_delegate: bool,
+        row_outcome: ?RowProjectionOutcome,
     ) !void {
         const operation_start = operations.items.len;
         var topology_guarded = false;
         if (@import("../schema_control_log.zig").looksLikeEnvelope(data)) {
+            if (row_outcome != null) return error.InvalidResolvedRowProjection;
             // Reserved binary controls cannot fall through the legacy parser
             // as an empty successful entry, including projection-only owners.
             var schema = try @import("../schema_control_log.zig").decode(alloc, data);
@@ -2700,6 +2797,7 @@ pub const RaftApplyStore = struct {
             return;
         }
         if (!data_raft_batch.looksLikeEnvelope(data)) {
+            if (row_outcome != null) return error.InvalidResolvedRowProjection;
             if (try parseDataOperation(alloc, data)) |operation| {
                 switch (operation) {
                     .prepare_split, .start_split, .finalize_split, .rollback_split, .merge_source_transition => {
@@ -2723,6 +2821,11 @@ pub const RaftApplyStore = struct {
 
         var applying = try data_raft_batch.decodeForApply(alloc, data);
         defer applying.deinit(alloc);
+        if (row_outcome) |outcome| {
+            if (applying != .batch or applying.batch.history_commit_time_ns != null or
+                !applying.batch.batch.req.hasOnlyOrdinaryDocumentEffects()) return error.InvalidResolvedRowProjection;
+            if (outcome == .intent_conflict) return;
+        }
         if (applying == .source_legacy_terminal) {
             if (!native_source_delegate) return error.StorageKernelOwnerUnavailable;
             try operations.append(alloc, .{ .require_batch_protocol = @import("../source_legacy_terminal_entry.zig").required_protocol_version });
@@ -3012,9 +3115,9 @@ test "data raft integrity transfer refuses projection only owners and retains na
             for (operations.items) |operation| RaftApplyStore.freeDataOperation(alloc, operation);
             operations.deinit(alloc);
         }
-        try std.testing.expectError(error.StorageKernelOwnerUnavailable, RaftApplyStore.appendDataOperations(alloc, 1, bytes, &operations, false));
+        try std.testing.expectError(error.StorageKernelOwnerUnavailable, RaftApplyStore.appendDataOperations(alloc, 1, bytes, &operations, false, null));
         try std.testing.expectEqual(@as(usize, 0), operations.items.len);
-        try RaftApplyStore.appendDataOperations(alloc, 1, bytes, &operations, true);
+        try RaftApplyStore.appendDataOperations(alloc, 1, bytes, &operations, true, null);
         try std.testing.expect(operations.items[0] == .require_source_pin_protocol);
     }
 }
@@ -3030,9 +3133,9 @@ test "data raft history control projection requires a native delegate and the du
     defer a.free(payload);
     var operations: std.ArrayListUnmanaged(shard_state_store.DataOperation) = .empty;
     defer operations.deinit(a);
-    try std.testing.expectError(error.StorageKernelOwnerUnavailable, RaftApplyStore.appendDataOperations(a, 1, payload, &operations, false));
+    try std.testing.expectError(error.StorageKernelOwnerUnavailable, RaftApplyStore.appendDataOperations(a, 1, payload, &operations, false, null));
     try std.testing.expectEqual(@as(usize, 0), operations.items.len);
-    try RaftApplyStore.appendDataOperations(a, 1, payload, &operations, true);
+    try RaftApplyStore.appendDataOperations(a, 1, payload, &operations, true, null);
     try std.testing.expectEqual(@as(usize, 1), operations.items.len);
     try std.testing.expectEqual(history.required_protocol_version, operations.items[0].require_batch_protocol);
 
@@ -3204,6 +3307,71 @@ test "data raft online topology arbitration persists exact rejection and scopes 
     const receiver_membership = try store.observeMergeMembership(alloc, group);
     try std.testing.expectEqual(@as(u64, 18), receiver_membership.applied_index);
     try std.testing.expectEqual(@as(u64, 120), receiver_membership.receiver.?.transition_id);
+}
+
+test "data raft resolved row projection records rejects with the original position across reopen" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+    const cfg: RaftApplyStoreConfig = .{ .root_dir = root, .native_source_delegate = true };
+    const group = 162;
+    const put = try data_raft_batch.encode(a, "docs", .{ .writes = &.{.{ .key = "retained", .value = "{}" }} });
+    defer a.free(put);
+    const rejected = try data_raft_batch.encode(a, "docs", .{ .writes = &.{.{ .key = "rejected", .value = "{}" }}, .deletes = &.{"retained"} });
+    defer a.free(rejected);
+    const first: raft_engine.core.Entry = .{ .term = 1, .index = 1, .entry_type = .normal, .data = put };
+    const second: raft_engine.core.Entry = .{ .term = 1, .index = 2, .entry_type = .normal, .data = rejected };
+    {
+        var store = try RaftApplyStore.init(a, cfg);
+        defer store.deinit();
+        try std.testing.expectError(error.InvalidResolvedRowProjection, store.projectResolvedRows(group, second, .intent_conflict));
+        try store.projectResolvedRows(group, first, .applied);
+        try std.testing.expectEqual(null, try store.resolvedRowOutcome(group, second));
+        const control: raft_engine.core.Entry = .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("put:legacy={}") };
+        try std.testing.expectError(error.InvalidResolvedRowProjection, store.projectResolvedRows(group, control, .intent_conflict));
+        try std.testing.expectEqual(null, try store.resolvedRowOutcome(group, second));
+        try store.projectResolvedRows(group, second, .intent_conflict);
+    }
+    var store = try RaftApplyStore.init(a, cfg);
+    defer store.deinit();
+    try std.testing.expectEqual(@as(?RowProjectionOutcome, .applied), try store.resolvedRowOutcome(group, first));
+    try std.testing.expectEqual(@as(?RowProjectionOutcome, .intent_conflict), try store.resolvedRowOutcome(group, second));
+    try store.projectResolvedRows(group, second, .intent_conflict);
+    try std.testing.expectError(error.ConflictingDataApplyBatch, store.projectResolvedRows(group, second, .applied));
+    var foreign = second;
+    foreign.data = put;
+    try std.testing.expectError(error.ConflictingDataApplyBatch, store.resolvedRowOutcome(group, foreign));
+    foreign = second;
+    foreign.term += 1;
+    try std.testing.expectError(error.ConflictingDataApplyBatch, store.resolvedRowOutcome(group, foreign));
+    try std.testing.expectEqual(@as(u64, 2), (try store.latestBatch(group)).?.commit_index);
+    const original = try store.committedNormalEntry(a, group, second.term, second.index, rejected.len);
+    defer a.free(original);
+    try std.testing.expectEqualSlices(u8, rejected, original);
+    const rows = try store.groupState(a, group);
+    defer shard_state_store.freeGroupStateEntries(a, rows);
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+    try std.testing.expectEqualStrings("retained", rows[0].key);
+
+    const legacy_group = group + 1;
+    const ordinary = try raft_state_machine.encodeCommittedEntries(a, &.{first});
+    defer a.free(ordinary);
+    try store.writeBatch(legacy_group, first.index, ordinary);
+    try std.testing.expectError(error.ConflictingDataApplyBatch, store.resolvedRowOutcome(legacy_group, first));
+
+    {
+        const shard = store.batchShard(group);
+        shard.mutex.lockUncancelable(std.testing.io);
+        defer shard.mutex.unlock(std.testing.io);
+        const group_store = (try store.writableGroupStoreLocked(shard, group));
+        try RaftApplyStore.pruneEntryIdentitiesThroughApplied(&group_store.store, a, group, first.index);
+        var key_buf: [176]u8 = undefined;
+        const first_outcome = try RaftApplyStore.resolvedRowOutcomeKey(&key_buf, group, first.index);
+        try std.testing.expectError(error.NotFound, group_store.store.get(a, first_outcome));
+    }
+    try std.testing.expectEqual(@as(?RowProjectionOutcome, .intent_conflict), try store.resolvedRowOutcome(group, second));
 }
 
 test "data raft apply store persists batches across reopen" {
