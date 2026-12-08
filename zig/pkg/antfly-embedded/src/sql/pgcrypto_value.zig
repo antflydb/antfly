@@ -32,6 +32,7 @@ pub const Options = struct {
     s2k_hash: S2kHash = .sha1,
     s2k_count_code: ?u8 = null,
     unicode_mode: bool = false,
+    convert_crlf: bool = false,
 };
 
 fn s2kByteCount(code: u8) u32 {
@@ -53,7 +54,7 @@ fn parseS2kCount(value: []const u8) !u8 {
     unreachable;
 }
 
-fn parseUnicodeMode(value: []const u8) bool {
+fn parseBoolOption(value: []const u8) bool {
     // PostgreSQL uses atoi and tests whether the result is nonzero.
     const digits = if (value[0] == '+' or value[0] == '-') value[1..] else value;
     var count: u32 = 0;
@@ -82,7 +83,9 @@ pub fn parseOptions(options: []const u8) !Options {
         } else if (std.ascii.eqlIgnoreCase(name, "s2k-count")) {
             result.s2k_count_code = try parseS2kCount(value);
         } else if (std.ascii.eqlIgnoreCase(name, "unicode-mode")) {
-            result.unicode_mode = parseUnicodeMode(value);
+            result.unicode_mode = parseBoolOption(value);
+        } else if (std.ascii.eqlIgnoreCase(name, "convert-crlf")) {
+            result.convert_crlf = parseBoolOption(value);
         } else if (!std.ascii.eqlIgnoreCase(name, "compress-algo") or !std.mem.eql(u8, value, "0")) return error.PgpInvalidOption;
         remaining = if (comma == remaining.len) "" else remaining[comma + 1 ..];
     }
@@ -293,11 +296,25 @@ fn cryptCfb(comptime Aes: type, comptime decrypting: bool, bytes: []u8, key: *co
     }
 }
 
+fn lineEndingCount(comptime encrypting: bool, data: []const u8, work: *Context) !usize {
+    try work.charge(std.math.divCeil(usize, data.len, 64) catch unreachable);
+    var count: usize = 0;
+    for (data, 0..) |byte, offset| {
+        if (offset % 4096 == 0) try work.poll();
+        if (if (encrypting) byte == '\n' else byte == '\r' and offset + 1 < data.len and data[offset + 1] == '\n')
+            count += 1;
+    }
+    return count;
+}
+
 pub fn encrypt(alloc: Allocator, options: Options, kind: Kind, data: []const u8, password: []const u8, entropy: *const [entropy_size]u8, max_bytes: usize, work: *Context) ![]u8 {
     try work.charge(0);
     if (password.len == 0) return error.PgpEmptyPassphrase;
     if (data.len > std.math.maxInt(u32) - 128 or data.len > max_bytes or password.len > max_bytes) return error.PgpValueTooLarge;
-    const literal_len = data.len + 6;
+    const newlines = if (kind == .text and options.convert_crlf) try lineEndingCount(true, data, work) else 0;
+    const payload_len = std.math.add(usize, data.len, newlines) catch return error.PgpValueTooLarge;
+    if (payload_len > std.math.maxInt(u32) - 128) return error.PgpValueTooLarge;
+    const literal_len = payload_len + 6;
     const encrypted_len = 1 + 18 + 1 + lengthBytes(literal_len) + literal_len + 22;
     const total = 15 + 1 + lengthBytes(encrypted_len) + encrypted_len;
     if (total > max_bytes) return error.PgpValueTooLarge;
@@ -321,7 +338,22 @@ pub fn encrypt(alloc: Allocator, options: Options, kind: Kind, data: []const u8,
     try writePacketHeader(&writer, 11, literal_len);
     try writer.writeByte(if (kind == .text and options.unicode_mode) 'u' else @backingInt(kind));
     try writer.writeAll(&.{ 0, 0, 0, 0, 0 });
-    try writer.writeAll(data);
+    if (newlines == 0) {
+        try writer.writeAll(data);
+    } else {
+        const payload = out[writer.end..][0..payload_len];
+        var written: usize = 0;
+        for (data, 0..) |byte, offset| {
+            if (offset % 4096 == 0) try work.poll();
+            if (byte == '\n') {
+                payload[written] = '\r';
+                written += 1;
+            }
+            payload[written] = byte;
+            written += 1;
+        }
+        writer.end += written;
+    }
     try writer.writeAll(&mdc_header);
     var digest: [20]u8 = undefined;
     defer std.crypto.secureZero(u8, &digest);
@@ -332,6 +364,10 @@ pub fn encrypt(alloc: Allocator, options: Options, kind: Kind, data: []const u8,
 }
 
 pub fn decrypt(alloc: Allocator, requested: Kind, ciphertext: []const u8, password: []const u8, max_bytes: usize, work: *Context) ![]u8 {
+    return decryptWithOptions(alloc, .{}, requested, ciphertext, password, max_bytes, work);
+}
+
+pub fn decryptWithOptions(alloc: Allocator, decode_options: Options, requested: Kind, ciphertext: []const u8, password: []const u8, max_bytes: usize, work: *Context) ![]u8 {
     try work.charge(0);
     if (password.len == 0) return error.PgpEmptyPassphrase;
     if (ciphertext.len > max_bytes or password.len > max_bytes) return error.PgpValueTooLarge;
@@ -371,7 +407,47 @@ pub fn decrypt(alloc: Allocator, requested: Kind, ciphertext: []const u8, passwo
     if (data_start > literal.bytes.len) return error.InvalidPgpMessage;
     const data = literal.bytes[data_start..];
     if (requested == .text and (!std.unicode.utf8ValidateSlice(data) or std.mem.indexOfScalar(u8, data, 0) != null)) return error.InvalidPgpText;
-    return alloc.dupe(u8, data);
+    if (requested != .text or !decode_options.convert_crlf) return alloc.dupe(u8, data);
+    const pairs = try lineEndingCount(false, data, work);
+    if (pairs == 0) return alloc.dupe(u8, data);
+    const result = try alloc.alloc(u8, data.len - pairs);
+    errdefer {
+        std.crypto.secureZero(u8, result);
+        alloc.free(result);
+    }
+    var written: usize = 0;
+    for (data, 0..) |byte, offset| {
+        if (offset % 4096 == 0) try work.poll();
+        if (byte == '\r' and offset + 1 < data.len and data[offset + 1] == '\n') continue;
+        result[written] = byte;
+        written += 1;
+    }
+    return result;
+}
+
+test "pgcrypto converts text line endings after authentication without changing bytea" {
+    const a = std.testing.allocator;
+    const data = "雪\na\r\nb\rc\n\r";
+    const stored = "雪\r\na\r\r\nb\rc\r\n\r";
+    const profile = try parseOptions("convert-crlf=1,s2k-count=1024");
+    var work: Context = .{ .alloc = a };
+    const entropy: [entropy_size]u8 = @splat(4);
+    const text = try encrypt(a, profile, .text, data, "password", &entropy, 1024, &work);
+    defer a.free(text);
+    const literal = try decrypt(a, .text, text, "password", 1024, &work);
+    defer a.free(literal);
+    try std.testing.expectEqualStrings(stored, literal);
+    const converted = try decryptWithOptions(a, profile, .text, text, "password", 1024, &work);
+    defer a.free(converted);
+    try std.testing.expectEqualStrings(data, converted);
+    try std.testing.expectError(error.InvalidPgpMessage, decryptWithOptions(a, profile, .text, text, "wrong", 1024, &work));
+    try std.testing.expectError(error.PgpValueTooLarge, encrypt(a, profile, .text, data, "password", &entropy, text.len - 1, &work));
+
+    const binary = try encrypt(a, profile, .binary, data, "password", &entropy, 1024, &work);
+    defer a.free(binary);
+    const binary_data = try decryptWithOptions(a, profile, .binary, binary, "password", 1024, &work);
+    defer a.free(binary_data);
+    try std.testing.expectEqualStrings(data, binary_data);
 }
 
 test "pgcrypto CFB decryption preserves partial blocks and the cancellation boundary" {

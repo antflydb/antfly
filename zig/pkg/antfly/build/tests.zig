@@ -275,6 +275,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const functions_tests = b.addTest(.{ .root_module = functions_test_mod, .filters = &.{ "decision functions", "function bindings", "decision provider", "provider quotas" } });
     b.step("functions-test", "Run provider and expression decision function contracts").dependOn(&b.addRunArtifact(functions_tests).step);
 
+    const pgcrypto_tests = b.addTest(.{ .root_module = functions_test_mod, .filters = &.{"pgcrypto "} });
+    b.step("antfly-sql-pgcrypto-test", "Run OpenPGP codec and SQL scalar interoperability tests")
+        .dependOn(&addFilteredTestRunArtifact(b, pgcrypto_tests).step);
+
     const admission_api_root = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/admission_api_test_root.zig"),
         .target = target,

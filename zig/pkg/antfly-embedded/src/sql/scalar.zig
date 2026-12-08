@@ -6755,7 +6755,7 @@ const Evaluator = struct {
                             else => return error.SqlEntropyUnavailable,
                         };
                         break :encrypted try codec.encrypt(self.alloc, profile, if (pgp.input == .bytea) .binary else .text, value, pass.value.string, &entropy, limit, self.workOwner());
-                    } else try codec.decrypt(self.alloc, if (pgp.result == .bytea) .binary else .text, value, pass.value.string, limit, self.workOwner());
+                    } else try codec.decryptWithOptions(self.alloc, profile, if (pgp.result == .bytea) .binary else .text, value, pass.value.string, limit, self.workOwner());
                     errdefer {
                         std.crypto.secureZero(u8, bytes);
                         self.alloc.free(bytes);
@@ -11916,6 +11916,8 @@ test "pgcrypto SQL functions bind typed values and require entropy only for non-
         .{ .sql = "pgp_sym_decrypt(pgp_sym_encrypt('snow 雪', 'pw'), 'pw')", .expected = "snow 雪", .binary = false },
         .{ .sql = "pgp_sym_decrypt_bytea(pgp_sym_encrypt_bytea($1::bytea, 'pw'), 'pw')", .expected = &.{ 0, 255, 1 }, .binary = true },
         .{ .sql = "pgp_sym_decrypt(pgp_sym_encrypt('rotated', 'pw', 'cipher-algo=aes256'), 'pw', 'cipher-algo=aes128')", .expected = "rotated", .binary = false },
+        .{ .sql = "pgp_sym_decrypt(pgp_sym_encrypt('left' || chr(10) || 'right', 'pw', 'convert-crlf=1'), 'pw', 'convert-crlf=1')", .expected = "left\nright", .binary = false },
+        .{ .sql = "pgp_sym_decrypt(pgp_sym_encrypt('left' || chr(10) || 'right', 'pw', 'convert-crlf=1'), 'pw')", .expected = "left\r\nright", .binary = false },
         .{ .sql = "pgp_sym_decrypt_bytea(pgp_sym_encrypt_bytea($1::bytea, 'pw', 'cipher-algo=aes256,s2k-digest-algo=sha256'), 'pw')", .expected = &.{ 0, 255, 1 }, .binary = true },
     };
     for (cases) |case| {

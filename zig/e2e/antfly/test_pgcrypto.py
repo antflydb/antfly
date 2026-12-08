@@ -147,6 +147,41 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                         is None
                     )
             for src, dst in ((antfly, reference), (reference, antfly)):
+                text_lines = "雪\nfirst\r\nsecond\rlast\n\r"
+                stored_lines = "雪\r\nfirst\r\r\nsecond\rlast\r\n\r"
+                text_message = src.execute(
+                    "SELECT pgp_sym_encrypt(%s::text, %s, 'convert-crlf=1')",
+                    (text_lines, password),
+                ).fetchone()[0]
+                for option, expected in (
+                    ("convert-crlf=1", text_lines),
+                    ("convert-crlf=0", stored_lines),
+                ):
+                    assert (
+                        dst.execute(
+                            "SELECT pgp_sym_decrypt(%s::bytea, %s, %s)",
+                            (text_message, password, option),
+                        ).fetchone()[0]
+                        == expected
+                    )
+                alternate = dst.execute(
+                    "SELECT pgp_sym_decrypt_bytea(%s::bytea, %s, 'convert-crlf=1')",
+                    (text_message, password),
+                ).fetchone()[0]
+                assert alternate == stored_lines.encode()
+                binary_message = src.execute(
+                    "SELECT pgp_sym_encrypt_bytea(%s::bytea, %s, 'convert-crlf=1')",
+                    (b"\x00\n\r\n\xff", password),
+                ).fetchone()[0]
+                assert (
+                    dst.execute(
+                        "SELECT pgp_sym_decrypt_bytea(%s::bytea, %s, 'convert-crlf=1')",
+                        (binary_message, password),
+                    ).fetchone()[0]
+                    == b"\x00\n\r\n\xff"
+                )
+
+            for src, dst in ((antfly, reference), (reference, antfly)):
                 for suffix, data in (("", text), ("_bytea", text.encode())):
                     kind = "bytea" if suffix else "text"
                     encrypt = f"SELECT pgp_sym_encrypt{suffix}(%s::{kind}, %s::text)"
