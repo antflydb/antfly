@@ -96,17 +96,21 @@ pub fn selectAlloc(a: Allocator, indexes_json: []const u8, request: db.SearchReq
 }
 
 const Visit = struct { table: u64, name: []const u8 };
+pub const ProducerScope = struct {
+    source_tables: []const []const u8,
+    owner_artifacts: []const []const u8,
+};
 
 /// Collect the current source audience of selected producers. A resource can
 /// be reached via a local producer input, a contextual artifact reference,
 /// or a source's ranked retrieval or generated graph. Mark nodes when
 /// queued to bound work even if declarations span cycles.
-pub fn sourceTablesAlloc(
+pub fn producerScopeAlloc(
     a: Allocator,
     tables: []const context_host.TableInfo,
     owner: context_host.TableInfo,
     roots: []const []const u8,
-) ![]const []const u8 {
+) !ProducerScope {
     const Walk = struct {
         alloc: Allocator,
         visited: std.AutoHashMapUnmanaged(u64, std.StringHashMapUnmanaged(void)) = .empty,
@@ -155,7 +159,16 @@ pub fn sourceTablesAlloc(
             }
         }
     }
-    return source_tables.keys();
+    const owner_artifacts = walk.visited.get(owner.table_id) orelse return .{ .source_tables = source_tables.keys(), .owner_artifacts = &.{} };
+    const artifact_names = try a.alloc([]const u8, owner_artifacts.count());
+    var keys = owner_artifacts.keyIterator();
+    for (artifact_names) |*name| name.* = keys.next().?.*;
+    std.mem.sort([]const u8, artifact_names, {}, lessThan);
+    return .{ .source_tables = source_tables.keys(), .owner_artifacts = artifact_names };
+}
+
+pub fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
+    return std.mem.lessThan(u8, lhs, rhs);
 }
 
 test "auth row filter search scopes follow registered artifact producer inputs" {
@@ -181,9 +194,9 @@ test "auth row filter search scopes follow registered artifact producer inputs" 
     const selected = try selectAlloc(a, catalog, query);
     try std.testing.expectEqual(@as(usize, 1), selected.roots.len);
     try std.testing.expectEqualStrings("chunks", selected.roots[0]);
-    const sources = try sourceTablesAlloc(a, &.{table}, table, selected.roots);
-    try std.testing.expectEqual(@as(usize, 1), sources.len);
-    try std.testing.expectEqualStrings("docs", sources[0]);
+    const producers = try producerScopeAlloc(a, &.{table}, table, selected.roots);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"docs"}), producers.source_tables);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "chunks", "summary" }), producers.owner_artifacts);
 
     query.index_name = "plain";
     const ordinary = try selectAlloc(a, catalog, query);

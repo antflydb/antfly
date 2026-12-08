@@ -19111,6 +19111,7 @@ pub const ApiHttpServer = struct {
     fn requireContextIndexQueryRead(
         self: *ApiHttpServer,
         resolver: *CatalogQueryResolver,
+        reads: table_reads.TableReadSource,
         table_name: []const u8,
         query: *db_mod.types.SearchRequest,
         identity: AuthenticatedIdentity,
@@ -19129,29 +19130,88 @@ pub const ApiHttpServer = struct {
             // as well as aliases. A replacement needs a new audience check.
             query.index_alias_fences = try std.mem.concat(a, db_mod.types.IndexAliasFence, &.{ query.index_alias_fences, selected.index_fences });
         }
-        const configs = try indexes_api.collectArtifactEnrichmentsFromTableIndexesJson(a, table.indexes_json);
-        for (configs) |config| {
-            if (config.context_sources_json.len != 0) break;
-        } else return;
-
+        const host = @import("context_host.zig");
         const tables = try self.contextTablesAlloc(a);
-        const owner = @import("context_host.zig").findByName(tables, table_name) orelse return error.CatalogGenerationChanged;
+        const owner = host.findByName(tables, table_name) orelse return error.CatalogGenerationChanged;
         if (owner.table_id != table.table_id or !std.mem.eql(u8, owner.indexes_json, table.indexes_json))
             return error.CatalogGenerationChanged;
-        const sources = scope.sourceTablesAlloc(a, tables, owner, selected.roots) catch |err| switch (err) {
+        const producers = scope.producerScopeAlloc(a, tables, owner, selected.roots) catch |err| switch (err) {
             error.ContextSourceTableUnavailable => return error.Forbidden,
             else => return err,
         };
-        if (sources.len == 0) return;
+        var lineage = try ArtifactLineage.init(a, tables, producers.source_tables);
+        var allowed: std.StringArrayHashMapUnmanaged(void) = .empty;
+        try self.collectRecordedContextAudience(a, request, reads, owner, producers.owner_artifacts, &lineage, &allowed);
         var caller = identity;
         caller.catalog_aliases = &.{};
-        const logical = try self.logicalTableNamesInArena(a, request, sources);
+        const logical = try self.logicalTableNamesInArena(a, request, lineage.sources.keys());
         for (logical) |source_table| {
             try request.ensureActive();
             if (!permissionsAllow(caller.permissions, .table, source_table, .read)) return error.Forbidden;
             // Corpus scoring and counts have no per-candidate lineage
             // admission. A filtered reader has no unrestricted audience.
             if (try resolveEffectiveRowFilterJson(a, caller, source_table) != null) return error.Forbidden;
+        }
+        // Current declarations already have admission, even if a shard has
+        // yet to publish their first historical membership.
+        for (tables) |source_table| {
+            if (lineage.sources.contains(source_table.name))
+                try allowed.put(a, try host.identityAlloc(a, source_table.table_id), {});
+        }
+        if (lineage.sources.contains(owner.name)) try allowed.put(a, "", {});
+        std.mem.sort([]const u8, allowed.keys(), {}, scope.lessThan);
+        query.recorded_context_audience = .{
+            .artifacts = producers.owner_artifacts,
+            .allowed_source_ids = allowed.keys(),
+        };
+    }
+
+    fn collectRecordedContextAudience(
+        self: *ApiHttpServer,
+        a: std.mem.Allocator,
+        request: api_operation.RequestContext,
+        reads: table_reads.TableReadSource,
+        owner: @import("context_host.zig").TableInfo,
+        artifacts: []const []const u8,
+        lineage: *ArtifactLineage,
+        allowed: *std.StringArrayHashMapUnmanaged(void),
+    ) !void {
+        const bounded = try request.platformDeadline();
+        const deadline = @min(bounded.deadline_ns orelse std.math.maxInt(u64), platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
+        var span = try table_catalog.routedSpanSnapshotUntil(a, self.catalogSource(), owner.name, "", "", deadline);
+        defer span.deinit(a);
+        if (span.table_id != owner.table_id or span.group_ids.len == 0) return error.CatalogGenerationChanged;
+        const max_names = @import("antfly_local_sources").storage_db_context_host_wire.max_artifact_publication_audience_names;
+        var batches = std.mem.window([]const u8, artifacts, max_names, max_names);
+        while (batches.next()) |batch| {
+            const control = try std.json.Stringify.valueAlloc(a, .{
+                .mode = "context_read",
+                .context = .{ .op = "artifact_publication_audience", .key = "", .names = batch },
+            }, .{});
+            defer a.free(control);
+            for (span.group_ids) |group| {
+                try request.ensureActive();
+                var result = (reads.lookupGroupLocal(a, group, owner.name, "", .{
+                    .relational_topology_json = control,
+                    .execution_deadline_ns = deadline,
+                    .cancellation = bounded.cancellation,
+                }, .read_index) catch |err| switch (err) {
+                    error.InvalidArgument, error.InvalidEnumTag, error.UnknownField, error.UnexpectedHttpStatus => return error.StorageReadTemporarilyUnavailable,
+                    else => return err,
+                }) orelse return error.StorageReadTemporarilyUnavailable;
+                defer result.deinit(a);
+                const ids = try std.json.parseFromSliceLeaky([]const []const u8, a, result.json, .{ .allocate = .alloc_always });
+                for (ids) |id| {
+                    if (allowed.contains(id)) continue;
+                    if (id.len == 0) {
+                        try lineage.sources.put(a, owner.name, .{});
+                    } else lineage.add(a, id, null) catch |err| switch (err) {
+                        error.NotFound => return error.Forbidden,
+                        else => return err,
+                    };
+                    try allowed.put(a, id, {});
+                }
+            }
         }
     }
 
@@ -19252,7 +19312,7 @@ pub const ApiHttpServer = struct {
             else => return err,
         };
         if (authenticated_identity) |identity| {
-            try self.requireContextIndexQueryRead(resolver, table_name, &query_req.req, identity);
+            try self.requireContextIndexQueryRead(resolver, source, table_name, &query_req.req, identity);
         }
         self.validateQuerySortWithResolver(table_name, query_req.req, resolver) catch |err| switch (err) {
             error.TableNotFound => return error.TableNotFound,

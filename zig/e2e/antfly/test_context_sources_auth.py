@@ -23,7 +23,12 @@ lineage, so they honor the caller's table permissions and row policies.
 
 from __future__ import annotations
 
+import json
+from urllib.parse import quote
+
 import pytest
+import requests
+from conftest import internal_service_headers
 from test_auth import (  # noqa: F401 - pytest fixtures
     AUTH_BOOTSTRAP_PASSWORD,
     AuthApi,
@@ -173,6 +178,130 @@ def test_context_asset_point_projection_requires_source_access(
     filtered = api.get(path)
     assert filtered["body"] == "public document", filtered
     assert "brief" not in filtered.get("_artifacts", {}), filtered
+
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    source_id = api.get("/tables/proof_sources")["table_id"]
+    output_id = api.get("/tables/proof_outputs")["table_id"]
+    metadata = requests.get(
+        f"{api._server._server.metadata_admin_url}/metadata/v1/admin/snapshot",
+        timeout=5,
+    )
+    metadata.raise_for_status()
+    snapshot = metadata.json()
+    physical_name = next(
+        quote(table["name"], safe="")
+        for table in snapshot["tables"]
+        if int(table["table_id"]) == int(output_id)
+    )
+    group_id = next(
+        item["group_id"]
+        for item in snapshot["ranges"]
+        if int(item["table_id"]) == int(output_id)
+        and item["start_key"] <= "out:1"
+        and (item["end_key"] is None or "out:1" < item["end_key"])
+    )
+    audience_url = (
+        f"{api.url.removesuffix('/db/v1')}/internal/v1/groups/{group_id}"
+        f"/tables/{physical_name}/documents/%00relational_control"
+    )
+    publication = 0
+
+    def original_audience_recorded():
+        nonlocal publication
+        evidence = requests.get(
+            audience_url,
+            headers=internal_service_headers(),
+            params={
+                "read_consistency": "read_index",
+                "_relational_topology": json.dumps(
+                    {
+                        "mode": "context_read",
+                        "context": {
+                            "op": "artifact_publication_audience",
+                            "key": "",
+                            "names": ["brief"],
+                        },
+                    },
+                    separators=(",", ":"),
+                ),
+            },
+            timeout=5,
+        )
+        if evidence.status_code == 503:
+            return None
+        assert evidence.status_code == 200, evidence.text
+        if f"srv:{source_id}" in evidence.json():
+            return True
+        # A publication can first advance the shard through protocol 80.
+        # Exercise a new output until this fixture sees protocol 81 evidence.
+        publication += 1
+        api.batch_write(
+            "proof_sources",
+            {
+                "inserts": {
+                    "source:1": {"org": "one", "title": f"Original {publication}"}
+                }
+            },
+        )
+        return None
+
+    assert _wait_until(original_audience_recorded, timeout=60, interval=1)
+    api.create_table("proof_replacement", {"num_shards": NUM_SHARDS})
+    api.batch_write(
+        "proof_replacement",
+        {"inserts": {"replacement:1": {"org": "one", "title": "replacement text"}}},
+    )
+    _create_user(
+        api,
+        "proof_replacement_reader",
+        [("proof_outputs", "read"), ("proof_replacement", "read")],
+    )
+    # A live index pins its producer recipe. Retire the old index before
+    # changing the source, then build a new consumer of the same artifact.
+    api.delete("/tables/proof_outputs/indexes/brief_search")
+    api.put(
+        "/tables/proof_outputs/artifacts/brief/enrichment",
+        _enrichment(
+            echo_generator,
+            {
+                "related": {
+                    "query": {
+                        "table": "proof_replacement",
+                        "filter_query": {"field": "org", "term": {"$source": "/org"}},
+                    },
+                    "fields": ["title"],
+                    "max_documents": 10,
+                }
+            },
+        ),
+    )
+    api.post(
+        "/tables/proof_outputs/indexes/replacement_search",
+        {"type": "full_text", "sources": [{"artifact": "brief", "field": "statement"}]},
+    )
+    replacement_search = {
+        **search,
+        "full_text_index": "replacement_search",
+        "full_text_search": {"field": "statement", "match": "replacement"},
+    }
+
+    def replacement_visible():
+        response = api.request_raw("POST", query_path, json=replacement_search)
+        if response.status_code == 503:
+            return None
+        assert response.status_code == 200, response.text
+        return response.json() if "out:1" in response.text else None
+
+    assert _wait_until(replacement_visible, timeout=60)
+    _as(api, "proof_replacement_reader", "proof_replacement_reader")
+    replacement = api.get(path).get("_artifacts", {}).get("brief")
+    assert replacement and "replacement text" in str(replacement), replacement
+    for query in (
+        replacement_search,
+        {**replacement_search, "count": True, "limit": 0},
+    ):
+        response = api.request_raw("POST", query_path, json=query)
+        assert response.status_code == 403, response.text
 
 
 @pytest.mark.e2e_resource("antfly_process")

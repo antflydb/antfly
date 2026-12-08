@@ -5594,6 +5594,7 @@ pub const ProvisionedTableReadSource = struct {
         }
 
         if (requiresDistributedGraphCoordinator(group_ids.len, req)) {
+            if (req.recorded_context_audience != null) return error.UnsupportedQueryRequest;
             const base_req = graphCoordinatorBaseRequest(req);
             var merged = queryProvisionedAcrossGroups(routed, alloc, group_ids, base_req, table_name, .stale) catch |err| switch (err) {
                 error.ResidentDbRetryRequired => {
@@ -8348,6 +8349,7 @@ pub const HostedProvisionedTableReadSource = struct {
         }
 
         if (requiresDistributedGraphCoordinator(group_ids.len, req)) {
+            if (req.recorded_context_audience != null) return error.UnsupportedQueryRequest;
             const base_req = graphCoordinatorBaseRequest(req);
             var merged = try queryHostedAcrossGroups(self, alloc, group_ids, base_req, table_name, consistency);
             try checkQueryDeadline(base_req);
