@@ -295,6 +295,16 @@ fn validateCacheCompactionOption(ratio: ?f32) !void {
 }
 
 pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
+    generateWithResidentPolicy(allocator, io, args, true) catch |err| switch (err) {
+        error.AutomaticMetalResidentAdmissionDeclined => {
+            std.log.info("Metal generation admission declined the resident route; retrying with streamed weights", .{});
+            return generateWithResidentPolicy(allocator, io, args, false);
+        },
+        else => return err,
+    };
+}
+
+fn generateWithResidentPolicy(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, allow_automatic_resident: bool) !void {
     if (generateHelpRequested(args)) {
         printUsage();
         return;
@@ -490,7 +500,16 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
 
     generation.gemma4_mtp_debug_override = opts.debug_mtp;
     debugGenerateSetup("load model begin dir={s}", .{opts.model_dir});
+    var admitted_resident_model = if (allow_automatic_resident)
+        try acquireAutomaticMetalA4bResidentModel(&model_manager, &session_manager, opts, config)
+    else
+        null;
+    defer if (admitted_resident_model) |*handle| handle.release();
     const model = load: {
+        if (admitted_resident_model) |*handle| {
+            opts.a4b_residency_mode = .resident;
+            break :load handle.get();
+        }
         // Let CPU model discovery and admission run during cold CUDA startup.
         // Hold the primary-context reference until the session has acquired its
         // own. Joining here also fences failed loads before driver teardown.
@@ -604,18 +623,11 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         if (draft_model != null and opts.speculation_policy != .off and opts.speculative_k > 0) 1 else 0,
     );
 
-    if (opts.print_chat_template_status) {
-        print("chat_template={}\n", .{apply_chat_template});
-    }
-    if (opts.print_prompt) {
-        print("prompt:\n{s}\n", .{rendered_prompt});
-    }
-    if (opts.print_prompt_token_ids) {
-        print("prompt_token_ids:", .{});
-        for (prompt_encoded.ids[0..countPromptTokens(prompt_encoded.attention_mask)]) |id| {
-            print(" {d}", .{id});
-        }
-        print("\n", .{});
+    if (admitted_resident_model != null) {
+        if (prompt_tokens >= metal_long_prefill_chunk and prompt_tokens <= 3750)
+            opts.a4b_metal_long_prefill = true;
+        if (prompt_tokens <= 870 or opts.a4b_metal_long_prefill)
+            opts.mode = .eager;
     }
 
     // Qualified prepared native execution shares the same pipeline for text and
@@ -731,7 +743,6 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     const previous_metal_request = if (comptime build_options.enable_metal) blk: {
         if (!resident_decode) break :blk false;
         a4b_flags.resident_decode_request = true;
-        if (opts.print_timing) print("metal_a4b_resident_decode: enabled\n", .{});
         break :blk metal_runtime.antfly_metal_set_resident_decode_request(true);
     } else false;
     defer if (comptime build_options.enable_metal) {
@@ -776,7 +787,14 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         compiled_attachment_target == .whole_model and
         backend_kind == .metal and
         graph_mod.metal_executor.supportsSession(model.session);
-    const live_whole_model_route = liveWholeModelExecutorRequested(&opts, gpt_config) and
+    const live_executor_requested = liveWholeModelExecutorRequested(
+        &opts,
+        gpt_config,
+        model.session.backend(),
+        prompt_tokens,
+        admitted_resident_model != null and resident_decode,
+    );
+    const live_whole_model_route = live_executor_requested and
         backend_kind == .metal and
         !generation.NativeDecodeState.requiresDeepSeekV4CompressedCache(gpt_config) and
         config.draft_model == null and
@@ -860,13 +878,15 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         budget_max_tokens,
         admission_prefill_ceiling,
     ) catch |err| {
+        if (automaticMetalResidentRetry(admitted_resident_model != null, err))
+            return error.AutomaticMetalResidentAdmissionDeclined;
         if (err == error.MemoryBudgetExceeded) {
             printBudgetExceeded(model.session, &run_budget);
         }
         return err;
     };
 
-    var generation_resources = try acquireCliGenerationResources(
+    var generation_resources = acquireCliGenerationResources(
         &model_manager,
         model.session,
         if (draft_model) |draft| draft.session else null,
@@ -877,14 +897,33 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         &config.prefill_chunk_size,
         &run_budget,
         media_budget_credit.bytes,
-    );
+    ) catch |err| {
+        if (automaticMetalResidentRetry(admitted_resident_model != null, err))
+            return error.AutomaticMetalResidentAdmissionDeclined;
+        return err;
+    };
     defer generation_resources.release();
+
+    if (resident_decode and opts.print_timing) print("metal_a4b_resident_decode: enabled\n", .{});
+    if (opts.print_chat_template_status) {
+        print("chat_template={}\n", .{apply_chat_template});
+    }
+    if (opts.print_prompt) {
+        print("prompt:\n{s}\n", .{rendered_prompt});
+    }
+    if (opts.print_prompt_token_ids) {
+        print("prompt_token_ids:", .{});
+        for (prompt_encoded.ids[0..countPromptTokens(prompt_encoded.attention_mask)]) |id| {
+            print(" {d}", .{id});
+        }
+        print("\n", .{});
+    }
 
     // The live executor is an alternate implementation of this admitted
     // route, not an admission bypass. Reuse the effective KV dtype, capacity
     // policy, scheduler lease, and selected prefill geometry above.
     debugGenerateSetup("live whole-model executor probe begin", .{});
-    const live_whole_model_executed = if (automatic_prepared_runtime) false else tryRunLiveWholeModelExecutorGenerate(
+    const live_whole_model_executed = if (automatic_prepared_runtime or !live_executor_requested) false else tryRunLiveWholeModelExecutorGenerate(
         allocator,
         io,
         &opts,
@@ -6491,12 +6530,13 @@ fn liveWholeModelDeclineError(err: anyerror) bool {
 fn liveWholeModelExecutorRequestedForPreparedA4b(
     opts: *const Options,
     prepared_a4b: bool,
+    qualified_automatic_resident: bool,
 ) bool {
     if (opts.pipeline_stage != null or envFlagEnabled("TERMITE_METAL_DISABLE_LIVE_WHOLE_MODEL_EXECUTOR")) return false;
     const explicit_whole_model = opts.mode != null and opts.mode.? == .compiled and
         opts.compiled_target != null and opts.compiled_target.? == .whole_model;
-    if (explicit_whole_model and !prepared_a4b) return false;
-    if (!explicit_whole_model and opts.backend != .metal) return false;
+    if ((explicit_whole_model or qualified_automatic_resident) and !prepared_a4b) return false;
+    if (!explicit_whole_model and !qualified_automatic_resident and opts.backend != .metal) return false;
     return switch (opts.backend) {
         .auto, .native, .metal => true,
         else => false,
@@ -6506,10 +6546,16 @@ fn liveWholeModelExecutorRequestedForPreparedA4b(
 fn liveWholeModelExecutorRequested(
     opts: *const Options,
     gpt_config: gpt_mod.Config,
+    backend: backends.BackendType,
+    prompt_tokens: usize,
+    automatic_resident_decode: bool,
 ) bool {
+    const qualified_automatic_resident = opts.backend == .auto and backend == .metal and
+        (automatic_resident_decode or (opts.a4b_metal_long_prefill and qualifiesMetalLongPrefill(opts.*, prompt_tokens)));
     return liveWholeModelExecutorRequestedForPreparedA4b(
         opts,
         gemma4_runtime.supportsPreparedA4bRuntimeConfig(gpt_config),
+        qualified_automatic_resident,
     );
 }
 
@@ -6625,7 +6671,6 @@ fn tryRunLiveWholeModelExecutorGenerate(
     loaded_model_at: std.Io.Timestamp,
     encoded_prompt_at: std.Io.Timestamp,
 ) !bool {
-    if (!liveWholeModelExecutorRequested(opts, gpt_config)) return false;
     // Formatted streaming uses the generation pipeline's public-channel projection.
     if (opts.stream and !opts.raw_prompt) return false;
     if (generation.NativeDecodeState.requiresDeepSeekV4CompressedCache(gpt_config)) return false;
@@ -6784,12 +6829,14 @@ fn tryRunLiveWholeModelExecutorGenerate(
     var generated: usize = 0;
     var first_token_at: ?std.Io.Timestamp = null;
     while (generated < max_tokens) {
+        const continuation = generation.decodeContinuation(&gpt_config, config, max_tokens - generated);
         const sampled_token_i32: i32 = if (use_greedy_decode) blk: {
             if (generated == 0) break :blk try liveWholeModelFirstGreedyToken(&output, allocator, &gpt_config);
             const greedy = try runtime_model.decodeGreedy(allocator, .{
                 .token_id = all_token_ids.items[all_token_ids.items.len - 1],
                 .position = all_token_ids.items.len - 1,
                 .attention_mode = .paged_decode,
+                .continuation = continuation,
             });
             break :blk @intCast(greedy.token_id);
         } else if (generated != 0 and use_sample_decode) blk: {
@@ -6798,6 +6845,7 @@ fn tryRunLiveWholeModelExecutorGenerate(
                     .token_id = all_token_ids.items[all_token_ids.items.len - 1],
                     .position = all_token_ids.items.len - 1,
                     .attention_mode = .paged_decode,
+                    .continuation = continuation,
                 },
                 .sampling = sampling_config,
                 .token_history = all_token_ids.items,
@@ -8227,6 +8275,102 @@ fn a4bInferenceRequest(opts: Options) ?ops.A4bInferenceRequest {
         .prepared_pack = opts.a4b_prepared_pack,
         .drop_host_cache_after_load = opts.a4b_drop_host_cache_after_load,
     };
+}
+
+fn permitsAutomaticMetalA4bResidentLoad(opts: Options, config: generation.GenerationConfig) bool {
+    return !opts.a4b_options_explicit and opts.mode == null and opts.compiled_target == null and
+        (opts.backend == .auto or opts.backend == .metal) and opts.raw_prompt and
+        opts.image_count == 0 and opts.video_path == null and opts.audio_count == 0 and
+        opts.pipeline_stage == null and opts.draft_model == null and !opts.raw_decode_bench and
+        opts.max_tokens > 0 and opts.max_tokens <= 512 and opts.prefill_chunk_size == 0 and
+        !config.prompt_cache_enabled and !config.speculation_requested and isPureGreedyConfig(config) and
+        (if (opts.cache_dtype) |name| runtime.kv.pool.parseKvDType(name) == .f16 else true);
+}
+
+fn acquireAutomaticMetalA4bResidentModel(
+    manager: *model_manager_mod.ModelManager,
+    sessions: *const backends.SessionManager,
+    opts: Options,
+    config: generation.GenerationConfig,
+) !?model_manager_mod.ModelHandle {
+    if (comptime !build_options.enable_metal) return null;
+    if (!permitsAutomaticMetalA4bResidentLoad(opts, config)) return null;
+    if (sessions.preferred_backends.len == 0 or sessions.preferred_backends[0] != .metal) return null;
+    const flags = @import("util/a4b_feature_flags.zig");
+    if (!flags.residentDecodeEnvironmentUnspecified() or graphModeEnabled() or forcePrefillHostLogits() or
+        platform.env.getenv("TERMITE_METAL_DUMP_GENERATE_LOGITS_F32") != null or
+        platform.env.getenv("TERMITE_METAL_TEACHER_FORCE_TOKEN_IDS") != null or
+        (opts.cache_dtype == null and (platform.env.getenv("TERMITE_METAL_GEMMA_KV_DTYPE") != null or
+            platform.env.getenv("ANTFLY_INFERENCE_METAL_GEMMA_KV_DTYPE") != null))) return null;
+    if (!metal_runtime.isM4Max()) return null;
+    const memory = runtime.tier.memory.currentSystemMemoryInfo() orelse return null;
+    if (@as(u64, memory.total_bytes) < 32 * 1024 * 1024 * 1024) return null;
+
+    // Check the exact artifact before requesting a resident load so other
+    // models take the ordinary path without a failed managed load.
+    const allocator = sessions.allocator;
+    var manifest = manifest_mod.loadListingFromDir(allocator, opts.model_dir) catch return null;
+    defer manifest.deinit();
+    const model_config = session_factory.resolveA4bInferenceConfigForModelListing(
+        allocator,
+        opts.model_dir,
+        manifest,
+        null,
+    ) catch return null;
+    if (model_config == null) return null;
+
+    // The managed loader rechecks the artifact and leases the resident peak.
+    // A failed lease leaves the ordinary streamed load available.
+    return manager.acquireFromDirWithPreferredBackendsAndA4bRequest(
+        opts.model_dir,
+        &.{.metal},
+        false,
+        // Keep the model-level KV reservation small for this offline load.
+        // Generation separately leases the complete KV allocation.
+        .{ .residency_mode = .resident, .memory_budget_mb = 16 * 1024, .kv_budget_mb = 64 },
+    ) catch |err| switch (err) {
+        error.A4bUnsupportedArtifact,
+        error.A4bUnsupportedGeometry,
+        error.A4bBudgetTooSmall,
+        error.MemoryBudgetExceeded,
+        error.ResourceLimitExceeded,
+        error.ResourceTemporarilyUnavailable,
+        => null,
+        else => return err,
+    };
+}
+
+fn automaticMetalResidentRetry(automatically_admitted: bool, err: anyerror) bool {
+    if (!automatically_admitted) return false;
+    return switch (err) {
+        error.MemoryBudgetExceeded, error.ResourceLimitExceeded, error.ResourceTemporarilyUnavailable => true,
+        else => false,
+    };
+}
+
+test "automatic Metal resident retry only covers pre-generation memory denials" {
+    try std.testing.expect(automaticMetalResidentRetry(true, error.MemoryBudgetExceeded));
+    try std.testing.expect(automaticMetalResidentRetry(true, error.ResourceLimitExceeded));
+    try std.testing.expect(automaticMetalResidentRetry(true, error.ResourceTemporarilyUnavailable));
+    try std.testing.expect(!automaticMetalResidentRetry(false, error.ResourceLimitExceeded));
+    try std.testing.expect(!automaticMetalResidentRetry(true, error.UnsupportedOperation));
+}
+
+test "automatic Metal resident admission respects explicit execution and request policy" {
+    const config = generation.GenerationConfig{ .temperature = 0, .repetition_penalty = 1 };
+    var opts = try parseArgs(&.{ "model", "prompt", "--backend", "metal", "--raw-prompt", "--max-tokens", "512" });
+    try std.testing.expect(permitsAutomaticMetalA4bResidentLoad(opts, config));
+    opts.a4b_options_explicit = true;
+    try std.testing.expect(!permitsAutomaticMetalA4bResidentLoad(opts, config));
+    opts.a4b_options_explicit = false;
+    opts.mode = .compiled;
+    try std.testing.expect(!permitsAutomaticMetalA4bResidentLoad(opts, config));
+    opts.mode = null;
+    opts.cache_dtype = "f32";
+    try std.testing.expect(!permitsAutomaticMetalA4bResidentLoad(opts, config));
+    opts.cache_dtype = null;
+    opts.video_path = "video.mp4";
+    try std.testing.expect(!permitsAutomaticMetalA4bResidentLoad(opts, config));
 }
 
 const metal_long_prefill_chunk: usize = 896;
@@ -10060,8 +10204,22 @@ test "only explicit prepared A4B may route compiled whole model through live exe
         .mode = .compiled,
         .compiled_target = .whole_model,
     };
-    try std.testing.expect(!liveWholeModelExecutorRequestedForPreparedA4b(&opts, false));
-    try std.testing.expect(liveWholeModelExecutorRequestedForPreparedA4b(&opts, true));
+    try std.testing.expect(!liveWholeModelExecutorRequestedForPreparedA4b(&opts, false, false));
+    try std.testing.expect(liveWholeModelExecutorRequestedForPreparedA4b(&opts, true, false));
+}
+
+test "automatic resident Metal can use the live executor at medium and long counts" {
+    const opts: Options = .{
+        .model_dir = "/tmp/model",
+        .prompt = "hello",
+        .backend = .auto,
+        .mode = .eager,
+        .a4b_residency_mode = .resident,
+        .raw_prompt = true,
+    };
+    try std.testing.expect(!liveWholeModelExecutorRequestedForPreparedA4b(&opts, true, false));
+    try std.testing.expect(!liveWholeModelExecutorRequestedForPreparedA4b(&opts, false, true));
+    try std.testing.expect(liveWholeModelExecutorRequestedForPreparedA4b(&opts, true, true));
 }
 
 test "live whole-model route uses the shared KV capacity policy" {

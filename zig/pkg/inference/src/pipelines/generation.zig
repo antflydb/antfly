@@ -2108,7 +2108,7 @@ fn getenvBool(comptime name: [*:0]const u8) bool {
     return platform.env.getenvBool(name);
 }
 
-fn decodeContinuation(model: *const gpt_mod.Config, config: GenerationConfig, remaining: usize) graph_mod.model_runtime.DecodeContinuation {
+pub fn decodeContinuation(model: *const gpt_mod.Config, config: GenerationConfig, remaining: usize) graph_mod.model_runtime.DecodeContinuation {
     return .{
         .remaining_tokens = remaining,
         .primary_stop_token = if (config.ignore_eos) -1 else model.eos_token_id,
