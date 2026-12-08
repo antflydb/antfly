@@ -63,6 +63,11 @@ def _write_keyring(path: Path) -> None:
 
 class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
     auth_enabled = True
+    previous_metadata_index = 2
+
+    def __init__(self, binary, *, root_parent, previous_metadata_package=None):
+        self.previous_metadata_package = previous_metadata_package
+        super().__init__(binary, root_parent=root_parent)
 
     def _write_config(self):
         super()._write_config()
@@ -112,6 +117,11 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
 
     def _metadata_command(self, node_id):
         command = super()._metadata_command(node_id)
+        if (
+            self.previous_metadata_package
+            and node_id == self.previous_metadata_index + 1
+        ):
+            command[0] = self.previous_metadata_package
         command[command.index("--config") + 1] = str(self.metadata_configs[node_id - 1])
         return command
 
@@ -520,7 +530,18 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
     if binary.name != "antfly" or not binary.exists():
         pytest.skip(f"managed enrollment e2e requires the antfly binary: {binary}")
     monkeypatch.setenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD", AUTH_BOOTSTRAP_PASSWORD)
-    cluster = ManagedEnrollmentCluster(str(binary), root_parent=tmp_path)
+    previous_package = (
+        os.environ.get("ANTFLY_PRE_DOCUMENT_PATHS_BIN")
+        if request.node.callspec.params["multiple_fields"]
+        else None
+    )
+    if previous_package:
+        previous = Path(previous_package).resolve(strict=True)
+        assert previous.is_file() and not previous.samefile(binary)
+        previous_package = str(previous)
+    cluster = ManagedEnrollmentCluster(
+        str(binary), root_parent=tmp_path, previous_metadata_package=previous_package
+    )
     try:
         yield cluster
     finally:
@@ -561,6 +582,15 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
 
     origin = cluster.metadata_stable_leader_id(timeout_s=30)
     assert origin is not None, cluster.debug_logs()
+    prior_follower = cluster.previous_metadata_index
+    if cluster.previous_metadata_package and origin == prior_follower + 1:
+        process = cluster.metadata_procs[prior_follower]
+        process.kill()
+        process.wait(timeout=10)
+        origin = cluster.metadata_stable_leader_id(timeout_s=30)
+        assert origin is not None and origin != prior_follower + 1, cluster.debug_logs()
+        cluster.restart_crashed_node(metadata=True, index=prior_follower)
+        assert cluster.metadata_stable_leader_id(timeout_s=30) == origin
 
     # Crossing the four-range work page exercises the successor's sweep.
     ranges = 5 if failover else 1
@@ -630,23 +660,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
         }
     }
 
-    previous_package = (
-        os.environ.get("ANTFLY_PRE_DOCUMENT_PATHS_BIN") if multiple_fields else None
-    )
-    if previous_package:
-        previous = Path(previous_package).resolve(strict=True)
-        assert previous.is_file() and not previous.samefile(cluster.binary)
-        prior_follower = next(index for index in range(3) if index != origin - 1)
-        process = cluster.metadata_procs[prior_follower]
-        process.kill()
-        process.wait(timeout=10)
-        current_binary = cluster.binary
-        try:
-            cluster.binary = str(previous)
-            cluster.restart_crashed_node(metadata=True, index=prior_follower)
-        finally:
-            cluster.binary = current_binary
-        assert cluster.metadata_stable_leader_id(timeout_s=30) == origin
+    if cluster.previous_metadata_package:
         with connect(origin) as conn, pytest.raises(psycopg.Error) as blocked:
             conn.execute(sql)
         assert blocked.value.sqlstate == "53300", str(blocked.value)
@@ -655,6 +669,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
 
         cluster.metadata_procs[prior_follower].kill()
         cluster.metadata_procs[prior_follower].wait(timeout=10)
+        cluster.previous_metadata_package = None
         cluster.restart_crashed_node(metadata=True, index=prior_follower)
         assert cluster.metadata_stable_leader_id(timeout_s=30) == origin
 
