@@ -87,6 +87,10 @@ primary key and verify its catalog identity after a cold metadata restart. The
 surviving data quorum also recovers an acknowledged insert and commits an
 update and delete.
 
+Use `--sql-drop` with `--quepaxa-data` to retire a populated SQL table with
+no foreign-key parents. Both metadata voters must report the relation absent
+and still report it absent after a cold restart.
+
 ## Measured results
 
 | Protocol | Fault | p99 latency (ms) | Longest gap (ms) | Peer messages/write |

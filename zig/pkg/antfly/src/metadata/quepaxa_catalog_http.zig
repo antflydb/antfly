@@ -514,6 +514,25 @@ fn AdapterFor(comptime Group: type) type {
                     if (!supportsTableCatalogMutation(command.mutation)) return error.UnsupportedOperation;
                     return operations.mutateSqlCatalog(&session, a, request, command);
                 },
+                .fk_generation_publication_begin => |plan| {
+                    if (!request.fk_generation_publication_authority) return error.Forbidden;
+                    // This profile implements the relational shard source controls.
+                    if (plan.sql_drop == null or plan.parents.len != 0 or
+                        plan.table_retirement != null or plan.isDocumentSource()) return error.UnsupportedOperation;
+                    try session.ensureCatalogDecoderActivation(request, topology_protocol.sql_drop_generation_version);
+                    return operations.mutateFkGenerationPublication(&session, a, request, .{
+                        .plan_id = plan.id,
+                        .child_table_id = plan.child_before.table_id,
+                        .expected_revision = 0,
+                        .action = .begin,
+                        .plan = plan,
+                        .catalog_coverage = plan.catalog_coverage,
+                    });
+                },
+                .fk_generation_publication_mutate => |command| {
+                    if (command.action == .begin) return error.UnsupportedOperation;
+                    return operations.mutateFkGenerationPublication(&session, a, request, command);
+                },
                 else => {},
             }
             try reads.authorize(request, input);

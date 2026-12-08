@@ -14831,6 +14831,24 @@ pub const DataServer = struct {
     }
     fn applyFkGenerationSourceControl(self: *DataServer, a: std.mem.Allocator, group: u64, table: []const u8, scope: ?*antfly.public_api.ProvisionedKernelOwnerSource.NativeRetirementScope, request: antfly.db.types.BatchRequest, term: ?u64, context: antfly.public_api.operation.RequestContext) !void {
         if (scope) |retirement| return retirement.apply(a, request, context);
+        if (self.quepaxa_shards) |host| switch (host.route(group)) {
+            .mounted => |mounted| {
+                const catalog = self.write_source.catalog;
+                var budget = catalog.budget(null);
+                budget.deadline_ns = @min(
+                    budget.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }) orelse std.math.maxInt(u64),
+                    budget.nowNs() +| 5 * std.time.ns_per_s,
+                );
+                budget.cancellation = context.cancellation;
+                var fence = try captureQuePaxaWriteFence(a, catalog, group, table, budget);
+                fence.admission_deadline_ns = budget.deadline_ns;
+                fence.admission_deadline_io = budget.io;
+                fence.admission_cancellation = context.cancellation;
+                return mounted.retireSqlDrop(a, fence, table, request, context.cancellation);
+            },
+            .unavailable => return error.GenerationAdmissionPending,
+            .raft => {},
+        };
         return self.applyFkGenerationControl(a, group, table, request, term);
     }
     fn attestFkGenerationSourceReceipt(self: *DataServer, a: std.mem.Allocator, group: u64, table: []const u8, scope: ?*antfly.public_api.ProvisionedKernelOwnerSource.NativeRetirementScope, receipt: antfly.public_api.relational_fk_generation_publication.SourceReceipt, applied: @import("antfly_local_sources").storage_db_relational_integrity_generation_admission.AppliedReceipt, context: antfly.public_api.operation.RequestContext) !antfly.public_api.relational_fk_generation_publication.SourceReceipt {
@@ -14941,7 +14959,15 @@ pub const DataServer = struct {
             null;
         defer if (retirement_scope) |*retirement| retirement.deinit();
         const native_scope: ?*antfly.public_api.ProvisionedKernelOwnerSource.NativeRetirementScope = if (retirement_scope) |*retirement| retirement else null;
-        const leader_term = if (native_scope != null) null else try self.fkGenerationControlTerm(group_id, table_name, decision.child_before.sql_persistence, context);
+        const quepaxa_drop = if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
+            .mounted => supported: {
+                if (native_lane or !decision.sql_drop_control) return error.UnsupportedOperation;
+                break :supported true;
+            },
+            .unavailable => return error.GenerationAdmissionPending,
+            .raft => false,
+        } else false;
+        const leader_term = if (native_scope != null or quepaxa_drop) null else try self.fkGenerationControlTerm(group_id, table_name, decision.child_before.sql_persistence, context);
         if (decision.document_source) return self.documentRetirementSourceControl(scratch, alloc, table_name, group_id, request, decision, leader_term, native_scope, context);
         if (decision.sql_drop_control and request.action == .install) return error.InvalidGenerationPublication;
         if (decision.child_before.table_id != request.child_table_id or
@@ -20082,6 +20108,15 @@ pub const DataServer = struct {
         }
     };
 
+    fn captureQuePaxaWriteFence(alloc: std.mem.Allocator, source: antfly.public_api.table_catalog.CatalogSource, group: u64, table: []const u8, budget: antfly.public_api.table_catalog.RoutingBudget) !antfly.metadata_api.CatalogRouteFence {
+        var routing = (try antfly.public_api.table_catalog.tableRoutingSnapshotForWriteWithBudget(alloc, source, table, budget)) orelse return error.TableNotFound;
+        defer routing.deinit(alloc);
+        for (routing.ranges) |range| {
+            if (range.group_id == group) return routing.fenceForRoute(routing.routeForRange(range));
+        }
+        return error.TopologyChanged;
+    }
+
     /// Leader seed preparation is an optimization, never a precondition of the
     /// write: a write whose preparation lost a race is prepared again, then
     /// proposed without a packet so its seeds are accepted at apply. A
@@ -20104,14 +20139,7 @@ pub const DataServer = struct {
                 const clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.dataRaftIo());
                 budget.deadline_ns = @min(budget.deadlineFrom(.{ .deadline_ns = route.admission_deadline_ns, .io = clock.io }) orelse std.math.maxInt(u64), budget.nowNs() +| leader_wait_ns);
                 budget.cancellation = route.visibility_cancellation;
-                const fence = route.write_route_fence orelse captured: {
-                    var routing = (try antfly.public_api.table_catalog.tableRoutingSnapshotForWriteWithBudget(alloc, source, table_name, budget)) orelse return error.TableNotFound;
-                    defer routing.deinit(alloc);
-                    for (routing.ranges) |range| {
-                        if (range.group_id == group_id) break :captured routing.fenceForRoute(routing.routeForRange(range));
-                    }
-                    return error.TopologyChanged;
-                };
+                const fence = route.write_route_fence orelse try captureQuePaxaWriteFence(alloc, source, group_id, table_name, budget);
                 var bounded = fence;
                 bounded.admission_deadline_ns = @min(source.routeFenceDeadline(fence) orelse std.math.maxInt(u64), budget.deadline_ns.?);
                 bounded.admission_deadline_io = budget.io;
@@ -27860,7 +27888,7 @@ pub const DataServer = struct {
                 },
                 .binding = .{ .table = table.name, .table_id = table.table_id, .metadata_group = catalog.metadata_group_id, .metadata_incarnation = catalog.metadata_incarnation },
                 .executor = host.executor.executor(),
-                .peer = .{ .key = host.key, .peer_resolver = host.endpoints.resolver(), .max_frame_bytes = 16 * 1024 * 1024, .request_timeout_ms = 1000, .decoder_version = @import("quepaxa_table.zig").transaction_protocol },
+                .peer = .{ .key = host.key, .peer_resolver = host.endpoints.resolver(), .max_frame_bytes = 16 * 1024 * 1024, .request_timeout_ms = 1000, .decoder_version = @import("quepaxa_table.zig").retirement_protocol },
                 .apply = apply,
                 .projection = projection,
             });

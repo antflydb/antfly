@@ -39,6 +39,7 @@ const linked_storage = @import("storage_source_options").control_only;
 // This profile supports revisioned rows on both physical and linked owners.
 pub const row_protocol = protocol.batch_row_producer_protocol_version;
 pub const transaction_protocol = protocol.batch_nonhistory_producer_protocol_version;
+pub const retirement_protocol = protocol.batch_sql_drop_control_protocol_version;
 
 /// Provision this binding independently on each voter, including on restart.
 /// The manifest and authenticated peer frames use its application ID. Slot one
@@ -283,6 +284,14 @@ pub const TableHost = struct {
         try entry.work.batch(entry.work.ptr, a, fence, table, req, cancellation, token, receipt);
     }
 
+    /// Only the source control with a validated metadata decision calls this.
+    pub fn retireSqlDrop(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken) !void {
+        try local.storage_db_relational_integrity_topology_contract.validateSqlDropBatch(req);
+        const entry = (try self.acquire(fence.route.group_id)) orelse return error.GenerationAdmissionPending;
+        defer self.release(entry);
+        try entry.writes.batchGroupRoutedWithCancellation(a, fence, table, req, cancellation);
+    }
+
     pub fn readSafetyBarrier(self: *TableHost) ReadSafetyBarrier {
         return .{ .ptr = self, .vtable = &.{
             .wait_read_safe = wait,
@@ -362,6 +371,7 @@ pub const TableHost = struct {
 
     fn routed(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken) anyerror!void {
         const self: *TableHost = @ptrCast(@alignCast(ptr));
+        if (req.relational_topology != null) return error.UnsupportedTableCommand;
         try cancellation.check();
         const entry = (try self.acquire(fence.route.group_id)) orelse return error.PreDispatchDecisionAdmissionUnavailable;
         defer self.release(entry);
@@ -713,6 +723,15 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     .range_id = expected.range_id,
                 })) return error.IdentityNamespaceMismatch;
                 try validateArtifactCommand(a, req);
+            } else if (req.relational_topology) |control| {
+                if (self.binding.native_first or !control.sql_drop_control or
+                    (control.action != .begin and control.action != .cancel_child_generation_source)) return error.UnsupportedTableCommand;
+                try @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.validateSqlDropBatch(req);
+                if (control.fence.owner_group_id != group or !control.fence.namespace.eql(.{
+                    .table_id = fence.table_id,
+                    .shard_id = fence.route.identity_namespace.shard_id,
+                    .range_id = fence.route.range_id,
+                })) return error.IdentityNamespaceMismatch;
             } else if (req.transaction) |txn| {
                 if (self.binding.native_first or req.sync_level == .propose or req.restore_staging_scope != null or req.commit_requires == .direct_enrichments)
                     return error.UnsupportedTableCommand;
@@ -723,7 +742,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     else => return error.UnsupportedTableCommand,
                 }
             } else try requireRows(req);
-            const required_protocol = if (req.transaction != null) transaction_protocol else row_protocol;
+            const required_protocol = writeProtocol(req);
             if (try runtime.DataServer.requiredRaftBatchProtocolVersion(a, req) > required_protocol) return error.UnsupportedRaftBatchProtocolVersion;
             if (req.sync_level != .propose and !self.sink.supportsCommandResults()) return error.ApplicationResultsUnavailable;
 
@@ -853,10 +872,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         if (activation != 1) return error.WrongTableApplication;
                     }
                     const active = try projection.raftBatchProtocolVersionForRequest(group);
-                    if (active < row_protocol or active > transaction_protocol) return error.UnsupportedRaftBatchProtocolVersion;
-                    if (req.transaction != null and active < transaction_protocol) {
-                        try quorum.run(.admission, Peer.requireDecoderVersion, .{ self.peer, transaction_protocol });
-                        const activation = try @import("raft_batch.zig").encodeProtocolBarrier(a, table, transaction_protocol);
+                    if (active < row_protocol or active > retirement_protocol) return error.UnsupportedRaftBatchProtocolVersion;
+                    const required = writeProtocol(req);
+                    if (active < required) {
+                        try quorum.run(.admission, Peer.requireDecoderVersion, .{ self.peer, required });
+                        const activation = try @import("raft_batch.zig").encodeProtocolBarrier(a, table, required);
                         defer a.free(activation);
                         _ = quorum.run(.admission, Peer.submitAfter, .{ self.peer, prefix, random.int(u128) | 1, activation, random, self.max_rounds }) catch |err| switch (err) {
                             error.PrefixChanged => continue,
@@ -877,7 +897,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                             (try projection.currentMergeSourceState(temp, group)) != null or
                             (try projection.currentMergeReceiverState(temp, group)) != null) return error.TopologyChanged;
                     }
-                    encoded = try self.encodeRows(a, req, fence, catalog_cut, deadline, active);
+                    encoded = try self.encodeRows(a, req, fence, catalog_cut, deadline, required);
                     checkActive(source, fence, cancellation, deadline) catch |err| {
                         a.free(encoded);
                         return err;
@@ -966,7 +986,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const current = routing.fenceForRoute(fence.route);
             if (current.table_id != fence.table_id or current.metadata_group_id != fence.metadata_group_id or
                 !std.meta.eql(current.metadata_incarnation, fence.metadata_incarnation) or current.topology_epoch != fence.topology_epoch) return error.TopologyChanged;
-            if (artifactNamespace(req) != null or req.transaction != null) {
+            if (artifactNamespace(req) != null or req.transaction != null or req.relational_topology != null) {
                 for (routing.ranges) |range| {
                     if (range.group_id == group and std.meta.eql(routing.routeForRange(range), fence.route)) break;
                 } else return error.TopologyChanged;
@@ -1087,7 +1107,7 @@ const QueuedRows = struct {
     fn singleKey(self: QueuedRows) ?[]const u8 {
         const req = self.req;
         const fence = self.fence;
-        if (self.work_token != null or req.transaction != null or req.sync_level != .write or req.timestamp_ns != 0 or req.commit_requires != null or
+        if (self.work_token != null or req.transaction != null or req.relational_topology != null or req.sync_level != .write or req.timestamp_ns != 0 or req.commit_requires != null or
             self.quorum.cancellation.ptr != null or fence.admission_cancellation.ptr != null or
             fence.native_participant != null or fence.admission_sql_relation_owner != null or
             fence.admission_relation_minter != null or fence.admission_relation_grant.len != 0 or
@@ -1263,6 +1283,12 @@ fn validateArtifactCommand(a: std.mem.Allocator, req: types.BatchRequest) !void 
     }
     if (req.artifact_publication != null) return local.storage_db_artifact_publication.validateRequest(a, req);
     return local.storage_db_artifact_publication_transport.validateBatchRequest(req);
+}
+
+fn writeProtocol(req: types.BatchRequest) u16 {
+    if (req.relational_topology != null) return retirement_protocol;
+    if (req.transaction != null) return transaction_protocol;
+    return row_protocol;
 }
 
 fn requireRows(req: types.BatchRequest) !void {

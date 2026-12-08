@@ -40,6 +40,11 @@ pub fn authorize(context: operation.RequestContext, input: Call) !void {
             try context.ensureActive();
             if (!context.row_policy_install_authority or table_id == 0) return error.Forbidden;
         },
+        .fk_generation_publication_status,
+        .fk_generation_publication_work,
+        .fk_generation_publication_source_decision,
+        .fk_generation_table_locked,
+        => if (!context.fk_generation_publication_authority) return error.Forbidden,
         .quepaxa_replica_admission => |query| try query.validate(),
         .resolve_many => |request| {
             if (request.sql_principal != null and !context.setting_admin) return error.Forbidden;
@@ -71,6 +76,10 @@ pub fn project(
         .sql_trigger_snapshot => |request| store.sqlTriggerSnapshot(a, group, request, context),
         .sql_catalog_outcome => |request| store.sqlCatalogOutcome(a, group, request),
         .policy_publication_status => |table_id| store.sqlPolicyPublicationStatusJson(a, group, table_id),
+        .fk_generation_publication_status => |id| store.fkGenerationPublicationStatusJson(a, group, id),
+        .fk_generation_publication_work => |after| store.fkGenerationPublicationWorkJson(a, group, after),
+        .fk_generation_publication_source_decision => |request| store.fkGenerationPublicationSourceDecisionJson(a, group, request),
+        .fk_generation_table_locked => |id| store.fkGenerationTableLockedJson(a, group, id),
         .quepaxa_replica_admission => |query| store.quepaxaReplicaAdmissionJson(a, group, query),
         .table_status => |target| store.listSystemCatalogTables(a, group, target.listing()),
         .list_tables => |query| store.listSystemCatalogTables(a, group, query),

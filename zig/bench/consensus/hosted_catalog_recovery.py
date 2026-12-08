@@ -236,7 +236,7 @@ def assert_definition_changes(cluster, node, table, admin_route, head, other_nod
     return final
 
 
-def assert_public_sql_recovery(cluster, processes, apis):
+def assert_public_sql_recovery(cluster, processes, apis, *, sql_drop=False):
     name = "sql_qualification"
     api = apis[100] + "/db/v1/sql"
     statement = f"CREATE TABLE {name} (id TEXT PRIMARY KEY, score BIGINT NOT NULL)"
@@ -272,23 +272,27 @@ def assert_public_sql_recovery(cluster, processes, apis):
             },
         )
         assert status == 200, (voter, status, body)
-        result = json.loads(body)
-        assert result is not None and result["table_id"] == table_id, result
-        return result
+        return json.loads(body)
+
+    def restart_majority():
+        for voter in (2, 3):
+            cluster.stop(voter)
+        for voter in (2, 3):
+            cluster.start(
+                voter,
+                "recover",
+                catalog=True,
+                initial_placement=True,
+                placement_backend="quepaxa",
+            )
+        await_ready(cluster, (2, 3))
 
     original = resolve(2)
+    assert original is not None and original["table_id"] == table_id, original
     assert resolve(3) == original
-    for voter in (2, 3):
-        cluster.stop(voter)
-    for voter in (2, 3):
-        cluster.start(
-            voter,
-            "recover",
-            catalog=True,
-            initial_placement=True,
-            placement_backend="quepaxa",
-        )
-    await_ready(cluster, (2, 3))
+    if sql_drop:
+        cluster.stop(1)
+    restart_majority()
     assert resolve(2) == original == resolve(3)
 
     deadline = time.monotonic() + 40
@@ -317,8 +321,9 @@ def assert_public_sql_recovery(cluster, processes, apis):
         assert status == 200 and json.loads(body)["rows_affected"] == 1, (status, body)
 
     write(api, f"INSERT INTO {name} (id, score) VALUES ('a', 10)")
-    processes[100].kill()
-    processes[100].wait(timeout=15)
+    if not sql_drop:
+        processes[100].kill()
+        processes[100].wait(timeout=15)
     survivor = apis[101] + "/db/v1/sql"
 
     def read(expected):
@@ -343,6 +348,29 @@ def assert_public_sql_recovery(cluster, processes, apis):
             time.sleep(0.4)
 
     read([["a", "10"]])
+    if sql_drop:
+        status, body = json_request(
+            api, "POST", {"statement": f"DROP TABLE {name}"}, timeout=25
+        )
+        reply = json.loads(body)
+        assert status in (200, 202), (status, reply)
+        assert reply["mutation_outcome"] in ("committed", "committed_pending"), reply
+        receipt = reply["ddl_receipt"]
+        assert int(receipt["table_id"]) == table_id, receipt
+        if status == 202:
+            assert receipt["fk_generation_publication_id"], receipt
+
+        deadline = time.monotonic() + 40
+        while True:
+            remaining = (resolve(2), resolve(3))
+            if remaining == (None, None):
+                break
+            assert time.monotonic() < deadline, remaining
+            time.sleep(0.5)
+        restart_majority()
+        assert resolve(2) is None and resolve(3) is None
+        return
+
     write(survivor, f"UPDATE {name} SET score = 11 WHERE id = 'a'")
     read([["a", "11"]])
     write(survivor, f"DELETE FROM {name} WHERE id = 'a'")
@@ -358,6 +386,7 @@ def assert_initial_placement(
     worker_probe=None,
     *,
     sql_ddl=False,
+    sql_drop=False,
 ):
     processes = {}
     logs = {}
@@ -653,11 +682,12 @@ def assert_initial_placement(
                     if all(
                         any((cluster.root / f"data-{i}").rglob(marker)) for i in ids
                     ):
-                        if sql_ddl:
+                        if sql_ddl or sql_drop:
                             assert_public_sql_recovery(
                                 cluster,
                                 processes,
                                 {i: stores[i]["api_url"] for i in ids},
+                                sql_drop=sql_drop,
                             )
                             return intents
                         if worker_probe is not None:
@@ -860,6 +890,7 @@ def exercise(
     worker_probe=None,
     *,
     sql_ddl=False,
+    sql_drop=False,
 ):
     with MetadataCluster(str(binary), root) as cluster:
         cluster.credentials.update(
@@ -867,11 +898,32 @@ def exercise(
             ANTFLY_SETTING_AUTHORITY_SECRET=secrets.token_hex(32),
             ANTFLY_SETTING_AUTHORITY_ISSUER="quepaxa-qualification-settings",
         )
-        cluster.start(1, "provision", catalog=True)
+
+        def provision(node):
+            cluster.start(
+                node,
+                "provision",
+                catalog=True,
+                initial_placement=sql_drop,
+                placement_backend="quepaxa" if sql_drop else "raft",
+            )
+
+        provision(1)
         await_ready(cluster, (1,), expected=503)
         for node in (2, 3):
-            cluster.start(node, "provision", catalog=True)
+            provision(node)
         await_ready(cluster, (1, 2, 3))
+        if sql_drop:
+            assert_initial_placement(
+                cluster,
+                data_binary,
+                2,
+                "/internal/v1/catalog/linearizable-snapshot",
+                quepaxa_data,
+                sql_drop=True,
+            )
+            return
+
         head_route = "/metadata/v1/head"
         status, body = request(cluster, 1, "GET", head_route)
         assert status == 200, (status, body)
@@ -1103,14 +1155,20 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("--data-binary", type=Path)
     parser.add_argument("--quepaxa-data", action="store_true")
-    parser.add_argument(
+    sql = parser.add_mutually_exclusive_group()
+    sql.add_argument(
         "--sql-ddl",
         action="store_true",
         help="Verify SQL table creation, cold metadata recovery and row writes after voter loss",
     )
+    sql.add_argument(
+        "--sql-drop",
+        action="store_true",
+        help="Verify SQL table retirement across cold metadata restarts",
+    )
     args = parser.parse_args()
-    if args.sql_ddl and not args.quepaxa_data:
-        parser.error("--sql-ddl requires --quepaxa-data")
+    if (args.sql_ddl or args.sql_drop) and not args.quepaxa_data:
+        parser.error("--sql-ddl and --sql-drop require --quepaxa-data")
     if args.quepaxa_data and args.data_binary is None:
         parser.error("--quepaxa-data requires --data-binary")
     with tempfile.TemporaryDirectory(prefix="quepaxa-catalog-") as root:
@@ -1120,8 +1178,16 @@ if __name__ == "__main__":
             args.data_binary.resolve() if args.data_binary else None,
             args.quepaxa_data,
             sql_ddl=args.sql_ddl,
+            sql_drop=args.sql_drop,
         )
-        exercise_raft_definitions(args.binary.resolve(), Path(root) / "raft")
+        if not args.sql_drop:
+            exercise_raft_definitions(args.binary.resolve(), Path(root) / "raft")
+    if args.sql_drop:
+        print(
+            "Public SQL DROP TABLE retired the populated table and the deletion "
+            "survived a cold metadata majority restart."
+        )
+        raise SystemExit(0)
     print(
         "Both metadata engines verified schema admission, stamped replacements and named index mutations. QuePaxa also verified signed requests, store report replay, engine exclusion and cold quorum recovery."
     )
