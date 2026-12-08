@@ -652,6 +652,8 @@ pub const Manifest = struct {
     input_fingerprint: Digest,
     config_digest: Digest,
     producer_recipe: []const u8 = "",
+    /// SHA-256 of the exact stored output from the same publication.
+    output_digest: ?Digest = null,
     frontier: []const u8 = "",
     published_at_ms: i64 = 0,
     inputs: []const ManifestInput = &.{},
@@ -667,6 +669,7 @@ pub fn encodeManifestAlloc(alloc: Allocator, m: Manifest) ![]u8 {
         manifest_format, m.version, m.generation, &m.input_fingerprint, &m.config_digest, m.published_at_ms,
     });
     try ctx.appendJsonString(alloc, &out, m.producer_recipe);
+    if (m.output_digest) |digest| try out.print(alloc, ",\"output_digest\":\"sha256:{x}\"", .{&digest});
     try out.appendSlice(alloc, ",\"frontier\":");
     try ctx.appendJsonString(alloc, &out, m.frontier);
     inline for (.{ "inputs", "absent" }) |name| {
@@ -743,8 +746,42 @@ pub fn decodeManifestAlloc(alloc: Allocator, raw: []const u8) !DecodedManifest {
     if (parsed.value != .object) return error.InvalidDependencyState;
     const version = parsed.value.object.get("version") orelse return error.InvalidDependencyState;
     const generation = parsed.value.object.get("generation") orelse return error.InvalidDependencyState;
-    if (version != .integer or generation != .integer) return error.InvalidDependencyState;
+    if (version != .integer or generation != .integer or version.integer < 0 or generation.integer < 0)
+        return error.InvalidDependencyState;
     return .{ .parsed = parsed, .version = @intCast(version.integer), .generation = @intCast(generation.integer) };
+}
+
+/// Load the published lineage only when it identifies these exact artifact
+/// bytes. The caller must read the bytes and the manifest from the same cut.
+pub fn loadBoundManifest(
+    alloc: Allocator,
+    reader: Reader,
+    doc_key: []const u8,
+    artifact: []const u8,
+    output: []const u8,
+) !?[]u8 {
+    var state = (try loadState(alloc, reader, null, doc_key, artifact)) orelse return null;
+    defer state.deinit(alloc);
+    if (state.published_version == 0) return null;
+    const key = try historyKeyAlloc(alloc, doc_key, artifact, state.published_version);
+    defer alloc.free(key);
+    const raw = (try reader.get(alloc, key)) orelse return null;
+    var transfer = false;
+    defer if (!transfer) alloc.free(raw);
+    var manifest = try decodeManifestAlloc(alloc, raw);
+    defer manifest.deinit();
+    if (manifest.version != state.published_version) return error.InvalidDependencyState;
+    const object = manifest.value().object;
+    const format = object.get("format") orelse return error.InvalidDependencyState;
+    if (format != .integer or format.integer != manifest_format) return error.InvalidDependencyState;
+    const encoded = object.get("output_digest") orelse return null;
+    if (encoded != .string or !std.mem.startsWith(u8, encoded.string, "sha256:")) return error.InvalidDependencyState;
+    const expected = parseRevision(encoded.string) orelse return error.InvalidDependencyState;
+    var actual: Digest = undefined;
+    Sha256.hash(output, &actual, .{});
+    if (!std.crypto.timing_safe.eql(Digest, expected, actual)) return null;
+    transfer = true;
+    return raw;
 }
 
 pub fn membershipDigest(members: []const ctx.ConsumedInput) Digest {
@@ -1028,6 +1065,7 @@ pub const PublishInput = struct {
     input_fingerprint: Digest,
     frontier: []const u8 = "",
     producer_recipe: []const u8 = "",
+    output_digest: ?Digest = null,
     published_at_ms: i64 = 0,
     inputs: []const ManifestInput = &.{},
     queries: []const ManifestQuery = &.{},
@@ -1262,6 +1300,7 @@ pub fn planPublish(alloc: Allocator, reader: Reader, plan: *Plan, doc_key: []con
             .input_fingerprint = input.input_fingerprint,
             .config_digest = input.capture.config_digest,
             .producer_recipe = input.producer_recipe,
+            .output_digest = input.output_digest,
             .frontier = input.frontier,
             .published_at_ms = input.published_at_ms,
             .inputs = input.inputs,
@@ -2332,6 +2371,37 @@ test "residual subscription values filter invalidation per subscriber and snapsh
     const due = try planDrainDebounced(alloc, store.reader(), &plan, 9000, 4);
     defer freeTargets(alloc, due);
     try testing.expectEqual(@as(usize, 1), due.len);
+}
+
+test "context output manifest binds exact bytes and cannot certify a legacy output on reuse" {
+    const alloc = testing.allocator;
+    var store = MemoryStore{ .alloc = alloc };
+    defer store.deinit();
+    var plan = Plan.init(alloc);
+    defer plan.deinit();
+    const capture = try planRegister(alloc, store.reader(), &plan, "doc", "summary", &.{}, @splat(1));
+    try commit(&store, &plan);
+    const output = "captured source content";
+    var digest: Digest = undefined;
+    Sha256.hash(output, &digest, .{});
+    var input: PublishInput = .{ .capture = capture, .tuples = &.{}, .input_fingerprint = @splat(2) };
+    _ = try planPublish(alloc, store.reader(), &plan, "doc", "summary", input);
+    try commit(&store, &plan);
+    try testing.expect((try loadBoundManifest(alloc, store.reader(), "doc", "summary", output)) == null);
+
+    input.output_digest = digest;
+    input.new_version = false;
+    _ = try planPublish(alloc, store.reader(), &plan, "doc", "summary", input);
+    try commit(&store, &plan);
+    try testing.expect((try loadBoundManifest(alloc, store.reader(), "doc", "summary", output)) == null);
+
+    input.new_version = true;
+    _ = try planPublish(alloc, store.reader(), &plan, "doc", "summary", input);
+    try commit(&store, &plan);
+    const manifest = (try loadBoundManifest(alloc, store.reader(), "doc", "summary", output)).?;
+    defer alloc.free(manifest);
+    try testing.expect((try loadBoundManifest(alloc, store.reader(), "doc", "summary", "different bytes")) == null);
+    try testing.expect((try loadBoundManifest(alloc, store.reader(), "other", "summary", output)) == null);
 }
 
 test "publish intents promote only for the recorded output and generation" {

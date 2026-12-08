@@ -15266,6 +15266,35 @@ pub const DB = struct {
         return self.core.getStoreValue(alloc, key);
     }
 
+    pub const ContextArtifactPublication = struct {
+        payload: []u8,
+        manifest: []u8,
+
+        pub fn deinit(self: ContextArtifactPublication, alloc: Allocator) void {
+            alloc.free(self.payload);
+            alloc.free(self.manifest);
+        }
+    };
+
+    /// Trusted owner read for context assets. The payload and its lineage
+    /// come from one snapshot. A caller must authorize the sources named
+    /// in the manifest before exposing the payload to a principal.
+    pub fn readContextArtifactPublication(self: *DB, alloc: Allocator, doc_key: []const u8, artifact: []const u8) !?ContextArtifactPublication {
+        const key = try internal_keys.artifactNamedPrefixAlloc(alloc, doc_key, "asset", artifact);
+        defer alloc.free(key);
+        var read = try self.core.store.beginReadTxn();
+        defer read.abort();
+        const raw = read.get(key) catch |err| switch (err) {
+            error.NotFound => return null,
+            else => return err,
+        };
+        var reader: context_dependency_store.TxnReader(@TypeOf(read)) = .{ .txn = &read };
+        const manifest = (try context_dependency_store.loadBoundManifest(alloc, reader.reader(), doc_key, artifact, raw)) orelse
+            return error.ArtifactLineageUnavailable;
+        errdefer alloc.free(manifest);
+        return .{ .payload = try alloc.dupe(u8, raw), .manifest = manifest };
+    }
+
     /// Direct reverse lineage of an input revision on this shard.
     pub fn contextImpact(self: *DB, alloc: Allocator, table_id: []const u8, input_key: []const u8, revision: ?context_dependency_store.Digest, resume_after: []const u8, limit: usize) !context_dependency_store.ImpactPage {
         var reader = try context_dependency_db.StoreReader.init(self.core.store);
@@ -174737,6 +174766,17 @@ test "db context sources evaluate antfly filter trees with storage row filters" 
     defer alloc.free(manifest);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "n:3") != null);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "n:2") == null);
+    const publication = (try db.readContextArtifactPublication(alloc, "doc:a", "summary")).?;
+    defer publication.deinit(alloc);
+    try std.testing.expect(publication.payload.len != 0);
+    try std.testing.expectEqualStrings(manifest, publication.manifest);
+    const artifact_key = try internal_keys.artifactNamedPrefixAlloc(alloc, "doc:a", "asset", "summary");
+    defer alloc.free(artifact_key);
+    var rewrite = try db.core.store.beginWriteTxn();
+    errdefer rewrite.abort();
+    try rewrite.put(artifact_key, "a replacement without lineage");
+    try rewrite.commit();
+    try std.testing.expectError(error.ArtifactLineageUnavailable, db.readContextArtifactPublication(alloc, "doc:a", "summary"));
 }
 
 const ContextReplicaPair = struct {
