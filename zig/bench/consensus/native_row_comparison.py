@@ -94,9 +94,17 @@ def trial(
     clients=None,
     raft_routed=False,
     local_batch_limit=None,
+    native_first=False,
 ):
     nodes = [
-        Replica(binary, root, i, local_batch_limit=local_batch_limit) for i in range(3)
+        Replica(
+            binary,
+            root,
+            i,
+            local_batch_limit=local_batch_limit,
+            native_first=native_first,
+        )
+        for i in range(3)
     ]
     values = {
         f"doc-{i:06d}": {
@@ -222,6 +230,17 @@ def main():
     parser.add_argument("--pairs", type=int, default=4)
     parser.add_argument("--require-paired-wal", action="store_true")
     parser.add_argument("--require-follower-wal", action="store_true")
+    application_profiles = parser.add_mutually_exclusive_group()
+    application_profiles.add_argument(
+        "--native-first",
+        action="store_true",
+        help="use native-first application on the QuePaxa candidate",
+    )
+    application_profiles.add_argument(
+        "--compare-native-first",
+        action="store_true",
+        help="run both application profiles on the same QuePaxa candidate",
+    )
     parser.add_argument("--batches", type=int, default=96)
     parser.add_argument("--rows-per-batch", type=int, nargs="+", default=[1, 8])
     parser.add_argument(
@@ -279,10 +298,18 @@ def main():
         executables.extend(
             (candidate, "quepaxa", "routed", limit) for limit in args.local_batch_limits
         )
+    configurations = []
+    for executable in executables:
+        if executable[0] == candidate and args.compare_native_first:
+            configurations.extend([(*executable, False), (*executable, True)])
+        else:
+            configurations.append(
+                (*executable, args.native_first and executable[0] == candidate)
+            )
     for pair in range(args.pairs):
-        order = executables if pair % 2 == 0 else list(reversed(executables))
+        order = configurations if pair % 2 == 0 else list(reversed(configurations))
         for size, clients in product(args.rows_per_batch, args.clients or [None]):
-            for binary, protocol, write_path, local_batch_limit in order:
+            for binary, protocol, write_path, local_batch_limit, native_first in order:
                 with tempfile.TemporaryDirectory(
                     prefix="antfly-native-row-"
                 ) as directory:
@@ -297,6 +324,7 @@ def main():
                         clients,
                         protocol == "raft" and write_path == "routed",
                         local_batch_limit,
+                        native_first,
                     )
                 print(
                     json.dumps(
@@ -304,6 +332,11 @@ def main():
                             "pair": pair + 1,
                             "binary_sha256": digests[binary],
                             "protocol": protocol,
+                            **(
+                                {"native_first": native_first}
+                                if args.native_first or args.compare_native_first
+                                else {}
+                            ),
                             **({"write_path": write_path} if args.raft_routed else {}),
                             **({"clients": clients} if clients is not None else {}),
                             **(

@@ -2656,11 +2656,32 @@ pub const RaftTableApplyStateMachine = struct {
     /// drains, then deinitialize it before closing the table delegate.
     pub const QuePaxaResults = struct {
         table: *RaftTableApplyStateMachine,
+        native_first: ?NativeFirst = null,
         pending: ?ApplyOutcomeToken = null,
         term: u64 = 0,
 
+        pub const NativeFirst = struct {
+            application: u64,
+            table_name: []const u8,
+            boundary: ?struct {
+                ptr: *anyopaque,
+                visit: *const fn (*anyopaque, Phase) anyerror!void,
+            } = null,
+
+            pub const Phase = enum { native_applied, projection_applied };
+
+            fn visit(self: NativeFirst, phase: Phase) !void {
+                if (self.boundary) |boundary| try boundary.visit(boundary.ptr, phase);
+            }
+        };
+
         pub fn observer(self: *@This()) antfly.raft.state_machine.QuePaxaCheckpointedApply.Observer {
-            return .{ .ptr = self, .apply = observe, .rejection = rejection };
+            return .{
+                .ptr = self,
+                .native_first_application = if (self.native_first) |profile| profile.application else null,
+                .apply = observe,
+                .rejection = rejection,
+            };
         }
 
         pub fn deinit(self: *@This()) void {
@@ -2670,6 +2691,20 @@ pub const RaftTableApplyStateMachine = struct {
 
         fn observe(ptr: *anyopaque, composite: raft_engine.runtime.storage_iface.StateMachine, group_id: u64, entry: raft_engine.core.Entry) !antfly.raft.state_machine.QuePaxaCheckpointedApply.Observation {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.native_first) |profile| {
+                if (comptime linked_storage) return error.StorageKernelOwnerUnavailable;
+                if (entry.entry_type == .normal and data_raft_batch.looksLikeEnvelope(entry.data)) {
+                    const alloc = self.table.alloc;
+                    var decoded = try data_raft_batch.decodeForApply(alloc, entry.data);
+                    defer decoded.deinit(alloc);
+                    if (decoded == .batch and decoded.batch.history_commit_time_ns == null and
+                        decoded.batch.batch.req.hasOnlyOrdinaryDocumentEffects())
+                    {
+                        if (decoded.batch.storage_owner_descriptor != null or !std.mem.eql(u8, profile.table_name, decoded.batch.table_name)) return error.WrongTableApplication;
+                        return try self.applyNativeThenProjection(profile, group_id, entry, decoded.batch.batch.req);
+                    }
+                }
+            }
             if (self.pending) |token| {
                 if (token.group_id != group_id or token.index != entry.index or self.term != entry.term)
                     return error.WrongApplicationResult;
@@ -2689,6 +2724,41 @@ pub const RaftTableApplyStateMachine = struct {
                 .succeeded => .{},
                 .failed => |failure| .{ .rejection = @tagName(failure), .primary_effect_absent = evidence.primary_effect_absent },
                 .pending, .unknown => error.RaftBatchWriteOutcomeUnknown,
+            };
+        }
+
+        fn applyNativeThenProjection(self: *@This(), profile: NativeFirst, group_id: u64, entry: raft_engine.core.Entry, req: antfly.db.types.BatchRequest) !antfly.raft.state_machine.QuePaxaCheckpointedApply.Observation {
+            const RowProjectionOutcome = @import("storage/raft_apply_store.zig").RowProjectionOutcome;
+            const table = self.table;
+            const projection = table.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+            const outcome = (projection.rowProjectionBeforeNative(group_id, entry, req) catch |err| return normalizeProjectionRetry(err)) orelse blk: {
+                var primary_effect_absent = false;
+                const native = table.applyDocumentBatchForEntry(group_id, entry.index, entry.term, profile.table_name, req, null, null, false, &primary_effect_absent);
+                const resolved = if (native) |_| RowProjectionOutcome.applied else |err| rejected: {
+                    const failure = ExpectedApplyFailure.forRequest(err, req) orelse return normalizeProjectionRetry(err);
+                    if (!primary_effect_absent) return error.RaftApplyWriterUnavailable;
+                    break :rejected try RowProjectionOutcome.rejected(@tagName(failure));
+                };
+                try profile.visit(.native_applied);
+                projection.projectResolvedRows(group_id, entry, resolved) catch |err| return normalizeProjectionRetry(err);
+                break :blk resolved;
+            };
+            const failure = if (outcome.rejection()) |tag|
+                std.meta.stringToEnum(ExpectedApplyFailure, tag) orelse return error.UnsupportedApplicationResult
+            else
+                null;
+            try profile.visit(.projection_applied);
+            try table.publishAppliedReady(group_id, 0, &.{entry}, entry.index);
+            if (failure) |tag| {
+                return .{ .rejection = @tagName(tag), .primary_effect_absent = true };
+            }
+            return .{};
+        }
+
+        fn normalizeProjectionRetry(err: anyerror) anyerror {
+            return switch (err) {
+                error.SplitSourceProjectionNotReady, error.WriterLocked, error.ArtifactCatalogDrift, error.RetainedEffectsFull, error.HistoryFull, error.RowPolicyReadersActive, error.OnlineSourcePinPending, error.StorageBusy, error.StorageReadTemporarilyUnavailable, error.ResourceBudgetExceeded, error.RestoreProjectionCatchUpPending => error.RaftApplyWriterUnavailable,
+                else => err,
             };
         }
 
@@ -2868,7 +2938,7 @@ pub const RaftTableApplyStateMachine = struct {
                             // Transaction conflicts are deterministic command
                             // results, not state-machine failures. Every replica
                             // rejects the prepare at this log index and continues.
-                            self.recordApplyRejection(group_id, entry.index, entry.term, failure, failure == .intent_conflict and primary_effect_absent);
+                            self.recordApplyRejection(group_id, entry.index, entry.term, failure, failure == .intent_conflict and primary_effect_absent and decoded.batch.req.writes.len == 0 and decoded.batch.req.deletes.len == 0);
                             std.log.debug("data raft document apply rejected group_id={} index={} table={s} transaction_phase={s} err={s}", .{
                                 group_id,
                                 entry.index,

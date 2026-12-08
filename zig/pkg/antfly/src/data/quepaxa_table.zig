@@ -44,12 +44,14 @@ pub const Binding = struct {
     table_id: u64,
     metadata_group: u64,
     metadata_incarnation: metadata.MetadataClusterIncarnation,
+    native_first: bool = false,
 
     pub fn applicationId(self: Binding) !u64 {
         if (self.table.len == 0 or self.table_id == 0 or self.metadata_group == 0 or !incarnation.isValid(self.metadata_incarnation))
             return error.InvalidTableBinding;
         var hash = std.crypto.hash.Blake3.init(.{});
-        hash.update("antfly-quepaxa-routed-table-v1");
+        if (linked_storage and self.native_first) return error.StorageKernelOwnerUnavailable;
+        hash.update(if (self.native_first) "antfly-quepaxa-native-first-table-v1" else "antfly-quepaxa-routed-table-v1");
         hash.update(&self.metadata_incarnation);
         var fields: [18]u8 = undefined;
         std.mem.writeInt(u16, fields[0..2], row_protocol, .big);
@@ -64,6 +66,11 @@ pub const Binding = struct {
     }
 
     fn activation(self: Binding, a: std.mem.Allocator) ![]u8 {
+        if (self.native_first) return std.json.Stringify.valueAlloc(a, .{ .table = self.table, .protocol_barrier = row_protocol, .batch = null, .quepaxa_native_first_v1 = .{
+            .metadata_group = self.metadata_group,
+            .incarnation = @as([]const u8, &self.metadata_incarnation),
+            .table_id = self.table_id,
+        } }, .{});
         return std.json.Stringify.valueAlloc(a, .{ .table = self.table, .protocol_barrier = row_protocol, .batch = null, .quepaxa_table_v1 = .{
             .metadata_group = self.metadata_group,
             .incarnation = @as([]const u8, &self.metadata_incarnation),
@@ -180,6 +187,13 @@ pub const TableHost = struct {
         const binding = table.binding;
         const application = try binding.applicationId();
         if (cfg.application != application) return error.WrongTableApplication;
+        if (binding.native_first) {
+            if (comptime @hasDecl(@TypeOf(table.sink.*), "nativeFirstApplication")) {
+                if (table.sink.nativeFirstApplication() != @as(?u64, application)) return error.WrongTableApplication;
+            } else {
+                return error.ApplicationResultsUnavailable;
+            }
+        }
         if (cfg.node != self.node or binding.metadata_group != self.metadata_group or
             !std.meta.eql(binding.metadata_incarnation, self.metadata_incarnation)) return error.WrongTableHost;
 
@@ -539,10 +553,12 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     break;
                 }
                 const result = self.peer.commandResult(index, id, encoded, self.sink) catch return error.RaftBatchWriteOutcomeUnknown;
-                if (req.writes.len == 0 and req.deletes.len == 0 and result.primary_effect_absent and
-                    (result.rejection orelse error.RaftBatchWriteOutcomeUnknown) == error.IntentConflict)
-                {
-                    if (may_have_effects) |flag| flag.* = false;
+                if (result.rejection) |rejection| {
+                    if (result.primary_effect_absent and (self.binding.native_first or
+                        (req.writes.len == 0 and req.deletes.len == 0 and rejection == error.IntentConflict)))
+                    {
+                        if (may_have_effects) |flag| flag.* = false;
+                    }
                 }
                 _ = try result.requireSuccess();
                 return;
@@ -576,8 +592,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const record = catalog.findTableByName(routing.snapshot.value.tables, table) orelse return error.TopologyChanged;
             if (routing.has_dag or record.sql_persistence != null or record.sql_materialized_view_id != null or
                 record.storage.engine != .local or record.storage_migration != null) return error.UnsupportedTableCommand;
-            if (grouped and (record.schema_json.len != 0 or record.read_schema_json.len != 0 or !std.mem.eql(u8, record.indexes_json, "{}") or
-                !std.mem.eql(u8, record.replication_sources_json, "[]") or record.restore_backup_id.len != 0)) return error.IncompatibleQueuedRows;
+            if ((grouped or self.binding.native_first) and (record.schema_json.len != 0 or record.read_schema_json.len != 0 or !std.mem.eql(u8, record.indexes_json, "{}") or
+                !std.mem.eql(u8, record.replication_sources_json, "[]") or record.restore_backup_id.len != 0))
+                return if (grouped) error.IncompatibleQueuedRows else error.UnsupportedTableCommand;
             const current = routing.fenceForRoute(fence.route);
             if (current.table_id != fence.table_id or current.metadata_group_id != fence.metadata_group_id or
                 !std.meta.eql(current.metadata_incarnation, fence.metadata_incarnation) or current.topology_epoch != fence.topology_epoch) return error.TopologyChanged;

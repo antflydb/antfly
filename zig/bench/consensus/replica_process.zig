@@ -79,6 +79,13 @@ const Fault = struct {
         });
     }
 
+    fn nativeFirstBoundary(ptr: *anyopaque, phase: antfly.data.runtime.RaftTableApplyStateMachine.QuePaxaResults.NativeFirst.Phase) !void {
+        try documentBoundary(ptr, switch (phase) {
+            .native_applied => .document,
+            .projection_applied => .projection,
+        });
+    }
+
     fn visit(self: *Fault, point: Cut) !void {
         if (point == .none or self.armed.load(.acquire) != point) return;
         try std.Io.File.stdout().writeStreamingAll(self.io, switch (point) {
@@ -183,6 +190,10 @@ const Sink = struct {
     }
     pub fn supportsCommandResults(self: *Sink) bool {
         return if (self.checkpoint) |cp| cp.supportsCommandResults() else false;
+    }
+
+    pub fn nativeFirstApplication(self: *Sink) ?u64 {
+        return if (self.checkpoint) |cp| cp.nativeFirstApplication() else null;
     }
 
     pub fn commandResult(self: *Sink, id: u64, index: u64, value: u256, hash: [32]u8) !antfly.common.replicated_write.CommandResult {
@@ -311,6 +322,19 @@ const Control = struct {
             var row = (try reads.source().lookup(a, "docs", key, opts, consistency)) orelse return out.writeAll("null\n");
             defer row.deinit(a);
             return out.print("{s}\n", .{row.json});
+        }
+        if (std.mem.eql(u8, op, "raw-row")) {
+            const key = args.next() orelse return error.InvalidCommand;
+            const rows = try self.store.groupState(a, group);
+            defer {
+                for (rows) |row| {
+                    a.free(row.key);
+                    a.free(row.value);
+                }
+                a.free(rows);
+            }
+            for (rows) |row| if (std.mem.eql(u8, row.key, key)) return out.print("{s}\n", .{row.value});
+            return out.writeAll("null\n");
         }
         if (std.mem.eql(u8, op, "scan-range")) {
             const reads = self.table_reads orelse return error.MissingTableMount;
@@ -577,6 +601,7 @@ pub fn main(init: std.process.Init) !void {
         .table_id = if (group == 162) 8 else 9,
         .metadata_group = 1,
         .metadata_incarnation = if (replacement_catalog) "22222222222222222222222222222222".* else doc.fixture_incarnation,
+        .native_first = table_mode and std.mem.eql(u8, init.environ_map.get("ANTFLY_TEST_QUEPAXA_NATIVE_FIRST") orelse "", "1"),
     };
     const cfg: Log.Config = .{ .node = voters[node], .group = group, .epoch = if (join or installed) 2 else 1, .members = voters, .incarnation = if (metadata_mode) (if (replacement_catalog) "22222222222222222222222222222222".* else "0123456789abcdef0123456789abcdef".*) else null, .application = if (bound_metadata) antfly.metadata.quepaxa_jobs.bound_application_id else if (metadata_mode) antfly.metadata.quepaxa_jobs.history_application_id else if (table_mode) try table_binding.applicationId() else if (documents_enabled) 0x444f435332 else 0, .ordered_membership = mode != .create and mode != .recover };
     const Genesis = antfly.raft.storage.QuePaxaGenesis(Log);
@@ -629,6 +654,11 @@ pub fn main(init: std.process.Init) !void {
         app_dir = try std.Io.Dir.cwd().openDir(init.io, root, .{});
         errdefer app_dir.close(init.io);
         try documents.init(root, group, table_mode, &store, &fault, Fault.documentBoundary);
+        if (table_binding.native_first) documents.outcomes.native_first = .{
+            .application = cfg.application,
+            .table_name = table_binding.table,
+            .boundary = .{ .ptr = &fault, .visit = Fault.nativeFirstBoundary },
+        };
         fault.documents = &documents;
         errdefer documents.deinit();
         machine.delegate = documents.machine();

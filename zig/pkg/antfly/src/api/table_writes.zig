@@ -23390,10 +23390,7 @@ pub const ProvisionedTableWriteSource = struct {
 
     fn certifyAbsentPrimaryEffect(db: *db_mod.DB, req: db_mod.types.BatchRequest, entry: db_mod.OrderedApplyReceipt, evidence: *bool) void {
         // Only the ordinary row path ties all primary effects to this marker.
-        // The sibling shard projection mirrors puts and deletes. A transform
-        // has no projected row mutation, so its missing primary receipt can
-        // certify absence of row effects across both apply paths.
-        if (req.writes.len != 0 or req.deletes.len != 0 or !req.hasOnlyOrdinaryDocumentEffects()) return;
+        if (!req.hasOnlyOrdinaryDocumentEffects()) return;
         const applied = db.orderedMutationAlreadyApplied(entry) catch return;
         evidence.* = !applied;
     }

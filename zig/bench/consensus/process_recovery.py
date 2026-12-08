@@ -34,6 +34,7 @@ class Replica:
         peer_timeout_ms=2000,
         max_response_bytes=65536,
         local_batch_limit=None,
+        native_first=False,
     ):
         self.binary = binary
         self.root = root / str(node)
@@ -42,6 +43,7 @@ class Replica:
         self.peer_timeout_ms = peer_timeout_ms
         self.max_response_bytes = max_response_bytes
         self.local_batch_limit = local_batch_limit
+        self.native_first = native_first
         self.node = node
         self.process = None
         self.url = None
@@ -67,6 +69,7 @@ class Replica:
                 **os.environ,
                 "ANTFLY_TEST_RECOVERY_KEY": SERVICE_KEY,
                 "ANTFLY_TEST_PEER_TIMEOUT_MS": str(self.peer_timeout_ms),
+                "ANTFLY_TEST_QUEPAXA_NATIVE_FIRST": "1" if self.native_first else "0",
                 **(
                     {"ANTFLY_TEST_QUEPAXA_LOCAL_BATCH": str(self.local_batch_limit)}
                     if self.local_batch_limit is not None
@@ -1721,10 +1724,145 @@ def exercise_mixed_votes(binary, previous, directory):
             node.kill(verify=False)
 
 
-def exercise_local_write_batches(binary, previous, directory):
-    root = directory / "local-write-batches"
+def exercise_native_first_cuts(binary, previous, directory):
+    def command(request, **mutation):
+        return f"write {request} 16 " + json.dumps(
+            {"table": "docs", "batch": {"sync_level": "write", **mutation}}
+        )
+
+    def cold_start(nodes, voters):
+        for node in voters:
+            node.start("table-recover" if node.url else "table-create")
+        endpoints = " ".join(node.url for node in nodes)
+        for node in voters:
+            node.check(endpoints, "configured")
+
+    for cut in ("document", "projection", "applied"):
+        root = directory / f"native-first-{cut}"
+        root.mkdir()
+        nodes = [Replica(binary, root, i, native_first=True) for i in range(3)]
+        leader, follower, witness = nodes
+        try:
+            cold_start(nodes, nodes)
+            leader.check(
+                'batch docs {"sync_level":"write","inserts":{"counter":{"count":0}}}',
+                "ok",
+            )
+            accepted = command(
+                401,
+                inserts={"d-survives": {"count": 1}},
+                transforms=[
+                    {
+                        "key": "counter",
+                        "operations": [{"op": "$inc", "path": "count", "value": 1}],
+                    }
+                ],
+            )
+            before = json.loads(leader.request("inspect"))["cursor"]
+            leader.check(f"arm {cut}", "armed")
+            leader.check(accepted, f"cut {cut}")
+            for node in nodes:
+                node.kill()
+            cold_start(nodes, (leader, follower))
+            restored = json.loads(leader.request("inspect"))
+            expect(restored["raw"], before + (cut != "document"))
+            expect(json.loads(restored["document"]), {"count": 1})
+            leader.check(accepted, f"ok {before + 1}")
+            expect(
+                json.loads(leader.request("lookup read_index counter")), {"count": 1}
+            )
+            expect(json.loads(leader.request("raw-row d-survives")), {"count": 1})
+
+            transaction = {"txn_id": f"{700:032x}", "topology_epoch": "1"}
+            for setup in (
+                command(
+                    402,
+                    _transaction={
+                        **transaction,
+                        "phase": "begin",
+                        "begin_timestamp": "100",
+                        "created_at_ns": "100",
+                        "participants": ["table2:00000004:docs:162"],
+                    },
+                ),
+                command(
+                    403,
+                    _transaction={**transaction, "phase": "prepare"},
+                    inserts={"d-protected": {"count": -1}},
+                ),
+            ):
+                reply = leader.request(setup, retry_writer=True)
+                if not reply.startswith("ok "):
+                    raise AssertionError(f"intent setup failed: {reply}")
+            protected = leader.request("raw-row d-protected")
+            before = json.loads(leader.request("inspect"))["cursor"]
+            rejected = command(
+                404, inserts={"d-second": {"count": 2}}, deletes=["d-protected"]
+            )
+            leader.check(f"arm {cut}", "armed")
+            leader.check(rejected, f"cut {cut}")
+            leader.kill()
+            follower.kill()
+            if cut == "projection":
+                for legacy in (binary, previous):
+                    if legacy is None:
+                        continue
+                    incompatible = subprocess.run(
+                        [legacy, "0", "table-recover", "0", leader.root, "162"],
+                        env={
+                            **os.environ,
+                            "ANTFLY_TEST_RECOVERY_KEY": SERVICE_KEY,
+                            "ANTFLY_TEST_QUEPAXA_NATIVE_FIRST": "0",
+                        },
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    if (
+                        incompatible.returncode == 0
+                        or "ReplicaManifestMismatch" not in incompatible.stderr
+                    ):
+                        raise AssertionError(
+                            f"legacy binding did not refuse native-first storage: {incompatible.stderr}"
+                        )
+            cold_start(nodes, (leader, follower, witness))
+            restored = json.loads(leader.request("inspect"))
+            expect(restored["raw"], before + (cut != "document"))
+            leader.check(rejected, "error IntentConflict")
+            expect(leader.request("raw-row d-protected"), protected)
+            leader.check("raw-row d-second", "null")
+            leader.check("lookup read_index d-second", "null")
+            leader.kill()
+            for peer in (follower, witness):
+                peer.kill()
+            cold_start(nodes, (follower, witness))
+            follower.check(rejected, "error IntentConflict")
+            expect(follower.request("raw-row d-protected"), protected)
+            follower.check("raw-row d-second", "null")
+            print(
+                f"Native-first recovered accepted and rejected commands across the {cut} cut."
+            )
+        finally:
+            for node in nodes:
+                node.kill(verify=False)
+
+
+def exercise_local_write_batches(binary, previous, directory, *, native_first=False):
+    root = directory / (
+        "native-first-batches" if native_first else "local-write-batches"
+    )
     root.mkdir()
-    nodes = [Replica(binary, root, i) for i in range(3)]
+    nodes = [
+        Replica(
+            binary,
+            root,
+            i,
+            native_first=native_first,
+            local_batch_limit=16 if native_first else None,
+        )
+        for i in range(3)
+    ]
     leader = nodes[0]
 
     def start(voters, mode):
@@ -1808,7 +1946,7 @@ def exercise_local_write_batches(binary, previous, directory):
             502, "prepare", {"topology_epoch": "1"}, {"inserts": {**held, **held_puts}}
         )
         for control in (begin, prepare):
-            reply = leader.request(control)
+            reply = leader.request(control, retry_writer=True)
             if not reply.startswith("ok "):
                 raise AssertionError(f"intent setup failed: {reply}")
 
@@ -1829,24 +1967,54 @@ def exercise_local_write_batches(binary, previous, directory):
                 "no grouped intent rejection reached the durable journal"
             )
 
-        # A put also touches the raw projection. A native rejection alone
-        # cannot authorize replay of the cohort as individual calls.
         before = journal.stat().st_size
         puts = {f"c-{index:04d}": {"count": index} for index in range(count)}
+        held_raw = (
+            {key: leader.request(f"raw-row {key}") for key in (*held_puts, *held)}
+            if native_first
+            else {}
+        )
         put_outcomes = stream([{"inserts": {key: row}} for key, row in puts.items()])
-        if "RaftBatchWriteOutcomeUnknown" not in put_outcomes:
-            raise AssertionError("no put cohort preserved the shared unknown outcome")
-        if any(frame[223] != 0 for frame in intent_rejections_since(journal, before)):
-            raise AssertionError("put rejection published a replay certificate")
-        for key, outcome in zip(puts, put_outcomes):
-            if key in held_puts:
-                if outcome not in ("IntentConflict", "RaftBatchWriteOutcomeUnknown"):
-                    raise AssertionError(f"conflicting put returned {outcome!r}")
-            elif outcome not in (None, "RaftBatchWriteOutcomeUnknown"):
-                raise AssertionError(f"uncontended put returned {outcome!r}")
+        if native_first:
+            expect(
+                put_outcomes,
+                ["IntentConflict" if key in held_puts else None for key in puts],
+            )
+            if sum(
+                frame[223] == 1 for frame in intent_rejections_since(journal, before)
+            ) <= len(held_puts):
+                raise AssertionError("no put cohort published a replay certificate")
+            before = journal.stat().st_size
+            expect(
+                stream([{"deletes": [key]} for key in inserts]),
+                ["IntentConflict" if key in held else None for key in inserts],
+            )
+            if sum(
+                frame[223] == 1 for frame in intent_rejections_since(journal, before)
+            ) <= len(held):
+                raise AssertionError("no delete cohort published a replay certificate")
+        else:
+            # The projection-first profile can already have mirrored a put.
+            if "RaftBatchWriteOutcomeUnknown" not in put_outcomes:
+                raise AssertionError(
+                    "no put cohort preserved the shared unknown outcome"
+                )
+            if any(
+                frame[223] != 0 for frame in intent_rejections_since(journal, before)
+            ):
+                raise AssertionError("put rejection published a replay certificate")
+            for key, outcome in zip(puts, put_outcomes):
+                if key in held_puts:
+                    if outcome not in (
+                        "IntentConflict",
+                        "RaftBatchWriteOutcomeUnknown",
+                    ):
+                        raise AssertionError(f"conflicting put returned {outcome!r}")
+                elif outcome not in (None, "RaftBatchWriteOutcomeUnknown"):
+                    raise AssertionError(f"uncontended put returned {outcome!r}")
 
         abort = txn(503, "resolve", {"status": "aborted", "commit_version": "0"})
-        reply = leader.request(abort)
+        reply = leader.request(abort, retry_writer=True)
         if not reply.startswith("ok "):
             raise AssertionError(f"intent release failed: {reply}")
 
@@ -1868,6 +2036,7 @@ def exercise_local_write_batches(binary, previous, directory):
         expected = {
             key: {"count": row["count"] + (key not in held)}
             for key, row in inserts.items()
+            if not native_first or key in held
         }
         expected["a-tally"] = {"count": count}
         expected.update(
@@ -1881,6 +2050,17 @@ def exercise_local_write_batches(binary, previous, directory):
             expect(json.loads(nodes[1].request(f"lookup read_index {key}")), row)
         for key in held_puts:
             expect(json.loads(nodes[1].request(f"lookup read_index {key}")), None)
+        if native_first:
+            for key, row in held_raw.items():
+                expect(nodes[1].request(f"raw-row {key}"), row)
+            for key in inserts.keys() - held.keys():
+                nodes[1].check(f"lookup read_index {key}", "null")
+                nodes[1].check(f"raw-row {key}", "null")
+            for key in puts.keys() - held_puts.keys():
+                expect(json.loads(nodes[1].request(f"raw-row {key}")), puts[key])
+            print(
+                "Native-first batches isolated conflicts in both put and delete waves and recovered both stores."
+            )
         print(
             f"Local batching recovered {count - len(held)} neighboring updates and isolated {len(held)} intent conflicts."
         )
@@ -1897,6 +2077,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("binary", type=Path)
     parser.add_argument("--previous-binary", type=Path)
+    parser.add_argument("--native-first-only", action="store_true")
     args = parser.parse_args()
     binary = args.binary.resolve()
     if args.previous_binary and args.previous_binary.resolve() == binary:
@@ -1905,6 +2086,10 @@ if __name__ == "__main__":
     cache.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="quepaxa-process-", dir=cache) as root:
         directory = Path(root).resolve()
+        if args.native_first_only:
+            exercise_native_first_cuts(binary, args.previous_binary, directory)
+            exercise_local_write_batches(binary, None, directory, native_first=True)
+            raise SystemExit(0)
         exercise(binary, directory)
         exercise_stalled_voter(binary, directory)
         exercise_followers(binary, directory)
@@ -1921,6 +2106,8 @@ if __name__ == "__main__":
             print("Mixed-version native votes and cold recovery passed.")
         if int(os.environ.get("ANTFLY_TEST_QUEPAXA_LOCAL_BATCH", "1")) > 1:
             exercise_local_write_batches(binary, args.previous_binary, directory)
+        exercise_native_first_cuts(binary, args.previous_binary, directory)
+        exercise_local_write_batches(binary, None, directory, native_first=True)
     print(
         "Process recovery passed at reciprocal agent placement, metadata host placement, metadata and table voter enrollment, fenced metadata publication, vote, decision, application, document projection, native mutation, cross-shard decision delivery, history import and epoch activation boundaries."
     )

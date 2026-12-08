@@ -25,6 +25,7 @@ pub const Observation = struct {
 
 pub const Observer = struct {
     ptr: *anyopaque,
+    native_first_application: ?u64 = null,
     // Apply the composite state machine once. Infrastructure errors propagate.
     apply: *const fn (*anyopaque, raft.runtime.storage_iface.StateMachine, u64, raft.core.Entry) anyerror!Observation,
     rejection: *const fn ([]const u8) anyerror,

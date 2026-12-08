@@ -52,6 +52,9 @@ pub const CheckpointedApply = struct {
     }
 
     fn openInternal(io: std.Io, dir: std.Io.Dir, log: anytype, machine: raft.runtime.storage_iface.StateMachine, mode: Mode, observer: ?Observer) !CheckpointedApply {
+        if (observer) |obs| if (obs.native_first_application) |application| {
+            if (application == 0 or application != log.config.application) return error.WrongApplicationCheckpoint;
+        };
         const lock = dir.createFile(io, "quepaxa-applied.lock", .{ .read = true, .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
             error.WouldBlock => return error.ApplicationAlreadyOpen,
             else => return err,
@@ -140,6 +143,10 @@ pub const CheckpointedApply = struct {
 
     pub fn supportsCommandResults(self: *const CheckpointedApply) bool {
         return self.results != null;
+    }
+
+    pub fn nativeFirstApplication(self: *const CheckpointedApply) ?u64 {
+        return if (self.results) |results| results.observer.native_first_application else null;
     }
 
     pub fn commandResult(self: *const CheckpointedApply, group: u64, index: u64, value: u256, hash: [32]u8) !@import("../../common/replicated_write.zig").CommandResult {
