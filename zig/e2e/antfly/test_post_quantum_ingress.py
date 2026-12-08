@@ -25,7 +25,8 @@ import conftest as harness
 
 
 @pytest.mark.e2e_resource("antfly_process")
-def test_hybrid_tls_proxy_for_http_and_pgwire(tmp_path):
+@pytest.mark.parametrize("group", ("X25519MLKEM768", "SecP384r1MLKEM1024"))
+def test_hybrid_tls_proxy_for_http_and_pgwire(tmp_path, group):
     haproxy = os.environ.get("ANTFLY_HAPROXY") or shutil.which("haproxy")
     openssl = os.environ.get("ANTFLY_PQ_OPENSSL") or shutil.which("openssl")
     psql = os.environ.get("ANTFLY_PSQL") or shutil.which("psql")
@@ -38,8 +39,9 @@ def test_hybrid_tls_proxy_for_http_and_pgwire(tmp_path):
         text=True,
         timeout=10,
     )
-    if groups.returncode or "X25519MLKEM768" not in groups.stdout:
-        pytest.skip("The OpenSSL command must support X25519MLKEM768")
+    supported_groups = groups.stdout.strip().split(":")
+    if groups.returncode or group not in supported_groups:
+        pytest.skip(f"The OpenSSL command must support {group}")
 
     cert = tmp_path / "certificate.pem"
     key = tmp_path / "private.pem"
@@ -89,6 +91,9 @@ def test_hybrid_tls_proxy_for_http_and_pgwire(tmp_path):
             "ANTFLY_PQ_API_BACKEND_PORT": str(server.port),
             "ANTFLY_PQ_PGWIRE_BACKEND_PORT": str(server.pgwire_port),
         }
+        env.pop("ANTFLY_PQ_TLS_GROUP", None)
+        if group != "X25519MLKEM768":
+            env["ANTFLY_PQ_TLS_GROUP"] = group
         proxy_log = tmp_path / "haproxy.log"
         with (
             proxy_log.open("w") as logs,
@@ -133,17 +138,30 @@ def test_hybrid_tls_proxy_for_http_and_pgwire(tmp_path):
                 response = handshake(
                     http,
                     "http/1.1",
-                    "X25519MLKEM768",
+                    group,
                     f"GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
                 )
-                assert "X25519MLKEM768" in response.stderr
+                assert group in response.stderr
+                assert "TLS_AES_256_GCM_SHA384" in response.stderr
                 assert "Verification: OK" in response.stderr
                 assert response.stdout.startswith(("HTTP/1.1 200 ", "HTTP/1.1 401 "))
 
+                psql_env = os.environ.copy()
+                if group == "SecP384r1MLKEM1024":
+                    client_tls_config = tmp_path / "psql-openssl.cnf"
+                    client_tls_config.write_text(
+                        "config_diagnostics = 1\n"
+                        "openssl_conf = openssl_init\n"
+                        "[openssl_init]\nssl_conf = ssl_configuration\n"
+                        "[ssl_configuration]\nsystem_default = antfly_tls\n"
+                        f"[antfly_tls]\nGroups = {group}\n",
+                        encoding="utf-8",
+                    )
+                    psql_env["OPENSSL_CONF"] = str(client_tls_config)
                 result = subprocess.run(
                     [psql, "-XAtw", "-v", "ON_ERROR_STOP=1", "-c", "SELECT 42"],
                     env={
-                        **os.environ,
+                        **psql_env,
                         "PGHOST": "localhost",
                         "PGHOSTADDR": "127.0.0.1",
                         "PGPORT": str(pg),
@@ -163,10 +181,17 @@ def test_hybrid_tls_proxy_for_http_and_pgwire(tmp_path):
                 assert result.returncode == 0, result.stderr
                 assert result.stdout.strip() == "42"
 
+                disallowed = ["X25519"]
+                if (
+                    group == "SecP384r1MLKEM1024"
+                    and "X25519MLKEM768" in supported_groups
+                ):
+                    disallowed.append("X25519MLKEM768")
                 for port, protocol in ((http, "http/1.1"), (pg, "postgresql")):
-                    rejected = handshake(port, protocol, "X25519")
-                    assert rejected.returncode != 0
-                    assert "handshake failure" in rejected.stderr, rejected.stderr
+                    for offered_group in disallowed:
+                        rejected = handshake(port, protocol, offered_group)
+                        assert rejected.returncode != 0
+                        assert "handshake failure" in rejected.stderr, rejected.stderr
             except BaseException as failure:
                 failure.add_note(proxy_log.read_text())
                 raise

@@ -417,8 +417,10 @@ enforcing the policy. Keep each backend listener on its private network.
 For public HTTPS and PostgreSQL, the
 [HAProxy configuration](../devops/haproxy/antfly-pq.cfg) is an example
 for a proxy on the same host as Antfly. Use a build linked to OpenSSL
-3.5 or later with `X25519MLKEM768` enabled. The example requires that
-group and TLS 1.3 with AES-256-GCM on both public listeners. Keep the
+3.5 or later with the selected hybrid group enabled. Both listeners
+require TLS 1.3 with AES-256-GCM and default to `X25519MLKEM768`. Set
+`ANTFLY_PQ_TLS_GROUP=SecP384r1MLKEM1024` to require the hybrid group with
+ML-KEM-1024. Use a single group to enforce that choice. Keep the
 Antfly HTTP listener and `pgwire.bind_host` on `127.0.0.1` and point
 the proxy's backend ports at those listeners. Enable Antfly
 authentication and provision a certificate whose names cover both
@@ -440,17 +442,33 @@ required group. The proxy expects a direct TLS handshake with the
 `postgresql` ALPN protocol. A verified connection uses
 `psql 'host=sql.example.com port=6432 dbname=default user=admin
 sslnegotiation=direct sslmode=verify-full sslrootcert=/path/to/ca.pem
-gssencmode=disable'`. Supply the user's credential separately. The
-HTTP listener advertises HTTP/1.1. The proxy decrypts traffic before
+gssencmode=disable'`. Supply the user's credential separately. For
+ML-KEM-1024, point libpq's `OPENSSL_CONF` at a client configuration that
+offers the selected group. OpenSSL defaults can omit this group even
+when the build supports it.
+
+```ini
+config_diagnostics = 1
+openssl_conf = openssl_init
+[openssl_init]
+ssl_conf = ssl_configuration
+[ssl_configuration]
+system_default = antfly_tls
+[antfly_tls]
+Groups = SecP384r1MLKEM1024
+```
+
+The HTTP listener advertises HTTP/1.1. The proxy decrypts traffic before
 forwarding it over loopback. Deployments with a network hop to the
 backend need cryptographic protection for that hop as well.
-[HAProxy TLS configuration](https://docs.haproxy.org/3.2/configuration.html#5.1-curves) · [libpq connection parameters](https://www.postgresql.org/docs/17/libpq-connect.html)
+[HAProxy TLS configuration](https://docs.haproxy.org/3.2/configuration.html#5.1-curves) · [libpq connection parameters](https://www.postgresql.org/docs/17/libpq-connect.html) · [libpq OpenSSL configuration](https://www.postgresql.org/docs/18/libpq-ssl.html) · [OpenSSL TLS groups](https://docs.openssl.org/3.5/man3/SSL_CONF_cmd/)
 
 The ingress qualification test connects to Antfly's HTTP and SQL
 listeners through the proxy, verifies the certificate, runs a SQL
 query, and requires a handshake failure from a classical-only client
-on both ports. Set `ANTFLY_HAPROXY`, `ANTFLY_PQ_OPENSSL` and
-`ANTFLY_PSQL` to the respective binaries as needed.
+on both ports. The ML-KEM-1024 case also checks rejection of clients
+that offer only `X25519MLKEM768`. Set `ANTFLY_HAPROXY`,
+`ANTFLY_PQ_OPENSSL` and `ANTFLY_PSQL` to the respective binaries as needed.
 
 ```sh
 uv run --project zig/e2e/antfly pytest -q \
