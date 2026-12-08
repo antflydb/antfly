@@ -17902,10 +17902,25 @@ paths:
               - leader_lease
               - stale
             default: read_index
+        - name: decrypt
+          in: query
+          required: false
+          description: |
+            Return protected fields from a published managed document table.
+            Requires table read permission and the table's live reader and
+            decrypt roles. If false or omitted, protected fields are redacted.
+            Ordinary document tables reject true.
+          schema:
+            type: boolean
+            default: false
       responses:
         "200":
           description: Record found
           headers:
+            Cache-Control:
+              description: Managed document responses use private, no-store.
+              schema:
+                type: string
             X-Antfly-Version:
               description: |
                 Version token for this document. Use this value in OCC transaction
@@ -17920,6 +17935,8 @@ paths:
                 additionalProperties: true
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          description: Managed document read or decryption denied.
         "404":
           $ref: "#/components/responses/NotFound" # If table or key not found
         "500":
@@ -20753,10 +20770,25 @@ paths:
           schema:
             type: string
             enum: [read_index, stale]
+        - name: decrypt
+          in: query
+          required: false
+          description: |
+            Return protected fields from a published managed document table.
+            Requires table read permission and the table's live reader and
+            decrypt roles. If false or omitted, protected fields are redacted.
+            Ordinary document tables reject true.
+          schema:
+            type: boolean
+            default: false
       responses:
         "200":
           description: Record found
           headers:
+            Cache-Control:
+              description: Managed document responses use private, no-store.
+              schema:
+                type: string
             X-Antfly-Version:
               description: Version token for this document.
               schema:
@@ -20768,6 +20800,8 @@ paths:
                 additionalProperties: true
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          description: Managed document read or decryption denied.
         "404":
           $ref: "#/components/responses/NotFound"
         "500":

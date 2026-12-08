@@ -614,6 +614,8 @@ pub const LookupNamespaceTableDocumentParams = struct {
     artifact_view: ?[]const u8 = null,
     /// Read consistency; defaults to read_index.
     consistency: ?[]const u8 = null,
+    /// Return protected fields from a published managed document table. Requires table read permission and the table's live reader and decrypt roles. If false or omitted, protected fields are redacted. Ordinary document tables reject true.
+    decrypt: ?[]const u8 = null,
 };
 
 /// List a bounded page of entity consumer replay progress
@@ -1690,6 +1692,8 @@ pub const LookupKeyParams = struct {
     artifact_view: ?[]const u8 = null,
     /// Read consistency for the lookup. The default `read_index` routes to the primary for linearizable reads. `stale` allows a hot standby to serve the lookup at its safe-read LSN. Owned object document tables support only explicit `stale` reads of published generations. The default `read_index` and `leader_lease` are rejected with HTTP 400. Use `sync_level=full_index` on writes to wait for publication before a stale lookup.
     consistency: ?[]const u8 = null,
+    /// Return protected fields from a published managed document table. Requires table read permission and the table's live reader and decrypt roles. If false or omitted, protected fields are redacted. Ordinary document tables reject true.
+    decrypt: ?[]const u8 = null,
 };
 
 /// List derived document artifact manifests

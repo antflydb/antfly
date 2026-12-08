@@ -204,7 +204,7 @@ pub fn commandUsage(command: []const u8) ?[]const u8 {
     \\  artifact maintenance <status|advance|cancel> --table <table> --job <job-id>
     \\  reprocess and job retain their existing artifact reprocessing semantics
     ;
-    if (std.mem.eql(u8, command, "lookup")) return "usage: antfly lookup --table <table> --key <key> [--read-consistency read_index|stale]\n";
+    if (std.mem.eql(u8, command, "lookup")) return "usage: antfly lookup --table <table> --key <key> [--read-consistency read_index|stale] [--decrypt]\n";
     if (std.mem.eql(u8, command, "insert")) return
     \\usage: antfly insert --table <table> --key <key> --document <json> [options]
     \\

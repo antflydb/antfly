@@ -12842,17 +12842,23 @@ pub const AntflyApiHandler = struct {
 
     fn lookupKeyImpl(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8, key: []const u8, params: metadata_server_openapi.server.LookupKeyParams) !httpx.Response {
         _ = params;
+        const alloc = ctx.allocator;
+        const decrypt = http_route_helpers.parseLookupDecrypt(alloc, ctx.request.uri.query orelse "") catch |err| switch (err) {
+            error.InvalidLookupDecrypt => return textResponse(ctx, 400, "decrypt must be a single true or false value"),
+            else => return err,
+        };
+        if (decrypt) try ctx.setHeader("cache-control", "private, no-store");
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
-        const alloc = ctx.allocator;
         const resolved = (try self.resolvePublicTable(ctx, table_name, &authenticated_identity, .{ .lookup = key })) orelse return ctx.response.build();
         const binding = switch (resolved) {
             .ordinary => |ordinary| ordinary,
-            .managed => |managed| return self.lookupManagedDocument(ctx, managed, if (authenticated_identity) |*identity| identity else null),
+            .managed => |managed| return self.lookupManagedDocument(ctx, managed, if (authenticated_identity) |*identity| identity else null, decrypt),
             .managed_batch => unreachable,
         };
         defer binding.deinit(alloc);
+        if (decrypt) return textResponse(ctx, 400, "decrypt is supported only for managed document tables");
         const decoded_table_name = binding.physical;
         const decoded_key = (try decodePathParamOrBadRequest(ctx, key)) orelse return ctx.text("invalid path parameter");
         defer alloc.free(decoded_key);
@@ -12999,12 +13005,14 @@ pub const AntflyApiHandler = struct {
         ctx: *httpx.Context,
         selection: @FieldType(PublicTableSelection, "managed"),
         identity: ?*const AuthenticatedIdentity,
+        decrypt: bool,
     ) !httpx.Response {
         const a = ctx.allocator;
         var routing = selection.routing;
         defer routing.deinit();
         defer a.free(selection.logical);
         defer a.free(selection.key_hex);
+        try ctx.setHeader("cache-control", "private, no-store");
         const user = identity orelse return textResponse(ctx, 403, "managed document authentication required");
         const query = ctx.request.uri.query orelse "";
         var options = http_route_helpers.parseLookupOptions(a, query) catch |err| switch (err) {
@@ -13018,7 +13026,7 @@ pub const AntflyApiHandler = struct {
             .key_hex = selection.key_hex,
             .require_serving = true,
         };
-        var owned = (self.api_server.readResolvedManagedDocumentPoint(a, user, lookup, routing.value.?, 0, false, operationContext(ctx, user.*)) catch |err| switch (err) {
+        var owned = (self.api_server.readResolvedManagedDocumentPoint(a, user, lookup, routing.value.?, 0, decrypt, operationContext(ctx, user.*)) catch |err| switch (err) {
             error.Forbidden, error.RowPolicyAuthenticationRequired, error.ApiKeyNotFound, error.ApiKeyExpired, error.UserNotFound => return textResponse(ctx, 403, "managed document access denied"),
             error.CatalogGenerationChanged, error.RowPolicyCatalogChanged => return textResponse(ctx, 409, "managed document routing changed"),
             error.ReadUnavailable, error.HttpExecutorUnavailable, error.SettingAuthorityUnavailable, error.InvalidResponse, error.InvalidManagedReadResult => return textResponse(ctx, 503, "managed document read unavailable"),
@@ -13037,7 +13045,10 @@ pub const AntflyApiHandler = struct {
             var projected = try document_query.projectLookupView(a, decoded.value, options.opts);
             defer document_query.deinitProjectionView(a, &projected);
             const json = try std.json.Stringify.valueAlloc(a, projected, .{});
-            defer a.free(json);
+            defer {
+                if (decrypt) std.crypto.secureZero(u8, json);
+                a.free(json);
+            }
             break :blk formatDocumentLookup(ctx, json, version);
         };
     }
@@ -22536,15 +22547,20 @@ test "HTTP managed public document lookup and batch use the published encrypted 
             var decoded = try std.json.parseFromSlice(point.Request, alloc, request.body, .{});
             defer decoded.deinit();
             const read = decoded.value;
-            try std.testing.expect(read.lookup.require_serving and !read.decrypt);
+            try std.testing.expect(read.lookup.require_serving);
             try std.testing.expectEqualStrings("646f633a61", read.lookup.key_hex);
             try std.testing.expectEqualDeep(self.route.range, read.expected);
             var token = try usermgr.row_policy_authority.verify(alloc, grant_secret, issuer, self.route.scope, now, read.grant);
             defer token.deinit();
             try std.testing.expectEqualStrings("clinician", token.value.principal);
+            try std.testing.expectEqual(self.route.publication.grant_revision, token.value.auth_revision);
+            if (read.decrypt) try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "clinical", "reader" }), token.value.roles);
             if (self.state == .missing_row) return .{ .status = 404, .body = try alloc.dupe(u8, "row not found") };
             const row: point.Row = .{
-                .json = "{\"title\":\"alpha\",\"details\":{\"public\":\"safe\"}}",
+                .json = if (read.decrypt)
+                    "{\"title\":\"alpha\",\"details\":{\"public\":\"safe\",\"private\":\"sensitive \\\"note\\\"\"}}"
+                else
+                    "{\"title\":\"alpha\",\"details\":{\"public\":\"safe\"}}",
                 .private_value = null,
                 .version = if (self.state == .old_peer) null else stored_version,
             };
@@ -22649,15 +22665,39 @@ test "HTTP managed public document lookup and batch use the published encrypted 
     }
     try std.testing.expectEqual(@as(usize, 0), fixture.calls);
     try auth.manager.addRoleToUser("clinician", "reader");
-    try auth.manager.addRoleToUser("clinician", "clinical");
     {
-        var response = try Fixture.lookup(&handler, authorization, "?fields=title%2Cdetails.private&decrypt=true");
+        var response = try Fixture.lookup(&handler, authorization, "?decrypt=true");
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 403), response.status.code);
+        try std.testing.expectEqualStrings("private, no-store", response.header("cache-control").?);
+    }
+    for ([_][]const u8{ "?decrypt", "?decrypt=True", "?decrypt=%GG", "?decrypt=true&decr%79pt=false" }) |query| {
+        var response = try Fixture.lookup(&handler, authorization, query);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 400), response.status.code);
+    }
+    try std.testing.expectEqual(@as(usize, 0), fixture.calls);
+    try auth.manager.addRoleToUser("clinician", "clinical");
+    for ([_][]const u8{ "?fields=title%2Cdetails.private", "?fields=title%2Cdetails.private&decrypt=false", "?fields=title%2Cdetails.private&decrypt=%74rue" }, 0..) |query, i| {
+        var response = try Fixture.lookup(&handler, authorization, query);
         defer response.deinit();
         try std.testing.expectEqual(@as(u16, 200), response.status.code);
         try std.testing.expectEqualStrings("application/json", response.contentType().?);
+        try std.testing.expectEqualStrings("private, no-store", response.header("cache-control").?);
         try std.testing.expectEqualStrings("9007199254740993", response.header("X-Antfly-Version").?);
-        try std.testing.expectEqualStrings("{\"title\":\"alpha\",\"details\":{}}", response.body.?);
+        try std.testing.expectEqualStrings(if (i == 2)
+            "{\"title\":\"alpha\",\"details\":{\"private\":\"sensitive \\\"note\\\"\"}}"
+        else
+            "{\"title\":\"alpha\",\"details\":{}}", response.body.?);
     }
+    try auth.manager.removeRoleFromUser("clinician", "clinical");
+    {
+        var response = try Fixture.lookup(&handler, authorization, "?decrypt=true");
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 403), response.status.code);
+        try std.testing.expectEqualStrings("private, no-store", response.header("cache-control").?);
+    }
+    try std.testing.expectEqual(@as(usize, 3), fixture.calls);
     fixture.state = .missing_row;
     {
         var response = try Fixture.lookup(&handler, authorization, "");
@@ -22670,7 +22710,7 @@ test "HTTP managed public document lookup and batch use the published encrypted 
         defer response.deinit();
         try std.testing.expectEqual(@as(u16, 503), response.status.code);
     }
-    try std.testing.expectEqual(@as(usize, 3), fixture.calls);
+    try std.testing.expectEqual(@as(usize, 5), fixture.calls);
 
     fixture.state = .active;
     const valid_batch =
@@ -22772,6 +22812,13 @@ test "httpx antfly lookup route preserves projection and headers" {
     var parsed = try std.json.parseFromSlice(LookupResponse, alloc, resp.body.?, .{});
     defer parsed.deinit();
     try std.testing.expectEqualStrings("alpha", parsed.value.title);
+
+    const decrypt_url = try std.fmt.allocPrint(alloc, "{s}/db/v1/tables/docs/documents/doc:a?decrypt=true", .{base_url});
+    defer alloc.free(decrypt_url);
+    var denied = try getWithRetry(&client, client_io.io(), decrypt_url, null, 20);
+    defer denied.deinit();
+    try std.testing.expectEqual(@as(u16, 400), denied.status.code);
+    try std.testing.expectEqualStrings("private, no-store", denied.header("cache-control").?);
 }
 
 test "httpx antfly reads preserve availability and terminal failures" {

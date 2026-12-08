@@ -457,7 +457,7 @@ pub const AntflyClient = struct {
         key: []const u8,
         params: openapi.client.LookupKeyParams,
     ) !openapi.ApiResponse(std.json.ArrayHashMap(std.json.Value)) {
-        var resp = try (if (self.catalog_scope) |scope| self.inner.lookupNamespaceTableDocument(scope.database, scope.namespace, table_name, key, .{ .fields = params.fields, .consistency = params.consistency }) else self.inner.lookupKey(table_name, key, params));
+        var resp = try (if (self.catalog_scope) |scope| self.inner.lookupNamespaceTableDocument(scope.database, scope.namespace, table_name, key, .{ .fields = params.fields, .consistency = params.consistency, .decrypt = params.decrypt }) else self.inner.lookupKey(table_name, key, params));
         if (resp.status_code >= 300) {
             defer resp.deinit();
             return self.apiErrorFromResponse(&resp);

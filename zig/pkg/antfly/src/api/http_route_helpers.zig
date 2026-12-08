@@ -161,6 +161,36 @@ pub const OwnedScanKeysRequest = struct {
     }
 };
 
+/// Decryption is opt-in. Reject repeated parameters even when a name is
+/// percent-encoded so intermediaries cannot disagree about the requested view.
+pub fn parseLookupDecrypt(alloc: std.mem.Allocator, query: []const u8) !bool {
+    var decrypt: ?bool = null;
+    var params = std.mem.splitScalar(u8, query, '&');
+    while (params.next()) |param| {
+        const separator = std.mem.indexOfScalar(u8, param, '=') orelse param.len;
+        const raw_name = param[0..separator];
+        if (!std.mem.eql(u8, raw_name, "decrypt")) {
+            if (std.mem.indexOfScalar(u8, raw_name, '%') == null) continue;
+            const name = decodePercentEncodedPathComponentAlloc(alloc, raw_name) catch |err| switch (err) {
+                error.InvalidArgument => continue,
+                else => return err,
+            };
+            defer alloc.free(name);
+            if (!std.mem.eql(u8, name, "decrypt")) continue;
+        }
+
+        if (decrypt != null or separator == param.len) return error.InvalidLookupDecrypt;
+        const raw = param[separator + 1 ..];
+        const value = decodePercentEncodedPathComponentAlloc(alloc, raw) catch |err| switch (err) {
+            error.InvalidArgument => return error.InvalidLookupDecrypt,
+            else => return err,
+        };
+        defer alloc.free(value);
+        decrypt = if (std.mem.eql(u8, value, "true")) true else if (std.mem.eql(u8, value, "false")) false else return error.InvalidLookupDecrypt;
+    }
+    return decrypt orelse false;
+}
+
 pub fn parseLookupOptions(alloc: std.mem.Allocator, query: []const u8) !OwnedLookupOptions {
     if (query.len == 0) return .{};
     // `artifact_view=seed` renders selected `_artifacts`/`_chunks` in their

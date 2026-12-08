@@ -38175,6 +38175,13 @@ export interface operations {
                  *     wait for publication before a stale lookup.
                  */
                 consistency?: "read_index" | "leader_lease" | "stale";
+                /**
+                 * @description Return protected fields from a published managed document table.
+                 *     Requires table read permission and the table's live reader and
+                 *     decrypt roles. If false or omitted, protected fields are redacted.
+                 *     Ordinary document tables reject true.
+                 */
+                decrypt?: boolean;
             };
             header?: never;
             path: {
@@ -38190,6 +38197,8 @@ export interface operations {
             /** @description Record found */
             200: {
                 headers: {
+                    /** @description Managed document responses use private, no-store. */
+                    "Cache-Control"?: string;
                     /**
                      * @description Version token for this document. Use this value in OCC transaction
                      *     read sets to detect concurrent modifications.
@@ -38205,6 +38214,13 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
+            /** @description Managed document read or decryption denied. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             404: components["responses"]["NotFound"];
             500: components["responses"]["InternalServerError"];
         };
@@ -40944,6 +40960,13 @@ export interface operations {
                 artifact_view?: components["schemas"]["ArtifactView"];
                 /** @description Read consistency; defaults to read_index. */
                 consistency?: "read_index" | "stale";
+                /**
+                 * @description Return protected fields from a published managed document table.
+                 *     Requires table read permission and the table's live reader and
+                 *     decrypt roles. If false or omitted, protected fields are redacted.
+                 *     Ordinary document tables reject true.
+                 */
+                decrypt?: boolean;
             };
             header?: never;
             path: {
@@ -40963,6 +40986,8 @@ export interface operations {
             /** @description Record found */
             200: {
                 headers: {
+                    /** @description Managed document responses use private, no-store. */
+                    "Cache-Control"?: string;
                     /** @description Version token for this document. */
                     "X-Antfly-Version"?: string;
                     [name: string]: unknown;
@@ -40974,6 +40999,13 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
+            /** @description Managed document read or decryption denied. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             404: components["responses"]["NotFound"];
             500: components["responses"]["InternalServerError"];
             /** @description Catalog target cannot be delegated to legacy table storage unambiguously. */
