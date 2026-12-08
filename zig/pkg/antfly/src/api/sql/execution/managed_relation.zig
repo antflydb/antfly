@@ -48,6 +48,36 @@ pub const TrackedExecution = struct {
     row_key: []const u8,
 };
 
+pub const TrackedParameters = union(enum) {
+    json: []const std.json.Value,
+    typed: struct {
+        values: []const local.sql_scalar.Datum,
+        types: []const @import("../../../pgwire/backend.zig").Type,
+    },
+
+    fn len(self: TrackedParameters) usize {
+        return switch (self) {
+            .json => |values| values.len,
+            .typed => |frame| frame.values.len,
+        };
+    }
+
+    fn key(self: TrackedParameters, ordinal: usize) ![]const u8 {
+        switch (self) {
+            .json => |values| {
+                const value = values[ordinal];
+                if (value == .string) return value.string;
+            },
+            .typed => |frame| {
+                const value = try frame.values[ordinal].demand();
+                if (frame.types[ordinal] == .string and !value.sql_null and value.value == .string)
+                    return value.value.string;
+            },
+        }
+        return error.InvalidSqlParameters;
+    }
+};
+
 fn exactKey(predicate: ?*const local.sql_ast.Predicate) bool {
     const comparison = switch ((predicate orelse return false).*) {
         .comparison => |comparison| comparison,
@@ -126,14 +156,27 @@ pub const TrackedWrite = struct {
         }
         return null;
     }
+
+    pub fn resultCount(receipt: ManagedOperation.Observation) !u64 {
+        if (receipt != .committed) return error.InvalidManagedReadResult;
+        return switch (receipt.committed.outcome) {
+            .applied => 1,
+            .no_match => 0,
+            .duplicate_key => error.UniqueConstraintViolation,
+            .version_conflict => error.VersionConflict,
+            .operation_id_conflict, .operation_id_expired => error.InvalidManagedReadResult,
+        };
+    }
 };
 
 /// Preparation and receipt lookup resolve the same managed relation and
 /// key without fetching a row or evaluating its mutation expressions.
-pub fn bindTrackedWrite(root: *Adapter, a: A, compiled: *const local.sql_compiler.Compiled, text: []const u8, parameters: []const std.json.Value) !TrackedWrite {
-    if (root.session_id != null or root.connection_id != null or root.active_transaction != null or root.staged != null or root.ddl_search_path != null)
+pub fn bindTrackedWrite(root: *Adapter, a: A, compiled: *const local.sql_compiler.Compiled, text: []const u8, parameters: TrackedParameters) !TrackedWrite {
+    if (root.session_id != null or root.active_transaction != null or root.staged != null or
+        (parameters == .json and (root.connection_id != null or root.ddl_search_path != null)))
         return error.UnsupportedSqlExecution;
-    if (parameters.len != compiled.parameter_count) return error.InvalidSqlParameters;
+    if (parameters.len() != compiled.parameter_count) return error.InvalidSqlParameters;
+    if (parameters == .typed and parameters.typed.types.len != parameters.typed.values.len) return error.InvalidSqlParameters;
     const action = pointWrite(compiled.statement) orelse return error.UnsupportedSqlExecution;
     const name, const value = switch (compiled.statement) {
         .insert => |insert| blk: {
@@ -153,36 +196,37 @@ pub fn bindTrackedWrite(root: *Adapter, a: A, compiled: *const local.sql_compile
     };
     const key = switch (value) {
         .string => |key| key,
-        .parameter => |position| blk: {
-            if (position == 0 or position > parameters.len) return error.InvalidSqlParameters;
-            const parameter = parameters[position - 1];
-            if (parameter != .string) return error.InvalidSqlParameters;
-            break :blk parameter.string;
-        },
+        .parameter => |position| if (position != 0 and position <= parameters.len())
+            try parameters.key(position - 1)
+        else
+            return error.InvalidSqlParameters,
         else => return error.UnsupportedSqlExecution,
     };
-    const target: domain.Target = .{
-        .database = name.database orelse root.database,
-        .namespace = name.namespace orelse root.namespace,
-        .table = name.table,
+    const intent_digest = switch (parameters) {
+        .json => |values| try trackedJsonIntent(text, values),
+        .typed => |frame| try trackedTypedIntent(text, frame),
     };
-    const intent_digest = try trackedIntent(text, parameters);
     const key_hex = try PointRouteRequest.keyHexAlloc(a, key);
     const previous = root.managed_point_write;
     root.managed_point_write = action;
     errdefer root.managed_point_write = previous;
-    const bindings = try root.resolveMany(a, &.{target}, if (action == .insert) .write else .read_write);
-    if (bindings[0].managed_relational == null) return error.UnsupportedSqlExecution;
+    const backend = root.backend();
+    const binding = try backend.vtable.resolve(backend.ptr, a, name, if (action == .insert) .write else .read_write);
+    if (binding.managed_relational == null) return error.UnsupportedSqlExecution;
+    const scope = binding.scope orelse return error.InvalidSqlBackendResponse;
     return .{
-        .binding = bindings[0],
-        .lookup = .{ .target = target, .key_hex = key_hex },
+        .binding = binding,
+        .lookup = .{
+            .target = .{ .database = scope.database, .namespace = scope.namespace, .table = scope.name },
+            .key_hex = key_hex,
+        },
         .row_key = key,
         .action = action,
         .intent_digest = intent_digest,
     };
 }
 
-fn trackedIntent(text: []const u8, parameters: []const std.json.Value) ![32]u8 {
+fn trackedJsonIntent(text: []const u8, parameters: []const std.json.Value) ![32]u8 {
     var writer = std.Io.Writer.Hashing(std.crypto.hash.Blake3).initHasher(std.crypto.hash.Blake3.init(.{}), &.{});
     var size: [8]u8 = undefined;
     std.mem.writeInt(u64, &size, text.len, .big);
@@ -202,7 +246,56 @@ fn trackedIntent(text: []const u8, parameters: []const std.json.Value) ![32]u8 {
         try json.endArray();
     }
     try json.endArray();
-    return writer.hasher.finalResult();
+    var digest: [32]u8 = undefined;
+    writer.hasher.final(&digest);
+    return digest;
+}
+
+/// Use decoded pgwire types and values so text and binary representations of
+/// the same parameter have identical identity. BYTEA enters the hash as raw
+/// bytes, including empty values and embedded zeros.
+fn trackedTypedIntent(text: []const u8, frame: @FieldType(TrackedParameters, "typed")) ![32]u8 {
+    if (frame.values.len != frame.types.len) return error.InvalidSqlParameters;
+    var writer = std.Io.Writer.Hashing(std.crypto.hash.Blake3).initHasher(std.crypto.hash.Blake3.init(.{}), &.{});
+    try writer.writer.writeAll("antfly/managed-sql-intent/pgwire/v1\x00");
+    try writer.writer.writeInt(u64, text.len, .big);
+    try writer.writer.writeAll(text);
+    try writer.writer.writeInt(u64, frame.values.len, .big);
+    for (frame.values, frame.types) |param, kind| {
+        const value = try param.demand();
+        try value.validateCarrier();
+        if (value.missing) return error.InvalidSqlParameters;
+        try writer.writer.writeAll(@tagName(kind));
+        try writer.writer.writeByte(0);
+        try writer.writer.writeByte(@intFromBool(value.sql_null));
+        if (value.sql_null) continue;
+        if (kind != .bytea and (value.extension_kind != .none or value.numeric != null or value.array != null))
+            return error.InvalidSqlParameters;
+        switch (kind) {
+            .bytea, .string, .uuid => {
+                const bytes = if (kind == .bytea)
+                    value.bytes() orelse return error.InvalidSqlParameters
+                else if (value.value == .string)
+                    value.value.string
+                else
+                    return error.InvalidSqlParameters;
+                try writer.writer.writeInt(u64, bytes.len, .big);
+                try writer.writer.writeAll(bytes);
+            },
+            .integer => if (value.value == .integer)
+                try writer.writer.writeInt(i64, value.value.integer, .big)
+            else
+                return error.InvalidSqlParameters,
+            .boolean => if (value.value == .bool)
+                try writer.writer.writeByte(@intFromBool(value.value.bool))
+            else
+                return error.InvalidSqlParameters,
+            else => return error.InvalidSqlParameters,
+        }
+    }
+    var digest: [32]u8 = undefined;
+    writer.hasher.final(&digest);
+    return digest;
 }
 
 pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedTable, revision: u64, action: catalog.Action) !catalog.Table {

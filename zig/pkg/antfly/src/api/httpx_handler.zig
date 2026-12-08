@@ -8798,7 +8798,7 @@ pub const AntflyApiHandler = struct {
 
         fn admitManagedWrite(self: *@This(), a: std.mem.Allocator, compiled: *const sql_compiler.Compiled, request: ManagedSQLWrite) !bool {
             const managed = @import("sql/execution/managed_relation.zig");
-            const bound = try managed.bindTrackedWrite(&self.adapter, a, compiled, self.statement, self.parameters);
+            const bound = try managed.bindTrackedWrite(&self.adapter, a, compiled, self.statement, .{ .json = self.parameters });
             switch (request.action) {
                 .prepare => {
                     const ticket = try bound.prepare(&self.adapter, a);
@@ -8824,13 +8824,7 @@ pub const AntflyApiHandler = struct {
                 },
                 .execute => {
                     const existing = (try bound.admit(&self.adapter, a, request.ticket.?)) orelse return false;
-                    const count: u64 = switch (existing.committed.outcome) {
-                        .applied => 1,
-                        .no_match => 0,
-                        .duplicate_key => return error.UniqueConstraintViolation,
-                        .version_conflict => return error.VersionConflict,
-                        .operation_id_conflict, .operation_id_expired => return error.InvalidManagedReadResult,
-                    };
+                    const count = try managed.TrackedWrite.resultCount(existing);
                     self.result = try sql_runtime.Result.empty(std.heap.page_allocator, switch (bound.action) {
                         .insert => "INSERT",
                         .update => "UPDATE",

@@ -43231,13 +43231,13 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         .namespace = target.namespace,
         .context = .{},
     };
-    const bound = try managed_relation.bindTrackedWrite(&adapter, ra, &compiled, sql_statement, &.{ .{ .string = "row" }, .{ .string = "\\x6e6f74657300ff" } });
+    const bound = try managed_relation.bindTrackedWrite(&adapter, ra, &compiled, sql_statement, .{ .json = &.{ .{ .string = "row" }, .{ .string = "\\x6e6f74657300ff" } } });
     try std.testing.expectEqualStrings(lookup.key_hex, bound.lookup.key_hex);
     const encoded = try bound.prepare(&adapter, ra);
     const initial = try bound.observe(&adapter, ra, &encoded);
     try std.testing.expectEqual(@as(u64, 8), initial.applied_index);
     try std.testing.expect(initial.observation == .unknown);
-    const changed = try managed_relation.bindTrackedWrite(&adapter, ra, &compiled, sql_statement, &.{ .{ .string = "row" }, .{ .string = "\\x00" } });
+    const changed = try managed_relation.bindTrackedWrite(&adapter, ra, &compiled, sql_statement, .{ .json = &.{ .{ .string = "row" }, .{ .string = "\\x00" } } });
     const before_ticket_write = fixture.delivered;
     try std.testing.expectError(error.Forbidden, changed.observe(&adapter, ra, &encoded));
     try std.testing.expectEqual(before_ticket_write, fixture.delivered);
@@ -43254,7 +43254,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
     defer compiled_delete.deinit();
     fixture.committed_operation = null;
     const delete_parameters: []const std.json.Value = &.{.{ .string = "row" }};
-    const delete = try managed_relation.bindTrackedWrite(&adapter, ra, &compiled_delete, delete_statement, delete_parameters);
+    const delete = try managed_relation.bindTrackedWrite(&adapter, ra, &compiled_delete, delete_statement, .{ .json = delete_parameters });
     const delete_ticket = try delete.prepare(&adapter, ra);
     try std.testing.expect((try delete.admit(&adapter, ra, &delete_ticket)) == null);
     var absent = try adapter.execute(ra, &compiled_delete, delete_parameters, .{}, null);
@@ -43263,6 +43263,21 @@ test "HTTP managed table principal issues live document and typed SQL point gran
     try std.testing.expectEqual(@as(?u8, 0), adapter.managed_operation_affected);
     const no_match = (try delete.admit(&adapter, ra, &delete_ticket)).?;
     try std.testing.expectEqual(tracked_storage.Outcome.no_match, no_match.committed.outcome);
+    const wire_values = @import("../pgwire/values.zig");
+    const key_parameter = try wire_values.decodeNative(ra, 25, 0, "row");
+    const bytea_text = try wire_values.decodeNative(ra, 17, 0, "\\x6e6f74657300ff");
+    const bytea_binary = try wire_values.decodeNative(ra, 17, 1, "notes\x00\xff");
+    const different_binary = try wire_values.decodeNative(ra, 17, 1, "notes\x00");
+    const wire_types: []const wire.Type = &.{ .string, .bytea };
+    const text_binding = try managed_relation.bindTrackedWrite(&adapter, ra, &compiled, sql_statement, .{ .typed = .{ .values = &.{ key_parameter, bytea_text }, .types = wire_types } });
+    const binary_binding = try managed_relation.bindTrackedWrite(&adapter, ra, &compiled, sql_statement, .{ .typed = .{ .values = &.{ key_parameter, bytea_binary }, .types = wire_types } });
+    const different_binding = try managed_relation.bindTrackedWrite(&adapter, ra, &compiled, sql_statement, .{ .typed = .{ .values = &.{ key_parameter, different_binary }, .types = wire_types } });
+    try std.testing.expectEqual(text_binding.intent_digest, binary_binding.intent_digest);
+    try std.testing.expect(!std.mem.eql(u8, &bound.intent_digest, &binary_binding.intent_digest));
+    const typed_ticket = try text_binding.prepare(&adapter, ra);
+    const typed_observed = try binary_binding.observe(&adapter, ra, &typed_ticket);
+    try std.testing.expect(typed_observed.observation == .unknown);
+    try std.testing.expectError(error.Forbidden, different_binding.observe(&adapter, ra, &typed_ticket));
     fixture.route.sql_authority.?.roles = &.{reader};
     try std.testing.expectError(error.Forbidden, bound.observe(&adapter, ra, &encoded));
 }
