@@ -12606,9 +12606,54 @@ fn lmHeadQ4RepackFormat() ?gguf_tensor_types.KnownTensorType {
 /// format.
 const lm_head_q4_repack_min_out_dim: usize = 32768;
 
-/// Streaming Q6_K -> Q4-class repack: per-row dequant + requant keeps the
-/// transient footprint at one f32 row (a whole-tensor image of the E4B head
-/// would be ~2.7 GB). target must be Q4_K or Q4_0.
+const Q6KRepackRows = struct {
+    storage: *const QuantizedStorage,
+    target: gguf_tensor_types.KnownTensorType,
+    in_dim: usize,
+    row_count: usize,
+    target_values_per_block: usize,
+    target_block_bytes: usize,
+    repacked_row_bytes: usize,
+    repacked: []u8,
+    scratch: []f32,
+    succeeded: []bool,
+
+    fn run(self: Q6KRepackRows, begin: usize, end: usize) void {
+        for (begin..end) |shard| {
+            const row_begin = self.row_count * shard / self.succeeded.len;
+            const row_end = self.row_count * (shard + 1) / self.succeeded.len;
+            const row_values = self.scratch[shard * self.in_dim ..][0..self.in_dim];
+            self.succeeded[shard] = self.repackRows(row_begin, row_end, row_values);
+        }
+    }
+
+    fn repackRows(self: Q6KRepackRows, begin: usize, end: usize, row_values: []f32) bool {
+        const blocks_per_row = self.in_dim / self.target_values_per_block;
+        for (begin..end) |row| {
+            quant_codec.dequantizeRow(
+                self.storage.tensor_type,
+                self.storage.raw_bytes,
+                self.in_dim,
+                row,
+                row_values,
+            ) catch return false;
+            const row_out = self.repacked[row * self.repacked_row_bytes ..][0..self.repacked_row_bytes];
+            for (0..blocks_per_row) |block| {
+                const block_in = row_values[block * self.target_values_per_block ..][0..self.target_values_per_block];
+                const block_out = row_out[block * self.target_block_bytes ..][0..self.target_block_bytes];
+                switch (self.target) {
+                    .Q4_K => quant_codec.quantizeQ4_KBlockFast(block_in, block_out),
+                    .Q4_0 => quant_codec.quantizeQ4_0Block(block_in, block_out),
+                    else => unreachable,
+                }
+            }
+        }
+        return true;
+    }
+};
+
+/// Dequantize and repack one row per worker, keeping the checkpoint head
+/// available for refinement. target must be Q4_K or Q4_0.
 fn makeRuntimeQ4StorageFromQ6K(
     storage: *const QuantizedStorage,
     in_dim: usize,
@@ -12634,28 +12679,39 @@ fn makeRuntimeQ4StorageFromQ6K(
     const blocks_per_row = in_dim / target_values_per_block;
     const repacked_row_bytes = std.math.mul(usize, blocks_per_row, target_block_bytes) catch return null;
     const repacked_bytes = std.math.mul(usize, out_dim, repacked_row_bytes) catch return null;
-    const repacked = try std.heap.c_allocator.alloc(u8, repacked_bytes);
-    const row_values = std.heap.c_allocator.alloc(f32, in_dim) catch |err| {
-        std.heap.c_allocator.free(repacked);
-        return err;
-    };
+    const parallel = @import("antfly_tile").parallel;
+    const max_workers = 4;
+    const worker_count = if (comptime @import("builtin").single_threaded)
+        1
+    else if (out_dim >= lm_head_q4_repack_min_out_dim and getenvFlagEnabled("TERMITE_METAL_LM_HEAD_PARALLEL_REPACK"))
+        @min(parallel.threadCount(), max_workers)
+    else
+        1;
+    const scratch_values = std.math.mul(usize, in_dim, worker_count) catch return null;
+    const row_values = try std.heap.c_allocator.alloc(f32, scratch_values);
     defer std.heap.c_allocator.free(row_values);
-
-    for (0..out_dim) |row| {
-        quant_codec.dequantizeRow(storage.tensor_type, storage.raw_bytes, in_dim, row, row_values) catch {
-            std.heap.c_allocator.free(repacked);
-            return null;
-        };
-        const row_out = repacked[row * repacked_row_bytes ..][0..repacked_row_bytes];
-        for (0..blocks_per_row) |block_idx| {
-            const block_in = row_values[block_idx * target_values_per_block ..][0..target_values_per_block];
-            const block_out = row_out[block_idx * target_block_bytes ..][0..target_block_bytes];
-            switch (target) {
-                .Q4_K => quant_codec.quantizeQ4_KBlockFast(block_in, block_out),
-                .Q4_0 => quant_codec.quantizeQ4_0Block(block_in, block_out),
-                else => unreachable,
-            }
-        }
+    const repacked = try std.heap.c_allocator.alloc(u8, repacked_bytes);
+    var succeeded: [max_workers]bool = @splat(false);
+    const work: Q6KRepackRows = .{
+        .storage = storage,
+        .target = target,
+        .in_dim = in_dim,
+        .row_count = out_dim,
+        .target_values_per_block = target_values_per_block,
+        .target_block_bytes = target_block_bytes,
+        .repacked_row_bytes = repacked_row_bytes,
+        .repacked = repacked,
+        .scratch = row_values,
+        .succeeded = succeeded[0..worker_count],
+    };
+    if (comptime @import("builtin").single_threaded) {
+        work.run(0, 1);
+    } else {
+        parallel.forRanges(worker_count, 1, work, Q6KRepackRows.run);
+    }
+    if (std.mem.indexOfScalar(bool, work.succeeded, false) != null) {
+        std.heap.c_allocator.free(repacked);
+        return null;
     }
 
     const shape = std.heap.c_allocator.dupe(i64, storage.shape) catch |err| {
