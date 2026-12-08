@@ -700,6 +700,38 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     defer recovered.deinit();
     try std.testing.expectEqualDeep(genesis, recovered.value);
 
+    // Reconcile from either survivor after the original voter has stopped.
+    // The receiving voter may need several bounded local proof slices before
+    // it can durably apply the same publication.
+    var prefer_gc = false;
+    const live_peer = &hosts[2].?.voter.catalog;
+    for (0..64) |round| {
+        const now = @as(u64, @intCast(std.Io.Clock.awake.now(io).nanoseconds));
+        const worker = if (round % 2 == 0) survivor else live_peer;
+        _ = worker.reconcileRelations(&prefer_gc, now) catch |err| switch (err) {
+            error.CatalogPublicationProofPending => continue,
+            else => return err,
+        };
+        const work = try worker.store.relationReconciliationWork(group);
+        if (work.published_coverage == .constraint_names) break;
+    } else return error.RelationCatalogPublicationPending;
+    for (0..64) |_| {
+        _ = live_peer.readCut() catch |err| switch (err) {
+            error.CatalogPublicationProofPending => continue,
+            else => return err,
+        };
+        _ = survivor.readCut() catch |err| switch (err) {
+            error.CatalogPublicationProofPending => continue,
+            else => return err,
+        };
+        const expected = try survivor.store.relationReconciliationWork(group);
+        const actual = try live_peer.store.relationReconciliationWork(group);
+        if (expected.root == null) continue;
+        try std.testing.expectEqual(.constraint_names, actual.published_coverage.?);
+        try std.testing.expectEqualDeep(expected.root, actual.root);
+        break;
+    } else return error.RelationCatalogPublicationPending;
+
     const prepared = try client.readSystemCatalog(follower_uri, .{ .sql_catalog_prepare = .{
         .request = .{
             .mutation = .{ .kind = .table, .action = .create, .name = "sql_receipt" },

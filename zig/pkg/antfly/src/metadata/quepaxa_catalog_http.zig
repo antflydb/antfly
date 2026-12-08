@@ -22,7 +22,6 @@ const operation = @import("antfly_local_sources").api_operation;
 const RoutingBudget = @import("../api/table_catalog.zig").RoutingBudget;
 const topology = @import("table_topology_mutations.zig");
 const topology_protocol = @import("topology_protocol.zig");
-const membership = @import("reallocation_request.zig");
 const topology_projection = @import("table_topology_projection.zig");
 const Catalog = @import("quepaxa_catalog.zig");
 const tables = @import("../api/tables.zig");
@@ -78,7 +77,7 @@ fn AdapterFor(comptime Group: type) type {
 
         fn quorum(self: *Group) !void {
             _ = self.readBarrier() catch |err| switch (err) {
-                error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.ConfigurationSealed, error.CatalogGenerationChanged => return error.MetadataSnapshotUnavailable,
+                error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.ConfigurationSealed, error.CatalogGenerationChanged, error.CatalogPublicationProofPending => return error.MetadataSnapshotUnavailable,
                 else => return err,
             };
         }
@@ -258,7 +257,7 @@ fn AdapterFor(comptime Group: type) type {
 
             pub fn ensureLinearizableReadWithContext(self: *@This(), request: operation.RequestContext) !void {
                 self.cut = runRequest(Catalog.ReadCut, self.group, request, Group.readCut, .{self.group}) catch |err| switch (err) {
-                    error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.ConfigurationSealed, error.CatalogGenerationChanged => return error.MetadataSnapshotUnavailable,
+                    error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.ConfigurationSealed, error.CatalogGenerationChanged, error.CatalogPublicationProofPending => return error.MetadataSnapshotUnavailable,
                     else => return err,
                 };
             }
@@ -334,15 +333,8 @@ fn AdapterFor(comptime Group: type) type {
                 try self.request.ensureActive();
                 _ = try self.ensureTableTopologyProtocolReadyWithContext(self.request, required_version);
                 const cut = self.cut orelse return error.MetadataSnapshotUnavailable;
-                var members = self.group.peer.log.config.members;
-                std.mem.sort(u64, &members, {}, comptime std.sort.asc(u64));
                 const current = try self.group.store.topologyActivation(cut.group);
-                const required: topology_protocol.Activation = .{
-                    .version = if (current) |activation| @max(activation.version, required_version) else required_version,
-                    .incarnation = cut.incarnation,
-                    .member_count = members.len,
-                    .membership_fingerprint = membership.membershipFingerprint(&members),
-                };
+                const required = self.group.topologyActivation(if (current) |activation| @max(activation.version, required_version) else required_version);
                 if (required.version > Catalog.table_topology_version) return error.TableTopologyProtocolUpgradeRequired;
                 if (current) |activation| if (activation.satisfies(required)) return activation.version;
                 const a = self.group.peer.alloc;
@@ -705,7 +697,7 @@ fn AdapterFor(comptime Group: type) type {
 
         fn captureAdmin(self: *Group, capture: *AdminCapture) !Catalog.ReadCut {
             return self.captureReadCut(capture) catch |err| switch (err) {
-                error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.ConfigurationSealed, error.CatalogGenerationChanged => return error.MetadataSnapshotUnavailable,
+                error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.ConfigurationSealed, error.CatalogGenerationChanged, error.CatalogPublicationProofPending => return error.MetadataSnapshotUnavailable,
                 else => return err,
             };
         }

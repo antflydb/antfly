@@ -1522,13 +1522,15 @@ fn loadQuePaxaPeerKey(alloc: std.mem.Allocator, secret_store: ?*antfly.common.se
 
 fn runCatalog(server: *catalog_runtime.Server, io: std.Io, supervisor: *antfly.common.runtime_lifecycle.RuntimeSupervisor, signals: *const antfly.common.runtime_lifecycle.ProcessSignalScope) !void {
     var active = false;
+    var relation_at_ns: u64 = 0;
+    var prefer_relation_gc = false;
     var placement_cursor: ?u64 = null;
     var placement_at_ms: u64 = 0;
     while (!supervisor.shouldStop(signals.cancellationRequested())) {
         if (server.runtimeFailure()) |err| return supervisor.fail("metadata", "quepaxa-catalog-http", err);
         if (!active) {
             server.activate() catch |err| switch (err) {
-                error.QuorumUnavailable, error.PrefixChanged, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted => {
+                error.QuorumUnavailable, error.PrefixChanged, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.CatalogPublicationProofPending => {
                     try std.Io.sleep(io, .fromSeconds(1), .awake);
                     continue;
                 },
@@ -1537,11 +1539,20 @@ fn runCatalog(server: *catalog_runtime.Server, io: std.Io, supervisor: *antfly.c
             try supervisor.publishReady();
             active = true;
         }
-        const now_ms = platform_time.monotonicNs() / std.time.ns_per_ms;
+        const now_ns = platform_time.monotonicNs();
+        if (now_ns >= relation_at_ns) {
+            relation_at_ns = now_ns +| @import("relation_reconciliation_worker.zig").round_interval_ns;
+            const result = server.host.voter.catalog.reconcileRelations(&prefer_relation_gc, now_ns) catch |err| switch (err) {
+                error.QuorumUnavailable, error.PrefixChanged, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.ApplyBudgetExhausted, error.CatalogGenerationChanged, error.CatalogPublicationProofPending, error.ResourceTemporarilyUnavailable => .working,
+                else => return supervisor.fail("metadata", "quepaxa-relation-catalog", err),
+            };
+            if (result == .idle) relation_at_ns = now_ns +| std.time.ns_per_s;
+        }
+        const now_ms = now_ns / std.time.ns_per_ms;
         if (server.host.profile.initial_placement and now_ms >= placement_at_ms) {
             placement_at_ms = now_ms +| 1000;
             placement_cursor = server.host.voter.catalog.reconcileInitialPlacements(placement_cursor, server.host.profile.initial_placement_backend) catch |err| switch (err) {
-                error.QuorumUnavailable, error.PrefixChanged, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.CatalogGenerationChanged => null,
+                error.QuorumUnavailable, error.PrefixChanged, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.CatalogGenerationChanged, error.CatalogPublicationProofPending => null,
                 else => return supervisor.fail("metadata", "quepaxa-initial-placement", err),
             };
         }

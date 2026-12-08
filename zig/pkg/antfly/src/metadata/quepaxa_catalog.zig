@@ -145,6 +145,62 @@ pub fn Group(comptime Peer: type) type {
             return @import("quepaxa_initial_placement.zig").run(self, previous, backend);
         }
 
+        pub fn topologyActivation(self: *const Self, version: u16) topology_protocol.Activation {
+            const cfg = self.peer.log.config;
+            var members = cfg.members;
+            std.mem.sort(u64, &members, {}, comptime std.sort.asc(u64));
+            return .{
+                .version = version,
+                .incarnation = cfg.incarnation.?,
+                .member_count = members.len,
+                .membership_fingerprint = @import("reallocation_request.zig").membershipFingerprint(&members),
+            };
+        }
+
+        /// One bounded reconciliation round. Multiple voters may compute a
+        /// plan, and only a proposal at the observed committed prefix can win.
+        pub fn reconcileRelations(self: *Self, prefer_gc: *bool, now_ns: u64) !enum { idle, working } {
+            const worker = @import("relation_reconciliation_worker.zig");
+            const Capture = struct {
+                store: *storage.ApplyStore,
+                group: u64,
+                activation: ?topology_protocol.Activation = null,
+                work: @import("antfly_local_sources").system_catalog_relation_reconciliation.Work = undefined,
+
+                pub fn open(capture: *@This(), _: u64) !void {
+                    capture.activation = try capture.store.topologyActivation(capture.group);
+                    capture.work = try capture.store.relationReconciliationWork(capture.group);
+                }
+            };
+            const group = self.peer.log.config.group;
+            try self.store.expireRelationPublicationProofs(now_ns);
+            var capture: Capture = .{ .store = self.store, .group = group };
+            const cut = try self.captureReadCut(&capture);
+            const current = capture.activation;
+            if (current != null and current.?.version > table_topology_version) return error.TableTopologyProtocolUpgradeRequired;
+            const required = self.topologyActivation(@max(topology_protocol.constraint_occupancy_version, if (current) |value| value.version else 0));
+            const a = self.peer.alloc;
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            if (current == null or !current.?.satisfies(required)) {
+                const bytes = try std.json.Stringify.valueAlloc(a, required, .{});
+                defer a.free(bytes);
+                const receipt = try self.proposeAfter(cut, entropy.interface().int(u128) | 1, .{ .activate_topology_protocol = bytes });
+                _ = try self.waitForApplied(receipt);
+                return .working;
+            }
+            const command = switch (try worker.plan(self.store, capture.work, group, required, prefer_gc.*, now_ns)) {
+                .idle => return .idle,
+                .scanning => return .working,
+                .command => |command| command,
+            };
+            const bytes = try command.encodeAlloc(a);
+            defer a.free(bytes);
+            const receipt = try self.proposeAfter(cut, entropy.interface().int(u128) | 1, .{ .apply_relation_reconciliation = bytes });
+            _ = try self.waitForApplied(receipt);
+            prefer_gc.* = command != .garbage;
+            return .working;
+        }
+
         /// Commit the exact command after the catalog service's admission
         /// checks. The receipt also covers commands that apply as no-ops.
         pub fn propose(self: *Self, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {
