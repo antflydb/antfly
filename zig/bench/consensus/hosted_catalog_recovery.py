@@ -15,6 +15,7 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 
 from hosted_agent_recovery import MetadataCluster
 
@@ -493,13 +494,13 @@ def assert_public_sql_recovery(
         assert resolve(3, child) == published
         peer = apis[102] + "/db/v1/sql"
 
-        def read_child(endpoint, expected, *, await_visibility=False):
+        def read_rows(endpoint, statement, expected, *, await_visibility=False):
             deadline = time.monotonic() + 25
             while True:
                 status, body = json_request(
                     endpoint,
                     "POST",
-                    {"statement": f"SELECT id, parent_id FROM {child} ORDER BY id"},
+                    {"statement": statement},
                     timeout=20,
                 )
                 reply = json.loads(body)
@@ -513,6 +514,14 @@ def assert_public_sql_recovery(
                     reply,
                 )
                 time.sleep(0.4)
+
+        def read_child(endpoint, expected, *, await_visibility=False):
+            read_rows(
+                endpoint,
+                f"SELECT id, parent_id FROM {child} ORDER BY id",
+                expected,
+                await_visibility=await_visibility,
+            )
 
         def reject_fk(endpoint, statement, *, await_visibility=False):
             status, reply = mutate(
@@ -594,6 +603,54 @@ def assert_public_sql_recovery(
         write(peer, f"DELETE FROM {child} WHERE id = 'child'")
         write(survivor, f"DELETE FROM {name} WHERE id = 'b'")
         read_child(peer, [])
+
+        # Race an insert and a delete through separate ingress voters. A
+        # serialization failure can be replayed after the competing statement
+        # returns. An ambiguous commit is a test failure.
+        for attempt in range(4):
+            key = f"race-{attempt}"
+            insert = f"INSERT INTO {child} (id, parent_id) VALUES ('{key}', '{key}')"
+            delete = f"DELETE FROM {name} WHERE id = '{key}'"
+            writer, deleter = (survivor, peer) if attempt % 2 == 0 else (peer, survivor)
+            write(writer, f"INSERT INTO {name} (id, score) VALUES ('{key}', 30)")
+            start = Barrier(2, timeout=5)
+
+            def contest(endpoint, statement):
+                start.wait()
+                return mutate(endpoint, statement)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                inserting = pool.submit(contest, writer, insert)
+                deleting = pool.submit(contest, deleter, delete)
+                inserted, deleted = inserting.result(), deleting.result()
+            assert not (inserted[0] == 200 and deleted[0] == 200), (inserted, deleted)
+
+            def settle(endpoint, statement, outcome):
+                deadline = time.monotonic() + 15
+                status, reply = outcome
+                while reply.get("code") == "40001" and reply.get("retryable"):
+                    assert reply["transaction_status"] == "idle", reply
+                    assert time.monotonic() < deadline, (statement, reply)
+                    status, reply = mutate(endpoint, statement)
+                if status == 200:
+                    assert reply["rows_affected"] == 1, (statement, reply)
+                    return True
+                assert reply.get("code") == "23503", (statement, status, reply)
+                return False
+
+            won_insert = settle(writer, insert, inserted)
+            won_delete = settle(deleter, delete, deleted)
+            assert won_insert != won_delete, (inserted, deleted)
+            read_child(peer, [[key, key]] if won_insert else [])
+            read_rows(
+                survivor,
+                f"SELECT id FROM {name} WHERE id = '{key}'",
+                [[key]] if won_insert else [],
+            )
+            if won_insert:
+                write(peer, f"DELETE FROM {child} WHERE id = '{key}'")
+                write(survivor, delete)
+        read_child(survivor, [])
         return
     if sql_drop:
         status, body = json_request(
@@ -1447,7 +1504,7 @@ if __name__ == "__main__":
             exercise_raft_definitions(args.binary.resolve(), Path(root) / "raft")
     if args.sql_fk:
         print(
-            "Foreign-key publication and enforcement survived cold metadata and data majority restarts."
+            "Foreign-key enforcement survived cold metadata and data majority restarts and concurrent parent deletes."
         )
         raise SystemExit(0)
     if args.sql_drop:
