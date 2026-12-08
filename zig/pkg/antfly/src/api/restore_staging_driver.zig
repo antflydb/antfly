@@ -403,6 +403,43 @@ test "restore staging driver shares stable identities and existing destination m
     try std.testing.expectEqual(@as(u64, 401), replaced.plan.?.targets[0].replace.?.ranges[0].group_id);
 }
 
+test "restore staging repository companion carries context producers to the hidden owner" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const declarations = "[{\"name\":\"summary\",\"kind\":\"asset\",\"source_field\":\"body\",\"context_sources\":{\"organization\":{\"document\":{\"key_from\":\"/org\"},\"fields\":[\"voice\"]}}}]";
+    const manifest: backup.TableBackupManifest = .{
+        .format = .portable,
+        .backup_id = "daily-docs",
+        .table_name = "docs",
+        .table_id = 9,
+        .description = "",
+        .schema_json = "{}",
+        .read_schema_json = "",
+        .indexes_json = "{\"enrichments\":" ++ declarations ++ "}",
+        .replication_sources_json = "[]",
+        .shards = &.{.{
+            .group_id = 301,
+            .range_id = 301,
+            .start_key = "",
+            .snapshot_path = "daily-docs/301.afb",
+            .artifact_size_bytes = 19,
+            .artifact_sha256 = z17RepeatString("ab", 32),
+        }},
+    };
+    var source = try repositorySource(a, &manifest);
+    source.destination_name = "restored-docs";
+    const selection = try buildPlan(a, try staging.idForAttempt(7, 1), @splat(3), &.{source}, &.{}, &.{}, "fail_if_exists");
+    const plan = selection.plan.?;
+    const target = plan.targets[0];
+    const bootstrap = try staging.ownerBootstrapForRangeIndex(a, plan, try plan.digest(a), target, 0);
+    try bootstrap.validate();
+    try std.testing.expectEqualStrings("restored-docs", bootstrap.table_name);
+    const restored = try std.json.parseFromSliceLeaky(std.json.Value, a, bootstrap.indexes_json, .{});
+    const producers = restored.object.get("enrichments") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(declarations, try std.json.Stringify.valueAlloc(a, producers, .{}));
+}
+
 test "restore staging driver retains migration pair without source coverage" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

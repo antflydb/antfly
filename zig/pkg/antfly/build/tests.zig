@@ -1737,6 +1737,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "cluster restore summaries are truthful and bounded",
             "restore job store rejects oversized request state",
             "restore staging driver retains migration pair without source coverage",
+            "restore staging repository companion carries context producers to the hidden owner",
         },
         .test_runner = .{
             .path = b.path("pkg/antfly-embedded/src/test_runner.zig"),
