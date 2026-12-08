@@ -850,6 +850,7 @@ pub const BatchProfile = struct {
     hbc_split_leaf_input_overflow_members_total: u64 = 0,
     hbc_save_node_calls: u64 = 0,
     hbc_split_leaf_calls: u64 = 0,
+    hbc_nonroot_split_leaf_calls: u64 = 0,
     hbc_split_internal_calls: u64 = 0,
     hbc_range_put_calls: u64 = 0,
     hbc_range_delete_calls: u64 = 0,

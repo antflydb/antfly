@@ -36249,6 +36249,7 @@ test "bulk ingest uses kway kmeans for large deferred oversized leaf" {
     const profile = idx.getWriteProfile();
     try std.testing.expectEqual(@as(u32, 0), idx.deferred_oversized_leaves.count());
     try std.testing.expectEqual(@as(u64, 1), profile.split_leaf_calls);
+    try std.testing.expectEqual(@as(u64, 1), profile.nonroot_split_leaf_calls);
     try std.testing.expect(profile.kmeans_assignment_calls > 0);
     try std.testing.expect(idx.stats().node_count > 2);
 

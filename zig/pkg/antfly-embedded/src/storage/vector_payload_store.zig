@@ -1995,9 +1995,11 @@ pub const Store = struct {
             vector.* = (try codec.denseEmbeddingVectorView(item.artifact)) orelse try codec.decodeDenseEmbeddingAlloc(decode_arena.allocator(), item.artifact);
         };
         const lock_started = time.monotonicNs();
+        @import("db/write_stall_trace.zig").sourcePhase("source_admission");
         self.lock();
         defer self.mutex.unlock();
         self.waitWriteAdmissionLocked();
+        @import("db/write_stall_trace.zig").sourcePhase("source_prepare");
         if (self.poisoned) return error.VectorPayloadStorePoisoned;
         const limit = self.migration_temporary_limit.load(.acquire);
         if (limit != 0) {
@@ -2115,11 +2117,13 @@ pub const Store = struct {
         // Prepare all reader allocations before the durable append. This sync
         // establishes payload durability before ANY subsequent primary commit
         // or asynchronous primary checkpoint can persist its reference.
+        @import("db/write_stall_trace.zig").sourcePhase("source_wal_sync");
         const append_started = time.monotonicNs();
         self.opened.store.appendEncodedBatch(&encoded, records.items, .{ .sync = true }) catch |err| {
             self.setPoisoned(self.opened.store.poisoned);
             return err;
         };
+        @import("db/write_stall_trace.zig").sourcePhase("source_wal_synced");
         self.stats.durable_append_ns += time.monotonicNs() -| append_started;
         self.opened.deinit();
         self.opened = successor;

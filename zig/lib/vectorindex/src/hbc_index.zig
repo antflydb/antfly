@@ -9564,6 +9564,7 @@ pub fn splitLeafWithOptions(
 ) !void {
     try self.bindTxnLike(txn);
     const start = now_fn();
+    const was_nonroot = leaf.parent != 0;
     defer {
         self.write_profile.split_leaf_ns += elapsed_fn(start);
         self.write_profile.split_leaf_calls += 1;
@@ -9577,6 +9578,7 @@ pub fn splitLeafWithOptions(
 
     if (shouldBulkRebuildOversizedLeaf(self, leaf, options)) {
         try rebuildOversizedLeafAsSubtree(self, txn, leaf, options, now_fn, elapsed_fn);
+        self.write_profile.nonroot_split_leaf_calls += @intFromBool(was_nonroot);
         return;
     }
 
@@ -9748,6 +9750,7 @@ pub fn splitLeafWithOptions(
         }
     }
     self.write_profile.split_leaf_finalize_ns += elapsed_fn(finalize_start);
+    self.write_profile.nonroot_split_leaf_calls += @intFromBool(was_nonroot);
 }
 
 pub fn rebuildOversizedLeafKmeansWithOptions(
@@ -9768,6 +9771,7 @@ pub fn rebuildOversizedLeafKmeansWithOptions(
     if (replacement_count < 3) return false;
 
     const start = now_fn();
+    const was_nonroot = leaf.parent != 0;
     defer {
         self.write_profile.split_leaf_ns += elapsed_fn(start);
         self.write_profile.split_leaf_calls += 1;
@@ -9967,6 +9971,7 @@ pub fn rebuildOversizedLeafKmeansWithOptions(
         }
     }
     self.write_profile.split_leaf_finalize_ns += elapsed_fn(finalize_start);
+    self.write_profile.nonroot_split_leaf_calls += @intFromBool(was_nonroot);
     return true;
 }
 
