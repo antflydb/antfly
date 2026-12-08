@@ -655,6 +655,9 @@ pub fn cleanupOrphans(file: *native.NativeFile, sweep: *SweepCursor) !usize {
 pub const MarkerSweep = struct {
     iterator: ?std.Io.Dir.Iterator = null,
     publication_guard: ?std.Io.File = null,
+    last_run_ns: ?i128 = null,
+
+    const sweep_min_interval_ns = std.time.ns_per_s;
 
     fn resetIterator(self: *MarkerSweep, runtime: std.Io) void {
         if (self.iterator) |it| it.reader.dir.close(runtime);
@@ -668,6 +671,15 @@ pub const MarkerSweep = struct {
 
     pub fn run(self: *MarkerSweep, file: *native.NativeFile) !void {
         const runtime = file.runtime();
+        // Throttle fresh passes before taking any filesystem locks. A pass
+        // that reached the per-turn entry limit resumes on the next turn.
+        if (self.iterator == null) {
+            const now = std.Io.Clock.awake.now(runtime).nanoseconds;
+            if (self.last_run_ns) |last_run_ns| {
+                if (now - last_run_ns < sweep_min_interval_ns) return;
+            }
+            self.last_run_ns = now;
+        }
         if (self.publication_guard == null) self.publication_guard = try openPublicationGuard(file.allocator, runtime, file.path);
         const guard = self.publication_guard.?;
         // A new marker is visible before createFile has acquired its lock.
@@ -711,6 +723,53 @@ fn openPublicationGuard(allocator: Allocator, io: std.Io, root: []const u8) !std
     const path = try std.fs.path.join(allocator, &.{ std.fs.path.dirname(root) orelse ".", ".aflite-lease-publication.lock" });
     defer allocator.free(path);
     return std.Io.Dir.cwd().createFile(io, path, .{ .read = true, .truncate = false, .permissions = .fromMode(0o600) });
+}
+
+test "lite marker sweeping throttles fresh passes and resumes unfinished passes" {
+    const a = std.testing.allocator;
+    const Clock = struct {
+        fn at(comptime nanoseconds: i96) *const fn (?*anyopaque, std.Io.Clock) std.Io.Timestamp {
+            return &struct {
+                fn now(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+                    return .{ .nanoseconds = nanoseconds };
+                }
+            }.now;
+        }
+    };
+    var vtable = std.testing.io.vtable.*;
+    vtable.now = Clock.at(0);
+    const io: std.Io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/db.aflite", .{tmp.sub_path});
+    defer a.free(root);
+    var file = try native.NativeFile.createWithIo(a, io, root, .{ .no_sync = true });
+    defer file.close();
+
+    for (0..65) |index| {
+        var name_buffer: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buffer, "entry-{d}", .{index});
+        (try tmp.dir.createFile(io, name, .{ .exclusive = true })).close(io);
+    }
+    var sweep: MarkerSweep = .{};
+    defer sweep.deinit(io);
+    try sweep.run(&file);
+    try std.testing.expect(sweep.iterator != null);
+    try sweep.run(&file);
+    try std.testing.expect(sweep.iterator == null);
+
+    const marker_name = ".aflite-lease-0123456789abcdef0123456789abcdef";
+    (try tmp.dir.createFile(io, marker_name, .{ .exclusive = true })).close(io);
+    vtable.now = Clock.at(MarkerSweep.sweep_min_interval_ns - 1);
+    try sweep.run(&file);
+    try std.testing.expect(sweep.iterator == null);
+    try tmp.dir.access(io, marker_name, .{});
+
+    vtable.now = Clock.at(MarkerSweep.sweep_min_interval_ns);
+    try sweep.run(&file);
+    try std.testing.expect(sweep.iterator != null);
+    try sweep.run(&file);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, marker_name, .{}));
 }
 
 test "lite persistent mapped lease publication excludes cross-root marker sweeping" {
