@@ -396,8 +396,10 @@ Antfly's Lite pages, encrypted portable backups and local wrapping
 records use 256-bit symmetric keys. Check the key establishment used
 to move those keys or data, and the signatures used to authenticate
 peers and durable proofs. The December 2026 joint statement calls for
-accelerating adoption of NIST's post-quantum standards.
-[Joint statement](https://www.anthropic.com/news/joint-statement-post-quantum-cryptography) · [NIST transition guidance](https://csrc.nist.gov/pubs/ir/8547/final)
+accelerating adoption of NIST's post-quantum standards. NSA separately
+calls for immediate acceleration by National Security Systems owners,
+operators and vendors.
+[Industry joint statement](https://www.anthropic.com/news/joint-statement-post-quantum-cryptography) · [NSA transition advisory](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/NSA-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/) · [NIST transition guidance](https://csrc.nist.gov/pubs/ir/8547/final)
 
 Use the native S3 and KMS policies to require ML-KEM on backup traffic.
 Set the native CLI policy separately for administration and SQL.
