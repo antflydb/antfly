@@ -1023,6 +1023,7 @@ fn tlaCommand(alloc: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
         } else return error.UnknownArgument;
         index += 1;
     }
+    if (std.mem.startsWith(u8, domain, "raft-ready")) return tlaReadyCommand(alloc, io, domain, trace_path, output_path);
     if (std.mem.eql(u8, domain, "placement")) return exportPlacementTlaTrace(alloc, io, trace_path, output_path);
     if (std.mem.eql(u8, domain, "drain")) return exportNodeDrainTlaTrace(alloc, io, trace_path, output_path);
     if (!std.mem.eql(u8, domain, "raft") and !std.mem.eql(u8, domain, "transaction")) return error.UnsupportedTlaDomain;
@@ -1048,6 +1049,51 @@ fn tlaCommand(alloc: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
         try validateRaftTraceNdjson(alloc, ndjson.written())
     else
         try validateTransactionTraceNdjson(alloc, ndjson.written());
+    if (std.fs.path.dirname(output)) |parent| try ensureDir(io, parent);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = output, .data = ndjson.written() });
+    std.debug.print("VOPR TLA export domain={s} events={d} trace={s} out={s}\n", .{
+        domain,
+        countNonEmptyLines(ndjson.written()),
+        input,
+        output,
+    });
+}
+
+/// `vopr tla --domain raft-ready[-n<node>|-all]`: Ready pipeline observations
+/// of one MultiRaft host (default node 1) from a recorded metadata campaign,
+/// for zig/specs/tla/raft/TraceAntflyRaftReadyPipeline.tla.
+fn tlaReadyCommand(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    domain: []const u8,
+    trace_path: ?[]const u8,
+    output_path: ?[]const u8,
+) !void {
+    const suffix = domain["raft-ready".len..];
+    const node: ?u64 = if (suffix.len == 0)
+        1
+    else if (std.mem.eql(u8, suffix, "-all"))
+        null
+    else if (std.mem.startsWith(u8, suffix, "-n"))
+        std.fmt.parseInt(u64, suffix[2..], 10) catch return error.UnsupportedTlaDomain
+    else
+        return error.UnsupportedTlaDomain;
+    const input = trace_path orelse return error.TracePathRequired;
+    const output = output_path orelse return error.TraceOutputRequired;
+    const encoded = try std.Io.Dir.cwd().readFileAlloc(io, input, alloc, .limited(max_trace_bytes));
+    defer alloc.free(encoded);
+    var recorded = try vopr.trace.parseAlloc(alloc, encoded);
+    defer recorded.deinit();
+    if (!std.mem.eql(u8, recorded.header.scenario, "metadata-vopr")) return error.UnsupportedTlaDomain;
+
+    var ndjson: std.Io.Writer.Allocating = .init(alloc);
+    defer ndjson.deinit();
+    var replayed = try antfly.metadata_vopr_harness.replayMetadataVoprCampaignToReadyTrace(alloc, &recorded, .{
+        .writer = &ndjson.writer,
+        .node = node,
+    });
+    defer replayed.deinit();
+    try validateTransactionTraceNdjson(alloc, ndjson.written());
     if (std.fs.path.dirname(output)) |parent| try ensureDir(io, parent);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = output, .data = ndjson.written() });
     std.debug.print("VOPR TLA export domain={s} events={d} trace={s} out={s}\n", .{
@@ -2678,7 +2724,7 @@ fn usage() error{InvalidUsage} {
         \\  vopr campaign --scenario metadata|transaction|distributed-data|distributed-transaction|data-plane|derived-workflow|backup-restore|clock-fault|wal|persistent|index-manager|db-split|raft|lsm|standby|standby-scaling --histories <n> [--transitions <n>] --workers <n> --artifact-dir <path> [--fail-on-findings] [--defer-diagnostics] [--exploration-policy cooperative|bounded-fair|adversarial]
         \\  vopr reduce --trace <path> --out <path> [--attempts <n>]
         \\  vopr promote --trace <path> --name <fixture-name> [--force]
-        \\  vopr tla --trace <path> --domain raft|transaction|placement|drain --out <path.ndjson>
+        \\  vopr tla --trace <path> --domain raft|transaction|placement|drain|raft-ready[-n<node>|-all] --out <path.ndjson>
         \\  vopr explain --trace <path> [--failure <ordinal>] --out <path.json>
         \\  vopr debug --trace <path> [--prefix <choice-index>] [--out <path.json>] [--commands <path>] [--interactive]
         \\  vopr results --trace <path> [--run-id <id>] [--history-id <id>] [--json-out <path>] [--html-out <path>]

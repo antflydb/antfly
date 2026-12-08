@@ -1890,6 +1890,7 @@ pub fn mergeRuntimeHooks(base: RuntimeHooks, overlay: RuntimeHooks) RuntimeHooks
     if (overlay.backpressure != null) merged.backpressure = overlay.backpressure;
     if (overlay.replica_catalog != null) merged.replica_catalog = overlay.replica_catalog;
     if (overlay.replica_factory != null) merged.replica_factory = overlay.replica_factory;
+    if (overlay.ready_trace != null) merged.ready_trace = overlay.ready_trace;
     return merged;
 }
 

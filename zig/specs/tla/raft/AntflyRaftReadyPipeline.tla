@@ -96,12 +96,22 @@
     - Outbound capacity counts admitted Ready batches; heartbeat batches are
       released without counting (the code clamps them to the remaining
       capacity, which this abstraction does not need).
+    - Optional modes (FALSE in every check except -sync and the trace
+      conformance module TraceAntflyRaftReadyPipeline):
+        SyncPersist: the synchronous persist_ready path (no async writer):
+          SyncCross persists, enqueues apply and releases messages at the
+          irreversible boundary in one step.
+        DynamicGroups: groups start unregistered; AddGroup/RemoveGroup
+          (addGroup/removeGroup between rounds; removal discards the
+          group's buffers and keeps the fallback cursor position).
+        ActivityHints: Touch(g), activity that hints a group without
+          changing Raft state.
     - Omitted: the PersistBatch/DiskBatcher path (no production caller sets
-      disk_batcher), the synchronous persist_ready path, begin_maintenance
+      disk_batcher), begin_maintenance
       and snapshot-publication persistence kinds, durable read states,
       snapshot throttle (folded into the generic backpressure denial),
       incoming snapshots, persistence failure (the barrier stays closed),
-      log truncation by a new leader, group add/remove and incarnations,
+      log truncation by a new leader, replica incarnations,
       transport refusal, and crashes (durability is checked by ordering:
       what was durable when each message left the host).
     - Backpressure denials and permit expiries are bounded counters so the
@@ -117,12 +127,15 @@
     AntflyRaftReadyPipeline-lanes (fast: both lanes contend for the mutex),
     AntflyRaftReadyPipeline-quarantine (fast: two ceilings, operator, expiry),
     AntflyRaftReadyPipeline-liveness (fast: both liveness properties),
+    AntflyRaftReadyPipeline-sync (fast: SyncPersist, DynamicGroups,
+      ActivityHints),
     AntflyRaftReadyPipeline-heavy and -heavy-liveness (heavy), and one
     AntflyRaftReadyPipelineBad* mutant per named invariant/property (.cfgs).
     BadApplyUnstableEarly needs two Buggy flags: core gating of unstable
     committed entries and the host's retained Ready each mask the other.
 
-  Correspondence tier: test-backed. runtime_test.zig: "backpressure rejects
+  Correspondence tier: trace-backed for the paths the metadata VOPR campaign
+  reaches (see Trace conformance below); test-backed otherwise. runtime_test.zig: "backpressure rejects
   async ready before cloning messages", "drainReady continues async pipeline
   without starving peer", "does not retry a no-progress frontier", "reserves
   continuations for productive groups", "apply queue drains with per-round
@@ -135,6 +148,11 @@
   applied index"; scheduler.zig: "scheduler prioritizes each ready group once
   per pass", "scheduler hard quarantine records cause and requires explicit
   resume".
+
+  Trace conformance: TraceAntflyRaftReadyPipeline.tla checks exported
+  production Ready-pipeline events (vopr tla --domain raft-ready) against
+  this model with SyncPersist and DynamicGroups; its header has the
+  implemented event mapping. The list below is the original proposal.
 
   Trace event vocabulary (for a simulator export; event -> action, fields):
     round_begin{lane, ticked}            -> BeginRound(lane)
@@ -176,6 +194,9 @@ CONSTANTS
     MaxDenials,
     MaxExpiries,
     MaxInc,
+    SyncPersist,
+    DynamicGroups,
+    ActivityHints,
     BuggyRepeatHot,
     BuggyEarlyContinuation,
     BuggyDeniedContinuation,
@@ -217,6 +238,8 @@ ASSUME
     /\ AppendGroups \subseteq Groups
     /\ RequestLane \in BOOLEAN
     /\ MaxInc >= 2
+    /\ SyncPersist \in BOOLEAN /\ DynamicGroups \in BOOLEAN
+    /\ ActivityHints \in BOOLEAN
 
 Max(a, b) == IF a >= b THEN a ELSE b
 Min(a, b) == IF a <= b THEN a ELSE b
@@ -236,7 +259,9 @@ VARIABLES
     outQ, confSent, applyQ, appliedLog, raftConf, confApplies, cand,
     \* Quarantine, permits and environment budgets.
     over, permits, quar, qr, seen, resumed, nextInc, expiries, denials,
-    lastCross
+    lastCross,
+    \* Registered groups in registration order (scheduler.group_ids).
+    reg
 
 laneVars == <<lanePhase, cur>>
 passVars == <<fairQ, contQ, cursor, visitSeq, prioRem, fbChecked, steps,
@@ -247,7 +272,7 @@ coreVars == <<term, durTerm, accTerm, last, accIdx, durSet, stable, commit,
 ioVars == <<outQ, confSent, applyQ, appliedLog, raftConf, confApplies, cand>>
 quarVars == <<over, permits, quar, qr, seen, resumed, nextInc, expiries,
               denials, lastCross>>
-vars == <<laneVars, passVars, coreVars, ioVars, quarVars>>
+vars == <<laneVars, passVars, coreVars, ioVars, quarVars, reg>>
 
 -----------------------------------------------------------------------------
 \* Derived state.
@@ -257,8 +282,12 @@ Quarantined(g) == quar[g] # 0
 
 \* nextCommittedEntriesMaxAllow(.., allow_unstable = false): committed
 \* entries are released only up to the index the core knows is stable.
+\* The synchronous path (raft.ready(), no async writes) releases committed
+\* entries that are still unstable; they are persisted earlier in the same
+\* step (SyncCross), before apply.
 CommittedHi(g) ==
-    IF BuggyApplyUnstableEntries THEN commit[g] ELSE Min(commit[g], stable[g])
+    IF BuggyApplyUnstableEntries \/ SyncPersist THEN commit[g]
+    ELSE Min(commit[g], stable[g])
 RdChi(g) == Max(applying[g], CommittedHi(g))
 ReqP(g) == last[g] > accIdx[g] \/ term[g] # accTerm[g]
 HasCommitted(g) == RdChi(g) > applying[g]
@@ -284,8 +313,13 @@ Work(g) == HasReady(g) \/ pend[g] # {}
 -----------------------------------------------------------------------------
 \* Scheduler queue operations (scheduler.zig).
 
-\* enqueueReady(.fair): quiesced groups and already-queued groups are skipped.
-Hint(g) == IF Quarantined(g) \/ g \in Range(fairQ) THEN fairQ ELSE Append(fairQ, g)
+Registered(g) == g \in Range(reg)
+
+\* enqueueReady(.fair): quiesced, already-queued and unregistered groups are
+\* skipped.
+Hint(g) ==
+    IF Quarantined(g) \/ g \in Range(fairQ) \/ ~Registered(g) THEN fairQ
+    ELSE Append(fairQ, g)
 
 \* deferReady: unlink continuation, enqueue fair.
 DeferQ(g) ==
@@ -312,12 +346,15 @@ PopPrio(q, rem, vis) ==
     ELSE IF PrioSkip(Head(q), vis) THEN PopPrio(Tail(q), rem - 1, vis)
     ELSE [g |-> Head(q), q |-> Tail(q), rem |-> rem - 1]
 
-\* nextReadyGroup, fallback part (fair passes only): one probe per group.
+\* nextReadyGroup, fallback part (fair passes only): one probe per registered
+\* group. The cursor is a 0-based position in reg (scheduler.ready_cursor).
 RECURSIVE Fallback(_, _, _)
 Fallback(c, checked, vis) ==
-    IF checked >= N THEN [g |-> 0, cursor |-> c, checked |-> checked]
-    ELSE IF FallbackSkip(c, vis) THEN Fallback((c % N) + 1, checked + 1, vis)
-    ELSE [g |-> c, cursor |-> (c % N) + 1, checked |-> checked + 1]
+    IF checked >= Len(reg) THEN [g |-> 0, cursor |-> c, checked |-> checked]
+    ELSE LET h == reg[c + 1]
+             nc == (c + 1) % Len(reg)
+         IN IF FallbackSkip(h, vis) THEN Fallback(nc, checked + 1, vis)
+            ELSE [g |-> h, cursor |-> nc, checked |-> checked + 1]
 
 NextFair ==
     LET p == PopPrio(fairQ, prioRem, Range(visitSeq)) IN
@@ -328,10 +365,11 @@ NextFair ==
 
 \* tickGroup -> noteReady for every active group with Ready work.
 RECURSIVE TickFold(_, _)
-TickFold(q, g) ==
-    IF g > N THEN q
-    ELSE TickFold(IF HasReady(g) /\ ~Quarantined(g) /\ g \notin Range(q)
-                  THEN Append(q, g) ELSE q, g + 1)
+TickFold(q, k) ==
+    IF k > Len(reg) THEN q
+    ELSE LET g == reg[k] IN
+         TickFold(IF HasReady(g) /\ ~Quarantined(g) /\ g \notin Range(q)
+                  THEN Append(q, g) ELSE q, k + 1)
 
 \* quiesceOversizedReadyGroups -> scheduler.quarantineGroup. Only BigGroup
 \* can be oversized, so a pass records at most one entry.
@@ -350,7 +388,7 @@ QRemove(s) == IF QG = 0 THEN s ELSE Remove(s, QG)
 Init ==
     /\ lanePhase = [l \in AllLanes |-> "idle"]
     /\ cur = [l \in AllLanes |-> 0]
-    /\ fairQ = <<>> /\ contQ = <<>> /\ cursor = 1 /\ visitSeq = <<>>
+    /\ fairQ = <<>> /\ contQ = <<>> /\ cursor = 0 /\ visitSeq = <<>>
     /\ prioRem = 0 /\ fbChecked = 0 /\ steps = 0 /\ attempts = 0
     /\ contLimit = 0 /\ passAttempted = FALSE /\ passProgressed = FALSE
     /\ fairVisited = {} /\ productive = {} /\ scratch = {}
@@ -378,6 +416,7 @@ Init ==
     /\ resumed = [g \in Groups |-> <<0, 0>>]
     /\ nextInc = 1 /\ expiries = 0 /\ denials = 0
     /\ lastCross = [g \in Groups |-> [over |-> {}, used |-> {}]]
+    /\ reg = IF DynamicGroups THEN <<>> ELSE [i \in 1..N |-> i]
 
 -----------------------------------------------------------------------------
 \* Lane rounds: runRound (cadence lane: ticks, then drain) and
@@ -394,9 +433,9 @@ BeginRound(l) ==
     /\ visitSeq' = <<>> /\ fbChecked' = 0 /\ steps' = 0 /\ attempts' = 0
     /\ productive' = {} /\ scratch' = {} /\ fairVisited' = {} /\ contLimit' = 0
     /\ passAttempted' = FALSE /\ passProgressed' = FALSE
-    /\ UNCHANGED <<cur, contQ, cursor, coreVars, ioVars, quarVars>>
+    /\ UNCHANGED <<cur, contQ, cursor, coreVars, ioVars, quarVars, reg>>
 
-FairLoopOK == attempts < N /\ (steps < MaxReadySteps \/ BuggyOverBudget)
+FairLoopOK == attempts < Len(reg) /\ (steps < MaxReadySteps \/ BuggyOverBudget)
 
 FairPick(l) ==
     /\ lanePhase[l] = "fair" /\ cur[l] = 0
@@ -410,7 +449,7 @@ FairPick(l) ==
     /\ attempts' = attempts + 1
     /\ UNCHANGED <<lanePhase, contQ, steps, contLimit, passAttempted,
                    passProgressed, fairVisited, productive, scratch,
-                   coreVars, ioVars, quarVars>>
+                   coreVars, ioVars, quarVars, reg>>
 
 \* End of the fair pass: quarantine oversized groups, then either start a
 \* continuation pass (budget left, something advanced, hints queued) or flush.
@@ -436,7 +475,7 @@ FairEnd(l) ==
           /\ passAttempted' = FALSE /\ passProgressed' = FALSE
     /\ ApplyQuarantine
     /\ UNCHANGED <<cur, steps, productive, coreVars, ioVars, over, permits,
-                   seen, resumed, expiries, denials, lastCross>>
+                   seen, resumed, expiries, denials, lastCross, reg>>
 
 ContLoopOK == (steps < MaxReadySteps \/ BuggyOverBudget) /\ attempts < contLimit
 
@@ -452,7 +491,7 @@ ContPick(l) ==
     /\ passAttempted' = TRUE
     /\ UNCHANGED <<lanePhase, fairQ, cursor, fbChecked, steps, contLimit,
                    passProgressed, fairVisited, productive, scratch,
-                   coreVars, ioVars, quarVars>>
+                   coreVars, ioVars, quarVars, reg>>
 
 ContEnd(l) ==
     /\ lanePhase[l] = "cont" /\ cur[l] = 0
@@ -472,7 +511,7 @@ ContEnd(l) ==
     /\ ApplyQuarantine
     /\ UNCHANGED <<cur, cursor, fbChecked, steps, attempts, contLimit,
                    fairVisited, productive, coreVars, ioVars, over, permits,
-                   seen, resumed, expiries, denials, lastCross>>
+                   seen, resumed, expiries, denials, lastCross, reg>>
 
 \* flushPendingTransport: the outbox leaves the host (the transport accepts
 \* everything; refusal is omitted). The pass locals die with the round.
@@ -486,7 +525,7 @@ Flush(l) ==
     /\ attempts' = 0 /\ contLimit' = 0 /\ passAttempted' = FALSE
     /\ passProgressed' = FALSE /\ fairVisited' = {} /\ productive' = {}
     /\ UNCHANGED <<cur, fairQ, contQ, cursor, scratch, coreVars, applyQ,
-                   appliedLog, raftConf, confApplies, cand, quarVars>>
+                   appliedLog, raftConf, confApplies, cand, quarVars, reg>>
 
 -----------------------------------------------------------------------------
 \* processReadyIntoOutbox for the group the lane picked. One atomic step: it
@@ -503,7 +542,7 @@ ProcUnchanged ==
     UNCHANGED <<lanePhase, cursor, visitSeq, prioRem, fbChecked, attempts,
                 contLimit, passAttempted, fairVisited,
                 term, durTerm, last, durSet, commit, confSent, appliedLog, cand,
-                quar, qr, seen, resumed, nextInc, expiries>>
+                quar, qr, seen, resumed, nextInc, expiries, reg>>
 
 Task(g, lo, hi, conf) == [g |-> g, lo |-> lo, hi |-> hi, conf |-> conf]
 Batch(g, k, ms) == [g |-> g, k |-> k, ms |-> ms]
@@ -647,6 +686,43 @@ Cross(l, g) ==
     /\ UNCHANGED <<scratch, stable, denials>>
     /\ ProcUnchanged
 
+\* SyncPersist: no begin_ready hook (persist_batch == null and no async
+\* storage), so processReadyIntoOutbox persists the Ready inline
+\* (persistReady), then enqueues apply, queues the messages and advances Raft
+\* in the same step: the Ready is durable before anything leaves the host.
+SyncCross(l, g) ==
+    LET used == over[g] \cap permits[g]
+        hit == ConfHit(g)
+        newConf == IF hit THEN "new" ELSE raftConf[g]
+        chi == RdChi(g)
+        msgs == front[g]
+        frontConf == IF hit THEN front[g] \cup {ConfMsg(g)} ELSE front[g]
+        frontAfter == IF BuggyAliasMessages /\ hit THEN {} ELSE frontConf \ msgs
+        task == Task(g, applying[g], chi, newConf)
+        more == g = HotGroup \/ frontAfter # {}
+    IN
+    /\ permits' = IF BuggyPermitReuse THEN permits
+                  ELSE [permits EXCEPT ![g] = @ \ used]
+    /\ lastCross' = [lastCross EXCEPT ![g] = [over |-> over[g], used |-> used]]
+    /\ over' = [over EXCEPT ![g] = {}]
+    /\ raftConf' = [raftConf EXCEPT ![g] = newConf]
+    /\ confApplies' = IF hit THEN [confApplies EXCEPT ![g] = @ + 1] ELSE confApplies
+    /\ front' = [front EXCEPT ![g] = frontAfter]
+    /\ durSet' = [durSet EXCEPT ![g] = @ \cup ((accIdx[g] + 1)..last[g])]
+    /\ durTerm' = [durTerm EXCEPT ![g] = Max(@, term[g])]
+    /\ stable' = [stable EXCEPT ![g] = Max(@, last[g])]
+    /\ accIdx' = [accIdx EXCEPT ![g] = last[g]]
+    /\ accTerm' = [accTerm EXCEPT ![g] = term[g]]
+    /\ applying' = [applying EXCEPT ![g] = chi]
+    /\ applyQ' = IF chi > applying[g] THEN Append(applyQ, task) ELSE applyQ
+    /\ outQ' = IF msgs # {} THEN Append(outQ, Batch(g, "ready", msgs)) ELSE outQ
+    /\ LET q == CompleteQ(g, more) IN fairQ' = q.f /\ contQ' = q.c
+    /\ Bookkeep(l, g, TRUE)
+    /\ UNCHANGED <<scratch, denials, pend, lanePhase, cursor, visitSeq,
+                   prioRem, fbChecked, attempts, contLimit, passAttempted,
+                   fairVisited, term, last, commit, confSent, appliedLog, cand,
+                   quar, qr, seen, resumed, nextInc, expiries, reg>>
+
 G1(g) == "persist" \in over[g] /\ ReqP(g) /\ "persist" \notin permits[g]
 G2(g) == ReqP(g) /\ Cardinality(PendingOps) >= MaxPendingIO
 G4(g) == "outbound" \in over[g] /\ "outbound" \notin permits[g]
@@ -666,6 +742,7 @@ ProcessFresh(l, g) ==
             ELSE IF G5(g) THEN Defer(l, g, FALSE)
             ELSE IF G6(g) THEN Oversize(l, g, "apply")
             ELSE IF G7(g) THEN Defer(l, g, FALSE)
+            ELSE IF SyncPersist THEN SyncCross(l, g)
             ELSE Cross(l, g)
 
 Process(l) ==
@@ -683,7 +760,7 @@ IoComplete(g) ==
          /\ durSet' = [durSet EXCEPT ![g] = @ \cup (p.lo..p.hi)]
          /\ durTerm' = [durTerm EXCEPT ![g] = Max(@, p.tm)]
     /\ UNCHANGED <<laneVars, passVars, term, accTerm, last, accIdx, stable,
-                   commit, applying, front, ioVars, quarVars>>
+                   commit, applying, front, ioVars, quarVars, reg>>
 
 ApplyWorker ==
     /\ applyQ # <<>>
@@ -698,21 +775,21 @@ ApplyWorker ==
                      ELSE cand
     /\ applyQ' = Tail(applyQ)
     /\ UNCHANGED <<laneVars, passVars, coreVars, outQ, confSent, raftConf,
-                   confApplies, quarVars>>
+                   confApplies, quarVars, reg>>
 
 -----------------------------------------------------------------------------
 \* The Raft core as an environment. Inbound traffic and proposals run under
 \* the mutex and are rejected while the group is quarantined; each one
 \* notes activity (a fair hint).
 
-EnvOK(g) == ~Locked /\ ~Quarantined(g)
+EnvOK(g) == ~Locked /\ ~Quarantined(g) /\ Registered(g)
 
 EnvUnchanged ==
     UNCHANGED <<laneVars, contQ, cursor, visitSeq, prioRem, fbChecked, steps,
                 attempts, contLimit, passAttempted, passProgressed,
                 fairVisited, productive, scratch, durTerm, accTerm, accIdx,
                 durSet, stable, applying, pend, ioVars, qr, quar, seen,
-                resumed, nextInc, expiries, denials, lastCross>>
+                resumed, nextInc, expiries, denials, lastCross, reg>>
 
 \* tickGroup: no new election while the pending write has not made the
 \* current term/vote durable.
@@ -765,6 +842,64 @@ Commit(g) ==
     /\ UNCHANGED <<term, last, front, over, permits>>
     /\ EnvUnchanged
 
+\* ActivityHints: inbound traffic, proposals and other activity note a fair
+\* hint (activityDisposition -> noteActivity) even when they leave the group
+\* without Ready work.
+Touch(g) ==
+    /\ ActivityHints /\ EnvOK(g)
+    /\ fairQ' = Hint(g)
+    /\ UNCHANGED <<term, last, commit, front, over, permits>>
+    /\ EnvUnchanged
+
+-----------------------------------------------------------------------------
+\* DynamicGroups: addGroup / removeGroup (MultiRaft, scheduler register /
+\* unregister), between rounds. A new incarnation recovers term t, the stable
+\* log up to s and the commit and applied indexes c and a from storage.
+AddGroup(g, t, s, c, a) ==
+    /\ DynamicGroups /\ ~Locked /\ ~Registered(g)
+    /\ a <= c /\ c <= s
+    /\ reg' = Append(reg, g)
+    /\ term' = [term EXCEPT ![g] = t]
+    /\ durTerm' = [durTerm EXCEPT ![g] = t]
+    /\ accTerm' = [accTerm EXCEPT ![g] = t]
+    /\ last' = [last EXCEPT ![g] = s]
+    /\ accIdx' = [accIdx EXCEPT ![g] = s]
+    /\ durSet' = [durSet EXCEPT ![g] = 1..s]
+    /\ stable' = [stable EXCEPT ![g] = s]
+    /\ commit' = [commit EXCEPT ![g] = c]
+    /\ applying' = [applying EXCEPT ![g] = a]
+    /\ front' = [front EXCEPT ![g] = {}]
+    /\ pend' = [pend EXCEPT ![g] = {}]
+    /\ appliedLog' = [appliedLog EXCEPT ![g] = [k \in 1..a |->
+                         [i |-> k, dur |-> TRUE, cmt |-> TRUE]]]
+    /\ raftConf' = [raftConf EXCEPT ![g] = ConfAt(a)]
+    /\ confApplies' = [confApplies EXCEPT ![g] = 0]
+    /\ UNCHANGED <<laneVars, passVars, outQ, confSent, applyQ, cand, quarVars>>
+
+\* unregisterGroup: unlinks both queues, keeps the fallback cursor in range,
+\* drops the group's pending apply tasks, persistence and permits.
+RemoveGroup(g) ==
+    /\ DynamicGroups /\ ~Locked /\ Registered(g)
+    /\ LET r == Remove(reg, g) IN
+         /\ reg' = r
+         /\ cursor' = IF Len(r) = 0 THEN 0
+                      ELSE IF cursor >= Len(r) THEN cursor % Len(r) ELSE cursor
+    /\ fairQ' = Remove(fairQ, g)
+    /\ contQ' = Remove(contQ, g)
+    /\ applyQ' = SelectSeq(applyQ, LAMBDA t : t.g # g)
+    /\ pend' = [pend EXCEPT ![g] = {}]
+    /\ front' = [front EXCEPT ![g] = {}]
+    /\ over' = [over EXCEPT ![g] = {}]
+    /\ permits' = [permits EXCEPT ![g] = {}]
+    /\ quar' = [quar EXCEPT ![g] = 0]
+    /\ qr' = [qr EXCEPT ![g] = "none"]
+    /\ UNCHANGED <<laneVars, visitSeq, prioRem, fbChecked, steps, attempts,
+                   contLimit, passAttempted, passProgressed, fairVisited,
+                   productive, scratch, term, durTerm, accTerm, last, accIdx,
+                   durSet, stable, commit, applying, outQ, confSent, appliedLog,
+                   raftConf, confApplies, cand, seen, resumed, nextInc,
+                   expiries, denials, lastCross>>
+
 -----------------------------------------------------------------------------
 \* Operator: listQuarantines and resumeQuarantinedGroup (under the mutex).
 
@@ -772,7 +907,7 @@ List(g) ==
     /\ ~Locked /\ Quarantined(g) /\ seen[g] # quar[g]
     /\ seen' = [seen EXCEPT ![g] = quar[g]]
     /\ UNCHANGED <<laneVars, passVars, coreVars, ioVars, over, permits, quar,
-                   qr, resumed, nextInc, expiries, denials, lastCross>>
+                   qr, resumed, nextInc, expiries, denials, lastCross, reg>>
 
 \* The incident fence rejects a resume naming an older incident. Resuming
 \* grants a one-shot permit for the quarantine reason and unquiesces the
@@ -786,14 +921,14 @@ Resume(g) ==
     /\ quar' = [quar EXCEPT ![g] = 0]
     /\ qr' = [qr EXCEPT ![g] = "none"]
     /\ UNCHANGED <<laneVars, passVars, coreVars, ioVars, over, seen, nextInc,
-                   expiries, denials, lastCross>>
+                   expiries, denials, lastCross, reg>>
 
 ExpirePermit(g) ==
     /\ expiries < MaxExpiries
     /\ \E r \in permits[g] : permits' = [permits EXCEPT ![g] = @ \ {r}]
     /\ expiries' = expiries + 1
     /\ UNCHANGED <<laneVars, passVars, coreVars, ioVars, over, quar, qr, seen,
-                   resumed, nextInc, denials, lastCross>>
+                   resumed, nextInc, denials, lastCross, reg>>
 
 -----------------------------------------------------------------------------
 Next ==
@@ -805,6 +940,7 @@ Next ==
          \/ IoComplete(g) \/ Campaign(g) \/ Heartbeat(g) \/ ReceiveAppend(g)
          \/ Commit(g) \/ List(g) \/ Resume(g) \/ ExpirePermit(g)
          \/ \E r \in Reasons : GrowOversize(g, r)
+         \/ Touch(g) \/ AddGroup(g, 1, 0, 0, 0) \/ RemoveGroup(g)
 
 Spec == Init /\ [][Next]_vars
 
@@ -839,7 +975,7 @@ NoDuplicateFairVisit ==
 
 FairCoverageBeforeContinuation ==
     \A l \in AllLanes : lanePhase[l] = "cont" =>
-        \A g \in Groups : ~Quarantined(g) => g \in fairVisited
+        \A g \in Range(reg) : ~Quarantined(g) => g \in fairVisited
 
 ContinuationRequiresProductiveAdvance ==
     \A l \in AllLanes : lanePhase[l] = "cont" => Range(contQ) \subseteq productive
@@ -879,8 +1015,10 @@ ConfChangeAppliedOnce == \A g \in Groups : confApplies[g] <= 1
 
 \* The message a committed conf change emits after the Ready was prepared is
 \* kept for the next Ready (acceptAsyncReady drops only the captured prefix).
+\* A removed group's buffers are discarded with it; the property covers
+\* registered groups.
 ReadyMessagesPreserved ==
-    \A g \in Groups : confApplies[g] >= 1 =>
+    \A g \in Groups : Registered(g) /\ confApplies[g] >= 1 =>
         \/ ConfMsg(g) \in front[g]
         \/ \E p \in pend[g] : ConfMsg(g) \in p.msgs
         \/ \E k \in DOMAIN outQ : outQ[k].g = g /\ ConfMsg(g) \in outQ[k].ms
