@@ -79,11 +79,13 @@ pub const ReplicaDescriptorFactory = struct {
     };
 
     pub fn acceptsRecord(self: ReplicaDescriptorFactory, record: catalog.ReplicaRecord) bool {
+        if (record.bootstrap_mode == .quepaxa_genesis) return false;
         const accepts_record = self.vtable.accepts_record orelse return true;
         return accepts_record(self.ptr, record);
     }
 
     pub fn buildDescriptor(self: ReplicaDescriptorFactory, record: catalog.ReplicaRecord) !raft_engine.runtime.ReplicaDescriptor {
+        if (record.bootstrap_mode == .quepaxa_genesis) return error.WrongReplicaConsensus;
         return try self.vtable.build_descriptor(self.ptr, record);
     }
 
@@ -866,6 +868,7 @@ pub const Host = struct {
     }
 
     fn acceptsReplicaRecord(self: *const Host, record: catalog.ReplicaRecord) bool {
+        if (record.bootstrap_mode == .quepaxa_genesis) return false;
         const factory = self.deps.descriptor_factory orelse return true;
         return factory.acceptsRecord(record);
     }
@@ -1964,6 +1967,7 @@ test "host can ensure and remove a replica" {
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
                     .fetch_snapshot => .persisted,

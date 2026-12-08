@@ -5852,6 +5852,7 @@ fn catalogResponseLimit(input: @import("../system_catalog/server_call.zig").Call
         .schema_validation_prepare => @import("schema_validation/admission.zig").max_wire_bytes,
         .scope_retirement_work => 8192,
         .store_report_basis => 4096,
+        .quepaxa_replica_admission => @import("initial_placement.zig").Admission.max_wire_bytes,
         .sql_relation_boot_read => |query| if (query.recovery_capture != null) @import("../system_catalog/trigger_snapshot.zig").max_snapshot_bytes else 64 * 1024,
         .sql_relation_boot_submit => 64 * 1024,
         .sql_publication_capture_work => @import("../system_catalog/replication/installation.zig").max_work_bytes,

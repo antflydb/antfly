@@ -3437,7 +3437,7 @@ const LocalStandaloneMetadata = struct {
         }
         switch (call) {
             // These private RPC envelopes are terminated by the hosted metadata service.
-            .restore_coordinator_read, .restore_coordinator_progress, .restore_coordinator_receipt, .restore_coordinator_apply, .restore_coordinator_ack, .backup_cohort_read, .backup_cohort_first, .backup_cohort_write => return error.UnsupportedOperation,
+            .restore_coordinator_read, .restore_coordinator_progress, .restore_coordinator_receipt, .restore_coordinator_apply, .restore_coordinator_ack, .backup_cohort_read, .backup_cohort_first, .backup_cohort_write, .quepaxa_replica_admission => return error.UnsupportedOperation,
             .store_report_basis => |store_id| {
                 if (!context.setting_admin) return error.Forbidden;
                 if (store_id == 0) return error.InvalidStoreReporterFence;

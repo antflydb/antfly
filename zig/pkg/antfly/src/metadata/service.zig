@@ -21795,6 +21795,7 @@ test "metadata service proposes split transitions into the metadata group" {
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
                     .fetch_snapshot => .persisted,
@@ -21929,6 +21930,7 @@ test "metadata service status reflects reconcile lease ownership" {
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
                     .fetch_snapshot => .persisted,
@@ -22154,6 +22156,7 @@ test "metadata service can apply reconciliation plan proposals" {
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
                     .fetch_snapshot => .persisted,
@@ -22295,6 +22298,7 @@ test "metadata control loop preserves prepared state while renewing its lease" {
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
                     .fetch_snapshot => .persisted,
@@ -22668,6 +22672,7 @@ test "metadata service projects committed table and range topology" {
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
                     .fetch_snapshot => .persisted,
@@ -22781,6 +22786,7 @@ test "table workflow can drive real metadata service topology and split setup" {
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
                     .fetch_snapshot => .persisted,
@@ -22948,6 +22954,7 @@ test "metadata service projects committed placement intents into local hosted re
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
                     .fetch_snapshot => .persisted,
@@ -23049,6 +23056,7 @@ test "table workflow can drive placement intents through the real metadata contr
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
                     .fetch_snapshot => .persisted,
@@ -23157,6 +23165,7 @@ test "metadata service reports store status without losing placement attributes"
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
                     .fetch_snapshot => .persisted,
@@ -23315,6 +23324,7 @@ test "metadata service batches store status reports" {
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
                     .fetch_snapshot => .persisted,
@@ -23433,6 +23443,7 @@ test "metadata service persists coalesces promotes and clears reallocation reque
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
                     .fetch_snapshot => .persisted,
@@ -23558,6 +23569,7 @@ test "metadata service auto-reports local store backfill status during runRound"
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
                     .fetch_snapshot => .persisted,
@@ -23674,6 +23686,7 @@ test "metadata service reports automatic store status across shared multi-store 
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
                     .fetch_snapshot => .persisted,
@@ -23801,6 +23814,7 @@ test "metadata service reports automatic store status across explicit multi-stor
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
                     .fetch_snapshot => .persisted,
@@ -23934,6 +23948,7 @@ test "metadata service prefers placement-role-compatible store affinity in share
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
                     .fetch_snapshot => .persisted,
@@ -24129,6 +24144,7 @@ test "metadata service lifecycle round uses cached backfill markers" {
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
                     .fetch_snapshot => .persisted,
@@ -24277,6 +24293,7 @@ test "metadata service lifecycle round discovers backfill markers immediately" {
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
                     .fetch_snapshot => .persisted,
@@ -24394,6 +24411,7 @@ test "metadata service lifecycle round backs off empty backfill probes after ini
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
                     .fetch_snapshot => .persisted,
@@ -24802,6 +24820,7 @@ test "metadata service status reports repair and rebalance counts" {
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
                     .fetch_snapshot => .persisted,
@@ -25060,6 +25079,7 @@ test "metadata service admin snapshot captures projected topology and status" {
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
                     .fetch_snapshot => .persisted,
@@ -25198,6 +25218,7 @@ test "metadata service committed metadata changes request lifecycle reconcile ho
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
                     .fetch_snapshot => .persisted,
@@ -25548,6 +25569,7 @@ test "metadata http service catalog cache is independent from volatile projectio
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
                     .fetch_snapshot => .persisted,
@@ -25914,6 +25936,7 @@ test "metadata http service linearizable reads leave elections to the cadence dr
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
                     .fetch_snapshot => .persisted,
@@ -26212,6 +26235,7 @@ test "metadata service local replica root reconcile permit hook defers reconcile
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
                     .fetch_snapshot => .persisted,

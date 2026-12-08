@@ -1312,6 +1312,9 @@ pub const RaftApplyStore = struct {
     pub fn storeReportBasis(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, store_id: u64) !?@import("../metadata/sql/relation_lifecycle/boots.zig").ReportBasis {
         return self.catalogProjection(?@import("../metadata/sql/relation_lifecycle/boots.zig").ReportBasis, a, group, .{ .store_report_basis = store_id });
     }
+    pub fn quepaxaReplicaAdmissionJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, request: @import("../metadata/initial_placement.zig").AdmissionRequest) ![]u8 {
+        return self.rawCatalogProjection(a, group, .{ .quepaxa_replica_admission = request }, @import("../metadata/initial_placement.zig").Admission.max_wire_bytes);
+    }
     pub fn sqlRelationBootJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, query: @import("../metadata/sql/relation_lifecycle/boots.zig").Query) ![]u8 {
         return self.rawCatalogProjection(a, group, .{ .sql_relation_boot = query }, if (query.recovery_capture != null) @import("../system_catalog/trigger_snapshot.zig").max_snapshot_bytes else 64 * 1024);
     }

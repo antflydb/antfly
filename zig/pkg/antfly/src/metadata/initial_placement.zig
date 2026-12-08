@@ -19,6 +19,79 @@ const group_ids = @import("antfly_local_sources").common_group_ids;
 const manager = @import("table_manager.zig");
 
 pub const max_bytes = 1024 * 1024;
+pub const Backend = enum { raft, quepaxa };
+
+pub const AdmissionRequest = struct {
+    group_id: u64,
+    node_id: u64,
+    store_id: u64,
+
+    pub fn validate(self: AdmissionRequest) !void {
+        try group_ids.requireDataGroupId(self.group_id);
+        if (self.node_id == 0 or self.store_id == 0) return error.InvalidInitialPlacement;
+    }
+};
+
+pub const Admission = struct {
+    pub const max_wire_bytes = 128 * 1024;
+
+    genesis: Genesis,
+    intent: PlacementIntent,
+};
+
+pub const Genesis = struct {
+    table_id: u64,
+    group_id: u64,
+    /// Same order as the voter roster in every published placement.
+    members: []const Member,
+
+    pub const Member = struct {
+        node_id: u64,
+        store_id: u64,
+        root_incarnation: u128,
+        root_public_key: [32]u8,
+    };
+
+    pub fn validate(self: Genesis) !void {
+        try group_ids.requireDataGroupId(self.group_id);
+        if (self.table_id == 0 or self.members.len == 0 or self.members.len > 255)
+            return error.InvalidInitialPlacement;
+        for (self.members, 0..) |member, i| {
+            if (member.node_id == 0 or member.store_id == 0 or member.root_incarnation == 0 or
+                std.mem.allEqual(u8, &member.root_public_key, 0)) return error.InvalidInitialPlacement;
+            for (self.members[0..i]) |prior| {
+                if (prior.node_id == member.node_id or prior.store_id == member.store_id or
+                    prior.root_incarnation == member.root_incarnation or
+                    std.mem.eql(u8, &prior.root_public_key, &member.root_public_key)) return error.InvalidInitialPlacement;
+            }
+        }
+    }
+
+    pub fn decode(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Genesis) {
+        if (bytes.len > max_bytes) return error.InvalidInitialPlacement;
+        var parsed = try std.json.parseFromSlice(Genesis, a, bytes, .{ .allocate = .alloc_always });
+        errdefer parsed.deinit();
+        try parsed.value.validate();
+        return parsed;
+    }
+
+    pub fn matchesPlacement(self: Genesis, placement: PlacementIntent) bool {
+        const record = placement.record;
+        if (record.group_id != self.group_id or record.bootstrap_mode != .quepaxa_genesis or
+            record.replica_id == 0 or record.replica_id > self.members.len or
+            record.metadata_version != 1 or record.initial_fk_root_generation != 0 or
+            record.snapshot_bootstrap != null or record.backup_restore_bootstrap != null or
+            placement.peer_node_ids.len != self.members.len or placement.learner_node_ids.len != 0 or
+            placement.serving_state != .serving or placement.relocation_generation != 0)
+            return false;
+        const member = self.members[@intCast(record.replica_id - 1)];
+        if (record.local_node_id != member.node_id or placement.store_id != member.store_id) return false;
+        for (self.members, placement.peer_node_ids) |peer, node_id| {
+            if (peer.node_id != node_id) return false;
+        }
+        return true;
+    }
+};
 
 pub const Command = struct {
     table_id: u64,
@@ -29,10 +102,13 @@ pub const Command = struct {
         try group_ids.requireDataGroupId(self.group_id);
         if (self.table_id == 0 or self.placements.len == 0 or self.placements.len > std.math.maxInt(u16))
             return error.InvalidInitialPlacement;
+        const mode = self.placements[0].record.bootstrap_mode;
+        if (mode != .empty and mode != .quepaxa_genesis) return error.InvalidInitialPlacement;
+        if (mode == .quepaxa_genesis and self.placements.len > 255) return error.InvalidInitialPlacement;
         for (self.placements, 0..) |placement, i| {
             const record = placement.record;
             if (record.group_id != self.group_id or record.local_node_id == 0 or record.replica_id != i + 1 or
-                placement.store_id == 0 or record.bootstrap_mode != .empty or record.metadata_version != 0 or
+                placement.store_id == 0 or record.bootstrap_mode != mode or record.metadata_version != 0 or
                 record.initial_fk_root_generation != 0 or record.snapshot_bootstrap != null or record.backup_restore_bootstrap != null or
                 placement.serving_state != .serving or placement.learner_node_ids.len != 0 or
                 placement.relocation_generation != 0 or placement.relocation_source_node_id != 0 or placement.relocation_source_store_id != 0 or

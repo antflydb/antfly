@@ -6160,6 +6160,7 @@ fn retainReplicaRootIncarnation(cached: *u128, observed: u128) !u128 {
 }
 
 fn localPlacementEligible(intent: antfly.raft.PlacementIntent, registration: StoreRegistrationConfig, confirmed_hidden_root: u128) bool {
+    if (intent.record.bootstrap_mode == .quepaxa_genesis) return false;
     if (intent.record.initial_fk_root_generation != 0)
         return confirmed_hidden_root != 0 and intent.record.local_node_id == registration.node_id and intent.store_id == registration.store_id;
     return intent.record.local_node_id == registration.node_id or intent.store_id == registration.store_id;

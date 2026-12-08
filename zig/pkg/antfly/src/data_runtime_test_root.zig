@@ -386,6 +386,13 @@ test "QuePaxa routed rows survive a linked owner restart" {
             try catalog_store.applyStandaloneCommand(binding.metadata_group, .{ .apply_system_catalog = bytes });
         }
         try std.testing.expectEqual(binding.metadata_incarnation, (try catalog_store.getMetadataIncarnation(binding.metadata_group)).?);
+        const absent_placement = try catalog_store.quepaxaReplicaAdmissionJson(a, binding.metadata_group, .{
+            .group_id = second_cfg.group,
+            .node_id = cfg.node,
+            .store_id = 11,
+        });
+        defer a.free(absent_placement);
+        try std.testing.expectEqualStrings("null", absent_placement);
         apply.kernel_owner_source = bound.owner;
         var projection = try host.DataApplyStore.init(a, .{ .root_dir = root, .native_source_delegate = true, .context = bound.context.handle });
         defer projection.deinit();
@@ -417,11 +424,27 @@ test "QuePaxa routed rows survive a linked owner restart" {
         var first_registration: ?Registration = try table_host.mountReplica(&peer_routes, &mount);
         defer if (first_registration) |reg| reg.unmount() catch unreachable;
         const Replica = @import("data/quepaxa_replica.zig").Replica(1);
+        const local_root: @import("metadata/initial_placement.zig").Genesis.Member = .{
+            .node_id = cfg.node,
+            .store_id = 11,
+            .root_incarnation = 123,
+            .root_public_key = @splat(71),
+        };
         var options: Replica.Options = .{
             .root = second_layout.root_dir,
             .mode = .recover,
-            .group = second_cfg.group,
-            .members = second_cfg.members,
+            .authority = .{
+                .catalog = .{ .metadata_group_id = binding.metadata_group, .metadata_incarnation = binding.metadata_incarnation },
+                .assignment = .{
+                    .genesis = .{ .table_id = binding.table_id, .group_id = second_cfg.group, .members = &.{local_root} },
+                    .intent = .{
+                        .record = .{ .group_id = second_cfg.group, .replica_id = 1, .local_node_id = cfg.node, .bootstrap_mode = .quepaxa_genesis, .metadata_version = 1 },
+                        .store_id = local_root.store_id,
+                        .peer_node_ids = &second_cfg.members,
+                    },
+                },
+                .local_root = local_root,
+            },
             .binding = binding,
             .executor = peer.transport,
             .peer = peer.config,
@@ -435,7 +458,8 @@ test "QuePaxa routed rows survive a linked owner restart" {
             defer raft_layout.deinit(a);
             var raft_options = options;
             raft_options.root = raft_layout.root_dir;
-            raft_options.group = 79;
+            raft_options.authority.assignment.genesis.group_id = 79;
+            raft_options.authority.assignment.intent.record.group_id = 79;
             {
                 var raft_state = try app.raft.storage.WalReplicaState.init(a, raft_layout, .{});
                 defer raft_state.deinit();
@@ -444,7 +468,11 @@ test "QuePaxa routed rows survive a linked owner restart" {
             try std.testing.expectError(error.ReplicaDirectoryOccupied, Replica.open(&table_host, &peer_routes, raft_options));
         } else {
             var wrong = options;
+            wrong.authority.local_root.root_incarnation += 1;
+            try std.testing.expectError(error.WrongReplicaRoot, Replica.open(&table_host, &peer_routes, wrong));
+            wrong = options;
             wrong.binding.table_id += 1;
+            wrong.authority.assignment.genesis.table_id += 1;
             try std.testing.expectError(error.ReplicaManifestMismatch, Replica.open(&table_host, &peer_routes, wrong));
             try std.testing.expectError(error.QuePaxaReplicaRoot, app.raft.storage.WalReplicaState.init(a, second_layout, .{}));
             try std.testing.expectError(error.QuePaxaReplicaRoot, app.raft.storage.PersistentReplicaState.init(a, second_layout));

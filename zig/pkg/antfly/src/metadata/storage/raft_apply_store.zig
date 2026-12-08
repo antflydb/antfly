@@ -11997,7 +11997,7 @@ test "system catalog relation namespace transaction FK generation publication in
             .record = .{ .group_id = admitted_replica.group_id, .replica_id = 3, .local_node_id = admitted_replica.node_id },
             .store_id = 30,
             .peer_node_ids = &.{admitted_replica.node_id},
-        }, hidden_proof);
+        }, hidden_proof, .ordinary);
         var placement_key_buf: [192]u8 = undefined;
         try std.testing.expect((try store.loadPlacementIntentTxn(&write, try placementKeyForGroup(&placement_key_buf, group_id, admitted_replica.group_id, admitted_replica.node_id))) == null);
     }
@@ -37673,6 +37673,7 @@ pub const RaftApplyStore = struct {
         changefeeds,
         native_snapshot_page,
         native_root_cohort,
+        quepaxa_placement_genesis,
     };
     const MetadataSnapshotKey = union(enum) {
         prefix: MetadataSnapshotKeyFn,
@@ -37718,6 +37719,7 @@ pub const RaftApplyStore = struct {
         .{ .projection = .merge_transition, .key = .{ .prefix = mergeTransitionPrefixForGroup } },
         .{ .projection = .placement, .key = .{ .prefix = placementPrefixForGroup } },
         .{ .projection = .placement_version, .key = .{ .prefix = placementVersionPrefixForGroup } },
+        .{ .projection = .quepaxa_placement_genesis, .key = .{ .prefix = placementGenesisPrefixForGroup } },
         .{ .projection = .node, .key = .{ .prefix = nodePrefixForGroup } },
         .{ .projection = .store, .key = .{ .prefix = storePrefixForGroup } },
         .{ .projection = .store_report_cursor, .key = .{ .prefix = reportCursorPrefixForGroup } },
@@ -37855,7 +37857,8 @@ pub const RaftApplyStore = struct {
             .upsert_node, .register_node, .remove_node => metadataSnapshotProjectionBit(.node),
             .request_node_shutdown, .cancel_node_shutdown, .finalize_node_shutdown => metadataSnapshotProjectionBit(.node) | metadataSnapshotProjectionBit(.store),
             .upsert_store, .upsert_store_heartbeat, .apply_store_report_update, .register_store, .remove_store => metadataSnapshotProjectionBit(.store) | metadataSnapshotProjectionBit(.store_report_cursor),
-            .apply_initial_placements => metadataSnapshotProjectionBit(.placement) | metadataSnapshotProjectionBit(.placement_version),
+            .apply_initial_placements => metadataSnapshotProjectionBit(.placement) | metadataSnapshotProjectionBit(.placement_version) |
+                metadataSnapshotProjectionBit(.quepaxa_placement_genesis),
             .upsert_replica_intent, .upsert_fk_initial_replica_intent => metadataSnapshotProjectionBit(.placement) |
                 metadataSnapshotProjectionBit(.placement_version) | metadataSnapshotProjectionBit(.restore_staging) |
                 metadataSnapshotProjectionBit(.fk_initial_replica) | metadataSnapshotProjectionBit(.fk_initial_replica_live) | metadataSnapshotProjectionBit(.fk_initial_replica_live_count) | metadataSnapshotProjectionBit(.fk_initial_retire) | metadataSnapshotProjectionBit(.fk_initial_replica_count),
@@ -41321,6 +41324,7 @@ pub const RaftApplyStore = struct {
                     replacement.expected_target_drain_requested,
                     replacement.replacement,
                     null,
+                    .ordinary,
                 );
             },
             .upsert_fk_initial_replica_intent => |replacement| {
@@ -41332,6 +41336,7 @@ pub const RaftApplyStore = struct {
                     replacement.expected_target_drain_requested,
                     replacement.replacement,
                     replacement.proof,
+                    .ordinary,
                 );
             },
             .remove_replica_intent => |record| {
@@ -54591,7 +54596,11 @@ pub const RaftApplyStore = struct {
         if (try txn.hasPrefix(try std.fmt.bufPrint(&key, "\x00\x00__metadata__:metadata_placement_version:{d}:{d}:", .{ group, command.group_id }))) return;
         if (try txn.hasPrefix(try std.fmt.bufPrint(&key, "\x00\x00__metadata__:metadata_placement:{d}:{d}:", .{ group, command.group_id }))) return;
         if (try stagingGet(txn, try fk_generation_publication.initialGroupKey(&key, group, command.group_id)) != null) return;
-        for (command.placements) |placement| {
+        if (try stagingGet(txn, try placementGenesisKeyForGroup(&key, group, command.group_id)) != null) return;
+        const quepaxa = command.placements[0].record.bootstrap_mode == .quepaxa_genesis;
+        const members = if (quepaxa) try self.alloc.alloc(initial_placement.Genesis.Member, command.placements.len) else null;
+        defer if (members) |roster| self.alloc.free(roster);
+        for (command.placements, 0..) |placement, i| {
             const node = (try self.loadNodeRecordTxn(txn, group, placement.record.local_node_id)) orelse return;
             defer metadata_table_manager.freeNode(self.alloc, node);
             const store = (try self.loadStoreHeaderTxn(txn, group, placement.store_id)) orelse return;
@@ -54601,14 +54610,65 @@ pub const RaftApplyStore = struct {
                 !metadata_table_manager.placementRoleCompatible(table.placement_role, store.role)) return;
             if ((try self.placementTargetDrainRequestedTxn(txn, group, placement)) != false or
                 !try self.initialFkPhysicalSlotReusableTxn(txn, group, placement, null)) return;
+            if (members) |roster| roster[i] = .{
+                .node_id = node.node_id,
+                .store_id = store.store_id,
+                .root_incarnation = store.replica_root_incarnation,
+                .root_public_key = store.replica_root_public_key,
+            };
+        }
+        if (members) |roster| {
+            const genesis: initial_placement.Genesis = .{ .table_id = command.table_id, .group_id = command.group_id, .members = roster };
+            genesis.validate() catch return;
+            const encoded = try std.json.Stringify.valueAlloc(self.alloc, genesis, .{});
+            defer self.alloc.free(encoded);
+            try txn.put(try placementGenesisKeyForGroup(&key, group, command.group_id), encoded);
         }
         // All rows share one write transaction and the same bootstrap voter
         // set. The ordinary placement path issues the per-replica version.
         for (command.placements) |placement| {
-            try self.applyPlacementCompareAndUpsertTxn(txn, group, null, 0, false, placement, null);
+            try self.applyPlacementCompareAndUpsertTxn(txn, group, null, 0, false, placement, null, .initial);
             if (try self.loadPlacementVersionFenceTxn(txn, group, command.group_id, placement.record.local_node_id) != 1)
                 return error.InvalidInitialPlacement;
         }
+    }
+
+    pub fn quepaxaPlacementGenesis(self: *RaftApplyStore, a: std.mem.Allocator, metadata_group: u64, group: u64) !?std.json.Parsed(initial_placement.Genesis) {
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        return loadQuePaxaPlacementGenesisTxn(a, &txn, metadata_group, group);
+    }
+
+    fn loadQuePaxaPlacementGenesisTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, metadata_group: u64, group: u64) !?std.json.Parsed(initial_placement.Genesis) {
+        var key: [256]u8 = undefined;
+        const bytes = (try stagingGet(txn, try placementGenesisKeyForGroup(&key, metadata_group, group))) orelse return null;
+        var parsed = try initial_placement.Genesis.decode(a, bytes);
+        errdefer parsed.deinit();
+        if (parsed.value.group_id != group) return error.InvalidInitialPlacement;
+        return parsed;
+    }
+
+    /// Resolve the immutable genesis and the still-live local placement in
+    /// one catalog transaction. A retained genesis alone cannot admit a voter.
+    pub fn quepaxaReplicaAdmissionJson(self: *RaftApplyStore, a: std.mem.Allocator, metadata_group: u64, request: initial_placement.AdmissionRequest) ![]u8 {
+        try request.validate();
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var genesis = (try loadQuePaxaPlacementGenesisTxn(a, &txn, metadata_group, request.group_id)) orelse return a.dupe(u8, "null");
+        defer genesis.deinit();
+        var key: [256]u8 = undefined;
+        const intent = (try self.loadPlacementIntentTxn(&txn, try placementKeyForGroup(&key, metadata_group, request.group_id, request.node_id))) orelse return a.dupe(u8, "null");
+        defer raft_reconciler.freeIntentOwned(self.alloc, intent);
+        if (intent.store_id != request.store_id) return a.dupe(u8, "null");
+        if (!genesis.value.matchesPlacement(intent)) return error.InvalidInitialPlacement;
+        const member = genesis.value.members[@intCast(intent.record.replica_id - 1)];
+        const store = (try self.loadStoreHeaderTxn(&txn, metadata_group, request.store_id)) orelse return a.dupe(u8, "null");
+        defer metadata_table_manager.freeStore(self.alloc, store);
+        if (!store.live or store.drain_requested or store.node_id != member.node_id or
+            store.replica_root_incarnation != member.root_incarnation or
+            !std.mem.eql(u8, &store.replica_root_public_key, &member.root_public_key))
+            return a.dupe(u8, "null");
+        return std.json.Stringify.valueAlloc(a, initial_placement.Admission{ .genesis = genesis.value, .intent = intent }, .{});
     }
 
     fn applyPlacementCompareAndUpsertTxn(
@@ -54620,7 +54680,16 @@ pub const RaftApplyStore = struct {
         expected_target_drain_requested: bool,
         replacement: raft_reconciler.PlacementIntent,
         proof: ?fk_generation_publication.InitialPlacementProof,
+        admission: enum { ordinary, initial },
     ) !void {
+        if (admission == .ordinary) {
+            var genesis_key: [256]u8 = undefined;
+            const key = try placementGenesisKeyForGroup(&genesis_key, metadata_group_id, replacement.record.group_id);
+            // Only a single committed genesis can establish this roster.
+            // Legacy placement commands cannot change its engine or voters,
+            // including after all visible placements have been removed.
+            if (replacement.record.bootstrap_mode == .quepaxa_genesis or try stagingGet(txn, key) != null) return;
+        }
         if (!try initialPlacementProofMatchesTxn(txn, metadata_group_id, replacement.record.group_id, proof, false)) return;
         const target_drain_requested = (try self.placementTargetDrainRequestedTxn(
             txn,
@@ -61408,6 +61477,7 @@ fn validateMetadataSnapshotRowsCancelable(alloc: std.mem.Allocator, group_id: u6
         if (result.found_existing) return error.InvalidMetadataSnapshot;
         result.value_ptr.* = row.value;
     }
+    try validateQuePaxaPlacementSnapshot(alloc, group_id, rows, cancelled);
     validateSchemaReaderSnapshotCut(alloc, group_id, rows, &seen, cancelled) catch |err| switch (err) {
         error.OutOfMemory, error.SnapshotBuildCancelled => return err,
         else => return error.InvalidMetadataSnapshot,
@@ -61513,6 +61583,60 @@ fn validateMetadataSnapshotRowsCancelable(alloc: std.mem.Allocator, group_id: u6
         error.OutOfMemory, error.SnapshotBuildCancelled => return err,
         else => return error.InvalidMetadataSnapshot,
     };
+}
+
+fn validateQuePaxaPlacementSnapshot(
+    a: std.mem.Allocator,
+    metadata_group: u64,
+    rows: []const docstore.OwnedKVPair,
+    cancelled: ?*const std.atomic.Value(bool),
+) !void {
+    var buf: [256]u8 = undefined;
+    const genesis_prefix = try placementGenesisPrefixForGroup(&buf, metadata_group);
+    var registry: std.AutoHashMapUnmanaged(u64, std.json.Parsed(initial_placement.Genesis)) = .empty;
+    defer {
+        var values = registry.valueIterator();
+        while (values.next()) |value| value.deinit();
+        registry.deinit(a);
+    }
+    for (rows) |row| {
+        if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
+        if (!std.mem.startsWith(u8, row.key, genesis_prefix)) continue;
+        var genesis = initial_placement.Genesis.decode(a, row.value) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidMetadataSnapshot,
+        };
+        errdefer genesis.deinit();
+        var key_buf: [256]u8 = undefined;
+        const expected = try placementGenesisKeyForGroup(&key_buf, metadata_group, genesis.value.group_id);
+        if (!std.mem.eql(u8, row.key, expected)) return error.InvalidMetadataSnapshot;
+        try registry.putNoClobber(a, genesis.value.group_id, genesis);
+    }
+
+    const placement_prefix = try placementPrefixForGroup(&buf, metadata_group);
+    for (rows) |row| {
+        if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
+        if (!std.mem.startsWith(u8, row.key, placement_prefix)) continue;
+        // The fixed placement header contains four u64 fields followed by
+        // the bootstrap mode. Legacy placements need no roster decoding.
+        const mode_offset = 4 * @sizeOf(u64);
+        if (row.value.len <= mode_offset) return error.InvalidMetadataSnapshot;
+        const group = std.mem.readInt(u64, row.value[0..8], .little);
+        const genesis = registry.get(group) orelse {
+            if (row.value[mode_offset] == @backingInt(raft_catalog.ReplicaBootstrapMode.quepaxa_genesis))
+                return error.InvalidMetadataSnapshot;
+            continue;
+        };
+        const placement = decodePlacementIntent(a, row.value) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidMetadataSnapshot,
+        };
+        defer raft_reconciler.freeIntentOwned(a, placement);
+        var key_buf: [256]u8 = undefined;
+        const expected = try placementKeyForGroup(&key_buf, metadata_group, group, placement.record.local_node_id);
+        if (!std.mem.eql(u8, row.key, expected) or !genesis.value.matchesPlacement(placement))
+            return error.InvalidMetadataSnapshot;
+    }
 }
 
 /// Manifest-cut validation is linear in rows. Immutable definitions/counter
@@ -63991,6 +64115,16 @@ pub fn placementPrefixForGroup(buf: []u8, group_id: u64) ![]const u8 {
 
 pub fn placementVersionPrefixForGroup(buf: []u8, group_id: u64) ![]const u8 {
     return try std.fmt.bufPrint(buf, "\x00\x00__metadata__:metadata_placement_version:{d}:", .{group_id});
+}
+
+fn placementGenesisPrefixForGroup(buf: []u8, metadata_group: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, "\x00\x00__metadata__:quepaxa_placement_genesis:{d}:", .{metadata_group});
+}
+
+fn placementGenesisKeyForGroup(buf: []u8, metadata_group: u64, group: u64) ![]const u8 {
+    const prefix = try placementGenesisPrefixForGroup(buf, metadata_group);
+    const suffix = try std.fmt.bufPrint(buf[prefix.len..], "{d}", .{group});
+    return buf[0 .. prefix.len + suffix.len];
 }
 
 pub fn nodePrefixForGroup(buf: []u8, group_id: u64) ![]const u8 {

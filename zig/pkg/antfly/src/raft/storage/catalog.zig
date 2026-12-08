@@ -81,6 +81,7 @@ pub const ReplicaBootstrapMode = enum {
     empty,
     persisted,
     fetch_snapshot,
+    quepaxa_genesis,
 };
 
 pub const SnapshotBootstrapRecord = struct {
@@ -294,6 +295,7 @@ pub const BackupRestoreBootstrapRecord = struct {
 pub const ReplicaBootstrapSource = union(enum) {
     empty,
     persisted,
+    quepaxa_genesis,
     raft_snapshot_fetch: SnapshotBootstrapRecord,
     backup_db_snapshot_restore: BackupRestoreBootstrapRecord,
 };
@@ -335,12 +337,14 @@ pub const ReplicaRecord = struct {
     }
 
     pub fn bootstrapSource(self: ReplicaRecord) ReplicaBootstrapSource {
+        if (self.bootstrap_mode == .quepaxa_genesis) return .quepaxa_genesis;
         if (self.backup_restore_bootstrap) |record| return .{ .backup_db_snapshot_restore = record };
         if (self.snapshot_bootstrap) |record| return .{ .raft_snapshot_fetch = record };
         return switch (self.bootstrap_mode) {
             .empty => .empty,
             .persisted => .persisted,
             .fetch_snapshot => .persisted,
+            .quepaxa_genesis => unreachable,
         };
     }
 };
@@ -404,6 +408,7 @@ pub fn runtimeBootstrapFromRecord(
     return switch (record.bootstrapSource()) {
         .empty => .empty,
         .persisted => .persisted,
+        .quepaxa_genesis => error.WrongReplicaConsensus,
         .raft_snapshot_fetch => |snapshot| .{ .fetch_snapshot = try snapshot.toRuntime(alloc) },
         .backup_db_snapshot_restore => .persisted,
     };

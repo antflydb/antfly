@@ -2244,6 +2244,7 @@ const SimulationDescriptorFactory = struct {
                 .storage = self.store.storage(),
             },
             .bootstrap = switch (record.bootstrap_mode) {
+                .quepaxa_genesis => unreachable,
                 .empty => .empty,
                 .persisted => .persisted,
                 .fetch_snapshot => blk: {

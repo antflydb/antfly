@@ -140,8 +140,8 @@ pub fn Group(comptime Peer: type) type {
             };
         }
 
-        pub fn reconcileInitialPlacements(self: *Self, previous: ?u64) !?u64 {
-            return @import("quepaxa_initial_placement.zig").run(self, previous);
+        pub fn reconcileInitialPlacements(self: *Self, previous: ?u64, backend: @import("initial_placement.zig").Backend) !?u64 {
+            return @import("quepaxa_initial_placement.zig").run(self, previous, backend);
         }
 
         /// Commit the exact command after the catalog service's admission

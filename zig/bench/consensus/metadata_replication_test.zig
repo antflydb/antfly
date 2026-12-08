@@ -603,6 +603,8 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
             .store_id = id,
             .node_id = id,
             .reporter_incarnation = id,
+            .replica_root_incarnation = id + 100,
+            .replica_root_public_key = @splat(@intCast(id)),
             .role = "data",
             .raft_url = try std.fmt.allocPrint(tmp, "http://data.local:{d}", .{2000 + id}),
             .api_url = try std.fmt.allocPrint(tmp, "http://data.local:{d}", .{3000 + id}),
@@ -611,8 +613,8 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
         if (id == 101) {
             // The first round may publish the existing bounded FK-directory
             // backfill before considering an initial voter set.
-            if ((try survivor.reconcileInitialPlacements(null)) == null)
-                try std.testing.expect((try survivor.reconcileInitialPlacements(null)) != null);
+            if ((try survivor.reconcileInitialPlacements(null, .quepaxa)) == null)
+                try std.testing.expect((try survivor.reconcileInitialPlacements(null, .quepaxa)) != null);
             try std.testing.expect((try survivor.store.relationReconciliationWork(group)).foreign_key_backfill == null);
             var unplaced = try client.fetchLinearizableSnapshot(follower_uri, null);
             defer unplaced.deinit();
@@ -620,7 +622,7 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
         }
     }
     const before_placement = try survivor.readCut();
-    try std.testing.expectEqual(null, try survivor.reconcileInitialPlacements(null));
+    try std.testing.expectEqual(null, try survivor.reconcileInitialPlacements(null, .quepaxa));
     const after_placement = try survivor.readCut();
     try std.testing.expectEqual(before_placement.index + 1, after_placement.index);
     const peer_uri = try servers[2].?.baseUri(tmp);
@@ -628,10 +630,27 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     defer placed.deinit();
     try std.testing.expectEqual(1, placed.value.ranges.len);
     try std.testing.expectEqual(3, placed.value.placement_intents.len);
+    const shard = placed.value.ranges[0].group_id;
+    var admission_response = try client.readSystemCatalog(peer_uri, .{ .quepaxa_replica_admission = .{ .group_id = shard, .node_id = 100, .store_id = 100 } }, 5000, null);
+    defer admission_response.deinit(a);
+    var admission = try std.json.parseFromSlice(antfly.metadata.QuePaxaReplicaAdmission, a, admission_response.body, .{});
+    defer admission.deinit();
+    const genesis = admission.value.genesis;
+    try std.testing.expect(genesis.matchesPlacement(admission.value.intent));
+    try std.testing.expectEqual(100, admission.value.intent.record.local_node_id);
+    try std.testing.expectEqual(placed.value.tables[0].table_id, genesis.table_id);
+    try std.testing.expectEqual(3, genesis.members.len);
+    for (genesis.members) |member| {
+        try std.testing.expectEqual(member.node_id, member.store_id);
+        try std.testing.expectEqual(@as(u128, member.node_id + 100), member.root_incarnation);
+        try std.testing.expectEqual(@as([32]u8, @splat(@intCast(member.node_id))), member.root_public_key);
+    }
     var publication = try client.readSystemCatalog(peer_uri, .{ .policy_publication_status = placed.value.tables[0].table_id }, 5000, null);
     defer publication.deinit(a);
     try std.testing.expectEqualStrings("null", publication.body);
     for (placed.value.placement_intents) |intent| {
+        try std.testing.expect(genesis.matchesPlacement(intent));
+        try std.testing.expectError(error.WrongReplicaConsensus, antfly.raft.catalog.runtimeBootstrapFromRecord(a, intent.record));
         try std.testing.expectEqual(placed.value.ranges[0].group_id, intent.record.group_id);
         try std.testing.expectEqual(1, intent.record.metadata_version);
         try std.testing.expectEqual(3, intent.peer_node_ids.len);
@@ -639,7 +658,7 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
             try std.testing.expect(std.mem.indexOfScalar(u64, intent.peer_node_ids, id) != null);
         }
     }
-    try std.testing.expectEqual(after_placement.index, (try hosts[2].?.voter.catalog.reconcileInitialPlacements(null)).?);
+    try std.testing.expectEqual(after_placement.index, (try hosts[2].?.voter.catalog.reconcileInitialPlacements(null, .quepaxa)).?);
     try std.testing.expectEqual(after_placement.index, (try survivor.readCut()).index);
 
     // Removing the last visible intent must not make an old shard eligible
@@ -652,12 +671,34 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
         } });
         _ = try survivor.waitForApplied(removed);
     }
+    const legacy = try survivor.propose(1030, .{ .upsert_replica_intent = .{
+        .expected_metadata_version = null,
+        .expected_version_fence = 2,
+        .expected_target_drain_requested = false,
+        .replacement = .{
+            .record = .{ .group_id = shard, .local_node_id = 100, .replica_id = 1, .bootstrap_mode = .empty },
+            .store_id = 100,
+            .peer_node_ids = &.{100},
+        },
+    } });
+    _ = try survivor.waitForApplied(legacy);
     var retired = try client.fetchLinearizableSnapshot(follower_uri, null);
     defer retired.deinit();
     try std.testing.expectEqual(0, retired.value.placement_intents.len);
     const after_removals = try survivor.readCut();
-    try std.testing.expectEqual(after_removals.index, (try survivor.reconcileInitialPlacements(null)).?);
+    try std.testing.expectEqual(after_removals.index, (try survivor.reconcileInitialPlacements(null, .raft)).?);
     try std.testing.expectEqual(after_removals.index, (try survivor.readCut()).index);
+    var removed_admission = try client.readSystemCatalog(follower_uri, .{ .quepaxa_replica_admission = .{ .group_id = shard, .node_id = 100, .store_id = 100 } }, 5000, null);
+    defer removed_admission.deinit(a);
+    try std.testing.expectEqualStrings("null", removed_admission.body);
+    const image = try survivor.store.snapshotBuilder().buildSnapshot(a, group);
+    defer a.free(image);
+    var restored = try MetadataStore.init(a, .{ .root_dir = try std.fs.path.join(tmp, &.{ root, "restored-genesis" }) });
+    defer restored.deinit();
+    try restored.installQuePaxaSnapshot(a, group, after_removals.index, image, null, after_removals.prefix);
+    var recovered = (try restored.quepaxaPlacementGenesis(a, group, shard)).?;
+    defer recovered.deinit();
+    try std.testing.expectEqualDeep(genesis, recovered.value);
 
     servers[2].?.deinit(shutdown.afterMilliseconds(5000));
     servers[2] = null;

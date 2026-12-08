@@ -166,6 +166,7 @@ pub const Call = union(enum) {
     /// Returns a PublicationStamp, or JSON null when no policy was provisioned.
     /// Unsupported capabilities and inconsistent publications remain errors.
     policy_publication_status: u64,
+    quepaxa_replica_admission: @import("../metadata/initial_placement.zig").AdmissionRequest,
     /// Narrow, linearizable supervisor work queue; excludes policy definitions.
     policy_publication_work: u64,
     /// Trusted metadata ingress derives the owner cut; callers supply no
@@ -504,6 +505,7 @@ pub const Call = union(enum) {
     }
 
     pub fn isMutation(self: @This()) bool {
+        if (self == .quepaxa_replica_admission) return false;
         if (self == .backup_cohort_read or self == .backup_cohort_first) return false;
         if (self == .backup_cohort_write or self == .restore_coordinator_apply or self == .restore_coordinator_ack) return true;
         if (self == .restore_coordinator_read or self == .restore_coordinator_progress or self == .restore_coordinator_receipt) return false;

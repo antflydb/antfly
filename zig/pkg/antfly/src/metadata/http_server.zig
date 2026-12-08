@@ -2361,6 +2361,8 @@ pub const MetadataHttpServer = struct {
         // exception. A supplied token is verified by the host middleware even
         // during migration.
         const cursor_read = input == .resolve_many and input.resolve_many.cursor_bindings.len != 0;
+        if (input == .quepaxa_replica_admission and ctx.header(@import("../api/internal_service_auth.zig").header_name) == null)
+            return ctx.status(403).text("replica admission requires an authenticated service");
         if ((input == .policy_publication_status or cursor_read) and
             ctx.header(@import("../api/internal_service_auth.zig").header_name) == null)
             return ctx.status(403).text("policy publication status requires an authenticated service");

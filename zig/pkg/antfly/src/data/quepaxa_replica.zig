@@ -21,7 +21,8 @@ const transport = @import("../raft/transport/mod.zig");
 const managed_host = @import("../raft/managed_host.zig");
 const wal = @import("../storage/wal_runtime.zig");
 const state_machine = @import("../raft/state_machine/mod.zig");
-const group_ids = @import("antfly_local_sources").common_group_ids;
+const placement = @import("../metadata/initial_placement.zig");
+const metadata = @import("../metadata/api.zig");
 const table = @import("quepaxa_table.zig");
 const TableApply = @import("runtime.zig").RaftTableApplyStateMachine;
 const Checkpoint = state_machine.QuePaxaCheckpointedApply;
@@ -29,6 +30,13 @@ const committedEntry = @import("../raft/state_machine/quepaxa_apply.zig").commit
 const linked_storage = @import("storage_source_options").control_only;
 
 pub const Router = transport.QuePaxaRouter(qp.wire);
+
+pub const PlacementAuthority = struct {
+    catalog: metadata.CatalogIdentity,
+    assignment: placement.Admission,
+    /// Identity obtained from the local physical replica root.
+    local_root: placement.Genesis.Member,
+};
 
 pub fn Replica(comptime voters: usize) type {
     const Log = qp.ReplicaLog(voters, wal.WAL);
@@ -42,8 +50,7 @@ pub fn Replica(comptime voters: usize) type {
         pub const Options = struct {
             root: []const u8,
             mode: Genesis.Mode,
-            group: u64,
-            members: [voters]u64,
+            authority: PlacementAuthority,
             binding: table.Binding,
             executor: transport.RequestExecutor,
             peer: Peer.Config,
@@ -66,22 +73,34 @@ pub fn Replica(comptime voters: usize) type {
 
         /// The parent directory must exist. The application, routers,
         /// transport and live peer resolver must outlive this replica.
-        /// Only a bootstrap authorized by metadata may use provision mode.
+        /// The caller supplies the current assignment and its immutable genesis.
         pub fn open(host: *table.TableHost, router: *Router, options: Options) !*Self {
-            try group_ids.requireDataGroupId(options.group);
             const a = host.alloc;
             const io = host.io;
             var binding = options.binding;
+            const authority = options.authority;
+            const genesis = authority.assignment.genesis;
+            const intent = authority.assignment.intent;
+            try genesis.validate();
+            if (!genesis.matchesPlacement(intent) or genesis.members.len != voters or
+                genesis.table_id != binding.table_id or intent.record.local_node_id != host.node)
+                return error.WrongReplicaPlacement;
+            const member = genesis.members[@intCast(intent.record.replica_id - 1)];
+            if (!std.meta.eql(member, authority.local_root)) return error.WrongReplicaRoot;
+            var members: [voters]u64 = undefined;
+            for (&members, genesis.members) |*node, peer| node.* = peer.node_id;
             const config: Log.Config = .{
-                .group = options.group,
+                .group = genesis.group_id,
                 .node = host.node,
-                .members = options.members,
+                .members = members,
                 .epoch = 1,
                 .ordered_membership = true,
                 .incarnation = binding.metadata_incarnation,
                 .application = try binding.applicationId(),
             };
-            if (binding.metadata_group != host.metadata_group or !std.meta.eql(binding.metadata_incarnation, host.metadata_incarnation))
+            if (binding.metadata_group != host.metadata_group or binding.metadata_group != authority.catalog.metadata_group_id or
+                !std.meta.eql(binding.metadata_incarnation, host.metadata_incarnation) or
+                !std.meta.eql(binding.metadata_incarnation, authority.catalog.metadata_incarnation))
                 return error.WrongTableHost;
             if (options.apply.topology_apply_store != options.projection)
                 return error.WrongTableProjection;

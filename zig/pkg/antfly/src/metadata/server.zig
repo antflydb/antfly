@@ -2056,6 +2056,7 @@ test "metadata server can expose admin listener endpoints" {
                     .storage = self.store.storage(),
                 },
                 .bootstrap = switch (record.bootstrap_mode) {
+                    .quepaxa_genesis => unreachable,
                     .empty => .empty,
                     .persisted => .persisted,
                     .fetch_snapshot => .persisted,

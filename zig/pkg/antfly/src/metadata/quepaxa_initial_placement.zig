@@ -67,7 +67,7 @@ const Capture = struct {
 /// Replicas may compute the same pure plan. Only the proposer whose complete
 /// observed prefix remains current may publish. Any loss of authority leaves
 /// the next round free to plan from the durable projection.
-pub fn run(group: anytype, previous: ?u64) !?u64 {
+pub fn run(group: anytype, previous: ?u64, backend: initial.Backend) !?u64 {
     const cfg = group.peer.log.config;
     var arena = std.heap.ArenaAllocator.init(group.peer.alloc);
     defer arena.deinit();
@@ -87,6 +87,8 @@ pub fn run(group: anytype, previous: ?u64) !?u64 {
     }
     var available: std.ArrayListUnmanaged(manager.StoreRecord) = .empty;
     for (capture.stores) |store| {
+        if (backend == .quepaxa and (store.replica_root_incarnation == 0 or
+            std.mem.allEqual(u8, &store.replica_root_public_key, 0))) continue;
         if (active_nodes.contains(store.node_id) and store.api_url.len != 0 and store.raft_url.len != 0) try available.append(a, store);
     }
     const candidates = try state.deriveStoreCandidateInfo(a, capture.nodes, available.items);
@@ -117,6 +119,10 @@ pub fn run(group: anytype, previous: ?u64) !?u64 {
         // Freeze a full initial voter set. Membership repair handles later
         // changes and can use the persisted per-replica generation.
         if (owned.len != table.desired_replica_count) continue;
+        if (backend == .quepaxa) {
+            if (owned.len > 255) continue;
+            for (owned) |*intent| intent.record.bootstrap_mode = .quepaxa_genesis;
+        }
         const command: initial.Command = .{ .table_id = table.table_id, .group_id = shard, .placements = owned };
         const bytes = try std.json.Stringify.valueAlloc(a, command, .{});
         try publish(group, cut, .{ .apply_initial_placements = bytes });

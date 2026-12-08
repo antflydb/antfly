@@ -3486,6 +3486,7 @@ const TestDescriptorFactory = struct {
                 .storage = store.storage(),
             },
             .bootstrap = switch (record.bootstrap_mode) {
+                .quepaxa_genesis => unreachable,
                 .empty => .empty,
                 .persisted => .persisted,
                 .fetch_snapshot => .persisted,
@@ -6939,6 +6940,7 @@ pub const MetadataAdminVoprSource = struct {
             .sql_snapshot_cohort,
             .scope_retirement_prepare,
             .store_report_basis,
+            .quepaxa_replica_admission,
             .sql_relation_boot_read,
             .sql_relation_lifetime_page,
             .sql_relation_boot_submit,

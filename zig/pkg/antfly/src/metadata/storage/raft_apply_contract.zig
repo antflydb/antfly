@@ -541,6 +541,7 @@ pub const CatalogProjectionRequest = union(enum) {
     table_retirement_receipt: @import("../retirement/table/receipt.zig").Request,
     scope_retirement_work: u64,
     store_report_basis: u64,
+    quepaxa_replica_admission: @import("../initial_placement.zig").AdmissionRequest,
     sql_relation_boot: @import("../sql/relation_lifecycle/boots.zig").Query,
     sql_relation_boot_preflight: []const u8,
     sql_relation_lifetimes: @import("../sql/relation_lifecycle/lifetimes.zig").PageRequest,
