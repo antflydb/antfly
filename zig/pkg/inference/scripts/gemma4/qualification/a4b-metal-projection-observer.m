@@ -26,10 +26,26 @@ static id<MTLCounterSampleBuffer> buffer;
 static NSMutableArray *pages;
 static atomic_uint next_sample;
 static NSMutableArray *completed;
+static NSMutableArray *host_events;
 static NSObject *guard;
 static id<MTLDevice> gpu;
 static uint64_t initial_cpu, initial_gpu;
 static uint64_t ns(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW); }
+
+static void record_host_event(NSString *kind, NSString *name, NSUInteger bytes,
+                              uint64_t begin) {
+  if (!host_events)
+    return;
+  uint64_t end = ns();
+  if (end - begin < 50000)
+    return;
+  @synchronized(guard) {
+    [host_events addObject:@{
+      @"kind" : kind, @"name" : name ?: @"", @"bytes" : @(bytes),
+      @"begin_cpu_ns" : @(begin), @"end_cpu_ns" : @(end)
+    }];
+  }
+}
 
 static NSMutableDictionary *record(id obj) {
   NSMutableDictionary *r = objc_getAssociatedObject(obj, &record_key);
@@ -170,6 +186,8 @@ static void observe_cb(Class c) {
     NSMutableDictionary *r = record(cb);
     r[@"commit_cpu_ns"] = @(ns());
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+      if (host_events)
+        r[@"completion_cpu_ns"] = @(ns());
       r[@"gpu_start"] = @(done.GPUStartTime);
       r[@"gpu_end"] = @(done.GPUEndTime);
       @synchronized(guard) {
@@ -178,6 +196,15 @@ static void observe_cb(Class c) {
     }];
     ((void (*)(id, SEL))commit)(cb, s);
   });
+  if (host_events) {
+    SEL wait = @selector(waitUntilCompleted);
+    IMP wait_impl = orig(c, wait);
+    hook(c, wait, ^(id cb) {
+      uint64_t begin = ns();
+      ((void (*)(id, SEL))wait_impl)(cb, wait);
+      record_host_event(@"wait", nil, 0, begin);
+    });
+  }
 }
 __attribute__((constructor)) static void install(void) {
   @autoreleasepool {
@@ -186,6 +213,8 @@ __attribute__((constructor)) static void install(void) {
       return;
     completed = [NSMutableArray array];
     guard = [NSObject new];
+    if (getenv("A4B_METAL_TRACE_HOST_EVENTS"))
+      host_events = [NSMutableArray array];
     if ([gpu supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
       for (id<MTLCounterSet> set in gpu.counterSets)
         if ([set.name isEqual:MTLCommonCounterSetTimestamp]) {
@@ -218,14 +247,71 @@ __attribute__((constructor)) static void install(void) {
     // name.
     hook(device_class, create,
          ^void *(id obj, id<MTLFunction> fn, NSError *__autoreleasing *error) {
+           uint64_t begin = host_events ? ns() : 0;
            void *raw =
                ((void *(*)(id, SEL, id, NSError *__autoreleasing *))make)(
                    obj, create, fn, error);
+           if (host_events)
+             record_host_event(@"pipeline", fn.name, 0, begin);
            if (raw)
              objc_setAssociatedObject((__bridge id)raw, &function_key, fn.name,
                                       OBJC_ASSOCIATION_COPY_NONATOMIC);
            return raw;
          });
+    if (host_events) {
+      SEL library = @selector(newLibraryWithSource:options:error:);
+      IMP compile = orig(device_class, library);
+      hook(device_class, library,
+           ^void *(id obj, NSString *source, MTLCompileOptions *options,
+                   NSError *__autoreleasing *error) {
+             uint64_t begin = ns();
+             void *raw =
+                 ((void *(*)(id, SEL, id, id, NSError *__autoreleasing *))compile)(
+                     obj, library, source, options, error);
+             record_host_event(@"library", nil, 0, begin);
+             return raw;
+           });
+      SEL buffer_copy = @selector(newBufferWithBytes:length:options:);
+      IMP copy = orig(device_class, buffer_copy);
+      hook(device_class, buffer_copy,
+           ^void *(id obj, const void *bytes, NSUInteger length,
+                   MTLResourceOptions options) {
+             uint64_t begin = ns();
+             void *raw = ((void *(*)(id, SEL, const void *, NSUInteger,
+                                    MTLResourceOptions))copy)(
+                 obj, buffer_copy, bytes, length, options);
+             record_host_event(@"buffer_copy", nil, length, begin);
+             return raw;
+           });
+      typedef void (^BufferDeallocator)(void *, NSUInteger);
+      SEL buffer_alias =
+          @selector(newBufferWithBytesNoCopy:length:options:deallocator:);
+      IMP alias = orig(device_class, buffer_alias);
+      hook(device_class, buffer_alias,
+           ^void *(id obj, void *bytes, NSUInteger length,
+                   MTLResourceOptions options, BufferDeallocator deallocator) {
+             uint64_t begin = ns();
+             void *raw = ((void *(*)(id, SEL, void *, NSUInteger,
+                                    MTLResourceOptions, BufferDeallocator))alias)(
+                 obj, buffer_alias, bytes, length, options, deallocator);
+             record_host_event(@"buffer_alias", nil, length, begin);
+             return raw;
+           });
+      if (@available(macOS 15.0, *)) {
+        MTLResidencySetDescriptor *descriptor = [MTLResidencySetDescriptor new];
+        id<MTLResidencySet> residency = [gpu newResidencySetWithDescriptor:descriptor error:nil];
+        if (residency) {
+          Class residency_class = object_getClass(residency);
+          SEL request = @selector(requestResidency);
+          IMP request_impl = orig(residency_class, request);
+          hook(residency_class, request, ^(id<MTLResidencySet> set) {
+            uint64_t begin = ns();
+            ((void (*)(id, SEL))request_impl)(set, request);
+            record_host_event(@"residency_request", set.label, 0, begin);
+          });
+        }
+      }
+    }
     [gpu sampleTimestamps:&initial_cpu gpuTimestamp:&initial_gpu];
     id<MTLCommandQueue> q = [gpu newCommandQueue];
     NSMutableSet *encs = [NSMutableSet set], *cbs = [NSMutableSet set];
@@ -273,13 +359,15 @@ __attribute__((destructor)) static void save(void) {
             e[@"end_tick"] = @(words[i + 1]);
           }
         }
-      NSDictionary *data = @{
+      NSMutableDictionary *data = [@{
         @"buffers" : completed,
         @"sampled" : @(n),
         @"calibration" : @[
           @(initial_cpu), @(initial_gpu), @(cpu), @(g), @(tb.numer), @(tb.denom)
         ]
-      };
+      } mutableCopy];
+      if (host_events)
+        data[@"host_events"] = host_events;
       NSData *json = [NSJSONSerialization dataWithJSONObject:data
                                                      options:0
                                                        error:nil];

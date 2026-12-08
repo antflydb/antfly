@@ -1,0 +1,2368 @@
+{
+  "scope": "GPU timeline plus CPU event intervals on Stinkbug. Host windows run from the previous completion callback to the next command commit. The queue-only diagnostic suppresses the first explicit residency request for a large allocation. The queue still uses the committed Metal residency set.",
+  "trace_host_events": {
+    "host": "Stinkbug",
+    "package": {
+      "sha256": "e21f37ec4f5a5054d2f6f3c28ad9291293f755d7759fe404cc6700128e2f0862",
+      "revision": "be297c1f66bb32cb3677ddd85e62e0e26752b750",
+      "compiler": "0.17.0"
+    },
+    "runs": [
+      {
+        "case": "short",
+        "arm": "host",
+        "cap": 1,
+        "code": 0,
+        "fresh_s": 1.0209737499244511,
+        "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+        "exact": true,
+        "timings": {
+          "load_model": 179,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 253,
+          "total": 433,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 253,
+          "decode_inner": 0,
+          "text_decode_inner": 0,
+          "total_inner": 433
+        },
+        "output_sha256": "2abc85fb8f3c6d081899bc8d5c08904e0a129a4c6099c4b0d1451cf2611713b0",
+        "common_prefix_tokens": 1,
+        "idle_intervals": [
+          {
+            "gpu_idle_ms": 75.25100000202656,
+            "host_window_ms": 74.326625,
+            "preceding_kernel": "termite_moe_route_select",
+            "following_kernel": "termite_gather_axis0_f32_2d",
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.022333
+              },
+              {
+                "kind": "buffer_alias",
+                "name": "",
+                "bytes": 14439366656,
+                "begin_ms": 0.13775,
+                "end_ms": 0.396875
+              },
+              {
+                "kind": "residency_request",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.422375,
+                "end_ms": 74.12725
+              }
+            ]
+          },
+          {
+            "gpu_idle_ms": 0.6203750381246209,
+            "host_window_ms": 0.183083,
+            "preceding_kernel": "termite_moe_route_select",
+            "following_kernel": "termite_gather_axis0_f32_2d",
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.017
+              }
+            ]
+          },
+          {
+            "gpu_idle_ms": 0.5673334235325456,
+            "host_window_ms": 0.2115,
+            "preceding_kernel": "termite_moe_route_select",
+            "following_kernel": "termite_gather_axis0_f32_2d",
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.023667
+              }
+            ]
+          },
+          {
+            "gpu_idle_ms": 0.5433749174699187,
+            "host_window_ms": 0.2055,
+            "preceding_kernel": "termite_moe_route_select",
+            "following_kernel": "termite_gather_axis0_f32_2d",
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.015166
+              }
+            ]
+          },
+          {
+            "gpu_idle_ms": 0.534999999217689,
+            "host_window_ms": 0.269708,
+            "preceding_kernel": null,
+            "following_kernel": null,
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.004958
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.106625,
+                "end_ms": 0.2625
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "case": "short",
+        "arm": "device-eight",
+        "cap": 1,
+        "code": 0,
+        "fresh_s": 0.6307980000274256,
+        "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+        "exact": true,
+        "timings": {
+          "load_model": 160,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 193,
+          "total": 354,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 193,
+          "decode_inner": 0,
+          "text_decode_inner": 0,
+          "total_inner": 354
+        },
+        "output_sha256": "2abc85fb8f3c6d081899bc8d5c08904e0a129a4c6099c4b0d1451cf2611713b0",
+        "common_prefix_tokens": 1,
+        "idle_intervals": [
+          {
+            "gpu_idle_ms": 77.13762507773936,
+            "host_window_ms": 76.373625,
+            "preceding_kernel": null,
+            "following_kernel": null,
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.005792
+              },
+              {
+                "kind": "buffer_alias",
+                "name": "",
+                "bytes": 14439366656,
+                "begin_ms": 0.099417,
+                "end_ms": 0.353875
+              },
+              {
+                "kind": "residency_request",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.376167,
+                "end_ms": 73.939958
+              },
+              {
+                "kind": "pipeline",
+                "name": "index_expert_routes",
+                "bytes": 0,
+                "begin_ms": 74.057292,
+                "end_ms": 74.129083
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 74.701625,
+                "end_ms": 74.834292
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 75.145667,
+                "end_ms": 75.278042
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 75.575125,
+                "end_ms": 75.70425
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 76.039,
+                "end_ms": 76.171667
+              }
+            ]
+          },
+          {
+            "gpu_idle_ms": 3.315541660413146,
+            "host_window_ms": 3.047875,
+            "preceding_kernel": "termite_apply_scale_1x",
+            "following_kernel": "termite_apply_rms_norm_rows_simd4_reduce",
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.0195
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.361875,
+                "end_ms": 0.499833
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.73125,
+                "end_ms": 0.863041
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.072958,
+                "end_ms": 1.211291
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.407,
+                "end_ms": 1.549
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.753833,
+                "end_ms": 1.878666
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.102791,
+                "end_ms": 2.237416
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.44725,
+                "end_ms": 2.597708
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.819375,
+                "end_ms": 2.964333
+              }
+            ]
+          },
+          {
+            "gpu_idle_ms": 3.2053750474005938,
+            "host_window_ms": 2.908959,
+            "preceding_kernel": "termite_apply_scale_1x",
+            "following_kernel": "termite_apply_rms_norm_rows_simd4_reduce",
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.022667
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.347292,
+                "end_ms": 0.477042
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.683875,
+                "end_ms": 0.8105
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.02475,
+                "end_ms": 1.165292
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.372459,
+                "end_ms": 1.500917
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.704042,
+                "end_ms": 1.832125
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.039709,
+                "end_ms": 2.170167
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.371417,
+                "end_ms": 2.494084
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.698875,
+                "end_ms": 2.8355
+              }
+            ]
+          },
+          {
+            "gpu_idle_ms": 2.62495840433985,
+            "host_window_ms": 2.356209,
+            "preceding_kernel": "termite_apply_scale_1x",
+            "following_kernel": "termite_apply_rms_norm_rows_simd4_reduce",
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.02
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.355334,
+                "end_ms": 0.491375
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.709459,
+                "end_ms": 0.844584
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.058667,
+                "end_ms": 1.192209
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.411542,
+                "end_ms": 1.547625
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.76525,
+                "end_ms": 1.902959
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.129959,
+                "end_ms": 2.270917
+              }
+            ]
+          },
+          {
+            "gpu_idle_ms": 1.4932083431631327,
+            "host_window_ms": 1.262375,
+            "preceding_kernel": null,
+            "following_kernel": "termite_apply_rms_norm_rows_simd4_reduce",
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.006125
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.158291,
+                "end_ms": 0.285458
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.5585,
+                "end_ms": 0.697666
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.977791,
+                "end_ms": 1.11075
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "case": "alternate-short",
+        "arm": "host",
+        "cap": 1,
+        "code": 0,
+        "fresh_s": 0.5682966670719907,
+        "prompt_sha256": "029fd5f9e7646f8edb15aeba856fc081c8cfd5dc67e32d24b50662600897d78b",
+        "exact": true,
+        "timings": {
+          "load_model": 160,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 238,
+          "total": 398,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 237,
+          "decode_inner": 0,
+          "text_decode_inner": 0,
+          "total_inner": 398
+        },
+        "output_sha256": "2abc85fb8f3c6d081899bc8d5c08904e0a129a4c6099c4b0d1451cf2611713b0",
+        "common_prefix_tokens": 1,
+        "idle_intervals": [
+          {
+            "gpu_idle_ms": 74.74816672038287,
+            "host_window_ms": 73.841125,
+            "preceding_kernel": "termite_moe_route_select",
+            "following_kernel": "termite_gather_axis0_f32_2d",
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.016208
+              },
+              {
+                "kind": "buffer_alias",
+                "name": "",
+                "bytes": 14439366656,
+                "begin_ms": 0.136208,
+                "end_ms": 0.379125
+              },
+              {
+                "kind": "residency_request",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.402167,
+                "end_ms": 73.656583
+              }
+            ]
+          },
+          {
+            "gpu_idle_ms": 0.6264166440814734,
+            "host_window_ms": 0.153292,
+            "preceding_kernel": "termite_moe_route_select",
+            "following_kernel": "termite_gather_axis0_f32_2d",
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.014333
+              }
+            ]
+          },
+          {
+            "gpu_idle_ms": 0.6088749505579472,
+            "host_window_ms": 0.243458,
+            "preceding_kernel": "termite_moe_route_select",
+            "following_kernel": "termite_gather_axis0_f32_2d",
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.019166
+              }
+            ]
+          },
+          {
+            "gpu_idle_ms": 0.5119167035445571,
+            "host_window_ms": 0.168041,
+            "preceding_kernel": "termite_moe_route_select",
+            "following_kernel": "termite_gather_axis0_f32_2d",
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.015666
+              }
+            ]
+          },
+          {
+            "gpu_idle_ms": 0.5099583650007844,
+            "host_window_ms": 0.177458,
+            "preceding_kernel": "termite_moe_route_select",
+            "following_kernel": "termite_gather_axis0_f32_2d",
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.016042
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "case": "alternate-short",
+        "arm": "device-eight",
+        "cap": 1,
+        "code": 0,
+        "fresh_s": 0.4556246669963002,
+        "prompt_sha256": "029fd5f9e7646f8edb15aeba856fc081c8cfd5dc67e32d24b50662600897d78b",
+        "exact": true,
+        "timings": {
+          "load_model": 161,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 194,
+          "total": 356,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 194,
+          "decode_inner": 0,
+          "text_decode_inner": 0,
+          "total_inner": 356
+        },
+        "output_sha256": "2abc85fb8f3c6d081899bc8d5c08904e0a129a4c6099c4b0d1451cf2611713b0",
+        "common_prefix_tokens": 1,
+        "idle_intervals": [
+          {
+            "gpu_idle_ms": 78.4610416740179,
+            "host_window_ms": 77.722625,
+            "preceding_kernel": null,
+            "following_kernel": null,
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.0055
+              },
+              {
+                "kind": "pipeline",
+                "name": "q4_0_f32_grouped_projection_32x64",
+                "bytes": 0,
+                "begin_ms": 0.047625,
+                "end_ms": 0.103167
+              },
+              {
+                "kind": "buffer_alias",
+                "name": "",
+                "bytes": 14439366656,
+                "begin_ms": 0.1085,
+                "end_ms": 0.3475
+              },
+              {
+                "kind": "residency_request",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.369917,
+                "end_ms": 75.258583
+              },
+              {
+                "kind": "pipeline",
+                "name": "index_expert_routes",
+                "bytes": 0,
+                "begin_ms": 75.373208,
+                "end_ms": 75.447583
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 76.036583,
+                "end_ms": 76.173375
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 76.494,
+                "end_ms": 76.617083
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 76.909125,
+                "end_ms": 77.035375
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 77.383,
+                "end_ms": 77.509333
+              }
+            ]
+          },
+          {
+            "gpu_idle_ms": 3.2760415924713016,
+            "host_window_ms": 2.997333,
+            "preceding_kernel": "termite_apply_scale_1x",
+            "following_kernel": "termite_apply_rms_norm_rows_simd4_reduce",
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.022208
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.345625,
+                "end_ms": 0.480083
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.705291,
+                "end_ms": 0.841375
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.04875,
+                "end_ms": 1.186416
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.396458,
+                "end_ms": 1.539958
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.745125,
+                "end_ms": 1.876041
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.0985,
+                "end_ms": 2.234708
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.4415,
+                "end_ms": 2.568041
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.787291,
+                "end_ms": 2.925458
+              }
+            ]
+          },
+          {
+            "gpu_idle_ms": 3.217083285562694,
+            "host_window_ms": 2.946458,
+            "preceding_kernel": "termite_apply_scale_1x",
+            "following_kernel": "termite_apply_rms_norm_rows_simd4_reduce",
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.020542
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.361667,
+                "end_ms": 0.491833
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.705583,
+                "end_ms": 0.837833
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.059583,
+                "end_ms": 1.190375
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.398667,
+                "end_ms": 1.527375
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.732042,
+                "end_ms": 1.8605
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.068667,
+                "end_ms": 2.201375
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.399083,
+                "end_ms": 2.525042
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.729417,
+                "end_ms": 2.8715
+              }
+            ]
+          },
+          {
+            "gpu_idle_ms": 2.6424999814480543,
+            "host_window_ms": 2.371542,
+            "preceding_kernel": "termite_apply_scale_1x",
+            "following_kernel": "termite_apply_rms_norm_rows_simd4_reduce",
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.022834
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.346417,
+                "end_ms": 0.476417
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.6965,
+                "end_ms": 0.841625
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.051625,
+                "end_ms": 1.187959
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.403334,
+                "end_ms": 1.550292
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.772667,
+                "end_ms": 1.910042
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.142375,
+                "end_ms": 2.282959
+              }
+            ]
+          },
+          {
+            "gpu_idle_ms": 1.6017500311136246,
+            "host_window_ms": 1.356459,
+            "preceding_kernel": null,
+            "following_kernel": "termite_apply_rms_norm_rows_simd4_reduce",
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.006292
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.211584,
+                "end_ms": 0.347875
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.638709,
+                "end_ms": 0.779125
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.062542,
+                "end_ms": 1.193584
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+    "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "changed_words": [
+      "two \u2192 three",
+      "why \u2192 how"
+    ],
+    "observer_sha256": "cd20a16c0e539af8037361408deb4d75f790784f98eff445e5b27925b893774e"
+  },
+  "queue_only_screen": {
+    "host": "Stinkbug",
+    "package": {
+      "sha256": "e21f37ec4f5a5054d2f6f3c28ad9291293f755d7759fe404cc6700128e2f0862",
+      "revision": "be297c1f66bb32cb3677ddd85e62e0e26752b750",
+      "compiler": "0.17.0"
+    },
+    "runs": [
+      {
+        "case": "short",
+        "arm": "requested",
+        "cap": 16,
+        "code": 0,
+        "fresh_s": 1.137962167034857,
+        "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+        "exact": true,
+        "timings": {
+          "load_model": 178,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 412,
+          "total": 591,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 193,
+          "decode_inner": 218,
+          "text_decode_inner": 0,
+          "total_inner": 591
+        },
+        "output_sha256": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8",
+        "common_prefix_tokens": 16,
+        "skipped_residency_bytes": 0,
+        "largest_intervals": [
+          {
+            "gpu_idle_ms": 78.60162504948676,
+            "host_window_ms": 77.8445,
+            "preceding_kernel": null,
+            "following_kernel": null,
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.006292
+              },
+              {
+                "kind": "pipeline",
+                "name": "q4_0_f32_grouped_projection_32x64",
+                "bytes": 0,
+                "begin_ms": 0.049042,
+                "end_ms": 0.100417
+              },
+              {
+                "kind": "buffer_alias",
+                "name": "",
+                "bytes": 14439366656,
+                "begin_ms": 0.105792,
+                "end_ms": 0.3395
+              },
+              {
+                "kind": "residency_request",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.367209,
+                "end_ms": 75.380584
+              },
+              {
+                "kind": "pipeline",
+                "name": "index_expert_routes",
+                "bytes": 0,
+                "begin_ms": 75.497292,
+                "end_ms": 75.568417
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 76.186792,
+                "end_ms": 76.316709
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 76.6305,
+                "end_ms": 76.766959
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 77.058209,
+                "end_ms": 77.18775
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 77.516042,
+                "end_ms": 77.64875
+              }
+            ]
+          },
+          {
+            "gpu_idle_ms": 4.0723750134930015,
+            "host_window_ms": 3.572333,
+            "preceding_kernel": "termite_apply_scale_1x",
+            "following_kernel": "termite_apply_rms_norm_rows_simd4_reduce",
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.022375
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.405208,
+                "end_ms": 0.558875
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.836166,
+                "end_ms": 0.994125
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.2495,
+                "end_ms": 1.398875
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.647416,
+                "end_ms": 1.812541
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.058208,
+                "end_ms": 2.215333
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.489208,
+                "end_ms": 2.643083
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.903458,
+                "end_ms": 3.058458
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 3.324,
+                "end_ms": 3.479
+              }
+            ]
+          },
+          {
+            "gpu_idle_ms": 3.3903749426826835,
+            "host_window_ms": 3.119333,
+            "preceding_kernel": "termite_apply_scale_1x",
+            "following_kernel": "termite_apply_rms_norm_rows_simd4_reduce",
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.009625
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.336,
+                "end_ms": 0.471541
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.703041,
+                "end_ms": 0.843166
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.087208,
+                "end_ms": 1.22575
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.450291,
+                "end_ms": 1.589
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.816666,
+                "end_ms": 1.957625
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.180875,
+                "end_ms": 2.3185
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.539166,
+                "end_ms": 2.669083
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.890833,
+                "end_ms": 3.035333
+              }
+            ]
+          },
+          {
+            "gpu_idle_ms": 2.8417917201295495,
+            "host_window_ms": 2.700167,
+            "preceding_kernel": null,
+            "following_kernel": null,
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.005542
+              }
+            ]
+          },
+          {
+            "gpu_idle_ms": 2.5962500367313623,
+            "host_window_ms": 2.327,
+            "preceding_kernel": "termite_apply_scale_1x",
+            "following_kernel": "termite_apply_rms_norm_rows_simd4_reduce",
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.023583
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.34075,
+                "end_ms": 0.4665
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.688916,
+                "end_ms": 0.828291
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.041916,
+                "end_ms": 1.175625
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.391125,
+                "end_ms": 1.530625
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.747458,
+                "end_ms": 1.884916
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.110708,
+                "end_ms": 2.239041
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "case": "short",
+        "arm": "queue-managed",
+        "cap": 16,
+        "code": 0,
+        "fresh_s": 0.851305834017694,
+        "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+        "exact": true,
+        "timings": {
+          "load_model": 159,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 410,
+          "total": 570,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 191,
+          "decode_inner": 219,
+          "text_decode_inner": 0,
+          "total_inner": 570
+        },
+        "output_sha256": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8",
+        "common_prefix_tokens": 16,
+        "skipped_residency_bytes": 15074541568,
+        "largest_intervals": [
+          {
+            "gpu_idle_ms": 77.20800000242889,
+            "host_window_ms": 2.507292,
+            "preceding_kernel": null,
+            "following_kernel": null,
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.005917
+              },
+              {
+                "kind": "buffer_alias",
+                "name": "",
+                "bytes": 14439366656,
+                "begin_ms": 0.086333,
+                "end_ms": 0.330125
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.904792,
+                "end_ms": 1.044833
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.354,
+                "end_ms": 1.479708
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.756208,
+                "end_ms": 1.892667
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.195042,
+                "end_ms": 2.322667
+              }
+            ]
+          },
+          {
+            "gpu_idle_ms": 3.254749928601086,
+            "host_window_ms": 2.983875,
+            "preceding_kernel": "termite_apply_scale_1x",
+            "following_kernel": "termite_apply_rms_norm_rows_simd4_reduce",
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.020791
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.347208,
+                "end_ms": 0.472333
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.71775,
+                "end_ms": 0.852666
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.055666,
+                "end_ms": 1.183
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.387125,
+                "end_ms": 1.527458
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.734833,
+                "end_ms": 1.857083
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.08225,
+                "end_ms": 2.209416
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.4245,
+                "end_ms": 2.563166
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.774541,
+                "end_ms": 2.912916
+              }
+            ]
+          },
+          {
+            "gpu_idle_ms": 3.2052083406597376,
+            "host_window_ms": 2.932417,
+            "preceding_kernel": "termite_apply_scale_1x",
+            "following_kernel": "termite_apply_rms_norm_rows_simd4_reduce",
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.022959
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.368792,
+                "end_ms": 0.498
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.707875,
+                "end_ms": 0.845292
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.059834,
+                "end_ms": 1.19775
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.402459,
+                "end_ms": 1.526542
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.734209,
+                "end_ms": 1.862875
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.062459,
+                "end_ms": 2.195334
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.394209,
+                "end_ms": 2.518
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.721292,
+                "end_ms": 2.858042
+              }
+            ]
+          },
+          {
+            "gpu_idle_ms": 2.8777499683201313,
+            "host_window_ms": 2.739083,
+            "preceding_kernel": null,
+            "following_kernel": null,
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.007375
+              }
+            ]
+          },
+          {
+            "gpu_idle_ms": 2.613374963402748,
+            "host_window_ms": 2.352209,
+            "preceding_kernel": "termite_apply_scale_1x",
+            "following_kernel": "termite_apply_rms_norm_rows_simd4_reduce",
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.021542
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.351,
+                "end_ms": 0.478625
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.699584,
+                "end_ms": 0.841709
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.055,
+                "end_ms": 1.184125
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.394209,
+                "end_ms": 1.532834
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.752542,
+                "end_ms": 1.900334
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.129417,
+                "end_ms": 2.263959
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "case": "alternate-short",
+        "arm": "queue-managed",
+        "cap": 16,
+        "code": 0,
+        "fresh_s": 0.6531985410256311,
+        "prompt_sha256": "029fd5f9e7646f8edb15aeba856fc081c8cfd5dc67e32d24b50662600897d78b",
+        "exact": true,
+        "timings": {
+          "load_model": 161,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 411,
+          "total": 573,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 192,
+          "decode_inner": 219,
+          "text_decode_inner": 0,
+          "total_inner": 573
+        },
+        "output_sha256": "33281b1534004c8fdb32e36889a7ff118327eec6e1004f644a03c7e61283b979",
+        "common_prefix_tokens": 16,
+        "skipped_residency_bytes": 15074541568,
+        "largest_intervals": [
+          {
+            "gpu_idle_ms": 77.33941671904176,
+            "host_window_ms": 2.562292,
+            "preceding_kernel": null,
+            "following_kernel": null,
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.006
+              },
+              {
+                "kind": "pipeline",
+                "name": "q4_0_f32_grouped_projection_32x64",
+                "bytes": 0,
+                "begin_ms": 0.051083,
+                "end_ms": 0.102708
+              },
+              {
+                "kind": "buffer_alias",
+                "name": "",
+                "bytes": 14439366656,
+                "begin_ms": 0.108417,
+                "end_ms": 0.32825
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.9565,
+                "end_ms": 1.105333
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.40575,
+                "end_ms": 1.526417
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.805792,
+                "end_ms": 1.938583
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.242208,
+                "end_ms": 2.365958
+              }
+            ]
+          },
+          {
+            "gpu_idle_ms": 4.166500060819089,
+            "host_window_ms": 3.548417,
+            "preceding_kernel": "termite_apply_scale_1x",
+            "following_kernel": "termite_apply_rms_norm_rows_simd4_reduce",
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.020292
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.407583,
+                "end_ms": 0.559583
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.836042,
+                "end_ms": 0.999625
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.25725,
+                "end_ms": 1.410542
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.653292,
+                "end_ms": 1.8075
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.055958,
+                "end_ms": 2.204
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.47375,
+                "end_ms": 2.629208
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.883833,
+                "end_ms": 3.037458
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 3.3,
+                "end_ms": 3.460792
+              }
+            ]
+          },
+          {
+            "gpu_idle_ms": 3.436416620388627,
+            "host_window_ms": 3.154083,
+            "preceding_kernel": "termite_apply_scale_1x",
+            "following_kernel": "termite_apply_rms_norm_rows_simd4_reduce",
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.021917
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.382083,
+                "end_ms": 0.525083
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.756583,
+                "end_ms": 0.898083
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.12625,
+                "end_ms": 1.259333
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.4885,
+                "end_ms": 1.629625
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.852667,
+                "end_ms": 1.984625
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.209292,
+                "end_ms": 2.359333
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.5785,
+                "end_ms": 2.710167
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.933042,
+                "end_ms": 3.071417
+              }
+            ]
+          },
+          {
+            "gpu_idle_ms": 2.889125025831163,
+            "host_window_ms": 2.747375,
+            "preceding_kernel": null,
+            "following_kernel": null,
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.005792
+              }
+            ]
+          },
+          {
+            "gpu_idle_ms": 2.8498750180006027,
+            "host_window_ms": 2.562375,
+            "preceding_kernel": "termite_apply_scale_1x",
+            "following_kernel": "termite_apply_rms_norm_rows_simd4_reduce",
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.023708
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.373708,
+                "end_ms": 0.521958
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.759583,
+                "end_ms": 0.9075
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.143875,
+                "end_ms": 1.290916
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.533625,
+                "end_ms": 1.6785
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.923625,
+                "end_ms": 2.057708
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.317166,
+                "end_ms": 2.464875
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "case": "alternate-short",
+        "arm": "requested",
+        "cap": 16,
+        "code": 0,
+        "fresh_s": 0.7147615830181167,
+        "prompt_sha256": "029fd5f9e7646f8edb15aeba856fc081c8cfd5dc67e32d24b50662600897d78b",
+        "exact": true,
+        "timings": {
+          "load_model": 160,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 410,
+          "total": 571,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 192,
+          "decode_inner": 217,
+          "text_decode_inner": 0,
+          "total_inner": 571
+        },
+        "output_sha256": "33281b1534004c8fdb32e36889a7ff118327eec6e1004f644a03c7e61283b979",
+        "common_prefix_tokens": 16,
+        "skipped_residency_bytes": 0,
+        "largest_intervals": [
+          {
+            "gpu_idle_ms": 77.4988749762997,
+            "host_window_ms": 76.741417,
+            "preceding_kernel": null,
+            "following_kernel": null,
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.005667
+              },
+              {
+                "kind": "buffer_alias",
+                "name": "",
+                "bytes": 14439366656,
+                "begin_ms": 0.091542,
+                "end_ms": 0.344667
+              },
+              {
+                "kind": "residency_request",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.366958,
+                "end_ms": 74.312208
+              },
+              {
+                "kind": "pipeline",
+                "name": "index_expert_routes",
+                "bytes": 0,
+                "begin_ms": 74.423667,
+                "end_ms": 74.491333
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 75.065958,
+                "end_ms": 75.210875
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 75.519292,
+                "end_ms": 75.651417
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 75.941292,
+                "end_ms": 76.074292
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 76.407125,
+                "end_ms": 76.532417
+              }
+            ]
+          },
+          {
+            "gpu_idle_ms": 3.2833749428391457,
+            "host_window_ms": 3.0145,
+            "preceding_kernel": "termite_apply_scale_1x",
+            "following_kernel": "termite_apply_rms_norm_rows_simd4_reduce",
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.022167
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.356208,
+                "end_ms": 0.490125
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.726833,
+                "end_ms": 0.859917
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.069208,
+                "end_ms": 1.201833
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.400833,
+                "end_ms": 1.548833
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.761958,
+                "end_ms": 1.889917
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.119417,
+                "end_ms": 2.252792
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.463375,
+                "end_ms": 2.593083
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.804792,
+                "end_ms": 2.940958
+              }
+            ]
+          },
+          {
+            "gpu_idle_ms": 3.1861249590292573,
+            "host_window_ms": 2.919792,
+            "preceding_kernel": "termite_apply_scale_1x",
+            "following_kernel": "termite_apply_rms_norm_rows_simd4_reduce",
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.019625
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.3515,
+                "end_ms": 0.486
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.691709,
+                "end_ms": 0.823667
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.031209,
+                "end_ms": 1.169625
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.377667,
+                "end_ms": 1.50575
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.708959,
+                "end_ms": 1.841542
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.039542,
+                "end_ms": 2.174125
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.371459,
+                "end_ms": 2.499209
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.704459,
+                "end_ms": 2.839125
+              }
+            ]
+          },
+          {
+            "gpu_idle_ms": 2.894124947488308,
+            "host_window_ms": 2.753834,
+            "preceding_kernel": null,
+            "following_kernel": null,
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.005125
+              }
+            ]
+          },
+          {
+            "gpu_idle_ms": 2.616125042550266,
+            "host_window_ms": 2.349875,
+            "preceding_kernel": "termite_apply_scale_1x",
+            "following_kernel": "termite_apply_rms_norm_rows_simd4_reduce",
+            "host_events": [
+              {
+                "kind": "wait",
+                "name": "",
+                "bytes": 0,
+                "begin_ms": 0.0,
+                "end_ms": 0.019125
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.350792,
+                "end_ms": 0.484
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 0.703417,
+                "end_ms": 0.837167
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.062875,
+                "end_ms": 1.194834
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.412125,
+                "end_ms": 1.550667
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 1.772834,
+                "end_ms": 1.90225
+              },
+              {
+                "kind": "buffer_copy",
+                "name": "",
+                "bytes": 1441792,
+                "begin_ms": 2.1255,
+                "end_ms": 2.261417
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+    "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "changed_words": [
+      "two \u2192 three",
+      "why \u2192 how"
+    ],
+    "observer_sha256": "8d53f51a72cea683af977ef047e19cfdd7249a436409f08a9d9718e4ed5ca3d2"
+  },
+  "weight_buffer_screen": {
+    "host": "Stinkbug",
+    "package": {
+      "sha256": "e21f37ec4f5a5054d2f6f3c28ad9291293f755d7759fe404cc6700128e2f0862",
+      "revision": "be297c1f66bb32cb3677ddd85e62e0e26752b750",
+      "compiler": "0.17.0"
+    },
+    "runs": [
+      {
+        "case": "short",
+        "arm": "mapped-model",
+        "cap": 16,
+        "code": 0,
+        "fresh_s": 0.7119867079891264,
+        "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+        "exact": true,
+        "timings": {
+          "load_model": 173,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 407,
+          "total": 580,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 189,
+          "decode_inner": 218,
+          "text_decode_inner": 0,
+          "total_inner": 580
+        },
+        "output_sha256": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8",
+        "common_prefix_tokens": 16
+      },
+      {
+        "case": "short",
+        "arm": "packed-bank",
+        "cap": 16,
+        "code": 0,
+        "fresh_s": 0.7181027500191703,
+        "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+        "exact": true,
+        "timings": {
+          "load_model": 169,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 467,
+          "total": 637,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 178,
+          "decode_inner": 288,
+          "text_decode_inner": 0,
+          "total_inner": 637
+        },
+        "output_sha256": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8",
+        "common_prefix_tokens": 16
+      },
+      {
+        "case": "alternate-short",
+        "arm": "packed-bank",
+        "cap": 16,
+        "code": 0,
+        "fresh_s": 0.7503461670130491,
+        "prompt_sha256": "029fd5f9e7646f8edb15aeba856fc081c8cfd5dc67e32d24b50662600897d78b",
+        "exact": true,
+        "timings": {
+          "load_model": 168,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 474,
+          "total": 642,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 182,
+          "decode_inner": 291,
+          "text_decode_inner": 0,
+          "total_inner": 642
+        },
+        "output_sha256": "33281b1534004c8fdb32e36889a7ff118327eec6e1004f644a03c7e61283b979",
+        "common_prefix_tokens": 16
+      },
+      {
+        "case": "alternate-short",
+        "arm": "mapped-model",
+        "cap": 16,
+        "code": 0,
+        "fresh_s": 0.705752957961522,
+        "prompt_sha256": "029fd5f9e7646f8edb15aeba856fc081c8cfd5dc67e32d24b50662600897d78b",
+        "exact": true,
+        "timings": {
+          "load_model": 169,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 403,
+          "total": 572,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 187,
+          "decode_inner": 216,
+          "text_decode_inner": 0,
+          "total_inner": 572
+        },
+        "output_sha256": "33281b1534004c8fdb32e36889a7ff118327eec6e1004f644a03c7e61283b979",
+        "common_prefix_tokens": 16
+      },
+      {
+        "case": "medium",
+        "arm": "mapped-model",
+        "cap": 16,
+        "code": 0,
+        "fresh_s": 1.5410933749517426,
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "exact": true,
+        "timings": {
+          "load_model": 169,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 1,
+          "decode_setup": 0,
+          "generate": 1249,
+          "total": 1420,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 1,
+          "prefill_inner": 1006,
+          "decode_inner": 243,
+          "text_decode_inner": 0,
+          "total_inner": 1420
+        },
+        "output_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f",
+        "common_prefix_tokens": 16
+      },
+      {
+        "case": "medium",
+        "arm": "packed-bank",
+        "cap": 16,
+        "code": 0,
+        "fresh_s": 1.6330254171043634,
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "exact": true,
+        "timings": {
+          "load_model": 169,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 1,
+          "decode_setup": 0,
+          "generate": 1336,
+          "total": 1507,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 1,
+          "prefill_inner": 1021,
+          "decode_inner": 315,
+          "text_decode_inner": 0,
+          "total_inner": 1507
+        },
+        "output_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f",
+        "common_prefix_tokens": 16
+      }
+    ],
+    "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+    "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "changed_words": [
+      "two \u2192 three",
+      "why \u2192 how"
+    ],
+    "scope": "Full model mapping versus separate packed-bank aliases via TERMITE_METAL_DISABLE_A4B_MODEL_BUFFER=1. Both use explicit device routing and eight-layer prefill frames. One uninstrumented 16-output pair per prompt.",
+    "original_short_residency_counters": {
+      "mapped-model": {
+        "allocation_count": 9,
+        "allocated_bytes": 15074541568,
+        "commit_count": 1,
+        "request_count": 16
+      },
+      "packed-bank": {
+        "allocation_count": 60,
+        "allocated_bytes": 12847349760,
+        "commit_count": 30,
+        "request_count": 44
+      }
+    }
+  }
+}
