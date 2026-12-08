@@ -1,0 +1,624 @@
+{
+  "host": "Glowworm",
+  "gpu_arch": "sm_121",
+  "shape": {
+    "input_columns": 2816,
+    "output_columns": 262144,
+    "columns_per_tile": 8,
+    "threads_per_tile": 192,
+    "shared_weight_bytes": 18480
+  },
+  "scope": "Tied Q6_K vocabulary weights from the Gemma 4 26B-A4B Q4_0 GGUF at file offset 15836224. Compare the first projection and tile-winner stage against the shipped fatbin on three generated Q8_1 activations and a zero-scale all-tie control. Verify all 32768 score and index words after each arm\u2019s warm-up. Six reversed timing rotations per activation, each averaging 16 consecutive GPU launches. Separate final vocabulary reduction and CLI timing are outside this replay.",
+  "variants": {
+    "frozen": "Blocking shared weight copy and serial ordered final scan.",
+    "copy_async": "Asynchronous 16-byte weight copy overlapped with Q8_1 setup.",
+    "finish_parallel": "One lane per column folds the same six warp partials before a tie-stable block winner.",
+    "copy_and_finish": "Both changes."
+  },
+  "sha256": {
+    "kernel.cu": "36b04e6fa9f5044524aba71fec556b75a7f2353774adbd84eb751506170ebd49",
+    "replay.cu": "ee1c76767ca1f983434451d365f92eed25b86297ae7de6ebda92d47cf5293c0b",
+    "gguf_offset.py": "96a807748945efa194d908cb5679e64886c6a0971f36998ceca227c00e31ec9a",
+    "candidate.cubin": "08b80ac1b818d071e316271badbf60fec2aa035eaa1d4880e7d88f47fa6e1b39",
+    "inference_cuda_kernels.fatbin": "6cb742b0980d49c6295bfb5539f71f84b9072dbda30f27e6ea1110ef560a6609"
+  },
+  "samples": [
+    {
+      "seed": 1,
+      "arm": "frozen",
+      "rotation": 0,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 2.84602
+    },
+    {
+      "seed": 1,
+      "arm": "copy_async",
+      "rotation": 0,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.609936
+    },
+    {
+      "seed": 1,
+      "arm": "finish_parallel",
+      "rotation": 0,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 2.823294
+    },
+    {
+      "seed": 1,
+      "arm": "copy_and_finish",
+      "rotation": 0,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.327096
+    },
+    {
+      "seed": 1,
+      "arm": "copy_and_finish",
+      "rotation": 1,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.191238
+    },
+    {
+      "seed": 1,
+      "arm": "finish_parallel",
+      "rotation": 1,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 2.819636
+    },
+    {
+      "seed": 1,
+      "arm": "copy_async",
+      "rotation": 1,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.354504
+    },
+    {
+      "seed": 1,
+      "arm": "frozen",
+      "rotation": 1,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.065518
+    },
+    {
+      "seed": 1,
+      "arm": "frozen",
+      "rotation": 2,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.142374
+    },
+    {
+      "seed": 1,
+      "arm": "copy_async",
+      "rotation": 2,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.553244
+    },
+    {
+      "seed": 1,
+      "arm": "finish_parallel",
+      "rotation": 2,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 2.930666
+    },
+    {
+      "seed": 1,
+      "arm": "copy_and_finish",
+      "rotation": 2,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.450066
+    },
+    {
+      "seed": 1,
+      "arm": "copy_and_finish",
+      "rotation": 3,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.576364
+    },
+    {
+      "seed": 1,
+      "arm": "finish_parallel",
+      "rotation": 3,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 2.698806
+    },
+    {
+      "seed": 1,
+      "arm": "copy_async",
+      "rotation": 3,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.235706
+    },
+    {
+      "seed": 1,
+      "arm": "frozen",
+      "rotation": 3,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 2.734702
+    },
+    {
+      "seed": 1,
+      "arm": "frozen",
+      "rotation": 4,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 2.78071
+    },
+    {
+      "seed": 1,
+      "arm": "copy_async",
+      "rotation": 4,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.496298
+    },
+    {
+      "seed": 1,
+      "arm": "finish_parallel",
+      "rotation": 4,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 2.909856
+    },
+    {
+      "seed": 1,
+      "arm": "copy_and_finish",
+      "rotation": 4,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.674506
+    },
+    {
+      "seed": 1,
+      "arm": "copy_and_finish",
+      "rotation": 5,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.183296
+    },
+    {
+      "seed": 1,
+      "arm": "finish_parallel",
+      "rotation": 5,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 2.699514
+    },
+    {
+      "seed": 1,
+      "arm": "copy_async",
+      "rotation": 5,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.189352
+    },
+    {
+      "seed": 1,
+      "arm": "frozen",
+      "rotation": 5,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 2.79936
+    },
+    {
+      "seed": 2,
+      "arm": "frozen",
+      "rotation": 0,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 2.989082
+    },
+    {
+      "seed": 2,
+      "arm": "copy_async",
+      "rotation": 0,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.42672
+    },
+    {
+      "seed": 2,
+      "arm": "finish_parallel",
+      "rotation": 0,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.249828
+    },
+    {
+      "seed": 2,
+      "arm": "copy_and_finish",
+      "rotation": 0,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.260338
+    },
+    {
+      "seed": 2,
+      "arm": "copy_and_finish",
+      "rotation": 1,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.207364
+    },
+    {
+      "seed": 2,
+      "arm": "finish_parallel",
+      "rotation": 1,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 2.724708
+    },
+    {
+      "seed": 2,
+      "arm": "copy_async",
+      "rotation": 1,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.368406
+    },
+    {
+      "seed": 2,
+      "arm": "frozen",
+      "rotation": 1,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 2.960272
+    },
+    {
+      "seed": 2,
+      "arm": "frozen",
+      "rotation": 2,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 2.984142
+    },
+    {
+      "seed": 2,
+      "arm": "copy_async",
+      "rotation": 2,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.549524
+    },
+    {
+      "seed": 2,
+      "arm": "finish_parallel",
+      "rotation": 2,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 2.697932
+    },
+    {
+      "seed": 2,
+      "arm": "copy_and_finish",
+      "rotation": 2,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.187766
+    },
+    {
+      "seed": 2,
+      "arm": "copy_and_finish",
+      "rotation": 3,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.23941
+    },
+    {
+      "seed": 2,
+      "arm": "finish_parallel",
+      "rotation": 3,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 2.884284
+    },
+    {
+      "seed": 2,
+      "arm": "copy_async",
+      "rotation": 3,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.502784
+    },
+    {
+      "seed": 2,
+      "arm": "frozen",
+      "rotation": 3,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 2.983722
+    },
+    {
+      "seed": 2,
+      "arm": "frozen",
+      "rotation": 4,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.01111
+    },
+    {
+      "seed": 2,
+      "arm": "copy_async",
+      "rotation": 4,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.233382
+    },
+    {
+      "seed": 2,
+      "arm": "finish_parallel",
+      "rotation": 4,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 2.731364
+    },
+    {
+      "seed": 2,
+      "arm": "copy_and_finish",
+      "rotation": 4,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.187702
+    },
+    {
+      "seed": 2,
+      "arm": "copy_and_finish",
+      "rotation": 5,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.394552
+    },
+    {
+      "seed": 2,
+      "arm": "finish_parallel",
+      "rotation": 5,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 2.999122
+    },
+    {
+      "seed": 2,
+      "arm": "copy_async",
+      "rotation": 5,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.634426
+    },
+    {
+      "seed": 2,
+      "arm": "frozen",
+      "rotation": 5,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 2.94467
+    },
+    {
+      "seed": 3,
+      "arm": "frozen",
+      "rotation": 0,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 2.711184
+    },
+    {
+      "seed": 3,
+      "arm": "copy_async",
+      "rotation": 0,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.23031
+    },
+    {
+      "seed": 3,
+      "arm": "finish_parallel",
+      "rotation": 0,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 2.73542
+    },
+    {
+      "seed": 3,
+      "arm": "copy_and_finish",
+      "rotation": 0,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.492246
+    },
+    {
+      "seed": 3,
+      "arm": "copy_and_finish",
+      "rotation": 1,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.43074
+    },
+    {
+      "seed": 3,
+      "arm": "finish_parallel",
+      "rotation": 1,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.08626
+    },
+    {
+      "seed": 3,
+      "arm": "copy_async",
+      "rotation": 1,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.330636
+    },
+    {
+      "seed": 3,
+      "arm": "frozen",
+      "rotation": 1,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 2.732588
+    },
+    {
+      "seed": 3,
+      "arm": "frozen",
+      "rotation": 2,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 2.72715
+    },
+    {
+      "seed": 3,
+      "arm": "copy_async",
+      "rotation": 2,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.23091
+    },
+    {
+      "seed": 3,
+      "arm": "finish_parallel",
+      "rotation": 2,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 2.97485
+    },
+    {
+      "seed": 3,
+      "arm": "copy_and_finish",
+      "rotation": 2,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.45795
+    },
+    {
+      "seed": 3,
+      "arm": "copy_and_finish",
+      "rotation": 3,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.637924
+    },
+    {
+      "seed": 3,
+      "arm": "finish_parallel",
+      "rotation": 3,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 2.90831
+    },
+    {
+      "seed": 3,
+      "arm": "copy_async",
+      "rotation": 3,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.206656
+    },
+    {
+      "seed": 3,
+      "arm": "frozen",
+      "rotation": 3,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 2.698274
+    },
+    {
+      "seed": 3,
+      "arm": "frozen",
+      "rotation": 4,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 2.778604
+    },
+    {
+      "seed": 3,
+      "arm": "copy_async",
+      "rotation": 4,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.482862
+    },
+    {
+      "seed": 3,
+      "arm": "finish_parallel",
+      "rotation": 4,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 2.914622
+    },
+    {
+      "seed": 3,
+      "arm": "copy_and_finish",
+      "rotation": 4,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.701042
+    },
+    {
+      "seed": 3,
+      "arm": "copy_and_finish",
+      "rotation": 5,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.197762
+    },
+    {
+      "seed": 3,
+      "arm": "finish_parallel",
+      "rotation": 5,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 2.697384
+    },
+    {
+      "seed": 3,
+      "arm": "copy_async",
+      "rotation": 5,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 3.1886
+    },
+    {
+      "seed": 3,
+      "arm": "frozen",
+      "rotation": 5,
+      "score_words": 32768,
+      "index_words": 32768,
+      "gpu_ms": 2.833108
+    }
+  ],
+  "median_ms_by_seed": {
+    "1": {
+      "frozen": 2.82269,
+      "copy_async": 3.425401,
+      "finish_parallel": 2.821465,
+      "copy_and_finish": 3.3885810000000003
+    },
+    "2": {
+      "frozen": 2.9839320000000003,
+      "copy_async": 3.464752,
+      "finish_parallel": 2.807824,
+      "copy_and_finish": 3.223387
+    },
+    "3": {
+      "frozen": 2.729869,
+      "copy_async": 3.23061,
+      "finish_parallel": 2.911466,
+      "copy_and_finish": 3.475098
+    }
+  },
+  "advanced_arms": []
+}

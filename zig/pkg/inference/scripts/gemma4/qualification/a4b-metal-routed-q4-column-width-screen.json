@@ -1,0 +1,404 @@
+{
+  "host": "Wolfspider M4 Max",
+  "scope": "Captured layer 15 routes and FP32 hidden rows on the original long prompt. Same Q4_0 checkpoint, separate routed gate and up dispatches, twelve paired GPU timings per shape. Experts with eight or fewer rows use the existing separate path and are outside this matrix replay.",
+  "arms": [
+    {
+      "shader_sha256": "8ee60c6f3a6e350c005bcf8fcf83df7b540a947296e8c3b0ac90b0adb83ddb6b",
+      "harness_sha256": "8a58361c8da25d145407b815f794cc10b92bd0f7bfcd58c52e8b20608ccc927e",
+      "schedule": {
+        "control": [
+          32,
+          64,
+          32
+        ],
+        "candidate": [
+          32,
+          32,
+          32
+        ],
+        "tile_order": "prompt rows, output columns, K panel",
+        "simdgroups": [
+          4,
+          2
+        ],
+        "threadgroup_bytes": [
+          8192,
+          4096
+        ],
+        "input": "Each candidate group stages rows 0\u201315 and 16\u201331 from the same captured route list. Each of the 64 threads reads one group of eight FP32 values per half. Partial expert tiles clamp staging reads to the final valid token.",
+        "weights": "The two SIMD groups share a 32-column Q4 tile with the existing half dequantization. The swizzled weight panel pitches four 8-column fragments per K step.",
+        "output": "Each SIMD group owns 16 prompt rows and 32 output columns, with the same K8 accumulation order. Partial output tiles retain the guarded FP32 store."
+      },
+      "cases": [
+        {
+          "rows": 896,
+          "fixtures": {
+            "pair-probe-u32-896.bin": "efcb7c27b6a0cf1c6acce524bf391373013ee0ac3bed8ff302d67645c973a0c8",
+            "pair-probe-hidden-896.bin": "e5102d51c8c814ca2bd2da5a2d16751be701b0bffd832b7b65490dbef51172ef"
+          },
+          "median_control_ms": 6.105292,
+          "median_candidate_ms": 6.480479,
+          "samples": [
+            {
+              "rotation": 0,
+              "exact_words": 9995392,
+              "control_ms": 6.195917,
+              "candidate_ms": 6.506542
+            },
+            {
+              "rotation": 1,
+              "exact_words": 9995392,
+              "control_ms": 6.124625,
+              "candidate_ms": 6.481208
+            },
+            {
+              "rotation": 2,
+              "exact_words": 9995392,
+              "control_ms": 6.55975,
+              "candidate_ms": 6.47975
+            },
+            {
+              "rotation": 3,
+              "exact_words": 9995392,
+              "control_ms": 6.101125,
+              "candidate_ms": 6.479375
+            },
+            {
+              "rotation": 4,
+              "exact_words": 9995392,
+              "control_ms": 6.105792,
+              "candidate_ms": 6.921875
+            },
+            {
+              "rotation": 5,
+              "exact_words": 9995392,
+              "control_ms": 6.102625,
+              "candidate_ms": 6.477792
+            },
+            {
+              "rotation": 6,
+              "exact_words": 9995392,
+              "control_ms": 6.104792,
+              "candidate_ms": 6.478792
+            },
+            {
+              "rotation": 7,
+              "exact_words": 9995392,
+              "control_ms": 6.096875,
+              "candidate_ms": 6.919125
+            },
+            {
+              "rotation": 8,
+              "exact_words": 9995392,
+              "control_ms": 6.103292,
+              "candidate_ms": 6.484292
+            },
+            {
+              "rotation": 9,
+              "exact_words": 9995392,
+              "control_ms": 6.535292,
+              "candidate_ms": 6.478417
+            },
+            {
+              "rotation": 10,
+              "exact_words": 9995392,
+              "control_ms": 6.099583,
+              "candidate_ms": 6.4775
+            },
+            {
+              "rotation": 11,
+              "exact_words": 9995392,
+              "control_ms": 6.128333,
+              "candidate_ms": 6.483
+            }
+          ],
+          "advance": false
+        },
+        {
+          "rows": 166,
+          "fixtures": {
+            "pair-probe-u32-166.bin": "b69df6d1ddb32a6d0673094546daa99b3a00a103ec5bf30844da2bf04383b4cc",
+            "pair-probe-hidden-166.bin": "0d5a7d8da577a31c159f59ce19acc6d4413b6215841cadda7fb07ded6e1e1c12"
+          },
+          "median_control_ms": 1.4320415,
+          "median_candidate_ms": 1.5205,
+          "samples": [
+            {
+              "rotation": 0,
+              "exact_words": 1712128,
+              "control_ms": 1.4595,
+              "candidate_ms": 1.51825
+            },
+            {
+              "rotation": 1,
+              "exact_words": 1712128,
+              "control_ms": 1.432125,
+              "candidate_ms": 1.518167
+            },
+            {
+              "rotation": 2,
+              "exact_words": 1712128,
+              "control_ms": 1.431958,
+              "candidate_ms": 1.71325
+            },
+            {
+              "rotation": 3,
+              "exact_words": 1712128,
+              "control_ms": 1.430875,
+              "candidate_ms": 1.605958
+            },
+            {
+              "rotation": 4,
+              "exact_words": 1712128,
+              "control_ms": 1.432167,
+              "candidate_ms": 1.521083
+            },
+            {
+              "rotation": 5,
+              "exact_words": 1712128,
+              "control_ms": 1.436042,
+              "candidate_ms": 1.518792
+            },
+            {
+              "rotation": 6,
+              "exact_words": 1712128,
+              "control_ms": 1.431167,
+              "candidate_ms": 1.51925
+            },
+            {
+              "rotation": 7,
+              "exact_words": 1712128,
+              "control_ms": 1.463167,
+              "candidate_ms": 1.523792
+            },
+            {
+              "rotation": 8,
+              "exact_words": 1712128,
+              "control_ms": 1.431625,
+              "candidate_ms": 1.5205
+            },
+            {
+              "rotation": 9,
+              "exact_words": 1712128,
+              "control_ms": 1.49675,
+              "candidate_ms": 1.5205
+            },
+            {
+              "rotation": 10,
+              "exact_words": 1712128,
+              "control_ms": 1.430125,
+              "candidate_ms": 1.526875
+            },
+            {
+              "rotation": 11,
+              "exact_words": 1712128,
+              "control_ms": 1.42825,
+              "candidate_ms": 1.519209
+            }
+          ],
+          "advance": false
+        }
+      ],
+      "name": "32x32"
+    },
+    {
+      "name": "32x128",
+      "shader_sha256": "35f68905195fa6161510478b92f4442c7854b44863a8e87eded2a1f43da4d9b6",
+      "harness_sha256": "b5b7f6ebe17d2e47187e542904df2e419d2a458df79e69baf05c736e23d2414b",
+      "schedule": {
+        "control": [
+          32,
+          64,
+          32
+        ],
+        "candidate": [
+          32,
+          128,
+          32
+        ],
+        "tile_order": "prompt rows, output columns, K panel",
+        "simdgroups": [
+          4,
+          8
+        ],
+        "threadgroup_bytes": [
+          8192,
+          16384
+        ],
+        "input": "The first 128 threads stage the original 32 prompt rows and broadcast the shared activation tiles across four groups of 32 output columns.",
+        "weights": "256 threads stage 128 dequantized columns with the original FP16 conversion. The final 64-column tile duplicates the final valid column for the masked lanes.",
+        "output": "Eight SIMD groups retain the original 16-row by 32-column fragment and K8 accumulation. Partial output tiles publish FP32 values through guarded scratch."
+      },
+      "cases": [
+        {
+          "rows": 896,
+          "fixtures": {
+            "pair-probe-u32-896.bin": "efcb7c27b6a0cf1c6acce524bf391373013ee0ac3bed8ff302d67645c973a0c8",
+            "pair-probe-hidden-896.bin": "e5102d51c8c814ca2bd2da5a2d16751be701b0bffd832b7b65490dbef51172ef"
+          },
+          "samples": [
+            {
+              "rotation": 0,
+              "exact_words": 9995392,
+              "control_ms": 6.101875,
+              "candidate_ms": 7.476958
+            },
+            {
+              "rotation": 1,
+              "exact_words": 9995392,
+              "control_ms": 6.10325,
+              "candidate_ms": 7.480208
+            },
+            {
+              "rotation": 2,
+              "exact_words": 9995392,
+              "control_ms": 6.40975,
+              "candidate_ms": 7.545
+            },
+            {
+              "rotation": 3,
+              "exact_words": 9995392,
+              "control_ms": 6.101,
+              "candidate_ms": 7.48775
+            },
+            {
+              "rotation": 4,
+              "exact_words": 9995392,
+              "control_ms": 6.103583,
+              "candidate_ms": 7.93225
+            },
+            {
+              "rotation": 5,
+              "exact_words": 9995392,
+              "control_ms": 6.10425,
+              "candidate_ms": 7.561833
+            },
+            {
+              "rotation": 6,
+              "exact_words": 9995392,
+              "control_ms": 6.10375,
+              "candidate_ms": 7.750125
+            },
+            {
+              "rotation": 7,
+              "exact_words": 9995392,
+              "control_ms": 6.101,
+              "candidate_ms": 7.683292
+            },
+            {
+              "rotation": 8,
+              "exact_words": 9995392,
+              "control_ms": 6.101083,
+              "candidate_ms": 7.492042
+            },
+            {
+              "rotation": 9,
+              "exact_words": 9995392,
+              "control_ms": 6.215083,
+              "candidate_ms": 7.855333
+            },
+            {
+              "rotation": 10,
+              "exact_words": 9995392,
+              "control_ms": 6.100375,
+              "candidate_ms": 7.48575
+            },
+            {
+              "rotation": 11,
+              "exact_words": 9995392,
+              "control_ms": 6.603375,
+              "candidate_ms": 7.489125
+            }
+          ],
+          "median_control_ms": 6.1034165,
+          "median_candidate_ms": 7.518521,
+          "advance": false
+        },
+        {
+          "rows": 166,
+          "fixtures": {
+            "pair-probe-u32-166.bin": "b69df6d1ddb32a6d0673094546daa99b3a00a103ec5bf30844da2bf04383b4cc",
+            "pair-probe-hidden-166.bin": "0d5a7d8da577a31c159f59ce19acc6d4413b6215841cadda7fb07ded6e1e1c12"
+          },
+          "samples": [
+            {
+              "rotation": 0,
+              "exact_words": 1712128,
+              "control_ms": 1.461708,
+              "candidate_ms": 1.865125
+            },
+            {
+              "rotation": 1,
+              "exact_words": 1712128,
+              "control_ms": 1.541167,
+              "candidate_ms": 1.980625
+            },
+            {
+              "rotation": 2,
+              "exact_words": 1712128,
+              "control_ms": 1.464167,
+              "candidate_ms": 1.870042
+            },
+            {
+              "rotation": 3,
+              "exact_words": 1712128,
+              "control_ms": 1.431042,
+              "candidate_ms": 1.875875
+            },
+            {
+              "rotation": 4,
+              "exact_words": 1712128,
+              "control_ms": 1.463333,
+              "candidate_ms": 1.86625
+            },
+            {
+              "rotation": 5,
+              "exact_words": 1712128,
+              "control_ms": 1.4605,
+              "candidate_ms": 1.873083
+            },
+            {
+              "rotation": 6,
+              "exact_words": 1712128,
+              "control_ms": 1.463208,
+              "candidate_ms": 1.87525
+            },
+            {
+              "rotation": 7,
+              "exact_words": 1712128,
+              "control_ms": 1.464167,
+              "candidate_ms": 1.872625
+            },
+            {
+              "rotation": 8,
+              "exact_words": 1712128,
+              "control_ms": 1.462458,
+              "candidate_ms": 1.876875
+            },
+            {
+              "rotation": 9,
+              "exact_words": 1712128,
+              "control_ms": 1.464375,
+              "candidate_ms": 1.868333
+            },
+            {
+              "rotation": 10,
+              "exact_words": 1712128,
+              "control_ms": 1.669125,
+              "candidate_ms": 2.000417
+            },
+            {
+              "rotation": 11,
+              "exact_words": 1712128,
+              "control_ms": 1.463417,
+              "candidate_ms": 1.874417
+            }
+          ],
+          "median_control_ms": 1.463375,
+          "median_candidate_ms": 1.87375,
+          "advance": false
+        }
+      ]
+    }
+  ]
+}
