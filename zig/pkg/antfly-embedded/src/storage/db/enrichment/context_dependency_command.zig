@@ -328,6 +328,92 @@ pub fn inboxKeyAlloc(alloc: Allocator, notice: []const u8) ![]u8 {
 
 pub const Outcome = enum { applied, conflict };
 
+/// A physical effect selected by the primary after evaluating a command.
+/// Keys and values use base64 on the standby wire.
+pub const CommittedEffect = struct {
+    key: []const u8,
+    value: ?[]const u8 = null,
+};
+
+fn contextEffectKey(key: []const u8) bool {
+    const kind = store.docScopedKind(key);
+    return std.mem.startsWith(u8, key, store.familyPrefix(0)[0..3]) or
+        std.mem.startsWith(u8, key, "\x00\x00__metadata__:context_dependency:") or
+        kind == store.state_kind or kind == store.history_kind or
+        kind == @import("context_notices.zig").shadow_kind;
+}
+
+fn base64Alloc(a: Allocator, raw: []const u8) ![]const u8 {
+    const encoder = std.base64.standard.Encoder;
+    return encoder.encode(try a.alloc(u8, encoder.calcSize(raw.len)), raw);
+}
+
+fn unbase64Alloc(a: Allocator, encoded: []const u8) ![]const u8 {
+    const decoder = std.base64.standard.Decoder;
+    const size = decoder.calcSizeForSlice(encoded) catch return error.InvalidContextDependencyCommand;
+    const bytes = try a.alloc(u8, size);
+    errdefer a.free(bytes);
+    decoder.decode(bytes, encoded) catch return error.InvalidContextDependencyCommand;
+    return bytes;
+}
+
+/// Run the primary's read-set checks just once and capture exactly the writes
+/// it selected, including the receipt ring and any content-based outbox ack.
+/// Effects are borrowed from the caller's arena and must be committed with
+/// the transaction that produced them.
+pub fn captureCommittedEffects(a: Allocator, txn: anytype, command: Command, effects: *std.ArrayListUnmanaged(CommittedEffect)) !Outcome {
+    const Txn = @TypeOf(txn.*);
+    var recording = struct {
+        a: Allocator,
+        txn: *Txn,
+        effects: *std.ArrayListUnmanaged(CommittedEffect),
+
+        fn get(self: *@This(), key: []const u8) ![]const u8 {
+            return self.txn.get(key);
+        }
+
+        fn openCursor(self: *@This()) @typeInfo(@TypeOf(Txn.openCursor)).@"fn".return_type.? {
+            return self.txn.openCursor();
+        }
+
+        fn put(self: *@This(), key: []const u8, value: []const u8) !void {
+            if (!contextEffectKey(key)) return error.InvalidContextDependencyCommand;
+            try self.txn.put(key, value);
+            try self.effects.append(self.a, .{ .key = try base64Alloc(self.a, key), .value = try base64Alloc(self.a, value) });
+        }
+
+        fn delete(self: *@This(), key: []const u8) !void {
+            if (!contextEffectKey(key)) return error.InvalidContextDependencyCommand;
+            self.txn.delete(key) catch |err| switch (@as(anyerror, err)) {
+                error.NotFound => {},
+                else => return err,
+            };
+            try self.effects.append(self.a, .{ .key = try base64Alloc(self.a, key) });
+        }
+    }{ .a = a, .txn = txn, .effects = effects };
+    return applyTxn(a, &recording, command);
+}
+
+/// Apply the primary-selected effects without re-evaluating a read set or
+/// discovering new outbox work on the standby.
+pub fn applyCommittedEffects(alloc: Allocator, txn: anytype, effects: []const CommittedEffect) !void {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (effects) |effect| {
+        const key = try unbase64Alloc(a, effect.key);
+        if (!contextEffectKey(key)) return error.InvalidContextDependencyCommand;
+        if (effect.value) |value| {
+            try txn.put(key, try unbase64Alloc(a, value));
+        } else {
+            txn.delete(key) catch |err| switch (@as(anyerror, err)) {
+                error.NotFound => {},
+                else => return err,
+            };
+        }
+    }
+}
+
 /// Validate and apply a command inside a write transaction (`get`, `put`,
 /// `delete`, `openCursor`). Deterministic: a conflicting read set writes
 /// nothing.
@@ -640,6 +726,48 @@ test "context dependency commands fence inherited publication intent bytes" {
     try testing.expectEqual(Outcome.applied, try applyTxn(alloc, &txn, command));
     try testing.expectEqualStrings(inherited_intent, memGet(&replica, key).?);
     try testing.expect(try wasApplied(alloc, replica.reader(), command));
+}
+
+test "standby context effects preserve the selected plan and its receipt without rechecking the source" {
+    const alloc = testing.allocator;
+    var primary = store.MemoryStore{ .alloc = alloc };
+    defer primary.deinit();
+    var standby = store.MemoryStore{ .alloc = alloc };
+    defer standby.deinit();
+    const key = try store.stateKeyAlloc(alloc, "doc", "summary");
+    defer alloc.free(key);
+    const stale = try store.stateKeyAlloc(alloc, "doc", "retired");
+    defer alloc.free(stale);
+    var primary_txn: MemTxn = .{ .s = &primary };
+    var standby_txn: MemTxn = .{ .s = &standby };
+    try primary_txn.put(key, "expected input");
+    try standby_txn.put(key, "different local input");
+    try standby_txn.put(stale, "previously mirrored value");
+    var recorder = Recorder.init(alloc, primary.reader());
+    defer recorder.deinit();
+    const prior = (try recorder.reader().get(alloc, key)).?;
+    defer alloc.free(prior);
+    var plan = store.Plan.init(alloc);
+    defer plan.deinit();
+    try plan.put(key, "selected value");
+    try plan.delete(stale);
+    const command = try recorder.commandAlloc(&plan);
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var effects: std.ArrayListUnmanaged(CommittedEffect) = .empty;
+    try testing.expectEqual(Outcome.applied, try captureCommittedEffects(arena.allocator(), &primary_txn, command, &effects));
+    try testing.expectEqual(Outcome.conflict, try applyTxn(alloc, &standby_txn, command));
+    try applyCommittedEffects(alloc, &standby_txn, effects.items);
+    try testing.expectEqualStrings("selected value", memGet(&standby, key).?);
+    try testing.expect(memGet(&standby, stale) == null);
+    try testing.expect(try wasApplied(alloc, standby.reader(), command));
+
+    var rejected: std.ArrayListUnmanaged(CommittedEffect) = .empty;
+    try testing.expectEqual(Outcome.conflict, try captureCommittedEffects(arena.allocator(), &primary_txn, command, &rejected));
+    try testing.expectEqual(@as(usize, 0), rejected.items.len);
+    const forged_key = try base64Alloc(arena.allocator(), "a normal document key");
+    try testing.expectError(error.InvalidContextDependencyCommand, applyCommittedEffects(alloc, &standby_txn, &.{.{ .key = forged_key }}));
 }
 
 test "outbox acknowledgements use replicated identity, one occurrence each" {

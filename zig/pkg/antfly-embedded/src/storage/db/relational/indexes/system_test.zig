@@ -13378,3 +13378,87 @@ test "native publication capture observes actual owner and binds ordered replay 
     try std.testing.expectEqual(.absence, replayed_clear.evidence);
     try replayed_clear.require(clear, a);
 }
+
+test "relational index system standby preserves committed context dependency effects" {
+    const TestDirectory = @import("../../../../common/test_directory.zig").TestDirectory;
+    const store = @import("../../enrichment/context_dependency_store.zig");
+    const command_mod = @import("../../enrichment/context_dependency_command.zig");
+    const options: db_mod.OpenOptions = .{
+        .start_optional_runtimes = false,
+        .primary_backend = .{ .lsm = .{} },
+        .identity_namespace = .{ .table_id = 101, .shard_id = 11, .range_id = 12 },
+    };
+    var primary_dir = try TestDirectory.init("context-effects-primary");
+    defer primary_dir.cleanup();
+    var standby_dir = try TestDirectory.init("context-effects-standby");
+    defer standby_dir.cleanup();
+    var barrier: TestNativeIndexPublisher.Barrier = .{};
+    var publisher: TestNativeIndexPublisher = .{ .barrier = &barrier };
+    defer if (publisher.payload) |bytes| alloc.free(bytes);
+    var primary = try db_mod.DB.open(alloc, primary_dir.path(), options);
+    defer primary.close();
+    {
+        var standby = try db_mod.DB.open(alloc, standby_dir.path(), options);
+        defer standby.close();
+        const key = try store.intentKeyAlloc(alloc, "doc", "summary");
+        defer alloc.free(key);
+        const previous = "{}";
+        const selected = "{\"inherited_source_table_ids\":[\"srv:10\"]}";
+        try primary.core.store.putBatch(&.{.{ .key = key, .value = previous }}, &.{});
+        try standby.core.store.putBatch(&.{.{ .key = key, .value = "{\"different\":true}" }}, &.{});
+        var expected = store.MemoryStore{ .alloc = alloc };
+        defer expected.deinit();
+        var plan = store.Plan.init(alloc);
+        defer plan.deinit();
+        try plan.put(key, previous);
+        try expected.apply(&plan);
+        var recorder = command_mod.Recorder.init(alloc, expected.reader());
+        defer recorder.deinit();
+        const prior = (try recorder.reader().get(alloc, key)).?;
+        defer alloc.free(prior);
+        try std.testing.expectEqualStrings(previous, prior);
+        var update = store.Plan.init(alloc);
+        defer update.deinit();
+        try update.put(key, selected);
+        const command = try recorder.commandAlloc(&update);
+        try std.testing.expect(command.carries_inherited_audience);
+        const request: db_mod.types.BatchRequest = .{ .context_dependency = command };
+        const entry: db_mod.OrderedApplyReceipt = .{ .term = 3, .index = 9 };
+
+        primary.local_execution.replication_async_batch_mirror = publisher.asMirror();
+        defer primary.local_execution.replication_async_batch_mirror = null;
+        try std.testing.expectError(error.TestPublicationUnavailable, server_test_adapter.applyOrdered(&primary, request, entry));
+        try std.testing.expectEqual(entry, (try primary.orderedApplyReceipt()).?);
+        const payload = publisher.payload.?;
+        publisher.fail = false;
+        try server_test_adapter.applyOrdered(&primary, request, entry);
+        try std.testing.expectEqual(@as(usize, 2), publisher.attempts);
+
+        const frame: @import("../../replication_record.zig").RecordView = .{
+            .kind = .batch_mutation,
+            .payload_codec = .json,
+            .cluster_id = 1,
+            .timeline_id = 1,
+            .epoch = 1,
+            .lsn = publisher.lsn,
+            .previous_lsn = 1,
+            .payload = payload,
+        };
+        standby.core.identity_namespace = .{ .table_id = 101, .shard_id = 11, .range_id = 13 };
+        try std.testing.expectError(error.IdentityNamespaceMismatch, replication_ingress.applyRecord(&standby, frame));
+        try std.testing.expectEqual(@as(u64, 0), try standby.replicationAppliedSequence());
+        standby.core.identity_namespace = options.identity_namespace.?;
+        try replication_ingress.applyRecord(&standby, frame);
+        try replication_ingress.applyRecord(&standby, frame);
+    }
+
+    var reopened = try db_mod.DB.open(alloc, standby_dir.path(), options);
+    defer reopened.close();
+    try std.testing.expectEqual(publisher.lsn, try reopened.replicationAppliedSequence());
+    try std.testing.expectEqual(db_mod.OrderedApplyReceipt{ .term = 3, .index = 9 }, (try reopened.orderedApplyReceipt()).?);
+    const key = try store.intentKeyAlloc(alloc, "doc", "summary");
+    defer alloc.free(key);
+    const received = (try reopened.core.getStoreValue(alloc, key)).?;
+    defer alloc.free(received);
+    try std.testing.expectEqualStrings("{\"inherited_source_table_ids\":[\"srv:10\"]}", received);
+}

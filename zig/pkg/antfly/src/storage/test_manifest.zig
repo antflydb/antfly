@@ -309,6 +309,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_enrichment_scoped_retry_source;
     _ = @import("antfly_local_sources").storage_db_enrichment_vector_labels;
     _ = @import("antfly_local_sources").storage_db_context_api;
+    _ = @import("antfly_local_sources").storage_db_context_dependency_db;
     _ = @import("antfly_local_sources").storage_db_core;
     _ = @import("antfly_local_sources").storage_db_context_host_json;
     _ = @import("antfly_local_sources").storage_db_enrichment_context_dependency_command;

@@ -9231,6 +9231,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.db.dense_publication_admission.",
             "storage.db.local_runtime_owner.",
             "storage.db.context_api.",
+            "storage.db.context_dependency_db.",
             "storage.db.core.",
             "storage.db.context_host_json.",
             "storage.db.embedding_activity_cache.",

@@ -16,8 +16,23 @@
 //! Borrowed, normalized mutations executed by the local database. Wire version
 //! selection and server provenance interpretation belong to ingress adapters.
 const types = @import("types.zig");
+pub const ContextDependencyEffects = struct {
+    namespace: @import("doc_identity_namespace.zig").Namespace,
+    entry: types.OrderedApplyReceipt,
+    effects: []const @import("enrichment/context_dependency_command.zig").CommittedEffect,
+
+    pub fn validate(self: ContextDependencyEffects) !void {
+        const max_effects = @import("enrichment/context_dependency_command.zig").max_effects;
+        // Plan writes and deletes, rebuilds, two keys per outbox
+        // acknowledgement, and the applied-plan receipt ring.
+        if (self.entry.term == 0 or self.entry.index == 0 or self.effects.len > 4 * max_effects + 1)
+            return error.InvalidContextDependencyCommand;
+    }
+};
+
 pub const Batch = struct {
     index_owner_control: ?@import("relational/indexes/owner_control.zig").Frame = null,
+    context_dependency_effects: ?ContextDependencyEffects = null,
     request: types.BatchRequest,
     receipt: Receipt = .none,
     pub const Receipt = union(enum) {

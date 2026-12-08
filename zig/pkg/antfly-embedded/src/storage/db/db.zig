@@ -10385,6 +10385,11 @@ pub const DB = struct {
     /// receipt remain in the same primary-store transaction.
     pub fn applyReplicatedBatch(self: *DB, mutation: replicated_mutation.Batch, sequence: u64) !void {
         if (comptime storage_engine.enabled) return storage_engine.call("applyReplicatedBatch", .{ self, mutation, sequence });
+        if (mutation.context_dependency_effects) |frame| {
+            if (mutation.receipt != .none or mutation.index_owner_control != null) return error.InvalidBatchRequest;
+            try replication_effects_mod.validateContextDependencyEffectsRequest(mutation.request);
+            return self.applyReplicatedContextDependencyEffects(frame, sequence);
+        }
         // Its ordered standby envelope is not mounted; never drop the control.
         if (mutation.request.relational_index_owner_control != null) return error.InvalidBatchRequest;
         if (mutation.index_owner_control) |frame| {
@@ -37194,28 +37199,54 @@ pub const DB = struct {
         }
     }
 
-    /// Applies a committed LEANN record: persists it, keyed by index and Raft
-    /// index, together with the ordered apply receipt, then lets the index
-    /// manager apply persisted records in log order. A failure to apply
-    /// (for example a generation whose chunks are still arriving) does not
-    /// fail the Raft apply: the record is durable and the next drain resumes.
+    /// Install the effects the primary selected and advance the standby cursor
+    /// in the same durable transaction as the original Raft receipt.
+    fn applyReplicatedContextDependencyEffects(self: *DB, frame: replicated_mutation.ContextDependencyEffects, sequence: u64) !void {
+        try frame.validate();
+        if (sequence == 0) return error.InvalidBatchRequest;
+        if (!frame.namespace.eql(self.core.identity_namespace)) return error.IdentityNamespaceMismatch;
+        if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
+        var mutation = self.core.snapshot_admission.acquireMutation();
+        defer mutation.release();
+        try self.lockApplyForPortableRuntime();
+        defer self.core.unlockApply();
+        if (try self.replicationMutationAlreadyApplied(sequence)) return;
+
+        const persisted = try readOrderedApplyReceipt(self.alloc, self.core.store);
+        if (persisted) |receipt| if (receipt.index > frame.entry.index) return error.ConflictingOrderedApplyReceipt;
+        const disposition = try orderedApplyDisposition(persisted, frame.entry);
+        var txn = try self.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        if (disposition == .apply) {
+            try @import("enrichment/context_dependency_command.zig").applyCommittedEffects(self.alloc, &txn, frame.effects);
+            var marker_buf: [ordered_apply_receipt_value_len]u8 = undefined;
+            const marker = orderedApplyReceiptWrite(frame.entry, &marker_buf);
+            try txn.put(marker.key, marker.value);
+        }
+        var standby_buf: [replication_applied_lsn_value_len]u8 = undefined;
+        const standby = replicationAppliedSequenceWrite(sequence, &standby_buf);
+        try txn.put(standby.key, standby.value);
+        try txn.commit();
+    }
+
     /// Replicated context-dependency command at its log position. Plans are
     /// applied verbatim when their read set still matches (otherwise a
     /// deterministic no-op the proposing leader observes and re-plans);
     /// inbox appends always apply. Every replica writes the same bytes.
     fn applyContextDependencyBatch(self: *DB, req: types.BatchRequest, opts: BatchExecutionOptions) !void {
+        const context_command = @import("enrichment/context_dependency_command.zig");
         try types.validateContextDependencyCommand(req);
         const command = req.context_dependency orelse return error.InvalidBatchRequest;
         // Single-replica owners (servers without data Raft) apply the same
         // commands directly; the read-set check still serializes plans.
         const entry = opts.ordered_apply_receipt orelse {
-            var applied: @import("enrichment/context_dependency_command.zig").Outcome = .conflict;
+            var applied: context_command.Outcome = .conflict;
             {
                 try self.lockApplyForPortableRuntime();
                 defer self.core.unlockApply();
                 var txn = try self.core.store.beginWriteTxn();
                 errdefer txn.abort();
-                applied = try @import("enrichment/context_dependency_command.zig").applyTxn(self.alloc, &txn, command);
+                applied = try context_command.applyTxn(self.alloc, &txn, command);
                 try txn.commit();
             }
             if (applied == .applied) try self.afterContextDependencyApplied(command);
@@ -37225,15 +37256,22 @@ pub const DB = struct {
             opts.extra_store_writes.len != 0 or opts.extra_store_deletes.len != 0 or opts.outcome_marker_writes.len != 0) return error.InvalidBatchRequest;
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
 
-        var replication_mutation = if (opts.bypass_replication_write_gate) null else self.acquireReplicationMutationShared();
-        defer if (replication_mutation) |*lease| lease.release();
         if (!opts.bypass_replication_write_gate) {
             try self.enforceReplicationWriteGate();
             try self.ensureDurableReplicationStartupBarrier();
             try self.flushDurableReplicationOutboxes();
+        }
+        var replication_mutation = if (opts.bypass_replication_write_gate) null else self.acquireReplicationMutationShared();
+        defer releaseReplicationMutationShared(&replication_mutation);
+        if (!opts.bypass_replication_write_gate) {
+            try self.enforceReplicationWriteGate();
             try self.preflightReplicationBatchSyncCommit();
         }
-        var outcome: @import("enrichment/context_dependency_command.zig").Outcome = .conflict;
+        // Marked plans are already behind the inherited-audience Raft floor.
+        // Legacy dependency traffic retains its existing standby wire contract.
+        const mirror = !opts.bypass_replication_write_gate and command.carries_inherited_audience and
+            self.local_execution.replication_async_batch_mirror != null;
+        var outcome: context_command.Outcome = .conflict;
         {
             var mutation = self.core.snapshot_admission.acquireMutation();
             defer mutation.release();
@@ -37242,7 +37280,21 @@ pub const DB = struct {
             if (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), entry) == .already_applied) return;
             var txn = try self.core.store.beginWriteTxn();
             errdefer txn.abort();
-            outcome = try @import("enrichment/context_dependency_command.zig").applyTxn(self.alloc, &txn, command);
+            if (mirror) {
+                var arena = std.heap.ArenaAllocator.init(self.alloc);
+                defer arena.deinit();
+                const alloc = arena.allocator();
+                var effects: std.ArrayListUnmanaged(context_command.CommittedEffect) = .empty;
+                outcome = try context_command.captureCommittedEffects(alloc, &txn, command, &effects);
+                const payload = try replication_effects_mod.encodeContextDependencyEffectsAlloc(alloc, .{
+                    .namespace = self.core.identity_namespace,
+                    .entry = entry,
+                    .effects = effects.items,
+                });
+                try self.stageRestoreStagingReplicationOutbox(&txn, payload);
+            } else {
+                outcome = try context_command.applyTxn(self.alloc, &txn, command);
+            }
             var marker_buf: [ordered_apply_receipt_value_len]u8 = undefined;
             const marker = orderedApplyReceiptWrite(entry, &marker_buf);
             try txn.put(marker.key, marker.value);
@@ -37253,6 +37305,8 @@ pub const DB = struct {
             }
             try txn.commit();
         }
+        releaseReplicationMutationShared(&replication_mutation);
+        if (mirror) try self.flushDurableReplicationOutboxes();
         if (outcome == .applied) try self.afterContextDependencyApplied(command);
     }
 
@@ -37274,6 +37328,11 @@ pub const DB = struct {
         };
     }
 
+    /// Applies a committed LEANN record: persists it, keyed by index and Raft
+    /// index, together with the ordered apply receipt, then lets the index
+    /// manager apply persisted records in log order. A failure to apply
+    /// (for example a generation whose chunks are still arriving) does not
+    /// fail the Raft apply: the record is durable and the next drain resumes.
     fn applyLeannRecordBatch(self: *DB, req: types.BatchRequest, opts: BatchExecutionOptions) !void {
         try types.validateLeannRecordCommand(req);
         const command = req.leann_record orelse return error.InvalidBatchRequest;

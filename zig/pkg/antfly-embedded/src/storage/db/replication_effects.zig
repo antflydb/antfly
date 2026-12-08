@@ -27,6 +27,7 @@ pub const primary_effect = @import("primary_effect.zig");
 pub const schema_owner_control = @import("relational/schema_change/schema_owner_control.zig");
 pub const publication_control = @import("logical_replication_control_frame.zig");
 const db_types = @import("types.zig");
+const replicated_mutation = @import("replicated_mutation.zig");
 
 const replication_record = @import("replication_record.zig");
 const schema_mod = @import("../schema.zig");
@@ -50,6 +51,7 @@ pub const AppendMetadataMutationOptions = struct {
 };
 
 pub const BatchMutationPayload = struct {
+    context_dependency_effects: ?replicated_mutation.ContextDependencyEffects = null,
     index_owner_control: ?@import("relational/indexes/owner_control.zig").Frame = null,
     /// Original authority for ordinary rows and coordinated resolutions. Input
     /// provenance cannot substitute a standby-local replay sequence.
@@ -77,7 +79,43 @@ pub const BatchMutationPayload = struct {
     /// the independently versioned control/receipt schema inside the envelope.
     apply_schema_version: ?u32 = null,
     request: db_types.BatchRequest,
+
+    pub fn jsonStringify(self: BatchMutationPayload, writer: *std.json.Stringify) std.json.Stringify.Error!void {
+        try writer.beginObject();
+        inline for (comptime std.meta.fieldNames(BatchMutationPayload)) |name| {
+            const value = @field(self, name);
+            const emit = if (comptime std.mem.eql(u8, name, "context_dependency_effects"))
+                value != null
+            else if (comptime @typeInfo(@TypeOf(value)) == .optional)
+                value != null or writer.options.emit_null_optional_fields
+            else
+                true;
+            if (emit) {
+                try writer.objectField(name);
+                try writer.write(value);
+            }
+        }
+        try writer.endObject();
+    }
 };
+
+pub const committed_context_dependency_version: u32 = 37;
+
+const ContextDependencyEnvelope = struct {
+    schema_version: u32,
+    request: struct {},
+    context_dependency_effects: replicated_mutation.ContextDependencyEffects,
+};
+
+pub fn validateContextDependencyEffectsRequest(request: db_types.BatchRequest) !void {
+    if (!std.mem.eql(u8, &try canonicalRequestHash(request), &try canonicalRequestHash(.{})))
+        return error.InvalidBatchRequest;
+}
+
+pub fn encodeContextDependencyEffectsAlloc(alloc: Allocator, frame: replicated_mutation.ContextDependencyEffects) ![]u8 {
+    try frame.validate();
+    return std.json.Stringify.valueAlloc(alloc, ContextDependencyEnvelope{ .schema_version = committed_context_dependency_version, .request = .{}, .context_dependency_effects = frame }, .{});
+}
 
 const graph_apply_envelope_version: u32 = 21;
 
@@ -974,6 +1012,17 @@ pub fn decodeBatchMutationRequest(
         .allocate = .alloc_always,
     });
     errdefer parsed.deinit();
+    if (parsed.value.context_dependency_effects != null or parsed.value.schema_version == committed_context_dependency_version) {
+        if (parsed.value.schema_version != committed_context_dependency_version) return error.UnsupportedBatchMutationPayloadVersion;
+        var strict = std.json.parseFromSlice(ContextDependencyEnvelope, alloc, record.payload, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidContextDependencyCommand,
+        };
+        defer strict.deinit();
+        const frame = parsed.value.context_dependency_effects orelse return error.InvalidContextDependencyCommand;
+        try frame.validate();
+        return parsed;
+    }
     if (parsed.value.index_owner_control != null or parsed.value.schema_version == @import("relational/indexes/owner_control.zig").envelope_version) {
         if (record.payload.len > @import("relational/indexes/owner_control.zig").max_wire_bytes) return error.InvalidBatchRequest;
         // Private control envelopes have exactly these fields. An ignored
@@ -1090,6 +1139,7 @@ pub fn decodeRestoreFinishForReplay(
     if (record.payload_codec != .json) return error.UnsupportedBatchMutationCodec;
     const Finish = @FieldType(@import("restore_staging_contract.zig").Control, "finish");
     const Projection = struct {
+        context_dependency_effects: ?struct {} = null,
         index_owner_control: ?struct {} = null,
         schema_version: u32 = 1,
         apply_schema_version: ?u32 = null,
@@ -1115,6 +1165,11 @@ pub fn decodeRestoreFinishForReplay(
     };
     var parsed = try std.json.parseFromSlice(Projection, alloc, record.payload, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
+    if (parsed.value.context_dependency_effects != null or parsed.value.schema_version == committed_context_dependency_version) {
+        var control = try decodeBatchMutationRequest(alloc, record);
+        defer control.deinit();
+        return null;
+    }
     const inherited_audience = if (parsed.value.request.context_dependency) |command| command.carries_inherited_audience else false;
     if (inherited_audience != (parsed.value.schema_version == inherited_context_audience_intent_version)) return error.UnsupportedBatchMutationPayloadVersion;
     if (inherited_audience) {
@@ -1634,5 +1689,46 @@ test "db graph owner revival HA transports checkpoint guards and exact replay in
         try std.testing.expect(try contract.guardMatches(restored.graph_endpoint_cleanup_guards[0], job_key, old));
         try std.testing.expect(!try contract.guardMatches(restored.graph_endpoint_cleanup_guards[0], job_key, next));
         if (ordered) try std.testing.expectEqual(@as(u64, 8), parsed.value.ordinary_raft_entry.?.index);
+    }
+}
+
+test "committed context dependency effects require the dedicated standby envelope" {
+    const alloc = std.testing.allocator;
+    const frame: replicated_mutation.ContextDependencyEffects = .{
+        .namespace = .{ .table_id = 3, .shard_id = 5, .range_id = 2 },
+        .entry = .{ .term = 7, .index = 11 },
+        .effects = &.{ .{ .key = "YQ==", .value = "dg==" }, .{ .key = "Yg==" } },
+    };
+    const wire = try encodeContextDependencyEffectsAlloc(alloc, frame);
+    defer alloc.free(wire);
+    var record: replication_record.RecordView = .{
+        .kind = .batch_mutation,
+        .payload_codec = .json,
+        .cluster_id = 1,
+        .timeline_id = 1,
+        .epoch = 1,
+        .lsn = 1,
+        .previous_lsn = 0,
+        .payload = wire,
+    };
+    var decoded = try decodeBatchMutationRequest(alloc, record);
+    defer decoded.deinit();
+    try std.testing.expectEqualDeep(frame, decoded.value.context_dependency_effects.?);
+    try std.testing.expect((try decodeRestoreFinishForReplay(alloc, record)) == null);
+
+    for ([_][]const u8{
+        \\{"schema_version":1,"request":{},"context_dependency_effects":{"namespace":{},"entry":{"term":7,"index":11},"effects":[]}}
+        ,
+        \\{"schema_version":37,"request":{},"context_dependency_effects":{"namespace":{},"entry":{"term":0,"index":11},"effects":[]}}
+        ,
+        \\{"schema_version":37,"request":{"writes":[]},"context_dependency_effects":{"namespace":{},"entry":{"term":7,"index":11},"effects":[]}}
+        ,
+        \\{"schema_version":37,"request":{},"ordinary_raft_entry":null,"context_dependency_effects":{"namespace":{},"entry":{"term":7,"index":11},"effects":[]}}
+        ,
+    }, 0..) |bad, index| {
+        record.payload = bad;
+        const expected = if (index == 0) error.UnsupportedBatchMutationPayloadVersion else error.InvalidContextDependencyCommand;
+        try std.testing.expectError(expected, decodeBatchMutationRequest(alloc, record));
+        try std.testing.expectError(expected, decodeRestoreFinishForReplay(alloc, record));
     }
 }
