@@ -125,9 +125,15 @@
   AntflyHAFailoverHandoffBadSingleGenerationCheck,
   AntflyHAFailoverHandoffBadNoLateAuthorityUpgrade.
 
-  CORRESPONDENCE TIER: hand-modeled from the code above; no emitter yet.
+  CORRESPONDENCE TIER: trace-backed for the old-primary watchdog, both gates,
+  the write path and promotion: TraceAntflyHAFailoverHandoff replays VOPR
+  `ha-lease-handoff` histories (`make tla-conformance SCENARIO=ha-handoff
+  DOMAIN=ha-handoff TRACE_MODEL_CONFORMANCE=TraceAntflyHAFailoverHandoff`).
+  The operator, Lease service, HTTP boundary, applyDecision and DB commit
+  order are played by the scenario driver, not executed.
 
-  TRACE EVENT VOCABULARY (for a future simulator export; field -> variable)
+  TRACE EVENT VOCABULARY (original proposal; the exported names and fields
+  are listed in TraceAntflyHAFailoverHandoff)
     clock.tick{}                                   -> Tick
     lease.renew{holder}                            -> OpRenew
     lease.transfer{from,to,transitions}            -> OpTransfer

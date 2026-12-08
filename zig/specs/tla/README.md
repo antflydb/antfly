@@ -297,6 +297,18 @@ consumed a logged event (`observed`) and the silent steps the witnesses
 needed, and lists actions never used. It reflects one shortest witness per
 export, not every possible explanation.
 
+**HA failover handoff.** `SCENARIO=ha-handoff DOMAIN=ha-handoff
+TRACE_MODEL_CONFORMANCE=TraceAntflyHAFailoverHandoff` runs the
+`ha-lease-handoff` scenario (`pkg/antfly/src/vopr/ha_lease_handoff.zig`):
+the production Lease `Watchdog`, both `public_gate_state.State` gates, the
+mutation barrier, hot-standby `Primary`/`Standby`, the promotion fence and
+`Standby.promote`, on virtual clocks. The scenario plays the Lease service,
+the operator, the HTTP boundary of `RuntimeLeaseWatchdog.poll`,
+`applyDecision`, and the DB commit order. Every model action is logged, so
+the Trace module has no silent steps. `SCENARIO=ha-handoff-colony-wait
+TRACE_SECTION=colony-wait-witness` runs the same scenario with Colony's
+promotion wait (exactly the grace period).
+
 ## Root models
 
 - **AntflySnapshotTransfer** (+ `SnapshotTransferMC`): multi-raft snapshot
