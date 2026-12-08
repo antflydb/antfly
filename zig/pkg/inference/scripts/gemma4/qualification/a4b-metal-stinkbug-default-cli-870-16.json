@@ -1,0 +1,53 @@
+{
+  "host": "Stinkbug",
+  "prompt_tokens": 870,
+  "output_tokens": 16,
+  "binary_and_fixture_sha256": {
+    "antfly": "af357b9d6a0b70c0ae2046d508b1a56549a0dbe92a4fc7d6cdddbe92a5223004",
+    "llama-completion-replay": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+    "gemma-4-26B_q4_0-it.gguf": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "chat-long.txt": "8e9a8c74c14a5f3a5ba2684207b5c1324058c3b6683b184ba2ea61aa47525052"
+  },
+  "flags": {
+    "ANTFLY_INFERENCE_JSON_TOKEN_IDS": "1"
+  },
+  "runs": [
+    {
+      "arm": "pinned-fixed",
+      "prefill_ms": 670.27,
+      "decode_ms": 154.58,
+      "fresh_s": 1.6668299169978127,
+      "reported_offload": "31/31",
+      "residency": null,
+      "frozen_prefix": 16,
+      "frozen_positions": 16,
+      "output_ids_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f"
+    },
+    {
+      "arm": "native",
+      "prefill_ms": 3106.0,
+      "decode_ms": 2002.0,
+      "fresh_s": 12.191610416048206,
+      "reported_offload": null,
+      "residency": "streamed",
+      "frozen_prefix": 16,
+      "frozen_positions": 16,
+      "output_ids_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f"
+    }
+  ],
+  "package": {
+    "sha256": "af357b9d6a0b70c0ae2046d508b1a56549a0dbe92a4fc7d6cdddbe92a5223004",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+    "patch_sha256": "1d028b8a86b1f0a6f83b281aef6bb2a8671bfbcc75d7b08c935ec06bec3697bc"
+  },
+  "default_memory_limits": true,
+  "native_resolved_a4b": {
+    "mode": "streamed",
+    "budget_mb": 2048,
+    "kv_mb": 512,
+    "safety_mb": 64,
+    "expert_slots": 8
+  },
+  "native_cli_reported_load_ms": 6943
+}
