@@ -82,19 +82,7 @@ const Snapshot = struct {
     }
 };
 
-pub const Owner = struct {
-    node: u64,
-    generation: u64,
-    previous: u64,
-
-    fn encode(self: Owner) [24]u8 {
-        var bytes: [24]u8 = undefined;
-        std.mem.writeInt(u64, bytes[0..8], self.node, .big);
-        std.mem.writeInt(u64, bytes[8..16], self.generation, .big);
-        std.mem.writeInt(u64, bytes[16..24], self.previous, .big);
-        return bytes;
-    }
-};
+pub const Owner = @import("quepaxa_owner.zig").Owner;
 
 // The metadata checkpoint and each row mutation share the existing state
 // machine transaction. An ownership transfer uses the same log as job CAS.
@@ -227,19 +215,11 @@ pub fn Group(comptime Peer: type) type {
             const cfg = self.peer.log.config;
             const bytes = try self.store.getJobState(self.peer.alloc, cfg.group, owner_key) orelse return null;
             defer self.peer.alloc.free(bytes);
-            if (bytes.len != 24) return error.InvalidJobOwner;
-            const holder: Owner = .{
-                .node = std.mem.readInt(u64, bytes[0..8], .big),
-                .generation = std.mem.readInt(u64, bytes[8..16], .big),
-                .previous = std.mem.readInt(u64, bytes[16..24], .big),
-            };
-            if (holder.generation <= holder.previous or holder.generation > prefix or (self.currentGeneration(holder) and std.mem.indexOfScalar(u64, &cfg.members, holder.node) == null)) return error.InvalidJobOwner;
-            return holder;
+            return try Owner.decode(bytes, prefix, cfg);
         }
 
         fn currentGeneration(self: *Self, holder: Owner) bool {
-            const parent = self.peer.log.config.parent orelse return true;
-            return holder.generation > parent.index;
+            return holder.isCurrent(self.peer.log.config);
         }
 
         pub fn owner(self: *Self) !?Owner {

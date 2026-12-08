@@ -20,9 +20,12 @@ const incarnation = @import("antfly_local_sources").metadata_incarnation;
 const replicated = @import("../common/replicated_write.zig");
 const sm = @import("../raft/state_machine/mod.zig");
 const adapter = @import("../raft/state_machine/quepaxa_apply.zig");
+const jobs = @import("job_state.zig");
+const Owner = @import("quepaxa_owner.zig").Owner;
 
 pub const application_id = std.mem.readInt(u64, "AFMCATL1", .big);
 const activation_request = 0;
+const owner_key = "quepaxa/catalog-owner-v1";
 
 pub const ReadCut = struct {
     group: u64,
@@ -118,7 +121,7 @@ pub fn Group(comptime Peer: type) type {
         /// Commit the exact command after the catalog service's admission
         /// checks. The receipt also covers commands that apply as no-ops.
         pub fn propose(self: *Self, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {
-            return self.proposeAt(null, request_id, command);
+            return self.proposeUserAt(null, request_id, command);
         }
 
         /// Bind admission to the observed catalog cut. If another command
@@ -133,7 +136,92 @@ pub fn Group(comptime Peer: type) type {
                 if (cut.index > self.peer.log.committed) return error.PrefixChanged;
                 if (!std.mem.eql(u8, &cut.prefix, &(try self.peer.log.prefixHash(cut.index)))) return error.WrongCatalogCut;
             }
-            return self.proposeAt(cut.index, request_id, command);
+            return self.proposeUserAt(cut.index, request_id, command);
+        }
+
+        const Ownership = struct {
+            group: *Self,
+            index: u64 = 0,
+            holder: ?Owner = null,
+
+            pub fn open(capture: *Ownership, index: u64) !void {
+                const self = capture.group;
+                const cfg = self.peer.log.config;
+                try self.store.requireMetadataIncarnation(cfg.group, cfg.incarnation);
+                capture.index = index;
+                if (try self.store.getJobState(self.peer.alloc, cfg.group, owner_key)) |bytes| {
+                    defer self.peer.alloc.free(bytes);
+                    capture.holder = try Owner.decode(bytes, index, cfg);
+                }
+            }
+
+            fn current(self: Ownership) ?Owner {
+                const holder = self.holder orelse return null;
+                return if (holder.isCurrent(self.group.peer.log.config)) holder else null;
+            }
+        };
+
+        fn readOwnership(self: *Self) !Ownership {
+            var capture: Ownership = .{ .group = self };
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            _ = try self.peer.readSnapshot(self, entropy.interface(), self.max_entries, self.max_rounds, &capture);
+            return capture;
+        }
+
+        fn workToken(self: *Self, holder: Owner) jobs.WorkToken {
+            const cfg = self.peer.log.config;
+            return .{ .engine = .quepaxa, .group = cfg.group, .incarnation = cfg.incarnation.?, .node = holder.node, .generation = holder.generation };
+        }
+
+        /// The control plane chooses when this member may take over. A retry
+        /// with the same predecessor can recover the original assignment.
+        pub fn claimWork(self: *Self, expected_generation: u64) !jobs.WorkToken {
+            const observed = try self.readOwnership();
+            const local = self.peer.log.config.node;
+            const current = observed.current();
+            if (current) |holder| if (holder.node == local and holder.previous == expected_generation) return self.workToken(holder);
+            if (expected_generation != (if (current) |holder| holder.generation else 0)) return error.CatalogOwnerChanged;
+            const next: Owner = .{ .node = local, .generation = try std.math.add(u64, observed.index, 1), .previous = expected_generation };
+            const bytes = next.encode();
+            const prior_hash = if (observed.holder) |holder| jobs.digest(&holder.encode()) else undefined;
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            const receipt = try self.proposeAt(observed.index, entropy.interface().int(u128) | 1, .{ .compare_and_set_job_state = .{
+                .key = owner_key,
+                .expected_hash = if (observed.holder != null) &prior_hash else "",
+                .value = &bytes,
+            } });
+            _ = try self.waitForApplied(receipt);
+            const installed = (try self.store.getJobState(self.peer.alloc, self.peer.log.config.group, owner_key)) orelse return error.CatalogOwnerChanged;
+            defer self.peer.alloc.free(installed);
+            if (!std.mem.eql(u8, installed, &bytes)) return error.CatalogOwnerChanged;
+            return self.workToken(next);
+        }
+
+        fn requireWork(self: *Self, observed: Ownership) !jobs.WorkToken {
+            const holder = observed.current() orelse return error.NotLeader;
+            if (holder.node != self.peer.log.config.node) return error.NotLeader;
+            return self.workToken(holder);
+        }
+
+        pub fn acquireWork(self: *Self) !jobs.WorkToken {
+            return self.requireWork(try self.readOwnership());
+        }
+
+        /// Recheck the original token at the destination. A newer assignment
+        /// can only win by advancing the exact prefix used for this check.
+        pub fn publishWork(self: *Self, token: jobs.WorkToken, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {
+            const observed = try self.readOwnership();
+            if (!std.meta.eql(token, try self.requireWork(observed))) return error.NotLeader;
+            return self.proposeUserAt(observed.index, request_id, command);
+        }
+
+        fn proposeUserAt(self: *Self, prefix: ?u64, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {
+            switch (command) {
+                .compare_and_set_job_state => |mutation| if (std.mem.eql(u8, mutation.key, owner_key)) return error.ReservedCatalogOwner,
+                .remove_job_state_if_matches => |mutation| if (std.mem.eql(u8, mutation.key, owner_key)) return error.ReservedCatalogOwner,
+                else => {},
+            }
+            return self.proposeAt(prefix, request_id, command);
         }
 
         fn proposeAt(self: *Self, prefix: ?u64, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {

@@ -101,6 +101,53 @@ test "QuePaxa HTTP metadata recovers the table and range lifecycle on a survivin
     try std.testing.expectEqual(null, try store.getRange(tmp, group, range_id));
 }
 
+test "QuePaxa HTTP catalog work publication fences a resumed owner after handoff" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const Catalog = catalog.Group(fixture.Group);
+    const group = 41;
+    const incarnation: antfly.metadata.MetadataClusterIncarnation = "11111111111111111111111111111111".*;
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, incarnation);
+    defer cluster.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const first_path = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}/catalog-first", .{cluster.dir.sub_path});
+    const second_path = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}/catalog-second", .{cluster.dir.sub_path});
+    var first_store = try MetadataStore.init(a, .{ .root_dir = first_path });
+    defer first_store.deinit();
+    var second_store = try MetadataStore.init(a, .{ .root_dir = second_path });
+    defer second_store.deinit();
+    var first = try Catalog.open(&cluster.peers[0], &first_store, .enroll);
+    var second = try Catalog.open(&cluster.peers[1], &second_store, .enroll);
+    try first.activate();
+
+    const command: antfly.metadata.TransitionCommand = .{ .upsert_table = .{ .table_id = 7, .name = "owned" } };
+    try std.testing.expectError(error.NotLeader, first.acquireWork());
+    const initial = try first.claimWork(0);
+    try std.testing.expectEqualDeep(initial, try first.claimWork(0));
+    try std.testing.expectEqualDeep(initial, try first.acquireWork());
+    const successor = try second.claimWork(initial.generation);
+    try std.testing.expectError(error.NotLeader, first.publishWork(initial, 1, command));
+    try std.testing.expectError(error.NotLeader, second.publishWork(initial, 1, command));
+    const handback = try first.claimWork(successor.generation);
+    try std.testing.expectEqual(initial.node, handback.node);
+    try std.testing.expect(initial.generation < successor.generation and successor.generation < handback.generation);
+    try std.testing.expectError(error.CatalogOwnerChanged, first.claimWork(0));
+    try std.testing.expectError(error.NotLeader, first.publishWork(initial, 1, command));
+    try std.testing.expectEqual(null, try first_store.getTable(tmp, group, 7));
+    try std.testing.expectError(error.ReservedCatalogOwner, first.propose(1, .{ .compare_and_set_job_state = .{
+        .key = "quepaxa/catalog-owner-v1",
+        .expected_hash = "",
+        .value = "invalid",
+    } }));
+    const receipt = try first.publishWork(handback, 1, command);
+    try std.testing.expectEqual(receipt.index, (try second.waitForApplied(receipt)).applied_index);
+    const published = (try second_store.getTable(tmp, group, 7)) orelse return error.MissingTable;
+    try std.testing.expectEqualStrings("owned", published.name);
+}
+
 // Match the document worker's persisted outer job and inner run record.
 // The billing principal stays fixed while successive attempts hold the lease.
 fn jobRow(alloc: std.mem.Allocator, attempt: u8, revision: u64, result_id: ?[]const u8) ![]u8 {
