@@ -15,7 +15,7 @@
 // Generated Metal attention artifact from graph/quant_kernel_compiler.zig.
 // plan_id=metal/attention/prefill_flash
 // kernel_id=antfly_paged_attention_prefill_flash_generated_msl_v1
-// production_baseline=termite_paged_attention_kv_prefill_sg
+// production_baseline=antfly_paged_attention_kv_prefill_sg
 // production_enabled=true
 // Descriptor-driven low-memory simdgroup-MMA flash prefill attention.
 // The key_chunk=32/skip_rescale=false baseline preserves the hand-written

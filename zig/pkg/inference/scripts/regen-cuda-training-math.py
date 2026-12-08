@@ -36,7 +36,7 @@ OPTIONS = (
 COMPILER = b"Cuda compilation tools, release 12.8, V12.8.93"
 
 
-def compile_ptx(library, source):
+def compile_ptx(library, source, include=None):
     nvrtc = c.CDLL(str(library))
 
     def check(code):
@@ -54,7 +54,12 @@ def compile_ptx(library, source):
         )
     )
     try:
-        options = (c.c_char_p * len(OPTIONS))(*OPTIONS)
+        # The include path locates the CUDA 12.8 headers (cuda_bf16.h). It is
+        # machine-specific, so it is not part of the recorded options.
+        flags = OPTIONS + (
+            (b"--include-path=" + str(include).encode(),) if include else ()
+        )
+        options = (c.c_char_p * len(flags))(*flags)
         code = nvrtc.nvrtcCompileProgram(program, len(options), options)
         size = c.c_size_t()
         check(nvrtc.nvrtcGetProgramLogSize(program, c.byref(size)))
@@ -141,13 +146,18 @@ def main():
     parser.add_argument(
         "--nvrtc", default=os.environ.get("ANTFLY_CUDA128_NVRTC", "libnvrtc.so.12")
     )
+    parser.add_argument(
+        "--include",
+        default=os.environ.get("ANTFLY_CUDA128_INCLUDE"),
+        help="CUDA 12.8 include directory containing cuda_bf16.h",
+    )
     args = parser.parse_args()
     source = source_bytes()
-    outputs = artifacts(source, compile_ptx(args.nvrtc, source))
+    outputs = artifacts(source, compile_ptx(args.nvrtc, source, args.include))
     # The original image is part of durable GLiNER checkpoint identity.
     # Compile the new schedule separately and load it only when selected.
     row_source = b"#define ANTFLY_DESCENDING_ROW_ONLY\n" + source
-    row_ptx = compile_ptx(args.nvrtc, row_source)
+    row_ptx = compile_ptx(args.nvrtc, row_source, args.include)
     outputs.update(
         artifacts(
             row_source,

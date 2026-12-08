@@ -357,7 +357,7 @@ pub fn prepareTemporalPatch(data: *WeightStore, spec: TemporalPatchSpec) !void {
     const metal = @import("../backends/metal_runtime.zig");
     const shared_storage = metal.antfly_metal_create_shared_weight_buffer(plane_bytes) orelse return;
     defer if (!installed) releaseSharedBf16Projection(shared_storage);
-    const ptr = metal.termite_metal_buffer_contents(shared_storage) orelse return;
+    const ptr = metal.antfly_metal_buffer_contents(shared_storage) orelse return;
     const first = @as([*]f32, @ptrCast(@alignCast(ptr)))[0..plane];
     const host_storage = data.allocator.alignedAlloc(u8, .of(f32), source_bytes) catch return;
     errdefer data.allocator.free(host_storage);
@@ -503,14 +503,14 @@ pub fn simplePrefetchProcess(ctx: *anyopaque, entry: *LazyWeightEntry) void {
 pub fn sharedBf16ProjectionAvailable() bool {
     if (comptime !supports_native_metal_provider) return false;
     const env = @import("antfly_platform").env;
-    if (env.getenvBool("TERMITE_METAL_PREFER_HOST_LOADED_WEIGHTS") or env.getenvBool("ANTFLY_METAL_DISABLE_SHARED_BF16_PROJECTIONS")) return false;
+    if (env.getenvBool("ANTFLY_METAL_PREFER_HOST_LOADED_WEIGHTS") or env.getenvBool("ANTFLY_METAL_DISABLE_SHARED_BF16_PROJECTIONS")) return false;
     const metal = @import("../backends/metal_runtime.zig");
     var device: metal.MetalDeviceInfo = .{};
-    return metal.termite_metal_device_info_get(&device) == 0 and device.has_unified_memory != 0;
+    return metal.antfly_metal_device_info_get(&device) == 0 and device.has_unified_memory != 0;
 }
 
 pub fn releaseSharedBf16Projection(handle: *anyopaque) void {
-    if (comptime supports_native_metal_provider) @import("../backends/metal_runtime.zig").termite_metal_buffer_release(handle);
+    if (comptime supports_native_metal_provider) @import("../backends/metal_runtime.zig").antfly_metal_buffer_release(handle);
 }
 
 /// Load-time only, before provider publication. The model weight lease covers
@@ -529,7 +529,7 @@ pub fn prepareSharedBf16Projection(store: tensor_store_mod.TensorStore, entry: *
     const handle = metal.antfly_metal_create_shared_weight_buffer(bytes) orelse return false;
     var committed = false;
     defer if (!committed) releaseSharedBf16Projection(handle);
-    const ptr = metal.termite_metal_buffer_contents(handle) orelse return false;
+    const ptr = metal.antfly_metal_buffer_contents(handle) orelse return false;
     const dest = @as([*]u8, @ptrCast(ptr))[0..bytes];
     // Consume the exact open checkpoint FD directly into the final storage.
     // This does not fault the checkpoint mapping into a second resident buffer.
@@ -795,7 +795,7 @@ test "jina adapter names map base weight to PEFT LoRA tensors" {
 
 test "jina adapter merge ignores non-weight tensor names" {
     const allocator = std.testing.allocator;
-    const adapter_path = try std.fmt.allocPrint(allocator, "/tmp/termite_jina_lora_empty_{d}.safetensors", .{std.posix.system.getpid()});
+    const adapter_path = try std.fmt.allocPrint(allocator, "/tmp/antfly_jina_lora_empty_{d}.safetensors", .{std.posix.system.getpid()});
     defer allocator.free(adapter_path);
     defer std.Io.Dir.deleteFileAbsolute(std.testing.io, adapter_path) catch {};
 
@@ -863,7 +863,7 @@ test "gpu hosted jina lora merge applies scaled adapter update" {
 
 test "jina lora adapter merges matching safetensors sidecar into loaded base weight" {
     const allocator = std.testing.allocator;
-    const adapter_path = try std.fmt.allocPrint(allocator, "/tmp/termite_jina_lora_adapter_{d}.safetensors", .{std.posix.system.getpid()});
+    const adapter_path = try std.fmt.allocPrint(allocator, "/tmp/antfly_jina_lora_adapter_{d}.safetensors", .{std.posix.system.getpid()});
     defer allocator.free(adapter_path);
     defer std.Io.Dir.deleteFileAbsolute(std.testing.io, adapter_path) catch {};
 

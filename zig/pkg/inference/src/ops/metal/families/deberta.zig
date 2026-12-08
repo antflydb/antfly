@@ -53,7 +53,7 @@ const monotonicNowNs = MetalCompute.monotonicNowNs;
 const toBuf = MetalCompute.toBuf;
 
 fn enableDebertaFusedEmbeddings() bool {
-    if (getenvBool("TERMITE_METAL_DISABLE_DEBERTA_FUSED_EMBEDDINGS")) return false;
+    if (getenvBool("ANTFLY_METAL_DISABLE_DEBERTA_FUSED_EMBEDDINGS")) return false;
     return true;
 }
 
@@ -815,8 +815,8 @@ test "metal_compute: legacy threadgroup disentangled relative attention matches 
         extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
         extern "c" fn unsetenv(name: [*:0]const u8) c_int;
     };
-    if (env.setenv("TERMITE_METAL_FORCE_DEBERTA_TG", "1", 1) != 0) return error.SkipZigTest;
-    defer _ = env.unsetenv("TERMITE_METAL_FORCE_DEBERTA_TG");
+    if (env.setenv("ANTFLY_METAL_FORCE_DEBERTA_TG", "1", 1) != 0) return error.SkipZigTest;
+    defer _ = env.unsetenv("ANTFLY_METAL_FORCE_DEBERTA_TG");
 
     try expectStableDebertaForward(std.testing.allocator);
 }

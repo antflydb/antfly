@@ -100,7 +100,7 @@ int main(int argc, char** argv) {
     check(cudaSetDevice(0)); check(cudaFree(nullptr));
     CUmodule module; CUfunction baseline;
     check(cuModuleLoad(&module, argv[1]));
-    check(cuModuleGetFunction(&baseline, module, "termite_linear_q4_0_f32_tc_hmma_bf16"));
+    check(cuModuleGetFunction(&baseline, module, "antfly_linear_q4_0_f32_tc_hmma_bf16"));
     CUmodule candidate_module = nullptr; CUfunction packaged = nullptr;
     if (candidate_path) {
         check(cuModuleLoad(&candidate_module, candidate_path));

@@ -61,7 +61,7 @@ test "GLiNER BF16 projections share input and match rounded CPU oracle" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var ctx = Context.initDefault() catch |err| {
-        if (@import("antfly_platform").env.getenvBool("TERMITE_REQUIRE_CUDA_TESTS")) return err;
+        if (@import("antfly_platform").env.getenvBool("ANTFLY_REQUIRE_CUDA_TESTS")) return err;
         return error.SkipZigTest;
     };
     defer ctx.deinit();

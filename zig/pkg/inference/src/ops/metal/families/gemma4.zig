@@ -307,8 +307,8 @@ pub fn prepareA4bMoeLayer(
 ) !bool {
     if (cb.kind() != .metal or
         !a4bHighMemoryFeatureEnabled(
-            "TERMITE_METAL_ENABLE_A4B_PREPARED_DECODE",
-            "TERMITE_METAL_DISABLE_A4B_PREPARED_DECODE",
+            "ANTFLY_METAL_ENABLE_A4B_PREPARED_DECODE",
+            "ANTFLY_METAL_DISABLE_A4B_PREPARED_DECODE",
         )) return false;
     const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
     const config = self.data.a4b_inference orelse return false;
@@ -417,7 +417,7 @@ pub fn observeProjectedA4bArena(
     expert_ids: []const u32,
 ) void {
     const requested = self.a4b_projected_arena_telemetry_requested orelse blk: {
-        const enabled = getenvBool("TERMITE_METAL_ENABLE_A4B_PROJECTED_ARENA_TELEMETRY");
+        const enabled = getenvBool("ANTFLY_METAL_ENABLE_A4B_PROJECTED_ARENA_TELEMETRY");
         self.a4b_projected_arena_telemetry_requested = enabled;
         break :blk enabled;
     };
@@ -449,8 +449,8 @@ pub fn prewarmA4bMappedLayer0Op(
     request: *const ops.A4bMappedLayer0PrewarmRequest,
 ) anyerror!?ops.A4bMappedLayer0PrewarmResult {
     const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-    if (!getenvBool("TERMITE_METAL_ENABLE_A4B_LAYER0_DEVICE_MAPPED_MOE") or
-        !getenvBool("TERMITE_METAL_ENABLE_A4B_LAYER0_DEVICE_MAPPED_PREWARM")) return null;
+    if (!getenvBool("ANTFLY_METAL_ENABLE_A4B_LAYER0_DEVICE_MAPPED_MOE") or
+        !getenvBool("ANTFLY_METAL_ENABLE_A4B_LAYER0_DEVICE_MAPPED_PREWARM")) return null;
     if (self.a4b_mapped_layer0_prewarm_result) |result| return result;
     const config = self.data.a4b_inference orelse return null;
     if (request.layer_index != 0) return null;
@@ -970,8 +970,8 @@ pub fn finishA4bMoeLayerFromAttentionOutputMt(
     var ffn_region = metal_runtime.pushComputeRegion(self.provider_impl.raw_decode_runtime, .ffn);
     defer self.retireTemporaryWorkspaceValue(&ffn_region);
     const use_a4b_ffn_interleave = a4bExplicitCandidateEnabled(
-        "TERMITE_METAL_ENABLE_A4B_FFN_INTERLEAVE",
-        "TERMITE_METAL_DISABLE_A4B_FFN_INTERLEAVE",
+        "ANTFLY_METAL_ENABLE_A4B_FFN_INTERLEAVE",
+        "ANTFLY_METAL_DISABLE_A4B_FFN_INTERLEAVE",
     );
     var a4b_ffn_scope_active = false;
     defer if (a4b_ffn_scope_active) {
@@ -982,7 +982,7 @@ pub fn finishA4bMoeLayerFromAttentionOutputMt(
         a4b_ffn_scope_active = true;
         if (!self.a4b_ffn_interleave_reported) {
             std.debug.print(
-                "metal_a4b_ffn_interleave: enabled=1 dispatch=concurrent class=A rollback=TERMITE_METAL_DISABLE_A4B_FFN_INTERLEAVE\n",
+                "metal_a4b_ffn_interleave: enabled=1 dispatch=concurrent class=A rollback=ANTFLY_METAL_DISABLE_A4B_FFN_INTERLEAVE\n",
                 .{},
             );
             self.a4b_ffn_interleave_reported = true;
@@ -1804,7 +1804,7 @@ pub fn runCoordinatedGemma4Rows(
 
 pub fn gemma4MtpMaskedSelectFromHiddenOp(ctx: *anyopaque, request: *const ops.Gemma4MtpMaskedSelectFromHiddenRequest) anyerror!?u32 {
     const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-    if (!getenvBool("TERMITE_METAL_ENABLE_GEMMA4_MTP_CLUSTER_HEAD") or
+    if (!getenvBool("ANTFLY_METAL_ENABLE_GEMMA4_MTP_CLUSTER_HEAD") or
         request.use_inverse_ordering or request.hidden_size == 0 or request.vocab_size == 0 or
         request.num_centroids == 0 or request.top_k == 0 or request.top_k > request.num_centroids or
         request.vocab_size % request.num_centroids != 0) return null;
@@ -1823,12 +1823,12 @@ pub fn gemma4MtpMaskedSelectFromHiddenOp(ctx: *anyopaque, request: *const ops.Ge
     defer self.retireTemporaryWorkspaceValue(&ordering);
     if (input.dtype != .f32 or ordering.dtype != .f32 or !input.isDevice() or !ordering.isDevice()) return null;
     if (metal_runtime.hasSubmittedFrame(self.provider_impl.raw_decode_runtime) or
-        (metal_runtime.hasActiveFrame(self.provider_impl.raw_decode_runtime) and !getenvBool("TERMITE_METAL_ENABLE_GEMMA4_MTP_HEAD_FRAME")))
+        (metal_runtime.hasActiveFrame(self.provider_impl.raw_decode_runtime) and !getenvBool("ANTFLY_METAL_ENABLE_GEMMA4_MTP_HEAD_FRAME")))
     {
-        if (metal_runtime.termite_metal_decode_runtime_flush_active_frame(self.provider_impl.raw_decode_runtime) != 0) return error.MetalFrameSyncFailed;
+        if (metal_runtime.antfly_metal_decode_runtime_flush_active_frame(self.provider_impl.raw_decode_runtime) != 0) return error.MetalFrameSyncFailed;
     }
     var token: u32 = 0;
-    const rc = metal_runtime.termite_metal_decode_runtime_mtp_cluster_head(
+    const rc = metal_runtime.antfly_metal_decode_runtime_mtp_cluster_head(
         self.provider_impl.raw_decode_runtime,
         lm_slot,
         centroid_slot,

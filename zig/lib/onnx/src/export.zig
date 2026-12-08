@@ -208,7 +208,7 @@ pub const StreamedExportResult = struct {
 };
 
 /// Map termite DType to ONNX DataType.
-fn termiteDTypeToOnnx(dtype: DType) DataType {
+fn antflyDTypeToOnnx(dtype: DType) DataType {
     return switch (dtype) {
         .f32 => .float32,
         .f16 => .float16,
@@ -247,7 +247,7 @@ fn makeValueInfo(alloc: Allocator, name: []const u8, shape: Shape) !ValueInfoPro
         .name = name,
         .type_proto = .{
             .tensor_type = .{
-                .elem_type = termiteDTypeToOnnx(shape.dtype),
+                .elem_type = antflyDTypeToOnnx(shape.dtype),
                 .shape = .{ .dims = dims },
             },
         },
@@ -273,7 +273,7 @@ fn makeConstantTensor(alloc: Allocator, name: []const u8, shape: Shape, data: []
     return .{
         .name = name,
         .dims = dims,
-        .data_type = termiteDTypeToOnnx(shape.dtype),
+        .data_type = antflyDTypeToOnnx(shape.dtype),
         .raw_data = std.mem.sliceAsBytes(data),
     };
 }
@@ -284,7 +284,7 @@ fn makeRawConstantTensor(alloc: Allocator, name: []const u8, shape: Shape, data:
     return .{
         .name = name,
         .dims = dims,
-        .data_type = termiteDTypeToOnnx(shape.dtype),
+        .data_type = antflyDTypeToOnnx(shape.dtype),
         .raw_data = data,
     };
 }
@@ -431,7 +431,7 @@ fn makeExternalConstantTensor(
     return .{
         .name = name,
         .dims = dims,
-        .data_type = termiteDTypeToOnnx(shape.dtype),
+        .data_type = antflyDTypeToOnnx(shape.dtype),
         .external_data = entries,
         .data_location = .external,
     };
@@ -457,7 +457,7 @@ fn makeExternalRawConstantTensor(
     return .{
         .name = name,
         .dims = dims,
-        .data_type = termiteDTypeToOnnx(shape.dtype),
+        .data_type = antflyDTypeToOnnx(shape.dtype),
         .external_data = entries,
         .data_location = .external,
     };
@@ -507,7 +507,7 @@ fn makeExternalStreamedConstantTensor(
     return .{
         .name = name,
         .dims = dims,
-        .data_type = termiteDTypeToOnnx(shape.dtype),
+        .data_type = antflyDTypeToOnnx(shape.dtype),
         .external_data = entries,
         .data_location = .external,
     };
@@ -1381,7 +1381,7 @@ fn ensureNodeAsDType(
     errdefer alloc.free(attrs);
     attrs[0] = .{
         .name = "to",
-        .i = @intCast(@backingInt(termiteDTypeToOnnx(target_dtype))),
+        .i = @intCast(@backingInt(antflyDTypeToOnnx(target_dtype))),
         .attr_type = .int,
     };
     const node_inputs = try alloc.alloc([]const u8, inps.len);
@@ -2209,7 +2209,7 @@ fn mapOp(alloc: Allocator, graph: *const Graph, n: *const Node) !OpMapping {
             alloc,
             "Cast",
             "to",
-            @as(i64, @intCast(@backingInt(termiteDTypeToOnnx(n.output_shape.dtype)))),
+            @as(i64, @intCast(@backingInt(antflyDTypeToOnnx(n.output_shape.dtype)))),
         ),
         .fused_to_float32 => try intAttrOp(
             alloc,
@@ -2382,7 +2382,7 @@ fn averagePoolOp(alloc: Allocator, a: *const ml.graph.node.AveragePoolAttrs) !Op
 }
 
 fn castOp(alloc: Allocator, a: ml.graph.node.ConvertDTypeAttrs) !OpMapping {
-    const onnx_dt = termiteDTypeToOnnx(a.target);
+    const onnx_dt = antflyDTypeToOnnx(a.target);
     return intAttrOp(alloc, "Cast", "to", @as(i64, @intCast(@backingInt(onnx_dt))));
 }
 
@@ -3141,14 +3141,14 @@ test "exportGraph roundtrip — reshape re-imports to termite graph" {
     try std.testing.expect(found_reshape);
 }
 
-test "termiteDTypeToOnnx mapping" {
-    try std.testing.expectEqual(DataType.float32, termiteDTypeToOnnx(.f32));
-    try std.testing.expectEqual(DataType.float16, termiteDTypeToOnnx(.f16));
-    try std.testing.expectEqual(DataType.bfloat16, termiteDTypeToOnnx(.bf16));
-    try std.testing.expectEqual(DataType.int32, termiteDTypeToOnnx(.i32));
-    try std.testing.expectEqual(DataType.int64, termiteDTypeToOnnx(.i64));
-    try std.testing.expectEqual(DataType.uint8, termiteDTypeToOnnx(.u8));
-    try std.testing.expectEqual(DataType.bool_, termiteDTypeToOnnx(.bool_));
+test "antflyDTypeToOnnx mapping" {
+    try std.testing.expectEqual(DataType.float32, antflyDTypeToOnnx(.f32));
+    try std.testing.expectEqual(DataType.float16, antflyDTypeToOnnx(.f16));
+    try std.testing.expectEqual(DataType.bfloat16, antflyDTypeToOnnx(.bf16));
+    try std.testing.expectEqual(DataType.int32, antflyDTypeToOnnx(.i32));
+    try std.testing.expectEqual(DataType.int64, antflyDTypeToOnnx(.i64));
+    try std.testing.expectEqual(DataType.uint8, antflyDTypeToOnnx(.u8));
+    try std.testing.expectEqual(DataType.bool_, antflyDTypeToOnnx(.bool_));
 }
 
 test "makeExternalConstantTensor writes f16-sized payload" {

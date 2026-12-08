@@ -198,7 +198,7 @@ pub const DownQ8Lowering = struct {
 };
 
 /// F32 pair-activation lowering that intentionally mirrors
-/// `termite_linear_q4_0_pair_activation_f32_tile4_w4`. The generated route
+/// `antfly_linear_q4_0_pair_activation_f32_tile4_w4`. The generated route
 /// must not move the activation boundary into a Q8_1 buffer.
 pub const ExactFfnPairF32Lowering = struct {
     decode: QuantDecodePrimitive = .q4_0_f16_nibbles,
@@ -209,7 +209,7 @@ pub const ExactFfnPairF32Lowering = struct {
 };
 
 /// F32 down-projection lowering that intentionally mirrors
-/// `termite_linear_q4_0_f32_tile4` after the normal activation-multiply
+/// `antfly_linear_q4_0_f32_tile4` after the normal activation-multiply
 /// buffer has been materialized.
 pub const ExactFfnDownF32Lowering = struct {
     decode: QuantDecodePrimitive = .q4_0_f16_nibbles,
@@ -1142,11 +1142,11 @@ fn projectionVariantPlan(kind: KernelKind, v: ProjectionVariant) RenderPlan {
 
 pub fn planFor(kind: KernelKind) RenderPlan {
     return switch (kind) {
-        .q4_k_small_batch_bias_gelu => projectionVariantPlan(kind, .{ .id = "antfly_q4_k_small_batch_bias_gelu_f32_v1", .baseline = "termite_linear_q4_k_bias_gelu_f32_tile4_r2", .format = .q4_k, .bucket = .rows_2_8, .rows = .{ .min = 2, .max = 8 }, .shared = 512, .columns = 1 }),
-        .q4_k_mmv => projectionVariantPlan(kind, .{ .id = "antfly_q4_k_mmv_f32_v1", .baseline = "termite_linear_q4_k_f32_tile4", .format = .q4_k, .bucket = .rows_1, .rows = .{ .min = 1, .max = 1, .fixed = 1 }, .shared = 1024, .columns = 1 }),
-        .q4_0_mmv => projectionVariantPlan(kind, .{ .id = "antfly_q4_0_mmv_f32_v1", .baseline = "termite_linear_q4_0_f32_tile4", .format = .q4_0, .bucket = .rows_1, .rows = .{ .min = 1, .max = 1, .fixed = 1 }, .shared = 128 }),
-        .q4_0_mm => projectionVariantPlan(kind, .{ .id = "antfly_q4_0_mm_f32_v1", .baseline = "termite_linear_q4_0_f32", .format = .q4_0, .bucket = .rows_9_64, .rows = .{ .min = 9, .max = 64 }, .shared = 1024, .row_tile = 8 }),
-        .q4_0_pair_mmv => projectionVariantPlan(kind, .{ .id = "antfly_q4_0_pair_mmv_f32_v1", .baseline = "termite_linear_q4_0_pair_nobias_f32_tile4_w4", .format = .q4_0, .bucket = .rows_1, .rows = .{ .min = 1, .max = 1, .fixed = 1 }, .shared = 256, .pair = true }),
+        .q4_k_small_batch_bias_gelu => projectionVariantPlan(kind, .{ .id = "antfly_q4_k_small_batch_bias_gelu_f32_v1", .baseline = "antfly_linear_q4_k_bias_gelu_f32_tile4_r2", .format = .q4_k, .bucket = .rows_2_8, .rows = .{ .min = 2, .max = 8 }, .shared = 512, .columns = 1 }),
+        .q4_k_mmv => projectionVariantPlan(kind, .{ .id = "antfly_q4_k_mmv_f32_v1", .baseline = "antfly_linear_q4_k_f32_tile4", .format = .q4_k, .bucket = .rows_1, .rows = .{ .min = 1, .max = 1, .fixed = 1 }, .shared = 1024, .columns = 1 }),
+        .q4_0_mmv => projectionVariantPlan(kind, .{ .id = "antfly_q4_0_mmv_f32_v1", .baseline = "antfly_linear_q4_0_f32_tile4", .format = .q4_0, .bucket = .rows_1, .rows = .{ .min = 1, .max = 1, .fixed = 1 }, .shared = 128 }),
+        .q4_0_mm => projectionVariantPlan(kind, .{ .id = "antfly_q4_0_mm_f32_v1", .baseline = "antfly_linear_q4_0_f32", .format = .q4_0, .bucket = .rows_9_64, .rows = .{ .min = 9, .max = 64 }, .shared = 1024, .row_tile = 8 }),
+        .q4_0_pair_mmv => projectionVariantPlan(kind, .{ .id = "antfly_q4_0_pair_mmv_f32_v1", .baseline = "antfly_linear_q4_0_pair_nobias_f32_tile4_w4", .format = .q4_0, .bucket = .rows_1, .rows = .{ .min = 1, .max = 1, .fixed = 1 }, .shared = 256, .pair = true }),
         .q4_0_pair_activation_q8_1 => pairActivationQ8Plan(
             kind,
             "antfly_q4_0_pair_activation_q8_1_mmv_v1",
@@ -1259,7 +1259,7 @@ pub fn planFor(kind: KernelKind) RenderPlan {
             .kind = kind,
             .route = .{ .format = .q4_0, .row_bucket = .rows_1, .epilogue = .argmax, .dispatch = .mmv },
             .kernel_id = "antfly_q4_0_q8_1_argmax_rows_stage1_tile8_v1",
-            .production_baseline = "termite_linear_q4_0_q8_1_f32_tile4+termite_argmax_last_row_f32",
+            .production_baseline = "antfly_linear_q4_0_q8_1_f32_tile4+antfly_argmax_last_row_f32",
             .production_enabled = false,
             .launch = .{
                 .grid = .flattened_rows_by_output_blocks,
@@ -1281,7 +1281,7 @@ pub fn planFor(kind: KernelKind) RenderPlan {
             .kind = kind,
             .route = .{ .format = .q6_k, .row_bucket = .rows_1, .epilogue = .argmax, .dispatch = .mmv },
             .kernel_id = "antfly_q6_k_q8_1_argmax_rows1_k2560_tile8_v1",
-            .production_baseline = "termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8_e4b+termite_argmax_reduce_rows_pairs_f32_w16",
+            .production_baseline = "antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8_e4b+antfly_argmax_reduce_rows_pairs_f32_w16",
             .production_enabled = false,
             .launch = .{
                 .grid = .flattened_rows_by_output_blocks,
@@ -1303,7 +1303,7 @@ pub fn planFor(kind: KernelKind) RenderPlan {
             .kind = kind,
             .route = .{ .format = .q6_k, .row_bucket = .rows_1, .epilogue = .argmax, .dispatch = .mmv },
             .kernel_id = "antfly_q6_k_q8_1_argmax_rows1_k3840_tile8_v1",
-            .production_baseline = "termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8+termite_argmax_reduce_rows_pairs_f32_w16",
+            .production_baseline = "antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8+antfly_argmax_reduce_rows_pairs_f32_w16",
             .production_enabled = false,
             .launch = .{
                 .grid = .flattened_rows_by_output_blocks,
@@ -1341,7 +1341,7 @@ fn pairActivationQ8Plan(
         .kind = kind,
         .route = .{ .format = .q4_0, .row_bucket = .rows_1, .epilogue = .pair_activation, .dispatch = .mmv },
         .kernel_id = kernel_id,
-        .production_baseline = "termite_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn",
+        .production_baseline = "antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn",
         .production_enabled = production_enabled,
         .launch = .{
             .grid = .flattened_rows_by_output_blocks,
@@ -1378,7 +1378,7 @@ fn downQ8Plan(
         .kind = kind,
         .route = .{ .format = .q4_0, .row_bucket = .rows_1, .epilogue = .gated_down, .dispatch = .mmv },
         .kernel_id = kernel_id,
-        .production_baseline = "termite_linear_q4_0_q8_1_f32_tile4_w8_e4b_down",
+        .production_baseline = "antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down",
         .production_enabled = production_enabled,
         .launch = .{
             .grid = .output_cols,
@@ -1413,7 +1413,7 @@ fn downGgmlQ8Plan(
         .kind = kind,
         .route = .{ .format = .q4_0, .row_bucket = .rows_1, .epilogue = .gated_down, .dispatch = .mmv },
         .kernel_id = kernel_id,
-        .production_baseline = "termite_linear_q4_0_q8_1_f32_tile4_w8_e4b_down",
+        .production_baseline = "antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down",
         .production_enabled = false,
         .launch = .{
             .grid = .output_cols,
@@ -1445,7 +1445,7 @@ fn exactFfnPairF32Plan(
         .kind = kind,
         .route = .{ .format = .q4_0, .row_bucket = .rows_1, .epilogue = .pair_activation, .dispatch = .mmv },
         .kernel_id = kernel_id,
-        .production_baseline = "termite_linear_q4_0_pair_activation_f32_tile4_w4",
+        .production_baseline = "antfly_linear_q4_0_pair_activation_f32_tile4_w4",
         .production_enabled = false,
         .launch = .{
             .grid = .output_cols,
@@ -1476,7 +1476,7 @@ fn exactFfnDownF32Plan(
         .kind = kind,
         .route = .{ .format = .q4_0, .row_bucket = .rows_1, .epilogue = .gated_down, .dispatch = .mmv },
         .kernel_id = kernel_id,
-        .production_baseline = "termite_linear_q4_0_f32_tile4",
+        .production_baseline = "antfly_linear_q4_0_f32_tile4",
         .production_enabled = false,
         .launch = .{
             .grid = .output_cols,
@@ -1583,7 +1583,7 @@ fn attentionPlan(
         .kind = kind,
         .source_id = source_id,
         .kernel_id = stage1_kernel_id,
-        .production_baseline = "termite_gqa_attention_decode_scalars_fast_f32",
+        .production_baseline = "antfly_gqa_attention_decode_scalars_fast_f32",
         .production_enabled = false,
         .serial_kernel_id = serial_kernel_id,
         .serial_launch = .{
@@ -1652,7 +1652,7 @@ fn scorePreworkAttentionPlan(
         .kind = kind,
         .source_id = source_id,
         .kernel_id = score_kernel_id,
-        .production_baseline = "termite_gqa_attention_decode_turboquant_fast_f32",
+        .production_baseline = "antfly_gqa_attention_decode_turboquant_fast_f32",
         // Promoted composite: the runtime automatic selector engages this
         // route by default for the qualified SM89 Gemma 4 F16 geometry at the
         // 512-token KV crossover.
@@ -1792,9 +1792,9 @@ fn flashPrefillPlan(
         .namespace_id = namespace_id,
         .kernel_id = kernel_id,
         .production_baseline = if (wide)
-            "termite_gqa_attention_prefill_turboquant_fast_f32"
+            "antfly_gqa_attention_prefill_turboquant_fast_f32"
         else
-            "termite_gqa_attention_prefill_tiled_f16_warp_f32",
+            "antfly_gqa_attention_prefill_tiled_f16_warp_f32",
         .production_enabled = !wide,
         .runtime_default_enabled = !wide,
         .exact_token_parity_required_for_default = true,
@@ -1869,7 +1869,7 @@ fn splitkOnlineDecodePlan(
         .source_id = source_id,
         .namespace_id = namespace_id,
         .kernel_id = kernel_id,
-        .production_baseline = "termite_gqa_attention_decode_turboquant_fast_f32",
+        .production_baseline = "antfly_gqa_attention_decode_turboquant_fast_f32",
         .production_enabled = false,
         .runtime_default_enabled = false,
         .exact_token_parity_required_for_default = true,
@@ -2424,30 +2424,30 @@ const q4_0_helpers = [_]SourceFragment{ helper_half_le_to_float, helper_warp_red
 
 // Preserve stable helper names and arithmetic in standalone artifacts and
 // in the shared runtime helper region. Both copies are generated here.
-const helper_termite_half_to_float = SourceFragment{
-    .name = "termite_half_to_float",
+const helper_antfly_half_to_float = SourceFragment{
+    .name = "antfly_half_to_float",
     .source =
-    \\__device__ __forceinline__ float termite_half_to_float(unsigned short h) {
+    \\__device__ __forceinline__ float antfly_half_to_float(unsigned short h) {
     \\    return __half2float(__ushort_as_half(h));
     \\}
     ,
 };
 
-const helper_termite_warp_reduce_sum = SourceFragment{
-    .name = "termite_warp_reduce_sum",
-    .source = kernel_reduction.cudaWarpSource("termite_warp_reduce_sum", .sum, .lane_zero, .device, "v"),
+const helper_antfly_warp_reduce_sum = SourceFragment{
+    .name = "antfly_device_warp_reduce_sum",
+    .source = kernel_reduction.cudaWarpSource("antfly_device_warp_reduce_sum", .sum, .lane_zero, .device, "v"),
 };
 
-const helper_termite_q4_0_value_nibble = SourceFragment{
-    .name = "termite_q4_0_value_nibble",
+const helper_antfly_q4_0_value_nibble = SourceFragment{
+    .name = "antfly_q4_0_value_nibble",
     .source =
-    \\__device__ __forceinline__ float termite_q4_0_value_nibble(
+    \\__device__ __forceinline__ float antfly_q4_0_value_nibble(
     \\    const unsigned char* bp,
     \\    unsigned int q_offset,
     \\    unsigned int high_nibble
     \\) {
     \\    unsigned short h = (unsigned short)bp[0] | ((unsigned short)bp[1] << 8);
-    \\    float d = termite_half_to_float(h);
+    \\    float d = antfly_half_to_float(h);
     \\    unsigned char packed = bp[q_offset];
     \\    int q = high_nibble != 0u ? (int)(packed >> 4) : (int)(packed & 0x0fu);
     \\    return (float)(q - 8) * d;
@@ -2455,16 +2455,16 @@ const helper_termite_q4_0_value_nibble = SourceFragment{
     ,
 };
 
-const helper_termite_decoder_activation_f32 = SourceFragment{
-    .name = "termite_decoder_activation_f32",
-    .source = kernel_math.decoderActivationSource(kernel_math.cuda, "__device__ __forceinline__", "termite_decoder_activation_f32"),
+const helper_antfly_decoder_activation_f32 = SourceFragment{
+    .name = "antfly_decoder_activation_precise_f32",
+    .source = kernel_math.decoderActivationSource(kernel_math.cuda, "__device__ __forceinline__", "antfly_decoder_activation_precise_f32"),
 };
 
 const q4_0_exact_ffn_f32_helpers = [_]SourceFragment{
-    helper_termite_half_to_float,
-    helper_termite_warp_reduce_sum,
-    helper_termite_q4_0_value_nibble,
-    helper_termite_decoder_activation_f32,
+    helper_antfly_half_to_float,
+    helper_antfly_warp_reduce_sum,
+    helper_antfly_q4_0_value_nibble,
+    helper_antfly_decoder_activation_f32,
 };
 
 const helper_half_bits_to_float = SourceFragment{
@@ -2483,23 +2483,23 @@ const helper_warp_reduce_sum_f32 = SourceFragment{
 
 // Standalone attention artifacts and the shared runtime helper region emit
 // these exact definitions. Attention bodies reuse the runtime definitions.
-const helper_termite_warp_reduce_sum_f32 = SourceFragment{
-    .name = "termite_warp_reduce_sum_f32",
-    .source = kernel_reduction.cudaWarpSource("termite_warp_reduce_sum_f32", .sum, .lane_zero, .device, "value"),
+const helper_antfly_warp_reduce_sum_f32 = SourceFragment{
+    .name = "antfly_device_warp_reduce_sum_f32",
+    .source = kernel_reduction.cudaWarpSource("antfly_device_warp_reduce_sum_f32", .sum, .lane_zero, .device, "value"),
 };
 
-const helper_termite_block_reduce_sum_f32 = SourceFragment{
-    .name = "termite_block_reduce_sum_f32",
+const helper_antfly_block_reduce_sum_f32 = SourceFragment{
+    .name = "antfly_block_reduce_sum_f32",
     .source =
-    \\__device__ __forceinline__ float termite_block_reduce_sum_f32(float value, float* warp_sums) {
+    \\__device__ __forceinline__ float antfly_block_reduce_sum_f32(float value, float* warp_sums) {
     \\    unsigned int lane = threadIdx.x & 31u;
     \\    unsigned int warp = threadIdx.x >> 5;
     \\    unsigned int warp_count = (blockDim.x + 31u) >> 5;
-    \\    value = termite_warp_reduce_sum_f32(value);
+    \\    value = antfly_device_warp_reduce_sum_f32(value);
     \\    if (lane == 0u) warp_sums[warp] = value;
     \\    __syncthreads();
     \\    value = (warp == 0u && lane < warp_count) ? warp_sums[lane] : 0.0f;
-    \\    if (warp == 0u) value = termite_warp_reduce_sum_f32(value);
+    \\    if (warp == 0u) value = antfly_device_warp_reduce_sum_f32(value);
     \\    return value;
     \\}
     ,
@@ -2512,8 +2512,8 @@ const helper_attention_scalar_phases = SourceFragment{
 
 pub const attention_runtime_external_helpers = [_]SourceFragment{
     helper_attention_scalar_phases,
-    helper_termite_warp_reduce_sum_f32,
-    helper_termite_block_reduce_sum_f32,
+    helper_antfly_warp_reduce_sum_f32,
+    helper_antfly_block_reduce_sum_f32,
 };
 
 // The paged F32-KV score-prework candidate consumes the same block-table and
@@ -2521,30 +2521,30 @@ pub const attention_runtime_external_helpers = [_]SourceFragment{
 // fragments text-compatible with inference_cuda_kernels.cu: standalone
 // generated sources need definitions, whereas the runtime region reuses the
 // handwritten copies before its codegen marker.
-const helper_termite_tq_decode_polar4_scalar = SourceFragment{
-    .name = "termite_tq_decode_polar4_scalar",
+const helper_antfly_tq_decode_polar4_scalar = SourceFragment{
+    .name = "antfly_tq_decode_polar4_scalar",
     .source =
-    \\__device__ __forceinline__ float termite_tq_decode_polar4_scalar(unsigned char code) {
+    \\__device__ __forceinline__ float antfly_tq_decode_polar4_scalar(unsigned char code) {
     \\    return ((float)(code & 0x0fu) / 7.5f) - 1.0f;
     \\}
     ,
 };
 
-const helper_termite_tq_decode_polar4_at = SourceFragment{
-    .name = "termite_tq_decode_polar4_at",
+const helper_antfly_tq_decode_polar4_at = SourceFragment{
+    .name = "antfly_tq_decode_polar4_at",
     .source =
-    \\__device__ __forceinline__ float termite_tq_decode_polar4_at(const unsigned char* encoded, unsigned int value_index) {
+    \\__device__ __forceinline__ float antfly_tq_decode_polar4_at(const unsigned char* encoded, unsigned int value_index) {
     \\    unsigned char packed = encoded[value_index >> 1];
     \\    unsigned char code = (value_index & 1u) == 0u ? (packed & 0x0fu) : ((packed >> 4) & 0x0fu);
-    \\    return termite_tq_decode_polar4_scalar(code);
+    \\    return antfly_tq_decode_polar4_scalar(code);
     \\}
     ,
 };
 
-const helper_termite_tq_physical_token = SourceFragment{
-    .name = "termite_tq_physical_token",
+const helper_antfly_tq_physical_token = SourceFragment{
+    .name = "antfly_tq_physical_token",
     .source = @import("antfly_tile").source_template.render(
-        \\__device__ __forceinline__ unsigned int termite_tq_physical_token(
+        \\__device__ __forceinline__ unsigned int antfly_tq_physical_token(
         \\    unsigned int logical_token,
         \\    const unsigned int* block_table,
         \\    unsigned int block_count,
@@ -2556,10 +2556,10 @@ const helper_termite_tq_physical_token = SourceFragment{
     , .{ .page_body = (@import("antfly_tile").layout.PageTable{ .unit = .blocks }).native(.{ .wide = true, .page_size = "page_size_tokens", .block_count = "block_count" }) }),
 };
 
-const helper_termite_tq_f16_value = SourceFragment{
-    .name = "termite_tq_f16_value",
+const helper_antfly_tq_f16_value = SourceFragment{
+    .name = "antfly_tq_f16_value",
     .source =
-    \\__device__ __forceinline__ float termite_tq_f16_value(const unsigned char* row, unsigned int value_index) {
+    \\__device__ __forceinline__ float antfly_tq_f16_value(const unsigned char* row, unsigned int value_index) {
     \\    const unsigned char* src = row + value_index * 2u;
     \\    unsigned short raw = (unsigned short)src[0] | ((unsigned short)src[1] << 8);
     \\    return __half2float(__ushort_as_half(raw));
@@ -2568,25 +2568,25 @@ const helper_termite_tq_f16_value = SourceFragment{
 };
 
 pub const attention_score_prework_runtime_external_helpers = [_]SourceFragment{
-    helper_termite_tq_decode_polar4_scalar,
-    helper_termite_tq_decode_polar4_at,
-    helper_termite_tq_physical_token,
-    helper_termite_tq_f16_value,
+    helper_antfly_tq_decode_polar4_scalar,
+    helper_antfly_tq_decode_polar4_at,
+    helper_antfly_tq_physical_token,
+    helper_antfly_tq_f16_value,
 };
 
 pub const attention_score_prework_runtime_external_declarations = [_]SourceFragment{
     .{
-        .name = "termite_tq_decode_polar4_scalar_declaration",
-        .source = "__device__ __forceinline__ float termite_tq_decode_polar4_scalar(unsigned char code);",
+        .name = "antfly_tq_decode_polar4_scalar_declaration",
+        .source = "__device__ __forceinline__ float antfly_tq_decode_polar4_scalar(unsigned char code);",
     },
     .{
-        .name = "termite_tq_decode_polar4_at_declaration",
-        .source = "__device__ __forceinline__ float termite_tq_decode_polar4_at(const unsigned char* encoded, unsigned int value_index);",
+        .name = "antfly_tq_decode_polar4_at_declaration",
+        .source = "__device__ __forceinline__ float antfly_tq_decode_polar4_at(const unsigned char* encoded, unsigned int value_index);",
     },
     .{
-        .name = "termite_tq_physical_token_declaration",
+        .name = "antfly_tq_physical_token_declaration",
         .source =
-        \\__device__ __forceinline__ unsigned int termite_tq_physical_token(
+        \\__device__ __forceinline__ unsigned int antfly_tq_physical_token(
         \\    unsigned int logical_token,
         \\    const unsigned int* block_table,
         \\    unsigned int block_count,
@@ -2596,8 +2596,8 @@ pub const attention_score_prework_runtime_external_declarations = [_]SourceFragm
         ,
     },
     .{
-        .name = "termite_tq_f16_value_declaration",
-        .source = "__device__ __forceinline__ float termite_tq_f16_value(const unsigned char* row, unsigned int value_index);",
+        .name = "antfly_tq_f16_value_declaration",
+        .source = "__device__ __forceinline__ float antfly_tq_f16_value(const unsigned char* row, unsigned int value_index);",
     },
 };
 
@@ -2632,11 +2632,11 @@ fn q4Q8DotSource(comptime profile: Q4Q8Dot) []const u8 {
     const program = @import("../tile/native_program.zig");
     const loads = if (pairs)
         \\    unsigned short q4_d_h = (unsigned short)bp[0] | ((unsigned short)bp[1] << 8);
-        \\    float q4_d = termite_half_to_float(q4_d_h);
+        \\    float q4_d = antfly_half_to_float(q4_d_h);
         \\    unsigned int base0 = iqs * 4u;
         \\    unsigned int base1 = base0 + 4u;
-        \\    termite_q4_0_centered_i8x4_pair packed0 = termite_pack_q4_0_low_high_centered_i8x4(bp, base0);
-        \\    termite_q4_0_centered_i8x4_pair packed1 = termite_pack_q4_0_low_high_centered_i8x4(bp, base1);
+        \\    antfly_q4_0_centered_i8x4_pair packed0 = antfly_pack_q4_0_low_high_centered_i8x4(bp, base0);
+        \\    antfly_q4_0_centered_i8x4_pair packed1 = antfly_pack_q4_0_low_high_centered_i8x4(bp, base1);
     else
         program.render(
             \\    const float q4_d = antfly_half_bits_to_float(((const unsigned short *)q4_bp)[0]);
@@ -2674,7 +2674,7 @@ fn q4Q8DotSource(comptime profile: Q4Q8Dot) []const u8 {
         \\}
     , .{
         .qualifier = if (pairs) "" else "static ",
-        .name = if (pairs) "termite_q4_0_q8_1_partial_mmvq2" else if (ggml) "antfly_q4_0_ggml_q8_1_dot16" else "antfly_q4_0_q8_dot16",
+        .name = if (pairs) "antfly_q4_0_q8_1_partial_mmvq2" else if (ggml) "antfly_q4_0_ggml_q8_1_dot16" else "antfly_q4_0_q8_dot16",
         .pointer = if (pairs) "bp" else "q4_bp",
         .sum_parameter = if (ggml) "\n    float q8_sum," else "",
         .loads = loads,
@@ -2753,36 +2753,36 @@ const helper_q6_k_sub_scale_f32 = SourceFragment{
     .name = "antfly_q6_k_sub_scale_f32",
     .recipe = quant_recipe.q6SubblockScale(),
 };
-const helper_termite_q8_0_value = SourceFragment{
-    .name = "termite_q8_0_value",
+const helper_antfly_q8_0_value = SourceFragment{
+    .name = "antfly_q8_0_value",
     .recipe = quant_recipe.forFormat(.q8_0),
 };
-const helper_termite_q4k_value = SourceFragment{
-    .name = "termite_q4k_value",
+const helper_antfly_q4k_value = SourceFragment{
+    .name = "antfly_q4k_value",
     .recipe = quant_recipe.forFormat(.q4_k),
 };
-const helper_termite_q4k_scale = SourceFragment{
-    .name = "termite_q4k_scale",
+const helper_antfly_q4k_scale = SourceFragment{
+    .name = "antfly_q4k_scale",
     .recipe = quant_recipe.scaleMinHeaderInteger(false),
 };
-const helper_termite_q4k_min = SourceFragment{
-    .name = "termite_q4k_min",
+const helper_antfly_q4k_min = SourceFragment{
+    .name = "antfly_q4k_min",
     .recipe = quant_recipe.scaleMinHeaderInteger(true),
 };
-const helper_termite_q4_0_value = SourceFragment{
-    .name = "termite_q4_0_value",
+const helper_antfly_q4_0_value = SourceFragment{
+    .name = "antfly_q4_0_value",
     .recipe = quant_recipe.forFormat(.q4_0),
 };
-const helper_termite_q6k_value = SourceFragment{
-    .name = "termite_q6k_value",
+const helper_antfly_q6k_value = SourceFragment{
+    .name = "antfly_q6k_value",
     .recipe = q6_recipe,
 };
-const helper_termite_q6k_quant_i32 = SourceFragment{
-    .name = "termite_q6k_quant_i32",
+const helper_antfly_q6k_quant_i32 = SourceFragment{
+    .name = "antfly_q6k_quant_i32",
     .recipe = q6_recipe.component(q6_recipe.integer_component.?),
 };
-const helper_termite_q6k_sub_scale_f32 = SourceFragment{
-    .name = "termite_q6k_sub_scale_f32",
+const helper_antfly_q6k_sub_scale_f32 = SourceFragment{
+    .name = "antfly_q6k_sub_scale_f32",
     .recipe = quant_recipe.q6SubblockScale(),
 };
 
@@ -2799,22 +2799,22 @@ pub const runtime_shared_helpers = [_]SourceFragment{
     helper_attention_scalar_phases,
     helper_half_le_to_float,
     helper_warp_reduce_sum,
-    helper_termite_half_to_float,
-    helper_termite_warp_reduce_sum,
-    helper_termite_q4_0_value_nibble,
-    helper_termite_q4_0_value,
-    helper_termite_q8_0_value,
-    helper_termite_q4k_value,
-    helper_termite_q4k_scale,
-    helper_termite_q4k_min,
-    helper_termite_q6k_value,
-    helper_termite_q6k_quant_i32,
-    helper_termite_q6k_sub_scale_f32,
-    helper_termite_decoder_activation_f32,
+    helper_antfly_half_to_float,
+    helper_antfly_warp_reduce_sum,
+    helper_antfly_q4_0_value_nibble,
+    helper_antfly_q4_0_value,
+    helper_antfly_q8_0_value,
+    helper_antfly_q4k_value,
+    helper_antfly_q4k_scale,
+    helper_antfly_q4k_min,
+    helper_antfly_q6k_value,
+    helper_antfly_q6k_quant_i32,
+    helper_antfly_q6k_sub_scale_f32,
+    helper_antfly_decoder_activation_f32,
     helper_half_bits_to_float,
     helper_warp_reduce_sum_f32,
-    helper_termite_warp_reduce_sum_f32,
-    helper_termite_block_reduce_sum_f32,
+    helper_antfly_warp_reduce_sum_f32,
+    helper_antfly_block_reduce_sum_f32,
     helper_warp_reduce_max_f32,
     helper_decoder_activation_f32,
     helper_q4_0_word_u16,
@@ -2894,7 +2894,7 @@ fn renderAttentionSerialBody(allocator: std.mem.Allocator, out: *std.ArrayListUn
 }
 
 /// Emits an exact two-kernel candidate for decode attention. The score stage
-/// uses the bundle's same block reduction as `termite_gqa_attention_decode_*
+/// uses the bundle's same block reduction as `antfly_gqa_attention_decode_*
 /// fast_f32`; the consumer deliberately keeps the chronological online
 /// softmax/value recurrence instead of merging independently normalized
 /// partials. This is the important numerical boundary: parallel dot products
@@ -2936,10 +2936,10 @@ pub fn longPagedScorePreworkSource() []const u8 {
         \\// The long-prefix SM121 schedule shares the paged score and serial value
         \\// programs above. Keep shorter contexts on their original shared-memory size.
         \\#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-        \\extern "C" __global__ void termite_paged_score_hd512_cap5120(ANTFLY_GQA_SCORE_PARAMS) {
+        \\extern "C" __global__ void antfly_paged_score_hd512_cap5120(ANTFLY_GQA_SCORE_PARAMS) {
         \\    antfly_gqa_score_prework<512u, 512u, 16u, 32u, 128u, 5120u>(ANTFLY_GQA_SCORE_ARGS);
         \\}
-        \\extern "C" __global__ void termite_paged_value_serial_hd512_cap5120(ANTFLY_GQA_SCORE_CONSUMER_PARAMS) {
+        \\extern "C" __global__ void antfly_paged_value_serial_hd512_cap5120(ANTFLY_GQA_SCORE_CONSUMER_PARAMS) {
         \\    antfly_gqa_score_consumer<512u, 512u, 16u, 32u, 5120u, false>(ANTFLY_GQA_SCORE_CONSUMER_ARGS);
         \\}
         \\#endif
@@ -3438,16 +3438,16 @@ fn renderExactFfnPairF32Body(
     ++ "\n" ++ exact_ffn_input_traversal ++ "\n" ++
         \\                const unsigned char* gate_bp = weight_gate + (col * row_blocks + block) * 18u;
         \\                const unsigned char* up_bp = weight_up + (col * row_blocks + block) * 18u;
-        \\                gate_acc[c] += x * termite_q4_0_value_nibble(gate_bp, q_offset, high_nibble);
-        \\                up_acc[c] += x * termite_q4_0_value_nibble(up_bp, q_offset, high_nibble);
+        \\                gate_acc[c] += x * antfly_q4_0_value_nibble(gate_bp, q_offset, high_nibble);
+        \\                up_acc[c] += x * antfly_q4_0_value_nibble(up_bp, q_offset, high_nibble);
         \\            }
         \\        }
         \\    }
         \\
         \\    #pragma unroll
         \\    for (unsigned int c = 0u; c < 4u; ++c) {
-        \\        const float gate_sum = termite_warp_reduce_sum(gate_acc[c]);
-        \\        const float up_sum = termite_warp_reduce_sum(up_acc[c]);
+        \\        const float gate_sum = antfly_device_warp_reduce_sum(gate_acc[c]);
+        \\        const float up_sum = antfly_device_warp_reduce_sum(up_acc[c]);
         \\        if (lane == 0u && warp < 4u) {
         \\            gate_partial[c][warp] = gate_sum;
         \\            up_partial[c][warp] = up_sum;
@@ -3466,7 +3466,7 @@ fn renderExactFfnPairF32Body(
         \\                    gate_y += gate_partial[c][w];
         \\                    up_y += up_partial[c][w];
         \\                }
-        \\                dst[row * out_dim + col] = termite_decoder_activation_f32(gate_y, activation) * up_y;
+        \\                dst[row * out_dim + col] = antfly_decoder_activation_precise_f32(gate_y, activation) * up_y;
         \\            }
         \\        }
         \\    }
@@ -3516,14 +3516,14 @@ fn renderExactFfnDownF32Body(
         \\    for (unsigned int c = 0u; c < 4u; ++c) acc[c] = 0.0f;
     ++ "\n" ++ exact_ffn_input_traversal ++ "\n" ++
         \\                const unsigned char* bp = weight + (col * row_blocks + block) * 18u;
-        \\                acc[c] += x * termite_q4_0_value_nibble(bp, q_offset, high_nibble);
+        \\                acc[c] += x * antfly_q4_0_value_nibble(bp, q_offset, high_nibble);
         \\            }
         \\        }
         \\    }
         \\
         \\    #pragma unroll
         \\    for (unsigned int c = 0u; c < 4u; ++c) {
-        \\        const float sum = termite_warp_reduce_sum(acc[c]);
+        \\        const float sum = antfly_device_warp_reduce_sum(acc[c]);
         \\        if (lane == 0u && warp < 8u) warp_partial[c][warp] = sum;
         \\    }
         \\    __syncthreads();
@@ -4148,9 +4148,9 @@ test "cuda renderer emits typed two-stage split-KV attention" {
         try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "numerator = numerator * merge_alpha[split] + partial_values"));
         try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "merge_weight"));
         try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "block_dot += __shfl_down_sync"));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "__device__ __forceinline__ float termite_warp_reduce_sum_f32("));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "__device__ __forceinline__ float termite_block_reduce_sum_f32("));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "const float dot = termite_block_reduce_sum_f32(partial, warp_sums);"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "__device__ __forceinline__ float antfly_device_warp_reduce_sum_f32("));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "__device__ __forceinline__ float antfly_block_reduce_sum_f32("));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "const float dot = antfly_block_reduce_sum_f32(partial, warp_sums);"));
         try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "for (unsigned int ki = key_start; ki < key_end; ++ki)"));
         try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "key_end = visible < kv_seq_len ? visible : kv_seq_len;"));
         try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "unsigned int split_begin = (kv_seq_len * split) / splits;"));
@@ -4163,14 +4163,14 @@ test "cuda renderer emits typed two-stage split-KV attention" {
         try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "acc = acc * shared_alpha + shared_beta * v[v_idx];"));
         try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "reduce[lane] = partial;"));
         try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "mask_len != 0u || bias_mode != 0u"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "production_baseline=termite_gqa_attention_decode_scalars_fast_f32"));
+        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "production_baseline=antfly_gqa_attention_decode_scalars_fast_f32"));
         try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "if (kv_seq_len >= split_kv_min_tokens) return;"));
         try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, source, "if (kv_seq_len < split_kv_min_tokens) return;"));
 
         const runtime_body = try renderAttentionBodyAlloc(std.testing.allocator, plan);
         defer std.testing.allocator.free(runtime_body);
-        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, runtime_body, "__device__ __forceinline__ float termite_block_reduce_sum_f32("));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, runtime_body, "const float dot = termite_block_reduce_sum_f32(partial, warp_sums);"));
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, runtime_body, "__device__ __forceinline__ float antfly_block_reduce_sum_f32("));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, runtime_body, "const float dot = antfly_block_reduce_sum_f32(partial, warp_sums);"));
     }
 
     const hd256_id = try attentionPlanId(attentionPlanFor(.gqa_decode_split_kv_hd256_f32), std.testing.allocator);
@@ -4235,7 +4235,7 @@ test "cuda renderer emits paged score prework with chronological softmax" {
             plan.serial_launch.static_shared_memory_bytes,
         );
         try std.testing.expectEqual(plan.serial_launch.static_shared_memory_bytes, plan.reduction_launch.static_shared_memory_bytes);
-        try std.testing.expectEqualStrings("termite_gqa_attention_decode_turboquant_fast_f32", plan.production_baseline);
+        try std.testing.expectEqualStrings("antfly_gqa_attention_decode_turboquant_fast_f32", plan.production_baseline);
         // Promoted for the qualified SM89 automatic selector; see the
         // score-prework promotion accounting in quant_kernel_compiler.zig.
         try std.testing.expect(plan.production_enabled);
@@ -4252,14 +4252,14 @@ test "cuda renderer emits paged score prework with chronological softmax" {
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, stage2));
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, tiled64));
         try std.testing.expect(std.mem.containsAtLeast(u8, source, 2, "const unsigned int* block_table"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 2, "termite_tq_physical_token("));
+        try std.testing.expect(std.mem.containsAtLeast(u8, source, 2, "antfly_tq_physical_token("));
         try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "unsigned long long physical = (unsigned long long)logical_token;"));
         try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "physical_block * (unsigned long long)page_size_tokens"));
         try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "physical > 0xffffffffull"));
         try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "physical = block_table[block_index] * page_size_tokens"));
         try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "format != 0u && format != 2u"));
         try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "value_format != 0u && value_format != 2u"));
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "termite_tq_f16_value(v_row, value_index)"));
+        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_tq_f16_value(v_row, value_index)"));
         try std.testing.expect(std.mem.containsAtLeast(u8, source, 2, "(ki - key_start)"));
         try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "visible_count > score_capacity"));
         try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "chunk_count != Chunks"));

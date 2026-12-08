@@ -4546,7 +4546,7 @@ test "prepared Metal F32 MPS projection uses the assigned graph output" {
         extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
         extern "c" fn unsetenv([*:0]const u8) c_int;
     };
-    const enable_mps = "TERMITE_METAL_ENABLE_DENSE_MPS_LINEAR";
+    const enable_mps = "ANTFLY_METAL_ENABLE_DENSE_MPS_LINEAR";
     const previous = if (std.c.getenv(enable_mps)) |value| try a.dupeSentinel(u8, std.mem.span(value), 0) else null;
     defer if (previous) |value| {
         _ = Env.setenv(enable_mps, value.ptr, 1);

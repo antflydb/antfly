@@ -178,7 +178,7 @@ pub fn create(ctx: Context) Suite {
         fast_root.link_libc = true;
         const fast_tests = b.addTest(.{ .root_module = fast_root, .filters = &.{"GLiNER fast FP32"} });
         const fast_run = ctx.addRunArtifact(fast_tests);
-        fast_run.setEnvironmentVariable("TERMITE_REQUIRE_CUDA_TESTS", "1");
+        fast_run.setEnvironmentVariable("ANTFLY_REQUIRE_CUDA_TESTS", "1");
         ctx.step("test-gliner25-fast-f32", "Require CUDA and validate accurate Tensor Core projections").dependOn(&fast_run.step);
         const attention_root = b.createModule(.{ .root_source_file = ctx.path("src/test_gliner25_fp32_attention.zig"), .target = ctx.target, .optimize = ctx.optimize });
         var imports = tests.root_module.import_table.iterator();
@@ -187,7 +187,7 @@ pub fn create(ctx: Context) Suite {
         const attention_tests = b.addTest(.{ .root_module = attention_root, .test_runner = .{ .path = ctx.path("src/test_runner_filter.zig"), .mode = .simple }, .filters = &.{ "GLiNER FP32 attention", "GLiNER fast FP32", "GLiNER BF16 attention", "GLiNER BF16 projections", "GLiNER BF16 relative cache", "GLiNER BF16 bias", "GLiNER BF16 norm", "GLiNER CUDA long document", "gliner boundary shared pool stable ties", "GLiNER experimental banded", "GLiNER experimental parallel", "GLiNER shared pool", "GLiNER BF16 FFN", "GLiNER BF16 encoder upload", "GLiNER BF16 optional", "CUDA vendor cache descriptor destruction", "CUDA vendor captured GEMM", "BF16 deferred", "DeBERTa native bucketed relative", "GPU boundary request groups distinct ragged inputs within physical limits", "gliner boundary optimized required outputs preserve only requested record work", "embeddinggemma2 CUDA tuned BF16 GEMM caches and replays fresh inputs", "LightOnOCR3 CUDA bounded GEMM" } });
         ctx.step("gliner25-fp32-attention-test-build", "Build focused GLiNER CUDA tests for a serialized GPU run").dependOn(&b.addInstallArtifact(attention_tests, .{}).step);
         const attention_run = ctx.addRunArtifact(attention_tests);
-        attention_run.setEnvironmentVariable("TERMITE_REQUIRE_CUDA_TESTS", "1");
+        attention_run.setEnvironmentVariable("ANTFLY_REQUIRE_CUDA_TESTS", "1");
         ctx.step("test-gliner25-fp32-attention", "Require CUDA and validate bounded FP32 attention against CPU").dependOn(&attention_run.step);
     }
     if (ctx.graph.inference_client_mod) |mod| {
@@ -619,7 +619,7 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
         .test_runner = .{ .path = ctx.path("src/test_runner_filter.zig"), .mode = .simple },
     });
     const run_gliner25_cuda_tests = ctx.addRunArtifact(gliner25_cuda_tests);
-    run_gliner25_cuda_tests.setEnvironmentVariable("TERMITE_REQUIRE_CUDA_TESTS", "1");
+    run_gliner25_cuda_tests.setEnvironmentVariable("ANTFLY_REQUIRE_CUDA_TESTS", "1");
     const cuda_step = ctx.step("test-gliner25-cuda", "Run required-hardware GLiNER2.5 CUDA parity, optimizer and lifecycle tests");
     cuda_step.dependOn(&run_gliner25_cuda_tests.step);
     cuda_step.dependOn(&quant_kernel_codegen_test_check.step);
@@ -676,7 +676,7 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
     ctx.step("gliner25-production-cuda-test-build", "Build pinned GLiNER2.5 production CUDA serving qualification").dependOn(&b.addInstallArtifact(gliner25_production_cuda_tests, .{}).step);
     const run_gliner25_production_cuda_tests = ctx.addRunArtifact(gliner25_production_cuda_tests);
     for (production_cuda_filters) |filter| run_gliner25_production_cuda_tests.addArgs(&.{ "--test-filter", filter });
-    run_gliner25_production_cuda_tests.setEnvironmentVariable("TERMITE_REQUIRE_CUDA_TESTS", "1");
+    run_gliner25_production_cuda_tests.setEnvironmentVariable("ANTFLY_REQUIRE_CUDA_TESTS", "1");
     run_gliner25_production_cuda_tests.setEnvironmentVariable("ANTFLY_GLINER25_REQUIRE_PRODUCTION_MODELS", "1");
     run_gliner25_production_cuda_tests.setEnvironmentVariable("ANTFLY_GLINER_DECIDE_BACKEND", "cuda");
     const production_cuda_step = ctx.step("test-gliner25-production-cuda", "Require pinned GLiNER2.5 CUDA parity and production serving checks");

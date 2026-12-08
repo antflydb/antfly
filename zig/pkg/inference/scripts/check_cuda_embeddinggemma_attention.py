@@ -42,7 +42,7 @@ class Kernel:
             "cuModuleGetFunction",
             c.byref(self.f),
             self.m,
-            c.c_char_p(b"termite_embedding_gemma2_attention_local_flash_bf16"),
+            c.c_char_p(b"antfly_embedding_gemma2_attention_local_flash_bf16"),
         )
         result = self.d.cuModuleGetFunction(
             c.byref(self.merge),
@@ -55,7 +55,7 @@ class Kernel:
                 "cuModuleGetFunction",
                 c.byref(self.tail),
                 self.m,
-                c.c_char_p(b"termite_embedding_gemma2_attention_bf16"),
+                c.c_char_p(b"antfly_embedding_gemma2_attention_bf16"),
             )
         elif result:
             raise RuntimeError(("cuModuleGetFunction", result))

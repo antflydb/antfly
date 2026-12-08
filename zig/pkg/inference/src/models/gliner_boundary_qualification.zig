@@ -480,7 +480,7 @@ const fastino_gliner25_base_v1_long_document_lengths = LengthContract{
 //    (confirmed by code audit: both backends' F16 matmul upcasts each weight
 //    element to f32 before multiply-accumulate --
 //    zig/lib/linalg/src/mod.zig's `sgemmTransBF16Weights*` and
-//    `metal_kernels.m`'s `termite_apply_linear_f16_multi_row_reduce` --  and
+//    `metal_kernels.m`'s `antfly_apply_linear_f16_multi_row_reduce` --  and
 //    every boundary activation/attention/softmax/layernorm op runs through a
 //    strictly-FP32 pipeline on both backends regardless of weight precision).
 //    Next-largest deltas are 3.1e-4, 2.3e-4, 2.2e-4, comfortably inside

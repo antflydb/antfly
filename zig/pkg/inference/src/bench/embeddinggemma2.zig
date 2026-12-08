@@ -35,11 +35,11 @@ fn now() !u64 {
     return @intCast(@as(i128, ts.sec) * std.time.ns_per_s + ts.nsec);
 }
 
-extern fn termite_metal_host_vm_counters(out: *[3]u64) c_int;
+extern fn antfly_metal_host_vm_counters(out: *[3]u64) c_int;
 fn vmCounters() ![3]u64 {
     if (comptime !@import("build_options").enable_metal) return @splat(0);
     var result: [3]u64 = undefined;
-    if (termite_metal_host_vm_counters(&result) != 0) return error.VmCountersUnavailable;
+    if (antfly_metal_host_vm_counters(&result) != 0) return error.VmCountersUnavailable;
     return result;
 }
 

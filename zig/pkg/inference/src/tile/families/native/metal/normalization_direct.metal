@@ -13,9 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// native-program:entry termite_apply_head_rms_rope
+// native-program:entry antfly_apply_head_rms_rope
 // native-program:indent 11
-kernel void termite_apply_head_rms_rope(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device float *output [[buffer(2)]], constant termite_metal_head_rms_rope_params &p [[buffer(3)]], threadgroup float *shmem [[threadgroup(0)]], uint tid [[thread_index_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint head [[threadgroup_position_in_grid]]) {
+kernel void antfly_apply_head_rms_rope(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_head_rms_rope_params &p [[buffer(3)]], threadgroup float *shmem [[threadgroup(0)]], uint tid [[thread_index_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint head [[threadgroup_position_in_grid]]) {
     if (head >= p.total_heads || p.head_dim == 0u || p.rope_dim == 0u) return;
     uint base = head * p.head_dim;
     float inv_rms = antfly_rms_tree_inverse<float, false>(input, base, p.head_dim, p.eps, shmem, tid, tpg, nullptr, 0u);
@@ -23,7 +23,7 @@ kernel void termite_apply_head_rms_rope(device const float *input [[buffer(0)]],
         float value = input[base + d] * inv_rms * weight[d] * p.value_scale;
         if (p.rope_dim < 2u) { output[base + d] = value; continue; }
         uint idx0 = 0u; uint idx1 = 0u; uint j = 0u;
-        if (!termite_rope_pair_indices(d, p.head_dim, p.rope_dim, p.consecutive_pairs, idx0, idx1, j)) { output[base + d] = value; continue; }
+        if (!antfly_rope_pair_indices(d, p.head_dim, p.rope_dim, p.consecutive_pairs, idx0, idx1, j)) { output[base + d] = value; continue; }
         float x0 = input[base + idx0] * inv_rms * weight[idx0] * p.value_scale;
         float x1 = input[base + idx1] * inv_rms * weight[idx1] * p.value_scale;
         float freq = 1.0f / pow(p.theta, float(2u * j) / float(p.rope_dim));
@@ -36,9 +36,9 @@ kernel void termite_apply_head_rms_rope(device const float *input [[buffer(0)]],
         else output[base + d] = value;
     }
 }
-// native-program:entry termite_apply_head_rms_rope_hd128_sg
+// native-program:entry antfly_apply_head_rms_rope_hd128_sg
 // native-program:indent 11
-kernel void termite_apply_head_rms_rope_hd128_sg(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device float *output [[buffer(2)]], constant termite_metal_head_rms_rope_params &p [[buffer(3)]], ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]]) {
+kernel void antfly_apply_head_rms_rope_hd128_sg(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_head_rms_rope_params &p [[buffer(3)]], ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]]) {
     uint head = group * 4u + uint(sg);
     if (head >= p.total_heads) return;
     uint base = head * 128u;
@@ -55,9 +55,9 @@ kernel void termite_apply_head_rms_rope_hd128_sg(device const float *input [[buf
         output[base + 64u + j] = x0 * sn + x1 * c;
     }
 }
-// native-program:entry termite_nomic_pool_normalize
+// native-program:entry antfly_nomic_pool_normalize
 // native-program:indent 11
-kernel void termite_nomic_pool_normalize(device const float *hidden [[buffer(0)]], device const uint *mask [[buffer(1)]], device float *output [[buffer(2)]], constant termite_metal_nomic_pool_params &p [[buffer(3)]], threadgroup float *shmem [[threadgroup(0)]], uint tid [[thread_index_in_threadgroup]], uint b [[threadgroup_position_in_grid]]) {
+kernel void antfly_nomic_pool_normalize(device const float *hidden [[buffer(0)]], device const uint *mask [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_nomic_pool_params &p [[buffer(3)]], threadgroup float *shmem [[threadgroup(0)]], uint tid [[thread_index_in_threadgroup]], uint b [[threadgroup_position_in_grid]]) {
     if (b >= p.batch || p.seq_len == 0u || p.hidden_size == 0u) return;
     const uint threads = 256u; const uint token_base = b * p.seq_len;
     if (tid == 0u) { float count = 0.0f; for (uint t = 0u; t < p.seq_len; ++t) count += mask[token_base + t] != 0u ? 1.0f : 0.0f; shmem[0] = count; }
@@ -68,9 +68,9 @@ kernel void termite_nomic_pool_normalize(device const float *hidden [[buffer(0)]
     const float scale = (p.normalize != 0u && shmem[0] > 0.0f) ? rsqrt(shmem[0]) : 1.0f;
     for (uint d = tid; d < p.hidden_size; d += threads) output[b * p.hidden_size + d] *= scale;
 }
-// native-program:entry termite_norm_residual
+// native-program:entry antfly_norm_residual
 // native-program:indent 11
-kernel void termite_norm_residual(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device const float *residual [[buffer(2)]], device float *output [[buffer(3)]], constant termite_metal_norm_residual_params &p [[buffer(4)]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint row [[threadgroup_position_in_grid]]) {
+kernel void antfly_norm_residual(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device const float *residual [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_norm_residual_params &p [[buffer(4)]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint row [[threadgroup_position_in_grid]]) {
 #pragma clang fp contract(off)
     threadgroup float partials[32];
     uint base = row * p.dim; float sum = 0.0f;
@@ -84,9 +84,9 @@ kernel void termite_norm_residual(device const float *input [[buffer(0)]], devic
     if ((p.dim & 3u) == 0u) { for (uint v = tid; v < p.dim/4u; v += tpg) { uint c = v*4u, i = base+c; float4 x = float4(input[i],input[i+1u],input[i+2u],input[i+3u]); float4 w = float4(weight[c],weight[c+1u],weight[c+2u],weight[c+3u]); float4 r = float4(residual[i],residual[i+1u],residual[i+2u],residual[i+3u]); float4 y = (r + ((x*inv)*w)*p.norm_scale)*p.output_scale; output[i] = y.x; output[i+1u] = y.y; output[i+2u] = y.z; output[i+3u] = y.w; } }
     else { for (uint c = tid; c < p.dim; c += tpg) { float n = (input[base+c] * inv) * weight[c]; output[base+c] = (residual[base+c] + n * p.norm_scale) * p.output_scale; } }
 }
-// native-program:entry termite_normalize_embedding
+// native-program:entry antfly_normalize_embedding
 // native-program:indent 11
-kernel void termite_normalize_embedding(device float *values [[buffer(0)]], constant uint &dimensions [[buffer(1)]], uint t [[thread_index_in_threadgroup]], uint3 group [[threads_per_threadgroup]], uint3 row [[threadgroup_position_in_grid]]) {
+kernel void antfly_normalize_embedding(device float *values [[buffer(0)]], constant uint &dimensions [[buffer(1)]], uint t [[thread_index_in_threadgroup]], uint3 group [[threads_per_threadgroup]], uint3 row [[threadgroup_position_in_grid]]) {
     values += row.x * dimensions;
     threadgroup float scratch[256];
     uint n = group.x;
@@ -121,9 +121,9 @@ kernel void antfly_rotary_table(device float2 *out [[buffer(0)]], constant antfl
     else { float frequency = 1.0f / pow(p.theta, float(2u*j)/float(p.dim)); angle = position * frequency; }
     out[i] = float2(cos(angle), sin(angle));
 }
-// native-program:entry termite_embedding_head_prepare
+// native-program:entry antfly_embedding_head_prepare
 // native-program:indent 11
-kernel void termite_embedding_head_prepare(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]], device const int *ids [[buffer(2)]], device float *y [[buffer(3)]], constant termite_embedding_head_params &p [[buffer(4)]], device const float2 *rotary [[buffer(5)]], uint head [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void antfly_embedding_head_prepare(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]], device const int *ids [[buffer(2)]], device float *y [[buffer(3)]], constant antfly_embedding_head_params &p [[buffer(4)]], device const float2 *rotary [[buffer(5)]], uint head [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     uint row = head / p.heads, h = head % p.heads;
     uint src_row = p.gather == 1u ? uint(ids[row]) : row;
     uint base = src_row * p.stride + p.start + (h / (p.heads / p.source_heads)) * p.dim;
@@ -143,9 +143,9 @@ kernel void termite_embedding_head_prepare(device const float *x [[buffer(0)]], 
         y[head * p.dim + d] = value * p.scale;
     }
 }
-// native-program:entry termite_vision_norm_rope
+// native-program:entry antfly_vision_norm_rope
 // native-program:indent 11
-kernel void termite_vision_norm_rope(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device float *output [[buffer(2)]], constant termite_vision_norm_rope_params &p [[buffer(3)]], device const float2 *rotary [[buffer(4)]], uint head [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+kernel void antfly_vision_norm_rope(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_vision_norm_rope_params &p [[buffer(3)]], device const float2 *rotary [[buffer(4)]], uint head [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     uint heads = p.hidden / p.head_dim; uint row = head / heads; uint out_base = head * p.head_dim; uint base = row * (p.stride ? p.stride : p.hidden) + p.start + (head % heads) * p.head_dim;
     float inv = antfly_row_rms_simd_inverse(input,base,p.head_dim,p.eps,uint(lane));
     if (!p.rotate) { for (uint d=lane; d<p.head_dim; d+=32u) output[out_base+d]=input[base+d]*inv*(p.weighted ? weight[d] : 1.0f)*p.scale; return; }
@@ -161,9 +161,9 @@ kernel void termite_vision_norm_rope(device const float *input [[buffer(0)]], de
         output[out_base+b] = antfly_rotary_component<true,true>(x,y,c,s)*p.scale;
     }
 }
-// native-program:entry termite_apply_mrope
+// native-program:entry antfly_apply_mrope
 // native-program:indent 11
-kernel void termite_apply_mrope(device const float *input [[buffer(0)]], device const uint *positions [[buffer(1)]], device float *output [[buffer(2)]], constant termite_metal_mrope_params &p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {
+kernel void antfly_apply_mrope(device const float *input [[buffer(0)]], device const uint *positions [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_mrope_params &p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {
     bool packed_qkv = p.mode == 3u;
     uint components = packed_qkv ? p.head_dim / 2u : p.head_dim;
     uint chunk = gid / components;

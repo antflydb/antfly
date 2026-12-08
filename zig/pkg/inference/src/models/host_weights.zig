@@ -42,7 +42,7 @@ const backend_contracts = @import("../graph/backend_contracts.zig");
 const gemma4_runtime = @import("../architectures/gemma4_runtime.zig");
 
 pub fn directQuantEnabled() bool {
-    return !platform.env.getenvBool("TERMITE_NATIVE_DISABLE_DIRECT_QUANT");
+    return !platform.env.getenvBool("ANTFLY_NATIVE_DISABLE_DIRECT_QUANT");
 }
 
 pub fn glinerBaseWeightKey(full_name: []const u8) []const u8 {

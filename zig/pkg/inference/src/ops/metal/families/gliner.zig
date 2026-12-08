@@ -519,7 +519,7 @@ fn exerciseLegacyGlinerMps(mode: enum { parity, allocation }) !void {
             try std.testing.expectEqual(@as(u64, 0), metal_runtime_mod.runtimeMemorySnapshot(device_runtime).dense_linear_bytes);
             const slot = (try compute.ensureDynamicLinearSlot(wa, ba, dim, dim)) orelse return error.ExpectedMetalLinear;
             var device_info: metal_runtime_mod.MetalDeviceInfo = .{};
-            try std.testing.expectEqual(@as(c_int, 0), metal_runtime_mod.termite_metal_device_info_get(&device_info));
+            try std.testing.expectEqual(@as(c_int, 0), metal_runtime_mod.antfly_metal_device_info_get(&device_info));
             const after_slot = metal_runtime_mod.runtimeMemorySnapshot(device_runtime);
             const slot_bytes = (dim * dim + dim) * @sizeOf(f32);
             try std.testing.expectEqual(before_slot.shared_bytes + @as(u64, if (device_info.has_unified_memory != 0) slot_bytes else 0), after_slot.shared_bytes);

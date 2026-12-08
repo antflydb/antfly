@@ -17,7 +17,7 @@
 #ifdef ANTFLY_METAL_ROW_BASELINE_HEADER
 #include ANTFLY_METAL_ROW_BASELINE_HEADER
 #else
-#define antfly_row_baseline_shader_source termite_metal_shader_source
+#define antfly_row_baseline_shader_source antfly_metal_shader_source
 #endif
 
 static void require_row(bool ok, const char *what) {
@@ -66,8 +66,8 @@ static void row_benchmark(id<MTLCommandQueue> queue,id<MTLComputePipelineState> 
 // comparing the frozen shader and an independent reference on tail widths.
 static void qualify_shared_rows(id<MTLDevice> device,id<MTLCommandQueue> queue,
     id<MTLLibrary> old,id<MTLLibrary> current,unsigned precise,bool bench) {
-    const char *names[]={"termite_slice_last_dim_f32_2d","termite_concat_lastdim_f32_2d",
-        "termite_gliner_word_embeddings_f32","termite_apply_rms_norm_rows_reduce","termite_apply_layer_norm_rows"};
+    const char *names[]={"antfly_slice_last_dim_f32_2d","antfly_concat_lastdim_f32_2d",
+        "antfly_gliner_word_embeddings_f32","antfly_apply_rms_norm_rows_reduce","antfly_apply_layer_norm_rows"};
     for(unsigned family=0;family<5;family++) for(unsigned shape=0;shape<4;shape++) {
         unsigned width=(unsigned[]){1,3,33,257}[shape],rows=(unsigned[]){1,7,64,257}[shape];
         if(family==2) rows=12;
@@ -85,23 +85,23 @@ static void qualify_shared_rows(id<MTLDevice> device,id<MTLCommandQueue> queue,
         unsigned char params[32]={0};size_t size;NSUInteger pi,groups,threads=256,scratch=0;
         NSArray<id<MTLBuffer>> *bufa,*bufb;
         if(family==0){
-            termite_metal_slice_last_dim_f32_2d_params p={rows,width+2,1,width};
+            antfly_metal_slice_last_dim_f32_2d_params p={rows,width+2,1,width};
             memcpy(params,&p,sizeof p);size=sizeof p;pi=2;
             bufa=@[input,outa];bufb=@[input,outb];groups=(out_count+255)/256;
         }else if(family==1){
-            termite_metal_concat_lastdim_f32_2d_params p={rows,width,width+1,0};
+            antfly_metal_concat_lastdim_f32_2d_params p={rows,width,width+1,0};
             memcpy(params,&p,sizeof p);size=sizeof p;pi=3;
             bufa=@[input,second,outa];bufb=@[input,second,outb];groups=(out_count+255)/256;
         }else if(family==2){
-            termite_metal_gliner_word_embeddings_f32_params p={3,9,width,4};
+            antfly_metal_gliner_word_embeddings_f32_params p={3,9,width,4};
             memcpy(params,&p,sizeof p);size=sizeof p;pi=3;
             bufa=@[input,mask,outa];bufb=@[input,mask,outb];groups=(out_count+255)/256;
         }else if(family==3){
-            termite_metal_apply_row_norm_params p={rows,width,1e-5f};
+            antfly_metal_apply_row_norm_params p={rows,width,1e-5f};
             memcpy(params,&p,sizeof p);size=sizeof p;pi=3;scratch=256*4;groups=rows;
             bufa=@[input,weight,outa];bufb=@[input,weight,outb];
         }else{
-            termite_metal_apply_layer_norm_params p={width,1e-5f};
+            antfly_metal_apply_layer_norm_params p={width,1e-5f};
             memcpy(params,&p,sizeof p);size=sizeof p;pi=4;scratch=512*4;groups=rows;
             bufa=@[input,weight,bias,outa];bufb=@[input,weight,bias,outb];
         }
@@ -143,11 +143,11 @@ int main(int argc,const char **argv) { @autoreleasepool {
         id<MTLLibrary> old=[device newLibraryWithSource:antfly_row_baseline_shader_source() options:opts error:&error];
         if(!old) fprintf(stderr,"%s\n",error.localizedDescription.UTF8String);
         require_row(old!=nil,"baseline library");
-        id<MTLLibrary> current=[device newLibraryWithSource:termite_metal_shader_source() options:opts error:&error];
+        id<MTLLibrary> current=[device newLibraryWithSource:antfly_metal_shader_source() options:opts error:&error];
         if(!current) fprintf(stderr,"%s\n",error.localizedDescription.UTF8String);
         require_row(current!=nil,"candidate library");
         qualify_shared_rows(device,queue,old,current,precise,bench);
-        const char *names[]={"antfly_audio_frontend","termite_gemma4_audio_channel_norm_relu","termite_embedding_head_prepare","termite_vision_norm_rope","termite_apply_head_rms_rope_hd128_sg"};
+        const char *names[]={"antfly_audio_frontend","antfly_gemma4_audio_channel_norm_relu","antfly_embedding_head_prepare","antfly_vision_norm_rope","antfly_apply_head_rms_rope_hd128_sg"};
         for(unsigned family=0;family<5;family++) for(unsigned shape=0;shape<4;shape++) {
             if (precise*20+family*4+shape < (unsigned)(getenv("ANTFLY_ROW_START_CASE")?atoi(getenv("ANTFLY_ROW_START_CASE")):0)) continue;
             NSString *name=[NSString stringWithUTF8String:names[family]];
@@ -170,18 +170,18 @@ int main(int argc,const char **argv) { @autoreleasepool {
             NSArray<id<MTLBuffer>> *bufa=nil,*bufb=nil;
             if(family<2) {
                 if(family==0) { antfly_audio_frontend_params p={3,rows,width,0,1e-5f,2};memcpy(params,&p,sizeof p);size=sizeof p;groups=(rows*2+63)/64; }
-                else { termite_metal_gemma4_audio_channel_norm_params p={.channels=width,.positions=rows,.eps=1e-5f};memcpy(params,&p,sizeof p);size=sizeof p; }
+                else { antfly_metal_gemma4_audio_channel_norm_params p={.channels=width,.positions=rows,.eps=1e-5f};memcpy(params,&p,sizeof p);size=sizeof p; }
                 bufa=@[input,weight,outa];bufb=@[input,weight,outb];
             } else if(family==2) {
-                termite_embedding_head_params p={rows,rows,heads/2,heads,width,rows,stride,start,shape>1,shape==3?1:0,shape!=1,1e-6f,10000,0.7f,shape==3};
+                antfly_embedding_head_params p={rows,rows,heads/2,heads,width,rows,stride,start,shape>1,shape==3?1:0,shape!=1,1e-6f,10000,0.7f,shape==3};
                 memcpy(params,&p,sizeof p);size=sizeof p;pi=4;groups=rows*heads;threads=32;
                 bufa=@[input,weight,indices,outa,rotary,rotary];bufb=@[input,weight,indices,outb,rotary,rotary];
             } else if(family==3) {
-                termite_vision_norm_rope_params p={rows,heads*width,width,rows,1,1e-6f,10000,0.7f,stride,start,shape>1,shape!=1,shape==3};
+                antfly_vision_norm_rope_params p={rows,heads*width,width,rows,1,1e-6f,10000,0.7f,stride,start,shape>1,shape!=1,shape==3};
                 memcpy(params,&p,sizeof p);size=sizeof p;groups=rows*heads;threads=32;
                 bufa=@[input,weight,outa,rotary,rotary];bufb=@[input,weight,outb,rotary,rotary];
             } else {
-                termite_metal_head_rms_rope_params p={rows*heads,width,width,3,10000,1,1e-6f,0.7f,0,heads,rows};
+                antfly_metal_head_rms_rope_params p={rows*heads,width,width,3,10000,1,1e-6f,0.7f,0,heads,rows};
                 memcpy(params,&p,sizeof p);size=sizeof p;groups=(rows*heads+3)/4;threads=128;
                 bufa=@[input,weight,outa];bufb=@[input,weight,outb];
             }

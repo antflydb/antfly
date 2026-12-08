@@ -32,7 +32,7 @@ from profile_metal_gemma4_a4b import parse_log
 
 
 PREFILL = {
-    "attention": "TERMITE_METAL_ENABLE_A4B_FLASH_PREFILL_HD256",
+    "attention": "ANTFLY_METAL_ENABLE_A4B_FLASH_PREFILL_HD256",
     "rms": "ANTFLY_INFERENCE_METAL_RESIDENT_ORDERED_PREFILL_NORM",
     "scalar32": "ANTFLY_INFERENCE_METAL_SCALAR_NORM_SIMDGROUP",
 }
@@ -232,7 +232,7 @@ def main():
     clean = {
         k: v
         for k, v in os.environ.items()
-        if not k.startswith(("TERMITE_", "ANTFLY_", "A4B_", "DYLD_INSERT_LIBRARIES"))
+        if not k.startswith(("ANTFLY_", "A4B_", "DYLD_INSERT_LIBRARIES"))
     }
     manifest = {}
     for field in (
@@ -284,17 +284,17 @@ def main():
             )
             if engine == "native" and profile:
                 env.update(
-                    TERMITE_METAL_TRACE_DISPATCH_PROFILE="1",
-                    TERMITE_METAL_STAGE_TIMING="1",
-                    TERMITE_METAL_STAGE_TIMING_A4B_DETAIL="1",
-                    TERMITE_METAL_STAGE_TIMING_ROOFLINE="1",
-                    TERMITE_METAL_STAGE_TIMING_A4B_LAYER="15",
-                    TERMITE_METAL_STAGE_TIMING_DECODE_START="8",
-                    TERMITE_METAL_STAGE_TIMING_DECODE_STRIDE="64",
-                    TERMITE_METAL_STAGE_TIMING_DECODE_MAX="8",
-                    TERMITE_METAL_STAGE_TIMING_LOG_FRAMES="1",
-                    TERMITE_METAL_TRACE_DECODER_RUNTIME_DECODE="1",
-                    TERMITE_GEN_STAGE_DEBUG="1",
+                    ANTFLY_METAL_TRACE_DISPATCH_PROFILE="1",
+                    ANTFLY_METAL_STAGE_TIMING="1",
+                    ANTFLY_METAL_STAGE_TIMING_A4B_DETAIL="1",
+                    ANTFLY_METAL_STAGE_TIMING_ROOFLINE="1",
+                    ANTFLY_METAL_STAGE_TIMING_A4B_LAYER="15",
+                    ANTFLY_METAL_STAGE_TIMING_DECODE_START="8",
+                    ANTFLY_METAL_STAGE_TIMING_DECODE_STRIDE="64",
+                    ANTFLY_METAL_STAGE_TIMING_DECODE_MAX="8",
+                    ANTFLY_METAL_STAGE_TIMING_LOG_FRAMES="1",
+                    ANTFLY_METAL_TRACE_DECODER_RUNTIME_DECODE="1",
+                    ANTFLY_GEN_STAGE_DEBUG="1",
                 )
         with args.model.open("rb") as f:
             while f.read(8 << 20):
@@ -390,7 +390,7 @@ def main():
             widths = {
                 d[4]
                 for d in dispatches
-                if d[0] == "termite_q4_0_linear_id_a4b_" + suffix
+                if d[0] == "antfly_q4_0_linear_id_a4b_" + suffix
             }
             if widths not in ({64}, {128}):
                 raise ValueError(
@@ -398,7 +398,7 @@ def main():
                 )
             schedules[key] = widths == {128}
         observed_rms = any(
-            d[:3] == ["termite_apply_rms_norm_rows", 32, 870] for d in dispatches
+            d[:3] == ["antfly_apply_rms_norm_rows", 32, 870] for d in dispatches
         )
         observed_flash = any(
             d[0] == "antfly_paged_attention_prefill_flash_generated_msl_v1"
@@ -407,7 +407,7 @@ def main():
         schedules.update(
             rms=observed_rms,
             scalar32=any(
-                d[:5] == ["termite_apply_rms_norm_rows", 870, 1, 1, 32]
+                d[:5] == ["antfly_apply_rms_norm_rows", 870, 1, 1, 32]
                 for d in dispatches
             ),
             attention=observed_flash,

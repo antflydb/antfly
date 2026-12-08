@@ -127,9 +127,9 @@ Local ggml inspection on 2026-05-01 confirmed the production shape:
   correctness-equivalent and keeps future kernel work aligned with the reference,
   even though this swap alone did not improve the 16-token Gemma4 decode anchor.
   The previous Q8_0 qLen=1 reduce kernel has been removed from the runtime so
-  single-row Q8_0 dispatch has one implementation: `termite_q8_0_linear_mmv`.
+  single-row Q8_0 dispatch has one implementation: `antfly_q8_0_linear_mmv`.
   The Q8_0 pair and QKV qLen=1 kernels now use the same naming convention
-  (`termite_q8_0_pair_linear_mmv`, `termite_q8_0_qkv_linear_mmv`) because they
+  (`antfly_q8_0_pair_linear_mmv`, `antfly_q8_0_qkv_linear_mmv`) because they
   are the same MMV-style shared-memory dispatch shape, not scalar fallbacks.
   A trial switch of the Q8_0 gate/up activation qLen=1 path from the old
   `1r_ext` kernel to the shared-memory `reduce4` shape preserved token IDs but
@@ -257,7 +257,7 @@ now documented in Production Architecture below.
 
 **Known gaps**
 - Active-frame batching still falls back to a conservative safe oracle via
-  `TERMITE_METAL_DISABLE_GATED_FAMILY_RUNTIME_PREFILL_BLOCK=1` (see Debug And
+  `ANTFLY_METAL_DISABLE_GATED_FAMILY_RUNTIME_PREFILL_BLOCK=1` (see Debug And
   Rollback Env Vars) — a correctness guard, not the target shape.
 - Broadening planned paged-attention/FFN block coverage for qLen>1 prefill
   beyond the safe staged fallback remains the main open item (see the opening
@@ -337,7 +337,7 @@ Run the comparable Antfly inference commands through the debug wrapper so a bad 
 run leaves a bundle:
 
 ```sh
-TERMITE_GRAPH_EXECUTOR_STATS=1 \
+ANTFLY_GRAPH_EXECUTOR_STATS=1 \
 bash pkg/inference/scripts/debug_metal_command.sh command \
   --label termite-gemma4-metal-pp10-tg1 \
   --timeout 60 \
@@ -358,8 +358,8 @@ bash pkg/inference/scripts/debug_metal_command.sh command \
 For A/B checks against the gated-FFN fusion:
 
 ```sh
-TERMITE_METAL_DISABLE_GATED_FFN_GRAPH_FUSION=1 \
-TERMITE_GRAPH_EXECUTOR_STATS=1 \
+ANTFLY_METAL_DISABLE_GATED_FFN_GRAPH_FUSION=1 \
+ANTFLY_GRAPH_EXECUTOR_STATS=1 \
 bash pkg/inference/scripts/debug_metal_command.sh command \
   --label termite-gemma4-metal-pp10-tg1-no-gated-ffn-fusion \
   --timeout 60 \
@@ -568,42 +568,42 @@ Default-on:
 
 - Single-linear SG-v2: vectorized Q8_0 block dequantization, direct simdgroup
   matrix loads, barrier-free 32-row bulk store, separate ragged tail.
-  Rollback `TERMITE_METAL_DISABLE_Q8_0_SG_V2=1`.
+  Rollback `ANTFLY_METAL_DISABLE_Q8_0_SG_V2=1`.
 - Fused gate+up SG-v2: one activation tile feeds both Q8_0 projections plus the
   SiLU/multiply epilogue (f32 and f16-output variants), removing duplicate
-  activation traffic. Rollback `TERMITE_METAL_DISABLE_Q8_PAIR_ACTIVATION_SG_V2=1`.
+  activation traffic. Rollback `ANTFLY_METAL_DISABLE_Q8_PAIR_ACTIVATION_SG_V2=1`.
 - F32-input M64 single-linear schedule: 64 rows x 64 output columns, eight
   simdgroups, K=32 panels, separate bulk/tail stores.
-  Rollback `TERMITE_METAL_DISABLE_Q8_0_SG_M64=1`.
+  Rollback `ANTFLY_METAL_DISABLE_Q8_0_SG_M64=1`.
 - Zero-bias elision: qwen3 GGUF slots carry synthesized zero biases, so skipping
   the add is a correctness-preserving identity.
-  Rollback `TERMITE_METAL_DISABLE_ZERO_BIAS_ELISION=1`.
+  Rollback `ANTFLY_METAL_DISABLE_ZERO_BIAS_ELISION=1`.
 - `tryDeviceQuantizedGatedFfnResidual` batched Q8_0 device-encode path replaces
   the per-row loop and cuts dispatch count on long sequences.
-  Rollback (forces the per-row path) `TERMITE_METAL_FORCE_Q8_0_GATED_FFN_ROWWISE=1`.
-- `termite_attention_f32_dense_causal_sg[_q16]` flash attention replaces naive
+  Rollback (forces the per-row path) `ANTFLY_METAL_FORCE_Q8_0_GATED_FFN_ROWWISE=1`.
+- `antfly_attention_f32_dense_causal_sg[_q16]` flash attention replaces naive
   and tiled f32 attention for full causal self-attention from position zero.
   Eligibility: `q_len >= 8`, no bias/mask/window, `head_dim % 32 == 0`; the q16
   variant needs `q_len >= 16` and `head_dim <= 128`.
-  Rollback `TERMITE_METAL_DISABLE_DENSE_CAUSAL_SG_ATTENTION=1`, or
-  `TERMITE_METAL_DISABLE_DENSE_CAUSAL_SG_ATTENTION_Q16=1` for the q16 variant only.
-- f16 K/V flash attention (`termite_attention_f32_dense_causal_sg_q16_f16kv`):
+  Rollback `ANTFLY_METAL_DISABLE_DENSE_CAUSAL_SG_ATTENTION=1`, or
+  `ANTFLY_METAL_DISABLE_DENSE_CAUSAL_SG_ATTENTION_Q16=1` for the q16 variant only.
+- f16 K/V flash attention (`antfly_attention_f32_dense_causal_sg_q16_f16kv`):
   per-layer f32->f16 K/V convert into two persistent private buffers, direct
   device simdgroup loads, staged tail chunk.
-  Rollback `TERMITE_METAL_DISABLE_DENSE_CAUSAL_SG_ATTENTION_F16KV=1`.
+  Rollback `ANTFLY_METAL_DISABLE_DENSE_CAUSAL_SG_ATTENTION_F16KV=1`.
 
 Measured and refuted as defaults, kept opt-in for future hardware or schedule
 work (do not re-propose as defaults without new evidence):
 
 - F16-input M64 single-linear schedule was slower than the default f16-input
   SG-v2 M32 route at long sequence lengths.
-  Opt-in `TERMITE_METAL_ENABLE_Q8_0_SG_M64_F16=1`.
+  Opt-in `ANTFLY_METAL_ENABLE_Q8_0_SG_M64_F16=1`.
 - Sharing one activation tile across the QKV K/V projections was neutral.
-  Opt-in `TERMITE_METAL_ENABLE_Q8_KV_PAIR_SG=1`.
+  Opt-in `ANTFLY_METAL_ENABLE_Q8_KV_PAIR_SG=1`.
 - GQA head-pair attention (`..._sg_q16_f16kv_gqa2`, K/V reads shared across two
   query heads per 256-thread threadgroup) was materially slower because its
   threadgroup footprint halves occupancy.
-  Opt-in `TERMITE_METAL_ENABLE_DENSE_CAUSAL_SG_ATTENTION_GQA_PAIR=1`.
+  Opt-in `ANTFLY_METAL_ENABLE_DENSE_CAUSAL_SG_ATTENTION_GQA_PAIR=1`.
 - Preferring the split mm_sg route over the fused scalar
   `q8_0_pair_activation_multiply_mm` for gate+up at rows >= 129 was slower
   end-to-end; the fused kernel's per-row-group weight re-reads stay
@@ -611,7 +611,7 @@ work (do not re-propose as defaults without new evidence):
 
 ### Gemma 4 A4B High-Memory Bundle
 
-`TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH` is the opt-in, off-by-default
+`ANTFLY_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH` is the opt-in, off-by-default
 umbrella for Gemma 4 26B-A4B Metal decode. It bundles: a no-copy model-wide
 Metal buffer backed by a residency set, mapped routed-expert weights, fused
 expert gate/up activation, cached adjusted norm weights, zero-bias elision,
@@ -622,12 +622,12 @@ local (16 query heads, 8 KV heads, head dim 256, window 1024) and global (16
 query heads, 2 KV heads, head dim 512) geometries at KV lengths of 512 or
 more, the register-based route-select kernel, the prepared A4B
 concurrent-hazard executor, and the Q6_K NR4/NSG1 LM head. Every component
-has its own `TERMITE_METAL_DISABLE_A4B_*` rollback (for example
-`TERMITE_METAL_DISABLE_A4B_DECODE_GQA_SPLIT_FRAME_SCRATCH=1` for the
+has its own `ANTFLY_METAL_DISABLE_A4B_*` rollback (for example
+`ANTFLY_METAL_DISABLE_A4B_DECODE_GQA_SPLIT_FRAME_SCRATCH=1` for the
 frame-owned split-GQA scratch that lets frame N+1 encode while frame N is
-still submitted, or `TERMITE_METAL_DISABLE_A4B_ROUTE_SELECT_REGISTER=1` for
+still submitted, or `ANTFLY_METAL_DISABLE_A4B_ROUTE_SELECT_REGISTER=1` for
 the route selector). The backend-owned prepared executor itself additionally
-requires `TERMITE_METAL_ENABLE_A4B_PREPARED_DECODE=1`. Both opt-ins default
+requires `ANTFLY_METAL_ENABLE_A4B_PREPARED_DECODE=1`. Both opt-ins default
 off.
 
 ### M4 Serving Defaults
@@ -640,12 +640,12 @@ the prepared-frame rollback switches.
 
 | Feature | Default eligibility | Set to `0` to roll back |
 |---|---|---|
-| Qwen Q8_0 short projections, norms, and encoder scope | Eligible dense text embedding; admitted bounded workspace; existing row/shape checks | `TERMITE_METAL_ENABLE_Q8_0_SMALL_ROWS` |
-| Qwen head norm/rotary | Bounded 9–64 rows, HD128, full rotary, supported head count/SIMD width | `TERMITE_METAL_ENABLE_QWEN3_HEAD_NORM_SG` |
-| Qwen bounded batching/admission | Eligible resident dense Qwen3 embedder; dynamic unpadded tokenizer; no projection | `TERMITE_METAL_ENABLE_QWEN3_EMBED_BATCHING` |
-| Gemma4 E2B local flash prefill | Exact E2B MQA HD256/window-512 geometry | `TERMITE_METAL_ENABLE_E2B_FLASH_PREFILL_HD256` |
-| E2B aligned Q4_0 projections | E2B dimensions, dtype, buffer alignment and pipeline checks | `TERMITE_METAL_ENABLE_E2B_Q4_0_MM_SG_ALIGNED` |
-| E2B fused Q4_0 gate/up | E2B FFN dimensions and pipeline checks | `TERMITE_METAL_ENABLE_E2B_Q4_0_PAIR_ACTIVATION_MM` |
+| Qwen Q8_0 short projections, norms, and encoder scope | Eligible dense text embedding; admitted bounded workspace; existing row/shape checks | `ANTFLY_METAL_ENABLE_Q8_0_SMALL_ROWS` |
+| Qwen head norm/rotary | Bounded 9–64 rows, HD128, full rotary, supported head count/SIMD width | `ANTFLY_METAL_ENABLE_QWEN3_HEAD_NORM_SG` |
+| Qwen bounded batching/admission | Eligible resident dense Qwen3 embedder; dynamic unpadded tokenizer; no projection | `ANTFLY_METAL_ENABLE_QWEN3_EMBED_BATCHING` |
+| Gemma4 E2B local flash prefill | Exact E2B MQA HD256/window-512 geometry | `ANTFLY_METAL_ENABLE_E2B_FLASH_PREFILL_HD256` |
+| E2B aligned Q4_0 projections | E2B dimensions, dtype, buffer alignment and pipeline checks | `ANTFLY_METAL_ENABLE_E2B_Q4_0_MM_SG_ALIGNED` |
+| E2B fused Q4_0 gate/up | E2B FFN dimensions and pipeline checks | `ANTFLY_METAL_ENABLE_E2B_Q4_0_PAIR_ACTIVATION_MM` |
 | E2B resident nucleus sampling | Exact E2B geometry and a supported compiled Metal sampling request | `ANTFLY_INFERENCE_METAL_RESIDENT_NUCLEUS` |
 
 Empty, `false`, `no`, and `off` also disable these flags. Feature-specific
@@ -706,7 +706,7 @@ two-stage parallel argmax plus parallel-reduce final RMS in the tail.
 
 Open:
 
-- [ ] Retire `termite_metal_select_q8_0_linear_dispatch` after the Metal encoder
+- [ ] Retire `antfly_metal_select_q8_0_linear_dispatch` after the Metal encoder
   consumes the shared planned quant matmul metadata directly.
 - [ ] Replace the scratch-only graph plan with a runtime-owned command plan:
   op records, resource ranges, encoder scopes, explicit barriers, and planned
@@ -760,7 +760,7 @@ reports selected operators and explicit fallback counts.
 |---|---|---|
 | `mul_mv` / `mul_mv_ext` | Q8_0 qLen=1 and r2/r3/r4/r5-specialized qLen=2..5 (`NONE`, pair, gate/up activation); packed row-1 `mul_mv` for Q5_0, Q4_1, Q5_1, Q8_1, Q8_K, IQ4_NL, IQ4_XS, MXFP4 | Production-quality shared format-helper kernels replacing the Q8_0 reducers; `mul_mv_ext` for non-Q8 formats; `mul_mv` for the remaining scalar-only formats |
 | `mul_mm` | Q8_0 qLen>8 routes through the shared bucket | ggml-quality simdgroup GEMM for Q8_0; `mul_mm` for the broader quant set |
-| `get_rows` / `set_rows` / `cpy_q_to_f32` / `cpy_f32_to_q` | Format-tagged prepared-slot kernels for Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q8_1, Q4_K, Q5_K, Q6_K (Q4_1/Q5_1/Q8_1 writeback included); quantized embedding lookup, `takeRows`, and packed `fused_take_rows` use `get_rows` | IQ, MXFP4, NVFP4 row/copy kernels; replace the active-frame hidden ping-pong/returned-output pattern with planned scratch/output slots; a true strided PLE operand; the shared-KV setup miss visible under `TERMITE_METAL_TRACE_Q80_BLOCK=1` |
+| `get_rows` / `set_rows` / `cpy_q_to_f32` / `cpy_f32_to_q` | Format-tagged prepared-slot kernels for Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q8_1, Q4_K, Q5_K, Q6_K (Q4_1/Q5_1/Q8_1 writeback included); quantized embedding lookup, `takeRows`, and packed `fused_take_rows` use `get_rows` | IQ, MXFP4, NVFP4 row/copy kernels; replace the active-frame hidden ping-pong/returned-output pattern with planned scratch/output slots; a true strided PLE operand; the shared-KV setup miss visible under `ANTFLY_METAL_TRACE_Q80_BLOCK=1` |
 | Attention | `attention_flash`, `attention_paged`, `attention_quantized_kv` command ops; format-aware `attention_paged` kernel (causal/sliding mask, sinks, softcap, f32/f16/int8/Polar4/Turbo3 slots) fed by an in-frame `decode_kv_seed` op; dense f32 `fused_sdpa` executed by `metal_partition_executor` through a planned operator record | Arbitrary mask/bias; replace the older f32 tiled helper wherever the paged operator is eligible; physical page tables and graph-owned encoding for qLen>1 quantized-KV prompts |
 | Graph execution | Active row-1 layer/tail command loops validate `operator`/`format` fields and fail closed when a planned contract is present but the direct block is unavailable | Replace more helper entry points with generic operator encoders and add real non-Q8 kernels behind the same records; keep generic fallback only as an explicit unsupported-format/diagnostic path |
 
@@ -922,7 +922,7 @@ env TIMEOUT_SECS=180 LABEL=metal-gemma4-mapped-quant-default \
   --max-tokens 4 --print-token-ids --print-timing
 
 env TIMEOUT_SECS=180 LABEL=metal-gemma4-private-quant-baseline \
-  TERMITE_METAL_DISABLE_MAPPED_QUANT_WEIGHTS=1 \
+  ANTFLY_METAL_DISABLE_MAPPED_QUANT_WEIGHTS=1 \
   bash pkg/inference/scripts/debug_metal_command.sh command --api-validate \
   --cwd "$ANTFLY_REPO/zig" \
   -- ./pkg/inference/zig-out/bin/antfly inference generate \
@@ -931,7 +931,7 @@ env TIMEOUT_SECS=180 LABEL=metal-gemma4-private-quant-baseline \
   --max-tokens 4 --print-token-ids --print-timing
 
 env TIMEOUT_SECS=180 LABEL=metal-gemma4-force-mapped-quant \
-  TERMITE_METAL_FORCE_MAPPED_QUANT_WEIGHTS=1 \
+  ANTFLY_METAL_FORCE_MAPPED_QUANT_WEIGHTS=1 \
   bash pkg/inference/scripts/debug_metal_command.sh command --api-validate \
   --cwd "$ANTFLY_REPO/zig" \
   -- ./pkg/inference/zig-out/bin/antfly inference generate \
@@ -950,22 +950,22 @@ The 4-token Gemma4 anchor should remain:
 
 | Variable | Effect |
 |---|---|
-| `TERMITE_METAL_TRACE_FRAME=1` / `=all` | Dumps the last frame's `region x source` compute-encoder matrix; `all` also includes small prefill/setup frames. |
-| `TERMITE_METAL_TRACE_FRAME_BLITS=1` | Traces frame blit-encoder attribution. |
-| `TERMITE_METAL_TRACE_GRAPH_PLAN=1` / `=all` | Prints graph-plan commit summaries; `all` also prints requested slot sizes. |
-| `TERMITE_METAL_TRACE_Q80_BLOCK=1` | Traces the Q8_0 direct block path, including shared-KV setup misses. |
-| `TERMITE_GRAPH_EXECUTOR_STATS=1` | Prints graph executor stats: commands, planned commands, encoder/fallback counts. |
-| `TERMITE_DEBUG_METAL_TIMING=1` | Prints detailed per-frame Metal timing (begins/submits/wait_ms/gpu_ms/encoder counts). |
-| `TERMITE_METAL_DISABLE_MAPPED_QUANT_WEIGHTS=1` | Forces private-upload quant weight storage instead of no-copy mapped buffers, for A/B timing. |
-| `TERMITE_METAL_FORCE_MAPPED_QUANT_WEIGHTS=1` | Forces no-copy mapped quant weight storage even when the default heuristic would use private upload. |
-| `TERMITE_METAL_DISABLE_GATED_FFN_GRAPH_FUSION=1` | Rollback for the default-on fused gated-FFN graph path. |
-| `TERMITE_METAL_DISABLE_ATTENTION_OUTPUT_RESIDUAL_GRAPH_FUSION=1` | Rollback for the default-on fused attention-output-residual graph path. |
-| `TERMITE_METAL_DISABLE_GATED_FAMILY_RUNTIME_PREFILL_BLOCK=1` | Forces the safe staged prefill path, disabling both the decoder-runtime layer frame and the backend-owned active decode frame. This is a correctness guard, not the target runtime shape. |
+| `ANTFLY_METAL_TRACE_FRAME=1` / `=all` | Dumps the last frame's `region x source` compute-encoder matrix; `all` also includes small prefill/setup frames. |
+| `ANTFLY_METAL_TRACE_FRAME_BLITS=1` | Traces frame blit-encoder attribution. |
+| `ANTFLY_METAL_TRACE_GRAPH_PLAN=1` / `=all` | Prints graph-plan commit summaries; `all` also prints requested slot sizes. |
+| `ANTFLY_METAL_TRACE_Q80_BLOCK=1` | Traces the Q8_0 direct block path, including shared-KV setup misses. |
+| `ANTFLY_GRAPH_EXECUTOR_STATS=1` | Prints graph executor stats: commands, planned commands, encoder/fallback counts. |
+| `ANTFLY_DEBUG_METAL_TIMING=1` | Prints detailed per-frame Metal timing (begins/submits/wait_ms/gpu_ms/encoder counts). |
+| `ANTFLY_METAL_DISABLE_MAPPED_QUANT_WEIGHTS=1` | Forces private-upload quant weight storage instead of no-copy mapped buffers, for A/B timing. |
+| `ANTFLY_METAL_FORCE_MAPPED_QUANT_WEIGHTS=1` | Forces no-copy mapped quant weight storage even when the default heuristic would use private upload. |
+| `ANTFLY_METAL_DISABLE_GATED_FFN_GRAPH_FUSION=1` | Rollback for the default-on fused gated-FFN graph path. |
+| `ANTFLY_METAL_DISABLE_ATTENTION_OUTPUT_RESIDUAL_GRAPH_FUSION=1` | Rollback for the default-on fused attention-output-residual graph path. |
+| `ANTFLY_METAL_DISABLE_GATED_FAMILY_RUNTIME_PREFILL_BLOCK=1` | Forces the safe staged prefill path, disabling both the decoder-runtime layer frame and the backend-owned active decode frame. This is a correctness guard, not the target runtime shape. |
 | `ANTFLY_INFERENCE_ALLOW_BROAD_METAL_TEST=1` | Overrides the debug wrapper's refusal to run unfiltered `zig build test` in `command` mode (which has produced SoC watchdog reboots); use `unit` mode instead by default. |
 | `ANTFLY_INFERENCE_METAL_SKIP_POSTCAPTURE=1` | Skips post-capture log/DiagnosticReports collection during `unit` isolation, for reboot bisection. |
-| `TERMITE_METAL_DISABLE_Q8_0_SG_V2=1` / `..._Q8_PAIR_ACTIVATION_SG_V2=1` / `..._Q8_0_SG_M64=1` / `..._ZERO_BIAS_ELISION=1` / `TERMITE_METAL_FORCE_Q8_0_GATED_FFN_ROWWISE=1` | Rollbacks for the default-on Qwen3 embedding Q8_0 kernels; see Qwen3 Embedding Q8_0 Kernel Defaults. |
-| `TERMITE_METAL_DISABLE_DENSE_CAUSAL_SG_ATTENTION=1` / `..._Q16=1` / `..._F16KV=1` | Rollbacks for the default-on dense causal flash-attention kernels. |
-| `TERMITE_METAL_ENABLE_Q8_0_SG_M64_F16=1` / `TERMITE_METAL_ENABLE_Q8_KV_PAIR_SG=1` / `TERMITE_METAL_ENABLE_DENSE_CAUSAL_SG_ATTENTION_GQA_PAIR=1` | Opt-in for refuted kernel candidates; constructed only when set. |
+| `ANTFLY_METAL_DISABLE_Q8_0_SG_V2=1` / `..._Q8_PAIR_ACTIVATION_SG_V2=1` / `..._Q8_0_SG_M64=1` / `..._ZERO_BIAS_ELISION=1` / `ANTFLY_METAL_FORCE_Q8_0_GATED_FFN_ROWWISE=1` | Rollbacks for the default-on Qwen3 embedding Q8_0 kernels; see Qwen3 Embedding Q8_0 Kernel Defaults. |
+| `ANTFLY_METAL_DISABLE_DENSE_CAUSAL_SG_ATTENTION=1` / `..._Q16=1` / `..._F16KV=1` | Rollbacks for the default-on dense causal flash-attention kernels. |
+| `ANTFLY_METAL_ENABLE_Q8_0_SG_M64_F16=1` / `ANTFLY_METAL_ENABLE_Q8_KV_PAIR_SG=1` / `ANTFLY_METAL_ENABLE_DENSE_CAUSAL_SG_ATTENTION_GQA_PAIR=1` | Opt-in for refuted kernel candidates; constructed only when set. |
 
 ## Crash Debug Tooling
 

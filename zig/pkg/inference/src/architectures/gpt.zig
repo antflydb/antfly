@@ -368,7 +368,7 @@ fn cudaDecoderSlotOverrideLevel() usize {
 }
 
 fn cudaGemmaPreparedLayers(configured_layers: usize) usize {
-    const configured = platform.env.getenvUsize("TERMITE_MLX_RAW_METAL_WHOLE_TOKEN_GATED_LAYERS") orelse configured_layers;
+    const configured = platform.env.getenvUsize("ANTFLY_MLX_RAW_METAL_WHOLE_TOKEN_GATED_LAYERS") orelse configured_layers;
     return @min(configured_layers, configured);
 }
 
@@ -477,29 +477,29 @@ fn maybePrepareCudaGemmaDecoderOverrides(
 }
 
 fn qwen3VlMetalPrefillFastPathEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_QWEN3VL_PREPARED_SLOTS", false) and
-        platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_QWEN3VL_PREFILL_FRAME", false) and
-        !platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_QWEN3VL_PREFILL_FAST_PATH", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_QWEN3VL_PREPARED_SLOTS", false) and
+        platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_QWEN3VL_PREFILL_FRAME", false) and
+        !platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_QWEN3VL_PREFILL_FAST_PATH", false);
 }
 
 /// The decoder frame coalesces only the existing eager Metal operations. In
 /// particular, Qwen3-VL still applies its three-axis mRoPE before attention;
 /// it does not reuse the unqualified prepared decoder slots.
 fn qwen3VlMetalDecodeFrameEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_QWEN3VL_DECODE_FRAME", true) and
-        !platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_QWEN3VL_DECODE_FRAME", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_QWEN3VL_DECODE_FRAME", true) and
+        !platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_QWEN3VL_DECODE_FRAME", false);
 }
 
 fn qwen3VlMetalForwardFrameEnabled() bool {
     return qwen3VlMetalPrefillFastPathEnabled() and
-        platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_QWEN3VL_FORWARD_FRAME", false) and
-        !platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_QWEN3VL_FORWARD_FRAME", false);
+        platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_QWEN3VL_FORWARD_FRAME", false) and
+        !platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_QWEN3VL_FORWARD_FRAME", false);
 }
 
 fn qwen3VlMetalPreparedFfnEnabled() bool {
     return qwen3VlMetalPrefillFastPathEnabled() and
-        platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_QWEN3VL_PREPARED_FFN", false) and
-        !platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_QWEN3VL_PREPARED_FFN", false);
+        platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_QWEN3VL_PREPARED_FFN", false) and
+        !platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_QWEN3VL_PREPARED_FFN", false);
 }
 
 fn buildMetalQwen3VlDecoderOverrides(config: Config, configured_layer_count: usize) Layer0DecoderOverrides {
@@ -1525,7 +1525,7 @@ pub fn forwardLastLogitsLastRowFromEmbeddingsWithLayer0Overrides(
     maybeDebugTopLogits(result, config.vocab_size);
     if (config.hasQwen35VisionArchitectureContract() and decode_context != null and
         decode_context.?.attention_mode == .paged_prefill and
-        platform.env.getenvBool("TERMITE_METAL_STAGE_TIMING_LOG_FRAMES"))
+        platform.env.getenvBool("ANTFLY_METAL_STAGE_TIMING_LOG_FRAMES"))
         std.debug.print("LIGHTONOCR3 profile_prefill_items={d} profile_prefill_query_tokens={d}\n", .{ batch, seq_len });
     return result;
 }
@@ -3631,12 +3631,12 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
     const Submission = @import("../execution/submission.zig").Scope;
     const frame_needed = cb.kind() == .metal and isDecodeStep(decode_context) and
         gemma4_runtime.isQualifiedA4bArchitecture(config) and
-        !getenvBool("TERMITE_METAL_DISABLE_A4B_LAYER_FRAME") and
-        !getenvBool("TERMITE_METAL_DISABLE_A4B_FORWARD_FRAME");
+        !getenvBool("ANTFLY_METAL_DISABLE_A4B_LAYER_FRAME") and
+        !getenvBool("ANTFLY_METAL_DISABLE_A4B_FORWARD_FRAME");
     const a4b_metal_prefill = cb.kind() == .metal and batch == 1 and trace_sink == null and
         decode_context != null and decode_context.?.attention_mode == .paged_prefill and query_seq_len > 1 and
         gemma4_runtime.isQualifiedA4bArchitecture(config) and a4b_feature_flags.highMemoryFastPathEnabled() and
-        !getenvBool("TERMITE_METAL_DISABLE_A4B_PREFILL_LAYER_FRAME");
+        !getenvBool("ANTFLY_METAL_DISABLE_A4B_PREFILL_LAYER_FRAME");
     const prefill_frame_layers: usize = if (a4b_metal_prefill)
         std.math.clamp(platform.env.getenvUsize("ANTFLY_INFERENCE_METAL_PREFILL_LAYERS_PER_FRAME") orelse
             @as(usize, if (getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS")) 2 else 1), 1, 8)
@@ -3654,7 +3654,7 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
     const qwen3vl_forward_context = decode_context;
     const qwen3vl_eager_decode_frame = isDecodeStep(decode_context) and
         qwen3VlMetalDecodeFrameEnabled() and
-        platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_QWEN3VL_FORWARD_DECODE_FRAME", true);
+        platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_QWEN3VL_FORWARD_DECODE_FRAME", true);
     const qwen3vl_prepared_prefill_frame = qwen3VlMetalForwardFrameEnabled() and
         qwen3vl_forward_context != null and
         qwen3vl_forward_context.?.attention_mode == .paged_prefill and
@@ -3664,7 +3664,7 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
     // FFN work across those required boundaries instead of waiting per op.
     const qwen35_forward_frame = config.hasQwen35VisionArchitectureContract() and
         qwen3vl_forward_context != null and
-        !getenvBool("TERMITE_METAL_DISABLE_QWEN35_FORWARD_FRAME");
+        !getenvBool("ANTFLY_METAL_DISABLE_QWEN35_FORWARD_FRAME");
     const qwen_frame_needed = cb.kind() == .metal and trace_sink == null and
         ((config.family == .qwen3_vl and (qwen3vl_eager_decode_frame or qwen3vl_prepared_prefill_frame)) or qwen35_forward_frame);
     var qwen_frame: Submission = if (qwen_frame_needed) try Submission.begin(cb) else .{ .backend = cb };
@@ -4219,7 +4219,7 @@ pub fn tryDenseQwen3Prefill(
     try validateForwardCleanup(cb, options.cleanup);
     try cb.checkExecutionControl();
     if (cb.kind() != .metal or !denseQwen3PrefillEligible(config) or
-        getenvBool("TERMITE_METAL_DISABLE_QWEN3_PREPARED_PREFILL")) return null;
+        getenvBool("ANTFLY_METAL_DISABLE_QWEN3_PREPARED_PREFILL")) return null;
     const total = std.math.mul(usize, batch, seq_len) catch return error.ShapeMismatch;
     if (input_ids.len != total) return error.ShapeMismatch;
     if (options.normalize_selected_rows and (options.output_rows == null or options.score_weight != null)) return error.ShapeMismatch;
@@ -4480,7 +4480,7 @@ pub fn qwen3RerankerLogits(
         });
     };
     if (config.family == .qwen3 and cb.kind() == .metal and denseQwen3PrefillEligible(config) and
-        !getenvBool("TERMITE_METAL_DISABLE_QWEN3_PREPARED_PREFILL"))
+        !getenvBool("ANTFLY_METAL_DISABLE_QWEN3_PREPARED_PREFILL"))
     {
         // Build this tiny head outside the frame: its generic fallback may
         // read weights on the host. It is retained until all encoded uses end.
@@ -6753,7 +6753,7 @@ pub fn forwardA4bStage(
     if (!gemma4_runtime.isQualifiedA4bArchitecture(config) or config.num_kv_shared_layers != 0 or
         config.ple_hidden_size != 0 or begin >= end or end > config.num_hidden_layers) return error.UnsupportedShape;
     const group_decode = cb.kind() == .metal and isDecodeStep(context) and end - begin > 1 and
-        getenvBool("TERMITE_METAL_ENABLE_A4B_STAGE_DECODE_FRAME");
+        getenvBool("ANTFLY_METAL_ENABLE_A4B_STAGE_DECODE_FRAME");
     var retained = std.ArrayListUnmanaged(CT).empty;
     defer {
         for (retained.items) |tensor| cb.free(tensor);
@@ -6803,11 +6803,11 @@ fn decoderBlock(
         if (cb.kind() != .metal) break :regime null;
         const decode = isDecodeStep(decode_context);
         if (decode and gemma4_runtime.isQualifiedA4bArchitecture(config) and
-            !getenvBool("TERMITE_METAL_DISABLE_A4B_LAYER_FRAME")) break :regime .decode;
+            !getenvBool("ANTFLY_METAL_DISABLE_A4B_LAYER_FRAME")) break :regime .decode;
         if (batch == 1 and decode_context != null and decode_context.?.attention_mode == .paged_prefill and
             decode_context.?.query_sequence_len > 1 and gemma4_runtime.isQualifiedA4bArchitecture(config) and
-            !getenvBool("TERMITE_METAL_DISABLE_A4B_PREFILL_LAYER_FRAME") and
-            (getenvBool("TERMITE_METAL_ENABLE_A4B_PREFILL_LAYER_FRAME") or
+            !getenvBool("ANTFLY_METAL_DISABLE_A4B_PREFILL_LAYER_FRAME") and
+            (getenvBool("ANTFLY_METAL_ENABLE_A4B_PREFILL_LAYER_FRAME") or
                 a4b_feature_flags.highMemoryFastPathEnabled())) break :regime .prefill;
         if (config.family == .qwen3_vl) {
             if (decode and qwen3VlMetalDecodeFrameEnabled()) break :regime .decode;
@@ -8703,10 +8703,10 @@ fn applyQwen3VlDeepstack(
 fn decoderLayerEvalStride(config: Config, decode_context: ?*const DecodeContext) usize {
     if (isDecodeStep(decode_context)) {
         if (config.usesMoe()) {
-            const stride = getenvUsize("TERMITE_MOE_DECODE_EVAL_STRIDE") orelse default_moe_decode_eval_stride;
+            const stride = getenvUsize("ANTFLY_MOE_DECODE_EVAL_STRIDE") orelse default_moe_decode_eval_stride;
             return @max(@as(usize, 1), stride);
         }
-        return getenvUsize("TERMITE_DENSE_DECODE_EVAL_STRIDE") orelse 0;
+        return getenvUsize("ANTFLY_DENSE_DECODE_EVAL_STRIDE") orelse 0;
     }
     if (config.usesMoe() or decode_context != null) return 2;
     return 1;
@@ -8718,11 +8718,11 @@ fn shouldEvalDecoderLayer(eval_stride: usize, layer: usize, num_hidden_layers: u
 }
 
 fn disableSlidingAttentionDebug() bool {
-    return getenvBool("TERMITE_DISABLE_SLIDING_ATTENTION");
+    return getenvBool("ANTFLY_DISABLE_SLIDING_ATTENTION");
 }
 
 fn disableSharedKvDebug() bool {
-    return getenvBool("TERMITE_DISABLE_SHARED_KV");
+    return getenvBool("ANTFLY_DISABLE_SHARED_KV");
 }
 
 fn traceGemma4MtpDonorDebug() bool {
@@ -8730,28 +8730,28 @@ fn traceGemma4MtpDonorDebug() bool {
 }
 
 fn disablePleDebug() bool {
-    return getenvBool("TERMITE_DISABLE_PLE");
+    return getenvBool("ANTFLY_DISABLE_PLE");
 }
 
 fn disableDecoderRuntimeActivationDebug() bool {
-    return getenvBool("TERMITE_METAL_DECODER_RUNTIME_DISABLE_ACTIVATION") or
-        getenvBool("TERMITE_METAL_WHOLE_TOKEN_DISABLE_ACTIVATION");
+    return getenvBool("ANTFLY_METAL_DECODER_RUNTIME_DISABLE_ACTIVATION") or
+        getenvBool("ANTFLY_METAL_WHOLE_TOKEN_DISABLE_ACTIVATION");
 }
 
 fn disableDenseBlockFastPathDebug() bool {
-    return getenvBool("TERMITE_METAL_DISABLE_DENSE_BLOCK");
+    return getenvBool("ANTFLY_METAL_DISABLE_DENSE_BLOCK");
 }
 
 fn disableReservedHiddenCarrierDebug() bool {
-    return getenvBool("TERMITE_METAL_DISABLE_RESERVED_HIDDEN_CARRIER");
+    return getenvBool("ANTFLY_METAL_DISABLE_RESERVED_HIDDEN_CARRIER");
 }
 
 fn forceLayerCloneDebug() bool {
-    return getenvBool("TERMITE_METAL_FORCE_LAYER_CLONE");
+    return getenvBool("ANTFLY_METAL_FORCE_LAYER_CLONE");
 }
 
 fn disablePreparedDecoderSlotsDebug() bool {
-    return getenvBool("TERMITE_METAL_DISABLE_PREPARED_DECODER_SLOTS") or
+    return getenvBool("ANTFLY_METAL_DISABLE_PREPARED_DECODER_SLOTS") or
         getenvBool("ANTFLY_INFERENCE_CUDA_DISABLE_PREPARED_DECODER_SLOTS");
 }
 
@@ -8775,23 +8775,23 @@ fn allowDenseFfnResidualFastPath(config: Config, decode_context: ?*const DecodeC
 }
 
 fn prefillTraceEnabled() bool {
-    return getenvBool("TERMITE_METAL_PREFILL_TRACE");
+    return getenvBool("ANTFLY_METAL_PREFILL_TRACE");
 }
 
 fn debugLastRowEnabled() bool {
-    return getenvBool("TERMITE_DEBUG_GPT_LAST_ROW");
+    return getenvBool("ANTFLY_DEBUG_GPT_LAST_ROW");
 }
 
 fn debugTopLogitsEnabled() bool {
-    return getenvBool("TERMITE_DEBUG_TOP_LOGITS");
+    return getenvBool("ANTFLY_DEBUG_TOP_LOGITS");
 }
 
 fn debugTopLogitRowsEnabled() bool {
-    return getenvBool("TERMITE_DEBUG_TOP_LOGIT_ROWS");
+    return getenvBool("ANTFLY_DEBUG_TOP_LOGIT_ROWS");
 }
 
 fn debugTensorStatsEnabled() bool {
-    return getenvBool("TERMITE_DEBUG_GPT_STATS");
+    return getenvBool("ANTFLY_DEBUG_GPT_STATS");
 }
 
 fn gemma4PromptSnapshotEnabled() bool {
@@ -8818,7 +8818,7 @@ fn shouldSnapshotGemma4PromptLayer(config: Config, layer: usize) bool {
 
 fn disableGemma4LayerOutputScaleDebug() bool {
     return getenvBool("ANTFLY_INFERENCE_GEMMA4_DISABLE_LAYER_OUTPUT_SCALE") or
-        getenvBool("TERMITE_GEMMA4_DISABLE_LAYER_OUTPUT_SCALE");
+        getenvBool("ANTFLY_GEMMA4_DISABLE_LAYER_OUTPUT_SCALE");
 }
 
 fn branchGemma4LayerOutputScaleDebug() bool {
@@ -8827,7 +8827,7 @@ fn branchGemma4LayerOutputScaleDebug() bool {
 
 fn disableGemmaRmsNormAddResidualFusionDebug() bool {
     return getenvBool("ANTFLY_INFERENCE_GEMMA4_DISABLE_RMSNORM_ADD_FUSION") or
-        getenvBool("TERMITE_GEMMA4_DISABLE_RMSNORM_ADD_FUSION");
+        getenvBool("ANTFLY_GEMMA4_DISABLE_RMSNORM_ADD_FUSION");
 }
 
 fn allowGemmaRmsNormAddResidualFusion(trace_sink: ?*ActivationTraceSink) bool {
@@ -8844,15 +8844,15 @@ fn scaleGemma4TiedLogitsDebug() bool {
 }
 
 fn debugDenseFfnCompareEnabled() bool {
-    return getenvBool("TERMITE_DEBUG_DENSE_FFN_COMPARE");
+    return getenvBool("ANTFLY_DEBUG_DENSE_FFN_COMPARE");
 }
 
 fn debugTensorSampleIndex() ?usize {
-    return getenvUsize("TERMITE_DEBUG_GPT_SAMPLE_INDEX");
+    return getenvUsize("ANTFLY_DEBUG_GPT_SAMPLE_INDEX");
 }
 
 fn dumpGatedLayerTarget() ?usize {
-    return getenvUsize("TERMITE_METAL_DUMP_GATED_LAYER");
+    return getenvUsize("ANTFLY_METAL_DUMP_GATED_LAYER");
 }
 
 fn shouldDumpGatedLayer(layer: usize) bool {
@@ -9382,7 +9382,7 @@ fn qwen35LinearAttentionWithResidual(
             };
             const resident_core = core: {
                 if (batch == 1) {
-                    if (getenvBool("TERMITE_METAL_DISABLE_QWEN35_RECURRENT_CORE")) break :core null;
+                    if (getenvBool("ANTFLY_METAL_DISABLE_QWEN35_RECURRENT_CORE")) break :core null;
                     const dc = decode_context orelse break :core null;
                     const cache = dc.qwen35_linear_cache orelse break :core null;
                     const state = cache.layerState(layer) orelse break :core null;
@@ -9860,7 +9860,7 @@ fn qwen35ProjectedCore(
         }
     }
     if (comptime build_options.enable_metal) {
-        if (cb.kind() == .metal and !getenvBool("TERMITE_METAL_DISABLE_QWEN35_RECURRENT_CORE")) {
+        if (cb.kind() == .metal and !getenvBool("ANTFLY_METAL_DISABLE_QWEN35_RECURRENT_CORE")) {
             if (maybe_state) |state| {
                 if (try metal_compute_mod.MetalCompute.gatedDeltaLinearCore(cb, &state.device, .{
                     .destination = destination,
@@ -10155,7 +10155,7 @@ test "LightOnOCR3 Metal recurrent core matches CPU prefill continuation and rese
     for (0..3) |round| {
         // Qualify both the separate encoders and the shared encoder against
         // the same independent CPU history, including reset and continuation.
-        metal_runtime.termite_metal_decode_runtime_set_qwen35_ocr_vector_loads(compute.provider_impl.raw_decode_runtime, @intFromBool(round != 0));
+        metal_runtime.antfly_metal_decode_runtime_set_qwen35_ocr_vector_loads(compute.provider_impl.raw_decode_runtime, @intFromBool(round != 0));
         state.reset();
         peer_state.reset();
         var offset: usize = 0;
@@ -10172,7 +10172,7 @@ test "LightOnOCR3 Metal recurrent core matches CPU prefill continuation and rese
             errdefer cb.decoderRuntimeCancelFrame() catch {};
             // Prefill leaves large released private buffers in the frame pool.
             // Persistent history must not capture these oversized allocations.
-            const check_storage = round == 0 and offset == 0 and platform.env.getenvBoolDefault("TERMITE_METAL_BUFFER_REUSE", true);
+            const check_storage = round == 0 and offset == 0 and platform.env.getenvBoolDefault("ANTFLY_METAL_BUFFER_REUSE", true);
             var oversized: [7]?*anyopaque = @splat(null);
             if (check_storage) {
                 const Tensor = @import("../backends/metal_tensor.zig").MetalTensor;
@@ -11695,7 +11695,7 @@ fn feedForwardWithCleanup(
                 total >= 128 and total <= 1024 and hidden_size == 2560;
             if (total >= 1 and ((cb.kind() == .cuda and total <= 8192) or packed_prefill_candidate or total <= 8 or
                 (isDecodeStep(decode_context) and total <= 64 and
-                    (hidden_size != 2560 or total < 64 or cb.kind() == .cuda or platform.env.getenvBool("TERMITE_METAL_ENABLE_LIGHTONOCR3_FULL64_GATE_UP")))) and
+                    (hidden_size != 2560 or total < 64 or cb.kind() == .cuda or platform.env.getenvBool("ANTFLY_METAL_ENABLE_LIGHTONOCR3_FULL64_GATE_UP")))) and
                 config.hasQwen35VisionArchitectureContract() and
                 ((hidden_size == 1024 and inter_size == 3584 and config.num_hidden_layers == 24) or
                     (hidden_size == 2560 and inter_size == 9216 and config.num_hidden_layers == 32)))
@@ -11915,7 +11915,7 @@ pub fn getDebugTimingStats() DebugTimingStats {
 }
 
 fn enableMoeSyncProfileDebug() bool {
-    return getenvBool("TERMITE_MOE_SYNC_PROFILE");
+    return getenvBool("ANTFLY_MOE_SYNC_PROFILE");
 }
 
 fn moeFeedForward(
@@ -13144,8 +13144,8 @@ fn applyGemmaParallelFfnPreNorms(
 ) !?ops.RmsNormTripleResult {
     if (!a4bParallelFfnFusionEnabled(
         cb,
-        "TERMITE_METAL_ENABLE_A4B_PARALLEL_FFN_NORMS",
-        "TERMITE_METAL_DISABLE_A4B_PARALLEL_FFN_NORMS",
+        "ANTFLY_METAL_ENABLE_A4B_PARALLEL_FFN_NORMS",
+        "ANTFLY_METAL_DISABLE_A4B_PARALLEL_FFN_NORMS",
     )) return null;
 
     var shared_primary_buf: [256]u8 = undefined;
@@ -13231,8 +13231,8 @@ fn applyGemmaParallelFfnPostResidual(
 ) !?CT {
     if (!a4bParallelFfnFusionEnabled(
         cb,
-        "TERMITE_METAL_ENABLE_A4B_PARALLEL_FFN_POST_FUSION",
-        "TERMITE_METAL_DISABLE_A4B_PARALLEL_FFN_POST_FUSION",
+        "ANTFLY_METAL_ENABLE_A4B_PARALLEL_FFN_POST_FUSION",
+        "ANTFLY_METAL_DISABLE_A4B_PARALLEL_FFN_POST_FUSION",
     )) return null;
 
     var shared_primary_buf: [256]u8 = undefined;

@@ -13,13 +13,13 @@
     if (tid < 256u) {
         for (unsigned int block = 0; block < row_blocks; ++block) {
             unsigned int input_idx = row * in_dim + block * 256u + tid;
-            float x = TERMITE_K_TILE_INPUT(input_idx);
+            float x = ANTFLY_K_TILE_INPUT(input_idx);
             #pragma unroll
             for (unsigned int c = 0; c < 4u; ++c) {
                 unsigned int col = col_tile + c;
                 if (col < out_dim) {
-                    const unsigned char* bp = weight + (col * row_blocks + block) * TERMITE_K_TILE_BYTES;
-                    acc[c] += x * TERMITE_K_TILE_VALUE(bp, tid);
+                    const unsigned char* bp = weight + (col * row_blocks + block) * ANTFLY_K_TILE_BYTES;
+                    acc[c] += x * ANTFLY_K_TILE_VALUE(bp, tid);
                 }
             }
         }
@@ -27,6 +27,6 @@
         for (unsigned int c = 0; c < 4u; ++c) partial[c][tid] = acc[c];
     }
 #include "quant_tile4_publish.cuh"
-#undef TERMITE_K_TILE_INPUT
-#undef TERMITE_K_TILE_BYTES
-#undef TERMITE_K_TILE_VALUE
+#undef ANTFLY_K_TILE_INPUT
+#undef ANTFLY_K_TILE_BYTES
+#undef ANTFLY_K_TILE_VALUE

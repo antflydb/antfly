@@ -431,7 +431,7 @@ step compiles both generated candidates with the pinned CUDA 13.2 toolkit,
 checks fixed, reversed, and deterministic-permuted page tables, covers F32/F16
 values with Polar4/F16 keys, poisons unused physical rows and score storage
 with quiet NaNs, and fails on any bit mismatch against
-`termite_gqa_attention_decode_turboquant_fast_f32`:
+`antfly_gqa_attention_decode_turboquant_fast_f32`:
 
 ```sh
 cd zig/pkg/inference
@@ -452,7 +452,7 @@ baseline on the axes tested. Rerun the full differential and end-to-end gates
 before changing the SM89 crossover or widening the automatic architecture set.
 
 For paged-KV prefill, use the prefill differential. It launches the embedded
-production prefill kernel (`termite_gqa_attention_prefill_turboquant_fast_f32`)
+production prefill kernel (`antfly_gqa_attention_prefill_turboquant_fast_f32`)
 alongside both embedded F16-page candidates (exact and warp) with identical
 buffers and launch arguments. The default matrix is a bounded, deterministic
 pairwise sweep covering every supported axis — chunked query lengths across
@@ -1224,17 +1224,17 @@ locked values above.
 The benchmark locks two distinct environment views: Antfly's
 effective environment after its explicit defaults and overrides, and the
 material environment inherited unchanged by llama.cpp. Material variables
-include the `ANTFLY_*`, `TERMITE_*`, `CUDA_*`, `NVIDIA_*`, `GGML_*`, and
+include the `ANTFLY_*`, `CUDA_*`, `NVIDIA_*`, `GGML_*`, and
 `LLAMA_*` namespaces, the CUDA library namespaces, and common runtime/library
 threading controls. This covers controls such as
 `ANTFLY_CUDA_DISABLE_FAST_GQA_DECODE`, `ANTFLY_CUDA_QMATMUL_VARIANT`,
-`TERMITE_CUDA_CUBLASLT_WORKSPACE_MB`, and `CUDA_VISIBLE_DEVICES`.
+`ANTFLY_CUDA_CUBLASLT_WORKSPACE_MB`, and `CUDA_VISIBLE_DEVICES`.
 
 Both environment views, each Antfly value's source, the server chunk ceiling,
 and canonical hashes are written to provenance and the comparator lock.
 Credential-like values are represented by their SHA-256 digest in evidence;
 their exact value still contributes to the lock hash. Override an Antfly value
-explicitly with a canonical `ANTFLY_*` or `TERMITE_*` environment variable, or
+explicitly with a canonical `ANTFLY_*` environment variable, or
 a repeatable `--antfly-env NAME=VALUE`; either changes the lock hash. Strict
 headline enforcement forbids opaque prefixes for both Antfly and llama.cpp,
 forbids synchronization-heavy per-operation CUDA profiling, and non-headline

@@ -217,7 +217,7 @@ pub fn glinerGatherConcatRelu(ctx: *anyopaque, request: *const ops.GlinerGatherC
 test "GLiNER BF16 optional FP32 softmax is required before upload and dispatch" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     var compute = CudaCompute.init(std.testing.allocator) catch |err| {
-        if (platform.env.getenvBool("TERMITE_REQUIRE_CUDA_TESTS")) return err;
+        if (platform.env.getenvBool("ANTFLY_REQUIRE_CUDA_TESTS")) return err;
         return error.SkipZigTest;
     };
     defer compute.deinit();

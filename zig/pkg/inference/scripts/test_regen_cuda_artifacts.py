@@ -93,10 +93,10 @@ class RegenCudaArtifactsTest(unittest.TestCase):
         # can load successfully yet interpret launch arguments using the old
         # layout (batched dot silently ignored lhs_contract_last in CI).
         for symbol in (
-            "termite_primitive_batched_dot_f32",
-            "termite_embedding_lookup_i32_bf16_weight_f32",
-            "termite_primitive_gather_bf16_f32",
-            "termite_selected_token_logprobs_f32",
+            "antfly_primitive_batched_dot_f32",
+            "antfly_embedding_lookup_i32_bf16_weight_f32",
+            "antfly_primitive_gather_bf16_f32",
+            "antfly_selected_token_logprobs_f32",
         ):
             with self.subTest(symbol=symbol):
                 declaration = re.search(
@@ -180,19 +180,19 @@ class RegenCudaArtifactsTest(unittest.TestCase):
             .split()
         )
         for symbol in (
-            "termite_embedding_gemma2_gelu_ple_bf16",
-            "termite_linear_q4_0_bias_f32_tc_hmma",
-            "termite_linear_q4_0_bias_gelu_f32_tc_hmma",
-            "termite_linear_q4_0_bias_add_f32_tc_hmma",
-            "termite_linear_q4_0_bias_f32_tc_hmma_bf16",
-            "termite_linear_q4_0_bias_gelu_f32_tc_hmma_bf16",
-            "termite_linear_q4_0_bias_add_f32_tc_hmma_bf16",
+            "antfly_embedding_gemma2_gelu_ple_bf16",
+            "antfly_linear_q4_0_bias_f32_tc_hmma",
+            "antfly_linear_q4_0_bias_gelu_f32_tc_hmma",
+            "antfly_linear_q4_0_bias_add_f32_tc_hmma",
+            "antfly_linear_q4_0_bias_f32_tc_hmma_bf16",
+            "antfly_linear_q4_0_bias_gelu_f32_tc_hmma_bf16",
+            "antfly_linear_q4_0_bias_add_f32_tc_hmma_bf16",
         ):
             with self.subTest(symbol=symbol):
                 self.assertNotIn(symbol, source)
                 self.assertNotRegex(
                     slots,
-                    rf"(?m)^    {symbol.removeprefix('termite_')}: driver_mod.CUfunction",
+                    rf"(?m)^    {symbol.removeprefix('antfly_')}: driver_mod.CUfunction",
                 )
                 self.assertNotIn(symbol, required)
                 for filename in (

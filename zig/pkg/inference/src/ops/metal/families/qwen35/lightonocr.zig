@@ -56,15 +56,15 @@ pub fn setLightOnActivationPoolConfigured(cb: *const ops.ComputeBackend, enabled
     };
     if (prefill and !enabled) return error.ActivationPoolConfigurationFailed;
     const rc = if (prefill)
-        metal_runtime_mod.termite_metal_decode_runtime_set_lighton_prefill_activation_pool(raw, 64 * 1024 * 1024)
+        metal_runtime_mod.antfly_metal_decode_runtime_set_lighton_prefill_activation_pool(raw, 64 * 1024 * 1024)
     else
-        metal_runtime_mod.termite_metal_decode_runtime_set_lighton_activation_pool(raw, if (enabled) 8 * 1024 * 1024 else 0);
+        metal_runtime_mod.antfly_metal_decode_runtime_set_lighton_activation_pool(raw, if (enabled) 8 * 1024 * 1024 else 0);
     if (rc != 0) return error.ActivationPoolConfigurationFailed;
     self.lighton_activation_pool_enabled = enabled;
-    metal_runtime_mod.termite_metal_decode_runtime_lighton_prefill_pack_stats(raw, &self.lighton_prefill_pack_baseline);
-    metal_runtime_mod.termite_metal_decode_runtime_lighton_decode_pack_stats(raw, &self.lighton_decode_pack_baseline);
-    metal_runtime_mod.termite_metal_decode_runtime_lighton_vision_pack_stats(raw, &self.lighton_vision_pack_baseline);
-    metal_runtime_mod.termite_metal_decode_runtime_lighton_mpp_encoder_stats(raw, &self.lighton_mpp_encoder_baseline);
+    metal_runtime_mod.antfly_metal_decode_runtime_lighton_prefill_pack_stats(raw, &self.lighton_prefill_pack_baseline);
+    metal_runtime_mod.antfly_metal_decode_runtime_lighton_decode_pack_stats(raw, &self.lighton_decode_pack_baseline);
+    metal_runtime_mod.antfly_metal_decode_runtime_lighton_vision_pack_stats(raw, &self.lighton_vision_pack_baseline);
+    metal_runtime_mod.antfly_metal_decode_runtime_lighton_mpp_encoder_stats(raw, &self.lighton_mpp_encoder_baseline);
     self.lighton_single_frame_stats = @splat(0);
     self.lighton_prefill_ffn_calls = 0;
     self.lighton_gpu_token_bursts = 0;
@@ -77,16 +77,16 @@ pub fn setLightOnActivationPoolConfigured(cb: *const ops.ComputeBackend, enabled
     self.lighton_stream_expected_frames = 1;
     self.lighton_token_encoder_scope_steps = 0;
     self.ocr_encoder_scope_opens = @splat(0);
-    metal_runtime_mod.termite_metal_decode_runtime_lighton_wide_mpp_stats(raw, &self.lighton_wide_mpp_start);
-    self.lighton_standalone_head_start = metal_runtime_mod.termite_metal_decode_runtime_lighton_standalone_wide_head_calls(raw);
-    self.lighton_wide_gate_up_start = metal_runtime_mod.termite_metal_decode_runtime_lighton_wide_gate_up_calls(raw);
-    self.lighton_full64_gate_up_start = metal_runtime_mod.termite_metal_decode_runtime_lighton_full64_gate_up_calls(raw);
-    metal_runtime_mod.termite_metal_decode_runtime_lighton_batch_argmax_stats(raw, &self.lighton_batch_argmax_start);
-    metal_runtime_mod.termite_metal_decode_runtime_lighton_wide_recurrent_stats(raw, &self.lighton_wide_recurrent_start);
-    metal_runtime_mod.termite_metal_decode_runtime_lighton_short_prefill_stats(raw, &self.lighton_short_prefill_start);
-    metal_runtime_mod.termite_metal_decode_runtime_lighton_vision_workspace_stats(raw, &self.lighton_vision_workspace_start);
-    metal_runtime_mod.termite_metal_decode_runtime_lighton_large_vision_pack_stats(raw, &self.lighton_large_vision_pack_start);
-    self.lighton_wide_projection_tiles_start = metal_runtime_mod.termite_metal_decode_runtime_lighton_wide_projection_tiles(raw);
+    metal_runtime_mod.antfly_metal_decode_runtime_lighton_wide_mpp_stats(raw, &self.lighton_wide_mpp_start);
+    self.lighton_standalone_head_start = metal_runtime_mod.antfly_metal_decode_runtime_lighton_standalone_wide_head_calls(raw);
+    self.lighton_wide_gate_up_start = metal_runtime_mod.antfly_metal_decode_runtime_lighton_wide_gate_up_calls(raw);
+    self.lighton_full64_gate_up_start = metal_runtime_mod.antfly_metal_decode_runtime_lighton_full64_gate_up_calls(raw);
+    metal_runtime_mod.antfly_metal_decode_runtime_lighton_batch_argmax_stats(raw, &self.lighton_batch_argmax_start);
+    metal_runtime_mod.antfly_metal_decode_runtime_lighton_wide_recurrent_stats(raw, &self.lighton_wide_recurrent_start);
+    metal_runtime_mod.antfly_metal_decode_runtime_lighton_short_prefill_stats(raw, &self.lighton_short_prefill_start);
+    metal_runtime_mod.antfly_metal_decode_runtime_lighton_vision_workspace_stats(raw, &self.lighton_vision_workspace_start);
+    metal_runtime_mod.antfly_metal_decode_runtime_lighton_large_vision_pack_stats(raw, &self.lighton_large_vision_pack_start);
+    self.lighton_wide_projection_tiles_start = metal_runtime_mod.antfly_metal_decode_runtime_lighton_wide_projection_tiles(raw);
 }
 
 /// The reader admits eight MiB backend and one MiB host scratch per page
@@ -100,7 +100,7 @@ pub fn lightOnPreparedLinearBlock(cb: *const ops.ComputeBackend, config: anytype
     const raw = self.provider_impl.raw_decode_runtime orelse return null;
     if (!self.lightonocr3_projections or !self.lightonocr3_policy.packed_core or !metal_runtime.hasActiveFrame(raw) or
         (cb.decoderRuntimeHasSubmittedFrame() and !lightOnPreparedStreamReady(cb, config, states.len)) or
-        platform.env.getenvBool("TERMITE_METAL_DISABLE_QWEN35_RECURRENT_CORE")) return null;
+        platform.env.getenvBool("ANTFLY_METAL_DISABLE_QWEN35_RECURRENT_CORE")) return null;
     if (self.lighton_prepared_hidden != 0 and self.lighton_prepared_hidden != config.hidden_size) return null;
     const rows = states.len;
     const h = config.hidden_size;
@@ -189,7 +189,7 @@ pub fn lightOnPreparedLinearBlock(cb: *const ops.ComputeBackend, config: anytype
     const output = try self.takeTensor(try self.lighton_prepared_workspace[14].?.retainedView(0, rows * h * 4, &.{ @intCast(rows), @intCast(h) }));
     errdefer freeOp(self, output);
     try cb.checkExecutionControl();
-    const rc = metal_runtime_mod.termite_metal_decode_runtime_lighton_prepared_linear_block(raw, &plan.slots, &norms, &norm_offsets, input.deviceHandle(), input.deviceByteOffset(), &buffers, &offsets, &state_handles, &state_offsets, rows, h, intermediate, vh);
+    const rc = metal_runtime_mod.antfly_metal_decode_runtime_lighton_prepared_linear_block(raw, &plan.slots, &norms, &norm_offsets, input.deviceHandle(), input.deviceByteOffset(), &buffers, &offsets, &state_handles, &state_offsets, rows, h, intermediate, vh);
     if (rc == 0) {
         freeOp(self, output);
         return null;
@@ -201,7 +201,7 @@ pub fn lightOnPreparedLinearBlock(cb: *const ops.ComputeBackend, config: anytype
         std.mem.swap(?MetalTensor, &state.conv[0], &state.conv[1]);
     }
     self.lighton_prepared_blocks += 1;
-    if (rows > 1 and (self.lightonocr3_packed_core_reported_rows & (lightOnReportedRowBit(rows))) == 0 and getenvBool("TERMITE_METAL_TRACE_LIGHTONOCR3_PACKED_CORE")) {
+    if (rows > 1 and (self.lightonocr3_packed_core_reported_rows & (lightOnReportedRowBit(rows))) == 0 and getenvBool("ANTFLY_METAL_TRACE_LIGHTONOCR3_PACKED_CORE")) {
         self.lightonocr3_packed_core_reported_rows |= lightOnReportedRowBit(rows);
         std.debug.print("lightonocr3_packed_core: rows={d} prepared=true\n", .{rows});
     }
@@ -218,10 +218,10 @@ pub fn lightOnPackedCore(cb: *const ops.ComputeBackend, states: []const *Qwen35L
         request.key_heads != 16 or (request.value_heads != 16 and request.value_heads != 32) or
         request.dim != 128 or request.value_dim != 128 or request.conv_kernel != 4 or request.eps != 1e-6 or
         !self.lightonocr3_policy.packed_core or
-        getenvBool("TERMITE_METAL_DISABLE_QWEN35_RECURRENT_CORE")) return null;
+        getenvBool("ANTFLY_METAL_DISABLE_QWEN35_RECURRENT_CORE")) return null;
     if (!lightOnDirectCoreOutputEnabled(cb)) return null;
     const raw = self.provider_impl.raw_decode_runtime orelse return null;
-    if (!metal_runtime_mod.hasActiveFrame(raw) or metal_runtime_mod.termite_metal_decode_runtime_qwen35_core_available(raw) == 0) return null;
+    if (!metal_runtime_mod.hasActiveFrame(raw) or metal_runtime_mod.antfly_metal_decode_runtime_qwen35_core_available(raw) == 0) return null;
     const runtime: *anyopaque = @ptrCast(raw);
     const rows = states.len;
     const channels = (2 * request.key_heads + request.value_heads) * 128;
@@ -287,7 +287,7 @@ pub fn lightOnPackedCore(cb: *const ops.ComputeBackend, states: []const *Qwen35L
         offsets[11] += (conv_count + gates_count + row * value_width) * 4;
         offsets[12] += row * value_width * 4;
         offsets[14] += row * value_width * 4;
-        if (metal_runtime_mod.termite_metal_decode_runtime_qwen35_core_device(raw, &handles, &offsets, 1, request.key_heads, request.value_heads, 128, 4, 1) != 0) return error.Qwen35MetalCoreFailed;
+        if (metal_runtime_mod.antfly_metal_decode_runtime_qwen35_core_device(raw, &handles, &offsets, 1, request.key_heads, request.value_heads, 128, 4, 1) != 0) return error.Qwen35MetalCoreFailed;
     }
     try endQwen35LinearBatch(cb);
     collecting = false;
@@ -296,7 +296,7 @@ pub fn lightOnPackedCore(cb: *const ops.ComputeBackend, states: []const *Qwen35L
         state.recurrent.?.invalidateHostMirror();
         std.mem.swap(?MetalTensor, &state.conv[0], &state.conv[1]);
     }
-    if ((self.lightonocr3_packed_core_reported_rows & (lightOnReportedRowBit(rows))) == 0 and getenvBool("TERMITE_METAL_TRACE_LIGHTONOCR3_PACKED_CORE")) {
+    if ((self.lightonocr3_packed_core_reported_rows & (lightOnReportedRowBit(rows))) == 0 and getenvBool("ANTFLY_METAL_TRACE_LIGHTONOCR3_PACKED_CORE")) {
         self.lightonocr3_packed_core_reported_rows |= lightOnReportedRowBit(rows);
         std.debug.print("lightonocr3_packed_core: rows={d} scratch_bytes={d}\n", .{ rows, scratch_count * 4 });
     }

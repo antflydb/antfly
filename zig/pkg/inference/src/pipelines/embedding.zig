@@ -382,7 +382,7 @@ pub const EmbeddingPipeline = struct {
     trace: ?*embedding_trace.Trace = null,
     /// Request lifetime propagated from ingress through model execution.
     execution_control: ?InferenceExecutionControl = null,
-    /// Print phase timings for CLI/debug callers. TERMITE_EMBED_TIMING still
+    /// Print phase timings for CLI/debug callers. ANTFLY_EMBED_TIMING still
     /// enables the same logs for server and legacy workflows.
     print_timing: bool = false,
     /// Snapshot captured from the backend that executed the most recent
@@ -1055,7 +1055,7 @@ pub const EmbeddingPipeline = struct {
 
     fn boundedQwenBatchingEnabled(self: *const EmbeddingPipeline) bool {
         if (!@import("../execution/architecture_session.zig").acceptsMetalWorkspaceSession(self.textEncodingSession())) return false;
-        if (!metal_runtime.appleSimdgroupFeatureEnabled("TERMITE_METAL_ENABLE_QWEN3_EMBED_BATCHING", true) or
+        if (!metal_runtime.appleSimdgroupFeatureEnabled("ANTFLY_METAL_ENABLE_QWEN3_EMBED_BATCHING", true) or
             self.text_projection != null) return false;
         const cfg = session_factory.getGptConfig(self.textEncodingSession()) orelse return false;
         return residentQwen3EmbeddingEligible(self.textEncodingSession(), cfg, self.config) and
@@ -4596,7 +4596,7 @@ fn fakeTextSession(comptime backend_type: backends.BackendType, comptime input_s
 
 fn embedTimingEnabled(explicit: bool) bool {
     if (explicit) return true;
-    return platform.env.getenvBoolDefault("TERMITE_EMBED_TIMING", false);
+    return platform.env.getenvBoolDefault("ANTFLY_EMBED_TIMING", false);
 }
 
 fn embedTimingNowNs() u128 {
@@ -4644,10 +4644,10 @@ fn logEmbedResidentFallback(modality: ResidentProjectionModality, phase: []const
 }
 
 fn embedResidentFailClosedEnabled() bool {
-    if (platform.env.getenvSlice("TERMITE_EMBED_RESIDENT_FAIL_CLOSED")) |value| {
+    if (platform.env.getenvSlice("ANTFLY_EMBED_RESIDENT_FAIL_CLOSED")) |value| {
         if (envFlagEnabled(value)) return true;
     }
-    if (platform.env.getenvSlice("TERMITE_EMBED_RESIDENT_REQUIRED")) |value| {
+    if (platform.env.getenvSlice("ANTFLY_EMBED_RESIDENT_REQUIRED")) |value| {
         if (envFlagEnabled(value)) return true;
     }
     return false;
@@ -7606,7 +7606,7 @@ test "dense Qwen68 default Q8 resident baseline exports exact ordered normalized
     const Q = DenseQwen68Qa;
     // This is a separate production-default prepared-weight policy oracle.
     // The original Native/F32 comparison retains its independent strict gate.
-    if (platform.env.getenv("TERMITE_METAL_Q8_RUNTIME_STAGING_MAX_MB")) |value| {
+    if (platform.env.getenv("ANTFLY_METAL_Q8_RUNTIME_STAGING_MAX_MB")) |value| {
         const actual = std.fmt.parseUnsigned(usize, value, 10) catch return error.SkipZigTest;
         if (actual != 32) return error.SkipZigTest;
     }
@@ -7935,7 +7935,7 @@ test "Metal actual modern shared roots support zero-credit generic host and expl
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     // Strict same-Metal F32 oracle. Default production-Q8 baseline/current
     // vectors remain the independent77e campaign; this test changes no env.
-    const q8 = platform.env.getenv("TERMITE_METAL_Q8_RUNTIME_STAGING_MAX_MB") orelse return error.SkipZigTest;
+    const q8 = platform.env.getenv("ANTFLY_METAL_Q8_RUNTIME_STAGING_MAX_MB") orelse return error.SkipZigTest;
     if (!std.mem.eql(u8, q8, "0")) return error.SkipZigTest;
     const Q = DenseQwen68Qa;
     const fixture = try Q.fixture();
@@ -8089,7 +8089,7 @@ test "Metal actual modern shared roots support zero-credit generic host and expl
 
 test "Metal bounded public Qwen original task escrow preserves sorted rows after source close and foreign B" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    const policy = platform.env.getenv("TERMITE_METAL_Q8_RUNTIME_STAGING_MAX_MB") orelse return error.SkipZigTest;
+    const policy = platform.env.getenv("ANTFLY_METAL_Q8_RUNTIME_STAGING_MAX_MB") orelse return error.SkipZigTest;
     if (!std.mem.eql(u8, policy, "0")) return error.SkipZigTest;
     const Q = DenseQwen68Qa;
     const fixture = try Q.fixture();
@@ -8897,8 +8897,8 @@ test "Gemma direct preparation lane-only and injected-lock paths retain actual M
 
 test "dense F32 public Main remains bitwise available under reference quantized flag with actual admitted roots" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    if (!platform.env.getenvBool("TERMITE_METAL_REFERENCE_RUNTIME_QUANT_LINEAR")) return error.SkipZigTest;
-    const q8 = platform.env.getenv("TERMITE_METAL_Q8_RUNTIME_STAGING_MAX_MB") orelse return error.SkipZigTest;
+    if (!platform.env.getenvBool("ANTFLY_METAL_REFERENCE_RUNTIME_QUANT_LINEAR")) return error.SkipZigTest;
+    const q8 = platform.env.getenv("ANTFLY_METAL_Q8_RUNTIME_STAGING_MAX_MB") orelse return error.SkipZigTest;
     if (!std.mem.eql(u8, q8, "0")) return error.SkipZigTest;
     const Q = DenseQwen68Qa;
     const fixture = try Q.fixture();
@@ -9058,8 +9058,8 @@ const ReferenceMainAudit100 = struct {
 
 test "reference quantized public Main retains original arithmetic with admitted CPU SDK lifetimes and foreign B" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    if (!platform.env.getenvBool("TERMITE_METAL_REFERENCE_RUNTIME_QUANT_LINEAR")) return error.SkipZigTest;
-    if (platform.env.getenv("TERMITE_METAL_Q8_RUNTIME_STAGING_MAX_MB")) |policy| {
+    if (!platform.env.getenvBool("ANTFLY_METAL_REFERENCE_RUNTIME_QUANT_LINEAR")) return error.SkipZigTest;
+    if (platform.env.getenv("ANTFLY_METAL_Q8_RUNTIME_STAGING_MAX_MB")) |policy| {
         if (!std.mem.eql(u8, policy, "32")) return error.SkipZigTest;
     }
     const Q = DenseQwen68Qa;

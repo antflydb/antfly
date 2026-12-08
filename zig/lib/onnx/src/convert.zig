@@ -958,8 +958,8 @@ test "Model.loadInitializerData loads external small constants" {
     const values = [_]f32{ 0.25, 0.5, 0.75, 1.0 };
     const raw = std.mem.sliceAsBytes(&values);
     const base_dir = "/tmp";
-    const file_name = "termite_onnx_model_ext.bin";
-    const full_path = "/tmp/termite_onnx_model_ext.bin";
+    const file_name = "antfly_onnx_model_ext.bin";
+    const full_path = "/tmp/antfly_onnx_model_ext.bin";
     {
         var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
         defer io_impl.deinit();
@@ -1009,8 +1009,8 @@ test "Model.convertToGraph inlines external small constants when base_dir is set
     const bias_values = [_]f32{ 0.1, 0.2, 0.3, 0.4 };
     const bias_raw = std.mem.sliceAsBytes(&bias_values);
     const base_dir = "/tmp";
-    const file_name = "termite_onnx_convert_ext.bin";
-    const full_path = "/tmp/termite_onnx_convert_ext.bin";
+    const file_name = "antfly_onnx_convert_ext.bin";
+    const full_path = "/tmp/antfly_onnx_convert_ext.bin";
     {
         var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
         defer io_impl.deinit();

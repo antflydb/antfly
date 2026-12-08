@@ -191,10 +191,10 @@ template<bool Logarithmic> __device__ __forceinline__ void antfly_training_softm
     #undef ANTFLY_TRAINING_SOFTMAX_CASE
 }
 // Legacy exported names are a stable device ABI, shared by all model consumers.
-extern "C" __global__ void termite_gliner25_softmax_f32(
+extern "C" __global__ void antfly_gliner25_softmax_f32(
     float* output,const float* input,const float* probability,unsigned rows,unsigned width,unsigned backward
 ) { antfly_training_softmax_dispatch<false>(output,input,probability,rows,width,backward); }
-extern "C" __global__ void termite_gliner25_log_softmax_warp_f32(
+extern "C" __global__ void antfly_gliner25_log_softmax_warp_f32(
     float* output,const float* input,const float* probability,unsigned rows,unsigned width,unsigned backward
 ) { antfly_training_softmax_dispatch<true>(output,input,probability,rows,width,backward); }
 
@@ -291,7 +291,7 @@ __device__ __forceinline__ float antfly_training_softmax_vector_rows(const float
     }
     return sum;
 }
-extern "C" __global__ void termite_gliner25_log_softmax_block_f32(
+extern "C" __global__ void antfly_gliner25_log_softmax_block_f32(
     float* output, const float* input, const float* log_probability,
     unsigned width, unsigned backward, unsigned warp_reduction
 ) {

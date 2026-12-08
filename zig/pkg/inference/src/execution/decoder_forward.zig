@@ -2062,7 +2062,7 @@ pub fn hiddenRowsTraceEnabled() bool {
 }
 
 fn debugGenerationStage(comptime fmt: []const u8, args: anytype) void {
-    if (!platform.env.getenvBool("TERMITE_GEN_STAGE_DEBUG")) return;
+    if (!platform.env.getenvBool("ANTFLY_GEN_STAGE_DEBUG")) return;
     std.debug.print("gen_debug: " ++ fmt ++ "\n", args);
 }
 

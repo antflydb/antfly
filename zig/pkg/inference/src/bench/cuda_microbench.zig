@@ -107,14 +107,14 @@ const q4_0_tc_hmma_e2b_dims = [_]Shape{
     .{ .label = "E2B FFN down", .rows = 0, .in_dim = 12288, .out_dim = 1536 },
 };
 const q4_0_tc_hmma_e2b_row_counts = [_]usize{ 64, 512 };
-const q4_0_tc_hmma_candidate_symbol = "termite_linear_q4_0_f32_tc_hmma";
+const q4_0_tc_hmma_candidate_symbol = "antfly_linear_q4_0_f32_tc_hmma";
 // BF16-fragment mirror of the f16 tensor-core kernel. Same q4_0_hmma packed
 // layout and launch geometry; bf16 has f32's exponent range so it stays exact
 // on Gemma's large activations where the f16 tile overflows. Timed alongside
 // the f16 candidate to confirm comparable tensor-core speed.
-const q4_0_tc_hmma_bf16_candidate_symbol = "termite_linear_q4_0_f32_tc_hmma_bf16";
+const q4_0_tc_hmma_bf16_candidate_symbol = "antfly_linear_q4_0_f32_tc_hmma_bf16";
 const q4_0_tc_hmma_generated_mm_symbol = "antfly_q4_0_mm_f32_v1";
-// Launch geometry contract of termite_qtc_hmma_tile (TERMITE_QTC_M/N/THREADS).
+// Launch geometry contract of antfly_qtc_hmma_tile (ANTFLY_QTC_M/N/THREADS).
 const q4_0_tc_hmma_rows_per_tile: usize = 64;
 const q4_0_tc_hmma_cols_per_tile: usize = 32;
 const q4_0_tc_hmma_threads: usize = 256;
@@ -132,13 +132,13 @@ const q4_0_tc_hmma_candidate_tolerance_abs: f32 = 0.05;
 // not in-range precision. maxAbsDiffFinite still hard-fails on NaN/inf, so a
 // broken or no-op kernel is caught regardless of this bound.
 const q4_0_tc_hmma_bf16_tolerance_abs: f32 = 0.5;
-// q4_0_hmma packed layout constants (see termite_q4_0_tc_value_at).
+// q4_0_hmma packed layout constants (see antfly_q4_0_tc_value_at).
 const q4_0_tc_scale_bytes: usize = 2;
 const q4_0_tc_q_bytes: usize = 16;
 
 // Strided gate/up activation-multiply sanity target (fused [rows, 2F] input
 // from a concatenated gate|up GEMM vs the contiguous two-buffer kernel).
-const activation_multiply_strided_symbol = "termite_activation_multiply_fused_gate_up_f32";
+const activation_multiply_strided_symbol = "antfly_activation_multiply_fused_gate_up_f32";
 const activation_multiply_strided_row_counts = [_]usize{ 64, 512 };
 const activation_multiply_strided_f_dims = [_]usize{ 8960, 12288 };
 const activation_multiply_strided_activation: u32 = @backingInt(backend_contracts.DecoderRuntimeActivationKind.gelu_new);
@@ -365,64 +365,64 @@ const BenchModule = if (build_options.enable_cuda) struct {
         errdefer _ = ctx.driver.fns.cuModuleUnload(module);
 
         var linear_q4_k_f32: cuda_driver.CUfunction = null;
-        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_k_f32, module, "termite_linear_q4_k_f32"));
+        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_k_f32, module, "antfly_linear_q4_k_f32"));
         var linear_q4_k_bias_f32: cuda_driver.CUfunction = null;
-        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_k_bias_f32, module, "termite_linear_q4_k_bias_f32"));
+        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_k_bias_f32, module, "antfly_linear_q4_k_bias_f32"));
         var linear_q8_0_f32: cuda_driver.CUfunction = null;
-        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q8_0_f32, module, "termite_linear_q8_0_f32"));
+        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q8_0_f32, module, "antfly_linear_q8_0_f32"));
         var linear_q8_0_f32_tile4: cuda_driver.CUfunction = null;
-        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q8_0_f32_tile4, module, "termite_linear_q8_0_f32_tile4"));
+        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q8_0_f32_tile4, module, "antfly_linear_q8_0_f32_tile4"));
         var linear_q4_k_f32_tiled: cuda_driver.CUfunction = null;
-        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_k_f32_tiled, module, "termite_linear_q4_k_f32_tiled"));
+        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_k_f32_tiled, module, "antfly_linear_q4_k_f32_tiled"));
         var linear_q4_k_bias_f32_tiled: cuda_driver.CUfunction = null;
-        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_k_bias_f32_tiled, module, "termite_linear_q4_k_bias_f32_tiled"));
+        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_k_bias_f32_tiled, module, "antfly_linear_q4_k_bias_f32_tiled"));
         var linear_q4_k_bias_quick_gelu_f32_tiled: cuda_driver.CUfunction = null;
-        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_k_bias_quick_gelu_f32_tiled, module, "termite_linear_q4_k_bias_quick_gelu_f32_tiled"));
+        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_k_bias_quick_gelu_f32_tiled, module, "antfly_linear_q4_k_bias_quick_gelu_f32_tiled"));
         var linear_q4_k_f32_tile4: cuda_driver.CUfunction = null;
-        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_k_f32_tile4, module, "termite_linear_q4_k_f32_tile4"));
+        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_k_f32_tile4, module, "antfly_linear_q4_k_f32_tile4"));
         var linear_q4_k_f32_tile8: cuda_driver.CUfunction = null;
-        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_k_f32_tile8, module, "termite_linear_q4_k_f32_tile8"));
+        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_k_f32_tile8, module, "antfly_linear_q4_k_f32_tile8"));
         var linear_q4_k_bias_f32_tile4: cuda_driver.CUfunction = null;
-        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_k_bias_f32_tile4, module, "termite_linear_q4_k_bias_f32_tile4"));
+        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_k_bias_f32_tile4, module, "antfly_linear_q4_k_bias_f32_tile4"));
         var linear_q4_k_bias_gelu_f32_tile4_r2: cuda_driver.CUfunction = null;
-        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_k_bias_gelu_f32_tile4_r2, module, "termite_linear_q4_k_bias_gelu_f32_tile4_r2"));
+        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_k_bias_gelu_f32_tile4_r2, module, "antfly_linear_q4_k_bias_gelu_f32_tile4_r2"));
         var linear_q4_k_bias_quick_gelu_f32_tile4: cuda_driver.CUfunction = null;
-        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_k_bias_quick_gelu_f32_tile4, module, "termite_linear_q4_k_bias_quick_gelu_f32_tile4"));
+        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_k_bias_quick_gelu_f32_tile4, module, "antfly_linear_q4_k_bias_quick_gelu_f32_tile4"));
         var linear_q4_k_triple_bias_f32: cuda_driver.CUfunction = null;
-        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_k_triple_bias_f32, module, "termite_linear_q4_k_triple_bias_f32"));
+        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_k_triple_bias_f32, module, "antfly_linear_q4_k_triple_bias_f32"));
         var linear_q4_k_triple_bias_f32_tiled: cuda_driver.CUfunction = null;
-        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_k_triple_bias_f32_tiled, module, "termite_linear_q4_k_triple_bias_f32_tiled"));
+        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_k_triple_bias_f32_tiled, module, "antfly_linear_q4_k_triple_bias_f32_tiled"));
         var linear_q4_0_f32: cuda_driver.CUfunction = null;
-        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_0_f32, module, "termite_linear_q4_0_f32"));
+        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_0_f32, module, "antfly_linear_q4_0_f32"));
         var linear_q4_0_f32_tile4: cuda_driver.CUfunction = null;
-        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_0_f32_tile4, module, "termite_linear_q4_0_f32_tile4"));
+        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_0_f32_tile4, module, "antfly_linear_q4_0_f32_tile4"));
         const linear_q4_0_f32_tc_hmma = loadOptional(ctx, module, q4_0_tc_hmma_candidate_symbol);
         const linear_q4_0_f32_tc_hmma_bf16 = loadOptional(ctx, module, q4_0_tc_hmma_bf16_candidate_symbol);
         const generated_q4_0_mm_f32 = loadOptional(ctx, module, q4_0_tc_hmma_generated_mm_symbol);
         var activation_multiply_f32: cuda_driver.CUfunction = null;
-        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&activation_multiply_f32, module, "termite_activation_multiply_f32"));
+        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&activation_multiply_f32, module, "antfly_activation_multiply_f32"));
         const activation_multiply_fused_gate_up_f32 = loadOptional(ctx, module, activation_multiply_strided_symbol);
         var linear_q4_0_pair_nobias_f32_tile4_w4: cuda_driver.CUfunction = null;
-        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_0_pair_nobias_f32_tile4_w4, module, "termite_linear_q4_0_pair_nobias_f32_tile4_w4"));
+        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_0_pair_nobias_f32_tile4_w4, module, "antfly_linear_q4_0_pair_nobias_f32_tile4_w4"));
         var linear_q4_0_pair_activation_q8_1_e4b: cuda_driver.CUfunction = null;
-        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_0_pair_activation_q8_1_e4b, module, "termite_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn"));
+        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_0_pair_activation_q8_1_e4b, module, "antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn"));
         var linear_q4_0_q8_1_e4b_down: cuda_driver.CUfunction = null;
-        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_0_q8_1_e4b_down, module, "termite_linear_q4_0_q8_1_f32_tile4_w8_e4b_down"));
+        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_0_q8_1_e4b_down, module, "antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down"));
         var linear_q4_0_pair_activation_q8_1_f32_tile4: cuda_driver.CUfunction = null;
-        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_0_pair_activation_q8_1_f32_tile4, module, "termite_linear_q4_0_pair_activation_q8_1_f32_tile4"));
+        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_0_pair_activation_q8_1_f32_tile4, module, "antfly_linear_q4_0_pair_activation_q8_1_f32_tile4"));
         var linear_q4_0_q8_1_f32_tile4_w8: cuda_driver.CUfunction = null;
-        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_0_q8_1_f32_tile4_w8, module, "termite_linear_q4_0_q8_1_f32_tile4_w8"));
+        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_0_q8_1_f32_tile4_w8, module, "antfly_linear_q4_0_q8_1_f32_tile4_w8"));
         var quantize_f32_q8_1_rows: cuda_driver.CUfunction = null;
-        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&quantize_f32_q8_1_rows, module, "termite_quantize_f32_q8_1_rows"));
+        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&quantize_f32_q8_1_rows, module, "antfly_quantize_f32_q8_1_rows"));
         var linear_q4_0_q8_1_f32_tile4: cuda_driver.CUfunction = null;
-        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_0_q8_1_f32_tile4, module, "termite_linear_q4_0_q8_1_f32_tile4"));
+        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&linear_q4_0_q8_1_f32_tile4, module, "antfly_linear_q4_0_q8_1_f32_tile4"));
         var argmax_last_row_f32: cuda_driver.CUfunction = null;
-        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&argmax_last_row_f32, module, "termite_argmax_last_row_f32"));
+        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&argmax_last_row_f32, module, "antfly_argmax_last_row_f32"));
         var argmax_reduce_rows_pairs_f32_w16: cuda_driver.CUfunction = null;
-        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&argmax_reduce_rows_pairs_f32_w16, module, "termite_argmax_reduce_rows_pairs_f32_w16"));
+        try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&argmax_reduce_rows_pairs_f32_w16, module, "antfly_argmax_reduce_rows_pairs_f32_w16"));
         const linear_q4_0_q8_1_argmax_rows_stage1_tile8_e2b = loadOptional(ctx, module, q4_0_q8_1_lm_argmax_candidate_symbol);
-        const linear_q6_k_q8_1_argmax_rows_stage1_tile8 = loadOptional(ctx, module, "termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8");
-        const linear_q6_k_q8_1_argmax_rows_stage1_tile8_e4b = loadOptional(ctx, module, "termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8_e4b");
+        const linear_q6_k_q8_1_argmax_rows_stage1_tile8 = loadOptional(ctx, module, "antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8");
+        const linear_q6_k_q8_1_argmax_rows_stage1_tile8_e4b = loadOptional(ctx, module, "antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8_e4b");
         const linear_q6_k_q8_1_argmax_generated_k2560 = loadOptional(ctx, module, q6_k_q8_1_lm_argmax_variants[0].candidate_symbol);
         const linear_q6_k_q8_1_argmax_generated_k3840 = loadOptional(ctx, module, q6_k_q8_1_lm_argmax_variants[1].candidate_symbol);
 
@@ -972,7 +972,7 @@ fn printUsage() void {
         \\Benchmarks CUDA Q4_K linear kernels on CLIP/CLAP-sized shapes.
         \\With --gemma4-shapes, also benchmarks Gemma4 Q8_0/Q4_K decode-sized matmuls.
         \\With --q4-0-tc-hmma-e2b, compares the W4A16 tensor-core Q4_0 linear
-        \\(termite_linear_q4_0_f32_tc_hmma) against the SIMT q4_0 baselines at
+        \\(antfly_linear_q4_0_f32_tc_hmma) against the SIMT q4_0 baselines at
         \\Gemma4 E2B prefill shapes (rows 64/512). Defaults: 20 warmups, 200
         \\iterations, 5 repeats.
         \\With --activation-multiply-strided-e2b, sanity-compares the strided
@@ -1166,7 +1166,7 @@ fn runKernelBench(allocator: std.mem.Allocator, io: std.Io, cfg: Config) !void {
 }
 
 // Host-side mirror of the q4_0_hmma packed layout consumed by
-// termite_q4_0_tc_value_at: scales region (block_count * 2 bytes of f16 LE
+// antfly_q4_0_tc_value_at: scales region (block_count * 2 bytes of f16 LE
 // scales) followed by the quants region (block_count * 16 raw GGUF nibble
 // bytes), both indexed by block_index = col * row_blocks + block.
 fn packQ4_0TcHmmaWeights(allocator: std.mem.Allocator, raw: []const u8, in_dim: usize, out_dim: usize) ![]u8 {
@@ -1202,7 +1202,7 @@ fn benchQ4_0TcHmmaE2B(
         cfg.measure_iters,
         cfg.quant_compiler_repeat_runs,
     });
-    print("candidate kernel={s} baselines=termite_linear_q4_0_f32,{s} tolerance_f32={d:.6} tolerance_tc={d:.6}\n", .{
+    print("candidate kernel={s} baselines=antfly_linear_q4_0_f32,{s} tolerance_f32={d:.6} tolerance_tc={d:.6}\n", .{
         q4_0_tc_hmma_candidate_symbol,
         q4_0_tc_hmma_generated_mm_symbol,
         q4_0_tc_hmma_f32_tolerance_abs,
@@ -1442,7 +1442,7 @@ fn benchActivationMultiplyStridedE2B(
         cfg.quant_compiler_repeat_runs,
         activation_multiply_strided_activation,
     });
-    print("candidate kernel={s} baseline kernel=termite_activation_multiply_f32\n", .{activation_multiply_strided_symbol});
+    print("candidate kernel={s} baseline kernel=antfly_activation_multiply_f32\n", .{activation_multiply_strided_symbol});
     for (activation_multiply_strided_row_counts) |rows| {
         for (activation_multiply_strided_f_dims) |f| {
             try benchActivationMultiplyStridedShape(allocator, ctx, module, cfg, rows, f);
@@ -1682,8 +1682,8 @@ fn q6KQ8_1LmArgmaxBaselineFunction(module: *const BenchModule, variant: Q6KQ8_1L
 
 fn q6KQ8_1LmArgmaxBaselineName(variant: Q6KQ8_1LmArgmaxVariant) []const u8 {
     return switch (variant.baseline) {
-        .e4b => "termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8_e4b",
-        .generic => "termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8",
+        .e4b => "antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8_e4b",
+        .generic => "antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8",
     };
 }
 
@@ -2192,7 +2192,7 @@ fn benchQ4_0Q8_1E2BFfnSm89Variant(
         pair_baseline_runs[0..cfg.quant_compiler_repeat_runs],
         pair_candidate_runs[0..cfg.quant_compiler_repeat_runs],
     );
-    const pair_speedup = try reportQ4_0Q8_1E2BFfnTiming(inner_dim, "pair", "fixed", 1, "termite_linear_q4_0_pair_activation_q8_1_f32_tile4+termite_quantize_f32_q8_1_rows", variant.pair.kernel_id, pair_payload_exact, pair_baseline_runs[0..cfg.quant_compiler_repeat_runs], pair_candidate_runs[0..cfg.quant_compiler_repeat_runs]);
+    const pair_speedup = try reportQ4_0Q8_1E2BFfnTiming(inner_dim, "pair", "fixed", 1, "antfly_linear_q4_0_pair_activation_q8_1_f32_tile4+antfly_quantize_f32_q8_1_rows", variant.pair.kernel_id, pair_payload_exact, pair_baseline_runs[0..cfg.quant_compiler_repeat_runs], pair_candidate_runs[0..cfg.quant_compiler_repeat_runs]);
 
     var down_baseline_runs: [31]u64 = undefined;
     var down_candidate_runs: [31]u64 = undefined;
@@ -2206,7 +2206,7 @@ fn benchQ4_0Q8_1E2BFfnSm89Variant(
         down_baseline_runs[0..cfg.quant_compiler_repeat_runs],
         down_candidate_runs[0..cfg.quant_compiler_repeat_runs],
     );
-    const down_speedup = try reportQ4_0Q8_1E2BFfnTiming(inner_dim, "down", "fixed", 1, "termite_linear_q4_0_q8_1_f32_tile4_w8", variant.down.kernel_id, down_exact, down_baseline_runs[0..cfg.quant_compiler_repeat_runs], down_candidate_runs[0..cfg.quant_compiler_repeat_runs]);
+    const down_speedup = try reportQ4_0Q8_1E2BFfnTiming(inner_dim, "down", "fixed", 1, "antfly_linear_q4_0_q8_1_f32_tile4_w8", variant.down.kernel_id, down_exact, down_baseline_runs[0..cfg.quant_compiler_repeat_runs], down_candidate_runs[0..cfg.quant_compiler_repeat_runs]);
 
     var chain_baseline_runs: [31]u64 = undefined;
     var chain_candidate_runs: [31]u64 = undefined;
@@ -2248,7 +2248,7 @@ fn benchQ4_0Q8_1E2BFfnSm89Variant(
         chain_baseline_runs[0..cfg.quant_compiler_repeat_runs],
         chain_candidate_runs[0..cfg.quant_compiler_repeat_runs],
     );
-    const chain_speedup = try reportQ4_0Q8_1E2BFfnTiming(inner_dim, "chain", "rotating_weights", q4_0_q8_1_e2b_ffn_weight_ring, "termite_quantize_f32_q8_1_rows+termite_linear_q4_0_pair_activation_q8_1_f32_tile4+termite_quantize_f32_q8_1_rows+termite_linear_q4_0_q8_1_f32_tile4_w8", "antfly_quantize_f32_ggml_q8_1_rows_v1+generated_pair_ggml_q8_1+generated_down_ggml_q8_1", chain_exact, chain_baseline_runs[0..cfg.quant_compiler_repeat_runs], chain_candidate_runs[0..cfg.quant_compiler_repeat_runs]);
+    const chain_speedup = try reportQ4_0Q8_1E2BFfnTiming(inner_dim, "chain", "rotating_weights", q4_0_q8_1_e2b_ffn_weight_ring, "antfly_quantize_f32_q8_1_rows+antfly_linear_q4_0_pair_activation_q8_1_f32_tile4+antfly_quantize_f32_q8_1_rows+antfly_linear_q4_0_q8_1_f32_tile4_w8", "antfly_quantize_f32_ggml_q8_1_rows_v1+generated_pair_ggml_q8_1+generated_down_ggml_q8_1", chain_exact, chain_baseline_runs[0..cfg.quant_compiler_repeat_runs], chain_candidate_runs[0..cfg.quant_compiler_repeat_runs]);
 
     return .{
         .pair_speedup = pair_speedup,

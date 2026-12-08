@@ -369,8 +369,8 @@ def run_zig(
     env = os.environ.copy()
     env.setdefault("TOKENIZERS_PARALLELISM", "false")
     if args.profile:
-        env.setdefault("TERMITE_GLINER_PROFILE", "1")
-    env.setdefault("TERMITE_METAL_SYNC_MARKERS", "1")
+        env.setdefault("ANTFLY_GLINER_PROFILE", "1")
+    env.setdefault("ANTFLY_METAL_SYNC_MARKERS", "1")
 
     runner = f"zig_{backend}" + (f"_{graph_runtime}" if graph_runtime else "_eager")
     actual_cmd = cmd

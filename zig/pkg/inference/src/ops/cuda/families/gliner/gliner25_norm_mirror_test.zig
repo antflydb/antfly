@@ -24,7 +24,7 @@ test "GLiNER BF16 norm cache denial preserves full BF16 math" {
     const Memory = @import("../../../../runtime/tier/memory.zig");
     var compute: Cuda.CudaCompute = undefined;
     compute.ctx = Context.initDefault() catch |err| {
-        if (@import("antfly_platform").env.getenvBool("TERMITE_REQUIRE_CUDA_TESTS")) return err;
+        if (@import("antfly_platform").env.getenvBool("ANTFLY_REQUIRE_CUDA_TESTS")) return err;
         return error.SkipZigTest;
     };
     defer compute.ctx.deinit();
@@ -71,7 +71,7 @@ test "GLiNER BF16 norm cache denial preserves full BF16 math" {
 test "GLiNER BF16 norm mirror preserves F32 results and RNE bits for every reduction" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     var ctx = Context.initDefault() catch |err| {
-        if (@import("antfly_platform").env.getenvBool("TERMITE_REQUIRE_CUDA_TESTS")) return err;
+        if (@import("antfly_platform").env.getenvBool("ANTFLY_REQUIRE_CUDA_TESTS")) return err;
         return error.SkipZigTest;
     };
     defer ctx.deinit();
@@ -155,7 +155,7 @@ test "GLiNER BF16 norm mirror preserves F32 results and RNE bits for every reduc
 test "GLiNER BF16 normalization and dot+bias agree with the reference" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     var ctx = Context.initDefault() catch |err| {
-        if (@import("antfly_platform").env.getenvBool("TERMITE_REQUIRE_CUDA_TESTS")) return err;
+        if (@import("antfly_platform").env.getenvBool("ANTFLY_REQUIRE_CUDA_TESTS")) return err;
         return error.SkipZigTest;
     };
     defer ctx.deinit();

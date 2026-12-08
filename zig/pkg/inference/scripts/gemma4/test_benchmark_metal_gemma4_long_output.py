@@ -394,18 +394,18 @@ if Path(sys.argv[0]).name == "antfly":
         raise SystemExit("monolithic antfly requires the inference subcommand")
     args = args[1:]
 tokens = int(args[args.index("--max-tokens") + 1])
-split_enable = os.environ.get("TERMITE_METAL_ENABLE_DECODE_GQA_SPLIT")
-split_gqa = split_enable in (None, "1") and os.environ.get("TERMITE_METAL_DISABLE_DECODE_GQA_SPLIT") != "1"
+split_enable = os.environ.get("ANTFLY_METAL_ENABLE_DECODE_GQA_SPLIT")
+split_gqa = split_enable in (None, "1") and os.environ.get("ANTFLY_METAL_DISABLE_DECODE_GQA_SPLIT") != "1"
 def env_true(name):
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 prefill_direct = (
-    env_true("TERMITE_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD")
-    and not env_true("TERMITE_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD")
+    env_true("ANTFLY_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD")
+    and not env_true("ANTFLY_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD")
 )
 fast_prepared = (
-    os.environ.get("TERMITE_METAL_DISABLE_FAST_PREPARED_FRAME") != "1"
-    and os.environ.get("TERMITE_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS") != "1"
+    os.environ.get("ANTFLY_METAL_DISABLE_FAST_PREPARED_FRAME") != "1"
+    and os.environ.get("ANTFLY_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS") != "1"
 )
 decode_frames = tokens - 1
 attention_calls = decode_frames * 42
@@ -576,8 +576,8 @@ print(f"0.17.923.567 I common_perf_print: graphs reused = {tokens - 3}")
                 "ALLOW_NONCANONICAL_POLICY": "1",
             }
         )
-        env.pop("TERMITE_METAL_ENABLE_DECODE_GQA_SPLIT", None)
-        env.pop("TERMITE_METAL_DISABLE_DECODE_GQA_SPLIT", None)
+        env.pop("ANTFLY_METAL_ENABLE_DECODE_GQA_SPLIT", None)
+        env.pop("ANTFLY_METAL_DISABLE_DECODE_GQA_SPLIT", None)
         env.pop("LLAMA_CPP_EXPECTED_SHA256", None)
         env.pop("FAKE_ANTFLY_PREFILL_MS", None)
         env.pop("FAKE_ANTFLY_DECODE_MS", None)
@@ -591,17 +591,17 @@ print(f"0.17.923.567 I common_perf_print: graphs reused = {tokens - 3}")
             ):
                 env.pop(name)
         for name in (
-            "TERMITE_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD",
-            "TERMITE_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD",
-            "TERMITE_METAL_Q4_0_MMV_VARIANT",
-            "TERMITE_METAL_DISABLE_Q4_0_MMV_PORTFOLIO",
-            "TERMITE_METAL_TRACE_Q4_0_MMV_VARIANT",
-            "TERMITE_METAL_DISABLE_SWA_SCAN_CLAMP",
-            "TERMITE_METAL_DISABLE_FAST_PREPARED_FRAME",
-            "TERMITE_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS",
-            "TERMITE_METAL_DECODE_GQA_SPLIT_SWA_VARIANT",
-            "TERMITE_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT",
-            "TERMITE_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE",
+            "ANTFLY_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD",
+            "ANTFLY_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD",
+            "ANTFLY_METAL_Q4_0_MMV_VARIANT",
+            "ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO",
+            "ANTFLY_METAL_TRACE_Q4_0_MMV_VARIANT",
+            "ANTFLY_METAL_DISABLE_SWA_SCAN_CLAMP",
+            "ANTFLY_METAL_DISABLE_FAST_PREPARED_FRAME",
+            "ANTFLY_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS",
+            "ANTFLY_METAL_DECODE_GQA_SPLIT_SWA_VARIANT",
+            "ANTFLY_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT",
+            "ANTFLY_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE",
             "EXPECT_GENERATED_FLASH_PREFILL_CALLS",
             "EXPECT_GENERATED_FLASH_PREFILL_HD512_CALLS",
             "EXPECT_PREFILL_DIRECT_KV",
@@ -783,7 +783,7 @@ print(f"0.17.923.567 I common_perf_print: graphs reused = {tokens - 3}")
         self.assertEqual(
             metadata["policy_environment_prefixes"],
             [
-                "TERMITE_",
+                "ANTFLY_",
                 "ANTFLY_GEMMA4_",
                 "ANTFLY_INFERENCE_",
                 "LLAMA_ARG_",
@@ -793,13 +793,13 @@ print(f"0.17.923.567 I common_perf_print: graphs reused = {tokens - 3}")
         )
         self.assertEqual(
             metadata["process_policy_env"],
-            {"TERMITE_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE": "1"},
+            {"ANTFLY_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE": "1"},
         )
         self.assertEqual(
             metadata["runner_injected_env"],
             {
-                "TERMITE_GEN_STAGE_DEBUG": "1",
-                "TERMITE_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE": "1",
+                "ANTFLY_GEN_STAGE_DEBUG": "1",
+                "ANTFLY_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE": "1",
             },
         )
         self.assertIn("Python script", metadata["llama_cpp_binary_file_type"])
@@ -870,17 +870,17 @@ print(f"0.17.923.567 I common_perf_print: graphs reused = {tokens - 3}")
         self.assertEqual(
             set(metadata["metal_policy_env"]),
             {
-                "TERMITE_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD",
-                "TERMITE_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD",
-                "TERMITE_METAL_Q4_0_MMV_VARIANT",
-                "TERMITE_METAL_DISABLE_Q4_0_MMV_PORTFOLIO",
-                "TERMITE_METAL_TRACE_Q4_0_MMV_VARIANT",
-                "TERMITE_METAL_DISABLE_SWA_SCAN_CLAMP",
-                "TERMITE_METAL_DISABLE_FAST_PREPARED_FRAME",
-                "TERMITE_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS",
-                "TERMITE_METAL_DECODE_GQA_SPLIT_SWA_VARIANT",
-                "TERMITE_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT",
-                "TERMITE_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE",
+                "ANTFLY_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD",
+                "ANTFLY_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD",
+                "ANTFLY_METAL_Q4_0_MMV_VARIANT",
+                "ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO",
+                "ANTFLY_METAL_TRACE_Q4_0_MMV_VARIANT",
+                "ANTFLY_METAL_DISABLE_SWA_SCAN_CLAMP",
+                "ANTFLY_METAL_DISABLE_FAST_PREPARED_FRAME",
+                "ANTFLY_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS",
+                "ANTFLY_METAL_DECODE_GQA_SPLIT_SWA_VARIANT",
+                "ANTFLY_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT",
+                "ANTFLY_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE",
                 "EXPECT_GENERATED_FLASH_PREFILL_CALLS",
                 "EXPECT_GENERATED_FLASH_PREFILL_HD512_CALLS",
                 "EXPECT_PREFILL_DIRECT_KV",
@@ -936,7 +936,7 @@ print(f"0.17.923.567 I common_perf_print: graphs reused = {tokens - 3}")
         out = self.tmp / "paged-results"
         env = self.environment(out)
         env["ALLOW_NONCANONICAL_POLICY"] = "1"
-        env["TERMITE_METAL_DISABLE_DECODE_GQA_SPLIT"] = "1"
+        env["ANTFLY_METAL_DISABLE_DECODE_GQA_SPLIT"] = "1"
         self.run_harness(out, env)
         row = json.loads((out / "summary.json").read_text())["rows"][0]
         self.assertEqual(row["paged_1x_calls"], 12_558)
@@ -948,11 +948,11 @@ print(f"0.17.923.567 I common_perf_print: graphs reused = {tokens - 3}")
         env["ALLOW_NONCANONICAL_POLICY"] = "1"
         env.update(
             {
-                "TERMITE_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD": "1",
-                "TERMITE_METAL_DISABLE_Q4_0_MMV_PORTFOLIO": "1",
-                "TERMITE_METAL_DISABLE_SWA_SCAN_CLAMP": "1",
-                "TERMITE_METAL_DISABLE_FAST_PREPARED_FRAME": "1",
-                "TERMITE_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS": "1",
+                "ANTFLY_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD": "1",
+                "ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO": "1",
+                "ANTFLY_METAL_DISABLE_SWA_SCAN_CLAMP": "1",
+                "ANTFLY_METAL_DISABLE_FAST_PREPARED_FRAME": "1",
+                "ANTFLY_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS": "1",
                 "EXPECT_PREFILL_DIRECT_KV": "0",
                 "EXPECT_FAST_PREPARED_FRAME": "0",
                 "EXPECT_Q4_0_MMV_VARIANT": "any",
@@ -977,13 +977,13 @@ print(f"0.17.923.567 I common_perf_print: graphs reused = {tokens - 3}")
         )
         self.assertFalse(summary["policy_route_expectations"]["swa_scan_clamp"])
         policy_env = summary["metadata"]["metal_policy_env"]
-        self.assertEqual(policy_env["TERMITE_METAL_DISABLE_SWA_SCAN_CLAMP"], "1")
+        self.assertEqual(policy_env["ANTFLY_METAL_DISABLE_SWA_SCAN_CLAMP"], "1")
 
     def test_direct_kv_route_requires_explicit_enable(self) -> None:
         out = self.tmp / "explicit-direct-route"
         env = self.environment(out)
         env["ALLOW_NONCANONICAL_POLICY"] = "1"
-        env["TERMITE_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD"] = "1"
+        env["ANTFLY_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD"] = "1"
         env["EXPECT_PREFILL_DIRECT_KV"] = "1"
         self.run_harness(out, env)
         row = json.loads((out / "summary.json").read_text())["rows"][0]
@@ -994,7 +994,7 @@ print(f"0.17.923.567 I common_perf_print: graphs reused = {tokens - 3}")
         out = self.tmp / "wrong-direct-route"
         env = self.environment(out)
         env["ALLOW_NONCANONICAL_POLICY"] = "1"
-        env["TERMITE_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD"] = "1"
+        env["ANTFLY_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD"] = "1"
         env["EXPECT_PREFILL_DIRECT_KV"] = "1"
         completed = subprocess.run(
             ["bash", str(BENCHMARK)],
@@ -1059,7 +1059,7 @@ print(f"0.17.923.567 I common_perf_print: graphs reused = {tokens - 3}")
         out = self.tmp / "unexpected-swa-rollback"
         env = self.environment(out)
         env["ALLOW_NONCANONICAL_POLICY"] = "1"
-        env["TERMITE_METAL_DISABLE_SWA_SCAN_CLAMP"] = "1"
+        env["ANTFLY_METAL_DISABLE_SWA_SCAN_CLAMP"] = "1"
         completed = subprocess.run(
             ["bash", str(BENCHMARK)],
             env=env,
@@ -1298,22 +1298,22 @@ print(f"0.17.923.567 I common_perf_print: graphs reused = {tokens - 3}")
             ("EXPECTED_TOKEN_IDS_SHA256", "", "64-character SHA-256 pin"),
             ("EXPECTED_PROMPT_TOKEN_IDS_SHA256", "", "64-character SHA-256 pin"),
             (
-                "TERMITE_METAL_DECODE_GQA_SPLIT_SWA_VARIANT",
+                "ANTFLY_METAL_DECODE_GQA_SPLIT_SWA_VARIANT",
                 "s8",
                 "must be auto or unset",
             ),
             (
-                "TERMITE_METAL_ENABLE_PIPELINED_DECODE_FRAME",
+                "ANTFLY_METAL_ENABLE_PIPELINED_DECODE_FRAME",
                 "1",
                 "noncanonical benchmark policy environment",
             ),
             (
-                "TERMITE_METAL_QUANT_MODE",
+                "ANTFLY_METAL_QUANT_MODE",
                 "eager",
                 "noncanonical benchmark policy environment",
             ),
             (
-                "TERMITE_GPU_EAGER_DENSE_MAX_MB",
+                "ANTFLY_GPU_EAGER_DENSE_MAX_MB",
                 "4096",
                 "noncanonical benchmark policy environment",
             ),

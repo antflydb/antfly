@@ -3379,7 +3379,7 @@ def run_python_side(
 def zig_training_environment(args: argparse.Namespace) -> dict[str, str]:
     env: dict[str, str] = {}
     if args.zig_backend in ("metal", "cuda") and args.zig_training_graph_executor:
-        env["TERMITE_ENABLE_TRAINING_GRAPH_EXECUTOR"] = "1"
+        env["ANTFLY_ENABLE_TRAINING_GRAPH_EXECUTOR"] = "1"
     return env
 
 

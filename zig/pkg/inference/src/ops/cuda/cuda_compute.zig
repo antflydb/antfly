@@ -11141,8 +11141,8 @@ pub fn f32ToBf16BitsRoundNearestEven(value: f32) u16 {
 }
 
 fn cudaGlinerSpanQ4KernelsEnabled() bool {
-    if (platform.env.getenvBool("TERMITE_CUDA_DISABLE_GLINER_SPAN_Q4_KERNELS")) return false;
-    return platform.env.getenvBoolDefault("TERMITE_CUDA_ENABLE_GLINER_SPAN_Q4_KERNELS", true);
+    if (platform.env.getenvBool("ANTFLY_CUDA_DISABLE_GLINER_SPAN_Q4_KERNELS")) return false;
+    return platform.env.getenvBoolDefault("ANTFLY_CUDA_ENABLE_GLINER_SPAN_Q4_KERNELS", true);
 }
 
 fn cudaDispatchStatsEnabled() bool {
@@ -13123,7 +13123,7 @@ fn launchLinearQ4_0Tile4ThenBaseF32(
             try self.kernels.launchLinearQ4_0F32(&self.ctx, dst, input, weight, rows, in_dim, out_dim);
             return .{
                 .provider = .fallback,
-                .kernel_id = "termite_linear_q4_0_f32",
+                .kernel_id = "antfly_linear_q4_0_f32",
                 .grid = .{ (rows * out_dim + 255) / 256, 1, 1 },
                 .block = .{ 256, 1, 1 },
             };
@@ -13131,7 +13131,7 @@ fn launchLinearQ4_0Tile4ThenBaseF32(
         else => return tile4_err,
     };
     return .{
-        .kernel_id = "termite_linear_q4_0_f32_tile4",
+        .kernel_id = "antfly_linear_q4_0_f32_tile4",
         .grid = .{ (out_dim + 3) / 4, rows, 1 },
         .block = .{ 256, 1, 1 },
     };
@@ -19048,7 +19048,7 @@ fn noteFloat32Download(self: *CudaCompute, bytes: usize) void {
 fn toFloat32Op(ctx: *anyopaque, tensor: CT, allocator: std.mem.Allocator) anyerror![]f32 {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const cuda_tensor = tensorFromCt(tensor);
-    if (platform.env.getenvBoolDefault("TERMITE_CUDA_TRACE_TRAINING_DOWNLOADS", false)) {
+    if (platform.env.getenvBoolDefault("ANTFLY_CUDA_TRACE_TRAINING_DOWNLOADS", false)) {
         std.debug.print(
             "cuda_training_download: dtype={s} shape={any} elements={} bytes={}\n",
             .{ @tagName(cuda_tensor.dtype), cuda_tensor.shape, cuda_tensor.elem_count, cuda_tensor.elem_count * @sizeOf(f32) },
@@ -25199,21 +25199,21 @@ fn linearNoBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, input_t
                 },
                 .Q4_0 => {
                     var route = CudaQ4KernelLaunch{
-                        .kernel_id = "termite_linear_q4_0_f32",
+                        .kernel_id = "antfly_linear_q4_0_f32",
                         .grid = .{ (rows * out_dim + 255) / 256, 1, 1 },
                         .block = .{ 256, 1, 1 },
                     };
                     if (try tryLaunchLinearQ4_0Q8_1Dp4a(self, device, input_tensor, weight_tensor.buffer, rows, in_dim, out_dim)) {
                         route = if (cudaQ4_0LinearQ8_1Tile8Enabled()) .{
-                            .kernel_id = "termite_linear_q4_0_q8_1_f32_tile8",
+                            .kernel_id = "antfly_linear_q4_0_q8_1_f32_tile8",
                             .grid = .{ (out_dim + 7) / 8, rows, 1 },
                             .block = .{ 128, 1, 1 },
                         } else if (cudaQ4_0LinearQ8_1Tile4W8Enabled(self, in_dim)) .{
-                            .kernel_id = "termite_linear_q4_0_q8_1_f32_tile4_w8",
+                            .kernel_id = "antfly_linear_q4_0_q8_1_f32_tile4_w8",
                             .grid = .{ (out_dim + 3) / 4, rows, 1 },
                             .block = .{ 256, 1, 1 },
                         } else .{
-                            .kernel_id = "termite_linear_q4_0_q8_1_f32_tile4",
+                            .kernel_id = "antfly_linear_q4_0_q8_1_f32_tile4",
                             .grid = .{ (out_dim + 3) / 4, rows, 1 },
                             .block = .{ 128, 1, 1 },
                         };
@@ -25228,9 +25228,9 @@ fn linearNoBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, input_t
                                         },
                                         else => return tile4w4_err,
                                     };
-                                    if (route.provider == .handwritten and std.mem.eql(u8, route.kernel_id, "termite_linear_q4_0_f32")) route = .{
+                                    if (route.provider == .handwritten and std.mem.eql(u8, route.kernel_id, "antfly_linear_q4_0_f32")) route = .{
                                         .provider = .fallback,
-                                        .kernel_id = "termite_linear_q4_0_f32_tile4_w4",
+                                        .kernel_id = "antfly_linear_q4_0_f32_tile4_w4",
                                         .grid = .{ (out_dim + 3) / 4, rows, 1 },
                                         .block = .{ 128, 1, 1 },
                                     };
@@ -25241,8 +25241,8 @@ fn linearNoBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, input_t
                             },
                             else => return tile8_err,
                         };
-                        if (route.provider == .handwritten and std.mem.eql(u8, route.kernel_id, "termite_linear_q4_0_f32")) route = .{
-                            .kernel_id = "termite_linear_q4_0_f32_tile8",
+                        if (route.provider == .handwritten and std.mem.eql(u8, route.kernel_id, "antfly_linear_q4_0_f32")) route = .{
+                            .kernel_id = "antfly_linear_q4_0_f32_tile8",
                             .grid = .{ (out_dim + 7) / 8, rows, 1 },
                             .block = .{ 256, 1, 1 },
                         };
@@ -25254,8 +25254,8 @@ fn linearNoBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, input_t
                             },
                             else => return tile4w4_err,
                         };
-                        if (route.provider == .handwritten and std.mem.eql(u8, route.kernel_id, "termite_linear_q4_0_f32")) route = .{
-                            .kernel_id = "termite_linear_q4_0_f32_tile4_w4",
+                        if (route.provider == .handwritten and std.mem.eql(u8, route.kernel_id, "antfly_linear_q4_0_f32")) route = .{
+                            .kernel_id = "antfly_linear_q4_0_f32_tile4_w4",
                             .grid = .{ (out_dim + 3) / 4, rows, 1 },
                             .block = .{ 128, 1, 1 },
                         };
@@ -26252,9 +26252,9 @@ pub fn linearNoBiasArgmaxRowsSuppressDevice(
             .none,
             .handwritten,
             if (launched_tile16)
-                "termite_linear_q4_0_argmax_rows_stage1_tile16"
+                "antfly_linear_q4_0_argmax_rows_stage1_tile16"
             else
-                "termite_linear_q4_0_argmax_rows_stage1_tile4",
+                "antfly_linear_q4_0_argmax_rows_stage1_tile4",
             .{ rows * ((out_dim + (if (launched_tile16) @as(usize, 15) else 3)) / (if (launched_tile16) @as(usize, 16) else 4)), 1, 1 },
             .{ 256, 1, 1 },
         );
@@ -26636,7 +26636,7 @@ fn linearNoBiasQkv(ctx: *anyopaque, input: CT, q_weight: CT, k_weight: CT, v_wei
         const combined_out_dim = q_out_dim + 2 * kv_out_dim;
         const qkv_op: CudaQ4RouteOp = if (q_out_dim == kv_out_dim) .qkv else .qkv_gqa;
         var route = CudaQ4KernelLaunch{
-            .kernel_id = "termite_linear_q4_0_qkv_nobias_f32_tile4",
+            .kernel_id = "antfly_linear_q4_0_qkv_nobias_f32_tile4",
             .grid = .{ rows * ((q_out_dim + 3) / 4 + 2 * ((kv_out_dim + 3) / 4)), 1, 1 },
             .block = .{ 256, 1, 1 },
         };
@@ -26659,14 +26659,14 @@ fn linearNoBiasQkv(ctx: *anyopaque, input: CT, q_weight: CT, k_weight: CT, v_wei
                 const w8 = cudaQ4_0QkvQ8_1Tile8W8Enabled(in_dim);
                 break :blk .{
                     .kernel_id = if (w8)
-                        "termite_linear_q4_0_qkv_nobias_q8_1_f32_tile8_w8"
+                        "antfly_linear_q4_0_qkv_nobias_q8_1_f32_tile8_w8"
                     else
-                        "termite_linear_q4_0_qkv_nobias_q8_1_f32_tile8",
+                        "antfly_linear_q4_0_qkv_nobias_q8_1_f32_tile8",
                     .grid = .{ rows * ((q_out_dim + 7) / 8 + 2 * ((kv_out_dim + 7) / 8)), 1, 1 },
                     .block = .{ if (w8) 256 else 128, 1, 1 },
                 };
             } else .{
-                .kernel_id = "termite_linear_q4_0_qkv_nobias_q8_1_f32_tile4",
+                .kernel_id = "antfly_linear_q4_0_qkv_nobias_q8_1_f32_tile4",
                 .grid = .{ rows * ((q_out_dim + 3) / 4 + 2 * ((kv_out_dim + 3) / 4)), 1, 1 },
                 .block = .{ 128, 1, 1 },
             };
@@ -26691,7 +26691,7 @@ fn linearNoBiasQkv(ctx: *anyopaque, input: CT, q_weight: CT, k_weight: CT, v_wei
                     else => return err,
                 };
                 route = .{
-                    .kernel_id = "termite_linear_q4_0_qkv_nobias_f32_tile8",
+                    .kernel_id = "antfly_linear_q4_0_qkv_nobias_f32_tile8",
                     .grid = .{ rows * ((q_out_dim + 7) / 8 + 2 * ((kv_out_dim + 7) / 8)), 1, 1 },
                     .block = .{ 256, 1, 1 },
                 };
@@ -26720,7 +26720,7 @@ fn linearNoBiasQkv(ctx: *anyopaque, input: CT, q_weight: CT, k_weight: CT, v_wei
                         else => return err,
                     };
                     route = .{
-                        .kernel_id = "termite_linear_q4_0_qkv_nobias_f32_tile4_w4",
+                        .kernel_id = "antfly_linear_q4_0_qkv_nobias_f32_tile4_w4",
                         .grid = .{ rows * ((q_out_dim + 3) / 4 + 2 * ((kv_out_dim + 3) / 4)), 1, 1 },
                         .block = .{ 128, 1, 1 },
                     };
@@ -27204,7 +27204,7 @@ fn linearNoBiasPair(ctx: *anyopaque, input: CT, weight_a: CT, weight_b: CT, rows
         self.stats.linear_pair_fused_q8 += 1;
     } else if (use_q4_0) {
         var route = CudaQ4KernelLaunch{
-            .kernel_id = "termite_linear_q4_0_pair_nobias_f32_tile4",
+            .kernel_id = "antfly_linear_q4_0_pair_nobias_f32_tile4",
             .grid = .{ rows * ((out_dim + 3) / 4) * 2, 1, 1 },
             .block = .{ 256, 1, 1 },
         };
@@ -27223,15 +27223,15 @@ fn linearNoBiasPair(ctx: *anyopaque, input: CT, weight_a: CT, weight_b: CT, rows
         );
         if (used_q4_0_q8_1_dp4a) {
             route = if (cudaQ4_0PairQ8_1Tile8Enabled()) .{
-                .kernel_id = "termite_linear_q4_0_pair_nobias_q8_1_f32_tile8",
+                .kernel_id = "antfly_linear_q4_0_pair_nobias_q8_1_f32_tile8",
                 .grid = .{ rows * ((out_dim + 7) / 8) * 2, 1, 1 },
                 .block = .{ 128, 1, 1 },
             } else if (cudaQ4_0PairQ8_1Tile4W8Enabled(self, in_dim)) .{
-                .kernel_id = "termite_linear_q4_0_pair_nobias_q8_1_f32_tile4_w8",
+                .kernel_id = "antfly_linear_q4_0_pair_nobias_q8_1_f32_tile4_w8",
                 .grid = .{ rows * ((out_dim + 3) / 4) * 2, 1, 1 },
                 .block = .{ 256, 1, 1 },
             } else .{
-                .kernel_id = "termite_linear_q4_0_pair_nobias_q8_1_f32_tile4",
+                .kernel_id = "antfly_linear_q4_0_pair_nobias_q8_1_f32_tile4",
                 .grid = .{ rows * ((out_dim + 3) / 4) * 2, 1, 1 },
                 .block = .{ 128, 1, 1 },
             };
@@ -27253,7 +27253,7 @@ fn linearNoBiasPair(ctx: *anyopaque, input: CT, weight_a: CT, weight_b: CT, rows
                     else => return err,
                 };
                 route = .{
-                    .kernel_id = "termite_linear_q4_0_pair_nobias_f32_tile8",
+                    .kernel_id = "antfly_linear_q4_0_pair_nobias_f32_tile8",
                     .grid = .{ rows * ((out_dim + 7) / 8) * 2, 1, 1 },
                     .block = .{ 256, 1, 1 },
                 };
@@ -27310,7 +27310,7 @@ fn linearNoBiasPair(ctx: *anyopaque, input: CT, weight_a: CT, weight_b: CT, rows
                     };
                     route = .{
                         .provider = if (generated_pair_candidate) .fallback else .handwritten,
-                        .kernel_id = "termite_linear_q4_0_pair_nobias_f32_tile4_w4",
+                        .kernel_id = "antfly_linear_q4_0_pair_nobias_f32_tile4_w4",
                         .grid = .{ rows * ((out_dim + 3) / 4) * 2, 1, 1 },
                         .block = .{ 128, 1, 1 },
                     };
@@ -27345,7 +27345,7 @@ fn linearNoBiasPair(ctx: *anyopaque, input: CT, weight_a: CT, weight_b: CT, rows
                 };
                 route = .{
                     .provider = if (generated_pair_candidate) .fallback else .handwritten,
-                    .kernel_id = "termite_linear_q4_0_pair_nobias_f32_tile4",
+                    .kernel_id = "antfly_linear_q4_0_pair_nobias_f32_tile4",
                     .grid = .{ rows * ((out_dim + 3) / 4) * 2, 1, 1 },
                     .block = .{ 256, 1, 1 },
                 };
@@ -27438,7 +27438,7 @@ fn linearNoBiasPairActivationQ4_0(
     var used_q8_1_dp4a = false;
     var used_q8_1_tile8 = false;
     var route = CudaQ4KernelLaunch{
-        .kernel_id = "termite_linear_q4_0_pair_activation_f32_tile4_w4",
+        .kernel_id = "antfly_linear_q4_0_pair_activation_f32_tile4_w4",
         .grid = .{ rows * ((out_dim + 3) / 4), 1, 1 },
         .block = .{ 128, 1, 1 },
     };
@@ -27466,7 +27466,7 @@ fn linearNoBiasPairActivationQ4_0(
             };
             used_q8_1_tile8 = true;
             route = .{
-                .kernel_id = "termite_linear_q4_0_pair_activation_q8_1_f32_tile8",
+                .kernel_id = "antfly_linear_q4_0_pair_activation_q8_1_f32_tile8",
                 .grid = .{ rows * ((out_dim + 7) / 8), 1, 1 },
                 .block = .{ 128, 1, 1 },
             };
@@ -27486,7 +27486,7 @@ fn linearNoBiasPairActivationQ4_0(
                 else => return err,
             };
             route = .{
-                .kernel_id = "termite_linear_q4_0_pair_activation_q8_1_f32_tile4_w8",
+                .kernel_id = "antfly_linear_q4_0_pair_activation_q8_1_f32_tile4_w8",
                 .grid = .{ rows * ((out_dim + 3) / 4), 1, 1 },
                 .block = .{ 256, 1, 1 },
             };
@@ -27506,7 +27506,7 @@ fn linearNoBiasPairActivationQ4_0(
                 else => return err,
             };
             route = .{
-                .kernel_id = "termite_linear_q4_0_pair_activation_q8_1_f32_tile4",
+                .kernel_id = "antfly_linear_q4_0_pair_activation_q8_1_f32_tile4",
                 .grid = .{ rows * ((out_dim + 3) / 4), 1, 1 },
                 .block = .{ 128, 1, 1 },
             };
@@ -30640,34 +30640,34 @@ fn gqaDenseAttention(
     noteGqaAttentionLaunch(self, false, attention_launch, head_dim, q_seq_len);
     if (q_seq_len > 1) {
         const phase_kernel_id: []const u8 = switch (attention_launch) {
-            .prefill_fast => "termite_gqa_attention_prefill_fast_f32",
-            .prefill_tiled => "termite_gqa_attention_prefill_tiled_f32",
-            .prefill_mma => "termite_gqa_attention_prefill_mma_f32",
-            .prefill_mma_m32 => "termite_gqa_attention_prefill_mma_m32_f32",
+            .prefill_fast => "antfly_gqa_attention_prefill_fast_f32",
+            .prefill_tiled => "antfly_gqa_attention_prefill_tiled_f32",
+            .prefill_mma => "antfly_gqa_attention_prefill_mma_f32",
+            .prefill_mma_m32 => "antfly_gqa_attention_prefill_mma_m32_f32",
             .prefill_paged_f16_d256 => "antfly_paged_causal_prefill_f16_d256",
-            .prefill_tiled_f16_exact => if (self.kernels.attention_match_repeat) (if (head_dim == 256) "antfly_gqa_repeat_prefill_exact_hd256_f32" else "antfly_gqa_repeat_prefill_exact_hd512_f32") else "termite_gqa_attention_prefill_tiled_f16_exact_f32",
-            .prefill_tiled_f16_warp => "termite_gqa_attention_prefill_tiled_f16_warp_f32",
+            .prefill_tiled_f16_exact => if (self.kernels.attention_match_repeat) (if (head_dim == 256) "antfly_gqa_repeat_prefill_exact_hd256_f32" else "antfly_gqa_repeat_prefill_exact_hd512_f32") else "antfly_gqa_attention_prefill_tiled_f16_exact_f32",
+            .prefill_tiled_f16_warp => "antfly_gqa_attention_prefill_tiled_f16_warp_f32",
             .prefill_flash_f16_sm89 => if (head_dim == 256)
                 quant_kernel_compiler.first_prefill_flash_cuda_hd256_kernel_id
             else
                 quant_kernel_compiler.first_prefill_flash_cuda_hd512_kernel_id,
-            .prefill_flash_f16_sm89_ineligible_fallback => "termite_gqa_attention_decode_turboquant_f32",
-            .prefill_flash_f16_sm89_symbol_fallback => "termite_gqa_attention_decode_turboquant_f32",
-            .scalar => "termite_gqa_attention_scalar_f32",
-            .decode => "termite_gqa_attention_decode_f32",
+            .prefill_flash_f16_sm89_ineligible_fallback => "antfly_gqa_attention_decode_turboquant_f32",
+            .prefill_flash_f16_sm89_symbol_fallback => "antfly_gqa_attention_decode_turboquant_f32",
+            .scalar => "antfly_gqa_attention_scalar_f32",
+            .decode => "antfly_gqa_attention_decode_f32",
             .decode_generated => "antfly_gqa_attention_decode_generated_f32",
             .decode_splitk_online_sm89 => if (head_dim == 256)
                 quant_kernel_compiler.first_decode_splitk_online_cuda_hd256_kernel_id
             else
                 quant_kernel_compiler.first_decode_splitk_online_cuda_hd512_kernel_id,
-            .decode_splitk_online_sm89_ineligible_fallback => "termite_gqa_attention_decode_turboquant_f32",
-            .decode_splitk_online_sm89_symbol_fallback => "termite_gqa_attention_decode_turboquant_f32",
+            .decode_splitk_online_sm89_ineligible_fallback => "antfly_gqa_attention_decode_turboquant_f32",
+            .decode_splitk_online_sm89_symbol_fallback => "antfly_gqa_attention_decode_turboquant_f32",
             .decode_generated_score_prework => "antfly_gqa_attention_decode_generated_score_prework_serial_f32",
             .decode_generated_score_prework_tiled64 => "antfly_gqa_attention_decode_generated_score_prework_tiled64_f32",
             .decode_generated_score_prework_tiled64_ineligible_fallback => "antfly_gqa_attention_decode_generated_score_prework_tiled64_ineligible_fallback_f32",
             .decode_generated_score_prework_tiled64_symbol_fallback => "antfly_gqa_attention_decode_generated_score_prework_tiled64_symbol_fallback_f32",
-            .decode_fast => "termite_gqa_attention_decode_fast_f32",
-            .decode_fast_fallback => "termite_gqa_attention_decode_fast_fallback_f32",
+            .decode_fast => "antfly_gqa_attention_decode_fast_f32",
+            .decode_fast_fallback => "antfly_gqa_attention_decode_fast_fallback_f32",
             .none => "none",
         };
         // Attention launch topology is selected inside KernelModule and is not
@@ -32171,7 +32171,7 @@ test "GLiNER BF16 encoder upload map failure releases the owned key" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = CudaCompute.init(a) catch |err| {
-        if (platform.env.getenvBool("TERMITE_REQUIRE_CUDA_TESTS")) return err;
+        if (platform.env.getenvBool("ANTFLY_REQUIRE_CUDA_TESTS")) return err;
         return error.SkipZigTest;
     };
     defer compute.deinit();
@@ -32199,7 +32199,7 @@ test "GLiNER BF16 projections narrow scoring fallback rounds activations" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = CudaCompute.init(a) catch |err| {
-        if (platform.env.getenvBool("TERMITE_REQUIRE_CUDA_TESTS")) return err;
+        if (platform.env.getenvBool("ANTFLY_REQUIRE_CUDA_TESTS")) return err;
         return error.SkipZigTest;
     };
     defer compute.deinit();
@@ -33073,7 +33073,7 @@ fn cudaDecoderRuntimeOverrideLevel() usize {
 }
 
 fn cudaGemmaPreparedLayers(configured_layers: usize) usize {
-    const configured = platform.env.getenvUsize("TERMITE_MLX_RAW_METAL_WHOLE_TOKEN_GATED_LAYERS") orelse configured_layers;
+    const configured = platform.env.getenvUsize("ANTFLY_MLX_RAW_METAL_WHOLE_TOKEN_GATED_LAYERS") orelse configured_layers;
     return @min(configured_layers, configured);
 }
 
@@ -34350,7 +34350,7 @@ fn tryRunQ4_0GateUpActivationQ8_1Precompute(
             .pair,
             .activation_q8_zp,
             .handwritten,
-            "termite_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn",
+            "antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn",
             rows * (request.intermediate_size / 32),
             640,
         );
@@ -34454,7 +34454,7 @@ fn tryRunQ4_0GateUpActivationQ8_1Precompute(
             .single,
             .none,
             .handwritten,
-            "termite_linear_q4_0_q8_1_f32_tile4_w8_e4b_down",
+            "antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down",
             rows * ((request.hidden_size + 3) / 4),
             256,
         );
@@ -38424,7 +38424,7 @@ const AssignedProjectionGroup = struct {
             const input = tensorFromCt(request.inputs[0]);
             if (input.dtype != .f32 or input.quant_type != null or input.elem_count != self.activation_bytes / 2) return error.InvalidShape;
             const output = try self.outputBuffer(request, 0);
-            var launch_record = CudaQ4KernelLaunch{ .kernel_id = "termite_linear_q4_0_pair_activation_f32_tile4_w4", .grid = .{ g.rows * ((g.out_dim + 3) / 4), 1, 1 }, .block = .{ 128, 1, 1 } };
+            var launch_record = CudaQ4KernelLaunch{ .kernel_id = "antfly_linear_q4_0_pair_activation_f32_tile4_w4", .grid = .{ g.rows * ((g.out_dim + 3) / 4), 1, 1 }, .block = .{ 128, 1, 1 } };
             if (self.q8_bytes != 0) {
                 const workspace = tensorFromCt(request.workspace orelse return error.MissingAssignedWorkspace);
                 if (workspace.physical_lease == null or workspace.physical_lease.?.backend.ptr != @as(*anyopaque, @ptrCast(self.compute)) or
@@ -38441,15 +38441,15 @@ const AssignedProjectionGroup = struct {
                 try self.compute.kernels.launchQuantizeF32Q8_1Rows(&self.compute.ctx, packed_input, input.buffer, g.rows, g.in_dim);
                 if (self.q8_policy & 2 != 0) {
                     try self.compute.kernels.launchLinearQ4_0PairActivationQ8_1Tile8F32(&self.compute.ctx, output, packed_input, self.weight_buffers[0], self.weight_buffers[1], g.rows, g.in_dim, g.out_dim, @backingInt(activation));
-                    launch_record.kernel_id = "termite_linear_q4_0_pair_activation_q8_1_f32_tile8";
+                    launch_record.kernel_id = "antfly_linear_q4_0_pair_activation_q8_1_f32_tile8";
                     launch_record.grid[0] = g.rows * ((g.out_dim + 7) / 8);
                 } else if (self.q8_policy & 4 != 0) {
                     try self.compute.kernels.launchLinearQ4_0PairActivationQ8_1Tile4W8F32(&self.compute.ctx, output, packed_input, self.weight_buffers[0], self.weight_buffers[1], g.rows, g.in_dim, g.out_dim, @backingInt(activation));
-                    launch_record.kernel_id = "termite_linear_q4_0_pair_activation_q8_1_f32_tile4_w8";
+                    launch_record.kernel_id = "antfly_linear_q4_0_pair_activation_q8_1_f32_tile4_w8";
                     launch_record.block[0] = 256;
                 } else {
                     try self.compute.kernels.launchLinearQ4_0PairActivationQ8_1Tile4F32(&self.compute.ctx, output, packed_input, self.weight_buffers[0], self.weight_buffers[1], g.rows, g.in_dim, g.out_dim, @backingInt(activation));
-                    launch_record.kernel_id = "termite_linear_q4_0_pair_activation_q8_1_f32_tile4";
+                    launch_record.kernel_id = "antfly_linear_q4_0_pair_activation_q8_1_f32_tile4";
                 }
             } else try self.compute.kernels.launchLinearQ4_0PairActivationTile4W4F32(&self.compute.ctx, output, input.buffer, self.weight_buffers[0], self.weight_buffers[1], g.rows, g.in_dim, g.out_dim, @backingInt(activation));
             noteQ4Route(self.compute, .ffn_pair, g.rows, g.in_dim, g.out_dim, .pair, .activation_f32, launch_record.provider, launch_record.kernel_id, launch_record.grid, launch_record.block);
@@ -52055,7 +52055,7 @@ test "complete CUDA ModelProgram span packed bias owns exact output banks throug
         extern "c" fn unsetenv([*:0]const u8) c_int;
     };
     const variant_flag = "ANTFLY_CUDA_QMATMUL_VARIANT";
-    const disabled_flag = "TERMITE_CUDA_DISABLE_GLINER_SPAN_Q4_KERNELS";
+    const disabled_flag = "ANTFLY_CUDA_DISABLE_GLINER_SPAN_Q4_KERNELS";
     const old_variant = if (platform.env.getenv(variant_flag)) |value| try a.dupeSentinel(u8, value, 0) else null;
     defer if (old_variant) |value| a.free(value);
     const old_disabled = if (platform.env.getenv(disabled_flag)) |value| try a.dupeSentinel(u8, value, 0) else null;

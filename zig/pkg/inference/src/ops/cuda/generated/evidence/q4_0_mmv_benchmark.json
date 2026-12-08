@@ -20,7 +20,7 @@
 "worst_shape_speedup":1.018490,
 "minimum_speedup":1.000000,
 "correctness_tolerance_abs":0.010000,
-"baseline_kernel":"termite_linear_q4_0_f32_tile4",
+"baseline_kernel":"antfly_linear_q4_0_f32_tile4",
 "warmup_iters":5,
 "measure_iters":50,
 "shapes":[{"label":"E2B PLE proj","rows":1,"in_dim":256,"out_dim":1536,"baseline_ns":10080,"generated_ns":9897,"speedup":1.018490,"cpu_reference":true,"baseline_cpu_max_abs_diff":0.000000,"generated_cpu_max_abs_diff":0.000000,"generated_baseline_max_abs_diff":0.000000},{"label":"E2B attn out","rows":1,"in_dim":2048,"out_dim":1536,"baseline_ns":16161,"generated_ns":14442,"speedup":1.119028,"cpu_reference":true,"baseline_cpu_max_abs_diff":0.000001,"generated_cpu_max_abs_diff":0.000001,"generated_baseline_max_abs_diff":0.000000},{"label":"E2B FFN down","rows":1,"in_dim":12288,"out_dim":1536,"baseline_ns":50514,"generated_ns":42507,"speedup":1.188369,"cpu_reference":true,"baseline_cpu_max_abs_diff":0.000002,"generated_cpu_max_abs_diff":0.000002,"generated_baseline_max_abs_diff":0.000000},{"label":"E2B FFN up","rows":1,"in_dim":1536,"out_dim":8960,"baseline_ns":42375,"generated_ns":32005,"speedup":1.324012,"cpu_reference":true,"baseline_cpu_max_abs_diff":0.000001,"generated_cpu_max_abs_diff":0.000001,"generated_baseline_max_abs_diff":0.000000},{"label":"E2B LM head","rows":1,"in_dim":1536,"out_dim":262144,"baseline_ns":2107065,"generated_ns":1623212,"speedup":1.298084,"cpu_reference":false,"baseline_cpu_max_abs_diff":0.000000,"generated_cpu_max_abs_diff":0.000000,"generated_baseline_max_abs_diff":0.000000}]

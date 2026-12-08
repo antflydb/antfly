@@ -719,8 +719,8 @@ pub fn createSessionWithOptions(
     self.io = options.io;
     self.requested_strategy = options.graph_runtime_strategy orelse graph_runtime_mod.strategyFromEnv();
     if ((requested_backend == .native or requested_backend == .metal or requested_backend == .cuda) and options.graph_runtime_strategy == null and
-        @import("antfly_platform").env.getenv("TERMITE_GRAPH_RUNTIME") == null and
-        @import("antfly_platform").env.getenv("TERMITE_ONNX_GRAPH_RUNTIME") == null)
+        @import("antfly_platform").env.getenv("ANTFLY_GRAPH_RUNTIME") == null and
+        @import("antfly_platform").env.getenv("ANTFLY_ONNX_GRAPH_RUNTIME") == null)
         // Short imported decoder steps benefit from the low setup cost of
         // native primitives. Respect explicit strategy choices above.
         self.requested_strategy = if (requested_backend == .native and boolean != null) .interpreter else .compiled_preferred;
@@ -1314,7 +1314,7 @@ pub fn executionStats(session: Session) ?ExecutionStats {
 
 fn importedOnnxTraceEnabled() bool {
     if (comptime build_options.enable_wasm or !build_options.link_libc) return false;
-    const value = std.c.getenv("TERMITE_ONNX_GRAPH_TRACE") orelse return false;
+    const value = std.c.getenv("ANTFLY_ONNX_GRAPH_TRACE") orelse return false;
     return value[0] != 0 and value[0] != '0';
 }
 
@@ -5441,8 +5441,8 @@ const NativeOwnedPerf = struct {
     }
 };
 test "Native owned input banks and layout same-binary AA AB BA performance evidence" {
-    if (std.c.getenv("TERMITE_NATIVE_OWNED_PERF") == null) return error.SkipZigTest;
-    const admitted = std.c.getenv("TERMITE_NATIVE_OWNED_PERF_ADMISSION") != null;
+    if (std.c.getenv("ANTFLY_NATIVE_OWNED_PERF") == null) return error.SkipZigTest;
+    const admitted = std.c.getenv("ANTFLY_NATIVE_OWNED_PERF_ADMISSION") != null;
     inline for (.{ false, true }) |layouts| {
         try NativeOwnedPerf.runCase(std.heap.smp_allocator, layouts, 2, 8, admitted);
         try NativeOwnedPerf.runCase(std.heap.smp_allocator, layouts, 32, 1024, admitted);

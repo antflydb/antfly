@@ -32,7 +32,7 @@ pub const ResidencyPolicy = struct {
 
 pub fn dequantizeAllWeights() bool {
     return platform.env.getenvBoolDefault(
-        "TERMITE_CUDA_DEQUANTIZE_QUANT_WEIGHTS",
+        "ANTFLY_CUDA_DEQUANTIZE_QUANT_WEIGHTS",
         false,
     );
 }

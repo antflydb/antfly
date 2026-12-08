@@ -123,7 +123,7 @@ test "GLiNER FP32 attention CUDA compact and legacy masks match CPU" {
     const a = std.testing.allocator;
     // This dedicated test requires a live GPU; unavailable hardware is failure.
     var ctx = Context.initDefault() catch |err| {
-        if (@import("antfly_platform").env.getenvBool("TERMITE_REQUIRE_CUDA_TESTS")) return err;
+        if (@import("antfly_platform").env.getenvBool("ANTFLY_REQUIRE_CUDA_TESTS")) return err;
         return error.SkipZigTest;
     };
     defer ctx.deinit();
@@ -230,7 +230,7 @@ test "GLiNER FP32 attention projection workspace preserves FP32 and reuses plans
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var ctx = Context.initDefault() catch |err| {
-        if (@import("antfly_platform").env.getenvBool("TERMITE_REQUIRE_CUDA_TESTS")) return err;
+        if (@import("antfly_platform").env.getenvBool("ANTFLY_REQUIRE_CUDA_TESTS")) return err;
         return error.SkipZigTest;
     };
     defer ctx.deinit();

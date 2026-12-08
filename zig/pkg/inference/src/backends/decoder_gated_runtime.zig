@@ -295,13 +295,13 @@ fn getenvBool(comptime name: [*:0]const u8) bool {
 }
 
 fn gemma4MtpVerifyTailFrameEnabled() bool {
-    return getenvBool("TERMITE_METAL_ENABLE_GEMMA4_MTP_VERIFY_TAIL_FRAME") and
-        !getenvBool("TERMITE_METAL_DISABLE_GEMMA4_MTP_VERIFY_TAIL_FRAME");
+    return getenvBool("ANTFLY_METAL_ENABLE_GEMMA4_MTP_VERIFY_TAIL_FRAME") and
+        !getenvBool("ANTFLY_METAL_DISABLE_GEMMA4_MTP_VERIFY_TAIL_FRAME");
 }
 
 fn gemma4MtpVerifyInputFrameEnabled() bool {
-    return getenvBool("TERMITE_METAL_ENABLE_GEMMA4_MTP_VERIFY_INPUT_FRAME") and
-        !getenvBool("TERMITE_METAL_DISABLE_GEMMA4_MTP_VERIFY_INPUT_FRAME");
+    return getenvBool("ANTFLY_METAL_ENABLE_GEMMA4_MTP_VERIFY_INPUT_FRAME") and
+        !getenvBool("ANTFLY_METAL_DISABLE_GEMMA4_MTP_VERIFY_INPUT_FRAME");
 }
 
 fn supportsMtpVerifyInputFrame(config: gpt_mod.Config, rows: usize, seq_len: usize) bool {
@@ -331,35 +331,35 @@ const MtpVerifyInputFrame = struct {
 };
 
 fn gatedFamilyCompareRequested() bool {
-    return getenvBool("TERMITE_METAL_COMPARE_GATED_FAMILY") or gemmaPrefillCompareRequested();
+    return getenvBool("ANTFLY_METAL_COMPARE_GATED_FAMILY") or gemmaPrefillCompareRequested();
 }
 
 fn gemmaPrefillCompareRequested() bool {
-    return getenvBool("TERMITE_METAL_COMPARE_GEMMA_PREFILL_BLOCK");
+    return getenvBool("ANTFLY_METAL_COMPARE_GEMMA_PREFILL_BLOCK");
 }
 
 fn gatedFamilyCompareAllowFrameRequested() bool {
-    return getenvBool("TERMITE_METAL_COMPARE_GATED_FAMILY_ALLOW_FRAME");
+    return getenvBool("ANTFLY_METAL_COMPARE_GATED_FAMILY_ALLOW_FRAME");
 }
 
 fn disableReservedHiddenCarrierRequested() bool {
-    return getenvBool("TERMITE_METAL_DISABLE_RESERVED_HIDDEN_CARRIER");
+    return getenvBool("ANTFLY_METAL_DISABLE_RESERVED_HIDDEN_CARRIER");
 }
 
 fn disableDirectPrefillSeedRequested() bool {
-    return getenvBool("TERMITE_METAL_DISABLE_DIRECT_PREFILL_SEED");
+    return getenvBool("ANTFLY_METAL_DISABLE_DIRECT_PREFILL_SEED");
 }
 
 fn tracePrefillSeedRequested() bool {
-    return c_std.getenv("TERMITE_METAL_DUMP_DECODE_KV_LAYER") != null;
+    return c_std.getenv("ANTFLY_METAL_DUMP_DECODE_KV_LAYER") != null;
 }
 
 fn disableDirectGatedFamilyRequested() bool {
-    return getenvBool("TERMITE_METAL_DISABLE_GATED_FAMILY_DIRECT");
+    return getenvBool("ANTFLY_METAL_DISABLE_GATED_FAMILY_DIRECT");
 }
 
 fn disableGemma4DirectDecodeRequested() bool {
-    return getenvBool("TERMITE_METAL_DISABLE_GEMMA4_DIRECT_DECODE");
+    return getenvBool("ANTFLY_METAL_DISABLE_GEMMA4_DIRECT_DECODE");
 }
 
 fn disableGemmaFusedQkvRequested() bool {
@@ -380,14 +380,14 @@ fn preferSplitGemmaDecodeQkv(gpt_config: gpt_mod.Config, phase: BlockTimingPhase
 }
 
 fn disableGemma4E4bFastResidencyRequested() bool {
-    return getenvBool("TERMITE_METAL_DISABLE_GEMMA4_E4B_FAST_RESIDENCY");
+    return getenvBool("ANTFLY_METAL_DISABLE_GEMMA4_E4B_FAST_RESIDENCY");
 }
 
 /// Q8_0 staging of the PLE per-layer model projection (default on): halves
 /// the 55 MB/token dense-BF16 read and moves the dispatch onto the planned
 /// quant-MMV route instead of a dense encoder break every frame.
 fn pleModelProjQ8StagingEnabled() bool {
-    return !getenvBool("TERMITE_METAL_DISABLE_PLE_MODEL_PROJ_Q8");
+    return !getenvBool("ANTFLY_METAL_DISABLE_PLE_MODEL_PROJ_Q8");
 }
 
 fn shouldDisableMappedGemmaSharedKvQ(gpt_config: gpt_mod.Config, layer: usize) bool {
@@ -397,50 +397,50 @@ fn shouldDisableMappedGemmaSharedKvQ(gpt_config: gpt_mod.Config, layer: usize) b
 }
 
 fn disableDirectPleRequested() bool {
-    return getenvBool("TERMITE_METAL_DISABLE_DIRECT_PLE");
+    return getenvBool("ANTFLY_METAL_DISABLE_DIRECT_PLE");
 }
 
 fn materializeDirectPleSliceRequested() bool {
-    return getenvBool("TERMITE_METAL_MATERIALIZE_DIRECT_PLE_SLICE");
+    return getenvBool("ANTFLY_METAL_MATERIALIZE_DIRECT_PLE_SLICE");
 }
 
 fn syncGatedFamilyFinalHiddenRequested() bool {
-    return getenvBool("TERMITE_METAL_SYNC_GATED_FAMILY_FINAL_HIDDEN");
+    return getenvBool("ANTFLY_METAL_SYNC_GATED_FAMILY_FINAL_HIDDEN");
 }
 
 fn materializeGatedFamilyHiddenRequested() bool {
-    return getenvBool("TERMITE_METAL_MATERIALIZE_GATED_FAMILY_HIDDEN");
+    return getenvBool("ANTFLY_METAL_MATERIALIZE_GATED_FAMILY_HIDDEN");
 }
 
 fn syncGatedFamilyStagesRequested() bool {
-    return getenvBool("TERMITE_METAL_SYNC_GATED_FAMILY_STAGES");
+    return getenvBool("ANTFLY_METAL_SYNC_GATED_FAMILY_STAGES");
 }
 
 fn disableGatedFamilyPrefillFrameBarriersRequested() bool {
-    return getenvBool("TERMITE_METAL_DISABLE_GATED_FAMILY_PREFILL_FRAME_BARRIERS");
+    return getenvBool("ANTFLY_METAL_DISABLE_GATED_FAMILY_PREFILL_FRAME_BARRIERS");
 }
 
 fn disableActivePagedGatedBlockForDecodeRequested() bool {
-    return getenvBool("TERMITE_METAL_DISABLE_ACTIVE_PAGED_GATED_BLOCK") or
-        getenvBool("TERMITE_METAL_DISABLE_ACTIVE_PAGED_GATED_BLOCK_DECODE");
+    return getenvBool("ANTFLY_METAL_DISABLE_ACTIVE_PAGED_GATED_BLOCK") or
+        getenvBool("ANTFLY_METAL_DISABLE_ACTIVE_PAGED_GATED_BLOCK_DECODE");
 }
 
 fn referenceGatedFamilyDecodeFfnRequested() bool {
-    return getenvBool("TERMITE_METAL_REFERENCE_GATED_FAMILY_DECODE_FFN");
+    return getenvBool("ANTFLY_METAL_REFERENCE_GATED_FAMILY_DECODE_FFN");
 }
 
 fn referenceGatedFamilyDecodeRequested() bool {
-    return getenvBool("TERMITE_METAL_REFERENCE_GATED_FAMILY_DECODE");
+    return getenvBool("ANTFLY_METAL_REFERENCE_GATED_FAMILY_DECODE");
 }
 
 fn prefillTraceRequested() bool {
-    return getenvBool("TERMITE_METAL_PREFILL_TRACE");
+    return getenvBool("ANTFLY_METAL_PREFILL_TRACE");
 }
 
 fn disableGatedFamilyRuntimePrefillBlockRequested(gpt_config: gpt_mod.Config, configured_layer_count: usize) bool {
-    if (getenvBool("TERMITE_METAL_DISABLE_GATED_FAMILY_RUNTIME_PREFILL_BLOCK")) return true;
+    if (getenvBool("ANTFLY_METAL_DISABLE_GATED_FAMILY_RUNTIME_PREFILL_BLOCK")) return true;
     if (gemmaPrefillCompareRequested()) return false;
-    if (getenvBool("TERMITE_METAL_ENABLE_GATED_FAMILY_RUNTIME_PREFILL_BLOCK")) return false;
+    if (getenvBool("ANTFLY_METAL_ENABLE_GATED_FAMILY_RUNTIME_PREFILL_BLOCK")) return false;
     return !gemma4_runtime.supportsWholeFramePrefill(gpt_config, configured_layer_count);
 }
 
@@ -449,7 +449,7 @@ fn decoderActivationKind(gpt_config: gpt_mod.Config) contracts.DecoderRuntimeAct
 }
 
 fn traceGatedFamilyDeviceRequested() bool {
-    return getenvBool("TERMITE_METAL_TRACE_GATED_DEVICE");
+    return getenvBool("ANTFLY_METAL_TRACE_GATED_DEVICE");
 }
 
 fn traceGatedFamilyDevice(
@@ -467,18 +467,18 @@ fn traceGatedFamilyDevice(
 }
 
 fn gatedFamilyCompareLayer() ?usize {
-    const value = c_std.getenv("TERMITE_METAL_COMPARE_LAYER") orelse
-        c_std.getenv("TERMITE_METAL_COMPARE_GATED_LAYER") orelse return null;
+    const value = c_std.getenv("ANTFLY_METAL_COMPARE_LAYER") orelse
+        c_std.getenv("ANTFLY_METAL_COMPARE_GATED_LAYER") orelse return null;
     return std.fmt.parseUnsigned(usize, std.mem.span(value), 10) catch null;
 }
 
 fn gatedFamilyCompareTolerance() f32 {
-    const value = c_std.getenv("TERMITE_METAL_COMPARE_TOLERANCE") orelse return 0.0001;
+    const value = c_std.getenv("ANTFLY_METAL_COMPARE_TOLERANCE") orelse return 0.0001;
     return std.fmt.parseFloat(f32, std.mem.span(value)) catch 0.0001;
 }
 
 fn compareStageRequested(label: []const u8) bool {
-    const raw = c_std.getenv("TERMITE_METAL_COMPARE_STAGE") orelse return true;
+    const raw = c_std.getenv("ANTFLY_METAL_COMPARE_STAGE") orelse return true;
     const stage = std.mem.span(raw);
     if (stage.len == 0) return true;
     if (std.mem.indexOf(u8, label, stage) != null) return true;
@@ -495,7 +495,7 @@ fn compareStageRequested(label: []const u8) bool {
 }
 
 fn gatedFamilyDumpLayer() ?usize {
-    const value = c_std.getenv("TERMITE_METAL_DUMP_GATED_LAYER") orelse return null;
+    const value = c_std.getenv("ANTFLY_METAL_DUMP_GATED_LAYER") orelse return null;
     return std.fmt.parseUnsigned(usize, std.mem.span(value), 10) catch null;
 }
 
@@ -1390,7 +1390,7 @@ pub fn preparedLayers(configured_layers: usize) usize {
 }
 
 fn prepareTraceRequested() bool {
-    return c_std.getenv("TERMITE_METAL_PREPARE_TRACE") != null;
+    return c_std.getenv("ANTFLY_METAL_PREPARE_TRACE") != null;
 }
 
 fn tracePrepareLayerFailure(layer: usize, kind: []const u8, slot: usize, in_dim: usize, out_dim: usize) void {
@@ -1402,7 +1402,7 @@ fn tracePrepareLayerFailure(layer: usize, kind: []const u8, slot: usize, in_dim:
 }
 
 pub fn overrideLevel() usize {
-    const value = c_std.getenv("TERMITE_METAL_WHOLE_TOKEN_GATED_OVERRIDE_LEVEL") orelse return 4;
+    const value = c_std.getenv("ANTFLY_METAL_WHOLE_TOKEN_GATED_OVERRIDE_LEVEL") orelse return 4;
     return std.fmt.parseUnsigned(usize, std.mem.span(value), 10) catch 4;
 }
 
@@ -1417,9 +1417,9 @@ pub fn supportsConfig(gpt_config: gpt_mod.Config) bool {
         // slots unavailable unless the paired per-layer frame is explicitly
         // enabled: using the slots through the generic synchronous path has
         // not passed the model-token gate independently.
-        .qwen3_vl => platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_QWEN3VL_PREPARED_SLOTS", false) and
-            platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_QWEN3VL_PREFILL_FRAME", false) and
-            !platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_QWEN3VL_PREFILL_FAST_PATH", false) and
+        .qwen3_vl => platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_QWEN3VL_PREPARED_SLOTS", false) and
+            platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_QWEN3VL_PREFILL_FRAME", false) and
+            !platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_QWEN3VL_PREFILL_FAST_PATH", false) and
             !gpt_config.usesMoe() and !gpt_config.hasPle(),
         .gemma => gemma4_runtime.supportsPreparedDenseRuntimeConfig(gpt_config),
         else => false,
@@ -1590,7 +1590,7 @@ fn tryBackendOwnedTokenResultPhaseHidden(
     mode: contracts.DecoderRuntimeDecodeMode,
     sampling: ?contracts.DecoderRuntimeSamplingRequest,
 ) !?BackendOwnedGreedyTokenResult {
-    const trace = getenvBool("TERMITE_METAL_TRACE_DECODER_RUNTIME_DECODE");
+    const trace = getenvBool("ANTFLY_METAL_TRACE_DECODER_RUNTIME_DECODE");
     if (gatedFamilyCompareRequested()) {
         if (trace) std.debug.print("decoder-runtime-admission: miss reason=compare\n", .{});
         return null;
@@ -1816,7 +1816,7 @@ pub fn forwardGreedyTokensBatch(
             // canonical singleton checks termination before a page is retired.
             selected = (try forwardGreedyTokenPreparedOnly(cb, allocator, cfg, configured_layers, item.token_id, item.seq_len, item.decode_context)) orelse return error.UnsupportedBackend;
             if (selected < 0 or selected >= cfg.vocab_size) return error.InvalidModelOutput;
-            if (getenvBool("TERMITE_METAL_TRACE_GEMMA4_OCR_STOP")) std.debug.print("metal-ocr-stop-check: seq={d} batched={d} canonical={d} replaced={}\n", .{ item.seq_len, token, selected, selected != token });
+            if (getenvBool("ANTFLY_METAL_TRACE_GEMMA4_OCR_STOP")) std.debug.print("metal-ocr-stop-check: seq={d} batched={d} canonical={d} replaced={}\n", .{ item.seq_len, token, selected, selected != token });
         }
         if (selected < 0 or selected >= cfg.vocab_size) return error.InvalidModelOutput;
         choice.* = @intCast(selected);
@@ -1966,7 +1966,7 @@ fn residentSampledFramePolicySupported(
     configured_layer_count: usize,
 ) bool {
     if (!residentSampledFramePolicyAllows(.{
-        .active_frame_enabled = !getenvBool("TERMITE_METAL_DISABLE_ACTIVE_DECODE_FRAME"),
+        .active_frame_enabled = !getenvBool("ANTFLY_METAL_DISABLE_ACTIVE_DECODE_FRAME"),
         .direct_family_enabled = !disableDirectGatedFamilyRequested(),
         .direct_model_decode_enabled = !gpt_config.hasPle() or !disableGemma4DirectDecodeRequested(),
         .active_paged_block_enabled = !disableActivePagedGatedBlockForDecodeRequested(),
@@ -2132,7 +2132,7 @@ fn shouldUseDecoderRuntimeFrame(
     // Debug/compare paths may materialize tensors on the host between layer
     // submissions. Keep those on the conservative per-call path.
     if (gatedFamilyCompareRequested() and !gatedFamilyCompareAllowFrameRequested()) return false;
-    if (c_std.getenv("TERMITE_DEBUG_GPT_STATS") != null) return false;
+    if (c_std.getenv("ANTFLY_DEBUG_GPT_STATS") != null) return false;
     if (disableGatedFamilyRuntimePrefillBlockRequested(gpt_config, configured_layer_count)) return false;
     return true;
 }
@@ -7074,7 +7074,7 @@ pub fn forwardPreparedLmHeadArgmaxRows(
     const choices = try allocator.alloc(u32, rows);
     errdefer allocator.free(choices);
     // Prefer ONE multi-row apply. Eligible Q6_K heads at rows 2-8 can use
-    // r2-reduce when TERMITE_METAL_ENABLE_Q6_K_R2_REDUCE is enabled; pairs
+    // r2-reduce when ANTFLY_METAL_ENABLE_Q6_K_R2_REDUCE is enabled; pairs
     // then share a pass over the weight stream. This helper alone does not
     // guarantee that kernel selection. Fall back to per-row applies below
     // when the backend does not support this route.

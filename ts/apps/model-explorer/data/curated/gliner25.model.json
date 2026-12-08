@@ -145,7 +145,7 @@
             ]
           },
           "kernels": [],
-          "envFlagNames": ["TERMITE_METAL_DISABLE_DOT_GENERAL_2D_MPS"],
+          "envFlagNames": ["ANTFLY_METAL_DISABLE_DOT_GENERAL_2D_MPS"],
           "attrs": {
             "note": "Three separate MPS GEMMs (query/key/value projections), drawn as one node; bias epilogues dispatch the mega-kernel (Kind.bias). share_att_key: the same query/key projections serve the relative Q_r/K_r.",
             "weightFormat": "per-tensor policy: encoder matrices may be reduced (FP16/Q8_0/Q4_K by variant); everything else is pinned FP32"
@@ -207,7 +207,7 @@
               }
             ]
           },
-          "kernels": ["termite_gliner_boundary_f32"],
+          "kernels": ["antfly_gliner_boundary_f32"],
           "attrs": {
             "scale": "1/√(3·head_dim)",
             "note": "One dispatch of the boundary mega-kernel (Kind.deberta_attention) — a simdgroup streaming-softmax kernel, not GLiNER2's fused attention kernel and not routed through its MPS/threadgroup/scalar variants. Scores combine c2c, c2p and p2c with no causal mask."
@@ -262,7 +262,7 @@
               }
             ]
           },
-          "kernels": ["termite_gliner_boundary_f32"],
+          "kernels": ["antfly_gliner_boundary_f32"],
           "backend": "both"
         },
         {
@@ -285,7 +285,7 @@
               }
             ]
           },
-          "kernels": ["termite_gliner_boundary_f32"],
+          "kernels": ["antfly_gliner_boundary_f32"],
           "attrs": {
             "note": "GEMM on MPS, then an exact-GELU mega-kernel dispatch (Kind.gelu); drawn fused for the diagram."
           },
@@ -335,7 +335,7 @@
               }
             ]
           },
-          "kernels": ["termite_gliner_boundary_f32"],
+          "kernels": ["antfly_gliner_boundary_f32"],
           "backend": "both"
         },
         {
@@ -361,7 +361,7 @@
               }
             ]
           },
-          "kernels": ["termite_gliner_boundary_f32"],
+          "kernels": ["antfly_gliner_boundary_f32"],
           "attrs": {
             "note": "token_pooling \"first\": the first sub-token per word becomes the word state (Kind.gather_i32). Entity, structure-field and relation markers ([E]/[C]/[R]) become the Q query states; classification [L] choice states route separately to the classifier."
           },
@@ -389,7 +389,7 @@
               }
             ]
           },
-          "kernels": ["termite_gliner_boundary_f32"],
+          "kernels": ["antfly_gliner_boundary_f32"],
           "attrs": {
             "note": "Each boundary between words sees the word to its left and right through separate 768→128 projections (Kind.boundary_side); learned BOS/EOS states cover the document edges."
           },
@@ -417,7 +417,7 @@
               }
             ]
           },
-          "kernels": ["termite_gliner_boundary_f32"],
+          "kernels": ["antfly_gliner_boundary_f32"],
           "attrs": {
             "window": 128,
             "heads": 4,
@@ -445,7 +445,7 @@
               }
             ]
           },
-          "kernels": ["termite_gliner_boundary_f32"],
+          "kernels": ["antfly_gliner_boundary_f32"],
           "attrs": {
             "note": "One gated-FFN refinement block (Kind.swiglu): 128 → 2×256 gate/value → 128."
           },
@@ -478,7 +478,7 @@
               }
             ]
           },
-          "kernels": ["termite_gliner_boundary_f32"],
+          "kernels": ["antfly_gliner_boundary_f32"],
           "attrs": {
             "note": "Per-query boundary marginals (Kind.marginals): start/end/inside query and boundary projections, all at 128-d, score every boundary position for every query, scaled 1/√128."
           },
@@ -534,7 +534,7 @@
               }
             ]
           },
-          "kernels": ["termite_gliner_boundary_f32"],
+          "kernels": ["antfly_gliner_boundary_f32"],
           "attrs": {
             "note": "Scored boundary pairs fill one document-level candidate pool (candidate_pool \"shared\", pool_size 192); every query is guaranteed at least its top 8 (min_pool_per_query), then pairs dedupe — released-bundle values, not the code defaults."
           },
@@ -564,7 +564,7 @@
               }
             ]
           },
-          "kernels": ["termite_gliner_boundary_f32"],
+          "kernels": ["antfly_gliner_boundary_f32"],
           "attrs": {
             "note": "Length and prior features join the candidate features, each query modulates them with FiLM (1+γ)·x+β (Kind.film), and the slot logit sums the scorer MLP with a feature·query dot, the start/end marginals and inside evidence. These are the pair logits entity and field decoding consume."
           },
@@ -600,7 +600,7 @@
               }
             ]
           },
-          "kernels": ["termite_gliner_boundary_f32"],
+          "kernels": ["antfly_gliner_boundary_f32"],
           "attrs": {
             "note": "Explicit-span scorer, used for attributes and constrained/enum fields — the shared pool's own logits already cover entities. S = explicit (query, span) pairs; endpoint projections lift each span's start and end boundary states (Kind.endpoints)."
           },
@@ -625,7 +625,7 @@
               }
             ]
           },
-          "kernels": ["termite_gliner_boundary_f32"],
+          "kernels": ["antfly_gliner_boundary_f32"],
           "attrs": {
             "theta": 10000,
             "note": "enable_rotary_endpoints: start/end representations are rotated by their positions before pairing (Kind.rotary)."
@@ -658,7 +658,7 @@
               }
             ]
           },
-          "kernels": ["termite_gliner_boundary_f32"],
+          "kernels": ["antfly_gliner_boundary_f32"],
           "attrs": {
             "note": "multihead_pair_compat_heads 8: per-head query–endpoint dots mixed by a learned 8→1 weight (Kind.explicit_compat)."
           },
@@ -683,7 +683,7 @@
               }
             ]
           },
-          "kernels": ["termite_gliner_boundary_f32"],
+          "kernels": ["antfly_gliner_boundary_f32"],
           "attrs": {
             "note": "Prefix sums make span means O(1) per candidate (Kind.inside_prefix / explicit_range_mean): a query-conditioned inside weight, span-content pooling and 3 length features."
           },
@@ -712,7 +712,7 @@
               }
             ]
           },
-          "kernels": ["termite_gliner_boundary_f32"],
+          "kernels": ["antfly_gliner_boundary_f32"],
           "attrs": {
             "note": "Compat mix, endpoint-difference features, inside evidence, length and content bias sum into one explicit-span logit (Kind.explicit_finish) — the attributes/constrained-fields path, not the shared-pool logits."
           },
@@ -785,7 +785,7 @@
               }
             ]
           },
-          "kernels": ["termite_gliner_boundary_f32"],
+          "kernels": ["antfly_gliner_boundary_f32"],
           "attrs": {
             "note": "sigmoid(logit / pair_temperature). Thresholding, count rescue, overlap resolution (flat = exact weighted interval scheduling) and offset conversion run on the host."
           },
@@ -841,7 +841,7 @@
               }
             ]
           },
-          "kernels": ["termite_gliner_boundary_f32"],
+          "kernels": ["antfly_gliner_boundary_f32"],
           "attrs": {
             "note": "Directional head/tail role states + a biaffine content gate score typed (head, tail) pairs (Kind.relation_gated_score); relation_pair_cap 64 per type."
           },
@@ -873,7 +873,7 @@
               }
             ]
           },
-          "kernels": ["termite_gliner_boundary_f32"],
+          "kernels": ["antfly_gliner_boundary_f32"],
           "attrs": {
             "note": "Instances seed from the anchor field's candidates (natural mode), all candidates (latent), or 32 learned instance queries (anchorless); cross-attention over candidate states — encoded back to hidden 768 — assigns fields per instance (Kind.record_attention / record_assign)."
           },

@@ -27,8 +27,8 @@ const Config = @import("../../../architectures/modern_bert.zig").Config;
 const Tensor = @import("../../../backends/tensor.zig").Tensor;
 const Control = @import("../../../execution_control.zig").InferenceExecutionControl;
 
-extern fn termite_metal_decode_runtime_release_linear_views(rt: ?*runtime.RawMetalDecodeRuntime, count: usize) c_int;
-extern fn termite_metal_decode_runtime_linear_view_bytes(rt: ?*runtime.RawMetalDecodeRuntime, count: usize) u64;
+extern fn antfly_metal_decode_runtime_release_linear_views(rt: ?*runtime.RawMetalDecodeRuntime, count: usize) c_int;
+extern fn antfly_metal_decode_runtime_linear_view_bytes(rt: ?*runtime.RawMetalDecodeRuntime, count: usize) u64;
 
 fn receiver(backend: *const ops.ComputeBackend) !*MetalCompute {
     if (!MetalCompute.isCanonicalVTable(backend.vtable)) return error.UnsupportedLayaResidentConfiguration;
@@ -36,7 +36,7 @@ fn receiver(backend: *const ops.ComputeBackend) !*MetalCompute {
 }
 
 pub fn enabled() bool {
-    return platform.env.getenvBool("ANTFLY_LAYA_METAL_RESIDENT") and !platform.env.getenvBool("TERMITE_METAL_DISABLE_LAYA_RESIDENT");
+    return platform.env.getenvBool("ANTFLY_LAYA_METAL_RESIDENT") and !platform.env.getenvBool("ANTFLY_METAL_DISABLE_LAYA_RESIDENT");
 }
 
 /// The fused path reads dense weights and scores with the upstream scorer. A
@@ -96,12 +96,12 @@ pub const Owner = struct {
 
     pub fn snapshot(self: *Owner) Stats {
         var result = self.stats;
-        result.cached_activation_bytes = termite_metal_decode_runtime_linear_view_bytes(self.runtime_identity, self.next_slot);
+        result.cached_activation_bytes = antfly_metal_decode_runtime_linear_view_bytes(self.runtime_identity, self.next_slot);
         return result;
     }
 
     fn releaseActivationViews(self: *Owner) !void {
-        if (termite_metal_decode_runtime_release_linear_views(self.runtime_identity, self.next_slot) != 0)
+        if (antfly_metal_decode_runtime_release_linear_views(self.runtime_identity, self.next_slot) != 0)
             return error.LayaResidentFrameAlreadyActive;
     }
 
@@ -469,7 +469,7 @@ pub fn run(backend: *const ops.ComputeBackend, a: std.mem.Allocator, cfg: Config
         owner.stats.physical_download_calls += audit.download_calls;
     }
     if (runtime.hasActiveFrame(rt) or runtime.hasSubmittedFrame(rt)) return error.LayaResidentFrameAlreadyActive;
-    var exec = Execution{ .a = a, .owner = owner, .control = control, .reuse_buffers = !platform.env.getenvBool("TERMITE_METAL_DISABLE_LAYA_WORKSPACE_REUSE"), .pool_limit = workspace / 2 };
+    var exec = Execution{ .a = a, .owner = owner, .control = control, .reuse_buffers = !platform.env.getenvBool("ANTFLY_METAL_DISABLE_LAYA_WORKSPACE_REUSE"), .pool_limit = workspace / 2 };
     defer exec.tensors.deinit(a);
     defer exec.deinitPool();
     defer exec.retire();

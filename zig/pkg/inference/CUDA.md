@@ -330,11 +330,11 @@ keeps the span head on packed weights.
 
 Runtime overrides:
 
-- `TERMITE_CUDA_DISABLE_GLINER_SPAN_Q4_KERNELS=1`: use the fp32-upload span
+- `ANTFLY_CUDA_DISABLE_GLINER_SPAN_Q4_KERNELS=1`: use the fp32-upload span
   path instead of the resident GLiNER span `Q4_K` kernels.
-- `TERMITE_CUDA_ENABLE_GLINER_SPAN_Q4_KERNELS=0`: legacy opt-out alias for the
+- `ANTFLY_CUDA_ENABLE_GLINER_SPAN_Q4_KERNELS=0`: legacy opt-out alias for the
   same behavior.
-- `TERMITE_CUDA_DEQUANTIZE_QUANT_WEIGHTS=1`: force upload-time dequantization
+- `ANTFLY_CUDA_DEQUANTIZE_QUANT_WEIGHTS=1`: force upload-time dequantization
   for quantized weights.
 
 ## GLiNER2.5 Multi and Decide-1B

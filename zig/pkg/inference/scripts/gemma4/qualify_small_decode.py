@@ -202,7 +202,7 @@ def main():
                 160,
                 4,
                 1,
-                "termite_linear_q4_0_pair_activation_q8_1_f32_tile4_w5_e4b_ffn",
+                "antfly_linear_q4_0_pair_activation_q8_1_f32_tile4_w5_e4b_ffn",
             ),
             (
                 "ffn_down",
@@ -210,7 +210,7 @@ def main():
                 256,
                 4,
                 1,
-                "termite_linear_q4_0_q8_1_f32_tile4_w8",
+                "antfly_linear_q4_0_q8_1_f32_tile4_w8",
             ),
             (
                 "ple_gate",
@@ -218,7 +218,7 @@ def main():
                 256,
                 4,
                 1,
-                "termite_linear_q4_0_q8_1_f32_tile4_w8",
+                "antfly_linear_q4_0_q8_1_f32_tile4_w8",
             ),
             (
                 "ple_projection",
@@ -226,13 +226,13 @@ def main():
                 128,
                 4,
                 8,
-                "termite_linear_q4_0_q8_1_f32_tile4",
+                "antfly_linear_q4_0_q8_1_f32_tile4",
             ),
         ]:
             indim, outdim = E4B_WEIGHT_SHAPES[weight_name]
             old = gpu.function(args.baseline_cubin, oldname)
             new = gpu.function(
-                args.candidate_cubin, f"termite_gemma4_small_{kind}_q8_1_f32"
+                args.candidate_cubin, f"antfly_gemma4_small_{kind}_q8_1_f32"
             )
             dst = gpu.array(np.zeros(outdim, np.float32))
             source = gpu.array(np.zeros(indim // 32 * 36, np.uint8))

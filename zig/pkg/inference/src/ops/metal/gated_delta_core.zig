@@ -52,7 +52,7 @@ pub fn gatedDeltaSideWeight(self: *MetalCompute, cb: *const ops.ComputeBackend, 
     // 1 MiB host envelope for this cache. Keep each page's original
     // reservations intact; an uncached side weight retains its old owner.
     if (cacheable and self.lighton_shared_core_weights.count() < 128) {
-        const bytes = metal_runtime_mod.termite_metal_buffer_allocated_size(device.deviceHandle());
+        const bytes = metal_runtime_mod.antfly_metal_buffer_allocated_size(device.deviceHandle());
         if (bytes != 0 and bytes <= 8 * 1024 * 1024 - self.lighton_shared_core_weight_bytes) {
             try self.lighton_shared_core_weights.ensureUnusedCapacity(self.allocator, 1);
             var retained = try device.retainedCopy();
@@ -72,7 +72,7 @@ pub fn gatedDeltaLinearCore(cb: *const ops.ComputeBackend, state: *Qwen35LinearS
     if (request.seq_len == 0 or request.seq_len > std.math.maxInt(i32) or request.key_heads == 0 or request.key_heads > 64 or request.value_heads == 0 or request.value_heads > 64 or request.value_heads % request.key_heads != 0) return error.InvalidTensorShape;
     const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
     const raw = self.provider_impl.raw_decode_runtime orelse return error.RuntimeUnavailable;
-    if (metal_runtime_mod.termite_metal_decode_runtime_qwen35_core_available(raw) == 0) return null;
+    if (metal_runtime_mod.antfly_metal_decode_runtime_qwen35_core_available(raw) == 0) return null;
     const runtime: *anyopaque = @ptrCast(raw);
     const channels = (request.key_heads * 2 + request.value_heads) * request.dim;
     const value_width = request.value_heads * request.dim;
@@ -138,7 +138,7 @@ pub fn gatedDeltaLinearCore(cb: *const ops.ComputeBackend, state: *Qwen35LinearS
     }
     offsets[10] += gate_offset;
     offsets[11] += core_offset;
-    const rc = metal_runtime_mod.termite_metal_decode_runtime_qwen35_core_device(raw, &handles, &offsets, request.seq_len, request.key_heads, request.value_heads, request.dim, request.conv_kernel, @intFromBool(state.initialized));
+    const rc = metal_runtime_mod.antfly_metal_decode_runtime_qwen35_core_device(raw, &handles, &offsets, request.seq_len, request.key_heads, request.value_heads, request.dim, request.conv_kernel, @intFromBool(state.initialized));
     if (rc != 0) return error.Qwen35MetalCoreFailed;
     std.mem.swap(?MetalTensor, &state.conv[0], &state.conv[1]);
     state.initialized = true;
@@ -178,7 +178,7 @@ test "LightOnOCR3 shared side weights retain immutable identities and bounded de
     try std.testing.expectEqual(@as(usize, 1), compute.lighton_shared_core_weight_misses);
     const retained_bytes = compute.lighton_shared_core_weight_bytes;
     try std.testing.expect(retained_bytes > 0 and retained_bytes <= 8 * 1024 * 1024);
-    try std.testing.expectEqual(retained_bytes, metal_runtime_mod.termite_metal_buffer_allocated_size(second.deviceHandle()));
+    try std.testing.expectEqual(retained_bytes, metal_runtime_mod.antfly_metal_buffer_allocated_size(second.deviceHandle()));
     // Retire a page and its source handle. The compute-owned immutable
     // identity and the shared buffer remain valid for another page.
     first.deinit();

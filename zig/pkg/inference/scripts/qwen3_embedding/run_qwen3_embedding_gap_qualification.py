@@ -660,7 +660,7 @@ def main():
     env = dict(
         os.environ,
         ANTFLY_INFERENCE_REQUIRED_BACKEND="metal",
-        TERMITE_EMBED_RESIDENT_FAIL_CLOSED="1",
+        ANTFLY_EMBED_RESIDENT_FAIL_CLOSED="1",
     )
     (args.output_dir / "provenance.json").write_text(
         json.dumps(
@@ -681,7 +681,7 @@ def main():
                 "controls": {
                     k: v
                     for k, v in env.items()
-                    if k.startswith(("TERMITE_", "ANTFLY_INFERENCE_"))
+                    if k.startswith(("ANTFLY_", "ANTFLY_INFERENCE_"))
                 },
             },
             indent=2,
@@ -724,10 +724,10 @@ def main():
         if args.baseline_antfly:
             baseline_env = dict(env)
             for flag in (
-                "TERMITE_METAL_ENABLE_Q8_0_SMALL_ROWS",
-                "TERMITE_METAL_ENABLE_Q8_0_SMALL_ROWS_M64",
-                "TERMITE_METAL_ENABLE_QWEN3_EMBED_BATCHING",
-                "TERMITE_METAL_ENABLE_QWEN3_HEAD_NORM_SG",
+                "ANTFLY_METAL_ENABLE_Q8_0_SMALL_ROWS",
+                "ANTFLY_METAL_ENABLE_Q8_0_SMALL_ROWS_M64",
+                "ANTFLY_METAL_ENABLE_QWEN3_EMBED_BATCHING",
+                "ANTFLY_METAL_ENABLE_QWEN3_HEAD_NORM_SG",
             ):
                 # Unset flags now select qualified device defaults. The fixed
                 # comparison must explicitly disable these serving changes.
@@ -751,7 +751,7 @@ def main():
                         "controls": {
                             k: v
                             for k, v in baseline_env.items()
-                            if k.startswith(("TERMITE_", "ANTFLY_INFERENCE_"))
+                            if k.startswith(("ANTFLY_", "ANTFLY_INFERENCE_"))
                         },
                         "method": "same-host alternating AB/BA, fixed baseline and candidate; no simultaneous GPU requests",
                         "threshold": 0.95,

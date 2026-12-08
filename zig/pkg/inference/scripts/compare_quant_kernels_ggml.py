@@ -91,44 +91,44 @@ def write_result(path: Path, result: dict[str, object]) -> None:
     path.with_suffix(".log").write_text(str(result["output"]), encoding="utf-8")
 
 
-TERMITE_GLINER_RE = re.compile(
+ANTFLY_GLINER_RE = re.compile(
     r"^nativeGliner directQuant_vs_dequantSgemm "
     r"(?P<type>\S+) (?P<rows>\d+)x(?P<in_dim>\d+)x(?P<out_dim>\d+)\s+"
     r"(?P<direct_ns>\d+)\s+(?P<dequant_ns>\d+)\s+"
 )
 
-TERMITE_GLINER_LABEL_RE = re.compile(
+ANTFLY_GLINER_LABEL_RE = re.compile(
     r"^nativeGliner directQuant_vs_dequantSgemm "
     r"(?P<type>\S+) (?P<rows>\d+)x(?P<in_dim>\d+)x(?P<out_dim>\d+)$"
 )
 
-TERMITE_GLINER_DIRECT_DEFAULT_RE = re.compile(
+ANTFLY_GLINER_DIRECT_DEFAULT_RE = re.compile(
     r"^nativeGliner directVariants "
     r"(?P<type>\S+) (?P<rows>\d+)x(?P<in_dim>\d+)x(?P<out_dim>\d+) "
     r"directDefault_vs_dequantSgemm\s+"
     r"(?P<direct_ns>\d+)\s+(?P<dequant_ns>\d+)\s+"
 )
 
-TERMITE_GLINER_DIRECT_DEFAULT_LABEL_RE = re.compile(
+ANTFLY_GLINER_DIRECT_DEFAULT_LABEL_RE = re.compile(
     r"^nativeGliner directVariants "
     r"(?P<type>\S+) (?P<rows>\d+)x(?P<in_dim>\d+)x(?P<out_dim>\d+) "
     r"directDefault_vs_dequantSgemm$"
 )
 
-TERMITE_PACKED_QKV_RE = re.compile(
+ANTFLY_PACKED_QKV_RE = re.compile(
     r"^packedQKVDirect "
     r"(?P<type>\S+) (?:custom|\S+) (?P<rows>\d+)x(?P<in_dim>\d+)x(?P<out_dim>\d+) "
     r"autoSelector\[[^\]]+\]_vs_dequantSgemmTriple\s+"
     r"(?P<direct_ns>\d+)\s+(?P<dequant_ns>\d+)\s+"
 )
 
-TERMITE_PACKED_QKV_LABEL_RE = re.compile(
+ANTFLY_PACKED_QKV_LABEL_RE = re.compile(
     r"^packedQKVDirect "
     r"(?P<type>\S+) (?:custom|\S+) (?P<rows>\d+)x(?P<in_dim>\d+)x(?P<out_dim>\d+) "
     r"autoSelector\[[^\]]+\]_vs_dequantSgemmTriple$"
 )
 
-TERMITE_LINEAR_PHASE_RE = re.compile(
+ANTFLY_LINEAR_PHASE_RE = re.compile(
     r"^quantLinearPhase "
     r"(?P<label>.*?) "
     r"measured_ns=(?P<measured_ns>\d+) "
@@ -145,7 +145,7 @@ TERMITE_LINEAR_PHASE_RE = re.compile(
     r"dequant_sgemm_compute_ns=(?P<dequant_sgemm_compute_ns>\d+)"
 )
 
-TERMITE_TRIPLE_PHASE_RE = re.compile(
+ANTFLY_TRIPLE_PHASE_RE = re.compile(
     r"^quantTriplePhase "
     r"(?P<label>.*?) "
     r"measured_ns=(?P<measured_ns>\d+) "
@@ -183,13 +183,13 @@ def comparison_key_json(key: ComparisonKey) -> dict[str, int | str]:
     }
 
 
-def parse_termite_gliner_rows(
+def parse_antfly_gliner_rows(
     output: str,
 ) -> dict[ComparisonKey, dict[str, float | str]]:
     rows: dict[ComparisonKey, dict[str, float | str]] = {}
     for line in output.splitlines():
         stripped = line.strip()
-        parsed = parse_termite_line_key(stripped)
+        parsed = parse_antfly_line_key(stripped)
         if parsed is None:
             continue
         key, source, match = parsed
@@ -197,21 +197,21 @@ def parse_termite_gliner_rows(
         dequant_ns = int(match.group("dequant_ns"))
         if (
             key in rows
-            and rows[key].get("termite_source") == "nativeGliner"
+            and rows[key].get("antfly_source") == "nativeGliner"
             and source == "nativeGlinerDirectDefault"
         ):
             continue
         rows[key] = {
-            "termite_source": source,
-            "termite_direct_ms": direct_ns / 1.0e6,
-            "termite_dequant_sgemm_ms": dequant_ns / 1.0e6,
+            "antfly_source": source,
+            "antfly_direct_ms": direct_ns / 1.0e6,
+            "antfly_dequant_sgemm_ms": dequant_ns / 1.0e6,
         }
-    phase_rows = parse_termite_linear_phase_rows(output)
-    merge_phase_rows(phase_rows, parse_termite_triple_phase_rows(output))
+    phase_rows = parse_antfly_linear_phase_rows(output)
+    merge_phase_rows(phase_rows, parse_antfly_triple_phase_rows(output))
     for key, source_phases in phase_rows.items():
         if key not in rows:
             continue
-        source = str(rows[key].get("termite_source", ""))
+        source = str(rows[key].get("antfly_source", ""))
         if source in source_phases:
             rows[key].update(source_phases[source])
     return rows
@@ -227,17 +227,17 @@ def merge_phase_rows(
             target_phases[phase_source] = phase
 
 
-def parse_termite_line_key(
+def parse_antfly_line_key(
     line: str,
 ) -> tuple[ComparisonKey, str, re.Match[str]] | None:
-    match = TERMITE_GLINER_RE.match(line)
+    match = ANTFLY_GLINER_RE.match(line)
     projections = 1
     source = "nativeGliner"
     if not match:
-        match = TERMITE_GLINER_DIRECT_DEFAULT_RE.match(line)
+        match = ANTFLY_GLINER_DIRECT_DEFAULT_RE.match(line)
         source = "nativeGlinerDirectDefault"
     if not match:
-        match = TERMITE_PACKED_QKV_RE.match(line)
+        match = ANTFLY_PACKED_QKV_RE.match(line)
         projections = 3
         source = "packedQKVDirect"
     if not match:
@@ -252,15 +252,15 @@ def parse_termite_line_key(
     return key, source, match
 
 
-def parse_termite_label_key(line: str) -> tuple[ComparisonKey, str] | None:
-    match = TERMITE_GLINER_LABEL_RE.match(line)
+def parse_antfly_label_key(line: str) -> tuple[ComparisonKey, str] | None:
+    match = ANTFLY_GLINER_LABEL_RE.match(line)
     projections = 1
     source = "nativeGliner"
     if not match:
-        match = TERMITE_GLINER_DIRECT_DEFAULT_LABEL_RE.match(line)
+        match = ANTFLY_GLINER_DIRECT_DEFAULT_LABEL_RE.match(line)
         source = "nativeGlinerDirectDefault"
     if not match:
-        match = TERMITE_PACKED_QKV_LABEL_RE.match(line)
+        match = ANTFLY_PACKED_QKV_LABEL_RE.match(line)
         projections = 3
         source = "packedQKVDirect"
     if not match:
@@ -275,41 +275,38 @@ def parse_termite_label_key(line: str) -> tuple[ComparisonKey, str] | None:
     return key, source
 
 
-def parse_termite_linear_phase_rows(
+def parse_antfly_linear_phase_rows(
     output: str,
 ) -> dict[ComparisonKey, dict[str, dict[str, float]]]:
     rows: dict[ComparisonKey, dict[str, dict[str, float]]] = {}
     for line in output.splitlines():
-        match = TERMITE_LINEAR_PHASE_RE.match(line.strip())
+        match = ANTFLY_LINEAR_PHASE_RE.match(line.strip())
         if not match:
             continue
-        parsed = parse_termite_label_key(match.group("label"))
+        parsed = parse_antfly_label_key(match.group("label"))
         if parsed is None:
             continue
         key, source = parsed
         phase = {
-            "termite_phase_measured_ms": int(match.group("measured_ns")) / 1.0e6,
-            "termite_phase_q8k_alloc_ms": int(match.group("q8k_alloc_ns")) / 1.0e6,
-            "termite_phase_q8k_quant_ms": int(match.group("q8k_quant_ns")) / 1.0e6,
-            "termite_phase_q8_0_alloc_ms": int(match.group("q8_0_alloc_ns") or 0)
+            "antfly_phase_measured_ms": int(match.group("measured_ns")) / 1.0e6,
+            "antfly_phase_q8k_alloc_ms": int(match.group("q8k_alloc_ns")) / 1.0e6,
+            "antfly_phase_q8k_quant_ms": int(match.group("q8k_quant_ns")) / 1.0e6,
+            "antfly_phase_q8_0_alloc_ms": int(match.group("q8_0_alloc_ns") or 0)
             / 1.0e6,
-            "termite_phase_q8_0_quant_ms": int(match.group("q8_0_quant_ns") or 0)
+            "antfly_phase_q8_0_quant_ms": int(match.group("q8_0_quant_ns") or 0)
             / 1.0e6,
-            "termite_phase_q8_0_compute_ms": int(match.group("q8_0_compute_ns") or 0)
+            "antfly_phase_q8_0_compute_ms": int(match.group("q8_0_compute_ns") or 0)
             / 1.0e6,
-            "termite_phase_legacy_alloc_ms": int(match.group("legacy_alloc_ns") or 0)
+            "antfly_phase_legacy_alloc_ms": int(match.group("legacy_alloc_ns") or 0)
             / 1.0e6,
-            "termite_phase_legacy_quant_ms": int(match.group("legacy_quant_ns") or 0)
+            "antfly_phase_legacy_quant_ms": int(match.group("legacy_quant_ns") or 0)
             / 1.0e6,
-            "termite_phase_legacy_compute_ms": int(
-                match.group("legacy_compute_ns") or 0
-            )
+            "antfly_phase_legacy_compute_ms": int(match.group("legacy_compute_ns") or 0)
             / 1.0e6,
-            "termite_phase_q4q5_compute_ms": int(match.group("q4q5_compute_ns"))
+            "antfly_phase_q4q5_compute_ms": int(match.group("q4q5_compute_ns")) / 1.0e6,
+            "antfly_phase_dequant_fetch_ms": int(match.group("dequant_fetch_ns"))
             / 1.0e6,
-            "termite_phase_dequant_fetch_ms": int(match.group("dequant_fetch_ns"))
-            / 1.0e6,
-            "termite_phase_dequant_sgemm_compute_ms": int(
+            "antfly_phase_dequant_sgemm_compute_ms": int(
                 match.group("dequant_sgemm_compute_ns")
             )
             / 1.0e6,
@@ -318,42 +315,41 @@ def parse_termite_linear_phase_rows(
     return rows
 
 
-def parse_termite_triple_phase_rows(
+def parse_antfly_triple_phase_rows(
     output: str,
 ) -> dict[ComparisonKey, dict[str, dict[str, float]]]:
     rows: dict[ComparisonKey, dict[str, dict[str, float]]] = {}
     for line in output.splitlines():
-        match = TERMITE_TRIPLE_PHASE_RE.match(line.strip())
+        match = ANTFLY_TRIPLE_PHASE_RE.match(line.strip())
         if not match:
             continue
-        parsed = parse_termite_label_key(match.group("label"))
+        parsed = parse_antfly_label_key(match.group("label"))
         if parsed is None:
             continue
         key, source = parsed
         phase = {
-            "termite_phase_measured_ms": int(match.group("measured_ns")) / 1.0e6,
-            "termite_phase_q8k_alloc_ms": int(match.group("q8k_alloc_ns")) / 1.0e6,
-            "termite_phase_q8k_quant_ms": int(match.group("q8k_quant_ns")) / 1.0e6,
-            "termite_phase_q4q5_compute_ms": int(match.group("q4q5_compute_ns"))
-            / 1.0e6,
-            "termite_phase_q4q5_pair_compute_ms": int(
+            "antfly_phase_measured_ms": int(match.group("measured_ns")) / 1.0e6,
+            "antfly_phase_q8k_alloc_ms": int(match.group("q8k_alloc_ns")) / 1.0e6,
+            "antfly_phase_q8k_quant_ms": int(match.group("q8k_quant_ns")) / 1.0e6,
+            "antfly_phase_q4q5_compute_ms": int(match.group("q4q5_compute_ns")) / 1.0e6,
+            "antfly_phase_q4q5_pair_compute_ms": int(
                 match.group("q4q5_pair_compute_ns")
             )
             / 1.0e6,
-            "termite_phase_q4q5_triple_compute_ms": int(
+            "antfly_phase_q4q5_triple_compute_ms": int(
                 match.group("q4q5_triple_compute_ns")
             )
             / 1.0e6,
-            "termite_phase_dequant_fetch_ms": int(match.group("dequant_fetch_ns"))
+            "antfly_phase_dequant_fetch_ms": int(match.group("dequant_fetch_ns"))
             / 1.0e6,
-            "termite_phase_dequant_sgemm_compute_ms": int(
+            "antfly_phase_dequant_sgemm_compute_ms": int(
                 match.group("dequant_sgemm_compute_ns")
             )
             / 1.0e6,
-            "termite_phase_packed_mr8": int(match.group("packed_mr8")),
-            "termite_phase_packed_mr4": int(match.group("packed_mr4")),
-            "termite_phase_packed_mr2": int(match.group("packed_mr2")),
-            "termite_phase_packed_mr1": int(match.group("packed_mr1")),
+            "antfly_phase_packed_mr8": int(match.group("packed_mr8")),
+            "antfly_phase_packed_mr4": int(match.group("packed_mr4")),
+            "antfly_phase_packed_mr2": int(match.group("packed_mr2")),
+            "antfly_phase_packed_mr1": int(match.group("packed_mr1")),
         }
         rows.setdefault(key, {})[source] = phase
     return rows
@@ -380,23 +376,23 @@ def parse_ggml_gliner_rows(output: str) -> dict[ComparisonKey, dict[str, float |
 
 
 def add_phase_fractions(row: dict[str, object]) -> None:
-    measured = row.get("termite_phase_measured_ms")
+    measured = row.get("antfly_phase_measured_ms")
     if not isinstance(measured, (int, float)) or measured <= 0:
         return
     phase_keys = [
-        "termite_phase_q8k_alloc_ms",
-        "termite_phase_q8k_quant_ms",
-        "termite_phase_q8_0_alloc_ms",
-        "termite_phase_q8_0_quant_ms",
-        "termite_phase_q8_0_compute_ms",
-        "termite_phase_legacy_alloc_ms",
-        "termite_phase_legacy_quant_ms",
-        "termite_phase_legacy_compute_ms",
-        "termite_phase_q4q5_compute_ms",
-        "termite_phase_q4q5_pair_compute_ms",
-        "termite_phase_q4q5_triple_compute_ms",
-        "termite_phase_dequant_fetch_ms",
-        "termite_phase_dequant_sgemm_compute_ms",
+        "antfly_phase_q8k_alloc_ms",
+        "antfly_phase_q8k_quant_ms",
+        "antfly_phase_q8_0_alloc_ms",
+        "antfly_phase_q8_0_quant_ms",
+        "antfly_phase_q8_0_compute_ms",
+        "antfly_phase_legacy_alloc_ms",
+        "antfly_phase_legacy_quant_ms",
+        "antfly_phase_legacy_compute_ms",
+        "antfly_phase_q4q5_compute_ms",
+        "antfly_phase_q4q5_pair_compute_ms",
+        "antfly_phase_q4q5_triple_compute_ms",
+        "antfly_phase_dequant_fetch_ms",
+        "antfly_phase_dequant_sgemm_compute_ms",
     ]
     for key in phase_keys:
         value = row.get(key)
@@ -429,35 +425,35 @@ def write_comparison_summary(
         return []
 
     ggml_result = json.loads(ggml_path.read_text(encoding="utf-8"))
-    termite_rows: dict[ComparisonKey, dict[str, float | str]] = {}
-    for termite_path in (
-        out_dir / "termite_gliner_quant_kernels.json",
-        out_dir / "termite_clipclap_kernels.json",
+    antfly_rows: dict[ComparisonKey, dict[str, float | str]] = {}
+    for antfly_path in (
+        out_dir / "antfly_gliner_quant_kernels.json",
+        out_dir / "antfly_clipclap_kernels.json",
     ):
-        if not termite_path.exists():
+        if not antfly_path.exists():
             continue
-        termite_result = json.loads(termite_path.read_text(encoding="utf-8"))
-        termite_rows.update(
-            parse_termite_gliner_rows(str(termite_result.get("output", "")))
+        antfly_result = json.loads(antfly_path.read_text(encoding="utf-8"))
+        antfly_rows.update(
+            parse_antfly_gliner_rows(str(antfly_result.get("output", "")))
         )
     ggml_rows = parse_ggml_gliner_rows(str(ggml_result.get("output", "")))
-    matched_keys = termite_rows.keys() & ggml_rows.keys()
+    matched_keys = antfly_rows.keys() & ggml_rows.keys()
     unmatched_termite = [
         comparison_key_json(key)
-        for key in sorted(termite_rows.keys() - ggml_rows.keys())
+        for key in sorted(antfly_rows.keys() - ggml_rows.keys())
     ]
     unmatched_ggml = [
         comparison_key_json(key)
-        for key in sorted(ggml_rows.keys() - termite_rows.keys())
+        for key in sorted(ggml_rows.keys() - antfly_rows.keys())
     ]
 
     comparisons = []
     for key in sorted(matched_keys):
         type_name, rows, in_dim, out_dim, projections = key
-        termite = termite_rows[key]
+        termite = antfly_rows[key]
         ggml = ggml_rows[key]
-        termite_direct_ms = float(termite["termite_direct_ms"])
-        termite_dequant_ms = float(termite["termite_dequant_sgemm_ms"])
+        antfly_direct_ms = float(termite["antfly_direct_ms"])
+        antfly_dequant_ms = float(termite["antfly_dequant_sgemm_ms"])
         ggml_avg_ms = float(ggml["ggml_avg_ms"])
         comparison = {
             "type": type_name,
@@ -467,11 +463,11 @@ def write_comparison_summary(
             "projections": projections,
             **termite,
             **ggml,
-            "termite_direct_vs_ggml_avg": termite_direct_ms / ggml_avg_ms
+            "antfly_direct_vs_ggml_avg": antfly_direct_ms / ggml_avg_ms
             if ggml_avg_ms
             else None,
-            "termite_direct_vs_dequant_sgemm": termite_direct_ms / termite_dequant_ms
-            if termite_dequant_ms
+            "antfly_direct_vs_dequant_sgemm": antfly_direct_ms / antfly_dequant_ms
+            if antfly_dequant_ms
             else None,
         }
         add_phase_fractions(comparison)
@@ -485,8 +481,8 @@ def write_comparison_summary(
                 {
                     "comparisons": [],
                     "gate_failures": [],
-                    "worst_termite_ggml_gap": None,
-                    "worst_termite_sgemm_gap": None,
+                    "worst_antfly_ggml_gap": None,
+                    "worst_antfly_sgemm_gap": None,
                     "unmatched_termite": unmatched_termite,
                     "unmatched_ggml": unmatched_ggml,
                 },
@@ -498,18 +494,18 @@ def write_comparison_summary(
         if isinstance(results, list) and "comparison_summary.json" not in results:
             results.append("comparison_summary.json")
         manifest["comparison_gate_failures"] = 0
-        manifest["worst_termite_ggml_gap"] = None
-        manifest["worst_termite_sgemm_gap"] = None
+        manifest["worst_antfly_ggml_gap"] = None
+        manifest["worst_antfly_sgemm_gap"] = None
         return []
     gate_failures = []
     max_ggml_ratio = (
-        getattr(args, "max_termite_ggml_ratio", None) if args is not None else None
+        getattr(args, "max_antfly_ggml_ratio", None) if args is not None else None
     )
     max_sgemm_ratio = (
-        getattr(args, "max_termite_sgemm_ratio", None) if args is not None else None
+        getattr(args, "max_antfly_sgemm_ratio", None) if args is not None else None
     )
     for comparison in comparisons:
-        ggml_ratio = comparison.get("termite_direct_vs_ggml_avg")
+        ggml_ratio = comparison.get("antfly_direct_vs_ggml_avg")
         if (
             max_ggml_ratio is not None
             and ggml_ratio is not None
@@ -517,12 +513,12 @@ def write_comparison_summary(
         ):
             gate_failures.append(
                 {
-                    "gate": "max_termite_ggml_ratio",
+                    "gate": "max_antfly_ggml_ratio",
                     "limit": max_ggml_ratio,
                     **comparison,
                 }
             )
-        sgemm_ratio = comparison.get("termite_direct_vs_dequant_sgemm")
+        sgemm_ratio = comparison.get("antfly_direct_vs_dequant_sgemm")
         if (
             max_sgemm_ratio is not None
             and sgemm_ratio is not None
@@ -530,22 +526,22 @@ def write_comparison_summary(
         ):
             gate_failures.append(
                 {
-                    "gate": "max_termite_sgemm_ratio",
+                    "gate": "max_antfly_sgemm_ratio",
                     "limit": max_sgemm_ratio,
                     **comparison,
                 }
             )
 
     summary_path = out_dir / "comparison_summary.json"
-    worst_ggml_gap = worst_ratio_row(comparisons, "termite_direct_vs_ggml_avg")
-    worst_sgemm_gap = worst_ratio_row(comparisons, "termite_direct_vs_dequant_sgemm")
+    worst_ggml_gap = worst_ratio_row(comparisons, "antfly_direct_vs_ggml_avg")
+    worst_sgemm_gap = worst_ratio_row(comparisons, "antfly_direct_vs_dequant_sgemm")
     summary_path.write_text(
         json.dumps(
             {
                 "comparisons": comparisons,
                 "gate_failures": gate_failures,
-                "worst_termite_ggml_gap": worst_ggml_gap,
-                "worst_termite_sgemm_gap": worst_sgemm_gap,
+                "worst_antfly_ggml_gap": worst_ggml_gap,
+                "worst_antfly_sgemm_gap": worst_sgemm_gap,
                 "unmatched_termite": unmatched_termite,
                 "unmatched_ggml": unmatched_ggml,
             },
@@ -557,8 +553,8 @@ def write_comparison_summary(
     if isinstance(results, list) and "comparison_summary.json" not in results:
         results.append("comparison_summary.json")
     manifest["comparison_gate_failures"] = len(gate_failures)
-    manifest["worst_termite_ggml_gap"] = worst_ggml_gap
-    manifest["worst_termite_sgemm_gap"] = worst_sgemm_gap
+    manifest["worst_antfly_ggml_gap"] = worst_ggml_gap
+    manifest["worst_antfly_sgemm_gap"] = worst_sgemm_gap
     return gate_failures
 
 
@@ -686,12 +682,12 @@ def self_test_parsers() -> None:
             "quantLinearPhase nativeGliner directQuant_vs_dequantSgemm Q8_0 128x3072x768 measured_ns=1270000 q8k_alloc_ns=0 q8k_quant_ns=0 q8_0_alloc_ns=0 q8_0_quant_ns=69000 q8_0_compute_ns=1200000 q4q5_compute_ns=0 dequant_fetch_ns=0 dequant_sgemm_compute_ns=0",
         ]
     )
-    q8_rows = parse_termite_gliner_rows(q8_output)
+    q8_rows = parse_antfly_gliner_rows(q8_output)
     q8 = q8_rows[("Q8_0", 128, 3072, 768, 1)]
-    assert q8["termite_source"] == "nativeGliner"
-    assert q8["termite_phase_q8_0_quant_ms"] == 0.069
-    assert q8["termite_phase_q8_0_compute_ms"] == 1.2
-    assert worst_ratio_row([q8], "termite_phase_q8_0_compute_ms") is q8
+    assert q8["antfly_source"] == "nativeGliner"
+    assert q8["antfly_phase_q8_0_quant_ms"] == 0.069
+    assert q8["antfly_phase_q8_0_compute_ms"] == 1.2
+    assert worst_ratio_row([q8], "antfly_phase_q8_0_compute_ms") is q8
 
     duplicate_output = "\n".join(
         [
@@ -701,11 +697,11 @@ def self_test_parsers() -> None:
             "quantLinearPhase nativeGliner directVariants Q4_K 128x768x768 directDefault_vs_dequantSgemm measured_ns=354500 q8k_alloc_ns=500 q8k_quant_ns=39500 q8_0_alloc_ns=0 q8_0_quant_ns=0 q8_0_compute_ns=0 q4q5_compute_ns=314500 dequant_fetch_ns=0 dequant_sgemm_compute_ns=0",
         ]
     )
-    duplicate_rows = parse_termite_gliner_rows(duplicate_output)
+    duplicate_rows = parse_antfly_gliner_rows(duplicate_output)
     duplicate = duplicate_rows[("Q4_K", 128, 768, 768, 1)]
-    assert duplicate["termite_source"] == "nativeGliner"
-    assert duplicate["termite_direct_ms"] == 0.2925
-    assert duplicate["termite_phase_q4q5_compute_ms"] == 0.2605
+    assert duplicate["antfly_source"] == "nativeGliner"
+    assert duplicate["antfly_direct_ms"] == 0.2925
+    assert duplicate["antfly_phase_q4q5_compute_ms"] == 0.2605
 
     legacy_output = "\n".join(
         [
@@ -713,11 +709,11 @@ def self_test_parsers() -> None:
             "quantLinearPhase nativeGliner directQuant_vs_dequantSgemm Q4_0 128x768x768 measured_ns=592000 q8k_alloc_ns=0 q8k_quant_ns=0 q8_0_alloc_ns=0 q8_0_quant_ns=0 q8_0_compute_ns=0 legacy_alloc_ns=5000 legacy_quant_ns=92000 legacy_compute_ns=489000 q4q5_compute_ns=0 dequant_fetch_ns=0 dequant_sgemm_compute_ns=0",
         ]
     )
-    legacy_rows = parse_termite_gliner_rows(legacy_output)
+    legacy_rows = parse_antfly_gliner_rows(legacy_output)
     legacy = legacy_rows[("Q4_0", 128, 768, 768, 1)]
-    assert legacy["termite_phase_legacy_alloc_ms"] == 0.005
-    assert legacy["termite_phase_legacy_quant_ms"] == 0.092
-    assert legacy["termite_phase_legacy_compute_ms"] == 0.489
+    assert legacy["antfly_phase_legacy_alloc_ms"] == 0.005
+    assert legacy["antfly_phase_legacy_quant_ms"] == 0.092
+    assert legacy["antfly_phase_legacy_compute_ms"] == 0.489
 
     packed_output = "\n".join(
         [
@@ -725,12 +721,12 @@ def self_test_parsers() -> None:
             "quantTriplePhase packedQKVDirect Q5_K custom 77x768x768 autoSelector[packedMR8+MR4+MR1]_vs_dequantSgemmTriple measured_ns=471000 q8k_alloc_ns=0 q8k_quant_ns=0 q4q5_compute_ns=0 q4q5_pair_compute_ns=0 q4q5_triple_compute_ns=0 dequant_fetch_ns=0 dequant_sgemm_compute_ns=0 packed_mr8=1 packed_mr4=1 packed_mr2=0 packed_mr1=1",
         ]
     )
-    packed_rows = parse_termite_gliner_rows(packed_output)
+    packed_rows = parse_antfly_gliner_rows(packed_output)
     packed = packed_rows[("Q5_K", 77, 768, 768, 3)]
-    assert packed["termite_source"] == "packedQKVDirect"
-    assert packed["termite_phase_packed_mr8"] == 1
-    assert packed["termite_phase_packed_mr4"] == 1
-    assert packed["termite_phase_packed_mr1"] == 1
+    assert packed["antfly_source"] == "packedQKVDirect"
+    assert packed["antfly_phase_packed_mr8"] == 1
+    assert packed["antfly_phase_packed_mr4"] == 1
+    assert packed["antfly_phase_packed_mr1"] == 1
 
 
 def main() -> int:
@@ -745,7 +741,7 @@ def main() -> int:
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
-    termite_dir = Path(args.termite_dir)
+    antfly_dir = Path(args.antfly_dir)
 
     env = os.environ.copy()
     env.setdefault(
@@ -758,11 +754,11 @@ def main() -> int:
 
     manifest: dict[str, object] = {
         "created_unix": time.time(),
-        "termite_dir": str(termite_dir),
+        "antfly_dir": str(antfly_dir),
         "native_dispatch_stats": args.native_dispatch_stats,
         "comparison_gates": {
-            "max_termite_ggml_ratio": args.max_termite_ggml_ratio,
-            "max_termite_sgemm_ratio": args.max_termite_sgemm_ratio,
+            "max_antfly_ggml_ratio": args.max_antfly_ggml_ratio,
+            "max_antfly_sgemm_ratio": args.max_antfly_sgemm_ratio,
             "min_comparison_rows": args.min_comparison_rows,
         },
         "results": [],
@@ -785,11 +781,11 @@ def main() -> int:
         if args.native_dispatch_stats:
             native_kernel_cmd.append("-Denable-native-quant-dispatch-stats=true")
         native_kernel_cmd.extend(["--", *native_args])
-        result = run_command(native_kernel_cmd, termite_dir, env)
+        result = run_command(native_kernel_cmd, antfly_dir, env)
         native_kernel_result = (
-            "termite_gliner_quant_kernels.json"
+            "antfly_gliner_quant_kernels.json"
             if native_kernel_is_gliner_quant
-            else "termite_clipclap_kernels.json"
+            else "antfly_clipclap_kernels.json"
         )
         write_result(out_dir / native_kernel_result, result)
         manifest["results"].append(native_kernel_result)
@@ -810,9 +806,9 @@ def main() -> int:
             "--",
             *shlex.split(args.native_model_args),
         ]
-        result = run_command(native_model_cmd, termite_dir, env)
-        write_result(out_dir / "termite_clipclap_native.json", result)
-        manifest["results"].append("termite_clipclap_native.json")
+        result = run_command(native_model_cmd, antfly_dir, env)
+        write_result(out_dir / "antfly_clipclap_native.json", result)
+        manifest["results"].append("antfly_clipclap_native.json")
         failed = fail_after_result(
             out_dir, manifest, "termite CLIP/CLAP native benchmark", result
         )
@@ -830,9 +826,9 @@ def main() -> int:
             "--",
             *shlex.split(args.native_gliner_args),
         ]
-        result = run_command(native_gliner_cmd, termite_dir, env)
-        write_result(out_dir / "termite_gliner2_native.json", result)
-        manifest["results"].append("termite_gliner2_native.json")
+        result = run_command(native_gliner_cmd, antfly_dir, env)
+        write_result(out_dir / "antfly_gliner2_native.json", result)
+        manifest["results"].append("antfly_gliner2_native.json")
         failed = fail_after_result(
             out_dir, manifest, "termite GLiNER2 native benchmark", result
         )
@@ -843,7 +839,7 @@ def main() -> int:
         ggml_prefix = Path(args.ggml_prefix)
         ggml_include = ggml_prefix / "include"
         ggml_lib = ggml_prefix / "lib"
-        src = termite_dir / "scripts" / "ggml_gliner_kernel_bench.c"
+        src = antfly_dir / "scripts" / "ggml_gliner_kernel_bench.c"
         exe = out_dir / "ggml_gliner_kernel_bench"
         compile_cmd = [
             "cc",
@@ -893,8 +889,8 @@ def main() -> int:
             return failed
 
     gates_requested = (
-        args.max_termite_ggml_ratio is not None
-        or args.max_termite_sgemm_ratio is not None
+        args.max_antfly_ggml_ratio is not None
+        or args.max_antfly_sgemm_ratio is not None
     )
     comparison_rows = int(manifest.get("comparison_rows", 0))
     if args.min_comparison_rows > 0 and comparison_rows < args.min_comparison_rows:

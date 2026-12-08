@@ -20,7 +20,7 @@
 "worst_shape_speedup":1.279802,
 "minimum_speedup":1.000000,
 "correctness_tolerance_abs":0.010000,
-"baseline_kernel":"termite_linear_q4_0_pair_nobias_f32_tile4_w4",
+"baseline_kernel":"antfly_linear_q4_0_pair_nobias_f32_tile4_w4",
 "warmup_iters":5,
 "measure_iters":50,
 "shapes":[{"label":"E2B FFN gate+up","rows":1,"in_dim":1536,"out_dim":8960,"baseline_ns":70385,"generated_ns":54121,"speedup":1.300512,"generated_cpu_max_abs_diff_a":0.000001,"generated_cpu_max_abs_diff_b":0.000000},{"label":"E4B FFN gate+up","rows":1,"in_dim":2560,"out_dim":10240,"baseline_ns":119705,"generated_ns":93534,"speedup":1.279802,"generated_cpu_max_abs_diff_a":0.000001,"generated_cpu_max_abs_diff_b":0.000000}]

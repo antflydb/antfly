@@ -138,9 +138,9 @@ pub fn createMetal(allocator: std.mem.Allocator, weights: *MetalWeights, budget:
     try compute.beginEngineOperation();
     // Initialization holds the model's shared-provider execution lease.
     if (compute.provider_impl.raw_decode_runtime) |raw| {
-        metal_runtime.termite_metal_decode_runtime_set_embeddinggemma2_rms_norm(raw, @intFromBool(policy.encoder_rms_norm));
-        metal_runtime.termite_metal_decode_runtime_set_qwen35_ocr_vector_loads(raw, @intFromBool(policy.deferred_attention));
-        metal_runtime.termite_metal_decode_runtime_set_lightonocr3_projections(raw, @intFromBool(policy.projection_fusions));
+        metal_runtime.antfly_metal_decode_runtime_set_embeddinggemma2_rms_norm(raw, @intFromBool(policy.encoder_rms_norm));
+        metal_runtime.antfly_metal_decode_runtime_set_qwen35_ocr_vector_loads(raw, @intFromBool(policy.deferred_attention));
+        metal_runtime.antfly_metal_decode_runtime_set_lightonocr3_projections(raw, @intFromBool(policy.projection_fusions));
     }
     return compute.ownedComputeBackend();
 }

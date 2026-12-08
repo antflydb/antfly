@@ -51,7 +51,7 @@ var last_message_len: usize = 0;
 var last_result: ?[]u8 = null;
 var global_storage: ?MemoryStorage = null;
 var global_api: ?Api = null;
-var local_embedder: ?TermiteDenseEmbedder = null;
+var local_embedder: ?AntflyDenseEmbedder = null;
 
 // --- Host file storage: the browser supplies files (OPFS) through env imports ---
 
@@ -102,16 +102,16 @@ var host_file_storage: embedded_db.HostFileStorage = .init(.{
     .now_ns = host_fs.now,
 });
 
-// --- TermiteDenseEmbedder: bridges antfly's DenseEmbedder vtable to termite WASM exports ---
+// --- AntflyDenseEmbedder: bridges antfly's DenseEmbedder vtable to termite WASM exports ---
 
-const TermiteDenseEmbedder = struct {
+const AntflyDenseEmbedder = struct {
     model_handle: u32,
     tok_handle: u32,
     max_seq_len: u32,
     hidden_size: u32,
 
     fn embedDense(ptr: *anyopaque, alloc: std.mem.Allocator, _: []const u8, text: []const u8, dims: u32) anyerror![]f32 {
-        const self: *TermiteDenseEmbedder = @ptrCast(@alignCast(ptr));
+        const self: *AntflyDenseEmbedder = @ptrCast(@alignCast(ptr));
         const wasm_alloc = std.heap.wasm_allocator;
         const max_len = self.max_seq_len;
 
@@ -163,7 +163,7 @@ const TermiteDenseEmbedder = struct {
         return result;
     }
 
-    fn interface(self: *TermiteDenseEmbedder) DenseEmbedder {
+    fn interface(self: *AntflyDenseEmbedder) DenseEmbedder {
         return .{
             .ptr = self,
             .dense_embed_fn = embedDense,

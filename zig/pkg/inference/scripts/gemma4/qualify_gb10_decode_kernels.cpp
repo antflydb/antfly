@@ -94,12 +94,12 @@ static void projections(CUmodule frozen, CUmodule candidate, unsigned k, unsigne
         if (qkv) {
             const auto stride = size_t(blocks) * 18;
             launch(module, fast ? "antfly_linear_q4_0_qkv_q8_1_f32_tile2_w4" :
-                "termite_linear_q4_0_qkv_nobias_q8_1_f32_tile8", n / (fast ? 2 : 8), 128,
+                "antfly_linear_q4_0_qkv_nobias_q8_1_f32_tile8", n / (fast ? 2 : 8), 128,
                 dst, dst + 4096*4, dst + 6144*4, input.ptr, weights.ptr, weights.ptr + 4096*stride,
                 weights.ptr + 6144*stride, 1u, k, 4096u, 2048u);
         } else {
             launch(module, fast ? "antfly_linear_q4_0_q8_1_f32_tile2_w8" :
-                "termite_linear_q4_0_q8_1_f32_tile4_w8", n / (fast ? 2 : 4), 256,
+                "antfly_linear_q4_0_q8_1_f32_tile4_w8", n / (fast ? 2 : 4), 256,
                 dst, input.ptr, weights.ptr, 1u, k, n);
         }
     }
@@ -121,17 +121,17 @@ static void rowPrograms(CUmodule frozen, CUmodule candidate) {
         for (bool fast : {false, true}) {
             const auto mod = fast ? candidate : frozen;
             const auto dst = [&](const Outputs& o) { return fast ? o.candidate.ptr : o.frozen.ptr; };
-            launch(mod, fast ? "antfly_rms_norm_triple_f32_register_2816" : "termite_gemma4_a4b_rms_norm_triple_f32",
+            launch(mod, fast ? "antfly_rms_norm_triple_f32_register_2816" : "antfly_gemma4_a4b_rms_norm_triple_f32",
                 1, 256, dst(triple), dst(triple)+step, dst(triple)+2*step, x, x+step, x+2*step, x+3*step, 1u, n, eps);
-            launch(mod, fast ? "antfly_parallel_ffn_post_residual_f32_register_2816" : "termite_gemma4_a4b_parallel_ffn_post_residual_f32",
+            launch(mod, fast ? "antfly_parallel_ffn_post_residual_f32_register_2816" : "antfly_gemma4_a4b_parallel_ffn_post_residual_f32",
                 1, 256, dst(post), x, x+step, x+2*step, x+3*step, x+4*step, x+5*step, 1u, n, eps);
-            launch(mod, fast ? "antfly_rms_norm_f32_register_2816" : "termite_rms_norm_f32",
+            launch(mod, fast ? "antfly_rms_norm_f32_register_2816" : "antfly_rms_norm_f32",
                 1, 256, dst(plain), x, x+step, 1u, n, eps);
-            launch(mod, fast ? "antfly_rms_norm_add_f32_register_2816" : "termite_rms_norm_add_f32",
+            launch(mod, fast ? "antfly_rms_norm_add_f32_register_2816" : "antfly_rms_norm_add_f32",
                 1, 256, dst(add), x, x+step, x+2*step, 1u, n, eps);
-            launch(mod, fast ? "antfly_linear_f32_tree_k2816" : "termite_linear_f32_tiled",
+            launch(mod, fast ? "antfly_linear_f32_tree_k2816" : "antfly_linear_f32_tiled",
                 experts, 256, dst(router), x, x, 1u, n, experts);
-            launch(mod, fast ? "antfly_top8_f32_warp_128" : "termite_gemma4_a4b_topk_rows_f32",
+            launch(mod, fast ? "antfly_top8_f32_warp_128" : "antfly_gemma4_a4b_topk_rows_f32",
                 1, fast ? 32 : 128, dst(top), dst(top)+32, x, x+step, 1u, experts, 8u, 0.75f);
         }
         triple.compare("triple RMS"); post.compare("parallel FFN"); plain.compare("RMS");

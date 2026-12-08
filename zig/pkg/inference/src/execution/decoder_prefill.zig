@@ -1245,7 +1245,7 @@ pub const Runtime = struct {
     }
 
     fn traceCompiledPrefillFailure(stage: []const u8, request: CompiledChunk, err: anyerror) void {
-        if (!platform.env.getenvBool("TERMITE_GEN_STAGE_DEBUG")) return;
+        if (!platform.env.getenvBool("ANTFLY_GEN_STAGE_DEBUG")) return;
         std.debug.print("gen_debug: compiled prefill failed stage={s} rows={d} total={d} prepared={} error={s}\n", .{
             stage, request.token_ids.len, request.total_sequence_length, request.prepared_rows != null, @errorName(err),
         });
@@ -1751,7 +1751,7 @@ fn forwardPositionedEmbeddingBatchUnobserved(items: []const PositionedEmbeddingB
     defer cb.freeWithCleanup(logits, cleanup);
     const host = try cb.toFloat32(logits, a);
     gpt_arch.applyFinalLogitSoftcapInPlace(cfg, host);
-    if (platform.env.getenvBool("TERMITE_METAL_STAGE_TIMING_LOG_FRAMES"))
+    if (platform.env.getenvBool("ANTFLY_METAL_STAGE_TIMING_LOG_FRAMES"))
         std.debug.print("LIGHTONOCR3 profile_prefill_items={d} profile_prefill_query_tokens={d}\n", .{ items.len, seq });
     return publishPositionedLogits(items, host, cfg.vocab_size);
 }
@@ -2146,7 +2146,7 @@ pub fn retryAfterMemoryBudgetExceeded(
 
 const cudaReplayLastLogitsEnabled = decoder_forward.cudaReplayLastLogitsEnabled;
 fn debugGenerationStage(comptime fmt: []const u8, args: anytype) void {
-    if (!platform.env.getenvBool("TERMITE_GEN_STAGE_DEBUG")) return;
+    if (!platform.env.getenvBool("ANTFLY_GEN_STAGE_DEBUG")) return;
     std.debug.print("gen_debug: " ++ fmt ++ "\n", args);
 }
 

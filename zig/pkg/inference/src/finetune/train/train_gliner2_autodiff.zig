@@ -688,7 +688,7 @@ fn runTraining(allocator: std.mem.Allocator, opts: Options) !void {
     var safetensors_source: ?*SafetensorsSource = null;
     defer if (safetensors_source) |s| s.weightSource().deinit();
 
-    const force_native = envFlag("TERMITE_GLINER2_FORCE_NATIVE");
+    const force_native = envFlag("ANTFLY_GLINER2_FORCE_NATIVE");
     const metal_runtime_available = if (comptime build_options.enable_metal)
         (!force_native and metal_runtime.metalDeviceAvailable())
     else
@@ -723,7 +723,7 @@ fn runTraining(allocator: std.mem.Allocator, opts: Options) !void {
     ) catch |err| {
         print(
             "error: Metal GLiNER2 training at --seq-len={d} requires fused DeBERTa attention; " ++
-                "TERMITE_DEBERTA_FUSED_ATTENTION=0 is a native-only diagnostic setting below this safety boundary\n",
+                "ANTFLY_DEBERTA_FUSED_ATTENTION=0 is a native-only diagnostic setting below this safety boundary\n",
             .{opts.seq_len},
         );
         return err;
@@ -1021,7 +1021,7 @@ fn runTraining(allocator: std.mem.Allocator, opts: Options) !void {
         if (opts.objective == .token) break :blk opts.seq_len;
         // Escape hatch: force the fixed --seq-len (e.g. to reproduce a
         // fixed-padding baseline or match another runner's seq length).
-        if (std.c.getenv("TERMITE_GLINER2_DISABLE_FIT_SEQ_LEN") != null) break :blk opts.seq_len;
+        if (std.c.getenv("ANTFLY_GLINER2_DISABLE_FIT_SEQ_LEN") != null) break :blk opts.seq_len;
         var scanned_max: usize = 0;
         var i: usize = 0;
         while (i < examples.len) : (i += 1) {
@@ -5457,7 +5457,7 @@ test "CUDA memory preflight separates resident weights from incremental peak" {
 }
 
 fn metalBufferReuseEnabledForPreflight() bool {
-    const raw = std.c.getenv("TERMITE_METAL_BUFFER_REUSE") orelse return true;
+    const raw = std.c.getenv("ANTFLY_METAL_BUFFER_REUSE") orelse return true;
     const value = std.mem.span(raw);
     if (value.len == 0) return true;
     return !(value[0] == '0' or value[0] == 'f' or value[0] == 'F');
@@ -6214,12 +6214,12 @@ test "training state fingerprint binds label ordering and execution settings" {
 }
 
 /// Activation (gradient) checkpointing config, env-gated. Enable with
-/// `TERMITE_GLINER2_ACTIVATION_CHECKPOINTING=1` to recompute non-checkpoint
+/// `ANTFLY_GLINER2_ACTIVATION_CHECKPOINTING=1` to recompute non-checkpoint
 /// forward activations during backward instead of keeping them live — bounds
 /// peak activation memory (trades ~1.3-2x forward compute for memory), needed
 /// for large batch/seq where the full activation tape OOMs the GPU. Optional
-/// `TERMITE_GLINER2_CHECKPOINT_INTERVAL=N` (default 1) saves every N layers.
-/// `TERMITE_GLINER2_CHECKPOINT_STRATEGY=parameters-only` keeps only roots/loss
+/// `ANTFLY_GLINER2_CHECKPOINT_INTERVAL=N` (default 1) saves every N layers.
+/// `ANTFLY_GLINER2_CHECKPOINT_STRATEGY=parameters-only` keeps only roots/loss
 /// and recomputes forward activations needed by backward.
 fn activationCheckpointConfig(
     cli_enabled: bool,
@@ -6227,24 +6227,24 @@ fn activationCheckpointConfig(
     cli_strategy: ml.graph.checkpoint.CheckpointStrategy,
 ) ?ml.graph.checkpoint.CheckpointConfig {
     const env_enabled = blk: {
-        const cstr = std.c.getenv("TERMITE_GLINER2_ACTIVATION_CHECKPOINTING") orelse break :blk false;
+        const cstr = std.c.getenv("ANTFLY_GLINER2_ACTIVATION_CHECKPOINTING") orelse break :blk false;
         const val = std.mem.span(cstr);
         break :blk val.len > 0 and val[0] != '0';
     };
     if (!cli_enabled and !env_enabled) return null;
     var interval: u32 = if (cli_interval >= 1) cli_interval else 1;
-    if (std.c.getenv("TERMITE_GLINER2_CHECKPOINT_INTERVAL")) |ic| {
+    if (std.c.getenv("ANTFLY_GLINER2_CHECKPOINT_INTERVAL")) |ic| {
         if (std.fmt.parseInt(u32, std.mem.trim(u8, std.mem.span(ic), " \t\r\n"), 10)) |n| {
             if (n >= 1) interval = n;
         } else |_| {}
     }
     var strategy = cli_strategy;
-    if (std.c.getenv("TERMITE_GLINER2_CHECKPOINT_STRATEGY")) |sc| {
+    if (std.c.getenv("ANTFLY_GLINER2_CHECKPOINT_STRATEGY")) |sc| {
         const trimmed = std.mem.trim(u8, std.mem.span(sc), " \t\r\n");
         if (parseCheckpointStrategy(trimmed)) |parsed| {
             strategy = parsed;
         } else {
-            print("warning: ignoring unsupported TERMITE_GLINER2_CHECKPOINT_STRATEGY='{s}'\n", .{trimmed});
+            print("warning: ignoring unsupported ANTFLY_GLINER2_CHECKPOINT_STRATEGY='{s}'\n", .{trimmed});
         }
     }
     print("  activation checkpointing: ON (strategy={s} interval={d})\n", .{ checkpointStrategyName(strategy), interval });

@@ -261,7 +261,7 @@ comptime {
     std.debug.assert(@offsetOf(RawDecodeGqaSplitScheduleStats, "invalid_override_count") == 72);
 }
 
-/// Stable ABI shared with termite_metal_jit_pipeline_slot. Values are persisted
+/// Stable ABI shared with antfly_metal_jit_pipeline_slot. Values are persisted
 /// indirectly through ArtifactKey-qualified route records, so append only.
 pub const MetalJitPipelineSlot = enum(c_uint) {
     q4_k_bias_gelu,
@@ -304,31 +304,31 @@ pub const MetalJitRoute = struct {
 /// they have model-scope derivation and live qualification; they are not
 /// advertised as runtime-JIT routes.
 pub const metal_jit_routes = [_]MetalJitRoute{
-    .{ .slot = .q4_k_bias_gelu, .kernel_id = quant_kernel_compiler.first_lazy_metal_kernel_id, .gate_env = "TERMITE_METAL_ENABLE_ANTFLY_Q4_K_SMALL_BATCH_BIAS_GELU" },
-    .{ .slot = .q4_0, .kernel_id = quant_kernel_compiler.first_general_metal_q4_0_kernel_id, .gate_env = "TERMITE_METAL_ENABLE_ANTFLY_Q4_0_SMALL_BATCH" },
-    .{ .slot = .q4_1, .kernel_id = quant_kernel_compiler.first_general_metal_q4_1_kernel_id, .gate_env = "TERMITE_METAL_ENABLE_ANTFLY_Q4_1_SMALL_BATCH" },
-    .{ .slot = .q5_0, .kernel_id = quant_kernel_compiler.first_general_metal_q5_0_kernel_id, .gate_env = "TERMITE_METAL_ENABLE_ANTFLY_Q5_0_SMALL_BATCH" },
-    .{ .slot = .q5_1, .kernel_id = quant_kernel_compiler.first_general_metal_q5_1_kernel_id, .gate_env = "TERMITE_METAL_ENABLE_ANTFLY_Q5_1_SMALL_BATCH" },
-    .{ .slot = .q2_k, .kernel_id = quant_kernel_compiler.first_general_metal_q2_kernel_id, .gate_env = "TERMITE_METAL_ENABLE_ANTFLY_Q2_K_SMALL_BATCH" },
-    .{ .slot = .q2_k_bias, .kernel_id = quant_kernel_compiler.first_general_metal_q2_bias_kernel_id, .gate_env = "TERMITE_METAL_ENABLE_ANTFLY_Q2_K_SMALL_BATCH_BIAS" },
-    .{ .slot = .q2_k_bias_gelu, .kernel_id = quant_kernel_compiler.first_general_metal_q2_bias_gelu_kernel_id, .gate_env = "TERMITE_METAL_ENABLE_ANTFLY_Q2_K_SMALL_BATCH_BIAS_GELU" },
-    .{ .slot = .q3_k, .kernel_id = quant_kernel_compiler.first_general_metal_q3_kernel_id, .gate_env = "TERMITE_METAL_ENABLE_ANTFLY_Q3_K_SMALL_BATCH" },
-    .{ .slot = .q3_k_bias, .kernel_id = quant_kernel_compiler.first_general_metal_q3_bias_kernel_id, .gate_env = "TERMITE_METAL_ENABLE_ANTFLY_Q3_K_SMALL_BATCH_BIAS" },
-    .{ .slot = .q3_k_bias_gelu, .kernel_id = quant_kernel_compiler.first_general_metal_q3_bias_gelu_kernel_id, .gate_env = "TERMITE_METAL_ENABLE_ANTFLY_Q3_K_SMALL_BATCH_BIAS_GELU" },
-    .{ .slot = .q4_k_bias, .kernel_id = quant_kernel_compiler.first_general_metal_q4_bias_kernel_id, .gate_env = "TERMITE_METAL_ENABLE_ANTFLY_Q4_K_SMALL_BATCH_BIAS" },
-    .{ .slot = .q4_k, .kernel_id = quant_kernel_compiler.first_general_metal_q4_kernel_id, .gate_env = "TERMITE_METAL_ENABLE_ANTFLY_Q4_K_SMALL_BATCH" },
-    .{ .slot = .q8_0, .kernel_id = quant_kernel_compiler.first_general_metal_q8_kernel_id, .gate_env = "TERMITE_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH" },
-    .{ .slot = .q8_0_bias, .kernel_id = quant_kernel_compiler.first_general_metal_q8_bias_kernel_id, .gate_env = "TERMITE_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH_BIAS" },
-    .{ .slot = .q8_0_bias_gelu, .kernel_id = quant_kernel_compiler.first_general_metal_q8_bias_gelu_kernel_id, .gate_env = "TERMITE_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH_BIAS_GELU" },
-    .{ .slot = .q8_0_relu, .kernel_id = quant_kernel_compiler.first_general_metal_q8_relu_kernel_id, .gate_env = "TERMITE_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH_RELU" },
-    .{ .slot = .q8_1, .kernel_id = quant_kernel_compiler.first_general_metal_q8_1_kernel_id, .gate_env = "TERMITE_METAL_ENABLE_ANTFLY_Q8_1_SMALL_BATCH" },
-    .{ .slot = .q8_k, .kernel_id = quant_kernel_compiler.first_general_metal_q8_k_kernel_id, .gate_env = "TERMITE_METAL_ENABLE_ANTFLY_Q8_K_SMALL_BATCH" },
-    .{ .slot = .q5_k, .kernel_id = quant_kernel_compiler.first_general_metal_q5_kernel_id, .gate_env = "TERMITE_METAL_ENABLE_ANTFLY_Q5_K_SMALL_BATCH" },
-    .{ .slot = .q5_k_bias, .kernel_id = quant_kernel_compiler.first_general_metal_q5_bias_kernel_id, .gate_env = "TERMITE_METAL_ENABLE_ANTFLY_Q5_K_SMALL_BATCH_BIAS" },
-    .{ .slot = .q5_k_bias_gelu, .kernel_id = quant_kernel_compiler.first_general_metal_q5_bias_gelu_kernel_id, .gate_env = "TERMITE_METAL_ENABLE_ANTFLY_Q5_K_SMALL_BATCH_BIAS_GELU" },
-    .{ .slot = .q6_k, .kernel_id = quant_kernel_compiler.first_general_metal_q6_kernel_id, .gate_env = "TERMITE_METAL_ENABLE_ANTFLY_Q6_K_SMALL_BATCH" },
-    .{ .slot = .q6_k_bias, .kernel_id = quant_kernel_compiler.first_general_metal_q6_bias_kernel_id, .gate_env = "TERMITE_METAL_ENABLE_ANTFLY_Q6_K_SMALL_BATCH_BIAS" },
-    .{ .slot = .q6_k_bias_gelu, .kernel_id = quant_kernel_compiler.first_general_metal_q6_bias_gelu_kernel_id, .gate_env = "TERMITE_METAL_ENABLE_ANTFLY_Q6_K_SMALL_BATCH_BIAS_GELU" },
+    .{ .slot = .q4_k_bias_gelu, .kernel_id = quant_kernel_compiler.first_lazy_metal_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q4_K_SMALL_BATCH_BIAS_GELU" },
+    .{ .slot = .q4_0, .kernel_id = quant_kernel_compiler.first_general_metal_q4_0_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q4_0_SMALL_BATCH" },
+    .{ .slot = .q4_1, .kernel_id = quant_kernel_compiler.first_general_metal_q4_1_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q4_1_SMALL_BATCH" },
+    .{ .slot = .q5_0, .kernel_id = quant_kernel_compiler.first_general_metal_q5_0_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q5_0_SMALL_BATCH" },
+    .{ .slot = .q5_1, .kernel_id = quant_kernel_compiler.first_general_metal_q5_1_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q5_1_SMALL_BATCH" },
+    .{ .slot = .q2_k, .kernel_id = quant_kernel_compiler.first_general_metal_q2_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q2_K_SMALL_BATCH" },
+    .{ .slot = .q2_k_bias, .kernel_id = quant_kernel_compiler.first_general_metal_q2_bias_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q2_K_SMALL_BATCH_BIAS" },
+    .{ .slot = .q2_k_bias_gelu, .kernel_id = quant_kernel_compiler.first_general_metal_q2_bias_gelu_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q2_K_SMALL_BATCH_BIAS_GELU" },
+    .{ .slot = .q3_k, .kernel_id = quant_kernel_compiler.first_general_metal_q3_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q3_K_SMALL_BATCH" },
+    .{ .slot = .q3_k_bias, .kernel_id = quant_kernel_compiler.first_general_metal_q3_bias_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q3_K_SMALL_BATCH_BIAS" },
+    .{ .slot = .q3_k_bias_gelu, .kernel_id = quant_kernel_compiler.first_general_metal_q3_bias_gelu_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q3_K_SMALL_BATCH_BIAS_GELU" },
+    .{ .slot = .q4_k_bias, .kernel_id = quant_kernel_compiler.first_general_metal_q4_bias_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q4_K_SMALL_BATCH_BIAS" },
+    .{ .slot = .q4_k, .kernel_id = quant_kernel_compiler.first_general_metal_q4_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q4_K_SMALL_BATCH" },
+    .{ .slot = .q8_0, .kernel_id = quant_kernel_compiler.first_general_metal_q8_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH" },
+    .{ .slot = .q8_0_bias, .kernel_id = quant_kernel_compiler.first_general_metal_q8_bias_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH_BIAS" },
+    .{ .slot = .q8_0_bias_gelu, .kernel_id = quant_kernel_compiler.first_general_metal_q8_bias_gelu_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH_BIAS_GELU" },
+    .{ .slot = .q8_0_relu, .kernel_id = quant_kernel_compiler.first_general_metal_q8_relu_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH_RELU" },
+    .{ .slot = .q8_1, .kernel_id = quant_kernel_compiler.first_general_metal_q8_1_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q8_1_SMALL_BATCH" },
+    .{ .slot = .q8_k, .kernel_id = quant_kernel_compiler.first_general_metal_q8_k_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q8_K_SMALL_BATCH" },
+    .{ .slot = .q5_k, .kernel_id = quant_kernel_compiler.first_general_metal_q5_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q5_K_SMALL_BATCH" },
+    .{ .slot = .q5_k_bias, .kernel_id = quant_kernel_compiler.first_general_metal_q5_bias_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q5_K_SMALL_BATCH_BIAS" },
+    .{ .slot = .q5_k_bias_gelu, .kernel_id = quant_kernel_compiler.first_general_metal_q5_bias_gelu_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q5_K_SMALL_BATCH_BIAS_GELU" },
+    .{ .slot = .q6_k, .kernel_id = quant_kernel_compiler.first_general_metal_q6_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q6_K_SMALL_BATCH" },
+    .{ .slot = .q6_k_bias, .kernel_id = quant_kernel_compiler.first_general_metal_q6_bias_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q6_K_SMALL_BATCH_BIAS" },
+    .{ .slot = .q6_k_bias_gelu, .kernel_id = quant_kernel_compiler.first_general_metal_q6_bias_gelu_kernel_id, .gate_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q6_K_SMALL_BATCH_BIAS_GELU" },
 };
 
 pub fn metalJitRouteForArtifact(artifact: quant_kernel_compiler.GeneratedArtifact) ?MetalJitRoute {
@@ -1034,7 +1034,7 @@ fn preparedDenseLinearPrecisionMatches(
     prefer_f32_mps: bool,
 ) bool {
     if (!prefer_bf16 and !prefer_f16_mps and !prefer_f32_mps) return true;
-    const raw = termite_metal_decode_runtime_linear_slot_dtype(runtime, slot);
+    const raw = antfly_metal_decode_runtime_linear_slot_dtype(runtime, slot);
     if (raw < 0) return false;
     const dtype: DenseLinearSlotDtype = @fromBackingInt(@intCast(raw));
     if (prefer_f32_mps) return dtype == .f32_mps;
@@ -1103,7 +1103,7 @@ pub const ComputeRegionScope = struct {
     pub fn deinit(self: *ComputeRegionScope) void {
         if (!self.active) return;
         self.active = false;
-        _ = termite_metal_decode_runtime_pop_compute_region(self.runtime, self.previous);
+        _ = antfly_metal_decode_runtime_pop_compute_region(self.runtime, self.previous);
     }
 };
 
@@ -1264,28 +1264,28 @@ fn a4bHighMemoryFeatureEnabled(
 }
 
 fn q4_0LinearRmsAddF16ProjectEnabled() bool {
-    if (getenvFlagValue("TERMITE_METAL_Q4_0_LINEAR_RMS_ADD_F16_PROJECT_EXPERIMENT")) |enabled| return enabled;
-    return getenvFlagEnabled("TERMITE_METAL_Q4_0_LINEAR_RMS_ADD_F16_PROJECT");
+    if (getenvFlagValue("ANTFLY_METAL_Q4_0_LINEAR_RMS_ADD_F16_PROJECT_EXPERIMENT")) |enabled| return enabled;
+    return getenvFlagEnabled("ANTFLY_METAL_Q4_0_LINEAR_RMS_ADD_F16_PROJECT");
 }
 
 fn q4_0LinearRmsAddSumsqDisabled() bool {
-    if (getenvFlagEnabled("TERMITE_METAL_DISABLE_Q4_0_LINEAR_RMS_ADD_SUMSQ")) return true;
-    const enabled = getenvFlagValue("TERMITE_METAL_ENABLE_Q4_0_LINEAR_RMS_ADD_SUMSQ") orelse
-        getenvFlagValue("TERMITE_METAL_Q4_0_LINEAR_RMS_ADD_SUMSQ_EXPERIMENT") orelse
+    if (getenvFlagEnabled("ANTFLY_METAL_DISABLE_Q4_0_LINEAR_RMS_ADD_SUMSQ")) return true;
+    const enabled = getenvFlagValue("ANTFLY_METAL_ENABLE_Q4_0_LINEAR_RMS_ADD_SUMSQ") orelse
+        getenvFlagValue("ANTFLY_METAL_Q4_0_LINEAR_RMS_ADD_SUMSQ_EXPERIMENT") orelse
         false;
     return !enabled;
 }
 
 fn q4_0Ple1xReduceEnabled() bool {
-    return !getenvFlagEnabled("TERMITE_METAL_DISABLE_Q4_0_PLE_1X_REDUCE");
+    return !getenvFlagEnabled("ANTFLY_METAL_DISABLE_Q4_0_PLE_1X_REDUCE");
 }
 
 fn q4_0SplitGateUpReduceEnabled() bool {
-    return !getenvFlagEnabled("TERMITE_METAL_DISABLE_Q4_0_SPLIT_GATE_UP_REDUCE");
+    return !getenvFlagEnabled("ANTFLY_METAL_DISABLE_Q4_0_SPLIT_GATE_UP_REDUCE");
 }
 
 fn q4_0SingleRowDeviceLinearEnabled() bool {
-    return !getenvFlagEnabled("TERMITE_METAL_DISABLE_Q4_0_SINGLE_ROW_DEVICE_LINEAR");
+    return !getenvFlagEnabled("ANTFLY_METAL_DISABLE_Q4_0_SINGLE_ROW_DEVICE_LINEAR");
 }
 
 fn getenvUsize(comptime name: [*:0]const u8) ?usize {
@@ -1299,7 +1299,7 @@ fn getenvUsize(comptime name: [*:0]const u8) ?usize {
 
 fn runtimeQ8StagingDenseMaxBytes() usize {
     const default_mb: usize = 32;
-    const mb = getenvUsize("TERMITE_METAL_Q8_RUNTIME_STAGING_MAX_MB") orelse default_mb;
+    const mb = getenvUsize("ANTFLY_METAL_Q8_RUNTIME_STAGING_MAX_MB") orelse default_mb;
     return std.math.mul(usize, mb, 1024 * 1024) catch std.math.maxInt(usize);
 }
 
@@ -1312,22 +1312,22 @@ fn runtimeQ8StagingDenseMaxBytesForRequest(request: anytype) usize {
 
 fn runtimeQ8StagingMmapMinBytes() usize {
     const default_mb: usize = 16;
-    const mb = getenvUsize("TERMITE_METAL_Q8_RUNTIME_STAGING_MMAP_MIN_MB") orelse default_mb;
+    const mb = getenvUsize("ANTFLY_METAL_Q8_RUNTIME_STAGING_MMAP_MIN_MB") orelse default_mb;
     return std.math.mul(usize, mb, 1024 * 1024) catch std.math.maxInt(usize);
 }
 
 fn nativeBf16EmbeddingRowStagingMinBytes() usize {
     const default_mb: usize = 64;
-    const mb = getenvUsize("TERMITE_METAL_BF16_EMBEDDING_ROW_STAGING_MIN_MB") orelse default_mb;
+    const mb = getenvUsize("ANTFLY_METAL_BF16_EMBEDDING_ROW_STAGING_MIN_MB") orelse default_mb;
     return std.math.mul(usize, mb, 1024 * 1024) catch std.math.maxInt(usize);
 }
 
 fn nativeBf16EmbeddingRowStagingDisabled() bool {
-    return getenvBool("TERMITE_METAL_DISABLE_BF16_EMBEDDING_ROW_STAGING");
+    return getenvBool("ANTFLY_METAL_DISABLE_BF16_EMBEDDING_ROW_STAGING");
 }
 
 fn q8StagingForDirectQuantDisabled() bool {
-    return !getenvBool("TERMITE_METAL_ENABLE_Q8_STAGING_FOR_DIRECT_QUANT");
+    return !getenvBool("ANTFLY_METAL_ENABLE_Q8_STAGING_FOR_DIRECT_QUANT");
 }
 
 fn runtimeDenseFallbackAllowedForQuantizedStorage(storage: *const QuantizedStorage) bool {
@@ -1368,7 +1368,7 @@ test "Metal F16 mirror conversion uses IEEE half precision" {
 }
 
 fn traceGlinerStages() bool {
-    return getenvBool("TERMITE_METAL_TRACE_GLINER_STAGES");
+    return getenvBool("ANTFLY_METAL_TRACE_GLINER_STAGES");
 }
 
 fn nsToMs(ns: u64) f64 {
@@ -1376,8 +1376,8 @@ fn nsToMs(ns: u64) f64 {
 }
 
 fn debugRuntimeTensorFinite(comptime label: []const u8, layer_index: usize, tensor: MetalTensor) void {
-    if (!getenvBool("TERMITE_METAL_DEBUG_RUNTIME_TENSOR_FINITE")) return;
-    if (getenvUsize("TERMITE_METAL_DEBUG_RUNTIME_TENSOR_LAYER")) |target| {
+    if (!getenvBool("ANTFLY_METAL_DEBUG_RUNTIME_TENSOR_FINITE")) return;
+    if (getenvUsize("ANTFLY_METAL_DEBUG_RUNTIME_TENSOR_LAYER")) |target| {
         if (target != layer_index) return;
     }
     var tensor_mut = tensor.readView() catch return;
@@ -1390,8 +1390,8 @@ fn debugRuntimeTensorFinite(comptime label: []const u8, layer_index: usize, tens
 }
 
 fn debugRuntimeSliceFinite(comptime label: []const u8, layer_index: usize, data: []const f32) void {
-    if (!getenvBool("TERMITE_METAL_DEBUG_RUNTIME_TENSOR_FINITE")) return;
-    if (getenvUsize("TERMITE_METAL_DEBUG_RUNTIME_TENSOR_LAYER")) |target| {
+    if (!getenvBool("ANTFLY_METAL_DEBUG_RUNTIME_TENSOR_FINITE")) return;
+    if (getenvUsize("ANTFLY_METAL_DEBUG_RUNTIME_TENSOR_LAYER")) |target| {
         if (target != layer_index) return;
     }
     printRuntimeFinite(label, layer_index, data);
@@ -1423,15 +1423,15 @@ fn printRuntimeFinite(comptime label: []const u8, layer_index: usize, data: []co
 }
 
 pub fn referenceQuantizedRuntimeLinearDebug() bool {
-    return getenvBool("TERMITE_METAL_REFERENCE_RUNTIME_QUANT_LINEAR");
+    return getenvBool("ANTFLY_METAL_REFERENCE_RUNTIME_QUANT_LINEAR");
 }
 
 fn traceQuantizedGatedFfnPathRequested() bool {
-    return getenvBool("TERMITE_METAL_TRACE_GATED_FFN_PATH");
+    return getenvBool("ANTFLY_METAL_TRACE_GATED_FFN_PATH");
 }
 
 fn traceQuantizedGatedFfnRcRequested() bool {
-    return getenvBool("TERMITE_METAL_TRACE_GATED_FFN_RC");
+    return getenvBool("ANTFLY_METAL_TRACE_GATED_FFN_RC");
 }
 
 fn traceQuantizedGatedFfnPath(
@@ -1730,7 +1730,7 @@ pub fn decoderRuntimePreparedSlotsMatchTextPrefill(self: anytype, gpt_config: an
 }
 
 fn decoderRuntimePreparedSlotsMatchFamilyWithTail(self: anytype, gpt_config: anytype, include_lm_head: bool) bool {
-    const trace = getenvBool("TERMITE_METAL_PREPARE_TRACE");
+    const trace = getenvBool("ANTFLY_METAL_PREPARE_TRACE");
     switch (gpt_config.family) {
         .bitnet => {
             for (0..gpt_config.num_hidden_layers) |layer| {
@@ -2209,7 +2209,7 @@ pub fn decoderRuntimePrepareGreedy(self: anytype, request: anytype, stats: anyty
     if (request.hidden_size == 0 or request.intermediate_size == 0 or request.num_layers == 0) return false;
     if (request.num_heads == 0 or request.num_kv_heads == 0 or request.head_dim == 0 or request.vocab_size == 0) return false;
     stats.decoder_runtime_prepare_calls += 1;
-    const rc = termite_metal_decode_runtime_prepare_decoder_only_greedy(
+    const rc = antfly_metal_decode_runtime_prepare_decoder_only_greedy(
         self.raw_decode_runtime,
         request.hidden_size,
         request.intermediate_size,
@@ -2227,7 +2227,7 @@ extern fn antfly_metal_reserve_decode_scratch(runtime: *RawMetalDecodeRuntime, q
 
 pub fn decoderRuntimeReserveDecodeScratch(self: anytype, q_width: usize, kv_width: usize, hidden_size: usize, intermediate_size: usize, tail_vocab_size: usize, sample_nucleus: bool) bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     return antfly_metal_reserve_decode_scratch(runtime, q_width, kv_width, hidden_size, intermediate_size, tail_vocab_size, sample_nucleus) == 0;
 }
 
@@ -2242,8 +2242,8 @@ pub fn decoderRuntimeReservePrefillLayerScratch(
     tail_vocab_size: usize,
 ) bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
-    return termite_metal_decode_runtime_reserve_prefill_layer_scratch(
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
+    return antfly_metal_decode_runtime_reserve_prefill_layer_scratch(
         runtime,
         rows,
         num_heads,
@@ -2262,8 +2262,8 @@ pub fn decoderRuntimeReserveGatedFfnScratch(
     intermediate_size: usize,
 ) bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
-    return termite_metal_decode_runtime_reserve_gated_ffn_scratch(
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
+    return antfly_metal_decode_runtime_reserve_gated_ffn_scratch(
         runtime,
         rows,
         hidden_size,
@@ -2276,8 +2276,8 @@ pub fn decoderRuntimeReserveGreedyTailScratch(
     vocab_size: usize,
 ) bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
-    return termite_metal_decode_runtime_reserve_greedy_tail_scratch(runtime, vocab_size) == 0;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
+    return antfly_metal_decode_runtime_reserve_greedy_tail_scratch(runtime, vocab_size) == 0;
 }
 
 pub fn decoderRuntimeReserveSampleTailScratch(
@@ -2286,8 +2286,8 @@ pub fn decoderRuntimeReserveSampleTailScratch(
     top_k: usize,
 ) bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
-    return termite_metal_decode_runtime_reserve_sample_tail_scratch(runtime, vocab_size, top_k) == 0;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
+    return antfly_metal_decode_runtime_reserve_sample_tail_scratch(runtime, vocab_size, top_k) == 0;
 }
 
 pub fn decoderRuntimeReserveAttentionSpanScratch(
@@ -2297,20 +2297,20 @@ pub fn decoderRuntimeReserveAttentionSpanScratch(
     v_row_stride: usize,
 ) bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
-    return termite_metal_decode_runtime_reserve_attention_span_scratch(runtime, kv_tokens, key_row_bytes, v_row_stride) == 0;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
+    return antfly_metal_decode_runtime_reserve_attention_span_scratch(runtime, kv_tokens, key_row_bytes, v_row_stride) == 0;
 }
 
 pub fn decoderRuntimeResetState(self: anytype) void {
     resetGatheredSpans(self);
     const runtime = self.raw_decode_runtime orelse return;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return;
-    _ = termite_metal_decode_runtime_reset_state(runtime);
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return;
+    _ = antfly_metal_decode_runtime_reset_state(runtime);
 }
 
 pub fn decoderRuntimePrepareAbsoluteEmbeddings(self: anytype, request: anytype) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     if (request.hidden_size == 0 or request.vocab_size == 0 or request.max_position_embeddings == 0) return false;
     if (self.raw_absolute_embeddings_prepared and
         self.raw_absolute_embeddings_vocab_size == request.vocab_size and
@@ -2330,7 +2330,7 @@ pub fn decoderRuntimePrepareAbsoluteEmbeddings(self: anytype, request: anytype) 
     defer token_embedding.deinit();
     var position_embedding = try request.position_embedding.readView();
     defer position_embedding.deinit();
-    const rc = termite_metal_decode_runtime_prepare_absolute_embeddings(
+    const rc = antfly_metal_decode_runtime_prepare_absolute_embeddings(
         runtime,
         try tensorHostConstPtr(&token_embedding),
         request.vocab_size,
@@ -2348,7 +2348,7 @@ pub fn decoderRuntimePrepareAbsoluteEmbeddings(self: anytype, request: anytype) 
 
 pub fn decoderRuntimeEmbedAbsolutePosition(self: anytype, request: anytype, stats: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (request.hidden_size == 0) return null;
     if (!self.raw_absolute_embeddings_prepared) return null;
     if (request.token_id >= self.raw_absolute_embeddings_vocab_size) return null;
@@ -2357,7 +2357,7 @@ pub fn decoderRuntimeEmbedAbsolutePosition(self: anytype, request: anytype, stat
     const output = try std.heap.c_allocator.alloc(f32, request.hidden_size);
     errdefer std.heap.c_allocator.free(output);
     stats.decoder_runtime_embed_calls += 1;
-    const rc = termite_metal_decode_runtime_embed_absolute_position(
+    const rc = antfly_metal_decode_runtime_embed_absolute_position(
         runtime,
         request.token_id,
         request.position_id,
@@ -2384,7 +2384,7 @@ pub fn retainPreparedEmbeddingF32(runtime: *RawMetalDecodeRuntime, key: Embeddin
 
 pub fn decoderRuntimeEmbeddingLookup(self: anytype, request: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (request.total == 0 or request.dim == 0) return null;
     if (request.weight.ndim() != 2) return null;
     const rows = @as(usize, @intCast(request.weight.dim(0)));
@@ -2402,7 +2402,7 @@ pub fn decoderRuntimeEmbeddingLookup(self: anytype, request: anytype) !?MetalTen
 
     const shape = [_]i32{ @intCast(request.total), @intCast(request.dim) };
     if (request.weight.isDevice()) {
-        const rc = termite_metal_decode_runtime_prepare_embedding_table_device(
+        const rc = antfly_metal_decode_runtime_prepare_embedding_table_device(
             runtime,
             request.weight.deviceHandle(),
             request.weight.deviceByteOffset(),
@@ -2412,7 +2412,7 @@ pub fn decoderRuntimeEmbeddingLookup(self: anytype, request: anytype) !?MetalTen
         if (rc == 0) {
             var output = try MetalTensor.deviceAllocate(runtime, request.total * request.dim * @sizeOf(f32), .private, &shape);
             errdefer output.deinit();
-            const device_rc = termite_metal_decode_runtime_embedding_lookup_prepared_device(
+            const device_rc = antfly_metal_decode_runtime_embedding_lookup_prepared_device(
                 runtime,
                 ids_u32.ptr,
                 request.total,
@@ -2429,13 +2429,13 @@ pub fn decoderRuntimeEmbeddingLookup(self: anytype, request: anytype) !?MetalTen
         const identity: ?EmbeddingTableIdentity = if (@hasField(@TypeOf(request), "model_identity")) request.model_identity else null;
         if (@hasField(@TypeOf(request), "model_identity") and identity == null) return null;
         const prep_rc = if (identity) |key|
-            termite_metal_decode_runtime_prepare_embedding_table_value(runtime, try tensorHostConstPtr(&weight), rows, request.dim, key.value, key.revision)
+            antfly_metal_decode_runtime_prepare_embedding_table_value(runtime, try tensorHostConstPtr(&weight), rows, request.dim, key.value, key.revision)
         else
-            termite_metal_decode_runtime_prepare_embedding_table(runtime, try tensorHostConstPtr(&weight), rows, request.dim);
+            antfly_metal_decode_runtime_prepare_embedding_table(runtime, try tensorHostConstPtr(&weight), rows, request.dim);
         if (prep_rc == 0) {
             var output = try MetalTensor.deviceAllocate(runtime, request.total * request.dim * @sizeOf(f32), .private, &shape);
             errdefer output.deinit();
-            const device_rc = termite_metal_decode_runtime_embedding_lookup_prepared_device(
+            const device_rc = antfly_metal_decode_runtime_embedding_lookup_prepared_device(
                 runtime,
                 ids_u32.ptr,
                 request.total,
@@ -2452,7 +2452,7 @@ pub fn decoderRuntimeEmbeddingLookup(self: anytype, request: anytype) !?MetalTen
     errdefer std.heap.c_allocator.free(output);
     var weight = try request.weight.readView();
     defer weight.deinit();
-    const rc = termite_metal_decode_runtime_embedding_lookup(
+    const rc = antfly_metal_decode_runtime_embedding_lookup(
         runtime,
         try tensorHostConstPtr(&weight),
         rows,
@@ -2466,7 +2466,7 @@ pub fn decoderRuntimeEmbeddingLookup(self: anytype, request: anytype) !?MetalTen
 
 pub fn decoderRuntimeDebertaEmbeddingsF32Device(self: anytype, request: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     const trace = traceGlinerStages();
     const total_start_ns = if (trace) monotonicNowNs() else 0;
     if (request.total == 0 or request.dim == 0) return null;
@@ -2499,7 +2499,7 @@ pub fn decoderRuntimeDebertaEmbeddingsF32Device(self: anytype, request: anytype)
     const alloc_ns = if (trace) monotonicNowNs() - alloc_start_ns else 0;
     const encode_start_ns = if (trace) monotonicNowNs() else 0;
     const rc = if (request.weight.isDevice() and request.gamma.isDevice() and request.beta.isDevice())
-        termite_metal_decode_runtime_deberta_embeddings_f32_device(
+        antfly_metal_decode_runtime_deberta_embeddings_f32_device(
             runtime,
             request.weight.deviceHandle(),
             request.weight.deviceByteOffset(),
@@ -2527,7 +2527,7 @@ pub fn decoderRuntimeDebertaEmbeddingsF32Device(self: anytype, request: anytype)
         defer gamma.deinit();
         var beta = try request.beta.readView();
         defer beta.deinit();
-        break :blk termite_metal_decode_runtime_deberta_embeddings_f32(
+        break :blk antfly_metal_decode_runtime_deberta_embeddings_f32(
             runtime,
             try tensorHostConstPtr(&weight),
             rows,
@@ -2570,7 +2570,7 @@ pub fn decoderRuntimeDebertaEmbeddingsF32Device(self: anytype, request: anytype)
 /// the whole frame.
 pub fn decoderRuntimeMaskedMeanNormalizeF32Device(self: anytype, request: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0 or !hasActiveFrame(runtime)) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !hasActiveFrame(runtime)) return null;
     if (request.batch == 0 or request.seq_len == 0 or request.hidden_size == 0) return null;
     if (request.attention_mask.len != request.batch * request.seq_len) return null;
     if (!request.hidden.isDevice() or request.hidden.ndim() != 2) return null;
@@ -2592,7 +2592,7 @@ pub fn decoderRuntimeMaskedMeanNormalizeF32Device(self: anytype, request: anytyp
         &shape,
     );
     errdefer output.deinit();
-    const rc = termite_metal_decode_runtime_nomic_pool_normalize_f32_device(
+    const rc = antfly_metal_decode_runtime_nomic_pool_normalize_f32_device(
         runtime,
         request.hidden.deviceHandle(),
         request.hidden.deviceByteOffset(),
@@ -2621,7 +2621,7 @@ pub fn decoderRuntimeQuantEmbeddingLookupDeviceToken(
     scale: f32,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     const kind = quantizedRuntimeLinearKind(storage);
     const format = metalQuantFormatForKind(kind);
     if (format == .unsupported) return null;
@@ -2637,7 +2637,7 @@ pub fn decoderRuntimeQuantEmbeddingLookupDeviceToken(
     if (mapped_span) |span| {
         incrementRuntimeQuantMappedAttempts(self);
         const mapped_started_at = monotonicNowNs();
-        const mapped_rc = termite_metal_decode_runtime_prepare_quant_embedding_table_no_copy_region(
+        const mapped_rc = antfly_metal_decode_runtime_prepare_quant_embedding_table_no_copy_region(
             runtime,
             @backingInt(format),
             span.base_ptr,
@@ -2659,7 +2659,7 @@ pub fn decoderRuntimeQuantEmbeddingLookupDeviceToken(
     }
     if (!prepared) {
         if (mapped_forced) return null;
-        const prep_rc = termite_metal_decode_runtime_prepare_quant_embedding_table(
+        const prep_rc = antfly_metal_decode_runtime_prepare_quant_embedding_table(
             runtime,
             @backingInt(format),
             source_bytes.ptr,
@@ -2673,7 +2673,7 @@ pub fn decoderRuntimeQuantEmbeddingLookupDeviceToken(
     const shape = [_]i32{ 1, @intCast(dim) };
     var output = try MetalTensor.deviceAllocate(runtime, dim * @sizeOf(f32), .private, &shape);
     errdefer output.deinit();
-    const lookup_rc = termite_metal_decode_runtime_quant_embedding_lookup_prepared_device_token(
+    const lookup_rc = antfly_metal_decode_runtime_quant_embedding_lookup_prepared_device_token(
         runtime,
         @backingInt(format),
         dim,
@@ -2734,7 +2734,7 @@ fn decoderRuntimeQuantEmbeddingLookupImpl(
     allocator: ?std.mem.Allocator,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     const kind = quantizedRuntimeLinearKind(storage);
     const format = metalQuantFormatForKind(kind);
     if (format == .unsupported) return null;
@@ -2767,7 +2767,7 @@ fn decoderRuntimeQuantEmbeddingLookupImpl(
     if (mapped_span) |span| {
         incrementRuntimeQuantMappedAttempts(self);
         const mapped_started_at = monotonicNowNs();
-        const mapped_rc = termite_metal_decode_runtime_prepare_quant_embedding_table_no_copy_region(
+        const mapped_rc = antfly_metal_decode_runtime_prepare_quant_embedding_table_no_copy_region(
             runtime,
             @backingInt(format),
             span.base_ptr,
@@ -2789,7 +2789,7 @@ fn decoderRuntimeQuantEmbeddingLookupImpl(
     }
     if (!prepared) {
         if (mapped_forced) return null;
-        const prep_rc = termite_metal_decode_runtime_prepare_quant_embedding_table(
+        const prep_rc = antfly_metal_decode_runtime_prepare_quant_embedding_table(
             runtime,
             @backingInt(format),
             source_bytes.ptr,
@@ -2801,7 +2801,7 @@ fn decoderRuntimeQuantEmbeddingLookupImpl(
     }
 
     if (output == null) output = try MetalTensor.deviceAllocate(runtime, total * dim * @sizeOf(f32), .private, &shape);
-    const lookup_rc = termite_metal_decode_runtime_quant_embedding_lookup_prepared_device(
+    const lookup_rc = antfly_metal_decode_runtime_quant_embedding_lookup_prepared_device(
         runtime,
         @backingInt(format),
         ids_u32.ptr,
@@ -2894,14 +2894,14 @@ pub fn prepareNative16Table(comptime bf16: bool, runtime: *RawMetalDecodeRuntime
             const mapped_rc = if (identity) |key|
                 antfly_metal_prepare_embedding_raw16_mapped_value(runtime, span.base_ptr, span.base_len, span.weight_offset, span.weight_len, rows, dim, key.value, key.revision, if (bf16) 3 else 2)
             else
-                termite_metal_decode_runtime_prepare_embedding_table_bf16_no_copy_region(runtime, span.base_ptr, span.base_len, span.weight_offset, span.weight_len, rows, dim);
+                antfly_metal_decode_runtime_prepare_embedding_table_bf16_no_copy_region(runtime, span.base_ptr, span.base_len, span.weight_offset, span.weight_len, rows, dim);
             if (mapped_rc == 0) return true;
         }
     }
     return (if (identity) |key|
         antfly_metal_prepare_embedding_raw16_value(runtime, bytes.ptr, bytes.len, rows, dim, key.value, key.revision, if (bf16) 3 else 2)
     else
-        termite_metal_decode_runtime_prepare_embedding_table_bf16(runtime, bytes.ptr, bytes.len, rows, dim)) == 0;
+        antfly_metal_decode_runtime_prepare_embedding_table_bf16(runtime, bytes.ptr, bytes.len, rows, dim)) == 0;
 }
 
 fn decoderRuntimeNative16EmbeddingLookupImpl(
@@ -2917,7 +2917,7 @@ fn decoderRuntimeNative16EmbeddingLookupImpl(
     identity: ?EmbeddingTableIdentity,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (total == 0 or dim == 0 or rows == 0 or ids.len != total) return null;
     const expected_bytes = try std.math.mul(usize, try std.math.mul(usize, rows, dim), @sizeOf(u16));
     if (bytes.len < expected_bytes) return null;
@@ -2948,7 +2948,7 @@ fn decoderRuntimeNative16EmbeddingLookupImpl(
         !nativeBf16EmbeddingRowStagingDisabled() and
         expected_bytes >= nativeBf16EmbeddingRowStagingMinBytes();
     if (row_staging_candidate) {
-        const staged_rc = termite_metal_decode_runtime_embedding_lookup_bf16_staged_rows_device(
+        const staged_rc = antfly_metal_decode_runtime_embedding_lookup_bf16_staged_rows_device(
             runtime,
             bytes.ptr,
             expected_bytes,
@@ -2974,7 +2974,7 @@ fn decoderRuntimeNative16EmbeddingLookupImpl(
         },
     }
 
-    const lookup = if (bf16) termite_metal_decode_runtime_embedding_lookup_bf16_prepared_device else termite_metal_decode_runtime_embedding_lookup_f16_prepared_device;
+    const lookup = if (bf16) antfly_metal_decode_runtime_embedding_lookup_bf16_prepared_device else antfly_metal_decode_runtime_embedding_lookup_f16_prepared_device;
     const lookup_rc = lookup(
         runtime,
         ids_u32.ptr,
@@ -2987,7 +2987,7 @@ fn decoderRuntimeNative16EmbeddingLookupImpl(
 }
 
 inline fn applyRopePositionsDeviceInto(runtime: ?*RawMetalDecodeRuntime, input: MetalTensor, positions: []const u32, request: anytype, output: MetalTensor) bool {
-    return termite_metal_decode_runtime_apply_rope_device(
+    return antfly_metal_decode_runtime_apply_rope_device(
         runtime,
         input.deviceHandle(),
         input.deviceByteOffset(),
@@ -3018,7 +3018,7 @@ pub fn regularRopeAvailable(self: anytype, request: ops.kernel_descriptor.Rope) 
 
 pub fn decoderRuntimeApplyRopeDeviceInto(self: anytype, input: MetalTensor, request: ops.kernel_descriptor.Rope, output: MetalTensor) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (!regularRopeAvailable(self, request) or termite_metal_decode_runtime_ready(runtime) == 0 or !input.isDevice() or !output.isDevice() or input.dtype != .f32 or output.dtype != .f32 or
+    if (!regularRopeAvailable(self, request) or antfly_metal_decode_runtime_ready(runtime) == 0 or !input.isDevice() or !output.isDevice() or input.dtype != .f32 or output.dtype != .f32 or
         input.elemCount() != request.total_chunks * request.head_dim or output.elemCount() != input.elemCount()) return false;
     var dimensions: [metal_tensor.max_dims]i64 = undefined;
     const shape = input.shape();
@@ -3042,7 +3042,7 @@ pub fn decoderRuntimeApplyRegularRope(self: anytype, input: MetalTensor, request
 
 pub fn decoderRuntimeApplyRope(self: anytype, request: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (request.head_dim == 0 or request.rope_dim == 0) return null;
     const total_values = request.input.elemCount();
     if (total_values == 0 or total_values % request.head_dim != 0) return null;
@@ -3067,7 +3067,7 @@ pub fn decoderRuntimeApplyRope(self: anytype, request: anytype) !?MetalTensor {
     errdefer std.heap.c_allocator.free(output);
     var input = try request.input.readView();
     defer input.deinit();
-    const rc = termite_metal_decode_runtime_apply_rope(
+    const rc = antfly_metal_decode_runtime_apply_rope(
         runtime,
         try tensorHostConstPtr(&input),
         positions_u32.ptr,
@@ -3090,14 +3090,14 @@ pub fn decoderRuntimeApplyRope(self: anytype, request: anytype) !?MetalTensor {
 /// `ops.SegmentAttention`). Null when the runtime or geometry is unsupported.
 pub fn decoderRuntimeSegmentAttentionF32Device(self: anytype, q: MetalTensor, k: MetalTensor, v: MetalTensor, request: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!q.isDevice() or !k.isDevice() or !v.isDevice()) return null;
     const hidden = std.math.mul(usize, request.num_heads, request.head_dim) catch return null;
     if (q.elemCount() != request.queries * hidden or k.elemCount() != request.keys * hidden or v.elemCount() != request.keys * hidden) return null;
     const shape = [_]i32{ @intCast(request.queries), @intCast(hidden) };
     var output = try MetalTensor.deviceAllocate(runtime, request.queries * hidden * @sizeOf(f32), .private, &shape);
     errdefer output.deinit();
-    const rc = termite_metal_decode_runtime_sdpa_segments_f32_device(
+    const rc = antfly_metal_decode_runtime_sdpa_segments_f32_device(
         runtime,
         q.deviceHandle(),
         q.deviceByteOffset(),
@@ -3127,7 +3127,7 @@ pub fn decoderRuntimeSegmentAttentionF32Device(self: anytype, q: MetalTensor, k:
 /// declines before any encoding; the caller keeps the F32 segment route.
 pub fn decoderRuntimeGlideRowAttentionF32Device(self: anytype, q: MetalTensor, k: MetalTensor, v: MetalTensor, row_spans: []const u32, request: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!q.isDevice() or !k.isDevice() or !v.isDevice()) return null;
     if (request.queries != request.keys or row_spans.len == 0 or row_spans.len % 2 != 0) return null;
     const hidden = std.math.mul(usize, request.num_heads, request.head_dim) catch return null;
@@ -3135,7 +3135,7 @@ pub fn decoderRuntimeGlideRowAttentionF32Device(self: anytype, q: MetalTensor, k
     const shape = [_]i32{ @intCast(request.queries), @intCast(hidden) };
     var output = try MetalTensor.deviceAllocate(runtime, request.queries * hidden * @sizeOf(f32), .private, &shape);
     errdefer output.deinit();
-    const rc = termite_metal_decode_runtime_glide_row_attention_f32_device(
+    const rc = antfly_metal_decode_runtime_glide_row_attention_f32_device(
         runtime,
         q.deviceHandle(),
         q.deviceByteOffset(),
@@ -3178,7 +3178,7 @@ fn decoderRuntimeMaskedMeanRowsImpl(self: anytype, input: MetalTensor, mask: []c
     if (active == 0) return error.EmptyEmbeddingInput;
     var output = try MetalTensor.deviceAllocate(runtime, dimensions * @sizeOf(f32), .private, &.{@intCast(dimensions)});
     errdefer output.deinit();
-    const operation: *const @TypeOf(termite_metal_decode_runtime_masked_mean_rows) = if (normalize) &termite_metal_decode_runtime_masked_mean_rows_normalized else &termite_metal_decode_runtime_masked_mean_rows;
+    const operation: *const @TypeOf(antfly_metal_decode_runtime_masked_mean_rows) = if (normalize) &antfly_metal_decode_runtime_masked_mean_rows_normalized else &antfly_metal_decode_runtime_masked_mean_rows;
     if (operation(runtime, input.deviceHandle(), input.deviceByteOffset(), mask.ptr, mask.len, width, dimensions, active, output.deviceHandle(), output.deviceByteOffset()) != 0) {
         output.deinit();
         return null;
@@ -3187,7 +3187,7 @@ fn decoderRuntimeMaskedMeanRowsImpl(self: anytype, input: MetalTensor, mask: []c
 }
 
 fn embeddingGemma2QueryTile(queries: usize) !usize {
-    const raw = @import("antfly_platform").env.getenv("TERMITE_METAL_EMBEDDINGGEMMA2_GEMM_QUERY_TILE") orelse return if (queries <= 512) 512 else 256;
+    const raw = @import("antfly_platform").env.getenv("ANTFLY_METAL_EMBEDDINGGEMMA2_GEMM_QUERY_TILE") orelse return if (queries <= 512) 512 else 256;
     const tile = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidEmbeddingGemma2QueryTile;
     if (tile != 128 and tile != 256 and tile != 512) return error.InvalidEmbeddingGemma2QueryTile;
     return tile;
@@ -3244,19 +3244,19 @@ pub fn decoderRuntimePackedGeluMultiply(self: anytype, input: MetalTensor, rows:
     if (count > std.math.maxInt(u32)) return error.InvalidTensorShape;
     var output = try MetalTensor.deviceAllocate(runtime, count * @sizeOf(f32), .private, &.{ @intCast(rows), @intCast(width) });
     errdefer output.deinit();
-    if (termite_metal_decode_runtime_packed_gelu(runtime, input.deviceHandle(), input.deviceByteOffset(), output.deviceHandle(), output.deviceByteOffset(), @intCast(rows), @intCast(width)) != 0) return error.MetalKernelDispatchFailed;
+    if (antfly_metal_decode_runtime_packed_gelu(runtime, input.deviceHandle(), input.deviceByteOffset(), output.deviceHandle(), output.deviceByteOffset(), @intCast(rows), @intCast(width)) != 0) return error.MetalKernelDispatchFailed;
     return output;
 }
-pub extern fn termite_metal_decode_runtime_packed_gelu(runtime: ?*RawMetalDecodeRuntime, input: ?*anyopaque, input_offset: usize, output: ?*anyopaque, output_offset: usize, rows: u32, width: u32) c_int;
+pub extern fn antfly_metal_decode_runtime_packed_gelu(runtime: ?*RawMetalDecodeRuntime, input: ?*anyopaque, input_offset: usize, output: ?*anyopaque, output_offset: usize, rows: u32, width: u32) c_int;
 
 pub fn decoderRuntimeEmbeddingHeadPrepare(self: anytype, input: MetalTensor, weight: MetalTensor, gather: MetalTensor, p: @import("../ops/ops.zig").EmbeddingHeadParams, rotary: ?MetalTensor) !MetalTensor {
     const runtime = self.raw_decode_runtime orelse return error.MetalRuntimeUnavailable;
     var output = try MetalTensor.deviceAllocate(runtime, @as(usize, p.rows) * p.heads * p.dim * @sizeOf(f32), .private, &.{ @intCast(p.rows * p.heads), @intCast(p.dim) });
     errdefer output.deinit();
-    if (termite_metal_decode_runtime_embedding_head_prepare(runtime, input.deviceHandle(), input.deviceByteOffset(), weight.deviceHandle(), weight.deviceByteOffset(), gather.deviceHandle(), gather.deviceByteOffset(), output.deviceHandle(), output.deviceByteOffset(), if (rotary) |table| table.deviceHandle() else null, if (rotary) |table| table.deviceByteOffset() else 0, &p) != 0) return error.MetalKernelDispatchFailed;
+    if (antfly_metal_decode_runtime_embedding_head_prepare(runtime, input.deviceHandle(), input.deviceByteOffset(), weight.deviceHandle(), weight.deviceByteOffset(), gather.deviceHandle(), gather.deviceByteOffset(), output.deviceHandle(), output.deviceByteOffset(), if (rotary) |table| table.deviceHandle() else null, if (rotary) |table| table.deviceByteOffset() else 0, &p) != 0) return error.MetalKernelDispatchFailed;
     return output;
 }
-pub extern fn termite_metal_decode_runtime_embedding_head_prepare(runtime: ?*RawMetalDecodeRuntime, input: ?*anyopaque, input_offset: usize, weight: ?*anyopaque, weight_offset: usize, gather: ?*anyopaque, gather_offset: usize, output: ?*anyopaque, output_offset: usize, rotary: ?*anyopaque, rotary_offset: usize, p: *const @import("../ops/ops.zig").EmbeddingHeadParams) c_int;
+pub extern fn antfly_metal_decode_runtime_embedding_head_prepare(runtime: ?*RawMetalDecodeRuntime, input: ?*anyopaque, input_offset: usize, weight: ?*anyopaque, weight_offset: usize, gather: ?*anyopaque, gather_offset: usize, output: ?*anyopaque, output_offset: usize, rotary: ?*anyopaque, rotary_offset: usize, p: *const @import("../ops/ops.zig").EmbeddingHeadParams) c_int;
 
 // Select by work per item rather than total cohort rows. Tiny envelopes
 // avoid multiple MPS transitions; bounded local envelopes benefit from GEMM
@@ -3291,13 +3291,13 @@ pub fn decoderRuntimeSegmentAttentionGroupedF32Device(self: anytype, q: MetalTen
     const gemm = switch (grouped.metal_strategy) {
         .flash => false,
         .gemm => within_budget,
-        .automatic => !(r.queries < 64 and r.keys <= 64) and !(r.head_dim == 512 and r.queries % 16 == 0 and r.keys % 8 == 0 and score_stride <= 128) and embeddingGemma2GroupedGemmPreferred(r.head_dim, score_stride) and within_budget and !@import("antfly_platform").env.getenvBool("TERMITE_METAL_EMBEDDINGGEMMA2_DISABLE_GEMM_ATTENTION"),
+        .automatic => !(r.queries < 64 and r.keys <= 64) and !(r.head_dim == 512 and r.queries % 16 == 0 and r.keys % 8 == 0 and score_stride <= 128) and embeddingGemma2GroupedGemmPreferred(r.head_dim, score_stride) and within_budget and !@import("antfly_platform").env.getenvBool("ANTFLY_METAL_EMBEDDINGGEMMA2_DISABLE_GEMM_ATTENTION"),
     };
     var scores: ?MetalTensor = if (gemm) try MetalTensor.deviceAllocate(runtime, workspace_bytes, .private, &.{@intCast(workspace_bytes / @sizeOf(f32))}) else null;
     defer if (scores) |*value| value.deinit();
     var output = try MetalTensor.deviceAllocate(runtime, r.queries * hidden * @sizeOf(f32), .private, &.{ @intCast(r.queries), @intCast(hidden) });
     errdefer output.deinit();
-    const rc = termite_metal_decode_runtime_sdpa_grouped_f32_device(runtime, q.deviceHandle(), q.deviceByteOffset(), k.deviceHandle(), k.deviceByteOffset(), v.deviceHandle(), v.deviceByteOffset(), r.ranges.ptr, r.query_positions.ptr, r.key_positions.ptr, if (metadata) |tensor| tensor.deviceHandle() else null, if (metadata) |tensor| tensor.deviceByteOffset() else 0, r.queries, r.keys, r.num_heads, grouped.num_kv_heads, r.head_dim, grouped.score_scale, r.window, if (scores) |value| value.deviceHandle() else null, tile, score_stride, grouped.metal_key_block orelse 0, output.deviceHandle(), output.deviceByteOffset(), check_ctx, check_fn);
+    const rc = antfly_metal_decode_runtime_sdpa_grouped_f32_device(runtime, q.deviceHandle(), q.deviceByteOffset(), k.deviceHandle(), k.deviceByteOffset(), v.deviceHandle(), v.deviceByteOffset(), r.ranges.ptr, r.query_positions.ptr, r.key_positions.ptr, if (metadata) |tensor| tensor.deviceHandle() else null, if (metadata) |tensor| tensor.deviceByteOffset() else 0, r.queries, r.keys, r.num_heads, grouped.num_kv_heads, r.head_dim, grouped.score_scale, r.window, if (scores) |value| value.deviceHandle() else null, tile, score_stride, grouped.metal_key_block orelse 0, output.deviceHandle(), output.deviceByteOffset(), check_ctx, check_fn);
     if (rc != 0) {
         if (check_fn(check_ctx) != 0) return error.Cancelled;
         output.deinit();
@@ -3308,7 +3308,7 @@ pub fn decoderRuntimeSegmentAttentionGroupedF32Device(self: anytype, q: MetalTen
 
 pub fn decoderRuntimeApplyMrope(self: anytype, request: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     const pairs = @as(u64, request.sections[0]) + @as(u64, request.sections[1]) + @as(u64, request.sections[2]);
     if (request.token_count == 0 or pairs == 0 or pairs * 2 > request.head_dim) return null;
     const position_count = std.math.mul(usize, request.token_count, 3) catch return null;
@@ -3321,7 +3321,7 @@ pub fn decoderRuntimeApplyMrope(self: anytype, request: anytype) !?MetalTensor {
     if (!request.input.isDevice() or request.input.dtype != .f32 or total_values > std.math.maxInt(u32)) return null;
     var output = try MetalTensor.deviceAllocate(runtime, total_values * @sizeOf(f32), .private, request.input.shape());
     errdefer output.deinit();
-    const device_rc = termite_metal_decode_runtime_apply_mrope_device(
+    const device_rc = antfly_metal_decode_runtime_apply_mrope_device(
         runtime,
         request.input.deviceHandle(),
         request.input.deviceByteOffset(),
@@ -3353,11 +3353,11 @@ pub fn decoderRuntimeVisionNormRope(self: anytype, input: MetalTensor, weight: M
     if (p.rows == 0 or p.head_dim == 0 or p.head_dim % 4 != 0 or p.hidden % p.head_dim != 0 or p.grid_x == 0 or p.grid_y == 0 or p.theta <= 0 or input.elemCount() != @as(usize, p.rows) * (if (p.stride == 0) p.hidden else p.stride) or weight.elemCount() != p.head_dim) return error.InvalidTensorShape;
     var output = try MetalTensor.deviceAllocate(runtime, @as(usize, p.rows) * p.hidden * @sizeOf(f32), .private, &.{ @intCast(p.rows), @intCast(p.hidden) });
     errdefer output.deinit();
-    const rc = termite_metal_decode_runtime_vision_norm_rope(runtime, input.deviceHandle(), input.deviceByteOffset(), weight.deviceHandle(), weight.deviceByteOffset(), output.deviceHandle(), output.deviceByteOffset(), if (rotary) |table| table.deviceHandle() else null, if (rotary) |table| table.deviceByteOffset() else 0, &p);
+    const rc = antfly_metal_decode_runtime_vision_norm_rope(runtime, input.deviceHandle(), input.deviceByteOffset(), weight.deviceHandle(), weight.deviceByteOffset(), output.deviceHandle(), output.deviceByteOffset(), if (rotary) |table| table.deviceHandle() else null, if (rotary) |table| table.deviceByteOffset() else 0, &p);
     if (rc != 0) return error.UnsupportedPrimitiveOp;
     return output;
 }
-pub extern fn termite_metal_decode_runtime_vision_norm_rope(runtime: ?*anyopaque, input: ?*anyopaque, input_offset: usize, weight: ?*anyopaque, weight_offset: usize, output: ?*anyopaque, output_offset: usize, rotary: ?*anyopaque, rotary_offset: usize, params: *const @import("../ops/ops.zig").VisionNormRopeParams) c_int;
+pub extern fn antfly_metal_decode_runtime_vision_norm_rope(runtime: ?*anyopaque, input: ?*anyopaque, input_offset: usize, weight: ?*anyopaque, weight_offset: usize, output: ?*anyopaque, output_offset: usize, rotary: ?*anyopaque, rotary_offset: usize, params: *const @import("../ops/ops.zig").VisionNormRopeParams) c_int;
 
 pub fn decoderRuntimeApplyVisionRope(self: anytype, request: anytype) !?MetalTensor {
     return applyTwoAxisRotary(self, request, false);
@@ -3388,7 +3388,7 @@ pub fn decoderRuntimeSplitRotaryQkv(self: anytype, request: SplitRotaryQkvReques
 
 fn applyTwoAxisRotary(self: anytype, request: anytype, comptime packed_qkv: bool) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (request.token_count == 0 or request.head_dim == 0 or request.head_dim % 4 != 0 or request.theta <= 0) return null;
     const position_count = std.math.mul(usize, request.token_count, 2) catch return null;
     if (request.positions.len != position_count) return null;
@@ -3426,7 +3426,7 @@ fn applyTwoAxisRotary(self: anytype, request: anytype, comptime packed_qkv: bool
 /// Apply the same RoPE parameters to two owned destinations in one encoder.
 pub fn decoderRuntimeApplyRopePair(self: anytype, request: anytype) !?RuntimeRopePairResult {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0 or !hasActiveFrame(self.raw_decode_runtime)) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !hasActiveFrame(self.raw_decode_runtime)) return null;
     if (!request.first.isDevice() or !request.second.isDevice()) return null;
     if (request.head_dim == 0 or request.rope_dim == 0) return null;
     const total_values = request.first.elemCount();
@@ -3472,7 +3472,7 @@ pub fn decoderRuntimeApplyRopePair(self: anytype, request: anytype) !?RuntimeRop
 
 pub fn decoderRuntimeApplyHeadRmsNormRope(self: anytype, request: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (request.total_heads == 0 or request.head_dim == 0 or request.rope_dim == 0) return null;
     if (request.position > std.math.maxInt(u32)) return null;
     if (!request.input.isDevice()) return null;
@@ -3481,7 +3481,7 @@ pub fn decoderRuntimeApplyHeadRmsNormRope(self: anytype, request: anytype) !?Met
 
     var output = try MetalTensor.deviceAllocate(runtime, total_values * @sizeOf(f32), .private, request.input.shape());
     errdefer output.deinit();
-    const rc = termite_metal_decode_runtime_apply_head_rms_rope_device(
+    const rc = antfly_metal_decode_runtime_apply_head_rms_rope_device(
         runtime,
         request.input.deviceHandle(),
         request.input.deviceByteOffset(),
@@ -3509,7 +3509,7 @@ pub fn decoderRuntimeApplyHeadRmsNormRopeBatched(self: anytype, request: anytype
 pub fn applyHeadRmsNormRopeRows(self: anytype, request: anytype, heads_per_row: usize, position_period: usize) !?MetalTensor {
     const destination = preparedDecoderOutput(request);
     const runtime = self.raw_decode_runtime orelse return declinePreparedDecoderOutput(destination);
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return declinePreparedDecoderOutput(destination);
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return declinePreparedDecoderOutput(destination);
     if (request.total_heads == 0 or request.head_dim == 0 or request.rope_dim == 0 or heads_per_row == 0) return declinePreparedDecoderOutput(destination);
     if (request.position > std.math.maxInt(u32) or heads_per_row > std.math.maxInt(u32) or position_period > std.math.maxInt(u32)) return declinePreparedDecoderOutput(destination);
     if (!request.input.isDevice()) return declinePreparedDecoderOutput(destination);
@@ -3518,7 +3518,7 @@ pub fn applyHeadRmsNormRopeRows(self: anytype, request: anytype, heads_per_row: 
 
     var output = try decoderPreparedOutputBuffer(runtime, total_values * @sizeOf(f32), request.input.shape(), &.{request.input}, destination);
     errdefer retirePreparedDecoderOutput(&output, destination);
-    const rc = termite_metal_decode_runtime_apply_head_rms_rope_batched_device(
+    const rc = antfly_metal_decode_runtime_apply_head_rms_rope_batched_device(
         runtime,
         request.input.deviceHandle(),
         request.input.deviceByteOffset(),
@@ -3543,14 +3543,14 @@ pub fn applyHeadRmsNormRopeRows(self: anytype, request: anytype, heads_per_row: 
 
 pub fn decoderRuntimeApplyHeadRmsNormRopeInto(self: anytype, request: anytype, output: MetalTensor) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     if (request.total_heads == 0 or request.head_dim == 0 or request.rope_dim == 0) return false;
     if (request.position > std.math.maxInt(u32)) return false;
     if (!request.input.isDevice() or !output.isDevice()) return false;
     const total_values = request.input.elemCount();
     if (total_values != request.total_heads * request.head_dim or output.elemCount() != total_values) return false;
 
-    const rc = termite_metal_decode_runtime_apply_head_rms_rope_device(
+    const rc = antfly_metal_decode_runtime_apply_head_rms_rope_device(
         runtime,
         request.input.deviceHandle(),
         request.input.deviceByteOffset(),
@@ -3702,7 +3702,7 @@ fn attentionDeviceCompleted(rc: c_int) !void {
 
 fn applyAttentionF32(comptime device_only: bool, self: anytype, request: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (request.q.ndim() != 2 or request.k.ndim() != 2 or request.v.ndim() != 2) return null;
     if (request.q_len == 0 or request.kv_len == 0 or request.num_heads == 0 or request.num_kv_heads == 0 or request.head_dim == 0) return null;
     if (request.num_heads % request.num_kv_heads != 0) return null;
@@ -3748,7 +3748,7 @@ fn applyAttentionF32(comptime device_only: bool, self: anytype, request: anytype
         const destination: ?MetalTensor = if (@hasField(@TypeOf(request), "destination")) request.destination else null;
         var output = try attentionDeviceOutput(runtime, destination, &.{ request.q, request.k, request.v, bias_tensor }, &shape);
         errdefer output.deinit();
-        const device_rc = termite_metal_decode_runtime_apply_attention_f32_device(
+        const device_rc = antfly_metal_decode_runtime_apply_attention_f32_device(
             runtime,
             request.q.deviceHandle(),
             request.q.deviceByteOffset(),
@@ -3800,7 +3800,7 @@ fn applyAttentionF32(comptime device_only: bool, self: anytype, request: anytype
     var v = try request.v.readView();
     defer v.deinit();
     var bias_mut: ?MetalTensor = if (bias_tensor) |tensor| tensor else null;
-    const rc = termite_metal_decode_runtime_apply_attention_f32(
+    const rc = antfly_metal_decode_runtime_apply_attention_f32(
         runtime,
         try tensorHostConstPtr(&q),
         try tensorHostConstPtr(&k),
@@ -3851,7 +3851,7 @@ pub fn decoderRuntimeApplyAttentionF32DeviceBatchedOnly(self: anytype, request: 
 
 fn applyAttentionF32DeviceBatched(comptime device_only: bool, self: anytype, request: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!request.q.isDevice() or !request.k.isDevice() or !request.v.isDevice()) return null;
     if (request.batch == 0 or request.q_len == 0 or request.kv_len == 0 or request.num_heads == 0 or request.num_kv_heads == 0 or request.head_dim == 0) return null;
     if (request.num_heads % request.num_kv_heads != 0) return null;
@@ -3922,7 +3922,7 @@ fn applyAttentionF32DeviceBatched(comptime device_only: bool, self: anytype, req
         @import("../execution/transfer_audit.zig").upload(mask.len);
         return output;
     }
-    const rc = termite_metal_decode_runtime_apply_attention_f32_device_batched(
+    const rc = antfly_metal_decode_runtime_apply_attention_f32_device_batched(
         runtime,
         request.q.deviceHandle(),
         request.q.deviceByteOffset(),
@@ -3968,7 +3968,7 @@ extern fn antfly_metal_dense_prefill_attention_output(runtime: *RawMetalDecodeRu
 /// original device-consumer upload. Device aliases use exact runtime/handle
 /// identity; Host aliases use the actual mapped output range when available.
 fn densePrefillAttentionInputsDisjoint(runtime: *RawMetalDecodeRuntime, handle: *anyopaque, output_bytes: usize, rows: usize, inputs: []const MetalTensor) bool {
-    const output_host = termite_metal_buffer_contents(handle);
+    const output_host = antfly_metal_buffer_contents(handle);
     for (inputs) |input| {
         if (input.dtype != .f32 or input.ndim() != 2 or input.dim(0) <= 0 or input.dim(1) <= 0 or
             @as(usize, @intCast(input.dim(0))) != rows) return false;
@@ -4007,7 +4007,7 @@ pub fn decoderRuntimeDensePrefillAttentionOutput(self: anytype, rows: usize, wid
 
 pub fn decoderRuntimeApplyBatchedAttentionF32DevicePreallocated(self: anytype, request: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!request.q.isDevice() or !request.k.isDevice() or !request.v.isDevice()) return null;
     if (request.batch == 0 or request.q_len == 0 or request.num_heads == 0 or request.num_kv_heads == 0 or request.head_dim == 0) return null;
     if (request.num_heads % request.num_kv_heads != 0) return null;
@@ -4044,7 +4044,7 @@ pub fn decoderRuntimeApplyBatchedAttentionF32DevicePreallocated(self: anytype, r
     const per_seq_q_bytes = request.q_len * q_width * @sizeOf(f32);
     const per_seq_kv_bytes = request.q_len * kv_width * @sizeOf(f32);
     for (0..request.batch) |b| {
-        const rc = termite_metal_decode_runtime_apply_attention_f32_device(
+        const rc = antfly_metal_decode_runtime_apply_attention_f32_device(
             runtime,
             request.q.deviceHandle(),
             request.q.deviceByteOffset() + b * per_seq_q_bytes,
@@ -4091,12 +4091,12 @@ pub fn decoderRuntimeApplyPagedKvAttentionSlotOnRuntime(runtime: *RawMetalDecode
 /// leave completion to that frame's eventual submit/wait. Callers must keep
 /// every consumer on the same frame; the ordinary wrapper above retains its
 /// synchronous completion contract.
-/// Matches TERMITE_METAL_LIGHTON_BATCH_ROWS for a single grouped attention packet.
+/// Matches ANTFLY_METAL_LIGHTON_BATCH_ROWS for a single grouped attention packet.
 pub const paged_attention_packet_rows = 16;
 
 pub extern fn antfly_metal_append_f16_kv_rows(runtime: *RawMetalDecodeRuntime, slot: usize, keys: *anyopaque, key_offset: usize, values: *anyopaque, value_offset: usize, rows: usize, heads: usize, dim: usize, physical_tokens: [*]const u32, last_total: usize, last_offset: usize) callconv(.c) c_int;
 
-pub extern fn termite_metal_decode_runtime_seed_paged_suffix_on_frame(
+pub extern fn antfly_metal_decode_runtime_seed_paged_suffix_on_frame(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     format: u32,
@@ -4124,12 +4124,12 @@ pub fn decoderRuntimeSeedPagedSuffixOnFrame(self: anytype, request: anytype) !bo
     const width = std.math.mul(usize, request.num_kv_heads, request.head_dim) catch return false;
     const count = std.math.mul(usize, request.suffix_tokens, width) catch return false;
     if (request.k.elemCount() != count or request.v.elemCount() != count) return false;
-    return termite_metal_decode_runtime_seed_paged_suffix_on_frame(runtime, request.slot, request.format, request.k.deviceHandle(), request.k.deviceByteOffset(), request.v.deviceHandle(), request.v.deviceByteOffset(), request.total_tokens, request.suffix_tokens, request.num_kv_heads, request.head_dim, request.key_row_bytes, request.base_key_row_bytes, request.v_row_stride, request.kv_position_offset, request.block_token_offsets.ptr, request.block_token_offsets.len, request.page_size) == 0;
+    return antfly_metal_decode_runtime_seed_paged_suffix_on_frame(runtime, request.slot, request.format, request.k.deviceHandle(), request.k.deviceByteOffset(), request.v.deviceHandle(), request.v.deviceByteOffset(), request.total_tokens, request.suffix_tokens, request.num_kv_heads, request.head_dim, request.key_row_bytes, request.base_key_row_bytes, request.v_row_stride, request.kv_position_offset, request.block_token_offsets.ptr, request.block_token_offsets.len, request.page_size) == 0;
 }
 
 pub fn decoderRuntimeApplyPagedKvAttentionSlotOnActiveFrame(self: anytype, request: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_has_active_frame(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_has_active_frame(runtime) == 0) return null;
     return decoderRuntimeApplyPagedKvAttentionSlotOnRuntimeWithFlush(runtime, request, false);
 }
 
@@ -4164,7 +4164,7 @@ fn decoderRuntimeApplyPagedKvAttentionSlotOnRuntimeWithFlush(
     request: anytype,
     flush_active_frame: bool,
 ) !?MetalTensor {
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     const attention_shape = pagedAttentionShape(request) orelse return null;
     const q_rows: usize = @intCast(attention_shape[0]);
     if (@hasField(@TypeOf(request), "planned_layer_contract")) {
@@ -4218,7 +4218,7 @@ fn decoderRuntimeApplyPagedKvAttentionSlotOnRuntimeWithFlush(
     var output = try attentionDeviceOutput(runtime, destination, &.{request.q}, &attention_shape);
 
     const rc = if (key_positions) |positions|
-        termite_metal_decode_runtime_attention_paged_slot_device_selected(
+        antfly_metal_decode_runtime_attention_paged_slot_device_selected(
             runtime,
             request.slot,
             request.format,
@@ -4245,7 +4245,7 @@ fn decoderRuntimeApplyPagedKvAttentionSlotOnRuntimeWithFlush(
             output.deviceByteOffset(),
         )
     else
-        termite_metal_decode_runtime_attention_paged_slot_device(
+        antfly_metal_decode_runtime_attention_paged_slot_device(
             runtime,
             request.slot,
             request.format,
@@ -4301,10 +4301,10 @@ fn decoderRuntimeApplyPagedKvAttentionSlotOnRuntimeWithFlush(
     // cross-queue ordering. Drain the owner's frame before handing the
     // output back so it is complete.
     if (flush_active_frame and
-        (termite_metal_decode_runtime_has_active_frame(runtime) != 0 or
-            termite_metal_decode_runtime_has_submitted_frame(runtime) != 0))
+        (antfly_metal_decode_runtime_has_active_frame(runtime) != 0 or
+            antfly_metal_decode_runtime_has_submitted_frame(runtime) != 0))
     {
-        if (termite_metal_decode_runtime_flush_active_frame(runtime) != 0) {
+        if (antfly_metal_decode_runtime_flush_active_frame(runtime) != 0) {
             output.deinit();
             if (destination != null) return error.MetalFrameSyncFailed;
             return null;
@@ -4325,9 +4325,9 @@ pub fn decoderRuntimeApplyPagedKvAttentionSlotOnFrame(
     request: anytype,
 ) !?MetalTensor {
     const frame_runtime = frame_provider.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(frame_runtime) == 0) return null;
-    if (termite_metal_decode_runtime_ready(kv_runtime) == 0) return null;
-    if (termite_metal_decode_runtime_has_active_frame(frame_runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(frame_runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(kv_runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_has_active_frame(frame_runtime) == 0) return null;
     const Request = @TypeOf(request);
     if (@hasField(Request, "key_positions")) {
         const key_positions: ?[]const u32 = request.key_positions;
@@ -4340,7 +4340,7 @@ pub fn decoderRuntimeApplyPagedKvAttentionSlotOnFrame(
     const destination: ?MetalTensor = if (@hasField(@TypeOf(request), "destination")) request.destination else null;
     var output = try attentionDeviceOutput(frame_runtime, destination, &.{request.q}, &attention_shape);
 
-    const rc = termite_metal_decode_runtime_attention_paged_slot_device_on_frame(
+    const rc = antfly_metal_decode_runtime_attention_paged_slot_device_on_frame(
         kv_runtime,
         frame_runtime,
         request.slot,
@@ -4411,7 +4411,7 @@ fn plannedContractAllowsF32Attention(contract: ops.PlannedLayerContract) bool {
 
 pub fn decoderRuntimeApplyQuantizedKvAttention(self: anytype, request: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!request.q.isDevice() or !request.k.isDevice() or !request.v.isDevice()) return null;
     if (request.q.ndim() != 2 or request.k.ndim() != 2 or request.v.ndim() != 2) return null;
     if (request.kv_tokens == 0 or request.num_heads == 0 or request.num_kv_heads == 0 or request.head_dim == 0) return null;
@@ -4439,7 +4439,7 @@ pub fn decoderRuntimeApplyQuantizedKvAttention(self: anytype, request: anytype) 
     )) return null;
 
     const runtime_format: u32 = CompressedKeyFormat.nativeTag(request.format);
-    if (termite_metal_decode_runtime_update_attention_span_from_f32_key_device(
+    if (antfly_metal_decode_runtime_update_attention_span_from_f32_key_device(
         runtime,
         runtime_format,
         request.k.deviceHandle(),
@@ -4486,7 +4486,7 @@ pub fn decoderRuntimeApplyQuantizedKvAttention(self: anytype, request: anytype) 
     );
     errdefer output.deinit();
 
-    const rc = termite_metal_decode_runtime_attention_paged_slot_device(
+    const rc = antfly_metal_decode_runtime_attention_paged_slot_device(
         runtime,
         0,
         runtime_format,
@@ -4516,7 +4516,7 @@ pub fn decoderRuntimeApplyQuantizedKvAttention(self: anytype, request: anytype) 
 
 pub fn sampleLogitsDevice(self: anytype, request: anytype) !?usize {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (request.out_dim == 0) return null;
     if (request.input.ndim() != 2) return null;
     if (@as(usize, @intCast(request.input.dim(0))) != 1) return null;
@@ -4539,7 +4539,7 @@ pub fn sampleLogitsDevice(self: anytype, request: anytype) !?usize {
     if (!decoderRuntimeReserveSampleTailScratch(self, request.out_dim, request.top_k)) return null;
 
     const seed = makeSampleSeed(@ptrCast(@alignCast(request.input.deviceHandle().?)));
-    const rc = termite_metal_decode_runtime_sample_from_logits_device(
+    const rc = antfly_metal_decode_runtime_sample_from_logits_device(
         runtime,
         request.input.deviceHandle(),
         request.input.deviceByteOffset(),
@@ -4567,7 +4567,7 @@ pub fn argmaxLogitsDevice(self: anytype, input: MetalTensor, out_dim: usize) !?u
 
 pub fn argmaxLogitsDeviceWithSeed(self: anytype, input: MetalTensor, out_dim: usize, first_value_bits: ?*u32) !?usize {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice()) return null;
     if (out_dim == 0) return null;
     if (input.ndim() != 2) return null;
@@ -4593,7 +4593,7 @@ pub fn argmaxLogitsDeviceWithSeed(self: anytype, input: MetalTensor, out_dim: us
 pub fn argmaxLogitsSuppressDevice(self: anytype, input: MetalTensor, out_dim: usize, suppress_token_ids: []const i32) !?usize {
     if (suppress_token_ids.len == 0) return argmaxLogitsDevice(self, input, out_dim);
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice()) return null;
     if (out_dim == 0) return null;
     if (input.ndim() != 2) return null;
@@ -4601,7 +4601,7 @@ pub fn argmaxLogitsSuppressDevice(self: anytype, input: MetalTensor, out_dim: us
     if (@as(usize, @intCast(input.dim(1))) != out_dim) return null;
 
     var token_id: u32 = 0;
-    const rc = termite_metal_decode_runtime_argmax_from_logits_suppress_device(
+    const rc = antfly_metal_decode_runtime_argmax_from_logits_suppress_device(
         runtime,
         input.deviceHandle(),
         input.deviceByteOffset(),
@@ -4653,7 +4653,7 @@ fn argmaxLogitsRowsSuppressDeviceWithFrameMode(
     consume_active_frame: bool,
 ) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     if (!input.isDevice()) return false;
     if (dim == 0 or out.len == 0) return false;
     if (input.ndim() != 2) return false;
@@ -4664,7 +4664,7 @@ fn argmaxLogitsRowsSuppressDeviceWithFrameMode(
     const row_bytes = std.math.mul(usize, dim, @sizeOf(f32)) catch return false;
     const start_bytes = std.math.mul(usize, row_start, row_bytes) catch return false;
 
-    const rc = termite_metal_decode_runtime_argmax_from_logits_rows_suppress_device(
+    const rc = antfly_metal_decode_runtime_argmax_from_logits_rows_suppress_device(
         runtime,
         input.deviceHandle(),
         input.deviceByteOffset() + start_bytes,
@@ -4680,19 +4680,19 @@ fn argmaxLogitsRowsSuppressDeviceWithFrameMode(
 
 pub fn reserveArgmaxRows(self: anytype, rows: usize, out_dim: usize) bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
-    return termite_metal_decode_runtime_reserve_argmax_rows(runtime, rows, out_dim) == 0;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
+    return antfly_metal_decode_runtime_reserve_argmax_rows(runtime, rows, out_dim) == 0;
 }
 
 pub fn encodeArgmaxLogitsDevice(self: anytype, input: MetalTensor, out_dim: usize) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     if (!input.isDevice()) return false;
     if (out_dim == 0) return false;
     if (input.ndim() != 2) return false;
     if (@as(usize, @intCast(input.dim(0))) != 1) return false;
     if (@as(usize, @intCast(input.dim(1))) != out_dim) return false;
-    return termite_metal_decode_runtime_encode_argmax_from_logits_device(
+    return antfly_metal_decode_runtime_encode_argmax_from_logits_device(
         runtime,
         input.deviceHandle(),
         input.deviceByteOffset(),
@@ -4703,7 +4703,7 @@ pub fn encodeArgmaxLogitsDevice(self: anytype, input: MetalTensor, out_dim: usiz
 pub fn decoderRuntimePrepareLayerNorm(self: anytype, request: anytype) !bool {
     if (preparedBindingRetired(self, .layer_norm, request.slot)) return false;
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     if (request.hidden_size == 0 or request.slot >= decoder_runtime_layer_norm_slot_capacity) return false;
     if (rawLayerNormSlotPrepared(self, request.slot) and
         self.raw_layer_norm_slot_hidden_sizes[request.slot] == request.hidden_size)
@@ -4734,8 +4734,8 @@ pub fn decoderRuntimePrepareLayerNorm(self: anytype, request: anytype) !bool {
     defer if (!published) bias_copy.deinit();
     const storage: OwnedF32SlotStorage = if (@hasField(@TypeOf(request), "owned_f32_slot_storage")) request.owned_f32_slot_storage else .private;
     const rc = switch (storage) {
-        .private => termite_metal_decode_runtime_prepare_layer_norm(runtime, request.slot, weight_values, bias_values, request.hidden_size),
-        .owned_shared_if_unified => termite_metal_decode_runtime_prepare_layer_norm_owned_shared(runtime, request.slot, weight_values, bias_values, request.hidden_size),
+        .private => antfly_metal_decode_runtime_prepare_layer_norm(runtime, request.slot, weight_values, bias_values, request.hidden_size),
+        .owned_shared_if_unified => antfly_metal_decode_runtime_prepare_layer_norm_owned_shared(runtime, request.slot, weight_values, bias_values, request.hidden_size),
     };
     if (rc != 0) return false;
     if (self.raw_layer_norm_slot_weights[request.slot]) |*old| old.deinit();
@@ -4752,7 +4752,7 @@ pub fn decoderRuntimePrepareLayerNorm(self: anytype, request: anytype) !bool {
 pub fn decoderRuntimePrepareRmsNorm(self: anytype, request: anytype) !bool {
     if (preparedBindingRetired(self, .rms_norm, request.slot)) return false;
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     if (request.hidden_size == 0 or request.slot >= decoder_runtime_rms_norm_slot_capacity) return false;
     if (rawRmsNormSlotPrepared(self, request.slot) and
         self.raw_rms_norm_slot_hidden_sizes[request.slot] == request.hidden_size)
@@ -4767,7 +4767,7 @@ pub fn decoderRuntimePrepareRmsNorm(self: anytype, request: anytype) !bool {
     if (request.weight.isDevice()) {
         if (request.weight.deviceHandle()) |handle| {
             if (request.weight.deviceByteLen() < request.hidden_size * @sizeOf(f32)) return false;
-            const device_rc = termite_metal_decode_runtime_prepare_rms_norm_from_buffer(
+            const device_rc = antfly_metal_decode_runtime_prepare_rms_norm_from_buffer(
                 runtime,
                 request.slot,
                 handle,
@@ -4799,8 +4799,8 @@ pub fn decoderRuntimePrepareRmsNorm(self: anytype, request: anytype) !bool {
     defer if (!published) weight_copy.deinit();
     const storage: OwnedF32SlotStorage = if (@hasField(@TypeOf(request), "owned_f32_slot_storage")) request.owned_f32_slot_storage else .private;
     const rc = switch (storage) {
-        .private => termite_metal_decode_runtime_prepare_rms_norm(runtime, request.slot, weight_values, request.hidden_size),
-        .owned_shared_if_unified => termite_metal_decode_runtime_prepare_rms_norm_owned_shared(runtime, request.slot, weight_values, request.hidden_size),
+        .private => antfly_metal_decode_runtime_prepare_rms_norm(runtime, request.slot, weight_values, request.hidden_size),
+        .owned_shared_if_unified => antfly_metal_decode_runtime_prepare_rms_norm_owned_shared(runtime, request.slot, weight_values, request.hidden_size),
     };
     if (rc != 0) return false;
     if (self.raw_rms_norm_slot_weights[request.slot]) |*old| old.deinit();
@@ -4868,16 +4868,16 @@ pub fn decoderRuntimeAddLayerNormSumBuffersInto(
 
 pub fn decoderRuntimeApplyLayerNormDeviceInto(self: anytype, slot: usize, input: MetalTensor, dim: usize, eps: f32, output: MetalTensor) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0 or !decoderRuntimeLayerNormSlotPrepared(self, slot, dim)) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !decoderRuntimeLayerNormSlotPrepared(self, slot, dim)) return false;
     if (!input.isDevice() or !output.isDevice() or input.dtype != .f32 or output.dtype != .f32 or input.ndim() != 2 or output.ndim() != 2) return false;
     const rows: usize = @intCast(input.dim(0));
     if (rows == 0 or input.dim(1) != dim or output.dim(0) != rows or output.dim(1) != dim) return false;
-    return termite_metal_decode_runtime_apply_layer_norm_device(runtime, slot, input.deviceHandle(), input.deviceByteOffset(), rows, dim, eps, output.deviceHandle(), output.deviceByteOffset()) == 0;
+    return antfly_metal_decode_runtime_apply_layer_norm_device(runtime, slot, input.deviceHandle(), input.deviceByteOffset(), rows, dim, eps, output.deviceHandle(), output.deviceByteOffset()) == 0;
 }
 
 pub fn decoderRuntimeApplyLayerNorm(self: anytype, request: anytype, stats: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (request.hidden_size == 0 or request.slot >= decoder_runtime_layer_norm_slot_capacity) return null;
     if (!rawLayerNormSlotPrepared(self, request.slot)) return null;
     if (self.raw_layer_norm_slot_hidden_sizes[request.slot] != request.hidden_size) return null;
@@ -4898,7 +4898,7 @@ pub fn decoderRuntimeApplyLayerNorm(self: anytype, request: anytype, stats: anyt
     errdefer std.heap.c_allocator.free(output);
     var input = try request.input.readView();
     defer input.deinit();
-    const rc = termite_metal_decode_runtime_apply_layer_norm(
+    const rc = antfly_metal_decode_runtime_apply_layer_norm(
         runtime,
         request.slot,
         try tensorHostConstPtr(&input),
@@ -4912,7 +4912,7 @@ pub fn decoderRuntimeApplyLayerNorm(self: anytype, request: anytype, stats: anyt
 
 pub fn decoderRuntimeApplyAddLayerNorm(self: anytype, request: anytype, stats: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (request.hidden_size == 0 or request.slot >= decoder_runtime_layer_norm_slot_capacity) return null;
     if (!rawLayerNormSlotPrepared(self, request.slot)) return null;
     if (self.raw_layer_norm_slot_hidden_sizes[request.slot] != request.hidden_size) return null;
@@ -4927,7 +4927,7 @@ pub fn decoderRuntimeApplyAddLayerNorm(self: anytype, request: anytype, stats: a
     const shape = [_]i32{ @intCast(rows), @intCast(request.hidden_size) };
     var output = try MetalTensor.deviceAllocate(runtime, rows * request.hidden_size * @sizeOf(f32), .private, &shape);
     errdefer output.deinit();
-    const device_rc = termite_metal_decode_runtime_apply_add_layer_norm_device(
+    const device_rc = antfly_metal_decode_runtime_apply_add_layer_norm_device(
         runtime,
         request.slot,
         request.a.deviceHandle(),
@@ -4949,7 +4949,7 @@ pub fn decoderRuntimeApplyAddLayerNorm(self: anytype, request: anytype, stats: a
 /// rows on the device, so the convolution runs as one dense linear.
 pub fn decoderRuntimeConv1dIm2colF32Device(self: anytype, request: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!request.input.isDevice()) return null;
     if (request.batch == 0 or request.in_channels == 0 or request.time_steps == 0 or request.kernel_size == 0 or request.stride == 0) return null;
     const out_time = kernel_geometry.convolutionOutput(request.time_steps, request.kernel_size, request.stride, request.padding) catch return null;
@@ -4961,7 +4961,7 @@ pub fn decoderRuntimeConv1dIm2colF32Device(self: anytype, request: anytype) !?Me
     const out_shape = [_]i32{ @intCast(rows), @intCast(cols) };
     var output = try MetalTensor.deviceAllocate(runtime, rows * cols * @sizeOf(f32), .private, &out_shape);
     errdefer output.deinit();
-    const rc = termite_metal_decode_runtime_conv1d_im2col_f32_device(
+    const rc = antfly_metal_decode_runtime_conv1d_im2col_f32_device(
         runtime,
         request.input.deviceHandle(),
         request.input.deviceByteOffset(),
@@ -4990,7 +4990,7 @@ pub const AddLayerNormSumResult = struct {
 /// streams that need both the new residual and its normalized view.
 pub fn decoderRuntimeApplyAddLayerNormSum(self: anytype, request: anytype, stats: anytype) !?AddLayerNormSumResult {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (request.hidden_size == 0 or request.slot >= decoder_runtime_layer_norm_slot_capacity) return null;
     if (!rawLayerNormSlotPrepared(self, request.slot)) return null;
     if (self.raw_layer_norm_slot_hidden_sizes[request.slot] != request.hidden_size) return null;
@@ -5003,7 +5003,7 @@ pub fn decoderRuntimeApplyAddLayerNormSum(self: anytype, request: anytype, stats
     if (@as(usize, @intCast(request.b.dim(1))) != request.hidden_size) return null;
     stats.decoder_runtime_apply_layer_norm_calls += 1;
     var sum, var normed = try projectionPlanes(runtime, rows, @as([2]usize, @splat(request.hidden_size)));
-    const device_rc = termite_metal_decode_runtime_apply_add_layer_norm_sum_device(
+    const device_rc = antfly_metal_decode_runtime_apply_add_layer_norm_sum_device(
         runtime,
         request.slot,
         request.a.deviceHandle(),
@@ -5028,12 +5028,12 @@ pub fn decoderRuntimeApplyAddLayerNormSum(self: anytype, request: anytype, stats
 /// read them with `whisperLogitsStatsRead` after the frame is waited on.
 pub fn whisperLogitsStatsEncode(self: anytype, logits: MetalTensor, params: *const WhisperLogitsParams, suppress_ids: []const i32) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     if (!logits.isDevice() or logits.ndim() != 2) return false;
     if (@as(usize, @intCast(logits.dim(0))) != 1) return false;
     if (@as(usize, @intCast(logits.dim(1))) != params.out_dim) return false;
     if (suppress_ids.len != params.suppress_count) return false;
-    const rc = termite_metal_decode_runtime_whisper_logits_stats_device(
+    const rc = antfly_metal_decode_runtime_whisper_logits_stats_device(
         runtime,
         logits.deviceHandle(),
         logits.deviceByteOffset(),
@@ -5046,19 +5046,19 @@ pub fn whisperLogitsStatsEncode(self: anytype, logits: MetalTensor, params: *con
 
 pub fn whisperLogitsStatsRead(self: anytype, slot: usize, out: *[16]f32) bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    return termite_metal_decode_runtime_read_whisper_logits_stats(runtime, slot, out) == 0;
+    return antfly_metal_decode_runtime_read_whisper_logits_stats(runtime, slot, out) == 0;
 }
 
 pub fn whisperGrammarWrite(self: anytype, state: *const [8]u32) bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
-    return termite_metal_decode_runtime_write_whisper_grammar(runtime, state, state.len) == 0;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
+    return antfly_metal_decode_runtime_write_whisper_grammar(runtime, state, state.len) == 0;
 }
 
 pub fn setWhisperPipelinedFrames(self: anytype, enabled: bool) bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
-    return termite_metal_decode_runtime_set_whisper_pipelined_frames(runtime, @intFromBool(enabled)) == 0;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
+    return antfly_metal_decode_runtime_set_whisper_pipelined_frames(runtime, @intFromBool(enabled)) == 0;
 }
 
 /// Embed the token a previous frame's Whisper reduce kernel left in the
@@ -5067,12 +5067,12 @@ pub fn setWhisperPipelinedFrames(self: anytype, enabled: bool) bool {
 /// cannot serve it from the frame.
 pub fn decoderRuntimeEmbeddingLookupDeviceToken(self: anytype, weight: MetalTensor, token_slot: usize, dim: usize, identity: ?EmbeddingTableIdentity) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0 or !hasActiveFrame(runtime)) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !hasActiveFrame(runtime)) return null;
     if (dim == 0 or weight.ndim() != 2) return null;
     const rows = @as(usize, @intCast(weight.dim(0)));
     if (rows == 0 or @as(usize, @intCast(weight.dim(1))) != dim) return null;
     if (weight.isDevice()) {
-        if (termite_metal_decode_runtime_prepare_embedding_table_device(
+        if (antfly_metal_decode_runtime_prepare_embedding_table_device(
             runtime,
             weight.deviceHandle(),
             weight.deviceByteOffset(),
@@ -5083,7 +5083,7 @@ pub fn decoderRuntimeEmbeddingLookupDeviceToken(self: anytype, weight: MetalTens
         var host_weight = try weight.readView();
         defer host_weight.deinit();
         const key = identity orelse return null;
-        if (termite_metal_decode_runtime_prepare_embedding_table_value(
+        if (antfly_metal_decode_runtime_prepare_embedding_table_value(
             runtime,
             try tensorHostConstPtr(&host_weight),
             rows,
@@ -5095,7 +5095,7 @@ pub fn decoderRuntimeEmbeddingLookupDeviceToken(self: anytype, weight: MetalTens
     const shape = [_]i32{ 1, @intCast(dim) };
     var output = try MetalTensor.deviceAllocate(runtime, dim * @sizeOf(f32), .private, &shape);
     errdefer output.deinit();
-    const rc = termite_metal_decode_runtime_embedding_lookup_prepared_device_token(
+    const rc = antfly_metal_decode_runtime_embedding_lookup_prepared_device_token(
         runtime,
         token_slot,
         dim,
@@ -5103,7 +5103,7 @@ pub fn decoderRuntimeEmbeddingLookupDeviceToken(self: anytype, weight: MetalTens
         output.deviceByteOffset(),
     );
     if (rc != 0) {
-        if (getenvBool("TERMITE_WHISPER_TRACE_PIPELINE")) std.debug.print("whisper_pipeline: device token embedding rc={d}\n", .{rc});
+        if (getenvBool("ANTFLY_WHISPER_TRACE_PIPELINE")) std.debug.print("whisper_pipeline: device token embedding rc={d}\n", .{rc});
         output.deinit();
         return null;
     }
@@ -5117,7 +5117,7 @@ pub fn decoderRuntimeApplyAddLayerNormInto(
     stats: anytype,
 ) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0 or !hasActiveFrame(runtime)) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !hasActiveFrame(runtime)) return false;
     if (request.hidden_size == 0 or request.slot >= decoder_runtime_layer_norm_slot_capacity or
         !rawLayerNormSlotPrepared(self, request.slot) or
         self.raw_layer_norm_slot_hidden_sizes[request.slot] != request.hidden_size)
@@ -5137,7 +5137,7 @@ pub fn decoderRuntimeApplyAddLayerNormInto(
         return false;
     }
     stats.decoder_runtime_apply_layer_norm_calls += 1;
-    return termite_metal_decode_runtime_apply_add_layer_norm_device(
+    return antfly_metal_decode_runtime_apply_add_layer_norm_device(
         runtime,
         request.slot,
         request.a.deviceHandle(),
@@ -5274,7 +5274,7 @@ pub fn borrowDensePrefillNormOutput(runtime: *RawMetalDecodeRuntime, rows: usize
 pub fn decoderRuntimeApplyRmsNorm(self: anytype, request: anytype, stats: anytype) !?MetalTensor {
     const destination = preparedDecoderOutput(request);
     const runtime = self.raw_decode_runtime orelse return declinePreparedDecoderOutput(destination);
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return declinePreparedDecoderOutput(destination);
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return declinePreparedDecoderOutput(destination);
     if (request.hidden_size == 0 or request.slot >= decoder_runtime_rms_norm_slot_capacity) return declinePreparedDecoderOutput(destination);
     if (!rawRmsNormSlotPrepared(self, request.slot)) return declinePreparedDecoderOutput(destination);
     if (self.raw_rms_norm_slot_hidden_sizes[request.slot] != request.hidden_size) return declinePreparedDecoderOutput(destination);
@@ -5285,7 +5285,7 @@ pub fn decoderRuntimeApplyRmsNorm(self: anytype, request: anytype, stats: anytyp
     if (rows != 1 and request.input.isDevice()) {
         var output = try decoderPreparedOutputBuffer(runtime, rows * request.hidden_size * @sizeOf(f32), request.input.shape(), &.{request.input}, destination);
         errdefer retirePreparedDecoderOutput(&output, destination);
-        const device_rc = termite_metal_decode_runtime_apply_rms_norm_rows_device(
+        const device_rc = antfly_metal_decode_runtime_apply_rms_norm_rows_device(
             runtime,
             request.slot,
             request.input.deviceHandle(),
@@ -5319,7 +5319,7 @@ pub fn decoderRuntimeApplyRmsNorm(self: anytype, request: anytype, stats: anytyp
     if (request.input.isDevice()) {
         var output = try decoderPreparedOutputBuffer(runtime, request.hidden_size * @sizeOf(f32), &shape, &.{request.input}, destination);
         errdefer retirePreparedDecoderOutput(&output, destination);
-        const device_rc = termite_metal_decode_runtime_apply_rms_norm_device(
+        const device_rc = antfly_metal_decode_runtime_apply_rms_norm_device(
             runtime,
             request.slot,
             request.input.deviceHandle(),
@@ -5340,7 +5340,7 @@ pub fn decoderRuntimeApplyRmsNorm(self: anytype, request: anytype, stats: anytyp
     errdefer std.heap.c_allocator.free(output);
     var input = try request.input.readView();
     defer retirePreparedDecoderOutput(&input, destination);
-    const rc = termite_metal_decode_runtime_apply_rms_norm(
+    const rc = antfly_metal_decode_runtime_apply_rms_norm(
         runtime,
         request.slot,
         try tensorHostConstPtr(&input),
@@ -5367,7 +5367,7 @@ pub fn decoderRuntimeApplyRmsNormWeightDevice(
     eps: f32,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     const rows = rmsNormDeviceRows(input, weight, hidden_size) orelse return null;
 
     var output = try MetalTensor.deviceAllocate(runtime, rows * hidden_size * @sizeOf(f32), .private, input.shape());
@@ -5389,7 +5389,7 @@ pub fn decoderRuntimeApplyRmsNormTripleWeightDevice(
     eps: f32,
 ) !?RuntimeLinearTripleResult {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice() or !first_weight.isDevice() or
         !second_weight.isDevice() or !third_weight.isDevice()) return null;
     if (hidden_size == 0 or input.ndim() != 2 or
@@ -5402,7 +5402,7 @@ pub fn decoderRuntimeApplyRmsNormTripleWeightDevice(
         @as(usize, @intCast(third_weight.dim(0))) != hidden_size) return null;
 
     var first, var second, var third = try projectionPlanes(runtime, rows, @as([3]usize, @splat(hidden_size)));
-    const rc = termite_metal_decode_runtime_apply_rms_norm_triple_weight_device(
+    const rc = antfly_metal_decode_runtime_apply_rms_norm_triple_weight_device(
         runtime,
         input.deviceHandle(),
         input.deviceByteOffset(),
@@ -5443,7 +5443,7 @@ pub fn decoderRuntimeApplyParallelFfnPostResidualWeightDevice(
     eps: f32,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!shared.isDevice() or !shared_weight.isDevice() or
         !routed.isDevice() or !routed_weight.isDevice() or
         !combined_weight.isDevice() or !residual.isDevice()) return null;
@@ -5466,7 +5466,7 @@ pub fn decoderRuntimeApplyParallelFfnPostResidualWeightDevice(
         shared.shape(),
     );
     errdefer output.deinit();
-    const rc = termite_metal_decode_runtime_apply_parallel_ffn_post_residual_weight_device(
+    const rc = antfly_metal_decode_runtime_apply_parallel_ffn_post_residual_weight_device(
         runtime,
         shared.deviceHandle(),
         shared.deviceByteOffset(),
@@ -5498,11 +5498,11 @@ pub fn decoderRuntimeApplyRmsNormWeightDeviceInto(
     output: MetalTensor,
 ) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     const rows = rmsNormDeviceRows(input, weight, hidden_size) orelse return false;
     if (!output.isDevice() or output.dtype != .f32 or !std.mem.eql(i32, output.shape(), input.shape())) return false;
 
-    const rc = termite_metal_decode_runtime_apply_rms_norm_weight_device(
+    const rc = antfly_metal_decode_runtime_apply_rms_norm_weight_device(
         runtime,
         input.deviceHandle(),
         input.deviceByteOffset(),
@@ -5519,7 +5519,7 @@ pub fn decoderRuntimeApplyRmsNormWeightDeviceInto(
 
 pub fn decoderRuntimeApplyLayerNormLinearArgmax(self: anytype, request: anytype) !?usize {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     const frame_active = hasActiveFrame(self.raw_decode_runtime);
     if (request.hidden_size == 0 or request.out_dim == 0) return null;
     if (request.norm_slot >= decoder_runtime_layer_norm_slot_capacity or request.linear_slot >= decoder_runtime_linear_slot_capacity) return null;
@@ -5546,7 +5546,7 @@ pub fn decoderRuntimeApplyLayerNormLinearArgmax(self: anytype, request: anytype)
         defer normed.deinit();
 
         var token_id_device: u32 = 0;
-        const device_rc = termite_metal_decode_runtime_apply_linear_argmax_device(
+        const device_rc = antfly_metal_decode_runtime_apply_linear_argmax_device(
             runtime,
             request.linear_slot,
             normed.deviceHandle(),
@@ -5563,7 +5563,7 @@ pub fn decoderRuntimeApplyLayerNormLinearArgmax(self: anytype, request: anytype)
     var token_id: u32 = 0;
     var input = try request.input.readView();
     defer input.deinit();
-    const rc = termite_metal_decode_runtime_apply_layer_norm_linear_argmax(
+    const rc = antfly_metal_decode_runtime_apply_layer_norm_linear_argmax(
         runtime,
         request.norm_slot,
         request.linear_slot,
@@ -5579,7 +5579,7 @@ pub fn decoderRuntimeApplyLayerNormLinearArgmax(self: anytype, request: anytype)
 
 pub fn decoderRuntimeApplyLayerNormLinear(self: anytype, request: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (request.hidden_size == 0 or request.out_dim == 0) return null;
     if (request.norm_slot >= decoder_runtime_layer_norm_slot_capacity or request.linear_slot >= decoder_runtime_linear_slot_capacity) return null;
     if (!rawLayerNormSlotPrepared(self, request.norm_slot)) return null;
@@ -5615,7 +5615,7 @@ pub fn decoderRuntimeApplyLayerNormLinear(self: anytype, request: anytype) !?Met
     errdefer std.heap.c_allocator.free(output);
     var input = try request.input.readView();
     defer input.deinit();
-    const rc = termite_metal_decode_runtime_apply_layer_norm_linear(
+    const rc = antfly_metal_decode_runtime_apply_layer_norm_linear(
         runtime,
         request.norm_slot,
         request.linear_slot,
@@ -5638,13 +5638,13 @@ pub fn decoderRuntimeApplyRmsNormLinearSample(self: anytype, request: anytype) !
 }
 
 fn decoderRuntimeApplyNormLinearSample(comptime rms: bool, self: anytype, request: anytype) !?usize {
-    const native_sample = if (rms) termite_metal_decode_runtime_apply_rms_norm_linear_sample_device else termite_metal_decode_runtime_apply_layer_norm_linear_sample_device;
-    const native_linear = if (rms) termite_metal_decode_runtime_apply_rms_norm_linear else termite_metal_decode_runtime_apply_layer_norm_linear;
+    const native_sample = if (rms) antfly_metal_decode_runtime_apply_rms_norm_linear_sample_device else antfly_metal_decode_runtime_apply_layer_norm_linear_sample_device;
+    const native_linear = if (rms) antfly_metal_decode_runtime_apply_rms_norm_linear else antfly_metal_decode_runtime_apply_layer_norm_linear;
     const norm_capacity = if (rms) decoder_runtime_rms_norm_slot_capacity else decoder_runtime_layer_norm_slot_capacity;
     const norm_prepared = if (rms) &self.raw_rms_norm_slots_prepared else &self.raw_layer_norm_slots_prepared;
     const norm_hidden_sizes = if (rms) &self.raw_rms_norm_slot_hidden_sizes else &self.raw_layer_norm_slot_hidden_sizes;
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (request.hidden_size == 0 or request.out_dim == 0) return null;
     if (request.norm_slot >= norm_capacity or request.linear_slot >= decoder_runtime_linear_slot_capacity) return null;
     if (!norm_prepared[request.norm_slot]) return null;
@@ -5726,7 +5726,7 @@ fn isTokenSuppressed(token_id: usize, suppress_token_ids: []const i32) bool {
 
 pub fn decoderRuntimeApplyRmsNormLinearArgmax(self: anytype, request: anytype) !?usize {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (request.hidden_size == 0 or request.out_dim == 0) return null;
     if (request.norm_slot >= decoder_runtime_rms_norm_slot_capacity or request.linear_slot >= decoder_runtime_linear_slot_capacity) return null;
     if (!rawRmsNormSlotPrepared(self, request.norm_slot)) return null;
@@ -5791,7 +5791,7 @@ pub fn decoderRuntimeApplyRmsNormLinearArgmax(self: anytype, request: anytype) !
         }
 
         var token_id_device: u32 = 0;
-        const device_rc = termite_metal_decode_runtime_apply_linear_argmax_device(
+        const device_rc = antfly_metal_decode_runtime_apply_linear_argmax_device(
             runtime,
             request.linear_slot,
             normed.deviceHandle(),
@@ -5827,7 +5827,7 @@ pub fn decoderRuntimeApplyRmsNormLinearArgmax(self: anytype, request: anytype) !
     var token_id: u32 = 0;
     var input = try request.input.readView();
     defer input.deinit();
-    const rc = termite_metal_decode_runtime_apply_rms_norm_linear_argmax(
+    const rc = antfly_metal_decode_runtime_apply_rms_norm_linear_argmax(
         runtime,
         request.norm_slot,
         request.linear_slot,
@@ -5843,7 +5843,7 @@ pub fn decoderRuntimeApplyRmsNormLinearArgmax(self: anytype, request: anytype) !
 
 pub fn decoderRuntimeEncodeRmsNormLinearArgmaxDevice(self: anytype, request: anytype) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     if (request.hidden_size == 0 or request.out_dim == 0) return false;
     if (request.norm_slot >= decoder_runtime_rms_norm_slot_capacity or request.linear_slot >= decoder_runtime_linear_slot_capacity) return false;
     if (!rawRmsNormSlotPrepared(self, request.norm_slot)) return false;
@@ -5861,7 +5861,7 @@ pub fn decoderRuntimeEncodeRmsNormLinearArgmaxDevice(self: anytype, request: any
     const raw_planned_layer_contract = RawPlannedLayerContract.fromContract(planned_layer_contract);
     const empty_suppress: []const i32 = &.{};
     const suppress_token_ids: []const i32 = if (@hasField(@TypeOf(request), "suppress_token_ids")) request.suppress_token_ids else empty_suppress;
-    const trace_decode = getenvBool("TERMITE_METAL_TRACE_DECODER_RUNTIME_DECODE");
+    const trace_decode = getenvBool("ANTFLY_METAL_TRACE_DECODER_RUNTIME_DECODE");
     if (linear_kind == .quantized) {
         const quant_kind = ensureQuantizedRuntimeLinearSlotPrepared(self, request.linear_slot, request.hidden_size, request.out_dim);
         const format = metalQuantFormatForKind(quant_kind);
@@ -5872,7 +5872,7 @@ pub fn decoderRuntimeEncodeRmsNormLinearArgmaxDevice(self: anytype, request: any
                 ensureQuantizedRuntimeLinearSlotPrepared(self, slot, request.hidden_size, request.out_dim) != .q6_k) return false;
             refine_linear_slot = slot;
         }
-        const rc = termite_metal_decode_runtime_encode_rms_norm_quantized_linear_argmax_device(
+        const rc = antfly_metal_decode_runtime_encode_rms_norm_quantized_linear_argmax_device(
             runtime,
             request.norm_slot,
             request.linear_slot,
@@ -5893,7 +5893,7 @@ pub fn decoderRuntimeEncodeRmsNormLinearArgmaxDevice(self: anytype, request: any
         );
         return rc == 0;
     }
-    const rc = termite_metal_decode_runtime_encode_rms_norm_linear_argmax_device(
+    const rc = antfly_metal_decode_runtime_encode_rms_norm_linear_argmax_device(
         runtime,
         request.norm_slot,
         request.linear_slot,
@@ -5915,8 +5915,8 @@ pub fn decoderRuntimeEncodeRmsNormLinearArgmaxDevice(self: anytype, request: any
 
 pub fn decoderRuntimeEncodeRmsNormLinearLogitsDevice(self: anytype, request: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    const trace_decode = getenvBool("TERMITE_METAL_TRACE_DECODER_RUNTIME_DECODE");
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    const trace_decode = getenvBool("ANTFLY_METAL_TRACE_DECODER_RUNTIME_DECODE");
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (request.hidden_size == 0 or request.out_dim == 0) return null;
     if (request.norm_slot >= decoder_runtime_rms_norm_slot_capacity or request.linear_slot >= decoder_runtime_linear_slot_capacity) return null;
     if (!rawRmsNormSlotPrepared(self, request.norm_slot)) return null;
@@ -5957,7 +5957,7 @@ pub fn decoderRuntimeEncodeRmsNormLinearLogitsDevice(self: anytype, request: any
     var logits = try MetalTensor.deviceAllocate(runtime, try std.math.mul(usize, request.out_dim, @sizeOf(f32)), .private, &.{ 1, @intCast(request.out_dim) });
     var published = false;
     defer if (!published) logits.deinit();
-    const rc = termite_metal_decode_runtime_encode_rms_norm_quantized_linear_logits_device(
+    const rc = antfly_metal_decode_runtime_encode_rms_norm_quantized_linear_logits_device(
         runtime,
         request.norm_slot,
         effective_slot,
@@ -6004,7 +6004,7 @@ fn runtimeLinearSlotSupportsDeviceApply(self: anytype, slot: usize, in_dim: usiz
 }
 
 fn tracePleResidualRuntimeEnabled() bool {
-    const raw = std.c.getenv("TERMITE_METAL_TRACE_GRAPH_FUSIONS") orelse return false;
+    const raw = std.c.getenv("ANTFLY_METAL_TRACE_GRAPH_FUSIONS") orelse return false;
     const value = std.mem.span(raw);
     return value.len != 0 and !std.mem.eql(u8, value, "0");
 }
@@ -6061,7 +6061,7 @@ pub fn decoderRuntimeApplyPleResidualDevice(self: anytype, request: anytype) !?M
         if (tracePleResidualRuntimeEnabled()) std.debug.print("metal_graph_fusion_trace: ple_residual runtime_early reason=no_runtime\n", .{});
         return null;
     };
-    if (termite_metal_decode_runtime_ready(runtime) == 0) {
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) {
         if (tracePleResidualRuntimeEnabled()) std.debug.print("metal_graph_fusion_trace: ple_residual runtime_early reason=runtime_not_ready\n", .{});
         return null;
     }
@@ -6115,7 +6115,7 @@ pub fn decoderRuntimeApplyPleResidualDevice(self: anytype, request: anytype) !?M
         const elements = try std.math.mul(usize, rows, request.hidden_size);
         var output = try MetalTensor.deviceAllocate(runtime, try std.math.mul(usize, elements, @sizeOf(f32)), .private, &out_shape);
         errdefer output.deinit();
-        const rc = termite_metal_decode_runtime_apply_ple_residual_quantized_device(
+        const rc = antfly_metal_decode_runtime_apply_ple_residual_quantized_device(
             runtime,
             @backingInt(quant),
             request.hidden.deviceHandle(),
@@ -6220,7 +6220,7 @@ pub fn decoderRuntimeApplyPleResidualDevice(self: anytype, request: anytype) !?M
 
 pub fn decoderRuntimeApplyAttentionOutputResidualDevice(self: anytype, request: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (request.rows == 0 or request.attention_input_size == 0 or request.hidden_size == 0) return null;
     if (request.attention_output.ndim() != 2 or request.residual.ndim() != 2) return null;
     if (@as(usize, @intCast(request.attention_output.dim(0))) != request.rows or
@@ -6255,7 +6255,7 @@ pub fn decoderRuntimeApplyAttentionOutputResidualDevice(self: anytype, request: 
     );
     errdefer output.deinit();
     const none = std.math.maxInt(usize);
-    const rc = termite_metal_decode_runtime_apply_attention_output_residual_device(
+    const rc = antfly_metal_decode_runtime_apply_attention_output_residual_device(
         runtime,
         @backingInt(linear_format),
         request.attention_output.deviceHandle(),
@@ -6285,7 +6285,7 @@ pub fn decoderRuntimeReadTokenId(self: anytype) !?usize {
 /// finished the frame. Count the wrapper's logical read, not a DMA transfer.
 pub fn readDecoderTokenId(runtime: *RawMetalDecodeRuntime) ?u32 {
     var token_id: u32 = 0;
-    const rc = termite_metal_decode_runtime_read_token_id(runtime, &token_id);
+    const rc = antfly_metal_decode_runtime_read_token_id(runtime, &token_id);
     if (rc != 0) return null;
     @import("../execution/transfer_audit.zig").download(@sizeOf(u32));
     return token_id;
@@ -6321,7 +6321,7 @@ fn argmaxSingleRowLogits(self: anytype, logits: MetalTensor, out_dim: usize, sup
 
 pub fn decoderRuntimeApplyLinearArgmax(self: anytype, request: anytype) !?usize {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (request.in_dim == 0 or request.out_dim == 0) return null;
     if (request.slot >= decoder_runtime_linear_slot_capacity) return null;
     if (!rawLinearSlotPrepared(self, request.slot)) return null;
@@ -6334,7 +6334,7 @@ pub fn decoderRuntimeApplyLinearArgmax(self: anytype, request: anytype) !?usize 
 
     if (request.input.isDevice()) {
         var token_id_device: u32 = 0;
-        const device_rc = termite_metal_decode_runtime_apply_linear_argmax_device(
+        const device_rc = antfly_metal_decode_runtime_apply_linear_argmax_device(
             runtime,
             request.slot,
             request.input.deviceHandle(),
@@ -6349,7 +6349,7 @@ pub fn decoderRuntimeApplyLinearArgmax(self: anytype, request: anytype) !?usize 
     var token_id: u32 = 0;
     var input = try request.input.readView();
     defer input.deinit();
-    const rc = termite_metal_decode_runtime_apply_linear_argmax(
+    const rc = antfly_metal_decode_runtime_apply_linear_argmax(
         runtime,
         request.slot,
         try tensorHostConstPtr(&input),
@@ -6368,8 +6368,8 @@ pub fn decoderRuntimeApplyLinearArgmax(self: anytype, request: anytype) !?usize 
 /// buffer. Returns false without touching the frame when preconditions fail.
 pub fn decoderRuntimeApplyLinearArgmaxFrameEncode(self: anytype, request: anytype) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
-    if (termite_metal_decode_runtime_has_active_frame(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_has_active_frame(runtime) == 0) return false;
     if (request.in_dim == 0 or request.out_dim == 0) return false;
     if (request.slot >= decoder_runtime_linear_slot_capacity) return false;
     if (!rawLinearSlotPrepared(self, request.slot)) return false;
@@ -6381,7 +6381,7 @@ pub fn decoderRuntimeApplyLinearArgmaxFrameEncode(self: anytype, request: anytyp
     if (@as(usize, @intCast(request.input.dim(1))) != request.in_dim) return false;
     if (!request.input.isDevice()) return false;
 
-    const rc = termite_metal_decode_runtime_apply_linear_argmax_device_frame_encode(
+    const rc = antfly_metal_decode_runtime_apply_linear_argmax_device_frame_encode(
         runtime,
         request.slot,
         request.input.deviceHandle(),
@@ -6417,7 +6417,7 @@ fn nextResidentSampleSeed(runtime: *RawMetalDecodeRuntime, token_history: []cons
 /// exact: the weighted radix cutoff retains the crossing token and every tie.
 pub fn decoderRuntimeResidentLogitsSamplingSupported(self: anytype, request: anytype) bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     if (request.linear_slot >= decoder_runtime_linear_slot_capacity or
         request.hidden_size == 0 or request.out_dim == 0 or request.top_k > 256) return false;
     if (!std.math.isFinite(request.temperature) or !std.math.isFinite(request.top_p) or
@@ -6442,13 +6442,13 @@ pub fn decoderRuntimeResidentLogitsSamplingSupported(self: anytype, request: any
     // The existing bounded top-k tail cannot apply softcap. Pure temperature
     // Gumbel and exact nucleus both apply it before sampling.
     if (request.final_logit_softcap > 0.0 and request.top_k > 0) return false;
-    if (exact_full_vocab_nucleus and termite_metal_decode_runtime_prepare_nucleus_sampling(runtime) != 0) return false;
+    if (exact_full_vocab_nucleus and antfly_metal_decode_runtime_prepare_nucleus_sampling(runtime) != 0) return false;
     return decoderRuntimeReserveSampleTailScratch(self, request.out_dim, request.top_k);
 }
 
 pub fn decoderRuntimeSampleResidentLogits(self: anytype, request: anytype) !?usize {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (request.linear_slot >= decoder_runtime_linear_slot_capacity or request.hidden_size == 0) return null;
     const exact_slot = exactLmHeadLinearSlot(self, request.linear_slot, request.hidden_size, request.out_dim);
     const main_slot_supports_logits = residentLmHeadMainSlotSupportsLogits(
@@ -6461,7 +6461,7 @@ pub fn decoderRuntimeSampleResidentLogits(self: anytype, request: anytype) !?usi
         // This entry point is installed only for MetalNativeProvider; count
         // every refusal as part of the release telemetry contract.
         self.raw_lm_head_q4_resident_sampling_rejections += 1;
-        if (getenvBool("TERMITE_METAL_TRACE_DECODER_RUNTIME_DECODE")) std.debug.print(
+        if (getenvBool("ANTFLY_METAL_TRACE_DECODER_RUNTIME_DECODE")) std.debug.print(
             "decoder-runtime-decode: rejected resident lm_head logits main_slot={d} exact_slot={?d}\n",
             .{ request.linear_slot, exact_slot },
         );
@@ -6482,7 +6482,7 @@ pub fn decoderRuntimeSampleResidentLogits(self: anytype, request: anytype) !?usi
     const penalty_count = penalty_entries.token_ids.len;
     const seed = nextResidentSampleSeed(runtime, request.token_history);
     var token_id: u32 = 0;
-    const rc = termite_metal_decode_runtime_sample_from_resident_logits(
+    const rc = antfly_metal_decode_runtime_sample_from_resident_logits(
         runtime,
         request.out_dim,
         request.temperature,
@@ -6507,7 +6507,7 @@ pub fn decoderRuntimeSampleResidentLogits(self: anytype, request: anytype) !?usi
 /// logits must already reside in the checkpoint-exact sample buffer.
 pub fn decoderRuntimeEncodeSampleResidentLogits(self: anytype, request: anytype) bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    const trace_decode = getenvBool("TERMITE_METAL_TRACE_DECODER_RUNTIME_DECODE");
+    const trace_decode = getenvBool("ANTFLY_METAL_TRACE_DECODER_RUNTIME_DECODE");
     if (!hasActiveFrame(runtime)) {
         if (trace_decode) std.debug.print("decoder-runtime-decode: nucleus-tail failure=no-active-frame\n", .{});
         return false;
@@ -6524,7 +6524,7 @@ pub fn decoderRuntimeEncodeSampleResidentLogits(self: anytype, request: anytype)
         return false;
     }
     const seed = nextResidentSampleSeed(runtime, request.token_history);
-    const rc = termite_metal_decode_runtime_encode_sample_from_resident_logits(
+    const rc = antfly_metal_decode_runtime_encode_sample_from_resident_logits(
         runtime,
         request.out_dim,
         request.temperature,
@@ -6550,7 +6550,7 @@ pub fn decoderRuntimeEncodeSampleResidentLogits(self: anytype, request: anytype)
 pub fn decoderRuntimeApplyActivation(self: anytype, request: anytype, stats: anytype) !?MetalTensor {
     const destination = preparedDecoderOutput(request);
     const runtime = self.raw_decode_runtime orelse return declinePreparedDecoderOutput(destination);
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return declinePreparedDecoderOutput(destination);
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return declinePreparedDecoderOutput(destination);
     if (request.dim == 0) return declinePreparedDecoderOutput(destination);
     if (request.input.ndim() != 2) return declinePreparedDecoderOutput(destination);
     const rows = @as(usize, @intCast(request.input.dim(0)));
@@ -6563,7 +6563,7 @@ pub fn decoderRuntimeApplyActivation(self: anytype, request: anytype, stats: any
         var output_device = try decoderPreparedOutputBuffer(runtime, elem_count * @sizeOf(f32), &shape, &.{request.input}, destination);
         errdefer retirePreparedDecoderOutput(&output_device, destination);
         stats.decoder_runtime_apply_activation_calls += 1;
-        const device_rc = termite_metal_decode_runtime_apply_activation_device(
+        const device_rc = antfly_metal_decode_runtime_apply_activation_device(
             runtime,
             @backingInt(request.kind),
             request.input.deviceHandle(),
@@ -6597,7 +6597,7 @@ pub fn decoderRuntimeApplyActivation(self: anytype, request: anytype, stats: any
     stats.decoder_runtime_apply_activation_calls += 1;
     var input = try request.input.readView();
     defer retirePreparedDecoderOutput(&input, destination);
-    const rc = termite_metal_decode_runtime_apply_activation(
+    const rc = antfly_metal_decode_runtime_apply_activation(
         runtime,
         @backingInt(request.kind),
         try tensorHostConstPtr(&input),
@@ -6610,11 +6610,11 @@ pub fn decoderRuntimeApplyActivation(self: anytype, request: anytype, stats: any
 
 pub fn decoderRuntimeApplyActivationDeviceInto(self: anytype, input: MetalTensor, kind: u32, rows: usize, dim: usize, output_override: MetalTensor) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (rows == 0 or dim == 0) return null;
     if (!input.isDevice() or !output_override.isDevice()) return null;
     if (input.elemCount() != rows * dim or output_override.elemCount() != rows * dim) return null;
-    const device_rc = termite_metal_decode_runtime_apply_activation_device(
+    const device_rc = antfly_metal_decode_runtime_apply_activation_device(
         runtime,
         kind,
         input.deviceHandle(),
@@ -6630,7 +6630,7 @@ pub fn decoderRuntimeApplyActivationDeviceInto(self: anytype, input: MetalTensor
 
 pub fn decoderRuntimeApplyGeluBackward(self: anytype, request: anytype, stats: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (request.dim == 0) return null;
     if (!request.input.isDevice() or !request.upstream_grad.isDevice()) return null;
     if (request.input.elemCount() != request.dim or request.upstream_grad.elemCount() != request.dim) return null;
@@ -6638,7 +6638,7 @@ pub fn decoderRuntimeApplyGeluBackward(self: anytype, request: anytype, stats: a
     var destination = (try PrimitiveDeviceOutput.bind(runtime, assigned, request.dim, request.input.shape(), .pooled_f32)) orelse return null;
     const output_device = destination.tensor;
     stats.decoder_runtime_apply_activation_calls += 1;
-    const device_rc = termite_metal_decode_runtime_apply_gelu_backward_device(
+    const device_rc = antfly_metal_decode_runtime_apply_gelu_backward_device(
         runtime,
         request.input.deviceHandle(),
         request.input.deviceByteOffset(),
@@ -6685,7 +6685,7 @@ pub fn decoderRuntimeFfnGeluBackwardChainInto(
     assigned: ?[5]MetalTensor,
 ) !?DecoderRuntimeFfnGeluBackwardChainResult {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (request.rows == 0 or request.hidden_size == 0 or request.intermediate_size == 0) return null;
     if (request.first_k == 0 or request.second_k == 0) return null;
     if (request.first_rhs_contract_axis > 1 or request.second_rhs_contract_axis > 1 or request.output_rhs_contract_axis > 1) return null;
@@ -6704,7 +6704,7 @@ pub fn decoderRuntimeFfnGeluBackwardChainInto(
     defer if (assigned == null and !published) for (&planes) |*plane| plane.deinit();
     const first, const second_branch, const upstream, const gelu, const output = planes;
     stats.decoder_runtime_apply_activation_calls += 1;
-    const rc = termite_metal_decode_runtime_ffn_gelu_backward_chain_f32_device(
+    const rc = antfly_metal_decode_runtime_ffn_gelu_backward_chain_f32_device(
         runtime,
         request.first_lhs.deviceHandle(),
         request.first_lhs.deviceByteOffset(),
@@ -6777,7 +6777,7 @@ pub fn decoderRuntimeFfnGeluBackwardOutputInto(
     assigned: ?[3]MetalTensor,
 ) !?DecoderRuntimeFfnGeluBackwardOutputResult {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (request.rows == 0 or request.hidden_size == 0 or request.intermediate_size == 0) return null;
     if (request.first_k != 1 or request.second_k == 0) return null;
     if (request.first_rhs_contract_axis > 1 or request.second_rhs_contract_axis > 1 or request.output_rhs_contract_axis > 1) return null;
@@ -6794,7 +6794,7 @@ pub fn decoderRuntimeFfnGeluBackwardOutputInto(
     defer if (assigned == null and !published) for (&planes) |*plane| plane.deinit();
     const first, const gelu, const output = planes;
     stats.decoder_runtime_apply_activation_calls += 1;
-    const rc = termite_metal_decode_runtime_ffn_gelu_backward_output_f32_device(
+    const rc = antfly_metal_decode_runtime_ffn_gelu_backward_output_f32_device(
         runtime,
         request.first_lhs.deviceHandle(),
         request.first_lhs.deviceByteOffset(),
@@ -6838,12 +6838,12 @@ pub fn decoderRuntimeApplyPrimitiveUnaryInto(self: anytype, input: MetalTensor, 
 
 fn decoderRuntimeApplyPrimitiveUnaryImpl(self: anytype, input: MetalTensor, activation_kind: u32, output_override: ?MetalTensor) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice() or input.dtype != .f32) return null;
     const dim = input.elemCount();
     if (dim == 0) return null;
     var output = (try PrimitiveDeviceOutput.bind(runtime, output_override, dim, input.shape(), .pooled_f32)) orelse return null;
-    const rc = termite_metal_decode_runtime_apply_activation_device(
+    const rc = antfly_metal_decode_runtime_apply_activation_device(
         runtime,
         activation_kind,
         input.deviceHandle(),
@@ -6858,16 +6858,16 @@ fn decoderRuntimeApplyPrimitiveUnaryImpl(self: anytype, input: MetalTensor, acti
 
 pub fn decoderRuntimeApplySoftmaxDeviceInto(self: anytype, input: MetalTensor, rows: usize, dim: usize, log_softmax: bool, output: MetalTensor) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     if (!input.isDevice() or !output.isDevice() or input.dtype != .f32 or output.dtype != .f32 or rows == 0 or dim == 0) return false;
     const count = std.math.mul(usize, rows, dim) catch return false;
     if (input.elemCount() != count or output.elemCount() != count) return false;
-    return termite_metal_decode_runtime_apply_softmax_device(runtime, input.deviceHandle(), input.deviceByteOffset(), rows, dim, @intFromBool(log_softmax), output.deviceHandle(), output.deviceByteOffset()) == 0;
+    return antfly_metal_decode_runtime_apply_softmax_device(runtime, input.deviceHandle(), input.deviceByteOffset(), rows, dim, @intFromBool(log_softmax), output.deviceHandle(), output.deviceByteOffset()) == 0;
 }
 
 pub fn decoderRuntimeApplySoftmaxDevice(self: anytype, input: MetalTensor, rows: usize, dim: usize, log_softmax: bool) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0 or !input.isDevice() or rows == 0 or dim == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !input.isDevice() or rows == 0 or dim == 0) return null;
     const count = std.math.mul(usize, rows, dim) catch return null;
     if (input.elemCount() != count) return null;
     var output = try MetalTensor.deviceAllocate(runtime, count * @sizeOf(f32), .private, input.shape());
@@ -6891,12 +6891,12 @@ pub fn decoderRuntimeSelectMoeRoutesDevice(
     route_weights: []f32,
 ) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0 or !logits.isDevice()) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !logits.isDevice()) return false;
     if (layer_index >= 32 or rows == 0 or num_experts == 0 or num_experts > 128 or top_k == 0 or top_k > 8 or top_k > num_experts) return false;
     const logits_count = std.math.mul(usize, rows, num_experts) catch return false;
     const route_count = std.math.mul(usize, rows, top_k) catch return false;
     if (logits.elemCount() != logits_count or route_ids.len != route_count or route_weights.len != route_count) return false;
-    return termite_metal_decode_runtime_select_moe_routes_device(
+    return antfly_metal_decode_runtime_select_moe_routes_device(
         runtime,
         layer_index,
         logits.deviceHandle(),
@@ -6920,11 +6920,11 @@ pub fn decoderRuntimeSelectMoeRoutesOptimisticDevice(
     logit_scale: f32,
 ) bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0 or !logits.isDevice()) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !logits.isDevice()) return false;
     if (layer_index >= 32 or rows != 1 or num_experts == 0 or num_experts > 128 or top_k == 0 or top_k > 8 or top_k > num_experts) return false;
     const logits_count = std.math.mul(usize, rows, num_experts) catch return false;
     if (logits.elemCount() != logits_count) return false;
-    return termite_metal_decode_runtime_select_moe_routes_device(
+    return antfly_metal_decode_runtime_select_moe_routes_device(
         runtime,
         layer_index,
         logits.deviceHandle(),
@@ -6952,11 +6952,11 @@ pub fn decoderRuntimeSelectMoeRoutesBufferedDevice(
     logit_scale: f32,
 ) bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0 or !logits.isDevice()) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !logits.isDevice()) return false;
     if (layer_index >= 32 or rows == 0 or num_experts == 0 or num_experts > 128 or top_k == 0 or top_k > 8 or top_k > num_experts) return false;
     const logits_count = std.math.mul(usize, rows, num_experts) catch return false;
     if (logits.elemCount() != logits_count) return false;
-    return termite_metal_decode_runtime_select_moe_routes_buffered_device(
+    return antfly_metal_decode_runtime_select_moe_routes_buffered_device(
         runtime,
         layer_index,
         logits.deviceHandle(),
@@ -6972,13 +6972,13 @@ pub const MoeCheckpointError = error{MoeCheckpointUnavailable};
 
 pub fn decoderRuntimeBeginMoeCheckpoint(self: anytype, layer_count: usize) bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    return termite_metal_decode_runtime_begin_moe_checkpoint(runtime, layer_count) == 0;
+    return antfly_metal_decode_runtime_begin_moe_checkpoint(runtime, layer_count) == 0;
 }
 
 pub fn decoderRuntimeFinishMoeCheckpoint(self: anytype, layer_count: usize, top_k: usize) MoeCheckpointError!u64 {
     const runtime = self.raw_decode_runtime orelse return error.MoeCheckpointUnavailable;
     var miss_mask: u64 = 0;
-    if (termite_metal_decode_runtime_finish_moe_checkpoint(runtime, layer_count, top_k, &miss_mask) != 0) {
+    if (antfly_metal_decode_runtime_finish_moe_checkpoint(runtime, layer_count, top_k, &miss_mask) != 0) {
         return error.MoeCheckpointUnavailable;
     }
     return miss_mask;
@@ -6986,7 +6986,7 @@ pub fn decoderRuntimeFinishMoeCheckpoint(self: anytype, layer_count: usize, top_
 
 pub fn decoderRuntimeNoteMoeCheckpointReplay(self: anytype) bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    return termite_metal_decode_runtime_note_moe_checkpoint_replay(runtime) == 0;
+    return antfly_metal_decode_runtime_note_moe_checkpoint_replay(runtime) == 0;
 }
 
 /// Publish a fail-closed expert-id -> arena-slot directory for one MoE layer.
@@ -6998,9 +6998,9 @@ pub fn decoderRuntimePublishMoeExpertSlotMap(
     expert_to_slot: []const u32,
 ) bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     if (layer_index >= 32 or expert_to_slot.len == 0 or expert_to_slot.len > 128) return false;
-    return termite_metal_decode_runtime_publish_moe_expert_slot_map(
+    return antfly_metal_decode_runtime_publish_moe_expert_slot_map(
         runtime,
         layer_index,
         expert_to_slot.ptr,
@@ -7020,8 +7020,8 @@ pub fn decoderRuntimePrepareMoeQ4_0SlotArena(
     inter_size: usize,
 ) bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
-    return termite_metal_decode_runtime_prepare_moe_q4_0_slot_arena(
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
+    return antfly_metal_decode_runtime_prepare_moe_q4_0_slot_arena(
         runtime,
         layer_index,
         slot_count,
@@ -7042,10 +7042,10 @@ pub fn decoderRuntimeUploadMoeQ4_0Slots(
     expert_stride: usize,
 ) bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     const expected = std.math.mul(usize, slot_indices.len, expert_stride) catch return false;
     if (slot_bytes.len != expected) return false;
-    return termite_metal_decode_runtime_upload_moe_q4_0_slots(
+    return antfly_metal_decode_runtime_upload_moe_q4_0_slots(
         runtime,
         layer_index,
         slot_indices.ptr,
@@ -7068,13 +7068,13 @@ pub fn decoderRuntimeMoeForwardQ4_0SlotsDevice(
     expert_scale: ?MetalTensor,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0 or !input.isDevice()) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !input.isDevice()) return null;
     if (expert_scale) |scale| if (!scale.isDevice() or scale.elemCount() != num_experts) return null;
     const output_count = std.math.mul(usize, rows, hidden_size) catch return null;
     if (input.elemCount() != output_count) return null;
     var output = try MetalTensor.deviceAllocate(runtime, output_count * @sizeOf(f32), .private, input.shape());
     errdefer output.deinit();
-    const rc = termite_metal_decode_runtime_moe_forward_q4_0_slots_device(
+    const rc = antfly_metal_decode_runtime_moe_forward_q4_0_slots_device(
         runtime,
         layer_index,
         input.deviceHandle(),
@@ -7173,7 +7173,7 @@ pub fn decoderRuntimeMoeForwardQ4_0MappedDevice(
     expert_scale: ?MetalTensor,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0 or !input.isDevice()) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !input.isDevice()) return null;
     if (rows != 1 or gate.format != .q4_0 or up.format != .q4_0 or down.format != .q4_0) return null;
     if (gate.expert_count != num_experts or up.expert_count != num_experts or down.expert_count != num_experts) return null;
     if (expert_scale) |scale| if (!scale.isDevice() or scale.elemCount() != num_experts) return null;
@@ -7181,7 +7181,7 @@ pub fn decoderRuntimeMoeForwardQ4_0MappedDevice(
     if (input.elemCount() != output_count) return null;
     var output = try MetalTensor.deviceAllocate(runtime, output_count * @sizeOf(f32), .private, input.shape());
     errdefer output.deinit();
-    const rc = termite_metal_decode_runtime_moe_forward_q4_0_mapped_device(
+    const rc = antfly_metal_decode_runtime_moe_forward_q4_0_mapped_device(
         runtime,
         layer_index,
         gate.slot,
@@ -7229,14 +7229,14 @@ pub fn decoderRuntimePrewarmMappedMoeLayer0(
     num_experts: usize,
 ) ?ops.A4bMappedLayer0PrewarmResult {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0 or layer_index != 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or layer_index != 0) return null;
     if (gate.format != .q4_0 or up.format != .q4_0 or down.format != .q4_0) return null;
     if (gate.expert_count != num_experts or up.expert_count != num_experts or down.expert_count != num_experts) return null;
     var result = ops.A4bMappedLayer0PrewarmResult{
         .logical_bytes = 0,
         .page_touches = 0,
     };
-    if (termite_metal_decode_runtime_prewarm_mapped_moe_layer0(
+    if (antfly_metal_decode_runtime_prewarm_mapped_moe_layer0(
         runtime,
         layer_index,
         gate.slot,
@@ -7269,13 +7269,13 @@ pub fn decoderRuntimeMaskedBceWithLogitsLossDevice(
     output_shape: []const i32,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!logits.isDevice() or !labels.isDevice() or !mask.isDevice()) return null;
     const elem_count = logits.elemCount();
     if (elem_count == 0 or labels.elemCount() != elem_count or mask.elemCount() != elem_count) return null;
     var output_device = try MetalTensor.deviceAllocate(runtime, @sizeOf(f32), .private, output_shape);
     errdefer output_device.deinit();
-    const rc = termite_metal_decode_runtime_masked_bce_with_logits_loss_device(
+    const rc = antfly_metal_decode_runtime_masked_bce_with_logits_loss_device(
         runtime,
         logits.deviceHandle(),
         logits.deviceByteOffset(),
@@ -7310,13 +7310,13 @@ pub fn decoderRuntimeMaskedBceWithLogitsBackwardDevice(
     mean_reduction: bool,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!logits.isDevice() or !labels.isDevice() or !mask.isDevice() or !upstream.isDevice()) return null;
     const elem_count = logits.elemCount();
     if (elem_count == 0 or labels.elemCount() != elem_count or mask.elemCount() != elem_count or upstream.elemCount() == 0) return null;
     var output_device = try MetalTensor.deviceAllocate(runtime, elem_count * @sizeOf(f32), .private, logits.shape());
     errdefer output_device.deinit();
-    const rc = termite_metal_decode_runtime_masked_bce_with_logits_backward_device(
+    const rc = antfly_metal_decode_runtime_masked_bce_with_logits_backward_device(
         runtime,
         logits.deviceHandle(),
         logits.deviceByteOffset(),
@@ -7351,13 +7351,13 @@ pub fn decoderRuntimeReduceLastDimDeviceInto(self: anytype, input: MetalTensor, 
 
 fn decoderRuntimeReduceLastDimDeviceImpl(self: anytype, input: MetalTensor, rows: usize, dim: usize, kind: u32, output_shape: []const i32, output_override: ?MetalTensor) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice() or input.dtype != .f32) return null;
     if (rows == 0 or dim == 0 or kind > 2) return null;
     if (rows > std.math.maxInt(usize) / dim) return null;
     if (input.elemCount() != rows * dim) return null;
     var output = (try PrimitiveDeviceOutput.bind(runtime, output_override, rows, output_shape, .pooled_f32)) orelse return null;
-    const rc = termite_metal_decode_runtime_reduce_last_dim_device(
+    const rc = antfly_metal_decode_runtime_reduce_last_dim_device(
         runtime,
         input.deviceHandle(),
         input.deviceByteOffset(),
@@ -7372,14 +7372,14 @@ fn decoderRuntimeReduceLastDimDeviceImpl(self: anytype, input: MetalTensor, rows
 
 pub fn decoderRuntimeMultiplyReduceLastDimDevice(self: anytype, lhs: MetalTensor, rhs: MetalTensor, rows: usize, dim: usize, output_shape: []const i32) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!lhs.isDevice() or !rhs.isDevice()) return null;
     if (rows == 0 or dim == 0) return null;
     if (rows > std.math.maxInt(usize) / dim) return null;
     if (lhs.elemCount() != rows * dim or rhs.elemCount() != rows * dim) return null;
     var output_device = try MetalTensor.deviceAllocate(runtime, rows * @sizeOf(f32), .private, output_shape);
     errdefer output_device.deinit();
-    const rc = termite_metal_decode_runtime_multiply_reduce_last_dim_device(
+    const rc = antfly_metal_decode_runtime_multiply_reduce_last_dim_device(
         runtime,
         lhs.deviceHandle(),
         lhs.deviceByteOffset(),
@@ -7441,13 +7441,13 @@ fn decoderRuntimeReduceAxisF32DeviceImpl(
     output_override: ?MetalTensor,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice() or input.dtype != .f32) return null;
     if (rank == 0 or rank > metal_tensor.max_dims or out_strides.len < rank or input_strides_for_out.len < rank) return null;
     if (input_elems == 0 or output_elems == 0 or reduce_dim == 0 or reduce_stride == 0 or kind > 2) return null;
     if (input.elemCount() != input_elems) return null;
     var output = (try PrimitiveDeviceOutput.bind(runtime, output_override, output_elems, output_shape, .pooled_f32)) orelse return null;
-    const rc = termite_metal_decode_runtime_reduce_axis_f32_device(
+    const rc = antfly_metal_decode_runtime_reduce_axis_f32_device(
         runtime,
         input.deviceHandle(),
         input.deviceByteOffset(),
@@ -7475,14 +7475,14 @@ pub fn decoderRuntimeBroadcastLastDimDeviceInto(self: anytype, input: MetalTenso
 
 fn decoderRuntimeBroadcastLastDimDeviceImpl(self: anytype, input: MetalTensor, rows: usize, in_dim: usize, out_dim: usize, output_shape: []const i32, output_override: ?MetalTensor) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice() or input.dtype != .f32) return null;
     if (rows == 0 or in_dim == 0 or out_dim == 0) return null;
     if (in_dim != 1 and in_dim != out_dim) return null;
     if (rows > std.math.maxInt(usize) / in_dim or rows > std.math.maxInt(usize) / out_dim) return null;
     if (input.elemCount() != rows * in_dim) return null;
     var output = (try PrimitiveDeviceOutput.bind(runtime, output_override, rows * out_dim, output_shape, .pooled_f32)) orelse return null;
-    const rc = termite_metal_decode_runtime_broadcast_last_dim_device(
+    const rc = antfly_metal_decode_runtime_broadcast_last_dim_device(
         runtime,
         input.deviceHandle(),
         input.deviceByteOffset(),
@@ -7506,14 +7506,14 @@ pub fn decoderRuntimeBroadcastF32Device(
     output_shape: []const i32,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice()) return null;
     if (rank == 0 or rank > metal_tensor.max_dims or out_strides.len < rank or input_strides_for_out.len < rank) return null;
     if (input_elems == 0 or output_elems == 0) return null;
     if (input.elemCount() != input_elems) return null;
     var output_device = try MetalTensor.deviceAllocate(runtime, output_elems * @sizeOf(f32), .private, output_shape);
     errdefer output_device.deinit();
-    const rc = termite_metal_decode_runtime_broadcast_f32_device(
+    const rc = antfly_metal_decode_runtime_broadcast_f32_device(
         runtime,
         input.deviceHandle(),
         input.deviceByteOffset(),
@@ -7536,13 +7536,13 @@ pub fn decoderRuntimeGatherAxis0F32_2DDeviceInto(self: anytype, input: MetalTens
 }
 inline fn decoderRuntimeGatherAxis0F32_2DDeviceImpl(self: anytype, input: MetalTensor, indices: MetalTensor, rows: usize, cols: usize, index_count: usize, output_shape: []const i32, output_override: ?MetalTensor) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice() or input.dtype != .f32 or !indices.isDevice()) return null;
     if (rows == 0 or cols == 0 or index_count == 0) return null;
     if (rows > std.math.maxInt(usize) / cols or index_count > std.math.maxInt(usize) / cols) return null;
     if (input.elemCount() != rows * cols or indices.elemCount() != index_count) return null;
     var output = (try PrimitiveDeviceOutput.bind(runtime, output_override, index_count * cols, output_shape, .pooled_f32)) orelse return null;
-    const rc = termite_metal_decode_runtime_gather_axis0_f32_2d_device(
+    const rc = antfly_metal_decode_runtime_gather_axis0_f32_2d_device(
         runtime,
         input.deviceHandle(),
         input.deviceByteOffset(),
@@ -7568,7 +7568,7 @@ pub fn decoderRuntimeGatherAxis0AddBiasF32_2DDevice(
     output_shape: []const i32,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice() or !bias.isDevice() or !indices.isDevice()) return null;
     if (rows == 0 or cols == 0 or index_count == 0) return null;
     if (rows > std.math.maxInt(usize) / cols or index_count > std.math.maxInt(usize) / cols) return null;
@@ -7614,7 +7614,7 @@ pub fn gatherAddBiasDeviceInto(self: anytype, inputs: [3]MetalTensor, rows: usiz
 }
 
 fn gatherAddBiasDevice(runtime: *RawMetalDecodeRuntime, input: MetalTensor, bias: MetalTensor, indices: MetalTensor, rows: usize, cols: usize, index_count: usize, output: MetalTensor) c_int {
-    return termite_metal_decode_runtime_gather_axis0_add_bias_f32_2d_device(
+    return antfly_metal_decode_runtime_gather_axis0_add_bias_f32_2d_device(
         runtime,
         input.deviceHandle(),
         input.deviceByteOffset(),
@@ -7641,7 +7641,7 @@ pub fn decoderRuntimeGlinerWordEmbeddingsF32Device(
     output_shape: []const i32,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!hidden.isDevice() or !words_mask.isDevice()) return null;
     if (batch == 0 or seq_len == 0 or hidden_size == 0 or num_words == 0) return null;
     const token_count = try std.math.mul(usize, batch, seq_len);
@@ -7651,7 +7651,7 @@ pub fn decoderRuntimeGlinerWordEmbeddingsF32Device(
     if (hidden.elemCount() != hidden_elems or words_mask.elemCount() != token_count) return null;
     var output_device = try MetalTensor.deviceAllocate(runtime, output_elems * @sizeOf(f32), .private, output_shape);
     errdefer output_device.deinit();
-    const rc = termite_metal_decode_runtime_gliner_word_embeddings_f32_device(
+    const rc = antfly_metal_decode_runtime_gliner_word_embeddings_f32_device(
         runtime,
         hidden.deviceHandle(),
         hidden.deviceByteOffset(),
@@ -7671,13 +7671,13 @@ pub fn decoderRuntimeGlinerWordEmbeddingsF32Device(
 /// null after releasing its output; this path never materializes host data.
 pub fn requireGlinerBoundaryReady(runtime: ?*anyopaque) !void {
     if (comptime !build_options.enable_metal) return error.UnsupportedGlinerBoundaryDevice;
-    if (termite_metal_decode_runtime_gliner_boundary_ready(runtime) == 0)
+    if (antfly_metal_decode_runtime_gliner_boundary_ready(runtime) == 0)
         return error.UnsupportedGlinerBoundaryDevice;
 }
 
-extern fn termite_metal_decode_runtime_gliner_boundary_ready(runtime: ?*anyopaque) c_int;
+extern fn antfly_metal_decode_runtime_gliner_boundary_ready(runtime: ?*anyopaque) c_int;
 
-extern fn termite_metal_gliner_boundary_safe_compile_failure_test(probe: *const fn (*anyopaque) callconv(.c) c_int) c_int;
+extern fn antfly_metal_gliner_boundary_safe_compile_failure_test(probe: *const fn (*anyopaque) callconv(.c) c_int) c_int;
 
 test "strict GLiNER boundary rejects failed safe compilation before dispatch allocation" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
@@ -7707,7 +7707,7 @@ test "strict GLiNER boundary rejects failed safe compilation before dispatch all
         }
     };
     const before = metal_tensor.memoryStatsSnapshot();
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_gliner_boundary_safe_compile_failure_test(Probe.strict));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_gliner_boundary_safe_compile_failure_test(Probe.strict));
     const after = metal_tensor.memoryStatsSnapshot();
     try std.testing.expectEqual(before.device_owned_buffers_created, after.device_owned_buffers_created);
     try std.testing.expectEqual(before.device_owned_live_bytes, after.device_owned_live_bytes);
@@ -7740,7 +7740,7 @@ pub fn decoderRuntimeGlinerBoundaryIntoDevice(
 ) !bool {
     try requireGlinerBoundaryReady(self.raw_decode_runtime);
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     const layout = try request.layout();
     var handles: [ops.gliner_boundary_device.max_inputs]?*anyopaque = @splat(null);
     var offsets: [ops.gliner_boundary_device.max_inputs]usize = @splat(0);
@@ -7760,11 +7760,11 @@ pub fn decoderRuntimeGlinerBoundaryIntoDevice(
     if (!output.isDevice() or output.dtype != .f32 or output.elemCount() != layout.output_elements)
         return error.InvalidBoundaryDeviceShape;
     const params = request.params();
-    const rc = termite_metal_decode_runtime_gliner_boundary_device(runtime, &handles, &offsets, &bytes, &params, output.deviceHandle(), output.deviceByteOffset(), layout.output_elements, layout.work_items, @intFromBool(layout.simd_groups));
+    const rc = antfly_metal_decode_runtime_gliner_boundary_device(runtime, &handles, &offsets, &bytes, &params, output.deviceHandle(), output.deviceByteOffset(), layout.output_elements, layout.work_items, @intFromBool(layout.simd_groups));
     return rc == 0;
 }
 
-extern fn termite_metal_decode_runtime_gliner_boundary_device(
+extern fn antfly_metal_decode_runtime_gliner_boundary_device(
     runtime: ?*anyopaque,
     input_handles: [*]const ?*anyopaque,
     input_offsets: [*]const usize,
@@ -7794,7 +7794,7 @@ pub fn decoderRuntimeConcatWordsInto(self: anytype, a: MetalTensor, b: MetalTens
     const output_count = try std.math.mul(usize, rows, try std.math.add(usize, dim_a, dim_b));
     if (output_count > std.math.maxInt(u32) / words or output.elemCount() != output_count or
         a.elemCount() != try std.math.mul(usize, rows, dim_a) or b.elemCount() != try std.math.mul(usize, rows, dim_b)) return false;
-    const rc = termite_metal_decode_runtime_concat_lastdim_f32_2d_device(
+    const rc = antfly_metal_decode_runtime_concat_lastdim_f32_2d_device(
         runtime,
         a.deviceHandle(),
         a.deviceByteOffset(),
@@ -7811,7 +7811,7 @@ pub fn decoderRuntimeConcatWordsInto(self: anytype, a: MetalTensor, b: MetalTens
 }
 inline fn decoderRuntimeConcatLastDimF32_2DDeviceImpl(self: anytype, a: MetalTensor, b: MetalTensor, rows: usize, dim_a: usize, dim_b: usize, output_shape: []const i32) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!a.isDevice() or !b.isDevice()) return null;
     if (rows == 0 or dim_a == 0 or dim_b == 0) return null;
     if (a.elemCount() != try std.math.mul(usize, rows, dim_a)) return null;
@@ -7836,7 +7836,7 @@ pub fn decoderRuntimeGlinerGruCombineF32Device(
     output_shape: []const i32,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!label_embeddings.isDevice() or !gi.isDevice() or !gh.isDevice()) return null;
     if (rows == 0 or dim == 0) return null;
     const count = try std.math.mul(usize, rows, dim);
@@ -7844,7 +7844,7 @@ pub fn decoderRuntimeGlinerGruCombineF32Device(
     if (label_embeddings.elemCount() != count or gi.elemCount() != gate_count or gh.elemCount() != gate_count) return null;
     var output_device = try MetalTensor.deviceAllocate(runtime, count * @sizeOf(f32), .private, output_shape);
     errdefer output_device.deinit();
-    const rc = termite_metal_decode_runtime_gliner_gru_combine_f32_device(
+    const rc = antfly_metal_decode_runtime_gliner_gru_combine_f32_device(
         runtime,
         label_embeddings.deviceHandle(),
         label_embeddings.deviceByteOffset(),
@@ -7870,14 +7870,14 @@ pub fn decoderRuntimeArgmaxAxisF32Device(
     output_shape: []const i32,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice()) return null;
     if (outer == 0 or axis_dim == 0 or inner == 0) return null;
     if (outer > std.math.maxInt(usize) / axis_dim or outer * axis_dim > std.math.maxInt(usize) / inner or outer > std.math.maxInt(usize) / inner) return null;
     if (input.elemCount() != outer * axis_dim * inner) return null;
     var output_device = try MetalTensor.deviceAllocate(runtime, outer * inner * @sizeOf(f32), .private, output_shape);
     errdefer output_device.deinit();
-    const rc = termite_metal_decode_runtime_argmax_axis_f32_device(
+    const rc = antfly_metal_decode_runtime_argmax_axis_f32_device(
         runtime,
         input.deviceHandle(),
         input.deviceByteOffset(),
@@ -7904,11 +7904,11 @@ pub fn decoderRuntimeCumulativeSumF32Device(self: anytype, input: MetalTensor, a
     }
     var output = try MetalTensor.deviceAllocateTyped(std.heap.c_allocator, runtime, input.dtype, .private, input.shape());
     errdefer output.deinit();
-    const rc = termite_metal_decode_runtime_cumulative_sum_f32_device(runtime, input.deviceHandle(), input.deviceByteOffset(), outer, @intCast(input.shape()[axis]), inner, @intFromBool(exclusive), @intFromBool(reverse), @backingInt(input.dtype), output.deviceHandle(), output.deviceByteOffset());
+    const rc = antfly_metal_decode_runtime_cumulative_sum_f32_device(runtime, input.deviceHandle(), input.deviceByteOffset(), outer, @intCast(input.shape()[axis]), inner, @intFromBool(exclusive), @intFromBool(reverse), @backingInt(input.dtype), output.deviceHandle(), output.deviceByteOffset());
     return finishDeviceOutput(&output, rc);
 }
 
-pub extern fn termite_metal_decode_runtime_cumulative_sum_f32_device(runtime: ?*anyopaque, input: ?*anyopaque, input_offset: usize, outer: usize, width: usize, inner: usize, exclusive: u32, reverse: u32, integer: u32, output: ?*anyopaque, output_offset: usize) c_int;
+pub extern fn antfly_metal_decode_runtime_cumulative_sum_f32_device(runtime: ?*anyopaque, input: ?*anyopaque, input_offset: usize, outer: usize, width: usize, inner: usize, exclusive: u32, reverse: u32, integer: u32, output: ?*anyopaque, output_offset: usize) c_int;
 
 pub fn decoderRuntimeGatherTypedDevice(self: anytype, input: MetalTensor, indices: MetalTensor, axis: u8, shape: []const i32) !?MetalTensor {
     return decoderRuntimeGatherTypedDeviceImpl(self, input, indices, axis, shape, null);
@@ -7934,13 +7934,13 @@ fn decoderRuntimeGatherTypedDeviceImpl(self: anytype, input: MetalTensor, indice
         @intCast(input.dtype.byteSize()),
         @backingInt(indices.dtype),
     };
-    const rc = termite_metal_decode_runtime_gather_typed_device(runtime, input.deviceHandle(), input.deviceByteOffset(), input.deviceByteLen(), indices.deviceHandle(), indices.deviceByteOffset(), indices.deviceByteLen(), output.deviceHandle(), output.deviceByteOffset(), output.deviceByteLen(), &params);
+    const rc = antfly_metal_decode_runtime_gather_typed_device(runtime, input.deviceHandle(), input.deviceByteOffset(), input.deviceByteLen(), indices.deviceHandle(), indices.deviceByteOffset(), indices.deviceByteLen(), output.deviceHandle(), output.deviceByteOffset(), output.deviceByteLen(), &params);
     if (assigned != null) return if (rc == 0) output else null;
     return finishDeviceOutput(&output, rc);
 }
 pub extern fn antfly_metal_gelu_backward_ready(runtime: ?*RawMetalDecodeRuntime) c_int;
 pub extern fn antfly_metal_typed_gather_ready(runtime: ?*RawMetalDecodeRuntime) c_int;
-extern fn termite_metal_decode_runtime_gather_typed_device(runtime: ?*anyopaque, input: ?*anyopaque, input_offset: usize, input_bytes: usize, indices: ?*anyopaque, indices_offset: usize, indices_bytes: usize, output: ?*anyopaque, output_offset: usize, output_bytes: usize, params: *const [6]u32) c_int;
+extern fn antfly_metal_decode_runtime_gather_typed_device(runtime: ?*anyopaque, input: ?*anyopaque, input_offset: usize, input_bytes: usize, indices: ?*anyopaque, indices_offset: usize, indices_bytes: usize, output: ?*anyopaque, output_offset: usize, output_bytes: usize, params: *const [6]u32) c_int;
 
 pub fn decoderRuntimeIntegerBinaryDevice(self: anytype, lhs: MetalTensor, rhs: MetalTensor, kind: u32) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
@@ -7966,10 +7966,10 @@ pub fn decoderRuntimeIntegerBinaryDevice(self: anytype, lhs: MetalTensor, rhs: M
         params[15 + i] = std.math.cast(u32, plan.lhs_strides[i]) orelse return error.InvalidTensorShape;
         params[23 + i] = std.math.cast(u32, plan.rhs_strides[i]) orelse return error.InvalidTensorShape;
     }
-    const rc = termite_metal_decode_runtime_integer_binary_device(runtime, lhs.deviceHandle(), lhs.deviceByteOffset(), lhs.deviceByteLen(), rhs.deviceHandle(), rhs.deviceByteOffset(), rhs.deviceByteLen(), output.deviceHandle(), output.deviceByteOffset(), output.deviceByteLen(), &params);
+    const rc = antfly_metal_decode_runtime_integer_binary_device(runtime, lhs.deviceHandle(), lhs.deviceByteOffset(), lhs.deviceByteLen(), rhs.deviceHandle(), rhs.deviceByteOffset(), rhs.deviceByteLen(), output.deviceHandle(), output.deviceByteOffset(), output.deviceByteLen(), &params);
     return finishDeviceOutput(&output, rc);
 }
-extern fn termite_metal_decode_runtime_integer_binary_device(runtime: ?*anyopaque, lhs: ?*anyopaque, lhs_offset: usize, lhs_bytes: usize, rhs: ?*anyopaque, rhs_offset: usize, rhs_bytes: usize, output: ?*anyopaque, output_offset: usize, output_bytes: usize, params: *const [31]u32) c_int;
+extern fn antfly_metal_decode_runtime_integer_binary_device(runtime: ?*anyopaque, lhs: ?*anyopaque, lhs_offset: usize, lhs_bytes: usize, rhs: ?*anyopaque, rhs_offset: usize, rhs_bytes: usize, output: ?*anyopaque, output_offset: usize, output_bytes: usize, params: *const [31]u32) c_int;
 
 pub fn decoderRuntimeSliceTypedDevice(self: anytype, input: MetalTensor, plan: @import("../ops/slice_plan.zig").Plan) !?MetalTensor {
     return decoderRuntimeSliceTypedDeviceImpl(self, input, plan, null);
@@ -7994,10 +7994,10 @@ inline fn decoderRuntimeSliceTypedDeviceImpl(self: anytype, input: MetalTensor, 
         params[4 + axis] = std.math.cast(i64, plan.divisors[axis]) orelse return error.InvalidTensorShape;
         params[12 + axis] = plan.strides[axis];
     }
-    const rc = termite_metal_decode_runtime_slice_typed_device(runtime, input.deviceHandle(), input.deviceByteOffset(), input.deviceByteLen(), output.tensor.deviceHandle(), output.tensor.deviceByteOffset(), output.tensor.deviceByteLen(), &params);
+    const rc = antfly_metal_decode_runtime_slice_typed_device(runtime, input.deviceHandle(), input.deviceByteOffset(), input.deviceByteLen(), output.tensor.deviceHandle(), output.tensor.deviceByteOffset(), output.tensor.deviceByteLen(), &params);
     return output.finish(rc);
 }
-extern fn termite_metal_decode_runtime_slice_typed_device(runtime: ?*anyopaque, input: ?*anyopaque, input_offset: usize, input_bytes: usize, output: ?*anyopaque, output_offset: usize, output_bytes: usize, params: *const [20]i64) c_int;
+extern fn antfly_metal_decode_runtime_slice_typed_device(runtime: ?*anyopaque, input: ?*anyopaque, input_offset: usize, input_bytes: usize, output: ?*anyopaque, output_offset: usize, output_bytes: usize, params: *const [20]i64) c_int;
 
 pub fn decoderRuntimeSelectTypedDevice(self: anytype, inputs: [3]MetalTensor, plan: @import("../ops/binary_broadcast.zig").SelectionPlan, broadcast: bool) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
@@ -8019,31 +8019,31 @@ pub fn decoderRuntimeSelectTypedDevice(self: anytype, inputs: [3]MetalTensor, pl
         params[5 + axis] = std.math.cast(u32, plan.divisors[axis]) orelse return error.InvalidTensorShape;
         for (0..3) |operand| params[13 + operand * 8 + axis] = std.math.cast(u32, plan.strides[operand][axis]) orelse return error.InvalidTensorShape;
     }
-    const rc = termite_metal_decode_runtime_select_typed_device(runtime, inputs[0].deviceHandle(), inputs[0].deviceByteOffset(), inputs[0].deviceByteLen(), inputs[1].deviceHandle(), inputs[1].deviceByteOffset(), inputs[1].deviceByteLen(), inputs[2].deviceHandle(), inputs[2].deviceByteOffset(), inputs[2].deviceByteLen(), output.deviceHandle(), output.deviceByteOffset(), output.deviceByteLen(), &params);
+    const rc = antfly_metal_decode_runtime_select_typed_device(runtime, inputs[0].deviceHandle(), inputs[0].deviceByteOffset(), inputs[0].deviceByteLen(), inputs[1].deviceHandle(), inputs[1].deviceByteOffset(), inputs[1].deviceByteLen(), inputs[2].deviceHandle(), inputs[2].deviceByteOffset(), inputs[2].deviceByteLen(), output.deviceHandle(), output.deviceByteOffset(), output.deviceByteLen(), &params);
     return finishDeviceOutput(&output, rc);
 }
-extern fn termite_metal_decode_runtime_select_typed_device(runtime: ?*anyopaque, cond: ?*anyopaque, cond_offset: usize, cond_bytes: usize, yes: ?*anyopaque, yes_offset: usize, yes_bytes: usize, no: ?*anyopaque, no_offset: usize, no_bytes: usize, output: ?*anyopaque, output_offset: usize, output_bytes: usize, params: *const [37]u32) c_int;
+extern fn antfly_metal_decode_runtime_select_typed_device(runtime: ?*anyopaque, cond: ?*anyopaque, cond_offset: usize, cond_bytes: usize, yes: ?*anyopaque, yes_offset: usize, yes_bytes: usize, no: ?*anyopaque, no_offset: usize, no_bytes: usize, output: ?*anyopaque, output_offset: usize, output_bytes: usize, params: *const [37]u32) c_int;
 
 pub fn decoderRuntimeCastTypedDevice(self: anytype, input: MetalTensor, dtype: @import("metal_tensor.zig").DType) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
     var output = try MetalTensor.deviceAllocateTyped(std.heap.c_allocator, runtime, dtype, .private, input.shape());
     errdefer output.deinit();
     if (input.elemCount() == 0) return output;
-    const rc = termite_metal_decode_runtime_cast_typed_device(runtime, input.deviceHandle(), input.deviceByteOffset(), output.deviceHandle(), output.deviceByteOffset(), input.elemCount(), @backingInt(input.dtype), @backingInt(dtype));
+    const rc = antfly_metal_decode_runtime_cast_typed_device(runtime, input.deviceHandle(), input.deviceByteOffset(), output.deviceHandle(), output.deviceByteOffset(), input.elemCount(), @backingInt(input.dtype), @backingInt(dtype));
     return finishDeviceOutput(&output, rc);
 }
-extern fn termite_metal_decode_runtime_cast_typed_device(runtime: ?*anyopaque, input: ?*anyopaque, input_offset: usize, output: ?*anyopaque, output_offset: usize, count: usize, source_dtype: u32, target_dtype: u32) c_int;
+extern fn antfly_metal_decode_runtime_cast_typed_device(runtime: ?*anyopaque, input: ?*anyopaque, input_offset: usize, output: ?*anyopaque, output_offset: usize, count: usize, source_dtype: u32, target_dtype: u32) c_int;
 
 /// f32 <-> IEEE half on the device. Half tensors use 2-byte `.i16` storage;
 /// only this cast interprets their bits.
 pub fn decoderRuntimeCastHalfDevice(self: anytype, input: MetalTensor, to_half: bool) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0 or !input.isDevice()) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !input.isDevice()) return null;
     if (input.dtype != (if (to_half) @import("metal_tensor.zig").DType.f32 else .i16)) return null;
     var output = try MetalTensor.deviceAllocateTyped(std.heap.c_allocator, runtime, if (to_half) .i16 else .f32, .private, input.shape());
     errdefer output.deinit();
     if (input.elemCount() == 0) return output;
-    const rc = termite_metal_decode_runtime_cast_typed_device(runtime, input.deviceHandle(), input.deviceByteOffset(), output.deviceHandle(), output.deviceByteOffset(), input.elemCount(), if (to_half) 0 else 7, if (to_half) 7 else 0);
+    const rc = antfly_metal_decode_runtime_cast_typed_device(runtime, input.deviceHandle(), input.deviceByteOffset(), output.deviceHandle(), output.deviceByteOffset(), input.elemCount(), if (to_half) 0 else 7, if (to_half) 7 else 0);
     return finishDeviceOutput(&output, rc);
 }
 fn metalSdpaRuntimeSucceeded(rc: c_int) !bool {
@@ -8059,7 +8059,7 @@ test "metal runtime SDPA required threadgroup failure does not fall back" {
 
 pub fn decoderRuntimeSdpaF32Device(self: anytype, request: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!request.q.isDevice() or !request.k.isDevice() or !request.v.isDevice()) return null;
     if (request.batch == 0 or request.seq_len == 0 or request.num_heads == 0 or request.head_dim == 0) return null;
     const hidden = std.math.mul(usize, request.num_heads, request.head_dim) catch return null;
@@ -8086,7 +8086,7 @@ pub fn decoderRuntimeSdpaF32Device(self: anytype, request: anytype) !?MetalTenso
     errdefer output_device.deinit();
     var bias_mut: ?MetalTensor = if (bias_tensor) |tensor| tensor else null;
     var mask_mut: ?MetalTensor = if (mask_tensor) |tensor| tensor else null;
-    const rc = termite_metal_decode_runtime_sdpa_f32_device(
+    const rc = antfly_metal_decode_runtime_sdpa_f32_device(
         runtime,
         request.q.deviceHandle(),
         request.q.deviceByteOffset(),
@@ -8134,7 +8134,7 @@ pub fn decoderRuntimeApplyNomicSdpaF32Into(
     output: MetalTensor,
 ) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0 or !hasActiveFrame(runtime)) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !hasActiveFrame(runtime)) return false;
     if (!q.isDevice() or !k.isDevice() or !v.isDevice() or !output.isDevice() or
         batch == 0 or seq_len == 0 or num_heads == 0 or head_dim == 0)
     {
@@ -8154,7 +8154,7 @@ pub fn decoderRuntimeApplyNomicSdpaF32Into(
     if (mask_mut) |*mask_tensor| {
         if (!mask_tensor.isDevice() or mask_tensor.elemCount() != rows) return false;
     }
-    return metalSdpaRuntimeSucceeded(termite_metal_decode_runtime_sdpa_f32_device(
+    return metalSdpaRuntimeSucceeded(antfly_metal_decode_runtime_sdpa_f32_device(
         runtime,
         q.deviceHandle(),
         q.deviceByteOffset(),
@@ -8190,7 +8190,7 @@ pub fn decoderRuntimeFlorenceWindowPackF32Device(
     window_size: usize,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice()) return null;
     if (batch == 0 or height == 0 or width == 0 or dim == 0 or window_size == 0) return null;
     if (input.elemCount() != batch * height * width * dim) return null;
@@ -8206,7 +8206,7 @@ pub fn decoderRuntimeFlorenceWindowPackF32Device(
     const output_shape = [_]i32{ @intCast(out_rows), @intCast(dim) };
     var output_device = try MetalTensor.deviceAllocate(runtime, out_rows * dim * @sizeOf(f32), .private, &output_shape);
     errdefer output_device.deinit();
-    const rc = termite_metal_decode_runtime_florence_window_pack_f32_device(
+    const rc = antfly_metal_decode_runtime_florence_window_pack_f32_device(
         runtime,
         input.deviceHandle(),
         input.deviceByteOffset(),
@@ -8231,7 +8231,7 @@ pub fn decoderRuntimeFlorenceWindowUnpackF32Device(
     window_size: usize,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice()) return null;
     if (batch == 0 or height == 0 or width == 0 or dim == 0 or window_size == 0) return null;
     const pad_h = (window_size - (height % window_size)) % window_size;
@@ -8247,7 +8247,7 @@ pub fn decoderRuntimeFlorenceWindowUnpackF32Device(
     const output_shape = [_]i32{ @intCast(out_rows), @intCast(dim) };
     var output_device = try MetalTensor.deviceAllocate(runtime, out_rows * dim * @sizeOf(f32), .private, &output_shape);
     errdefer output_device.deinit();
-    const rc = termite_metal_decode_runtime_florence_window_unpack_f32_device(
+    const rc = antfly_metal_decode_runtime_florence_window_unpack_f32_device(
         runtime,
         input.deviceHandle(),
         input.deviceByteOffset(),
@@ -8271,7 +8271,7 @@ pub fn decoderRuntimeFlorenceChannelAttentionF32Device(
     groups: usize,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!qkv.isDevice()) return null;
     if (batch == 0 or seq_len == 0 or dim == 0 or groups == 0 or dim % groups != 0) return null;
     if (qkv.elemCount() != batch * seq_len * dim * 3) return null;
@@ -8279,7 +8279,7 @@ pub fn decoderRuntimeFlorenceChannelAttentionF32Device(
     const output_shape = [_]i32{ @intCast(out_rows), @intCast(dim) };
     var output_device = try MetalTensor.deviceAllocate(runtime, out_rows * dim * @sizeOf(f32), .private, &output_shape);
     errdefer output_device.deinit();
-    const rc = termite_metal_decode_runtime_florence_channel_attention_f32_device(
+    const rc = antfly_metal_decode_runtime_florence_channel_attention_f32_device(
         runtime,
         qkv.deviceHandle(),
         qkv.deviceByteOffset(),
@@ -8321,11 +8321,11 @@ comptime {
 /// instead of rereading them per query, which matters at the 512-token rows
 /// Laya trains on; they only cover head_dim multiples of 8 up to 64
 /// (ModernBERT and head layers both use 64), and that's also the only shape
-/// the flash kernels' dropout mask is wired into. TERMITE_METAL_DISABLE_FLASH_TRAINING_ATTENTION
+/// the flash kernels' dropout mask is wired into. ANTFLY_METAL_DISABLE_FLASH_TRAINING_ATTENTION
 /// forces the serial kernels back on for bisecting.
 pub fn modernBertFlashTrainingAttentionEligible(head_dim: u32) bool {
     return head_dim % 8 == 0 and head_dim <= 64 and
-        !getenvFlagEnabled("TERMITE_METAL_DISABLE_FLASH_TRAINING_ATTENTION");
+        !getenvFlagEnabled("ANTFLY_METAL_DISABLE_FLASH_TRAINING_ATTENTION");
 }
 
 /// ModernBERT training attention over device-resident packed [Q;K;V] and an
@@ -8376,7 +8376,7 @@ pub fn decoderRuntimeModernBertTrainingAttentionV1Device(
         .dropout_seed = dropout_seed,
     };
     const flash_eligible = modernBertFlashTrainingAttentionEligible(attrs.head_dim);
-    const rc = if (flash_eligible) termite_metal_decode_runtime_segment_training_attention_flash_v1(
+    const rc = if (flash_eligible) antfly_metal_decode_runtime_segment_training_attention_flash_v1(
         runtime,
         qkv.deviceHandle(),
         qkv.deviceByteOffset(),
@@ -8389,7 +8389,7 @@ pub fn decoderRuntimeModernBertTrainingAttentionV1Device(
         storage.deviceHandle(),
         storage.deviceByteOffset() + output_bytes,
         &params,
-    ) else termite_metal_decode_runtime_segment_training_attention_v1(
+    ) else antfly_metal_decode_runtime_segment_training_attention_v1(
         runtime,
         qkv.deviceHandle(),
         qkv.deviceByteOffset(),
@@ -8478,7 +8478,7 @@ fn trainingAttentionDispatch(runtime: *RawMetalDecodeRuntime, refs: *const [10]D
     // Every dispatch rejects external frames, owns its command buffer and
     // waits for completion. Caller watchdog coverage is retained through this
     // wait and cleanup; cancellation is observed between bounded waves.
-    switch (termite_metal_decode_runtime_deberta_training_attention_v1_dispatch(runtime, refs, params)) {
+    switch (antfly_metal_decode_runtime_deberta_training_attention_v1_dispatch(runtime, refs, params)) {
         0 => {},
         -1 => return error.InvalidDebertaTrainingAttentionShape,
         -2 => return error.UnsupportedDebertaTrainingAttentionProfile,
@@ -8514,7 +8514,7 @@ pub fn decoderRuntimeDebertaTrainingAttentionV1Device(
     if (!std.meta.eql(admitted, checked)) return error.InvalidDebertaTrainingAttentionPlan;
     const runtime = self.raw_decode_runtime orelse return error.UnsupportedDebertaTrainingAttentionProfile;
     if (hasActiveFrame(runtime) or hasSubmittedFrame(runtime)) return error.ResidentTrainingExternalFrame;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return error.UnsupportedDebertaTrainingAttentionProfile;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return error.UnsupportedDebertaTrainingAttentionProfile;
     const layout = try attrs.layout();
     const qkv_shape = [_]i32{ @intCast(layout.qkv_rows), @intCast(layout.hidden) };
     const relative_shape = [_]i32{ @intCast(layout.relative_packed_rows), @intCast(layout.hidden) };
@@ -8527,7 +8527,7 @@ pub fn decoderRuntimeDebertaTrainingAttentionV1Device(
     const decoded = try @import("../ops/deberta_training_attention.zig").validateControl(attrs, control_values, .{ .control = control });
     // This compiles a separate safe-math library. Missing support fails before
     // output/scratch allocation; it never retries the legacy fast library.
-    if (termite_metal_decode_runtime_deberta_training_attention_v1_ready(runtime) == 0)
+    if (antfly_metal_decode_runtime_deberta_training_attention_v1_ready(runtime) == 0)
         return error.UnsupportedDebertaTrainingAttentionProfile;
     try trainingAttentionCheck(control);
 
@@ -8693,7 +8693,7 @@ fn relativeMaskLayout(mask_tensor: ?MetalTensor, request: anytype) ?u32 {
 
 pub fn decoderRuntimeDisentangledRelativeAttentionF32Device(self: anytype, request: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!request.q.isDevice() or !request.k.isDevice() or !request.v.isDevice() or !request.q_r.isDevice() or !request.k_r.isDevice()) return null;
     if (request.batch == 0 or request.seq_len == 0 or request.num_heads == 0 or request.head_dim == 0) return null;
     if (request.seq_len > std.math.maxInt(usize) / 2) return null;
@@ -8716,7 +8716,7 @@ pub fn decoderRuntimeDisentangledRelativeAttentionF32Device(self: anytype, reque
     var destination = (try PrimitiveDeviceOutput.bind(runtime, assigned, total, &output_shape, .pooled_f32)) orelse return null;
     const output_device = destination.tensor;
     var mask_mut: ?MetalTensor = if (mask_tensor) |tensor| tensor else null;
-    const rc = termite_metal_decode_runtime_disentangled_relative_attention_f32_device(
+    const rc = antfly_metal_decode_runtime_disentangled_relative_attention_f32_device(
         runtime,
         request.q.deviceHandle(),
         request.q.deviceByteOffset(),
@@ -8749,7 +8749,7 @@ pub fn decoderRuntimeDisentangledRelativeAttentionF32Device(self: anytype, reque
 
 pub fn decoderRuntimeDisentangledRelativeAttentionBackwardF32Device(self: anytype, request: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!request.q.isDevice() or !request.k.isDevice() or !request.v.isDevice() or
         !request.q_r.isDevice() or !request.k_r.isDevice() or !request.d_out.isDevice()) return null;
     if (request.batch == 0 or request.seq_len == 0 or request.num_heads == 0 or request.head_dim == 0) return null;
@@ -8776,7 +8776,7 @@ pub fn decoderRuntimeDisentangledRelativeAttentionBackwardF32Device(self: anytyp
     const base = packed_out.deviceByteOffset();
     const f: usize = @sizeOf(f32);
     var mask_mut: ?MetalTensor = if (mask_tensor) |t| t else null;
-    const rc = termite_metal_decode_runtime_disentangled_relative_attention_backward_f32_device(
+    const rc = antfly_metal_decode_runtime_disentangled_relative_attention_backward_f32_device(
         runtime,
         request.q.deviceHandle(),
         request.q.deviceByteOffset(),
@@ -8847,7 +8847,7 @@ fn decoderRuntimeTransposeF32DeviceImpl(
     output_override: ?MetalTensor,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice() or input.dtype != .f32) return null;
     const rank = input_shape.len;
     if (rank == 0 or rank > 8 or perm_u8.len != rank or output_shape.len != rank) return null;
@@ -8900,7 +8900,7 @@ fn decoderRuntimeTransposeF32DeviceImpl(
     }
 
     var output = (try PrimitiveDeviceOutput.bind(runtime, output_override, total, output_shape, .pooled_f32)) orelse return null;
-    const rc = termite_metal_decode_runtime_transpose_f32_device(
+    const rc = antfly_metal_decode_runtime_transpose_f32_device(
         runtime,
         input.deviceHandle(),
         input.deviceByteOffset(),
@@ -8975,13 +8975,13 @@ pub const Gemm = struct {
 /// unavailable or rejects the shapes.
 pub fn decoderRuntimeGemmF32Device(self: anytype, lhs: MetalTensor, rhs: MetalTensor, output: MetalTensor, gemm: Gemm) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     if (!lhs.isDevice() or !rhs.isDevice() or !output.isDevice()) return false;
     const lhs_elems = std.math.mul(usize, gemm.batch, std.math.mul(usize, gemm.m, gemm.k) catch return false) catch return false;
     const rhs_elems = std.math.mul(usize, gemm.batch, std.math.mul(usize, gemm.n, gemm.k) catch return false) catch return false;
     const output_elems = std.math.mul(usize, gemm.batch, std.math.mul(usize, gemm.m, gemm.n) catch return false) catch return false;
     if (lhs.elemCount() != lhs_elems or rhs.elemCount() != rhs_elems or output.elemCount() != output_elems) return false;
-    return termite_metal_decode_runtime_gemm_f32_device(
+    return antfly_metal_decode_runtime_gemm_f32_device(
         runtime,
         lhs.deviceHandle(),
         lhs.deviceByteOffset(),
@@ -9012,7 +9012,7 @@ fn decoderRuntimeDotGeneral2DF32DeviceImpl(
     allocator: ?std.mem.Allocator,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!lhs.isDevice() or !rhs.isDevice() or lhs.dtype != .f32 or rhs.dtype != .f32) return null;
     const rows = std.math.cast(i32, m) orelse return null;
     const columns = std.math.cast(i32, n) orelse return null;
@@ -9022,7 +9022,7 @@ fn decoderRuntimeDotGeneral2DF32DeviceImpl(
     if (elements > std.math.maxInt(u32) or lhs.elemCount() != m * k or rhs.elemCount() != n * k) return null;
     const out_shape = [_]i32{ rows, columns };
     var output = (try PrimitiveDeviceOutput.bind(runtime, output_override, elements, &out_shape, if (allocator) |owner| .{ .fresh_f32 = owner } else .pooled_f32)) orelse return null;
-    const rc = termite_metal_decode_runtime_dot_general_2d_f32_device(
+    const rc = antfly_metal_decode_runtime_dot_general_2d_f32_device(
         runtime,
         lhs.deviceHandle(),
         lhs.deviceByteOffset(),
@@ -9050,7 +9050,7 @@ pub fn decoderRuntimeDotGeneral2DManyF32DeviceInto(
     rhs_contract_axis: u32,
 ) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     const count = lhs.len;
     if (count < 2 or count > 8 or rhs.len != count or outputs.len != count) return false;
     if (m == 0 or n == 0 or k == 0 or rhs_contract_axis > 1) return false;
@@ -9072,7 +9072,7 @@ pub fn decoderRuntimeDotGeneral2DManyF32DeviceInto(
         rhs_offsets[idx] = rhs[idx].deviceByteOffset();
         output_offsets[idx] = outputs[idx].deviceByteOffset();
     }
-    const rc = termite_metal_decode_runtime_dot_general_2d_many_f32_device(
+    const rc = antfly_metal_decode_runtime_dot_general_2d_many_f32_device(
         runtime,
         &lhs_handles,
         &lhs_offsets,
@@ -9103,7 +9103,7 @@ pub fn decoderRuntimeGlinerBoundaryPackedQkvDeviceInto(
     hidden: usize,
 ) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0 or !hasActiveFrame(runtime)) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !hasActiveFrame(runtime)) return false;
     if (rows == 0 or hidden == 0 or rows > std.math.maxInt(i32) or hidden > std.math.maxInt(i32)) return false;
     const output_elements = try std.math.mul(usize, rows, hidden);
     if (!input.isDevice() or input.elemCount() != try std.math.mul(usize, rows, hidden) or
@@ -9112,7 +9112,7 @@ pub fn decoderRuntimeGlinerBoundaryPackedQkvDeviceInto(
     for (biases, outputs) |bias, output| {
         if (!bias.isDevice() or bias.elemCount() != hidden or !output.isDevice() or output.elemCount() != output_elements) return false;
     }
-    const rc = termite_metal_decode_runtime_gliner_boundary_packed_qkv_device(
+    const rc = antfly_metal_decode_runtime_gliner_boundary_packed_qkv_device(
         runtime,
         input.deviceHandle(),
         input.deviceByteOffset(),
@@ -9138,7 +9138,7 @@ pub fn decoderRuntimeGlinerBoundaryPackedQkvDeviceInto(
     return rc == 0;
 }
 
-extern fn termite_metal_decode_runtime_gliner_boundary_packed_qkv_device(
+extern fn antfly_metal_decode_runtime_gliner_boundary_packed_qkv_device(
     runtime: ?*anyopaque,
     input: ?*anyopaque,
     input_offset: usize,
@@ -9163,22 +9163,22 @@ extern fn termite_metal_decode_runtime_gliner_boundary_packed_qkv_device(
 ) c_int;
 
 pub fn decoderRuntimeGlinerBoundaryFusedFfnAvailable(runtime: ?*RawMetalDecodeRuntime) bool {
-    return termite_metal_decode_runtime_gliner_boundary_fused_ffn_ready(runtime) != 0;
+    return antfly_metal_decode_runtime_gliner_boundary_fused_ffn_ready(runtime) != 0;
 }
 
-extern fn termite_metal_decode_runtime_gliner_boundary_fused_ffn_ready(runtime: ?*RawMetalDecodeRuntime) c_int;
+extern fn antfly_metal_decode_runtime_gliner_boundary_fused_ffn_ready(runtime: ?*RawMetalDecodeRuntime) c_int;
 
-extern fn termite_metal_gliner_boundary_fused_ffn_availability_test(base_ready: c_int, gelu_ready: c_int, norm_ready: c_int, norm_width: usize, norm_max_threads: usize) c_int;
+extern fn antfly_metal_gliner_boundary_fused_ffn_availability_test(base_ready: c_int, gelu_ready: c_int, norm_ready: c_int, norm_width: usize, norm_max_threads: usize) c_int;
 
 test "strict GLiNER fused FFN availability fails closed before reservation" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    try std.testing.expectEqual(@as(c_int, 1), termite_metal_gliner_boundary_fused_ffn_availability_test(1, 1, 1, 32, 32));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_gliner_boundary_fused_ffn_availability_test(0, 1, 1, 32, 32));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_gliner_boundary_fused_ffn_availability_test(1, 0, 1, 32, 32));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_gliner_boundary_fused_ffn_availability_test(1, 1, 0, 32, 32));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_gliner_boundary_fused_ffn_availability_test(1, 1, 1, 16, 32));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_gliner_boundary_fused_ffn_availability_test(1, 1, 1, 64, 64));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_gliner_boundary_fused_ffn_availability_test(1, 1, 1, 32, 31));
+    try std.testing.expectEqual(@as(c_int, 1), antfly_metal_gliner_boundary_fused_ffn_availability_test(1, 1, 1, 32, 32));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_gliner_boundary_fused_ffn_availability_test(0, 1, 1, 32, 32));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_gliner_boundary_fused_ffn_availability_test(1, 0, 1, 32, 32));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_gliner_boundary_fused_ffn_availability_test(1, 1, 0, 32, 32));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_gliner_boundary_fused_ffn_availability_test(1, 1, 1, 16, 32));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_gliner_boundary_fused_ffn_availability_test(1, 1, 1, 64, 64));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_gliner_boundary_fused_ffn_availability_test(1, 1, 1, 32, 31));
 }
 
 pub fn decoderRuntimeGlinerBoundaryFusedFfnDeviceInto(self: anytype, request: anytype) !bool {
@@ -9196,7 +9196,7 @@ pub fn decoderRuntimeGlinerBoundaryFusedFfnDeviceInto(self: anytype, request: an
         request.second_weight.elemCount() != try std.math.mul(usize, request.hidden, request.intermediate) or request.second_bias.elemCount() != request.hidden or
         request.norm_weight.elemCount() != request.hidden or request.norm_bias.elemCount() != request.hidden or
         request.first_product.elemCount() != intermediate_elements or request.second_product.elemCount() != hidden_elements or request.output.elemCount() != hidden_elements) return false;
-    return termite_metal_decode_runtime_gliner_boundary_fused_ffn_device(
+    return antfly_metal_decode_runtime_gliner_boundary_fused_ffn_device(
         runtime,
         request.input.deviceHandle(),
         request.input.deviceByteOffset(),
@@ -9227,7 +9227,7 @@ pub fn decoderRuntimeGlinerBoundaryFusedFfnDeviceInto(self: anytype, request: an
     ) == 0;
 }
 
-extern fn termite_metal_decode_runtime_gliner_boundary_fused_ffn_device(
+extern fn antfly_metal_decode_runtime_gliner_boundary_fused_ffn_device(
     runtime: ?*anyopaque,
     input: ?*anyopaque,
     input_offset: usize,
@@ -9267,7 +9267,7 @@ pub fn decoderRuntimeDotGeneralRank1F32Device(
     rhs_contract_axis: u32,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!lhs.isDevice() or !rhs.isDevice()) return null;
     if (m == 0 or n == 0 or k == 0 or rhs_contract_axis > 1) return null;
     if (k != 1 and n != 1) return null;
@@ -9276,7 +9276,7 @@ pub fn decoderRuntimeDotGeneralRank1F32Device(
     const out_shape = [_]i32{ @intCast(m), @intCast(n) };
     var output_device = try MetalTensor.deviceAllocate(runtime, m * n * @sizeOf(f32), .private, &out_shape);
     errdefer output_device.deinit();
-    const rc = termite_metal_decode_runtime_dot_general_rank1_f32_device(
+    const rc = antfly_metal_decode_runtime_dot_general_rank1_f32_device(
         runtime,
         lhs.deviceHandle(),
         lhs.deviceByteOffset(),
@@ -9326,7 +9326,7 @@ pub fn decoderRuntimeLoraLinearF32Device(
     scale: f32,
 ) !?LoraLinearF32DeviceResult {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice() or !base.isDevice() or !lora_a.isDevice() or !lora_b.isDevice()) return null;
     for ([_]usize{ rows, in_dim, rank, out_dim }) |extent| if (extent == 0 or extent > std.math.maxInt(i32)) return null;
     if (input.elemCount() != try std.math.mul(usize, rows, in_dim) or base.elemCount() != try std.math.mul(usize, rows, out_dim)) return null;
@@ -9335,7 +9335,7 @@ pub fn decoderRuntimeLoraLinearF32Device(
     var published = false;
     defer if (!published) for (&planes) |*plane| plane.deinit();
     const after_a, const after_b, const output = planes;
-    const rc = termite_metal_decode_runtime_lora_linear_f32_device(
+    const rc = antfly_metal_decode_runtime_lora_linear_f32_device(
         runtime,
         input.deviceHandle(),
         input.deviceByteOffset(),
@@ -9396,7 +9396,7 @@ pub fn decoderRuntimeLoraLinearBackwardF32DeviceInto(
     assigned: ?[3]MetalTensor,
 ) !?LoraLinearBackwardF32DeviceResult {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice() or !after_a.isDevice() or !lora_b.isDevice() or !output_grad.isDevice()) return null;
     if (rows == 0 or in_dim == 0 or rank == 0 or out_dim == 0) return null;
     if (input.elemCount() != rows * in_dim or after_a.elemCount() != rows * rank) return null;
@@ -9405,8 +9405,8 @@ pub fn decoderRuntimeLoraLinearBackwardF32DeviceInto(
     var published = false;
     defer if (assigned == null and !published) for (&planes) |*plane| plane.deinit();
     const grad_after_a, const grad_a, const grad_b = planes;
-    const rc = if (rank == 1 and !getenvBool("TERMITE_METAL_DISABLE_LORA_BACKWARD_RANK1_FUSED"))
-        termite_metal_decode_runtime_lora_backward_rank1_f32_device(
+    const rc = if (rank == 1 and !getenvBool("ANTFLY_METAL_DISABLE_LORA_BACKWARD_RANK1_FUSED"))
+        antfly_metal_decode_runtime_lora_backward_rank1_f32_device(
             runtime,
             input.deviceHandle(),
             input.deviceByteOffset(),
@@ -9428,7 +9428,7 @@ pub fn decoderRuntimeLoraLinearBackwardF32DeviceInto(
             grad_b.deviceByteOffset(),
         )
     else
-        termite_metal_decode_runtime_lora_backward_f32_device(
+        antfly_metal_decode_runtime_lora_backward_f32_device(
             runtime,
             input.deviceHandle(),
             input.deviceByteOffset(),
@@ -9485,7 +9485,7 @@ pub fn decoderRuntimeLoraLinearBackwardBF32DeviceInto(
     assigned: ?[2]MetalTensor,
 ) !?LoraLinearBackwardBF32DeviceResult {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!after_a.isDevice() or !lora_b.isDevice() or !output_grad.isDevice()) return null;
     if (rows == 0 or rank == 0 or out_dim == 0) return null;
     if (after_a.elemCount() != rows * rank) return null;
@@ -9494,7 +9494,7 @@ pub fn decoderRuntimeLoraLinearBackwardBF32DeviceInto(
     var published = false;
     defer if (assigned == null and !published) for (&planes) |*plane| plane.deinit();
     const grad_after_a, const grad_b_transposed = planes;
-    const rc = termite_metal_decode_runtime_lora_backward_b_f32_device(
+    const rc = antfly_metal_decode_runtime_lora_backward_b_f32_device(
         runtime,
         after_a.deviceHandle(),
         after_a.deviceByteOffset(),
@@ -9532,7 +9532,7 @@ pub fn decoderRuntimeDotGeneralBatchedF32Device(
     output_shape: []const i32,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!lhs.isDevice() or !rhs.isDevice()) return null;
     if (batch_count == 0 or m == 0 or n == 0 or k == 0 or rhs_contract_axis > 1 or output_shape.len == 0) return null;
     if (batch_count > std.math.maxInt(usize) / m or batch_count * m > std.math.maxInt(usize) / k or
@@ -9544,7 +9544,7 @@ pub fn decoderRuntimeDotGeneralBatchedF32Device(
     if (lhs.elemCount() != batch_count * m * k or rhs.elemCount() != batch_count * n * k) return null;
     var output_device = try MetalTensor.deviceAllocate(runtime, batch_count * m * n * @sizeOf(f32), .private, output_shape);
     errdefer output_device.deinit();
-    const rc = termite_metal_decode_runtime_dot_general_batched_f32_device(
+    const rc = antfly_metal_decode_runtime_dot_general_batched_f32_device(
         runtime,
         lhs.deviceHandle(),
         lhs.deviceByteOffset(),
@@ -9570,7 +9570,7 @@ pub fn decoderRuntimeScatterAddAxis0F32Device(
     dim: usize,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!values.isDevice() or !indices.isDevice() or values.dtype != .f32) return null;
     const index_type: u32 = switch (indices.dtype) {
         .f32 => 0,
@@ -9584,7 +9584,7 @@ pub fn decoderRuntimeScatterAddAxis0F32Device(
     const out_shape = [_]i32{ @intCast(out_rows), @intCast(dim) };
     var output_device = try MetalTensor.deviceAllocate(runtime, out_rows * dim * @sizeOf(f32), .private, &out_shape);
     errdefer output_device.deinit();
-    const rc = termite_metal_decode_runtime_scatter_add_axis0_f32_device(
+    const rc = antfly_metal_decode_runtime_scatter_add_axis0_f32_device(
         runtime,
         values.deviceHandle(),
         values.deviceByteOffset(),
@@ -9606,7 +9606,7 @@ pub fn decoderRuntimeScatterAddAxis0F32Device(
 
 pub fn decoderRuntimeConv1dF32Device(self: anytype, request: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!request.input.isDevice() or !request.weight.isDevice()) return null;
     if (request.batch == 0 or request.in_channels == 0 or request.out_channels == 0 or request.time_steps == 0 or request.kernel_size == 0 or request.stride == 0) return null;
     const out_time = kernel_geometry.convolutionOutput(request.time_steps, request.kernel_size, request.stride, request.padding) catch return null;
@@ -9621,7 +9621,7 @@ pub fn decoderRuntimeConv1dF32Device(self: anytype, request: anytype) !?MetalTen
     var output_device = try MetalTensor.deviceAllocate(runtime, request.batch * request.out_channels * out_time * @sizeOf(f32), .private, &out_shape);
     errdefer output_device.deinit();
     var bias_mut: ?MetalTensor = if (bias_tensor) |tensor| tensor else null;
-    const rc = termite_metal_decode_runtime_conv1d_f32_device(
+    const rc = antfly_metal_decode_runtime_conv1d_f32_device(
         runtime,
         request.input.deviceHandle(),
         request.input.deviceByteOffset(),
@@ -9646,7 +9646,7 @@ pub fn decoderRuntimeConv1dF32Device(self: anytype, request: anytype) !?MetalTen
 
 pub fn decoderRuntimeConv2dF32Device(self: anytype, request: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!request.input.isDevice() or !request.weight.isDevice()) return null;
     if (request.batch == 0 or request.in_channels == 0 or request.out_channels == 0 or request.height == 0 or request.width == 0 or request.kernel_h == 0 or request.kernel_w == 0 or request.stride_h == 0 or request.stride_w == 0 or request.groups == 0) return null;
     if (request.in_channels % request.groups != 0 or request.out_channels % request.groups != 0) return null;
@@ -9664,7 +9664,7 @@ pub fn decoderRuntimeConv2dF32Device(self: anytype, request: anytype) !?MetalTen
     var output_device = try MetalTensor.deviceAllocate(runtime, request.batch * request.out_channels * out_h * out_w * @sizeOf(f32), .private, &out_shape);
     errdefer output_device.deinit();
     var bias_mut: ?MetalTensor = if (bias_tensor) |tensor| tensor else null;
-    const rc = termite_metal_decode_runtime_conv2d_f32_device(
+    const rc = antfly_metal_decode_runtime_conv2d_f32_device(
         runtime,
         request.input.deviceHandle(),
         request.input.deviceByteOffset(),
@@ -9696,14 +9696,14 @@ pub fn decoderRuntimeConv2dF32Device(self: anytype, request: anytype) !?MetalTen
 pub fn decoderRuntimeApplyAdd(self: anytype, request: anytype, stats: anytype) !?MetalTensor {
     const destination = preparedDecoderOutput(request);
     const runtime = self.raw_decode_runtime orelse return declinePreparedDecoderOutput(destination);
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return declinePreparedDecoderOutput(destination);
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return declinePreparedDecoderOutput(destination);
     if (request.dim == 0) return declinePreparedDecoderOutput(destination);
     if (request.lhs.elemCount() == request.rhs.elemCount() and request.lhs.elemCount() > 0 and request.lhs.isDevice() and request.rhs.isDevice()) {
         const elem_count = request.lhs.elemCount();
         var output_device = try decoderPreparedOutputBuffer(runtime, elem_count * @sizeOf(f32), request.lhs.shape(), &.{ request.lhs, request.rhs }, destination);
         errdefer retirePreparedDecoderOutput(&output_device, destination);
         stats.decoder_runtime_apply_add_calls += 1;
-        const device_rc = termite_metal_decode_runtime_apply_add_device(
+        const device_rc = antfly_metal_decode_runtime_apply_add_device(
             runtime,
             request.lhs.deviceHandle(),
             request.lhs.deviceByteOffset(),
@@ -9744,7 +9744,7 @@ pub fn decoderRuntimeApplyAdd(self: anytype, request: anytype, stats: anytype) !
         var output_device = try decoderPreparedOutputBuffer(runtime, request.dim * @sizeOf(f32), &shape, &.{ request.lhs, request.rhs }, destination);
         errdefer retirePreparedDecoderOutput(&output_device, destination);
         stats.decoder_runtime_apply_add_calls += 1;
-        const device_rc = termite_metal_decode_runtime_apply_add_device(
+        const device_rc = antfly_metal_decode_runtime_apply_add_device(
             runtime,
             request.lhs.deviceHandle(),
             request.lhs.deviceByteOffset(),
@@ -9767,7 +9767,7 @@ pub fn decoderRuntimeApplyAdd(self: anytype, request: anytype, stats: anytype) !
     defer retirePreparedDecoderOutput(&lhs, destination);
     var rhs = try request.rhs.readView();
     defer retirePreparedDecoderOutput(&rhs, destination);
-    const rc = termite_metal_decode_runtime_apply_add(
+    const rc = antfly_metal_decode_runtime_apply_add(
         runtime,
         try tensorHostConstPtr(&lhs),
         try tensorHostConstPtr(&rhs),
@@ -9780,7 +9780,7 @@ pub fn decoderRuntimeApplyAdd(self: anytype, request: anytype, stats: anytype) !
 
 pub fn decoderRuntimeApplyAddRhsRepeat(self: anytype, lhs: MetalTensor, rhs: MetalTensor) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!lhs.isDevice() or !rhs.isDevice()) return null;
     const lhs_count = lhs.elemCount();
     const rhs_count = rhs.elemCount();
@@ -9796,12 +9796,12 @@ pub fn decoderRuntimeApplyAddRhsRepeat(self: anytype, lhs: MetalTensor, rhs: Met
 
 pub fn decoderRuntimeApplyAddRhsRepeatInto(self: anytype, lhs: MetalTensor, rhs: MetalTensor, output: MetalTensor) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     if (!lhs.isDevice() or !rhs.isDevice() or !output.isDevice() or lhs.dtype != .f32 or rhs.dtype != .f32 or output.dtype != .f32) return false;
     const lhs_count = lhs.elemCount();
     const rhs_count = rhs.elemCount();
     if (lhs_count == 0 or rhs_count == 0 or lhs_count % rhs_count != 0 or output.elemCount() != lhs_count) return false;
-    const rc = termite_metal_decode_runtime_apply_add_device_rhs_repeat(
+    const rc = antfly_metal_decode_runtime_apply_add_device_rhs_repeat(
         runtime,
         lhs.deviceHandle(),
         lhs.deviceByteOffset(),
@@ -9865,7 +9865,7 @@ fn finishDecoderOutput(output: *MetalTensor, status: c_int, assigned: bool) !?Me
 
 pub fn decoderRuntimeApplyAddScale(self: anytype, request: anytype, stats: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (request.dim == 0) return null;
     if (decoderRequestOutput(request) == null and std.math.approxEqAbs(f32, request.scale, 1.0, 1e-6)) {
         return decoderRuntimeApplyAdd(self, .{
@@ -9879,7 +9879,7 @@ pub fn decoderRuntimeApplyAddScale(self: anytype, request: anytype, stats: anyty
         var output_device = (try decoderOutputBuffer(runtime, request, &.{ request.lhs, request.rhs }, elem_count, if (std.math.approxEqAbs(f32, request.scale, 1.0, 1e-6)) .add else .add_scale)) orelse return null;
         stats.decoder_runtime_apply_add_calls += 1;
         const device_rc = if (std.math.approxEqAbs(f32, request.scale, 1.0, 1e-6))
-            termite_metal_decode_runtime_apply_add_device(
+            antfly_metal_decode_runtime_apply_add_device(
                 runtime,
                 request.lhs.deviceHandle(),
                 request.lhs.deviceByteOffset(),
@@ -9890,7 +9890,7 @@ pub fn decoderRuntimeApplyAddScale(self: anytype, request: anytype, stats: anyty
                 output_device.deviceByteOffset(),
             )
         else
-            termite_metal_decode_runtime_apply_add_scale_device(
+            antfly_metal_decode_runtime_apply_add_scale_device(
                 runtime,
                 request.lhs.deviceHandle(),
                 request.lhs.deviceByteOffset(),
@@ -9915,14 +9915,14 @@ pub fn decoderRuntimeApplyAddScale(self: anytype, request: anytype, stats: anyty
 
 pub fn decoderRuntimeApplyScaledAddScale(self: anytype, request: anytype, stats: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (request.dim == 0) return null;
     const rhs_scale: ?f32 = if (@hasField(@TypeOf(request), "rhs_scale")) request.rhs_scale else null;
     if (request.lhs.elemCount() == request.rhs.elemCount() and request.lhs.elemCount() > 0 and request.lhs.isDevice() and request.rhs.isDevice()) {
         const elem_count = request.lhs.elemCount();
         var output_device = (try decoderOutputBuffer(runtime, request, &.{ request.lhs, request.rhs }, elem_count, .scaled_add_scale)) orelse return null;
         stats.decoder_runtime_apply_add_calls += 1;
-        const device_rc = termite_metal_decode_runtime_apply_scaled_add_scale_device(
+        const device_rc = antfly_metal_decode_runtime_apply_scaled_add_scale_device(
             runtime,
             request.lhs.deviceHandle(),
             request.lhs.deviceByteOffset(),
@@ -9952,13 +9952,13 @@ pub fn decoderRuntimeApplyScaledAddScale(self: anytype, request: anytype, stats:
 
 pub fn decoderRuntimeApplyMultiplyAdd(self: anytype, request: anytype, stats: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (request.dim == 0) return null;
     if (!request.lhs.isDevice() or !request.rhs.isDevice() or !request.addend.isDevice()) return null;
     if (request.lhs.elemCount() != request.dim or request.rhs.elemCount() != request.dim or request.addend.elemCount() != request.dim) return null;
     var output_device = (try decoderOutputBuffer(runtime, request, &.{ request.addend, request.lhs, request.rhs }, request.dim, .multiply_add)) orelse return null;
     stats.decoder_runtime_apply_add_calls += 1;
-    const device_rc = termite_metal_decode_runtime_apply_multiply_add_device(
+    const device_rc = antfly_metal_decode_runtime_apply_multiply_add_device(
         runtime,
         request.lhs.deviceHandle(),
         request.lhs.deviceByteOffset(),
@@ -9991,7 +9991,7 @@ pub fn assignedAddMulScalarAvailable(self: anytype) bool {
 
 pub fn decoderRuntimeApplyAddMulScalarInto(self: anytype, lhs: MetalTensor, rhs: MetalTensor, scale: MetalTensor, output: MetalTensor, scale_before_add: bool) !bool {
     if (!assignedAddMulScalarAvailable(self)) return false;
-    const rc = termite_metal_decode_runtime_apply_add_mul_scalar_device(
+    const rc = antfly_metal_decode_runtime_apply_add_mul_scalar_device(
         self.raw_decode_runtime,
         lhs.deviceHandle(),
         lhs.deviceByteOffset(),
@@ -10010,7 +10010,7 @@ pub fn decoderRuntimeApplyAddMulScalarInto(self: anytype, lhs: MetalTensor, rhs:
 
 pub fn decoderRuntimeApplyMultiplyAdd2(self: anytype, request: anytype, stats: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (request.dim == 0) return null;
     if (!request.lhs0.isDevice() or !request.rhs0.isDevice() or !request.lhs1.isDevice() or !request.rhs1.isDevice()) return null;
     if (request.lhs0.elemCount() != request.dim or
@@ -10022,7 +10022,7 @@ pub fn decoderRuntimeApplyMultiplyAdd2(self: anytype, request: anytype, stats: a
     }
     var output_device = (try decoderOutputBuffer(runtime, request, &.{ request.lhs0, request.rhs0, request.lhs1, request.rhs1 }, request.dim, .multiply_add2)) orelse return null;
     stats.decoder_runtime_apply_add_calls += 1;
-    const device_rc = termite_metal_decode_runtime_apply_multiply_add2_device(
+    const device_rc = antfly_metal_decode_runtime_apply_multiply_add2_device(
         runtime,
         request.lhs0.deviceHandle(),
         request.lhs0.deviceByteOffset(),
@@ -10039,7 +10039,7 @@ pub fn decoderRuntimeApplyMultiplyAdd2(self: anytype, request: anytype, stats: a
     return finishDecoderOutput(&output_device, device_rc, decoderRequestOutput(request) != null);
 }
 
-extern fn termite_metal_decode_runtime_apply_q4_0_linear_rms_add_rows_device(
+extern fn antfly_metal_decode_runtime_apply_q4_0_linear_rms_add_rows_device(
     runtime: ?*RawMetalDecodeRuntime,
     linear_slot: usize,
     norm_slot: usize,
@@ -10076,7 +10076,7 @@ pub fn decoderRuntimeApplyCanonicalQ4LinearRmsAdd(self: anytype, request: anytyp
         break :output try MetalTensor.deviceAllocate(runtime, request.rows * request.hidden_size * @sizeOf(f32), .private, &.{ @intCast(request.rows), @intCast(request.hidden_size) });
     };
     errdefer output.deinit();
-    const status = termite_metal_decode_runtime_apply_q4_0_linear_rms_add_rows_device(runtime, request.linear_slot, request.norm_slot, request.input.deviceHandle(), request.input.deviceByteOffset(), request.residual.deviceHandle(), request.residual.deviceByteOffset(), request.rows, request.in_dim, request.hidden_size, request.eps, output.deviceHandle(), output.deviceByteOffset());
+    const status = antfly_metal_decode_runtime_apply_q4_0_linear_rms_add_rows_device(runtime, request.linear_slot, request.norm_slot, request.input.deviceHandle(), request.input.deviceByteOffset(), request.residual.deviceHandle(), request.residual.deviceByteOffset(), request.rows, request.in_dim, request.hidden_size, request.eps, output.deviceHandle(), output.deviceByteOffset());
     if (status == 0) return output;
     output.deinit();
     return null;
@@ -10084,7 +10084,7 @@ pub fn decoderRuntimeApplyCanonicalQ4LinearRmsAdd(self: anytype, request: anytyp
 
 pub fn decoderRuntimeApplyRmsNormAdd(self: anytype, request: anytype, stats: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (request.rows == 0 or request.hidden_size == 0) return null;
     if (request.norm_slot >= decoder_runtime_rms_norm_slot_capacity) return null;
     if (!rawRmsNormSlotPrepared(self, request.norm_slot)) return null;
@@ -10103,7 +10103,7 @@ pub fn decoderRuntimeApplyRmsNormAdd(self: anytype, request: anytype, stats: any
         errdefer output_device.deinit();
         stats.decoder_runtime_apply_layer_norm_calls += 1;
         stats.decoder_runtime_apply_add_calls += 1;
-        const device_rc = termite_metal_decode_runtime_apply_rms_norm_add_device(
+        const device_rc = antfly_metal_decode_runtime_apply_rms_norm_add_device(
             runtime,
             request.input.deviceHandle(),
             request.input.deviceByteOffset(),
@@ -10151,13 +10151,13 @@ pub fn decoderRuntimeApplyMultiplyWithOutput(
     destination: ?PreparedDecoderOutput,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return declinePreparedDecoderOutput(destination);
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return declinePreparedDecoderOutput(destination);
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return declinePreparedDecoderOutput(destination);
     if (dim == 0) return declinePreparedDecoderOutput(destination);
     if (lhs.elemCount() == rhs.elemCount() and lhs.elemCount() > 0 and lhs.isDevice() and rhs.isDevice()) {
         const elem_count = lhs.elemCount();
         var output_device = try decoderPreparedOutputBuffer(runtime, elem_count * @sizeOf(f32), lhs.shape(), &.{ lhs, rhs }, destination);
         errdefer retirePreparedDecoderOutput(&output_device, destination);
-        const device_rc = termite_metal_decode_runtime_apply_multiply_device(
+        const device_rc = antfly_metal_decode_runtime_apply_multiply_device(
             runtime,
             lhs.deviceHandle(),
             lhs.deviceByteOffset(),
@@ -10197,7 +10197,7 @@ pub fn decoderRuntimeApplyMultiplyWithOutput(
         const shape = [_]i32{ 1, @intCast(dim) };
         var output_device = try decoderPreparedOutputBuffer(runtime, dim * @sizeOf(f32), &shape, &.{ lhs, rhs }, destination);
         errdefer retirePreparedDecoderOutput(&output_device, destination);
-        const device_rc = termite_metal_decode_runtime_apply_multiply_device(
+        const device_rc = antfly_metal_decode_runtime_apply_multiply_device(
             runtime,
             lhs.deviceHandle(),
             lhs.deviceByteOffset(),
@@ -10219,7 +10219,7 @@ pub fn decoderRuntimeApplyMultiplyWithOutput(
     defer retirePreparedDecoderOutput(&lhs_mut, destination);
     var rhs_mut = try rhs.readView();
     defer retirePreparedDecoderOutput(&rhs_mut, destination);
-    const rc = termite_metal_decode_runtime_apply_multiply(
+    const rc = antfly_metal_decode_runtime_apply_multiply(
         runtime,
         try tensorHostConstPtr(&lhs_mut),
         try tensorHostConstPtr(&rhs_mut),
@@ -10239,7 +10239,7 @@ pub fn decoderRuntimeApplyActivationMultiply(
     activation: ops.DecoderRuntimeActivationKind,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!gate.isDevice() or !up.isDevice() or gate.ndim() != 2 or up.ndim() != 2) return null;
     const rows: usize = @intCast(gate.dim(0));
     const dim: usize = @intCast(gate.dim(1));
@@ -10247,7 +10247,7 @@ pub fn decoderRuntimeApplyActivationMultiply(
 
     var output = try MetalTensor.deviceAllocate(runtime, rows * dim * @sizeOf(f32), .private, gate.shape());
     errdefer output.deinit();
-    const rc = termite_metal_decode_runtime_apply_activation_multiply_device(
+    const rc = antfly_metal_decode_runtime_apply_activation_multiply_device(
         runtime,
         @backingInt(activation),
         gate.deviceHandle(),
@@ -10272,7 +10272,7 @@ pub fn decoderRuntimeApplyActivationMultiplyInto(
     output: MetalTensor,
 ) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0 or !hasActiveFrame(runtime)) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !hasActiveFrame(runtime)) return false;
     if (!gate.isDevice() or !up.isDevice() or !output.isDevice() or
         gate.ndim() != 2 or up.ndim() != 2 or output.ndim() != 2)
     {
@@ -10286,7 +10286,7 @@ pub fn decoderRuntimeApplyActivationMultiplyInto(
     {
         return false;
     }
-    return termite_metal_decode_runtime_apply_activation_multiply_device(
+    return antfly_metal_decode_runtime_apply_activation_multiply_device(
         runtime,
         @backingInt(activation),
         gate.deviceHandle(),
@@ -10310,7 +10310,7 @@ pub fn decoderRuntimeApplyDenseGatedFfnLayerNorm(
     stats: anytype,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0 or !hasActiveFrame(self.raw_decode_runtime)) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !hasActiveFrame(self.raw_decode_runtime)) return null;
     if (!request.input.isDevice() or !request.residual.isDevice()) return null;
     if (request.rows == 0 or request.hidden_size == 0 or request.intermediate_size == 0) return null;
     if (request.fc11_slot >= decoder_runtime_linear_slot_capacity or
@@ -10362,11 +10362,11 @@ pub fn decoderRuntimeApplyDenseGatedFfnLayerNorm(
     }, stats);
 }
 
-pub extern fn termite_metal_decode_runtime_force_planned_compute_barrier(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_force_planned_compute_barrier(runtime: ?*RawMetalDecodeRuntime) c_int;
 
 pub fn decoderRuntimeForcePlannedComputeBarrier(self: anytype) void {
     const runtime = self.raw_decode_runtime orelse return;
-    _ = termite_metal_decode_runtime_force_planned_compute_barrier(runtime);
+    _ = antfly_metal_decode_runtime_force_planned_compute_barrier(runtime);
 }
 
 pub const ElementwiseBinary = enum { add, multiply };
@@ -10380,29 +10380,29 @@ pub fn decoderRuntimeApplyBinaryInto(
     elements: usize,
 ) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0 or elements == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or elements == 0) return false;
     for ([_]MetalTensor{ lhs, rhs }) |input| {
         const device = input.device orelse return false;
         if (device.ref.runtime != @as(*anyopaque, @ptrCast(runtime)) or input.dtype != .f32 or input.elemCount() != elements) return false;
     }
     var destination = (try PrimitiveDeviceOutput.bind(runtime, output, elements, lhs.shape(), .pooled_f32)) orelse return false;
     const dispatch = switch (kind) {
-        .add => termite_metal_decode_runtime_apply_add_device,
-        .multiply => termite_metal_decode_runtime_apply_multiply_device,
+        .add => antfly_metal_decode_runtime_apply_add_device,
+        .multiply => antfly_metal_decode_runtime_apply_multiply_device,
     };
     return destination.finish(dispatch(runtime, lhs.deviceHandle(), lhs.deviceByteOffset(), rhs.deviceHandle(), rhs.deviceByteOffset(), elements, output.deviceHandle(), output.deviceByteOffset())) != null;
 }
 
 pub fn decoderRuntimeApplyMultiplyRhsRepeat(self: anytype, lhs: MetalTensor, rhs: MetalTensor) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!lhs.isDevice() or !rhs.isDevice()) return null;
     const lhs_count = lhs.elemCount();
     const rhs_count = rhs.elemCount();
     if (lhs_count == 0 or rhs_count == 0 or lhs_count % rhs_count != 0) return null;
     var output_device = try MetalTensor.deviceAllocate(runtime, lhs_count * @sizeOf(f32), .private, lhs.shape());
     errdefer output_device.deinit();
-    const rc = termite_metal_decode_runtime_apply_multiply_device_rhs_repeat(
+    const rc = antfly_metal_decode_runtime_apply_multiply_device_rhs_repeat(
         runtime,
         lhs.deviceHandle(),
         lhs.deviceByteOffset(),
@@ -10433,7 +10433,7 @@ fn decoderRuntimeApplyFlatBinaryDeviceImpl(
     output_override: ?MetalTensor,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!lhs.isDevice() or !rhs.isDevice() or lhs.dtype != .f32 or rhs.dtype != .f32) return null;
     const lhs_count = lhs.elemCount();
     const rhs_count = rhs.elemCount();
@@ -10460,31 +10460,31 @@ fn decoderRuntimeApplyFlatBinaryDeviceImpl(
 }
 
 pub fn decoderRuntimeApplySubtract(self: anytype, lhs: MetalTensor, rhs: MetalTensor) !?MetalTensor {
-    return decoderRuntimeApplyFlatBinaryDevice(self, lhs, rhs, termite_metal_decode_runtime_apply_subtract_device_broadcast);
+    return decoderRuntimeApplyFlatBinaryDevice(self, lhs, rhs, antfly_metal_decode_runtime_apply_subtract_device_broadcast);
 }
 
 pub fn decoderRuntimeApplySubtractInto(self: anytype, lhs: MetalTensor, rhs: MetalTensor, output_override: MetalTensor) !?MetalTensor {
-    return decoderRuntimeApplyFlatBinaryDeviceImpl(self, lhs, rhs, termite_metal_decode_runtime_apply_subtract_device_broadcast, output_override);
+    return decoderRuntimeApplyFlatBinaryDeviceImpl(self, lhs, rhs, antfly_metal_decode_runtime_apply_subtract_device_broadcast, output_override);
 }
 
 pub fn decoderRuntimeApplyDivide(self: anytype, lhs: MetalTensor, rhs: MetalTensor) !?MetalTensor {
-    return decoderRuntimeApplyFlatBinaryDevice(self, lhs, rhs, termite_metal_decode_runtime_apply_divide_device_broadcast);
+    return decoderRuntimeApplyFlatBinaryDevice(self, lhs, rhs, antfly_metal_decode_runtime_apply_divide_device_broadcast);
 }
 
 pub fn decoderRuntimeApplyDivideInto(self: anytype, lhs: MetalTensor, rhs: MetalTensor, output_override: MetalTensor) !?MetalTensor {
-    return decoderRuntimeApplyFlatBinaryDeviceImpl(self, lhs, rhs, termite_metal_decode_runtime_apply_divide_device_broadcast, output_override);
+    return decoderRuntimeApplyFlatBinaryDeviceImpl(self, lhs, rhs, antfly_metal_decode_runtime_apply_divide_device_broadcast, output_override);
 }
 
 pub fn decoderRuntimeApplyDivideRhsRepeat(self: anytype, lhs: MetalTensor, rhs: MetalTensor) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!lhs.isDevice() or !rhs.isDevice()) return null;
     const lhs_count = lhs.elemCount();
     const rhs_count = rhs.elemCount();
     if (lhs_count == 0 or rhs_count == 0 or lhs_count % rhs_count != 0) return null;
     var output_device = try MetalTensor.deviceAllocate(runtime, lhs_count * @sizeOf(f32), .private, lhs.shape());
     errdefer output_device.deinit();
-    const rc = termite_metal_decode_runtime_apply_divide_device_rhs_repeat(
+    const rc = antfly_metal_decode_runtime_apply_divide_device_rhs_repeat(
         runtime,
         lhs.deviceHandle(),
         lhs.deviceByteOffset(),
@@ -10507,13 +10507,13 @@ pub fn decoderRuntimeLessThanTyped(self: anytype, lhs: MetalTensor, rhs: MetalTe
     var output = try MetalTensor.deviceAllocate(runtime, count * @sizeOf(f32), .private, shape);
     errdefer output.deinit();
     const flags: u32 = @as(u32, @intFromBool(lhs.elemCount() == 1)) | (@as(u32, @intFromBool(rhs.elemCount() == 1)) << 1) | (@as(u32, @intFromBool(lhs_integer)) << 3) | (@as(u32, @intFromBool(rhs_integer)) << 4);
-    return finishDeviceOutput(&output, termite_metal_decode_runtime_less_than_typed_device(runtime, lhs.deviceHandle(), lhs.deviceByteOffset(), rhs.deviceHandle(), rhs.deviceByteOffset(), count, flags, output.deviceHandle(), output.deviceByteOffset()));
+    return finishDeviceOutput(&output, antfly_metal_decode_runtime_less_than_typed_device(runtime, lhs.deviceHandle(), lhs.deviceByteOffset(), rhs.deviceHandle(), rhs.deviceByteOffset(), count, flags, output.deviceHandle(), output.deviceByteOffset()));
 }
 
-pub extern fn termite_metal_decode_runtime_less_than_typed_device(runtime: ?*anyopaque, lhs: ?*anyopaque, lhs_offset: usize, rhs: ?*anyopaque, rhs_offset: usize, count: usize, flags: u32, output: ?*anyopaque, output_offset: usize) c_int;
+pub extern fn antfly_metal_decode_runtime_less_than_typed_device(runtime: ?*anyopaque, lhs: ?*anyopaque, lhs_offset: usize, rhs: ?*anyopaque, rhs_offset: usize, count: usize, flags: u32, output: ?*anyopaque, output_offset: usize) c_int;
 
 pub fn decoderRuntimeApplyLessThan(self: anytype, lhs: MetalTensor, rhs: MetalTensor) !?MetalTensor {
-    return decoderRuntimeApplyFlatBinaryDevice(self, lhs, rhs, termite_metal_decode_runtime_apply_less_than_device_broadcast);
+    return decoderRuntimeApplyFlatBinaryDevice(self, lhs, rhs, antfly_metal_decode_runtime_apply_less_than_device_broadcast);
 }
 
 pub fn decoderRuntimeTrainingAccumulateF32(
@@ -10525,10 +10525,10 @@ pub fn decoderRuntimeTrainingAccumulateF32(
     first: bool,
 ) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     if (!accum.isDevice() or !grad.isDevice()) return false;
     if (elem_count == 0 or elem_count > accum.elemCount() or elem_count > grad.elemCount()) return false;
-    const rc = termite_metal_decode_runtime_training_accumulate_f32(
+    const rc = antfly_metal_decode_runtime_training_accumulate_f32(
         runtime,
         accum.deviceHandle(),
         accum.deviceByteOffset(),
@@ -10563,10 +10563,10 @@ pub fn decoderRuntimeTrainingAdamWF32(
     opts: TrainingAdamWOptions,
 ) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     if (!weight.isDevice() or !grad.isDevice() or !m.isDevice() or !v.isDevice()) return false;
     if (elem_count == 0 or elem_count > weight.elemCount() or elem_count > grad.elemCount() or elem_count > m.elemCount() or elem_count > v.elemCount()) return false;
-    const rc = termite_metal_decode_runtime_training_adamw_f32(
+    const rc = antfly_metal_decode_runtime_training_adamw_f32(
         runtime,
         weight.deviceHandle(),
         weight.deviceByteOffset(),
@@ -10618,7 +10618,7 @@ pub fn decoderRuntimeTrainingAdamWManyF32(
     opts: TrainingAdamWBatchOptions,
 ) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     if (batch.len == 0) return true;
 
     const allocator = std.heap.page_allocator;
@@ -10661,7 +10661,7 @@ pub fn decoderRuntimeTrainingAdamWManyF32(
         bias_correction2s[idx] = item.bias_correction2;
     }
 
-    const rc = termite_metal_decode_runtime_training_adamw_many_f32(
+    const rc = antfly_metal_decode_runtime_training_adamw_many_f32(
         runtime,
         weight_handles.ptr,
         weight_offsets.ptr,
@@ -10701,7 +10701,7 @@ pub const TrainingAccumulateInto = struct {
 /// output = (previous + grad / divisor) * renormalize per item, out of place.
 pub fn decoderRuntimeTrainingAccumulateIntoManyF32(self: anytype, batch: []const TrainingAccumulateInto, divisor: f32, renormalize: f32) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     if (batch.len == 0) return true;
     const allocator = std.heap.page_allocator;
     const refs = try allocator.alloc(TrainingRef, batch.len * 3);
@@ -10714,7 +10714,7 @@ pub fn decoderRuntimeTrainingAccumulateIntoManyF32(self: anytype, batch: []const
         refs[2 * batch.len + i] = try trainingRef(item.output, item.elem_count);
         counts[i] = item.elem_count;
     }
-    const rc = termite_metal_decode_runtime_training_accumulate_into_many_f32(runtime, refs.ptr, refs[batch.len..].ptr, refs[2 * batch.len ..].ptr, counts.ptr, batch.len, divisor, renormalize);
+    const rc = antfly_metal_decode_runtime_training_accumulate_into_many_f32(runtime, refs.ptr, refs[batch.len..].ptr, refs[2 * batch.len ..].ptr, counts.ptr, batch.len, divisor, renormalize);
     if (rc != 0) return error.MetalTrainingAccumulateFailed;
     return true;
 }
@@ -10736,7 +10736,7 @@ pub const TrainingAdamWInto = struct {
 /// `flag[0]` is set to 1 if any new value is not finite.
 pub fn decoderRuntimeTrainingAdamWIntoManyF32(self: anytype, batch: []const TrainingAdamWInto, flag: MetalTensor, opts: TrainingAdamWBatchOptions) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     if (batch.len == 0) return true;
     const allocator = std.heap.page_allocator;
     const refs = try allocator.alloc(TrainingRef, batch.len * 7);
@@ -10753,7 +10753,7 @@ pub fn decoderRuntimeTrainingAdamWIntoManyF32(self: anytype, batch: []const Trai
         corrections[i] = item.bias_correction1;
         corrections[n + i] = item.bias_correction2;
     }
-    const rc = termite_metal_decode_runtime_training_adamw_into_many_f32(
+    const rc = antfly_metal_decode_runtime_training_adamw_into_many_f32(
         runtime,
         refs.ptr,
         refs[n..].ptr,
@@ -10785,10 +10785,10 @@ pub fn decoderRuntimeTrainingSumSquaresF32(
     elem_count: usize,
 ) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     if (!input.isDevice() or !output.isDevice()) return false;
     if (elem_count == 0 or elem_count > input.elemCount() or output.elemCount() < 1) return false;
-    const rc = termite_metal_decode_runtime_training_sumsq_f32(
+    const rc = antfly_metal_decode_runtime_training_sumsq_f32(
         runtime,
         input.deviceHandle(),
         input.deviceByteOffset(),
@@ -10825,13 +10825,13 @@ pub fn layerNormGradientInto(
     workspace: ?MetalTensor,
 ) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     if (!input.isDevice() or !gamma.isDevice() or !dy.isDevice() or !output.isDevice()) return false;
     if (antfly_metal_norm_gradient_workspace_bytes(runtime, rows, hidden_size) == 0) return false;
     if (input.elemCount() < rows * hidden_size or dy.elemCount() < rows * hidden_size) return false;
     if (gamma.elemCount() < hidden_size) return false;
     if (output.elemCount() < (rows + 2) * hidden_size) return false;
-    const rc = termite_metal_decode_runtime_layer_norm_backward_f32(
+    const rc = antfly_metal_decode_runtime_layer_norm_backward_f32(
         runtime,
         input.deviceHandle(),
         input.deviceByteOffset(),
@@ -10859,7 +10859,7 @@ pub fn decoderRuntimeTrainingSumSquaresManyF32(
     output: MetalTensor,
 ) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     if (inputs.len == 0 or inputs.len != elem_counts.len) return false;
     if (!output.isDevice() or output.elemCount() < inputs.len) return false;
 
@@ -10876,7 +10876,7 @@ pub fn decoderRuntimeTrainingSumSquaresManyF32(
         counts_buf[idx] = elem_count;
     }
 
-    const rc = termite_metal_decode_runtime_training_sumsq_many_f32(
+    const rc = antfly_metal_decode_runtime_training_sumsq_many_f32(
         runtime,
         handles_buf[0..inputs.len].ptr,
         offsets_buf[0..inputs.len].ptr,
@@ -10892,7 +10892,7 @@ pub fn decoderRuntimeTrainingSumSquaresManyF32(
 pub fn decoderRuntimeApplyWhereSelect(self: anytype, cond: MetalTensor, on_true: MetalTensor, on_false: MetalTensor) !?MetalTensor {
     if (cond.dtype != .f32 or on_true.dtype != .f32 or on_false.dtype != .f32) return error.UnsupportedTensorType;
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!cond.isDevice() or !on_true.isDevice() or !on_false.isDevice()) return null;
     const cond_count = cond.elemCount();
     const true_count = on_true.elemCount();
@@ -10905,7 +10905,7 @@ pub fn decoderRuntimeApplyWhereSelect(self: anytype, cond: MetalTensor, on_true:
     const output_shape = if (true_count == elem_count) on_true.shape() else if (false_count == elem_count) on_false.shape() else cond.shape();
     var output_device = try MetalTensor.deviceAllocate(runtime, elem_count * @sizeOf(f32), .private, output_shape);
     errdefer output_device.deinit();
-    const rc = termite_metal_decode_runtime_apply_where_select_device_broadcast(
+    const rc = antfly_metal_decode_runtime_apply_where_select_device_broadcast(
         runtime,
         cond.deviceHandle(),
         cond.deviceByteOffset(),
@@ -10938,13 +10938,13 @@ pub fn decoderRuntimeApplyScaleWithOutput(
     destination: ?PreparedDecoderOutput,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return declinePreparedDecoderOutput(destination);
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return declinePreparedDecoderOutput(destination);
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return declinePreparedDecoderOutput(destination);
     if (!input.isDevice()) return declinePreparedDecoderOutput(destination);
     const dim = input.elemCount();
     if (dim == 0) return declinePreparedDecoderOutput(destination);
     var output_device = try decoderPreparedOutputBuffer(runtime, dim * @sizeOf(f32), input.shape(), &.{input}, destination);
     errdefer retirePreparedDecoderOutput(&output_device, destination);
-    const rc = termite_metal_decode_runtime_apply_scale_device(
+    const rc = antfly_metal_decode_runtime_apply_scale_device(
         runtime,
         input.deviceHandle(),
         input.deviceByteOffset(),
@@ -10965,11 +10965,11 @@ pub fn decoderRuntimeRmsNormResidual(self: anytype, input: MetalTensor, residual
     if (!input.isDevice() or !residual.isDevice() or input.elemCount() != residual.elemCount() or dim == 0 or input.elemCount() % dim != 0) return null;
     var output = try MetalTensor.deviceAllocate(runtime, input.elemCount() * @sizeOf(f32), .private, input.shape());
     errdefer output.deinit();
-    const rc = termite_metal_decode_runtime_norm_residual_device(runtime, input.deviceHandle(), input.deviceByteOffset(), slot, residual.deviceHandle(), residual.deviceByteOffset(), input.elemCount() / dim, dim, eps, norm_scale, output_scale, output.deviceHandle(), output.deviceByteOffset());
+    const rc = antfly_metal_decode_runtime_norm_residual_device(runtime, input.deviceHandle(), input.deviceByteOffset(), slot, residual.deviceHandle(), residual.deviceByteOffset(), input.elemCount() / dim, dim, eps, norm_scale, output_scale, output.deviceHandle(), output.deviceByteOffset());
     return finishDeviceOutput(&output, rc);
 }
 
-pub extern fn termite_metal_decode_runtime_norm_residual_device(runtime: ?*RawMetalDecodeRuntime, input: ?*anyopaque, input_offset: usize, slot: usize, residual: ?*anyopaque, residual_offset: usize, rows: usize, dim: usize, eps: f32, norm_scale: f32, output_scale: f32, output: ?*anyopaque, output_offset: usize) c_int;
+pub extern fn antfly_metal_decode_runtime_norm_residual_device(runtime: ?*RawMetalDecodeRuntime, input: ?*anyopaque, input_offset: usize, slot: usize, residual: ?*anyopaque, residual_offset: usize, rows: usize, dim: usize, eps: f32, norm_scale: f32, output_scale: f32, output: ?*anyopaque, output_offset: usize) c_int;
 
 pub fn decoderRuntimeAudioLogMel(self: anytype, pcm: MetalTensor, plan: MetalTensor, mask: MetalTensor, frames: usize, hop: usize, floor: f32) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
@@ -11005,10 +11005,10 @@ pub fn decoderRuntimeSpatialPoolPrepare(self: anytype, input: MetalTensor, bias:
     const rows = @as(usize, batch) * (gx / merge) * (gy / merge);
     var output = try MetalTensor.deviceAllocate(runtime, rows * dim * @sizeOf(f32), .private, &.{ @intCast(rows), @intCast(dim) });
     errdefer output.deinit();
-    const rc = termite_metal_decode_runtime_spatial_pool_prepare_device(runtime, input.deviceHandle(), input.deviceByteOffset(), rows * dim, @intFromBool(source_bf16), gx, gy, merge, dim, if (bias) |b| b.deviceHandle() else null, if (bias) |b| b.deviceByteOffset() else 0, if (scale) |s| s.deviceHandle() else null, if (scale) |s| s.deviceByteOffset() else 0, output.deviceHandle(), output.deviceByteOffset());
+    const rc = antfly_metal_decode_runtime_spatial_pool_prepare_device(runtime, input.deviceHandle(), input.deviceByteOffset(), rows * dim, @intFromBool(source_bf16), gx, gy, merge, dim, if (bias) |b| b.deviceHandle() else null, if (bias) |b| b.deviceByteOffset() else 0, if (scale) |s| s.deviceHandle() else null, if (scale) |s| s.deviceByteOffset() else 0, output.deviceHandle(), output.deviceByteOffset());
     return finishDeviceOutput(&output, rc);
 }
-pub extern fn termite_metal_decode_runtime_spatial_pool_prepare_device(runtime: ?*RawMetalDecodeRuntime, input: ?*anyopaque, input_offset: usize, total: usize, source_bf16: u32, gx: u32, gy: u32, merge: u32, dim: u32, bias: ?*anyopaque, bias_offset: usize, scale: ?*anyopaque, scale_offset: usize, output: ?*anyopaque, output_offset: usize) c_int;
+pub extern fn antfly_metal_decode_runtime_spatial_pool_prepare_device(runtime: ?*RawMetalDecodeRuntime, input: ?*anyopaque, input_offset: usize, total: usize, source_bf16: u32, gx: u32, gy: u32, merge: u32, dim: u32, bias: ?*anyopaque, bias_offset: usize, scale: ?*anyopaque, scale_offset: usize, output: ?*anyopaque, output_offset: usize) c_int;
 
 pub fn decoderRuntimeClampSilu(self: anytype, input: MetalTensor, min_value: ?f32, max_value: ?f32) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
@@ -11016,15 +11016,15 @@ pub fn decoderRuntimeClampSilu(self: anytype, input: MetalTensor, min_value: ?f3
     var output = try MetalTensor.deviceAllocate(runtime, input.elemCount() * @sizeOf(f32), .private, input.shape());
     errdefer output.deinit();
     const flags: u32 = @as(u32, @intFromBool(min_value != null)) | (@as(u32, @intFromBool(max_value != null)) << 1);
-    const rc = termite_metal_decode_runtime_clamp_silu_device(runtime, input.deviceHandle(), input.deviceByteOffset(), input.elemCount(), flags, min_value orelse 0, max_value orelse 0, output.deviceHandle(), output.deviceByteOffset());
+    const rc = antfly_metal_decode_runtime_clamp_silu_device(runtime, input.deviceHandle(), input.deviceByteOffset(), input.elemCount(), flags, min_value orelse 0, max_value orelse 0, output.deviceHandle(), output.deviceByteOffset());
     return finishDeviceOutput(&output, rc);
 }
 
-pub extern fn termite_metal_decode_runtime_clamp_silu_device(runtime: ?*RawMetalDecodeRuntime, input: ?*anyopaque, input_offset: usize, total: usize, flags: u32, lo: f32, hi: f32, output: ?*anyopaque, output_offset: usize) c_int;
+pub extern fn antfly_metal_decode_runtime_clamp_silu_device(runtime: ?*RawMetalDecodeRuntime, input: ?*anyopaque, input_offset: usize, total: usize, flags: u32, lo: f32, hi: f32, output: ?*anyopaque, output_offset: usize) c_int;
 
 pub fn decoderRuntimeGemma4AudioClamp(self: anytype, input: MetalTensor, min_value: ?f32, max_value: ?f32) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice()) return null;
     const total = input.elemCount();
     if (total == 0) return null;
@@ -11034,7 +11034,7 @@ pub fn decoderRuntimeGemma4AudioClamp(self: anytype, input: MetalTensor, min_val
     if (flags == 0) return null;
     var output_device = try MetalTensor.deviceAllocate(runtime, total * @sizeOf(f32), .private, input.shape());
     errdefer output_device.deinit();
-    const rc = termite_metal_decode_runtime_gemma4_audio_clamp_device(
+    const rc = antfly_metal_decode_runtime_gemma4_audio_clamp_device(
         runtime,
         input.deviceHandle(),
         input.deviceByteOffset(),
@@ -11050,13 +11050,13 @@ pub fn decoderRuntimeGemma4AudioClamp(self: anytype, input: MetalTensor, min_val
 
 pub fn decoderRuntimeGemma4AudioGlu(self: anytype, input: MetalTensor, rows: usize, dim: usize) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice() or rows == 0 or dim == 0) return null;
     if (input.elemCount() != rows * dim * 2) return null;
     const shape = [_]i32{ @intCast(rows), @intCast(dim) };
     var output_device = try MetalTensor.deviceAllocate(runtime, rows * dim * @sizeOf(f32), .private, &shape);
     errdefer output_device.deinit();
-    const rc = termite_metal_decode_runtime_gemma4_audio_glu_device(
+    const rc = antfly_metal_decode_runtime_gemma4_audio_glu_device(
         runtime,
         input.deviceHandle(),
         input.deviceByteOffset(),
@@ -11070,14 +11070,14 @@ pub fn decoderRuntimeGemma4AudioGlu(self: anytype, input: MetalTensor, rows: usi
 
 pub fn decoderRuntimeGemma4AudioDepthwiseConv(self: anytype, input: MetalTensor, weight: MetalTensor, rows: usize, dim: usize, kernel_size: usize, starts: ?MetalTensor) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice() or !weight.isDevice() or rows == 0 or dim == 0 or kernel_size == 0) return null;
     if (input.elemCount() != rows * dim or weight.elemCount() != kernel_size * dim) return null;
     if (starts) |metadata| if (!metadata.isDevice() or metadata.elemCount() != rows) return null;
     const shape = [_]i32{ @intCast(rows), @intCast(dim) };
     var output_device = try MetalTensor.deviceAllocate(runtime, rows * dim * @sizeOf(f32), .private, &shape);
     errdefer output_device.deinit();
-    const rc = termite_metal_decode_runtime_gemma4_audio_dwconv_device(
+    const rc = antfly_metal_decode_runtime_gemma4_audio_dwconv_device(
         runtime,
         input.deviceHandle(),
         input.deviceByteOffset(),
@@ -11096,14 +11096,14 @@ pub fn decoderRuntimeGemma4AudioDepthwiseConv(self: anytype, input: MetalTensor,
 
 pub fn decoderRuntimeGemma4AudioFlatten(self: anytype, input: MetalTensor, time_steps: usize, freq_bins: usize, channels: usize) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice() or time_steps == 0 or freq_bins == 0 or channels == 0) return null;
     const elems = time_steps * freq_bins * channels;
     if (input.elemCount() != elems) return null;
     const shape = [_]i32{ @intCast(time_steps), @intCast(freq_bins * channels) };
     var output_device = try MetalTensor.deviceAllocate(runtime, elems * @sizeOf(f32), .private, &shape);
     errdefer output_device.deinit();
-    const rc = termite_metal_decode_runtime_gemma4_audio_flatten_device(
+    const rc = antfly_metal_decode_runtime_gemma4_audio_flatten_device(
         runtime,
         input.deviceHandle(),
         input.deviceByteOffset(),
@@ -11118,12 +11118,12 @@ pub fn decoderRuntimeGemma4AudioFlatten(self: anytype, input: MetalTensor, time_
 
 pub fn decoderRuntimeGemma4AudioChannelNormRelu(self: anytype, input: MetalTensor, weight: MetalTensor, channels: usize, positions: usize, eps: f32) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice() or !weight.isDevice() or channels == 0 or positions == 0) return null;
     if (input.elemCount() != channels * positions or weight.elemCount() != channels) return null;
     var output_device = try MetalTensor.deviceAllocate(runtime, channels * positions * @sizeOf(f32), .private, input.shape());
     errdefer output_device.deinit();
-    const rc = termite_metal_decode_runtime_gemma4_audio_channel_norm_relu_device(
+    const rc = antfly_metal_decode_runtime_gemma4_audio_channel_norm_relu_device(
         runtime,
         input.deviceHandle(),
         input.deviceByteOffset(),
@@ -11149,7 +11149,7 @@ pub fn decoderRuntimeGemma4AudioLocalAttention(
     params: RawGemma4AudioAttentionParams,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!q.isDevice() or !k.isDevice() or !v.isDevice() or !rel.isDevice() or !q_scales.isDevice() or !valid.isDevice()) return null;
     const rows: usize = params.rows;
     const hidden: usize = params.hidden;
@@ -11163,7 +11163,7 @@ pub fn decoderRuntimeGemma4AudioLocalAttention(
     const shape = [_]i32{ @intCast(rows), @intCast(hidden) };
     var output_device = try MetalTensor.deviceAllocate(runtime, elems * @sizeOf(f32), .private, &shape);
     errdefer output_device.deinit();
-    const rc = termite_metal_decode_runtime_gemma4_audio_local_attention_device(
+    const rc = antfly_metal_decode_runtime_gemma4_audio_local_attention_device(
         runtime,
         q.deviceHandle(),
         q.deviceByteOffset(),
@@ -11186,7 +11186,7 @@ pub fn decoderRuntimeGemma4AudioLocalAttention(
 
 pub fn decoderRuntimeApplyLinearActivationLinearResidual(self: anytype, request: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (request.hidden_size == 0 or request.intermediate_size == 0) return null;
     if (request.first_linear_slot >= decoder_runtime_linear_slot_capacity or
         request.second_linear_slot >= decoder_runtime_linear_slot_capacity) return null;
@@ -11210,7 +11210,7 @@ pub fn decoderRuntimeApplyLinearActivationLinearResidual(self: anytype, request:
     var input = try request.input.readView();
     defer input.deinit();
     var residual = request.residual;
-    const rc = termite_metal_decode_runtime_apply_linear_activation_linear_residual(
+    const rc = antfly_metal_decode_runtime_apply_linear_activation_linear_residual(
         runtime,
         request.first_linear_slot,
         request.second_linear_slot,
@@ -11252,7 +11252,7 @@ pub fn tryRawProviderQuantizedLinearHostWithDispatch(
     const bitnet_source_bytes = storage.preparedBytes(.row_major_blocks) orelse storage.raw_bytes;
     switch (storage.tensor_type) {
         .known => |known| switch (known) {
-            .Q4_0 => return in_dim % 32 == 0 and termite_metal_provider_linear_q4_0(
+            .Q4_0 => return in_dim % 32 == 0 and antfly_metal_provider_linear_q4_0(
                 raw_provider,
                 self.raw_decode_runtime,
                 input,
@@ -11262,7 +11262,7 @@ pub fn tryRawProviderQuantizedLinearHostWithDispatch(
                 out_dim,
                 output,
             ) == 0,
-            .Q4_1 => return in_dim % 32 == 0 and termite_metal_provider_linear_q4_1(
+            .Q4_1 => return in_dim % 32 == 0 and antfly_metal_provider_linear_q4_1(
                 raw_provider,
                 input,
                 rows,
@@ -11271,7 +11271,7 @@ pub fn tryRawProviderQuantizedLinearHostWithDispatch(
                 out_dim,
                 output,
             ) == 0,
-            .Q5_0 => return in_dim % 32 == 0 and termite_metal_provider_linear_q5_0(
+            .Q5_0 => return in_dim % 32 == 0 and antfly_metal_provider_linear_q5_0(
                 raw_provider,
                 input,
                 rows,
@@ -11280,7 +11280,7 @@ pub fn tryRawProviderQuantizedLinearHostWithDispatch(
                 out_dim,
                 output,
             ) == 0,
-            .Q5_1 => return in_dim % 32 == 0 and termite_metal_provider_linear_q5_1(
+            .Q5_1 => return in_dim % 32 == 0 and antfly_metal_provider_linear_q5_1(
                 raw_provider,
                 input,
                 rows,
@@ -11292,7 +11292,7 @@ pub fn tryRawProviderQuantizedLinearHostWithDispatch(
             .Q8_0 => {
                 if (in_dim % 32 != 0) return false;
                 const rc = if (planned_dispatch) |dispatch|
-                    termite_metal_provider_linear_q8_0_planned(
+                    antfly_metal_provider_linear_q8_0_planned(
                         raw_provider,
                         input,
                         rows,
@@ -11303,7 +11303,7 @@ pub fn tryRawProviderQuantizedLinearHostWithDispatch(
                         output,
                     )
                 else
-                    termite_metal_provider_linear_q8_0(
+                    antfly_metal_provider_linear_q8_0(
                         raw_provider,
                         input,
                         rows,
@@ -11314,7 +11314,7 @@ pub fn tryRawProviderQuantizedLinearHostWithDispatch(
                     );
                 return rc == 0;
             },
-            .Q8_1 => return in_dim % 32 == 0 and termite_metal_provider_linear_q8_1(
+            .Q8_1 => return in_dim % 32 == 0 and antfly_metal_provider_linear_q8_1(
                 raw_provider,
                 input,
                 rows,
@@ -11323,7 +11323,7 @@ pub fn tryRawProviderQuantizedLinearHostWithDispatch(
                 out_dim,
                 output,
             ) == 0,
-            .Q2_K => return in_dim % 256 == 0 and termite_metal_provider_linear_q2_k(
+            .Q2_K => return in_dim % 256 == 0 and antfly_metal_provider_linear_q2_k(
                 raw_provider,
                 input,
                 rows,
@@ -11332,7 +11332,7 @@ pub fn tryRawProviderQuantizedLinearHostWithDispatch(
                 out_dim,
                 output,
             ) == 0,
-            .Q3_K => return in_dim % 256 == 0 and termite_metal_provider_linear_q3_k(
+            .Q3_K => return in_dim % 256 == 0 and antfly_metal_provider_linear_q3_k(
                 raw_provider,
                 input,
                 rows,
@@ -11341,7 +11341,7 @@ pub fn tryRawProviderQuantizedLinearHostWithDispatch(
                 out_dim,
                 output,
             ) == 0,
-            .Q4_K => return in_dim % 256 == 0 and termite_metal_provider_linear_q4_k(
+            .Q4_K => return in_dim % 256 == 0 and antfly_metal_provider_linear_q4_k(
                 raw_provider,
                 self.raw_decode_runtime,
                 input,
@@ -11351,7 +11351,7 @@ pub fn tryRawProviderQuantizedLinearHostWithDispatch(
                 out_dim,
                 output,
             ) == 0,
-            .Q5_K => return in_dim % 256 == 0 and termite_metal_provider_linear_q5_k(
+            .Q5_K => return in_dim % 256 == 0 and antfly_metal_provider_linear_q5_k(
                 raw_provider,
                 input,
                 rows,
@@ -11360,7 +11360,7 @@ pub fn tryRawProviderQuantizedLinearHostWithDispatch(
                 out_dim,
                 output,
             ) == 0,
-            .Q6_K => return in_dim % 256 == 0 and termite_metal_provider_linear_q6_k(
+            .Q6_K => return in_dim % 256 == 0 and antfly_metal_provider_linear_q6_k(
                 raw_provider,
                 input,
                 rows,
@@ -11369,7 +11369,7 @@ pub fn tryRawProviderQuantizedLinearHostWithDispatch(
                 out_dim,
                 output,
             ) == 0,
-            .IQ4_XS => return in_dim % 256 == 0 and termite_metal_provider_linear_iq4_xs(
+            .IQ4_XS => return in_dim % 256 == 0 and antfly_metal_provider_linear_iq4_xs(
                 raw_provider,
                 input,
                 rows,
@@ -11378,7 +11378,7 @@ pub fn tryRawProviderQuantizedLinearHostWithDispatch(
                 out_dim,
                 output,
             ) == 0,
-            .IQ4_NL => return in_dim % 32 == 0 and termite_metal_provider_linear_iq4_nl(
+            .IQ4_NL => return in_dim % 32 == 0 and antfly_metal_provider_linear_iq4_nl(
                 raw_provider,
                 input,
                 rows,
@@ -11387,7 +11387,7 @@ pub fn tryRawProviderQuantizedLinearHostWithDispatch(
                 out_dim,
                 output,
             ) == 0,
-            .MXFP4 => return in_dim % 32 == 0 and termite_metal_provider_linear_mxfp4(
+            .MXFP4 => return in_dim % 32 == 0 and antfly_metal_provider_linear_mxfp4(
                 raw_provider,
                 input,
                 rows,
@@ -11396,7 +11396,7 @@ pub fn tryRawProviderQuantizedLinearHostWithDispatch(
                 out_dim,
                 output,
             ) == 0,
-            .Q8_K => return in_dim % 256 == 0 and termite_metal_provider_linear_q8_k(
+            .Q8_K => return in_dim % 256 == 0 and antfly_metal_provider_linear_q8_k(
                 raw_provider,
                 input,
                 rows,
@@ -11408,7 +11408,7 @@ pub fn tryRawProviderQuantizedLinearHostWithDispatch(
             .TL1 => {
                 const view = try quant_codec.bitnetTL1View(storage.shape, bitnet_source_bytes);
                 if (view.cols != in_dim or view.rows != out_dim) return false;
-                return termite_metal_provider_linear_tl1(
+                return antfly_metal_provider_linear_tl1(
                     raw_provider,
                     input,
                     rows,
@@ -11429,7 +11429,7 @@ pub fn tryRawProviderQuantizedLinearHostWithDispatch(
             const view = try quant_codec.bitnetTL2View(storage.shape, bitnet_source_bytes);
             if (view.cols != in_dim or view.rows != out_dim) return false;
             const scale_off_u64 = (gguf_tensor_types.byteLen(.bitnet_tl2, &.{ @intCast(view.cols), @intCast(view.rows) }) orelse return error.UnsupportedTensorShape) - 32;
-            return termite_metal_provider_linear_tl2(
+            return antfly_metal_provider_linear_tl2(
                 raw_provider,
                 input,
                 rows,
@@ -11466,8 +11466,8 @@ pub fn tryRawLinearHost(
     switch (self.raw_linear_slot_kinds[slot]) {
         .dense => {
             const runtime = self.raw_decode_runtime orelse return false;
-            if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
-            return termite_metal_decode_runtime_apply_linear(
+            if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
+            return antfly_metal_decode_runtime_apply_linear(
                 runtime,
                 slot,
                 input,
@@ -11520,9 +11520,9 @@ pub fn decoderRuntimeTryApplyLightOnPrefillFfn(self: anytype, request: anytype) 
 /// rollout misses retain the FFN fallback; admitted failures propagate to cleanup.
 pub fn decoderRuntimeTryApplyBf16GateUp(self: anytype, request: anytype) !?MetalTensor {
     const destination = preparedDecoderOutput(request);
-    if (getenvFlagEnabled("TERMITE_METAL_DISABLE_BF16_FUSED_GATE_UP") or
-        getenvFlagEnabled("TERMITE_METAL_DISABLE_BF16_MM") or
-        getenvFlagEnabled("TERMITE_METAL_DISABLE_BF16_TILED")) return null;
+    if (getenvFlagEnabled("ANTFLY_METAL_DISABLE_BF16_FUSED_GATE_UP") or
+        getenvFlagEnabled("ANTFLY_METAL_DISABLE_BF16_MM") or
+        getenvFlagEnabled("ANTFLY_METAL_DISABLE_BF16_TILED")) return null;
     if (request.activation != .silu or !request.input.isDevice() or request.input.ndim() != 2) return null;
     // The C selector admits qualified OCR cohorts and declines unsupported rows.
     if (request.input.dim(0) <= 0 or request.input.dim(1) <= 0 or
@@ -11530,19 +11530,19 @@ pub fn decoderRuntimeTryApplyBf16GateUp(self: anytype, request: anytype) !?Metal
     const runtime = self.raw_decode_runtime orelse return null;
     const rows: usize = @intCast(request.input.dim(0));
     if (request.out_dim > std.math.maxInt(i32)) return null;
-    if (termite_metal_decode_runtime_should_apply_bf16_gate_up(runtime, request.gate_slot, request.up_slot, request.input.deviceByteOffset(), rows, request.in_dim, request.out_dim) == 0) return null;
+    if (antfly_metal_decode_runtime_should_apply_bf16_gate_up(runtime, request.gate_slot, request.up_slot, request.input.deviceByteOffset(), rows, request.in_dim, request.out_dim) == 0) return null;
     const elements = std.math.mul(usize, rows, request.out_dim) catch return null;
     const bytes = std.math.mul(usize, elements, @sizeOf(f32)) catch return null;
     var output = try decoderPreparedOutputBuffer(runtime, bytes, &.{ @intCast(rows), @intCast(request.out_dim) }, &.{request.input}, destination);
     errdefer retirePreparedDecoderOutput(&output, destination);
-    const rc = termite_metal_decode_runtime_apply_bf16_gate_up_device(runtime, request.gate_slot, request.up_slot, request.input.deviceHandle(), request.input.deviceByteOffset(), rows, request.in_dim, request.out_dim, output.deviceHandle(), output.deviceByteOffset());
+    const rc = antfly_metal_decode_runtime_apply_bf16_gate_up_device(runtime, request.gate_slot, request.up_slot, request.input.deviceHandle(), request.input.deviceByteOffset(), rows, request.in_dim, request.out_dim, output.deviceHandle(), output.deviceByteOffset());
     if (rc != 0) return error.MetalBf16GateUpFailed;
     return output;
 }
 
 /// Apply a contiguous output-row view of an owned packed F32 projection.
 /// The parent slot remains the sole owner and the sole admission charge.
-extern fn termite_metal_decode_runtime_apply_linear_rows_device(runtime: ?*RawMetalDecodeRuntime, slot: usize, input: ?*anyopaque, input_offset: usize, rows: usize, first: usize, width: usize, output: ?*anyopaque, output_offset: usize) c_int;
+extern fn antfly_metal_decode_runtime_apply_linear_rows_device(runtime: ?*RawMetalDecodeRuntime, slot: usize, input: ?*anyopaque, input_offset: usize, rows: usize, first: usize, width: usize, output: ?*anyopaque, output_offset: usize) c_int;
 pub fn decoderRuntimeApplyLinearRows(self: anytype, slot: usize, input: MetalTensor, first: usize, width: usize) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
     if (slot >= decoder_runtime_linear_slot_capacity or !rawLinearSlotPrepared(self, slot) or !input.isDevice() or input.ndim() != 2 or input.dim(0) <= 0 or input.dim(1) <= 0) return null;
@@ -11551,7 +11551,7 @@ pub fn decoderRuntimeApplyLinearRows(self: anytype, slot: usize, input: MetalTen
     const bytes = try std.math.mul(usize, try std.math.mul(usize, rows, width), @sizeOf(f32));
     var output = try MetalTensor.deviceAllocate(runtime, bytes, .private, &.{ @intCast(rows), @intCast(width) });
     errdefer output.deinit();
-    if (termite_metal_decode_runtime_apply_linear_rows_device(runtime, slot, input.deviceHandle(), input.deviceByteOffset(), rows, first, width, output.deviceHandle(), output.deviceByteOffset()) != 0) return error.UnsupportedPrimitiveOp;
+    if (antfly_metal_decode_runtime_apply_linear_rows_device(runtime, slot, input.deviceHandle(), input.deviceByteOffset(), rows, first, width, output.deviceHandle(), output.deviceByteOffset()) != 0) return error.UnsupportedPrimitiveOp;
     return output;
 }
 
@@ -11586,7 +11586,7 @@ pub fn decoderRuntimeApplyLinear(self: anytype, request: anytype) !?MetalTensor 
             const out_shape = [_]i32{ @intCast(rows), @intCast(hidden) };
             var block = try MetalTensor.deviceAllocate(runtime, rows * hidden * @sizeOf(f32), .private, &out_shape);
             errdefer block.deinit();
-            const mlp_rc = termite_metal_decode_runtime_glide_mlp_device(runtime, request.slot, slot, request.input.deviceHandle(), request.input.deviceByteOffset(), res.deviceHandle(), res.deviceByteOffset(), rows, hidden, width, block.deviceHandle(), block.deviceByteOffset());
+            const mlp_rc = antfly_metal_decode_runtime_glide_mlp_device(runtime, request.slot, slot, request.input.deviceHandle(), request.input.deviceByteOffset(), res.deviceHandle(), res.deviceByteOffset(), rows, hidden, width, block.deviceHandle(), block.deviceByteOffset());
             if (mlp_rc == 0) return block;
             if (mlp_rc == -1) {
                 block.deinit();
@@ -11597,7 +11597,7 @@ pub fn decoderRuntimeApplyLinear(self: anytype, request: anytype) !?MetalTensor 
         const shape = [_]i32{ @intCast(rows), @intCast(width) };
         var output = try MetalTensor.deviceAllocate(runtime, rows * width * @sizeOf(f32), .private, &shape);
         errdefer output.deinit();
-        const rc = termite_metal_decode_runtime_glide_geglu_linear_device(runtime, request.slot, request.input.deviceHandle(), request.input.deviceByteOffset(), rows, request.in_dim, width, output.deviceHandle(), output.deviceByteOffset());
+        const rc = antfly_metal_decode_runtime_glide_geglu_linear_device(runtime, request.slot, request.input.deviceHandle(), request.input.deviceByteOffset(), rows, request.in_dim, width, output.deviceHandle(), output.deviceByteOffset());
         if (rc == 0) return output;
         if (rc == -1) {
             output.deinit();
@@ -11701,7 +11701,7 @@ pub fn decoderRuntimeApplyLinearPair(self: anytype, request: anytype) !?RuntimeL
 
 pub fn decoderRuntimeApplyRmsNormLinear(self: anytype, request: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     const frame_active = hasActiveFrame(self.raw_decode_runtime);
     if (request.hidden_size == 0 or request.out_dim == 0) return null;
     if (request.norm_slot >= decoder_runtime_rms_norm_slot_capacity or request.linear_slot >= decoder_runtime_linear_slot_capacity) return null;
@@ -11737,7 +11737,7 @@ pub fn decoderRuntimeApplyRmsNormLinear(self: anytype, request: anytype) !?Metal
             request.hidden_size,
             request.out_dim,
         )) {
-            .q4_k => termite_metal_decode_runtime_apply_rms_norm_q4_k_linear_slot(
+            .q4_k => antfly_metal_decode_runtime_apply_rms_norm_q4_k_linear_slot(
                 runtime,
                 request.norm_slot,
                 effective_slot,
@@ -11747,7 +11747,7 @@ pub fn decoderRuntimeApplyRmsNormLinear(self: anytype, request: anytype) !?Metal
                 request.out_dim,
                 direct_output.ptr,
             ),
-            .q5_k => termite_metal_decode_runtime_apply_rms_norm_q5_k_linear_slot(
+            .q5_k => antfly_metal_decode_runtime_apply_rms_norm_q5_k_linear_slot(
                 runtime,
                 request.norm_slot,
                 effective_slot,
@@ -11807,7 +11807,7 @@ pub fn decoderRuntimeApplyRmsNormLinear(self: anytype, request: anytype) !?Metal
     errdefer std.heap.c_allocator.free(output);
     var request_input = try request.input.readView();
     defer request_input.deinit();
-    const rc = termite_metal_decode_runtime_apply_rms_norm_linear(
+    const rc = antfly_metal_decode_runtime_apply_rms_norm_linear(
         runtime,
         request.norm_slot,
         request.linear_slot,
@@ -11831,7 +11831,7 @@ fn widenBf16OwnedSnapshot(bytes: [*c]const u8, output: [*c]f32, elements: usize)
     @import("tensor.zig").widenBf16LittleEndian(bytes[0 .. elements * 2], output[0..elements]);
 }
 
-pub extern fn termite_metal_decode_runtime_prepare_linear_generated_f32(runtime: ?*RawMetalDecodeRuntime, slot: usize, bias: [*c]const f32, in_dim: usize, out_dim: usize, shared_if_unified: c_int, context: ?*anyopaque, fill: *const fn (?*anyopaque, [*c]f32, usize) callconv(.c) c_int) c_int;
+pub extern fn antfly_metal_decode_runtime_prepare_linear_generated_f32(runtime: ?*RawMetalDecodeRuntime, slot: usize, bias: [*c]const f32, in_dim: usize, out_dim: usize, shared_if_unified: c_int, context: ?*anyopaque, fill: *const fn (?*anyopaque, [*c]f32, usize) callconv(.c) c_int) c_int;
 
 pub const OwnedF32SlotStorage = enum { private, owned_shared_if_unified };
 
@@ -11839,7 +11839,7 @@ pub fn decoderRuntimePrepareLinear(self: anytype, request: anytype, stats: anyty
     if (preparedBindingRetired(self, .linear, request.slot)) return false;
     if (!ownedLinearSlotMutationAllowed(self, request.slot)) return false;
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) {
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) {
         stats.decoder_runtime_prepare_linear_runtime_not_ready += 1;
         return false;
     }
@@ -11962,7 +11962,7 @@ pub fn decoderRuntimePrepareLinear(self: anytype, request: anytype, stats: anyty
                         bits.* = f32ToF16Bits(value);
                     }
                     const f16_bytes = std.mem.sliceAsBytes(f16_weight);
-                    const f16_rc = termite_metal_decode_runtime_prepare_linear_f16(
+                    const f16_rc = antfly_metal_decode_runtime_prepare_linear_f16(
                         runtime,
                         request.slot,
                         f16_bytes.ptr,
@@ -11986,7 +11986,7 @@ pub fn decoderRuntimePrepareLinear(self: anytype, request: anytype, stats: anyty
                 const dense_weight = try std.heap.c_allocator.alloc(f32, dense_values);
                 defer std.heap.c_allocator.free(dense_weight);
                 if (decodeRuntimeStorageToFloat32(storage, dense_weight)) {
-                    const dense_rc = termite_metal_decode_runtime_prepare_linear(
+                    const dense_rc = antfly_metal_decode_runtime_prepare_linear(
                         runtime,
                         request.slot,
                         dense_weight.ptr,
@@ -11994,7 +11994,7 @@ pub fn decoderRuntimePrepareLinear(self: anytype, request: anytype, stats: anyty
                         request.in_dim,
                         request.out_dim,
                     );
-                    if (dense_rc == 0 and termite_metal_decode_runtime_prefer_linear_mps(runtime, request.slot) == 0) {
+                    if (dense_rc == 0 and antfly_metal_decode_runtime_prefer_linear_mps(runtime, request.slot) == 0) {
                         stats.decoder_runtime_prepare_linear_calls += 1;
                         self.raw_linear_slot_kinds[request.slot] = .dense;
                         self.raw_linear_slots_prepared[request.slot] = true;
@@ -12015,7 +12015,7 @@ pub fn decoderRuntimePrepareLinear(self: anytype, request: anytype, stats: anyty
                         bits.* = f32ToBf16BitsRoundNearestEven(value);
                     }
                     const bf16_bytes = std.mem.sliceAsBytes(bf16_weight);
-                    const bf16_rc = termite_metal_decode_runtime_prepare_linear_bf16(
+                    const bf16_rc = antfly_metal_decode_runtime_prepare_linear_bf16(
                         runtime,
                         request.slot,
                         bf16_bytes.ptr,
@@ -12053,7 +12053,7 @@ pub fn decoderRuntimePrepareLinear(self: anytype, request: anytype, stats: anyty
             const dense_weight = try std.heap.c_allocator.alloc(f32, dense_values);
             defer std.heap.c_allocator.free(dense_weight);
             if (quant_codec.dequantizeToFloat32(storage.tensor_type, storage.raw_bytes, dense_weight)) {
-                const dense_rc = termite_metal_decode_runtime_prepare_linear(
+                const dense_rc = antfly_metal_decode_runtime_prepare_linear(
                     runtime,
                     request.slot,
                     dense_weight.ptr,
@@ -12088,7 +12088,7 @@ pub fn decoderRuntimePrepareLinear(self: anytype, request: anytype, stats: anyty
                     refine_slot.? >= decoder_runtime_linear_slot_capacity or
                     refine_slot.? == request.slot or
                     rawLinearSlotPrepared(self, refine_slot.?)) break :repack;
-                if (termite_metal_decode_runtime_lm_head_q4_q6_refine_ready(runtime) == 0) {
+                if (antfly_metal_decode_runtime_lm_head_q4_q6_refine_ready(runtime) == 0) {
                     std.log.warn("lm_head Q4_K repack requested but refine pipelines are unavailable; preserving checkpoint Q6_K head", .{});
                     break :repack;
                 }
@@ -12172,7 +12172,7 @@ pub fn decoderRuntimePrepareLinear(self: anytype, request: anytype, stats: anyty
         const expected_elements = std.math.mul(usize, request.in_dim, request.out_dim) catch return false;
         const expected_bytes = std.math.mul(usize, expected_elements, @sizeOf(u16)) catch return false;
         if (bytes.len < expected_bytes) return false;
-        if (termite_metal_decode_runtime_prepare_linear_f16(
+        if (antfly_metal_decode_runtime_prepare_linear_f16(
             runtime,
             request.slot,
             bytes.ptr,
@@ -12202,7 +12202,7 @@ pub fn decoderRuntimePrepareLinear(self: anytype, request: anytype, stats: anyty
         // Only where Metal 4 TensorOps compiled on this device; otherwise the
         // slot keeps the F32 MPS mirror below.
         const glide_f16 = if (@hasField(@TypeOf(request), "glide_f16_tensor_ops")) request.glide_f16_tensor_ops else false;
-        if (glide_f16 and termite_metal_decode_runtime_glide_tensor_ops_available(runtime) != 0) glide: {
+        if (glide_f16 and antfly_metal_decode_runtime_glide_tensor_ops_available(runtime) != 0) glide: {
             const f16_weight = std.heap.c_allocator.alloc(u16, expected_bytes) catch break :glide;
             defer std.heap.c_allocator.free(f16_weight);
             for (f16_weight, 0..) |*bits, i| {
@@ -12214,9 +12214,9 @@ pub fn decoderRuntimePrepareLinear(self: anytype, request: anytype, stats: anyty
                 bits.* = f32ToF16Bits(value);
             }
             const f16_bytes = std.mem.sliceAsBytes(f16_weight);
-            if (termite_metal_decode_runtime_prepare_linear_f16(runtime, request.slot, f16_bytes.ptr, f16_bytes.len, bias_base, request.in_dim, request.out_dim) != 0) break :glide;
+            if (antfly_metal_decode_runtime_prepare_linear_f16(runtime, request.slot, f16_bytes.ptr, f16_bytes.len, bias_base, request.in_dim, request.out_dim) != 0) break :glide;
             // An unqualified slot still runs (MPS F32 x F16) and stays correct.
-            _ = termite_metal_decode_runtime_prefer_linear_f16_tensor_ops(runtime, request.slot);
+            _ = antfly_metal_decode_runtime_prefer_linear_f16_tensor_ops(runtime, request.slot);
             stats.decoder_runtime_prepare_linear_calls += 1;
             self.raw_linear_slot_kinds[request.slot] = .dense;
             self.raw_linear_slots_prepared[request.slot] = true;
@@ -12230,9 +12230,9 @@ pub fn decoderRuntimePrepareLinear(self: anytype, request: anytype, stats: anyty
         if (prefer_f32_mps_fallback) f32_mps: {
             const storage: OwnedF32SlotStorage = if (@hasField(@TypeOf(request), "dense_f32_slot_storage")) request.dense_f32_slot_storage else .private;
             if (storage == .owned_shared_if_unified and
-                termite_metal_decode_runtime_prepare_linear_bf16_owned_shared_f32(runtime, request.slot, bytes.ptr, expected_bf16_bytes, bias_base, request.in_dim, request.out_dim, widenBf16OwnedSnapshot) == 0)
+                antfly_metal_decode_runtime_prepare_linear_bf16_owned_shared_f32(runtime, request.slot, bytes.ptr, expected_bf16_bytes, bias_base, request.in_dim, request.out_dim, widenBf16OwnedSnapshot) == 0)
             {
-                if (termite_metal_decode_runtime_prefer_linear_mps(runtime, request.slot) != 0) break :f32_mps;
+                if (antfly_metal_decode_runtime_prefer_linear_mps(runtime, request.slot) != 0) break :f32_mps;
                 stats.decoder_runtime_prepare_linear_calls += 1;
                 self.raw_linear_slot_kinds[request.slot] = .dense;
                 self.raw_linear_slots_prepared[request.slot] = true;
@@ -12245,11 +12245,11 @@ pub fn decoderRuntimePrepareLinear(self: anytype, request: anytype, stats: anyty
             defer std.heap.c_allocator.free(dense);
             @import("tensor.zig").widenBf16LittleEndian(bytes[0..expected_bf16_bytes], dense);
             const prepared = switch (storage) {
-                .private => termite_metal_decode_runtime_prepare_linear(runtime, request.slot, dense.ptr, bias_base, request.in_dim, request.out_dim),
-                .owned_shared_if_unified => termite_metal_decode_runtime_prepare_linear_owned_shared(runtime, request.slot, dense.ptr, bias_base, request.in_dim, request.out_dim),
+                .private => antfly_metal_decode_runtime_prepare_linear(runtime, request.slot, dense.ptr, bias_base, request.in_dim, request.out_dim),
+                .owned_shared_if_unified => antfly_metal_decode_runtime_prepare_linear_owned_shared(runtime, request.slot, dense.ptr, bias_base, request.in_dim, request.out_dim),
             };
             if (prepared != 0 or
-                termite_metal_decode_runtime_prefer_linear_mps(runtime, request.slot) != 0) break :f32_mps;
+                antfly_metal_decode_runtime_prefer_linear_mps(runtime, request.slot) != 0) break :f32_mps;
             stats.decoder_runtime_prepare_linear_calls += 1;
             self.raw_linear_slot_kinds[request.slot] = .dense;
             self.raw_linear_slots_prepared[request.slot] = true;
@@ -12314,7 +12314,7 @@ pub fn decoderRuntimePrepareLinear(self: anytype, request: anytype, stats: anyty
         var rc: c_int = if (shared) |handle|
             antfly_metal_prepare_shared_bf16_linear(runtime, request.slot, handle, bytes.ptr, bytes.len, bias_base, request.in_dim, request.out_dim)
         else if (use_no_copy)
-            termite_metal_decode_runtime_prepare_linear_bf16_no_copy(
+            antfly_metal_decode_runtime_prepare_linear_bf16_no_copy(
                 runtime,
                 request.slot,
                 bytes.ptr,
@@ -12326,7 +12326,7 @@ pub fn decoderRuntimePrepareLinear(self: anytype, request: anytype, stats: anyty
         else
             -1;
         if (rc != 0 and shared == null) {
-            rc = termite_metal_decode_runtime_prepare_linear_bf16(
+            rc = antfly_metal_decode_runtime_prepare_linear_bf16(
                 runtime,
                 request.slot,
                 bytes.ptr,
@@ -12391,7 +12391,7 @@ pub fn decoderRuntimePrepareLinear(self: anytype, request: anytype, stats: anyty
             bits.* = f32ToF16Bits(value);
         }
         const f16_bytes = std.mem.sliceAsBytes(f16_weight);
-        if (termite_metal_decode_runtime_prepare_linear_f16(
+        if (antfly_metal_decode_runtime_prepare_linear_f16(
             runtime,
             request.slot,
             f16_bytes.ptr,
@@ -12451,7 +12451,7 @@ pub fn decoderRuntimePrepareLinear(self: anytype, request: anytype, stats: anyty
     stats.decoder_runtime_prepare_linear_calls += 1;
     const f32_slot_storage: OwnedF32SlotStorage = if (@hasField(@TypeOf(request), "dense_f32_slot_storage")) request.dense_f32_slot_storage else .private;
     const rc = switch (f32_slot_storage) {
-        .private => termite_metal_decode_runtime_prepare_linear(
+        .private => antfly_metal_decode_runtime_prepare_linear(
             runtime,
             request.slot,
             prepared_weight,
@@ -12459,7 +12459,7 @@ pub fn decoderRuntimePrepareLinear(self: anytype, request: anytype, stats: anyty
             request.in_dim,
             request.out_dim,
         ),
-        .owned_shared_if_unified => termite_metal_decode_runtime_prepare_linear_owned_shared(
+        .owned_shared_if_unified => antfly_metal_decode_runtime_prepare_linear_owned_shared(
             runtime,
             request.slot,
             prepared_weight,
@@ -12472,7 +12472,7 @@ pub fn decoderRuntimePrepareLinear(self: anytype, request: anytype, stats: anyty
     // Dense F32 checkpoints normally retain the handwritten Metal reduction
     // route. Specific encoders can request the MPSMatrix representation while
     // keeping their checkpoint weights in F32.
-    if (prefer_f32_mps_fallback and termite_metal_decode_runtime_prefer_linear_mps(runtime, request.slot) != 0) return false;
+    if (prefer_f32_mps_fallback and antfly_metal_decode_runtime_prefer_linear_mps(runtime, request.slot) != 0) return false;
     self.raw_linear_slots_prepared[request.slot] = true;
     if (comptime @hasDecl(@TypeOf(self.*), "replacePrivateSlotDeclaration")) self.replacePrivateSlotDeclaration(.linear, request.slot);
     self.raw_linear_slot_kinds[request.slot] = .dense;
@@ -12576,7 +12576,7 @@ fn makeRuntimeRepackedStorageFromOwnedBytes(
 /// so this remains opt-in pending broader quality and deployment qualification.
 fn lmHeadQ4RepackFormat() ?gguf_tensor_types.KnownTensorType {
     if (comptime @import("builtin").os.tag == .freestanding) return null;
-    const value = std.c.getenv("TERMITE_METAL_ENABLE_LM_HEAD_Q4_REPACK") orelse return null;
+    const value = std.c.getenv("ANTFLY_METAL_ENABLE_LM_HEAD_Q4_REPACK") orelse return null;
     const raw = std.mem.span(value);
     if (raw.len == 0 or std.mem.eql(u8, raw, "0") or
         std.ascii.eqlIgnoreCase(raw, "false") or
@@ -12586,7 +12586,7 @@ fn lmHeadQ4RepackFormat() ?gguf_tensor_types.KnownTensorType {
         // Kept for A/B evidence only: measured instant-EOT quality collapse
         // (symmetric no-min 4-bit on an embedding-tied head).
         std.log.warn(
-            "TERMITE_METAL_ENABLE_LM_HEAD_Q4_REPACK=q4_0 is a measured quality-collapse configuration; evidence runs only",
+            "ANTFLY_METAL_ENABLE_LM_HEAD_Q4_REPACK=q4_0 is a measured quality-collapse configuration; evidence runs only",
             .{},
         );
         return .Q4_0;
@@ -12596,7 +12596,7 @@ fn lmHeadQ4RepackFormat() ?gguf_tensor_types.KnownTensorType {
         std.ascii.eqlIgnoreCase(raw, "yes") or
         std.ascii.eqlIgnoreCase(raw, "on") or
         std.ascii.eqlIgnoreCase(raw, "q4_k")) return .Q4_K;
-    std.log.warn("invalid TERMITE_METAL_ENABLE_LM_HEAD_Q4_REPACK={s}; repack disabled", .{raw});
+    std.log.warn("invalid ANTFLY_METAL_ENABLE_LM_HEAD_Q4_REPACK={s}; repack disabled", .{raw});
     return null;
 }
 
@@ -13276,7 +13276,7 @@ pub fn calibrateFirstMetalTuningSlice(
         @memset(weight, 0);
 
         var elapsed_nanos: u64 = 0;
-        const rc = termite_metal_calibrate_quant_signature(
+        const rc = antfly_metal_calibrate_quant_signature(
             runtime,
             @intCast(entry.format),
             input.ptr,
@@ -13632,11 +13632,11 @@ pub fn workloadProfileExportWithTuningAlloc(
     scope: *const MetalJitRouteScope,
 ) !WorkloadProfileExport {
     var device_info: MetalDeviceInfo = .{};
-    if (termite_metal_device_info_get(&device_info) != 0) return error.WorkloadProfileUnavailable;
+    if (antfly_metal_device_info_get(&device_info) != 0) return error.WorkloadProfileUnavailable;
     var compiler_buffer: [4096]u8 = undefined;
-    const compiler_len = termite_metal_copy_compiler_identity(null, 0);
+    const compiler_len = antfly_metal_copy_compiler_identity(null, 0);
     if (compiler_len == 0 or compiler_len > compiler_buffer.len or
-        termite_metal_copy_compiler_identity(compiler_buffer[0..].ptr, compiler_buffer.len) != compiler_len)
+        antfly_metal_copy_compiler_identity(compiler_buffer[0..].ptr, compiler_buffer.len) != compiler_len)
     {
         return error.WorkloadProfileUnavailable;
     }
@@ -14006,7 +14006,7 @@ pub const RawRuntimeMemoryStats = extern struct {
     q6_k_high_row_mm_matrix_dispatches: u64 = 0,
     lm_head_q4_q6_refine_dispatches: u64 = 0,
     // Mirrors `uint64_t antfly_generated_dispatch_counts[12][4]` in
-    // termite_metal_decode_runtime_memory_stats (metal_kernels.m); the extern
+    // antfly_metal_decode_runtime_memory_stats (metal_kernels.m); the extern
     // layout must stay in lockstep with the C struct.
     antfly_generated_dispatch_counts: quant_matmul.GeneratedQuantDispatchCounts = quant_matmul.generated_quant_dispatch_counts_zero,
     rms_norm_add_sumsq: u64 = 0,
@@ -14019,27 +14019,27 @@ test "metal generated attention and RMS opt-ins are fail-closed and execution-co
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "BOOL missing_requested_generated_pipeline"));
     // The shared catalogue now owns every required pipeline, including quant reducers.
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "missing_requested_generated_pipeline || missing_required_pipeline"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "const BOOL missing_required_pipeline = termite_metal_missing_required_pipeline(runtime)"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "const BOOL missing_required_pipeline = antfly_metal_missing_required_pipeline(runtime)"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_PIPELINE_VALIDATION(ANTFLY_METAL_REQUIRE_PIPELINE)"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "if (Required && runtime->Field == nil) return YES;"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, source, "runtime->generated_attention_decode_1x_calls += 1"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, source, "runtime->generated_attention_flash_prefill_calls += 1"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, source, "runtime->generated_attention_flash_prefill_hd512_calls += 1"));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "runtime->attention_flash_hd512_generated_pipeline = termite_metal_make_pipeline"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_DISABLE_PREFILL_FLASH_HD512"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "runtime->attention_flash_hd512_generated_pipeline = antfly_metal_make_pipeline"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_PREFILL_FLASH_HD512"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "runtime->generated_rms_norm_calls += 1"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "return termite_metal_encode_rms_norm_generated("));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "return antfly_metal_encode_rms_norm_generated("));
 }
 
 test "metal Q6_K high-row matrix route is shape-gated, rollback-gated, and counted" {
     const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(8 * 1024 * 1024));
     defer std.testing.allocator.free(source);
 
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "kernel void termite_q6_k_high_row_mm_matrix_m64_n64"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_ENABLE_Q6_K_HIGH_ROW_MM"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_DISABLE_Q6_K_HIGH_ROW_MM"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "kernel void antfly_q6_k_high_row_mm_matrix_m64_n64"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_ENABLE_Q6_K_HIGH_ROW_MM"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_Q6_K_HIGH_ROW_MM"));
     // Q6 retains F32 staging/MMA while Q4 instantiates the shared tile in F16.
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "termite_k_mm_matrix_m64_n64<float, float, true>"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_k_mm_matrix_m64_n64<float, float, true>"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "simdgroup_matrix<Tile, 8, 8> mw[8]; simdgroup_matrix<Tile, 8, 8> mx"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "runtime->q6_k_high_row_mm_matrix_dispatches += 1"));
 }
@@ -14112,7 +14112,7 @@ test "metal full-vocabulary nucleus weighted radix matches sorted oracle and ret
 
     const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(8 * 1024 * 1024));
     defer std.testing.allocator.free(source);
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "termite_sample_nucleus_radix_histogram"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_sample_nucleus_radix_histogram"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "as_type<uint>(prob) < state->cutoff_key"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "exact_full_vocab_nucleus"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "above -= bins[selected]"));
@@ -14131,22 +14131,22 @@ test "metal full-vocabulary nucleus weighted radix matches sorted oracle and ret
     ));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "[encoder setThreadgroupMemoryLength:16u * sizeof(float) atIndex:0]"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "MTLSizeMake(parallel_radix ? 16u : 1u, 1, 1)"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_DISABLE_NUCLEUS_MONOTONIC_MAX"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_NUCLEUS_MONOTONIC_MAX"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "p.defer_monotonic_max != 0u && isfinite(raw)"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "partials[block_count + block] = shared[uint(tg_size)]"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "reduced = max(reduced, shared[uint(tg_size)])"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "float transformed = p.final_logit_softcap * tanh(reduced / p.final_logit_softcap); reduced = transformed / p.temperature;"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "[encoder setBytes:&params length:sizeof(params) atIndex:3]"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 2, "[encoder setThreadgroupMemoryLength:512u * sizeof(float) atIndex:0]"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_DISABLE_PARALLEL_NUCLEUS_RADIX"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_PARALLEL_NUCLEUS_RADIX"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "threadExecutionWidth == 32u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "maxTotalThreadsPerThreadgroup >= 256u"));
-    const nucleus_begin = std.mem.indexOf(u8, source, "static int termite_metal_decode_runtime_encode_sample_nucleus_from_logits_buffer(") orelse return error.MissingNucleusEncoder;
+    const nucleus_begin = std.mem.indexOf(u8, source, "static int antfly_metal_decode_runtime_encode_sample_nucleus_from_logits_buffer(") orelse return error.MissingNucleusEncoder;
     const nucleus_tail = source[nucleus_begin..];
-    const nucleus_end = std.mem.indexOfPos(u8, nucleus_tail, 1, "static int termite_metal_decode_runtime_encode_sample_from_logits_buffer(") orelse return error.MissingNucleusEncoderEnd;
+    const nucleus_end = std.mem.indexOfPos(u8, nucleus_tail, 1, "static int antfly_metal_decode_runtime_encode_sample_from_logits_buffer(") orelse return error.MissingNucleusEncoderEnd;
     try std.testing.expectEqual(
         @as(usize, 1),
-        std.mem.count(u8, nucleus_tail[0..nucleus_end], "termite_metal_tracked_compute_command_encoder(command_buffer)"),
+        std.mem.count(u8, nucleus_tail[0..nucleus_end], "antfly_metal_tracked_compute_command_encoder(command_buffer)"),
     );
 }
 
@@ -14199,7 +14199,7 @@ test "metal prefill direct KV is selected-only, bounded, rollback-safe, and coun
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "BOOL swa_scan_clamp_enabled;"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "runtime->swa_scan_clamp_enabled ="));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "runtime.swa_scan_clamp_enabled = source_runtime->swa_scan_clamp_enabled"));
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, source, "termite_metal_swa_scan_clamp_disabled"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, source, "antfly_metal_swa_scan_clamp_disabled"));
 
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "bool contiguous = tokens - 1u <= UINT32_MAX - offsets[0];"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "contiguous &= start == expected;"));
@@ -14211,21 +14211,21 @@ test "metal prefill direct KV is selected-only, bounded, rollback-safe, and coun
         source,
         "if (use_prefill_direct_kv) {\n        params.contiguous_base_token = block_table[0];\n        params.contiguous_blocks = 1u;",
     ));
-    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, source, "termite_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv)"));
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, source, "antfly_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv)"));
 
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "[device supportsFamily:MTLGPUFamilyApple7]"));
-    try std.testing.expect(std.mem.indexOf(u8, source, "TERMITE_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD").? <
-        std.mem.indexOf(u8, source, "TERMITE_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD").?);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "TERMITE_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD"));
+    try std.testing.expect(std.mem.indexOf(u8, source, "ANTFLY_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD").? <
+        std.mem.indexOf(u8, source, "ANTFLY_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD").?);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "ANTFLY_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD"));
     try std.testing.expect(std.mem.containsAtLeast(
         u8,
         source,
         1,
-        "return termite_metal_env_flag_enabled(getenv(\"TERMITE_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD\")) ||\n" ++
-            "        termite_metal_env_flag_enabled(getenv(\"TERMITE_METAL_ENABLE_QWEN3VL_PREFILL_SG_ATTENTION\"));",
+        "return antfly_metal_env_flag_enabled(getenv(\"ANTFLY_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD\")) ||\n" ++
+            "        antfly_metal_env_flag_enabled(getenv(\"ANTFLY_METAL_ENABLE_QWEN3VL_PREFILL_SG_ATTENTION\"));",
     ));
-    try std.testing.expect(std.mem.indexOf(u8, source, "TERMITE_METAL_DISABLE_QWEN3VL_PREFILL_SG_ATTENTION").? <
-        std.mem.indexOf(u8, source, "TERMITE_METAL_ENABLE_QWEN3VL_PREFILL_SG_ATTENTION").?);
+    try std.testing.expect(std.mem.indexOf(u8, source, "ANTFLY_METAL_DISABLE_QWEN3VL_PREFILL_SG_ATTENTION").? <
+        std.mem.indexOf(u8, source, "ANTFLY_METAL_ENABLE_QWEN3VL_PREFILL_SG_ATTENTION").?);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "snapshot->attention_prefill_direct_kv_calls = runtime->attention_prefill_direct_kv_calls"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "snapshot->attention_prefill_paged_kv_calls = runtime->attention_prefill_paged_kv_calls"));
 }
@@ -14234,15 +14234,15 @@ test "metal prepared frame fast path is qualified, diagnosable, and shares lifec
     const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(8 * 1024 * 1024));
     defer std.testing.allocator.free(source);
 
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_DISABLE_FAST_PREPARED_FRAME"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_FAST_PREPARED_FRAME"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "[device supportsFamily:MTLGPUFamilyApple7]"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "id<MTLCommandBuffer> command_buffer = [queue commandBuffer]"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "runtime->workload_profile_active == 0"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "runtime->prepared_frame_diagnostics_forced = termite_metal_prepared_frame_diagnostics_enabled()"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "runtime->prepared_frame_diagnostics_forced = antfly_metal_prepared_frame_diagnostics_enabled()"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "!runtime->prepared_frame_diagnostics_forced"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "return termite_metal_decode_runtime_begin_frame_internal(runtime, false)"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "return termite_metal_decode_runtime_begin_frame_internal(runtime, true)"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "return antfly_metal_decode_runtime_begin_frame_internal(runtime, false)"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "return antfly_metal_decode_runtime_begin_frame_internal(runtime, true)"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "snapshot->prepared_frame_fast_path_calls = runtime->prepared_frame_fast_path_calls"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "snapshot->prepared_frame_fallback_calls = runtime->prepared_frame_fallback_calls"));
 }
@@ -14251,8 +14251,8 @@ test "metal DeBERTa flash4 eligibility dispatches the flash4 pipeline" {
     const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(8 * 1024 * 1024));
     defer std.testing.allocator.free(source);
 
-    const function_start = std.mem.indexOf(u8, source, "int termite_metal_decode_runtime_disentangled_relative_attention_f32_device(").?;
-    const function_end = std.mem.indexOfPos(u8, source, function_start, "int termite_metal_decode_runtime_disentangled_relative_attention_backward_f32_device(").?;
+    const function_start = std.mem.indexOf(u8, source, "int antfly_metal_decode_runtime_disentangled_relative_attention_f32_device(").?;
+    const function_end = std.mem.indexOfPos(u8, source, function_start, "int antfly_metal_decode_runtime_disentangled_relative_attention_backward_f32_device(").?;
     const function_source = source[function_start..function_end];
 
     const eligibility = std.mem.indexOf(u8, function_source, "if (flash4_attention_requested &&").?;
@@ -14268,19 +14268,19 @@ test "metal DeBERTa MPS attention is budgeted before the flash4 fallback" {
     const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(8 * 1024 * 1024));
     defer std.testing.allocator.free(source);
 
-    const function_start = std.mem.indexOf(u8, source, "int termite_metal_decode_runtime_disentangled_relative_attention_f32_device(").?;
-    const function_end = std.mem.indexOfPos(u8, source, function_start, "int termite_metal_decode_runtime_disentangled_relative_attention_backward_f32_device(").?;
+    const function_start = std.mem.indexOf(u8, source, "int antfly_metal_decode_runtime_disentangled_relative_attention_f32_device(").?;
+    const function_end = std.mem.indexOfPos(u8, source, function_start, "int antfly_metal_decode_runtime_disentangled_relative_attention_backward_f32_device(").?;
     const function_source = source[function_start..function_end];
 
-    const mps_policy = std.mem.indexOf(u8, function_source, "termite_metal_deberta_mps_attention_scratch_max_bytes(runtime)").?;
+    const mps_policy = std.mem.indexOf(u8, function_source, "antfly_metal_deberta_mps_attention_scratch_max_bytes(runtime)").?;
     const retained_capacity = std.mem.indexOf(u8, function_source, "antfly_metal_relative_attention_workspace(runtime,").?;
     const mps_dispatch = std.mem.indexOf(u8, function_source, "antfly_metal_encode_matrix(runtime->deberta_cc_mps_mm, command_buffer, packed_q, packed_k, cc)") orelse return error.MissingMpsAttentionDispatch;
     const flash_dispatch = std.mem.indexOf(u8, function_source, "antfly_metal_set_compute_pipeline(flash_encoder, (runtime->disentangled_relative_attention_f32_flash4_pipeline))") orelse return error.MissingFlashAttentionDispatch;
     try std.testing.expect(mps_policy < retained_capacity);
     try std.testing.expect(retained_capacity < mps_dispatch);
     try std.testing.expect(mps_dispatch < flash_dispatch);
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_DISABLE_DEBERTA_MPS_ATTENTION"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_DEBERTA_MPS_ATTENTION_MAX_MB"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_DEBERTA_MPS_ATTENTION"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DEBERTA_MPS_ATTENTION_MAX_MB"));
 }
 
 test "metal paged attention masks value rows without divergent branching" {
@@ -14291,7 +14291,7 @@ test "metal paged attention masks value rows without divergent branching" {
     // Both entry points instantiate the one original masked accumulation body.
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, masked_accumulation));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "antfly_paged_decode_body<antfly_paged_attention_1x_params, 256u>("));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "antfly_paged_decode_body<termite_metal_paged_attention_params, 256u>("));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "antfly_paged_decode_body<antfly_metal_paged_attention_params, 256u>("));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, source, "if (weight != 0.0f) value += weight"));
 }
 
@@ -14299,13 +14299,13 @@ test "Metal stage timing preserves the prepared frame topology" {
     const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(8 * 1024 * 1024));
     defer std.testing.allocator.free(source);
 
-    const diagnostics_start = std.mem.indexOf(u8, source, "static bool termite_metal_prepared_frame_diagnostics_enabled(void)").?;
-    const diagnostics_end = std.mem.indexOfPos(u8, source, diagnostics_start, "static uint64_t termite_metal_env_bounded_u64").?;
-    try std.testing.expect(std.mem.indexOf(u8, source[diagnostics_start..diagnostics_end], "TERMITE_METAL_STAGE_TIMING") == null);
+    const diagnostics_start = std.mem.indexOf(u8, source, "static bool antfly_metal_prepared_frame_diagnostics_enabled(void)").?;
+    const diagnostics_end = std.mem.indexOfPos(u8, source, diagnostics_start, "static uint64_t antfly_metal_env_bounded_u64").?;
+    try std.testing.expect(std.mem.indexOf(u8, source[diagnostics_start..diagnostics_end], "ANTFLY_METAL_STAGE_TIMING") == null);
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "sampleCountersInBuffer:frame->buffer"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "termite_metal_new_fast_prepared_command_buffer"));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "int termite_metal_decode_runtime_stage_timing_snapshot("));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "int termite_metal_decode_runtime_reset_stage_timing("));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_metal_new_fast_prepared_command_buffer"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "int antfly_metal_decode_runtime_stage_timing_snapshot("));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "int antfly_metal_decode_runtime_reset_stage_timing("));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "runtime->stage_timing_prefill_seen = 0"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "runtime->stage_timing_decode_selected = 0"));
 }
@@ -14314,29 +14314,29 @@ test "A4B stage detail isolates one real routed layer and folds into FFN" {
     const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(8 * 1024 * 1024));
     defer std.testing.allocator.free(source);
 
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_STAGE_TIMING_A4B_DETAIL"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_STAGE_TIMING_A4B_LAYER"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "termite_metal_stage_timing_transition_a4b_detail"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_STAGE_DETAIL_MOE_GATE_UP"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_STAGE_DETAIL_MOE_ACTIVATION"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_STAGE_DETAIL_MOE_DOWN"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_STAGE_DETAIL_MOE_REDUCE"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_STAGE_TIMING_A4B_DETAIL"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_STAGE_TIMING_A4B_LAYER"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_metal_stage_timing_transition_a4b_detail"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_STAGE_DETAIL_MOE_GATE_UP"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_STAGE_DETAIL_MOE_ACTIVATION"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_STAGE_DETAIL_MOE_DOWN"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_STAGE_DETAIL_MOE_REDUCE"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "metal_stage_detail_ns: regime=%s layer=%llu"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "case TERMITE_METAL_STAGE_DETAIL_MOE_DOWN:"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "return TERMITE_METAL_STAGE_FFN"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "case ANTFLY_METAL_STAGE_DETAIL_MOE_DOWN:"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "return ANTFLY_METAL_STAGE_FFN"));
 }
 
 test "A4B exact-shape expert kernels have an umbrella gate and rollback" {
     const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(8 * 1024 * 1024));
     defer std.testing.allocator.free(source);
 
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "termite_q4_0_linear_id_a4b_gate_up"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "termite_q4_0_linear_id_a4b_down"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_q4_0_linear_id_a4b_gate_up"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_q4_0_linear_id_a4b_down"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "hidden_size == 2816u && inter_size == 704u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "num_experts == 128u && top_k == 8u"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_ENABLE_A4B_SPECIALIZED_ID"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_DISABLE_A4B_SPECIALIZED_ID"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "termite_metal_a4b_q4_0_id_replay"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_ENABLE_A4B_SPECIALIZED_ID"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_A4B_SPECIALIZED_ID"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_metal_a4b_q4_0_id_replay"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "const uint32_t route_values[8] = { 0u, 17u, 33u, 49u, 65u, 81u, 97u, 127u }"));
 }
 
@@ -14344,23 +14344,23 @@ test "metal Q4_0 MMV portfolio is Apple SIMD-group eligible, observable, and clo
     const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(8 * 1024 * 1024));
     defer std.testing.allocator.free(source);
 
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_DISABLE_Q4_0_MMV_PORTFOLIO"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_Q4_0_MMV_VARIANT"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_Q4_0_MMV_VARIANT"));
     inline for (.{
-        "TERMITE_METAL_Q4_0_MMV_ATTENTION_VARIANT",
-        "TERMITE_METAL_Q4_0_MMV_FFN_GATE_UP_VARIANT",
-        "TERMITE_METAL_Q4_0_MMV_FFN_DOWN_VARIANT",
-        "TERMITE_METAL_Q4_0_MMV_PLE_VARIANT",
-        "TERMITE_METAL_Q4_0_MMV_TAIL_VARIANT",
+        "ANTFLY_METAL_Q4_0_MMV_ATTENTION_VARIANT",
+        "ANTFLY_METAL_Q4_0_MMV_FFN_GATE_UP_VARIANT",
+        "ANTFLY_METAL_Q4_0_MMV_FFN_DOWN_VARIANT",
+        "ANTFLY_METAL_Q4_0_MMV_PLE_VARIANT",
+        "ANTFLY_METAL_Q4_0_MMV_TAIL_VARIANT",
     }) |environment_name| {
         try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, environment_name));
     }
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "const BOOL is_gemma4_ffn = runtime->apple_simdgroup_device"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "global_override != TERMITE_METAL_Q4_0_MMV_VARIANT_AUTO"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "global_override != ANTFLY_METAL_Q4_0_MMV_VARIANT_AUTO"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "runtime->q4_0_mmv_workload_variant_overrides[workload]"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, ".q4_0_mmv_workload = TERMITE_METAL_Q4_0_MMV_WORKLOAD_ATTENTION"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, ".q4_0_mmv_workload = TERMITE_METAL_Q4_0_MMV_WORKLOAD_FFN_GATE_UP"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, ".q4_0_mmv_workload = TERMITE_METAL_Q4_0_MMV_WORKLOAD_FFN_DOWN"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, ".q4_0_mmv_workload = ANTFLY_METAL_Q4_0_MMV_WORKLOAD_ATTENTION"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, ".q4_0_mmv_workload = ANTFLY_METAL_Q4_0_MMV_WORKLOAD_FFN_GATE_UP"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, ".q4_0_mmv_workload = ANTFLY_METAL_Q4_0_MMV_WORKLOAD_FFN_DOWN"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "runtime.apple_simdgroup_device = source_runtime->apple_simdgroup_device"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "sizeof(runtime.q4_0_mmv_workload_variant_overrides)"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "runtime.q4_0_mmv_trace_emitted = source_runtime->q4_0_mmv_trace_emitted"));
@@ -14373,21 +14373,21 @@ test "metal Q4_0 pair activation portfolios are exact gated and observable" {
     const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(8 * 1024 * 1024));
     defer std.testing.allocator.free(source);
 
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_Q4_0_PAIR_ACTIVATION_MMV_VARIANT"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_ENABLE_A4B_SHARED_FFN_NR4_NSG2"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_DISABLE_A4B_SHARED_FFN_NR4_NSG2"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_MM"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_MM"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_Q4_0_PAIR_ACTIVATION_MM_VARIANT"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_ENABLE_E2B_Q4_0_PAIR_ACTIVATION_MM"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_DISABLE_E2B_Q4_0_PAIR_ACTIVATION_MM"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_Q4_0_PAIR_ACTIVATION_MMV_VARIANT"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_ENABLE_A4B_SHARED_FFN_NR4_NSG2"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_A4B_SHARED_FFN_NR4_NSG2"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_MM"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_MM"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_Q4_0_PAIR_ACTIVATION_MM_VARIANT"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_ENABLE_E2B_Q4_0_PAIR_ACTIVATION_MM"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_E2B_Q4_0_PAIR_ACTIVATION_MM"));
     inline for (.{ "nr4_nsg2", "nr8_nsg2", "nr4_nsg4", "nr8_nsg4" }) |variant| {
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "termite_q4_0_pair_activation_1x_reduce_" ++ variant));
+        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_q4_0_pair_activation_1x_reduce_" ++ variant));
     }
     inline for (.{ "m32_n64_aligned", "m32_n64_tail", "m32_n32_aligned", "m32_n32_tail" }) |variant| {
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "termite_q4_0_pair_activation_mm_" ++ variant));
+        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_q4_0_pair_activation_mm_" ++ variant));
     }
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "in_dim == 2560u && out_dim == 10240u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "in_dim == 1536u && (out_dim == 6144u || out_dim == 12288u)"));
@@ -14411,7 +14411,7 @@ test "E2B fused FFN flags preserve E4B route eligibility and rollbacks" {
                     for ([_]u32{ 0, 1 }) |global_disable| {
                         const expected: c_int = @intFromBool(global_disable == 0 and
                             (if (shape.e2b) e2b_enable != 0 and e2b_disable == 0 else broad_enable != 0));
-                        try std.testing.expectEqual(expected, termite_metal_q4_0_pair_activation_mm_shape_policy_probe(
+                        try std.testing.expectEqual(expected, antfly_metal_q4_0_pair_activation_mm_shape_policy_probe(
                             shape.in_dim,
                             shape.out_dim,
                             broad_enable,
@@ -14424,44 +14424,44 @@ test "E2B fused FFN flags preserve E4B route eligibility and rollbacks" {
             }
         }
     }
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_q4_0_pair_activation_mm_shape_policy_probe(1536, 10240, 1, 1, 0, 0));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_q4_0_pair_activation_mm_shape_policy_probe(1536, 10240, 1, 1, 0, 0));
 }
 
 test "concurrent planned dispatch policy is fail closed and hazards share production classifier" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_concurrent_planned_dispatch_policy_probe(0, 0, 0));
-    try std.testing.expectEqual(@as(c_int, 1), termite_metal_concurrent_planned_dispatch_policy_probe(1, 0, 0));
-    try std.testing.expectEqual(@as(c_int, 1), termite_metal_concurrent_planned_dispatch_policy_probe(0, 1, 0));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_concurrent_planned_dispatch_policy_probe(1, 1, 1));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_a4b_dag_scheduler_policy_probe(0, 0));
-    try std.testing.expectEqual(@as(c_int, 1), termite_metal_a4b_dag_scheduler_policy_probe(1, 0));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_a4b_dag_scheduler_policy_probe(1, 1));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_a4b_dag_scheduler_effective_policy_probe(1, 0, 0, 0));
-    try std.testing.expectEqual(@as(c_int, 1), termite_metal_a4b_dag_scheduler_effective_policy_probe(1, 0, 0, 1));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_a4b_dag_scheduler_effective_policy_probe(1, 1, 0, 1));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_a4b_dag_scheduler_effective_policy_probe(1, 0, 1, 1));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_planned_range_hazard_probe(0, 16, 0, 8, 24, 0, 1));
-    try std.testing.expectEqual(@as(c_int, 1), termite_metal_planned_range_hazard_probe(0, 16, 0, 8, 24, 1, 1));
-    try std.testing.expectEqual(@as(c_int, 1), termite_metal_planned_range_hazard_probe(0, 16, 1, 8, 24, 1, 1));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_planned_range_hazard_probe(0, 16, 1, 16, 24, 1, 1));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_planned_range_hazard_probe(0, 16, 1, 8, 24, 1, 0));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_concurrent_planned_dispatch_policy_probe(0, 0, 0));
+    try std.testing.expectEqual(@as(c_int, 1), antfly_metal_concurrent_planned_dispatch_policy_probe(1, 0, 0));
+    try std.testing.expectEqual(@as(c_int, 1), antfly_metal_concurrent_planned_dispatch_policy_probe(0, 1, 0));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_concurrent_planned_dispatch_policy_probe(1, 1, 1));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_a4b_dag_scheduler_policy_probe(0, 0));
+    try std.testing.expectEqual(@as(c_int, 1), antfly_metal_a4b_dag_scheduler_policy_probe(1, 0));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_a4b_dag_scheduler_policy_probe(1, 1));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_a4b_dag_scheduler_effective_policy_probe(1, 0, 0, 0));
+    try std.testing.expectEqual(@as(c_int, 1), antfly_metal_a4b_dag_scheduler_effective_policy_probe(1, 0, 0, 1));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_a4b_dag_scheduler_effective_policy_probe(1, 1, 0, 1));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_a4b_dag_scheduler_effective_policy_probe(1, 0, 1, 1));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_planned_range_hazard_probe(0, 16, 0, 8, 24, 0, 1));
+    try std.testing.expectEqual(@as(c_int, 1), antfly_metal_planned_range_hazard_probe(0, 16, 0, 8, 24, 1, 1));
+    try std.testing.expectEqual(@as(c_int, 1), antfly_metal_planned_range_hazard_probe(0, 16, 1, 8, 24, 1, 1));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_planned_range_hazard_probe(0, 16, 1, 16, 24, 1, 1));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_planned_range_hazard_probe(0, 16, 1, 8, 24, 1, 0));
 }
 
 test "decode GQA split policy keeps AUTO stable and bounds compact schedules" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(8 * 1024 * 1024));
     defer std.testing.allocator.free(source);
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_ENABLE_A4B_DECODE_GQA_SPLIT"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_DISABLE_A4B_DECODE_GQA_SPLIT"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_ENABLE_A4B_DECODE_GQA_SPLIT_FRAME_SCRATCH"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_DISABLE_A4B_DECODE_GQA_SPLIT_FRAME_SCRATCH"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_DECODE_GQA_SPLIT_Q2_DEFAULT_MIN_KV_TOKENS 512u"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_ENABLE_A4B_DECODE_GQA_SPLIT"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_A4B_DECODE_GQA_SPLIT"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_ENABLE_A4B_DECODE_GQA_SPLIT_FRAME_SCRATCH"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_A4B_DECODE_GQA_SPLIT_FRAME_SCRATCH"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DECODE_GQA_SPLIT_Q2_DEFAULT_MIN_KV_TOKENS 512u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "attention_decode_gqa_split_scratch_buffer_alt"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "submitted_frame_decode_gqa_split_scratch_slot ^ 1u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "runtime->submitted_frame_decode_gqa_split_scratch_valid ="));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "runtime->submitted_frame_decode_gqa_split_scratch_valid = 0u"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "termite_metal_pipelined_decode_frame_device_default() != 0"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "termite_metal_pipelined_decode_frame_enabled(runtime);"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_metal_pipelined_decode_frame_device_default() != 0"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_metal_pipelined_decode_frame_enabled(runtime);"));
     try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "scratch_runtime->submitted_frame_cb != nil || output_offset"));
 
     const variants = [_]struct {
@@ -14481,7 +14481,7 @@ test "decode GQA split policy keeps AUTO stable and bounds compact schedules" {
                 var resolved: c_uint = 99;
                 var split_count: c_uint = 99;
                 var scratch_bytes: usize = 99;
-                const rc = termite_metal_decode_gqa_split_policy_probe(
+                const rc = antfly_metal_decode_gqa_split_policy_probe(
                     @backingInt(case.variant),
                     1,
                     kv_tokens,
@@ -14518,7 +14518,7 @@ test "decode GQA split policy keeps AUTO stable and bounds compact schedules" {
         var resolved: c_uint = 99;
         var split_count: c_uint = 99;
         var scratch_bytes: usize = 99;
-        const rc = termite_metal_decode_gqa_split_policy_probe(
+        const rc = antfly_metal_decode_gqa_split_policy_probe(
             @backingInt(DecodeGqaSplitVariant.auto),
             1,
             kv_tokens,
@@ -14546,7 +14546,7 @@ test "decode GQA split policy keeps AUTO stable and bounds compact schedules" {
     var auto_resolved: c_uint = 99;
     var auto_splits: c_uint = 99;
     var auto_scratch: usize = 99;
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_gqa_split_policy_probe(
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_gqa_split_policy_probe(
         @backingInt(DecodeGqaSplitVariant.auto),
         2,
         511,
@@ -14560,7 +14560,7 @@ test "decode GQA split policy keeps AUTO stable and bounds compact schedules" {
     ));
     try std.testing.expectEqual(@as(c_uint, 0), auto_splits);
     try std.testing.expectEqual(@as(usize, 0), auto_scratch);
-    try std.testing.expectEqual(@as(c_int, 1), termite_metal_decode_gqa_split_policy_probe(
+    try std.testing.expectEqual(@as(c_int, 1), antfly_metal_decode_gqa_split_policy_probe(
         @backingInt(DecodeGqaSplitVariant.auto),
         2,
         512,
@@ -14574,7 +14574,7 @@ test "decode GQA split policy keeps AUTO stable and bounds compact schedules" {
     ));
     try std.testing.expectEqual(@as(c_uint, 16), auto_splits);
     try std.testing.expectEqual(@as(usize, 2 * 8 * 16 * (512 + 2) * @sizeOf(f32)), auto_scratch);
-    try std.testing.expectEqual(@as(c_int, 1), termite_metal_decode_gqa_split_policy_probe(
+    try std.testing.expectEqual(@as(c_int, 1), antfly_metal_decode_gqa_split_policy_probe(
         @backingInt(DecodeGqaSplitVariant.auto),
         2,
         8191,
@@ -14593,7 +14593,7 @@ test "decode GQA split policy keeps AUTO stable and bounds compact schedules" {
     // Gemma4 A4B uses sixteen query heads with two global KV heads and eight
     // sliding-window KV heads. Keep both production geometries on the same
     // bounded split/reduce contract as the older eight-head shapes.
-    try std.testing.expectEqual(@as(c_int, 1), termite_metal_decode_gqa_split_policy_probe(
+    try std.testing.expectEqual(@as(c_int, 1), antfly_metal_decode_gqa_split_policy_probe(
         @backingInt(DecodeGqaSplitVariant.auto),
         2,
         8191,
@@ -14609,7 +14609,7 @@ test "decode GQA split policy keeps AUTO stable and bounds compact schedules" {
     try std.testing.expectEqual(@as(c_uint, 32), auto_splits);
     try std.testing.expectEqual(@as(usize, 2 * 16 * 32 * (512 + 2) * @sizeOf(f32)), auto_scratch);
 
-    try std.testing.expectEqual(@as(c_int, 1), termite_metal_decode_gqa_split_policy_probe(
+    try std.testing.expectEqual(@as(c_int, 1), antfly_metal_decode_gqa_split_policy_probe(
         @backingInt(DecodeGqaSplitVariant.s16_k32_r256),
         1,
         1024,
@@ -14625,7 +14625,7 @@ test "decode GQA split policy keeps AUTO stable and bounds compact schedules" {
     try std.testing.expectEqual(@as(c_uint, 16), auto_splits);
     try std.testing.expectEqual(@as(usize, 16 * 16 * (256 + 2) * @sizeOf(f32)), auto_scratch);
 
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_gqa_split_policy_probe(
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_gqa_split_policy_probe(
         @backingInt(DecodeGqaSplitVariant.auto),
         1,
         1024,
@@ -14638,7 +14638,7 @@ test "decode GQA split policy keeps AUTO stable and bounds compact schedules" {
         &auto_scratch,
     ));
 
-    try std.testing.expectEqual(@as(c_int, -2), termite_metal_decode_gqa_split_policy_probe(
+    try std.testing.expectEqual(@as(c_int, -2), antfly_metal_decode_gqa_split_policy_probe(
         99,
         1,
         512,
@@ -14650,7 +14650,7 @@ test "decode GQA split policy keeps AUTO stable and bounds compact schedules" {
         &auto_splits,
         &auto_scratch,
     ));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_gqa_split_policy_probe(
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_gqa_split_policy_probe(
         @backingInt(DecodeGqaSplitVariant.auto),
         1,
         512,
@@ -14671,8 +14671,8 @@ test "A4B local HD256 flash prefill has exact geometry admission and rollback" {
 
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "num_heads == 16u && num_kv_heads == 8u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "head_dim == 256u && sliding_window == 1024u"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_ENABLE_A4B_FLASH_PREFILL_HD256"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_DISABLE_A4B_FLASH_PREFILL_HD256"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_ENABLE_A4B_FLASH_PREFILL_HD256"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_A4B_FLASH_PREFILL_HD256"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "metal_a4b_flash_prefill_hd256: enabled=1 heads=16 kv_heads=8 window=1024"));
 }
 
@@ -14683,8 +14683,8 @@ test "E2B local HD256 flash prefill has exact MQA geometry admission and rollbac
 
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "num_heads == 8u && num_kv_heads == 1u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "head_dim == 256u && sliding_window == 512u"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_ENABLE_E2B_FLASH_PREFILL_HD256"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_DISABLE_E2B_FLASH_PREFILL_HD256"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_ENABLE_E2B_FLASH_PREFILL_HD256"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_E2B_FLASH_PREFILL_HD256"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "metal_e2b_flash_prefill_hd256: enabled=1 heads=8 kv_heads=1 window=512"));
 }
 
@@ -14693,8 +14693,8 @@ test "E2B Q4_0 aligned matrix prefill route is exact gated and reversible" {
     const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(8 * 1024 * 1024));
     defer std.testing.allocator.free(source);
 
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_ENABLE_E2B_Q4_0_MM_SG_ALIGNED"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "TERMITE_METAL_DISABLE_E2B_Q4_0_MM_SG_ALIGNED"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_ENABLE_E2B_Q4_0_MM_SG_ALIGNED"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_E2B_Q4_0_MM_SG_ALIGNED"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "q4_0_mm_sg_aligned_e2b_shape"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "descriptor->in_dim == 6144u || descriptor->in_dim == 12288u"));
 }
@@ -14710,21 +14710,21 @@ test "Metal exact JIT pipeline lookup includes regime dispatch rows and both mat
     const scalar = workloadProfileDispatchId("scalar").?;
     const small_batch = workloadProfileDispatchId("small_batch").?;
 
-    try std.testing.expectEqual(@as(c_int, 1), termite_metal_jit_exact_pipeline_lookup_probe(q4_0, encoder, small_batch, 4, 4096, 3072, encoder, small_batch, 4, 4096, 3072));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_jit_exact_pipeline_lookup_probe(q4_0, encoder, small_batch, 4, 4096, 3072, encoder, scalar, 4, 4096, 3072));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_jit_exact_pipeline_lookup_probe(q4_0, encoder, small_batch, 4, 4096, 3072, prefill, small_batch, 4, 4096, 3072));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_jit_exact_pipeline_lookup_probe(q4_0, encoder, small_batch, 4, 4096, 3072, unknown, small_batch, 4, 4096, 3072));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_jit_exact_pipeline_lookup_probe(q4_0, encoder, small_batch, 4, 4096, 3072, encoder, small_batch, 2, 4096, 3072));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_jit_exact_pipeline_lookup_probe(q4_k, encoder, scalar, 4, 4096, 3072, encoder, scalar, 4, 4096, 4096));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_jit_exact_pipeline_lookup_probe(q4_k, encoder, scalar, 4, 4096, 3072, encoder, small_batch, 4, 4096, 3072));
-    try std.testing.expectEqual(@as(c_int, -1), termite_metal_jit_exact_pipeline_lookup_probe(q4_1, encoder, small_batch, 4, 4096, 3072, encoder, small_batch, 4, 4096, 3072));
+    try std.testing.expectEqual(@as(c_int, 1), antfly_metal_jit_exact_pipeline_lookup_probe(q4_0, encoder, small_batch, 4, 4096, 3072, encoder, small_batch, 4, 4096, 3072));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_jit_exact_pipeline_lookup_probe(q4_0, encoder, small_batch, 4, 4096, 3072, encoder, scalar, 4, 4096, 3072));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_jit_exact_pipeline_lookup_probe(q4_0, encoder, small_batch, 4, 4096, 3072, prefill, small_batch, 4, 4096, 3072));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_jit_exact_pipeline_lookup_probe(q4_0, encoder, small_batch, 4, 4096, 3072, unknown, small_batch, 4, 4096, 3072));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_jit_exact_pipeline_lookup_probe(q4_0, encoder, small_batch, 4, 4096, 3072, encoder, small_batch, 2, 4096, 3072));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_jit_exact_pipeline_lookup_probe(q4_k, encoder, scalar, 4, 4096, 3072, encoder, scalar, 4, 4096, 4096));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_jit_exact_pipeline_lookup_probe(q4_k, encoder, scalar, 4, 4096, 3072, encoder, small_batch, 4, 4096, 3072));
+    try std.testing.expectEqual(@as(c_int, -1), antfly_metal_jit_exact_pipeline_lookup_probe(q4_1, encoder, small_batch, 4, 4096, 3072, encoder, small_batch, 4, 4096, 3072));
 }
 
 test "Metal exact JIT telemetry isolates route hits and resets" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     var before: RawMetalJitExactDispatchStats = .{};
     var after: RawMetalJitExactDispatchStats = .{};
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_jit_exact_dispatch_stats_probe(
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_jit_exact_dispatch_stats_probe(
         @backingInt(MetalJitPipelineSlot.q4_0),
         &before,
         &after,
@@ -14733,7 +14733,7 @@ test "Metal exact JIT telemetry isolates route hits and resets" {
     try std.testing.expectEqual(@as(u64, 0), before.q4_k_hits);
     try std.testing.expectEqualDeep(RawMetalJitExactDispatchStats{}, after);
 
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_jit_exact_dispatch_stats_probe(
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_jit_exact_dispatch_stats_probe(
         @backingInt(MetalJitPipelineSlot.q4_k),
         &before,
         &after,
@@ -14741,7 +14741,7 @@ test "Metal exact JIT telemetry isolates route hits and resets" {
     try std.testing.expectEqual(@as(u64, 0), before.q4_0_hits);
     try std.testing.expectEqual(@as(u64, 2), before.q4_k_hits);
     try std.testing.expectEqualDeep(RawMetalJitExactDispatchStats{}, after);
-    try std.testing.expectEqual(@as(c_int, -2), termite_metal_jit_exact_dispatch_stats_probe(
+    try std.testing.expectEqual(@as(c_int, -2), antfly_metal_jit_exact_dispatch_stats_probe(
         @backingInt(MetalJitPipelineSlot.q4_1),
         &before,
         &after,
@@ -14762,8 +14762,8 @@ test "Metal native provider initializes fresh encoder workloads with encoder reg
 test "Metal workload profile lifecycle is bounded and fail closed" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
-    const runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
-    defer termite_metal_decode_runtime_destroy(runtime);
+    const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer antfly_metal_decode_runtime_destroy(runtime);
 
     try workloadProfileBegin(runtime, .encoder);
     try std.testing.expectError(error.WorkloadProfileUnavailable, workloadProfileBegin(runtime, .encoder));
@@ -14788,9 +14788,9 @@ test "Metal workload profile captures device and host-provider quant signatures"
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
 
-    const generated_disable_env = "TERMITE_METAL_DISABLE_ANTFLY_GENERATED_QUANT";
-    const generated_enable_env = "TERMITE_METAL_ENABLE_ANTFLY_GENERATED_QUANT";
-    const q4_0_generated_enable_env = "TERMITE_METAL_ENABLE_ANTFLY_Q4_0_SMALL_BATCH";
+    const generated_disable_env = "ANTFLY_METAL_DISABLE_ANTFLY_GENERATED_QUANT";
+    const generated_enable_env = "ANTFLY_METAL_ENABLE_ANTFLY_GENERATED_QUANT";
+    const q4_0_generated_enable_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q4_0_SMALL_BATCH";
     const original_generated_disable = if (std.c.getenv(generated_disable_env)) |value|
         try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0)
     else
@@ -15330,25 +15330,25 @@ test "Metal required weighted tuning needs nonempty fully active winners" {
     );
 }
 
-pub extern fn termite_metal_device_available() c_int;
+pub extern fn antfly_metal_device_available() c_int;
 pub extern fn antfly_metal_set_resident_decode_request(enabled: bool) bool;
 pub fn isM4Max() bool {
     var name: [64]u8 = undefined;
-    const len = termite_metal_copy_device_name(&name, name.len);
+    const len = antfly_metal_copy_device_name(&name, name.len);
     return len <= name.len and std.mem.eql(u8, name[0..len], "Apple M4 Max");
 }
 
-pub extern fn termite_metal_copy_device_name(buffer: [*c]u8, capacity: usize) usize;
-pub extern fn termite_metal_copy_compiler_identity(buffer: [*c]u8, capacity: usize) usize;
-pub extern fn termite_metal_device_info_get(info: *MetalDeviceInfo) c_int;
-pub extern fn termite_metal_apple_simdgroup_device_default() c_int;
-pub extern fn termite_metal_pipelined_decode_frame_device_default() c_int;
+pub extern fn antfly_metal_copy_device_name(buffer: [*c]u8, capacity: usize) usize;
+pub extern fn antfly_metal_copy_compiler_identity(buffer: [*c]u8, capacity: usize) usize;
+pub extern fn antfly_metal_device_info_get(info: *MetalDeviceInfo) c_int;
+pub extern fn antfly_metal_apple_simdgroup_device_default() c_int;
+pub extern fn antfly_metal_pipelined_decode_frame_device_default() c_int;
 
 /// Hardware qualification is independent of the prepared-frame rollback flags.
 pub fn appleSimdgroupDeviceDefault() bool {
     if (comptime !build_options.enable_metal) return false;
     if (comptime @import("builtin").os.tag != .macos) return false;
-    return termite_metal_apple_simdgroup_device_default() != 0;
+    return antfly_metal_apple_simdgroup_device_default() != 0;
 }
 
 test "Apple SIMD-group feature defaults honor explicit false and model isolation" {
@@ -15356,7 +15356,7 @@ test "Apple SIMD-group feature defaults honor explicit false and model isolation
     if (comptime !builtin.link_libc or (builtin.os.tag != .macos and builtin.os.tag != .linux)) return error.SkipZigTest;
     // Exercise the serving parser with isolated environment names.
     inline for (.{ "", "0", "false", "FALSE", "no", "off" }, 0..) |value, index| {
-        const name = std.fmt.comptimePrint("TERMITE_METAL_TEST_M4_FALSE_{d}", .{index});
+        const name = std.fmt.comptimePrint("ANTFLY_METAL_TEST_M4_FALSE_{d}", .{index});
         const old = if (std.c.getenv(name)) |v| try std.testing.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
         defer if (old) |v| {
             _ = setenv(name, v.ptr, 1);
@@ -15367,7 +15367,7 @@ test "Apple SIMD-group feature defaults honor explicit false and model isolation
         try std.testing.expectEqual(@as(c_int, 0), setenv(name, value, 1));
         try std.testing.expect(!appleSimdgroupFeatureEnabled(name, true));
     }
-    const enable = "TERMITE_METAL_TEST_M4_EXPLICIT_ENABLE";
+    const enable = "ANTFLY_METAL_TEST_M4_EXPLICIT_ENABLE";
     const old_enable = if (std.c.getenv(enable)) |v| try std.testing.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
     defer if (old_enable) |v| {
         _ = setenv(enable, v.ptr, 1);
@@ -15378,7 +15378,7 @@ test "Apple SIMD-group feature defaults honor explicit false and model isolation
     try std.testing.expectEqual(@as(c_int, 0), setenv(enable, "1", 1));
     try std.testing.expect(appleSimdgroupFeatureEnabled(enable, false));
 
-    const unset = "TERMITE_METAL_TEST_M4_UNSET";
+    const unset = "ANTFLY_METAL_TEST_M4_UNSET";
     const old_unset = if (std.c.getenv(unset)) |v| try std.testing.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
     defer if (old_unset) |v| {
         _ = setenv(unset, v.ptr, 1);
@@ -15397,7 +15397,7 @@ test "Apple SIMD-group feature defaults honor explicit false and model isolation
 pub fn pipelinedDecodeFrameDeviceDefault() bool {
     if (comptime !build_options.enable_metal) return false;
     if (comptime @import("builtin").os.tag != .macos) return false;
-    return termite_metal_pipelined_decode_frame_device_default() != 0;
+    return antfly_metal_pipelined_decode_frame_device_default() != 0;
 }
 
 fn pipelinedDecodeFrameOverride(enable_requested: bool, disable_requested: bool) ?bool {
@@ -15408,8 +15408,8 @@ fn pipelinedDecodeFrameOverride(enable_requested: bool, disable_requested: bool)
 
 pub fn pipelinedDecodeFrameEnabled() bool {
     return pipelinedDecodeFrameOverride(
-        getenvFlagEnabled("TERMITE_METAL_ENABLE_PIPELINED_DECODE_FRAME"),
-        getenvFlagEnabled("TERMITE_METAL_DISABLE_PIPELINED_DECODE_FRAME"),
+        getenvFlagEnabled("ANTFLY_METAL_ENABLE_PIPELINED_DECODE_FRAME"),
+        getenvFlagEnabled("ANTFLY_METAL_DISABLE_PIPELINED_DECODE_FRAME"),
     ) orelse pipelinedDecodeFrameDeviceDefault();
 }
 
@@ -15419,7 +15419,7 @@ test "pipelined decode frames defer the device default unless explicitly overrid
     try std.testing.expectEqual(@as(?bool, false), pipelinedDecodeFrameOverride(false, true));
     try std.testing.expectEqual(@as(?bool, false), pipelinedDecodeFrameOverride(true, true));
 }
-pub extern fn termite_metal_generated_pipeline_create(
+pub extern fn antfly_metal_generated_pipeline_create(
     source: [*]const u8,
     source_len: usize,
     kernel_name: [*:0]const u8,
@@ -15427,12 +15427,12 @@ pub extern fn termite_metal_generated_pipeline_create(
     error_buffer: [*c]u8,
     error_capacity: usize,
 ) ?*RawMetalGeneratedPipeline;
-pub extern fn termite_metal_generated_pipeline_info_get(
+pub extern fn antfly_metal_generated_pipeline_info_get(
     generated: ?*const RawMetalGeneratedPipeline,
     info: *MetalGeneratedPipelineInfo,
 ) c_int;
-pub extern fn termite_metal_jit_route_activation_allowed(slot: c_uint) c_int;
-pub extern fn termite_metal_jit_route_gate_probe(
+pub extern fn antfly_metal_jit_route_activation_allowed(slot: c_uint) c_int;
+pub extern fn antfly_metal_jit_route_gate_probe(
     slot: c_uint,
     env_name: [*:0]const u8,
     qualified_out_dim: usize,
@@ -15440,14 +15440,14 @@ pub extern fn termite_metal_jit_route_gate_probe(
     query_out_dim: usize,
     query_in_dim: usize,
 ) c_int;
-pub extern fn termite_metal_q4_k_generic_provider_dispatch_policy_probe(
+pub extern fn antfly_metal_q4_k_generic_provider_dispatch_policy_probe(
     workload_profile_active: c_int,
     exact_pipeline_count: usize,
     generated_candidate_enabled: c_int,
     generated_pipeline_available: c_int,
     rows: usize,
 ) c_int;
-pub extern fn termite_metal_generated_pipeline_install(
+pub extern fn antfly_metal_generated_pipeline_install(
     provider: ?*RawMetalProvider,
     runtime: ?*RawMetalDecodeRuntime,
     generated: ?*const RawMetalGeneratedPipeline,
@@ -15455,7 +15455,7 @@ pub extern fn termite_metal_generated_pipeline_install(
     qualified_shape_pairs: [*c]const usize,
     qualified_shape_count: usize,
 ) c_int;
-pub extern fn termite_metal_generated_pipeline_install_exact(
+pub extern fn antfly_metal_generated_pipeline_install_exact(
     provider: ?*RawMetalProvider,
     runtime: ?*RawMetalDecodeRuntime,
     generated: ?*const RawMetalGeneratedPipeline,
@@ -15469,7 +15469,7 @@ pub extern fn termite_metal_generated_pipeline_install_exact(
     cols_per_threadgroup: c_uint,
     rows_per_threadgroup: c_uint,
 ) c_int;
-pub extern fn termite_metal_generated_pipeline_install_exact_qkv(
+pub extern fn antfly_metal_generated_pipeline_install_exact_qkv(
     provider: ?*RawMetalProvider,
     runtime: ?*RawMetalDecodeRuntime,
     generated: ?*const RawMetalGeneratedPipeline,
@@ -15480,7 +15480,7 @@ pub extern fn termite_metal_generated_pipeline_install_exact_qkv(
     out_dim: usize,
     in_dim: usize,
 ) c_int;
-pub extern fn termite_metal_jit_exact_pipeline_lookup_probe(
+pub extern fn antfly_metal_jit_exact_pipeline_lookup_probe(
     slot: c_uint,
     installed_regime: u8,
     installed_dispatch: u8,
@@ -15493,20 +15493,20 @@ pub extern fn termite_metal_jit_exact_pipeline_lookup_probe(
     query_out_dim: usize,
     query_in_dim: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_jit_exact_dispatch_stats_snapshot(
+pub extern fn antfly_metal_decode_runtime_jit_exact_dispatch_stats_snapshot(
     runtime: ?*RawMetalDecodeRuntime,
     stats: *RawMetalJitExactDispatchStats,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_jit_exact_dispatch_stats_reset(
+pub extern fn antfly_metal_decode_runtime_jit_exact_dispatch_stats_reset(
     runtime: ?*RawMetalDecodeRuntime,
 ) c_int;
-pub extern fn termite_metal_jit_exact_dispatch_stats_probe(
+pub extern fn antfly_metal_jit_exact_dispatch_stats_probe(
     slot: c_uint,
     before_reset: *RawMetalJitExactDispatchStats,
     after_reset: *RawMetalJitExactDispatchStats,
 ) c_int;
-pub extern fn termite_metal_generated_pipeline_destroy(generated: ?*RawMetalGeneratedPipeline) void;
-pub extern fn termite_metal_run_jit_quant_route_check(
+pub extern fn antfly_metal_generated_pipeline_destroy(generated: ?*RawMetalGeneratedPipeline) void;
+pub extern fn antfly_metal_run_jit_quant_route_check(
     provider: ?*RawMetalProvider,
     runtime: ?*RawMetalDecodeRuntime,
     generated: ?*const RawMetalGeneratedPipeline,
@@ -15528,7 +15528,7 @@ pub extern fn termite_metal_run_jit_quant_route_check(
     measure_iters: c_uint,
     elapsed_nanos: *u64,
 ) c_int;
-pub extern fn termite_metal_run_jit_quant_route_paired_measure(
+pub extern fn antfly_metal_run_jit_quant_route_paired_measure(
     provider: ?*RawMetalProvider,
     runtime: ?*RawMetalDecodeRuntime,
     generated: ?*const RawMetalGeneratedPipeline,
@@ -15552,7 +15552,7 @@ pub extern fn termite_metal_run_jit_quant_route_paired_measure(
     baseline_elapsed_nanos: *u64,
     candidate_elapsed_nanos: *u64,
 ) c_int;
-pub extern fn termite_metal_calibrate_quant_signature(
+pub extern fn antfly_metal_calibrate_quant_signature(
     runtime: ?*RawMetalDecodeRuntime,
     format: c_uint,
     input: [*]const f32,
@@ -15754,7 +15754,7 @@ fn runMetalJitQuantFixture(
 ) !u64 {
     if (comptime !build_options.enable_metal) return error.MetalNotEnabled;
     var elapsed_nanos: u64 = 0;
-    const rc = termite_metal_run_jit_quant_route_check(
+    const rc = antfly_metal_run_jit_quant_route_check(
         request.provider,
         request.runtime,
         request.generated,
@@ -15809,7 +15809,7 @@ fn runMetalJitPairedQuantFixture(
     if (comptime !build_options.enable_metal) return error.MetalNotEnabled;
     if (baseline_output.len != candidate_output.len) return error.InvalidMetalJitQualificationOutput;
     var result = MetalJitPairedNanos{ .baseline = 0, .candidate = 0 };
-    const rc = termite_metal_run_jit_quant_route_paired_measure(
+    const rc = antfly_metal_run_jit_quant_route_paired_measure(
         request.provider,
         request.runtime,
         request.generated,
@@ -16670,7 +16670,7 @@ fn createNamedMetalScheduleCandidatePipeline(
     const kernel_name = try allocator.dupeSentinel(u8, kernel_name_raw, 0);
     defer allocator.free(kernel_name);
     var error_buffer: [4096]u8 = @splat(0);
-    const generated = termite_metal_generated_pipeline_create(
+    const generated = antfly_metal_generated_pipeline_create(
         source.ptr,
         source.len,
         kernel_name.ptr,
@@ -16682,9 +16682,9 @@ fn createNamedMetalScheduleCandidatePipeline(
         if (detail.len != 0) std.log.warn("Metal exact candidate compilation failed: {s}", .{detail});
         return error.MetalJitPipelineCompilationFailed;
     };
-    errdefer termite_metal_generated_pipeline_destroy(generated);
+    errdefer antfly_metal_generated_pipeline_destroy(generated);
     var pipeline_info: MetalGeneratedPipelineInfo = .{};
-    if (termite_metal_generated_pipeline_info_get(generated, &pipeline_info) != 0) {
+    if (antfly_metal_generated_pipeline_info_get(generated, &pipeline_info) != 0) {
         return error.MetalJitPipelineReflectionFailed;
     }
     try validateMetalJitCandidateSchedule(schedule, device, pipeline_info);
@@ -16699,7 +16699,7 @@ fn activateMetalExactQkvCompanion(
     schedule: quant_kernel_compiler.KernelSchedule,
     device: MetalDeviceInfo,
 ) !bool {
-    if (getenvFlagEnabled("TERMITE_METAL_DISABLE_GENERATED_QKV")) return false;
+    if (getenvFlagEnabled("ANTFLY_METAL_DISABLE_GENERATED_QKV")) return false;
     const op = artifact.matmulOp() orelse return false;
     if (op.epilogue != .none or (op.format != .q4_k and op.format != .q6_k)) return false;
     if (comptime !build_options.enable_metal) return error.MetalNotEnabled;
@@ -16708,9 +16708,9 @@ fn activateMetalExactQkvCompanion(
     defer emitted.deinit(allocator);
     const generated = try createMetalQkvScheduleCandidatePipeline(allocator, artifact, emitted.data, schedule, device);
     var retained = false;
-    defer if (!retained) termite_metal_generated_pipeline_destroy(generated);
+    defer if (!retained) antfly_metal_generated_pipeline_destroy(generated);
     const route = metalJitRouteForArtifact(artifact) orelse return error.MissingMetalJitRoute;
-    if (termite_metal_generated_pipeline_install_exact_qkv(
+    if (antfly_metal_generated_pipeline_install_exact_qkv(
         owner.raw_provider,
         owner.raw_decode_runtime,
         generated,
@@ -16810,7 +16810,7 @@ pub fn tuneMetalExactSignature(
     var keys: [kernel_jit.maximum_candidates]kernel_jit.ArtifactKey = undefined;
     var pipelines: [kernel_jit.maximum_candidates]?*RawMetalGeneratedPipeline = @splat(null);
     defer for (&pipelines) |*pipeline| {
-        if (pipeline.*) |owned| termite_metal_generated_pipeline_destroy(owned);
+        if (pipeline.*) |owned| antfly_metal_generated_pipeline_destroy(owned);
     };
 
     metal_jit_process_gpu_mutex.lockUncancelable(io_compat.testingIo());
@@ -17080,18 +17080,18 @@ pub fn tuneFirstMetalWorkloadSlice(
     }
 
     var device: MetalDeviceInfo = .{};
-    if (termite_metal_device_info_get(&device) != 0) return error.WorkloadProfileUnavailable;
+    if (antfly_metal_device_info_get(&device) != 0) return error.WorkloadProfileUnavailable;
     var device_name_buffer: [4096]u8 = undefined;
-    const device_name_len = termite_metal_copy_device_name(null, 0);
+    const device_name_len = antfly_metal_copy_device_name(null, 0);
     if (device_name_len == 0 or device_name_len > device_name_buffer.len or
-        termite_metal_copy_device_name(device_name_buffer[0..].ptr, device_name_buffer.len) != device_name_len)
+        antfly_metal_copy_device_name(device_name_buffer[0..].ptr, device_name_buffer.len) != device_name_len)
     {
         return error.WorkloadProfileUnavailable;
     }
     var compiler_buffer: [4096]u8 = undefined;
-    const compiler_len = termite_metal_copy_compiler_identity(null, 0);
+    const compiler_len = antfly_metal_copy_compiler_identity(null, 0);
     if (compiler_len == 0 or compiler_len > compiler_buffer.len or
-        termite_metal_copy_compiler_identity(compiler_buffer[0..].ptr, compiler_buffer.len) != compiler_len)
+        antfly_metal_copy_compiler_identity(compiler_buffer[0..].ptr, compiler_buffer.len) != compiler_len)
     {
         return error.WorkloadProfileUnavailable;
     }
@@ -17147,7 +17147,7 @@ pub fn tuneFirstMetalWorkloadSlice(
             };
             coverage.recordAttempt(signature.estimated_gpu_nanos, true);
             var retained = false;
-            defer if (!retained) termite_metal_generated_pipeline_destroy(winner.generated);
+            defer if (!retained) antfly_metal_generated_pipeline_destroy(winner.generated);
 
             if (summary.qualified_count == workload_tuning_maximum_winners) {
                 return error.MetalWorkloadTuningCapacityExceeded;
@@ -17172,7 +17172,7 @@ pub fn tuneFirstMetalWorkloadSlice(
                     );
                     continue;
                 }
-                if (termite_metal_generated_pipeline_install_exact(
+                if (antfly_metal_generated_pipeline_install_exact(
                     owner.raw_provider,
                     owner.raw_decode_runtime,
                     winner.generated,
@@ -17413,11 +17413,11 @@ fn activateMetalQualifiedProfileKernel(
         context.device,
     );
     var retained = false;
-    defer if (!retained) termite_metal_generated_pipeline_destroy(generated);
+    defer if (!retained) antfly_metal_generated_pipeline_destroy(generated);
     if (!owner.jit_mode.activates()) return true;
     const route = metalJitRouteForArtifact(artifact) orelse return error.MissingMetalJitRoute;
     if (!owner.canOwnExactJitPipeline()) return error.TooManyExactJitPipelines;
-    if (termite_metal_generated_pipeline_install_exact(
+    if (antfly_metal_generated_pipeline_install_exact(
         owner.raw_provider,
         owner.raw_decode_runtime,
         generated,
@@ -17624,12 +17624,12 @@ fn metalJitActivateQualifiedJob(job: *MetalJitQualificationJob) !void {
     job.outcome = .qualified;
     if (!job.mode.activates()) return;
     if (comptime !build_options.enable_metal) return error.MetalNotEnabled;
-    if (termite_metal_jit_route_activation_allowed(@backingInt(job.route.slot)) != 1) {
+    if (antfly_metal_jit_route_activation_allowed(@backingInt(job.route.slot)) != 1) {
         job.outcome = .rejected;
         return error.MetalJitActivationDisabled;
     }
     const qualified_shapes = metalJitArtifactQualifiedShapes(&job.session.scope, job.artifact);
-    if (termite_metal_generated_pipeline_install(
+    if (antfly_metal_generated_pipeline_install(
         job.raw_provider,
         job.raw_decode_runtime,
         job.generated,
@@ -17860,7 +17860,7 @@ fn compileMetalJitProduction(
         const generated = blk: {
             metal_jit_process_gpu_mutex.lockUncancelable(io_compat.testingIo());
             defer metal_jit_process_gpu_mutex.unlock(io_compat.testingIo());
-            break :blk termite_metal_generated_pipeline_create(
+            break :blk antfly_metal_generated_pipeline_create(
                 emitted.data.ptr,
                 emitted.data.len,
                 kernel_name.ptr,
@@ -17882,20 +17882,20 @@ fn compileMetalJitProduction(
         };
         owner.jit_route_states[slot_index] = .validating;
         var pipeline_info: MetalGeneratedPipelineInfo = .{};
-        if (termite_metal_generated_pipeline_info_get(owned_generated, &pipeline_info) != 0) {
-            termite_metal_generated_pipeline_destroy(owned_generated);
+        if (antfly_metal_generated_pipeline_info_get(owned_generated, &pipeline_info) != 0) {
+            antfly_metal_generated_pipeline_destroy(owned_generated);
             owner.jit_route_states[slot_index] = .rejected;
             try metalJitRouteFailure(context.config.mode, artifact, "pipeline reflection", "Metal pipeline info unavailable");
             continue;
         }
         validateMetalJitSchedule(artifact, context.device, pipeline_info) catch |err| {
-            termite_metal_generated_pipeline_destroy(owned_generated);
+            antfly_metal_generated_pipeline_destroy(owned_generated);
             owner.jit_route_states[slot_index] = .rejected;
             try metalJitRouteFailure(context.config.mode, artifact, "schedule validation", @errorName(err));
             continue;
         };
         if (owner.jit_pipeline_owners[slot_index] != null) {
-            termite_metal_generated_pipeline_destroy(owned_generated);
+            antfly_metal_generated_pipeline_destroy(owned_generated);
             owner.jit_route_states[slot_index] = .rejected;
             try metalJitRouteFailure(context.config.mode, artifact, "pipeline retention", "duplicate slot owner");
             continue;
@@ -17920,7 +17920,7 @@ fn compileMetalJitProduction(
             continue;
         }
         if (!context.config.mode.activates()) continue;
-        if (termite_metal_jit_route_activation_allowed(@backingInt(route.slot)) != 1) {
+        if (antfly_metal_jit_route_activation_allowed(@backingInt(route.slot)) != 1) {
             try metalJitRouteFailure(
                 context.config.mode,
                 artifact,
@@ -17930,7 +17930,7 @@ fn compileMetalJitProduction(
             continue;
         }
         const qualified_shapes = metalJitArtifactQualifiedShapes(&context.scope, artifact);
-        if (termite_metal_generated_pipeline_install(
+        if (antfly_metal_generated_pipeline_install(
             owner.raw_provider,
             owner.raw_decode_runtime,
             owned_generated,
@@ -17995,16 +17995,16 @@ pub fn initializeMetalKernelJitWithOptions(owner: anytype, options: MetalJitOpti
     }
 
     var device: MetalDeviceInfo = .{};
-    if (termite_metal_device_info_get(&device) != 0) {
+    if (antfly_metal_device_info_get(&device) != 0) {
         if (options.config.mode.failClosed()) return error.MetalJitRequiredRouteFailed;
         if (options.config.profile_capture_only) return error.MetalWorkloadProfileUnavailable;
         std.log.warn("Metal runtime JIT unavailable: Metal device info query failed", .{});
         return;
     }
     var device_name_buffer: [4096]u8 = undefined;
-    const device_name_len = termite_metal_copy_device_name(null, 0);
+    const device_name_len = antfly_metal_copy_device_name(null, 0);
     if (device_name_len == 0 or device_name_len > device_name_buffer.len or
-        termite_metal_copy_device_name(device_name_buffer[0..].ptr, device_name_buffer.len) != device_name_len)
+        antfly_metal_copy_device_name(device_name_buffer[0..].ptr, device_name_buffer.len) != device_name_len)
     {
         if (options.config.mode.failClosed()) return error.MetalJitRequiredRouteFailed;
         if (options.config.profile_capture_only) return error.MetalWorkloadProfileUnavailable;
@@ -18012,9 +18012,9 @@ pub fn initializeMetalKernelJitWithOptions(owner: anytype, options: MetalJitOpti
         return;
     }
     var compiler_buffer: [4096]u8 = undefined;
-    const compiler_len = termite_metal_copy_compiler_identity(null, 0);
+    const compiler_len = antfly_metal_copy_compiler_identity(null, 0);
     if (compiler_len == 0 or compiler_len > compiler_buffer.len or
-        termite_metal_copy_compiler_identity(compiler_buffer[0..].ptr, compiler_buffer.len) != compiler_len)
+        antfly_metal_copy_compiler_identity(compiler_buffer[0..].ptr, compiler_buffer.len) != compiler_len)
     {
         if (options.config.mode.failClosed()) return error.MetalJitRequiredRouteFailed;
         if (options.config.profile_capture_only) return error.MetalWorkloadProfileUnavailable;
@@ -18975,20 +18975,20 @@ test "metal exact Q4_0 tuning bridge qualifies against the bundled baseline" {
         try std.testing.expect(scope.includeQuantShape(op.format, shape.out_dim, shape.in_dim));
     }
     var device: MetalDeviceInfo = .{};
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_device_info_get(&device));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_device_info_get(&device));
     var device_name_buffer: [4096]u8 = undefined;
-    const device_name_len = termite_metal_copy_device_name(null, 0);
+    const device_name_len = antfly_metal_copy_device_name(null, 0);
     try std.testing.expect(device_name_len > 0 and device_name_len <= device_name_buffer.len);
     try std.testing.expectEqual(
         device_name_len,
-        termite_metal_copy_device_name(device_name_buffer[0..].ptr, device_name_buffer.len),
+        antfly_metal_copy_device_name(device_name_buffer[0..].ptr, device_name_buffer.len),
     );
     var compiler_buffer: [4096]u8 = undefined;
-    const compiler_len = termite_metal_copy_compiler_identity(null, 0);
+    const compiler_len = antfly_metal_copy_compiler_identity(null, 0);
     try std.testing.expect(compiler_len > 0 and compiler_len <= compiler_buffer.len);
     try std.testing.expectEqual(
         compiler_len,
-        termite_metal_copy_compiler_identity(compiler_buffer[0..].ptr, compiler_buffer.len),
+        antfly_metal_copy_compiler_identity(compiler_buffer[0..].ptr, compiler_buffer.len),
     );
 
     var schedules: [kernel_jit.maximum_candidates]quant_kernel_compiler.KernelSchedule = undefined;
@@ -19018,7 +19018,7 @@ test "metal exact Q4_0 tuning bridge qualifies against the bundled baseline" {
             schedule,
             device,
         );
-        defer termite_metal_generated_pipeline_destroy(generated);
+        defer antfly_metal_generated_pipeline_destroy(generated);
         metal_jit_process_gpu_mutex.lockUncancelable(std.testing.io);
         defer metal_jit_process_gpu_mutex.unlock(std.testing.io);
         for (live_shapes, 0..) |shape, shape_index| {
@@ -19091,7 +19091,7 @@ test "metal exact Q4_0 tuning bridge qualifies against the bundled baseline" {
         device,
     );
     var narrow_transferred = false;
-    defer if (!narrow_transferred) termite_metal_generated_pipeline_destroy(narrow_generated);
+    defer if (!narrow_transferred) antfly_metal_generated_pipeline_destroy(narrow_generated);
     const narrow_live_shapes = [_]MetalJitConformanceShape{
         .{ .rows = 2, .in_dim = 2560, .out_dim = 512 },
         .{ .rows = 2, .in_dim = 544, .out_dim = 255 },
@@ -19135,7 +19135,7 @@ test "metal exact Q4_0 tuning bridge qualifies against the bundled baseline" {
     provider_signature.estimated_gpu_nanos = provider_signature.call_count * 200_000;
     const route = metalJitRouteForArtifact(artifact) orelse return error.MissingMetalJitRoute;
     try std.testing.expect(provider.canOwnExactJitPipeline());
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_generated_pipeline_install_exact(
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_generated_pipeline_install_exact(
         provider.raw_provider,
         provider.raw_decode_runtime,
         narrow_generated,
@@ -19190,7 +19190,7 @@ test "metal exact Q4_0 tuning bridge qualifies against the bundled baseline" {
             1,
         );
         try resetExactJitDispatchStats(provider.raw_decode_runtime);
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_provider_linear_q4_0(
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_provider_linear_q4_0(
             provider.raw_provider,
             provider.raw_decode_runtime,
             provider_input.ptr,
@@ -19229,7 +19229,7 @@ test "metal exact Q4_0 tuning bridge qualifies against the bundled baseline" {
         device_name_buffer[0..device_name_len],
         compiler_buffer[0..compiler_len],
     );
-    defer if (winner) |qualified| termite_metal_generated_pipeline_destroy(qualified.generated);
+    defer if (winner) |qualified| antfly_metal_generated_pipeline_destroy(qualified.generated);
     if (winner) |qualified| {
         try std.testing.expect(qualified.record.correctness_passed);
         try std.testing.expect(qualified.record.eligible());
@@ -19245,7 +19245,7 @@ test "metal exact Q4_K and Q6_K matrix candidates match the bundled baseline" {
     var provider = try metal_native_provider.MetalNativeProvider.create();
     defer provider.deinitOwned();
     var device: MetalDeviceInfo = .{};
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_device_info_get(&device));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_device_info_get(&device));
 
     for ([_]quant_matmul.Format{ .q4_k, .q6_k }) |format| {
         const rows: usize = 65;
@@ -19298,7 +19298,7 @@ test "metal exact Q4_K and Q6_K matrix candidates match the bundled baseline" {
             schedule,
             device,
         );
-        defer termite_metal_generated_pipeline_destroy(generated);
+        defer antfly_metal_generated_pipeline_destroy(generated);
         var scope = MetalJitRouteScope.none();
         try std.testing.expect(scope.includeQuantShape(format, out_dim, in_dim));
         metal_jit_process_gpu_mutex.lockUncancelable(std.testing.io);
@@ -19386,7 +19386,7 @@ test "metal exact Q4_K provider fallback activates installed route" {
     );
     defer emitted.deinit(std.testing.allocator);
     var device: MetalDeviceInfo = .{};
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_device_info_get(&device));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_device_info_get(&device));
     const generated = try createMetalScheduleCandidatePipeline(
         std.testing.allocator,
         artifact,
@@ -19394,9 +19394,9 @@ test "metal exact Q4_K provider fallback activates installed route" {
         schedule,
         device,
     );
-    defer termite_metal_generated_pipeline_destroy(generated);
+    defer antfly_metal_generated_pipeline_destroy(generated);
     const route = metalJitRouteForArtifact(artifact) orelse return error.MissingMetalJitRoute;
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_generated_pipeline_install_exact(
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_generated_pipeline_install_exact(
         provider.raw_provider,
         provider.raw_decode_runtime,
         generated,
@@ -19450,7 +19450,7 @@ test "metal exact Q4_K provider fallback activates installed route" {
             1,
         );
         try resetExactJitDispatchStats(provider.raw_decode_runtime);
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_provider_linear_q4_k(
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_provider_linear_q4_k(
             provider.raw_provider,
             provider.raw_decode_runtime,
             input.ptr,
@@ -19509,18 +19509,18 @@ test "metal exact Q4_K QKV companion matches three qualified projections" {
     const schedule = schedules[candidate_count - 1];
     try std.testing.expectEqual(@as(u8, 64), schedule.rows_per_threadgroup);
     var device: MetalDeviceInfo = .{};
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_device_info_get(&device));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_device_info_get(&device));
 
     const emitted = try quant_kernel_compiler.emitMetalScheduleCandidateSource(std.testing.allocator, artifact, schedule);
     defer emitted.deinit(std.testing.allocator);
     const generated = try createMetalScheduleCandidatePipeline(std.testing.allocator, artifact, emitted.data, schedule, device);
-    defer termite_metal_generated_pipeline_destroy(generated);
+    defer antfly_metal_generated_pipeline_destroy(generated);
     const qkv_emitted = try quant_kernel_compiler.emitMetalQkvScheduleCandidateSource(std.testing.allocator, artifact, schedule);
     defer qkv_emitted.deinit(std.testing.allocator);
     const qkv_generated = try createMetalQkvScheduleCandidatePipeline(std.testing.allocator, artifact, qkv_emitted.data, schedule, device);
-    defer termite_metal_generated_pipeline_destroy(qkv_generated);
+    defer antfly_metal_generated_pipeline_destroy(qkv_generated);
     const route = metalJitRouteForArtifact(artifact) orelse return error.MissingMetalJitRoute;
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_generated_pipeline_install_exact(
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_generated_pipeline_install_exact(
         provider.raw_provider,
         runtime,
         generated,
@@ -19534,7 +19534,7 @@ test "metal exact Q4_K QKV companion matches three qualified projections" {
         schedule.cols_per_threadgroup,
         schedule.rows_per_threadgroup,
     ));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_generated_pipeline_install_exact_qkv(
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_generated_pipeline_install_exact_qkv(
         provider.raw_provider,
         runtime,
         qkv_generated,
@@ -19726,7 +19726,7 @@ extern fn unsetenv(name: [*:0]const u8) c_int;
 
 test "metal runtime JIT activation honors the generated quant kill switch" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    const env_name = "TERMITE_METAL_DISABLE_ANTFLY_GENERATED_QUANT";
+    const env_name = "ANTFLY_METAL_DISABLE_ANTFLY_GENERATED_QUANT";
     const original = if (std.c.getenv(env_name)) |value|
         try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0)
     else
@@ -19740,15 +19740,15 @@ test "metal runtime JIT activation honors the generated quant kill switch" {
         }
     }
     try std.testing.expectEqual(@as(c_int, 0), setenv(env_name, "1", 1));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_jit_route_activation_allowed(@backingInt(MetalJitPipelineSlot.q2_k)));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_jit_route_activation_allowed(@backingInt(MetalJitPipelineSlot.q2_k)));
     try std.testing.expectEqual(@as(c_int, 0), unsetenv(env_name));
-    try std.testing.expectEqual(@as(c_int, 1), termite_metal_jit_route_activation_allowed(@backingInt(MetalJitPipelineSlot.q2_k)));
+    try std.testing.expectEqual(@as(c_int, 1), antfly_metal_jit_route_activation_allowed(@backingInt(MetalJitPipelineSlot.q2_k)));
 }
 
 test "metal runtime JIT installed route bypasses legacy opt-in but not global disable" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    const disable_env = "TERMITE_METAL_DISABLE_ANTFLY_GENERATED_QUANT";
-    const route_env = "TERMITE_METAL_ENABLE_ANTFLY_Q2_K_SMALL_BATCH";
+    const disable_env = "ANTFLY_METAL_DISABLE_ANTFLY_GENERATED_QUANT";
+    const route_env = "ANTFLY_METAL_ENABLE_ANTFLY_Q2_K_SMALL_BATCH";
     const original_disable = if (std.c.getenv(disable_env)) |value|
         try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0)
     else
@@ -19773,7 +19773,7 @@ test "metal runtime JIT installed route bypasses legacy opt-in but not global di
     }
     try std.testing.expectEqual(@as(c_int, 0), unsetenv(disable_env));
     try std.testing.expectEqual(@as(c_int, 0), setenv(route_env, "0", 1));
-    try std.testing.expectEqual(@as(c_int, 1), termite_metal_jit_route_gate_probe(
+    try std.testing.expectEqual(@as(c_int, 1), antfly_metal_jit_route_gate_probe(
         @backingInt(MetalJitPipelineSlot.q2_k),
         route_env,
         256,
@@ -19784,7 +19784,7 @@ test "metal runtime JIT installed route bypasses legacy opt-in but not global di
     // Once a generated route replaces the pipeline pointer, a shape outside
     // the exact live-qualified allowlist must use the bundled fallback even
     // when the route itself is active.
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_jit_route_gate_probe(
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_jit_route_gate_probe(
         @backingInt(MetalJitPipelineSlot.q2_k),
         route_env,
         256,
@@ -19792,7 +19792,7 @@ test "metal runtime JIT installed route bypasses legacy opt-in but not global di
         262144,
         4096,
     ));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_jit_route_gate_probe(
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_jit_route_gate_probe(
         @backingInt(MetalJitPipelineSlot.q3_k),
         route_env,
         256,
@@ -19801,7 +19801,7 @@ test "metal runtime JIT installed route bypasses legacy opt-in but not global di
         512,
     ));
     try std.testing.expectEqual(@as(c_int, 0), setenv(disable_env, "1", 1));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_jit_route_gate_probe(
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_jit_route_gate_probe(
         @backingInt(MetalJitPipelineSlot.q2_k),
         route_env,
         256,
@@ -19815,18 +19815,18 @@ test "metal Q4_K provider keeps the default eager route thin" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
 
     // Ordinary JIT-off eager inference launches the bundled kernel directly.
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_q4_k_generic_provider_dispatch_policy_probe(0, 0, 0, 1, 46));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_q4_k_generic_provider_dispatch_policy_probe(0, 0, 0, 1, 197));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_q4_k_generic_provider_dispatch_policy_probe(0, 0, 1, 0, 46));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_q4_k_generic_provider_dispatch_policy_probe(0, 0, 0, 1, 46));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_q4_k_generic_provider_dispatch_policy_probe(0, 0, 0, 1, 197));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_q4_k_generic_provider_dispatch_policy_probe(0, 0, 1, 0, 46));
 
     // Profiling and promoted routes still require the generic dispatcher.
-    try std.testing.expectEqual(@as(c_int, 1), termite_metal_q4_k_generic_provider_dispatch_policy_probe(1, 0, 0, 0, 46));
-    try std.testing.expectEqual(@as(c_int, 1), termite_metal_q4_k_generic_provider_dispatch_policy_probe(0, 1, 0, 0, 46));
-    try std.testing.expectEqual(@as(c_int, 1), termite_metal_q4_k_generic_provider_dispatch_policy_probe(0, 0, 1, 1, 46));
+    try std.testing.expectEqual(@as(c_int, 1), antfly_metal_q4_k_generic_provider_dispatch_policy_probe(1, 0, 0, 0, 46));
+    try std.testing.expectEqual(@as(c_int, 1), antfly_metal_q4_k_generic_provider_dispatch_policy_probe(0, 1, 0, 0, 46));
+    try std.testing.expectEqual(@as(c_int, 1), antfly_metal_q4_k_generic_provider_dispatch_policy_probe(0, 0, 1, 1, 46));
 
     // Bundled generated candidates are currently scoped to rows 2...64.
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_q4_k_generic_provider_dispatch_policy_probe(0, 0, 1, 1, 1));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_q4_k_generic_provider_dispatch_policy_probe(0, 0, 1, 1, 65));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_q4_k_generic_provider_dispatch_policy_probe(0, 0, 1, 1, 1));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_q4_k_generic_provider_dispatch_policy_probe(0, 0, 1, 1, 65));
 }
 
 test "metal runtime JIT C ABI layouts match the Objective-C bridge" {
@@ -19839,15 +19839,15 @@ test "metal runtime JIT compiles a generated conformance pipeline and owns its l
     if (!metalDeviceAvailable()) return error.SkipZigTest;
 
     var device_info: MetalDeviceInfo = .{};
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_device_info_get(&device_info));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_device_info_get(&device_info));
     try std.testing.expect(device_info.max_threads_per_threadgroup_width > 0);
     try std.testing.expect(device_info.max_threadgroup_memory_length > 0);
     try std.testing.expect(device_info.max_buffer_length > 0);
 
     var device_name: [4096]u8 = undefined;
-    const device_name_len = termite_metal_copy_device_name(null, 0);
+    const device_name_len = antfly_metal_copy_device_name(null, 0);
     try std.testing.expect(device_name_len > 0 and device_name_len <= device_name.len);
-    try std.testing.expectEqual(device_name_len, termite_metal_copy_device_name(device_name[0..].ptr, device_name.len));
+    try std.testing.expectEqual(device_name_len, antfly_metal_copy_device_name(device_name[0..].ptr, device_name.len));
 
     const compiler = @import("../graph/quant_kernel_compiler.zig");
     const artifact = comptime blk: {
@@ -19861,7 +19861,7 @@ test "metal runtime JIT compiles a generated conformance pipeline and owns its l
     defer std.testing.allocator.free(kernel_name);
 
     var error_buffer: [4096]u8 = undefined;
-    const generated = termite_metal_generated_pipeline_create(
+    const generated = antfly_metal_generated_pipeline_create(
         source.ptr,
         source.len,
         kernel_name.ptr,
@@ -19872,15 +19872,15 @@ test "metal runtime JIT compiles a generated conformance pipeline and owns its l
         std.debug.print("generated Metal JIT pipeline compile failed: {s}\n", .{std.mem.sliceTo(error_buffer[0..], 0)});
         return error.GeneratedMetalPipelineCompileFailed;
     };
-    defer termite_metal_generated_pipeline_destroy(generated);
+    defer antfly_metal_generated_pipeline_destroy(generated);
 
     var pipeline_info: MetalGeneratedPipelineInfo = .{};
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_generated_pipeline_info_get(generated, &pipeline_info));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_generated_pipeline_info_get(generated, &pipeline_info));
     try std.testing.expect(pipeline_info.thread_execution_width > 0);
     try std.testing.expect(pipeline_info.max_total_threads_per_threadgroup > 0);
 
-    termite_metal_generated_pipeline_destroy(null);
-    const rejected = termite_metal_generated_pipeline_create(
+    antfly_metal_generated_pipeline_destroy(null);
+    const rejected = antfly_metal_generated_pipeline_create(
         source.ptr,
         0,
         kernel_name.ptr,
@@ -19893,7 +19893,7 @@ test "metal runtime JIT compiles a generated conformance pipeline and owns its l
 }
 
 fn metalDeviceProbeTraceEnabled() bool {
-    return std.c.getenv("TERMITE_METAL_TRACE_DEVICE_AVAILABLE") != null;
+    return std.c.getenv("ANTFLY_METAL_TRACE_DEVICE_AVAILABLE") != null;
 }
 
 fn sleepMetalProbeRetry() void {
@@ -19918,7 +19918,7 @@ fn metalDeviceAvailableEnabled() bool {
     switch (metal_device_probe_state.load(.acquire)) {
         2 => return true,
         1 => {
-            const available = termite_metal_device_available() != 0;
+            const available = antfly_metal_device_available() != 0;
             if (available) metal_device_probe_state.store(2, .release);
             return available;
         },
@@ -19933,7 +19933,7 @@ fn probeMetalDeviceAvailable() bool {
     const attempts = 10;
     const trace = metalDeviceProbeTraceEnabled();
     for (0..attempts) |attempt| {
-        const available = termite_metal_device_available() != 0;
+        const available = antfly_metal_device_available() != 0;
         if (trace) std.log.warn("metal device probe attempt={d} available={}", .{ attempt + 1, available });
         if (available) return true;
         if (attempt + 1 != attempts) sleepMetalProbeRetry();
@@ -19941,32 +19941,32 @@ fn probeMetalDeviceAvailable() bool {
     return false;
 }
 
-pub extern fn termite_metal_provider_create() ?*RawMetalProvider;
-pub extern fn termite_metal_provider_destroy(provider: ?*RawMetalProvider) void;
-pub extern fn termite_metal_decode_runtime_create() ?*RawMetalDecodeRuntime;
-pub extern fn termite_metal_decode_runtime_create_for_quant_formats(formats: u16) ?*RawMetalDecodeRuntime;
-pub extern fn termite_metal_decode_runtime_set_qwen35_ocr_vector_loads(runtime: ?*RawMetalDecodeRuntime, enabled: c_int) void;
-pub extern fn termite_metal_decode_runtime_lightonocr3_batch_projection_available(runtime: ?*RawMetalDecodeRuntime, rows: usize, in_dim: usize) c_int;
-pub extern fn termite_metal_decode_runtime_clear_lightonocr3_vision_workspace(runtime: ?*RawMetalDecodeRuntime) c_int;
-pub extern fn termite_metal_decode_runtime_require_lighton_vision_mpp(runtime: ?*RawMetalDecodeRuntime, required: c_int) c_int;
-pub extern fn termite_metal_decode_runtime_set_lightonocr3_projections(runtime: ?*RawMetalDecodeRuntime, enabled: c_int) void;
-pub extern fn termite_metal_decode_runtime_lighton_frame_policy_snapshots(runtime: ?*RawMetalDecodeRuntime) u64;
-pub extern fn termite_metal_decode_runtime_set_embeddinggemma2_rms_norm(runtime: ?*RawMetalDecodeRuntime, enabled: c_int) void;
-pub extern fn termite_metal_decode_runtime_embeddinggemma2_rms_norm_threads(runtime: ?*RawMetalDecodeRuntime, rows: usize, hidden_size: usize) u32;
-pub extern fn termite_metal_decode_runtime_destroy(runtime: ?*RawMetalDecodeRuntime) void;
-pub extern fn termite_metal_decode_runtime_ready(runtime: ?*RawMetalDecodeRuntime) c_int;
-pub extern fn termite_metal_decode_runtime_lm_head_q4_q6_refine_ready(runtime: ?*RawMetalDecodeRuntime) c_int;
-pub extern fn termite_metal_decode_runtime_reserve(runtime: ?*RawMetalDecodeRuntime, scratch_bytes: usize, token_bytes: usize) c_int;
-pub extern fn termite_metal_decode_runtime_begin_frame(runtime: ?*RawMetalDecodeRuntime) c_int;
-pub extern fn termite_metal_decode_runtime_begin_prepared_frame(runtime: ?*RawMetalDecodeRuntime) c_int;
-pub extern fn termite_metal_decode_runtime_submit_frame(runtime: ?*RawMetalDecodeRuntime) c_int;
-pub extern fn termite_metal_decode_runtime_cancel_frame(runtime: ?*RawMetalDecodeRuntime) c_int;
-pub extern fn termite_metal_decode_runtime_wait_frame(runtime: ?*RawMetalDecodeRuntime) c_int;
-pub extern fn termite_metal_decode_runtime_flush_active_frame(runtime: ?*RawMetalDecodeRuntime) c_int;
-pub extern fn termite_metal_decode_runtime_active_frame_has_work(runtime: ?*RawMetalDecodeRuntime) c_int;
-pub extern fn termite_metal_decode_runtime_has_active_frame(runtime: ?*RawMetalDecodeRuntime) c_int;
-pub extern fn termite_metal_decode_runtime_has_submitted_frame(runtime: ?*RawMetalDecodeRuntime) c_int;
-pub extern fn termite_metal_decode_runtime_roofline_begin_op(
+pub extern fn antfly_metal_provider_create() ?*RawMetalProvider;
+pub extern fn antfly_metal_provider_destroy(provider: ?*RawMetalProvider) void;
+pub extern fn antfly_metal_decode_runtime_create() ?*RawMetalDecodeRuntime;
+pub extern fn antfly_metal_decode_runtime_create_for_quant_formats(formats: u16) ?*RawMetalDecodeRuntime;
+pub extern fn antfly_metal_decode_runtime_set_qwen35_ocr_vector_loads(runtime: ?*RawMetalDecodeRuntime, enabled: c_int) void;
+pub extern fn antfly_metal_decode_runtime_lightonocr3_batch_projection_available(runtime: ?*RawMetalDecodeRuntime, rows: usize, in_dim: usize) c_int;
+pub extern fn antfly_metal_decode_runtime_clear_lightonocr3_vision_workspace(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_require_lighton_vision_mpp(runtime: ?*RawMetalDecodeRuntime, required: c_int) c_int;
+pub extern fn antfly_metal_decode_runtime_set_lightonocr3_projections(runtime: ?*RawMetalDecodeRuntime, enabled: c_int) void;
+pub extern fn antfly_metal_decode_runtime_lighton_frame_policy_snapshots(runtime: ?*RawMetalDecodeRuntime) u64;
+pub extern fn antfly_metal_decode_runtime_set_embeddinggemma2_rms_norm(runtime: ?*RawMetalDecodeRuntime, enabled: c_int) void;
+pub extern fn antfly_metal_decode_runtime_embeddinggemma2_rms_norm_threads(runtime: ?*RawMetalDecodeRuntime, rows: usize, hidden_size: usize) u32;
+pub extern fn antfly_metal_decode_runtime_destroy(runtime: ?*RawMetalDecodeRuntime) void;
+pub extern fn antfly_metal_decode_runtime_ready(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_lm_head_q4_q6_refine_ready(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_reserve(runtime: ?*RawMetalDecodeRuntime, scratch_bytes: usize, token_bytes: usize) c_int;
+pub extern fn antfly_metal_decode_runtime_begin_frame(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_begin_prepared_frame(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_submit_frame(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_cancel_frame(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_wait_frame(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_flush_active_frame(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_active_frame_has_work(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_has_active_frame(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_has_submitted_frame(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_roofline_begin_op(
     runtime: ?*RawMetalDecodeRuntime,
     op: u16,
     layer: i32,
@@ -19976,8 +19976,8 @@ pub extern fn termite_metal_decode_runtime_roofline_begin_op(
     rank: usize,
     logical_bytes: u64,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_roofline_invalidate(runtime: ?*RawMetalDecodeRuntime) void;
-pub extern fn termite_metal_decode_runtime_concat_rows_device(
+pub extern fn antfly_metal_decode_runtime_roofline_invalidate(runtime: ?*RawMetalDecodeRuntime) void;
+pub extern fn antfly_metal_decode_runtime_concat_rows_device(
     runtime: ?*RawMetalDecodeRuntime,
     a_handle: ?*anyopaque,
     a_offset: usize,
@@ -19988,26 +19988,26 @@ pub extern fn termite_metal_decode_runtime_concat_rows_device(
     out_handle: ?*anyopaque,
     out_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_push_compute_region(runtime: ?*RawMetalDecodeRuntime, region: usize, previous_out: *usize) c_int;
-pub extern fn termite_metal_decode_runtime_pop_compute_region(runtime: ?*RawMetalDecodeRuntime, previous: usize) c_int;
-pub extern fn termite_metal_decode_runtime_begin_planned_compute_scope(runtime: ?*RawMetalDecodeRuntime, source: usize, region: usize) c_int;
-pub extern fn termite_metal_decode_runtime_planned_compute_barrier(runtime: ?*RawMetalDecodeRuntime) c_int;
-pub extern fn termite_metal_decode_runtime_end_planned_compute_scope(runtime: ?*RawMetalDecodeRuntime) c_int;
-pub extern fn termite_metal_decode_runtime_push_planned_compute_barrier_suppression(runtime: ?*RawMetalDecodeRuntime) c_int;
-pub extern fn termite_metal_decode_runtime_pop_planned_compute_barrier_suppression(runtime: ?*RawMetalDecodeRuntime) c_int;
-pub extern fn termite_metal_decode_runtime_set_concurrent_planned_dispatch(runtime: ?*RawMetalDecodeRuntime, requested: c_int) c_int;
+pub extern fn antfly_metal_decode_runtime_push_compute_region(runtime: ?*RawMetalDecodeRuntime, region: usize, previous_out: *usize) c_int;
+pub extern fn antfly_metal_decode_runtime_pop_compute_region(runtime: ?*RawMetalDecodeRuntime, previous: usize) c_int;
+pub extern fn antfly_metal_decode_runtime_begin_planned_compute_scope(runtime: ?*RawMetalDecodeRuntime, source: usize, region: usize) c_int;
+pub extern fn antfly_metal_decode_runtime_planned_compute_barrier(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_end_planned_compute_scope(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_push_planned_compute_barrier_suppression(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_pop_planned_compute_barrier_suppression(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_set_concurrent_planned_dispatch(runtime: ?*RawMetalDecodeRuntime, requested: c_int) c_int;
 pub extern fn antfly_metal_configure_grouped_flash_prefill(runtime: ?*RawMetalDecodeRuntime, enable: c_int) c_int;
-pub extern fn termite_metal_decode_runtime_configure_a4b_dag_scheduler(runtime: ?*RawMetalDecodeRuntime, qualified_a4b_model: c_int) c_int;
-pub extern fn termite_metal_decode_runtime_begin_a4b_concurrent_ffn_scope(runtime: ?*RawMetalDecodeRuntime) c_int;
-pub extern fn termite_metal_decode_runtime_end_a4b_concurrent_ffn_scope(runtime: ?*RawMetalDecodeRuntime) c_int;
-pub extern fn termite_metal_concurrent_planned_dispatch_policy_probe(requested: c_int, force_enabled: c_int, force_disabled: c_int) c_int;
-pub extern fn termite_metal_a4b_dag_scheduler_policy_probe(force_enabled: c_int, force_disabled: c_int) c_int;
-pub extern fn termite_metal_a4b_dag_scheduler_effective_policy_probe(force_enabled: c_int, force_disabled: c_int, concurrent_force_disabled: c_int, qualified_a4b_model: c_int) c_int;
-pub extern fn termite_metal_planned_range_hazard_probe(a_begin: usize, a_end: usize, a_write: u32, b_begin: usize, b_end: usize, b_write: u32, same_buffer: u32) c_int;
-pub extern fn termite_metal_decode_runtime_frame_cb_count(runtime: ?*RawMetalDecodeRuntime) u64;
-pub extern fn termite_metal_decode_runtime_decode_gqa_split_calls(runtime: ?*const RawMetalDecodeRuntime) u64;
-pub extern fn termite_metal_decode_runtime_full_vocab_nucleus_sample_calls(runtime: ?*const RawMetalDecodeRuntime) u64;
-pub extern fn termite_metal_q4_0_pair_activation_mm_shape_policy_probe(
+pub extern fn antfly_metal_decode_runtime_configure_a4b_dag_scheduler(runtime: ?*RawMetalDecodeRuntime, qualified_a4b_model: c_int) c_int;
+pub extern fn antfly_metal_decode_runtime_begin_a4b_concurrent_ffn_scope(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_end_a4b_concurrent_ffn_scope(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_concurrent_planned_dispatch_policy_probe(requested: c_int, force_enabled: c_int, force_disabled: c_int) c_int;
+pub extern fn antfly_metal_a4b_dag_scheduler_policy_probe(force_enabled: c_int, force_disabled: c_int) c_int;
+pub extern fn antfly_metal_a4b_dag_scheduler_effective_policy_probe(force_enabled: c_int, force_disabled: c_int, concurrent_force_disabled: c_int, qualified_a4b_model: c_int) c_int;
+pub extern fn antfly_metal_planned_range_hazard_probe(a_begin: usize, a_end: usize, a_write: u32, b_begin: usize, b_end: usize, b_write: u32, same_buffer: u32) c_int;
+pub extern fn antfly_metal_decode_runtime_frame_cb_count(runtime: ?*RawMetalDecodeRuntime) u64;
+pub extern fn antfly_metal_decode_runtime_decode_gqa_split_calls(runtime: ?*const RawMetalDecodeRuntime) u64;
+pub extern fn antfly_metal_decode_runtime_full_vocab_nucleus_sample_calls(runtime: ?*const RawMetalDecodeRuntime) u64;
+pub extern fn antfly_metal_q4_0_pair_activation_mm_shape_policy_probe(
     in_dim: usize,
     out_dim: usize,
     broad_enable: u32,
@@ -20015,7 +20015,7 @@ pub extern fn termite_metal_q4_0_pair_activation_mm_shape_policy_probe(
     e2b_disable: u32,
     global_disable: u32,
 ) c_int;
-pub extern fn termite_metal_decode_gqa_split_policy_probe(
+pub extern fn antfly_metal_decode_gqa_split_policy_probe(
     requested_variant: c_uint,
     q_len: usize,
     kv_tokens: usize,
@@ -20027,42 +20027,42 @@ pub extern fn termite_metal_decode_gqa_split_policy_probe(
     split_count_out: *c_uint,
     scratch_bytes_out: *usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_decode_gqa_split_schedule_snapshot(
+pub extern fn antfly_metal_decode_runtime_decode_gqa_split_schedule_snapshot(
     runtime: ?*const RawMetalDecodeRuntime,
     snapshot: *RawDecodeGqaSplitScheduleStats,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_last_frame_gpu_nanos(runtime: ?*RawMetalDecodeRuntime) u64;
-pub extern fn termite_metal_decode_runtime_set_active_frame_regime(
+pub extern fn antfly_metal_decode_runtime_last_frame_gpu_nanos(runtime: ?*RawMetalDecodeRuntime) u64;
+pub extern fn antfly_metal_decode_runtime_set_active_frame_regime(
     runtime: ?*RawMetalDecodeRuntime,
     regime: u8,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_stage_timing_snapshot(
+pub extern fn antfly_metal_decode_runtime_stage_timing_snapshot(
     runtime: ?*RawMetalDecodeRuntime,
     snapshot: *RawStageTimingSnapshot,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_reset_stage_timing(runtime: ?*RawMetalDecodeRuntime) c_int;
-pub extern fn termite_metal_decode_runtime_workload_profile_begin(
+pub extern fn antfly_metal_decode_runtime_reset_stage_timing(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_workload_profile_begin(
     runtime: ?*RawMetalDecodeRuntime,
     regime: u8,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_workload_profile_set_regime(
+pub extern fn antfly_metal_decode_runtime_workload_profile_set_regime(
     runtime: ?*RawMetalDecodeRuntime,
     regime: u8,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_workload_profile_end(runtime: ?*RawMetalDecodeRuntime) c_int;
-pub extern fn termite_metal_decode_runtime_workload_profile_snapshot(
+pub extern fn antfly_metal_decode_runtime_workload_profile_end(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_workload_profile_snapshot(
     runtime: ?*RawMetalDecodeRuntime,
     snapshot: *RawWorkloadProfileSnapshot,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_memory_snapshot(
+pub extern fn antfly_metal_decode_runtime_memory_snapshot(
     runtime: ?*RawMetalDecodeRuntime,
     snapshot: *RawRuntimeMemoryStats,
 ) c_int;
-extern fn termite_metal_decode_runtime_configure_deberta_cache_limits(runtime: ?*RawMetalDecodeRuntime, packed_bytes: usize, attention_bytes: usize) c_int;
-extern fn termite_metal_decode_runtime_deberta_cache_limits(runtime: ?*RawMetalDecodeRuntime, packed_bytes: *usize, attention_bytes: *usize) c_int;
+extern fn antfly_metal_decode_runtime_configure_deberta_cache_limits(runtime: ?*RawMetalDecodeRuntime, packed_bytes: usize, attention_bytes: usize) c_int;
+extern fn antfly_metal_decode_runtime_deberta_cache_limits(runtime: ?*RawMetalDecodeRuntime, packed_bytes: *usize, attention_bytes: *usize) c_int;
 
 pub fn configureDebertaCacheLimits(runtime: ?*RawMetalDecodeRuntime, packed_bytes: usize, attention_bytes: usize) !void {
-    if (termite_metal_decode_runtime_configure_deberta_cache_limits(runtime, packed_bytes, attention_bytes) != 0)
+    if (antfly_metal_decode_runtime_configure_deberta_cache_limits(runtime, packed_bytes, attention_bytes) != 0)
         return error.MetalWorkspaceBusy;
 }
 
@@ -20078,46 +20078,46 @@ test "GLiNER Decide Metal cache limits cannot change during an active frame" {
     try cancelFrame(raw);
     var packed_limit: usize = 0;
     var attention: usize = 0;
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_deberta_cache_limits(raw, &packed_limit, &attention));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_deberta_cache_limits(raw, &packed_limit, &attention));
     try std.testing.expectEqual(policy.packed_qkv_cache_bytes, packed_limit);
     try std.testing.expectEqual(policy.attention_scratch_bytes, attention);
 }
-pub extern fn termite_metal_decode_runtime_begin_embedding_workspace(runtime: ?*RawMetalDecodeRuntime, bytes: usize) c_int;
-pub extern fn termite_metal_decode_runtime_end_embedding_workspace(runtime: ?*RawMetalDecodeRuntime) c_int;
-pub extern fn termite_metal_decode_runtime_trim_embedding_workspace(runtime: ?*RawMetalDecodeRuntime) c_int;
-pub extern fn termite_metal_decode_runtime_embedding_workspace_bytes(runtime: ?*RawMetalDecodeRuntime) usize;
-pub extern fn termite_metal_decode_runtime_expert_subbuffer_cache_snapshot(
+pub extern fn antfly_metal_decode_runtime_begin_embedding_workspace(runtime: ?*RawMetalDecodeRuntime, bytes: usize) c_int;
+pub extern fn antfly_metal_decode_runtime_end_embedding_workspace(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_trim_embedding_workspace(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_embedding_workspace_bytes(runtime: ?*RawMetalDecodeRuntime) usize;
+pub extern fn antfly_metal_decode_runtime_expert_subbuffer_cache_snapshot(
     runtime: ?*const RawMetalDecodeRuntime,
     hits: *u64,
     misses: *u64,
 ) c_int;
-pub extern fn termite_metal_provider_generated_quant_snapshot(
+pub extern fn antfly_metal_provider_generated_quant_snapshot(
     provider: ?*RawMetalProvider,
     snapshot: *RawRuntimeMemoryStats,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_begin_graph_plan(runtime: ?*RawMetalDecodeRuntime) c_int;
-pub extern fn termite_metal_decode_runtime_reserve_graph_plan_slot(
+pub extern fn antfly_metal_decode_runtime_begin_graph_plan(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_reserve_graph_plan_slot(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     bytes: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_commit_graph_plan(runtime: ?*RawMetalDecodeRuntime) c_int;
-pub extern fn termite_metal_video_preparation_device() ?*anyopaque;
-pub extern fn termite_metal_decode_runtime_device(runtime: ?*RawMetalDecodeRuntime) ?*anyopaque;
-pub extern fn termite_metal_buffer_retain_external(runtime: ?*RawMetalDecodeRuntime, handle: *anyopaque, length: usize) ?*anyopaque;
-pub extern fn termite_metal_buffer_alloc(runtime: ?*RawMetalDecodeRuntime, length: usize, storage_mode: c_int) ?*anyopaque;
-pub extern fn termite_metal_buffer_alloc_fresh(runtime: ?*RawMetalDecodeRuntime, length: usize, storage_mode: c_int) ?*anyopaque;
-pub extern fn termite_metal_buffer_release(handle: ?*anyopaque) void;
-extern fn termite_metal_decode_runtime_release_buffer(runtime: ?*RawMetalDecodeRuntime, handle: ?*anyopaque) void;
-pub extern fn termite_metal_buffer_contents(handle: ?*anyopaque) ?*anyopaque;
-pub extern fn termite_metal_buffer_upload(
+pub extern fn antfly_metal_decode_runtime_commit_graph_plan(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_video_preparation_device() ?*anyopaque;
+pub extern fn antfly_metal_decode_runtime_device(runtime: ?*RawMetalDecodeRuntime) ?*anyopaque;
+pub extern fn antfly_metal_buffer_retain_external(runtime: ?*RawMetalDecodeRuntime, handle: *anyopaque, length: usize) ?*anyopaque;
+pub extern fn antfly_metal_buffer_alloc(runtime: ?*RawMetalDecodeRuntime, length: usize, storage_mode: c_int) ?*anyopaque;
+pub extern fn antfly_metal_buffer_alloc_fresh(runtime: ?*RawMetalDecodeRuntime, length: usize, storage_mode: c_int) ?*anyopaque;
+pub extern fn antfly_metal_buffer_release(handle: ?*anyopaque) void;
+extern fn antfly_metal_decode_runtime_release_buffer(runtime: ?*RawMetalDecodeRuntime, handle: ?*anyopaque) void;
+pub extern fn antfly_metal_buffer_contents(handle: ?*anyopaque) ?*anyopaque;
+pub extern fn antfly_metal_buffer_upload(
     runtime: ?*RawMetalDecodeRuntime,
     handle: ?*anyopaque,
     offset: usize,
     src: ?*const anyopaque,
     length: usize,
 ) c_int;
-pub extern fn termite_metal_buffer_download(
+pub extern fn antfly_metal_buffer_download(
     runtime: ?*RawMetalDecodeRuntime,
     handle: ?*anyopaque,
     offset: usize,
@@ -20162,7 +20162,7 @@ pub extern fn antfly_metal_copy_paged_rows_checked(
     count: usize,
     page_size: u16,
 ) c_int;
-pub extern fn termite_metal_buffer_copy(
+pub extern fn antfly_metal_buffer_copy(
     runtime: ?*RawMetalDecodeRuntime,
     src_handle: ?*anyopaque,
     src_offset: usize,
@@ -20177,7 +20177,7 @@ pub const BufferCopySpan = extern struct {
     destination_offset: usize,
     length: usize,
 };
-pub extern fn termite_metal_buffer_copy_spans(runtime: ?*RawMetalDecodeRuntime, spans: [*]const BufferCopySpan, count: usize) c_int;
+pub extern fn antfly_metal_buffer_copy_spans(runtime: ?*RawMetalDecodeRuntime, spans: [*]const BufferCopySpan, count: usize) c_int;
 pub const BufferGatherSource = extern struct {
     device: ?*anyopaque = null,
     host: ?*const anyopaque = null,
@@ -20185,8 +20185,8 @@ pub const BufferGatherSource = extern struct {
     destination_offset: usize,
     length: usize,
 };
-pub extern fn termite_metal_buffer_gather(runtime: ?*RawMetalDecodeRuntime, destination: *anyopaque, sources: [*]const BufferGatherSource, count: usize) c_int;
-pub extern fn termite_metal_buffer_copy_pair(
+pub extern fn antfly_metal_buffer_gather(runtime: ?*RawMetalDecodeRuntime, destination: *anyopaque, sources: [*]const BufferGatherSource, count: usize) c_int;
+pub extern fn antfly_metal_buffer_copy_pair(
     runtime: ?*RawMetalDecodeRuntime,
     src_a_handle: ?*anyopaque,
     src_a_offset: usize,
@@ -20199,7 +20199,7 @@ pub extern fn termite_metal_buffer_copy_pair(
     dst_b_offset: usize,
     length_b: usize,
 ) c_int;
-pub extern fn termite_metal_buffer_slice_last_dim_2d(
+pub extern fn antfly_metal_buffer_slice_last_dim_2d(
     runtime: ?*RawMetalDecodeRuntime,
     src_handle: ?*anyopaque,
     src_offset: usize,
@@ -20210,26 +20210,26 @@ pub extern fn termite_metal_buffer_slice_last_dim_2d(
     dst_handle: ?*anyopaque,
     dst_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_reserve_hidden_state(
+pub extern fn antfly_metal_decode_runtime_reserve_hidden_state(
     runtime: ?*RawMetalDecodeRuntime,
     max_prefill_rows: usize,
     hidden_size: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_hidden_state_buffer(
+pub extern fn antfly_metal_decode_runtime_hidden_state_buffer(
     runtime: ?*RawMetalDecodeRuntime,
     which: c_int,
 ) ?*anyopaque;
-pub extern fn termite_metal_decode_runtime_hidden_state_capacity(
+pub extern fn antfly_metal_decode_runtime_hidden_state_capacity(
     runtime: ?*RawMetalDecodeRuntime,
 ) usize;
-pub extern fn termite_metal_decode_runtime_hidden_state_max_rows(
+pub extern fn antfly_metal_decode_runtime_hidden_state_max_rows(
     runtime: ?*RawMetalDecodeRuntime,
 ) usize;
-pub extern fn termite_metal_decode_runtime_acquire_scratch(
+pub extern fn antfly_metal_decode_runtime_acquire_scratch(
     runtime: ?*RawMetalDecodeRuntime,
     bytes: usize,
 ) ?*anyopaque;
-pub extern fn termite_metal_decode_runtime_release_scratch(
+pub extern fn antfly_metal_decode_runtime_release_scratch(
     runtime: ?*RawMetalDecodeRuntime,
     handle: ?*anyopaque,
 ) void;
@@ -20252,7 +20252,7 @@ pub fn reserveHiddenState(
     max_prefill_rows: usize,
     hidden_size: usize,
 ) HiddenStateReserveError!void {
-    return switch (termite_metal_decode_runtime_reserve_hidden_state(runtime, max_prefill_rows, hidden_size)) {
+    return switch (antfly_metal_decode_runtime_reserve_hidden_state(runtime, max_prefill_rows, hidden_size)) {
         0 => {},
         -1 => HiddenStateReserveError.RuntimeUnavailable,
         -2 => HiddenStateReserveError.InvalidHiddenStateShape,
@@ -20261,26 +20261,26 @@ pub fn reserveHiddenState(
 }
 
 pub fn hiddenStateBuffer(runtime: ?*RawMetalDecodeRuntime, side: HiddenStateSide) ?*anyopaque {
-    return termite_metal_decode_runtime_hidden_state_buffer(runtime, @backingInt(side));
+    return antfly_metal_decode_runtime_hidden_state_buffer(runtime, @backingInt(side));
 }
 
 pub fn hiddenStateCapacity(runtime: ?*RawMetalDecodeRuntime) usize {
-    return termite_metal_decode_runtime_hidden_state_capacity(runtime);
+    return antfly_metal_decode_runtime_hidden_state_capacity(runtime);
 }
 
 pub fn hiddenStateMaxRows(runtime: ?*RawMetalDecodeRuntime) usize {
-    return termite_metal_decode_runtime_hidden_state_max_rows(runtime);
+    return antfly_metal_decode_runtime_hidden_state_max_rows(runtime);
 }
 
 pub fn acquireScratch(runtime: ?*RawMetalDecodeRuntime, bytes: usize) ScratchAcquireError!*anyopaque {
     if (runtime == null) return ScratchAcquireError.RuntimeUnavailable;
     if (bytes == 0) return ScratchAcquireError.ScratchPoolExhausted;
-    const handle = termite_metal_decode_runtime_acquire_scratch(runtime, bytes);
+    const handle = antfly_metal_decode_runtime_acquire_scratch(runtime, bytes);
     return handle orelse ScratchAcquireError.ScratchPoolExhausted;
 }
 
 pub fn releaseScratch(runtime: ?*RawMetalDecodeRuntime, handle: ?*anyopaque) void {
-    termite_metal_decode_runtime_release_scratch(runtime, handle);
+    antfly_metal_decode_runtime_release_scratch(runtime, handle);
 }
 
 pub const GraphPlanError = error{
@@ -20290,14 +20290,14 @@ pub const GraphPlanError = error{
 };
 
 pub fn beginGraphPlan(runtime: ?*RawMetalDecodeRuntime) GraphPlanError!void {
-    return switch (termite_metal_decode_runtime_begin_graph_plan(runtime)) {
+    return switch (antfly_metal_decode_runtime_begin_graph_plan(runtime)) {
         0 => {},
         else => GraphPlanError.RuntimeUnavailable,
     };
 }
 
 pub fn reserveGraphPlanSlot(runtime: ?*RawMetalDecodeRuntime, slot: usize, bytes: usize) GraphPlanError!void {
-    return switch (termite_metal_decode_runtime_reserve_graph_plan_slot(runtime, slot, bytes)) {
+    return switch (antfly_metal_decode_runtime_reserve_graph_plan_slot(runtime, slot, bytes)) {
         0 => {},
         -1 => GraphPlanError.InvalidSlot,
         else => GraphPlanError.RuntimeUnavailable,
@@ -20305,7 +20305,7 @@ pub fn reserveGraphPlanSlot(runtime: ?*RawMetalDecodeRuntime, slot: usize, bytes
 }
 
 pub fn commitGraphPlan(runtime: ?*RawMetalDecodeRuntime) GraphPlanError!void {
-    return switch (termite_metal_decode_runtime_commit_graph_plan(runtime)) {
+    return switch (antfly_metal_decode_runtime_commit_graph_plan(runtime)) {
         0 => {},
         -1 => GraphPlanError.RuntimeUnavailable,
         else => GraphPlanError.AllocationFailed,
@@ -20314,7 +20314,7 @@ pub fn commitGraphPlan(runtime: ?*RawMetalDecodeRuntime) GraphPlanError!void {
 
 pub fn copyTensorInto(self: anytype, src: MetalTensor, dst: *MetalTensor) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     try src.copyInto(dst);
     return true;
 }
@@ -20420,7 +20420,7 @@ pub extern fn antfly_metal_owned_frame_matches(runtime: *RawMetalDecodeRuntime, 
 pub extern fn antfly_metal_release_owned_frame(command: *anyopaque) void;
 
 pub fn beginFrame(runtime: ?*RawMetalDecodeRuntime) FrameError!void {
-    return switch (termite_metal_decode_runtime_begin_frame(runtime)) {
+    return switch (antfly_metal_decode_runtime_begin_frame(runtime)) {
         0 => {},
         -1, -2 => FrameError.RuntimeUnavailable,
         -3, -4 => FrameError.FrameAlreadyActive,
@@ -20429,7 +20429,7 @@ pub fn beginFrame(runtime: ?*RawMetalDecodeRuntime) FrameError!void {
 }
 
 pub fn beginPreparedFrame(runtime: ?*RawMetalDecodeRuntime) FrameError!void {
-    return switch (termite_metal_decode_runtime_begin_prepared_frame(runtime)) {
+    return switch (antfly_metal_decode_runtime_begin_prepared_frame(runtime)) {
         0 => {},
         -1, -2 => FrameError.RuntimeUnavailable,
         -3, -4 => FrameError.FrameAlreadyActive,
@@ -20438,7 +20438,7 @@ pub fn beginPreparedFrame(runtime: ?*RawMetalDecodeRuntime) FrameError!void {
 }
 
 pub fn submitFrame(runtime: ?*RawMetalDecodeRuntime) FrameError!void {
-    return switch (termite_metal_decode_runtime_submit_frame(runtime)) {
+    return switch (antfly_metal_decode_runtime_submit_frame(runtime)) {
         0 => {},
         -1 => FrameError.RuntimeUnavailable,
         -2 => FrameError.FrameNotActive,
@@ -20449,7 +20449,7 @@ pub fn submitFrame(runtime: ?*RawMetalDecodeRuntime) FrameError!void {
 }
 
 pub fn cancelFrame(runtime: ?*RawMetalDecodeRuntime) FrameError!void {
-    return switch (termite_metal_decode_runtime_cancel_frame(runtime)) {
+    return switch (antfly_metal_decode_runtime_cancel_frame(runtime)) {
         0 => {},
         -1 => FrameError.RuntimeUnavailable,
         -2 => FrameError.FrameNotActive,
@@ -20458,7 +20458,7 @@ pub fn cancelFrame(runtime: ?*RawMetalDecodeRuntime) FrameError!void {
 }
 
 pub fn waitFrame(runtime: ?*RawMetalDecodeRuntime) FrameError!void {
-    return switch (termite_metal_decode_runtime_wait_frame(runtime)) {
+    return switch (antfly_metal_decode_runtime_wait_frame(runtime)) {
         0 => {},
         -1 => FrameError.RuntimeUnavailable,
         -2 => FrameError.FrameNotActive,
@@ -20470,7 +20470,7 @@ pub fn flushActiveFrame(runtime: ?*RawMetalDecodeRuntime) FrameError!void {
     if (traceFrameLifecycle()) {
         std.debug.print("metal_frame_lifecycle_zig: flushActiveFrame\n", .{});
     }
-    return switch (termite_metal_decode_runtime_flush_active_frame(runtime)) {
+    return switch (antfly_metal_decode_runtime_flush_active_frame(runtime)) {
         0 => {},
         -1 => FrameError.RuntimeUnavailable,
         -2 => FrameError.FrameNotActive,
@@ -20479,13 +20479,13 @@ pub fn flushActiveFrame(runtime: ?*RawMetalDecodeRuntime) FrameError!void {
 }
 
 fn traceFrameLifecycle() bool {
-    const raw = std.c.getenv("TERMITE_METAL_TRACE_FRAME_LIFECYCLE") orelse return false;
+    const raw = std.c.getenv("ANTFLY_METAL_TRACE_FRAME_LIFECYCLE") orelse return false;
     const value = std.mem.span(raw);
     return value.len > 0 and !std.mem.eql(u8, value, "0");
 }
 
 pub fn hasActiveFrame(runtime: ?*RawMetalDecodeRuntime) bool {
-    return termite_metal_decode_runtime_has_active_frame(runtime) != 0;
+    return antfly_metal_decode_runtime_has_active_frame(runtime) != 0;
 }
 
 pub fn rooflineBeginOp(
@@ -20502,7 +20502,7 @@ pub fn rooflineBeginOp(
         (if (index % 6 == 5) .global else .local)
     else
         .model;
-    return termite_metal_decode_runtime_roofline_begin_op(
+    return antfly_metal_decode_runtime_roofline_begin_op(
         runtime,
         @backingInt(op),
         layer_value,
@@ -20515,7 +20515,7 @@ pub fn rooflineBeginOp(
 }
 
 pub fn rooflineInvalidate(runtime: ?*RawMetalDecodeRuntime) void {
-    termite_metal_decode_runtime_roofline_invalidate(runtime);
+    antfly_metal_decode_runtime_roofline_invalidate(runtime);
 }
 
 pub fn deviceConcatRow(
@@ -20526,7 +20526,7 @@ pub fn deviceConcatRow(
     dim_b: usize,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!a.isDevice() or !b.isDevice()) return null;
     const a_bytes = dim_a * @sizeOf(f32);
     const b_bytes = dim_b * @sizeOf(f32);
@@ -20534,7 +20534,7 @@ pub fn deviceConcatRow(
     const shape = [_]i32{ 1, @intCast(dim_a + dim_b) };
     var output = try MetalTensor.deviceAllocate(runtime, a_bytes + b_bytes, .private, &shape);
     errdefer output.deinit();
-    const rc = termite_metal_decode_runtime_concat_rows_device(
+    const rc = antfly_metal_decode_runtime_concat_rows_device(
         runtime,
         a.deviceHandle(),
         a.deviceByteOffset(),
@@ -20556,30 +20556,30 @@ pub fn deviceConcatRow(
 
 pub fn hasSubmittedFrame(runtime: ?*RawMetalDecodeRuntime) bool {
     const rt = runtime orelse return false;
-    return termite_metal_decode_runtime_has_submitted_frame(rt) != 0;
+    return antfly_metal_decode_runtime_has_submitted_frame(rt) != 0;
 }
 
 pub fn activeFrameHasWork(runtime: ?*RawMetalDecodeRuntime) bool {
-    return termite_metal_decode_runtime_active_frame_has_work(runtime) != 0;
+    return antfly_metal_decode_runtime_active_frame_has_work(runtime) != 0;
 }
 
 pub fn pushComputeRegion(runtime: ?*RawMetalDecodeRuntime, region: ComputeRegion) ComputeRegionScope {
     var previous: usize = @backingInt(ComputeRegion.other);
-    if (termite_metal_decode_runtime_push_compute_region(runtime, @backingInt(region), &previous) != 0) {
+    if (antfly_metal_decode_runtime_push_compute_region(runtime, @backingInt(region), &previous) != 0) {
         return .{ .runtime = runtime, .previous = previous, .active = false };
     }
     return .{ .runtime = runtime, .previous = previous, .active = true };
 }
 
 pub fn configureA4bDagScheduler(runtime: ?*RawMetalDecodeRuntime, qualified_a4b_model: bool) bool {
-    return termite_metal_decode_runtime_configure_a4b_dag_scheduler(
+    return antfly_metal_decode_runtime_configure_a4b_dag_scheduler(
         runtime,
         @intFromBool(qualified_a4b_model),
     ) == 0;
 }
 
 pub fn beginA4bConcurrentFfnScope(runtime: ?*RawMetalDecodeRuntime) FrameError!void {
-    return switch (termite_metal_decode_runtime_begin_a4b_concurrent_ffn_scope(runtime)) {
+    return switch (antfly_metal_decode_runtime_begin_a4b_concurrent_ffn_scope(runtime)) {
         0 => {},
         -1 => FrameError.RuntimeUnavailable,
         -2 => FrameError.FrameNotActive,
@@ -20589,7 +20589,7 @@ pub fn beginA4bConcurrentFfnScope(runtime: ?*RawMetalDecodeRuntime) FrameError!v
 }
 
 pub fn endA4bConcurrentFfnScope(runtime: ?*RawMetalDecodeRuntime) FrameError!void {
-    return switch (termite_metal_decode_runtime_end_a4b_concurrent_ffn_scope(runtime)) {
+    return switch (antfly_metal_decode_runtime_end_a4b_concurrent_ffn_scope(runtime)) {
         0 => {},
         -1 => FrameError.RuntimeUnavailable,
         -2 => FrameError.FrameNotActive,
@@ -20599,7 +20599,7 @@ pub fn endA4bConcurrentFfnScope(runtime: ?*RawMetalDecodeRuntime) FrameError!voi
 }
 
 pub fn beginPlannedComputeScope(runtime: ?*RawMetalDecodeRuntime, source: usize, region: ComputeRegion) FrameError!void {
-    return switch (termite_metal_decode_runtime_begin_planned_compute_scope(runtime, source, @backingInt(region))) {
+    return switch (antfly_metal_decode_runtime_begin_planned_compute_scope(runtime, source, @backingInt(region))) {
         0 => {},
         -1 => FrameError.RuntimeUnavailable,
         -2 => FrameError.FrameNotActive,
@@ -20609,7 +20609,7 @@ pub fn beginPlannedComputeScope(runtime: ?*RawMetalDecodeRuntime, source: usize,
 }
 
 pub fn plannedComputeBarrier(runtime: ?*RawMetalDecodeRuntime) FrameError!void {
-    return switch (termite_metal_decode_runtime_planned_compute_barrier(runtime)) {
+    return switch (antfly_metal_decode_runtime_planned_compute_barrier(runtime)) {
         0 => {},
         -1 => FrameError.RuntimeUnavailable,
         -2 => FrameError.FrameNotActive,
@@ -20619,7 +20619,7 @@ pub fn plannedComputeBarrier(runtime: ?*RawMetalDecodeRuntime) FrameError!void {
 }
 
 pub fn pushPlannedComputeBarrierSuppression(runtime: ?*RawMetalDecodeRuntime) FrameError!void {
-    return switch (termite_metal_decode_runtime_push_planned_compute_barrier_suppression(runtime)) {
+    return switch (antfly_metal_decode_runtime_push_planned_compute_barrier_suppression(runtime)) {
         0 => {},
         -1 => FrameError.RuntimeUnavailable,
         else => FrameError.SubmissionFailed,
@@ -20627,7 +20627,7 @@ pub fn pushPlannedComputeBarrierSuppression(runtime: ?*RawMetalDecodeRuntime) Fr
 }
 
 pub fn popPlannedComputeBarrierSuppression(runtime: ?*RawMetalDecodeRuntime) FrameError!void {
-    return switch (termite_metal_decode_runtime_pop_planned_compute_barrier_suppression(runtime)) {
+    return switch (antfly_metal_decode_runtime_pop_planned_compute_barrier_suppression(runtime)) {
         0 => {},
         -1 => FrameError.RuntimeUnavailable,
         -2 => FrameError.PlannedBarrierSuppressionNotActive,
@@ -20636,7 +20636,7 @@ pub fn popPlannedComputeBarrierSuppression(runtime: ?*RawMetalDecodeRuntime) Fra
 }
 
 pub fn endPlannedComputeScope(runtime: ?*RawMetalDecodeRuntime) FrameError!void {
-    return switch (termite_metal_decode_runtime_end_planned_compute_scope(runtime)) {
+    return switch (antfly_metal_decode_runtime_end_planned_compute_scope(runtime)) {
         0 => {},
         -1 => FrameError.RuntimeUnavailable,
         -2 => FrameError.PlannedScopeNotActive,
@@ -20908,21 +20908,21 @@ fn plannedOperatorFormat(operator: metal_command_planner.OperatorPlan) u8 {
 }
 
 pub fn frameCommandBufferCount(runtime: ?*RawMetalDecodeRuntime) u64 {
-    return termite_metal_decode_runtime_frame_cb_count(runtime);
+    return antfly_metal_decode_runtime_frame_cb_count(runtime);
 }
 
 pub fn lastFrameGpuNanos(runtime: ?*RawMetalDecodeRuntime) u64 {
-    return termite_metal_decode_runtime_last_frame_gpu_nanos(runtime);
+    return antfly_metal_decode_runtime_last_frame_gpu_nanos(runtime);
 }
 
-extern fn termite_metal_decode_runtime_current_allocated_size(runtime: ?*RawMetalDecodeRuntime) u64;
+extern fn antfly_metal_decode_runtime_current_allocated_size(runtime: ?*RawMetalDecodeRuntime) u64;
 
 pub fn currentAllocatedSize(runtime: ?*RawMetalDecodeRuntime) u64 {
-    return termite_metal_decode_runtime_current_allocated_size(runtime);
+    return antfly_metal_decode_runtime_current_allocated_size(runtime);
 }
 
 pub fn setActiveFrameRegime(runtime: ?*RawMetalDecodeRuntime, regime: FrameRegime) FrameError!void {
-    return switch (termite_metal_decode_runtime_set_active_frame_regime(runtime, @backingInt(regime))) {
+    return switch (antfly_metal_decode_runtime_set_active_frame_regime(runtime, @backingInt(regime))) {
         0 => {},
         -1 => FrameError.RuntimeUnavailable,
         -2 => FrameError.FrameNotActive,
@@ -20932,7 +20932,7 @@ pub fn setActiveFrameRegime(runtime: ?*RawMetalDecodeRuntime, regime: FrameRegim
 
 pub fn stageTimingSnapshot(runtime: ?*RawMetalDecodeRuntime) RawStageTimingSnapshot {
     var snapshot: RawStageTimingSnapshot = .{};
-    if (termite_metal_decode_runtime_stage_timing_snapshot(runtime, &snapshot) != 0) return .{};
+    if (antfly_metal_decode_runtime_stage_timing_snapshot(runtime, &snapshot) != 0) return .{};
     return snapshot;
 }
 
@@ -20942,7 +20942,7 @@ pub const StageTimingResetError = error{
 };
 
 pub fn resetStageTiming(runtime: ?*RawMetalDecodeRuntime) StageTimingResetError!void {
-    return switch (termite_metal_decode_runtime_reset_stage_timing(runtime)) {
+    return switch (antfly_metal_decode_runtime_reset_stage_timing(runtime)) {
         0 => {},
         -1 => StageTimingResetError.RuntimeUnavailable,
         else => StageTimingResetError.FrameActive,
@@ -20950,26 +20950,26 @@ pub fn resetStageTiming(runtime: ?*RawMetalDecodeRuntime) StageTimingResetError!
 }
 
 pub fn workloadProfileBegin(runtime: ?*RawMetalDecodeRuntime, regime: WorkloadRegime) !void {
-    if (termite_metal_decode_runtime_workload_profile_begin(runtime, @backingInt(regime)) != 0) {
+    if (antfly_metal_decode_runtime_workload_profile_begin(runtime, @backingInt(regime)) != 0) {
         return error.WorkloadProfileUnavailable;
     }
 }
 
 pub fn workloadProfileSetRegime(runtime: ?*RawMetalDecodeRuntime, regime: WorkloadRegime) !void {
-    if (termite_metal_decode_runtime_workload_profile_set_regime(runtime, @backingInt(regime)) != 0) {
+    if (antfly_metal_decode_runtime_workload_profile_set_regime(runtime, @backingInt(regime)) != 0) {
         return error.WorkloadProfileUnavailable;
     }
 }
 
 pub fn workloadProfileEnd(runtime: ?*RawMetalDecodeRuntime) !void {
-    if (termite_metal_decode_runtime_workload_profile_end(runtime) != 0) {
+    if (antfly_metal_decode_runtime_workload_profile_end(runtime) != 0) {
         return error.WorkloadProfileUnavailable;
     }
 }
 
 pub fn workloadProfileSnapshot(runtime: ?*RawMetalDecodeRuntime) !RawWorkloadProfileSnapshot {
     var snapshot: RawWorkloadProfileSnapshot = .{};
-    if (termite_metal_decode_runtime_workload_profile_snapshot(runtime, &snapshot) != 0) {
+    if (antfly_metal_decode_runtime_workload_profile_snapshot(runtime, &snapshot) != 0) {
         return error.WorkloadProfileUnavailable;
     }
     return snapshot;
@@ -20977,21 +20977,21 @@ pub fn workloadProfileSnapshot(runtime: ?*RawMetalDecodeRuntime) !RawWorkloadPro
 
 pub fn exactJitDispatchStatsSnapshot(runtime: ?*RawMetalDecodeRuntime) !RawMetalJitExactDispatchStats {
     var stats: RawMetalJitExactDispatchStats = .{};
-    if (termite_metal_decode_runtime_jit_exact_dispatch_stats_snapshot(runtime, &stats) != 0) {
+    if (antfly_metal_decode_runtime_jit_exact_dispatch_stats_snapshot(runtime, &stats) != 0) {
         return error.MetalJitExactDispatchStatsUnavailable;
     }
     return stats;
 }
 
 pub fn resetExactJitDispatchStats(runtime: ?*RawMetalDecodeRuntime) !void {
-    if (termite_metal_decode_runtime_jit_exact_dispatch_stats_reset(runtime) != 0) {
+    if (antfly_metal_decode_runtime_jit_exact_dispatch_stats_reset(runtime) != 0) {
         return error.MetalJitExactDispatchStatsUnavailable;
     }
 }
 
 pub fn runtimeMemorySnapshot(runtime: ?*RawMetalDecodeRuntime) RawRuntimeMemoryStats {
     var snapshot: RawRuntimeMemoryStats = .{};
-    _ = termite_metal_decode_runtime_memory_snapshot(runtime, &snapshot);
+    _ = antfly_metal_decode_runtime_memory_snapshot(runtime, &snapshot);
     return snapshot;
 }
 
@@ -21002,7 +21002,7 @@ pub const ExpertSubbufferCacheStats = struct {
 
 pub fn expertSubbufferCacheSnapshot(runtime: ?*const RawMetalDecodeRuntime) !ExpertSubbufferCacheStats {
     var stats: ExpertSubbufferCacheStats = .{ .hits = 0, .misses = 0 };
-    if (termite_metal_decode_runtime_expert_subbuffer_cache_snapshot(runtime, &stats.hits, &stats.misses) != 0) {
+    if (antfly_metal_decode_runtime_expert_subbuffer_cache_snapshot(runtime, &stats.hits, &stats.misses) != 0) {
         return error.MetalExpertSubbufferCacheStatsUnavailable;
     }
     return stats;
@@ -21012,7 +21012,7 @@ pub fn decodeGqaSplitScheduleSnapshot(
     runtime: ?*const RawMetalDecodeRuntime,
 ) !RawDecodeGqaSplitScheduleStats {
     var snapshot: RawDecodeGqaSplitScheduleStats = .{};
-    if (termite_metal_decode_runtime_decode_gqa_split_schedule_snapshot(runtime, &snapshot) != 0) {
+    if (antfly_metal_decode_runtime_decode_gqa_split_schedule_snapshot(runtime, &snapshot) != 0) {
         return error.MetalDecodeGqaSplitScheduleStatsUnavailable;
     }
     return snapshot;
@@ -21020,11 +21020,11 @@ pub fn decodeGqaSplitScheduleSnapshot(
 
 pub fn providerGeneratedQuantSnapshot(provider: ?*RawMetalProvider) RawRuntimeMemoryStats {
     var snapshot: RawRuntimeMemoryStats = .{};
-    _ = termite_metal_provider_generated_quant_snapshot(provider, &snapshot);
+    _ = antfly_metal_provider_generated_quant_snapshot(provider, &snapshot);
     return snapshot;
 }
 
-pub extern fn termite_metal_decode_runtime_prepare_decoder_only_greedy(
+pub extern fn antfly_metal_decode_runtime_prepare_decoder_only_greedy(
     runtime: ?*RawMetalDecodeRuntime,
     hidden_size: usize,
     intermediate_size: usize,
@@ -21035,7 +21035,7 @@ pub extern fn termite_metal_decode_runtime_prepare_decoder_only_greedy(
     vocab_size: usize,
     kv_tokens: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_reserve_prefill_layer_scratch(
+pub extern fn antfly_metal_decode_runtime_reserve_prefill_layer_scratch(
     runtime: ?*RawMetalDecodeRuntime,
     rows: usize,
     num_heads: usize,
@@ -21045,32 +21045,32 @@ pub extern fn termite_metal_decode_runtime_reserve_prefill_layer_scratch(
     intermediate_size: usize,
     tail_vocab_size: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_reserve_gated_ffn_scratch(
+pub extern fn antfly_metal_decode_runtime_reserve_gated_ffn_scratch(
     runtime: ?*RawMetalDecodeRuntime,
     rows: usize,
     hidden_size: usize,
     intermediate_size: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_reserve_greedy_tail_scratch(
+pub extern fn antfly_metal_decode_runtime_reserve_greedy_tail_scratch(
     runtime: ?*RawMetalDecodeRuntime,
     out_dim: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_reserve_sample_tail_scratch(
+pub extern fn antfly_metal_decode_runtime_reserve_sample_tail_scratch(
     runtime: ?*RawMetalDecodeRuntime,
     out_dim: usize,
     top_k: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_prepare_nucleus_sampling(
+pub extern fn antfly_metal_decode_runtime_prepare_nucleus_sampling(
     runtime: ?*RawMetalDecodeRuntime,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_reserve_attention_span_scratch(
+pub extern fn antfly_metal_decode_runtime_reserve_attention_span_scratch(
     runtime: ?*RawMetalDecodeRuntime,
     kv_tokens: usize,
     key_row_bytes: usize,
     v_row_stride: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_reset_state(runtime: ?*RawMetalDecodeRuntime) c_int;
-pub extern fn termite_metal_decode_runtime_prepare_absolute_embeddings(
+pub extern fn antfly_metal_decode_runtime_reset_state(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_prepare_absolute_embeddings(
     runtime: ?*RawMetalDecodeRuntime,
     token_embedding: [*c]const f32,
     vocab_size: usize,
@@ -21078,14 +21078,14 @@ pub extern fn termite_metal_decode_runtime_prepare_absolute_embeddings(
     max_position_embeddings: usize,
     hidden_size: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_embed_absolute_position(
+pub extern fn antfly_metal_decode_runtime_embed_absolute_position(
     runtime: ?*RawMetalDecodeRuntime,
     token_id: usize,
     position_id: usize,
     hidden_size: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_prepare_embedding_table_value(
+pub extern fn antfly_metal_decode_runtime_prepare_embedding_table_value(
     runtime: ?*RawMetalDecodeRuntime,
     weight: [*]const f32,
     rows: usize,
@@ -21094,7 +21094,7 @@ pub extern fn termite_metal_decode_runtime_prepare_embedding_table_value(
     value_revision: u64,
 ) c_int;
 
-pub extern fn termite_metal_decode_runtime_prepare_embedding_table(
+pub extern fn antfly_metal_decode_runtime_prepare_embedding_table(
     runtime: ?*RawMetalDecodeRuntime,
     weight: [*c]const f32,
     rows: usize,
@@ -21104,14 +21104,14 @@ pub extern fn antfly_metal_bind_shared_bf16_embedding(runtime: *RawMetalDecodeRu
 extern fn antfly_metal_prepare_embedding_raw16_value(runtime: ?*RawMetalDecodeRuntime, weight: [*]const u8, bytes: usize, rows: usize, dim: usize, identity: u64, revision: u64, format: u32) c_int;
 extern fn antfly_metal_prepare_embedding_raw16_mapped_value(runtime: ?*RawMetalDecodeRuntime, mapped: [*]const u8, mapped_bytes: usize, offset: usize, bytes: usize, rows: usize, dim: usize, identity: u64, revision: u64, format: u32) c_int;
 
-pub extern fn termite_metal_decode_runtime_prepare_embedding_table_bf16(
+pub extern fn antfly_metal_decode_runtime_prepare_embedding_table_bf16(
     runtime: ?*RawMetalDecodeRuntime,
     weight: [*c]const u8,
     weight_bytes: usize,
     rows: usize,
     dim: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_prepare_embedding_table_bf16_no_copy_region(
+pub extern fn antfly_metal_decode_runtime_prepare_embedding_table_bf16_no_copy_region(
     runtime: ?*RawMetalDecodeRuntime,
     mapped_raw: [*c]const u8,
     mapped_bytes: usize,
@@ -21120,7 +21120,7 @@ pub extern fn termite_metal_decode_runtime_prepare_embedding_table_bf16_no_copy_
     rows: usize,
     dim: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_embedding_lookup_bf16_staged_rows_device(
+pub extern fn antfly_metal_decode_runtime_embedding_lookup_bf16_staged_rows_device(
     runtime: ?*RawMetalDecodeRuntime,
     weight: [*c]const u8,
     weight_bytes: usize,
@@ -21131,14 +21131,14 @@ pub extern fn termite_metal_decode_runtime_embedding_lookup_bf16_staged_rows_dev
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_prepare_embedding_table_device(
+pub extern fn antfly_metal_decode_runtime_prepare_embedding_table_device(
     runtime: ?*RawMetalDecodeRuntime,
     src_handle: ?*anyopaque,
     src_offset: usize,
     rows: usize,
     dim: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_prepare_quant_embedding_table(
+pub extern fn antfly_metal_decode_runtime_prepare_quant_embedding_table(
     runtime: ?*RawMetalDecodeRuntime,
     format: u32,
     weight_raw: [*c]const u8,
@@ -21146,7 +21146,7 @@ pub extern fn termite_metal_decode_runtime_prepare_quant_embedding_table(
     rows: usize,
     dim: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_prepare_quant_embedding_table_no_copy_region(
+pub extern fn antfly_metal_decode_runtime_prepare_quant_embedding_table_no_copy_region(
     runtime: ?*RawMetalDecodeRuntime,
     format: u32,
     mapped_raw: [*c]const u8,
@@ -21156,7 +21156,7 @@ pub extern fn termite_metal_decode_runtime_prepare_quant_embedding_table_no_copy
     rows: usize,
     dim: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_embedding_lookup_prepared_device(
+pub extern fn antfly_metal_decode_runtime_embedding_lookup_prepared_device(
     runtime: ?*RawMetalDecodeRuntime,
     ids: [*c]const u32,
     total: usize,
@@ -21164,7 +21164,7 @@ pub extern fn termite_metal_decode_runtime_embedding_lookup_prepared_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_deberta_embeddings_f32_device(
+pub extern fn antfly_metal_decode_runtime_deberta_embeddings_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     weight_handle: ?*anyopaque,
     weight_offset: usize,
@@ -21181,7 +21181,7 @@ pub extern fn termite_metal_decode_runtime_deberta_embeddings_f32_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_nomic_pool_normalize_f32_device(
+pub extern fn antfly_metal_decode_runtime_nomic_pool_normalize_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     hidden_handle: ?*anyopaque,
     hidden_offset: usize,
@@ -21193,7 +21193,7 @@ pub extern fn termite_metal_decode_runtime_nomic_pool_normalize_f32_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_deberta_embeddings_f32(
+pub extern fn antfly_metal_decode_runtime_deberta_embeddings_f32(
     runtime: ?*RawMetalDecodeRuntime,
     weight: [*c]const f32,
     rows: usize,
@@ -21207,7 +21207,7 @@ pub extern fn termite_metal_decode_runtime_deberta_embeddings_f32(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_embedding_lookup_bf16_prepared_device(
+pub extern fn antfly_metal_decode_runtime_embedding_lookup_bf16_prepared_device(
     runtime: ?*RawMetalDecodeRuntime,
     ids: [*c]const u32,
     total: usize,
@@ -21215,7 +21215,7 @@ pub extern fn termite_metal_decode_runtime_embedding_lookup_bf16_prepared_device
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_embedding_lookup_f16_prepared_device(
+pub extern fn antfly_metal_decode_runtime_embedding_lookup_f16_prepared_device(
     runtime: ?*RawMetalDecodeRuntime,
     ids: [*c]const u32,
     total: usize,
@@ -21223,7 +21223,7 @@ pub extern fn termite_metal_decode_runtime_embedding_lookup_f16_prepared_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_quant_embedding_lookup_prepared_device(
+pub extern fn antfly_metal_decode_runtime_quant_embedding_lookup_prepared_device(
     runtime: ?*RawMetalDecodeRuntime,
     format: u32,
     ids: [*c]const u32,
@@ -21233,7 +21233,7 @@ pub extern fn termite_metal_decode_runtime_quant_embedding_lookup_prepared_devic
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_quant_embedding_lookup_prepared_device_token(
+pub extern fn antfly_metal_decode_runtime_quant_embedding_lookup_prepared_device_token(
     runtime: ?*RawMetalDecodeRuntime,
     format: u32,
     dim: usize,
@@ -21241,7 +21241,7 @@ pub extern fn termite_metal_decode_runtime_quant_embedding_lookup_prepared_devic
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_quant_get_rows_linear_slot_device(
+pub extern fn antfly_metal_decode_runtime_quant_get_rows_linear_slot_device(
     runtime: ?*RawMetalDecodeRuntime,
     format: u32,
     slot: usize,
@@ -21253,7 +21253,7 @@ pub extern fn termite_metal_decode_runtime_quant_get_rows_linear_slot_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_quant_copy_linear_slot_to_f32_device(
+pub extern fn antfly_metal_decode_runtime_quant_copy_linear_slot_to_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     format: u32,
     slot: usize,
@@ -21265,7 +21265,7 @@ pub extern fn termite_metal_decode_runtime_quant_copy_linear_slot_to_f32_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_embedding_lookup(
+pub extern fn antfly_metal_decode_runtime_embedding_lookup(
     runtime: ?*RawMetalDecodeRuntime,
     weight: [*c]const f32,
     rows: usize,
@@ -21274,7 +21274,7 @@ pub extern fn termite_metal_decode_runtime_embedding_lookup(
     dim: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_rope(
+pub extern fn antfly_metal_decode_runtime_apply_rope(
     runtime: ?*RawMetalDecodeRuntime,
     input: [*c]const f32,
     positions: [*c]const u32,
@@ -21304,7 +21304,7 @@ pub extern fn antfly_metal_apply_rope_regular_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_rope_device(
+pub extern fn antfly_metal_decode_runtime_apply_rope_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -21318,7 +21318,7 @@ pub extern fn termite_metal_decode_runtime_apply_rope_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_segment_training_attention_v1(
+pub extern fn antfly_metal_decode_runtime_segment_training_attention_v1(
     runtime: ?*RawMetalDecodeRuntime,
     qkv_handle: ?*anyopaque,
     qkv_offset: usize,
@@ -21332,7 +21332,7 @@ pub extern fn termite_metal_decode_runtime_segment_training_attention_v1(
     scratch_offset: usize,
     params: *const ModernBertTrainingAttentionParams,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_segment_training_attention_flash_v1(
+pub extern fn antfly_metal_decode_runtime_segment_training_attention_flash_v1(
     runtime: ?*RawMetalDecodeRuntime,
     qkv_handle: ?*anyopaque,
     qkv_offset: usize,
@@ -21346,7 +21346,7 @@ pub extern fn termite_metal_decode_runtime_segment_training_attention_flash_v1(
     scratch_offset: usize,
     params: *const ModernBertTrainingAttentionParams,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_sdpa_segments_f32_device(
+pub extern fn antfly_metal_decode_runtime_sdpa_segments_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     q_handle: ?*anyopaque,
     q_offset: usize,
@@ -21365,7 +21365,7 @@ pub extern fn termite_metal_decode_runtime_sdpa_segments_f32_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_glide_row_attention_f32_device(
+pub extern fn antfly_metal_decode_runtime_glide_row_attention_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     q_handle: ?*anyopaque,
     q_offset: usize,
@@ -21382,18 +21382,18 @@ pub extern fn termite_metal_decode_runtime_glide_row_attention_f32_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_masked_mean_rows(runtime: ?*RawMetalDecodeRuntime, input: ?*anyopaque, input_offset: usize, mask: [*c]const i64, rows: usize, width: usize, dimensions: usize, active: usize, output: ?*anyopaque, output_offset: usize) c_int;
-pub extern fn termite_metal_decode_runtime_masked_mean_rows_normalized(runtime: ?*RawMetalDecodeRuntime, input: ?*anyopaque, input_offset: usize, mask: [*c]const i64, rows: usize, width: usize, dimensions: usize, active: usize, output: ?*anyopaque, output_offset: usize) c_int;
-pub extern fn termite_metal_decode_runtime_sdpa_grouped_f32_device(runtime: ?*RawMetalDecodeRuntime, q: ?*anyopaque, q_offset: usize, k: ?*anyopaque, k_offset: usize, v: ?*anyopaque, v_offset: usize, ranges: [*c]const u32, query_positions: [*c]const i32, key_positions: [*c]const i32, metadata: ?*anyopaque, metadata_offset: usize, queries: usize, keys: usize, num_heads: usize, num_kv_heads: usize, head_dim: usize, score_scale: f32, window: u32, scores: ?*anyopaque, query_tile: usize, score_stride: usize, key_block: usize, output: ?*anyopaque, output_offset: usize, check_ctx: ?*anyopaque, check_fn: *const fn (?*anyopaque) callconv(.c) c_int) c_int;
-pub extern fn termite_metal_with_autorelease_pool(context: *anyopaque, callback: *const fn (*anyopaque) callconv(.c) void) void;
-pub extern fn termite_metal_decode_runtime_qwen35_core_batch_begin(runtime: ?*RawMetalDecodeRuntime, rows: usize) c_int;
-pub extern fn termite_metal_decode_runtime_qwen35_core_batch_end(runtime: ?*RawMetalDecodeRuntime) c_int;
-pub extern fn termite_metal_decode_runtime_qwen35_core_batch_abort(runtime: ?*RawMetalDecodeRuntime) void;
-pub extern fn termite_metal_decode_runtime_qwen35_core_available(runtime: ?*RawMetalDecodeRuntime) c_int;
-pub extern fn termite_metal_decode_runtime_glide_core_available(runtime: ?*RawMetalDecodeRuntime) c_int;
-pub extern fn termite_metal_decode_runtime_glide_core_packed(runtime: ?*RawMetalDecodeRuntime, handles: [*]const ?*anyopaque, offsets: [*]const usize, meta: [*]const u32, tokens: usize, rows: usize, key_heads: usize, value_heads: usize) c_int;
-pub extern fn termite_metal_decode_runtime_qwen35_core_device(runtime: ?*RawMetalDecodeRuntime, handles: [*]const ?*anyopaque, offsets: [*]const usize, seq: usize, key_heads: usize, value_heads: usize, dim: usize, kernel: usize, initialized: c_int) c_int;
-pub extern fn termite_metal_decode_runtime_apply_mrope_device(
+pub extern fn antfly_metal_decode_runtime_masked_mean_rows(runtime: ?*RawMetalDecodeRuntime, input: ?*anyopaque, input_offset: usize, mask: [*c]const i64, rows: usize, width: usize, dimensions: usize, active: usize, output: ?*anyopaque, output_offset: usize) c_int;
+pub extern fn antfly_metal_decode_runtime_masked_mean_rows_normalized(runtime: ?*RawMetalDecodeRuntime, input: ?*anyopaque, input_offset: usize, mask: [*c]const i64, rows: usize, width: usize, dimensions: usize, active: usize, output: ?*anyopaque, output_offset: usize) c_int;
+pub extern fn antfly_metal_decode_runtime_sdpa_grouped_f32_device(runtime: ?*RawMetalDecodeRuntime, q: ?*anyopaque, q_offset: usize, k: ?*anyopaque, k_offset: usize, v: ?*anyopaque, v_offset: usize, ranges: [*c]const u32, query_positions: [*c]const i32, key_positions: [*c]const i32, metadata: ?*anyopaque, metadata_offset: usize, queries: usize, keys: usize, num_heads: usize, num_kv_heads: usize, head_dim: usize, score_scale: f32, window: u32, scores: ?*anyopaque, query_tile: usize, score_stride: usize, key_block: usize, output: ?*anyopaque, output_offset: usize, check_ctx: ?*anyopaque, check_fn: *const fn (?*anyopaque) callconv(.c) c_int) c_int;
+pub extern fn antfly_metal_with_autorelease_pool(context: *anyopaque, callback: *const fn (*anyopaque) callconv(.c) void) void;
+pub extern fn antfly_metal_decode_runtime_qwen35_core_batch_begin(runtime: ?*RawMetalDecodeRuntime, rows: usize) c_int;
+pub extern fn antfly_metal_decode_runtime_qwen35_core_batch_end(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_qwen35_core_batch_abort(runtime: ?*RawMetalDecodeRuntime) void;
+pub extern fn antfly_metal_decode_runtime_qwen35_core_available(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_glide_core_available(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_glide_core_packed(runtime: ?*RawMetalDecodeRuntime, handles: [*]const ?*anyopaque, offsets: [*]const usize, meta: [*]const u32, tokens: usize, rows: usize, key_heads: usize, value_heads: usize) c_int;
+pub extern fn antfly_metal_decode_runtime_qwen35_core_device(runtime: ?*RawMetalDecodeRuntime, handles: [*]const ?*anyopaque, offsets: [*]const usize, seq: usize, key_heads: usize, value_heads: usize, dim: usize, kernel: usize, initialized: c_int) c_int;
+pub extern fn antfly_metal_decode_runtime_apply_mrope_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -21409,7 +21409,7 @@ pub extern fn termite_metal_decode_runtime_apply_mrope_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_vision_rope_device(
+pub extern fn antfly_metal_decode_runtime_apply_vision_rope_device(
     runtime: ?*anyopaque,
     input_buffer: ?*anyopaque,
     input_byte_offset: usize,
@@ -21452,7 +21452,7 @@ pub extern fn antfly_metal_encode_rotary_pair(
     second_output_handle: ?*anyopaque,
     second_output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_head_rms_rope_device(
+pub extern fn antfly_metal_decode_runtime_apply_head_rms_rope_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -21469,7 +21469,7 @@ pub extern fn termite_metal_decode_runtime_apply_head_rms_rope_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_head_rms_rope_batched_device(
+pub extern fn antfly_metal_decode_runtime_apply_head_rms_rope_batched_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -21488,7 +21488,7 @@ pub extern fn termite_metal_decode_runtime_apply_head_rms_rope_batched_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_attention_f32(
+pub extern fn antfly_metal_decode_runtime_apply_attention_f32(
     runtime: ?*RawMetalDecodeRuntime,
     q: [*c]const f32,
     k: [*c]const f32,
@@ -21511,7 +21511,7 @@ extern fn antfly_metal_cross_attention_planned(runtime: *RawMetalDecodeRuntime, 
 pub extern fn antfly_metal_dense_suffix_attention_ready(runtime: ?*RawMetalDecodeRuntime) c_int;
 extern fn antfly_metal_dense_attention_workspace(runtime: *RawMetalDecodeRuntime, q_rows: usize, k_rows: usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize, bytes: *usize) c_int;
 extern fn antfly_metal_dense_attention_planned(runtime: *RawMetalDecodeRuntime, q: ?*anyopaque, qo: usize, k: ?*anyopaque, ko: usize, v: ?*anyopaque, vo: usize, q_rows: usize, k_rows: usize, heads: usize, kv_heads: usize, head_dim: usize, window: usize, out: ?*anyopaque, oo: usize, workspace: ?*anyopaque, workspace_offset: usize, workspace_bytes: usize) c_int;
-pub extern fn termite_metal_decode_runtime_apply_attention_f32_device(
+pub extern fn antfly_metal_decode_runtime_apply_attention_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     q_handle: ?*anyopaque,
     q_offset: usize,
@@ -21536,7 +21536,7 @@ pub extern fn termite_metal_decode_runtime_apply_attention_f32_device(
     output_offset: usize,
 ) c_int;
 extern fn antfly_metal_masked_cross_attention(runtime: *RawMetalDecodeRuntime, q: ?*anyopaque, qo: usize, k: ?*anyopaque, ko: usize, v: ?*anyopaque, vo: usize, batch: usize, queries: usize, keys: usize, heads: usize, head_dim: usize, out: ?*anyopaque, oo: usize, key_mask: [*]const u8, key_mask_bytes: usize) c_int;
-pub extern fn termite_metal_decode_runtime_apply_attention_f32_device_batched(
+pub extern fn antfly_metal_decode_runtime_apply_attention_f32_device_batched(
     runtime: ?*RawMetalDecodeRuntime,
     q_handle: ?*anyopaque,
     q_offset: usize,
@@ -21557,7 +21557,7 @@ pub extern fn termite_metal_decode_runtime_apply_attention_f32_device_batched(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_compressed_attention_store_local_device(
+pub extern fn antfly_metal_decode_runtime_compressed_attention_store_local_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -21567,7 +21567,7 @@ pub extern fn termite_metal_decode_runtime_compressed_attention_store_local_devi
     query_abs_start: usize,
     head_dim: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_compressed_attention_update_component_device(
+pub extern fn antfly_metal_decode_runtime_compressed_attention_update_component_device(
     runtime: ?*RawMetalDecodeRuntime,
     projected_handle: ?*anyopaque,
     projected_offset: usize,
@@ -21599,7 +21599,7 @@ pub extern fn termite_metal_decode_runtime_compressed_attention_update_component
     eps: f32,
     consecutive_pairs: u32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_compressed_attention_hybrid_attention_device(
+pub extern fn antfly_metal_decode_runtime_compressed_attention_hybrid_attention_device(
     runtime: ?*RawMetalDecodeRuntime,
     q_handle: ?*anyopaque,
     q_offset: usize,
@@ -21637,21 +21637,21 @@ pub extern fn termite_metal_decode_runtime_compressed_attention_hybrid_attention
     index_heads: usize,
     index_head_dim: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_prepare_layer_norm(
+pub extern fn antfly_metal_decode_runtime_prepare_layer_norm(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     weight: [*c]const f32,
     bias: [*c]const f32,
     hidden_size: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_prepare_layer_norm_owned_shared(
+pub extern fn antfly_metal_decode_runtime_prepare_layer_norm_owned_shared(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     weight: [*c]const f32,
     bias: [*c]const f32,
     hidden_size: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_layer_norm(
+pub extern fn antfly_metal_decode_runtime_apply_layer_norm(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     input: [*c]const f32,
@@ -21694,7 +21694,7 @@ extern fn antfly_metal_layer_norm_buffers(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_layer_norm_device(
+pub extern fn antfly_metal_decode_runtime_apply_layer_norm_device(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     input_handle: ?*anyopaque,
@@ -21705,7 +21705,7 @@ pub extern fn termite_metal_decode_runtime_apply_layer_norm_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_add_layer_norm_device(
+pub extern fn antfly_metal_decode_runtime_apply_add_layer_norm_device(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     a_handle: ?*anyopaque,
@@ -21718,7 +21718,7 @@ pub extern fn termite_metal_decode_runtime_apply_add_layer_norm_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_conv1d_im2col_f32_device(
+pub extern fn antfly_metal_decode_runtime_conv1d_im2col_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -21733,7 +21733,7 @@ pub extern fn termite_metal_decode_runtime_conv1d_im2col_f32_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_add_layer_norm_sum_device(
+pub extern fn antfly_metal_decode_runtime_apply_add_layer_norm_sum_device(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     a_handle: ?*anyopaque,
@@ -21748,7 +21748,7 @@ pub extern fn termite_metal_decode_runtime_apply_add_layer_norm_sum_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-/// Mirrors `termite_metal_whisper_logits_params_host`.
+/// Mirrors `antfly_metal_whisper_logits_params_host`.
 pub const WhisperLogitsParams = extern struct {
     out_dim: u32,
     suppress_count: u32,
@@ -21763,7 +21763,7 @@ pub const WhisperLogitsParams = extern struct {
     stats_slot: u32 = 0,
     reserved: u32 = 0,
 };
-pub extern fn termite_metal_decode_runtime_whisper_logits_stats_device(
+pub extern fn antfly_metal_decode_runtime_whisper_logits_stats_device(
     runtime: ?*RawMetalDecodeRuntime,
     logits_handle: ?*anyopaque,
     logits_offset: usize,
@@ -21771,47 +21771,47 @@ pub extern fn termite_metal_decode_runtime_whisper_logits_stats_device(
     suppress_ids: [*c]const i32,
     suppress_count: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_read_whisper_logits_stats(
+pub extern fn antfly_metal_decode_runtime_read_whisper_logits_stats(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_write_whisper_grammar(
+pub extern fn antfly_metal_decode_runtime_write_whisper_grammar(
     runtime: ?*RawMetalDecodeRuntime,
     state: [*c]const u32,
     count: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_set_whisper_pipelined_frames(
+pub extern fn antfly_metal_decode_runtime_set_whisper_pipelined_frames(
     runtime: ?*RawMetalDecodeRuntime,
     enabled: c_int,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_embedding_lookup_prepared_device_token(
+pub extern fn antfly_metal_decode_runtime_embedding_lookup_prepared_device_token(
     runtime: ?*RawMetalDecodeRuntime,
     token_slot: usize,
     dim: usize,
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_prepare_rms_norm(
+pub extern fn antfly_metal_decode_runtime_prepare_rms_norm(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     weight: [*c]const f32,
     hidden_size: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_prepare_rms_norm_owned_shared(
+pub extern fn antfly_metal_decode_runtime_prepare_rms_norm_owned_shared(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     weight: [*c]const f32,
     hidden_size: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_prepare_rms_norm_from_buffer(
+pub extern fn antfly_metal_decode_runtime_prepare_rms_norm_from_buffer(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     weight_handle: ?*anyopaque,
     weight_offset: usize,
     hidden_size: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_rms_norm(
+pub extern fn antfly_metal_decode_runtime_apply_rms_norm(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     input: [*c]const f32,
@@ -21819,7 +21819,7 @@ pub extern fn termite_metal_decode_runtime_apply_rms_norm(
     eps: f32,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_rms_norm_device(
+pub extern fn antfly_metal_decode_runtime_apply_rms_norm_device(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     input_handle: ?*anyopaque,
@@ -21829,7 +21829,7 @@ pub extern fn termite_metal_decode_runtime_apply_rms_norm_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_rms_norm_rows_device(
+pub extern fn antfly_metal_decode_runtime_apply_rms_norm_rows_device(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     input_handle: ?*anyopaque,
@@ -21840,7 +21840,7 @@ pub extern fn termite_metal_decode_runtime_apply_rms_norm_rows_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_rms_norm_weight_device(
+pub extern fn antfly_metal_decode_runtime_apply_rms_norm_weight_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -21852,7 +21852,7 @@ pub extern fn termite_metal_decode_runtime_apply_rms_norm_weight_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_rms_norm_triple_weight_device(
+pub extern fn antfly_metal_decode_runtime_apply_rms_norm_triple_weight_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -21872,7 +21872,7 @@ pub extern fn termite_metal_decode_runtime_apply_rms_norm_triple_weight_device(
     third_output_handle: ?*anyopaque,
     third_output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_parallel_ffn_post_residual_weight_device(
+pub extern fn antfly_metal_decode_runtime_apply_parallel_ffn_post_residual_weight_device(
     runtime: ?*RawMetalDecodeRuntime,
     shared_handle: ?*anyopaque,
     shared_offset: usize,
@@ -21892,7 +21892,7 @@ pub extern fn termite_metal_decode_runtime_apply_parallel_ffn_post_residual_weig
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_prepare_linear(
+pub extern fn antfly_metal_decode_runtime_prepare_linear(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     weight: [*c]const f32,
@@ -21900,35 +21900,35 @@ pub extern fn termite_metal_decode_runtime_prepare_linear(
     in_dim: usize,
     out_dim: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_release_linear_views(
+pub extern fn antfly_metal_decode_runtime_release_linear_views(
     runtime: ?*RawMetalDecodeRuntime,
     count: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_detach_linear_views(
+pub extern fn antfly_metal_decode_runtime_detach_linear_views(
     runtime: ?*RawMetalDecodeRuntime,
     count: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_linear_view_bytes(
+pub extern fn antfly_metal_decode_runtime_linear_view_bytes(
     runtime: ?*RawMetalDecodeRuntime,
     count: usize,
 ) u64;
 pub extern fn antfly_metal_dense_f32_slot_allocated_bytes(runtime: *RawMetalDecodeRuntime, slot: usize) usize;
 
-pub extern fn termite_metal_decode_runtime_linear_slot_dtype(
+pub extern fn antfly_metal_decode_runtime_linear_slot_dtype(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_prefer_linear_f16_tensor_ops(runtime: ?*RawMetalDecodeRuntime, slot: usize) c_int;
-pub extern fn termite_metal_decode_runtime_glide_tensor_ops_available(runtime: ?*RawMetalDecodeRuntime) c_int;
-pub extern fn termite_metal_decode_runtime_glide_mlp_device(runtime: ?*RawMetalDecodeRuntime, in_slot: usize, out_slot: usize, input: ?*anyopaque, input_offset: usize, residual: ?*anyopaque, residual_offset: usize, rows: usize, hidden: usize, width: usize, output: ?*anyopaque, output_offset: usize) c_int;
-pub extern fn termite_metal_decode_runtime_glide_geglu_linear_device(runtime: ?*RawMetalDecodeRuntime, slot: usize, input: ?*anyopaque, input_offset: usize, rows: usize, in_dim: usize, width: usize, output: ?*anyopaque, output_offset: usize) c_int;
+pub extern fn antfly_metal_decode_runtime_prefer_linear_f16_tensor_ops(runtime: ?*RawMetalDecodeRuntime, slot: usize) c_int;
+pub extern fn antfly_metal_decode_runtime_glide_tensor_ops_available(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_glide_mlp_device(runtime: ?*RawMetalDecodeRuntime, in_slot: usize, out_slot: usize, input: ?*anyopaque, input_offset: usize, residual: ?*anyopaque, residual_offset: usize, rows: usize, hidden: usize, width: usize, output: ?*anyopaque, output_offset: usize) c_int;
+pub extern fn antfly_metal_decode_runtime_glide_geglu_linear_device(runtime: ?*RawMetalDecodeRuntime, slot: usize, input: ?*anyopaque, input_offset: usize, rows: usize, in_dim: usize, width: usize, output: ?*anyopaque, output_offset: usize) c_int;
 pub extern fn antfly_metal_swap_dense_mps_linear_preference(runtime: ?*RawMetalDecodeRuntime, enabled: bool) bool;
 
-pub extern fn termite_metal_decode_runtime_prefer_linear_mps(
+pub extern fn antfly_metal_decode_runtime_prefer_linear_mps(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_prepare_linear_bf16_owned_shared_f32(
+pub extern fn antfly_metal_decode_runtime_prepare_linear_bf16_owned_shared_f32(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     weight: [*c]const u8,
@@ -21938,7 +21938,7 @@ pub extern fn termite_metal_decode_runtime_prepare_linear_bf16_owned_shared_f32(
     out_dim: usize,
     widen_bf16: *const fn ([*c]const u8, [*c]f32, usize) callconv(.c) void,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_prepare_linear_owned_shared(
+pub extern fn antfly_metal_decode_runtime_prepare_linear_owned_shared(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     weight: [*c]const f32,
@@ -21946,7 +21946,7 @@ pub extern fn termite_metal_decode_runtime_prepare_linear_owned_shared(
     in_dim: usize,
     out_dim: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_prepare_linear_f16(
+pub extern fn antfly_metal_decode_runtime_prepare_linear_f16(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     weight: [*c]const u8,
@@ -21955,7 +21955,7 @@ pub extern fn termite_metal_decode_runtime_prepare_linear_f16(
     in_dim: usize,
     out_dim: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_prepare_linear_bf16(
+pub extern fn antfly_metal_decode_runtime_prepare_linear_bf16(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     weight: [*c]const u8,
@@ -21976,7 +21976,7 @@ pub extern fn antfly_metal_prepare_shared_bf16_linear(
     in_dim: usize,
     out_dim: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_prepare_linear_bf16_no_copy(
+pub extern fn antfly_metal_decode_runtime_prepare_linear_bf16_no_copy(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     weight: [*c]const u8,
@@ -21986,29 +21986,29 @@ pub extern fn termite_metal_decode_runtime_prepare_linear_bf16_no_copy(
     out_dim: usize,
 ) c_int;
 /// Only exclusively owned immutable snapshots, at an idle execution boundary.
-pub extern fn termite_metal_decode_runtime_discard_owned_linear_slot(
+pub extern fn antfly_metal_decode_runtime_discard_owned_linear_slot(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_clear_linear_slot(
+pub extern fn antfly_metal_decode_runtime_clear_linear_slot(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_clear_layer_norm_slot(
+pub extern fn antfly_metal_decode_runtime_clear_layer_norm_slot(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_clear_rms_norm_slot(
+pub extern fn antfly_metal_decode_runtime_clear_rms_norm_slot(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_prepare_linear_bias(
+pub extern fn antfly_metal_decode_runtime_prepare_linear_bias(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     bias: [*c]const f32,
     out_dim: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_prepare_linear_zero_bias(
+pub extern fn antfly_metal_decode_runtime_prepare_linear_zero_bias(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     out_dim: usize,
@@ -22019,11 +22019,11 @@ pub extern fn termite_metal_decode_runtime_prepare_linear_zero_bias(
 /// linears are prepared per request, and the upload dominated that cost).
 fn prepareLinearSlotBias(runtime: *RawMetalDecodeRuntime, slot: usize, bias: [*c]const f32, out_dim: usize, bias_is_zero: bool) c_int {
     if (bias_is_zero) {
-        return termite_metal_decode_runtime_prepare_linear_zero_bias(runtime, slot, out_dim);
+        return antfly_metal_decode_runtime_prepare_linear_zero_bias(runtime, slot, out_dim);
     }
-    return termite_metal_decode_runtime_prepare_linear_bias(runtime, slot, bias, out_dim);
+    return antfly_metal_decode_runtime_prepare_linear_bias(runtime, slot, bias, out_dim);
 }
-pub extern fn termite_metal_decode_runtime_prepare_quantized_linear_slot(
+pub extern fn antfly_metal_decode_runtime_prepare_quantized_linear_slot(
     runtime: ?*RawMetalDecodeRuntime,
     format: u32,
     slot: usize,
@@ -22032,7 +22032,7 @@ pub extern fn termite_metal_decode_runtime_prepare_quantized_linear_slot(
     in_dim: usize,
     out_dim: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_prepare_quantized_linear_slot_no_copy_region(
+pub extern fn antfly_metal_decode_runtime_prepare_quantized_linear_slot_no_copy_region(
     runtime: ?*RawMetalDecodeRuntime,
     format: u32,
     slot: usize,
@@ -22043,12 +22043,12 @@ pub extern fn termite_metal_decode_runtime_prepare_quantized_linear_slot_no_copy
     in_dim: usize,
     out_dim: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_prepare_model_mapped_buffer(
+pub extern fn antfly_metal_decode_runtime_prepare_model_mapped_buffer(
     runtime: ?*RawMetalDecodeRuntime,
     mapped_raw: [*]const u8,
     mapped_bytes: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_prepare_bitnet_tl1_linear_slot(
+pub extern fn antfly_metal_decode_runtime_prepare_bitnet_tl1_linear_slot(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     weight_raw: [*c]const u8,
@@ -22060,7 +22060,7 @@ pub extern fn termite_metal_decode_runtime_prepare_bitnet_tl1_linear_slot(
     cfg_by: u32,
     bmm: u32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_prepare_bitnet_tl2_linear_slot(
+pub extern fn antfly_metal_decode_runtime_prepare_bitnet_tl2_linear_slot(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     weight_raw: [*c]const u8,
@@ -22076,7 +22076,7 @@ pub extern fn termite_metal_decode_runtime_prepare_bitnet_tl2_linear_slot(
     three_cols: u32,
     two_cols: u32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_quant_copy_f32_to_linear_slot_device(
+pub extern fn antfly_metal_decode_runtime_quant_copy_f32_to_linear_slot_device(
     runtime: ?*RawMetalDecodeRuntime,
     format: u32,
     slot: usize,
@@ -22088,7 +22088,7 @@ pub extern fn termite_metal_decode_runtime_quant_copy_f32_to_linear_slot_device(
     input_handle: ?*anyopaque,
     input_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_quant_set_rows_linear_slot_device(
+pub extern fn antfly_metal_decode_runtime_quant_set_rows_linear_slot_device(
     runtime: ?*RawMetalDecodeRuntime,
     format: u32,
     slot: usize,
@@ -22100,7 +22100,7 @@ pub extern fn termite_metal_decode_runtime_quant_set_rows_linear_slot_device(
     input_handle: ?*anyopaque,
     input_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_linear(
+pub extern fn antfly_metal_decode_runtime_apply_linear(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     input: [*c]const f32,
@@ -22108,7 +22108,7 @@ pub extern fn termite_metal_decode_runtime_apply_linear(
     out_dim: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_linear_device(
+pub extern fn antfly_metal_decode_runtime_apply_linear_device(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     input_handle: ?*anyopaque,
@@ -22118,7 +22118,7 @@ pub extern fn termite_metal_decode_runtime_apply_linear_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_linear_multi_row(
+pub extern fn antfly_metal_decode_runtime_apply_linear_multi_row(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     input: [*c]const f32,
@@ -22127,7 +22127,7 @@ pub extern fn termite_metal_decode_runtime_apply_linear_multi_row(
     out_dim: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_can_apply_bf16_gate_up(
+pub extern fn antfly_metal_decode_runtime_can_apply_bf16_gate_up(
     runtime: ?*RawMetalDecodeRuntime,
     gate_slot: usize,
     up_slot: usize,
@@ -22135,7 +22135,7 @@ pub extern fn termite_metal_decode_runtime_can_apply_bf16_gate_up(
     in_dim: usize,
     out_dim: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_should_apply_bf16_gate_up(
+pub extern fn antfly_metal_decode_runtime_should_apply_bf16_gate_up(
     runtime: ?*RawMetalDecodeRuntime,
     gate_slot: usize,
     up_slot: usize,
@@ -22144,7 +22144,7 @@ pub extern fn termite_metal_decode_runtime_should_apply_bf16_gate_up(
     in_dim: usize,
     out_dim: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_bf16_gate_up_device(
+pub extern fn antfly_metal_decode_runtime_apply_bf16_gate_up_device(
     runtime: ?*RawMetalDecodeRuntime,
     gate_slot: usize,
     up_slot: usize,
@@ -22156,7 +22156,7 @@ pub extern fn termite_metal_decode_runtime_apply_bf16_gate_up_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_linear_multi_row_device(
+pub extern fn antfly_metal_decode_runtime_apply_linear_multi_row_device(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     input_handle: ?*anyopaque,
@@ -22179,7 +22179,7 @@ pub extern fn antfly_metal_dense_linear_assigned_rows(
     output_offset: usize,
 ) c_int;
 
-pub extern fn termite_metal_decode_runtime_apply_dense_mlp2_device(
+pub extern fn antfly_metal_decode_runtime_apply_dense_mlp2_device(
     runtime: ?*RawMetalDecodeRuntime,
     first_linear_slot: usize,
     second_linear_slot: usize,
@@ -22193,7 +22193,7 @@ pub extern fn termite_metal_decode_runtime_apply_dense_mlp2_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_dense_ffn_layer_norm_device(
+pub extern fn antfly_metal_decode_runtime_apply_dense_ffn_layer_norm_device(
     runtime: ?*RawMetalDecodeRuntime,
     first_linear_slot: usize,
     second_linear_slot: usize,
@@ -22210,7 +22210,7 @@ pub extern fn termite_metal_decode_runtime_apply_dense_ffn_layer_norm_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_dense_linear_layer_norm_device(
+pub extern fn antfly_metal_decode_runtime_apply_dense_linear_layer_norm_device(
     runtime: ?*RawMetalDecodeRuntime,
     linear_slot: usize,
     layer_norm_slot: usize,
@@ -22225,7 +22225,7 @@ pub extern fn termite_metal_decode_runtime_apply_dense_linear_layer_norm_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_quantized_linear_layer_norm_device(
+pub extern fn antfly_metal_decode_runtime_apply_quantized_linear_layer_norm_device(
     runtime: ?*RawMetalDecodeRuntime,
     format: u32,
     linear_slot: usize,
@@ -22241,7 +22241,7 @@ pub extern fn termite_metal_decode_runtime_apply_quantized_linear_layer_norm_dev
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_quantized_ffn_layer_norm_device(
+pub extern fn antfly_metal_decode_runtime_apply_quantized_ffn_layer_norm_device(
     runtime: ?*RawMetalDecodeRuntime,
     first_format: u32,
     second_format: u32,
@@ -22260,7 +22260,7 @@ pub extern fn termite_metal_decode_runtime_apply_quantized_ffn_layer_norm_device
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_i2_s_linear_slot(
+pub extern fn antfly_metal_decode_runtime_apply_i2_s_linear_slot(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     input: [*c]const f32,
@@ -22269,7 +22269,7 @@ pub extern fn termite_metal_decode_runtime_apply_i2_s_linear_slot(
     out_dim: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_quantized_linear_slot_host(
+pub extern fn antfly_metal_decode_runtime_apply_quantized_linear_slot_host(
     runtime: ?*RawMetalDecodeRuntime,
     format: u32,
     slot: usize,
@@ -22279,7 +22279,7 @@ pub extern fn termite_metal_decode_runtime_apply_quantized_linear_slot_host(
     out_dim: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_quantized_linear_slot_device(
+pub extern fn antfly_metal_decode_runtime_apply_quantized_linear_slot_device(
     runtime: ?*RawMetalDecodeRuntime,
     format: u32,
     slot: usize,
@@ -22291,7 +22291,7 @@ pub extern fn termite_metal_decode_runtime_apply_quantized_linear_slot_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_quantized_linear_id_slot_device(
+pub extern fn antfly_metal_decode_runtime_apply_quantized_linear_id_slot_device(
     runtime: ?*RawMetalDecodeRuntime,
     format: u32,
     slot: usize,
@@ -22307,7 +22307,7 @@ pub extern fn termite_metal_decode_runtime_apply_quantized_linear_id_slot_device
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_quantized_linear_pair_id_slots_device(
+pub extern fn antfly_metal_decode_runtime_apply_quantized_linear_pair_id_slots_device(
     runtime: ?*RawMetalDecodeRuntime,
     format: u32,
     slot_a: usize,
@@ -22329,7 +22329,7 @@ pub extern fn termite_metal_decode_runtime_apply_quantized_linear_pair_id_slots_
     output_b_handle: ?*anyopaque,
     output_b_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_moe_scatter_add_device(
+pub extern fn antfly_metal_decode_runtime_moe_scatter_add_device(
     runtime: ?*RawMetalDecodeRuntime,
     base_handle: ?*anyopaque,
     base_offset: usize,
@@ -22343,7 +22343,7 @@ pub extern fn termite_metal_decode_runtime_moe_scatter_add_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_quantized_linear_q4_k_bias_slot_device(
+pub extern fn antfly_metal_decode_runtime_apply_quantized_linear_q4_k_bias_slot_device(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     input_handle: ?*anyopaque,
@@ -22356,7 +22356,7 @@ pub extern fn termite_metal_decode_runtime_apply_quantized_linear_q4_k_bias_slot
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_quantized_linear_q4_k_bias_gelu_slot_device(
+pub extern fn antfly_metal_decode_runtime_apply_quantized_linear_q4_k_bias_gelu_slot_device(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     input_handle: ?*anyopaque,
@@ -22369,7 +22369,7 @@ pub extern fn termite_metal_decode_runtime_apply_quantized_linear_q4_k_bias_gelu
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_quantized_linear_q6_k_bias_slot_device(
+pub extern fn antfly_metal_decode_runtime_apply_quantized_linear_q6_k_bias_slot_device(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     input_handle: ?*anyopaque,
@@ -22382,7 +22382,7 @@ pub extern fn termite_metal_decode_runtime_apply_quantized_linear_q6_k_bias_slot
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_quantized_linear_q6_k_bias_gelu_slot_device(
+pub extern fn antfly_metal_decode_runtime_apply_quantized_linear_q6_k_bias_gelu_slot_device(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     input_handle: ?*anyopaque,
@@ -22395,7 +22395,7 @@ pub extern fn termite_metal_decode_runtime_apply_quantized_linear_q6_k_bias_gelu
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_linear_bias_device(
+pub extern fn antfly_metal_decode_runtime_apply_linear_bias_device(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     output_handle: ?*anyopaque,
@@ -22403,7 +22403,7 @@ pub extern fn termite_metal_decode_runtime_apply_linear_bias_device(
     rows: usize,
     out_dim: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_quantized_linear_pair_slots(
+pub extern fn antfly_metal_decode_runtime_apply_quantized_linear_pair_slots(
     runtime: ?*RawMetalDecodeRuntime,
     format: u32,
     slot_a: usize,
@@ -22415,7 +22415,7 @@ pub extern fn termite_metal_decode_runtime_apply_quantized_linear_pair_slots(
     output_a: [*c]f32,
     output_b: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_quantized_linear_pair_slots_device(
+pub extern fn antfly_metal_decode_runtime_apply_quantized_linear_pair_slots_device(
     runtime: ?*RawMetalDecodeRuntime,
     format: u32,
     slot_a: usize,
@@ -22430,7 +22430,7 @@ pub extern fn termite_metal_decode_runtime_apply_quantized_linear_pair_slots_dev
     output_b_handle: ?*anyopaque,
     output_b_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_linear_pair_slots(
+pub extern fn antfly_metal_decode_runtime_apply_linear_pair_slots(
     runtime: ?*RawMetalDecodeRuntime,
     slot_a: usize,
     slot_b: usize,
@@ -22441,7 +22441,7 @@ pub extern fn termite_metal_decode_runtime_apply_linear_pair_slots(
     output_a: [*c]f32,
     output_b: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_linear_pair_slots_device(
+pub extern fn antfly_metal_decode_runtime_apply_linear_pair_slots_device(
     runtime: ?*RawMetalDecodeRuntime,
     slot_a: usize,
     slot_b: usize,
@@ -22455,7 +22455,7 @@ pub extern fn termite_metal_decode_runtime_apply_linear_pair_slots_device(
     output_b_handle: ?*anyopaque,
     output_b_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_linear_qkv_slots(
+pub extern fn antfly_metal_decode_runtime_apply_linear_qkv_slots(
     runtime: ?*RawMetalDecodeRuntime,
     q_slot: usize,
     k_slot: usize,
@@ -22469,7 +22469,7 @@ pub extern fn termite_metal_decode_runtime_apply_linear_qkv_slots(
     k_output: [*c]f32,
     v_output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_linear_qkv_slots_device(
+pub extern fn antfly_metal_decode_runtime_apply_linear_qkv_slots_device(
     runtime: ?*RawMetalDecodeRuntime,
     q_slot: usize,
     k_slot: usize,
@@ -22487,7 +22487,7 @@ pub extern fn termite_metal_decode_runtime_apply_linear_qkv_slots_device(
     v_output_handle: ?*anyopaque,
     v_output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_quantized_q_kv_pair_linear_qkv_slots(
+pub extern fn antfly_metal_decode_runtime_apply_quantized_q_kv_pair_linear_qkv_slots(
     runtime: ?*RawMetalDecodeRuntime,
     q_format: u32,
     kv_format: u32,
@@ -22503,7 +22503,7 @@ pub extern fn termite_metal_decode_runtime_apply_quantized_q_kv_pair_linear_qkv_
     k_output: [*c]f32,
     v_output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_quantized_linear_qkv_slots_device(
+pub extern fn antfly_metal_decode_runtime_apply_quantized_linear_qkv_slots_device(
     runtime: ?*RawMetalDecodeRuntime,
     q_format: u32,
     k_format: u32,
@@ -22524,7 +22524,7 @@ pub extern fn termite_metal_decode_runtime_apply_quantized_linear_qkv_slots_devi
     v_output_handle: ?*anyopaque,
     v_output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_prefill_quantized_setup_device(
+pub extern fn antfly_metal_decode_runtime_apply_prefill_quantized_setup_device(
     runtime: ?*RawMetalDecodeRuntime,
     shares_kv: c_int,
     q_format: u32,
@@ -22558,7 +22558,7 @@ pub extern fn termite_metal_decode_runtime_apply_prefill_quantized_setup_device(
     keep_scope_open_after: c_int,
     planes: *const [6]ProjectionRange,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_prefill_gated_frame_layer_q8_0_device(
+pub extern fn antfly_metal_decode_runtime_apply_prefill_gated_frame_layer_q8_0_device(
     runtime: ?*RawMetalDecodeRuntime,
     shares_kv: c_int,
     q_format: u32,
@@ -22654,7 +22654,7 @@ pub extern fn antfly_metal_encode_quantized_qkv(
     v_offset: usize,
     scratch: ?*anyopaque,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_linear_argmax(
+pub extern fn antfly_metal_decode_runtime_apply_linear_argmax(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     input: [*c]const f32,
@@ -22662,7 +22662,7 @@ pub extern fn termite_metal_decode_runtime_apply_linear_argmax(
     out_dim: usize,
     output_token_id: [*c]u32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_linear_argmax_device(
+pub extern fn antfly_metal_decode_runtime_apply_linear_argmax_device(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     input_handle: ?*anyopaque,
@@ -22671,7 +22671,7 @@ pub extern fn termite_metal_decode_runtime_apply_linear_argmax_device(
     out_dim: usize,
     output_token_id: [*c]u32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_linear_argmax_device_frame_encode(
+pub extern fn antfly_metal_decode_runtime_apply_linear_argmax_device_frame_encode(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     input_handle: ?*anyopaque,
@@ -22687,14 +22687,14 @@ extern fn antfly_metal_argmax_row_f32_with_seed_readback(
     output_token_id: [*c]u32,
     first_value_bits: ?*u32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_argmax_from_logits_device(
+pub extern fn antfly_metal_decode_runtime_argmax_from_logits_device(
     runtime: ?*RawMetalDecodeRuntime,
     logits_handle: ?*anyopaque,
     logits_offset: usize,
     out_dim: usize,
     output_token_id: [*c]u32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_argmax_from_logits_suppress_device(
+pub extern fn antfly_metal_decode_runtime_argmax_from_logits_suppress_device(
     runtime: ?*RawMetalDecodeRuntime,
     logits_handle: ?*anyopaque,
     logits_offset: usize,
@@ -22703,7 +22703,7 @@ pub extern fn termite_metal_decode_runtime_argmax_from_logits_suppress_device(
     suppress_count: usize,
     output_token_id: [*c]u32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_argmax_from_logits_rows_suppress_device(
+pub extern fn antfly_metal_decode_runtime_argmax_from_logits_rows_suppress_device(
     runtime: ?*RawMetalDecodeRuntime,
     logits_handle: ?*anyopaque,
     logits_offset: usize,
@@ -22714,18 +22714,18 @@ pub extern fn termite_metal_decode_runtime_argmax_from_logits_rows_suppress_devi
     output_token_ids: [*c]u32,
     consume_active_frame: c_int,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_reserve_argmax_rows(
+pub extern fn antfly_metal_decode_runtime_reserve_argmax_rows(
     runtime: ?*RawMetalDecodeRuntime,
     rows: usize,
     out_dim: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_encode_argmax_from_logits_device(
+pub extern fn antfly_metal_decode_runtime_encode_argmax_from_logits_device(
     runtime: ?*RawMetalDecodeRuntime,
     logits_handle: ?*anyopaque,
     logits_offset: usize,
     out_dim: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_layer_norm_linear_argmax(
+pub extern fn antfly_metal_decode_runtime_apply_layer_norm_linear_argmax(
     runtime: ?*RawMetalDecodeRuntime,
     norm_slot: usize,
     linear_slot: usize,
@@ -22735,7 +22735,7 @@ pub extern fn termite_metal_decode_runtime_apply_layer_norm_linear_argmax(
     out_dim: usize,
     output_token_id: [*c]u32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_layer_norm_linear(
+pub extern fn antfly_metal_decode_runtime_apply_layer_norm_linear(
     runtime: ?*RawMetalDecodeRuntime,
     norm_slot: usize,
     linear_slot: usize,
@@ -22745,7 +22745,7 @@ pub extern fn termite_metal_decode_runtime_apply_layer_norm_linear(
     out_dim: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_layer_norm_linear_sample_device(
+pub extern fn antfly_metal_decode_runtime_apply_layer_norm_linear_sample_device(
     runtime: ?*RawMetalDecodeRuntime,
     norm_slot: usize,
     linear_slot: usize,
@@ -22766,7 +22766,7 @@ pub extern fn termite_metal_decode_runtime_apply_layer_norm_linear_sample_device
     seed: u32,
     output_token_id: [*c]u32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_rms_norm_linear_argmax(
+pub extern fn antfly_metal_decode_runtime_apply_rms_norm_linear_argmax(
     runtime: ?*RawMetalDecodeRuntime,
     norm_slot: usize,
     linear_slot: usize,
@@ -22776,7 +22776,7 @@ pub extern fn termite_metal_decode_runtime_apply_rms_norm_linear_argmax(
     out_dim: usize,
     output_token_id: [*c]u32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_encode_rms_norm_linear_argmax_device(
+pub extern fn antfly_metal_decode_runtime_encode_rms_norm_linear_argmax_device(
     runtime: ?*RawMetalDecodeRuntime,
     norm_slot: usize,
     linear_slot: usize,
@@ -22789,7 +22789,7 @@ pub extern fn termite_metal_decode_runtime_encode_rms_norm_linear_argmax_device(
     suppress_count: usize,
     planned_contract: RawPlannedLayerContract,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_encode_rms_norm_quantized_linear_argmax_device(
+pub extern fn antfly_metal_decode_runtime_encode_rms_norm_quantized_linear_argmax_device(
     runtime: ?*RawMetalDecodeRuntime,
     norm_slot: usize,
     linear_slot: usize,
@@ -22804,7 +22804,7 @@ pub extern fn termite_metal_decode_runtime_encode_rms_norm_quantized_linear_argm
     suppress_count: usize,
     planned_contract: RawPlannedLayerContract,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_encode_rms_norm_quantized_linear_logits_device(
+pub extern fn antfly_metal_decode_runtime_encode_rms_norm_quantized_linear_logits_device(
     runtime: ?*RawMetalDecodeRuntime,
     norm_slot: usize,
     linear_slot: usize,
@@ -22818,7 +22818,7 @@ pub extern fn termite_metal_decode_runtime_encode_rms_norm_quantized_linear_logi
     hidden_handle: ?*anyopaque,
     logits_handle: ?*anyopaque,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_ple_residual_q8_0_device(
+pub extern fn antfly_metal_decode_runtime_apply_ple_residual_q8_0_device(
     runtime: ?*RawMetalDecodeRuntime,
     hidden_handle: ?*anyopaque,
     hidden_offset: usize,
@@ -22857,7 +22857,7 @@ pub extern fn antfly_metal_apply_quantized_ple_into(
     scratch_offset: usize,
     scratch_bytes: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_ple_residual_quantized_device(
+pub extern fn antfly_metal_decode_runtime_apply_ple_residual_quantized_device(
     runtime: ?*RawMetalDecodeRuntime,
     format: u32,
     hidden_handle: ?*anyopaque,
@@ -22875,7 +22875,7 @@ pub extern fn termite_metal_decode_runtime_apply_ple_residual_quantized_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_attention_output_residual_device(
+pub extern fn antfly_metal_decode_runtime_apply_attention_output_residual_device(
     runtime: ?*RawMetalDecodeRuntime,
     format: u32,
     attention_output_handle: ?*anyopaque,
@@ -22892,11 +22892,11 @@ pub extern fn termite_metal_decode_runtime_apply_attention_output_residual_devic
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_read_token_id(
+pub extern fn antfly_metal_decode_runtime_read_token_id(
     runtime: ?*RawMetalDecodeRuntime,
     output_token_id: [*c]u32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_rms_norm_linear(
+pub extern fn antfly_metal_decode_runtime_apply_rms_norm_linear(
     runtime: ?*RawMetalDecodeRuntime,
     norm_slot: usize,
     linear_slot: usize,
@@ -22906,7 +22906,7 @@ pub extern fn termite_metal_decode_runtime_apply_rms_norm_linear(
     out_dim: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_rms_norm_q4_k_linear_slot(
+pub extern fn antfly_metal_decode_runtime_apply_rms_norm_q4_k_linear_slot(
     runtime: ?*RawMetalDecodeRuntime,
     norm_slot: usize,
     linear_slot: usize,
@@ -22916,7 +22916,7 @@ pub extern fn termite_metal_decode_runtime_apply_rms_norm_q4_k_linear_slot(
     out_dim: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_rms_norm_q5_k_linear_slot(
+pub extern fn antfly_metal_decode_runtime_apply_rms_norm_q5_k_linear_slot(
     runtime: ?*RawMetalDecodeRuntime,
     norm_slot: usize,
     linear_slot: usize,
@@ -22926,7 +22926,7 @@ pub extern fn termite_metal_decode_runtime_apply_rms_norm_q5_k_linear_slot(
     out_dim: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_rms_norm_linear_sample_device(
+pub extern fn antfly_metal_decode_runtime_apply_rms_norm_linear_sample_device(
     runtime: ?*RawMetalDecodeRuntime,
     norm_slot: usize,
     linear_slot: usize,
@@ -22947,24 +22947,7 @@ pub extern fn termite_metal_decode_runtime_apply_rms_norm_linear_sample_device(
     seed: u32,
     output_token_id: [*c]u32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_sample_from_resident_logits(
-    runtime: ?*RawMetalDecodeRuntime,
-    out_dim: usize,
-    temperature: f32,
-    top_k: usize,
-    top_p: f32,
-    min_p: f32,
-    repetition_penalty: f32,
-    frequency_penalty: f32,
-    presence_penalty: f32,
-    penalty_token_ids: ?*const u32,
-    penalty_counts: ?*const u32,
-    penalty_count: usize,
-    seed: u32,
-    final_logit_softcap: f32,
-    output_token_id: [*c]u32,
-) c_int;
-pub extern fn termite_metal_decode_runtime_encode_sample_from_resident_logits(
+pub extern fn antfly_metal_decode_runtime_sample_from_resident_logits(
     runtime: ?*RawMetalDecodeRuntime,
     out_dim: usize,
     temperature: f32,
@@ -22979,8 +22962,25 @@ pub extern fn termite_metal_decode_runtime_encode_sample_from_resident_logits(
     penalty_count: usize,
     seed: u32,
     final_logit_softcap: f32,
+    output_token_id: [*c]u32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_sample_from_logits_device(
+pub extern fn antfly_metal_decode_runtime_encode_sample_from_resident_logits(
+    runtime: ?*RawMetalDecodeRuntime,
+    out_dim: usize,
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    min_p: f32,
+    repetition_penalty: f32,
+    frequency_penalty: f32,
+    presence_penalty: f32,
+    penalty_token_ids: ?*const u32,
+    penalty_counts: ?*const u32,
+    penalty_count: usize,
+    seed: u32,
+    final_logit_softcap: f32,
+) c_int;
+pub extern fn antfly_metal_decode_runtime_sample_from_logits_device(
     runtime: ?*RawMetalDecodeRuntime,
     logits_handle: ?*anyopaque,
     logits_offset: usize,
@@ -22998,7 +22998,7 @@ pub extern fn termite_metal_decode_runtime_sample_from_logits_device(
     seed: u32,
     output_token_id: [*c]u32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_test_sample_from_logits_device_softcap(
+pub extern fn antfly_metal_decode_runtime_test_sample_from_logits_device_softcap(
     runtime: ?*RawMetalDecodeRuntime,
     logits_handle: ?*anyopaque,
     logits_offset: usize,
@@ -23009,14 +23009,14 @@ pub extern fn termite_metal_decode_runtime_test_sample_from_logits_device_softca
     final_logit_softcap: f32,
     output_token_id: [*c]u32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_activation(
+pub extern fn antfly_metal_decode_runtime_apply_activation(
     runtime: ?*RawMetalDecodeRuntime,
     activation_kind: u32,
     input: [*c]const f32,
     dim: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_activation_device(
+pub extern fn antfly_metal_decode_runtime_apply_activation_device(
     runtime: ?*RawMetalDecodeRuntime,
     activation_kind: u32,
     input_handle: ?*anyopaque,
@@ -23026,7 +23026,7 @@ pub extern fn termite_metal_decode_runtime_apply_activation_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_gelu_backward_device(
+pub extern fn antfly_metal_decode_runtime_apply_gelu_backward_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -23038,7 +23038,7 @@ pub extern fn termite_metal_decode_runtime_apply_gelu_backward_device(
     output_offset: usize,
 ) c_int;
 pub extern fn antfly_metal_training_ffn_ready(runtime: ?*RawMetalDecodeRuntime, forward: bool, first_k: usize, second_k: usize, compact: bool) bool;
-pub extern fn termite_metal_decode_runtime_ffn_gelu_backward_chain_f32_device(
+pub extern fn antfly_metal_decode_runtime_ffn_gelu_backward_chain_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     first_lhs_handle: ?*anyopaque,
     first_lhs_offset: usize,
@@ -23073,7 +23073,7 @@ pub extern fn termite_metal_decode_runtime_ffn_gelu_backward_chain_f32_device(
     output_offset: usize,
 ) c_int;
 
-pub extern fn termite_metal_decode_runtime_ffn_gelu_backward_output_f32_device(
+pub extern fn antfly_metal_decode_runtime_ffn_gelu_backward_output_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     first_lhs_handle: ?*anyopaque,
     first_lhs_offset: usize,
@@ -23101,7 +23101,7 @@ pub extern fn termite_metal_decode_runtime_ffn_gelu_backward_output_f32_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_softmax_device(
+pub extern fn antfly_metal_decode_runtime_apply_softmax_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -23111,7 +23111,7 @@ pub extern fn termite_metal_decode_runtime_apply_softmax_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_select_moe_routes_device(
+pub extern fn antfly_metal_decode_runtime_select_moe_routes_device(
     runtime: ?*RawMetalDecodeRuntime,
     layer_index: usize,
     logits_handle: ?*anyopaque,
@@ -23123,7 +23123,7 @@ pub extern fn termite_metal_decode_runtime_select_moe_routes_device(
     output_route_ids: [*c]u32,
     output_route_weights: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_select_moe_routes_buffered_device(
+pub extern fn antfly_metal_decode_runtime_select_moe_routes_buffered_device(
     runtime: ?*RawMetalDecodeRuntime,
     layer_index: usize,
     logits_handle: ?*anyopaque,
@@ -23133,26 +23133,26 @@ pub extern fn termite_metal_decode_runtime_select_moe_routes_buffered_device(
     top_k: usize,
     logit_scale: f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_begin_moe_checkpoint(
+pub extern fn antfly_metal_decode_runtime_begin_moe_checkpoint(
     runtime: ?*RawMetalDecodeRuntime,
     layer_count: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_finish_moe_checkpoint(
+pub extern fn antfly_metal_decode_runtime_finish_moe_checkpoint(
     runtime: ?*RawMetalDecodeRuntime,
     layer_count: usize,
     top_k: usize,
     miss_mask_out: *u64,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_note_moe_checkpoint_replay(
+pub extern fn antfly_metal_decode_runtime_note_moe_checkpoint_replay(
     runtime: ?*RawMetalDecodeRuntime,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_publish_moe_expert_slot_map(
+pub extern fn antfly_metal_decode_runtime_publish_moe_expert_slot_map(
     runtime: ?*RawMetalDecodeRuntime,
     layer_index: usize,
     expert_to_slot: [*c]const u32,
     expert_count: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_prepare_moe_q4_0_slot_arena(
+pub extern fn antfly_metal_decode_runtime_prepare_moe_q4_0_slot_arena(
     runtime: ?*RawMetalDecodeRuntime,
     layer_index: usize,
     slot_count: usize,
@@ -23163,7 +23163,7 @@ pub extern fn termite_metal_decode_runtime_prepare_moe_q4_0_slot_arena(
     hidden_size: usize,
     inter_size: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_upload_moe_q4_0_slots(
+pub extern fn antfly_metal_decode_runtime_upload_moe_q4_0_slots(
     runtime: ?*RawMetalDecodeRuntime,
     layer_index: usize,
     slot_indices: [*c]const u32,
@@ -23171,7 +23171,7 @@ pub extern fn termite_metal_decode_runtime_upload_moe_q4_0_slots(
     slot_bytes: [*c]const u8,
     expert_stride: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_moe_forward_q4_0_slots_device(
+pub extern fn antfly_metal_decode_runtime_moe_forward_q4_0_slots_device(
     runtime: ?*RawMetalDecodeRuntime,
     layer_index: usize,
     input_handle: ?*anyopaque,
@@ -23187,7 +23187,7 @@ pub extern fn termite_metal_decode_runtime_moe_forward_q4_0_slots_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_moe_forward_q4_0_mapped_device(
+pub extern fn antfly_metal_decode_runtime_moe_forward_q4_0_mapped_device(
     runtime: ?*RawMetalDecodeRuntime,
     layer_index: usize,
     gate_slot: usize,
@@ -23218,7 +23218,7 @@ pub extern fn termite_metal_decode_runtime_moe_forward_q4_0_mapped_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_moe_forward_q4_0_selected_pages_device(
+pub extern fn antfly_metal_decode_runtime_moe_forward_q4_0_selected_pages_device(
     runtime: ?*RawMetalDecodeRuntime,
     layer_index: usize,
     gate: *const MappedMoeProjectionSource,
@@ -23243,7 +23243,7 @@ pub extern fn termite_metal_decode_runtime_moe_forward_q4_0_selected_pages_devic
     mapped_page_bytes_out: *u64,
     allocation_count_out: *u64,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_prewarm_mapped_moe_layer0(
+pub extern fn antfly_metal_decode_runtime_prewarm_mapped_moe_layer0(
     runtime: ?*RawMetalDecodeRuntime,
     layer_index: usize,
     gate_slot: usize,
@@ -23261,7 +23261,7 @@ pub extern fn termite_metal_decode_runtime_prewarm_mapped_moe_layer0(
     logical_bytes_out: *u64,
     page_touches_out: *u64,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_masked_bce_with_logits_loss_device(
+pub extern fn antfly_metal_decode_runtime_masked_bce_with_logits_loss_device(
     runtime: ?*RawMetalDecodeRuntime,
     logits_handle: ?*anyopaque,
     logits_offset: usize,
@@ -23277,7 +23277,7 @@ pub extern fn termite_metal_decode_runtime_masked_bce_with_logits_loss_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_masked_bce_with_logits_backward_device(
+pub extern fn antfly_metal_decode_runtime_masked_bce_with_logits_backward_device(
     runtime: ?*RawMetalDecodeRuntime,
     logits_handle: ?*anyopaque,
     logits_offset: usize,
@@ -23295,7 +23295,7 @@ pub extern fn termite_metal_decode_runtime_masked_bce_with_logits_backward_devic
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_reduce_last_dim_device(
+pub extern fn antfly_metal_decode_runtime_reduce_last_dim_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -23305,7 +23305,7 @@ pub extern fn termite_metal_decode_runtime_reduce_last_dim_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_multiply_reduce_last_dim_device(
+pub extern fn antfly_metal_decode_runtime_multiply_reduce_last_dim_device(
     runtime: ?*RawMetalDecodeRuntime,
     lhs_handle: ?*anyopaque,
     lhs_offset: usize,
@@ -23316,7 +23316,7 @@ pub extern fn termite_metal_decode_runtime_multiply_reduce_last_dim_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_broadcast_last_dim_device(
+pub extern fn antfly_metal_decode_runtime_broadcast_last_dim_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -23326,7 +23326,7 @@ pub extern fn termite_metal_decode_runtime_broadcast_last_dim_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_reduce_axis_f32_device(
+pub extern fn antfly_metal_decode_runtime_reduce_axis_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -23341,7 +23341,7 @@ pub extern fn termite_metal_decode_runtime_reduce_axis_f32_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_broadcast_f32_device(
+pub extern fn antfly_metal_decode_runtime_broadcast_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -23353,7 +23353,7 @@ pub extern fn termite_metal_decode_runtime_broadcast_f32_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_gather_axis0_f32_2d_device(
+pub extern fn antfly_metal_decode_runtime_gather_axis0_f32_2d_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -23365,7 +23365,7 @@ pub extern fn termite_metal_decode_runtime_gather_axis0_f32_2d_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_gather_axis0_add_bias_f32_2d_device(
+pub extern fn antfly_metal_decode_runtime_gather_axis0_add_bias_f32_2d_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -23379,7 +23379,7 @@ pub extern fn termite_metal_decode_runtime_gather_axis0_add_bias_f32_2d_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_gliner_word_embeddings_f32_device(
+pub extern fn antfly_metal_decode_runtime_gliner_word_embeddings_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     hidden_handle: ?*anyopaque,
     hidden_offset: usize,
@@ -23392,7 +23392,7 @@ pub extern fn termite_metal_decode_runtime_gliner_word_embeddings_f32_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_concat_lastdim_f32_2d_device(
+pub extern fn antfly_metal_decode_runtime_concat_lastdim_f32_2d_device(
     runtime: ?*RawMetalDecodeRuntime,
     a_handle: ?*anyopaque,
     a_offset: usize,
@@ -23404,7 +23404,7 @@ pub extern fn termite_metal_decode_runtime_concat_lastdim_f32_2d_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_gliner_gru_combine_f32_device(
+pub extern fn antfly_metal_decode_runtime_gliner_gru_combine_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     label_handle: ?*anyopaque,
     label_offset: usize,
@@ -23418,7 +23418,7 @@ pub extern fn termite_metal_decode_runtime_gliner_gru_combine_f32_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_argmax_axis_f32_device(
+pub extern fn antfly_metal_decode_runtime_argmax_axis_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -23428,7 +23428,7 @@ pub extern fn termite_metal_decode_runtime_argmax_axis_f32_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_sdpa_f32_device(
+pub extern fn antfly_metal_decode_runtime_sdpa_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     q_handle: ?*anyopaque,
     q_offset: usize,
@@ -23452,7 +23452,7 @@ pub extern fn termite_metal_decode_runtime_sdpa_f32_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_florence_window_pack_f32_device(
+pub extern fn antfly_metal_decode_runtime_florence_window_pack_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -23464,7 +23464,7 @@ pub extern fn termite_metal_decode_runtime_florence_window_pack_f32_device(
     dim: usize,
     window_size: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_florence_window_unpack_f32_device(
+pub extern fn antfly_metal_decode_runtime_florence_window_unpack_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -23476,7 +23476,7 @@ pub extern fn termite_metal_decode_runtime_florence_window_unpack_f32_device(
     dim: usize,
     window_size: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_florence_channel_attention_f32_device(
+pub extern fn antfly_metal_decode_runtime_florence_channel_attention_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     qkv_handle: ?*anyopaque,
     qkv_offset: usize,
@@ -23487,13 +23487,13 @@ pub extern fn termite_metal_decode_runtime_florence_channel_attention_f32_device
     dim: usize,
     groups: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_deberta_training_attention_v1_ready(runtime: ?*RawMetalDecodeRuntime) c_int;
-extern fn termite_metal_decode_runtime_deberta_training_attention_v1_dispatch(
+pub extern fn antfly_metal_decode_runtime_deberta_training_attention_v1_ready(runtime: ?*RawMetalDecodeRuntime) c_int;
+extern fn antfly_metal_decode_runtime_deberta_training_attention_v1_dispatch(
     runtime: ?*RawMetalDecodeRuntime,
     buffers: *const [10]DebertaTrainingAttentionV1Buffer,
     params: *const DebertaTrainingAttentionV1Params,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_disentangled_relative_attention_f32_device(
+pub extern fn antfly_metal_decode_runtime_disentangled_relative_attention_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     q_handle: ?*anyopaque,
     q_offset: usize,
@@ -23518,7 +23518,7 @@ pub extern fn termite_metal_decode_runtime_disentangled_relative_attention_f32_d
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_disentangled_relative_attention_backward_f32_device(
+pub extern fn antfly_metal_decode_runtime_disentangled_relative_attention_backward_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     q_handle: ?*anyopaque,
     q_offset: usize,
@@ -23550,7 +23550,7 @@ pub extern fn termite_metal_decode_runtime_disentangled_relative_attention_backw
     dk_r_handle: ?*anyopaque,
     dk_r_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_transpose_f32_device(
+pub extern fn antfly_metal_decode_runtime_transpose_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -23563,8 +23563,8 @@ pub extern fn termite_metal_decode_runtime_transpose_f32_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_dot_general_2d_f32_ready(runtime: ?*RawMetalDecodeRuntime) c_int;
-pub extern fn termite_metal_decode_runtime_dot_general_2d_f32_device(
+pub extern fn antfly_metal_decode_runtime_dot_general_2d_f32_ready(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_dot_general_2d_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     lhs_handle: ?*anyopaque,
     lhs_offset: usize,
@@ -23577,7 +23577,7 @@ pub extern fn termite_metal_decode_runtime_dot_general_2d_f32_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_dot_general_2d_many_f32_device(
+pub extern fn antfly_metal_decode_runtime_dot_general_2d_many_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     lhs_handles: [*c]const ?*anyopaque,
     lhs_offsets: [*c]const usize,
@@ -23591,7 +23591,7 @@ pub extern fn termite_metal_decode_runtime_dot_general_2d_many_f32_device(
     output_handles: [*c]const ?*anyopaque,
     output_offsets: [*c]const usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_dot_general_rank1_f32_device(
+pub extern fn antfly_metal_decode_runtime_dot_general_rank1_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     lhs_handle: ?*anyopaque,
     lhs_offset: usize,
@@ -23608,7 +23608,7 @@ pub extern fn antfly_metal_residual_layer_norm_available(runtime: ?*RawMetalDeco
 
 pub extern fn antfly_metal_lora_branch_available(runtime: ?*RawMetalDecodeRuntime, mask: bool, scale: bool) bool;
 
-pub extern fn termite_metal_decode_runtime_lora_linear_f32_device(
+pub extern fn antfly_metal_decode_runtime_lora_linear_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -23631,11 +23631,11 @@ pub extern fn termite_metal_decode_runtime_lora_linear_f32_device(
     output_offset: usize,
 ) c_int;
 pub fn loraGradientReady(self: anytype, rank: usize, b_only: bool, transpose: bool) bool {
-    const fused = rank == 1 and !getenvBool("TERMITE_METAL_DISABLE_LORA_BACKWARD_RANK1_FUSED");
+    const fused = rank == 1 and !getenvBool("ANTFLY_METAL_DISABLE_LORA_BACKWARD_RANK1_FUSED");
     return antfly_metal_lora_gradient_ready(self.raw_decode_runtime, fused, b_only, transpose);
 }
 extern fn antfly_metal_lora_gradient_ready(runtime: ?*RawMetalDecodeRuntime, rank1: bool, b_only: bool, transpose: bool) bool;
-pub extern fn termite_metal_decode_runtime_lora_backward_f32_device(
+pub extern fn antfly_metal_decode_runtime_lora_backward_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -23657,7 +23657,7 @@ pub extern fn termite_metal_decode_runtime_lora_backward_f32_device(
     grad_b_handle: ?*anyopaque,
     grad_b_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_lora_backward_b_f32_device(
+pub extern fn antfly_metal_decode_runtime_lora_backward_b_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     after_a_handle: ?*anyopaque,
     after_a_offset: usize,
@@ -23674,7 +23674,7 @@ pub extern fn termite_metal_decode_runtime_lora_backward_b_f32_device(
     grad_b_transposed_handle: ?*anyopaque,
     grad_b_transposed_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_lora_backward_rank1_f32_device(
+pub extern fn antfly_metal_decode_runtime_lora_backward_rank1_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -23695,7 +23695,7 @@ pub extern fn termite_metal_decode_runtime_lora_backward_rank1_f32_device(
     grad_b_handle: ?*anyopaque,
     grad_b_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_dot_general_batched_f32_device(
+pub extern fn antfly_metal_decode_runtime_dot_general_batched_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     lhs_handle: ?*anyopaque,
     lhs_offset: usize,
@@ -23709,7 +23709,7 @@ pub extern fn termite_metal_decode_runtime_dot_general_batched_f32_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_scatter_add_axis0_f32_device(
+pub extern fn antfly_metal_decode_runtime_scatter_add_axis0_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     values_handle: ?*anyopaque,
     values_offset: usize,
@@ -23722,7 +23722,7 @@ pub extern fn termite_metal_decode_runtime_scatter_add_axis0_f32_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_conv1d_f32_device(
+pub extern fn antfly_metal_decode_runtime_conv1d_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -23742,7 +23742,7 @@ pub extern fn termite_metal_decode_runtime_conv1d_f32_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_conv2d_f32_device(
+pub extern fn antfly_metal_decode_runtime_conv2d_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -23768,7 +23768,7 @@ pub extern fn termite_metal_decode_runtime_conv2d_f32_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_activation_multiply_device(
+pub extern fn antfly_metal_decode_runtime_apply_activation_multiply_device(
     runtime: ?*RawMetalDecodeRuntime,
     activation_kind: u32,
     gate_handle: ?*anyopaque,
@@ -23780,14 +23780,14 @@ pub extern fn termite_metal_decode_runtime_apply_activation_multiply_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_add(
+pub extern fn antfly_metal_decode_runtime_apply_add(
     runtime: ?*RawMetalDecodeRuntime,
     lhs: [*c]const f32,
     rhs: [*c]const f32,
     dim: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_add_device(
+pub extern fn antfly_metal_decode_runtime_apply_add_device(
     runtime: ?*RawMetalDecodeRuntime,
     lhs_handle: ?*anyopaque,
     lhs_offset: usize,
@@ -23797,7 +23797,7 @@ pub extern fn termite_metal_decode_runtime_apply_add_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_add_device_rhs_repeat(
+pub extern fn antfly_metal_decode_runtime_apply_add_device_rhs_repeat(
     runtime: ?*RawMetalDecodeRuntime,
     lhs_handle: ?*anyopaque,
     lhs_offset: usize,
@@ -23808,7 +23808,7 @@ pub extern fn termite_metal_decode_runtime_apply_add_device_rhs_repeat(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_training_accumulate_f32(
+pub extern fn antfly_metal_decode_runtime_training_accumulate_f32(
     runtime: ?*RawMetalDecodeRuntime,
     accum_handle: ?*anyopaque,
     accum_offset: usize,
@@ -23818,7 +23818,7 @@ pub extern fn termite_metal_decode_runtime_training_accumulate_f32(
     scale: f32,
     first: u32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_training_adamw_f32(
+pub extern fn antfly_metal_decode_runtime_training_adamw_f32(
     runtime: ?*RawMetalDecodeRuntime,
     weight_handle: ?*anyopaque,
     weight_offset: usize,
@@ -23838,7 +23838,7 @@ pub extern fn termite_metal_decode_runtime_training_adamw_f32(
     bias_correction2: f32,
     grad_scale: f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_training_adamw_many_f32(
+pub extern fn antfly_metal_decode_runtime_training_adamw_many_f32(
     runtime: ?*RawMetalDecodeRuntime,
     weight_handles: [*]const ?*anyopaque,
     weight_offsets: [*]const usize,
@@ -23859,7 +23859,7 @@ pub extern fn termite_metal_decode_runtime_training_adamw_many_f32(
     weight_decay: f32,
     grad_scale: f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_gemm_f32_device(
+pub extern fn antfly_metal_decode_runtime_gemm_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     lhs: ?*const anyopaque,
     lhs_offset: usize,
@@ -23877,7 +23877,7 @@ pub extern fn termite_metal_decode_runtime_gemm_f32_device(
     beta: f32,
 ) c_int;
 pub const TrainingRef = extern struct { handle: ?*const anyopaque = null, offset: usize = 0 };
-pub extern fn termite_metal_decode_runtime_training_accumulate_into_many_f32(
+pub extern fn antfly_metal_decode_runtime_training_accumulate_into_many_f32(
     runtime: ?*RawMetalDecodeRuntime,
     previous: [*]const TrainingRef,
     grad: [*]const TrainingRef,
@@ -23887,7 +23887,7 @@ pub extern fn termite_metal_decode_runtime_training_accumulate_into_many_f32(
     divisor: f32,
     renormalize: f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_training_adamw_into_many_f32(
+pub extern fn antfly_metal_decode_runtime_training_adamw_into_many_f32(
     runtime: ?*RawMetalDecodeRuntime,
     weight: [*]const TrainingRef,
     grad: [*]const TrainingRef,
@@ -23908,7 +23908,7 @@ pub extern fn termite_metal_decode_runtime_training_adamw_into_many_f32(
     weight_decay: f32,
     grad_scale: f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_training_sumsq_f32(
+pub extern fn antfly_metal_decode_runtime_training_sumsq_f32(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -23916,7 +23916,7 @@ pub extern fn termite_metal_decode_runtime_training_sumsq_f32(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_training_sumsq_many_f32(
+pub extern fn antfly_metal_decode_runtime_training_sumsq_many_f32(
     runtime: ?*RawMetalDecodeRuntime,
     input_handles: [*]const ?*anyopaque,
     input_offsets: [*]const usize,
@@ -23926,7 +23926,7 @@ pub extern fn termite_metal_decode_runtime_training_sumsq_many_f32(
     output_offset: usize,
 ) c_int;
 pub extern fn antfly_metal_norm_gradient_workspace_bytes(runtime: ?*RawMetalDecodeRuntime, rows: usize, hidden_size: usize) usize;
-pub extern fn termite_metal_decode_runtime_layer_norm_backward_f32(
+pub extern fn antfly_metal_decode_runtime_layer_norm_backward_f32(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -23945,7 +23945,7 @@ pub extern fn termite_metal_decode_runtime_layer_norm_backward_f32(
 ) c_int;
 pub extern fn antfly_metal_rms_residual_available(runtime: ?*RawMetalDecodeRuntime, rows: usize) bool;
 pub extern fn antfly_metal_rms_residual_buffers(runtime: ?*RawMetalDecodeRuntime, input: ?*anyopaque, input_offset: usize, weight: ?*anyopaque, weight_offset: usize, residual: ?*anyopaque, residual_offset: usize, rows: usize, dim: usize, eps: f32, output: ?*anyopaque, output_offset: usize) c_int;
-pub extern fn termite_metal_decode_runtime_apply_rms_norm_add_device(
+pub extern fn antfly_metal_decode_runtime_apply_rms_norm_add_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -23958,7 +23958,7 @@ pub extern fn termite_metal_decode_runtime_apply_rms_norm_add_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_add_scale_device(
+pub extern fn antfly_metal_decode_runtime_apply_add_scale_device(
     runtime: ?*RawMetalDecodeRuntime,
     lhs_handle: ?*anyopaque,
     lhs_offset: usize,
@@ -23969,7 +23969,7 @@ pub extern fn termite_metal_decode_runtime_apply_add_scale_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_scaled_add_scale_device(
+pub extern fn antfly_metal_decode_runtime_apply_scaled_add_scale_device(
     runtime: ?*RawMetalDecodeRuntime,
     lhs_handle: ?*anyopaque,
     lhs_offset: usize,
@@ -23983,7 +23983,7 @@ pub extern fn termite_metal_decode_runtime_apply_scaled_add_scale_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_multiply_add_device(
+pub extern fn antfly_metal_decode_runtime_apply_multiply_add_device(
     runtime: ?*RawMetalDecodeRuntime,
     lhs_handle: ?*anyopaque,
     lhs_offset: usize,
@@ -23995,7 +23995,7 @@ pub extern fn termite_metal_decode_runtime_apply_multiply_add_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-extern fn termite_metal_decode_runtime_apply_add_mul_scalar_device(
+extern fn antfly_metal_decode_runtime_apply_add_mul_scalar_device(
     runtime: ?*RawMetalDecodeRuntime,
     lhs_handle: ?*anyopaque,
     lhs_offset: usize,
@@ -24008,7 +24008,7 @@ extern fn termite_metal_decode_runtime_apply_add_mul_scalar_device(
     output_offset: usize,
     scale_before_add: bool,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_multiply_add2_device(
+pub extern fn antfly_metal_decode_runtime_apply_multiply_add2_device(
     runtime: ?*RawMetalDecodeRuntime,
     lhs0_handle: ?*anyopaque,
     lhs0_offset: usize,
@@ -24022,14 +24022,14 @@ pub extern fn termite_metal_decode_runtime_apply_multiply_add2_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_multiply(
+pub extern fn antfly_metal_decode_runtime_apply_multiply(
     runtime: ?*RawMetalDecodeRuntime,
     lhs: [*c]const f32,
     rhs: [*c]const f32,
     dim: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_multiply_device(
+pub extern fn antfly_metal_decode_runtime_apply_multiply_device(
     runtime: ?*RawMetalDecodeRuntime,
     lhs_handle: ?*anyopaque,
     lhs_offset: usize,
@@ -24039,42 +24039,7 @@ pub extern fn termite_metal_decode_runtime_apply_multiply_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_multiply_device_rhs_repeat(
-    runtime: ?*RawMetalDecodeRuntime,
-    lhs_handle: ?*anyopaque,
-    lhs_offset: usize,
-    rhs_handle: ?*anyopaque,
-    rhs_offset: usize,
-    dim: usize,
-    rhs_period: usize,
-    output_handle: ?*anyopaque,
-    output_offset: usize,
-) c_int;
-pub extern fn termite_metal_decode_runtime_apply_subtract_device_broadcast(
-    runtime: ?*RawMetalDecodeRuntime,
-    lhs_handle: ?*anyopaque,
-    lhs_offset: usize,
-    rhs_handle: ?*anyopaque,
-    rhs_offset: usize,
-    dim: usize,
-    lhs_scalar: c_int,
-    rhs_scalar: c_int,
-    output_handle: ?*anyopaque,
-    output_offset: usize,
-) c_int;
-pub extern fn termite_metal_decode_runtime_apply_divide_device_broadcast(
-    runtime: ?*RawMetalDecodeRuntime,
-    lhs_handle: ?*anyopaque,
-    lhs_offset: usize,
-    rhs_handle: ?*anyopaque,
-    rhs_offset: usize,
-    dim: usize,
-    lhs_scalar: c_int,
-    rhs_scalar: c_int,
-    output_handle: ?*anyopaque,
-    output_offset: usize,
-) c_int;
-pub extern fn termite_metal_decode_runtime_apply_divide_device_rhs_repeat(
+pub extern fn antfly_metal_decode_runtime_apply_multiply_device_rhs_repeat(
     runtime: ?*RawMetalDecodeRuntime,
     lhs_handle: ?*anyopaque,
     lhs_offset: usize,
@@ -24085,7 +24050,7 @@ pub extern fn termite_metal_decode_runtime_apply_divide_device_rhs_repeat(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_less_than_device_broadcast(
+pub extern fn antfly_metal_decode_runtime_apply_subtract_device_broadcast(
     runtime: ?*RawMetalDecodeRuntime,
     lhs_handle: ?*anyopaque,
     lhs_offset: usize,
@@ -24097,7 +24062,42 @@ pub extern fn termite_metal_decode_runtime_apply_less_than_device_broadcast(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_where_select_device_broadcast(
+pub extern fn antfly_metal_decode_runtime_apply_divide_device_broadcast(
+    runtime: ?*RawMetalDecodeRuntime,
+    lhs_handle: ?*anyopaque,
+    lhs_offset: usize,
+    rhs_handle: ?*anyopaque,
+    rhs_offset: usize,
+    dim: usize,
+    lhs_scalar: c_int,
+    rhs_scalar: c_int,
+    output_handle: ?*anyopaque,
+    output_offset: usize,
+) c_int;
+pub extern fn antfly_metal_decode_runtime_apply_divide_device_rhs_repeat(
+    runtime: ?*RawMetalDecodeRuntime,
+    lhs_handle: ?*anyopaque,
+    lhs_offset: usize,
+    rhs_handle: ?*anyopaque,
+    rhs_offset: usize,
+    dim: usize,
+    rhs_period: usize,
+    output_handle: ?*anyopaque,
+    output_offset: usize,
+) c_int;
+pub extern fn antfly_metal_decode_runtime_apply_less_than_device_broadcast(
+    runtime: ?*RawMetalDecodeRuntime,
+    lhs_handle: ?*anyopaque,
+    lhs_offset: usize,
+    rhs_handle: ?*anyopaque,
+    rhs_offset: usize,
+    dim: usize,
+    lhs_scalar: c_int,
+    rhs_scalar: c_int,
+    output_handle: ?*anyopaque,
+    output_offset: usize,
+) c_int;
+pub extern fn antfly_metal_decode_runtime_apply_where_select_device_broadcast(
     runtime: ?*RawMetalDecodeRuntime,
     cond_handle: ?*anyopaque,
     cond_offset: usize,
@@ -24112,7 +24112,7 @@ pub extern fn termite_metal_decode_runtime_apply_where_select_device_broadcast(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_scale_device(
+pub extern fn antfly_metal_decode_runtime_apply_scale_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -24138,7 +24138,7 @@ pub const RawGemma4AudioAttentionParams = extern struct {
     qkv_flags: u32 = 0,
     qkv_bounds: [6]f32 = @splat(0),
 };
-pub extern fn termite_metal_decode_runtime_gemma4_audio_clamp_device(
+pub extern fn antfly_metal_decode_runtime_gemma4_audio_clamp_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -24149,7 +24149,7 @@ pub extern fn termite_metal_decode_runtime_gemma4_audio_clamp_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_gemma4_audio_glu_device(
+pub extern fn antfly_metal_decode_runtime_gemma4_audio_glu_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -24158,7 +24158,7 @@ pub extern fn termite_metal_decode_runtime_gemma4_audio_glu_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_gemma4_audio_dwconv_device(
+pub extern fn antfly_metal_decode_runtime_gemma4_audio_dwconv_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -24172,7 +24172,7 @@ pub extern fn termite_metal_decode_runtime_gemma4_audio_dwconv_device(
     starts_handle: ?*anyopaque,
     starts_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_gemma4_audio_flatten_device(
+pub extern fn antfly_metal_decode_runtime_gemma4_audio_flatten_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -24182,7 +24182,7 @@ pub extern fn termite_metal_decode_runtime_gemma4_audio_flatten_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_gemma4_audio_channel_norm_relu_device(
+pub extern fn antfly_metal_decode_runtime_gemma4_audio_channel_norm_relu_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -24194,7 +24194,7 @@ pub extern fn termite_metal_decode_runtime_gemma4_audio_channel_norm_relu_device
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_gemma4_audio_local_attention_device(
+pub extern fn antfly_metal_decode_runtime_gemma4_audio_local_attention_device(
     runtime: ?*RawMetalDecodeRuntime,
     q_handle: ?*anyopaque,
     q_offset: usize,
@@ -24212,7 +24212,7 @@ pub extern fn termite_metal_decode_runtime_gemma4_audio_local_attention_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_linear_activation_linear_residual(
+pub extern fn antfly_metal_decode_runtime_apply_linear_activation_linear_residual(
     runtime: ?*RawMetalDecodeRuntime,
     first_linear_slot: usize,
     second_linear_slot: usize,
@@ -24223,7 +24223,7 @@ pub extern fn termite_metal_decode_runtime_apply_linear_activation_linear_residu
     activation_kind: u32,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_update_attention_span(
+pub extern fn antfly_metal_decode_runtime_update_attention_span(
     runtime: ?*RawMetalDecodeRuntime,
     encoded_key: [*c]const u8,
     v: [*c]const f32,
@@ -24232,7 +24232,7 @@ pub extern fn termite_metal_decode_runtime_update_attention_span(
     v_row_stride: usize,
     position_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_update_attention_span_from_f32_key_device(
+pub extern fn antfly_metal_decode_runtime_update_attention_span_from_f32_key_device(
     runtime: ?*RawMetalDecodeRuntime,
     format: u32,
     k_handle: ?*anyopaque,
@@ -24247,7 +24247,7 @@ pub extern fn termite_metal_decode_runtime_update_attention_span_from_f32_key_de
     v_row_stride: usize,
     kv_position_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_update_attention_span_from_f32_key_device_slot(
+pub extern fn antfly_metal_decode_runtime_update_attention_span_from_f32_key_device_slot(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     format: u32,
@@ -24263,7 +24263,7 @@ pub extern fn termite_metal_decode_runtime_update_attention_span_from_f32_key_de
     v_row_stride: usize,
     kv_position_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(
+pub extern fn antfly_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     format: u32,
@@ -24283,7 +24283,7 @@ pub extern fn termite_metal_decode_runtime_update_attention_paged_from_f32_key_d
     block_count: usize,
     page_size: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_attention_span_slot_info(
+pub extern fn antfly_metal_decode_runtime_attention_span_slot_info(
     runtime: ?*const RawMetalDecodeRuntime,
     slot: usize,
     encoded_key_handle_out: ?*?*anyopaque,
@@ -24295,23 +24295,23 @@ pub extern fn termite_metal_decode_runtime_attention_span_slot_info(
     v_row_stride_out: ?*usize,
     position_offset_out: ?*usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_reset_attention_span_slot(
+pub extern fn antfly_metal_decode_runtime_reset_attention_span_slot(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_acquire_paged_kv_slot(
+pub extern fn antfly_metal_decode_runtime_acquire_paged_kv_slot(
     runtime: ?*RawMetalDecodeRuntime,
     slot_out: *usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_release_paged_kv_slot(
+pub extern fn antfly_metal_decode_runtime_release_paged_kv_slot(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_discard_paged_kv_slot(
+pub extern fn antfly_metal_decode_runtime_discard_paged_kv_slot(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_reserve_attention_span_slot_buffers(
+pub extern fn antfly_metal_decode_runtime_reserve_attention_span_slot_buffers(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     format: u32,
@@ -24319,7 +24319,7 @@ pub extern fn termite_metal_decode_runtime_reserve_attention_span_slot_buffers(
     key_row_bytes: usize,
     v_row_stride: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_compact_attention_span_slot(
+pub extern fn antfly_metal_decode_runtime_compact_attention_span_slot(
     runtime: ?*RawMetalDecodeRuntime,
     source_slot: usize,
     destination_slot: usize,
@@ -24330,7 +24330,7 @@ pub extern fn termite_metal_decode_runtime_compact_attention_span_slot(
     v_row_stride: usize,
     position_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_score_selected_attention(
+pub extern fn antfly_metal_decode_runtime_score_selected_attention(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     format: u32,
@@ -24358,7 +24358,7 @@ pub const legacy_attention_span_slot_capacity: usize = 256;
 pub const paged_kv_slot_capacity: usize = 256;
 pub const paged_kv_slot_base: usize = legacy_attention_span_slot_capacity;
 pub const attention_span_slot_capacity: usize = legacy_attention_span_slot_capacity + paged_kv_slot_capacity;
-pub extern fn termite_metal_decode_runtime_attention_span(
+pub extern fn antfly_metal_decode_runtime_attention_span(
     runtime: ?*RawMetalDecodeRuntime,
     format: u32,
     q: [*c]const f32,
@@ -24373,7 +24373,7 @@ pub extern fn termite_metal_decode_runtime_attention_span(
     sliding_window: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_attention_paged_slot_device(
+pub extern fn antfly_metal_decode_runtime_attention_paged_slot_device(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     format: u32,
@@ -24398,7 +24398,7 @@ pub extern fn termite_metal_decode_runtime_attention_paged_slot_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_attention_paged_slot_device_selected(
+pub extern fn antfly_metal_decode_runtime_attention_paged_slot_device_selected(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     format: u32,
@@ -24424,7 +24424,7 @@ pub extern fn termite_metal_decode_runtime_attention_paged_slot_device_selected(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_attention_paged_slot_device_on_frame(
+pub extern fn antfly_metal_decode_runtime_attention_paged_slot_device_on_frame(
     kv_runtime: ?*RawMetalDecodeRuntime,
     frame_runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
@@ -24450,7 +24450,7 @@ pub extern fn termite_metal_decode_runtime_attention_paged_slot_device_on_frame(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_attention_dense_block(
+pub extern fn antfly_metal_decode_runtime_apply_attention_dense_block(
     runtime: ?*RawMetalDecodeRuntime,
     format: u32,
     q: [*c]const f32,
@@ -24481,7 +24481,7 @@ pub extern fn termite_metal_decode_runtime_apply_attention_dense_block(
     activation_kind: u32,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_attention_dense_block_device_kv_device(
+pub extern fn antfly_metal_decode_runtime_apply_attention_dense_block_device_kv_device(
     runtime: ?*RawMetalDecodeRuntime,
     format: u32,
     q_handle: ?*anyopaque,
@@ -24517,7 +24517,7 @@ pub extern fn termite_metal_decode_runtime_apply_attention_dense_block_device_kv
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_attention_gated_block(
+pub extern fn antfly_metal_decode_runtime_apply_attention_gated_block(
     runtime: ?*RawMetalDecodeRuntime,
     format: u32,
     q: [*c]const f32,
@@ -24552,7 +24552,7 @@ pub extern fn termite_metal_decode_runtime_apply_attention_gated_block(
     output: [*c]f32,
     timing: ?*RawAttentionGatedBlockTiming,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_attention_gated_block_q_slot(
+pub extern fn antfly_metal_decode_runtime_apply_attention_gated_block_q_slot(
     runtime: ?*RawMetalDecodeRuntime,
     format: u32,
     attention_input: [*c]const f32,
@@ -24588,7 +24588,7 @@ pub extern fn termite_metal_decode_runtime_apply_attention_gated_block_q_slot(
     output: [*c]f32,
     timing: ?*RawAttentionGatedBlockTiming,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_attention_gated_block_device_kv_device(
+pub extern fn antfly_metal_decode_runtime_apply_attention_gated_block_device_kv_device(
     runtime: ?*RawMetalDecodeRuntime,
     format: u32,
     q_handle: ?*anyopaque,
@@ -24628,7 +24628,7 @@ pub extern fn termite_metal_decode_runtime_apply_attention_gated_block_device_kv
     output_offset: usize,
     timing: ?*RawAttentionGatedBlockTiming,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_attention_gated_block_q8_0_device_kv_device(
+pub extern fn antfly_metal_decode_runtime_apply_attention_gated_block_q8_0_device_kv_device(
     runtime: ?*RawMetalDecodeRuntime,
     format: u32,
     q_handle: ?*anyopaque,
@@ -24669,7 +24669,7 @@ pub extern fn termite_metal_decode_runtime_apply_attention_gated_block_q8_0_devi
     output_offset: usize,
     timing: ?*RawAttentionGatedBlockTiming,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_attention_f32_gated_block_quantized_device_kv_device(
+pub extern fn antfly_metal_decode_runtime_apply_attention_f32_gated_block_quantized_device_kv_device(
     runtime: ?*RawMetalDecodeRuntime,
     attention_quant_format: u32,
     ffn_gate_up_quant_format: u32,
@@ -24730,7 +24730,7 @@ pub extern fn termite_metal_decode_runtime_apply_attention_f32_gated_block_quant
     paged_v_row_stride: usize,
     suffix_tokens: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_attention_gated_block_q_slot_device_kv_device(
+pub extern fn antfly_metal_decode_runtime_apply_attention_gated_block_q_slot_device_kv_device(
     runtime: ?*RawMetalDecodeRuntime,
     format: u32,
     attention_input_handle: ?*anyopaque,
@@ -24771,7 +24771,7 @@ pub extern fn termite_metal_decode_runtime_apply_attention_gated_block_q_slot_de
     output_offset: usize,
     timing: ?*RawAttentionGatedBlockTiming,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_attention_residual_ternary_slot(
+pub extern fn antfly_metal_decode_runtime_apply_attention_residual_ternary_slot(
     runtime: ?*RawMetalDecodeRuntime,
     attention_input: [*c]const f32,
     attention_pre_linear_rms_norm_slot: usize,
@@ -24784,7 +24784,7 @@ pub extern fn termite_metal_decode_runtime_apply_attention_residual_ternary_slot
     output: [*c]f32,
 ) c_int;
 
-pub extern fn termite_metal_decode_runtime_apply_attention_residual_i2_s_slot(
+pub extern fn antfly_metal_decode_runtime_apply_attention_residual_i2_s_slot(
     runtime: ?*RawMetalDecodeRuntime,
     attention_input: [*c]const f32,
     attention_pre_linear_rms_norm_slot: usize,
@@ -24796,7 +24796,7 @@ pub extern fn termite_metal_decode_runtime_apply_attention_residual_i2_s_slot(
     eps: f32,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_attention_residual_q4_k_slot(
+pub extern fn antfly_metal_decode_runtime_apply_attention_residual_q4_k_slot(
     runtime: ?*RawMetalDecodeRuntime,
     attention_input: [*c]const f32,
     attention_pre_linear_rms_norm_slot: usize,
@@ -24808,7 +24808,7 @@ pub extern fn termite_metal_decode_runtime_apply_attention_residual_q4_k_slot(
     eps: f32,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_attention_residual_q5_k_slot(
+pub extern fn antfly_metal_decode_runtime_apply_attention_residual_q5_k_slot(
     runtime: ?*RawMetalDecodeRuntime,
     attention_input: [*c]const f32,
     attention_pre_linear_rms_norm_slot: usize,
@@ -24820,7 +24820,7 @@ pub extern fn termite_metal_decode_runtime_apply_attention_residual_q5_k_slot(
     eps: f32,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_attention_residual_q8_0_slot(
+pub extern fn antfly_metal_decode_runtime_apply_attention_residual_q8_0_slot(
     runtime: ?*RawMetalDecodeRuntime,
     attention_input: [*c]const f32,
     attention_pre_linear_rms_norm_slot: usize,
@@ -24832,7 +24832,7 @@ pub extern fn termite_metal_decode_runtime_apply_attention_residual_q8_0_slot(
     eps: f32,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_attention_span_residual_ternary_slot(
+pub extern fn antfly_metal_decode_runtime_apply_attention_span_residual_ternary_slot(
     runtime: ?*RawMetalDecodeRuntime,
     format: u32,
     q: [*c]const f32,
@@ -24857,7 +24857,7 @@ pub extern fn termite_metal_decode_runtime_apply_attention_span_residual_ternary
     eps: f32,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_attention_span_residual_i2_s_slot(
+pub extern fn antfly_metal_decode_runtime_apply_attention_span_residual_i2_s_slot(
     runtime: ?*RawMetalDecodeRuntime,
     format: u32,
     q: [*c]const f32,
@@ -24882,7 +24882,7 @@ pub extern fn termite_metal_decode_runtime_apply_attention_span_residual_i2_s_sl
     eps: f32,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_attention_f32_span_residual_q8_0_slot(
+pub extern fn antfly_metal_decode_runtime_apply_attention_f32_span_residual_q8_0_slot(
     runtime: ?*RawMetalDecodeRuntime,
     format: u32,
     q: [*c]const f32,
@@ -24909,7 +24909,7 @@ pub extern fn termite_metal_decode_runtime_apply_attention_f32_span_residual_q8_
     output: [*c]f32,
 ) c_int;
 
-pub extern fn termite_metal_decode_runtime_apply_gated_ffn_residual_ternary_slots(
+pub extern fn antfly_metal_decode_runtime_apply_gated_ffn_residual_ternary_slots(
     runtime: ?*RawMetalDecodeRuntime,
     input: [*c]const f32,
     residual: [*c]const f32,
@@ -24922,21 +24922,7 @@ pub extern fn termite_metal_decode_runtime_apply_gated_ffn_residual_ternary_slot
     down_linear_slot: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_gated_ffn_residual_i2_s_slots(
-    runtime: ?*RawMetalDecodeRuntime,
-    input: [*c]const f32,
-    residual: [*c]const f32,
-    rows: usize,
-    hidden_size: usize,
-    intermediate_size: usize,
-    activation_kind: u32,
-    gate_linear_slot: usize,
-    up_linear_slot: usize,
-    post_gate_rms_norm_slot: usize,
-    down_linear_slot: usize,
-    output: [*c]f32,
-) c_int;
-pub extern fn termite_metal_decode_runtime_apply_gated_ffn_residual_q4_k_slots(
+pub extern fn antfly_metal_decode_runtime_apply_gated_ffn_residual_i2_s_slots(
     runtime: ?*RawMetalDecodeRuntime,
     input: [*c]const f32,
     residual: [*c]const f32,
@@ -24947,11 +24933,10 @@ pub extern fn termite_metal_decode_runtime_apply_gated_ffn_residual_q4_k_slots(
     gate_linear_slot: usize,
     up_linear_slot: usize,
     post_gate_rms_norm_slot: usize,
-    post_down_rms_norm_slot: usize,
     down_linear_slot: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_gated_ffn_residual_q4_k_pair_q5_k_down_slots(
+pub extern fn antfly_metal_decode_runtime_apply_gated_ffn_residual_q4_k_slots(
     runtime: ?*RawMetalDecodeRuntime,
     input: [*c]const f32,
     residual: [*c]const f32,
@@ -24966,7 +24951,7 @@ pub extern fn termite_metal_decode_runtime_apply_gated_ffn_residual_q4_k_pair_q5
     down_linear_slot: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_gated_ffn_residual_q4_k_pair_q6_k_down_slots(
+pub extern fn antfly_metal_decode_runtime_apply_gated_ffn_residual_q4_k_pair_q5_k_down_slots(
     runtime: ?*RawMetalDecodeRuntime,
     input: [*c]const f32,
     residual: [*c]const f32,
@@ -24981,7 +24966,7 @@ pub extern fn termite_metal_decode_runtime_apply_gated_ffn_residual_q4_k_pair_q6
     down_linear_slot: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_gated_ffn_residual_q6_k_slots(
+pub extern fn antfly_metal_decode_runtime_apply_gated_ffn_residual_q4_k_pair_q6_k_down_slots(
     runtime: ?*RawMetalDecodeRuntime,
     input: [*c]const f32,
     residual: [*c]const f32,
@@ -24996,7 +24981,7 @@ pub extern fn termite_metal_decode_runtime_apply_gated_ffn_residual_q6_k_slots(
     down_linear_slot: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_gated_ffn_residual_q4_0_pair_q8_0_down_slots(
+pub extern fn antfly_metal_decode_runtime_apply_gated_ffn_residual_q6_k_slots(
     runtime: ?*RawMetalDecodeRuntime,
     input: [*c]const f32,
     residual: [*c]const f32,
@@ -25011,7 +24996,22 @@ pub extern fn termite_metal_decode_runtime_apply_gated_ffn_residual_q4_0_pair_q8
     down_linear_slot: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_gated_ffn_residual_q8_0_slots(
+pub extern fn antfly_metal_decode_runtime_apply_gated_ffn_residual_q4_0_pair_q8_0_down_slots(
+    runtime: ?*RawMetalDecodeRuntime,
+    input: [*c]const f32,
+    residual: [*c]const f32,
+    rows: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+    activation_kind: u32,
+    gate_linear_slot: usize,
+    up_linear_slot: usize,
+    post_gate_rms_norm_slot: usize,
+    post_down_rms_norm_slot: usize,
+    down_linear_slot: usize,
+    output: [*c]f32,
+) c_int;
+pub extern fn antfly_metal_decode_runtime_apply_gated_ffn_residual_q8_0_slots(
     runtime: ?*RawMetalDecodeRuntime,
     input: [*c]const f32,
     residual: [*c]const f32,
@@ -25027,7 +25027,7 @@ pub extern fn termite_metal_decode_runtime_apply_gated_ffn_residual_q8_0_slots(
     down_linear_slot: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_gated_ffn_residual_q8_0_slots_device(
+pub extern fn antfly_metal_decode_runtime_apply_gated_ffn_residual_q8_0_slots_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -25046,7 +25046,7 @@ pub extern fn termite_metal_decode_runtime_apply_gated_ffn_residual_q8_0_slots_d
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_gated_ffn_residual_q4_0_slots_device(
+pub extern fn antfly_metal_decode_runtime_apply_gated_ffn_residual_q4_0_slots_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -25065,7 +25065,7 @@ pub extern fn termite_metal_decode_runtime_apply_gated_ffn_residual_q4_0_slots_d
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_gated_ffn_residual_q4_k_slots_device(
+pub extern fn antfly_metal_decode_runtime_apply_gated_ffn_residual_q4_k_slots_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -25084,7 +25084,7 @@ pub extern fn termite_metal_decode_runtime_apply_gated_ffn_residual_q4_k_slots_d
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_gated_ffn_residual_q4_0_pair_q6_k_down_slots_device(
+pub extern fn antfly_metal_decode_runtime_apply_gated_ffn_residual_q4_0_pair_q6_k_down_slots_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -25103,7 +25103,7 @@ pub extern fn termite_metal_decode_runtime_apply_gated_ffn_residual_q4_0_pair_q6
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_gated_ffn_q4_0_slots_device(
+pub extern fn antfly_metal_decode_runtime_apply_gated_ffn_q4_0_slots_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -25119,7 +25119,7 @@ pub extern fn termite_metal_decode_runtime_apply_gated_ffn_q4_0_slots_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_gated_ffn_q4_0_gate_up_slots_device(
+pub extern fn antfly_metal_decode_runtime_apply_gated_ffn_q4_0_gate_up_slots_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
     input_offset: usize,
@@ -25132,7 +25132,7 @@ pub extern fn termite_metal_decode_runtime_apply_gated_ffn_q4_0_gate_up_slots_de
     gated_handle: ?*anyopaque,
     gated_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_gated_ffn_q4_0_down_slot_device(
+pub extern fn antfly_metal_decode_runtime_apply_gated_ffn_q4_0_down_slot_device(
     runtime: ?*RawMetalDecodeRuntime,
     gated_handle: ?*anyopaque,
     gated_offset: usize,
@@ -25143,7 +25143,7 @@ pub extern fn termite_metal_decode_runtime_apply_gated_ffn_q4_0_down_slot_device
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_rms_norm_i2_s_linear_residual_slot(
+pub extern fn antfly_metal_decode_runtime_apply_rms_norm_i2_s_linear_residual_slot(
     runtime: ?*RawMetalDecodeRuntime,
     input: [*c]const f32,
     residual: [*c]const f32,
@@ -25153,7 +25153,7 @@ pub extern fn termite_metal_decode_runtime_apply_rms_norm_i2_s_linear_residual_s
     down_linear_slot: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_provider_linear_q4_0(
+pub extern fn antfly_metal_provider_linear_q4_0(
     provider: ?*RawMetalProvider,
     runtime: ?*RawMetalDecodeRuntime,
     input: [*c]const f32,
@@ -25163,7 +25163,7 @@ pub extern fn termite_metal_provider_linear_q4_0(
     out_dim: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_provider_linear_q4_1(
+pub extern fn antfly_metal_provider_linear_q4_1(
     provider: ?*RawMetalProvider,
     input: [*c]const f32,
     rows: usize,
@@ -25172,7 +25172,7 @@ pub extern fn termite_metal_provider_linear_q4_1(
     out_dim: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_provider_linear_q5_0(
+pub extern fn antfly_metal_provider_linear_q5_0(
     provider: ?*RawMetalProvider,
     input: [*c]const f32,
     rows: usize,
@@ -25181,7 +25181,7 @@ pub extern fn termite_metal_provider_linear_q5_0(
     out_dim: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_provider_linear_q5_1(
+pub extern fn antfly_metal_provider_linear_q5_1(
     provider: ?*RawMetalProvider,
     input: [*c]const f32,
     rows: usize,
@@ -25190,7 +25190,7 @@ pub extern fn termite_metal_provider_linear_q5_1(
     out_dim: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_provider_linear_q8_0(
+pub extern fn antfly_metal_provider_linear_q8_0(
     provider: ?*RawMetalProvider,
     input: [*c]const f32,
     rows: usize,
@@ -25199,7 +25199,7 @@ pub extern fn termite_metal_provider_linear_q8_0(
     out_dim: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_provider_linear_q8_0_bias(
+pub extern fn antfly_metal_provider_linear_q8_0_bias(
     provider: ?*RawMetalProvider,
     input: [*c]const f32,
     rows: usize,
@@ -25209,7 +25209,7 @@ pub extern fn termite_metal_provider_linear_q8_0_bias(
     bias: [*c]const f32,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_provider_linear_q8_0_bias_gelu(
+pub extern fn antfly_metal_provider_linear_q8_0_bias_gelu(
     provider: ?*RawMetalProvider,
     input: [*c]const f32,
     rows: usize,
@@ -25219,7 +25219,7 @@ pub extern fn termite_metal_provider_linear_q8_0_bias_gelu(
     bias: [*c]const f32,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_provider_linear_q8_0_relu(
+pub extern fn antfly_metal_provider_linear_q8_0_relu(
     provider: ?*RawMetalProvider,
     input: [*c]const f32,
     rows: usize,
@@ -25228,7 +25228,7 @@ pub extern fn termite_metal_provider_linear_q8_0_relu(
     out_dim: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_provider_linear_q8_1(
+pub extern fn antfly_metal_provider_linear_q8_1(
     provider: ?*RawMetalProvider,
     input: [*c]const f32,
     rows: usize,
@@ -25237,7 +25237,7 @@ pub extern fn termite_metal_provider_linear_q8_1(
     out_dim: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_provider_linear_q8_0_planned(
+pub extern fn antfly_metal_provider_linear_q8_0_planned(
     provider: ?*RawMetalProvider,
     input: [*c]const f32,
     rows: usize,
@@ -25247,7 +25247,7 @@ pub extern fn termite_metal_provider_linear_q8_0_planned(
     planned_dispatch: u8,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_provider_linear_q2_k(
+pub extern fn antfly_metal_provider_linear_q2_k(
     provider: ?*RawMetalProvider,
     input: [*c]const f32,
     rows: usize,
@@ -25256,17 +25256,7 @@ pub extern fn termite_metal_provider_linear_q2_k(
     out_dim: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_provider_linear_q2_k_bias(
-    provider: ?*RawMetalProvider,
-    input: [*c]const f32,
-    rows: usize,
-    in_dim: usize,
-    weight_raw: [*c]const u8,
-    out_dim: usize,
-    bias: [*c]const f32,
-    output: [*c]f32,
-) c_int;
-pub extern fn termite_metal_provider_linear_q2_k_bias_gelu(
+pub extern fn antfly_metal_provider_linear_q2_k_bias(
     provider: ?*RawMetalProvider,
     input: [*c]const f32,
     rows: usize,
@@ -25276,16 +25266,7 @@ pub extern fn termite_metal_provider_linear_q2_k_bias_gelu(
     bias: [*c]const f32,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_provider_linear_q3_k(
-    provider: ?*RawMetalProvider,
-    input: [*c]const f32,
-    rows: usize,
-    in_dim: usize,
-    weight_raw: [*c]const u8,
-    out_dim: usize,
-    output: [*c]f32,
-) c_int;
-pub extern fn termite_metal_provider_linear_q3_k_bias(
+pub extern fn antfly_metal_provider_linear_q2_k_bias_gelu(
     provider: ?*RawMetalProvider,
     input: [*c]const f32,
     rows: usize,
@@ -25295,7 +25276,16 @@ pub extern fn termite_metal_provider_linear_q3_k_bias(
     bias: [*c]const f32,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_provider_linear_q3_k_bias_gelu(
+pub extern fn antfly_metal_provider_linear_q3_k(
+    provider: ?*RawMetalProvider,
+    input: [*c]const f32,
+    rows: usize,
+    in_dim: usize,
+    weight_raw: [*c]const u8,
+    out_dim: usize,
+    output: [*c]f32,
+) c_int;
+pub extern fn antfly_metal_provider_linear_q3_k_bias(
     provider: ?*RawMetalProvider,
     input: [*c]const f32,
     rows: usize,
@@ -25305,7 +25295,17 @@ pub extern fn termite_metal_provider_linear_q3_k_bias_gelu(
     bias: [*c]const f32,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_provider_linear_q4_k(
+pub extern fn antfly_metal_provider_linear_q3_k_bias_gelu(
+    provider: ?*RawMetalProvider,
+    input: [*c]const f32,
+    rows: usize,
+    in_dim: usize,
+    weight_raw: [*c]const u8,
+    out_dim: usize,
+    bias: [*c]const f32,
+    output: [*c]f32,
+) c_int;
+pub extern fn antfly_metal_provider_linear_q4_k(
     provider: ?*RawMetalProvider,
     runtime: ?*RawMetalDecodeRuntime,
     input: [*c]const f32,
@@ -25315,7 +25315,7 @@ pub extern fn termite_metal_provider_linear_q4_k(
     out_dim: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_provider_linear_q4_k_bias(
+pub extern fn antfly_metal_provider_linear_q4_k_bias(
     provider: ?*RawMetalProvider,
     input: [*c]const f32,
     rows: usize,
@@ -25325,7 +25325,7 @@ pub extern fn termite_metal_provider_linear_q4_k_bias(
     bias: [*c]const f32,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_provider_linear_q4_k_bias_gelu(
+pub extern fn antfly_metal_provider_linear_q4_k_bias_gelu(
     provider: ?*RawMetalProvider,
     input: [*c]const f32,
     rows: usize,
@@ -25335,7 +25335,7 @@ pub extern fn termite_metal_provider_linear_q4_k_bias_gelu(
     bias: [*c]const f32,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_provider_linear_q5_k(
+pub extern fn antfly_metal_provider_linear_q5_k(
     provider: ?*RawMetalProvider,
     input: [*c]const f32,
     rows: usize,
@@ -25344,17 +25344,7 @@ pub extern fn termite_metal_provider_linear_q5_k(
     out_dim: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_provider_linear_q5_k_bias(
-    provider: ?*RawMetalProvider,
-    input: [*c]const f32,
-    rows: usize,
-    in_dim: usize,
-    weight_raw: [*c]const u8,
-    out_dim: usize,
-    bias: [*c]const f32,
-    output: [*c]f32,
-) c_int;
-pub extern fn termite_metal_provider_linear_q5_k_bias_gelu(
+pub extern fn antfly_metal_provider_linear_q5_k_bias(
     provider: ?*RawMetalProvider,
     input: [*c]const f32,
     rows: usize,
@@ -25364,16 +25354,7 @@ pub extern fn termite_metal_provider_linear_q5_k_bias_gelu(
     bias: [*c]const f32,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_provider_linear_q6_k(
-    provider: ?*RawMetalProvider,
-    input: [*c]const f32,
-    rows: usize,
-    in_dim: usize,
-    weight_raw: [*c]const u8,
-    out_dim: usize,
-    output: [*c]f32,
-) c_int;
-pub extern fn termite_metal_provider_linear_q6_k_bias(
+pub extern fn antfly_metal_provider_linear_q5_k_bias_gelu(
     provider: ?*RawMetalProvider,
     input: [*c]const f32,
     rows: usize,
@@ -25383,7 +25364,16 @@ pub extern fn termite_metal_provider_linear_q6_k_bias(
     bias: [*c]const f32,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_provider_linear_q6_k_bias_gelu(
+pub extern fn antfly_metal_provider_linear_q6_k(
+    provider: ?*RawMetalProvider,
+    input: [*c]const f32,
+    rows: usize,
+    in_dim: usize,
+    weight_raw: [*c]const u8,
+    out_dim: usize,
+    output: [*c]f32,
+) c_int;
+pub extern fn antfly_metal_provider_linear_q6_k_bias(
     provider: ?*RawMetalProvider,
     input: [*c]const f32,
     rows: usize,
@@ -25393,7 +25383,17 @@ pub extern fn termite_metal_provider_linear_q6_k_bias_gelu(
     bias: [*c]const f32,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_provider_linear_iq4_xs(
+pub extern fn antfly_metal_provider_linear_q6_k_bias_gelu(
+    provider: ?*RawMetalProvider,
+    input: [*c]const f32,
+    rows: usize,
+    in_dim: usize,
+    weight_raw: [*c]const u8,
+    out_dim: usize,
+    bias: [*c]const f32,
+    output: [*c]f32,
+) c_int;
+pub extern fn antfly_metal_provider_linear_iq4_xs(
     provider: ?*RawMetalProvider,
     input: [*c]const f32,
     rows: usize,
@@ -25402,7 +25402,7 @@ pub extern fn termite_metal_provider_linear_iq4_xs(
     out_dim: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_provider_linear_iq4_nl(
+pub extern fn antfly_metal_provider_linear_iq4_nl(
     provider: ?*RawMetalProvider,
     input: [*c]const f32,
     rows: usize,
@@ -25411,7 +25411,7 @@ pub extern fn termite_metal_provider_linear_iq4_nl(
     out_dim: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_provider_linear_mxfp4(
+pub extern fn antfly_metal_provider_linear_mxfp4(
     provider: ?*RawMetalProvider,
     input: [*c]const f32,
     rows: usize,
@@ -25420,7 +25420,7 @@ pub extern fn termite_metal_provider_linear_mxfp4(
     out_dim: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_provider_linear_q8_k(
+pub extern fn antfly_metal_provider_linear_q8_k(
     provider: ?*RawMetalProvider,
     input: [*c]const f32,
     rows: usize,
@@ -25429,7 +25429,7 @@ pub extern fn termite_metal_provider_linear_q8_k(
     out_dim: usize,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_provider_linear_tl1(
+pub extern fn antfly_metal_provider_linear_tl1(
     provider: ?*RawMetalProvider,
     input: [*c]const f32,
     rows: usize,
@@ -25443,7 +25443,7 @@ pub extern fn termite_metal_provider_linear_tl1(
     bmm: u32,
     output: [*c]f32,
 ) c_int;
-pub extern fn termite_metal_provider_linear_tl2(
+pub extern fn antfly_metal_provider_linear_tl2(
     provider: ?*RawMetalProvider,
     input: [*c]const f32,
     rows: usize,
@@ -25587,7 +25587,7 @@ fn runtimeQuantSlotDescriptor(
     expected_bytes_per_block: usize,
 ) ?RuntimeQuantSlotDescriptor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (slot >= decoder_runtime_linear_slot_capacity) return null;
     if (!rawLinearSlotPrepared(self, slot)) return null;
     if (self.raw_linear_slot_kinds[slot] != .quantized) return null;
@@ -25776,15 +25776,15 @@ fn incrementRuntimeQuantMappedFailures(self: anytype) void {
 }
 
 fn quantMappedWeightsDisabled() bool {
-    return getenvBool("TERMITE_METAL_DISABLE_MAPPED_QUANT_WEIGHTS");
+    return getenvBool("ANTFLY_METAL_DISABLE_MAPPED_QUANT_WEIGHTS");
 }
 
 fn quantMappedWeightsForced() bool {
-    return getenvBool("TERMITE_METAL_FORCE_MAPPED_QUANT_WEIGHTS");
+    return getenvBool("ANTFLY_METAL_FORCE_MAPPED_QUANT_WEIGHTS");
 }
 
 fn quantMappedWeightOffsetsEnabled() bool {
-    return !getenvBool("TERMITE_METAL_DISABLE_OFFSET_MAPPED_QUANT_WEIGHTS");
+    return !getenvBool("ANTFLY_METAL_DISABLE_OFFSET_MAPPED_QUANT_WEIGHTS");
 }
 
 const MappedQuantWeightSpan = struct {
@@ -25905,7 +25905,7 @@ fn ensureRuntimeQuantSlotPrepared(
         if (mapped_span) |span| {
             incrementRuntimeQuantMappedAttempts(self);
             const mapped_started_at = monotonicNowNs();
-            const mapped_rc = termite_metal_decode_runtime_prepare_quantized_linear_slot_no_copy_region(
+            const mapped_rc = antfly_metal_decode_runtime_prepare_quantized_linear_slot_no_copy_region(
                 slot_descriptor.runtime,
                 @backingInt(layout.format),
                 slot,
@@ -25927,7 +25927,7 @@ fn ensureRuntimeQuantSlotPrepared(
             incrementRuntimeQuantMappedFallbacks(self);
         }
         const private_started_at = monotonicNowNs();
-        if (termite_metal_decode_runtime_prepare_quantized_linear_slot(
+        if (antfly_metal_decode_runtime_prepare_quantized_linear_slot(
             slot_descriptor.runtime,
             @backingInt(layout.format),
             slot,
@@ -25966,7 +25966,7 @@ fn ensureRuntimeQuantSlotPreparedPrivateWritable(
 
     const descriptor = slot_descriptor.descriptor;
     const private_started_at = monotonicNowNs();
-    if (termite_metal_decode_runtime_prepare_quantized_linear_slot(
+    if (antfly_metal_decode_runtime_prepare_quantized_linear_slot(
         slot_descriptor.runtime,
         @backingInt(layout.format),
         slot,
@@ -25985,9 +25985,9 @@ fn runtimeZeroBiasElisionEnabled() bool {
     // Skipping an all-zero bias add is numerically an identity, and models
     // without native biases (e.g. qwen3 GGUF) get zero-filled bias buffers
     // synthesized at slot prepare, so default the elision on.
-    if (getenvFlagEnabled("TERMITE_METAL_DISABLE_ZERO_BIAS_ELISION")) return false;
-    return !getenvFlagEnabled("TERMITE_METAL_DISABLE_A4B_ZERO_BIAS_ELISION") and
-        !getenvFlagEnabled("TERMITE_METAL_DISABLE_QWEN3VL_ZERO_BIAS_ELISION");
+    if (getenvFlagEnabled("ANTFLY_METAL_DISABLE_ZERO_BIAS_ELISION")) return false;
+    return !getenvFlagEnabled("ANTFLY_METAL_DISABLE_A4B_ZERO_BIAS_ELISION") and
+        !getenvFlagEnabled("ANTFLY_METAL_DISABLE_QWEN3VL_ZERO_BIAS_ELISION");
 }
 
 fn applyRuntimeLinearBiasHost(self: anytype, slot: usize, output: []f32, rows: usize, out_dim: usize) bool {
@@ -26011,7 +26011,7 @@ fn applyRuntimeLinearBiasDevice(self: anytype, slot: usize, output: *MetalTensor
     if (runtimeZeroBiasElisionEnabled() and self.raw_linear_slot_bias_is_zero[slot]) return true;
     if (!output.isDevice()) return false;
     if (output.elemCount() != rows * out_dim) return false;
-    return termite_metal_decode_runtime_apply_linear_bias_device(
+    return antfly_metal_decode_runtime_apply_linear_bias_device(
         runtime,
         slot,
         output.deviceHandle(),
@@ -26169,7 +26169,7 @@ pub fn ensureIq2XsRuntimeLinearSlotPrepared(self: anytype, slot: usize, in_dim: 
 
 pub fn ensureTl1RuntimeLinearSlotPrepared(self: anytype, slot: usize, in_dim: usize, out_dim: usize) bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     if (slot >= decoder_runtime_linear_slot_capacity) return false;
     if (!rawLinearSlotPrepared(self, slot)) return false;
     if (self.raw_linear_slot_kinds[slot] != .quantized) return false;
@@ -26186,7 +26186,7 @@ pub fn ensureTl1RuntimeLinearSlotPrepared(self: anytype, slot: usize, in_dim: us
         view.config.bm > std.math.maxInt(u32) or
         view.config.by > std.math.maxInt(u32) or
         view.config.bmm > std.math.maxInt(u32)) return false;
-    if (termite_metal_decode_runtime_prepare_bitnet_tl1_linear_slot(
+    if (antfly_metal_decode_runtime_prepare_bitnet_tl1_linear_slot(
         runtime,
         slot,
         source_bytes.ptr,
@@ -26204,7 +26204,7 @@ pub fn ensureTl1RuntimeLinearSlotPrepared(self: anytype, slot: usize, in_dim: us
 
 pub fn ensureTl2RuntimeLinearSlotPrepared(self: anytype, slot: usize, in_dim: usize, out_dim: usize) bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     if (slot >= decoder_runtime_linear_slot_capacity) return false;
     if (!rawLinearSlotPrepared(self, slot)) return false;
     if (self.raw_linear_slot_kinds[slot] != .quantized) return false;
@@ -26227,7 +26227,7 @@ pub fn ensureTl2RuntimeLinearSlotPrepared(self: anytype, slot: usize, in_dim: us
         view.config.bmm > std.math.maxInt(u32) or
         view.three_cols > std.math.maxInt(u32) or
         view.two_cols > std.math.maxInt(u32)) return false;
-    if (termite_metal_decode_runtime_prepare_bitnet_tl2_linear_slot(
+    if (antfly_metal_decode_runtime_prepare_bitnet_tl2_linear_slot(
         runtime,
         slot,
         source_bytes.ptr,
@@ -26354,7 +26354,7 @@ pub fn decoderRuntimeCopyQuantLinearSlotToF32(
     scale: f32,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (slot >= decoder_runtime_linear_slot_capacity or rows == 0 or dim == 0 or source_rows == 0) return null;
     if (row_offset > source_rows or rows > source_rows - row_offset) return null;
     const kind = ensureQuantizedRuntimeLinearSlotPrepared(self, slot, dim, source_rows);
@@ -26372,7 +26372,7 @@ pub fn decoderRuntimeCopyQuantLinearSlotToF32(
         &shape,
     );
     errdefer output.deinit();
-    const rc = termite_metal_decode_runtime_quant_copy_linear_slot_to_f32_device(
+    const rc = antfly_metal_decode_runtime_quant_copy_linear_slot_to_f32_device(
         runtime,
         @backingInt(format),
         slot,
@@ -26398,7 +26398,7 @@ pub fn decoderRuntimeCopyF32ToQuantLinearSlot(
     input: MetalTensor,
 ) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     if (slot >= decoder_runtime_linear_slot_capacity or rows == 0 or dim == 0 or source_rows == 0) return false;
     if (row_offset > source_rows or rows > source_rows - row_offset) return false;
     if (!input.isDevice()) return false;
@@ -26406,7 +26406,7 @@ pub fn decoderRuntimeCopyF32ToQuantLinearSlot(
     const format = metalQuantFormatForKind(kind);
     if (format != .q8_0 and format != .q8_1 and format != .q4_0 and format != .q4_1 and format != .q5_0 and format != .q5_1 and format != .q4_k and format != .q5_k and format != .q6_k) return false;
     if (input.deviceByteLen() < rows * dim * @sizeOf(f32)) return false;
-    const rc = termite_metal_decode_runtime_quant_copy_f32_to_linear_slot_device(
+    const rc = antfly_metal_decode_runtime_quant_copy_f32_to_linear_slot_device(
         runtime,
         @backingInt(format),
         slot,
@@ -26431,14 +26431,14 @@ pub fn decoderRuntimeSetRowsQuantLinearSlot(
     input: MetalTensor,
 ) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     if (slot >= decoder_runtime_linear_slot_capacity or ids.len == 0 or dim == 0 or source_rows == 0) return false;
     if (!input.isDevice()) return false;
     const kind = ensureQuantizedRuntimeLinearSlotPreparedWritable(self, slot, dim, source_rows);
     const format = metalQuantFormatForKind(kind);
     if (format != .q8_0 and format != .q8_1 and format != .q4_0 and format != .q4_1 and format != .q5_0 and format != .q5_1 and format != .q4_k and format != .q5_k and format != .q6_k) return false;
     if (input.deviceByteLen() < ids.len * dim * @sizeOf(f32)) return false;
-    const rc = termite_metal_decode_runtime_quant_set_rows_linear_slot_device(
+    const rc = antfly_metal_decode_runtime_quant_set_rows_linear_slot_device(
         runtime,
         @backingInt(format),
         slot,
@@ -26462,7 +26462,7 @@ pub fn decoderRuntimeGetRowsQuantLinearSlot(
     scale: f32,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (slot >= decoder_runtime_linear_slot_capacity or ids.len == 0 or dim == 0 or source_rows == 0) return null;
     const kind = ensureQuantizedRuntimeLinearSlotPrepared(self, slot, dim, source_rows);
     if (kind == .none) return null;
@@ -26479,7 +26479,7 @@ pub fn decoderRuntimeGetRowsQuantLinearSlot(
         &shape,
     );
     errdefer output.deinit();
-    const rc = termite_metal_decode_runtime_quant_get_rows_linear_slot_device(
+    const rc = antfly_metal_decode_runtime_quant_get_rows_linear_slot_device(
         runtime,
         @backingInt(format),
         slot,
@@ -26514,7 +26514,7 @@ pub fn releaseRawLinearSlot(self: anytype, slot: usize) void {
     if (!ownedLinearSlotMutationAllowed(self, slot)) return;
     if (comptime @hasDecl(@TypeOf(self.*), "replacePrivateSlotDeclaration")) self.replacePrivateSlotDeclaration(.linear, slot);
     if (self.raw_decode_runtime) |runtime| {
-        _ = termite_metal_decode_runtime_clear_linear_slot(runtime, slot);
+        _ = antfly_metal_decode_runtime_clear_linear_slot(runtime, slot);
     }
     if (self.raw_linear_slot_dense_weights[slot]) |*weight_tensor| {
         weight_tensor.deinit();
@@ -26582,7 +26582,7 @@ pub fn clearRawLinearSlot(self: anytype, slot: usize) void {
 pub fn releaseRawLayerNormSlot(self: anytype, slot: usize) void {
     if (comptime @hasDecl(@TypeOf(self.*), "replacePrivateSlotDeclaration")) self.replacePrivateSlotDeclaration(.layer_norm, slot);
     if (self.raw_decode_runtime) |runtime| {
-        _ = termite_metal_decode_runtime_clear_layer_norm_slot(runtime, slot);
+        _ = antfly_metal_decode_runtime_clear_layer_norm_slot(runtime, slot);
     }
     if (self.raw_layer_norm_slot_weights[slot]) |*weight| weight.deinit();
     if (self.raw_layer_norm_slot_biases[slot]) |*bias| bias.deinit();
@@ -26600,7 +26600,7 @@ pub fn releaseRawRmsNormSlot(self: anytype, slot: usize) void {
     if (comptime @hasDecl(@TypeOf(self.*), "privateDeclarationPinned")) if (self.privateDeclarationPinned(.rms_norm, slot)) return;
     if (comptime @hasDecl(@TypeOf(self.*), "replacePrivateSlotDeclaration")) self.replacePrivateSlotDeclaration(.rms_norm, slot);
     if (self.raw_decode_runtime) |runtime| {
-        _ = termite_metal_decode_runtime_clear_rms_norm_slot(runtime, slot);
+        _ = antfly_metal_decode_runtime_clear_rms_norm_slot(runtime, slot);
     }
     if (self.raw_rms_norm_slot_weights[slot]) |*weight| weight.deinit();
 }
@@ -26791,14 +26791,14 @@ fn tryApplyGeneratedQuantizedRuntimeLinearEpilogueWithOutput(
     if (!input.isDevice() or rows < 2 or rows > generated_runtime_fused_linear_max_rows) return null;
     if (self.raw_linear_slot_dense_biases[slot] == null) return null;
 
-    const apply: @TypeOf(&termite_metal_decode_runtime_apply_quantized_linear_q4_k_bias_slot_device) = switch (kind) {
+    const apply: @TypeOf(&antfly_metal_decode_runtime_apply_quantized_linear_q4_k_bias_slot_device) = switch (kind) {
         .q4_k => switch (epilogue) {
-            .bias => &termite_metal_decode_runtime_apply_quantized_linear_q4_k_bias_slot_device,
-            .bias_gelu => &termite_metal_decode_runtime_apply_quantized_linear_q4_k_bias_gelu_slot_device,
+            .bias => &antfly_metal_decode_runtime_apply_quantized_linear_q4_k_bias_slot_device,
+            .bias_gelu => &antfly_metal_decode_runtime_apply_quantized_linear_q4_k_bias_gelu_slot_device,
         },
         .q6_k => switch (epilogue) {
-            .bias => &termite_metal_decode_runtime_apply_quantized_linear_q6_k_bias_slot_device,
-            .bias_gelu => &termite_metal_decode_runtime_apply_quantized_linear_q6_k_bias_gelu_slot_device,
+            .bias => &antfly_metal_decode_runtime_apply_quantized_linear_q6_k_bias_slot_device,
+            .bias_gelu => &antfly_metal_decode_runtime_apply_quantized_linear_q6_k_bias_gelu_slot_device,
         },
         else => return null,
     };
@@ -26835,7 +26835,7 @@ pub fn tryApplyQuantizedRuntimeLinearBiasGelu(
     out_dim: usize,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     const kind = ensureQuantizedRuntimeLinearSlotPrepared(self, slot, in_dim, out_dim);
     if (kind == .none) return null;
     return tryApplyGeneratedQuantizedRuntimeLinearEpilogue(
@@ -26863,7 +26863,7 @@ pub fn decoderRuntimePreparePackedMoeLinear(
 ) !?PackedMoeLinearDescriptor {
     if (preparedBindingRetired(self, .linear, slot)) return null;
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0 or slot >= decoder_runtime_linear_slot_capacity) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or slot >= decoder_runtime_linear_slot_capacity) return null;
     const packed_meta = storage.packed_expert orelse return null;
     const expert_count: usize = @intCast(packed_meta.expert_count);
     if (expert_count == 0) return null;
@@ -26885,13 +26885,13 @@ pub fn decoderRuntimePreparePackedMoeLinear(
     // as one Metal allocation. Every packed expert slot then binds an offset
     // into that allocation, preserving the mmap as the only source of truth.
     const model_buffer_requested = a4bHighMemoryFeatureEnabled(
-        "TERMITE_METAL_ENABLE_A4B_MODEL_BUFFER",
-        "TERMITE_METAL_DISABLE_A4B_MODEL_BUFFER",
+        "ANTFLY_METAL_ENABLE_A4B_MODEL_BUFFER",
+        "ANTFLY_METAL_DISABLE_A4B_MODEL_BUFFER",
     );
     const span = mappedQuantRawSpan(storage, storage.raw_bytes, @alignOf(u16)) orelse return null;
     if (model_buffer_requested and !self.raw_model_mapped_buffer_prepared) {
         const source = storage.raw_mmap_source_bytes orelse return null;
-        if (source.len == 0 or termite_metal_decode_runtime_prepare_model_mapped_buffer(
+        if (source.len == 0 or antfly_metal_decode_runtime_prepare_model_mapped_buffer(
             runtime,
             source.ptr,
             source.len,
@@ -26908,7 +26908,7 @@ pub fn decoderRuntimePreparePackedMoeLinear(
             return null;
         }
         if (model_buffer_requested and !self.raw_linear_slot_model_buffer_bound[slot]) {
-            if (termite_metal_decode_runtime_prepare_quantized_linear_slot_no_copy_region(
+            if (antfly_metal_decode_runtime_prepare_quantized_linear_slot_no_copy_region(
                 runtime,
                 @backingInt(format),
                 slot,
@@ -26934,7 +26934,7 @@ pub fn decoderRuntimePreparePackedMoeLinear(
     // checkpoint. Only a page-backed shared mapping is an admissible source.
     const started_at = monotonicNowNs();
     incrementRuntimeQuantMappedAttempts(self);
-    const rc = termite_metal_decode_runtime_prepare_quantized_linear_slot_no_copy_region(
+    const rc = antfly_metal_decode_runtime_prepare_quantized_linear_slot_no_copy_region(
         runtime,
         @backingInt(format),
         slot,
@@ -27062,7 +27062,7 @@ pub fn decoderRuntimeMoeForwardQ4_0SelectedPagesDevice(
     expert_scale: ?MetalTensor,
 ) !?SelectedPageMoeResult {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0 or !input.isDevice()) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !input.isDevice()) return null;
     if (rows != 1 or expert_ids.len != rows * top_k) return null;
     if (gate.expert_count != num_experts or up.expert_count != num_experts or down.expert_count != num_experts) return null;
     if (expert_scale) |scale| if (!scale.isDevice() or scale.elemCount() != num_experts) return null;
@@ -27073,7 +27073,7 @@ pub fn decoderRuntimeMoeForwardQ4_0SelectedPagesDevice(
     var logical_weight_bytes: u64 = 0;
     var mapped_page_bytes: u64 = 0;
     var allocation_count: u64 = 0;
-    const rc = termite_metal_decode_runtime_moe_forward_q4_0_selected_pages_device(
+    const rc = antfly_metal_decode_runtime_moe_forward_q4_0_selected_pages_device(
         runtime,
         layer_index,
         &gate,
@@ -27119,7 +27119,7 @@ pub fn decoderRuntimeApplyPackedMoeLinear(
     out_dim: usize,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0 or !input.isDevice()) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !input.isDevice()) return null;
     if (descriptor.format != .q4_0 or expert_ids.len == 0 or input.ndim() != 2) return null;
     for (expert_ids) |expert_id| if (expert_id >= descriptor.expert_count) return null;
     const rows = expert_ids.len;
@@ -27127,7 +27127,7 @@ pub fn decoderRuntimeApplyPackedMoeLinear(
     const shape = [_]i32{ @intCast(rows), @intCast(out_dim) };
     var output = try MetalTensor.deviceAllocate(runtime, rows * out_dim * @sizeOf(f32), .private, &shape);
     errdefer output.deinit();
-    const rc = termite_metal_decode_runtime_apply_quantized_linear_id_slot_device(
+    const rc = antfly_metal_decode_runtime_apply_quantized_linear_id_slot_device(
         runtime,
         @backingInt(descriptor.format),
         descriptor.slot,
@@ -27156,7 +27156,7 @@ pub fn decoderRuntimeApplyPackedMoeLinearPair(
     out_dim: usize,
 ) !?PackedMoeLinearPairResult {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0 or !input.isDevice()) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !input.isDevice()) return null;
     if (first_descriptor.format != .q4_0 or second_descriptor.format != .q4_0 or
         expert_ids.len == 0 or input.ndim() != 2) return null;
     for (expert_ids) |expert_id| {
@@ -27166,7 +27166,7 @@ pub fn decoderRuntimeApplyPackedMoeLinearPair(
     const rows = expert_ids.len;
     if (@as(usize, @intCast(input.dim(0))) != rows or @as(usize, @intCast(input.dim(1))) != in_dim) return null;
     var first, var second = try projectionPlanes(runtime, rows, [2]usize{ out_dim, out_dim });
-    const rc = termite_metal_decode_runtime_apply_quantized_linear_pair_id_slots_device(
+    const rc = antfly_metal_decode_runtime_apply_quantized_linear_pair_id_slots_device(
         runtime,
         @backingInt(first_descriptor.format),
         first_descriptor.slot,
@@ -27200,7 +27200,7 @@ pub fn decoderRuntimeMoeScatterAdd(
     dim: usize,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0 or !base.isDevice() or !updates.isDevice()) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !base.isDevice() or !updates.isDevice()) return null;
     if (base.ndim() != 2 or updates.ndim() != 2 or row_ids.len == 0 or row_ids.len != route_weights.len) return null;
     const base_rows: usize = @intCast(base.dim(0));
     const route_rows = row_ids.len;
@@ -27210,7 +27210,7 @@ pub fn decoderRuntimeMoeScatterAdd(
     for (row_ids) |row_id| if (row_id >= base_rows) return null;
     var output = try MetalTensor.deviceAllocate(runtime, base_rows * dim * @sizeOf(f32), .private, base.shape());
     errdefer output.deinit();
-    const rc = termite_metal_decode_runtime_moe_scatter_add_device(
+    const rc = antfly_metal_decode_runtime_moe_scatter_add_device(
         runtime,
         base.deviceHandle(),
         base.deviceByteOffset(),
@@ -27259,7 +27259,7 @@ test "A4B Metal Q4_0 expert-id linear and routed scatter match host reference" {
     }
 
     const slot: usize = decoder_runtime_linear_slot_capacity - 1;
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_prepare_quantized_linear_slot_no_copy_region(
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_quantized_linear_slot_no_copy_region(
         runtime,
         @backingInt(MetalQuantFormat.q4_0),
         slot,
@@ -27401,7 +27401,7 @@ pub fn decoderRuntimeGlinerBoundaryLinearDevice(
     try requireGlinerBoundaryReady(self.raw_decode_runtime);
     const runtime = self.raw_decode_runtime orelse return null;
     if (hasActiveFrame(runtime)) return error.GlinerBoundaryExternalFrame;
-    if (termite_metal_decode_runtime_ready(runtime) == 0 or !input.isDevice()) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !input.isDevice()) return null;
     if (slot >= decoder_runtime_linear_slot_capacity or rows == 0 or rows > std.math.maxInt(i32)) return null;
     _ = try precision.byteLen(out_dim, in_dim);
     const input_elements = try std.math.mul(usize, rows, in_dim);
@@ -27428,11 +27428,11 @@ pub fn decoderRuntimeGlinerBoundaryLinearDevice(
     errdefer output.deinit();
     // This entry point fixes activation and accumulation precision for every
     // row count. Generic quantized dispatch can select half-operand tiles.
-    const rc = termite_metal_decode_runtime_gliner_boundary_reduced_linear_device(runtime, slot, @backingInt(format), input.deviceHandle(), input.deviceByteOffset(), rows, in_dim, out_dim, output.deviceHandle(), output.deviceByteOffset());
+    const rc = antfly_metal_decode_runtime_gliner_boundary_reduced_linear_device(runtime, slot, @backingInt(format), input.deviceHandle(), input.deviceByteOffset(), rows, in_dim, out_dim, output.deviceHandle(), output.deviceByteOffset());
     return finishDeviceOutput(&output, rc);
 }
 
-extern fn termite_metal_decode_runtime_gliner_boundary_reduced_linear_device(
+extern fn antfly_metal_decode_runtime_gliner_boundary_reduced_linear_device(
     runtime: ?*anyopaque,
     slot: usize,
     format: u32,
@@ -27466,7 +27466,7 @@ pub fn tryApplyQuantizedRuntimeLinearWithOutput(
     destination: ?PreparedDecoderOutput,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     const kind = ensureQuantizedRuntimeLinearSlotPrepared(self, slot, in_dim, out_dim);
     if (kind == .none) return null;
 
@@ -27519,7 +27519,7 @@ pub fn tryApplyQuantizedRuntimeLinearWithOutput(
         const shape = [_]i32{ @intCast(rows), @intCast(out_dim) };
         var output_device = try decoderPreparedOutputBuffer(runtime, rows * out_dim * @sizeOf(f32), &shape, &.{input}, destination);
         errdefer retirePreparedDecoderOutput(&output_device, destination);
-        const device_rc = termite_metal_decode_runtime_apply_quantized_linear_slot_device(
+        const device_rc = antfly_metal_decode_runtime_apply_quantized_linear_slot_device(
             runtime,
             @backingInt(format),
             slot,
@@ -27554,7 +27554,7 @@ pub fn tryApplyQuantizedRuntimeLinearWithOutput(
     errdefer std.heap.c_allocator.free(output);
 
     const rc = switch (kind) {
-        .i2_s => termite_metal_decode_runtime_apply_i2_s_linear_slot(
+        .i2_s => antfly_metal_decode_runtime_apply_i2_s_linear_slot(
             runtime,
             slot,
             input_base,
@@ -27584,7 +27584,7 @@ pub fn tryApplyQuantizedRuntimeLinearWithOutput(
         .iq2_xs,
         .tl1,
         .tl2,
-        => termite_metal_decode_runtime_apply_quantized_linear_slot_host(
+        => antfly_metal_decode_runtime_apply_quantized_linear_slot_host(
             runtime,
             @backingInt(metalQuantFormatForKind(kind)),
             slot,
@@ -27626,7 +27626,7 @@ pub fn tryApplySingleStageQuantizedLinear(
     out_dim: usize,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice() or rows == 0) return null;
     const kind = ensureQuantizedRuntimeLinearSlotPrepared(self, slot, in_dim, out_dim);
     if (!quantizedRuntimeLinearKindHasSingleStageDeviceKernel(kind)) return null;
@@ -27643,7 +27643,7 @@ pub fn tryApplySingleStageQuantizedLinear(
     var output = try MetalTensor.deviceAllocate(runtime, bytes, .private, &.{ @intCast(rows), @intCast(out_dim) });
     var published = false;
     defer if (!published) output.deinit();
-    const rc = termite_metal_decode_runtime_apply_quantized_linear_slot_device(runtime, @backingInt(format), slot, input.deviceHandle(), input.deviceByteOffset(), rows, in_dim, out_dim, output.deviceHandle(), output.deviceByteOffset());
+    const rc = antfly_metal_decode_runtime_apply_quantized_linear_slot_device(runtime, @backingInt(format), slot, input.deviceHandle(), input.deviceByteOffset(), rows, in_dim, out_dim, output.deviceHandle(), output.deviceByteOffset());
     if (!try ordinaryProjectionDispatch(rc)) return null;
     if (!applyRuntimeLinearBiasDevice(self, slot, &output, rows, out_dim)) return error.MetalProjectionBiasDispatchFailed;
     published = true;
@@ -27699,7 +27699,7 @@ pub fn decoderRuntimeApplyPrefillSetupDevice(
 ) !?PrefillSetupResult {
     const trace = traceQuantBlockRequested();
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) {
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) {
         if (trace) std.debug.print("metal-prefill-quant-setup-zig-null reason=runtime-not-ready\n", .{});
         return null;
     }
@@ -27813,7 +27813,7 @@ pub fn decoderRuntimeApplyPrefillSetupDevice(
     var projections = try PrefillProjections.init(runtime, request.rows, request.attention_input_size, if (request.shares_kv) 0 else request.kv_dim, value_norm_present);
     defer projections.deinit();
     const ranges = projections.ranges();
-    const rc = termite_metal_decode_runtime_apply_prefill_quantized_setup_device(
+    const rc = antfly_metal_decode_runtime_apply_prefill_quantized_setup_device(
         runtime,
         @intFromBool(request.shares_kv),
         @backingInt(q_format),
@@ -27892,7 +27892,7 @@ pub fn runPrefillPagedGatedFrameLayerDevice(
 ) !?MetalTensor {
     const trace = traceQuantBlockRequested();
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!hasActiveFrame(self.raw_decode_runtime)) return null;
     if (request.rows == 0 or request.kv_tokens == 0) return null;
     if (block_token_offsets.len == 0 or paged_layer.page_size_tokens == 0) return null;
@@ -28012,7 +28012,7 @@ pub fn runPrefillPagedGatedFrameLayerDevice(
     defer projections.deinit();
     const ranges = projections.ranges();
     const started_at = monotonicNowNs();
-    const rc = termite_metal_decode_runtime_apply_prefill_gated_frame_layer_q8_0_device(
+    const rc = antfly_metal_decode_runtime_apply_prefill_gated_frame_layer_q8_0_device(
         runtime,
         @intFromBool(request.shares_kv),
         @backingInt(q_format),
@@ -28145,7 +28145,7 @@ fn tryApplyQuantizedRuntimeLinearPairWithOutputs(
 ) !?RuntimeLinearPairResult {
     if (slot_a >= decoder_runtime_linear_slot_capacity or slot_b >= decoder_runtime_linear_slot_capacity) return null;
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     const frame_active = hasActiveFrame(self.raw_decode_runtime);
     const kind_a = if (assigned != null) self.raw_linear_slot_runtime_prepared_kind[slot_a] else ensureQuantizedRuntimeLinearSlotPrepared(self, slot_a, in_dim, out_dim);
     const kind_b = if (assigned != null) self.raw_linear_slot_runtime_prepared_kind[slot_b] else ensureQuantizedRuntimeLinearSlotPrepared(self, slot_b, in_dim, out_dim);
@@ -28176,7 +28176,7 @@ fn tryApplyQuantizedRuntimeLinearPairWithOutputs(
         errdefer if (assigned != null) first_device.deinitWithCleanup(current) else first_device.deinit();
         var second_device = if (assigned) |destinations| try destinations.second.retainedCopy() else try MetalTensor.deviceAllocate(runtime, rows * out_dim * @sizeOf(f32), .private, &shape);
         errdefer if (assigned != null) second_device.deinitWithCleanup(current) else second_device.deinit();
-        const device_rc = termite_metal_decode_runtime_apply_quantized_linear_pair_slots_device(
+        const device_rc = antfly_metal_decode_runtime_apply_quantized_linear_pair_slots_device(
             runtime,
             @backingInt(pair_format),
             slot_a,
@@ -28237,7 +28237,7 @@ fn tryApplyQuantizedRuntimeLinearPairWithOutputs(
     const second_out = try std.heap.c_allocator.alloc(f32, rows * out_dim);
     errdefer std.heap.c_allocator.free(second_out);
 
-    const rc = termite_metal_decode_runtime_apply_quantized_linear_pair_slots(
+    const rc = antfly_metal_decode_runtime_apply_quantized_linear_pair_slots(
         runtime,
         @backingInt(pair_format),
         slot_a,
@@ -28289,13 +28289,13 @@ pub fn tryApplyDenseRuntimeLinearWithOutput(
     destination: ?PreparedDecoderOutput,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (slot >= decoder_runtime_linear_slot_capacity or rows == 0 or in_dim == 0 or out_dim == 0) return null;
     if (rows > std.math.maxInt(i32) or in_dim > std.math.maxInt(i32) or out_dim > std.math.maxInt(i32)) return null;
     const output_elements = std.math.mul(usize, rows, out_dim) catch return null;
     const output_bytes = std.math.mul(usize, output_elements, @sizeOf(f32)) catch return null;
     const frame_active = hasActiveFrame(self.raw_decode_runtime);
-    const trace_dense = getenvFlagEnabled("TERMITE_METAL_TRACE_DENSE_LINEAR");
+    const trace_dense = getenvFlagEnabled("ANTFLY_METAL_TRACE_DENSE_LINEAR");
     if (self.raw_linear_slot_kinds[slot] != .dense) {
         if (trace_dense) std.debug.print("dense-linear-null: slot={d} kind={s} rows={d} in={d} out={d}\n", .{ slot, @tagName(self.raw_linear_slot_kinds[slot]), rows, in_dim, out_dim });
         return null;
@@ -28323,7 +28323,7 @@ pub fn tryApplyDenseRuntimeLinearWithOutput(
 
     var input_mut = try input.readView();
     defer input_mut.deinit();
-    const rc = termite_metal_decode_runtime_apply_linear_multi_row(
+    const rc = antfly_metal_decode_runtime_apply_linear_multi_row(
         runtime,
         slot,
         try tensorHostConstPtr(&input_mut),
@@ -28395,7 +28395,7 @@ inline fn applyDenseLinearInto(
     output: MetalTensor,
 ) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     if (slot >= decoder_runtime_linear_slot_capacity or rows == 0 or in_dim == 0 or out_dim == 0) return false;
     if (!rawLinearSlotPrepared(self, slot) or self.raw_linear_slot_kinds[slot] != .dense or
         self.raw_linear_slot_in_dims[slot] != in_dim or self.raw_linear_slot_out_dims[slot] != out_dim)
@@ -28411,9 +28411,9 @@ inline fn applyDenseLinearInto(
     {
         return false;
     }
-    const dispatch = if (assigned_views) antfly_metal_dense_linear_assigned_rows else termite_metal_decode_runtime_apply_linear_multi_row_device;
+    const dispatch = if (assigned_views) antfly_metal_dense_linear_assigned_rows else antfly_metal_decode_runtime_apply_linear_multi_row_device;
     const status = if (single_row_schedule and rows == 1)
-        termite_metal_decode_runtime_apply_linear_device(runtime, slot, input.deviceHandle(), input.deviceByteOffset(), in_dim, out_dim, output.deviceHandle(), output.deviceByteOffset())
+        antfly_metal_decode_runtime_apply_linear_device(runtime, slot, input.deviceHandle(), input.deviceByteOffset(), in_dim, out_dim, output.deviceHandle(), output.deviceByteOffset())
     else
         dispatch(runtime, slot, input.deviceHandle(), input.deviceByteOffset(), rows, in_dim, out_dim, output.deviceHandle(), output.deviceByteOffset());
     return if (strict_dispatch) assignedDenseDispatch(status) else status == 0;
@@ -28431,7 +28431,7 @@ pub fn tryApplyDenseRuntimeMlp2(
     activation: ops.DecoderRuntimeActivationKind,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice()) return null;
     if (first_slot >= decoder_runtime_linear_slot_capacity or second_slot >= decoder_runtime_linear_slot_capacity) return null;
     if (self.raw_linear_slot_kinds[first_slot] != .dense or self.raw_linear_slot_kinds[second_slot] != .dense) return null;
@@ -28443,7 +28443,7 @@ pub fn tryApplyDenseRuntimeMlp2(
     const shape = [_]i32{ @intCast(rows), @intCast(out_dim) };
     var output_device = try MetalTensor.deviceAllocate(runtime, rows * out_dim * @sizeOf(f32), .private, &shape);
     errdefer output_device.deinit();
-    const rc = termite_metal_decode_runtime_apply_dense_mlp2_device(
+    const rc = antfly_metal_decode_runtime_apply_dense_mlp2_device(
         runtime,
         first_slot,
         second_slot,
@@ -28474,7 +28474,7 @@ pub fn tryApplyDenseRuntimeFfnLayerNorm(
     activation: ops.DecoderRuntimeActivationKind,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice() or !residual.isDevice()) return null;
     if (rows == 0 or hidden_size == 0 or intermediate_size == 0 or
         rows > std.math.maxInt(i32) or hidden_size > std.math.maxInt(i32) or intermediate_size > std.math.maxInt(i32)) return null;
@@ -28496,7 +28496,7 @@ pub fn tryApplyDenseRuntimeFfnLayerNorm(
     const shape = [_]i32{ @intCast(rows), @intCast(hidden_size) };
     var output_device = try MetalTensor.deviceAllocate(runtime, output_bytes, .private, &shape);
     errdefer output_device.deinit();
-    const rc = termite_metal_decode_runtime_apply_dense_ffn_layer_norm_device(
+    const rc = antfly_metal_decode_runtime_apply_dense_ffn_layer_norm_device(
         runtime,
         first_slot,
         second_slot,
@@ -28529,7 +28529,7 @@ pub fn tryApplyDenseRuntimeLinearLayerNorm(
     eps: f32,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice() or !residual.isDevice()) return null;
     if (rows == 0 or in_dim == 0 or hidden_size == 0 or
         rows > std.math.maxInt(i32) or in_dim > std.math.maxInt(i32) or hidden_size > std.math.maxInt(i32)) return null;
@@ -28548,7 +28548,7 @@ pub fn tryApplyDenseRuntimeLinearLayerNorm(
     const shape = [_]i32{ @intCast(rows), @intCast(hidden_size) };
     var output_device = try MetalTensor.deviceAllocate(runtime, output_bytes, .private, &shape);
     errdefer output_device.deinit();
-    const rc = termite_metal_decode_runtime_apply_dense_linear_layer_norm_device(
+    const rc = antfly_metal_decode_runtime_apply_dense_linear_layer_norm_device(
         runtime,
         linear_slot,
         layer_norm_slot,
@@ -28582,7 +28582,7 @@ pub fn decoderRuntimeApplyDenseLinearLayerNormInto(
     output: MetalTensor,
 ) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0 or !hasActiveFrame(runtime)) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !hasActiveFrame(runtime)) return false;
     if (linear_slot >= decoder_runtime_linear_slot_capacity or layer_norm_slot >= decoder_runtime_layer_norm_slot_capacity or
         rows == 0 or in_dim == 0 or hidden_size == 0)
     {
@@ -28606,7 +28606,7 @@ pub fn decoderRuntimeApplyDenseLinearLayerNormInto(
     {
         return false;
     }
-    return termite_metal_decode_runtime_apply_dense_linear_layer_norm_device(
+    return antfly_metal_decode_runtime_apply_dense_linear_layer_norm_device(
         runtime,
         linear_slot,
         layer_norm_slot,
@@ -28635,7 +28635,7 @@ pub fn tryApplyQuantizedRuntimeLinearLayerNorm(
     eps: f32,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice() or !residual.isDevice()) return null;
     if (linear_slot >= decoder_runtime_linear_slot_capacity or layer_norm_slot >= decoder_runtime_layer_norm_slot_capacity) return null;
     if (self.raw_linear_slot_kinds[linear_slot] != .quantized) return null;
@@ -28658,7 +28658,7 @@ pub fn tryApplyQuantizedRuntimeLinearLayerNorm(
     const shape = [_]i32{ @intCast(rows), @intCast(hidden_size) };
     var output_device = try MetalTensor.deviceAllocate(runtime, rows * hidden_size * @sizeOf(f32), .private, &shape);
     errdefer output_device.deinit();
-    const rc = termite_metal_decode_runtime_apply_quantized_linear_layer_norm_device(
+    const rc = antfly_metal_decode_runtime_apply_quantized_linear_layer_norm_device(
         runtime,
         @backingInt(format),
         linear_slot,
@@ -28691,7 +28691,7 @@ pub fn tryApplyQuantizedRuntimeFfnLayerNorm(
     activation: ops.DecoderRuntimeActivationKind,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice() or !residual.isDevice()) return null;
     if (first_slot >= decoder_runtime_linear_slot_capacity or
         second_slot >= decoder_runtime_linear_slot_capacity or
@@ -28725,7 +28725,7 @@ pub fn tryApplyQuantizedRuntimeFfnLayerNorm(
     const shape = [_]i32{ @intCast(rows), @intCast(hidden_size) };
     var output_device = try MetalTensor.deviceAllocate(runtime, rows * hidden_size * @sizeOf(f32), .private, &shape);
     errdefer output_device.deinit();
-    const rc = termite_metal_decode_runtime_apply_quantized_ffn_layer_norm_device(
+    const rc = antfly_metal_decode_runtime_apply_quantized_ffn_layer_norm_device(
         runtime,
         @backingInt(first_format),
         @backingInt(second_format),
@@ -28807,7 +28807,7 @@ pub fn tryApplyDenseRuntimeLinearPair(
 ) !?RuntimeLinearPairResult {
     if (slot_a >= decoder_runtime_linear_slot_capacity or slot_b >= decoder_runtime_linear_slot_capacity) return null;
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     const frame_active = hasActiveFrame(self.raw_decode_runtime);
     if (self.raw_linear_slot_kinds[slot_a] != .dense or self.raw_linear_slot_kinds[slot_b] != .dense) return null;
     if (rows == 0 or out_dim == 0 or in_dim == 0 or rows > std.math.maxInt(i32) or
@@ -28829,8 +28829,8 @@ pub fn tryApplyDenseRuntimeLinearPair(
             if (width > std.math.maxInt(u32)) return null;
             var scratch = try MetalTensor.deviceAllocate(runtime, try std.math.mul(usize, first.deviceByteLen(), 2), .private, &.{ @intCast(rows), 2, @intCast(out_dim) });
             defer scratch.deinit();
-            break :dispatch termite_metal_decode_runtime_apply_dense_linear_pair_slots_assigned_device(runtime, slot_a, slot_b, input.deviceHandle(), input.deviceByteOffset(), rows, in_dim, out_dim, first.deviceHandle(), first.deviceByteOffset(), second.deviceHandle(), second.deviceByteOffset(), scratch.deviceHandle(), scratch.deviceByteOffset());
-        } else termite_metal_decode_runtime_apply_linear_pair_slots_device(runtime, slot_a, slot_b, input.deviceHandle(), input.deviceByteOffset(), rows, in_dim, out_dim, first.deviceHandle(), first.deviceByteOffset(), second.deviceHandle(), second.deviceByteOffset());
+            break :dispatch antfly_metal_decode_runtime_apply_dense_linear_pair_slots_assigned_device(runtime, slot_a, slot_b, input.deviceHandle(), input.deviceByteOffset(), rows, in_dim, out_dim, first.deviceHandle(), first.deviceByteOffset(), second.deviceHandle(), second.deviceByteOffset(), scratch.deviceHandle(), scratch.deviceByteOffset());
+        } else antfly_metal_decode_runtime_apply_linear_pair_slots_device(runtime, slot_a, slot_b, input.deviceHandle(), input.deviceByteOffset(), rows, in_dim, out_dim, first.deviceHandle(), first.deviceByteOffset(), second.deviceHandle(), second.deviceByteOffset());
         const dtype_declined = !use_packed and status == -16;
         if (!dtype_declined and try ordinaryProjectionDispatch(status)) {
             published = true;
@@ -28849,7 +28849,7 @@ pub fn tryApplyDenseRuntimeLinearPair(
     const second_out = try std.heap.c_allocator.alloc(f32, rows * out_dim);
     errdefer std.heap.c_allocator.free(second_out);
 
-    const rc = termite_metal_decode_runtime_apply_linear_pair_slots(
+    const rc = antfly_metal_decode_runtime_apply_linear_pair_slots(
         runtime,
         slot_a,
         slot_b,
@@ -28896,7 +28896,7 @@ inline fn encodeDenseLinearQkvDevice(
     kv_dim: usize,
     outputs: [3]MetalTensor,
 ) c_int {
-    return termite_metal_decode_runtime_apply_linear_qkv_slots_device(
+    return antfly_metal_decode_runtime_apply_linear_qkv_slots_device(
         runtime,
         slots[0],
         slots[1],
@@ -28929,13 +28929,13 @@ pub fn tryApplyDenseRuntimeLinearQkvInto(
     v_out: MetalTensor,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (in_dim == 0 or q_out_dim == 0 or kv_out_dim == 0 or in_dim > std.math.maxInt(i32) or q_out_dim > std.math.maxInt(i32) or kv_out_dim > std.math.maxInt(i32)) return null;
     const slots = [3]usize{ q_slot, k_slot, v_slot };
     if (!denseLinearQkvSlotsReady(self, slots, in_dim, q_out_dim, kv_out_dim)) return null;
     if (q_slot == k_slot or q_slot == v_slot or k_slot == v_slot) return null;
     for (slots) |slot| {
-        if (termite_metal_decode_runtime_linear_slot_dtype(runtime, slot) != @backingInt(DenseLinearSlotDtype.f32)) return null;
+        if (antfly_metal_decode_runtime_linear_slot_dtype(runtime, slot) != @backingInt(DenseLinearSlotDtype.f32)) return null;
     }
     if (!denseRegionShape(input, 1, in_dim) or !denseRegionShape(k_out, 1, kv_out_dim) or !denseRegionShape(v_out, 1, kv_out_dim)) return null;
     const q_shape = [_]i32{ 1, @intCast(q_out_dim) };
@@ -28960,7 +28960,7 @@ pub fn tryApplyDenseRuntimeLinearQkv(
     kv_out_dim: usize,
 ) !?RuntimeLinearTripleResult {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (q_slot >= decoder_runtime_linear_slot_capacity or k_slot >= decoder_runtime_linear_slot_capacity or v_slot >= decoder_runtime_linear_slot_capacity) return null;
     if (rows == 0 or in_dim == 0 or q_out_dim == 0 or kv_out_dim == 0 or
         rows > std.math.maxInt(i32) or in_dim > std.math.maxInt(i32) or
@@ -28976,7 +28976,7 @@ pub fn tryApplyDenseRuntimeLinearQkv(
     if (input.ndim() != 2 or input.dim(0) <= 0 or input.dim(1) <= 0 or
         @as(usize, @intCast(input.dim(0))) != rows or @as(usize, @intCast(input.dim(1))) != in_dim) return null;
 
-    const use_packed = rows > 1 and frame_active and !getenvBool("TERMITE_METAL_DISABLE_DENSE_QKV_PACKED");
+    const use_packed = rows > 1 and frame_active and !getenvBool("ANTFLY_METAL_DISABLE_DENSE_QKV_PACKED");
     if (input.isDevice() and (rows == 1 or use_packed)) {
         var planes = try projectionPlanes(runtime, rows, [3]usize{ q_out_dim, kv_out_dim, kv_out_dim });
         var published = false;
@@ -28991,7 +28991,7 @@ pub fn tryApplyDenseRuntimeLinearQkv(
             // The bridge consumes the scratch as an unshaped byte range.
             var scratch = try MetalTensor.deviceAllocate(runtime, packed_bytes, .private, &.{});
             defer scratch.deinit();
-            break :dispatch termite_metal_decode_runtime_apply_dense_linear_qkv_slots_assigned_device(runtime, q_slot, k_slot, v_slot, input.deviceHandle(), input.deviceByteOffset(), rows, in_dim, q_out_dim, kv_out_dim, q.deviceHandle(), q.deviceByteOffset(), k.deviceHandle(), k.deviceByteOffset(), v.deviceHandle(), v.deviceByteOffset(), scratch.deviceHandle(), scratch.deviceByteOffset());
+            break :dispatch antfly_metal_decode_runtime_apply_dense_linear_qkv_slots_assigned_device(runtime, q_slot, k_slot, v_slot, input.deviceHandle(), input.deviceByteOffset(), rows, in_dim, q_out_dim, kv_out_dim, q.deviceHandle(), q.deviceByteOffset(), k.deviceHandle(), k.deviceByteOffset(), v.deviceHandle(), v.deviceByteOffset(), scratch.deviceHandle(), scratch.deviceByteOffset());
         } else encodeDenseLinearQkvDevice(runtime, .{ q_slot, k_slot, v_slot }, input, rows, in_dim, q_out_dim, kv_out_dim, planes);
         // The single-row bridge rejects non-F32 slots with -18 before encoding.
         if (!(rows == 1 and status == -18) and try ordinaryProjectionDispatch(status)) {
@@ -29032,7 +29032,7 @@ pub fn tryApplyDenseRuntimeLinearQkv(
     const v_out = try std.heap.c_allocator.alloc(f32, kv_elements);
     errdefer std.heap.c_allocator.free(v_out);
 
-    const rc = termite_metal_decode_runtime_apply_linear_qkv_slots(
+    const rc = antfly_metal_decode_runtime_apply_linear_qkv_slots(
         runtime,
         q_slot,
         k_slot,
@@ -29084,7 +29084,7 @@ pub fn tryApplyQuantizedCacheLinearInto(self: anytype, slot: usize, input: Metal
 
 fn tryApplyQuantizedLinearInto(comptime strict_dispatch: bool, self: anytype, slot: usize, input: MetalTensor, rows: usize, in_dim: usize, out_dim: usize, out: MetalTensor) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     if (slot >= decoder_runtime_linear_slot_capacity or rows == 0 or in_dim == 0 or out_dim == 0) return false;
     if (self.raw_linear_slot_kinds[slot] != .quantized) return false;
     if (!input.isDevice() or !out.isDevice()) return false;
@@ -29110,7 +29110,7 @@ fn quantizedLinearIntoFormat(self: anytype, slot: usize, kind: RawQuantizedRunti
 }
 
 fn dispatchQuantizedLinearInto(comptime strict_dispatch: bool, self: anytype, runtime: *RawMetalDecodeRuntime, format: MetalQuantFormat, slot: usize, input: MetalTensor, rows: usize, in_dim: usize, out_dim: usize, out: MetalTensor) !bool {
-    const rc = termite_metal_decode_runtime_apply_quantized_linear_slot_device(
+    const rc = antfly_metal_decode_runtime_apply_quantized_linear_slot_device(
         runtime,
         @backingInt(format),
         slot,
@@ -29146,7 +29146,7 @@ pub fn tryApplyQuantizedRuntimeLinearQkvInto(
     v_out: MetalTensor,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (q_slot >= decoder_runtime_linear_slot_capacity or k_slot >= decoder_runtime_linear_slot_capacity or v_slot >= decoder_runtime_linear_slot_capacity) return null;
     if (in_dim == 0 or q_out_dim == 0 or kv_out_dim == 0) return null;
     if (self.raw_linear_slot_kinds[q_slot] != .quantized or self.raw_linear_slot_kinds[k_slot] != .quantized or self.raw_linear_slot_kinds[v_slot] != .quantized) return null;
@@ -29173,7 +29173,7 @@ pub fn tryApplyQuantizedRuntimeLinearQkvInto(
         const q_shape = [_]i32{ 1, @intCast(q_out_dim) };
         var q_device = try MetalTensor.deviceAllocate(runtime, q_out_dim * @sizeOf(f32), .private, &q_shape);
         errdefer q_device.deinit();
-        const rc = termite_metal_decode_runtime_apply_quantized_linear_qkv_slots_device(
+        const rc = antfly_metal_decode_runtime_apply_quantized_linear_qkv_slots_device(
             runtime,
             @backingInt(formats[0]),
             @backingInt(formats[1]),
@@ -29194,7 +29194,7 @@ pub fn tryApplyQuantizedRuntimeLinearQkvInto(
             v_out.deviceHandle(),
             v_out.deviceByteOffset(),
         );
-        // See TERMITE_METAL_QKV_COMMAND_FAILED in metal_kernels.m.
+        // See ANTFLY_METAL_QKV_COMMAND_FAILED in metal_kernels.m.
         if (rc == -100) return error.MetalProjectionIncomplete;
         if (rc == 0) {
             var k_mut = k_out;
@@ -29237,7 +29237,7 @@ pub fn tryApplyQuantizedRuntimeLinearQkv(
         q8_0,
     };
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     const frame_active = hasActiveFrame(self.raw_decode_runtime);
     const q_kind = ensureQuantizedRuntimeLinearSlotPrepared(self, q_slot, in_dim, q_out_dim);
     const k_kind = ensureQuantizedRuntimeLinearSlotPrepared(self, k_slot, in_dim, kv_out_dim);
@@ -29285,7 +29285,7 @@ pub fn tryApplyQuantizedRuntimeLinearQkv(
         var v_device = try MetalTensor.deviceAllocate(runtime, rows * kv_out_dim * @sizeOf(f32), .private, &kv_shape);
         errdefer v_device.deinit();
         const device_rc = switch (device_case) {
-            .q4_0 => termite_metal_decode_runtime_apply_quantized_linear_qkv_slots_device(
+            .q4_0 => antfly_metal_decode_runtime_apply_quantized_linear_qkv_slots_device(
                 runtime,
                 @backingInt(MetalQuantFormat.q4_0),
                 @backingInt(MetalQuantFormat.q4_0),
@@ -29306,7 +29306,7 @@ pub fn tryApplyQuantizedRuntimeLinearQkv(
                 v_device.deviceHandle(),
                 v_device.deviceByteOffset(),
             ),
-            .q4_q4 => termite_metal_decode_runtime_apply_quantized_linear_qkv_slots_device(
+            .q4_q4 => antfly_metal_decode_runtime_apply_quantized_linear_qkv_slots_device(
                 runtime,
                 @backingInt(MetalQuantFormat.q4_k),
                 @backingInt(MetalQuantFormat.q4_k),
@@ -29327,7 +29327,7 @@ pub fn tryApplyQuantizedRuntimeLinearQkv(
                 v_device.deviceHandle(),
                 v_device.deviceByteOffset(),
             ),
-            .q5_q4 => termite_metal_decode_runtime_apply_quantized_linear_qkv_slots_device(
+            .q5_q4 => antfly_metal_decode_runtime_apply_quantized_linear_qkv_slots_device(
                 runtime,
                 @backingInt(MetalQuantFormat.q5_k),
                 @backingInt(MetalQuantFormat.q4_k),
@@ -29348,7 +29348,7 @@ pub fn tryApplyQuantizedRuntimeLinearQkv(
                 v_device.deviceHandle(),
                 v_device.deviceByteOffset(),
             ),
-            .q8_0 => termite_metal_decode_runtime_apply_quantized_linear_qkv_slots_device(
+            .q8_0 => antfly_metal_decode_runtime_apply_quantized_linear_qkv_slots_device(
                 runtime,
                 @backingInt(MetalQuantFormat.q8_0),
                 @backingInt(MetalQuantFormat.q8_0),
@@ -29431,7 +29431,7 @@ pub fn tryApplyQuantizedRuntimeLinearQkv(
     errdefer std.heap.c_allocator.free(v_out);
 
     const rc = switch (host_case) {
-        .q4_0 => termite_metal_decode_runtime_apply_quantized_q_kv_pair_linear_qkv_slots(
+        .q4_0 => antfly_metal_decode_runtime_apply_quantized_q_kv_pair_linear_qkv_slots(
             runtime,
             @backingInt(MetalQuantFormat.q4_0),
             @backingInt(MetalQuantFormat.q4_0),
@@ -29447,7 +29447,7 @@ pub fn tryApplyQuantizedRuntimeLinearQkv(
             k_out.ptr,
             v_out.ptr,
         ),
-        .q4_q4 => termite_metal_decode_runtime_apply_quantized_q_kv_pair_linear_qkv_slots(
+        .q4_q4 => antfly_metal_decode_runtime_apply_quantized_q_kv_pair_linear_qkv_slots(
             runtime,
             @backingInt(MetalQuantFormat.q4_k),
             @backingInt(MetalQuantFormat.q4_k),
@@ -29463,7 +29463,7 @@ pub fn tryApplyQuantizedRuntimeLinearQkv(
             k_out.ptr,
             v_out.ptr,
         ),
-        .q5_q4 => termite_metal_decode_runtime_apply_quantized_q_kv_pair_linear_qkv_slots(
+        .q5_q4 => antfly_metal_decode_runtime_apply_quantized_q_kv_pair_linear_qkv_slots(
             runtime,
             @backingInt(MetalQuantFormat.q5_k),
             @backingInt(MetalQuantFormat.q4_k),
@@ -29519,7 +29519,7 @@ pub fn tryApplyBatchInvariantRuntimeLinearQkv(
     q_dim: usize,
     kv_dim: usize,
 ) !?RuntimeLinearTripleResult {
-    if (!getenvFlagEnabled("TERMITE_METAL_Q4_0_BATCH_INVARIANT") or rows < 2 or rows > 4) return null;
+    if (!getenvFlagEnabled("ANTFLY_METAL_Q4_0_BATCH_INVARIANT") or rows < 2 or rows > 4) return null;
     for ([_]usize{ q_slot, k_slot, v_slot }, 0..) |slot, index| {
         if (slot >= decoder_runtime_linear_slot_capacity or !self.raw_linear_slot_bias_is_zero[slot] or
             ensureQuantizedRuntimeLinearSlotPrepared(self, slot, in_dim, if (index == 0) q_dim else kv_dim) != .q4_0) return null;
@@ -29539,7 +29539,7 @@ pub fn tryApplyGroupedQuantizedLinearQkv(
     kv_out_dim: usize,
 ) !?RuntimeLinearTripleResult {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice() or rows == 0) return null;
     const q_kind = ensureQuantizedRuntimeLinearSlotPrepared(self, q_slot, in_dim, q_out_dim);
     const k_kind = ensureQuantizedRuntimeLinearSlotPrepared(self, k_slot, in_dim, kv_out_dim);
@@ -29584,9 +29584,9 @@ pub fn tryRawPostGateI2SResidualHost(
     output: [*c]f32,
 ) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     if (!ensureI2SRuntimeLinearSlotPrepared(self, down_linear_slot, intermediate_size, hidden_size)) return false;
-    return termite_metal_decode_runtime_apply_rms_norm_i2_s_linear_residual_slot(
+    return antfly_metal_decode_runtime_apply_rms_norm_i2_s_linear_residual_slot(
         runtime,
         input,
         residual,
@@ -29605,7 +29605,7 @@ pub fn tryRawQuantizedGatedFfnResidualHost(
     logged_unsupported_type: *bool,
 ) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     const none = std.math.maxInt(usize);
     if (request.gate_linear_slot >= decoder_runtime_linear_slot_capacity or
         request.up_linear_slot >= decoder_runtime_linear_slot_capacity or
@@ -29644,7 +29644,7 @@ pub fn tryRawQuantizedGatedFfnResidualHost(
             stats.quantized_gated_ffn_runtime_failures += 1;
             return false;
         }
-        const mixed_rc = termite_metal_decode_runtime_apply_gated_ffn_residual_q4_k_pair_q5_k_down_slots(
+        const mixed_rc = antfly_metal_decode_runtime_apply_gated_ffn_residual_q4_k_pair_q5_k_down_slots(
             runtime,
             request.input,
             request.residual,
@@ -29676,7 +29676,7 @@ pub fn tryRawQuantizedGatedFfnResidualHost(
             stats.quantized_gated_ffn_runtime_failures += 1;
             return false;
         }
-        const mixed_rc = termite_metal_decode_runtime_apply_gated_ffn_residual_q4_k_pair_q6_k_down_slots(
+        const mixed_rc = antfly_metal_decode_runtime_apply_gated_ffn_residual_q4_k_pair_q6_k_down_slots(
             runtime,
             request.input,
             request.residual,
@@ -29708,7 +29708,7 @@ pub fn tryRawQuantizedGatedFfnResidualHost(
             stats.quantized_gated_ffn_runtime_failures += 1;
             return false;
         }
-        const mixed_rc = termite_metal_decode_runtime_apply_gated_ffn_residual_q4_0_pair_q8_0_down_slots(
+        const mixed_rc = antfly_metal_decode_runtime_apply_gated_ffn_residual_q4_0_pair_q8_0_down_slots(
             runtime,
             request.input,
             request.residual,
@@ -29749,7 +29749,7 @@ pub fn tryRawQuantizedGatedFfnResidualHost(
             stats.quantized_gated_ffn_runtime_failures += 1;
             return false;
         }
-        const rc = termite_metal_decode_runtime_apply_gated_ffn_residual_ternary_slots(
+        const rc = antfly_metal_decode_runtime_apply_gated_ffn_residual_ternary_slots(
             runtime,
             request.input,
             request.residual,
@@ -29777,7 +29777,7 @@ pub fn tryRawQuantizedGatedFfnResidualHost(
                     stats.quantized_gated_ffn_runtime_failures += 1;
                     break :blk false;
                 }
-                const rc = termite_metal_decode_runtime_apply_gated_ffn_residual_i2_s_slots(
+                const rc = antfly_metal_decode_runtime_apply_gated_ffn_residual_i2_s_slots(
                     runtime,
                     request.input,
                     request.residual,
@@ -29810,7 +29810,7 @@ pub fn tryRawQuantizedGatedFfnResidualHost(
                     var row: usize = 0;
                     while (row < request.rows) : (row += 1) {
                         const hidden_offset = row * request.hidden_size;
-                        const row_rc = termite_metal_decode_runtime_apply_gated_ffn_residual_q8_0_slots(
+                        const row_rc = antfly_metal_decode_runtime_apply_gated_ffn_residual_q8_0_slots(
                             runtime,
                             input_ptr + hidden_offset,
                             residual_ptr + hidden_offset,
@@ -29829,7 +29829,7 @@ pub fn tryRawQuantizedGatedFfnResidualHost(
                         if (row_rc != 0) break :rc row_rc;
                     }
                     break :rc 0;
-                } else termite_metal_decode_runtime_apply_gated_ffn_residual_q8_0_slots(
+                } else antfly_metal_decode_runtime_apply_gated_ffn_residual_q8_0_slots(
                     runtime,
                     request.input,
                     request.residual,
@@ -29872,7 +29872,7 @@ pub fn tryRawQuantizedGatedFfnResidualHost(
                     stats.quantized_gated_ffn_runtime_failures += 1;
                     break :blk false;
                 }
-                const rc = termite_metal_decode_runtime_apply_gated_ffn_residual_q4_k_slots(
+                const rc = antfly_metal_decode_runtime_apply_gated_ffn_residual_q4_k_slots(
                     runtime,
                     request.input,
                     request.residual,
@@ -29899,7 +29899,7 @@ pub fn tryRawQuantizedGatedFfnResidualHost(
                     stats.quantized_gated_ffn_runtime_failures += 1;
                     break :blk false;
                 }
-                const rc = termite_metal_decode_runtime_apply_gated_ffn_residual_q6_k_slots(
+                const rc = antfly_metal_decode_runtime_apply_gated_ffn_residual_q6_k_slots(
                     runtime,
                     request.input,
                     request.residual,
@@ -29972,12 +29972,12 @@ pub fn tryDeviceQuantizedGatedFfnResidual(
     stats: anytype,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice() or !residual.isDevice()) return null;
     // Q8_0 multi-row requests take the batched device encode; qualification
     // gates (oracle cosine + batch-vs-single) cover its parity. Other quant
     // formats still encode one row at a time pending their own coverage;
-    // TERMITE_METAL_FORCE_Q8_0_GATED_FFN_ROWWISE restores the row loop.
+    // ANTFLY_METAL_FORCE_Q8_0_GATED_FFN_ROWWISE restores the row loop.
     if (request.gate_linear_slot >= decoder_runtime_linear_slot_capacity or
         request.up_linear_slot >= decoder_runtime_linear_slot_capacity or
         request.down_linear_slot >= decoder_runtime_linear_slot_capacity)
@@ -30017,11 +30017,11 @@ pub fn tryDeviceQuantizedGatedFfnResidual(
     const q4_0_q6_k = gate_kind == .q4_0 and up_kind == .q4_0 and down_kind == .q6_k;
     const all_q4_k_high_row = gate_kind == .q4_k and up_kind == .q4_k and down_kind == .q4_k and
         request.rows > 64 and request.rows <= 4096 and
-        getenvFlagEnabled("TERMITE_METAL_ENABLE_Q4_K_HIGH_ROW_MM") and
-        !getenvFlagEnabled("TERMITE_METAL_DISABLE_Q4_K_HIGH_ROW_MM") and
-        getenvFlagEnabled("TERMITE_METAL_ENABLE_Q4_K_HIGH_ROW_FUSED_FFN") and
-        !getenvFlagEnabled("TERMITE_METAL_DISABLE_Q4_K_HIGH_ROW_FUSED_FFN");
-    if (request.rows == 1 and all_q4_0 and getenvFlagEnabled("TERMITE_METAL_DISABLE_GATED_FFN_RESIDUAL_SINGLE_ROW")) {
+        getenvFlagEnabled("ANTFLY_METAL_ENABLE_Q4_K_HIGH_ROW_MM") and
+        !getenvFlagEnabled("ANTFLY_METAL_DISABLE_Q4_K_HIGH_ROW_MM") and
+        getenvFlagEnabled("ANTFLY_METAL_ENABLE_Q4_K_HIGH_ROW_FUSED_FFN") and
+        !getenvFlagEnabled("ANTFLY_METAL_DISABLE_Q4_K_HIGH_ROW_FUSED_FFN");
+    if (request.rows == 1 and all_q4_0 and getenvFlagEnabled("ANTFLY_METAL_DISABLE_GATED_FFN_RESIDUAL_SINGLE_ROW")) {
         return null;
     }
     if (!all_q8_0 and !all_q4_0 and !q4_0_q6_k and !all_q4_k_high_row) {
@@ -30113,7 +30113,7 @@ pub fn tryDeviceQuantizedGatedFfnResidual(
         return result;
     }
 
-    const multirow_q4 = !getenvFlagEnabled("TERMITE_METAL_DISABLE_GEMMA4_BATCHED_Q4_FFN") and
+    const multirow_q4 = !getenvFlagEnabled("ANTFLY_METAL_DISABLE_GEMMA4_BATCHED_Q4_FFN") and
         (if (@hasField(@TypeOf(request), "multirow_q4")) request.multirow_q4 else getenvFlagEnabled("ANTFLY_GEMMA4_METAL_BATCHED_Q4_FFN") or getenvFlagEnabled("ANTFLY_GEMMA4_METAL_OCR_MULTIROW"));
     const none = std.math.maxInt(usize);
     const out_shape = [_]i32{ @intCast(request.rows), @intCast(request.hidden_size) };
@@ -30133,7 +30133,7 @@ pub fn tryDeviceQuantizedGatedFfnResidual(
     const residual_handle = residual.deviceHandle();
     const output_handle = output.deviceHandle();
     const row_bytes = request.hidden_size * @sizeOf(f32);
-    const rc = if (all_q4_k_high_row) termite_metal_decode_runtime_apply_gated_ffn_residual_q4_k_slots_device(
+    const rc = if (all_q4_k_high_row) antfly_metal_decode_runtime_apply_gated_ffn_residual_q4_k_slots_device(
         runtime,
         input_handle,
         input.deviceByteOffset(),
@@ -30152,8 +30152,8 @@ pub fn tryDeviceQuantizedGatedFfnResidual(
         output_handle,
         output.deviceByteOffset(),
     ) else if (request.rows > 1 and all_q8_0 and
-        !getenvFlagEnabled("TERMITE_METAL_FORCE_Q8_0_GATED_FFN_ROWWISE"))
-        termite_metal_decode_runtime_apply_gated_ffn_residual_q8_0_slots_device(
+        !getenvFlagEnabled("ANTFLY_METAL_FORCE_Q8_0_GATED_FFN_ROWWISE"))
+        antfly_metal_decode_runtime_apply_gated_ffn_residual_q8_0_slots_device(
             runtime,
             input_handle,
             input.deviceByteOffset(),
@@ -30175,16 +30175,16 @@ pub fn tryDeviceQuantizedGatedFfnResidual(
     else if (request.rows > 1 and request.rows <= 8 and (all_q4_0 or q4_0_q6_k) and
         multirow_q4)
     q4_batch: {
-        const apply: *const @TypeOf(termite_metal_decode_runtime_apply_gated_ffn_residual_q4_0_slots_device) = if (all_q4_0)
-            &termite_metal_decode_runtime_apply_gated_ffn_residual_q4_0_slots_device
+        const apply: *const @TypeOf(antfly_metal_decode_runtime_apply_gated_ffn_residual_q4_0_slots_device) = if (all_q4_0)
+            &antfly_metal_decode_runtime_apply_gated_ffn_residual_q4_0_slots_device
         else
-            &termite_metal_decode_runtime_apply_gated_ffn_residual_q4_0_pair_q6_k_down_slots_device;
+            &antfly_metal_decode_runtime_apply_gated_ffn_residual_q4_0_pair_q6_k_down_slots_device;
         break :q4_batch apply(runtime, input_handle, input.deviceByteOffset(), residual_handle, residual.deviceByteOffset(), request.rows, request.hidden_size, request.intermediate_size, @backingInt(request.activation), request.gate_linear_slot, request.up_linear_slot, request.post_gate_rms_norm_slot orelse none, request.post_down_rms_norm_slot orelse none, request.eps, request.down_linear_slot, output_handle, output.deviceByteOffset());
     } else if (request.rows > 1) rc_blk: {
         var row: usize = 0;
         while (row < request.rows) : (row += 1) {
             const offset = row * row_bytes;
-            const row_rc = if (all_q4_0) termite_metal_decode_runtime_apply_gated_ffn_residual_q4_0_slots_device(
+            const row_rc = if (all_q4_0) antfly_metal_decode_runtime_apply_gated_ffn_residual_q4_0_slots_device(
                 runtime,
                 input_handle,
                 input.deviceByteOffset() + offset,
@@ -30202,7 +30202,7 @@ pub fn tryDeviceQuantizedGatedFfnResidual(
                 request.down_linear_slot,
                 output_handle,
                 output.deviceByteOffset() + offset,
-            ) else if (q4_0_q6_k) termite_metal_decode_runtime_apply_gated_ffn_residual_q4_0_pair_q6_k_down_slots_device(
+            ) else if (q4_0_q6_k) antfly_metal_decode_runtime_apply_gated_ffn_residual_q4_0_pair_q6_k_down_slots_device(
                 runtime,
                 input_handle,
                 input.deviceByteOffset() + offset,
@@ -30220,7 +30220,7 @@ pub fn tryDeviceQuantizedGatedFfnResidual(
                 request.down_linear_slot,
                 output_handle,
                 output.deviceByteOffset() + offset,
-            ) else termite_metal_decode_runtime_apply_gated_ffn_residual_q8_0_slots_device(
+            ) else antfly_metal_decode_runtime_apply_gated_ffn_residual_q8_0_slots_device(
                 runtime,
                 input_handle,
                 input.deviceByteOffset() + offset,
@@ -30242,7 +30242,7 @@ pub fn tryDeviceQuantizedGatedFfnResidual(
             if (row_rc != 0) break :rc_blk row_rc;
         }
         break :rc_blk 0;
-    } else if (all_q4_0) termite_metal_decode_runtime_apply_gated_ffn_residual_q4_0_slots_device(
+    } else if (all_q4_0) antfly_metal_decode_runtime_apply_gated_ffn_residual_q4_0_slots_device(
         runtime,
         input_handle,
         input.deviceByteOffset(),
@@ -30260,7 +30260,7 @@ pub fn tryDeviceQuantizedGatedFfnResidual(
         request.down_linear_slot,
         output_handle,
         output.deviceByteOffset(),
-    ) else if (q4_0_q6_k) termite_metal_decode_runtime_apply_gated_ffn_residual_q4_0_pair_q6_k_down_slots_device(
+    ) else if (q4_0_q6_k) antfly_metal_decode_runtime_apply_gated_ffn_residual_q4_0_pair_q6_k_down_slots_device(
         runtime,
         input_handle,
         input.deviceByteOffset(),
@@ -30278,7 +30278,7 @@ pub fn tryDeviceQuantizedGatedFfnResidual(
         request.down_linear_slot,
         output_handle,
         output.deviceByteOffset(),
-    ) else termite_metal_decode_runtime_apply_gated_ffn_residual_q8_0_slots_device(
+    ) else antfly_metal_decode_runtime_apply_gated_ffn_residual_q8_0_slots_device(
         runtime,
         input_handle,
         input.deviceByteOffset(),
@@ -30311,7 +30311,7 @@ pub fn tryDeviceQuantizedGatedFfn(
     stats: anytype,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice() or request.rows != 1) return null;
     if (request.gate_linear_slot >= decoder_runtime_linear_slot_capacity or
         request.up_linear_slot >= decoder_runtime_linear_slot_capacity or
@@ -30360,7 +30360,7 @@ pub fn tryDeviceQuantizedGatedFfn(
         &shape,
     ) catch return null;
     errdefer output.deinit();
-    const rc = termite_metal_decode_runtime_apply_gated_ffn_q4_0_slots_device(
+    const rc = antfly_metal_decode_runtime_apply_gated_ffn_q4_0_slots_device(
         runtime,
         input.deviceHandle(),
         input.deviceByteOffset(),
@@ -30387,7 +30387,7 @@ pub fn tryDeviceQuantizedGatedFfnGateUp(
     stats: anytype,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice() or request.rows != 1) return null;
     if (request.gate_linear_slot >= decoder_runtime_linear_slot_capacity or
         request.up_linear_slot >= decoder_runtime_linear_slot_capacity)
@@ -30432,7 +30432,7 @@ pub fn tryDeviceQuantizedGatedFfnGateUp(
         &gated_shape,
     ) catch return null;
     errdefer gated.deinit();
-    const rc = termite_metal_decode_runtime_apply_gated_ffn_q4_0_gate_up_slots_device(
+    const rc = antfly_metal_decode_runtime_apply_gated_ffn_q4_0_gate_up_slots_device(
         runtime,
         input.deviceHandle(),
         input.deviceByteOffset(),
@@ -30456,7 +30456,7 @@ pub fn tryDeviceQuantizedGatedFfnDown(
     stats: anytype,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!gated.isDevice() or request.rows != 1) return null;
     if (request.down_linear_slot >= decoder_runtime_linear_slot_capacity) return null;
     if (gated.ndim() != 2 or
@@ -30486,7 +30486,7 @@ pub fn tryDeviceQuantizedGatedFfnDown(
         &shape,
     ) catch return null;
     errdefer output.deinit();
-    const rc = termite_metal_decode_runtime_apply_gated_ffn_q4_0_down_slot_device(
+    const rc = antfly_metal_decode_runtime_apply_gated_ffn_q4_0_down_slot_device(
         runtime,
         gated.deviceHandle(),
         gated.deviceByteOffset(),
@@ -31007,8 +31007,8 @@ pub fn supportsDirectPagedGatedDecoderBlockSlots(self: anytype, request: anytype
 }
 
 fn traceQuantBlockRequested() bool {
-    return getenvBool("TERMITE_METAL_TRACE_QUANT_BLOCK") or
-        getenvBool("TERMITE_METAL_TRACE_Q80_BLOCK");
+    return getenvBool("ANTFLY_METAL_TRACE_QUANT_BLOCK") or
+        getenvBool("ANTFLY_METAL_TRACE_Q80_BLOCK");
 }
 
 fn runAttentionF32GatedDecoderBlockQuantizedDevice(
@@ -31044,7 +31044,7 @@ inline fn encodeQuantizedAttentionBlock(
     const rows = request.query_sequence_len;
     const attention_input_size = request.num_heads * request.head_dim;
     const none = std.math.maxInt(usize);
-    return termite_metal_decode_runtime_apply_attention_f32_gated_block_quantized_device_kv_device(
+    return antfly_metal_decode_runtime_apply_attention_f32_gated_block_quantized_device_kv_device(
         runtime,
         @backingInt(direct_block_format.attention),
         @backingInt(direct_block_format.ffn_gate_up),
@@ -31139,7 +31139,7 @@ fn runAttentionF32QuantizedBlock(
     stats: anytype,
 ) !(if (allocating) ?MetalTensor else bool) {
     const runtime = self.raw_decode_runtime orelse return if (allocating) null else false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return if (allocating) null else false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return if (allocating) null else false;
     if (request.query_sequence_len == 0) return if (allocating) null else false;
     const attention_input_size = request.num_heads * request.head_dim;
     const direct_block_format = directQuantizedBlockFormatForRequest(self, request) orelse return if (allocating) null else false;
@@ -31312,7 +31312,7 @@ fn runAttentionPagedGatedDecoderBlockQuantizedDeviceInto(
     stats: anytype,
 ) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     if (request.query_sequence_len == 0 or request.kv_tokens == 0) return false;
     if (block_token_offsets.len == 0 or paged_layer.page_size_tokens == 0) return false;
     const attention_input_size = request.num_heads * request.head_dim;
@@ -31474,7 +31474,7 @@ fn runCompressedAttentionGatedDecoderBlockQuantizedDevice(
 ) !?MetalTensor {
     const trace = traceQuantBlockRequested();
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) {
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) {
         if (trace) std.debug.print("metal-quant-block-skip layer={d} reason=runtime-not-ready\n", .{request.layer_index});
         return null;
     }
@@ -31550,7 +31550,7 @@ fn runCompressedAttentionGatedDecoderBlockQuantizedDevice(
             },
         );
     }
-    const rc = termite_metal_decode_runtime_apply_attention_gated_block_q8_0_device_kv_device(
+    const rc = antfly_metal_decode_runtime_apply_attention_gated_block_q8_0_device_kv_device(
         runtime,
         CompressedKeyFormat.nativeTag(request.format),
         q_mt.deviceHandle(),
@@ -31811,7 +31811,7 @@ pub fn prepareCompressedAttentionGatedDecoderBlockPlan(
     apply_pair_fn: anytype,
 ) !?PreparedCompressedAttentionGatedDecoderBlockPlan {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (request.attention_linear_slot >= decoder_runtime_linear_slot_capacity or
         request.gate_ffn_linear_slot >= decoder_runtime_linear_slot_capacity or
         request.up_ffn_linear_slot >= decoder_runtime_linear_slot_capacity or
@@ -31981,7 +31981,7 @@ pub fn sliceLastDim2DDevice(self: anytype, tensor: MetalTensor, start: usize, st
         &shape,
     );
     errdefer out.deinit();
-    const rc = termite_metal_buffer_slice_last_dim_2d(
+    const rc = antfly_metal_buffer_slice_last_dim_2d(
         runtime,
         tensor.deviceHandle(),
         tensor.deviceByteOffset(),
@@ -32466,7 +32466,7 @@ pub fn reserveGatheredSpanSuffixViews(
         var v_prefix_dst = try v_storage.retainedView(0, v_prefix_bytes, &v_prefix_shape);
         defer v_prefix_dst.deinit();
         if (k_prefix_bytes != 0 and v_prefix_bytes != 0 and entry.k.deviceHandle() != null and entry.v.deviceHandle() != null) {
-            const rc = termite_metal_buffer_copy_pair(
+            const rc = antfly_metal_buffer_copy_pair(
                 @ptrCast(runtime),
                 entry.k.deviceHandle(),
                 entry.k.deviceByteOffset(),
@@ -32598,7 +32598,7 @@ fn appendGatheredSpanSuffixInPlace(
         if (k_suffix_dst.deviceHandle()) |k_dst_handle| {
             if (v_suffix.deviceHandle()) |v_src_handle| {
                 if (v_suffix_dst.deviceHandle()) |v_dst_handle| {
-                    const rc = termite_metal_buffer_copy_pair(
+                    const rc = antfly_metal_buffer_copy_pair(
                         @ptrCast(runtime),
                         k_src_handle,
                         k_suffix.deviceByteOffset(),
@@ -32909,7 +32909,7 @@ pub fn decoderRuntimeApplyFfnNormInternalWithOutput(
 pub fn runCompressedAttentionResidual(self: anytype, request: anytype, stats: anytype) !?MetalTensor {
     const attention_input_size = request.attention_input_size;
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (request.attention_linear_slot >= decoder_runtime_linear_slot_capacity) return null;
     if (!rawLinearSlotPrepared(self, request.attention_linear_slot)) return null;
     if (self.raw_linear_slot_in_dims[request.attention_linear_slot] != attention_input_size or
@@ -33184,7 +33184,7 @@ pub fn runCompressedAttentionResidual(self: anytype, request: anytype, stats: an
         stats.compressed_attention_residual_update_span_failures += 1;
         return null;
     }
-    if (termite_metal_decode_runtime_update_attention_span(
+    if (antfly_metal_decode_runtime_update_attention_span(
         runtime,
         encoded.ptr,
         v_ptr,
@@ -33201,7 +33201,7 @@ pub fn runCompressedAttentionResidual(self: anytype, request: anytype, stats: an
     var attention_output_owned = true;
     errdefer if (attention_output_owned) std.heap.c_allocator.free(attention_output);
     stats.decoder_runtime_attention_span_calls += 1;
-    if (termite_metal_decode_runtime_attention_span(
+    if (antfly_metal_decode_runtime_attention_span(
         runtime,
         CompressedKeyFormat.nativeTag(request.format),
         q_ptr,
@@ -33331,7 +33331,7 @@ pub fn runCompressedAttentionResidual(self: anytype, request: anytype, stats: an
 
 pub fn runCompressedAttentionDenseDecoderBlockDirect(self: anytype, request: anytype, stats: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (request.attention_linear_slot >= decoder_runtime_linear_slot_capacity or
         request.first_ffn_linear_slot >= decoder_runtime_linear_slot_capacity or
         request.second_ffn_linear_slot >= decoder_runtime_linear_slot_capacity)
@@ -33547,7 +33547,7 @@ pub fn runCompressedAttentionDenseDecoderBlockDirect(self: anytype, request: any
         const out_handle = device_output.deviceHandle().?;
         const out_offset = device_output.deviceByteOffset();
         const apply_started_at = monotonicNowNs();
-        const rc_device = termite_metal_decode_runtime_apply_attention_dense_block_device_kv_device(
+        const rc_device = antfly_metal_decode_runtime_apply_attention_dense_block_device_kv_device(
             runtime,
             CompressedKeyFormat.nativeTag(request.format),
             q_handle,
@@ -33614,7 +33614,7 @@ pub fn runCompressedAttentionDenseDecoderBlockDirect(self: anytype, request: any
     const output = try std.heap.c_allocator.alloc(f32, request.hidden_size);
     errdefer std.heap.c_allocator.free(output);
     const apply_started_at = monotonicNowNs();
-    const rc = termite_metal_decode_runtime_apply_attention_dense_block(
+    const rc = antfly_metal_decode_runtime_apply_attention_dense_block(
         runtime,
         CompressedKeyFormat.nativeTag(request.format),
         q_ptr,
@@ -33657,7 +33657,7 @@ pub fn runCompressedAttentionGatedDecoderBlockDirect(
     stats: anytype,
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (request.attention_linear_slot >= decoder_runtime_linear_slot_capacity or
         request.gate_ffn_linear_slot >= decoder_runtime_linear_slot_capacity or
         request.up_ffn_linear_slot >= decoder_runtime_linear_slot_capacity or
@@ -33720,7 +33720,7 @@ pub fn runCompressedAttentionGatedDecoderBlockDirect(
         var timing: RawAttentionGatedBlockTiming = .{};
         const apply_started_at = monotonicNowNs();
         const rc_device = switch (selected_qkv.source) {
-            .projected_q_only_slot => termite_metal_decode_runtime_apply_attention_gated_block_q_slot_device_kv_device(
+            .projected_q_only_slot => antfly_metal_decode_runtime_apply_attention_gated_block_q_slot_device_kv_device(
                 runtime,
                 CompressedKeyFormat.nativeTag(request.format),
                 q_handle,
@@ -33761,7 +33761,7 @@ pub fn runCompressedAttentionGatedDecoderBlockDirect(
                 out_offset,
                 &timing,
             ),
-            else => termite_metal_decode_runtime_apply_attention_gated_block_device_kv_device(
+            else => antfly_metal_decode_runtime_apply_attention_gated_block_device_kv_device(
                 runtime,
                 CompressedKeyFormat.nativeTag(request.format),
                 q_handle,
@@ -33842,7 +33842,7 @@ pub fn runCompressedAttentionGatedDecoderBlockDirect(
     var timing: RawAttentionGatedBlockTiming = .{};
     const apply_started_at = monotonicNowNs();
     const rc = switch (selected_qkv.source) {
-        .projected_q_only_slot => termite_metal_decode_runtime_apply_attention_gated_block_q_slot(
+        .projected_q_only_slot => antfly_metal_decode_runtime_apply_attention_gated_block_q_slot(
             runtime,
             CompressedKeyFormat.nativeTag(request.format),
             q_ptr,
@@ -33878,7 +33878,7 @@ pub fn runCompressedAttentionGatedDecoderBlockDirect(
             output.ptr,
             &timing,
         ),
-        else => termite_metal_decode_runtime_apply_attention_gated_block(
+        else => antfly_metal_decode_runtime_apply_attention_gated_block(
             runtime,
             CompressedKeyFormat.nativeTag(request.format),
             q_ptr,
@@ -34142,7 +34142,7 @@ pub fn tryRawAttentionResidualHost(
     output: [*c]f32,
 ) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     if (attention_linear_slot >= decoder_runtime_linear_slot_capacity) return false;
     if (!rawLinearSlotPrepared(self, attention_linear_slot)) return false;
     if (self.raw_linear_slot_in_dims[attention_linear_slot] != attention_input_size or self.raw_linear_slot_out_dims[attention_linear_slot] != hidden_size) return false;
@@ -34154,7 +34154,7 @@ pub fn tryRawAttentionResidualHost(
         const native_kind = quantizedRuntimeLinearKind(quantized_storage);
         const specialized_ok = if (native_kind == .tl1 or native_kind == .tl2) blk: {
             if (!try ensureTernaryRuntimeLinearSlot(self, attention_linear_slot, attention_input_size, hidden_size, native_kind)) break :blk false;
-            break :blk termite_metal_decode_runtime_apply_attention_residual_ternary_slot(
+            break :blk antfly_metal_decode_runtime_apply_attention_residual_ternary_slot(
                 runtime,
                 attention_input,
                 attention_pre_linear_rms_norm_slot orelse none,
@@ -34170,7 +34170,7 @@ pub fn tryRawAttentionResidualHost(
             .known => |known| switch (known) {
                 .I2_S => blk: {
                     if (!ensureI2SRuntimeLinearSlotPrepared(self, attention_linear_slot, attention_input_size, hidden_size)) break :blk false;
-                    break :blk termite_metal_decode_runtime_apply_attention_residual_i2_s_slot(
+                    break :blk antfly_metal_decode_runtime_apply_attention_residual_i2_s_slot(
                         runtime,
                         attention_input,
                         attention_pre_linear_rms_norm_slot orelse none,
@@ -34186,7 +34186,7 @@ pub fn tryRawAttentionResidualHost(
                 .Q4_K => blk: {
                     if (attention_input_size % 256 != 0) break :blk false;
                     if (ensureQuantizedRuntimeLinearSlotPrepared(self, attention_linear_slot, attention_input_size, hidden_size) != .q4_k) break :blk false;
-                    break :blk termite_metal_decode_runtime_apply_attention_residual_q4_k_slot(
+                    break :blk antfly_metal_decode_runtime_apply_attention_residual_q4_k_slot(
                         runtime,
                         attention_input,
                         attention_pre_linear_rms_norm_slot orelse none,
@@ -34202,7 +34202,7 @@ pub fn tryRawAttentionResidualHost(
                 .Q5_K => blk: {
                     if (attention_input_size % 256 != 0) break :blk false;
                     if (ensureQuantizedRuntimeLinearSlotPrepared(self, attention_linear_slot, attention_input_size, hidden_size) != .q5_k) break :blk false;
-                    break :blk termite_metal_decode_runtime_apply_attention_residual_q5_k_slot(
+                    break :blk antfly_metal_decode_runtime_apply_attention_residual_q5_k_slot(
                         runtime,
                         attention_input,
                         attention_pre_linear_rms_norm_slot orelse none,
@@ -34219,7 +34219,7 @@ pub fn tryRawAttentionResidualHost(
                     if (comptime !false) break :blk false;
                     if (attention_input_size % 32 != 0) break :blk false;
                     if (ensureQuantizedRuntimeLinearSlotPrepared(self, attention_linear_slot, attention_input_size, hidden_size) != .q8_0) break :blk false;
-                    break :blk termite_metal_decode_runtime_apply_attention_residual_q8_0_slot(
+                    break :blk antfly_metal_decode_runtime_apply_attention_residual_q8_0_slot(
                         runtime,
                         attention_input,
                         attention_pre_linear_rms_norm_slot orelse none,
@@ -34334,7 +34334,7 @@ pub fn tryRawCompressedAttentionResidualHost(
     output: [*c]f32,
 ) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
     if (attention_linear_slot >= decoder_runtime_linear_slot_capacity) return false;
     if (!rawLinearSlotPrepared(self, attention_linear_slot)) return false;
     if (self.raw_linear_slot_in_dims[attention_linear_slot] != attention_input_size or self.raw_linear_slot_out_dims[attention_linear_slot] != hidden_size) return false;
@@ -34345,7 +34345,7 @@ pub fn tryRawCompressedAttentionResidualHost(
     const native_kind = quantizedRuntimeLinearKind(storage);
     if (native_kind == .tl1 or native_kind == .tl2) {
         if (!try ensureTernaryRuntimeLinearSlot(self, attention_linear_slot, attention_input_size, hidden_size, native_kind)) return false;
-        return termite_metal_decode_runtime_apply_attention_span_residual_ternary_slot(
+        return antfly_metal_decode_runtime_apply_attention_span_residual_ternary_slot(
             runtime,
             format_int,
             q,
@@ -34375,7 +34375,7 @@ pub fn tryRawCompressedAttentionResidualHost(
         .known => |known| switch (known) {
             .I2_S => blk: {
                 if (!ensureI2SRuntimeLinearSlotPrepared(self, attention_linear_slot, attention_input_size, hidden_size)) break :blk false;
-                break :blk termite_metal_decode_runtime_apply_attention_span_residual_i2_s_slot(
+                break :blk antfly_metal_decode_runtime_apply_attention_span_residual_i2_s_slot(
                     runtime,
                     format_int,
                     q,
@@ -34405,7 +34405,7 @@ pub fn tryRawCompressedAttentionResidualHost(
                 if (comptime !false) break :blk false;
                 if (attention_input_size % 32 != 0) break :blk false;
                 if (ensureQuantizedRuntimeLinearSlotPrepared(self, attention_linear_slot, attention_input_size, hidden_size) != .q8_0) break :blk false;
-                break :blk termite_metal_decode_runtime_apply_attention_f32_span_residual_q8_0_slot(
+                break :blk antfly_metal_decode_runtime_apply_attention_f32_span_residual_q8_0_slot(
                     runtime,
                     format_int,
                     q,
@@ -34767,7 +34767,7 @@ test "metal native decoderRuntimeApplyLinear iq2_xs matches trivial reference" {
 }
 
 // Linked only by the Metal unit-test build; production has no failure switch.
-extern fn termite_metal_test_force_host_output_copy(enabled: c_int) void;
+extern fn antfly_metal_test_force_host_output_copy(enabled: c_int) void;
 
 test "metal native attention residual tl1 host ABI copies fallback output buffer" {
     try testAttentionResidualHostCopyback(false);
@@ -34785,8 +34785,8 @@ fn testAttentionResidualHostCopyback(comptime tl2: bool) !void {
     var provider = try metal_native_provider.MetalNativeProvider.create();
     defer provider.deinitOwned();
     const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
-    termite_metal_test_force_host_output_copy(1);
-    defer termite_metal_test_force_host_output_copy(0);
+    antfly_metal_test_force_host_output_copy(1);
+    defer antfly_metal_test_force_host_output_copy(0);
 
     const dim = 1536;
     const raw_len = if (tl2)
@@ -34821,7 +34821,7 @@ fn testAttentionResidualHostCopyback(comptime tl2: bool) !void {
     backing[dim + 1] = -12345;
     const none = std.math.maxInt(usize);
     const prepare_rc = if (tl2)
-        termite_metal_decode_runtime_prepare_bitnet_tl2_linear_slot(
+        antfly_metal_decode_runtime_prepare_bitnet_tl2_linear_slot(
             runtime,
             0,
             weight_raw.ptr,
@@ -34838,7 +34838,7 @@ fn testAttentionResidualHostCopyback(comptime tl2: bool) !void {
             @intCast(view.two_cols),
         )
     else
-        termite_metal_decode_runtime_prepare_bitnet_tl1_linear_slot(
+        antfly_metal_decode_runtime_prepare_bitnet_tl1_linear_slot(
             runtime,
             0,
             weight_raw.ptr,
@@ -34856,23 +34856,23 @@ fn testAttentionResidualHostCopyback(comptime tl2: bool) !void {
     var shared = try MetalTensor.deviceAllocateFresh(runtime, @sizeOf(@TypeOf(input)), .shared, &.{dim});
     defer shared.deinit();
     const zeros: [dim]f32 = @splat(0);
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_buffer_upload(runtime, shared.deviceHandle(), 0, &zeros, @sizeOf(@TypeOf(zeros))));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_upload(runtime, shared.deviceHandle(), 0, &zeros, @sizeOf(@TypeOf(zeros))));
     const host_input = (try shared.mappedF32ForRead()) orelse return error.UnexpectedNull;
     const cold = runtimeMemorySnapshot(runtime);
     for (0..2) |iteration| {
         // The first host call must observe a producer still encoded in the
         // caller's frame. The second exercises the quiescent reuse path.
         if (iteration == 0) {
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_begin_frame(runtime));
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_buffer_copy(runtime, producer.deviceHandle(), 0, shared.deviceHandle(), 0, @sizeOf(@TypeOf(input))));
-            try std.testing.expect(termite_metal_decode_runtime_active_frame_has_work(runtime) != 0);
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_begin_frame(runtime));
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_copy(runtime, producer.deviceHandle(), 0, shared.deviceHandle(), 0, @sizeOf(@TypeOf(input))));
+            try std.testing.expect(antfly_metal_decode_runtime_active_frame_has_work(runtime) != 0);
         }
-        const rc = termite_metal_decode_runtime_apply_attention_residual_ternary_slot(runtime, host_input.ptr, none, 0, none, &residual, dim, dim, 1e-5, output.ptr);
+        const rc = antfly_metal_decode_runtime_apply_attention_residual_ternary_slot(runtime, host_input.ptr, none, 0, none, &residual, dim, dim, 1e-5, output.ptr);
         try std.testing.expectEqual(@as(c_int, 0), rc);
         if (iteration == 0) {
             try std.testing.expect(hasActiveFrame(runtime));
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_active_frame_has_work(runtime));
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_cancel_frame(runtime));
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_active_frame_has_work(runtime));
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_cancel_frame(runtime));
         }
         for (output, residual) |actual, r| try std.testing.expectApproxEqAbs(dot + r, actual, 1e-4);
         const warm = runtimeMemorySnapshot(runtime);
@@ -34897,7 +34897,7 @@ test "metal native host FFN i2_s slots ABI matches reference" {
     const down_raw: [d * h / 4]u8 = @splat(0xaa);
     for (0..3) |slot| {
         const raw = if (slot == 2) &down_raw else &gate_raw;
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_prepare_quantized_linear_slot(
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_quantized_linear_slot(
             runtime,
             @backingInt(MetalQuantFormat.i2_s),
             slot,
@@ -34912,7 +34912,7 @@ test "metal native host FFN i2_s slots ABI matches reference" {
     for ([_]usize{ 1, 3, 1 }) |rows| {
         var input: [3 * h]f32 = @splat(1.0 / 128.0);
         var output: [3 * d]f32 = @splat(-12345.0);
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_i2_s_linear_slot(
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_i2_s_linear_slot(
             runtime,
             0,
             &input,
@@ -34923,17 +34923,17 @@ test "metal native host FFN i2_s slots ABI matches reference" {
         ));
         for (output[0 .. rows * d]) |value| try std.testing.expectApproxEqAbs(@as(f32, 1), value, 1e-4);
         for (output[rows * d ..]) |value| try std.testing.expectEqual(@as(f32, -12345), value);
-        try std.testing.expect(termite_metal_decode_runtime_embedding_workspace_bytes(runtime) >= 2 * 16384);
+        try std.testing.expect(antfly_metal_decode_runtime_embedding_workspace_bytes(runtime) >= 2 * 16384);
         if (rows == 3) {
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_trim_embedding_workspace(runtime));
-            try std.testing.expectEqual(@as(usize, 0), termite_metal_decode_runtime_embedding_workspace_bytes(runtime));
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_trim_embedding_workspace(runtime));
+            try std.testing.expectEqual(@as(usize, 0), antfly_metal_decode_runtime_embedding_workspace_bytes(runtime));
         }
     }
     for ([_]usize{ 1, 3 }) |rows| {
         var input: [3 * h]f32 = @splat(1.0 / 128.0);
         var residual: [3 * h]f32 = @splat(0.25);
         var output: [3 * h]f32 = @splat(-12345.0);
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_gated_ffn_residual_i2_s_slots(
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_gated_ffn_residual_i2_s_slots(
             runtime,
             &input,
             &residual,
@@ -35019,7 +35019,7 @@ test "metal native decoderRuntimeApplyLinear tl1 and host FFN match trivial refe
     provider.raw_linear_slot_runtime_prepared_kind[0] = .none;
     try std.testing.expect(try ensureTernaryRuntimeLinearSlot(&provider, 0, in_dim, out_dim, .tl1));
     var ffn_output: [in_dim]f32 = undefined;
-    const rc = termite_metal_decode_runtime_apply_gated_ffn_residual_ternary_slots(
+    const rc = antfly_metal_decode_runtime_apply_gated_ffn_residual_ternary_slots(
         runtime,
         &input_data,
         &input_data,
@@ -36690,7 +36690,7 @@ test "metal native quant embedding lookup q4_0 uses generic row kernel" {
     var frame_out = try MetalTensor.deviceAllocate(runtime, ids_u32.len * dim * @sizeOf(f32), .private, &out_shape);
     defer frame_out.deinit();
 
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_prepare_quant_embedding_table(
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_quant_embedding_table(
         runtime,
         @backingInt(MetalQuantFormat.q4_0),
         &weight_raw,
@@ -36700,7 +36700,7 @@ test "metal native quant embedding lookup q4_0 uses generic row kernel" {
     ));
     try beginFrame(runtime);
     errdefer if (hasActiveFrame(runtime)) cancelFrame(runtime) catch {};
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_quant_embedding_lookup_prepared_device(
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_quant_embedding_lookup_prepared_device(
         runtime,
         @backingInt(MetalQuantFormat.q4_0),
         &ids_u32,
@@ -36796,7 +36796,7 @@ test "metal native decoderRuntimeApplyLinear q8_0 device rows match reference" {
     })) orelse return error.UnexpectedNull;
     defer output.deinit();
     const after_dispatch = runtimeMemorySnapshot(runtime);
-    // C enum mirror: TERMITE_METAL_Q8_0_LINEAR_FAMILY_NONE. The selected
+    // C enum mirror: ANTFLY_METAL_Q8_0_LINEAR_FAMILY_NONE. The selected
     // dispatch can fall back when the preferred MM pipeline is unavailable.
     try std.testing.expect(after_dispatch.q8_0_linear_family_dispatch_counts[0][0] +
         after_dispatch.q8_0_linear_family_dispatch_counts[0][1] +
@@ -36835,29 +36835,29 @@ test "metal native qwen embedding workspace quota and frame retirement" {
     var provider = try @import("metal_native_provider.zig").MetalNativeProvider.create();
     defer provider.deinitOwned();
     const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_begin_embedding_workspace(runtime, 32 * 1024));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_begin_embedding_workspace(runtime, 32 * 1024));
     try beginFrame(runtime);
     var tensor = try MetalTensor.deviceAllocate(runtime, 8192, .private, &.{2048});
     var tensor_live = true;
     defer if (tensor_live) tensor.deinit();
     try std.testing.expectError(error.MetalBufferAllocFailed, MetalTensor.deviceAllocate(runtime, 24 * 1024, .private, &.{6144}));
     // Neither the guard nor reclamation may cross an active GPU frame.
-    try std.testing.expectEqual(@as(c_int, -1), termite_metal_decode_runtime_end_embedding_workspace(runtime));
-    try std.testing.expectEqual(@as(c_int, -1), termite_metal_decode_runtime_trim_embedding_workspace(runtime));
+    try std.testing.expectEqual(@as(c_int, -1), antfly_metal_decode_runtime_end_embedding_workspace(runtime));
+    try std.testing.expectEqual(@as(c_int, -1), antfly_metal_decode_runtime_trim_embedding_workspace(runtime));
     tensor.deinit();
     tensor_live = false;
     try cancelFrame(runtime);
-    try std.testing.expectEqual(@as(c_int, 1), termite_metal_decode_runtime_end_embedding_workspace(runtime));
+    try std.testing.expectEqual(@as(c_int, 1), antfly_metal_decode_runtime_end_embedding_workspace(runtime));
     try provider.trimEmbeddingWorkspace();
-    try std.testing.expectEqual(@as(usize, 0), termite_metal_decode_runtime_embedding_workspace_bytes(runtime));
+    try std.testing.expectEqual(@as(usize, 0), antfly_metal_decode_runtime_embedding_workspace_bytes(runtime));
 }
 
 test "metal native q8_0 SG-v2 and M64 short tails and high rows match host reference" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
 
-    const m64_disable_env = "TERMITE_METAL_DISABLE_Q8_0_SG_M64";
-    const small_m64_env = "TERMITE_METAL_ENABLE_Q8_0_SMALL_ROWS_M64";
+    const m64_disable_env = "ANTFLY_METAL_DISABLE_Q8_0_SG_M64";
+    const small_m64_env = "ANTFLY_METAL_ENABLE_Q8_0_SMALL_ROWS_M64";
     const original_small_m64 = if (std.c.getenv(small_m64_env)) |value| try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0) else null;
     defer {
         if (original_small_m64) |value| {
@@ -36866,7 +36866,7 @@ test "metal native q8_0 SG-v2 and M64 short tails and high rows match host refer
         } else _ = unsetenv(small_m64_env);
     }
     try std.testing.expectEqual(@as(c_int, 0), setenv(small_m64_env, "1", 1));
-    const small_env = "TERMITE_METAL_ENABLE_Q8_0_SMALL_ROWS";
+    const small_env = "ANTFLY_METAL_ENABLE_Q8_0_SMALL_ROWS";
     const original_small = if (std.c.getenv(small_env)) |value| try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0) else null;
     defer {
         if (original_small) |value| {
@@ -37107,7 +37107,7 @@ fn expectHighRowTransformerLinear(comptime format: anytype, rows: usize, in_dim:
 
 test "metal native q8_0 short rows cover real Qwen projections and fallback tails" {
     if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
-    const name = "TERMITE_METAL_ENABLE_Q8_0_SMALL_ROWS";
+    const name = "ANTFLY_METAL_ENABLE_Q8_0_SMALL_ROWS";
     const previous = if (std.c.getenv(name)) |value| try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0) else null;
     defer if (previous) |value| {
         _ = setenv(name, value, 1);
@@ -37127,9 +37127,9 @@ test "metal native decoderRuntimeApplyLinear florence q4_k matrix matches refere
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
 
-    const force_env = "TERMITE_FLORENCE2_METAL_Q4_K_MM";
-    const disable_env = "TERMITE_FLORENCE2_METAL_DISABLE_Q4_K_MM";
-    const disable_matrix_env = "TERMITE_FLORENCE2_METAL_DISABLE_Q4_K_MM_MATRIX";
+    const force_env = "ANTFLY_FLORENCE2_METAL_Q4_K_MM";
+    const disable_env = "ANTFLY_FLORENCE2_METAL_DISABLE_Q4_K_MM";
+    const disable_matrix_env = "ANTFLY_FLORENCE2_METAL_DISABLE_Q4_K_MM_MATRIX";
     const original_force = if (std.c.getenv(force_env)) |value|
         try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0)
     else
@@ -37600,7 +37600,7 @@ test "metal native decoderRuntimeApplyLinearPair q8_0 device rows use mm dispatc
     defer pair.first.deinit();
     defer pair.second.deinit();
     const after_pair_dispatch = runtimeMemorySnapshot(runtime);
-    // C enum mirror: TERMITE_METAL_Q8_0_LINEAR_FAMILY_PAIR. The selected
+    // C enum mirror: ANTFLY_METAL_Q8_0_LINEAR_FAMILY_PAIR. The selected
     // dispatch can fall back when the preferred MM pipeline is unavailable.
     try std.testing.expect(after_pair_dispatch.q8_0_linear_family_dispatch_counts[4][0] +
         after_pair_dispatch.q8_0_linear_family_dispatch_counts[4][1] +
@@ -38214,7 +38214,7 @@ test "metal native q4_0 multirow gated ffn matches decomposed" {
 
 test "metal native q4_0 batch invariant linear and fused ffn are bitwise singleton" {
     if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
-    const name = "TERMITE_METAL_Q4_0_BATCH_INVARIANT";
+    const name = "ANTFLY_METAL_Q4_0_BATCH_INVARIANT";
     const original = if (std.c.getenv(name)) |v|
         try std.testing.allocator.dupeSentinel(u8, std.mem.span(v), 0)
     else
@@ -38546,7 +38546,7 @@ fn testQ4GatedFfnRows(comptime rows: usize, comptime invariant: bool, comptime h
         try waitFrame(runtime);
     }
     const after_direct = runtimeMemorySnapshot(runtime);
-    if (invariant and getenvFlagEnabled("TERMITE_METAL_Q4_0_BATCH_FUSED_TAILS") and !q4_0LinearRmsAddF16ProjectEnabled()) {
+    if (invariant and getenvFlagEnabled("ANTFLY_METAL_Q4_0_BATCH_FUSED_TAILS") and !q4_0LinearRmsAddF16ProjectEnabled()) {
         if (q4_0LinearRmsAddSumsqDisabled()) {
             try std.testing.expectEqual(before_direct.q4_0_linear_reduce + 1, after_direct.q4_0_linear_reduce);
         } else {
@@ -38862,7 +38862,7 @@ test "metal native q4_0 gate up q6_k down device path matches decomposed" {
 test "metal native q4_k gate up q6_k down device path matches decomposed" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
-    if (getenvBool("TERMITE_METAL_DISABLE_Q4K_Q6K_F16_FFN")) return error.SkipZigTest;
+    if (getenvBool("ANTFLY_METAL_DISABLE_Q4K_Q6K_F16_FFN")) return error.SkipZigTest;
 
     const metal_native_provider = @import("metal_native_provider.zig");
     var provider = try metal_native_provider.MetalNativeProvider.create();
@@ -39104,7 +39104,7 @@ test "metal native q4_k gate up q6_k down device path matches decomposed" {
 test "metal native q4_k q6_k attention ffn block works inside active frame" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
-    if (getenvBool("TERMITE_METAL_DISABLE_Q4K_Q6K_F16_FFN")) return error.SkipZigTest;
+    if (getenvBool("ANTFLY_METAL_DISABLE_Q4K_Q6K_F16_FFN")) return error.SkipZigTest;
     if (q8StagingForDirectQuantDisabled()) return error.SkipZigTest;
 
     const metal_native_provider = @import("metal_native_provider.zig");
@@ -39707,7 +39707,7 @@ test "metal native activation device rows match host" {
         var output = try MetalTensor.deviceAllocate(runtime, input_data.len * @sizeOf(f32), .private, &shape);
         defer output.deinit();
 
-        const rc = termite_metal_decode_runtime_apply_activation_device(
+        const rc = antfly_metal_decode_runtime_apply_activation_device(
             runtime,
             @backingInt(kind),
             input.deviceHandle(),
@@ -39749,8 +39749,8 @@ test "metal native layer norm host ABI copies fallback output before returning f
     var provider = try metal_native_provider.MetalNativeProvider.create();
     defer provider.deinitOwned();
     const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
-    termite_metal_test_force_host_output_copy(1);
-    defer termite_metal_test_force_host_output_copy(0);
+    antfly_metal_test_force_host_output_copy(1);
+    defer antfly_metal_test_force_host_output_copy(0);
 
     const rows = 3;
     const hidden = 37;
@@ -39762,7 +39762,7 @@ test "metal native layer norm host ABI copies fallback output before returning f
         w.* = 0.75 + @as(f32, @floatFromInt(i % 5)) * 0.03125;
         b.* = @as(f32, @floatFromInt(i % 7)) * 0.0625;
     }
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_prepare_layer_norm(runtime, 0, &weight, &bias, hidden));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_layer_norm(runtime, 0, &weight, &bias, hidden));
     var expected = input;
     activations.layerNorm(&expected, &weight, &bias, hidden, 1e-5);
 
@@ -39776,11 +39776,11 @@ test "metal native layer norm host ABI copies fallback output before returning f
         if (mode != 0) try beginFrame(runtime);
         defer if (mode != 0) cancelFrame(runtime) catch {};
         if (mode == 2) try beginPlannedComputeScope(runtime, @backingInt(ComputeSource.rms_norm), .ffn_norm);
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_layer_norm(runtime, 0, &input, rows, hidden, 1e-5, output.ptr));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_layer_norm(runtime, 0, &input, rows, hidden, 1e-5, output.ptr));
         for (expected, output) |want, got| try std.testing.expectApproxEqAbs(want, got, 2e-4);
         try std.testing.expectEqual(@as(f32, 12345), backing[0]);
         try std.testing.expectEqual(@as(f32, -12345), backing[rows * hidden + 1]);
-        if (mode != 0) try std.testing.expect(termite_metal_decode_runtime_has_active_frame(runtime) != 0);
+        if (mode != 0) try std.testing.expect(antfly_metal_decode_runtime_has_active_frame(runtime) != 0);
     }
 }
 
@@ -39807,13 +39807,13 @@ test "metal native layer norm device rows match host" {
     for (&weight, 0..) |*value, i| value.* = 0.75 + @as(f32, @floatFromInt(i % 11)) * 0.015625;
     for (&bias, 0..) |*value, i| value.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 13)) - 6)) * 0.0078125;
 
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_prepare_layer_norm(runtime, 0, &weight, &bias, hidden));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_layer_norm(runtime, 0, &weight, &bias, hidden));
     var input = try testDeviceTensorFromSlice(runtime, &input_data, &shape);
     defer input.deinit();
     var output = try MetalTensor.deviceAllocate(runtime, input_data.len * @sizeOf(f32), .private, &shape);
     defer output.deinit();
 
-    const rc = termite_metal_decode_runtime_apply_layer_norm_device(
+    const rc = antfly_metal_decode_runtime_apply_layer_norm_device(
         runtime,
         0,
         input.deviceHandle(),
@@ -39872,7 +39872,7 @@ test "metal native activation device handles Gemma FFN prefill shape" {
     var output = try MetalTensor.deviceAllocate(runtime, input_data.len * @sizeOf(f32), .private, &shape);
     defer output.deinit();
 
-    const rc = termite_metal_decode_runtime_apply_activation_device(
+    const rc = antfly_metal_decode_runtime_apply_activation_device(
         runtime,
         @backingInt(@as(ops.DecoderRuntimeActivationKind, .silu)),
         input.deviceHandle(),
@@ -39940,7 +39940,7 @@ test "metal native activation device active frame keeps inline params stable" {
 
     try std.testing.expectEqual(
         @as(c_int, 0),
-        termite_metal_decode_runtime_apply_activation_device(
+        antfly_metal_decode_runtime_apply_activation_device(
             runtime,
             @backingInt(@as(ops.DecoderRuntimeActivationKind, .silu)),
             gate.deviceHandle(),
@@ -39953,7 +39953,7 @@ test "metal native activation device active frame keeps inline params stable" {
     );
     try std.testing.expectEqual(
         @as(c_int, 0),
-        termite_metal_decode_runtime_apply_activation_multiply_device(
+        antfly_metal_decode_runtime_apply_activation_multiply_device(
             runtime,
             @backingInt(@as(ops.DecoderRuntimeActivationKind, .quick_gelu)),
             gate.deviceHandle(),
@@ -40024,7 +40024,7 @@ test "metal native activation host ABI copies fallback output buffer" {
     for (kinds) |kind| {
         var output_backing: [dim + 1]f32 = @as([(dim + 1)]f32, @splat(std.math.nan(f32)));
         const output = output_backing[1..][0..dim];
-        const rc = termite_metal_decode_runtime_apply_activation(
+        const rc = antfly_metal_decode_runtime_apply_activation(
             runtime,
             @backingInt(kind),
             &input_data,
@@ -40082,7 +40082,7 @@ test "metal native activation multiply device rows match host" {
         var output = try MetalTensor.deviceAllocate(runtime, gate_data.len * @sizeOf(f32), .private, &shape);
         defer output.deinit();
 
-        const rc = termite_metal_decode_runtime_apply_activation_multiply_device(
+        const rc = antfly_metal_decode_runtime_apply_activation_multiply_device(
             runtime,
             @backingInt(kind),
             gate.deviceHandle(),
@@ -40242,7 +40242,7 @@ test "metal native PLE residual q8_0 single row matches decomposed device path" 
     var combined = try MetalTensor.deviceAllocate(runtime, rows * hidden_size * @sizeOf(f32), .private, &hidden_shape);
     defer combined.deinit();
     const before_slots = runtimeMemorySnapshot(runtime).graph_plan_slots;
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_ple_residual_q8_0_device(
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_ple_residual_q8_0_device(
         runtime,
         hidden.deviceHandle(),
         hidden.deviceByteOffset(),
@@ -40805,7 +40805,7 @@ test "metal native q8_0 mapped linear slot supports page-offset mmap slice" {
     try std.testing.expect(@intFromPtr(span.base_ptr) % page_size == 0);
     try std.testing.expect(span.base_len >= raw_offset + span.weight_len);
 
-    if (!getenvBool("TERMITE_METAL_TEST_MAPPED_QUANT_NUMERIC")) return;
+    if (!getenvBool("ANTFLY_METAL_TEST_MAPPED_QUANT_NUMERIC")) return;
 
     const metal_native_provider = @import("metal_native_provider.zig");
     var provider = try metal_native_provider.MetalNativeProvider.create();
@@ -42145,7 +42145,7 @@ test "metal native q8_0 gated ffn device frame matches decomposed" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
 
-    const pair_sg_disable_env = "TERMITE_METAL_DISABLE_Q8_PAIR_ACTIVATION_SG_V2";
+    const pair_sg_disable_env = "ANTFLY_METAL_DISABLE_Q8_PAIR_ACTIVATION_SG_V2";
     const original_pair_sg_disable = if (std.c.getenv(pair_sg_disable_env)) |value|
         try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0)
     else
@@ -42339,7 +42339,7 @@ test "metal native q8_0 gated ffn device frame matches decomposed" {
     }, input, residual, &stats)) orelse return error.UnexpectedNull;
     defer direct.deinit();
     const after_direct_dispatch = runtimeMemorySnapshot(runtime);
-    // C enum mirror: TERMITE_METAL_Q8_0_LINEAR_FAMILY_PAIR_ACTIVATION / DISPATCH_MMV or DISPATCH_MM.
+    // C enum mirror: ANTFLY_METAL_Q8_0_LINEAR_FAMILY_PAIR_ACTIVATION / DISPATCH_MMV or DISPATCH_MM.
     try std.testing.expect(
         after_direct_dispatch.q8_0_linear_family_dispatch_counts[1][1] > before_direct_dispatch.q8_0_linear_family_dispatch_counts[1][1] or
             after_direct_dispatch.q8_0_linear_family_dispatch_counts[1][3] > before_direct_dispatch.q8_0_linear_family_dispatch_counts[1][3],
@@ -42438,7 +42438,7 @@ test "metal native q8_0 gated ffn device frame matches decomposed" {
     }
     const planned_snapshot = runtimeMemorySnapshot(runtime);
     try std.testing.expect(planned_snapshot.last_frame_planned_compute_scope_count >= 1);
-    if (getenvBool("TERMITE_METAL_DISABLE_PLANNED_COMPUTE_BARRIERS")) {
+    if (getenvBool("ANTFLY_METAL_DISABLE_PLANNED_COMPUTE_BARRIERS")) {
         try std.testing.expectEqual(@as(u64, 0), planned_snapshot.last_frame_planned_barrier_count);
     } else {
         try std.testing.expect(planned_snapshot.last_frame_planned_barrier_count >= 1);
@@ -42639,7 +42639,7 @@ test "metal native q4_0 paged gated block last row matches single row" {
     const batched_contract = plannedContractFromCommandPlan(batched_plan.commandView(), &batched_ops, &batched_barriers, &batched_dispatches, &batched_command_ops, 3);
 
     var stats: ops.NativeQuantTimingStats = .{};
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_reset_attention_span_slot(runtime, 0));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_reset_attention_span_slot(runtime, 0));
     try std.testing.expect(decoderRuntimeReservePrefillLayerScratch(&provider, rows, num_heads, num_kv_heads, head_dim, hidden_size, @max(intermediate_size, ple_hidden_size), 0));
     try beginFrame(runtime);
     const paged_bench_request_0 = .{
@@ -42740,8 +42740,8 @@ test "metal native q4_0 paged gated block last row matches single row" {
     var single_command_ops = @as([16]ops.PlannedCommandOp, @splat(.{}));
     const single_contract = plannedContractFromCommandPlan(single_plan.commandView(), &single_ops, &single_barriers, &single_dispatches, &single_command_ops, 3);
 
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_reset_attention_span_slot(runtime, 0));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_reset_attention_span_slot(runtime, 0));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(
         runtime,
         0,
         raw_f32_kv_format,
@@ -43178,8 +43178,8 @@ test "metal native planned q8_0 attention ffn ple block matches decomposed" {
     const page_size: usize = 16;
     const key_row_bytes = kv_dim * @sizeOf(f32);
     const block_offsets = [_]u32{0};
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_reset_attention_span_slot(runtime, 0));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_reset_attention_span_slot(runtime, 0));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(
         runtime,
         0,
         raw_f32_kv_format,
@@ -43302,8 +43302,8 @@ test "metal native planned q8_0 attention ffn ple block matches decomposed" {
         try std.testing.expectApproxEqAbs(exp, got, 1e-3);
     }
 
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_reset_attention_span_slot(runtime, 0));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_reset_attention_span_slot(runtime, 0));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(
         runtime,
         0,
         raw_f32_kv_format,
@@ -43379,10 +43379,10 @@ test "metal native flash prefill direct KV is bounded, counted, and disable-wins
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
 
-    const enable_env = "TERMITE_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD";
-    const disable_env = "TERMITE_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD";
-    const generated_enable_env = "TERMITE_METAL_ENABLE_FLASH_PREFILL_GENERATED";
-    const generated_disable_env = "TERMITE_METAL_DISABLE_FLASH_PREFILL_GENERATED";
+    const enable_env = "ANTFLY_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD";
+    const disable_env = "ANTFLY_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD";
+    const generated_enable_env = "ANTFLY_METAL_ENABLE_FLASH_PREFILL_GENERATED";
+    const generated_disable_env = "ANTFLY_METAL_DISABLE_FLASH_PREFILL_GENERATED";
     const original_enable = if (std.c.getenv(enable_env)) |value|
         try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0)
     else
@@ -43432,10 +43432,10 @@ test "metal native flash prefill direct KV is bounded, counted, and disable-wins
 
     const Exercise = struct {
         fn run(expect_direct: bool, output: []f32) !void {
-            const runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
-            defer termite_metal_decode_runtime_destroy(runtime);
-            defer _ = termite_metal_decode_runtime_reset_state(runtime);
-            if (termite_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
+            const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+            defer antfly_metal_decode_runtime_destroy(runtime);
+            defer _ = antfly_metal_decode_runtime_reset_state(runtime);
+            if (antfly_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
 
             const q_len: usize = 8;
             const kv_tokens: usize = 16;
@@ -43470,8 +43470,8 @@ test "metal native flash prefill direct KV is bounded, counted, and disable-wins
             // block needed by kv_tokens may be validated or uploaded.
             const update_blocks = [_]u32{16};
             const attention_blocks = [_]u32{ 16, std.math.maxInt(u32) };
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_reset_attention_span_slot(runtime, 0));
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_reset_attention_span_slot(runtime, 0));
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(
                 runtime,
                 0,
                 3,
@@ -43493,7 +43493,7 @@ test "metal native flash prefill direct KV is bounded, counted, and disable-wins
             ));
 
             const before = runtimeMemorySnapshot(runtime);
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_attention_paged_slot_device(
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_attention_paged_slot_device(
                 runtime,
                 0,
                 3,
@@ -43534,7 +43534,7 @@ test "metal native flash prefill direct KV is bounded, counted, and disable-wins
 
             // A decode-shaped call on the same contiguous table cannot select
             // or count either prefill K/V route.
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_attention_paged_slot_device(
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_attention_paged_slot_device(
                 runtime,
                 0,
                 3,
@@ -43579,8 +43579,8 @@ test "metal native paged attention f16 single row uses 1x kernel across pages" {
 
     // The production GQA split route now takes precedence for this shape.
     // Isolate the legacy 1x kernel this test names, and restore caller state.
-    const split_disable_env = "TERMITE_METAL_DISABLE_DECODE_GQA_SPLIT";
-    const one_x_disable_env = "TERMITE_METAL_DISABLE_PAGED_ATTENTION_1X";
+    const split_disable_env = "ANTFLY_METAL_DISABLE_DECODE_GQA_SPLIT";
+    const one_x_disable_env = "ANTFLY_METAL_DISABLE_PAGED_ATTENTION_1X";
     const original_split_disable = if (std.c.getenv(split_disable_env)) |value|
         try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0)
     else
@@ -43612,7 +43612,7 @@ test "metal native paged attention f16 single row uses 1x kernel across pages" {
     if (!provider.hasDecoderRuntime()) return error.SkipZigTest;
 
     const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
 
     const q_len: usize = 1;
     // Stay just below the split-GQA production threshold so this test keeps
@@ -43656,8 +43656,8 @@ test "metal native paged attention f16 single row uses 1x kernel across pages" {
     const block_count = (kv_tokens + page_size - 1) / page_size;
     var block_offsets: [block_count]u32 = undefined;
     for (&block_offsets, 0..) |*offset, i| offset.* = @intCast(i * page_size);
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_reset_attention_span_slot(runtime, 0));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_reset_attention_span_slot(runtime, 0));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(
         runtime,
         0,
         f16_kv_format,
@@ -43679,7 +43679,7 @@ test "metal native paged attention f16 single row uses 1x kernel across pages" {
     ));
 
     const before = runtimeMemorySnapshot(runtime);
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_attention_paged_slot_device(
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_attention_paged_slot_device(
         runtime,
         0,
         f16_kv_format,
@@ -43771,8 +43771,8 @@ test "metal native paged attention f16 single row uses 1x kernel across pages" {
     var out_incremental = try MetalTensor.deviceAllocate(runtime, q_dim * @sizeOf(f32), .private, &[_]i32{ @intCast(q_len), @intCast(q_dim) });
     defer out_incremental.deinit();
 
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_reset_attention_span_slot(runtime, 0));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_reset_attention_span_slot(runtime, 0));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(
         runtime,
         0,
         f16_kv_format,
@@ -43792,7 +43792,7 @@ test "metal native paged attention f16 single row uses 1x kernel across pages" {
         block_offsets.len,
         page_size,
     ));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(
         runtime,
         0,
         f16_kv_format,
@@ -43812,7 +43812,7 @@ test "metal native paged attention f16 single row uses 1x kernel across pages" {
         block_offsets.len,
         page_size,
     ));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_attention_paged_slot_device(
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_attention_paged_slot_device(
         runtime,
         0,
         f16_kv_format,
@@ -43998,7 +43998,7 @@ test "metal native decoder runtime bf16 embedding lookup stages mmap rows" {
     for (0..2) |_| {
         try beginFrame(runtime);
         errdefer cancelFrame(runtime) catch {};
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_embedding_lookup_bf16_staged_rows_device(
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_embedding_lookup_bf16_staged_rows_device(
             runtime,
             weight_bytes.ptr,
             weight_bytes.len,
@@ -44012,9 +44012,9 @@ test "metal native decoder runtime bf16 embedding lookup stages mmap rows" {
         try submitFrame(runtime);
         try waitFrame(runtime);
     }
-    try std.testing.expect(termite_metal_decode_runtime_embedding_workspace_bytes(runtime) >= 2 * 16384);
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_trim_embedding_workspace(runtime));
-    try std.testing.expectEqual(@as(usize, 0), termite_metal_decode_runtime_embedding_workspace_bytes(runtime));
+    try std.testing.expect(antfly_metal_decode_runtime_embedding_workspace_bytes(runtime) >= 2 * 16384);
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_trim_embedding_workspace(runtime));
+    try std.testing.expectEqual(@as(usize, 0), antfly_metal_decode_runtime_embedding_workspace_bytes(runtime));
 
     var output_mut = try output.readView();
     defer output_mut.deinit();
@@ -44039,8 +44039,8 @@ test "metal native short HD128 head norm rope matches host across row boundaries
     var weight = try MetalTensor.ownedCloneFrom(&weights, &.{hd});
     defer weight.deinit();
     try std.testing.expect(try decoderRuntimePrepareRmsNorm(&provider, .{ .weight = weight, .slot = 0, .hidden_size = hd }));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_begin_embedding_workspace(runtime, 64 * 1024 * 1024));
-    defer _ = termite_metal_decode_runtime_end_embedding_workspace(runtime);
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_begin_embedding_workspace(runtime, 64 * 1024 * 1024));
+    defer _ = antfly_metal_decode_runtime_end_embedding_workspace(runtime);
     for ([_]usize{ 1, 8, 9, 16, 20, 31, 32, 33, 64, 65 }) |rows| {
         for ([_]usize{ 8, 16 }) |heads| {
             const data = try allocator.alloc(f32, rows * heads * hd);
@@ -44316,7 +44316,7 @@ test "Metal packed two-axis rotary publishes exact QKV planes across cancellatio
     for ([_]bool{ true, false }) |cancel| {
         var active = false;
         defer if (active) {
-            _ = termite_metal_decode_runtime_cancel_frame(runtime);
+            _ = antfly_metal_decode_runtime_cancel_frame(runtime);
         };
         var planes = encode: {
             var backing = try testDeviceTensorFromSlice(runtime, &packed_data, &.{packed_data.len});
@@ -44328,7 +44328,7 @@ test "Metal packed two-axis rotary publishes exact QKV planes across cancellatio
             request.hidden = hidden;
             try beginPreparedFrame(runtime);
             active = true;
-            if (getenvBool("TERMITE_METAL_ENABLE_A4B_UNRETAINED_COMMAND_BUFFER") and !getenvBool("TERMITE_METAL_DISABLE_A4B_UNRETAINED_COMMAND_BUFFER")) {
+            if (getenvBool("ANTFLY_METAL_ENABLE_A4B_UNRETAINED_COMMAND_BUFFER") and !getenvBool("ANTFLY_METAL_DISABLE_A4B_UNRETAINED_COMMAND_BUFFER")) {
                 try std.testing.expect(antfly_metal_slot_mutation_needs_drain(runtime) != 0);
             }
             break :encode (try decoderRuntimeSplitRotaryQkv(&provider, request)) orelse return error.UnexpectedNull;
@@ -44337,14 +44337,14 @@ test "Metal packed two-axis rotary publishes exact QKV planes across cancellatio
         defer planes.second.deinit();
         defer planes.third.deinit();
         if (cancel) {
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_cancel_frame(runtime));
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_cancel_frame(runtime));
             active = false;
             positions[0] = 13;
             continue;
         }
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_submit_frame(runtime));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_submit_frame(runtime));
         active = false;
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_wait_frame(runtime));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_wait_frame(runtime));
         for ([_]*MetalTensor{ &planes.first, &planes.second, &planes.third }, 0..) |tensor, part| {
             try std.testing.expectEqualSlices(i32, &.{ rows, hidden }, tensor.shape());
             const actual = try tensorHostSlice(tensor);
@@ -44373,7 +44373,7 @@ test "Metal packed two-axis rotary publishes exact QKV planes across cancellatio
 fn testDeviceTensorFromSlice(runtime: *RawMetalDecodeRuntime, data: []const f32, dims: []const i32) !MetalTensor {
     var tensor = try MetalTensor.deviceAllocate(runtime, data.len * @sizeOf(f32), .private, dims);
     errdefer tensor.deinit();
-    const rc = termite_metal_buffer_upload(
+    const rc = antfly_metal_buffer_upload(
         runtime,
         tensor.deviceHandle(),
         tensor.deviceByteOffset(),
@@ -44749,7 +44749,7 @@ test "A4B Metal optimistic route checkpoint preserves frame and reports layer mi
 
     try beginFrame(runtime);
     try std.testing.expect(decoderRuntimeBeginMoeCheckpoint(&provider, layer_count));
-    try std.testing.expectEqual(@as(c_int, -3), termite_metal_decode_runtime_select_moe_routes_device(
+    try std.testing.expectEqual(@as(c_int, -3), antfly_metal_decode_runtime_select_moe_routes_device(
         runtime,
         0,
         batched_logits.deviceHandle(),
@@ -45516,7 +45516,7 @@ test "metal native embeddinggemma2 BF16 and F32 shared slots preserve copies can
     defer provider.deinitOwned();
     const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
     var device: MetalDeviceInfo = .{};
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_device_info_get(&device));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_device_info_get(&device));
     const dim: usize = 64;
     const slot_bytes = (dim * dim + dim) * @sizeOf(f32);
     var source_weights: [dim * dim]f32 = undefined;
@@ -45545,12 +45545,12 @@ test "metal native embeddinggemma2 BF16 and F32 shared slots preserve copies can
         const encoded = std.mem.sliceAsBytes(&bf16_weights);
         // Truncated input must not enter the conversion callback or publish a
         // partial snapshot; a valid call must synchronously execute it once.
-        try std.testing.expectEqual(@as(c_int, -3), termite_metal_decode_runtime_prepare_linear_bf16_owned_shared_f32(runtime, 0, encoded.ptr, encoded.len - 1, &source_bias, dim, dim, Probe.widen));
+        try std.testing.expectEqual(@as(c_int, -3), antfly_metal_decode_runtime_prepare_linear_bf16_owned_shared_f32(runtime, 0, encoded.ptr, encoded.len - 1, &source_bias, dim, dim, Probe.widen));
         try std.testing.expectEqual(@as(usize, 0), Probe.calls.load(.monotonic));
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_prepare_linear_bf16_owned_shared_f32(runtime, 0, encoded.ptr, encoded.len, &source_bias, dim, dim, Probe.widen));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_linear_bf16_owned_shared_f32(runtime, 0, encoded.ptr, encoded.len, &source_bias, dim, dim, Probe.widen));
         try std.testing.expectEqual(@as(usize, 1), Probe.calls.load(.monotonic));
         const complete = runtimeMemorySnapshot(runtime);
-        try std.testing.expectEqual(@as(c_int, -3), termite_metal_decode_runtime_prepare_linear_bf16_owned_shared_f32(runtime, 0, encoded.ptr, encoded.len - 1, &source_bias, dim, dim, Probe.widen));
+        try std.testing.expectEqual(@as(c_int, -3), antfly_metal_decode_runtime_prepare_linear_bf16_owned_shared_f32(runtime, 0, encoded.ptr, encoded.len - 1, &source_bias, dim, dim, Probe.widen));
         try std.testing.expectEqual(@as(usize, 1), Probe.calls.load(.monotonic));
         try std.testing.expectEqual(complete.dense_linear_bytes, runtimeMemorySnapshot(runtime).dense_linear_bytes);
         clearRawLinearSlot(&provider, 0);
@@ -45586,7 +45586,7 @@ test "metal native embeddinggemma2 BF16 and F32 shared slots preserve copies can
     @memset(&bf16_weights, 0);
     @memset(&source_bias, -0.375);
     const prepared = runtimeMemorySnapshot(runtime);
-    try std.testing.expectEqual(@as(c_int, -3), termite_metal_decode_runtime_prepare_linear_owned_shared(
+    try std.testing.expectEqual(@as(c_int, -3), antfly_metal_decode_runtime_prepare_linear_owned_shared(
         runtime,
         1,
         &source_weights,
@@ -45595,7 +45595,7 @@ test "metal native embeddinggemma2 BF16 and F32 shared slots preserve copies can
         dim,
     ));
     const oversized_dim: usize = @intCast(device.max_buffer_length / @sizeOf(f32) + 1);
-    try std.testing.expectEqual(@as(c_int, -3), termite_metal_decode_runtime_prepare_linear_owned_shared(
+    try std.testing.expectEqual(@as(c_int, -3), antfly_metal_decode_runtime_prepare_linear_owned_shared(
         runtime,
         1,
         &source_weights,
@@ -45668,7 +45668,7 @@ test "metal native owned shared F32 layernorm preserves copies cancellation and 
     defer provider.deinitOwned();
     const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
     var device: MetalDeviceInfo = .{};
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_device_info_get(&device));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_device_info_get(&device));
     const dim: usize = 128;
     const slot_bytes = 2 * dim * @sizeOf(f32);
     var source_weights: [dim]f32 = undefined;
@@ -45705,9 +45705,9 @@ test "metal native owned shared F32 layernorm preserves copies cancellation and 
     @memset(&source_weights, 0);
     @memset(&source_bias, -0.375);
     const prepared = runtimeMemorySnapshot(runtime);
-    try std.testing.expectEqual(@as(c_int, -3), termite_metal_decode_runtime_prepare_layer_norm_owned_shared(runtime, 1, &source_weights, &source_bias, std.math.maxInt(usize)));
+    try std.testing.expectEqual(@as(c_int, -3), antfly_metal_decode_runtime_prepare_layer_norm_owned_shared(runtime, 1, &source_weights, &source_bias, std.math.maxInt(usize)));
     const oversized_dim: usize = @intCast(device.max_buffer_length / @sizeOf(f32) + 1);
-    try std.testing.expectEqual(@as(c_int, -3), termite_metal_decode_runtime_prepare_layer_norm_owned_shared(runtime, 1, &source_weights, &source_bias, oversized_dim));
+    try std.testing.expectEqual(@as(c_int, -3), antfly_metal_decode_runtime_prepare_layer_norm_owned_shared(runtime, 1, &source_weights, &source_bias, oversized_dim));
     try std.testing.expectEqual(prepared.norm_bytes, runtimeMemorySnapshot(runtime).norm_bytes);
     for (0..2) |slot| {
         try std.testing.expectEqualSlices(f32, &original_weights, try provider.raw_layer_norm_slot_weights[slot].?.toHostSlice());
@@ -45810,15 +45810,15 @@ test "metal native embeddinggemma2 row RMS policy is model scoped and matches in
     defer other.deinitOwned();
     const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
     const other_runtime = other.raw_decode_runtime orelse return error.SkipZigTest;
-    try std.testing.expectEqual(@as(u32, 0), termite_metal_decode_runtime_embeddinggemma2_rms_norm_threads(runtime, 512, 512));
-    termite_metal_decode_runtime_set_embeddinggemma2_rms_norm(runtime, 1);
-    const enabled = !@import("antfly_platform").env.getenvBool("TERMITE_METAL_DISABLE_EMBEDDINGGEMMA2_PARALLEL_RMS_NORM");
+    try std.testing.expectEqual(@as(u32, 0), antfly_metal_decode_runtime_embeddinggemma2_rms_norm_threads(runtime, 512, 512));
+    antfly_metal_decode_runtime_set_embeddinggemma2_rms_norm(runtime, 1);
+    const enabled = !@import("antfly_platform").env.getenvBool("ANTFLY_METAL_DISABLE_EMBEDDINGGEMMA2_PARALLEL_RMS_NORM");
     for ([_][2]usize{ .{ 1, 256 }, .{ 13, 512 }, .{ 52, 256 }, .{ 312, 512 }, .{ 512, 512 }, .{ 2048, 256 }, .{ 8192, 512 }, .{ 12288, 512 }, .{ 32768, 256 }, .{ 3, 511 } }) |shape| {
         const rows = shape[0];
         const dim = shape[1];
         const expected_threads: u32 = if (!enabled or dim == 511) 0 else if (rows >= 256) 32 else 128;
-        try std.testing.expectEqual(expected_threads, termite_metal_decode_runtime_embeddinggemma2_rms_norm_threads(runtime, rows, dim));
-        try std.testing.expectEqual(@as(u32, 0), termite_metal_decode_runtime_embeddinggemma2_rms_norm_threads(other_runtime, rows, dim));
+        try std.testing.expectEqual(expected_threads, antfly_metal_decode_runtime_embeddinggemma2_rms_norm_threads(runtime, rows, dim));
+        try std.testing.expectEqual(@as(u32, 0), antfly_metal_decode_runtime_embeddinggemma2_rms_norm_threads(other_runtime, rows, dim));
         const values = try std.testing.allocator.alloc(f32, rows * dim);
         defer std.testing.allocator.free(values);
         for (values, 0..) |*value, i| value.* = @sin(@as(f32, @floatFromInt(i % 109))) * 0.4;
@@ -45842,11 +45842,11 @@ test "metal native embeddinggemma2 row RMS policy is model scoped and matches in
             }
         }
     }
-    try std.testing.expectEqual(@as(u32, 0), termite_metal_decode_runtime_embeddinggemma2_rms_norm_threads(runtime, 0, 512));
-    try std.testing.expectEqual(@as(u32, 0), termite_metal_decode_runtime_embeddinggemma2_rms_norm_threads(runtime, 32769, 512));
-    termite_metal_decode_runtime_set_embeddinggemma2_rms_norm(runtime, 0);
-    try std.testing.expectEqual(@as(u32, 0), termite_metal_decode_runtime_embeddinggemma2_rms_norm_threads(runtime, 512, 512));
-    try std.testing.expectEqual(@as(u32, 0), termite_metal_decode_runtime_embeddinggemma2_rms_norm_threads(other_runtime, 512, 512));
+    try std.testing.expectEqual(@as(u32, 0), antfly_metal_decode_runtime_embeddinggemma2_rms_norm_threads(runtime, 0, 512));
+    try std.testing.expectEqual(@as(u32, 0), antfly_metal_decode_runtime_embeddinggemma2_rms_norm_threads(runtime, 32769, 512));
+    antfly_metal_decode_runtime_set_embeddinggemma2_rms_norm(runtime, 0);
+    try std.testing.expectEqual(@as(u32, 0), antfly_metal_decode_runtime_embeddinggemma2_rms_norm_threads(runtime, 512, 512));
+    try std.testing.expectEqual(@as(u32, 0), antfly_metal_decode_runtime_embeddinggemma2_rms_norm_threads(other_runtime, 512, 512));
 }
 
 test "metal native embeddinggemma2 owned shared F32 RMSNorm preserves snapshots cancellation and slot cleanup" {
@@ -45856,7 +45856,7 @@ test "metal native embeddinggemma2 owned shared F32 RMSNorm preserves snapshots 
     defer provider.deinitOwned();
     const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
     var device: MetalDeviceInfo = .{};
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_device_info_get(&device));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_device_info_get(&device));
     for ([_]usize{ 256, 512 }) |dim| {
         var source: [512]f32 = undefined;
         for (&source, 0..) |*value, i| value.* = 0.7 + @as(f32, @floatFromInt(i % 17)) * 0.031;
@@ -45883,10 +45883,10 @@ test "metal native embeddinggemma2 owned shared F32 RMSNorm preserves snapshots 
         // Both device storage and the host fallback own their snapshots.
         @memset(source[0..dim], 0);
         const prepared = runtimeMemorySnapshot(runtime);
-        try std.testing.expectEqual(@as(c_int, -3), termite_metal_decode_runtime_prepare_rms_norm_owned_shared(runtime, 1, &source, std.math.maxInt(usize)));
+        try std.testing.expectEqual(@as(c_int, -3), antfly_metal_decode_runtime_prepare_rms_norm_owned_shared(runtime, 1, &source, std.math.maxInt(usize)));
         const oversized: usize = @intCast(device.max_buffer_length / @sizeOf(f32) + 1);
-        try std.testing.expectEqual(@as(c_int, -3), termite_metal_decode_runtime_prepare_rms_norm_owned_shared(runtime, 1, &source, oversized));
-        try std.testing.expectEqual(@as(c_int, -3), termite_metal_decode_runtime_prepare_rms_norm_owned_shared(runtime, decoder_runtime_rms_norm_slot_capacity, &source, dim));
+        try std.testing.expectEqual(@as(c_int, -3), antfly_metal_decode_runtime_prepare_rms_norm_owned_shared(runtime, 1, &source, oversized));
+        try std.testing.expectEqual(@as(c_int, -3), antfly_metal_decode_runtime_prepare_rms_norm_owned_shared(runtime, decoder_runtime_rms_norm_slot_capacity, &source, dim));
         try std.testing.expect(!try decoderRuntimePrepareRmsNorm(&provider, .{ .slot = @as(usize, 1), .weight = weight, .hidden_size = dim + 1, .owned_f32_slot_storage = OwnedF32SlotStorage.owned_shared_if_unified }));
         try std.testing.expectEqual(prepared.norm_bytes, runtimeMemorySnapshot(runtime).norm_bytes);
         for (0..2) |slot| try std.testing.expectEqualSlices(f32, original[0..dim], try provider.raw_rms_norm_slot_weights[slot].?.toHostSlice());
@@ -46223,7 +46223,7 @@ test "metal native decoder runtime dense linear and rms-linear preserve device t
     defer rms_added.deinit();
     try std.testing.expect(rms_added.isDevice());
     var rms_added_host: [hidden_size]f32 = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_buffer_download(runtime, rms_added.deviceHandle(), rms_added.deviceByteOffset(), @ptrCast(&rms_added_host), hidden_size * @sizeOf(f32)));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_download(runtime, rms_added.deviceHandle(), rms_added.deviceByteOffset(), @ptrCast(&rms_added_host), hidden_size * @sizeOf(f32)));
     var sum_sq: f32 = 0.0;
     for (input_data) |value| sum_sq += value * value;
     const inv_rms = 1.0 / @sqrt(sum_sq / @as(f32, @floatFromInt(hidden_size)) + 1e-5);
@@ -46241,8 +46241,8 @@ test "metal native decoder runtime dense linear and rms-linear preserve device t
     try std.testing.expect(add_scaled.isDevice());
     var added_host: [out_dim]f32 = undefined;
     var add_scaled_host: [out_dim]f32 = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_buffer_download(runtime, added.deviceHandle(), added.deviceByteOffset(), @ptrCast(&added_host), out_dim * @sizeOf(f32)));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_buffer_download(runtime, add_scaled.deviceHandle(), add_scaled.deviceByteOffset(), @ptrCast(&add_scaled_host), out_dim * @sizeOf(f32)));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_download(runtime, added.deviceHandle(), added.deviceByteOffset(), @ptrCast(&added_host), out_dim * @sizeOf(f32)));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_download(runtime, add_scaled.deviceHandle(), add_scaled.deviceByteOffset(), @ptrCast(&add_scaled_host), out_dim * @sizeOf(f32)));
     for (added_host, add_scaled_host) |base, scaled| {
         try std.testing.expectApproxEqAbs(base * 0.25, scaled, 1e-4);
     }
@@ -46259,9 +46259,9 @@ test "metal native decoder runtime dense linear and rms-linear preserve device t
     var rms_host: [out_dim]f32 = undefined;
     var linear_host: [out_dim]f32 = undefined;
     var scaled_add_scaled_host: [out_dim]f32 = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_buffer_download(runtime, rms_linear_out.deviceHandle(), rms_linear_out.deviceByteOffset(), @ptrCast(&rms_host), out_dim * @sizeOf(f32)));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_buffer_download(runtime, linear_out.deviceHandle(), linear_out.deviceByteOffset(), @ptrCast(&linear_host), out_dim * @sizeOf(f32)));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_buffer_download(runtime, scaled_add_scaled.deviceHandle(), scaled_add_scaled.deviceByteOffset(), @ptrCast(&scaled_add_scaled_host), out_dim * @sizeOf(f32)));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_download(runtime, rms_linear_out.deviceHandle(), rms_linear_out.deviceByteOffset(), @ptrCast(&rms_host), out_dim * @sizeOf(f32)));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_download(runtime, linear_out.deviceHandle(), linear_out.deviceByteOffset(), @ptrCast(&linear_host), out_dim * @sizeOf(f32)));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_download(runtime, scaled_add_scaled.deviceHandle(), scaled_add_scaled.deviceByteOffset(), @ptrCast(&scaled_add_scaled_host), out_dim * @sizeOf(f32)));
     for (rms_host, linear_host, scaled_add_scaled_host) |lhs, rhs, scaled| {
         try std.testing.expectApproxEqAbs((lhs * 0.5 + rhs) * 0.25, scaled, 1e-4);
     }
@@ -46491,7 +46491,7 @@ test "metal native top-p samplers can select the nucleus crossing token" {
     // could only return token 0 for this distribution.
     for ([_]usize{ 0, logits.len }) |top_k| {
         var sampled_token: u32 = std.math.maxInt(u32);
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_sample_from_logits_device(
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_sample_from_logits_device(
             runtime,
             logits_tensor.deviceHandle(),
             logits_tensor.deviceByteOffset(),
@@ -46528,11 +46528,11 @@ test "metal native full-vocabulary nucleus retains cutoff ties beyond 256" {
     // Lazy nucleus PSOs must not be created after a frame is armed. Idle
     // preflight creates them once; the ready path remains valid while active.
     try beginFrame(runtime);
-    try std.testing.expect(termite_metal_decode_runtime_prepare_nucleus_sampling(runtime) != 0);
+    try std.testing.expect(antfly_metal_decode_runtime_prepare_nucleus_sampling(runtime) != 0);
     try cancelFrame(runtime);
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_prepare_nucleus_sampling(runtime));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_nucleus_sampling(runtime));
     try beginFrame(runtime);
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_prepare_nucleus_sampling(runtime));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_nucleus_sampling(runtime));
     try cancelFrame(runtime);
     try std.testing.expect(decoderRuntimeReserveSampleTailScratch(&provider, out_dim, 0));
     try beginFrame(runtime);
@@ -46546,7 +46546,7 @@ test "metal native full-vocabulary nucleus retains cutoff ties beyond 256" {
     var logits_tensor = try testDeviceTensorFromSlice(runtime, logits, &[_]i32{ 1, @intCast(out_dim) });
     defer logits_tensor.deinit();
 
-    const nucleus_calls_before = termite_metal_decode_runtime_full_vocab_nucleus_sample_calls(runtime);
+    const nucleus_calls_before = antfly_metal_decode_runtime_full_vocab_nucleus_sample_calls(runtime);
     for ([_]f32{ 0.01, 0.8 }) |temperature| {
         for ([_]f32{ 0.95, 0.99999994 }) |top_p| {
             var saw_high_id = false;
@@ -46556,7 +46556,7 @@ test "metal native full-vocabulary nucleus retains cutoff ties beyond 256" {
             for (0..32) |draw_index| {
                 const seed: u32 = @intCast(draw_index * 257);
                 var sampled_token: u32 = std.math.maxInt(u32);
-                try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_sample_from_logits_device(
+                try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_sample_from_logits_device(
                     runtime,
                     logits_tensor.deviceHandle(),
                     logits_tensor.deviceByteOffset(),
@@ -46582,11 +46582,11 @@ test "metal native full-vocabulary nucleus retains cutoff ties beyond 256" {
     }
     try std.testing.expectEqual(
         nucleus_calls_before + 128,
-        termite_metal_decode_runtime_full_vocab_nucleus_sample_calls(runtime),
+        antfly_metal_decode_runtime_full_vocab_nucleus_sample_calls(runtime),
     );
 
     @memset(logits, std.math.nan(f32));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_buffer_upload(
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_upload(
         runtime,
         logits_tensor.deviceHandle(),
         logits_tensor.deviceByteOffset(),
@@ -46594,7 +46594,7 @@ test "metal native full-vocabulary nucleus retains cutoff ties beyond 256" {
         logits.len * @sizeOf(f32),
     ));
     var invalid_token: u32 = 0;
-    try std.testing.expectEqual(@as(c_int, -21), termite_metal_decode_runtime_sample_from_logits_device(
+    try std.testing.expectEqual(@as(c_int, -21), antfly_metal_decode_runtime_sample_from_logits_device(
         runtime,
         logits_tensor.deviceHandle(),
         logits_tensor.deviceByteOffset(),
@@ -46667,10 +46667,10 @@ test "metal native full-vocabulary nucleus matches nonuniform softcap oracle" {
     defer logits_tensor.deinit();
     const retained_ids = [_]usize{ 3, 300, 400 };
     var counts: [retained_ids.len]usize = @splat(0);
-    const calls_before = termite_metal_decode_runtime_full_vocab_nucleus_sample_calls(runtime);
+    const calls_before = antfly_metal_decode_runtime_full_vocab_nucleus_sample_calls(runtime);
     for (0..draw_count) |seed| {
         var token: u32 = std.math.maxInt(u32);
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_test_sample_from_logits_device_softcap(
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_test_sample_from_logits_device_softcap(
             runtime,
             logits_tensor.deviceHandle(),
             logits_tensor.deviceByteOffset(),
@@ -46686,7 +46686,7 @@ test "metal native full-vocabulary nucleus matches nonuniform softcap oracle" {
         counts[retained_index] += 1;
     }
     try std.testing.expect(counts[1] > 0 and counts[2] > 0);
-    try std.testing.expectEqual(calls_before + draw_count, termite_metal_decode_runtime_full_vocab_nucleus_sample_calls(runtime));
+    try std.testing.expectEqual(calls_before + draw_count, antfly_metal_decode_runtime_full_vocab_nucleus_sample_calls(runtime));
 
     var expected_mass: f32 = 0;
     for (retained_ids) |id| for (weighted) |entry| {
@@ -46713,7 +46713,7 @@ test "metal native monotonic softcap max matches rollback across edge logits and
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
 
-    const disable_env = "TERMITE_METAL_DISABLE_NUCLEUS_MONOTONIC_MAX";
+    const disable_env = "ANTFLY_METAL_DISABLE_NUCLEUS_MONOTONIC_MAX";
     const original = if (std.c.getenv(disable_env)) |value|
         try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0)
     else
@@ -46740,13 +46740,13 @@ test "metal native monotonic softcap max matches rollback across edge logits and
             seeds: []const u32,
             expected_rc: c_int,
         ) !void {
-            const env_name = "TERMITE_METAL_DISABLE_NUCLEUS_MONOTONIC_MAX";
+            const env_name = "ANTFLY_METAL_DISABLE_NUCLEUS_MONOTONIC_MAX";
             var tensor = try testDeviceTensorFromSlice(raw_runtime, logits, &[_]i32{ 1, @intCast(logits.len) });
             defer tensor.deinit();
             for (seeds) |seed| {
                 try std.testing.expectEqual(@as(c_int, 0), unsetenv(env_name));
                 var optimized_token: u32 = std.math.maxInt(u32);
-                const optimized_rc = termite_metal_decode_runtime_test_sample_from_logits_device_softcap(
+                const optimized_rc = antfly_metal_decode_runtime_test_sample_from_logits_device_softcap(
                     raw_runtime,
                     tensor.deviceHandle(),
                     tensor.deviceByteOffset(),
@@ -46760,7 +46760,7 @@ test "metal native monotonic softcap max matches rollback across edge logits and
 
                 try std.testing.expectEqual(@as(c_int, 0), setenv(env_name, "1", 1));
                 var rollback_token: u32 = std.math.maxInt(u32);
-                const rollback_rc = termite_metal_decode_runtime_test_sample_from_logits_device_softcap(
+                const rollback_rc = antfly_metal_decode_runtime_test_sample_from_logits_device_softcap(
                     raw_runtime,
                     tensor.deviceHandle(),
                     tensor.deviceByteOffset(),
@@ -46838,7 +46838,7 @@ test "metal native sampling preserves penalty histories larger than setBytes" {
     // history is 4,800 bytes and therefore must bind through an MTLBuffer.
     for ([_]usize{ 64, 128 }) |top_k| {
         var sampled_token: u32 = std.math.maxInt(u32);
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_sample_from_logits_device(
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_sample_from_logits_device(
             runtime,
             logits_tensor.deviceHandle(),
             logits_tensor.deviceByteOffset(),
@@ -46860,7 +46860,7 @@ test "metal native sampling preserves penalty histories larger than setBytes" {
     }
 
     var unsupported_token: u32 = 0;
-    try std.testing.expectEqual(@as(c_int, -3), termite_metal_decode_runtime_sample_from_logits_device(
+    try std.testing.expectEqual(@as(c_int, -3), antfly_metal_decode_runtime_sample_from_logits_device(
         runtime,
         logits_tensor.deviceHandle(),
         logits_tensor.deviceByteOffset(),
@@ -47359,7 +47359,7 @@ test "A4B Metal device-mapped Q4_0 MoE streams nonzero layer without residency" 
         .{ .slot = up_slot, .page = gate_up_page, .weight_bytes = merged_gate_up_bytes, .flat_out_dim = num_experts * inter * 2 },
         .{ .slot = down_slot, .page = down_page, .weight_bytes = packed_bytes, .flat_out_dim = num_experts * inter },
     }) |projection| {
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_prepare_quantized_linear_slot_no_copy_region(
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_quantized_linear_slot_no_copy_region(
             runtime,
             @backingInt(MetalQuantFormat.q4_0),
             projection.slot,
@@ -47723,8 +47723,8 @@ test "metal native f16 host linear preserves rows across the tiled dispatch thre
 test "metal native decoder runtime f16 BERT fused paths match decomposed device ops" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
-    if (getenvBool("TERMITE_METAL_DISABLE_DENSE_QKV_PACKED")) return error.SkipZigTest;
-    if ((getenvUsize("TERMITE_METAL_DENSE_QKV_PACK_CACHE_MAX_MB") orelse 256) == 0) return error.SkipZigTest;
+    if (getenvBool("ANTFLY_METAL_DISABLE_DENSE_QKV_PACKED")) return error.SkipZigTest;
+    if ((getenvUsize("ANTFLY_METAL_DENSE_QKV_PACK_CACHE_MAX_MB") orelse 256) == 0) return error.SkipZigTest;
 
     const metal_native_provider = @import("metal_native_provider.zig");
     var provider = try metal_native_provider.MetalNativeProvider.create();
@@ -48077,14 +48077,14 @@ test "LightOnOCR3 prefill fused FFN wrapper retains private scratch through subm
     if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const flags = [_][:0]const u8{
-        "TERMITE_METAL_ENABLE_LIGHTONOCR3_PREFILL_FFN",
-        "TERMITE_METAL_LIGHTONOCR3_BF16_PREFILL_INPUTS",
-        "TERMITE_METAL_ENABLE_LIGHTONOCR3_FRAME_POLICY",
-        "TERMITE_METAL_DISABLE_LIGHTONOCR3_PREFILL_FFN",
-        "TERMITE_METAL_DISABLE_LIGHTONOCR3_MPP",
-        "TERMITE_METAL_DISABLE_LIGHTONOCR3_PREFILL_PROJECTIONS",
-        "TERMITE_METAL_DISABLE_LIGHTONOCR3_PREFILL_PACK_REUSE",
-        "TERMITE_METAL_DISABLE_LIGHTONOCR3_PLANNED_MPP",
+        "ANTFLY_METAL_ENABLE_LIGHTONOCR3_PREFILL_FFN",
+        "ANTFLY_METAL_LIGHTONOCR3_BF16_PREFILL_INPUTS",
+        "ANTFLY_METAL_ENABLE_LIGHTONOCR3_FRAME_POLICY",
+        "ANTFLY_METAL_DISABLE_LIGHTONOCR3_PREFILL_FFN",
+        "ANTFLY_METAL_DISABLE_LIGHTONOCR3_MPP",
+        "ANTFLY_METAL_DISABLE_LIGHTONOCR3_PREFILL_PROJECTIONS",
+        "ANTFLY_METAL_DISABLE_LIGHTONOCR3_PREFILL_PACK_REUSE",
+        "ANTFLY_METAL_DISABLE_LIGHTONOCR3_PLANNED_MPP",
     };
     var original: [flags.len]?[:0]u8 = @splat(null);
     defer for (flags, original) |name, value| {
@@ -48105,8 +48105,8 @@ test "LightOnOCR3 prefill fused FFN wrapper retains private scratch through subm
     var provider = try metal_native_provider.MetalNativeProvider.create();
     defer provider.deinitOwned();
     const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
-    termite_metal_decode_runtime_set_lightonocr3_projections(runtime, 1);
-    termite_metal_decode_runtime_set_qwen35_ocr_vector_loads(runtime, 1);
+    antfly_metal_decode_runtime_set_lightonocr3_projections(runtime, 1);
+    antfly_metal_decode_runtime_set_qwen35_ocr_vector_loads(runtime, 1);
     const rows = 128;
     const hidden = 2560;
     const intermediate = 9216;
@@ -48116,10 +48116,10 @@ test "LightOnOCR3 prefill fused FFN wrapper retains private scratch through subm
     defer allocator.free(bias);
     @memset(weights, 0);
     @memset(bias, 1);
-    for (0..2) |slot| try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_prepare_linear_bf16(runtime, slot, std.mem.sliceAsBytes(weights).ptr, weights.len * 2, bias.ptr, hidden, intermediate));
+    for (0..2) |slot| try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_linear_bf16(runtime, slot, std.mem.sliceAsBytes(weights).ptr, weights.len * 2, bias.ptr, hidden, intermediate));
     @memset(bias, 0);
     for (0..hidden) |col| weights[col * intermediate + col] = 0x3f80;
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_prepare_linear_bf16(runtime, 2, std.mem.sliceAsBytes(weights).ptr, weights.len * 2, bias.ptr, intermediate, hidden));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_linear_bf16(runtime, 2, std.mem.sliceAsBytes(weights).ptr, weights.len * 2, bias.ptr, intermediate, hidden));
     const data = try allocator.alloc(f32, rows * hidden);
     defer allocator.free(data);
     @memset(data, 0);
@@ -48136,20 +48136,20 @@ test "LightOnOCR3 prefill fused FFN wrapper retains private scratch through subm
     };
     try std.testing.expect((try decoderRuntimeTryApplyLightOnPrefillFfn(&provider, request)) == null);
     for (0..3) |iteration| {
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_begin_frame(runtime));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_begin_frame(runtime));
         var frame = true;
         defer if (frame) {
-            _ = termite_metal_decode_runtime_cancel_frame(runtime);
+            _ = antfly_metal_decode_runtime_cancel_frame(runtime);
         };
         try setActiveFrameRegime(runtime, .prefill);
         var output = (try decoderRuntimeTryApplyLightOnPrefillFfn(&provider, request)) orelse return error.UnexpectedNull;
         defer output.deinit();
         // Scratch owners have already been released by the helper at this point.
         if (iteration == 1) {
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_cancel_frame(runtime));
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_cancel_frame(runtime));
         } else {
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_submit_frame(runtime));
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_wait_frame(runtime));
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_submit_frame(runtime));
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_wait_frame(runtime));
             const actual = try tensorHostSlice(&output);
             for (actual) |value| try std.testing.expectEqual(@as(f32, 0.73046875), value);
         }
@@ -48163,7 +48163,7 @@ test "LightOnOCR3 batched gate up wrapper reaches qualified device kernel" {
     var provider = try metal_native_provider.MetalNativeProvider.create();
     defer provider.deinitOwned();
     const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
-    termite_metal_decode_runtime_set_lightonocr3_projections(runtime, 1);
+    antfly_metal_decode_runtime_set_lightonocr3_projections(runtime, 1);
     const allocator = std.testing.allocator;
     const Case = struct { rows: usize, hidden: usize, intermediate: usize };
     for ([_]Case{ .{ .rows = 2, .hidden = 1024, .intermediate = 3584 }, .{ .rows = 3, .hidden = 1024, .intermediate = 3584 }, .{ .rows = 4, .hidden = 1024, .intermediate = 3584 }, .{ .rows = 2, .hidden = 2560, .intermediate = 9216 }, .{ .rows = 3, .hidden = 2560, .intermediate = 9216 }, .{ .rows = 5, .hidden = 1024, .intermediate = 3584 }, .{ .rows = 6, .hidden = 1024, .intermediate = 3584 }, .{ .rows = 8, .hidden = 1024, .intermediate = 3584 }, .{ .rows = 4, .hidden = 2560, .intermediate = 9216 } }) |case| {
@@ -48174,10 +48174,10 @@ test "LightOnOCR3 batched gate up wrapper reaches qualified device kernel" {
         @memset(weights, 0);
         @memset(bias, 0);
         for (0..case.intermediate) |col| weights[col * case.hidden + col % case.hidden] = 0x3f80;
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_prepare_linear_bf16(runtime, 0, std.mem.sliceAsBytes(weights).ptr, weights.len * 2, bias.ptr, case.hidden, case.intermediate));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_linear_bf16(runtime, 0, std.mem.sliceAsBytes(weights).ptr, weights.len * 2, bias.ptr, case.hidden, case.intermediate));
         @memset(weights, 0);
         for (0..case.intermediate) |col| weights[col * case.hidden + (col + 1) % case.hidden] = 0x3f00;
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_prepare_linear_bf16(runtime, 1, std.mem.sliceAsBytes(weights).ptr, weights.len * 2, bias.ptr, case.hidden, case.intermediate));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_linear_bf16(runtime, 1, std.mem.sliceAsBytes(weights).ptr, weights.len * 2, bias.ptr, case.hidden, case.intermediate));
         const input = try allocator.alloc(f32, case.rows * case.hidden);
         defer allocator.free(input);
         for (input, 0..) |*value, i| value.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 97)) - 48)) * 0.01;
@@ -48185,13 +48185,13 @@ test "LightOnOCR3 batched gate up wrapper reaches qualified device kernel" {
         defer device_input.deinit();
         var frame = false;
         if ((case.hidden == 1024 and case.rows < 5) or (case.hidden == 2560 and case.rows < 4)) {
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_begin_frame(runtime));
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_begin_frame(runtime));
             frame = true;
         }
         defer if (frame) {
-            _ = termite_metal_decode_runtime_cancel_frame(runtime);
+            _ = antfly_metal_decode_runtime_cancel_frame(runtime);
         };
-        try std.testing.expect(termite_metal_decode_runtime_can_apply_bf16_gate_up(runtime, 0, 1, case.rows, case.hidden, case.intermediate) != 0);
+        try std.testing.expect(antfly_metal_decode_runtime_can_apply_bf16_gate_up(runtime, 0, 1, case.rows, case.hidden, case.intermediate) != 0);
         var output = (try decoderRuntimeTryApplyBf16GateUp(&provider, .{
             .gate_slot = @as(usize, 0),
             .up_slot = @as(usize, 1),
@@ -48202,8 +48202,8 @@ test "LightOnOCR3 batched gate up wrapper reaches qualified device kernel" {
         })) orelse return error.UnexpectedNull;
         defer output.deinit();
         if (frame) {
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_submit_frame(runtime));
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_wait_frame(runtime));
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_submit_frame(runtime));
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_wait_frame(runtime));
             frame = false;
         }
         const actual = try tensorHostSlice(&output);
@@ -48306,26 +48306,26 @@ test "metal native decoder runtime bf16 fused gate up preserves scalar FFN tails
             bu[1] = -100;
             bg[2] = 100;
         }
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_prepare_linear_bf16(runtime, 0, std.mem.sliceAsBytes(wg).ptr, wg.len * 2, bg.ptr, k, n));
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_prepare_linear_bf16(runtime, 1, std.mem.sliceAsBytes(wu).ptr, wu.len * 2, bu.ptr, k, n));
-        if (termite_metal_decode_runtime_can_apply_bf16_gate_up(runtime, 0, 1, rows, k, n) == 0) return error.SkipZigTest;
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_linear_bf16(runtime, 0, std.mem.sliceAsBytes(wg).ptr, wg.len * 2, bg.ptr, k, n));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_linear_bf16(runtime, 1, std.mem.sliceAsBytes(wu).ptr, wu.len * 2, bu.ptr, k, n));
+        if (antfly_metal_decode_runtime_can_apply_bf16_gate_up(runtime, 0, 1, rows, k, n) == 0) return error.SkipZigTest;
         // Tiny conformance geometries are not the Qwen0.6 production default.
         // The raw primitive remains testable with rollout disabled, while its
         // production selector must decline before allocating an output tensor.
-        if (!getenvFlagEnabled("TERMITE_METAL_ENABLE_BF16_FUSED_GATE_UP") or
-            getenvFlagEnabled("TERMITE_METAL_DISABLE_BF16_FUSED_GATE_UP") or
-            getenvFlagEnabled("TERMITE_METAL_DISABLE_BF16_MM") or
-            getenvFlagEnabled("TERMITE_METAL_DISABLE_BF16_TILED"))
+        if (!getenvFlagEnabled("ANTFLY_METAL_ENABLE_BF16_FUSED_GATE_UP") or
+            getenvFlagEnabled("ANTFLY_METAL_DISABLE_BF16_FUSED_GATE_UP") or
+            getenvFlagEnabled("ANTFLY_METAL_DISABLE_BF16_MM") or
+            getenvFlagEnabled("ANTFLY_METAL_DISABLE_BF16_TILED"))
         {
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_should_apply_bf16_gate_up(runtime, 0, 1, guard * 4, rows, k, n));
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_should_apply_bf16_gate_up(runtime, 0, 1, guard * 4, rows, k, n));
         }
         // The aligned single-row GEMV is supported independently of the
         // tiled multi-row path. Unaligned tails still decline that route.
-        try std.testing.expectEqual(@as(c_int, if (k % 128 == 0 and n % 128 == 0) 1 else 0), termite_metal_decode_runtime_can_apply_bf16_gate_up(runtime, 0, 1, 1, k, n));
+        try std.testing.expectEqual(@as(c_int, if (k % 128 == 0 and n % 128 == 0) 1 else 0), antfly_metal_decode_runtime_can_apply_bf16_gate_up(runtime, 0, 1, 1, k, n));
         for ([_]usize{ 0, 31, std.math.maxInt(usize) }) |unsupported_rows| {
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_can_apply_bf16_gate_up(runtime, 0, 1, unsupported_rows, k, n));
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_can_apply_bf16_gate_up(runtime, 0, 1, unsupported_rows, k, n));
         }
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_can_apply_bf16_gate_up(runtime, 0, 1, rows, k + 1, n));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_can_apply_bf16_gate_up(runtime, 0, 1, rows, k + 1, n));
         const padded_input = try allocator.alloc(f32, rows * k + 2 * guard);
         defer allocator.free(padded_input);
         @memset(padded_input, sentinel);
@@ -48349,12 +48349,12 @@ test "metal native decoder runtime bf16 fused gate up preserves scalar FFN tails
         var device_output = try testDeviceTensorFromSlice(runtime, padded_output, &.{@intCast(padded_output.len)});
         defer device_output.deinit();
         // Invalid ranges and aliases must reject before encoding or mutating data.
-        try std.testing.expect(termite_metal_decode_runtime_apply_bf16_gate_up_device(runtime, 0, 1, device_input.deviceHandle(), std.math.maxInt(usize) - 3, rows, k, n, device_output.deviceHandle(), guard * 4) != 0);
-        try std.testing.expect(termite_metal_decode_runtime_apply_bf16_gate_up_device(runtime, 0, 1, device_output.deviceHandle(), 0, rows, k, n, device_output.deviceHandle(), 0) != 0);
+        try std.testing.expect(antfly_metal_decode_runtime_apply_bf16_gate_up_device(runtime, 0, 1, device_input.deviceHandle(), std.math.maxInt(usize) - 3, rows, k, n, device_output.deviceHandle(), guard * 4) != 0);
+        try std.testing.expect(antfly_metal_decode_runtime_apply_bf16_gate_up_device(runtime, 0, 1, device_output.deviceHandle(), 0, rows, k, n, device_output.deviceHandle(), 0) != 0);
         try beginFrame(runtime);
         errdefer if (hasActiveFrame(runtime)) cancelFrame(runtime) catch {};
         try beginPlannedComputeScope(runtime, @backingInt(ComputeSource.ffn), .ffn);
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_bf16_gate_up_device(runtime, 0, 1, device_input.deviceHandle(), guard * 4, rows, k, n, device_output.deviceHandle(), guard * 4));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_bf16_gate_up_device(runtime, 0, 1, device_input.deviceHandle(), guard * 4, rows, k, n, device_output.deviceHandle(), guard * 4));
         try endPlannedComputeScope(runtime);
         try submitFrame(runtime);
         try waitFrame(runtime);
@@ -48366,7 +48366,7 @@ test "metal native decoder runtime bf16 fused gate up preserves scalar FFN tails
         // Exercise the fused stage -> down projection -> residual dependency in
         // one planned encoder, and compare the full FFN against a scalar oracle.
         if (rows != 65) continue;
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_prepare_linear_bf16(runtime, 2, std.mem.sliceAsBytes(wg).ptr, wg.len * 2, bg.ptr, n, k));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_linear_bf16(runtime, 2, std.mem.sliceAsBytes(wg).ptr, wg.len * 2, bg.ptr, n, k));
         const expected_ffn = try allocator.alloc(f32, rows * k);
         defer allocator.free(expected_ffn);
         Check.linear(expected, wg, bg, n, k, expected_ffn);
@@ -48378,9 +48378,9 @@ test "metal native decoder runtime bf16 fused gate up preserves scalar FFN tails
         try beginFrame(runtime);
         errdefer if (hasActiveFrame(runtime)) cancelFrame(runtime) catch {};
         try beginPlannedComputeScope(runtime, @backingInt(ComputeSource.ffn), .ffn);
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_bf16_gate_up_device(runtime, 0, 1, device_input.deviceHandle(), guard * 4, rows, k, n, device_output.deviceHandle(), guard * 4));
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_linear_multi_row_device(runtime, 2, device_output.deviceHandle(), guard * 4, rows, n, k, projected.deviceHandle(), guard * 4));
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_add_device(runtime, projected.deviceHandle(), guard * 4, device_input.deviceHandle(), guard * 4, rows * k, result.deviceHandle(), guard * 4));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_bf16_gate_up_device(runtime, 0, 1, device_input.deviceHandle(), guard * 4, rows, k, n, device_output.deviceHandle(), guard * 4));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_linear_multi_row_device(runtime, 2, device_output.deviceHandle(), guard * 4, rows, n, k, projected.deviceHandle(), guard * 4));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_add_device(runtime, projected.deviceHandle(), guard * 4, device_input.deviceHandle(), guard * 4, rows * k, result.deviceHandle(), guard * 4));
         try endPlannedComputeScope(runtime);
         try submitFrame(runtime);
         try waitFrame(runtime);
@@ -48421,8 +48421,8 @@ test "metal native decoder runtime bf16 matrix projections preserve tails offset
     };
     // Exercise the dispatch boundary, partial M/N/K tiles, and the model's row count.
     const Case = struct { rows: usize, k: usize = 129, n: usize = 131, guard: usize = 64 };
-    // Re-run with TERMITE_METAL_ENABLE_BF16_VECTOR_LOADS=1 and
-    // TERMITE_METAL_TRACE_DENSE_LINEAR_SHAPES=1 to qualify the vector dispatch. The
+    // Re-run with ANTFLY_METAL_ENABLE_BF16_VECTOR_LOADS=1 and
+    // ANTFLY_METAL_TRACE_DENSE_LINEAR_SHAPES=1 to qualify the vector dispatch. The
     // aligned 64/128/128 case enters full-tile vector staging; 65/132/133 mixes
     // vector interiors with scalar tails; guard=65 forces offset260 fallback.
     for ([_]Case{
@@ -48445,7 +48445,7 @@ test "metal native decoder runtime bf16 matrix projections preserve tails offset
             w.* = @truncate(bits >> 16);
         }
         for (bias, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 13)) - 6)) * 0.013;
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_prepare_linear_bf16(
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_linear_bf16(
             runtime,
             0,
             std.mem.sliceAsBytes(weights).ptr,
@@ -48454,7 +48454,7 @@ test "metal native decoder runtime bf16 matrix projections preserve tails offset
             k,
             n,
         ));
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_prepare_linear_bf16(
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_linear_bf16(
             runtime,
             1,
             std.mem.sliceAsBytes(weights).ptr,
@@ -48475,7 +48475,7 @@ test "metal native decoder runtime bf16 matrix projections preserve tails offset
         const padded_output = try allocator.alloc(f32, rows * n + 2 * guard);
         defer allocator.free(padded_output);
         @memset(padded_output, sentinel);
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_linear_multi_row(
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_linear_multi_row(
             runtime,
             0,
             input.ptr,
@@ -48496,7 +48496,7 @@ test "metal native decoder runtime bf16 matrix projections preserve tails offset
         try beginFrame(runtime);
         errdefer if (hasActiveFrame(runtime)) cancelFrame(runtime) catch {};
         try beginPlannedComputeScope(runtime, @backingInt(ComputeSource.dense_linear), .ffn);
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_linear_multi_row_device(
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_linear_multi_row_device(
             runtime,
             0,
             device_input.deviceHandle(),
@@ -48526,7 +48526,7 @@ test "metal native decoder runtime bf16 matrix projections preserve tails offset
         try beginFrame(runtime);
         errdefer if (hasActiveFrame(runtime)) cancelFrame(runtime) catch {};
         try beginPlannedComputeScope(runtime, @backingInt(ComputeSource.dense_linear), .ffn);
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_dense_mlp2_device(
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_dense_mlp2_device(
             runtime,
             0,
             1,
@@ -48560,7 +48560,7 @@ test "metal native decoder runtime MPS linear transitions from planned encoder" 
     const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
-    const enable_mps = "TERMITE_METAL_ENABLE_DENSE_MPS_LINEAR";
+    const enable_mps = "ANTFLY_METAL_ENABLE_DENSE_MPS_LINEAR";
     const previous_mps = if (std.c.getenv(enable_mps)) |value| try allocator.dupeSentinel(u8, std.mem.span(value), 0) else null;
     defer if (previous_mps) |value| {
         _ = setenv(enable_mps, value.ptr, 1);
@@ -48581,16 +48581,16 @@ test "metal native decoder runtime MPS linear transitions from planned encoder" 
         for (0..hidden_size) |i| weights[i * hidden_size + i] = 1.0;
         const bias: [hidden_size]f32 = @splat(0.25);
         if (f32_weights) {
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_prepare_linear(runtime, slot, weights.ptr, &bias, hidden_size, hidden_size));
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_linear(runtime, slot, weights.ptr, &bias, hidden_size, hidden_size));
             if (mode == .f32_slot) {
                 try std.testing.expectEqual(@as(c_int, 0), antfly_metal_dense_linear_assigned_mps_ready(runtime, slot, rows));
-                try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_prefer_linear_mps(runtime, slot));
+                try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prefer_linear_mps(runtime, slot));
             }
             try std.testing.expectEqual(@as(c_int, 1), antfly_metal_dense_linear_assigned_mps_ready(runtime, slot, rows));
             try std.testing.expectEqual(@as(c_int, 0), antfly_metal_dense_linear_direct_rows_ready(runtime, slot, rows));
         } else {
             const bytes = std.mem.sliceAsBytes(weights);
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_prepare_linear_f16(runtime, slot, bytes.ptr, bytes.len, &bias, hidden_size, hidden_size));
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_linear_f16(runtime, slot, bytes.ptr, bytes.len, &bias, hidden_size, hidden_size));
         }
 
         const input_data = try allocator.alloc(f32, rows * hidden_size);
@@ -48611,11 +48611,11 @@ test "metal native decoder runtime MPS linear transitions from planned encoder" 
         // the lifetime of the views bound to the planned buffers.
         inline for ([_]bool{ true, false }) |assigned| {
             const before = runtimeMemorySnapshot(runtime);
-            const retained_before = termite_metal_decode_runtime_linear_view_bytes(runtime, slot + 1);
+            const retained_before = antfly_metal_decode_runtime_linear_view_bytes(runtime, slot + 1);
             try beginFrame(runtime);
             errdefer cancelFrame(runtime) catch {};
             try beginPlannedComputeScope(runtime, @backingInt(ComputeSource.dense_linear), .ffn);
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_add_device(
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_add_device(
                 runtime,
                 input.deviceHandle(),
                 input.deviceByteOffset(),
@@ -48625,7 +48625,7 @@ test "metal native decoder runtime MPS linear transitions from planned encoder" 
                 scratch.deviceHandle(),
                 scratch.deviceByteOffset(),
             ));
-            const dispatch = if (assigned) antfly_metal_dense_linear_assigned_rows else termite_metal_decode_runtime_apply_linear_multi_row_device;
+            const dispatch = if (assigned) antfly_metal_dense_linear_assigned_rows else antfly_metal_decode_runtime_apply_linear_multi_row_device;
             try std.testing.expectEqual(@as(c_int, 0), dispatch(
                 runtime,
                 slot,
@@ -48641,7 +48641,7 @@ test "metal native decoder runtime MPS linear transitions from planned encoder" 
             try submitFrame(runtime);
             try waitFrame(runtime);
             try std.testing.expectEqual(before.mps_dense_linear_active_frame_calls + 1, runtimeMemorySnapshot(runtime).mps_dense_linear_active_frame_calls);
-            if (assigned) try std.testing.expectEqual(retained_before, termite_metal_decode_runtime_linear_view_bytes(runtime, slot + 1));
+            if (assigned) try std.testing.expectEqual(retained_before, antfly_metal_decode_runtime_linear_view_bytes(runtime, slot + 1));
 
             const actual = try output.toHostSlice();
             try std.testing.expectEqual(input_data.len, actual.len);
@@ -48667,16 +48667,16 @@ test "metal in-frame buffer reuse never hands a host-writable buffer to a privat
     // immediate memcpy, so reusing it in the same frame would let those
     // queued writes land over the new owner's data.
     try beginFrame(runtime);
-    const shared = termite_metal_buffer_alloc(runtime, 512, 0) orelse return error.UnexpectedNull;
-    termite_metal_decode_runtime_release_buffer(runtime, shared);
-    const private = termite_metal_buffer_alloc(runtime, 512, 1) orelse return error.UnexpectedNull;
+    const shared = antfly_metal_buffer_alloc(runtime, 512, 0) orelse return error.UnexpectedNull;
+    antfly_metal_decode_runtime_release_buffer(runtime, shared);
+    const private = antfly_metal_buffer_alloc(runtime, 512, 1) orelse return error.UnexpectedNull;
     try std.testing.expect(private != shared);
     // Private buffers are only written by commands in queue order, so their
     // same-frame reuse stays enabled.
-    termite_metal_decode_runtime_release_buffer(runtime, private);
-    const reused = termite_metal_buffer_alloc(runtime, 512, 1) orelse return error.UnexpectedNull;
+    antfly_metal_decode_runtime_release_buffer(runtime, private);
+    const reused = antfly_metal_buffer_alloc(runtime, 512, 1) orelse return error.UnexpectedNull;
     try std.testing.expectEqual(private, reused);
-    termite_metal_decode_runtime_release_buffer(runtime, reused);
+    antfly_metal_decode_runtime_release_buffer(runtime, reused);
     try cancelFrame(runtime);
 }
 
@@ -48699,9 +48699,9 @@ test "metal native decoder runtime activation scratch pool and hidden state" {
     try std.testing.expectEqual(max_prefill_rows * hidden_size * @sizeOf(f32), hiddenStateCapacity(runtime));
 
     const front = hiddenStateBuffer(runtime, .front) orelse return error.UnexpectedNull;
-    defer termite_metal_buffer_release(front);
+    defer antfly_metal_buffer_release(front);
     const back = hiddenStateBuffer(runtime, .back) orelse return error.UnexpectedNull;
-    defer termite_metal_buffer_release(back);
+    defer antfly_metal_buffer_release(back);
     try std.testing.expect(front != back);
 
     const hidden_seed = try std.testing.allocator.alloc(f32, hidden_size * 2);
@@ -48712,7 +48712,7 @@ test "metal native decoder runtime activation scratch pool and hidden state" {
     defer seed_tensor.deinit();
     try std.testing.expectEqual(
         @as(c_int, 0),
-        termite_metal_buffer_copy(
+        antfly_metal_buffer_copy(
             runtime,
             seed_tensor.deviceHandle(),
             seed_tensor.deviceByteOffset(),
@@ -48725,7 +48725,7 @@ test "metal native decoder runtime activation scratch pool and hidden state" {
     defer std.testing.allocator.free(hidden_seed_copy);
     try std.testing.expectEqual(
         @as(c_int, 0),
-        termite_metal_buffer_download(
+        antfly_metal_buffer_download(
             runtime,
             front,
             0,
@@ -48742,7 +48742,7 @@ test "metal native decoder runtime activation scratch pool and hidden state" {
     try std.testing.expect(hiddenStateCapacity(runtime) >= prev_capacity);
 
     // Scratch pool acquisition returns distinct handles until exhausted.
-    const capacity = 16; // TERMITE_METAL_SCRATCH_POOL_CAPACITY
+    const capacity = 16; // ANTFLY_METAL_SCRATCH_POOL_CAPACITY
     var handles: [capacity]?*anyopaque = @as([capacity]?*anyopaque, @splat(null));
     var acquired: usize = 0;
     errdefer for (handles[0..acquired]) |h| {
@@ -48772,7 +48772,7 @@ test "metal native decoder runtime activation scratch pool and hidden state" {
     handles[3] = null;
 
     // reset_state marks every scratch slot idle, so we can re-acquire the full pool.
-    _ = termite_metal_decode_runtime_reset_state(runtime);
+    _ = antfly_metal_decode_runtime_reset_state(runtime);
     for (handles[0..capacity]) |h| {
         if (h) |ptr| releaseScratch(runtime, ptr);
     }
@@ -48807,14 +48807,14 @@ test "metal donated KV on-frame attention executes on caller frame" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
 
-    const kv_runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
-    defer termite_metal_decode_runtime_destroy(kv_runtime);
-    defer _ = termite_metal_decode_runtime_reset_state(kv_runtime);
-    const frame_runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
-    defer termite_metal_decode_runtime_destroy(frame_runtime);
-    defer _ = termite_metal_decode_runtime_reset_state(frame_runtime);
-    if (termite_metal_decode_runtime_ready(kv_runtime) == 0 or
-        termite_metal_decode_runtime_ready(frame_runtime) == 0)
+    const kv_runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer antfly_metal_decode_runtime_destroy(kv_runtime);
+    defer _ = antfly_metal_decode_runtime_reset_state(kv_runtime);
+    const frame_runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer antfly_metal_decode_runtime_destroy(frame_runtime);
+    defer _ = antfly_metal_decode_runtime_reset_state(frame_runtime);
+    if (antfly_metal_decode_runtime_ready(kv_runtime) == 0 or
+        antfly_metal_decode_runtime_ready(frame_runtime) == 0)
     {
         return error.SkipZigTest;
     }
@@ -48829,8 +48829,8 @@ test "metal donated KV on-frame attention executes on caller frame" {
     defer output.deinit();
 
     const block_table = [_]u32{0};
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_reset_attention_span_slot(kv_runtime, 0));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_reset_attention_span_slot(kv_runtime, 0));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(
         kv_runtime,
         0,
         2,
@@ -48852,7 +48852,7 @@ test "metal donated KV on-frame attention executes on caller frame" {
     ));
 
     try beginFrame(frame_runtime);
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_attention_paged_slot_device_on_frame(
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_attention_paged_slot_device_on_frame(
         kv_runtime,
         frame_runtime,
         0,
@@ -48890,10 +48890,10 @@ test "metal same-runtime paged-slot attention can defer completion to active fra
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
 
-    const runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
-    defer termite_metal_decode_runtime_destroy(runtime);
-    defer _ = termite_metal_decode_runtime_reset_state(runtime);
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
+    const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer antfly_metal_decode_runtime_destroy(runtime);
+    defer _ = antfly_metal_decode_runtime_reset_state(runtime);
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
 
     var arena = try testDeviceTensorFromSlice(runtime, &.{ 1.0, -1.0 }, &.{2});
     defer arena.deinit();
@@ -48905,8 +48905,8 @@ test "metal same-runtime paged-slot attention can defer completion to active fra
     defer v.deinit();
 
     const block_table = [_]u32{0};
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_reset_attention_span_slot(runtime, 0));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_reset_attention_span_slot(runtime, 0));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(
         runtime,
         0,
         2,
@@ -48958,7 +48958,7 @@ test "metal same-runtime paged-slot attention can defer completion to active fra
         .sliding_window = @as(usize, 0),
     })) orelse return error.TestExpectedEqual;
     defer output.deinit();
-    try std.testing.expectEqual(@as(c_int, 1), termite_metal_decode_runtime_has_active_frame(runtime));
+    try std.testing.expectEqual(@as(c_int, 1), antfly_metal_decode_runtime_has_active_frame(runtime));
     try submitFrame(runtime);
     try waitFrame(runtime);
 
@@ -48971,9 +48971,9 @@ test "metal same-runtime paged-slot attention can defer completion to active fra
 
 test "LightOnOCR3 Metal batched decode retains 16-token page maps past 4096 tokens" {
     if (!build_options.enable_metal or !metalDeviceAvailable() or !appleSimdgroupDeviceDefault()) return error.SkipZigTest;
-    const runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
-    defer termite_metal_decode_runtime_destroy(runtime);
-    termite_metal_decode_runtime_set_qwen35_ocr_vector_loads(runtime, 1);
+    const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer antfly_metal_decode_runtime_destroy(runtime);
+    antfly_metal_decode_runtime_set_qwen35_ocr_vector_loads(runtime, 1);
 
     const page = 16;
     const pages = 257;
@@ -48997,7 +48997,7 @@ test "LightOnOCR3 Metal batched decode retains 16-token page maps past 4096 toke
     @memset(values[(pages - 1) * page * kv_width ..], 1);
     var source = try testDeviceTensorFromSlice(runtime, values, &.{ tokens, kv_width });
     defer source.deinit();
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(
         runtime,
         0,
         3,
@@ -49023,10 +49023,10 @@ test "LightOnOCR3 Metal batched decode retains 16-token page maps past 4096 toke
     defer output.deinit();
     try beginFrame(runtime);
     errdefer cancelFrame(runtime) catch {};
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_lighton_attention_batch_begin(runtime));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_lighton_attention_batch_begin(runtime));
     for (&tables, 0..) |*table, row| {
         const visible = tokens - 15 + row;
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_attention_paged_slot_device(
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_attention_paged_slot_device(
             runtime,
             0,
             3,
@@ -49052,11 +49052,11 @@ test "LightOnOCR3 Metal batched decode retains 16-token page maps past 4096 toke
             output.deviceByteOffset() + row * width * @sizeOf(f32),
         ));
     }
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_lighton_attention_batch_end(runtime));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_lighton_attention_batch_end(runtime));
     try submitFrame(runtime);
     try waitFrame(runtime);
     var counts: [3]u64 = undefined;
-    termite_metal_decode_runtime_lighton_attention_batch_stats(runtime, &counts);
+    antfly_metal_decode_runtime_lighton_attention_batch_stats(runtime, &counts);
     try std.testing.expectEqual([3]u64{ 1, 2, 1 }, counts);
     const actual = try tensorHostSlice(&output);
     for (0..2) |row| {
@@ -49069,14 +49069,14 @@ test "metal donated KV on-frame attention fails closed on unsafe runtime state" 
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
 
-    const kv_runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
-    defer termite_metal_decode_runtime_destroy(kv_runtime);
-    defer _ = termite_metal_decode_runtime_reset_state(kv_runtime);
-    const frame_runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
-    defer termite_metal_decode_runtime_destroy(frame_runtime);
-    defer _ = termite_metal_decode_runtime_reset_state(frame_runtime);
-    if (termite_metal_decode_runtime_ready(kv_runtime) == 0 or
-        termite_metal_decode_runtime_ready(frame_runtime) == 0)
+    const kv_runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer antfly_metal_decode_runtime_destroy(kv_runtime);
+    defer _ = antfly_metal_decode_runtime_reset_state(kv_runtime);
+    const frame_runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer antfly_metal_decode_runtime_destroy(frame_runtime);
+    defer _ = antfly_metal_decode_runtime_reset_state(frame_runtime);
+    if (antfly_metal_decode_runtime_ready(kv_runtime) == 0 or
+        antfly_metal_decode_runtime_ready(frame_runtime) == 0)
     {
         return error.SkipZigTest;
     }
@@ -49095,7 +49095,7 @@ test "metal donated KV on-frame attention fails closed on unsafe runtime state" 
             out: MetalTensor,
             blocks: []const u32,
         ) c_int {
-            return termite_metal_decode_runtime_attention_paged_slot_device_on_frame(
+            return antfly_metal_decode_runtime_attention_paged_slot_device_on_frame(
                 owner,
                 frame,
                 0,
@@ -49147,10 +49147,10 @@ test "metal prepared frame uses the shared lifecycle and profiling forces fallba
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
 
-    const runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
-    defer termite_metal_decode_runtime_destroy(runtime);
-    defer _ = termite_metal_decode_runtime_reset_state(runtime);
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
+    const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer antfly_metal_decode_runtime_destroy(runtime);
+    defer _ = antfly_metal_decode_runtime_reset_state(runtime);
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
 
     const before = runtimeMemorySnapshot(runtime);
     try beginPreparedFrame(runtime);
@@ -49211,11 +49211,11 @@ test "metal native decoder runtime frame API batches device ops into one command
     @memset(weight_b, 2.0);
     try std.testing.expectEqual(
         @as(c_int, 0),
-        termite_metal_decode_runtime_prepare_rms_norm(runtime, 0, weight_a.ptr, hidden_size),
+        antfly_metal_decode_runtime_prepare_rms_norm(runtime, 0, weight_a.ptr, hidden_size),
     );
     try std.testing.expectEqual(
         @as(c_int, 0),
-        termite_metal_decode_runtime_prepare_rms_norm(runtime, 1, weight_b.ptr, hidden_size),
+        antfly_metal_decode_runtime_prepare_rms_norm(runtime, 1, weight_b.ptr, hidden_size),
     );
 
     const input = try std.testing.allocator.alloc(f32, hidden_size);
@@ -49232,7 +49232,7 @@ test "metal native decoder runtime frame API batches device ops into one command
     const cb_count_before = frameCommandBufferCount(runtime);
     try std.testing.expectEqual(
         @as(c_int, 0),
-        termite_metal_decode_runtime_apply_rms_norm_device(
+        antfly_metal_decode_runtime_apply_rms_norm_device(
             runtime,
             0,
             input_tensor.deviceHandle(),
@@ -49245,7 +49245,7 @@ test "metal native decoder runtime frame API batches device ops into one command
     );
     try std.testing.expectEqual(
         @as(c_int, 0),
-        termite_metal_decode_runtime_apply_rms_norm_device(
+        antfly_metal_decode_runtime_apply_rms_norm_device(
             runtime,
             1,
             input_tensor.deviceHandle(),
@@ -49272,11 +49272,11 @@ test "metal native decoder runtime frame API batches device ops into one command
     defer std.testing.allocator.free(out_b_host);
     try std.testing.expectEqual(
         @as(c_int, 0),
-        termite_metal_buffer_download(runtime, out_a.deviceHandle(), out_a.deviceByteOffset(), @ptrCast(out_a_host.ptr), hidden_size * @sizeOf(f32)),
+        antfly_metal_buffer_download(runtime, out_a.deviceHandle(), out_a.deviceByteOffset(), @ptrCast(out_a_host.ptr), hidden_size * @sizeOf(f32)),
     );
     try std.testing.expectEqual(
         @as(c_int, 0),
-        termite_metal_buffer_download(runtime, out_b.deviceHandle(), out_b.deviceByteOffset(), @ptrCast(out_b_host.ptr), hidden_size * @sizeOf(f32)),
+        antfly_metal_buffer_download(runtime, out_b.deviceHandle(), out_b.deviceByteOffset(), @ptrCast(out_b_host.ptr), hidden_size * @sizeOf(f32)),
     );
     for (out_a_host, out_b_host) |a, b| {
         try std.testing.expectApproxEqAbs(b, 2.0 * a, 1e-4);
@@ -49286,7 +49286,7 @@ test "metal native decoder runtime frame API batches device ops into one command
     try beginFrame(runtime);
     try std.testing.expectEqual(
         @as(c_int, 0),
-        termite_metal_decode_runtime_apply_rms_norm_device(
+        antfly_metal_decode_runtime_apply_rms_norm_device(
             runtime,
             0,
             input_tensor.deviceHandle(),
@@ -49304,7 +49304,7 @@ test "metal native decoder runtime frame API batches device ops into one command
     // reset_state clears an abandoned frame so subsequent callers can begin cleanly.
     try beginFrame(runtime);
     try std.testing.expect(hasActiveFrame(runtime));
-    _ = termite_metal_decode_runtime_reset_state(runtime);
+    _ = antfly_metal_decode_runtime_reset_state(runtime);
     try std.testing.expect(!hasActiveFrame(runtime));
     try beginFrame(runtime);
     try submitFrame(runtime);
@@ -49376,12 +49376,12 @@ test "metal native decoder runtime active frame keeps common op params stable" {
     defer rope_ref.deinit();
     var rope_frame = try MetalTensor.deviceAllocate(runtime, rope_data.len * @sizeOf(f32), .private, &rope_shape);
     defer rope_frame.deinit();
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_rope_device(runtime, rope_input.deviceHandle(), rope_input.deviceByteOffset(), positions[0..].ptr, rope_chunks, head_dim, 4, 10000.0, 1.0, 1, rope_ref.deviceHandle(), rope_ref.deviceByteOffset()));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_rope_device(runtime, rope_input.deviceHandle(), rope_input.deviceByteOffset(), positions[0..].ptr, rope_chunks, head_dim, 4, 10000.0, 1.0, 1, rope_ref.deviceHandle(), rope_ref.deviceByteOffset()));
 
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_add_device(runtime, lhs.deviceHandle(), lhs.deviceByteOffset(), rhs.deviceHandle(), rhs.deviceByteOffset(), elem_count, add_ref.deviceHandle(), add_ref.deviceByteOffset()));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_multiply_device(runtime, lhs.deviceHandle(), lhs.deviceByteOffset(), rhs.deviceHandle(), rhs.deviceByteOffset(), elem_count, mul_ref.deviceHandle(), mul_ref.deviceByteOffset()));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_prepare_embedding_table(runtime, table[0..].ptr, table_rows, table_dim));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_embedding_lookup_prepared_device(runtime, ids[0..].ptr, ids.len, table_dim, embed_ref.deviceHandle(), embed_ref.deviceByteOffset()));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_add_device(runtime, lhs.deviceHandle(), lhs.deviceByteOffset(), rhs.deviceHandle(), rhs.deviceByteOffset(), elem_count, add_ref.deviceHandle(), add_ref.deviceByteOffset()));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_multiply_device(runtime, lhs.deviceHandle(), lhs.deviceByteOffset(), rhs.deviceHandle(), rhs.deviceByteOffset(), elem_count, mul_ref.deviceHandle(), mul_ref.deviceByteOffset()));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_embedding_table(runtime, table[0..].ptr, table_rows, table_dim));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_embedding_lookup_prepared_device(runtime, ids[0..].ptr, ids.len, table_dim, embed_ref.deviceHandle(), embed_ref.deviceByteOffset()));
 
     const norm_rows: usize = 2;
     const norm_hidden: usize = 8;
@@ -49392,22 +49392,22 @@ test "metal native decoder runtime active frame keeps common op params stable" {
     for (&norm_weight, 0..) |*value, i| value.* = 0.75 + @as(f32, @floatFromInt(i)) * 0.03125;
     for (&norm_bias, 0..) |*value, i| value.* = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 4)) * 0.015625;
     const norm_shape = [_]i32{ @intCast(norm_rows), @intCast(norm_hidden) };
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_prepare_layer_norm(runtime, 0, norm_weight[0..].ptr, norm_bias[0..].ptr, norm_hidden));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_layer_norm(runtime, 0, norm_weight[0..].ptr, norm_bias[0..].ptr, norm_hidden));
     var norm_input = try testDeviceTensorFromSlice(runtime, &norm_input_data, &norm_shape);
     defer norm_input.deinit();
     var norm_ref = try MetalTensor.deviceAllocate(runtime, norm_input_data.len * @sizeOf(f32), .private, &norm_shape);
     defer norm_ref.deinit();
     var norm_frame = try MetalTensor.deviceAllocate(runtime, norm_input_data.len * @sizeOf(f32), .private, &norm_shape);
     defer norm_frame.deinit();
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_layer_norm_device(runtime, 0, norm_input.deviceHandle(), norm_input.deviceByteOffset(), norm_rows, norm_hidden, 1e-5, norm_ref.deviceHandle(), norm_ref.deviceByteOffset()));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_layer_norm_device(runtime, 0, norm_input.deviceHandle(), norm_input.deviceByteOffset(), norm_rows, norm_hidden, 1e-5, norm_ref.deviceHandle(), norm_ref.deviceByteOffset()));
 
     try beginFrame(runtime);
     errdefer if (hasActiveFrame(runtime)) cancelFrame(runtime) catch {};
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_add_device(runtime, lhs.deviceHandle(), lhs.deviceByteOffset(), rhs.deviceHandle(), rhs.deviceByteOffset(), elem_count, add_frame.deviceHandle(), add_frame.deviceByteOffset()));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_multiply_device(runtime, lhs.deviceHandle(), lhs.deviceByteOffset(), rhs.deviceHandle(), rhs.deviceByteOffset(), elem_count, mul_frame.deviceHandle(), mul_frame.deviceByteOffset()));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_rope_device(runtime, rope_input.deviceHandle(), rope_input.deviceByteOffset(), positions[0..].ptr, rope_chunks, head_dim, 4, 10000.0, 1.0, 1, rope_frame.deviceHandle(), rope_frame.deviceByteOffset()));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_embedding_lookup_prepared_device(runtime, ids[0..].ptr, ids.len, table_dim, embed_frame.deviceHandle(), embed_frame.deviceByteOffset()));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_layer_norm_device(runtime, 0, norm_input.deviceHandle(), norm_input.deviceByteOffset(), norm_rows, norm_hidden, 1e-5, norm_frame.deviceHandle(), norm_frame.deviceByteOffset()));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_add_device(runtime, lhs.deviceHandle(), lhs.deviceByteOffset(), rhs.deviceHandle(), rhs.deviceByteOffset(), elem_count, add_frame.deviceHandle(), add_frame.deviceByteOffset()));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_multiply_device(runtime, lhs.deviceHandle(), lhs.deviceByteOffset(), rhs.deviceHandle(), rhs.deviceByteOffset(), elem_count, mul_frame.deviceHandle(), mul_frame.deviceByteOffset()));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_rope_device(runtime, rope_input.deviceHandle(), rope_input.deviceByteOffset(), positions[0..].ptr, rope_chunks, head_dim, 4, 10000.0, 1.0, 1, rope_frame.deviceHandle(), rope_frame.deviceByteOffset()));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_embedding_lookup_prepared_device(runtime, ids[0..].ptr, ids.len, table_dim, embed_frame.deviceHandle(), embed_frame.deviceByteOffset()));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_layer_norm_device(runtime, 0, norm_input.deviceHandle(), norm_input.deviceByteOffset(), norm_rows, norm_hidden, 1e-5, norm_frame.deviceHandle(), norm_frame.deviceByteOffset()));
     try submitFrame(runtime);
     try waitFrame(runtime);
 
@@ -49442,9 +49442,9 @@ test "metal native Nomic paired RoPE matches two dispatches at benchmark sequenc
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
 
-    const runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
-    defer termite_metal_decode_runtime_destroy(runtime);
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
+    const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer antfly_metal_decode_runtime_destroy(runtime);
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
     const heads: usize = 12;
@@ -49476,8 +49476,8 @@ test "metal native Nomic paired RoPE matches two dispatches at benchmark sequenc
             defer q_reference.deinit();
             var k_reference = try MetalTensor.deviceAllocate(runtime, values_bytes, .private, &shape);
             defer k_reference.deinit();
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_rope_device(runtime, q.deviceHandle(), q.deviceByteOffset(), positions.ptr, chunks, head_dim, head_dim, 1000.0, 1.0, 0, q_reference.deviceHandle(), q_reference.deviceByteOffset()));
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_rope_device(runtime, k.deviceHandle(), k.deviceByteOffset(), positions.ptr, chunks, head_dim, head_dim, 1000.0, 1.0, 0, k_reference.deviceHandle(), k_reference.deviceByteOffset()));
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_rope_device(runtime, q.deviceHandle(), q.deviceByteOffset(), positions.ptr, chunks, head_dim, head_dim, 1000.0, 1.0, 0, q_reference.deviceHandle(), q_reference.deviceByteOffset()));
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_rope_device(runtime, k.deviceHandle(), k.deviceByteOffset(), positions.ptr, chunks, head_dim, head_dim, 1000.0, 1.0, 0, k_reference.deviceHandle(), k_reference.deviceByteOffset()));
 
             try beginFrame(runtime);
             errdefer if (hasActiveFrame(runtime)) cancelFrame(runtime) catch {};
@@ -49521,9 +49521,9 @@ test "metal native Nomic q8 SDPA matches the established threadgroup path" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
 
-    const runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
-    defer termite_metal_decode_runtime_destroy(runtime);
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
+    const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer antfly_metal_decode_runtime_destroy(runtime);
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
     const heads: usize = 12;
@@ -49567,7 +49567,7 @@ test "metal native Nomic q8 SDPA matches the established threadgroup path" {
             var candidate = try MetalTensor.deviceAllocate(runtime, values_bytes, .private, &shape);
             defer candidate.deinit();
 
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_sdpa_f32_device(
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_sdpa_f32_device(
                 runtime,
                 q.deviceHandle(),
                 q.deviceByteOffset(),
@@ -49591,7 +49591,7 @@ test "metal native Nomic q8 SDPA matches the established threadgroup path" {
                 reference.deviceHandle(),
                 reference.deviceByteOffset(),
             ));
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_sdpa_f32_device(
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_sdpa_f32_device(
                 runtime,
                 q.deviceHandle(),
                 q.deviceByteOffset(),
@@ -49828,9 +49828,9 @@ test "metal native planned compute scope records scopes and barriers" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
 
-    const runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
-    defer termite_metal_decode_runtime_destroy(runtime);
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
+    const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer antfly_metal_decode_runtime_destroy(runtime);
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
 
     try std.testing.expectError(FrameError.FrameNotActive, beginPlannedComputeScope(runtime, 4, .ffn));
     try beginFrame(runtime);
@@ -49861,9 +49861,9 @@ test "metal native planned compute barrier suppression skips barriers" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
 
-    const runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
-    defer termite_metal_decode_runtime_destroy(runtime);
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
+    const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer antfly_metal_decode_runtime_destroy(runtime);
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
 
     try beginFrame(runtime);
     try beginPlannedComputeScope(runtime, 4, .ffn);
@@ -49884,22 +49884,22 @@ test "metal concurrent planned dispatch policy only mutates at frame boundaries"
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
 
-    const runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
-    defer termite_metal_decode_runtime_destroy(runtime);
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
+    const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer antfly_metal_decode_runtime_destroy(runtime);
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
 
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_set_concurrent_planned_dispatch(runtime, 0));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_set_concurrent_planned_dispatch(runtime, 0));
     try beginFrame(runtime);
-    try std.testing.expectEqual(@as(c_int, -2), termite_metal_decode_runtime_set_concurrent_planned_dispatch(runtime, 1));
+    try std.testing.expectEqual(@as(c_int, -2), antfly_metal_decode_runtime_set_concurrent_planned_dispatch(runtime, 1));
     try cancelFrame(runtime);
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_set_concurrent_planned_dispatch(runtime, 0));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_set_concurrent_planned_dispatch(runtime, 0));
 }
 
 test "Metal mixed numerical regimes preserve submission and exclude whole-frame stage attribution" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
 
-    const names = [_][*:0]const u8{ "TERMITE_METAL_STAGE_TIMING", "TERMITE_METAL_STAGE_TIMING_PREFILL_MAX" };
+    const names = [_][*:0]const u8{ "ANTFLY_METAL_STAGE_TIMING", "ANTFLY_METAL_STAGE_TIMING_PREFILL_MAX" };
     // Restore each option even if setup fails partway through.
     var saved: [names.len]?[:0]u8 = @splat(null);
     var changed: usize = 0;
@@ -49914,9 +49914,9 @@ test "Metal mixed numerical regimes preserve submission and exclude whole-frame 
         changed += 1;
         try std.testing.expectEqual(@as(c_int, 0), setenv(name, "1", 1));
     }
-    const runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
-    defer termite_metal_decode_runtime_destroy(runtime);
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
+    const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer antfly_metal_decode_runtime_destroy(runtime);
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
     const before = stageTimingSnapshot(runtime);
     try std.testing.expectEqual(@as(u64, 1), before.enabled);
     if (before.supported == 0) return error.SkipZigTest;
@@ -49947,9 +49947,9 @@ test "metal stage timing reset only mutates at frame boundaries" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
 
-    const runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
-    defer termite_metal_decode_runtime_destroy(runtime);
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
+    const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer antfly_metal_decode_runtime_destroy(runtime);
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
 
     try resetStageTiming(runtime);
     try beginFrame(runtime);
@@ -50344,18 +50344,18 @@ test "planned attention helpers reject stale command records" {
 
 test "metal host attention blocks reuse staged residuals and planned F32 FFN scratch" {
     if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
-    const runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
-    defer termite_metal_decode_runtime_destroy(runtime);
+    const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer antfly_metal_decode_runtime_destroy(runtime);
     const width = 64;
     const hidden = 16;
     const intermediate = 32;
     const zeros: [width * hidden]f32 = @splat(0);
     for ([_][2]usize{ .{ width, hidden }, .{ hidden, intermediate }, .{ hidden, intermediate }, .{ intermediate, hidden }, .{ hidden, width } }, 0..) |shape, slot| {
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_prepare_linear(runtime, slot, &zeros, &zeros, shape[0], shape[1]));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_linear(runtime, slot, &zeros, &zeros, shape[0], shape[1]));
     }
     const norm: [width]f32 = @splat(1);
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_prepare_rms_norm(runtime, 0, &norm, width));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_prepare_rms_norm(runtime, 1, &norm, hidden));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_rms_norm(runtime, 0, &norm, width));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_rms_norm(runtime, 1, &norm, hidden));
     const disabled = std.math.maxInt(usize);
     const key_bytes = CompressedKeyFormat.polar4.keyRowBytes(1, width);
     const key: [key_bytes]u8 = @splat(0);
@@ -50369,13 +50369,13 @@ test "metal host attention blocks reuse staged residuals and planned F32 FFN scr
     var warm_allocations: u64 = 0;
     for (0..2) |iteration| {
         for (&residual, 0..) |*value, i| value.* = @as(f32, @floatFromInt(i + iteration)) - 6;
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_attention_dense_block(runtime, 0, &qkv, &key, &qkv, 1, 1, 1, width, key_bytes, width, key_bytes, 0, 0, 0, 0, 0, 1, &residual, width, hidden, 1e-5, disabled, disabled, 1, 3, intermediate, 0, &output));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_attention_dense_block(runtime, 0, &qkv, &key, &qkv, 1, 1, 1, width, key_bytes, width, key_bytes, 0, 0, 0, 0, 0, 1, &residual, width, hidden, 1e-5, disabled, disabled, 1, 3, intermediate, 0, &output));
         try std.testing.expectEqualSlices(f32, &residual, &output);
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_attention_gated_block(runtime, 0, &qkv, &qkv, &values, 2, 1, 1, width, key_bytes, width, key_bytes, 0, 0, 0, 0, 0, 1, &residual, width, hidden, 1e-5, disabled, disabled, disabled, 1, 2, 3, intermediate, 0, 0, &output, null));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_attention_gated_block(runtime, 0, &qkv, &qkv, &values, 2, 1, 1, width, key_bytes, width, key_bytes, 0, 0, 0, 0, 0, 1, &residual, width, hidden, 1e-5, disabled, disabled, disabled, 1, 2, 3, intermediate, 0, 0, &output, null));
         try std.testing.expectEqualSlices(f32, &residual, &output);
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_attention_gated_block_q_slot(runtime, 0, &residual, 4, &qkv, &qkv, 2, 1, 1, width, key_bytes, width, key_bytes, 0, 0, 0, 0, disabled, disabled, &residual, hidden, width, 1e-5, disabled, disabled, disabled, 1, 2, 3, intermediate, 0, 1, &output, null));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_attention_gated_block_q_slot(runtime, 0, &residual, 4, &qkv, &qkv, 2, 1, 1, width, key_bytes, width, key_bytes, 0, 0, 0, 0, disabled, disabled, &residual, hidden, width, 1e-5, disabled, disabled, disabled, 1, 2, 3, intermediate, 0, 1, &output, null));
         try std.testing.expectEqualSlices(f32, &residual, &output);
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_attention_span(runtime, 0, &qkv, 2, 1, 1, width, key_bytes, key_bytes, 1, 0, 0, &attention));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_attention_span(runtime, 0, &qkv, 2, 1, 1, width, key_bytes, key_bytes, 1, 0, 0, &attention));
         try std.testing.expectEqualSlices(f32, &expected_attention, &attention);
         const allocations = runtimeMemorySnapshot(runtime).graph_plan_allocations;
         if (iteration == 0) warm_allocations = allocations else try std.testing.expectEqual(warm_allocations, allocations);
@@ -50384,21 +50384,21 @@ test "metal host attention blocks reuse staged residuals and planned F32 FFN scr
     for ([_]usize{ 7, 8 }) |slot| try std.testing.expect(antfly_metal_dense_prefill_output(runtime, slot, hidden * @sizeOf(f32)) != null);
     try std.testing.expect(antfly_metal_dense_prefill_output(runtime, 9, 1) == null);
     const before_invalid = runtimeMemorySnapshot(runtime);
-    try std.testing.expect(termite_metal_decode_runtime_apply_attention_dense_block(runtime, 0, &qkv, &key, &qkv, 1, 1, 1, width, key_bytes, width, key_bytes, 0, 0, 0, 0, 0, 1, &residual, width + 1, hidden, 1e-5, disabled, disabled, 1, 3, intermediate, 0, &output) != 0);
+    try std.testing.expect(antfly_metal_decode_runtime_apply_attention_dense_block(runtime, 0, &qkv, &key, &qkv, 1, 1, 1, width, key_bytes, width, key_bytes, 0, 0, 0, 0, 0, 1, &residual, width + 1, hidden, 1e-5, disabled, disabled, 1, 3, intermediate, 0, &output) != 0);
     try std.testing.expectEqual(before_invalid.graph_plan_allocations, runtimeMemorySnapshot(runtime).graph_plan_allocations);
 }
 
 test "metal native graph planner adopts existing eager projection storage" {
     if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
-    const runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
-    defer termite_metal_decode_runtime_destroy(runtime);
+    const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer antfly_metal_decode_runtime_destroy(runtime);
 
     const bytes = 4096;
     var storage: ?*anyopaque = null;
     {
         try beginFrame(runtime);
         defer cancelFrame(runtime) catch unreachable;
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_reserve_prefill_layer_scratch(runtime, 1, 1, 1, bytes / @sizeOf(f32), bytes / @sizeOf(f32), bytes / @sizeOf(f32), 1));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_reserve_prefill_layer_scratch(runtime, 1, 1, 1, bytes / @sizeOf(f32), bytes / @sizeOf(f32), bytes / @sizeOf(f32), 1));
         storage = antfly_metal_dense_prefill_projection_output(runtime, 0, bytes);
         try std.testing.expect(storage != null);
     }
@@ -50413,8 +50413,8 @@ test "metal native graph planner adopts existing eager projection storage" {
 
 test "metal native graph planner preserves published slots after failed growth" {
     if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
-    const runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
-    defer termite_metal_decode_runtime_destroy(runtime);
+    const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer antfly_metal_decode_runtime_destroy(runtime);
 
     try beginGraphPlan(runtime);
     try reserveGraphPlanSlot(runtime, 0, 4096);
@@ -50444,23 +50444,23 @@ test "metal native graph planner reserves sampled tail scratch up front" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
 
-    const runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
-    defer termite_metal_decode_runtime_destroy(runtime);
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
+    const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer antfly_metal_decode_runtime_destroy(runtime);
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
 
     const vocab_size: usize = 1024;
     const top_k: usize = 40;
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_reserve(runtime, top_k * @sizeOf(f32), 0));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_reserve(runtime, top_k * @sizeOf(f32), 0));
     try std.testing.expectEqual(@as(u64, 1), runtimeMemorySnapshot(runtime).graph_plan_allocations);
     try std.testing.expectEqual(
         @as(c_int, 0),
-        termite_metal_decode_runtime_reserve_sample_tail_scratch(runtime, vocab_size, top_k),
+        antfly_metal_decode_runtime_reserve_sample_tail_scratch(runtime, vocab_size, top_k),
     );
     {
         try beginFrame(runtime);
         defer cancelFrame(runtime) catch unreachable;
-        try std.testing.expect(termite_metal_decode_runtime_reserve_sample_tail_scratch(runtime, vocab_size, top_k) == 0);
-        try std.testing.expect(termite_metal_decode_runtime_reserve_sample_tail_scratch(runtime, vocab_size * 8, top_k) != 0);
+        try std.testing.expect(antfly_metal_decode_runtime_reserve_sample_tail_scratch(runtime, vocab_size, top_k) == 0);
+        try std.testing.expect(antfly_metal_decode_runtime_reserve_sample_tail_scratch(runtime, vocab_size * 8, top_k) != 0);
     }
     const snapshot = runtimeMemorySnapshot(runtime);
     try std.testing.expectEqual(@as(u64, 1), snapshot.graph_plan_active);
@@ -50471,7 +50471,7 @@ test "metal native graph planner reserves sampled tail scratch up front" {
 
     try std.testing.expectEqual(
         @as(c_int, 0),
-        termite_metal_decode_runtime_reserve_sample_tail_scratch(runtime, vocab_size / 2, top_k),
+        antfly_metal_decode_runtime_reserve_sample_tail_scratch(runtime, vocab_size / 2, top_k),
     );
     const reused_snapshot = runtimeMemorySnapshot(runtime);
     try std.testing.expectEqual(snapshot.graph_plan_count, reused_snapshot.graph_plan_count);
@@ -50483,16 +50483,16 @@ test "metal native graph planner reserves compressed attention span scratch up f
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
 
-    const runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
-    defer termite_metal_decode_runtime_destroy(runtime);
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
+    const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer antfly_metal_decode_runtime_destroy(runtime);
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
 
     const kv_tokens: usize = 8;
     const key_row_bytes: usize = 96;
     const v_row_stride: usize = 128;
     try std.testing.expectEqual(
         @as(c_int, 0),
-        termite_metal_decode_runtime_reserve_attention_span_scratch(
+        antfly_metal_decode_runtime_reserve_attention_span_scratch(
             runtime,
             kv_tokens,
             key_row_bytes,
@@ -50510,7 +50510,7 @@ test "metal native graph planner reserves compressed attention span scratch up f
 
     try std.testing.expectEqual(
         @as(c_int, 0),
-        termite_metal_decode_runtime_reserve_attention_span_scratch(
+        antfly_metal_decode_runtime_reserve_attention_span_scratch(
             runtime,
             kv_tokens / 2,
             key_row_bytes,
@@ -50527,9 +50527,9 @@ test "metal native graph planner reserves prefill layer scratch up front" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
 
-    const runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
-    defer termite_metal_decode_runtime_destroy(runtime);
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
+    const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer antfly_metal_decode_runtime_destroy(runtime);
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
 
     const rows: usize = 10;
     const num_heads: usize = 8;
@@ -50540,7 +50540,7 @@ test "metal native graph planner reserves prefill layer scratch up front" {
     const tail_vocab_size: usize = 1024;
     try std.testing.expectEqual(
         @as(c_int, 0),
-        termite_metal_decode_runtime_reserve_prefill_layer_scratch(
+        antfly_metal_decode_runtime_reserve_prefill_layer_scratch(
             runtime,
             rows,
             num_heads,
@@ -50560,7 +50560,7 @@ test "metal native graph planner reserves prefill layer scratch up front" {
 
     try std.testing.expectEqual(
         @as(c_int, 0),
-        termite_metal_decode_runtime_reserve_prefill_layer_scratch(
+        antfly_metal_decode_runtime_reserve_prefill_layer_scratch(
             runtime,
             rows * 2,
             num_heads,
@@ -50579,8 +50579,8 @@ test "metal native graph planner reserves prefill layer scratch up front" {
 
 test "metal compressed attention span preserves live rows when a later reservation grows" {
     if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
-    const runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
-    defer termite_metal_decode_runtime_destroy(runtime);
+    const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer antfly_metal_decode_runtime_destroy(runtime);
 
     const width = 64;
     const key_bytes = CompressedKeyFormat.polar4.keyRowBytes(1, width);
@@ -50589,21 +50589,21 @@ test "metal compressed attention span preserves live rows when a later reservati
     const value: [width]f32 = @splat(2);
     var output: [width]f32 = undefined;
     for ([_]usize{ 1, 8 }) |capacity| {
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_reserve_attention_span_scratch(runtime, capacity, key_bytes, width));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_reserve_attention_span_scratch(runtime, capacity, key_bytes, width));
         if (capacity == 1) {
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_update_attention_span(runtime, &key, &value, 1, key_bytes, width, 0));
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_update_attention_span(runtime, &key, &value, 1, key_bytes, width, 0));
         }
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_attention_span(runtime, 0, &query, 1, 1, 1, width, key_bytes, key_bytes, 0, 0, 0, &output));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_attention_span(runtime, 0, &query, 1, 1, 1, width, key_bytes, key_bytes, 0, 0, 0, &output));
         try std.testing.expectEqualSlices(f32, &value, &output);
     }
     const replacement_rows = 16;
     const replacement_keys: [replacement_rows * key_bytes]u8 = @splat(0);
     const replacement_values: [replacement_rows * width]f32 = @splat(5);
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_update_attention_span(runtime, &replacement_keys, &replacement_values, replacement_rows, key_bytes, width, 0));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_attention_span(runtime, 0, &query, replacement_rows, 1, 1, width, key_bytes, key_bytes, replacement_rows - 1, 0, 0, &output));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_update_attention_span(runtime, &replacement_keys, &replacement_values, replacement_rows, key_bytes, width, 0));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_attention_span(runtime, 0, &query, replacement_rows, 1, 1, width, key_bytes, key_bytes, replacement_rows - 1, 0, 0, &output));
     try std.testing.expectEqualSlices(f32, replacement_values[0..width], &output);
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_reset_state(runtime));
-    try std.testing.expect(termite_metal_decode_runtime_attention_span(runtime, 0, &query, 1, 1, 1, width, key_bytes, key_bytes, 0, 0, 0, &output) != 0);
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_reset_state(runtime));
+    try std.testing.expect(antfly_metal_decode_runtime_attention_span(runtime, 0, &query, 1, 1, 1, width, key_bytes, key_bytes, 0, 0, 0, &output) != 0);
 }
 
 test "metal native graph planner binds exact mixed decode widths into the reserved slots" {
@@ -50616,16 +50616,16 @@ test "metal native graph planner binds exact mixed decode widths into the reserv
     const q_bytes = q_width * @sizeOf(f32);
     const kv_bytes = kv_width * @sizeOf(f32);
     for ([_]bool{ false, true }) |sample| {
-        const runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
-        defer termite_metal_decode_runtime_destroy(runtime);
+        const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+        defer antfly_metal_decode_runtime_destroy(runtime);
         try std.testing.expectEqual(@as(c_int, 0), antfly_metal_reserve_decode_scratch(runtime, q_width, kv_width, hidden, ffn, vocab, sample));
         const before = runtimeMemorySnapshot(runtime);
         try std.testing.expectEqual(@as(u64, 1), before.graph_plan_count);
         try std.testing.expectEqual(@as(u64, if (sample) 24 else 21), before.graph_plan_allocations);
         const tail_status = if (sample)
-            termite_metal_decode_runtime_reserve_sample_tail_scratch(runtime, vocab, 0)
+            antfly_metal_decode_runtime_reserve_sample_tail_scratch(runtime, vocab, 0)
         else
-            termite_metal_decode_runtime_reserve_greedy_tail_scratch(runtime, vocab);
+            antfly_metal_decode_runtime_reserve_greedy_tail_scratch(runtime, vocab);
         try std.testing.expectEqual(@as(c_int, 0), tail_status);
         const q = antfly_metal_dense_prefill_projection_output(runtime, 0, q_bytes) orelse return error.MissingProjectionScratch;
         const kv = antfly_metal_dense_prefill_projection_output(runtime, 1, kv_bytes) orelse return error.MissingProjectionScratch;
@@ -50645,9 +50645,9 @@ test "metal native graph planner reserves gated ffn scratch up front" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
 
-    const runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
-    defer termite_metal_decode_runtime_destroy(runtime);
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
+    const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer antfly_metal_decode_runtime_destroy(runtime);
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
 
     const rows: usize = 4;
     const hidden_size: usize = 256;
@@ -50655,12 +50655,12 @@ test "metal native graph planner reserves gated ffn scratch up front" {
     {
         try beginFrame(runtime);
         defer cancelFrame(runtime) catch unreachable;
-        try std.testing.expect(termite_metal_decode_runtime_reserve_gated_ffn_scratch(runtime, rows, hidden_size, intermediate_size) != 0);
+        try std.testing.expect(antfly_metal_decode_runtime_reserve_gated_ffn_scratch(runtime, rows, hidden_size, intermediate_size) != 0);
         try std.testing.expectEqual(@as(u64, 0), runtimeMemorySnapshot(runtime).graph_plan_allocations);
     }
     try std.testing.expectEqual(
         @as(c_int, 0),
-        termite_metal_decode_runtime_reserve_gated_ffn_scratch(
+        antfly_metal_decode_runtime_reserve_gated_ffn_scratch(
             runtime,
             rows,
             hidden_size,
@@ -50675,13 +50675,13 @@ test "metal native graph planner reserves gated ffn scratch up front" {
     {
         try beginFrame(runtime);
         defer cancelFrame(runtime) catch unreachable;
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_reserve_gated_ffn_scratch(runtime, rows, hidden_size, intermediate_size));
-        try std.testing.expect(termite_metal_decode_runtime_reserve_gated_ffn_scratch(runtime, rows * 4, hidden_size, intermediate_size) != 0);
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_reserve_gated_ffn_scratch(runtime, rows, hidden_size, intermediate_size));
+        try std.testing.expect(antfly_metal_decode_runtime_reserve_gated_ffn_scratch(runtime, rows * 4, hidden_size, intermediate_size) != 0);
     }
 
     try std.testing.expectEqual(
         @as(c_int, 0),
-        termite_metal_decode_runtime_reserve_gated_ffn_scratch(
+        antfly_metal_decode_runtime_reserve_gated_ffn_scratch(
             runtime,
             rows / 2,
             hidden_size,
@@ -50693,9 +50693,9 @@ test "metal native graph planner reserves gated ffn scratch up front" {
     try std.testing.expectEqual(snapshot.graph_plan_slots, reused_snapshot.graph_plan_slots);
     try std.testing.expectEqual(snapshot.graph_plan_allocations, reused_snapshot.graph_plan_allocations);
     const oversized_rows = std.math.maxInt(usize) / (intermediate_size * @sizeOf(f32));
-    try std.testing.expect(termite_metal_decode_runtime_reserve_gated_ffn_scratch(runtime, oversized_rows, hidden_size, intermediate_size) != 0);
+    try std.testing.expect(antfly_metal_decode_runtime_reserve_gated_ffn_scratch(runtime, oversized_rows, hidden_size, intermediate_size) != 0);
     try std.testing.expectEqual(snapshot.graph_plan_allocations, runtimeMemorySnapshot(runtime).graph_plan_allocations);
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_reserve_gated_ffn_scratch(runtime, rows * 4, hidden_size, intermediate_size));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_reserve_gated_ffn_scratch(runtime, rows * 4, hidden_size, intermediate_size));
 }
 
 fn z17RepeatString(comptime bytes: []const u8, comptime repetitions: usize) *const [bytes.len * repetitions:0]u8 {
@@ -50723,15 +50723,15 @@ test "embeddinggemma2 Metal video transfer telemetry counts real shared/private 
         defer a.deinit();
         var b = try MetalTensor.deviceAllocate(runtime, @sizeOf(@TypeOf(input)), storage, &.{4});
         defer b.deinit();
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_buffer_upload(runtime, a.deviceHandle(), 0, &input, @sizeOf(@TypeOf(input))));
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_buffer_copy(runtime, a.deviceHandle(), 0, b.deviceHandle(), 0, @sizeOf(@TypeOf(input))));
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_buffer_copy_pair(runtime, a.deviceHandle(), 0, b.deviceHandle(), 0, @sizeOf(@TypeOf(input)), b.deviceHandle(), 0, a.deviceHandle(), 0, @sizeOf(@TypeOf(input))));
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_buffer_download(runtime, b.deviceHandle(), 0, &output, @sizeOf(@TypeOf(output))));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_upload(runtime, a.deviceHandle(), 0, &input, @sizeOf(@TypeOf(input))));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_copy(runtime, a.deviceHandle(), 0, b.deviceHandle(), 0, @sizeOf(@TypeOf(input))));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_copy_pair(runtime, a.deviceHandle(), 0, b.deviceHandle(), 0, @sizeOf(@TypeOf(input)), b.deviceHandle(), 0, a.deviceHandle(), 0, @sizeOf(@TypeOf(input))));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_download(runtime, b.deviceHandle(), 0, &output, @sizeOf(@TypeOf(output))));
         try std.testing.expectEqualSlices(f32, &input, &output);
         const valid = telemetry.snapshot(true);
-        try std.testing.expect(termite_metal_buffer_upload(runtime, null, 0, &input, @sizeOf(@TypeOf(input))) != 0);
-        try std.testing.expect(termite_metal_buffer_download(runtime, b.deviceHandle(), @sizeOf(@TypeOf(input)), &output, @sizeOf(@TypeOf(output))) != 0);
-        try std.testing.expect(termite_metal_buffer_copy(runtime, null, 0, b.deviceHandle(), 0, @sizeOf(@TypeOf(input))) != 0);
+        try std.testing.expect(antfly_metal_buffer_upload(runtime, null, 0, &input, @sizeOf(@TypeOf(input))) != 0);
+        try std.testing.expect(antfly_metal_buffer_download(runtime, b.deviceHandle(), @sizeOf(@TypeOf(input)), &output, @sizeOf(@TypeOf(output))) != 0);
+        try std.testing.expect(antfly_metal_buffer_copy(runtime, null, 0, b.deviceHandle(), 0, @sizeOf(@TypeOf(input))) != 0);
         const invalid = telemetry.snapshot(true);
         try std.testing.expectEqualSlices(u64, valid[0..6], invalid[0..6]);
     }
@@ -50752,10 +50752,10 @@ test "embeddinggemma2 Metal video transfer telemetry counts real shared/private 
     try std.testing.expect(after[8] > before[8]);
 }
 
-extern fn termite_metal_buffer_observation_check() c_int;
+extern fn antfly_metal_buffer_observation_check() c_int;
 test "embeddinggemma2 Metal video buffer telemetry measures retained private shared and aliased allocations" {
     if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_buffer_observation_check());
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_observation_check());
 }
 
 test "embeddinggemma2 Metal video full F32 tiled attention preserves batched tails and independent F64 scores" {
@@ -50847,8 +50847,8 @@ test "metal paged suffix seed stays on frame across page growth" {
     const blocks = [_]u32{ 0, 32, 64 };
     for ([_]u32{ 2, 3 }) |format| {
         const key_bytes = dim * (if (format == 3) @as(usize, 2) else @as(usize, 4));
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_reset_attention_span_slot(runtime, 0));
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(runtime, 0, format, k_prefix.deviceHandle(), k_prefix.deviceByteOffset(), v_prefix.deviceHandle(), v_prefix.deviceByteOffset(), prefix, prefix, heads, dim, key_bytes, key_bytes, dim, 0, &blocks, 2, 32));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_reset_attention_span_slot(runtime, 0));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(runtime, 0, format, k_prefix.deviceHandle(), k_prefix.deviceByteOffset(), v_prefix.deviceHandle(), v_prefix.deviceByteOffset(), prefix, prefix, heads, dim, key_bytes, key_bytes, dim, 0, &blocks, 2, 32));
         const before = runtimeMemorySnapshot(runtime);
         try beginFrame(runtime);
         errdefer cancelFrame(runtime) catch {};
@@ -50912,7 +50912,7 @@ test "metal native Gemma4 matrix RMS rows match independent F64 in one frame" {
             for (values, 0..) |*value, i| value.* = @sin(@as(f32, @floatFromInt(i % 109))) * (if (i / dim == 0) @as(f32, 0.0001) else @as(f32, 100));
             @memset(values[(rows - 1) * dim ..], 0);
             for (weights, 0..) |*weight, i| weight.* = 0.7 + @as(f32, @floatFromInt(i % 17)) * 0.031;
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_prepare_rms_norm(runtime, 0, weights.ptr, dim));
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_rms_norm(runtime, 0, weights.ptr, dim));
             var input = try testDeviceTensorFromSlice(runtime, values, &.{ @intCast(rows), @intCast(dim) });
             defer input.deinit();
             var output = try MetalTensor.deviceAllocate(runtime, values.len * @sizeOf(f32), .private, &.{ @intCast(rows), @intCast(dim) });
@@ -50920,7 +50920,7 @@ test "metal native Gemma4 matrix RMS rows match independent F64 in one frame" {
             const before = frameCommandBufferCount(runtime);
             try beginPreparedFrame(runtime);
             errdefer cancelFrame(runtime) catch {};
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_rms_norm_rows_device(runtime, 0, input.deviceHandle(), input.deviceByteOffset(), rows, dim, 1e-6, output.deviceHandle(), output.deviceByteOffset()));
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_rms_norm_rows_device(runtime, 0, input.deviceHandle(), input.deviceByteOffset(), rows, dim, 1e-6, output.deviceHandle(), output.deviceByteOffset()));
             try std.testing.expectEqual(before, frameCommandBufferCount(runtime));
             try submitFrame(runtime);
             try waitFrame(runtime);
@@ -50991,7 +50991,7 @@ test "metal native Q4 short rows match F64 with offset inputs and output tails" 
     }
 }
 
-pub extern fn termite_metal_decode_runtime_mtp_cluster_head(
+pub extern fn antfly_metal_decode_runtime_mtp_cluster_head(
     runtime: ?*anyopaque,
     lm_slot: usize,
     centroid_slot: usize,
@@ -51006,13 +51006,13 @@ pub extern fn termite_metal_decode_runtime_mtp_cluster_head(
     token: *u32,
 ) c_int;
 
-extern fn termite_metal_decode_runtime_mtp_cluster_head_test(runtime: ?*RawMetalDecodeRuntime) c_int;
+extern fn antfly_metal_decode_runtime_mtp_cluster_head_test(runtime: ?*RawMetalDecodeRuntime) c_int;
 
 test "Metal Gemma4 clustered head selects F32 BF16 F16 Q8 candidates with offsets and changing inputs" {
     if (!build_options.enable_metal) return error.SkipZigTest;
-    const runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
-    defer termite_metal_decode_runtime_destroy(runtime);
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_mtp_cluster_head_test(runtime));
+    const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer antfly_metal_decode_runtime_destroy(runtime);
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_mtp_cluster_head_test(runtime));
 }
 
 test "embeddinggemma2 Metal fused residual and clamp SiLU match independent F64 in frames" {
@@ -51094,8 +51094,8 @@ test "embeddinggemma2 generated Metal weight snapshot rejects partial replacemen
             var bias: [8]f32 = @splat(0);
             const bias_pointer: [*c]const f32 = if (implicit_zero_bias) null else &bias;
             defer clearRawLinearSlot(&provider, 0);
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_prepare_linear_generated_f32(runtime, 0, bias_pointer, 8, 8, shared_if_unified, &fill, Fill.fill));
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_prefer_linear_mps(runtime, 0));
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_linear_generated_f32(runtime, 0, bias_pointer, 8, 8, shared_if_unified, &fill, Fill.fill));
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prefer_linear_mps(runtime, 0));
             provider.raw_linear_slot_kinds[0] = .dense;
             provider.raw_linear_slots_prepared[0] = true;
             provider.raw_linear_slot_in_dims[0] = 8;
@@ -51103,7 +51103,7 @@ test "embeddinggemma2 generated Metal weight snapshot rejects partial replacemen
             const before = runtimeMemorySnapshot(runtime);
             fill.value = 99;
             fill.reject = true;
-            try std.testing.expect(termite_metal_decode_runtime_prepare_linear_generated_f32(runtime, 0, bias_pointer, 8, 8, shared_if_unified, &fill, Fill.fill) != 0);
+            try std.testing.expect(antfly_metal_decode_runtime_prepare_linear_generated_f32(runtime, 0, bias_pointer, 8, 8, shared_if_unified, &fill, Fill.fill) != 0);
             try std.testing.expectEqual(before.dense_linear_bytes, runtimeMemorySnapshot(runtime).dense_linear_bytes);
             var input = try testDeviceTensorFromSlice(runtime, &@as([16]f32, @splat(1)), &.{ 2, 8 });
             defer input.deinit();
@@ -51201,7 +51201,7 @@ pub extern fn antfly_metal_norm_residual_weight(runtime: ?*RawMetalDecodeRuntime
 
 pub fn decoderRuntimeAudioClampInto(self: anytype, input: MetalTensor, output: MetalTensor, flags: u32, lo: f32, hi: f32, silu: bool) bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    const rc = if (silu) termite_metal_decode_runtime_clamp_silu_device(runtime, input.deviceHandle(), input.deviceByteOffset(), input.elemCount(), flags, lo, hi, output.deviceHandle(), output.deviceByteOffset()) else termite_metal_decode_runtime_gemma4_audio_clamp_device(runtime, input.deviceHandle(), input.deviceByteOffset(), input.elemCount(), flags, lo, hi, output.deviceHandle(), output.deviceByteOffset());
+    const rc = if (silu) antfly_metal_decode_runtime_clamp_silu_device(runtime, input.deviceHandle(), input.deviceByteOffset(), input.elemCount(), flags, lo, hi, output.deviceHandle(), output.deviceByteOffset()) else antfly_metal_decode_runtime_gemma4_audio_clamp_device(runtime, input.deviceHandle(), input.deviceByteOffset(), input.elemCount(), flags, lo, hi, output.deviceHandle(), output.deviceByteOffset());
     return rc == 0;
 }
 
@@ -51227,8 +51227,8 @@ test "embeddinggemma2 Metal multiplication plans retain full tiles tails and des
         }
     };
     var bias: [64]f32 = @splat(0);
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_prepare_linear_generated_f32(runtime, 0, &bias, 64, 64, 1, null, Fill.fill));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_prefer_linear_mps(runtime, 0));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_linear_generated_f32(runtime, 0, &bias, 64, 64, 1, null, Fill.fill));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prefer_linear_mps(runtime, 0));
     provider.raw_linear_slot_kinds[0] = .dense;
     provider.raw_linear_slots_prepared[0] = true;
     provider.raw_linear_slot_in_dims[0] = 64;
@@ -51245,7 +51245,7 @@ test "embeddinggemma2 Metal multiplication plans retain full tiles tails and des
             defer output.deinit();
             try std.testing.expect(try decoderRuntimeApplyAudioLinearInto(&provider, 0, input, rows, 64, 64, output));
             for (try output.toHostSlice()) |v| try std.testing.expectApproxEqAbs(@as(f32, 16), v, 1e-5);
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_release_linear_views(runtime, 1));
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_release_linear_views(runtime, 1));
         }
         const current = antfly_metal_linear_plan_builds(runtime);
         if (iteration == 0) {
@@ -51254,8 +51254,8 @@ test "embeddinggemma2 Metal multiplication plans retain full tiles tails and des
         } else try std.testing.expectEqual(builds, current);
     }
     // Replacing a slot discards plans/descriptors tied to the old dimensions.
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_prepare_linear_generated_f32(runtime, 0, &bias, 64, 64, 1, null, Fill.fill));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_prefer_linear_mps(runtime, 0));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_linear_generated_f32(runtime, 0, &bias, 64, 64, 1, null, Fill.fill));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prefer_linear_mps(runtime, 0));
     var input = try testDeviceTensorFromSlice(runtime, &@as([64]f32, @splat(1)), &.{ 1, 64 });
     defer input.deinit();
     var output = try MetalTensor.deviceAllocate(runtime, 64 * 4, .private, &.{ 1, 64 });
@@ -51305,7 +51305,7 @@ test "metal compressed span source borrows supplied device rows without retiring
 
 /// Prepared recurrent decoder blocks borrow model-owned slots and frame-safe
 /// persistent buffers. Zero declines before any encode; negative is fatal.
-pub extern fn termite_metal_decode_runtime_lighton_prepared_linear_block(
+pub extern fn antfly_metal_decode_runtime_lighton_prepared_linear_block(
     runtime: ?*RawMetalDecodeRuntime,
     slots: [*]const usize,
     norms: [*]const ?*anyopaque,
@@ -51322,52 +51322,52 @@ pub extern fn termite_metal_decode_runtime_lighton_prepared_linear_block(
     value_heads: usize,
 ) c_int;
 
-pub extern fn termite_metal_decode_runtime_set_lighton_activation_pool(runtime: ?*RawMetalDecodeRuntime, limit: usize) c_int;
-pub extern fn termite_metal_decode_runtime_set_lighton_prefill_activation_pool(runtime: ?*RawMetalDecodeRuntime, limit: usize) c_int;
-pub extern fn termite_metal_decode_runtime_lighton_prefill_activation_pool_stats(runtime: ?*RawMetalDecodeRuntime, out: *[2]u64) void;
-pub extern fn termite_metal_decode_runtime_lighton_activation_pool_stats(runtime: ?*RawMetalDecodeRuntime, out: *[4]u64) void;
+pub extern fn antfly_metal_decode_runtime_set_lighton_activation_pool(runtime: ?*RawMetalDecodeRuntime, limit: usize) c_int;
+pub extern fn antfly_metal_decode_runtime_set_lighton_prefill_activation_pool(runtime: ?*RawMetalDecodeRuntime, limit: usize) c_int;
+pub extern fn antfly_metal_decode_runtime_lighton_prefill_activation_pool_stats(runtime: ?*RawMetalDecodeRuntime, out: *[2]u64) void;
+pub extern fn antfly_metal_decode_runtime_lighton_activation_pool_stats(runtime: ?*RawMetalDecodeRuntime, out: *[4]u64) void;
 
-pub extern fn termite_metal_decode_runtime_lighton_wide_projection_tiles(runtime: ?*RawMetalDecodeRuntime) u64;
+pub extern fn antfly_metal_decode_runtime_lighton_wide_projection_tiles(runtime: ?*RawMetalDecodeRuntime) u64;
 
 pub extern fn antfly_metal_decode_frame_counts(runtime: ?*RawMetalDecodeRuntime, submits: *u64, argmaxes: *u64) void;
 
-pub extern fn termite_metal_decode_runtime_lighton_wide_mpp_stats(runtime: ?*RawMetalDecodeRuntime, values: *[2]u64) void;
-pub extern fn termite_metal_decode_runtime_lighton_standalone_wide_head_calls(runtime: ?*RawMetalDecodeRuntime) u64;
+pub extern fn antfly_metal_decode_runtime_lighton_wide_mpp_stats(runtime: ?*RawMetalDecodeRuntime, values: *[2]u64) void;
+pub extern fn antfly_metal_decode_runtime_lighton_standalone_wide_head_calls(runtime: ?*RawMetalDecodeRuntime) u64;
 
-pub extern fn termite_metal_buffer_allocated_size(handle: ?*anyopaque) usize;
+pub extern fn antfly_metal_buffer_allocated_size(handle: ?*anyopaque) usize;
 /// Independent cold bank allocation, without mutable request/runtime state.
 pub extern fn antfly_metal_standalone_device_retain(runtime: *RawMetalDecodeRuntime) ?*anyopaque;
 pub extern fn antfly_metal_standalone_device_release(device: ?*anyopaque) void;
 pub extern fn antfly_metal_standalone_allocation_bytes(device: ?*anyopaque, bytes: usize) usize;
 pub extern fn antfly_metal_standalone_buffer_alloc(device: ?*anyopaque, bytes: usize) ?*anyopaque;
 
-pub extern fn termite_metal_decode_runtime_stream_frames_available(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_stream_frames_available(runtime: ?*RawMetalDecodeRuntime) c_int;
 
 // Scoped by MetalCompute's decode batch. Every error path aborts collection;
 // the owning forward retains responsibility for draining its frame.
-pub extern fn termite_metal_decode_runtime_lighton_attention_batch_begin(runtime: ?*RawMetalDecodeRuntime) c_int;
-pub extern fn termite_metal_decode_runtime_lighton_attention_batch_end(runtime: ?*RawMetalDecodeRuntime) c_int;
-pub extern fn termite_metal_decode_runtime_lighton_attention_batch_abort(runtime: ?*RawMetalDecodeRuntime) void;
-pub extern fn termite_metal_decode_runtime_lighton_attention_batch_stats(runtime: ?*RawMetalDecodeRuntime, out: *[3]u64) void;
+pub extern fn antfly_metal_decode_runtime_lighton_attention_batch_begin(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_lighton_attention_batch_end(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_lighton_attention_batch_abort(runtime: ?*RawMetalDecodeRuntime) void;
+pub extern fn antfly_metal_decode_runtime_lighton_attention_batch_stats(runtime: ?*RawMetalDecodeRuntime, out: *[3]u64) void;
 
-pub extern fn termite_metal_decode_runtime_lighton_attention_batch_release(runtime: ?*RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_decode_runtime_lighton_attention_batch_release(runtime: ?*RawMetalDecodeRuntime) c_int;
 
-pub extern fn termite_metal_decode_runtime_lighton_prefill_pack_stats(runtime: ?*RawMetalDecodeRuntime, out: *[2]u64) void;
-pub extern fn termite_metal_decode_runtime_lighton_decode_pack_stats(runtime: ?*RawMetalDecodeRuntime, out: *[2]u64) void;
-pub extern fn termite_metal_decode_runtime_lighton_vision_pack_stats(runtime: ?*RawMetalDecodeRuntime, out: *[2]u64) void;
-pub extern fn termite_metal_decode_runtime_lighton_mpp_encoder_stats(runtime: ?*RawMetalDecodeRuntime, out: *[2]u64) void;
+pub extern fn antfly_metal_decode_runtime_lighton_prefill_pack_stats(runtime: ?*RawMetalDecodeRuntime, out: *[2]u64) void;
+pub extern fn antfly_metal_decode_runtime_lighton_decode_pack_stats(runtime: ?*RawMetalDecodeRuntime, out: *[2]u64) void;
+pub extern fn antfly_metal_decode_runtime_lighton_vision_pack_stats(runtime: ?*RawMetalDecodeRuntime, out: *[2]u64) void;
+pub extern fn antfly_metal_decode_runtime_lighton_mpp_encoder_stats(runtime: ?*RawMetalDecodeRuntime, out: *[2]u64) void;
 
-pub extern fn termite_metal_decode_runtime_lighton_wide_gate_up_calls(runtime: ?*RawMetalDecodeRuntime) u64;
-pub extern fn termite_metal_decode_runtime_lighton_full64_gate_up_calls(runtime: ?*RawMetalDecodeRuntime) u64;
+pub extern fn antfly_metal_decode_runtime_lighton_wide_gate_up_calls(runtime: ?*RawMetalDecodeRuntime) u64;
+pub extern fn antfly_metal_decode_runtime_lighton_full64_gate_up_calls(runtime: ?*RawMetalDecodeRuntime) u64;
 
-pub extern fn termite_metal_decode_runtime_lighton_recurrent_group_rows(runtime: ?*RawMetalDecodeRuntime) usize;
-pub extern fn termite_metal_decode_runtime_lighton_short_prefill_stats(runtime: ?*RawMetalDecodeRuntime, out: *[2]u64) void;
-pub extern fn termite_metal_decode_runtime_lighton_wide_recurrent_stats(runtime: ?*RawMetalDecodeRuntime, out: *[3]u64) void;
-pub extern fn termite_metal_decode_runtime_lighton_batch_argmax_stats(runtime: ?*RawMetalDecodeRuntime, out: *[2]u64) void;
+pub extern fn antfly_metal_decode_runtime_lighton_recurrent_group_rows(runtime: ?*RawMetalDecodeRuntime) usize;
+pub extern fn antfly_metal_decode_runtime_lighton_short_prefill_stats(runtime: ?*RawMetalDecodeRuntime, out: *[2]u64) void;
+pub extern fn antfly_metal_decode_runtime_lighton_wide_recurrent_stats(runtime: ?*RawMetalDecodeRuntime, out: *[3]u64) void;
+pub extern fn antfly_metal_decode_runtime_lighton_batch_argmax_stats(runtime: ?*RawMetalDecodeRuntime, out: *[2]u64) void;
 
-pub extern fn termite_metal_decode_runtime_set_lighton_vision_workspace_cache(runtime: ?*RawMetalDecodeRuntime, enabled: c_int) c_int;
-pub extern fn termite_metal_decode_runtime_lighton_vision_workspace_stats(runtime: ?*RawMetalDecodeRuntime, out: *[3]u64) void;
-pub extern fn termite_metal_decode_runtime_lighton_large_vision_pack_stats(runtime: ?*RawMetalDecodeRuntime, out: *[2]u64) void;
+pub extern fn antfly_metal_decode_runtime_set_lighton_vision_workspace_cache(runtime: ?*RawMetalDecodeRuntime, enabled: c_int) c_int;
+pub extern fn antfly_metal_decode_runtime_lighton_vision_workspace_stats(runtime: ?*RawMetalDecodeRuntime, out: *[3]u64) void;
+pub extern fn antfly_metal_decode_runtime_lighton_large_vision_pack_stats(runtime: ?*RawMetalDecodeRuntime, out: *[2]u64) void;
 
 // Narrow helpers for two-step Qwen OCR decode. No new shader arithmetic.
 pub extern fn antfly_metal_lighton_embed_tokens(runtime: ?*RawMetalDecodeRuntime, slot: usize, rows: usize, dim: usize, output: ?*anyopaque, output_offset: usize) c_int;
@@ -51476,7 +51476,7 @@ test "metal native ternary attention prepared slots preserve the Zig C boundary"
             const expected_kind: RawQuantizedRuntimeLinearKind = if (tl2) .tl2 else .tl1;
             try std.testing.expectEqual(expected_kind, provider.raw_linear_slot_runtime_prepared_kind[0]);
             for (output) |value| try std.testing.expectApproxEqAbs(@as(f32, 0.4375), value, 1e-5);
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_attention_residual_ternary_slot(runtime, input_ptr, std.math.maxInt(usize), 0, std.math.maxInt(usize), residual_ptr, dim, dim, 0, &output));
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_attention_residual_ternary_slot(runtime, input_ptr, std.math.maxInt(usize), 0, std.math.maxInt(usize), residual_ptr, dim, dim, 0, &output));
             @memset(&output, -777);
             try std.testing.expect(try tryRawCompressedAttentionResidualHost(&provider, .polar4, query_ptr, query_ptr, keys_ptr, values_ptr, 3, 6, 2, 256, 256, 512, 256, 2, 0, 0, residual_ptr, dim, dim, 0, 0, null, null, 0, &output));
             for (output) |value| try std.testing.expectApproxEqAbs(@as(f32, 0.4375), value, 1e-5);
@@ -51566,9 +51566,9 @@ pub fn tryApplyDenseRuntimeLinearPairAssigned(self: anytype, slot_a: usize, slot
         const packed_workspace = workspace orelse return false;
         const packed_columns = std.math.mul(usize, out_dim, 2) catch return false;
         if (!assignedWorkspaceFits(packed_workspace, rows, packed_columns)) return false;
-        return assignedDenseDispatch(termite_metal_decode_runtime_apply_dense_linear_pair_slots_assigned_device(runtime, slot_a, slot_b, input.deviceHandle(), input.deviceByteOffset(), rows, in_dim, out_dim, first.deviceHandle(), first.deviceByteOffset(), second.deviceHandle(), second.deviceByteOffset(), packed_workspace.deviceHandle(), packed_workspace.deviceByteOffset()));
+        return assignedDenseDispatch(antfly_metal_decode_runtime_apply_dense_linear_pair_slots_assigned_device(runtime, slot_a, slot_b, input.deviceHandle(), input.deviceByteOffset(), rows, in_dim, out_dim, first.deviceHandle(), first.deviceByteOffset(), second.deviceHandle(), second.deviceByteOffset(), packed_workspace.deviceHandle(), packed_workspace.deviceByteOffset()));
     }
-    return assignedDenseDispatch(termite_metal_decode_runtime_apply_linear_pair_slots_device(runtime, slot_a, slot_b, input.deviceHandle(), input.deviceByteOffset(), rows, in_dim, out_dim, first.deviceHandle(), first.deviceByteOffset(), second.deviceHandle(), second.deviceByteOffset()));
+    return assignedDenseDispatch(antfly_metal_decode_runtime_apply_linear_pair_slots_device(runtime, slot_a, slot_b, input.deviceHandle(), input.deviceByteOffset(), rows, in_dim, out_dim, first.deviceHandle(), first.deviceByteOffset(), second.deviceHandle(), second.deviceByteOffset()));
 }
 
 pub fn tryApplyDenseRuntimeLinearQkvAssigned(self: anytype, q_slot: usize, k_slot: usize, v_slot: usize, input: MetalTensor, rows: usize, in_dim: usize, q_dim: usize, kv_dim: usize, q: MetalTensor, k: MetalTensor, v: MetalTensor, workspace: ?MetalTensor) !bool {
@@ -51578,12 +51578,12 @@ pub fn tryApplyDenseRuntimeLinearQkvAssigned(self: anytype, q_slot: usize, k_slo
     if (!denseLinearQkvSlotsReady(self, slots, in_dim, q_dim, kv_dim)) return false;
     if (!denseRegionShape(input, rows, in_dim) or !denseRegionShape(q, rows, q_dim) or !denseRegionShape(k, rows, kv_dim) or !denseRegionShape(v, rows, kv_dim)) return false;
     if (rows == 1) return assignedDenseDispatch(encodeDenseLinearQkvDevice(runtime, slots, input, rows, in_dim, q_dim, kv_dim, .{ q, k, v }));
-    if (!hasActiveFrame(runtime) or getenvBool("TERMITE_METAL_DISABLE_DENSE_QKV_PACKED")) return false;
+    if (!hasActiveFrame(runtime) or getenvBool("ANTFLY_METAL_DISABLE_DENSE_QKV_PACKED")) return false;
     const packed_workspace = workspace orelse return false;
     const twice_kv = std.math.mul(usize, kv_dim, 2) catch return false;
     const packed_columns = std.math.add(usize, q_dim, twice_kv) catch return false;
     if (!assignedWorkspaceFits(packed_workspace, rows, packed_columns)) return false;
-    return assignedDenseDispatch(termite_metal_decode_runtime_apply_dense_linear_qkv_slots_assigned_device(runtime, q_slot, k_slot, v_slot, input.deviceHandle(), input.deviceByteOffset(), rows, in_dim, q_dim, kv_dim, q.deviceHandle(), q.deviceByteOffset(), k.deviceHandle(), k.deviceByteOffset(), v.deviceHandle(), v.deviceByteOffset(), packed_workspace.deviceHandle(), packed_workspace.deviceByteOffset()));
+    return assignedDenseDispatch(antfly_metal_decode_runtime_apply_dense_linear_qkv_slots_assigned_device(runtime, q_slot, k_slot, v_slot, input.deviceHandle(), input.deviceByteOffset(), rows, in_dim, q_dim, kv_dim, q.deviceHandle(), q.deviceByteOffset(), k.deviceHandle(), k.deviceByteOffset(), v.deviceHandle(), v.deviceByteOffset(), packed_workspace.deviceHandle(), packed_workspace.deviceByteOffset()));
 }
 
 fn denseRegionShape(value: MetalTensor, rows: usize, columns: usize) bool {
@@ -51605,8 +51605,8 @@ fn assignedDenseDispatch(status: c_int) !bool {
     return true;
 }
 
-pub extern fn termite_metal_decode_runtime_apply_dense_linear_pair_slots_assigned_device(runtime: ?*RawMetalDecodeRuntime, slot_a: usize, slot_b: usize, input: ?*anyopaque, input_offset: usize, rows: usize, in_dim: usize, out_dim: usize, output_a: ?*anyopaque, output_a_offset: usize, output_b: ?*anyopaque, output_b_offset: usize, packed_workspace: ?*anyopaque, packed_offset: usize) c_int;
-pub extern fn termite_metal_decode_runtime_apply_dense_linear_qkv_slots_assigned_device(runtime: ?*RawMetalDecodeRuntime, q_slot: usize, k_slot: usize, v_slot: usize, input: ?*anyopaque, input_offset: usize, rows: usize, in_dim: usize, q_dim: usize, kv_dim: usize, q: ?*anyopaque, q_offset: usize, k: ?*anyopaque, k_offset: usize, v: ?*anyopaque, v_offset: usize, packed_workspace: ?*anyopaque, packed_offset: usize) c_int;
+pub extern fn antfly_metal_decode_runtime_apply_dense_linear_pair_slots_assigned_device(runtime: ?*RawMetalDecodeRuntime, slot_a: usize, slot_b: usize, input: ?*anyopaque, input_offset: usize, rows: usize, in_dim: usize, out_dim: usize, output_a: ?*anyopaque, output_a_offset: usize, output_b: ?*anyopaque, output_b_offset: usize, packed_workspace: ?*anyopaque, packed_offset: usize) c_int;
+pub extern fn antfly_metal_decode_runtime_apply_dense_linear_qkv_slots_assigned_device(runtime: ?*RawMetalDecodeRuntime, q_slot: usize, k_slot: usize, v_slot: usize, input: ?*anyopaque, input_offset: usize, rows: usize, in_dim: usize, q_dim: usize, kv_dim: usize, q: ?*anyopaque, q_offset: usize, k: ?*anyopaque, k_offset: usize, v: ?*anyopaque, v_offset: usize, packed_workspace: ?*anyopaque, packed_offset: usize) c_int;
 
 pub extern fn antfly_metal_output_retirement_begin(runtime: *RawMetalDecodeRuntime, origin: *u64, next_identity: *const fn () callconv(.c) u64) c_int;
 pub extern fn antfly_metal_output_retirement_attach(runtime: *RawMetalDecodeRuntime, nodes: [*]@import("../execution/resource_retirement.zig").Node, count: usize, witnesses: *anyopaque) c_int;
@@ -51739,7 +51739,7 @@ test "metal native DeBERTa specialty required F32 replaces F16 while preferences
     }, &stats));
     const f16_snapshot = runtimeMemorySnapshot(runtime);
     try std.testing.expectEqual(@as(u64, 1), f16_snapshot.dense_linear_f16_slots);
-    try std.testing.expectEqual(@backingInt(DenseLinearSlotDtype.f16), termite_metal_decode_runtime_linear_slot_dtype(runtime, 0));
+    try std.testing.expectEqual(@backingInt(DenseLinearSlotDtype.f16), antfly_metal_decode_runtime_linear_slot_dtype(runtime, 0));
 
     const prepares_before_generic = stats.decoder_runtime_prepare_linear_calls;
     try std.testing.expect(try decoderRuntimePrepareLinear(&provider, .{
@@ -51752,7 +51752,7 @@ test "metal native DeBERTa specialty required F32 replaces F16 while preferences
         .retain_dense_fallback = true,
     }, &stats));
     try std.testing.expectEqual(prepares_before_generic, stats.decoder_runtime_prepare_linear_calls);
-    try std.testing.expectEqual(@backingInt(DenseLinearSlotDtype.f16), termite_metal_decode_runtime_linear_slot_dtype(runtime, 0));
+    try std.testing.expectEqual(@backingInt(DenseLinearSlotDtype.f16), antfly_metal_decode_runtime_linear_slot_dtype(runtime, 0));
 
     // The existing fallback flags remain preferences for every ordinary
     // caller. A compatible dense slot is reused even when its dtype differs.
@@ -51767,7 +51767,7 @@ test "metal native DeBERTa specialty required F32 replaces F16 while preferences
         .prefer_f32_mps_fallback = true,
     }, &stats));
     try std.testing.expectEqual(prepares_before_generic, stats.decoder_runtime_prepare_linear_calls);
-    try std.testing.expectEqual(@backingInt(DenseLinearSlotDtype.f16), termite_metal_decode_runtime_linear_slot_dtype(runtime, 0));
+    try std.testing.expectEqual(@backingInt(DenseLinearSlotDtype.f16), antfly_metal_decode_runtime_linear_slot_dtype(runtime, 0));
 
     try std.testing.expect(try decoderRuntimePrepareLinear(&provider, .{
         .slot = 0,
@@ -51784,12 +51784,12 @@ test "metal native DeBERTa specialty required F32 replaces F16 while preferences
     try std.testing.expectEqual(@as(u64, 1), f32_snapshot.dense_linear_f32_slots);
     try std.testing.expectEqual(@as(u64, 0), f32_snapshot.dense_linear_f16_slots);
     try std.testing.expectEqual(@as(u64, dim * dim * @sizeOf(f32)), f32_snapshot.dense_linear_f32_weight_bytes);
-    try std.testing.expectEqual(@backingInt(DenseLinearSlotDtype.f32_mps), termite_metal_decode_runtime_linear_slot_dtype(runtime, 0));
+    try std.testing.expectEqual(@backingInt(DenseLinearSlotDtype.f32_mps), antfly_metal_decode_runtime_linear_slot_dtype(runtime, 0));
 
     clearRawLinearSlot(&provider, 0);
     const released = runtimeMemorySnapshot(runtime);
     try std.testing.expectEqual(@as(u64, 0), released.dense_linear_bytes);
-    try std.testing.expectEqual(@as(c_int, -1), termite_metal_decode_runtime_linear_slot_dtype(runtime, 0));
+    try std.testing.expectEqual(@as(c_int, -1), antfly_metal_decode_runtime_linear_slot_dtype(runtime, 0));
 }
 
 test "metal native DeBERTa specialty dense pair accounts packed bias and releases slots" {
@@ -51905,7 +51905,7 @@ test "metal native DeBERTa specialty dense pair accounts packed bias and release
     defer rms_added.deinit();
     try std.testing.expect(rms_added.isDevice());
     var rms_added_host: [hidden_size]f32 = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_buffer_download(runtime, rms_added.deviceHandle(), rms_added.deviceByteOffset(), @ptrCast(&rms_added_host), hidden_size * @sizeOf(f32)));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_download(runtime, rms_added.deviceHandle(), rms_added.deviceByteOffset(), @ptrCast(&rms_added_host), hidden_size * @sizeOf(f32)));
     var sum_sq: f32 = 0.0;
     for (input_data) |value| sum_sq += value * value;
     const inv_rms = 1.0 / @sqrt(sum_sq / @as(f32, @floatFromInt(hidden_size)) + 1e-5);
@@ -51923,8 +51923,8 @@ test "metal native DeBERTa specialty dense pair accounts packed bias and release
     try std.testing.expect(add_scaled.isDevice());
     var added_host: [out_dim]f32 = undefined;
     var add_scaled_host: [out_dim]f32 = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_buffer_download(runtime, added.deviceHandle(), added.deviceByteOffset(), @ptrCast(&added_host), out_dim * @sizeOf(f32)));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_buffer_download(runtime, add_scaled.deviceHandle(), add_scaled.deviceByteOffset(), @ptrCast(&add_scaled_host), out_dim * @sizeOf(f32)));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_download(runtime, added.deviceHandle(), added.deviceByteOffset(), @ptrCast(&added_host), out_dim * @sizeOf(f32)));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_download(runtime, add_scaled.deviceHandle(), add_scaled.deviceByteOffset(), @ptrCast(&add_scaled_host), out_dim * @sizeOf(f32)));
     for (added_host, add_scaled_host) |base, scaled| {
         try std.testing.expectApproxEqAbs(base * 0.25, scaled, 1e-4);
     }
@@ -51941,9 +51941,9 @@ test "metal native DeBERTa specialty dense pair accounts packed bias and release
     var rms_host: [out_dim]f32 = undefined;
     var linear_host: [out_dim]f32 = undefined;
     var scaled_add_scaled_host: [out_dim]f32 = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_buffer_download(runtime, rms_linear_out.deviceHandle(), rms_linear_out.deviceByteOffset(), @ptrCast(&rms_host), out_dim * @sizeOf(f32)));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_buffer_download(runtime, linear_out.deviceHandle(), linear_out.deviceByteOffset(), @ptrCast(&linear_host), out_dim * @sizeOf(f32)));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_buffer_download(runtime, scaled_add_scaled.deviceHandle(), scaled_add_scaled.deviceByteOffset(), @ptrCast(&scaled_add_scaled_host), out_dim * @sizeOf(f32)));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_download(runtime, rms_linear_out.deviceHandle(), rms_linear_out.deviceByteOffset(), @ptrCast(&rms_host), out_dim * @sizeOf(f32)));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_download(runtime, linear_out.deviceHandle(), linear_out.deviceByteOffset(), @ptrCast(&linear_host), out_dim * @sizeOf(f32)));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_download(runtime, scaled_add_scaled.deviceHandle(), scaled_add_scaled.deviceByteOffset(), @ptrCast(&scaled_add_scaled_host), out_dim * @sizeOf(f32)));
     for (rms_host, linear_host, scaled_add_scaled_host) |lhs, rhs, scaled| {
         try std.testing.expectApproxEqAbs((lhs * 0.5 + rhs) * 0.25, scaled, 1e-4);
     }
@@ -52206,7 +52206,7 @@ test "Metal regular rotary specialization matches explicit vectors and Native ac
                 defer actual.deinit();
                 const values = try tensorHostSlice(&actual);
                 // Legacy arbitrary-vector export retains explicit policy0.
-                try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_rope_device(runtime, input.deviceHandle(), input.deviceByteOffset(), positions32.ptr, chunks, head_dim, 4, geometry.theta, geometry.freq_scale, @intFromBool(consecutive), explicit.deviceHandle(), explicit.deviceByteOffset()));
+                try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_rope_device(runtime, input.deviceHandle(), input.deviceByteOffset(), positions32.ptr, chunks, head_dim, 4, geometry.theta, geometry.freq_scale, @intFromBool(consecutive), explicit.deviceHandle(), explicit.deviceByteOffset()));
                 var reference = try explicit.readView();
                 defer reference.deinit();
                 for (try tensorHostSlice(&reference), values) |want, got| try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got)));
@@ -52290,7 +52290,7 @@ test "Metal regular rotary specialization benchmark reports GPU and completed la
                 if (regular) {
                     try std.testing.expect(try decoderRuntimeApplyRopeDeviceInto(provider, input, geometry, output));
                 } else {
-                    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_rope_device(runtime, input.deviceHandle(), input.deviceByteOffset(), positions.?.ptr, chunks, head_dim, head_dim, geometry.theta, geometry.freq_scale, 0, output.deviceHandle(), output.deviceByteOffset()));
+                    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_rope_device(runtime, input.deviceHandle(), input.deviceByteOffset(), positions.?.ptr, chunks, head_dim, head_dim, geometry.theta, geometry.freq_scale, 0, output.deviceHandle(), output.deviceByteOffset()));
                 }
                 try submitFrame(runtime);
                 try waitFrame(runtime);
@@ -52328,11 +52328,11 @@ test "Metal actual retained normalization cache purpose survives source close an
     for (&input, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i)) * 0.125;
     var expected = input;
     activations.layerNorm(&expected, &weight, &bias, hidden, 1e-5);
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_prepare_layer_norm(runtime, 0, &weight, &bias, hidden));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_layer_norm(runtime, 0, &weight, &bias, hidden));
     @memset(&weight, std.math.nan(f32));
     @memset(&bias, std.math.nan(f32));
     var output: [hidden]f32 = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_layer_norm(runtime, 0, &input, 1, hidden, 1e-5, &output));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_layer_norm(runtime, 0, &input, 1, hidden, 1e-5, &output));
     for (output, expected) |actual, reference| try std.testing.expectApproxEqAbs(reference, actual, 2e-4);
     const held = interval.snapshot(true).?;
     const cache = @backingInt(@import("../execution/storage_accounting.zig").OwnedPurpose.model_cache);
@@ -52591,7 +52591,7 @@ test "Metal SDK custody cell delays actual displaced cache death and old A quota
     try std.testing.expectEqual(antfly_metal_decoder_cache_custody_metadata_bytes(), metadata.amounts.host_scratch_bytes);
     try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decoder_cache_custody_take(raw, reusable));
     reusable_parked = true;
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_set_lighton_activation_pool(raw, 8 * 1024 * 1024));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_set_lighton_activation_pool(raw, 8 * 1024 * 1024));
     const PeerFrame = struct {
         runtime: *RawMetalDecodeRuntime,
         backing: ?*anyopaque = null, // +0: actual activation cache owns it
@@ -52604,10 +52604,10 @@ test "Metal SDK custody cell delays actual displaced cache death and old A quota
                 if (hasSubmittedFrame(self.runtime)) waitFrame(self.runtime) catch unreachable;
             }
             try setActiveFrameRegime(self.runtime, .decode);
-            const buffer = termite_metal_buffer_alloc_fresh(self.runtime, 512, 1) orelse return error.OutOfMemory;
-            self.bytes = termite_metal_buffer_allocated_size(buffer);
+            const buffer = antfly_metal_buffer_alloc_fresh(self.runtime, 512, 1) orelse return error.OutOfMemory;
+            self.bytes = antfly_metal_buffer_allocated_size(buffer);
             self.backing = buffer;
-            termite_metal_decode_runtime_release_buffer(self.runtime, buffer);
+            antfly_metal_decode_runtime_release_buffer(self.runtime, buffer);
             try submitFrame(self.runtime);
             try waitFrame(self.runtime);
         }
@@ -52622,7 +52622,7 @@ test "Metal SDK custody cell delays actual displaced cache death and old A quota
     // Match the real peer producer's lexical SDK autorelease boundary. A
     // completed command buffer's autorelease tail is not cache ownership and
     // must die BEFORE attaching the later cache-only death witness.
-    termite_metal_with_autorelease_pool(&peer, PeerFrame.pooled);
+    antfly_metal_with_autorelease_pool(&peer, PeerFrame.pooled);
     if (peer.failure) |err| return err;
     const backing = peer.backing orelse return error.MissingActualPeerBuffer;
     const bytes = peer.bytes;
@@ -52630,7 +52630,7 @@ test "Metal SDK custody cell delays actual displaced cache death and old A quota
     try std.testing.expect(!hasActiveFrame(raw) and !hasSubmittedFrame(raw));
     try std.testing.expectEqual(@as(u64, 0), runtimeMemorySnapshot(raw).frame_retained_bytes);
     var pool: [4]u64 = undefined;
-    termite_metal_decode_runtime_lighton_activation_pool_stats(raw, &pool);
+    antfly_metal_decode_runtime_lighton_activation_pool_stats(raw, &pool);
     try std.testing.expect(pool[2] >= bytes);
     // Production Group/Payload observes ACTUAL SDK destruction of that exact
     // cache-owned buffer. The borrowed handle remains protected by the cache.
@@ -52735,8 +52735,8 @@ test "Metal SDK custody cell delays actual displaced cache death and old A quota
 test "Metal F32 dispatch destination retains caller ownership across declines" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
-    const runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
-    defer termite_metal_decode_runtime_destroy(runtime);
+    const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer antfly_metal_decode_runtime_destroy(runtime);
     var owner = try testDeviceTensorFromSlice(runtime, &.{ 1, 2, 3, 4 }, &.{ 2, 2 });
     defer owner.deinit();
     const handle = owner.deviceHandle();
@@ -52764,9 +52764,9 @@ test "Metal F32 dispatch destination retains caller ownership across declines" {
 test "metal dense causal attention reuses exact reserved output with original kernels and rejects live aliases" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
-    const runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
-    defer termite_metal_decode_runtime_destroy(runtime);
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
+    const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer antfly_metal_decode_runtime_destroy(runtime);
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
     const provider = .{ .raw_decode_runtime = @as(?*RawMetalDecodeRuntime, runtime) };
     const batch = 2;
     const sequence = 4;
@@ -52799,7 +52799,7 @@ test "metal dense causal attention reuses exact reserved output with original ke
         .head_dim = dim,
     })) orelse return error.ExpectedActualDeviceAttention;
     defer reference.deinit();
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_reserve_prefill_layer_scratch(runtime, rows, heads, kv_heads, dim, width, 128, 0));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_reserve_prefill_layer_scratch(runtime, rows, heads, kv_heads, dim, width, 128, 0));
     const before = runtimeMemorySnapshot(runtime);
     const before_owned = metal_tensor.memoryStatsSnapshot().device_owned_buffers_created;
     const host_residual = MetalTensor.borrowed(&q_values, q_values.len, &.{ rows, width });
@@ -52836,7 +52836,7 @@ test "metal dense causal attention reuses exact reserved output with original ke
     // a flush/download or depending on an unpopulated MetalTensor mirror.
     var shared = try MetalTensor.deviceAllocate(runtime, 2 * rows * width * @sizeOf(f32), .shared, &.{ 2 * rows, width });
     defer shared.deinit();
-    const mapped = termite_metal_buffer_contents(shared.deviceHandle().?) orelse return error.ExpectedActualSharedContents;
+    const mapped = antfly_metal_buffer_contents(shared.deviceHandle().?) orelse return error.ExpectedActualSharedContents;
     const mapped_values: [*]f32 = @ptrCast(@alignCast(mapped));
     const host_alias = MetalTensor.borrowed(mapped_values, rows * width, &.{ rows, width });
     try std.testing.expect(!densePrefillAttentionInputsDisjoint(runtime, shared.deviceHandle().?, rows * width * @sizeOf(f32), rows, &.{host_alias}));
@@ -52864,8 +52864,8 @@ test "metal dense causal attention reuses exact reserved output with original ke
     try std.testing.expectEqual(before_alias, runtimeMemorySnapshot(runtime).compute_encoder_count);
     var expected_host: [rows * width]f32 = undefined;
     var actual_host: [rows * width]f32 = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_buffer_download(runtime, reference.deviceHandle(), reference.deviceByteOffset(), @ptrCast(&expected_host), @sizeOf(@TypeOf(expected_host))));
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_buffer_download(runtime, actual.deviceHandle(), actual.deviceByteOffset(), @ptrCast(&actual_host), @sizeOf(@TypeOf(actual_host))));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_download(runtime, reference.deviceHandle(), reference.deviceByteOffset(), @ptrCast(&expected_host), @sizeOf(@TypeOf(expected_host))));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_download(runtime, actual.deviceHandle(), actual.deviceByteOffset(), @ptrCast(&actual_host), @sizeOf(@TypeOf(actual_host))));
     try std.testing.expectEqualSlices(f32, &expected_host, &actual_host);
 }
 
@@ -52928,13 +52928,13 @@ test "metal dense prefill reserved tail preserves F32 and Q8 dispatch bitwise ac
         try std.testing.expect(try decoderRuntimePrepareRmsNorm(&provider, .{ .slot = @as(usize, 0), .weight = norm, .hidden_size = dim }));
         var input = try testDeviceTensorFromSlice(runtime, &values, &.{ rows, dim });
         defer input.deinit();
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_reserve_prefill_layer_scratch(runtime, rows, 1, 1, dim, dim, dim, 0));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_reserve_prefill_layer_scratch(runtime, rows, 1, 1, dim, dim, dim, 0));
         var expected0 = try testDenseReservedTail(&provider, input, input, null);
         defer expected0.deinit();
         var expected1 = try testDenseReservedTail(&provider, input, expected0, null);
         defer expected1.deinit();
         var expected_host: [rows * dim]f32 = undefined;
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_buffer_download(runtime, expected1.deviceHandle(), expected1.deviceByteOffset(), @ptrCast(&expected_host), @sizeOf(@TypeOf(expected_host))));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_download(runtime, expected1.deviceHandle(), expected1.deviceByteOffset(), @ptrCast(&expected_host), @sizeOf(@TypeOf(expected_host))));
         const before = metal_tensor.memoryStatsSnapshot().device_owned_buffers_created;
         const before_slots = runtimeMemorySnapshot(runtime).graph_plan_allocations;
         try beginFrame(runtime);
@@ -52961,44 +52961,44 @@ test "metal dense prefill reserved tail preserves F32 and Q8 dispatch bitwise ac
         try std.testing.expectEqual(before, metal_tensor.memoryStatsSnapshot().device_owned_buffers_created);
         try std.testing.expectEqual(before_slots, runtimeMemorySnapshot(runtime).graph_plan_allocations);
         var actual_host: [rows * dim]f32 = undefined;
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_buffer_download(runtime, actual1.deviceHandle(), actual1.deviceByteOffset(), @ptrCast(&actual_host), @sizeOf(@TypeOf(actual_host))));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_download(runtime, actual1.deviceHandle(), actual1.deviceByteOffset(), @ptrCast(&actual_host), @sizeOf(@TypeOf(actual_host))));
         try std.testing.expectEqualSlices(f32, &expected_host, &actual_host);
         const before_alias = runtimeMemorySnapshot(runtime).compute_encoder_count;
         try std.testing.expectError(error.InvalidPreparedDecoderOutput, decoderRuntimeApplyLinear(&provider, .{ .slot = @as(usize, 0), .input = input, .in_dim = dim, .out_dim = dim, .prepared_output = PreparedDecoderOutput{ .tensor = &input, .current = current } }));
         try std.testing.expectEqual(before_alias, runtimeMemorySnapshot(runtime).compute_encoder_count);
         var final_reference = (try decoderRuntimeApplyRmsNorm(&provider, .{ .slot = @as(usize, 0), .input = actual1, .hidden_size = dim, .eps = @as(f32, 1e-6) }, &stats)) orelse return error.ExpectedActualFinalNorm;
         defer final_reference.deinit();
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_buffer_download(runtime, final_reference.deviceHandle(), 0, @ptrCast(&expected_host), @sizeOf(@TypeOf(expected_host))));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_download(runtime, final_reference.deviceHandle(), 0, @ptrCast(&expected_host), @sizeOf(@TypeOf(expected_host))));
         var norm_target = try borrowDensePrefillNormOutput(runtime, rows, dim);
         defer norm_target.deinitWithCleanup(current);
         const before_norm = metal_tensor.memoryStatsSnapshot().device_owned_buffers_created;
         var final_actual = (try decoderRuntimeApplyRmsNorm(&provider, .{ .slot = @as(usize, 0), .input = actual1, .hidden_size = dim, .eps = @as(f32, 1e-6), .prepared_output = PreparedDecoderOutput{ .tensor = &norm_target, .current = current } }, &stats)) orelse return error.ExpectedActualReservedFinalNorm;
         defer final_actual.deinitWithCleanup(current);
         try std.testing.expectEqual(before_norm, metal_tensor.memoryStatsSnapshot().device_owned_buffers_created);
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_buffer_download(runtime, final_actual.deviceHandle(), 0, @ptrCast(&actual_host), @sizeOf(@TypeOf(actual_host))));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_download(runtime, final_actual.deviceHandle(), 0, @ptrCast(&actual_host), @sizeOf(@TypeOf(actual_host))));
         try std.testing.expectEqualSlices(f32, &expected_host, &actual_host);
         const rope_request = .{ .slot = @as(usize, 0), .input = input, .total_heads = rows, .head_dim = dim, .rope_dim = dim, .position = @as(usize, 0), .theta = @as(f32, 10000), .freq_scale = @as(f32, 1), .eps = @as(f32, 1e-6), .value_scale = @as(f32, 1), .consecutive_pairs = false };
         var rope_reference = (try decoderRuntimeApplyHeadRmsNormRopeBatched(&provider, rope_request, 1, 16)) orelse return error.ExpectedActualHeadNormRope;
         defer rope_reference.deinit();
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_buffer_download(runtime, rope_reference.deviceHandle(), 0, @ptrCast(&expected_host), @sizeOf(@TypeOf(expected_host))));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_download(runtime, rope_reference.deviceHandle(), 0, @ptrCast(&expected_host), @sizeOf(@TypeOf(expected_host))));
         var rope_target = try borrowDensePrefillOutput(runtime, 3, rows, dim);
         defer rope_target.deinitWithCleanup(current);
         const before_rope = metal_tensor.memoryStatsSnapshot().device_owned_buffers_created;
         var rope_actual = (try decoderRuntimeApplyHeadRmsNormRopeBatched(&provider, .{ .slot = rope_request.slot, .input = input, .total_heads = rows, .head_dim = dim, .rope_dim = dim, .position = rope_request.position, .theta = rope_request.theta, .freq_scale = rope_request.freq_scale, .eps = rope_request.eps, .value_scale = rope_request.value_scale, .consecutive_pairs = false, .prepared_output = PreparedDecoderOutput{ .tensor = &rope_target, .current = current } }, 1, 16)) orelse return error.ExpectedActualReservedHeadNormRope;
         defer rope_actual.deinitWithCleanup(current);
         try std.testing.expectEqual(before_rope, metal_tensor.memoryStatsSnapshot().device_owned_buffers_created);
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_buffer_download(runtime, rope_actual.deviceHandle(), 0, @ptrCast(&actual_host), @sizeOf(@TypeOf(actual_host))));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_download(runtime, rope_actual.deviceHandle(), 0, @ptrCast(&actual_host), @sizeOf(@TypeOf(actual_host))));
         try std.testing.expectEqualSlices(f32, &expected_host, &actual_host);
         if (quantized) {
             const request = .{ .gate_linear_slot = @as(usize, 0), .up_linear_slot = @as(usize, 0), .down_linear_slot = @as(usize, 0), .rows = rows, .hidden_size = dim, .intermediate_size = dim, .activation = ops.DecoderRuntimeActivationKind.silu, .eps = @as(f32, 1e-6), .post_gate_rms_norm_slot = @as(?usize, null), .post_down_rms_norm_slot = @as(?usize, null) };
             var fused_reference = (try tryDeviceQuantizedGatedFfnResidual(&provider, request, input, input, &stats)) orelse return error.ExpectedActualQuantizedFfn;
             defer fused_reference.deinit();
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_buffer_download(runtime, fused_reference.deviceHandle(), 0, @ptrCast(&expected_host), @sizeOf(@TypeOf(expected_host))));
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_download(runtime, fused_reference.deviceHandle(), 0, @ptrCast(&expected_host), @sizeOf(@TypeOf(expected_host))));
             const before_fused = metal_tensor.memoryStatsSnapshot().device_owned_buffers_created;
             var fused_actual = (try tryDeviceQuantizedGatedFfnResidual(&provider, .{ .gate_linear_slot = request.gate_linear_slot, .up_linear_slot = request.up_linear_slot, .down_linear_slot = request.down_linear_slot, .rows = rows, .hidden_size = dim, .intermediate_size = dim, .activation = request.activation, .eps = request.eps, .post_gate_rms_norm_slot = request.post_gate_rms_norm_slot, .post_down_rms_norm_slot = request.post_down_rms_norm_slot, .prepared_outputs = @as(?PreparedDenseFfnOutputs, .{ .values = &targets0, .current = current }) }, input, input, &stats)) orelse return error.ExpectedActualReservedQuantizedFfn;
             defer fused_actual.deinitWithCleanup(current);
             try std.testing.expectEqual(before_fused, metal_tensor.memoryStatsSnapshot().device_owned_buffers_created);
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_buffer_download(runtime, fused_actual.deviceHandle(), 0, @ptrCast(&actual_host), @sizeOf(@TypeOf(actual_host))));
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_download(runtime, fused_actual.deviceHandle(), 0, @ptrCast(&actual_host), @sizeOf(@TypeOf(actual_host))));
             try std.testing.expectEqualSlices(f32, &expected_host, &actual_host);
         }
     }
@@ -53109,10 +53109,10 @@ test "prepared Host RMS activation add multiply refuse missing Phase before SDK 
 
 test "assigned dense private frame rejects ambient custody and drains only its exact command" {
     if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
-    const runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
-    defer termite_metal_decode_runtime_destroy(runtime);
-    defer _ = termite_metal_decode_runtime_reset_state(runtime);
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
+    const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer antfly_metal_decode_runtime_destroy(runtime);
+    defer _ = antfly_metal_decode_runtime_reset_state(runtime);
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
     {
         try beginFrame(runtime);
         defer cancelFrame(runtime) catch unreachable;
@@ -53143,10 +53143,10 @@ test "assigned dense private frame rejects ambient custody and drains only its e
 
 test "assigned dense private frame finishes submission before releasing exact command custody" {
     if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
-    const runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
-    defer termite_metal_decode_runtime_destroy(runtime);
-    defer _ = termite_metal_decode_runtime_reset_state(runtime);
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
+    const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer antfly_metal_decode_runtime_destroy(runtime);
+    defer _ = antfly_metal_decode_runtime_reset_state(runtime);
+    if (antfly_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
     var owner = try AssignedDenseFrame.begin(runtime);
     defer owner.drain() catch unreachable;
     try owner.finish();
@@ -54113,14 +54113,14 @@ test "Metal paged relative attention resolves the final token of a packed millio
     // Reverse the final two physical pages and put the only strong key at the
     // last logical position. The attention must traverse every split and land
     // at the remapped physical row.
-    const table_raw = termite_metal_buffer_contents(tensors[3].deviceHandle().?) orelse return error.ExpectedActualSharedContents;
+    const table_raw = antfly_metal_buffer_contents(tensors[3].deviceHandle().?) orelse return error.ExpectedActualSharedContents;
     const table: [*]u32 = @ptrCast(@alignCast(table_raw));
     for (table[0..pages], 0..) |*page_id, i| page_id.* = @intCast(i);
     table[pages - 1] = pages - 2;
     table[pages - 2] = pages - 1;
     const final = ((pages - 1) * page_tokens - 1) * words;
     for (tensors[1..3], [_]u16{ 0xffff, 0xeeee }) |tensor, pattern| {
-        const storage_raw = termite_metal_buffer_contents(tensor.deviceHandle().?) orelse return error.ExpectedActualSharedContents;
+        const storage_raw = antfly_metal_buffer_contents(tensor.deviceHandle().?) orelse return error.ExpectedActualSharedContents;
         const storage: [*]u16 = @ptrCast(@alignCast(storage_raw));
         @memset(storage[0 .. context * words], 0);
         @memset(storage[final..][0..32], pattern);
@@ -54168,7 +54168,7 @@ test "Metal paged relative attention resolves the final token of a packed millio
     var relative_values: [9 * relative_extent]u16 = @splat(0);
     for (0..3) |head| relative_values[head * relative_extent] = 0x4200; // BF16 32
     try relative.uploadBytes(std.mem.asBytes(&relative_values));
-    const value_contents = termite_metal_buffer_contents(tensors[2].deviceHandle().?) orelse return error.ExpectedActualSharedContents;
+    const value_contents = antfly_metal_buffer_contents(tensors[2].deviceHandle().?) orelse return error.ExpectedActualSharedContents;
     const packed_value: [*]u16 = @ptrCast(@alignCast(value_contents));
     const earlier = final - 2 * words;
     @memset(packed_value[earlier..][0..32], 0xaaaa); // Q4 2

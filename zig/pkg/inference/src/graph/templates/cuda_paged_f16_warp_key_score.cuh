@@ -14,7 +14,7 @@ __device__ __forceinline__ void antfly_paged_score_f16_warp_per_key(ANTFLY_GQA_S
     ANTFLY_CAUSAL_KEY_WINDOW(const unsigned, query_position_offset, kv_seq_len,
         kv_position_offset, sliding_window, begin, end)
     if (offset >= end - begin || end - begin > score_capacity) return;
-    const unsigned row = termite_tq_physical_token(begin + offset, block_table,
+    const unsigned row = antfly_tq_physical_token(begin + offset, block_table,
         block_count, page_size_tokens, physical_token_capacity);
     if (row == 0xffffffffu) return;
 
@@ -27,10 +27,10 @@ __device__ __forceinline__ void antfly_paged_score_f16_warp_per_key(ANTFLY_GQA_S
     for (unsigned group = 0; group < Width / 32; ++group) {
         const unsigned i = group * 32 + lane;
         const float product = __fmul_rn(q[head * Width + i], __half2float(key[i]));
-        const float sum = __shfl_sync(0xffffffffu, termite_warp_reduce_sum_f32(product), 0);
+        const float sum = __shfl_sync(0xffffffffu, antfly_device_warp_reduce_sum_f32(product), 0);
         if (lane == group) partial = sum;
     }
-    const float dot = termite_warp_reduce_sum_f32(partial);
+    const float dot = antfly_device_warp_reduce_sum_f32(partial);
     // The baseline uses a device reciprocal square root of the runtime dimension.
     float scale;
     asm volatile("rsqrt.approx.f32 %0, %1;" : "=f"(scale) : "f"((float)head_dim));
@@ -69,7 +69,7 @@ extern "C" __global__ void antfly_paged_value_f16_warp_prefix(ANTFLY_GQA_SCORE_C
     float maximum = floor, denominator = 0, sum = 0;
     for (unsigned base = begin; base < end; base += 32) {
         const unsigned key = base + lane;
-        const unsigned physical = key < end ? termite_tq_physical_token(key,
+        const unsigned physical = key < end ? antfly_tq_physical_token(key,
             block_table, block_count, page_size_tokens, physical_token_capacity) : 0xffffffffu;
         const bool valid = physical != 0xffffffffu;
         const float score = valid ? scores[(size_t)head * score_capacity + key - begin] : floor;

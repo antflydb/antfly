@@ -124,7 +124,7 @@ fn parseMetalGemmaKvDTypeOverride(value: []const u8) ?runtime.kv.pool.KvDType {
 }
 
 fn metalGemmaKvDTypeOverride() ?runtime.kv.pool.KvDType {
-    const value = platform.env.getenv("TERMITE_METAL_GEMMA_KV_DTYPE") orelse
+    const value = platform.env.getenv("ANTFLY_METAL_GEMMA_KV_DTYPE") orelse
         platform.env.getenv("ANTFLY_INFERENCE_METAL_GEMMA_KV_DTYPE") orelse
         return null;
     return parseMetalGemmaKvDTypeOverride(value);
@@ -1642,7 +1642,7 @@ test "gpu-hosted Metal disabled constructors reject before model allocation" {
 
 test "gpu-hosted Metal availability gate agrees with linked runtime probe" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
-    if (metal_runtime.termite_metal_device_available() == 0) return error.SkipZigTest;
+    if (metal_runtime.antfly_metal_device_available() == 0) return error.SkipZigTest;
     try ensureMetalHostedSessionAvailable();
 }
 
@@ -3886,7 +3886,7 @@ pub fn describeQwenWorkspaceOutsideExecution(session: Session, request: *const o
     var census = (try snapshotQwenWorkspaceOutsideExecution(session, control)) orelse return null;
     var census_owned = true;
     defer if (census_owned) census.deinitOutsideExecution();
-    if (platform.env.getenvBool("TERMITE_METAL_DISABLE_QWEN3_PREPARED_PREFILL")) return null;
+    if (platform.env.getenvBool("ANTFLY_METAL_DISABLE_QWEN3_PREPARED_PREFILL")) return null;
     // Tie the request to the ACTUAL factory-owned config, not a forwarded
     // model-contract pointer or caller-supplied dimensions. Full table was
     // accepted by the retained target before this context cast.
@@ -5310,7 +5310,7 @@ pub fn videoPreparationContext(session: Session, prepare: bool) !struct { io: ?s
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
     if (self.backend_type != .metal) return .{ .io = self.io, .device = null };
     if (comptime !build_options.enable_metal) return error.MetalNotEnabled;
-    const device = metal_runtime.termite_metal_video_preparation_device() orelse return error.MetalRuntimeUnavailable;
+    const device = metal_runtime.antfly_metal_video_preparation_device() orelse return error.MetalRuntimeUnavailable;
     if (self.io) |io| {
         self.video_coefficient_mutex.lockUncancelable(io);
         defer self.video_coefficient_mutex.unlock(io);
@@ -9327,7 +9327,7 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
                 // Long-sequence DeBERTa rerankers need the same bounded F16
                 // mirrors as GLiNER to stay on the resident fused-layer path.
                 // Non-Metal backends ignore this preference, and the existing
-                // TERMITE_METAL_DISABLE_DEBERTA_WEIGHT_MIRRORS switch opts out.
+                // ANTFLY_METAL_DISABLE_DEBERTA_WEIGHT_MIRRORS switch opts out.
                 const prefer_weight_mirrors = debertaRerankerPrefersWeightMirrors(
                     self.deberta_reranker_weight_mirrors,
                     batch,
@@ -11751,7 +11751,7 @@ test "LightOnOCR3 4B budget covers both weight domains and preserves explicit li
 test "embeddinggemma2 coefficient cache relinquishes device credit before recovery and readmits before publication" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     const Cache = @import("antfly_video").preparation.CoefficientCache;
-    const device = metal_runtime.termite_metal_video_preparation_device() orelse return error.SkipZigTest;
+    const device = metal_runtime.antfly_metal_video_preparation_device() orelse return error.SkipZigTest;
     var controller = runtime.tier.memory.AdmissionController{};
     defer controller.deinit();
     // This probe exercises only the independently owned preparation context;

@@ -60,9 +60,9 @@ INVALID_INDEX = 0xFFFFFFFF
 NEG_FLT_MAX_BITS = 0xFF7FFFFF
 UPLOAD_CHUNK_ROWS = 4096
 
-BASELINE_FIXED = "termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8_e4b"
-BASELINE_GENERIC = "termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8"
-REDUCER = "termite_argmax_reduce_rows_pairs_f32_w16"
+BASELINE_FIXED = "antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8_e4b"
+BASELINE_GENERIC = "antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8"
+REDUCER = "antfly_argmax_reduce_rows_pairs_f32_w16"
 CANDIDATES = {
     "tile8": (
         "antfly_q6_k_q8_1_lm_head_argmax_persistent_tile8_sm89_prototype",

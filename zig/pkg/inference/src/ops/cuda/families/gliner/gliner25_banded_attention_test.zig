@@ -21,7 +21,7 @@ const Boundary = @import("../../../gliner_boundary_device_ops.zig");
 test "GLiNER experimental banded head matches serial FP32 including padding and band edges" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     var ctx = Context.initDefault() catch |err| {
-        if (@import("antfly_platform").env.getenvBool("TERMITE_REQUIRE_CUDA_TESTS")) return err;
+        if (@import("antfly_platform").env.getenvBool("ANTFLY_REQUIRE_CUDA_TESTS")) return err;
         return error.SkipZigTest;
     };
     defer ctx.deinit();
@@ -72,7 +72,7 @@ test "GLiNER experimental banded head matches serial FP32 including padding and 
 test "GLiNER experimental parallel head reductions match serial and F64 ragged oracles" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     var ctx = Context.initDefault() catch |err| {
-        if (@import("antfly_platform").env.getenvBool("TERMITE_REQUIRE_CUDA_TESTS")) return err;
+        if (@import("antfly_platform").env.getenvBool("ANTFLY_REQUIRE_CUDA_TESTS")) return err;
         return error.SkipZigTest;
     };
     defer ctx.deinit();

@@ -365,8 +365,8 @@ run_variant() {
   local q4_0_sumsq_disable=1
   local q4_0_sumsq_min=0
   local q4_0_sumsq_max=0
-  local q4_0_f16_project="${TERMITE_METAL_Q4_0_LINEAR_RMS_ADD_F16_PROJECT:-0}"
-  local q4_0_f16_project_experiment="${TERMITE_METAL_Q4_0_LINEAR_RMS_ADD_F16_PROJECT_EXPERIMENT:-$q4_0_f16_project}"
+  local q4_0_f16_project="${ANTFLY_METAL_Q4_0_LINEAR_RMS_ADD_F16_PROJECT:-0}"
+  local q4_0_f16_project_experiment="${ANTFLY_METAL_Q4_0_LINEAR_RMS_ADD_F16_PROJECT_EXPERIMENT:-$q4_0_f16_project}"
   if [[ "$variant" == "standard" ]]; then
     q4_pair_gate="${ANTFLY_INFERENCE_GEMMA4_MIN_Q4_PAIR_ACT_REDUCE_OUT_F16:-1}"
     q6_gate="${ANTFLY_INFERENCE_GEMMA4_MIN_Q6_REDUCE_IN_F16:-1}"
@@ -402,11 +402,11 @@ run_variant() {
     ANTFLY_INFERENCE_GEMMA4_MAX_RMS_NORM_ADD_SUMSQ="$q4_0_sumsq_max" \
     ANTFLY_INFERENCE_GEMMA4_MIN_DECODE_TOK_S="${ANTFLY_INFERENCE_GEMMA4_MIN_DECODE_TOK_S:-1}" \
     ANTFLY_INFERENCE_GEMMA4_MIN_HOT_DECODE_TOK_S="$MIN_HOT_DECODE_TOK_S" \
-    TERMITE_METAL_DISABLE_Q4_0_LINEAR_RMS_ADD_SUMSQ="$q4_0_sumsq_disable" \
-    TERMITE_METAL_ENABLE_Q4_0_LINEAR_RMS_ADD_SUMSQ="$q4_0_sumsq_enable" \
-    TERMITE_METAL_Q4_0_LINEAR_RMS_ADD_SUMSQ_EXPERIMENT="$q4_0_sumsq_enable" \
-    TERMITE_METAL_Q4_0_LINEAR_RMS_ADD_F16_PROJECT="$q4_0_f16_project" \
-    TERMITE_METAL_Q4_0_LINEAR_RMS_ADD_F16_PROJECT_EXPERIMENT="$q4_0_f16_project_experiment" \
+    ANTFLY_METAL_DISABLE_Q4_0_LINEAR_RMS_ADD_SUMSQ="$q4_0_sumsq_disable" \
+    ANTFLY_METAL_ENABLE_Q4_0_LINEAR_RMS_ADD_SUMSQ="$q4_0_sumsq_enable" \
+    ANTFLY_METAL_Q4_0_LINEAR_RMS_ADD_SUMSQ_EXPERIMENT="$q4_0_sumsq_enable" \
+    ANTFLY_METAL_Q4_0_LINEAR_RMS_ADD_F16_PROJECT="$q4_0_f16_project" \
+    ANTFLY_METAL_Q4_0_LINEAR_RMS_ADD_F16_PROJECT_EXPERIMENT="$q4_0_f16_project_experiment" \
     ANTFLY_GEMMA4_MTP_ENABLE_METAL_AUTO=0 \
     OUT_DIR="$out" \
     "$SCRIPT_DIR/bench_metal_gemma4_e4b.sh"
@@ -487,7 +487,7 @@ run_short_compare() {
   run_short_antfly() {
     (
       if [[ -n "$SHORT_DISABLE_PLANNED_COMPUTE_BARRIERS" ]]; then
-        export TERMITE_METAL_DISABLE_PLANNED_COMPUTE_BARRIERS="$SHORT_DISABLE_PLANNED_COMPUTE_BARRIERS"
+        export ANTFLY_METAL_DISABLE_PLANNED_COMPUTE_BARRIERS="$SHORT_DISABLE_PLANNED_COMPUTE_BARRIERS"
       fi
       run_antfly_inference generate "$model" "$SHORT_PROMPT" \
         --backend metal \

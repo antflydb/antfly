@@ -103,7 +103,7 @@ export EXPECT_SWA_SCAN_CLAMP
 export EXPECT_ANTFLY_METAL_DEVICE
 export EXPECT_LLAMA_METAL_DEVICE
 export EXPECT_LLAMA_OFFLOADED_LAYERS
-export TERMITE_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE=1
+export ANTFLY_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE=1
 
 for value in "$OUTPUT_TOKENS" "$WARMUP_OUTPUT_TOKENS" "$PROMPT_REPEAT" "$RUNS"; do
   case "$value" in
@@ -134,8 +134,8 @@ for pin_name in EXPECTED_LLAMA_CPP_SHA256 EXPECTED_LLAMA_CPP_BUNDLE_SHA256 EXPEC
   fi
 done
 for variant_spec in \
-  "TERMITE_METAL_DECODE_GQA_SPLIT_SWA_VARIANT=${TERMITE_METAL_DECODE_GQA_SPLIT_SWA_VARIANT:-auto}" \
-  "TERMITE_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT=${TERMITE_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT:-auto}"; do
+  "ANTFLY_METAL_DECODE_GQA_SPLIT_SWA_VARIANT=${ANTFLY_METAL_DECODE_GQA_SPLIT_SWA_VARIANT:-auto}" \
+  "ANTFLY_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT=${ANTFLY_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT:-auto}"; do
   variant_name="${variant_spec%%=*}"
   variant_value="${variant_spec#*=}"
   variant_value_normalized="$(printf '%s' "$variant_value" | tr '[:upper:]' '[:lower:]')"
@@ -176,13 +176,13 @@ esac
 if [[ "$allow_noncanonical_policy" != true ]]; then
   while IFS='=' read -r policy_name _; do
     case "$policy_name" in
-      TERMITE_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE)
+      ANTFLY_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE)
         ;;
       DYLD_*|LD_LIBRARY_PATH|LD_PRELOAD)
         echo "canonical benchmark loader override is set: $policy_name" >&2
         exit 2
         ;;
-      TERMITE_*|ANTFLY_GEMMA4_*|ANTFLY_INFERENCE_*|LLAMA_ARG_*|LLAMA_LOG_*|GGML_*)
+      ANTFLY_*|ANTFLY_GEMMA4_*|ANTFLY_INFERENCE_*|LLAMA_ARG_*|LLAMA_LOG_*|GGML_*)
         echo "noncanonical benchmark policy environment is set: $policy_name; use the A/B runner or set ALLOW_NONCANONICAL_POLICY=1 for an explicitly exploratory artifact" >&2
         exit 2
         ;;
@@ -556,14 +556,14 @@ path.write_text(json.dumps({
     "allow_noncanonical_policy": sys.argv[36] == "true",
     "canonical_policy": sys.argv[36] != "true",
     "policy_environment_prefixes": [
-        "TERMITE_", "ANTFLY_GEMMA4_", "ANTFLY_INFERENCE_",
+        "ANTFLY_", "ANTFLY_GEMMA4_", "ANTFLY_INFERENCE_",
         "LLAMA_ARG_", "LLAMA_LOG_", "GGML_",
     ],
     "process_policy_env": {
         name: value
         for name, value in sorted(os.environ.items())
         if name.startswith((
-            "TERMITE_", "ANTFLY_GEMMA4_", "ANTFLY_INFERENCE_",
+            "ANTFLY_", "ANTFLY_GEMMA4_", "ANTFLY_INFERENCE_",
             "LLAMA_ARG_", "LLAMA_LOG_", "GGML_",
         ))
     },
@@ -583,32 +583,32 @@ path.write_text(json.dumps({
         if name.startswith("DYLD_") or name in ("LD_LIBRARY_PATH", "LD_PRELOAD")
     },
     "runner_injected_env": {
-        "TERMITE_GEN_STAGE_DEBUG": "1",
-        "TERMITE_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE": "1",
+        "ANTFLY_GEN_STAGE_DEBUG": "1",
+        "ANTFLY_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE": "1",
         **(
             {"DYLD_PRINT_LIBRARIES": "1 for unmeasured llama prompt preflight only"}
             if sys.argv[42] == "dyld_print_libraries_preflight"
             else {}
         ),
     },
-    "split_gqa_enable": os.environ.get("TERMITE_METAL_ENABLE_DECODE_GQA_SPLIT"),
-    "split_gqa_disable": os.environ.get("TERMITE_METAL_DISABLE_DECODE_GQA_SPLIT"),
-    "pipelined_decode_frame_enable": os.environ.get("TERMITE_METAL_ENABLE_PIPELINED_DECODE_FRAME"),
-    "pipelined_decode_frame_disable": os.environ.get("TERMITE_METAL_DISABLE_PIPELINED_DECODE_FRAME"),
+    "split_gqa_enable": os.environ.get("ANTFLY_METAL_ENABLE_DECODE_GQA_SPLIT"),
+    "split_gqa_disable": os.environ.get("ANTFLY_METAL_DISABLE_DECODE_GQA_SPLIT"),
+    "pipelined_decode_frame_enable": os.environ.get("ANTFLY_METAL_ENABLE_PIPELINED_DECODE_FRAME"),
+    "pipelined_decode_frame_disable": os.environ.get("ANTFLY_METAL_DISABLE_PIPELINED_DECODE_FRAME"),
     "metal_policy_env": {
         name: os.environ.get(name)
         for name in (
-            "TERMITE_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD",
-            "TERMITE_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD",
-            "TERMITE_METAL_Q4_0_MMV_VARIANT",
-            "TERMITE_METAL_DISABLE_Q4_0_MMV_PORTFOLIO",
-            "TERMITE_METAL_TRACE_Q4_0_MMV_VARIANT",
-            "TERMITE_METAL_DISABLE_SWA_SCAN_CLAMP",
-            "TERMITE_METAL_DISABLE_FAST_PREPARED_FRAME",
-            "TERMITE_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS",
-            "TERMITE_METAL_DECODE_GQA_SPLIT_SWA_VARIANT",
-            "TERMITE_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT",
-            "TERMITE_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE",
+            "ANTFLY_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD",
+            "ANTFLY_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD",
+            "ANTFLY_METAL_Q4_0_MMV_VARIANT",
+            "ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO",
+            "ANTFLY_METAL_TRACE_Q4_0_MMV_VARIANT",
+            "ANTFLY_METAL_DISABLE_SWA_SCAN_CLAMP",
+            "ANTFLY_METAL_DISABLE_FAST_PREPARED_FRAME",
+            "ANTFLY_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS",
+            "ANTFLY_METAL_DECODE_GQA_SPLIT_SWA_VARIANT",
+            "ANTFLY_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT",
+            "ANTFLY_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE",
             "EXPECT_GENERATED_FLASH_PREFILL_CALLS",
             "EXPECT_GENERATED_FLASH_PREFILL_HD512_CALLS",
             "EXPECT_PREFILL_DIRECT_KV",
@@ -686,7 +686,7 @@ run_antfly() {
   local output_tokens="${2:-$OUTPUT_TOKENS}"
   local json="$OUT_DIR/antfly-$sample.json"
   local log="$OUT_DIR/antfly-$sample.log"
-  TERMITE_GEN_STAGE_DEBUG=1 \
+  ANTFLY_GEN_STAGE_DEBUG=1 \
   run_antfly_binary generate "$GGUF" "$PROMPT" \
     --backend metal \
     --mode compiled \

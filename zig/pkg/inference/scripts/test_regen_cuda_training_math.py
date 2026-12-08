@@ -35,11 +35,11 @@ class TrainingMathArtifactsTest(unittest.TestCase):
         self.assertIn(regen.COMPILER, ptx)
         for name in ("outer", "inner", "vector", "vector_sums"):
             self.assertIn(
-                f".visible .entry termite_gliner25_scan_{name}_v1(".encode(), ptx
+                f".visible .entry antfly_gliner25_scan_{name}_v1(".encode(), ptx
             )
         for name in ("part", "finish"):
             self.assertIn(
-                f".visible .entry termite_gliner25_reduce_{name}_v1(".encode(), ptx
+                f".visible .entry antfly_gliner25_reduce_{name}_v1(".encode(), ptx
             )
         row_ptx = (regen.ARTIFACTS / "reduce_contiguous_rows_f32.ptx").read_bytes()
         row_source = b"#define ANTFLY_DESCENDING_ROW_ONLY\n" + source
@@ -58,25 +58,25 @@ class TrainingMathArtifactsTest(unittest.TestCase):
             row_ptx,
         )
         self.assertNotIn(b"antfly_reduce_contiguous_rows_vec4_descending_f32", ptx)
-        self.assertIn(b".visible .entry termite_gliner25_gelu_f32_cuda128(", ptx)
-        self.assertIn(b".visible .entry termite_gliner25_silu_f32_cuda128(", ptx)
-        self.assertIn(b".visible .entry termite_gliner25_sigmoid_f32_cuda128(", ptx)
-        self.assertIn(b".visible .entry termite_gliner25_frozen_span_features_v1(", ptx)
-        self.assertIn(b".visible .entry termite_gliner25_scatter_gather_v1(", ptx)
-        self.assertIn(b".visible .entry termite_gliner25_scatter_embedding_v1(", ptx)
-        self.assertIn(b".visible .entry termite_gliner25_adamw_pytorch_v1(", ptx)
-        self.assertIn(b".visible .entry termite_gliner25_elementwise_vjp_v1(", ptx)
+        self.assertIn(b".visible .entry antfly_gliner25_gelu_f32_cuda128(", ptx)
+        self.assertIn(b".visible .entry antfly_gliner25_silu_f32_cuda128(", ptx)
+        self.assertIn(b".visible .entry antfly_gliner25_sigmoid_f32_cuda128(", ptx)
+        self.assertIn(b".visible .entry antfly_gliner25_frozen_span_features_v1(", ptx)
+        self.assertIn(b".visible .entry antfly_gliner25_scatter_gather_v1(", ptx)
+        self.assertIn(b".visible .entry antfly_gliner25_scatter_embedding_v1(", ptx)
+        self.assertIn(b".visible .entry antfly_gliner25_adamw_pytorch_v1(", ptx)
+        self.assertIn(b".visible .entry antfly_gliner25_elementwise_vjp_v1(", ptx)
         for name in ("prepare", "vjp"):
             self.assertIn(
-                f".visible .entry termite_gliner25_listwise_{name}_v1(".encode(), ptx
+                f".visible .entry antfly_gliner25_listwise_{name}_v1(".encode(), ptx
             )
         for name in ("target_exp", "logp_vjp", "mask_vjp"):
             self.assertIn(
-                f".visible .entry termite_gliner25_record_{name}_v1(".encode(), ptx
+                f".visible .entry antfly_gliner25_record_{name}_v1(".encode(), ptx
             )
         for name in ("warp", "block"):
             self.assertIn(
-                f".visible .entry termite_gliner25_log_softmax_{name}_f32(".encode(),
+                f".visible .entry antfly_gliner25_log_softmax_{name}_f32(".encode(),
                 ptx,
             )
 

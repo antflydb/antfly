@@ -1713,7 +1713,7 @@
                 "34aaa746c25a0f105c4316bbb1f009aa359f49582656ee97d73c58132d563423",
                 "7a7bf454c5f3cb1b9d9a20f81417f98d976fe3b3dd52c1b9968f02e89e7e8a2f",
             },
-            .tags = .{ "animated", "two_frame", "termite_seed", "core" },
+            .tags = .{ "animated", "two_frame", "antfly_seed", "core" },
             .notes = "Two-frame 1x1 animated GIF carried over from the termite chunker test seed.",
         },
         .{

@@ -650,18 +650,18 @@ fn quantizedDequantSgemmEnabled() bool {
     // Global all-format dequant-SGEMM is intentionally opt-in: it may cache
     // dense f32 copies up to the configured cache budget. On cache denial,
     // transient dense scratch is denied unless explicitly enabled for
-    // benchmarking with TERMITE_QUANT_DEQUANT_SGEMM_SCRATCH=1.
+    // benchmarking with ANTFLY_QUANT_DEQUANT_SGEMM_SCRATCH=1.
     switch (quantized_dequant_sgemm_override.load(.monotonic)) {
         0 => return false,
         1 => return true,
         else => {},
     }
-    const value = std.c.getenv("TERMITE_QUANT_DEQUANT_SGEMM") orelse return false;
+    const value = std.c.getenv("ANTFLY_QUANT_DEQUANT_SGEMM") orelse return false;
     return !std.mem.eql(u8, std.mem.span(value), "0");
 }
 
 fn quantDequantDenseCacheEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_QUANT_DEQUANT_CACHE", true);
+    return platform.env.getenvBoolDefault("ANTFLY_QUANT_DEQUANT_CACHE", true);
 }
 
 fn quantDequantSgemmScratchEnabled() bool {
@@ -670,12 +670,12 @@ fn quantDequantSgemmScratchEnabled() bool {
         1 => return true,
         else => {},
     }
-    const value = std.c.getenv("TERMITE_QUANT_DEQUANT_SGEMM_SCRATCH") orelse return false;
+    const value = std.c.getenv("ANTFLY_QUANT_DEQUANT_SGEMM_SCRATCH") orelse return false;
     return !std.mem.eql(u8, std.mem.span(value), "0");
 }
 
 fn quantDequantDenseCacheMaxBytes() usize {
-    return parseEnvUsize("TERMITE_QUANT_DEQUANT_SGEMM_CACHE_BYTES") orelse 512 * 1024 * 1024;
+    return parseEnvUsize("ANTFLY_QUANT_DEQUANT_SGEMM_CACHE_BYTES") orelse 512 * 1024 * 1024;
 }
 
 fn dequantSgemmSupportedQuant(known: gguf_tensor_types.KnownTensorType) bool {
@@ -3020,22 +3020,22 @@ fn allKnownDimsAreOne(shape: []const i64) bool {
 //
 // Quantised linears now go through the same persistent futex pool that sgemm
 // uses, so per-call threading overhead is comparable to dense.  Parallel
-// dispatch is on by default; set `TERMITE_QUANT_PARALLEL=0` to force the
+// dispatch is on by default; set `ANTFLY_QUANT_PARALLEL=0` to force the
 // serial path (useful for A/B comparisons or single-threaded debugging).
 //
 // Knobs (set unset / "0" / a value as needed):
-//   TERMITE_QUANT_PARALLEL          gate, default on
-//   TERMITE_QUANT_PARALLEL_WORKERS  worker count cap, default `pool.max_workers`
-//   TERMITE_QUANT_PARALLEL_MIN_WORK minimum (rows * cols * blocks) work to
+//   ANTFLY_QUANT_PARALLEL          gate, default on
+//   ANTFLY_QUANT_PARALLEL_WORKERS  worker count cap, default `pool.max_workers`
+//   ANTFLY_QUANT_PARALLEL_MIN_WORK minimum (rows * cols * blocks) work to
 //                                   bother threading; default 16,384
-//   TERMITE_QUANT_COL_PARALLEL_MAX_ROWS
+//   ANTFLY_QUANT_COL_PARALLEL_MAX_ROWS
 //                                   max rows eligible for column splitting;
 //                                   default 2 globally, with measured Q4/Q5
 //                                   prepared Q8_K paths using 384 when a real
 //                                   parallel dispatcher is available
-//   TERMITE_QUANT_PARALLEL_DEBUG    print plan decisions per call
+//   ANTFLY_QUANT_PARALLEL_DEBUG    print plan decisions per call
 fn quantParallelEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_QUANT_PARALLEL", true);
+    return platform.env.getenvBoolDefault("ANTFLY_QUANT_PARALLEL", true);
 }
 
 fn parseEnvUsize(name: [:0]const u8) ?usize {
@@ -3043,21 +3043,21 @@ fn parseEnvUsize(name: [:0]const u8) ?usize {
 }
 
 fn quantParallelMaxWorkers() usize {
-    return @min(parseEnvUsize("TERMITE_QUANT_PARALLEL_WORKERS") orelse max_q4_k_parallel_workers, max_q4_k_parallel_workers);
+    return @min(parseEnvUsize("ANTFLY_QUANT_PARALLEL_WORKERS") orelse max_q4_k_parallel_workers, max_q4_k_parallel_workers);
 }
 
 fn quantParallelMinWorkUnitsPerWorker() usize {
-    return parseEnvUsize("TERMITE_QUANT_PARALLEL_MIN_WORK") orelse 16_384;
+    return parseEnvUsize("ANTFLY_QUANT_PARALLEL_MIN_WORK") orelse 16_384;
 }
 
 fn quantColumnParallelMaxRows(dispatch_available: bool) usize {
     _ = dispatch_available;
-    if (parseEnvUsize("TERMITE_QUANT_COL_PARALLEL_MAX_ROWS")) |value| return value;
+    if (parseEnvUsize("ANTFLY_QUANT_COL_PARALLEL_MAX_ROWS")) |value| return value;
     return quant_col_parallel_max_rows;
 }
 
 fn q4q5PreparedQ8KColumnParallelMaxRows(dispatch_available: bool) usize {
-    if (parseEnvUsize("TERMITE_QUANT_COL_PARALLEL_MAX_ROWS")) |value| return value;
+    if (parseEnvUsize("ANTFLY_QUANT_COL_PARALLEL_MAX_ROWS")) |value| return value;
     return if (dispatch_available) quant_col_parallel_dispatch_max_rows else quant_col_parallel_max_rows;
 }
 
@@ -3066,7 +3066,7 @@ fn q4q5PreparedQ8KColumnParallelMaxRowsForShape(
     known: ?gguf_tensor_types.KnownTensorType,
     panel16_available: bool,
 ) usize {
-    if (parseEnvUsize("TERMITE_QUANT_COL_PARALLEL_MAX_ROWS")) |value| return value;
+    if (parseEnvUsize("ANTFLY_QUANT_COL_PARALLEL_MAX_ROWS")) |value| return value;
     if (!panel16_available) return quant_col_parallel_max_rows;
     const kind = known orelse return quant_col_parallel_max_rows;
     if (kind != .Q4_K and kind != .Q5_K) return quant_col_parallel_max_rows;
@@ -3078,7 +3078,7 @@ fn quantParallelDispatchAvailable(io: ?std.Io) bool {
 }
 
 fn quantParallelDebugRequested() bool {
-    return platform.env.getenvBool("TERMITE_QUANT_PARALLEL_DEBUG");
+    return platform.env.getenvBool("ANTFLY_QUANT_PARALLEL_DEBUG");
 }
 
 fn q8_0ActivationQuantEnabled() bool {

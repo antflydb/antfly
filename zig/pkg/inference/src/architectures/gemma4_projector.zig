@@ -2081,7 +2081,7 @@ const ClampSpec = struct {
     }
 };
 
-/// `TERMITE_GEMMA4_AUDIO_HOST_OPS=features,clamp,glu,dwconv,attention,scale,bias,channel_norm,flatten,resident`
+/// `ANTFLY_GEMMA4_AUDIO_HOST_OPS=features,clamp,glu,dwconv,attention,scale,bias,channel_norm,flatten,resident`
 /// (or `all`) keeps the named encoder steps on their host path; a debug
 /// knob for bisecting a device kernel against the host reference.
 const AudioHostOps = struct {
@@ -2115,7 +2115,7 @@ var audio_host_ops_cache: ?AudioHostOps = null;
 
 fn audioHostOps() AudioHostOps {
     if (audio_host_ops_cache) |cached| return cached;
-    const parsed = if (platform.env.getenvSlice("TERMITE_GEMMA4_AUDIO_HOST_OPS")) |spec| AudioHostOps.parse(spec) else AudioHostOps{};
+    const parsed = if (platform.env.getenvSlice("ANTFLY_GEMMA4_AUDIO_HOST_OPS")) |spec| AudioHostOps.parse(spec) else AudioHostOps{};
     audio_host_ops_cache = parsed;
     return parsed;
 }
@@ -4746,7 +4746,7 @@ fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.m
     // Group only our own frames. External frame owners keep their lifetime
     // boundary; stage diagnostics keep their synchronized per-layer behavior.
     const can_group = cb.kind() == .metal and !store.metalDiffusionSource() and cfg.embedding_gemma2_f32_attention and
-        !platform.env.getenvBool("TERMITE_METAL_DISABLE_GEMMA4_VISION_FRAMES") and
+        !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GEMMA4_VISION_FRAMES") and
         platform.env.getenv("ANTFLY_EMBEDDINGGEMMA2_STAGES") == null and
         !cb.decoderRuntimeHasActiveFrame() and !cb.decoderRuntimeHasSubmittedFrame();
     const policy = @import("../pipelines/media_batch_policy.zig");
@@ -5412,7 +5412,7 @@ fn deviceResidentFromFloat32(cb: *const ComputeBackend, data: []const f32, shape
 }
 
 /// Per-stage accounting for one clip, printed with
-/// TERMITE_GEMMA4_AUDIO_METAL_PROFILE=1. Each mark flushes the open frame so
+/// ANTFLY_GEMMA4_AUDIO_METAL_PROFILE=1. Each mark flushes the open frame so
 /// the elapsed time attributes to the ops since the previous mark; it
 /// serializes the encoder and is for diagnosis only.
 const AudioProfile = struct {
@@ -5448,12 +5448,12 @@ fn audioProfileMark(bucket: AudioProfile.Bucket) void {
 }
 
 fn gemma4AudioMetalProfileEnabled() bool {
-    return platform.env.getenvBool("TERMITE_GEMMA4_AUDIO_METAL_PROFILE");
+    return platform.env.getenvBool("ANTFLY_GEMMA4_AUDIO_METAL_PROFILE");
 }
 
 fn gemma4AudioEncoderFrameEnabled() bool {
     if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    return !platform.env.getenvBool("TERMITE_GEMMA4_AUDIO_DISABLE_ENCODER_FRAME");
+    return !platform.env.getenvBool("ANTFLY_GEMMA4_AUDIO_DISABLE_ENCODER_FRAME");
 }
 
 const grouped_audio_block = @import("../execution/grouped_audio_block.zig");
@@ -8004,7 +8004,7 @@ fn encoderBlockBatch(
     // Existing active-frame owners retain their boundary. Runtime frame leases
     // keep freed producer buffers alive until completion or cancellation.
     var frame = try Submission.beginIfNeeded(cb, cb.kind() == .metal and !store.metalDiffusionSource() and
-        !platform.env.getenvBool("TERMITE_METAL_DISABLE_GEMMA4_VISION_FRAMES"));
+        !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GEMMA4_VISION_FRAMES"));
     defer frame.deinit();
     var profile = VisionProfile.init(cb, layer);
 
@@ -9620,12 +9620,12 @@ test "gemma4 real mmproj audio device ops match the host encoder" {
     var weights = ProjectorWeights.init(&cb, allocator, projector.gguf, projector);
     defer weights.deinit();
     const standalone = block: {
-        const disabled = try AudioTestEnv.set("TERMITE_GEMMA4_AUDIO_DISABLE_ENCODER_FRAME", "1");
+        const disabled = try AudioTestEnv.set("ANTFLY_GEMMA4_AUDIO_DISABLE_ENCODER_FRAME", "1");
         defer disabled.deinit();
         break :block try encodeAudioFeaturesResident(&cb, allocator, &weights, cfg, &features);
     };
     defer cb.free(standalone.embeddings);
-    const enabled = try AudioTestEnv.set("TERMITE_GEMMA4_AUDIO_DISABLE_ENCODER_FRAME", "0");
+    const enabled = try AudioTestEnv.set("ANTFLY_GEMMA4_AUDIO_DISABLE_ENCODER_FRAME", "0");
     defer enabled.deinit();
     const submits_before = cb.debugTimingSnapshot().provider.decoder_runtime_frame_submits;
     const framed = try encodeAudioFeaturesResident(&cb, allocator, &weights, cfg, &features);
@@ -10873,7 +10873,7 @@ fn checkVisionViewLifetime(cb: ComputeBackend, reference: ComputeBackend) !void 
         reference.free(expected);
         expected = reference_next;
         try std.testing.expect(runtime.runtimeMemorySnapshot(raw).mps_dense_linear_active_frame_calls >= before.mps_dense_linear_active_frame_calls + 7);
-        try std.testing.expectEqual(@as(u64, 0), runtime.termite_metal_decode_runtime_linear_view_bytes(raw, runtime.decoder_runtime_linear_slot_capacity));
+        try std.testing.expectEqual(@as(u64, 0), runtime.antfly_metal_decode_runtime_linear_view_bytes(raw, runtime.decoder_runtime_linear_slot_capacity));
     }
     // An external frame owns its completion boundary. Its views must remain
     // valid through all queued consumers and may only retire after that wait.
@@ -10882,7 +10882,7 @@ fn checkVisionViewLifetime(cb: ComputeBackend, reference: ComputeBackend) !void 
     const external = try encoderBlockBatch(&cb, a, &weights, cfg, actual, geometry, 0, 1, null);
     defer cb.free(external);
     try std.testing.expect(cb.decoderRuntimeHasActiveFrame());
-    try std.testing.expect(runtime.termite_metal_decode_runtime_linear_view_bytes(raw, runtime.decoder_runtime_linear_slot_capacity) > 0);
+    try std.testing.expect(runtime.antfly_metal_decode_runtime_linear_view_bytes(raw, runtime.decoder_runtime_linear_slot_capacity) > 0);
     try cb.decoderRuntimeSubmitAndWaitFrame();
     try cb.releaseFrameActivationViews();
     const external_reference = try encoderBlockBatch(&reference, a, &reference_weights, cfg, expected, geometry, 0, 1, null);

@@ -269,7 +269,7 @@ test "GLiNER BF16 relative cache admits a fifth sequence and retains all its lay
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var ctx = Context.initDefault() catch |err| {
-        if (@import("antfly_platform").env.getenvBool("TERMITE_REQUIRE_CUDA_TESTS")) return err;
+        if (@import("antfly_platform").env.getenvBool("ANTFLY_REQUIRE_CUDA_TESTS")) return err;
         return error.SkipZigTest;
     };
     defer ctx.deinit();
@@ -332,7 +332,7 @@ test "GLiNER BF16 relative cache snapshots are independent bounded and released"
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var ctx = Context.initDefault() catch |err| {
-        if (@import("antfly_platform").env.getenvBool("TERMITE_REQUIRE_CUDA_TESTS")) return err;
+        if (@import("antfly_platform").env.getenvBool("ANTFLY_REQUIRE_CUDA_TESTS")) return err;
         return error.SkipZigTest;
     };
     defer ctx.deinit();
@@ -374,7 +374,7 @@ test "GLiNER BF16 relative cache snapshots are independent bounded and released"
 test "GLiNER BF16 bias snapshots retain rounding identity and admission" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     var ctx = Context.initDefault() catch |err| {
-        if (@import("antfly_platform").env.getenvBool("TERMITE_REQUIRE_CUDA_TESTS")) return err;
+        if (@import("antfly_platform").env.getenvBool("ANTFLY_REQUIRE_CUDA_TESTS")) return err;
         return error.SkipZigTest;
     };
     defer ctx.deinit();
@@ -424,7 +424,7 @@ test "GLiNER BF16 bias snapshots retain rounding identity and admission" {
 test "GLiNER BF16 norm slot invalidates generations and retains bounded admission" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     var ctx = Context.initDefault() catch |err| {
-        if (@import("antfly_platform").env.getenvBool("TERMITE_REQUIRE_CUDA_TESTS")) return err;
+        if (@import("antfly_platform").env.getenvBool("ANTFLY_REQUIRE_CUDA_TESTS")) return err;
         return error.SkipZigTest;
     };
     defer ctx.deinit();
@@ -478,7 +478,7 @@ test "GLiNER BF16 relative cache failed second copy drains and releases unpublis
         }
     };
     var ctx = Context.initDefault() catch |err| {
-        if (@import("antfly_platform").env.getenvBool("TERMITE_REQUIRE_CUDA_TESTS")) return err;
+        if (@import("antfly_platform").env.getenvBool("ANTFLY_REQUIRE_CUDA_TESTS")) return err;
         return error.SkipZigTest;
     };
     defer ctx.deinit();

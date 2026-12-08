@@ -372,8 +372,8 @@ test "extractFloat32WithExternal reads whole file" {
     const values = [_]f32{ 1.5, 2.5, 3.5, 4.5 };
     const raw = std.mem.sliceAsBytes(&values);
     const base_dir = "/tmp";
-    const file_name = "termite_onnx_ext_test.bin";
-    const full_path = "/tmp/termite_onnx_ext_test.bin";
+    const file_name = "antfly_onnx_ext_test.bin";
+    const full_path = "/tmp/antfly_onnx_ext_test.bin";
     try writeTestFile(full_path, raw);
     defer removeTestFile(full_path);
 
@@ -414,8 +414,8 @@ test "extractFloat32WithExternal honors offset and length" {
     @memcpy(composed[16 + payload.len ..], &trailer);
 
     const base_dir = "/tmp";
-    const file_name = "termite_onnx_ext_offset.bin";
-    const full_path = "/tmp/termite_onnx_ext_offset.bin";
+    const file_name = "antfly_onnx_ext_offset.bin";
+    const full_path = "/tmp/antfly_onnx_ext_offset.bin";
     try writeTestFile(full_path, &composed);
     defer removeTestFile(full_path);
 
@@ -518,7 +518,7 @@ test "extractFloat32WithExternal rejects absolute location" {
 test "extractFloat32WithExternal missing file errors" {
     const allocator = std.testing.allocator;
     var entries = [_]proto.ExternalDataEntry{
-        .{ .key = "location", .value = "does_not_exist_termite_onnx_test.bin" },
+        .{ .key = "location", .value = "does_not_exist_antfly_onnx_test.bin" },
     };
     var dims = [_]i64{1};
     const tensor = TensorProto{

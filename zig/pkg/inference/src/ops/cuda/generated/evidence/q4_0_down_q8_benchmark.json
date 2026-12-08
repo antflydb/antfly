@@ -20,7 +20,7 @@
   "worst_shape_speedup": 1.089808,
   "minimum_speedup": 1.0,
   "correctness_tolerance_abs": 0.01,
-  "baseline_kernel": "termite_linear_q4_0_q8_1_f32_tile4_w8_e4b_down",
+  "baseline_kernel": "antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down",
   "warmup_iters": 5,
   "measure_iters": 50,
   "shapes": [

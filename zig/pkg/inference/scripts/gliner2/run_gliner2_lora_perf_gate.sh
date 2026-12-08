@@ -584,10 +584,10 @@ if (( production_batch32 )); then
     max_zig_metal_planned_scopes_median=126
   fi
   if [[ "${zig_backend}" == "metal" ]]; then
-    export TERMITE_METAL_BUFFER_REUSE_STATS="${TERMITE_METAL_BUFFER_REUSE_STATS:-1}"
-    export TERMITE_METAL_FRAME_CHUNK_OPS="${TERMITE_METAL_FRAME_CHUNK_OPS:-128}"
-    export TERMITE_GRAPH_EXECUTOR_STATS="${TERMITE_GRAPH_EXECUTOR_STATS:-1}"
-    export TERMITE_METAL_ENABLE_DEBERTA_ENCODER_LAYER_LORA_REGION=1
+    export ANTFLY_METAL_BUFFER_REUSE_STATS="${ANTFLY_METAL_BUFFER_REUSE_STATS:-1}"
+    export ANTFLY_METAL_FRAME_CHUNK_OPS="${ANTFLY_METAL_FRAME_CHUNK_OPS:-128}"
+    export ANTFLY_GRAPH_EXECUTOR_STATS="${ANTFLY_GRAPH_EXECUTOR_STATS:-1}"
+    export ANTFLY_METAL_ENABLE_DEBERTA_ENCODER_LAYER_LORA_REGION=1
   fi
 fi
 
@@ -860,8 +860,8 @@ fi
 cd "${repo_root}"
 env_args=()
 if (( promote_gather_inputs )); then
-  env_args+=("TERMITE_METAL_GATHER_PROMOTE_INPUT=1")
-  env_args+=("TERMITE_METAL_REDUCE_PROMOTE_INPUT=1")
+  env_args+=("ANTFLY_METAL_GATHER_PROMOTE_INPUT=1")
+  env_args+=("ANTFLY_METAL_REDUCE_PROMOTE_INPUT=1")
 fi
 if ((${#env_args[@]})); then
   exec env "${env_args[@]}" "${python_bin}" "${script_dir}/benchmark_gliner2_lora_perf.py" "${bench_args[@]}" -- "${compare_args[@]}"

@@ -469,7 +469,7 @@ fi
 if (( skip_head_opt_in )); then
   head_rc=0
 else
-  TERMITE_METAL_ENABLE_HEAD_MLP_FORWARD_RUNTIME_REGION=1 "${head_cmd[@]}"
+  ANTFLY_METAL_ENABLE_HEAD_MLP_FORWARD_RUNTIME_REGION=1 "${head_cmd[@]}"
   head_rc=$?
 fi
 set -e

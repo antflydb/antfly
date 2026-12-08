@@ -13,8 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// native-program:entry termite_gliner_gather_concat_relu_f32
-extern "C" __global__ void termite_gliner_gather_concat_relu_f32(
+// native-program:entry antfly_gliner_gather_concat_relu_f32
+extern "C" __global__ void antfly_gliner_gather_concat_relu_f32(
     float* dst,
     const float* start,
     const float* end,
@@ -37,8 +37,8 @@ extern "C" __global__ void termite_gliner_gather_concat_relu_f32(
     float y = src_row < source_rows ? src[src_row * dim + inner_col] : 0.0f;
     dst[idx] = y < 0.0f ? 0.0f : y;
 }
-// native-program:entry termite_gliner_word_embeddings_f32
-extern "C" __global__ void termite_gliner_word_embeddings_f32(
+// native-program:entry antfly_gliner_word_embeddings_f32
+extern "C" __global__ void antfly_gliner_word_embeddings_f32(
     float* dst,
     const float* hidden,
     const long long* words_mask,
@@ -49,8 +49,8 @@ extern "C" __global__ void termite_gliner_word_embeddings_f32(
 ) {
     unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
 {{first_match_rows}}}
-// native-program:entry termite_gliner_gru_combine_f32
-extern "C" __global__ void termite_gliner_gru_combine_f32(
+// native-program:entry antfly_gliner_gru_combine_f32
+extern "C" __global__ void antfly_gliner_gru_combine_f32(
     float* dst,
     const float* label_embeddings,
     const float* gi,
@@ -61,8 +61,8 @@ extern "C" __global__ void termite_gliner_gru_combine_f32(
 ) {
     unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
 {{gru}}}
-// native-program:entry termite_laya_action_features_f32
-extern "C" __global__ void termite_laya_action_features_f32(
+// native-program:entry antfly_laya_action_features_f32
+extern "C" __global__ void antfly_laya_action_features_f32(
     float* dst, const float* hidden, const float* logits, const long long* markers,
     unsigned int batch, unsigned int seq, unsigned int count, unsigned int dim
 ) {
@@ -94,8 +94,8 @@ extern "C" __global__ void termite_laya_action_features_f32(
     dst[row * (dim + 4u) + dim + 2u] = entropy / logf((float)valid);
     dst[row * (dim + 4u) + dim + 3u] = (float)valid / 255.0f;
 }
-// native-program:entry termite_laya_packed_geglu_f32
-extern "C" __global__ void termite_laya_packed_geglu_f32(
+// native-program:entry antfly_laya_packed_geglu_f32
+extern "C" __global__ void antfly_laya_packed_geglu_f32(
     float* dst, const float* src, unsigned int rows, unsigned int width
 ) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
