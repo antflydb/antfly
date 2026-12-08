@@ -687,5 +687,111 @@
         }
       }
     ]
+  },
+  "invoice_cli": {
+    "package": {
+      "sha256": "dab92a928b70afb57c69ad30231161733c19a57a3d61a896d5f404c2a75b78b4",
+      "compiler": "0.17.0",
+      "patch_sha256": [
+        "c4174d989b8740caf5655bb1c685ee18907aa268b8a037510abdeb2eac84c931"
+      ]
+    },
+    "media_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+    "mirrored_bytes": 12180258816,
+    "stage_s": 21.18164650001563,
+    "runs": [
+      {
+        "arm": "external",
+        "wall_s": 187.48988858400844,
+        "code": 0,
+        "exact": true,
+        "output_ids": [
+          100,
+          45518,
+          107,
+          101,
+          818,
+          43189,
+          1548,
+          563,
+          236743,
+          236770,
+          236778,
+          236800,
+          236812,
+          236810,
+          236761
+        ],
+        "first_pass_sha256": "773ac06c23b35a3552157379a00816c0154e7353c595a70d35a1b6d5de26d534",
+        "mirror_reads": 0,
+        "mirror_bytes_read": 0,
+        "timing": {
+          "peak_cuda_owned_device_buffer_bytes": null,
+          "peak_metal_owned_tensor_bytes": 10332590320,
+          "peak_process_rss_bytes": 9299034112,
+          "architecture": "diffusion-gemma",
+          "prompt_tokens": 287,
+          "output_tokens": 15,
+          "committed_blocks": 1,
+          "decoder_passes": 2,
+          "finish_reason": "eos",
+          "load_and_prompt_ns": 36021236000,
+          "media_projection_ns": 19428202000,
+          "prompt_prefill_ns": 59942459000,
+          "refinement_ns": 90903710000,
+          "committed_block_encode_ns": 0,
+          "request_ns": 150849752000,
+          "total_ns": 186870988000,
+          "first_commit_ns": 186867435000,
+          "first_visible_ns": 186870479000
+        }
+      },
+      {
+        "arm": "mirror",
+        "wall_s": 140.30053537501954,
+        "code": 0,
+        "exact": true,
+        "output_ids": [
+          100,
+          45518,
+          107,
+          101,
+          818,
+          43189,
+          1548,
+          563,
+          236743,
+          236770,
+          236778,
+          236800,
+          236812,
+          236810,
+          236761
+        ],
+        "first_pass_sha256": "773ac06c23b35a3552157379a00816c0154e7353c595a70d35a1b6d5de26d534",
+        "mirror_reads": 3426,
+        "mirror_bytes_read": 20375764992,
+        "timing": {
+          "peak_cuda_owned_device_buffer_bytes": null,
+          "peak_metal_owned_tensor_bytes": 10332590320,
+          "peak_process_rss_bytes": 8625750016,
+          "architecture": "diffusion-gemma",
+          "prompt_tokens": 287,
+          "output_tokens": 15,
+          "committed_blocks": 1,
+          "decoder_passes": 2,
+          "finish_reason": "eos",
+          "load_and_prompt_ns": 19428157000,
+          "media_projection_ns": 3109932000,
+          "prompt_prefill_ns": 47520347000,
+          "refinement_ns": 72984054000,
+          "committed_block_encode_ns": 0,
+          "request_ns": 120505278000,
+          "total_ns": 139933435000,
+          "first_commit_ns": 139932573000,
+          "first_visible_ns": 139932619000
+        }
+      }
+    ]
   }
 }
