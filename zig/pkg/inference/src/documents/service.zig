@@ -33,17 +33,18 @@ const durable = @import("durable.zig");
 /// persist these exact bytes before leaf dispatch, just like downloaded sources.
 pub const Attachments = union(enum) {
     images: readers.EncodedRequest,
+    framed_images: readers.EncodedRequest,
     audio: struct { bytes: []const u8, mime_type: []const u8 },
 
     fn bytes(self: @This(), index: usize) []const u8 {
         return switch (self) {
-            .images => |request| request.images[index].bytes,
+            .images, .framed_images => |request| request.images[index].bytes,
             .audio => |value| value.bytes,
         };
     }
     fn pageNumber(self: @This(), index: usize) ?u32 {
         return switch (self) {
-            .images => |request| request.images[index].page_number,
+            .images, .framed_images => |request| request.images[index].page_number,
             .audio => null,
         };
     }
@@ -145,7 +146,7 @@ pub fn Service(comptime Node: type) type {
                     } else {
                         const pinned = self.snapshot(binding) orelse return error.DocumentCapabilityMismatch;
                         h.update("antfly:");
-                        h.update(&pinned.identity);
+                        h.update(&(pinned.independence_identity orelse pinned.identity));
                     }
                     var digest: [32]u8 = undefined;
                     h.final(&digest);
@@ -199,7 +200,13 @@ pub fn Service(comptime Node: type) type {
                 };
             }
             fn snapshot(self: *const Graph, binding: c.Binding) ?c.Snapshot {
-                for (self.snapshots.items) |item| if (item.binding.operation == binding.operation and item.binding.input == binding.input and std.mem.eql(u8, item.binding.model, binding.model)) return item;
+                for (self.snapshots.items) |item| {
+                    const pinned = item.binding;
+                    if (pinned.operation == binding.operation and pinned.input == binding.input and
+                        pinned.max_total_tokens == binding.max_total_tokens and
+                        std.mem.eql(u8, pinned.model, binding.model) and
+                        std.mem.eql(u8, pinned.model_identity orelse "", binding.model_identity orelse "")) return item;
+                }
                 return null;
             }
             fn readScope(self: *const Graph, key: Key) ?ReadScope {
@@ -333,8 +340,17 @@ pub fn Service(comptime Node: type) type {
                 if (supplied.document_session != null and std.mem.eql(u8, value, "attachment:0")) break :blk sources.Input{ .id = "audio-0", .url = "antfly:borrowed-audio", .media_type = "" };
                 break :blk try sources.audioInput(a, value);
             } else null;
-            if (attached) |payload| if (payload == .audio and request.audio == null) return error.InvalidDocumentSource;
-            if (request.audio_options != null and request.images != null) return error.UnsupportedAudioReadCapability;
+            if (attached) |payload| switch (payload) {
+                .audio => if (request.audio == null) return error.InvalidDocumentSource,
+                .images => |encoded| if (request.documents == null or request.documents.?.len != encoded.images.len) return error.InvalidDocumentSource,
+                .framed_images => |encoded| if (request.images == null or request.images.?.len != encoded.images.len) return error.InvalidDocumentSource,
+            };
+            if (request.images) |images| {
+                if (@hasDecl(Node, "documentImageRequestMaxItems")) {
+                    if (images.len > node.documentImageRequestMaxItems()) return error.ReadBatchTooLarge;
+                }
+                if (request.audio_options != null) return error.UnsupportedAudioReadCapability;
+            }
             if (request.max_tokens) |tokens| if (tokens < 1 or tokens > readers.max_output_tokens) return error.InvalidMaxTokens;
             const key = Key{ .name = request.model, .operation = definition_operation };
             const known_definition = if (snapshot) |graph| graph.get(key) else null;
@@ -396,7 +412,8 @@ pub fn Service(comptime Node: type) type {
                 // MIME is verified from the actual bytes after download.
                 try inputs.append(a, .{ .id = try std.fmt.allocPrint(a, "image-{d}", .{i}), .url = img.url, .media_type = "" });
             }
-            if (inputs.items.len == 0 or inputs.items.len > run.limits.max_sources -| run.source_count) return error.InvalidDocumentSource;
+            if (inputs.items.len == 0) return error.InvalidDocumentSource;
+            if (inputs.items.len > run.limits.max_sources -| run.source_count) return error.DocumentSourceLimitExceeded;
             const audio_reader = (try def.binding(def.read.?.reader, .read)).input == .audio;
             for (inputs.items) |input| {
                 const audio_source = if (input.media_type.len > 0) sources.isAudioMediaType(input.media_type) else request.audio != null;
@@ -1119,6 +1136,25 @@ pub fn Service(comptime Node: type) type {
             };
             var permit = try run.acquire(ioFor(self.node, self.control), false);
             defer permit.deinit();
+            if (pinned.remote and @hasDecl(Node, "documentReadRemoteImage")) {
+                if (self.control.reader_cache_dtype != null) return error.UnsupportedReadCacheDType;
+                try run.unmeasuredTokens(pinned.max_total_tokens);
+                const remote = self.node.documentReadRemoteImage(a, pinned.path, request, self.control, run) catch |err| switch (err) {
+                    error.ReadOutputTruncated => return .{ .model = binding.model, .text = "", .status = .truncated, .truncated = true },
+                    error.DocumentUnresolved => return .{ .model = binding.model, .text = "", .status = .unresolved },
+                    else => return err,
+                };
+                const batch = remote orelse return error.DocumentCapabilityMismatch;
+                _ = try self.verifyBinding(a, binding);
+                if (batch.items.len != 1) return error.InvalidDocumentModelResult;
+                if (batch.usage) |usage| {
+                    const input: u64 = @intCast(usage.prompt_tokens);
+                    const output: u64 = @intCast(usage.completion_tokens);
+                    const total: u64 = @intCast(usage.total_tokens);
+                    if (@max(total, input + output) > pinned.max_total_tokens) return error.DocumentTokenLimitExceeded;
+                }
+                return @import("reader_result.zig").decode(a, batch.items[0], binding, run.limits.max_regions, run.remainingOutput(), view.raster_to_source, offset);
+            }
             const batch = if (self.reader_batcher) |batcher| try batcher.read(a, pinned.path, request, self.control, run) else direct: {
                 run.physicalCall();
                 break :direct try self.node.readEncodedImagesReportedDirectWithControl(a, pinned.path, request, self.control);
@@ -1969,11 +2005,12 @@ test "document extraction keeps independent sources atomic and reuses retained r
         verifier_version: ?u32 = null,
         slides: bool = false,
         fn documentDefinition(self: *@This(), a: A, name: []const u8, operation: c.Operation) !?[]const u8 {
+            // The current PDF fixture must exhaust either budget on its first source.
             if (std.mem.eql(u8, name, "limited-output-reader")) return try a.dupe(u8,
-                \\{"models":[{"name":"native","model":"antfly/native-document","operation":"read"}],"read":{"reader":"native"},"budget":{"max_output_bytes":8192}}
+                \\{"models":[{"name":"native","model":"antfly/native-document","operation":"read"}],"read":{"reader":"native"},"budget":{"max_output_bytes":512}}
             );
             if (std.mem.eql(u8, name, "limited-output-extractor")) return try a.dupe(u8,
-                \\{"models":[{"name":"leaf","model":"leaf","operation":"extract"}],"extract":{"model":"leaf"},"budget":{"max_output_bytes":8192}}
+                \\{"models":[{"name":"leaf","model":"leaf","operation":"extract"}],"extract":{"model":"leaf"},"budget":{"max_output_bytes":512}}
             );
             if (operation != .extract) return null;
             if (std.mem.eql(u8, name, "nested-parent")) return try a.dupe(u8,
@@ -2471,6 +2508,23 @@ test "document equal text retains provenance unless an independent literal reade
             }
         }
     }
+}
+
+test "composed OCR keeps separate snapshots for distinct binding ceilings and pins" {
+    const S = Service(struct {});
+    const a = std.testing.allocator;
+    const binding: c.Binding = .{ .name = "fast", .model = "readers/document/leaf", .operation = .read, .max_total_tokens = 128 };
+    var graph = S.Graph{};
+    defer graph.snapshots.deinit(a);
+    try graph.snapshots.append(a, .{ .binding = binding, .path = binding.model, .identity = @splat(1), .max_total_tokens = 128 });
+    var alternate = binding;
+    alternate.max_total_tokens = 256;
+    try std.testing.expect(graph.snapshot(alternate) == null);
+    try graph.snapshots.append(a, .{ .binding = alternate, .path = binding.model, .identity = @splat(1), .max_total_tokens = 256 });
+    try std.testing.expectEqual(@as(u64, 128), graph.snapshot(binding).?.max_total_tokens);
+    try std.testing.expectEqual(@as(u64, 256), graph.snapshot(alternate).?.max_total_tokens);
+    alternate.model_identity = "different pin";
+    try std.testing.expect(graph.snapshot(alternate) == null);
 }
 
 test "document verifier preflight indexes pinned identities across aliases copied artifacts and composites" {

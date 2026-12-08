@@ -48,16 +48,16 @@ fn readAntflyHttpError(alloc: Allocator, retry_after_ms: ?*?u64, status: u16, ca
 }
 
 fn readClassifiedHttpError(alloc: Allocator, status: u16, capability_stale: bool, body: []const u8, capacity: ?document_failure.CapacityReason) anyerror {
-    if (status == 413) return error.ReaderRequestTooLarge;
     if (capacity != null) return error.InferenceCapacityUnavailable;
-    if (status == 400) {
+    if ((status >= 400 and status < 500 and !capability_stale and status != 429) or status == 507) {
         if (document_failure.recognized(alloc, body)) |failure| {
-            if (failure.cause) |cause| switch (cause) {
-                error.ReadOutputTruncated, error.InvalidReadCacheDType, error.UnsupportedReadCacheDType => return cause,
-                else => {},
-            };
+            if (failure.cause) |cause| {
+                if (!failure.retryable and (status != 507 or cause == error.MemoryBudgetExceeded)) return cause;
+            }
         }
     }
+    if (status == 413) return error.ReaderRequestTooLarge;
+    if (status == 401 or status == 403) return error.InferenceEndpointAccessDenied;
     return readHttpStatusError(status, capability_stale);
 }
 
@@ -879,6 +879,7 @@ const AntflyReaderState = struct {
                 .max_tokens = req.max_tokens orelse self.max_tokens,
             }, .{ .emit_null_optional_fields = false });
             defer alloc.free(body);
+            if (self.max_request_bytes) |limit| if (body.len > limit) return error.ReaderRequestTooLarge;
             const url = try std.fmt.allocPrint(alloc, "{s}/read", .{self.api_url});
             defer alloc.free(url);
             var headers: [5][2][]const u8 = undefined;
@@ -1873,12 +1874,18 @@ fn decodeReadBatch(a: Allocator, json: []const u8, expected_images: ?usize) !Bat
     if (parsed.value != .object) return error.InvalidReadResultCount;
     const data = parsed.value.object.get("data") orelse return error.InvalidReadResultCount;
     if (data != .array or data.array.items.len > 10000) return error.InvalidReadResultCount;
+    const document = parsed.value.object.get("document");
+    const document_images = expected_images != null and document != null and document.? == .object;
     if (expected_images) |count| {
         if (data.array.items.len != count) return error.InvalidReadResultCount;
         const object = parsed.value.object.get("object") orelse return error.InvalidReadResultCount;
         const model = parsed.value.object.get("model") orelse return error.InvalidReadResultCount;
-        const counts = parsed.value.object.get("usage") orelse return error.InvalidReadExecutionReport;
-        if (object != .string or model != .string or counts != .object) return error.InvalidReadResultCount;
+        if (object != .string or model != .string) return error.InvalidReadResultCount;
+        if (document_images and !std.mem.eql(u8, object.string, "list")) return error.InvalidReadResultCount;
+        if (!document_images) {
+            const counts = parsed.value.object.get("usage") orelse return error.InvalidReadExecutionReport;
+            if (counts != .object) return error.InvalidReadResultCount;
+        }
     }
     const out = try a.alloc(Result, data.array.items.len);
     const assigned = a.alloc(bool, out.len) catch |err| {
@@ -1893,11 +1900,13 @@ fn decodeReadBatch(a: Allocator, json: []const u8, expected_images: ?usize) !Bat
     }
     for (data.array.items, 0..) |row, position| {
         if (row != .object) return error.InvalidReadResultCount;
-        if (expected_images != null) {
+        if (expected_images != null and !document_images) {
             const object = row.object.get("object") orelse return error.InvalidReadResultCount;
             if (object != .string) return error.InvalidReadResultCount;
         }
-        const index = if (expected_images != null)
+        const index = if (document_images)
+            try documentImageIndex(a, row.object)
+        else if (expected_images != null)
             try readUnsigned(usize, a, row.object.get("index") orelse return error.InvalidReadResultCount)
         else
             position;
@@ -1907,21 +1916,24 @@ fn decodeReadBatch(a: Allocator, json: []const u8, expected_images: ?usize) !Bat
         if (text != .string) return error.InvalidReadResultCount;
         item.* = .{ .text = try a.dupe(u8, text.string) };
         assigned[index] = true;
-        if (row.object.get("status")) |status| if (status != .null) {
+        const status = row.object.get("status") orelse .null;
+        if (status != .null) {
             if (status != .string) return error.InvalidReadResultCount;
             item.completion = if (std.mem.eql(u8, status.string, "complete")) .complete else if (std.mem.eql(u8, status.string, "truncated")) .length else if (std.mem.eql(u8, status.string, "unresolved")) .unresolved else return error.InvalidReadResultCount;
-        };
+        } else if (document_images) return error.InvalidReadResultCount;
         if (expected_images == null or row.object.contains("status") or row.object.contains("source_id"))
             item.document_json = try std.json.Stringify.valueAlloc(a, row, .{});
-        if (row.object.get("source_id")) |id| if (id != .null) {
-            if (id != .string) return error.InvalidReadResultCount;
-            item.item_id = try a.dupe(u8, id.string);
-        };
-        if (row.object.get("number")) |number| if (number != .null) {
-            const n = try readUnsigned(u32, a, number);
-            if (n == 0) return error.InvalidReadResultCount;
-            item.page_number = n;
-        };
+        if (!document_images) {
+            if (row.object.get("source_id")) |id| if (id != .null) {
+                if (id != .string) return error.InvalidReadResultCount;
+                item.item_id = try a.dupe(u8, id.string);
+            };
+            if (row.object.get("number")) |number| if (number != .null) {
+                const n = try readUnsigned(u32, a, number);
+                if (n == 0) return error.InvalidReadResultCount;
+                item.page_number = n;
+            };
+        }
         if (row.object.get("fields")) |value| if (value != .null) {
             item.fields_json = try std.json.Stringify.valueAlloc(a, value, .{});
         };
@@ -1947,6 +1959,20 @@ fn decodeReadBatch(a: Allocator, json: []const u8, expected_images: ?usize) !Bat
     return .{ .items = out, .usage = usage, .execution = execution };
 }
 
+/// Each document-reader image has one synthetic source ID and one page.
+fn documentImageIndex(a: Allocator, row: std.json.ObjectMap) !usize {
+    const source = row.get("source_id") orelse return error.InvalidReadResultCount;
+    if (source != .string or !std.mem.startsWith(u8, source.string, "image-"))
+        return error.InvalidReadResultCount;
+    const page = try readUnsigned(usize, a, row.get("number") orelse return error.InvalidReadResultCount);
+    if (page != 1) return error.InvalidReadResultCount;
+    const index = std.fmt.parseInt(usize, source.string["image-".len..], 10) catch return error.InvalidReadResultCount;
+    var canonical: [32]u8 = undefined;
+    const name = std.fmt.bufPrint(&canonical, "image-{d}", .{index}) catch return error.InvalidReadResultCount;
+    if (!std.mem.eql(u8, source.string, name)) return error.InvalidReadResultCount;
+    return index;
+}
+
 fn readUnsigned(comptime T: type, a: Allocator, value: std.json.Value) !T {
     if (value != .integer and value != .number_string) return error.InvalidReadResultCount;
     // Typed conversion keeps integer metadata (including exponent notation)
@@ -1956,12 +1982,16 @@ fn readUnsigned(comptime T: type, a: Allocator, value: std.json.Value) !T {
 
 /// Plain-text materialization cannot carry completion metadata. Refuse partial
 /// readings before ownership transfer or indexing; compositions opt in explicitly.
-pub fn requireComplete(items: []const Result) !void {
-    for (items) |item| switch (item.completion) {
-        .complete => {},
-        .length => return error.ReadOutputTruncated,
-        .unresolved => return error.DocumentUnresolved,
+pub fn completionError(item: Result) ?anyerror {
+    return switch (item.completion) {
+        .complete => null,
+        .length => error.ReadOutputTruncated,
+        .unresolved => error.DocumentUnresolved,
     };
+}
+
+pub fn requireComplete(items: []const Result) !void {
+    for (items) |item| if (completionError(item)) |err| return err;
 }
 
 test "antfly reader canonical decoding preserves exact fields and indexed completion" {
@@ -2033,6 +2063,25 @@ test "antfly reader URI and encoded transports retain composite completion and e
         }
         try group.await(io);
     }
+}
+
+test "composed reader binds reversed page results to original image positions" {
+    const a = std.testing.allocator;
+    var batch = try decodeReadBatch(a,
+        \\{"object":"list","model":"composed","document":{},"data":[{"source_id":"image-1","number":1,"text":"candidate","status":"unresolved"},{"source_id":"image-0","number":1,"text":"searchable","status":"complete"}]}
+    , 2);
+    defer batch.deinit(a);
+    try std.testing.expectEqualStrings("searchable", batch.items[0].text);
+    try std.testing.expectEqual(error.DocumentUnresolved, completionError(batch.items[1]).?);
+    try std.testing.expectEqual(@as(usize, 2), batch.execution.requested_items);
+    try std.testing.expectEqualStrings("", batch.items[0].item_id);
+    try std.testing.expectEqual(@as(?u32, null), batch.items[0].page_number);
+    try std.testing.expectError(error.InvalidReadResultCount, decodeReadBatch(a,
+        \\{"object":"list","model":"composed","document":{},"data":[{"source_id":"image-0","number":2,"text":"wrong page","status":"complete"}]}
+    , 1));
+    try std.testing.expectError(error.InvalidReadResultCount, decodeReadBatch(a,
+        \\{"object":"list","model":"composed","document":{},"data":[{"source_id":"image-0","number":1,"text":"missing outcome"}]}
+    , 1));
 }
 
 test "document reader decoding preserves completion and usage with allocation rollback" {
@@ -2257,7 +2306,11 @@ test "reader cold start is admission refusal while execution errors remain budge
     const a = std.testing.allocator;
     const body = "{\"error\":\"INFERENCE_STARTING\",\"retryable\":true}";
     try std.testing.expectEqual(error.InferenceCapacityUnavailable, readAntflyHttpError(a, null, 503, false, body));
-    try std.testing.expectEqual(error.ReadRequestFailed, readAntflyHttpError(a, null, 403, false, body));
+    try std.testing.expectEqual(error.InferenceEndpointAccessDenied, readAntflyHttpError(a, null, 403, false, body));
+    for ([_]u16{ 400, 401, 403, 413 }) |status| {
+        const cause = readAntflyHttpError(a, null, status, false, "{}");
+        try std.testing.expect(!document_failure.fromError(cause).retryable);
+    }
     try std.testing.expectEqual(error.ReadTransientFailure, readAntflyHttpError(a, null, 503, false, "{\"error\":\"MODEL_FAILED\",\"retryable\":true}"));
 }
 

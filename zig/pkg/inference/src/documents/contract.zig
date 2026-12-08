@@ -48,6 +48,8 @@ pub const Snapshot = struct {
     binding: Binding,
     path: []const u8,
     identity: [32]u8,
+    /// Aliases with different prompts or caps can still run the same model.
+    independence_identity: ?[32]u8 = null,
     max_total_tokens: u64 = 131072,
     token_usage: enum { measured, unavailable } = .measured,
     /// Native decoder can enforce an aggregate output ceiling across windows
