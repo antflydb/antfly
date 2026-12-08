@@ -116,20 +116,19 @@ pub fn fromRequest(arena: std.mem.Allocator, table: []const u8, req: types.Searc
         try ops.append(arena, .{ .fuse = .{ .method = @tagName(config.strategy), .k = config.rank_constant, .lists = lists } });
     }
 
-    if (req.graph_metric_rerank) |rerank| {
-        try ops.append(arena, .{ .rerank_graph_metric = .{ .index = rerank.index_name, .metric = rerank.metric_name } });
-    }
-    // The coordinator stages run in the request's order (`rerank_order`).
-    const model: ?Operator = if (req.reranker) |reranker|
-        .{ .rerank_model = .{ .model = reranker.model, .field = reranker.field, .candidates = reranker.candidate_count orelse req.limit +| req.offset } }
-    else
-        null;
-    const evaluate: ?Operator = if (req.evaluation_limit > 0) .{ .rerank_evaluate = .{ .candidates = req.evaluation_limit } } else null;
-    const stages: [2]?Operator = switch (req.rerank_order) {
-        .model_then_evaluate => .{ model, evaluate },
-        .evaluate_then_model => .{ evaluate, model },
+    // Rerank stages in the request's order (`rerank_order`).
+    var stage_buf: [3]types.RerankStage = undefined;
+    for (req.rerank_order.present(req, &stage_buf)) |stage| switch (stage) {
+        .graph_metric => {
+            const rerank = req.graph_metric_rerank.?;
+            try ops.append(arena, .{ .rerank_graph_metric = .{ .index = rerank.index_name, .metric = rerank.metric_name } });
+        },
+        .model => {
+            const reranker = req.reranker.?;
+            try ops.append(arena, .{ .rerank_model = .{ .model = reranker.model, .field = reranker.field, .candidates = reranker.candidate_count orelse req.limit +| req.offset } });
+        },
+        .evaluate => try ops.append(arena, .{ .rerank_evaluate = .{ .candidates = req.evaluation_limit } }),
     };
-    for (stages) |stage| if (stage) |op| try ops.append(arena, op);
     if (req.pruner != null) try ops.append(arena, .prune);
     if (req.aggregations_json.len > 0) try ops.append(arena, .aggregate);
     if (req.evaluation_json.len > 0 and std.mem.indexOf(u8, req.evaluation_json, "\"where\"") != null) try ops.append(arena, .post_filter);
@@ -245,11 +244,11 @@ test "api query contract plan follows the request's rerank order" {
     for ([_]struct { body: []const u8, order: []const u8 }{
         .{ .body =
         \\{"full_text_search":{"match":{"field":"body","text":"raft"}},
-        \\ "rerank":[{"evaluate":{"scope":"candidates","candidate_count":5}},{"model":{"provider":"antfly","field":"body"}}]}
+        \\ "rerank":[{"evaluate":{"scope":"candidates","candidate_count":5}},{"model":{"provider":"antfly","field":"body"}}],"computed":{"rel":{"call":"ai_decide","input":{"field":"body"},"decider":"d","questions":[{"id":"q"}]}}}
         , .order = "rerank_evaluate,rerank_model" },
         .{ .body =
         \\{"full_text_search":{"match":{"field":"body","text":"raft"}},
-        \\ "rerank":[{"model":{"provider":"antfly","field":"body"}},{"evaluate":{"scope":"candidates","candidate_count":5}}]}
+        \\ "rerank":[{"model":{"provider":"antfly","field":"body"}},{"evaluate":{"scope":"candidates","candidate_count":5}}],"computed":{"rel":{"call":"ai_decide","input":{"field":"body"},"decider":"d","questions":[{"id":"q"}]}}}
         , .order = "rerank_model,rerank_evaluate" },
     }) |case| {
         const plan = try planFor(a, case.body);

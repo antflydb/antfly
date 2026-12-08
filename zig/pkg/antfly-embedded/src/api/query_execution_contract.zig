@@ -3554,8 +3554,11 @@ pub fn encodeQueryRequestWithOptions(
     if (req.doc_filter_bindings.len > 0) {
         try appendDocFilterBindingsField(alloc, &out, &first, req.doc_filter_bindings);
     }
-    if (req.rerank_order != .model_then_evaluate) {
-        try appendJsonFieldString(alloc, &out, &first, "_rerank_order", req.rerank_order.wireName());
+    if (req.fusion_union) try appendJsonFieldBool(alloc, &out, &first, "_fusion_union", true);
+    if (!req.rerank_order.isDefault()) {
+        const order = try req.rerank_order.writeAlloc(alloc);
+        defer alloc.free(order);
+        try appendJsonFieldString(alloc, &out, &first, "_rerank_order", order);
     }
     // Filters travel in their binary parsed form when the request carries
     // one for its current string, so shards never re-tokenize them.

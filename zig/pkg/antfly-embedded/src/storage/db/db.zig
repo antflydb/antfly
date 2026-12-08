@@ -55324,6 +55324,9 @@ pub const DB = struct {
 
     fn applyGraphMetricRerank(self: *DB, result: *types.SearchResult, req: types.SearchRequest) !void {
         const rerank = req.graph_metric_rerank orelse return;
+        // Placed after another rerank stage, the coordinator blends at that
+        // position; retrieval keeps the blend's candidate window unranked.
+        if (!req.rerank_order.graphMetricInRetrieval(req)) return;
         if (req.count_only) return error.UnsupportedQueryRequest;
         if (rerank.damping != null and rerank.seed_nodes.len == 0) return error.InvalidQueryRequest;
         const entry = self.core.graphIndex(rerank.index_name) orelse return error.IndexNotFound;

@@ -33,6 +33,8 @@ pub const background_runtime = @import("../background_runtime.zig");
 pub const LsmOwnerKind = background_runtime.LsmOwnerKind;
 pub const logical_snapshot_manifest_file_name = @import("../backup_codec.zig").logical_snapshot_manifest_file_name;
 pub const query_metrics = @import("query_metrics.zig");
+/// The graph metric blend, applied by the coordinator when it is not the first rerank stage.
+pub const graph_metric_rerank = @import("../../graph/metric_rerank.zig");
 pub const enrichment_utf8_text = @import("enrichment/utf8_text.zig");
 pub const documentExtractionStoredUnitFingerprintAlloc = @import("enrichment/document_unit_fingerprint.zig").storedPayloadLegacyFingerprintAlloc;
 pub const document_query = @import("document_query.zig");

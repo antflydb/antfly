@@ -36,6 +36,8 @@ const graph_exec = @import("antfly_local_sources").storage_db_query_graph_exec;
 const table_catalog = @import("table_catalog.zig");
 const distributed_graph = @import("distributed_graph.zig");
 const raft_mod = @import("../raft/mod.zig");
+const search_exec = @import("antfly_local_sources").storage_db_query_search_exec;
+const control_contract = @import("antfly_local_sources").storage_db_query_control_contract;
 
 /// Routes a per-shard-group fanout call (`queryProvisionedAcrossGroups` or
 /// `queryHostedAcrossGroups`) through a type-erased callback so this module
@@ -63,10 +65,25 @@ pub const AcrossGroupsFanout = struct {
     }
 };
 
-/// Single group keeps the shard-local fast path unchanged: it already
-/// seeds, traverses and fuses correctly within its own shard.
-pub fn requiresDistributedGraphRetrieverCoordinator(group_count: usize, req: db_mod.types.SearchRequest) bool {
-    return group_count > 1 and req.graph_retrievers.len > 0;
+/// Several groups fuse at the coordinator: every request with traversal
+/// retrievers, and every request that fuses more than one ranked list (each
+/// shard otherwise ranks lists over its own documents only, so per-shard
+/// fusion can rank a document differently than one node would). A single
+/// group keeps the shard-local path, which already fuses correctly.
+pub fn requiresCoordinatorFusion(group_count: usize, req: db_mod.types.SearchRequest) bool {
+    if (group_count <= 1) return false;
+    if (req.graph_retrievers.len > 0) return true;
+    return search_exec.composedListCount(req) > 1 and unionFusionSupported(req);
+}
+
+/// Request shapes the union fusion reproduces exactly. Anything else keeps
+/// the per-shard fusion path, unchanged.
+fn unionFusionSupported(req: db_mod.types.SearchRequest) bool {
+    return req.graph_queries.len == 0 and req.hierarchy_children == null and
+        !req.hasHitEvaluation() and req.highlight == null and
+        req.filter_text == null and req.exclusion_text == null and
+        req.order_by.len == 0 and req.search_after.len == 0 and req.search_before.len == 0 and
+        !req.count_only;
 }
 
 /// A fresh, minimal sub-request carrying only the fields one retrieval
@@ -93,17 +110,6 @@ fn baseComponentRequest(req: db_mod.types.SearchRequest, window: u32) db_mod.typ
         .limit = window,
         .include_stored = false,
     };
-}
-
-/// Candidate window for every per-list fanout: wide enough to seed a
-/// traversal and to survive a later coordinator rerank/prune without a
-/// second round trip, bounded below so small pages still see a reasonable
-/// pool. This is a heuristic, not an exact budget; oversampling here only
-/// costs extra shard-side work, never correctness.
-fn candidateWindow(req: db_mod.types.SearchRequest) u32 {
-    const page = req.offset +| req.limit;
-    const widened = if (req.reranker != null or req.pruner != null) page *| 4 else page;
-    return @max(widened, 100);
 }
 
 fn requestHasMembershipFilter(req: db_mod.types.SearchRequest) bool {
@@ -187,8 +193,10 @@ fn graphRetrieverFusionRequest(req: db_mod.types.SearchRequest) db_mod.types.Sea
     var copy = req;
     copy.include_stored = false;
     if (req.reranker == null and req.pruner == null) return copy;
-    copy.offset = 0;
-    copy.limit = candidateWindow(req);
+    // The same window the shard's own fusion keeps for coordinator transforms.
+    const paging = control_contract.componentPaging(req);
+    copy.offset = paging.offset;
+    copy.limit = paging.limit;
     copy.pruner = null;
     return copy;
 }
@@ -208,10 +216,11 @@ fn hydrateFinalPage(
     consistency: raft_mod.ReadConsistency,
     base: *db_mod.types.SearchResult,
 ) !void {
-    if (base.hits.len == 0) return;
-    const ids = try alloc.alloc([]const u8, base.hits.len);
-    defer alloc.free(ids);
-    for (base.hits, ids) |hit, *id| id.* = hit.id;
+    var missing: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer missing.deinit(alloc);
+    for (base.hits) |hit| if (hit.stored_data == null) try missing.append(alloc, hit.id);
+    if (missing.items.len == 0) return;
+    const ids = missing.items;
 
     var hydrate_req = baseComponentRequest(req, @intCast(ids.len));
     hydrate_req.query = .match_all;
@@ -229,6 +238,7 @@ fn hydrateFinalPage(
     defer hydrated.deinit();
 
     for (base.hits) |*hit| {
+        if (hit.stored_data != null) continue;
         for (hydrated.hits) |candidate| {
             if (!std.mem.eql(u8, candidate.id, hit.id)) continue;
             if (candidate.stored_data) |body| hit.stored_data = try alloc.dupe(u8, body);
@@ -237,53 +247,99 @@ fn hydrateFinalPage(
     }
 }
 
-/// Fetches one retrieval list globally: a sub-request carrying only that
-/// list, fanned out and merged across every shard. Because the sub-request
-/// has exactly one named list, each shard clones it unfused instead of
-/// fusing (`search_exec.searchComposed`), so the ordinary cross-shard merge
-/// (by score) is already the correct global top-k for that list alone.
-fn fetchComponentAlloc(
-    alloc: std.mem.Allocator,
-    fanout: AcrossGroupsFanout,
-    group_ids: []const u64,
-    table_name: []const u8,
-    consistency: raft_mod.ReadConsistency,
-    component_req: db_mod.types.SearchRequest,
-    name: []const u8,
-    named_sets: *std.ArrayListUnmanaged(graph_exec.NamedResultSet),
-    owned_results: *std.ArrayListUnmanaged(db_mod.types.SearchResult),
-) !void {
-    const result = try fanout.call(alloc, group_ids, component_req, table_name, consistency);
-    try owned_results.append(alloc, result);
-    const stored = &owned_results.items[owned_results.items.len - 1];
-    try named_sets.append(alloc, .{
-        .name = name,
-        .hits = stored.hits,
-        .total_hits = stored.total_hits,
-        .total_hits_relation = stored.total_hits_relation,
-    });
+/// The name a shard gives its only ranked list (`search_exec.searchComposed`),
+/// which carries no per-list scores because nothing was fused.
+fn singleListName(req: db_mod.types.SearchRequest) []const u8 {
+    if (req.full_text_queries.len == 1) return req.full_text_queries[0].name;
+    if (req.dense_queries.len == 1) return req.dense_queries[0].name;
+    if (req.sparse_queries.len == 1) return req.sparse_queries[0].name;
+    if (req.dense != null) return "$embeddings_results";
+    if (req.sparse != null) return "$embeddings_results";
+    return "$full_text_results";
 }
 
-/// The coordinator-side equivalent of `search_exec.searchComposed` plus
-/// `appendGraphRetrieverSets`, for a multi-shard table: fetches every
-/// retrieval list globally, runs every `traverse` retriever across shards
-/// seeded from those global lists (chaining through the wire's topological
-/// order exactly as the shard-local executor does), and fuses once. Returns
-/// a `SearchResult` ready for the ordinary aggregation/post-processing tail
-/// (the same shape `queryProvisionedAcrossGroups`/`queryHostedAcrossGroups`
-/// return for a plain multi-shard request).
+/// How many candidates one node keeps for a list: the component window of
+/// `control_contract.componentPaging`, widened to a vector query's own `k`.
+fn listWindow(req: db_mod.types.SearchRequest, name: []const u8) u32 {
+    const window = control_contract.pagingCandidateWindow(control_contract.componentPaging(req));
+    for (req.dense_queries) |query| if (std.mem.eql(u8, query.name, name)) return control_contract.scoreOrderCandidateWindowK(query.query.k, control_contract.componentPaging(req));
+    for (req.sparse_queries) |query| if (std.mem.eql(u8, query.name, name)) return control_contract.scoreOrderCandidateWindowK(query.query.k, control_contract.componentPaging(req));
+    if (std.mem.eql(u8, name, "dense") or (std.mem.eql(u8, name, "$embeddings_results") and req.dense != null)) {
+        if (req.dense) |dense| return control_contract.scoreOrderCandidateWindowK(dense.k, control_contract.componentPaging(req));
+    }
+    if (std.mem.eql(u8, name, "sparse") or (std.mem.eql(u8, name, "$embeddings_results") and req.sparse != null)) {
+        if (req.sparse) |sparse| return control_contract.scoreOrderCandidateWindowK(sparse.k, control_contract.componentPaging(req));
+    }
+    return window;
+}
+
+const ListBuilder = struct {
+    name: []const u8,
+    hits: std.ArrayListUnmanaged(db_mod.types.SearchHit) = .empty,
+};
+
+fn hitLess(_: void, left: db_mod.types.SearchHit, right: db_mod.types.SearchHit) bool {
+    const l = left.score orelse 0;
+    const r = right.score orelse 0;
+    if (l != r) return l > r;
+    return std.mem.lessThan(u8, left.id, right.id);
+}
+
+/// Rebuilds every list's global ranking from the shards' fused unions: each
+/// union hit carries its raw score in every list it came from.
+fn globalListsAlloc(
+    arena: std.mem.Allocator,
+    req: db_mod.types.SearchRequest,
+    union_hits: []const db_mod.types.SearchHit,
+) ![]graph_exec.NamedResultSet {
+    var lists: std.ArrayListUnmanaged(ListBuilder) = .empty;
+    const single = search_exec.composedListCount(req) == 1;
+    for (union_hits) |hit| {
+        if (single or hit.index_scores.len == 0) {
+            try appendListHit(arena, &lists, singleListName(req), hit.id, hit.score orelse 0);
+            continue;
+        }
+        for (hit.index_scores) |entry| try appendListHit(arena, &lists, entry.index_name, hit.id, @floatCast(entry.score));
+    }
+    const sets = try arena.alloc(graph_exec.NamedResultSet, lists.items.len);
+    for (lists.items, sets) |*list, *set| {
+        std.mem.sort(db_mod.types.SearchHit, list.hits.items, {}, hitLess);
+        const total = list.hits.items.len;
+        const kept = @min(total, listWindow(req, list.name));
+        set.* = .{
+            .name = list.name,
+            .hits = list.hits.items[0..kept],
+            .total_hits = @intCast(total),
+            .total_hits_relation = .gte,
+        };
+    }
+    return sets;
+}
+
+fn appendListHit(arena: std.mem.Allocator, lists: *std.ArrayListUnmanaged(ListBuilder), name: []const u8, id: []const u8, score: f32) !void {
+    const list = for (lists.items) |*list| {
+        if (std.mem.eql(u8, list.name, name)) break list;
+    } else blk: {
+        try lists.append(arena, .{ .name = try arena.dupe(u8, name) });
+        break :blk &lists.items[lists.items.len - 1];
+    };
+    try list.hits.append(arena, .{ .id = try arena.dupe(u8, id), .score = score });
+}
+
+/// Fusion at the coordinator for a multi-group table: one fanout in which
+/// every shard keeps its list windows but returns its whole fused union
+/// with per-list scores (`SearchRequest.fusion_union`); the coordinator
+/// rebuilds each list's global ranking, runs every `traverse` retriever
+/// across shards from those global lists (chaining in the wire's
+/// topological order, as the shard executor does), and fuses once. Bodies
+/// come from the union; only nodes reached by traversal alone are read
+/// again. The result is ready for the ordinary aggregation and
+/// post-processing tail.
 ///
-/// Scope, documented rather than silently approximated: this path does not
-/// support combining `graph` operations (`graph_queries`) with multi-shard
-/// `graph_retrievers` in the same request, a structured text filter
-/// (`filter_text`/`exclusion_text`), highlighting, hit evaluation, or
-/// hierarchy children -- each fails closed with
-/// `error.UnsupportedQueryRequest`. Each retrieval list and the traversal
-/// read run as separate fanout rounds rather than one, so a concurrent
-/// write may become visible between them; this matches the staleness
-/// already accepted at `.stale` consistency on the plain multi-shard path,
-/// but is not snapshot-identical to the single round trip shard-local path.
-pub fn executeDistributedGraphRetrievers(
+/// With traversal retrievers, request shapes this path does not reproduce
+/// (`graph` operations, text filters, highlighting, hit evaluation,
+/// hierarchy children) fail closed with `error.UnsupportedQueryRequest`.
+pub fn executeCoordinatorFusion(
     alloc: std.mem.Allocator,
     fanout: AcrossGroupsFanout,
     catalog: table_catalog.CatalogSource,
@@ -293,82 +349,41 @@ pub fn executeDistributedGraphRetrievers(
     req: db_mod.types.SearchRequest,
     consistency: raft_mod.ReadConsistency,
 ) !db_mod.types.SearchResult {
-    if (req.graph_queries.len > 0) return error.UnsupportedQueryRequest;
-    if (req.filter_text != null or req.exclusion_text != null) return error.UnsupportedQueryRequest;
-    if (req.highlight != null) return error.UnsupportedQueryRequest;
-    if (req.hasHitEvaluation()) return error.UnsupportedQueryRequest;
-    if (req.hierarchy_children != null) return error.UnsupportedQueryRequest;
-
-    const window = candidateWindow(req);
-    const component_base = baseComponentRequest(req, window);
-
-    var named_sets = std.ArrayListUnmanaged(graph_exec.NamedResultSet).empty;
-    defer named_sets.deinit(alloc);
-    var owned_results = std.ArrayListUnmanaged(db_mod.types.SearchResult).empty;
-    defer {
-        for (owned_results.items) |*result| result.deinit();
-        owned_results.deinit(alloc);
+    if (req.graph_retrievers.len > 0) {
+        if (req.graph_queries.len > 0) return error.UnsupportedQueryRequest;
+        if (req.filter_text != null or req.exclusion_text != null) return error.UnsupportedQueryRequest;
+        if (req.highlight != null) return error.UnsupportedQueryRequest;
+        if (req.hasHitEvaluation()) return error.UnsupportedQueryRequest;
+        if (req.hierarchy_children != null) return error.UnsupportedQueryRequest;
     }
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var union_req = req;
+    union_req.fusion_union = true;
+    union_req.graph_retrievers = &.{};
+    union_req.graph_retrievers_json = "";
+    // Aggregations run in the ordinary tail over the final result.
+    union_req.aggregations_json = "";
+    var merged = try fanout.call(alloc, group_ids, union_req, table_name, consistency);
+    defer merged.deinit();
+
+    var named_sets: std.ArrayListUnmanaged(graph_exec.NamedResultSet) = .empty;
+    try named_sets.appendSlice(arena, try globalListsAlloc(arena, req, merged.hits));
+
     var owned_graph_results = std.ArrayListUnmanaged(db_mod.types.GraphSearchResult).empty;
     defer {
         for (owned_graph_results.items) |*result| result.deinit(alloc);
         owned_graph_results.deinit(alloc);
     }
-
-    if (req.full_text_queries.len > 0) {
-        for (req.full_text_queries) |named_query| {
-            var one = [1]db_mod.types.NamedFullTextQuery{named_query};
-            var component_req = component_base;
-            component_req.full_text_queries = &one;
-            try fetchComponentAlloc(alloc, fanout, group_ids, table_name, consistency, component_req, named_query.name, &named_sets, &owned_results);
-        }
-    } else if (req.full_text) |text| {
-        var component_req = component_base;
-        component_req.full_text = text;
-        try fetchComponentAlloc(alloc, fanout, group_ids, table_name, consistency, component_req, "$full_text_results", &named_sets, &owned_results);
-    }
-
-    if (req.dense_queries.len > 0) {
-        for (req.dense_queries) |named_query| {
-            var one = [1]db_mod.types.NamedDenseQuery{named_query};
-            var component_req = component_base;
-            component_req.dense_queries = &one;
-            try fetchComponentAlloc(alloc, fanout, group_ids, table_name, consistency, component_req, named_query.name, &named_sets, &owned_results);
-        }
-    } else if (req.dense) |dense| {
-        var component_req = component_base;
-        component_req.dense = dense;
-        const name: []const u8 = if (req.sparse == null) "$embeddings_results" else "dense";
-        try fetchComponentAlloc(alloc, fanout, group_ids, table_name, consistency, component_req, name, &named_sets, &owned_results);
-    }
-
-    if (req.sparse_queries.len > 0) {
-        for (req.sparse_queries) |named_query| {
-            var one = [1]db_mod.types.NamedSparseQuery{named_query};
-            var component_req = component_base;
-            component_req.sparse_queries = &one;
-            try fetchComponentAlloc(alloc, fanout, group_ids, table_name, consistency, component_req, named_query.name, &named_sets, &owned_results);
-        }
-    } else if (req.sparse) |sparse| {
-        var component_req = component_base;
-        component_req.sparse = sparse;
-        const name: []const u8 = if (req.dense == null) "$embeddings_results" else "sparse";
-        try fetchComponentAlloc(alloc, fanout, group_ids, table_name, consistency, component_req, name, &named_sets, &owned_results);
-    }
-
-    if (owned_results.items.len == 0) return error.InvalidQueryRequest;
-
-    // Any fanned-out component's read-generation stamps fence the cross-range
-    // traversal reads below; they all routed against the same group set.
-    const stamp = owned_results.items[0];
-    const base_result_for_stamp = db_mod.types.SearchResult{
+    const stamp = db_mod.types.SearchResult{
         .alloc = alloc,
         .hits = &.{},
         .total_hits = 0,
-        .identity_read_generation = stamp.identity_read_generation,
-        .shard_identity_read_generations = stamp.shard_identity_read_generations,
+        .identity_read_generation = merged.identity_read_generation,
+        .shard_identity_read_generations = merged.shard_identity_read_generations,
     };
-
     for (req.graph_retrievers) |retriever| {
         const start = graph_exec.findNamedSetByRef(named_sets.items, retriever.start_set) orelse return error.InvalidQueryRequest;
         const graph_result = try distributed_graph.executeCrossRangeGraphRetriever(
@@ -377,7 +392,7 @@ pub fn executeDistributedGraphRetrievers(
             worker,
             table_name,
             req,
-            base_result_for_stamp,
+            stamp,
             retriever.query,
             retriever.name,
             start.hits,
@@ -386,7 +401,7 @@ pub fn executeDistributedGraphRetrievers(
         try owned_graph_results.append(alloc, graph_result);
         const stored = &owned_graph_results.items[owned_graph_results.items.len - 1];
         try admitReachedMembers(alloc, fanout, group_ids, table_name, req, consistency, stored);
-        try named_sets.append(alloc, .{
+        try named_sets.append(arena, .{
             .name = retriever.name,
             .hits = stored.hits,
             .total_hits = stored.total_hits,
@@ -394,42 +409,86 @@ pub fn executeDistributedGraphRetrievers(
         });
     }
 
-    const fusion_req = graphRetrieverFusionRequest(req);
-    var base = try graph_exec.fuseNamedSets(alloc, fusion_req, named_sets.items, .{
+    var base = try graph_exec.fuseNamedSets(alloc, graphRetrieverFusionRequest(req), named_sets.items, .{
         .ctx = null,
         .load_projected_document = unusedLoadProjectedDocument,
     });
     errdefer base.deinit();
-
-    base.identity_read_generation = stamp.identity_read_generation;
-    base.shard_identity_read_generations = try alloc.dupe(db_mod.types.ShardIdentityReadGeneration, stamp.shard_identity_read_generations);
+    base.identity_read_generation = merged.identity_read_generation;
+    base.shard_identity_read_generations = try alloc.dupe(db_mod.types.ShardIdentityReadGeneration, merged.shard_identity_read_generations);
 
     if (req.include_stored or req.fields.len > 0) {
-        try hydrateFinalPage(alloc, fanout, group_ids, table_name, req, consistency, &base);
+        var by_id: std.StringHashMapUnmanaged(*const db_mod.types.SearchHit) = .empty;
+        for (merged.hits) |*hit| try by_id.put(arena, hit.id, hit);
+        var missing = false;
+        for (base.hits) |*hit| {
+            const source = by_id.get(hit.id) orelse {
+                missing = true;
+                continue;
+            };
+            if (source.stored_data) |body| hit.stored_data = try alloc.dupe(u8, body);
+        }
+        if (missing) try hydrateFinalPage(alloc, fanout, group_ids, table_name, req, consistency, &base);
     }
-
     return base;
 }
 
-test "requiresDistributedGraphRetrieverCoordinator gates on group count and presence" {
+test "requiresCoordinatorFusion gates on group count, retrievers and list count" {
     const retrievers = [_]db_mod.types.NamedGraphRetriever{.{
         .name = "near",
         .start_set = "$full_text_results",
         .query = .{ .query_type = .traverse, .index_name = "g", .start_nodes = .{ .keys = &.{} } },
     }};
     const with_retrievers = db_mod.types.SearchRequest{ .graph_retrievers = &retrievers };
-    try std.testing.expect(!requiresDistributedGraphRetrieverCoordinator(1, with_retrievers));
-    try std.testing.expect(requiresDistributedGraphRetrieverCoordinator(2, with_retrievers));
-    try std.testing.expect(!requiresDistributedGraphRetrieverCoordinator(2, db_mod.types.SearchRequest{}));
+    try std.testing.expect(!requiresCoordinatorFusion(1, with_retrievers));
+    try std.testing.expect(requiresCoordinatorFusion(2, with_retrievers));
+    try std.testing.expect(!requiresCoordinatorFusion(2, db_mod.types.SearchRequest{}));
+    // Hybrid text + vector fuses globally on several groups only.
+    const hybrid = db_mod.types.SearchRequest{
+        .full_text = .{ .match_all = {} },
+        .dense = .{ .vector = &.{ 1, 0 }, .k = 10 },
+    };
+    try std.testing.expect(requiresCoordinatorFusion(3, hybrid));
+    try std.testing.expect(!requiresCoordinatorFusion(1, hybrid));
+    var highlighted = hybrid;
+    highlighted.highlight = .{};
+    try std.testing.expect(!requiresCoordinatorFusion(3, highlighted));
 }
 
-test "candidateWindow oversamples for a reranker or pruner and keeps a floor" {
-    try std.testing.expectEqual(@as(u32, 100), candidateWindow(.{ .offset = 0, .limit = 10 }));
-    try std.testing.expectEqual(@as(u32, 200), candidateWindow(.{ .offset = 0, .limit = 50 }));
-    try std.testing.expectEqual(
-        @as(u32, 200),
-        candidateWindow(.{ .offset = 0, .limit = 50, .pruner = .{ .min_score_ratio = 0.5 } }),
-    );
+test "global lists rebuild each list's ranking from shard unions" {
+    const IndexScore = @typeInfo(@FieldType(db_mod.types.SearchHit, "index_scores")).pointer.child;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const req = db_mod.types.SearchRequest{
+        .full_text = .{ .match_all = {} },
+        .dense = .{ .vector = &.{ 1, 0 }, .k = 2 },
+        .limit = 2,
+    };
+    var a_scores = [_]IndexScore{ .{ .index_name = "$full_text_results", .score = 3 }, .{ .index_name = "$embeddings_results", .score = 0.9 } };
+    var b_scores = [_]IndexScore{.{ .index_name = "$full_text_results", .score = 5 }};
+    var c_scores = [_]IndexScore{.{ .index_name = "$embeddings_results", .score = 0.4 }};
+    var d_scores = [_]IndexScore{.{ .index_name = "$embeddings_results", .score = 0.95 }};
+    const hits = [_]db_mod.types.SearchHit{
+        .{ .id = @constCast("a"), .score = 1, .index_scores = &a_scores },
+        .{ .id = @constCast("b"), .score = 1, .index_scores = &b_scores },
+        .{ .id = @constCast("c"), .score = 1, .index_scores = &c_scores },
+        .{ .id = @constCast("d"), .score = 1, .index_scores = &d_scores },
+    };
+    const sets = try globalListsAlloc(arena, req, &hits);
+    try std.testing.expectEqual(@as(usize, 2), sets.len);
+    for (sets) |set| {
+        if (std.mem.eql(u8, set.name, "$full_text_results")) {
+            try std.testing.expectEqualStrings("b", set.hits[0].id);
+            try std.testing.expectEqualStrings("a", set.hits[1].id);
+        } else {
+            // The vector list keeps its own window of two: d, a (not c).
+            try std.testing.expectEqual(@as(usize, 2), set.hits.len);
+            try std.testing.expectEqualStrings("d", set.hits[0].id);
+            try std.testing.expectEqualStrings("a", set.hits[1].id);
+            try std.testing.expectEqual(@as(u32, 3), set.total_hits);
+        }
+    }
 }
 
 test "graphRetrieverFusionRequest widens the window only for a reranker or pruner" {
@@ -438,8 +497,11 @@ test "graphRetrieverFusionRequest widens the window only for a reranker or prune
     try std.testing.expectEqual(@as(u32, 10), plain.limit);
     try std.testing.expect(!plain.include_stored);
 
-    const widened = graphRetrieverFusionRequest(.{ .offset = 5, .limit = 10, .pruner = .{ .min_score_ratio = 0.5 } });
-    try std.testing.expectEqual(@as(u32, 0), widened.offset);
-    try std.testing.expect(widened.limit >= 100);
+    // Coordinator transforms keep the window the shard fusion would keep.
+    const pruned: db_mod.types.SearchRequest = .{ .offset = 5, .limit = 10, .pruner = .{ .min_score_ratio = 0.5 } };
+    const widened = graphRetrieverFusionRequest(pruned);
+    const paging = control_contract.componentPaging(pruned);
+    try std.testing.expectEqual(paging.offset, widened.offset);
+    try std.testing.expectEqual(paging.limit, widened.limit);
     try std.testing.expect(widened.pruner == null);
 }

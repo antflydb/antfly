@@ -1346,6 +1346,16 @@ pub fn searchComposed(
     // final page, and defer pruning until provider scores exist when present.
     var fusion_req = composedFusionRequest(shared_req);
     if (defer_component_bodies) fusion_req.include_stored = true;
+    if (shared_req.fusion_union) {
+        // The coordinator fuses globally from every shard's lists: keep each
+        // list's window, but return all its candidates with their per-list
+        // scores (`index_scores`) instead of a fused page.
+        var union_size: usize = 0;
+        for (named_sets.items) |set| union_size +|= set.hits.len;
+        fusion_req.offset = 0;
+        fusion_req.limit = @intCast(@min(union_size, std.math.maxInt(u32)));
+        fusion_req.pruner = null;
+    }
     var base = if (named_sets.items.len == 0)
         try emptySearchResult(alloc)
     else if (named_sets.items.len == 1)
@@ -1881,6 +1891,12 @@ pub fn composedDefersComponentBodies(req: types.SearchRequest) bool {
         req.graph_queries.len == 0 and req.highlight == null and !req.hasHitEvaluation() and
         req.return_mode == .parent and !req.hierarchy_include_source and !req.hierarchy_include_unit and
         !req.hierarchy_grouped_matches and req.aggregations_json.len == 0;
+}
+
+/// Ranked lists a composed search fuses (text, dense and sparse), before
+/// any traversal retrievers.
+pub fn composedListCount(req: types.SearchRequest) usize {
+    return composedTextSourceCount(req) + composedEmbeddingSourceCount(req);
 }
 
 fn composedTextSourceCount(req: types.SearchRequest) usize {

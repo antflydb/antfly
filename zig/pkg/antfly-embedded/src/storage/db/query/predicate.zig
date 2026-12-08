@@ -780,7 +780,9 @@ const Decoder = struct {
 
     fn node(self: *Decoder, depth: usize) Error!Value {
         if (depth > max_depth) return error.InvalidQueryRequest;
-        const tag = std.meta.intToEnum(Tag, try self.byte()) catch return error.InvalidQueryRequest;
+        const raw_tag = try self.byte();
+        if (raw_tag > @backingInt(Tag.object)) return error.InvalidQueryRequest;
+        const tag: Tag = @fromBackingInt(@intCast(raw_tag));
         return switch (tag) {
             .null => .null,
             .false => .{ .bool = false },

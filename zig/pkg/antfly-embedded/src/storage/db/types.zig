@@ -2586,7 +2586,10 @@ pub const SearchRequest = struct {
     reranker_query_text: []const u8 = "",
     /// Order of the coordinator rerank stages, from the request's `rerank`
     /// list. Matters only when both a `reranker` and an `evaluate` stage run.
-    rerank_order: RerankOrder = .model_then_evaluate,
+    rerank_order: RerankOrder = .{},
+    /// Internal: a shard returns its fused union with per-list scores so the
+    /// coordinator can fuse every shard's lists once (`_fusion_union`).
+    fusion_union: bool = false,
     pruner: ?fusion_mod.Pruner = null,
     return_mode: ReturnMode = .parent,
     max_chunks_per_parent: u32 = 0,
@@ -2768,6 +2771,7 @@ const hierarchy_children_rejected_fields = [_][]const u8{
     "merge_config",
     "reranker",
     "rerank_order",
+    "fusion_union",
     "reranker_query_text",
     "inference_binding",
     "pruner",
@@ -3076,14 +3080,67 @@ pub const HierarchyChildrenRequest = struct {
     level: HierarchyGroupLevel = .unit,
 };
 
-/// The coordinator rerank stages run in the request's order. The graph
-/// metric blend always runs first, inside retrieval on the shards.
-pub const RerankOrder = enum {
-    model_then_evaluate,
-    evaluate_then_model,
+pub const RerankStage = enum { graph_metric, model, evaluate };
 
-    pub fn wireName(self: RerankOrder) []const u8 {
-        return @tagName(self);
+/// The order of the rerank stages, from the request's `rerank` list. The
+/// graph metric blend runs inside retrieval when it precedes every other
+/// stage present; otherwise the coordinator applies it at its position.
+pub const RerankOrder = struct {
+    stages: [3]RerankStage = .{ .graph_metric, .model, .evaluate },
+
+    pub fn isDefault(self: RerankOrder) bool {
+        return std.meta.eql(self, RerankOrder{});
+    }
+
+    /// Parses a comma-separated stage list ("evaluate,model"); stages left
+    /// out follow in the default order.
+    pub fn parse(text: []const u8) ?RerankOrder {
+        var out: RerankOrder = .{};
+        var count: usize = 0;
+        var seen: [3]bool = @splat(false);
+        var it = std.mem.splitScalar(u8, text, ',');
+        while (it.next()) |name| {
+            const stage = std.meta.stringToEnum(RerankStage, name) orelse return null;
+            if (seen[@backingInt(stage)] or count == 3) return null;
+            seen[@backingInt(stage)] = true;
+            out.stages[count] = stage;
+            count += 1;
+        }
+        for (RerankOrder.default_stages) |stage| if (!seen[@backingInt(stage)]) {
+            out.stages[count] = stage;
+            count += 1;
+        };
+        return out;
+    }
+
+    const default_stages = [_]RerankStage{ .graph_metric, .model, .evaluate };
+
+    pub fn writeAlloc(self: RerankOrder, alloc: Allocator) ![]u8 {
+        return std.fmt.allocPrint(alloc, "{s},{s},{s}", .{ @tagName(self.stages[0]), @tagName(self.stages[1]), @tagName(self.stages[2]) });
+    }
+
+    /// The present stages, in order.
+    pub fn present(self: RerankOrder, req: anytype, out: *[3]RerankStage) []const RerankStage {
+        var n: usize = 0;
+        for (self.stages) |stage| {
+            const has = switch (stage) {
+                .graph_metric => req.graph_metric_rerank != null,
+                .model => req.reranker != null,
+                .evaluate => req.evaluation_limit > 0,
+            };
+            if (has) {
+                out[n] = stage;
+                n += 1;
+            }
+        }
+        return out[0..n];
+    }
+
+    /// Whether retrieval applies the graph metric blend (it is first).
+    pub fn graphMetricInRetrieval(self: RerankOrder, req: anytype) bool {
+        var buf: [3]RerankStage = undefined;
+        const stages = self.present(req, &buf);
+        return stages.len == 0 or stages[0] == .graph_metric;
     }
 };
 
@@ -6481,3 +6538,27 @@ pub const dense_index_inspection_limits = .{
     .scan_visits = 512,
     .scan_bytes = 2097152,
 };
+
+test "rerank orders parse, list present stages and place the graph metric blend" {
+    const order = RerankOrder.parse("evaluate,graph_metric").?;
+    try std.testing.expectEqual(RerankStage.evaluate, order.stages[0]);
+    try std.testing.expectEqual(RerankStage.graph_metric, order.stages[1]);
+    try std.testing.expectEqual(RerankStage.model, order.stages[2]);
+    try std.testing.expect(RerankOrder.parse("model,model") == null);
+    try std.testing.expect(RerankOrder.parse("cosine") == null);
+    try std.testing.expect((RerankOrder.parse("graph_metric,model,evaluate").?).isDefault());
+
+    const both: SearchRequest = .{ .graph_metric_rerank = .{ .index_name = "g", .metric_name = "pagerank" }, .evaluation_limit = 5, .rerank_order = order };
+    var buf: [3]RerankStage = undefined;
+    const present = order.present(both, &buf);
+    try std.testing.expectEqual(@as(usize, 2), present.len);
+    try std.testing.expect(!order.graphMetricInRetrieval(both));
+    // Alone, or first, the blend stays in retrieval.
+    var alone = both;
+    alone.evaluation_limit = 0;
+    try std.testing.expect(order.graphMetricInRetrieval(alone));
+    try std.testing.expect((RerankOrder{}).graphMetricInRetrieval(both));
+    const text = try order.writeAlloc(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expect(std.meta.eql(RerankOrder.parse(text).?, order));
+}

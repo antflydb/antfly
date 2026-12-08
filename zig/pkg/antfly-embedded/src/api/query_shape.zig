@@ -257,36 +257,38 @@ const Lowering = struct {
         const stages = self.take("rerank") orelse return;
         try self.rejectLegacy(&.{ "reranker", "graph_metric_rerank", "evaluate" });
         if (stages != .array or stages.array.items.len == 0) return error.InvalidQueryRequest;
-        // The graph metric blend runs inside retrieval on the shards, so it
-        // comes first; the coordinator then runs the cross-encoder and
-        // evaluation in the order given (`SearchRequest.rerank_order`).
-        var seen_graph_metric = false;
-        var seen_model = false;
-        var seen_evaluate = false;
+        // Stages run in the order given (`SearchRequest.rerank_order`): the
+        // graph metric blend inside retrieval when it comes first, otherwise
+        // at the coordinator, like the cross-encoder and evaluation.
+        var order: [3][]const u8 = undefined;
+        var count: usize = 0;
         for (stages.array.items) |stage| {
             if (stage != .object or stage.object.count() != 1) return error.InvalidQueryRequest;
             const kind = stage.object.keys()[0];
             const config = stage.object.values()[0];
             if (config != .object) return error.InvalidQueryRequest;
+            for (order[0..count]) |seen| if (std.mem.eql(u8, seen, kind)) return error.InvalidQueryRequest;
             if (std.mem.eql(u8, kind, "graph_metric")) {
-                if (seen_graph_metric) return error.InvalidQueryRequest;
-                if (seen_model or seen_evaluate) return error.UnsupportedQueryRequest;
-                seen_graph_metric = true;
                 try self.put("graph_metric_rerank", config);
             } else if (std.mem.eql(u8, kind, "model")) {
-                if (seen_model) return error.InvalidQueryRequest;
-                seen_model = true;
                 try self.put("reranker", config);
-                if (seen_evaluate) try self.put(rerank_order_field, .{ .string = "evaluate_then_model" });
             } else if (std.mem.eql(u8, kind, "evaluate")) {
-                if (seen_evaluate) return error.InvalidQueryRequest;
-                seen_evaluate = true;
                 var stage_object = ObjectMap.empty;
                 var it = config.object.iterator();
                 while (it.next()) |entry| try stage_object.put(self.arena, entry.key_ptr.*, entry.value_ptr.*);
                 self.evaluate = stage_object;
             } else return error.InvalidQueryRequest;
+            order[count] = kind;
+            count += 1;
         }
+        const default_order = [_][]const u8{ "graph_metric", "model", "evaluate" };
+        var expected: usize = 0;
+        const in_default = for (order[0..count]) |kind| {
+            while (expected < default_order.len and !std.mem.eql(u8, default_order[expected], kind)) expected += 1;
+            if (expected == default_order.len) break false;
+            expected += 1;
+        } else true;
+        if (!in_default) try self.put(rerank_order_field, .{ .string = try std.mem.join(self.arena, ",", order[0..count]) });
     }
 
     fn lowerComputed(self: *Lowering) Error!void {
@@ -1175,20 +1177,22 @@ test "api query contract shape lowers key prefix predicates" {
 
 test "api query contract shape lowers coordinator rerank stages in either order" {
     try expectLowered(
-        \\{"rerank":[{"evaluate":{"scope":"candidates","candidate_count":5}},{"model":{"provider":"antfly","field":"body"}}]}
+        \\{"rerank":[{"evaluate":{"scope":"candidates","candidate_count":5}},{"model":{"provider":"antfly","field":"body"}}],"computed":{"rel":{"call":"ai_decide","input":{"field":"body"},"decider":"d","questions":[{"id":"q"}]}}}
     ,
-        \\{"evaluate":{"scope":"candidates","candidate_count":5},"reranker":{"provider":"antfly","field":"body"},"_rerank_order":"evaluate_then_model"}
+        \\{"evaluate":{"scope":"candidates","candidate_count":5,"compute":{"rel":{"call":"ai_decide","input":{"field":"body"},"decider":"d","questions":[{"id":"q"}]}}},"reranker":{"provider":"antfly","field":"body"},"_rerank_order":"evaluate,model"}
     );
     try expectLowered(
-        \\{"rerank":[{"model":{"provider":"antfly","field":"body"}},{"evaluate":{"scope":"candidates","candidate_count":5}}]}
+        \\{"rerank":[{"model":{"provider":"antfly","field":"body"}},{"evaluate":{"scope":"candidates","candidate_count":5}}],"computed":{"rel":{"call":"ai_decide","input":{"field":"body"},"decider":"d","questions":[{"id":"q"}]}}}
     ,
-        \\{"evaluate":{"scope":"candidates","candidate_count":5},"reranker":{"provider":"antfly","field":"body"}}
+        \\{"evaluate":{"scope":"candidates","candidate_count":5,"compute":{"rel":{"call":"ai_decide","input":{"field":"body"},"decider":"d","questions":[{"id":"q"}]}}},"reranker":{"provider":"antfly","field":"body"}}
+    );
+    // The graph metric blend may follow the coordinator stages.
+    try expectLowered(
+        \\{"rerank":[{"model":{"provider":"antfly","field":"body"}},{"graph_metric":{"index":"g","metric":"pagerank"}}]}
+    ,
+        \\{"reranker":{"provider":"antfly","field":"body"},"graph_metric_rerank":{"index":"g","metric":"pagerank"},"_rerank_order":"model,graph_metric"}
     );
     const alloc = std.testing.allocator;
-    // The graph metric blend runs inside retrieval, so it must come first.
-    try std.testing.expectError(error.UnsupportedQueryRequest, lowerAlloc(alloc,
-        \\{"rerank":[{"evaluate":{"scope":"candidates","candidate_count":5}},{"graph_metric":{"index":"g","metric":"pagerank"}}]}
-    ));
     try std.testing.expectError(error.InvalidQueryRequest, lowerAlloc(alloc,
         \\{"rerank":[{"model":{"provider":"antfly","field":"body"}},{"model":{"provider":"antfly","field":"title"}}]}
     ));
@@ -1207,7 +1211,6 @@ test "api query contract shape rejects mixed and unsupported stages" {
         "{\"graph\":{\"g\":{\"index\":\"x\",\"traverse\":{\"start\":{\"result_ref\":\"$retrievers.none\"}}}}}",
     }) |body| try std.testing.expectError(error.InvalidQueryRequest, lowerAlloc(alloc, body));
     for ([_][]const u8{
-        "{\"rerank\":[{\"model\":{}},{\"graph_metric\":{}}]}",
         "{\"retrievers\":{\"a\":{\"semantic\":{\"index\":\"x\",\"text\":\"one\"}},\"b\":{\"semantic\":{\"index\":\"y\",\"text\":\"two\"}}}}",
     }) |body| try std.testing.expectError(error.UnsupportedQueryRequest, lowerAlloc(alloc, body));
 }

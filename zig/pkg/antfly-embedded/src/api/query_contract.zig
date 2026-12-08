@@ -3069,7 +3069,7 @@ fn queryBodyContractFields(alloc: std.mem.Allocator, body: []const u8) !QueryBod
         .has_list_filters = objectHasNonNullField(parsed.value.object, query_shape.list_filters_field),
         .rerank_order = if (parsed.value.object.get(query_shape.rerank_order_field)) |order| blk: {
             if (order != .string) return error.InvalidQueryRequest;
-            break :blk std.meta.stringToEnum(db_mod.types.RerankOrder, order.string) orelse return error.InvalidQueryRequest;
+            break :blk db_mod.types.RerankOrder.parse(order.string) orelse return error.InvalidQueryRequest;
         } else null,
         .has_public_doc_filter_bindings = parsed.value.object.get("with") != null,
         .has_public_hierarchy_controls = objectHasNonNullField(parsed.value.object, "hierarchy"),
@@ -3152,7 +3152,7 @@ pub fn parseQueryRequestWithDeadline(
     // generated public contract strips private shard fields. Public admission
     // rejects this control before entering the shared parser. Escaped member
     // names still receive semantic parsing rather than bypassing retention.
-    if (std.mem.indexOf(u8, body, "_native_cut") != null or std.mem.indexOf(u8, body, "_response_live_read") != null or std.mem.indexOfScalar(u8, body, '\\') != null) {
+    if (std.mem.indexOf(u8, body, "_native_cut") != null or std.mem.indexOf(u8, body, "_response_live_read") != null or std.mem.indexOf(u8, body, "_fusion_union") != null or std.mem.indexOfScalar(u8, body, '\\') != null) {
         var raw = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
         defer raw.deinit();
         if (raw.value == .object) if (raw.value.object.get("_native_cut")) |value| {
@@ -3163,6 +3163,10 @@ pub fn parseQueryRequestWithDeadline(
         if (raw.value == .object) if (raw.value.object.get("_response_live_read")) |value| {
             if (value != .bool) return error.InvalidQueryRequest;
             owned.req.response_live_read = value.bool;
+        };
+        if (raw.value == .object) if (raw.value.object.get("_fusion_union")) |value| {
+            if (value != .bool) return error.InvalidQueryRequest;
+            owned.req.fusion_union = value.bool;
         };
     }
     if (std.mem.indexOf(u8, body, "_document_authority") != null or std.mem.indexOfScalar(u8, body, '\\') != null) {
@@ -12942,6 +12946,7 @@ const internal_shard_field_names = [_][]const u8{
     "_native_cut",
     "_index_alias_fences",
     "_response_live_read",
+    "_fusion_union",
     "_document_authority",
     "_privacy_policy_version",
     "_index_name",
@@ -13291,6 +13296,7 @@ fn removeInternalShardFields(object: *std.json.ObjectMap) void {
         "_native_cut",
         "_index_alias_fences",
         "_response_live_read",
+        "_fusion_union",
         "_document_authority",
         "_privacy_policy_version",
         "_index_name",
