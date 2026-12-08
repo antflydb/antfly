@@ -57720,13 +57720,18 @@ test "CUDA cross projection queries reject bad bias and destination aliases befo
     try std.testing.expect(!try cudaDenseDecoderProjectionIntoOp(&compute, &descriptor, &inputs, @ptrCast(&output), .query));
 }
 
-test "CUDA refuses Native declared multiquery attention before opaque provider or tensor access" {
+test "CUDA refuses Native declared multi-head attention outside the seq2seq decoder policy" {
     const Shape = @import("ml").graph.Shape;
     const descriptor = ops.kernel_descriptor.Descriptor{ .operation = .{ .dense_attention_rows = .{ .kind = .causal, .query_rows = 3, .key_rows = 3, .num_heads = 2, .head_dim = 2 } }, .input_count = 3, .input_shapes = .{ Shape.init(.f32, &.{ 3, 4 }), Shape.init(.f32, &.{ 3, 4 }), Shape.init(.f32, &.{ 3, 4 }) }, .output_shape = Shape.init(.f32, &.{ 3, 4 }) };
+    // Without inputs the invocation is refused before any provider or tensor access.
     const foreign_context: *anyopaque = @ptrFromInt(16);
     const functions = vtable.kernels.?;
     try std.testing.expect(!try functions.runAssignedKernel.?(foreign_context, .{ .descriptor = &descriptor, .inputs = &.{} }));
-    try std.testing.expect(!physicalReplayKernelSupportedOp(foreign_context, &descriptor));
+    // Ungrouped rows replay only under the seq2seq decoder policy, which is
+    // provider state, so replay support reads the provider. An inert compute
+    // outside that profile refuses them.
+    var compute = metadataOnlyTestCompute();
+    try std.testing.expect(!physicalReplayKernelSupportedOp(&compute, &descriptor));
 }
 
 test "CUDA flat assigned addition rejects column bias before provider access" {
