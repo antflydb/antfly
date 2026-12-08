@@ -1,0 +1,104 @@
+{
+  "stage": {
+    "revision": "b1b770d90d94cad9e9ea5b993bdbc383a522fb28",
+    "archive_sha256": "ae8556670b17c25931cd39eb7c95617650eaf6091bbcff206750583ddde1acb4",
+    "patch_sha256": "309fb03af3f20a1f85f7e08ca030019e936146f200986130aebcffffa0d4f406",
+    "executable_sha256": "1e8b149f640523306944ed794088ed01a90979969b4782944f4aa4659b0fb6ec",
+    "path": "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-pinned-routed-prefill-profiler/llama-completion-routed-prefill-profile"
+  },
+  "host": "Wolfspider",
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "observer_sha256": "cd20a16c0e539af8037361408deb4d75f790784f98eff445e5b27925b893774e",
+  "runs": [
+    {
+      "case": "original",
+      "prompt_file_sha256": "22ae7bf63236240fc180213e0fe51ae5e0c68801afc6a55c1e1b13c01daac83e",
+      "prompt_tokens": 3750,
+      "batch": 896,
+      "cache_dtype": "f16",
+      "traced": false,
+      "prefill_ms": 3052.05,
+      "stdout_sha256": "b28504a8a8903cfaa6377f5d0ff6f6bd887d1bb35c20d9469183a30e48a79d6a"
+    },
+    {
+      "case": "original",
+      "prompt_file_sha256": "22ae7bf63236240fc180213e0fe51ae5e0c68801afc6a55c1e1b13c01daac83e",
+      "prompt_tokens": 3750,
+      "batch": 896,
+      "cache_dtype": "f16",
+      "traced": true,
+      "prefill_ms": 3038.54,
+      "stdout_sha256": "b28504a8a8903cfaa6377f5d0ff6f6bd887d1bb35c20d9469183a30e48a79d6a",
+      "routed": {
+        "counts": {
+          "map": 290,
+          "gate-up": 145,
+          "down": 145
+        },
+        "gpu_encoder_ms": {
+          "map": 46.978582000000024,
+          "gate-up": 740.5610869999998,
+          "down": 377.1897030000002
+        },
+        "kernels": {
+          "map": {
+            "kernel_mul_mm_id_map0_ne20_8": 290,
+            "kernel_mul_mm_id_zero": 290
+          },
+          "gate-up": {
+            "kernel_mul_mm_id_q4_0_f32": 145
+          },
+          "down": {
+            "kernel_mul_mm_id_q4_0_f32": 145
+          }
+        },
+        "trace_sha256": "de57e0e3b7f0285393f9b6ebbca44f6f121d3913020e36855eac95224e058692"
+      }
+    },
+    {
+      "case": "alternate",
+      "prompt_file_sha256": "20c0de0ebe798316c05f6163089ed0b8ffa9f29d57743305abbe4dfbcaa58cdf",
+      "prompt_tokens": 3750,
+      "batch": 896,
+      "cache_dtype": "f16",
+      "traced": true,
+      "prefill_ms": 3030.92,
+      "stdout_sha256": "b28504a8a8903cfaa6377f5d0ff6f6bd887d1bb35c20d9469183a30e48a79d6a",
+      "routed": {
+        "counts": {
+          "map": 290,
+          "gate-up": 145,
+          "down": 145
+        },
+        "gpu_encoder_ms": {
+          "map": 48.05641100000002,
+          "gate-up": 735.6871689999997,
+          "down": 375.8170809999999
+        },
+        "kernels": {
+          "map": {
+            "kernel_mul_mm_id_map0_ne20_8": 290,
+            "kernel_mul_mm_id_zero": 290
+          },
+          "gate-up": {
+            "kernel_mul_mm_id_q4_0_f32": 145
+          },
+          "down": {
+            "kernel_mul_mm_id_q4_0_f32": 145
+          }
+        },
+        "trace_sha256": "0fb1361f0250524b5d9367593986855e5e1dc53345f271cfa2c284da24ad2ab0"
+      }
+    },
+    {
+      "case": "alternate",
+      "prompt_file_sha256": "20c0de0ebe798316c05f6163089ed0b8ffa9f29d57743305abbe4dfbcaa58cdf",
+      "prompt_tokens": 3750,
+      "batch": 896,
+      "cache_dtype": "f16",
+      "traced": false,
+      "prefill_ms": 3018.24,
+      "stdout_sha256": "b28504a8a8903cfaa6377f5d0ff6f6bd887d1bb35c20d9469183a30e48a79d6a"
+    }
+  ]
+}

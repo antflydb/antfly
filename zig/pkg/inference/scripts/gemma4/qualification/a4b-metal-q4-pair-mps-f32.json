@@ -1,0 +1,278 @@
+{
+  "host": "Wolfspider Apple M4 Max",
+  "checkpoint_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "scope": "Eight alternating GPU pairs per shape with actual layer-zero K/V weights and deterministic FP32 activations. The candidate times Q4 expansion, one FP32 MPS contraction, and unpacking the two outputs on the same command buffer. This operator check does not qualify a generated sequence.",
+  "tensors": {
+    "blk.0.attn_k.weight": 621388864,
+    "blk.0.attn_v.weight": 637622336
+  },
+  "dimensions": {
+    "input": 2816,
+    "output_per_projection": 2048
+  },
+  "seed": 37,
+  "shader_sha256": "0dce16654fa7c26a6d32212c261a31d981737680898277875687611ae115698a",
+  "harness_sha256": "201c173a7d64871c356340802d4fb3b8e288c93e0696b76a7957e4d55f4cf47e",
+  "rows": {
+    "870": {
+      "control_ms": 5.022645499999999,
+      "mps_ms": 2.686,
+      "relative_l2": 1.04083035e-06,
+      "max_abs": 1.28746033e-05
+    },
+    "896": {
+      "control_ms": 5.3529789999999995,
+      "mps_ms": 2.531354,
+      "relative_l2": 1.04070597e-06,
+      "max_abs": 1.28746033e-05
+    },
+    "166": {
+      "control_ms": 1.1005625,
+      "mps_ms": 0.631229,
+      "relative_l2": 1.0395042e-06,
+      "max_abs": 1.02519989e-05
+    }
+  },
+  "runs": [
+    {
+      "rows": "870",
+      "repetition": "0",
+      "exact_words": "102765",
+      "total_words": "3563520",
+      "relative_l2": "1.04083035e-06",
+      "max_abs": "1.28746033e-05",
+      "control_ms": "9.882917",
+      "mps_ms": "4.598417"
+    },
+    {
+      "rows": "870",
+      "repetition": "1",
+      "exact_words": "102765",
+      "total_words": "3563520",
+      "relative_l2": "1.04083035e-06",
+      "max_abs": "1.28746033e-05",
+      "control_ms": "5.026708",
+      "mps_ms": "2.257292"
+    },
+    {
+      "rows": "870",
+      "repetition": "2",
+      "exact_words": "102765",
+      "total_words": "3563520",
+      "relative_l2": "1.04083035e-06",
+      "max_abs": "1.28746033e-05",
+      "control_ms": "5.014125",
+      "mps_ms": "2.570000"
+    },
+    {
+      "rows": "870",
+      "repetition": "3",
+      "exact_words": "102765",
+      "total_words": "3563520",
+      "relative_l2": "1.04083035e-06",
+      "max_abs": "1.28746033e-05",
+      "control_ms": "4.989083",
+      "mps_ms": "2.802000"
+    },
+    {
+      "rows": "870",
+      "repetition": "4",
+      "exact_words": "102765",
+      "total_words": "3563520",
+      "relative_l2": "1.04083035e-06",
+      "max_abs": "1.28746033e-05",
+      "control_ms": "5.018583",
+      "mps_ms": "2.291125"
+    },
+    {
+      "rows": "870",
+      "repetition": "5",
+      "exact_words": "102765",
+      "total_words": "3563520",
+      "relative_l2": "1.04083035e-06",
+      "max_abs": "1.28746033e-05",
+      "control_ms": "4.990000",
+      "mps_ms": "2.802250"
+    },
+    {
+      "rows": "870",
+      "repetition": "6",
+      "exact_words": "102765",
+      "total_words": "3563520",
+      "relative_l2": "1.04083035e-06",
+      "max_abs": "1.28746033e-05",
+      "control_ms": "5.270958",
+      "mps_ms": "2.531000"
+    },
+    {
+      "rows": "870",
+      "repetition": "7",
+      "exact_words": "102765",
+      "total_words": "3563520",
+      "relative_l2": "1.04083035e-06",
+      "max_abs": "1.28746033e-05",
+      "control_ms": "5.116875",
+      "mps_ms": "2.882125"
+    },
+    {
+      "rows": "896",
+      "repetition": "0",
+      "exact_words": "105761",
+      "total_words": "3670016",
+      "relative_l2": "1.04070597e-06",
+      "max_abs": "1.28746033e-05",
+      "control_ms": "5.395750",
+      "mps_ms": "2.625000"
+    },
+    {
+      "rows": "896",
+      "repetition": "1",
+      "exact_words": "105761",
+      "total_words": "3670016",
+      "relative_l2": "1.04070597e-06",
+      "max_abs": "1.28746033e-05",
+      "control_ms": "5.414583",
+      "mps_ms": "2.404875"
+    },
+    {
+      "rows": "896",
+      "repetition": "2",
+      "exact_words": "105761",
+      "total_words": "3670016",
+      "relative_l2": "1.04070597e-06",
+      "max_abs": "1.28746033e-05",
+      "control_ms": "5.310208",
+      "mps_ms": "2.719625"
+    },
+    {
+      "rows": "896",
+      "repetition": "3",
+      "exact_words": "105761",
+      "total_words": "3670016",
+      "relative_l2": "1.04070597e-06",
+      "max_abs": "1.28746033e-05",
+      "control_ms": "5.484500",
+      "mps_ms": "2.651250"
+    },
+    {
+      "rows": "896",
+      "repetition": "4",
+      "exact_words": "105761",
+      "total_words": "3670016",
+      "relative_l2": "1.04070597e-06",
+      "max_abs": "1.28746033e-05",
+      "control_ms": "5.474709",
+      "mps_ms": "2.593375"
+    },
+    {
+      "rows": "896",
+      "repetition": "5",
+      "exact_words": "105761",
+      "total_words": "3670016",
+      "relative_l2": "1.04070597e-06",
+      "max_abs": "1.28746033e-05",
+      "control_ms": "5.051375",
+      "mps_ms": "2.334708"
+    },
+    {
+      "rows": "896",
+      "repetition": "6",
+      "exact_words": "105761",
+      "total_words": "3670016",
+      "relative_l2": "1.04070597e-06",
+      "max_abs": "1.28746033e-05",
+      "control_ms": "5.075125",
+      "mps_ms": "2.321917"
+    },
+    {
+      "rows": "896",
+      "repetition": "7",
+      "exact_words": "105761",
+      "total_words": "3670016",
+      "relative_l2": "1.04070597e-06",
+      "max_abs": "1.28746033e-05",
+      "control_ms": "5.092583",
+      "mps_ms": "2.469333"
+    },
+    {
+      "rows": "166",
+      "repetition": "0",
+      "exact_words": "19575",
+      "total_words": "679936",
+      "relative_l2": "1.0395042e-06",
+      "max_abs": "1.02519989e-05",
+      "control_ms": "1.118250",
+      "mps_ms": "0.813125"
+    },
+    {
+      "rows": "166",
+      "repetition": "1",
+      "exact_words": "19575",
+      "total_words": "679936",
+      "relative_l2": "1.0395042e-06",
+      "max_abs": "1.02519989e-05",
+      "control_ms": "1.099542",
+      "mps_ms": "0.629708"
+    },
+    {
+      "rows": "166",
+      "repetition": "2",
+      "exact_words": "19575",
+      "total_words": "679936",
+      "relative_l2": "1.0395042e-06",
+      "max_abs": "1.02519989e-05",
+      "control_ms": "1.195792",
+      "mps_ms": "0.629458"
+    },
+    {
+      "rows": "166",
+      "repetition": "3",
+      "exact_words": "19575",
+      "total_words": "679936",
+      "relative_l2": "1.0395042e-06",
+      "max_abs": "1.02519989e-05",
+      "control_ms": "1.100375",
+      "mps_ms": "0.675375"
+    },
+    {
+      "rows": "166",
+      "repetition": "4",
+      "exact_words": "19575",
+      "total_words": "679936",
+      "relative_l2": "1.0395042e-06",
+      "max_abs": "1.02519989e-05",
+      "control_ms": "1.097917",
+      "mps_ms": "0.616125"
+    },
+    {
+      "rows": "166",
+      "repetition": "5",
+      "exact_words": "19575",
+      "total_words": "679936",
+      "relative_l2": "1.0395042e-06",
+      "max_abs": "1.02519989e-05",
+      "control_ms": "1.100750",
+      "mps_ms": "0.702250"
+    },
+    {
+      "rows": "166",
+      "repetition": "6",
+      "exact_words": "19575",
+      "total_words": "679936",
+      "relative_l2": "1.0395042e-06",
+      "max_abs": "1.02519989e-05",
+      "control_ms": "1.099417",
+      "mps_ms": "0.615500"
+    },
+    {
+      "rows": "166",
+      "repetition": "7",
+      "exact_words": "19575",
+      "total_words": "679936",
+      "relative_l2": "1.0395042e-06",
+      "max_abs": "1.02519989e-05",
+      "control_ms": "1.113625",
+      "mps_ms": "0.632750"
+    }
+  ]
+}
