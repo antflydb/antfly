@@ -881,7 +881,16 @@ pub fn chatMessages(a: std.mem.Allocator, request: Json) ![]generating.ChatMessa
                         const mime = part.object.get("mime_type") orelse return error.InvalidInferenceRequest;
                         const data = part.object.get("data") orelse return error.InvalidInferenceRequest;
                         if (mime != .string or data != .string) return error.InvalidInferenceRequest;
-                        out.* = .{ .media = .{ .mime_type = mime.string, .data = data.string } };
+                        if (data_uri.hasScheme(data.string)) {
+                            const parsed = data_uri.parseRequired(data.string) catch return error.InvalidInferenceMedia;
+                            if (!data_uri.mediaTypesCompatible(mime.string, parsed.media_type)) return error.InvalidInferenceMedia;
+                            out.* = .{ .media = .{
+                                .mime_type = parsed.media_type,
+                                .data = if (parsed.encoding == .base64) parsed.payload else data.string,
+                            } };
+                        } else {
+                            out.* = .{ .media = .{ .mime_type = mime.string, .data = data.string } };
+                        }
                     } else return error.UnsupportedInferenceFeature;
                 }
                 message.content = .{ .parts = typed };

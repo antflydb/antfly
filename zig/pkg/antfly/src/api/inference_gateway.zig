@@ -2756,6 +2756,11 @@ test "httpx inference gateway media MIME converts inline chat images and audio t
     try std.testing.expectEqualStrings("data:image/png;base64,iVBORw0KGgo=", parts[0].object.get("image_url").?.object.get("url").?.string);
     try std.testing.expectEqualStrings("AA==", parts[1].object.get("input_audio").?.object.get("data").?.string);
     try std.testing.expectEqualStrings("wav", parts[1].object.get("input_audio").?.object.get("format").?.string);
+    const typed = (try tasks.chatMessages(a, request))[0].content.?.parts;
+    try std.testing.expectEqualStrings("iVBORw0KGgo=", typed[0].media.data);
+    try std.testing.expectEqualStrings("audio/wav;charset=binary", typed[1].media.mime_type);
+    try std.testing.expectEqualStrings("AA==", typed[1].media.data);
+
     const embed = try std.json.parseFromSliceLeaky(Json, a,
         \\{"type":"media","mime_type":"image/png","data":"data:image/png;charset=binary;base64,iVBORw0KGgo="}
     , .{});
