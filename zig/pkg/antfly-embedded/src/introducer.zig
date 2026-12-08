@@ -2009,14 +2009,15 @@ fn addSingleTextFieldToBuilders(
     var streaming = if (replay == null and capture != null and field.text.len >= SourceCapture.stream_min_bytes and !reuse.repeated(.{ .field = field.source_field orelse field.field_name, .text = field.text, .signature = capture.?.signature })) analyzer.sourceStream(alloc, field.text) else null;
     defer if (streaming) |*stream| stream.deinit();
     const producer = if (capture == null and field.text.len >= 128) analyzer.tokenStream(field.text) else null;
-    var shared: ?AnalysisReuse.Lease = null;
-    if (replay == null and streaming == null and producer == null and reuse.entries.count() != 0) shared = try reuse.acquire(.{ .field = field.source_field orelse field.field_name, .text = field.text, .signature = try source_capture.signatureFor(analyzer) }, analyzer, capture != null);
-    defer if (shared) |held| held.release();
     var field_acc = FieldAcc.init(alloc);
     defer field_acc.deinit();
-    // Compiled contributions contain positions, but not original source spans.
-    // Source capture and document-local token leases must finish before this
-    // optional cross-document acceleration can replace analysis.
+    // When any binding can capture offsets, preserve local token sharing so
+    // sibling bindings reuse the one analysis that provides original spans.
+    const cached = !source_capture.active and replay == null and streaming == null and
+        try accumulateCachedContribution(doc_alloc, &field_acc, analyzer, field.text, profile, contribution_cache, repeatedContribution(contribution_uses, field, analyzer));
+    var shared: ?AnalysisReuse.Lease = null;
+    if (!cached and replay == null and streaming == null and producer == null and reuse.entries.count() != 0) shared = try reuse.acquire(.{ .field = field.source_field orelse field.field_name, .text = field.text, .signature = try source_capture.signatureFor(analyzer) }, analyzer, capture != null);
+    defer if (shared) |held| held.release();
     if (replay != null or streaming != null) {
         const Consumer = struct {
             a: Allocator,
@@ -2037,7 +2038,9 @@ fn addSingleTextFieldToBuilders(
             p.token_count +|= count;
             if (profile_timings) p.analyzer_ns +|= platform_time.monotonicNs() - analyzer_start_ns;
         }
-    } else if (capture == null and shared == null and try accumulateCachedContribution(doc_alloc, &field_acc, analyzer, field.text, profile, contribution_cache, repeatedContribution(contribution_uses, field, analyzer))) {
+    } else if (cached or (source_capture.active and capture == null and shared == null and
+        try accumulateCachedContribution(doc_alloc, &field_acc, analyzer, field.text, profile, contribution_cache, repeatedContribution(contribution_uses, field, analyzer))))
+    {
         // The cached term contribution already has exact norms and positions.
     } else if (producer) |stream| {
         const started = if (profile_timings) platform_time.monotonicNs() else 0;
@@ -2180,7 +2183,11 @@ fn accumulateAnalyzedField(a: Allocator, scratch: Allocator, fields: *std.String
         return;
     }
     const producer = if (capture == null and text.len >= 128) analyzer.tokenStream(text) else null;
-    const shared = if (producer == null and reuse.entries.count() != 0) try reuse.acquire(.{ .field = source_field, .text = text, .signature = try source_capture.signatureFor(analyzer) }, analyzer, capture != null) else null;
+    const can_share = producer == null and reuse.entries.count() != 0;
+    var shared: ?AnalysisReuse.Lease = if (source_capture.active and can_share)
+        try reuse.acquire(.{ .field = source_field, .text = text, .signature = try source_capture.signatureFor(analyzer) }, analyzer, capture != null)
+    else
+        null;
     defer if (shared) |held| held.release();
     if (capture == null and shared == null and contribution_cache != null and text.len >= contribution_cache_mod.minimum_input) {
         const existing = fields.getPtr(name);
@@ -2195,6 +2202,8 @@ fn accumulateAnalyzedField(a: Allocator, scratch: Allocator, fields: *std.String
             return;
         }
     }
+    if (!source_capture.active and can_share)
+        shared = try reuse.acquire(.{ .field = source_field, .text = text, .signature = try source_capture.signatureFor(analyzer) }, analyzer, false);
     if (producer) |stream| {
         const started = if (timings) platform_time.monotonicNs() else 0;
         const existing = fields.getPtr(name);

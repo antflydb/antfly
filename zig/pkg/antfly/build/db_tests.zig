@@ -743,6 +743,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "asset producer runtime accepts an unrequested boundary-model schema_version upgrade",
         "asset producer runtime batch path accepts an unrequested boundary-model schema_version upgrade",
         "graph artifact mappings can project accepted extractor identity",
+        "streamed full text projection reuses analyzed text across OCR proof revisions",
         "artifact seed extractor evidence is declared for row and envelope imports",
         "db artifact seed stores extractor provenance as user declared without inference",
         "document reader provenance marker is installed only for the v10 catalog floor",
