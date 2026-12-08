@@ -1,0 +1,1339 @@
+{
+  "host": "Wolfspider Apple M4 Max",
+  "checkpoint_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "tensors": {
+    "blk.0.attn_k.weight": 621388864,
+    "blk.0.attn_v.weight": 637622336
+  },
+  "input_width": 2816,
+  "output_width_per_tensor": 2048,
+  "activation_seed": 37,
+  "scope": "Metal MathModeSafe, exact FP32 ordered dot products, layer-zero Q4_0 K/V weights and deterministic FP32 input. Timed any needed activation packing and projection GPU commands together. Candidate outputs were checked by byte comparison for each rotation. Trials use standalone operators.",
+  "schedules": {
+    "vector-reuse": "Each shader lane loads the Q4 nibbles in groups of four through aligned 16-bit words and carries 8, 12 or 16 query rows.",
+    "threadgroup-grid": "Eight query rows per shader lane. Dispatch shape changes while the matrix layout and arithmetic order stay fixed.",
+    "weight-panels": "Threads cooperatively expand 4 or 8 consecutive Q4 blocks, then reuse shared FP32 values across prompt rows. K/V accumulation retains the scalar order.",
+    "weight-panel-staging": "Compare one- and two-block tiles with cooperative four-block and two-block layouts in which a staging lane loads the scale and all nibbles for its output column and block."
+  },
+  "profiles": {
+    "vector-reuse": {
+      "shader_sha256": "5e61cf4c730f6106fd4e607069a89e7edec89f3ff18053fb744db5c477218edc",
+      "harness_sha256": "8c0fc6601b52d842e91c196915b7a5c1a50320f11380497c63db227a090adbf4",
+      "rotations": 10,
+      "rows": {
+        "870": {
+          "scalar4": {
+            "exact_words_per_sample": 3563520,
+            "median_ms": 4.951874999999999,
+            "gpu_ms_by_rotation": [
+              5.010667,
+              4.95125,
+              4.950125,
+              4.95,
+              4.9525,
+              4.9505,
+              4.954042,
+              4.953833,
+              4.949875,
+              5.401083
+            ]
+          },
+          "packed8": {
+            "exact_words_per_sample": 3563520,
+            "median_ms": 4.291479000000001,
+            "gpu_ms_by_rotation": [
+              4.432917,
+              4.291458,
+              4.811625,
+              4.267958,
+              4.270625,
+              4.434042,
+              4.2915,
+              4.447375,
+              4.27175,
+              4.269875
+            ]
+          },
+          "words8": {
+            "exact_words_per_sample": 3563520,
+            "median_ms": 4.503937499999999,
+            "gpu_ms_by_rotation": [
+              4.5055,
+              4.50575,
+              4.483083,
+              4.508334,
+              4.508375,
+              4.510875,
+              4.498458,
+              4.483083,
+              4.495208,
+              4.502375
+            ]
+          },
+          "words12": {
+            "exact_words_per_sample": 3563520,
+            "median_ms": 4.760896,
+            "gpu_ms_by_rotation": [
+              4.924792,
+              4.824875,
+              4.75675,
+              4.765875,
+              4.75775,
+              4.761042,
+              4.76075,
+              4.756375,
+              4.767375,
+              4.752542
+            ]
+          },
+          "words16": {
+            "exact_words_per_sample": 3563520,
+            "median_ms": 4.976354499999999,
+            "gpu_ms_by_rotation": [
+              4.978667,
+              4.9805,
+              4.974042,
+              4.953542,
+              5.389,
+              4.968958,
+              5.088625,
+              4.959125,
+              4.946,
+              4.988125
+            ]
+          }
+        },
+        "896": {
+          "scalar4": {
+            "exact_words_per_sample": 3670016,
+            "median_ms": 5.0158125,
+            "gpu_ms_by_rotation": [
+              5.014042,
+              5.042917,
+              5.016375,
+              5.017667,
+              5.014375,
+              5.014333,
+              5.016,
+              5.015625,
+              5.417958,
+              5.014625
+            ]
+          },
+          "packed8": {
+            "exact_words_per_sample": 3670016,
+            "median_ms": 4.2784585,
+            "gpu_ms_by_rotation": [
+              4.27425,
+              4.302583,
+              4.27925,
+              4.275125,
+              4.43875,
+              4.280917,
+              4.300375,
+              4.27475,
+              4.277667,
+              4.2755
+            ]
+          },
+          "words8": {
+            "exact_words_per_sample": 3670016,
+            "median_ms": 4.505333500000001,
+            "gpu_ms_by_rotation": [
+              4.508167,
+              4.5025,
+              4.776375,
+              4.500375,
+              4.512375,
+              4.501375,
+              4.501458,
+              4.670875,
+              4.502292,
+              4.820875
+            ]
+          },
+          "words12": {
+            "exact_words_per_sample": 3670016,
+            "median_ms": 4.771875,
+            "gpu_ms_by_rotation": [
+              4.9475,
+              4.77325,
+              4.7675,
+              4.763,
+              4.7705,
+              4.766125,
+              4.775875,
+              4.7785,
+              4.7695,
+              4.780042
+            ]
+          },
+          "words16": {
+            "exact_words_per_sample": 3670016,
+            "median_ms": 5.096604,
+            "gpu_ms_by_rotation": [
+              5.128875,
+              5.074958,
+              5.0835,
+              5.529875,
+              5.094833,
+              5.359125,
+              5.13125,
+              5.089917,
+              5.098375,
+              5.06175
+            ]
+          }
+        },
+        "166": {
+          "scalar4": {
+            "exact_words_per_sample": 679936,
+            "median_ms": 1.0896664999999999,
+            "gpu_ms_by_rotation": [
+              1.089583,
+              1.088708,
+              1.117292,
+              1.08975,
+              1.09175,
+              1.089208,
+              1.089375,
+              1.089792,
+              1.089958,
+              1.089417
+            ]
+          },
+          "packed8": {
+            "exact_words_per_sample": 679936,
+            "median_ms": 0.94925,
+            "gpu_ms_by_rotation": [
+              0.949208,
+              0.949417,
+              1.14075,
+              0.949125,
+              0.9485,
+              0.949042,
+              0.948625,
+              1.219792,
+              0.949375,
+              0.949292
+            ]
+          },
+          "words8": {
+            "exact_words_per_sample": 679936,
+            "median_ms": 1.0045,
+            "gpu_ms_by_rotation": [
+              1.004125,
+              1.003875,
+              1.003625,
+              1.003875,
+              1.004875,
+              1.005125,
+              1.005167,
+              1.005333,
+              1.003375,
+              1.004917
+            ]
+          },
+          "words12": {
+            "exact_words_per_sample": 679936,
+            "median_ms": 0.9926459999999999,
+            "gpu_ms_by_rotation": [
+              0.993875,
+              0.990625,
+              0.993792,
+              0.992875,
+              0.992,
+              0.994333,
+              0.989875,
+              0.992417,
+              1.000875,
+              0.992375
+            ]
+          },
+          "words16": {
+            "exact_words_per_sample": 679936,
+            "median_ms": 1.31725,
+            "gpu_ms_by_rotation": [
+              1.317167,
+              1.317333,
+              1.315125,
+              1.318542,
+              1.312958,
+              1.318917,
+              1.316125,
+              1.3225,
+              1.314625,
+              1.318583
+            ]
+          }
+        }
+      }
+    },
+    "threadgroup-grid": {
+      "shader_sha256": "99c0205cf7aab526851f87be0505fb7b4f3dd076b78ce7519fbe87bfb55c5cb7",
+      "harness_sha256": "64e17fd135bee6c864b26a58544408b3866872309ea09524e21de44d41575bf4",
+      "rotations": 9,
+      "rows": {
+        "870": {
+          "scalar4": {
+            "exact_words_per_sample": 3563520,
+            "median_ms": 4.950125,
+            "gpu_ms_by_rotation": [
+              4.950125,
+              4.95075,
+              4.949375,
+              4.950125,
+              4.958833,
+              4.948667,
+              4.95,
+              4.9505,
+              4.949792
+            ]
+          },
+          "packed8-8x8": {
+            "exact_words_per_sample": 3563520,
+            "median_ms": 4.271833,
+            "gpu_ms_by_rotation": [
+              4.27175,
+              4.290625,
+              4.269958,
+              4.272792,
+              4.273917,
+              4.268042,
+              4.271833,
+              4.821375,
+              4.2715
+            ]
+          },
+          "packed8-32x2": {
+            "exact_words_per_sample": 3563520,
+            "median_ms": 4.67825,
+            "gpu_ms_by_rotation": [
+              4.679208,
+              4.843625,
+              4.667209,
+              4.886375,
+              4.67275,
+              4.67825,
+              4.672375,
+              4.665458,
+              4.683833
+            ]
+          },
+          "packed8-16x4": {
+            "exact_words_per_sample": 3563520,
+            "median_ms": 4.233625,
+            "gpu_ms_by_rotation": [
+              4.2375,
+              4.236792,
+              4.239125,
+              4.231042,
+              4.231625,
+              4.22925,
+              4.427625,
+              4.233083,
+              4.233625
+            ]
+          },
+          "packed8-4x16": {
+            "exact_words_per_sample": 3563520,
+            "median_ms": 4.46275,
+            "gpu_ms_by_rotation": [
+              4.4585,
+              4.463625,
+              4.46275,
+              4.461458,
+              4.468,
+              4.887,
+              4.467583,
+              4.4605,
+              4.4585
+            ]
+          },
+          "packed8-2x32": {
+            "exact_words_per_sample": 3563520,
+            "median_ms": 8.79675,
+            "gpu_ms_by_rotation": [
+              9.07,
+              8.80475,
+              8.738,
+              8.589958,
+              8.81125,
+              8.79675,
+              8.764625,
+              8.71775,
+              8.89675
+            ]
+          },
+          "packed8-32x4": {
+            "exact_words_per_sample": 3563520,
+            "median_ms": 4.679083,
+            "gpu_ms_by_rotation": [
+              4.653625,
+              4.679083,
+              5.139125,
+              4.69325,
+              4.653667,
+              4.703167,
+              4.666875,
+              4.686875,
+              4.663583
+            ]
+          },
+          "packed8-16x8": {
+            "exact_words_per_sample": 3563520,
+            "median_ms": 4.210417,
+            "gpu_ms_by_rotation": [
+              4.197833,
+              4.237125,
+              4.169708,
+              4.234875,
+              4.224292,
+              4.210417,
+              4.201375,
+              4.167042,
+              4.227958
+            ]
+          },
+          "packed8-8x16": {
+            "exact_words_per_sample": 3563520,
+            "median_ms": 4.281833,
+            "gpu_ms_by_rotation": [
+              4.282625,
+              4.591875,
+              4.281833,
+              4.278625,
+              4.450375,
+              4.2755,
+              4.275083,
+              4.276625,
+              4.417625
+            ]
+          }
+        },
+        "896": {
+          "scalar4": {
+            "exact_words_per_sample": 3670016,
+            "median_ms": 5.017,
+            "gpu_ms_by_rotation": [
+              5.527833,
+              5.094833,
+              5.01425,
+              5.017,
+              5.226125,
+              5.014875,
+              5.013542,
+              5.01475,
+              5.0175
+            ]
+          },
+          "packed8-8x8": {
+            "exact_words_per_sample": 3670016,
+            "median_ms": 4.276292,
+            "gpu_ms_by_rotation": [
+              4.276,
+              4.295167,
+              4.27475,
+              4.2765,
+              4.318042,
+              4.276292,
+              4.273667,
+              4.447708,
+              4.275042
+            ]
+          },
+          "packed8-32x2": {
+            "exact_words_per_sample": 3670016,
+            "median_ms": 4.754042,
+            "gpu_ms_by_rotation": [
+              4.759667,
+              4.74525,
+              4.878833,
+              4.756375,
+              4.754042,
+              4.753292,
+              4.75025,
+              4.754083,
+              4.745208
+            ]
+          },
+          "packed8-16x4": {
+            "exact_words_per_sample": 3670016,
+            "median_ms": 4.244875,
+            "gpu_ms_by_rotation": [
+              4.242375,
+              4.244875,
+              4.247125,
+              4.2445,
+              4.241833,
+              4.245,
+              4.248875,
+              4.244625,
+              4.2525
+            ]
+          },
+          "packed8-4x16": {
+            "exact_words_per_sample": 3670016,
+            "median_ms": 4.490917,
+            "gpu_ms_by_rotation": [
+              4.488833,
+              4.914625,
+              4.490375,
+              4.490625,
+              4.984875,
+              4.49225,
+              4.753542,
+              4.488375,
+              4.490917
+            ]
+          },
+          "packed8-2x32": {
+            "exact_words_per_sample": 3670016,
+            "median_ms": 9.357625,
+            "gpu_ms_by_rotation": [
+              9.361458,
+              9.357625,
+              9.358167,
+              9.499833,
+              9.305625,
+              9.3275,
+              9.3425,
+              9.253792,
+              9.61625
+            ]
+          },
+          "packed8-32x4": {
+            "exact_words_per_sample": 3670016,
+            "median_ms": 4.756208,
+            "gpu_ms_by_rotation": [
+              4.76325,
+              4.768333,
+              4.75025,
+              4.756625,
+              4.7435,
+              4.743875,
+              5.327584,
+              4.743875,
+              4.756208
+            ]
+          },
+          "packed8-16x8": {
+            "exact_words_per_sample": 3670016,
+            "median_ms": 4.245083,
+            "gpu_ms_by_rotation": [
+              4.245083,
+              4.2425,
+              4.401958,
+              4.2445,
+              4.244458,
+              4.422333,
+              4.2455,
+              4.245833,
+              4.2395
+            ]
+          },
+          "packed8-8x16": {
+            "exact_words_per_sample": 3670016,
+            "median_ms": 4.296542,
+            "gpu_ms_by_rotation": [
+              4.297875,
+              4.296458,
+              4.307,
+              4.296542,
+              4.292125,
+              4.305917,
+              4.290875,
+              4.295375,
+              4.34375
+            ]
+          }
+        },
+        "166": {
+          "scalar4": {
+            "exact_words_per_sample": 679936,
+            "median_ms": 1.089625,
+            "gpu_ms_by_rotation": [
+              1.089625,
+              1.089083,
+              1.089042,
+              1.090125,
+              1.089875,
+              1.090167,
+              1.089542,
+              1.090625,
+              1.0895
+            ]
+          },
+          "packed8-8x8": {
+            "exact_words_per_sample": 679936,
+            "median_ms": 0.949625,
+            "gpu_ms_by_rotation": [
+              0.94975,
+              0.949375,
+              0.949625,
+              0.948875,
+              0.949375,
+              0.950625,
+              1.087,
+              0.948833,
+              0.949875
+            ]
+          },
+          "packed8-32x2": {
+            "exact_words_per_sample": 679936,
+            "median_ms": 0.937625,
+            "gpu_ms_by_rotation": [
+              0.9385,
+              0.938375,
+              0.936625,
+              0.937583,
+              0.937375,
+              0.937625,
+              0.942625,
+              0.937583,
+              0.9385
+            ]
+          },
+          "packed8-16x4": {
+            "exact_words_per_sample": 679936,
+            "median_ms": 0.950625,
+            "gpu_ms_by_rotation": [
+              0.950458,
+              0.951417,
+              0.950375,
+              0.95,
+              0.950875,
+              0.950625,
+              0.949792,
+              0.951667,
+              0.951
+            ]
+          },
+          "packed8-4x16": {
+            "exact_words_per_sample": 679936,
+            "median_ms": 0.970875,
+            "gpu_ms_by_rotation": [
+              0.972583,
+              0.971542,
+              0.970542,
+              0.970875,
+              0.969625,
+              0.970125,
+              0.9695,
+              0.97225,
+              0.972375
+            ]
+          },
+          "packed8-2x32": {
+            "exact_words_per_sample": 679936,
+            "median_ms": 1.479542,
+            "gpu_ms_by_rotation": [
+              1.479542,
+              1.479375,
+              1.47925,
+              1.477667,
+              1.482,
+              1.480167,
+              1.47925,
+              1.483208,
+              1.486625
+            ]
+          },
+          "packed8-32x4": {
+            "exact_words_per_sample": 679936,
+            "median_ms": 1.065959,
+            "gpu_ms_by_rotation": [
+              1.150208,
+              1.065959,
+              1.065583,
+              1.064125,
+              1.067,
+              1.065333,
+              1.066,
+              1.06525,
+              1.066958
+            ]
+          },
+          "packed8-16x8": {
+            "exact_words_per_sample": 679936,
+            "median_ms": 0.875875,
+            "gpu_ms_by_rotation": [
+              0.879833,
+              0.875875,
+              0.875833,
+              0.877875,
+              0.875667,
+              0.875375,
+              0.876042,
+              0.91075,
+              0.875375
+            ]
+          },
+          "packed8-8x16": {
+            "exact_words_per_sample": 679936,
+            "median_ms": 0.958208,
+            "gpu_ms_by_rotation": [
+              0.958208,
+              0.95925,
+              0.956875,
+              1.103875,
+              0.958,
+              0.959708,
+              0.958042,
+              0.958083,
+              0.95825
+            ]
+          }
+        }
+      }
+    },
+    "weight-panels": {
+      "shader_sha256": "491e2b4a2761842046d85f1cfc16ea56408a7b3b02596de2600a7bb361e107c2",
+      "harness_sha256": "ca7e228d0fcccaf2550aefd40faba152dc063b62cabe8c0503f94d4b5a49f354",
+      "rotations": 6,
+      "rows": {
+        "870": {
+          "scalar4": {
+            "exact_words_per_sample": 3563520,
+            "median_ms": 4.948917,
+            "gpu_ms_by_rotation": [
+              4.949042,
+              4.947375,
+              4.947084,
+              4.948792,
+              5.286708,
+              4.974417
+            ]
+          },
+          "packed8": {
+            "exact_words_per_sample": 3563520,
+            "median_ms": 4.220667000000001,
+            "gpu_ms_by_rotation": [
+              4.220792,
+              4.236792,
+              4.218083,
+              4.220542,
+              4.19025,
+              4.641
+            ]
+          },
+          "panels-8x4": {
+            "exact_words_per_sample": 3563520,
+            "median_ms": 4.0951875,
+            "gpu_ms_by_rotation": [
+              4.273125,
+              4.09125,
+              4.072625,
+              4.096875,
+              4.095917,
+              4.094458
+            ]
+          },
+          "panels-8x8": {
+            "exact_words_per_sample": 3563520,
+            "median_ms": 6.031896,
+            "gpu_ms_by_rotation": [
+              6.40575,
+              6.237125,
+              6.031917,
+              6.006875,
+              6.031875,
+              5.99975
+            ]
+          },
+          "panels-16x4": {
+            "exact_words_per_sample": 3563520,
+            "median_ms": 4.1243545,
+            "gpu_ms_by_rotation": [
+              4.129458,
+              4.124792,
+              4.468542,
+              4.120458,
+              4.123917,
+              4.120458
+            ]
+          },
+          "panels-16x8": {
+            "exact_words_per_sample": 3563520,
+            "median_ms": 7.171333499999999,
+            "gpu_ms_by_rotation": [
+              7.169542,
+              7.173125,
+              7.146,
+              7.280375,
+              7.196792,
+              7.166792
+            ]
+          }
+        },
+        "896": {
+          "scalar4": {
+            "exact_words_per_sample": 3670016,
+            "median_ms": 5.016479,
+            "gpu_ms_by_rotation": [
+              5.016958,
+              5.014375,
+              5.018292,
+              5.015125,
+              5.016,
+              5.49225
+            ]
+          },
+          "packed8": {
+            "exact_words_per_sample": 3670016,
+            "median_ms": 4.228375,
+            "gpu_ms_by_rotation": [
+              4.234625,
+              4.24425,
+              4.22825,
+              4.2285,
+              4.225625,
+              4.224875
+            ]
+          },
+          "panels-8x4": {
+            "exact_words_per_sample": 3670016,
+            "median_ms": 4.1054375,
+            "gpu_ms_by_rotation": [
+              4.112583,
+              4.157667,
+              4.093417,
+              4.106125,
+              4.100875,
+              4.10475
+            ]
+          },
+          "panels-8x8": {
+            "exact_words_per_sample": 3670016,
+            "median_ms": 6.0689375000000005,
+            "gpu_ms_by_rotation": [
+              6.06675,
+              6.11975,
+              6.306417,
+              6.071125,
+              6.06475,
+              6.043583
+            ]
+          },
+          "panels-16x4": {
+            "exact_words_per_sample": 3670016,
+            "median_ms": 4.1271664999999995,
+            "gpu_ms_by_rotation": [
+              4.124042,
+              4.128208,
+              4.135,
+              4.561375,
+              4.125333,
+              4.126125
+            ]
+          },
+          "panels-16x8": {
+            "exact_words_per_sample": 3670016,
+            "median_ms": 7.23925,
+            "gpu_ms_by_rotation": [
+              7.2345,
+              7.228792,
+              7.244,
+              7.253625,
+              7.503625,
+              7.21775
+            ]
+          }
+        },
+        "166": {
+          "scalar4": {
+            "exact_words_per_sample": 679936,
+            "median_ms": 1.0893540000000002,
+            "gpu_ms_by_rotation": [
+              1.092125,
+              1.089625,
+              1.088666,
+              1.08875,
+              1.090125,
+              1.089083
+            ]
+          },
+          "packed8": {
+            "exact_words_per_sample": 679936,
+            "median_ms": 0.875896,
+            "gpu_ms_by_rotation": [
+              0.876,
+              0.875583,
+              0.875917,
+              0.8755,
+              0.876042,
+              0.875875
+            ]
+          },
+          "panels-8x4": {
+            "exact_words_per_sample": 679936,
+            "median_ms": 0.925854,
+            "gpu_ms_by_rotation": [
+              0.925208,
+              0.926625,
+              0.925833,
+              0.925833,
+              0.925875,
+              0.926833
+            ]
+          },
+          "panels-8x8": {
+            "exact_words_per_sample": 679936,
+            "median_ms": 1.2413539999999998,
+            "gpu_ms_by_rotation": [
+              1.239708,
+              1.241375,
+              1.241333,
+              1.238542,
+              1.2415,
+              1.242
+            ]
+          },
+          "panels-16x4": {
+            "exact_words_per_sample": 679936,
+            "median_ms": 0.9339375000000001,
+            "gpu_ms_by_rotation": [
+              0.933875,
+              0.93575,
+              0.933625,
+              0.934,
+              0.976625,
+              0.933625
+            ]
+          },
+          "panels-16x8": {
+            "exact_words_per_sample": 679936,
+            "median_ms": 1.4380415,
+            "gpu_ms_by_rotation": [
+              1.43825,
+              1.437375,
+              1.4395,
+              1.437833,
+              1.584625,
+              1.435542
+            ]
+          }
+        }
+      }
+    },
+    "weight-panel-staging": {
+      "shader_sha256": "90283b2edc613bcf76efef6ebe79474a64072f89c1ad1a4857a9a442ce0c1929",
+      "harness_sha256": "d8e1ba4ff932317a4c8e8ffa1b6c1bd4f1a6e175ac1eb286528e7e4164f5a12d",
+      "rotations": 9,
+      "rows": {
+        "870": {
+          "scalar4": {
+            "exact_words_per_sample": 3563520,
+            "median_ms": 4.950833,
+            "gpu_ms_by_rotation": [
+              4.985,
+              4.950333,
+              4.959167,
+              5.339625,
+              4.952166,
+              4.949,
+              4.95075,
+              4.948125,
+              4.950833
+            ]
+          },
+          "packed8": {
+            "exact_words_per_sample": 3563520,
+            "median_ms": 4.214,
+            "gpu_ms_by_rotation": [
+              4.215875,
+              4.209375,
+              4.421333,
+              4.180125,
+              4.216917,
+              4.220542,
+              4.19275,
+              4.179917,
+              4.214
+            ]
+          },
+          "panels-8x1": {
+            "exact_words_per_sample": 3563520,
+            "median_ms": 4.157458,
+            "gpu_ms_by_rotation": [
+              4.157458,
+              4.16375,
+              4.18325,
+              4.154375,
+              4.157458,
+              4.157333,
+              4.158,
+              4.15325,
+              4.321958
+            ]
+          },
+          "panels-8x2": {
+            "exact_words_per_sample": 3563520,
+            "median_ms": 4.107833,
+            "gpu_ms_by_rotation": [
+              4.105875,
+              4.106667,
+              4.111,
+              4.110125,
+              4.101417,
+              4.102625,
+              4.107833,
+              4.473208,
+              4.11125
+            ]
+          },
+          "panels-16x1": {
+            "exact_words_per_sample": 3563520,
+            "median_ms": 4.195042,
+            "gpu_ms_by_rotation": [
+              4.229584,
+              4.421042,
+              4.193333,
+              4.195042,
+              4.191292,
+              4.1915,
+              4.549042,
+              4.200083,
+              4.186125
+            ]
+          },
+          "panels-16x2": {
+            "exact_words_per_sample": 3563520,
+            "median_ms": 4.109125,
+            "gpu_ms_by_rotation": [
+              4.15825,
+              4.112167,
+              4.112125,
+              4.109125,
+              4.107625,
+              4.106625,
+              4.119042,
+              4.104375,
+              4.108458
+            ]
+          },
+          "panels-8x4-block": {
+            "exact_words_per_sample": 3563520,
+            "median_ms": 4.043,
+            "gpu_ms_by_rotation": [
+              4.045375,
+              4.043,
+              4.04425,
+              4.041625,
+              4.043417,
+              4.040375,
+              4.437958,
+              4.040333,
+              4.038625
+            ]
+          },
+          "panels-16x4-block": {
+            "exact_words_per_sample": 3563520,
+            "median_ms": 3.991625,
+            "gpu_ms_by_rotation": [
+              3.993875,
+              3.99075,
+              3.991625,
+              3.9915,
+              3.994,
+              4.45375,
+              3.996125,
+              3.989625,
+              3.988375
+            ]
+          },
+          "panels-16x2-block": {
+            "exact_words_per_sample": 3563520,
+            "median_ms": 3.990292,
+            "gpu_ms_by_rotation": [
+              3.9935,
+              3.993958,
+              3.990292,
+              3.989875,
+              4.298875,
+              3.992708,
+              3.989125,
+              3.990208,
+              3.986917
+            ]
+          }
+        },
+        "896": {
+          "scalar4": {
+            "exact_words_per_sample": 3670016,
+            "median_ms": 5.01525,
+            "gpu_ms_by_rotation": [
+              5.188625,
+              5.01525,
+              5.014625,
+              5.014125,
+              5.017,
+              5.415417,
+              5.019333,
+              5.014375,
+              5.0135
+            ]
+          },
+          "packed8": {
+            "exact_words_per_sample": 3670016,
+            "median_ms": 4.227375,
+            "gpu_ms_by_rotation": [
+              4.226167,
+              4.24425,
+              4.227042,
+              4.226875,
+              4.355792,
+              4.241875,
+              4.227667,
+              4.227375,
+              4.225458
+            ]
+          },
+          "panels-8x1": {
+            "exact_words_per_sample": 3670016,
+            "median_ms": 4.181875,
+            "gpu_ms_by_rotation": [
+              4.18475,
+              4.179458,
+              4.163875,
+              4.700333,
+              4.190583,
+              4.181875,
+              4.177833,
+              4.177917,
+              4.18375
+            ]
+          },
+          "panels-8x2": {
+            "exact_words_per_sample": 3670016,
+            "median_ms": 4.124792,
+            "gpu_ms_by_rotation": [
+              4.123042,
+              4.123583,
+              4.122125,
+              4.12675,
+              4.124792,
+              4.122875,
+              4.12975,
+              4.125958,
+              4.127042
+            ]
+          },
+          "panels-16x1": {
+            "exact_words_per_sample": 3670016,
+            "median_ms": 4.216042,
+            "gpu_ms_by_rotation": [
+              4.21925,
+              4.212583,
+              4.213208,
+              4.602917,
+              4.21925,
+              4.214583,
+              4.216042,
+              4.212375,
+              4.218875
+            ]
+          },
+          "panels-16x2": {
+            "exact_words_per_sample": 3670016,
+            "median_ms": 4.127167,
+            "gpu_ms_by_rotation": [
+              4.12675,
+              4.1675,
+              4.428125,
+              4.127167,
+              4.127417,
+              4.122917,
+              4.125208,
+              4.125125,
+              4.671125
+            ]
+          },
+          "panels-8x4-block": {
+            "exact_words_per_sample": 3670016,
+            "median_ms": 4.06475,
+            "gpu_ms_by_rotation": [
+              4.4555,
+              4.088208,
+              4.06625,
+              4.054667,
+              4.063875,
+              4.0605,
+              4.057708,
+              4.44725,
+              4.06475
+            ]
+          },
+          "panels-16x4-block": {
+            "exact_words_per_sample": 3670016,
+            "median_ms": 4.005792,
+            "gpu_ms_by_rotation": [
+              4.014125,
+              4.005792,
+              4.005958,
+              3.997583,
+              4.004375,
+              4.006583,
+              4.002917,
+              4.048125,
+              4.003125
+            ]
+          },
+          "panels-16x2-block": {
+            "exact_words_per_sample": 3670016,
+            "median_ms": 4.0055,
+            "gpu_ms_by_rotation": [
+              4.00375,
+              4.005,
+              4.009083,
+              4.002792,
+              4.004792,
+              4.0055,
+              4.1295,
+              4.015,
+              4.009125
+            ]
+          }
+        },
+        "166": {
+          "scalar4": {
+            "exact_words_per_sample": 679936,
+            "median_ms": 1.08925,
+            "gpu_ms_by_rotation": [
+              1.088458,
+              1.089625,
+              1.089125,
+              1.089417,
+              1.088917,
+              1.088625,
+              1.090833,
+              1.089875,
+              1.08925
+            ]
+          },
+          "packed8": {
+            "exact_words_per_sample": 679936,
+            "median_ms": 0.875917,
+            "gpu_ms_by_rotation": [
+              0.875375,
+              0.8765,
+              0.875708,
+              0.875417,
+              0.915167,
+              0.876458,
+              0.875917,
+              0.876292,
+              0.875625
+            ]
+          },
+          "panels-8x1": {
+            "exact_words_per_sample": 679936,
+            "median_ms": 0.932875,
+            "gpu_ms_by_rotation": [
+              0.932167,
+              0.933375,
+              0.933208,
+              0.979,
+              0.932875,
+              0.932083,
+              0.932625,
+              0.93275,
+              0.933667
+            ]
+          },
+          "panels-8x2": {
+            "exact_words_per_sample": 679936,
+            "median_ms": 0.925333,
+            "gpu_ms_by_rotation": [
+              0.924792,
+              0.925042,
+              0.926333,
+              0.925875,
+              0.925833,
+              0.926083,
+              0.925,
+              0.925167,
+              0.925333
+            ]
+          },
+          "panels-16x1": {
+            "exact_words_per_sample": 679936,
+            "median_ms": 0.940083,
+            "gpu_ms_by_rotation": [
+              0.939375,
+              0.940083,
+              0.940625,
+              0.93825,
+              1.077833,
+              0.94425,
+              0.940417,
+              0.938625,
+              0.939708
+            ]
+          },
+          "panels-16x2": {
+            "exact_words_per_sample": 679936,
+            "median_ms": 0.924042,
+            "gpu_ms_by_rotation": [
+              0.923958,
+              0.923125,
+              0.9245,
+              0.923875,
+              0.924375,
+              0.928917,
+              0.924042,
+              0.924417,
+              0.9235
+            ]
+          },
+          "panels-8x4-block": {
+            "exact_words_per_sample": 679936,
+            "median_ms": 0.916625,
+            "gpu_ms_by_rotation": [
+              0.915917,
+              0.918,
+              0.915792,
+              0.916875,
+              0.9175,
+              0.9175,
+              0.91575,
+              0.916375,
+              0.916625
+            ]
+          },
+          "panels-16x4-block": {
+            "exact_words_per_sample": 679936,
+            "median_ms": 0.90375,
+            "gpu_ms_by_rotation": [
+              1.152167,
+              0.903667,
+              0.90275,
+              0.90375,
+              0.903417,
+              0.904125,
+              0.902875,
+              1.159292,
+              0.90425
+            ]
+          },
+          "panels-16x2-block": {
+            "exact_words_per_sample": 679936,
+            "median_ms": 0.905,
+            "gpu_ms_by_rotation": [
+              0.906792,
+              0.901917,
+              0.902083,
+              0.906333,
+              0.902875,
+              0.905,
+              0.901875,
+              0.90625,
+              0.90525
+            ]
+          }
+        }
+      }
+    }
+  },
+  "decision": "The fastest block staging saves approximately 1 ms on a full paired projection versus the shipped scalar-four arm. Applying the isolated per-call medians to 100 full and 25 tail K/V dispatches would save roughly 0.106 s on 3,750-token prefill. The isolated result did not advance to a full package or longer generation."
+}
