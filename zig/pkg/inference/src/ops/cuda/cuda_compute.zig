@@ -28357,7 +28357,11 @@ fn tryPreparedQ4Wmma(
         direct_selection == null and platform.env.getenv("ANTFLY_INFERENCE_CUDA_PREPARED_Q4_WMMA_TILED") == null,
     );
     const wide_overlap = overlap and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_PREPARED_Q4_WMMA_WIDE_ASYNC");
-    const schedule: kernels_mod.KernelModule.PreparedQ4WmmaSchedule = if (wide_overlap and self.kernels.hasPreparedQ4Wmma(.wide_overlapped))
+    const fused_q4 = overlap and packed_weight.ptr % 8 == 0 and
+        platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_PREPARED_Q4_WMMA_FUSED_WEIGHT");
+    const schedule: kernels_mod.KernelModule.PreparedQ4WmmaSchedule = if (fused_q4 and self.kernels.hasPreparedQ4Wmma(.fused_q4))
+        .fused_q4
+    else if (wide_overlap and self.kernels.hasPreparedQ4Wmma(.wide_overlapped))
         .wide_overlapped
     else if (overlap and self.kernels.hasPreparedQ4Wmma(.overlapped))
         .overlapped
@@ -28370,7 +28374,7 @@ fn tryPreparedQ4Wmma(
         self.kernels.attention_match_repeat or !self.kernels.hasPreparedQ4Wmma(schedule) or
         (schedule == .direct and !platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_PREPARED_Q4_WMMA")) or dst.ptr % 32 != 0) return false;
     const layout = kernels_mod.KernelModule.PreparedQ4Wmma.plan(rows, width, columns) orelse return false;
-    var scratch = allocDeviceBufferWithRole(self, layout.input_bytes + layout.weight_bytes, .optional, .operation_scratch) catch |err| switch (err) {
+    var scratch = allocDeviceBufferWithRole(self, schedule.scratchBytes(layout), .optional, .operation_scratch) catch |err| switch (err) {
         error.ResourceLimitExceeded, error.CudaMemoryLimitExceeded => return false,
         else => return err,
     };

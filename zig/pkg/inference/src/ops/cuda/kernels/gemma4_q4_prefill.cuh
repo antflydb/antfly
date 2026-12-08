@@ -4,6 +4,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <mma.h>
+#include <type_traits>
 
 // Reads the original GGUF blocks: no persistent repacked weight copy.
 // Same 64x32 output tile, BF16 rounding and chronological 16-wide WMMA
@@ -217,9 +218,10 @@ extern "C" __global__ void antfly_pack_q4_hmma_bf16_rows_transpose_n16(__nv_bflo
 }
 
 // Fill the next operand tile while each warp updates its output fragments.
-template<unsigned RowTiles, unsigned ColTiles>
+template<unsigned RowTiles, unsigned ColTiles, bool PackQ4 = false>
 static __device__ __forceinline__ void project_prepared_bf16_wmma_async(float *output, const __nv_bfloat16 *input,
-    const __nv_bfloat16 *weight, unsigned rows, unsigned width, unsigned columns) {
+    const __nv_bfloat16 *weight, const unsigned char *packed,
+    unsigned rows, unsigned width, unsigned columns) {
     using namespace nvcuda::wmma;
     constexpr unsigned M = RowTiles * 32u, N = ColTiles * 64u, K = 32u;
     constexpr unsigned threads = 256u, copy_elements = 8u;
@@ -242,14 +244,51 @@ static __device__ __forceinline__ void project_prepared_bf16_wmma_async(float *o
             const bool present = token < padded_rows && position < width;
             copy_async(staged_a[index] + i, present ? input + token * width + position : input, present);
         }
-        for (unsigned i = tid * copy_elements; i < K * N; i += threads * copy_elements) {
-            const unsigned position = k + i / N, feature = nb + i % N;
-            const bool present = position < width && feature < columns;
-            copy_async(staged_b[index] + i, present ? weight + position * columns + feature : weight, present);
+        if constexpr (PackQ4) {
+            // Q4 values are stored in a separate plane from the exact half scales.
+            // Each lane expands eight low and eight high nibbles into aligned
+            // column-major shared vectors consumed by the same BF16 MMA steps.
+            const unsigned blocks_per_column = width / 32u;
+            const unsigned scale_bytes = columns * blocks_per_column * 2u;
+            struct alignas(16) Bf16Vector { __nv_bfloat162 pair[4]; };
+            for (unsigned group = tid; group < N * 2u; group += threads) {
+                const unsigned tile_column = group / 2u;
+                const unsigned feature = nb + tile_column;
+                const unsigned offset = group % 2u * 8u;
+                float scale = 0.0f;
+                unsigned long long codes = 0ull;
+                if (feature < columns) {
+                    const unsigned block = feature * blocks_per_column + k / 32u;
+                    scale = __half2float(termite_half_from_le(packed + 2u * block));
+                    const auto* values = reinterpret_cast<const unsigned long long*>(
+                        packed + scale_bytes + 16u * block + offset);
+                    codes = *values;
+                }
+                Bf16Vector low{}, high{};
+                #pragma unroll
+                for (unsigned i = 0; i < 4u; ++i) {
+                    const unsigned q0 = static_cast<unsigned>(codes >> (16u*i));
+                    const unsigned q1 = q0 >> 8u;
+                    low.pair[i] = __floats2bfloat162_rn((float(int(q0 & 15u) - 8) * scale),
+                        (float(int(q1 & 15u) - 8) * scale));
+                    high.pair[i] = __floats2bfloat162_rn((float(int((q0 >> 4u) & 15u) - 8) * scale),
+                        (float(int((q1 >> 4u) & 15u) - 8) * scale));
+                }
+                auto* dst = staged_b[index] + tile_column * K + offset;
+                *reinterpret_cast<Bf16Vector*>(dst) = low;
+                *reinterpret_cast<Bf16Vector*>(dst + 16u) = high;
+            }
+        } else {
+            for (unsigned i = tid * copy_elements; i < K * N; i += threads * copy_elements) {
+                const unsigned position = k + i / N, feature = nb + i % N;
+                const bool present = position < width && feature < columns;
+                copy_async(staged_b[index] + i, present ? weight + position * columns + feature : weight, present);
+            }
         }
         asm volatile("cp.async.commit_group;" ::: "memory");
     };
 
+    using WeightLayout = std::conditional_t<PackQ4, col_major, row_major>;
     fragment<accumulator,16,16,16,float> accum[RowTiles][ColTiles];
     #pragma unroll
     for (unsigned m = 0; m < RowTiles; ++m) {
@@ -266,13 +305,18 @@ static __device__ __forceinline__ void project_prepared_bf16_wmma_async(float *o
         #pragma unroll
         for (unsigned step = 0; step < K; step += 16u) {
             fragment<matrix_a,16,16,16,__nv_bfloat16,row_major> a[RowTiles];
-            fragment<matrix_b,16,16,16,__nv_bfloat16,row_major> b[ColTiles];
+            fragment<matrix_b,16,16,16,__nv_bfloat16,WeightLayout> b[ColTiles];
             #pragma unroll
             for (unsigned m = 0; m < RowTiles; ++m)
                 load_matrix_sync(a[m], staged_a[index] + (warp_row + m * 32u) * K + step, K);
             #pragma unroll
-            for (unsigned n = 0; n < ColTiles; ++n)
-                load_matrix_sync(b[n], staged_b[index] + step * N + warp_col + n * 64u, N);
+            for (unsigned n = 0; n < ColTiles; ++n) {
+                const unsigned column = warp_col + n * 64u;
+                if constexpr (PackQ4)
+                    load_matrix_sync(b[n], staged_b[index] + column * K + step, K);
+                else
+                    load_matrix_sync(b[n], staged_b[index] + step * N + column, N);
+            }
             #pragma unroll
             for (unsigned m = 0; m < RowTiles; ++m) {
                 #pragma unroll
@@ -301,7 +345,7 @@ extern "C" __global__ void antfly_linear_prepared_bf16_wmma_m32_n64_k32_async_f3
     float* output, const __nv_bfloat16* input, const __nv_bfloat16* weight,
     unsigned rows, unsigned width, unsigned columns
 ) {
-    project_prepared_bf16_wmma_async<1, 1>(output, input, weight, rows, width, columns);
+    project_prepared_bf16_wmma_async<1, 1>(output, input, weight, nullptr, rows, width, columns);
 }
 
 // Share each loaded A or B fragment across two chronological FP32 chains.
@@ -310,6 +354,14 @@ extern "C" __global__ void antfly_linear_prepared_bf16_wmma_m64_n128_k32_async_f
     float* output, const __nv_bfloat16* input, const __nv_bfloat16* weight,
     unsigned rows, unsigned width, unsigned columns
 ) {
-    project_prepared_bf16_wmma_async<2, 2>(output, input, weight, rows, width, columns);
+    project_prepared_bf16_wmma_async<2, 2>(output, input, weight, nullptr, rows, width, columns);
+}
+
+// Read Q4 codes and scales directly into BF16 shared tiles.
+extern "C" __global__ void antfly_linear_q4_0_bf16_wmma_m64_n128_k32_async_f32(
+    float* output, const __nv_bfloat16* input, const unsigned char* packed,
+    unsigned rows, unsigned width, unsigned columns
+) {
+    project_prepared_bf16_wmma_async<2, 2, true>(output, input, nullptr, packed, rows, width, columns);
 }
 #endif

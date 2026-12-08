@@ -2954,6 +2954,7 @@ pub const KernelModule = struct {
     linear_prepared_bf16_wmma_m32_n64_k32_f32: driver_mod.CUfunction = null,
     linear_prepared_bf16_wmma_m32_n64_k32_async_f32: driver_mod.CUfunction = null,
     linear_prepared_bf16_wmma_m64_n128_k32_async_f32: driver_mod.CUfunction = null,
+    linear_q4_0_bf16_wmma_m64_n128_k32_async_f32: driver_mod.CUfunction = null,
     gemma4_vision_norm_rope_f32: driver_mod.CUfunction = null,
     spatial_rms_rope_f32_hd72: driver_mod.CUfunction = null,
     gemma4_vision_attention_registers: driver_mod.CUfunction = null,
@@ -3160,6 +3161,7 @@ pub const KernelModule = struct {
         if (std.mem.eql(u8, field, "linear_prepared_bf16_wmma_m32_n64_k32_f32")) return "antfly_linear_prepared_bf16_wmma_m32_n64_k32_f32";
         if (std.mem.eql(u8, field, "linear_prepared_bf16_wmma_m32_n64_k32_async_f32")) return "antfly_linear_prepared_bf16_wmma_m32_n64_k32_async_f32";
         if (std.mem.eql(u8, field, "linear_prepared_bf16_wmma_m64_n128_k32_async_f32")) return "antfly_linear_prepared_bf16_wmma_m64_n128_k32_async_f32";
+        if (std.mem.eql(u8, field, "linear_q4_0_bf16_wmma_m64_n128_k32_async_f32")) return "antfly_linear_q4_0_bf16_wmma_m64_n128_k32_async_f32";
         if (std.mem.eql(u8, field, "linear_q4_0_bf16_staged")) return "antfly_linear_q4_0_bf16_staged";
         if (std.mem.eql(u8, field, "linear_q4_0_q8_1_argmax_rows_stage1_tile8_e2b")) return quant_kernel_compiler.first_e2b_cuda_q4_0_q8_1_argmax_kernel_id;
         if (std.mem.eql(u8, field, "linear_q6_k_q8_1_argmax_generated_k2560")) return quant_kernel_compiler.first_cuda_q6_k_q8_1_argmax_k2560_kernel_id;
@@ -13229,6 +13231,11 @@ pub const KernelModule = struct {
         tiled,
         overlapped,
         wide_overlapped,
+        fused_q4,
+
+        pub fn scratchBytes(self: PreparedQ4WmmaSchedule, layout: PreparedQ4Wmma) usize {
+            return layout.input_bytes + if (self == .fused_q4) 0 else layout.weight_bytes;
+        }
 
         fn transposedWeights(self: PreparedQ4WmmaSchedule) bool {
             return self == .overlapped or self == .wide_overlapped;
@@ -13245,11 +13252,13 @@ pub const KernelModule = struct {
             .tiled => self.linear_prepared_bf16_wmma_m32_n64_k32_f32,
             .overlapped => self.linear_prepared_bf16_wmma_m32_n64_k32_async_f32,
             .wide_overlapped => self.linear_prepared_bf16_wmma_m64_n128_k32_async_f32,
+            .fused_q4 => self.linear_q4_0_bf16_wmma_m64_n128_k32_async_f32,
         };
     }
 
     pub fn hasPreparedQ4Wmma(self: *const KernelModule, schedule: PreparedQ4WmmaSchedule) bool {
-        return self.preparedQ4WeightPack(schedule) != null and self.pack_padded_f32_bf16_rows != null and
+        return (schedule == .fused_q4 or self.preparedQ4WeightPack(schedule) != null) and
+            self.pack_padded_f32_bf16_rows != null and
             self.preparedQ4WmmaProjection(schedule) != null;
     }
 
@@ -13265,37 +13274,39 @@ pub const KernelModule = struct {
         columns: usize,
         schedule: PreparedQ4WmmaSchedule,
     ) driver_mod.Error!void {
-        const pack_weight = self.preparedQ4WeightPack(schedule) orelse return error.CudaSymbolMissing;
         const pack_input = self.pack_padded_f32_bf16_rows orelse return error.CudaSymbolMissing;
         const project = self.preparedQ4WmmaProjection(schedule) orelse return error.CudaSymbolMissing;
         const layout = PreparedQ4Wmma.plan(rows, width, columns) orelse return error.InvalidCudaState;
         const weights = width * columns;
-        try checkSourceSpan(scratch, layout.input_bytes + layout.weight_bytes, 32);
+        try checkSourceSpan(scratch, schedule.scratchBytes(layout), 32);
         try checkSourceSpan(dst, rows * columns * @sizeOf(f32), 32);
         try checkBytes(input, rows * width);
         try checkRawBytes(packed_weight, weights / q4_0_values_per_block * q4_0_block_bytes);
         var input_bf16 = scratch.ptr;
-        var weight_bf16 = scratch.ptr + layout.input_bytes;
+        var weight_ptr = if (schedule == .fused_q4) packed_weight.ptr else scratch.ptr + layout.input_bytes;
         var input_ptr = input.ptr;
-        var packed_ptr = packed_weight.ptr;
         var dst_ptr = dst.ptr;
         var r = try toU32(rows);
         var pad = try toU32(layout.padded_rows);
         var k = try toU32(width);
         var n = try toU32(columns);
-        var weight_params = launch_abi.addresses(.{ &weight_bf16, &packed_ptr, &k, &n });
         var input_params = launch_abi.addresses(.{ &input_bf16, &input_ptr, &r, &pad, &k });
-        var project_params = launch_abi.addresses(.{ &dst_ptr, &input_bf16, &weight_bf16, &r, &k, &n });
-        if (schedule.transposedWeights()) {
-            try launch2d(pack_weight, ctx, columns / 16, width / 32, q_tc_hmma_threads, &weight_params);
-        } else {
-            try launch1d(pack_weight, ctx, weights, &weight_params);
+        var project_params = launch_abi.addresses(.{ &dst_ptr, &input_bf16, &weight_ptr, &r, &k, &n });
+        if (schedule != .fused_q4) {
+            const pack_weight = self.preparedQ4WeightPack(schedule) orelse return error.CudaSymbolMissing;
+            var packed_ptr = packed_weight.ptr;
+            var weight_params = launch_abi.addresses(.{ &weight_ptr, &packed_ptr, &k, &n });
+            if (schedule.transposedWeights()) {
+                try launch2d(pack_weight, ctx, columns / 16, width / 32, q_tc_hmma_threads, &weight_params);
+            } else {
+                try launch1d(pack_weight, ctx, weights, &weight_params);
+            }
         }
         try launch1d(pack_input, ctx, layout.padded_rows * width, &input_params);
         const tile_rows, const tile_columns = switch (schedule) {
             .direct => .{ @as(usize, q_tc_hmma_rows), @as(usize, q_tc_hmma_cols) },
             .tiled, .overlapped => .{ @as(usize, 32), @as(usize, 64) },
-            .wide_overlapped => .{ @as(usize, 64), @as(usize, 128) },
+            .wide_overlapped, .fused_q4 => .{ @as(usize, 64), @as(usize, 128) },
         };
         try launch2d(project, ctx, (columns + tile_columns - 1) / tile_columns, (rows + tile_rows - 1) / tile_rows, q_tc_hmma_threads, &project_params);
     }
