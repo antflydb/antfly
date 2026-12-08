@@ -30,6 +30,7 @@ const runtime = @import("runtime.zig");
 const protocol = @import("../common/data_raft_protocol.zig");
 const incarnation = @import("antfly_local_sources").metadata_incarnation;
 const shard_work = @import("quepaxa_work.zig");
+const local = @import("antfly_local_sources");
 pub const WorkToken = shard_work.Token;
 
 pub const Genesis = @import("../raft/storage/quepaxa_genesis.zig").Genesis;
@@ -104,10 +105,18 @@ pub const TableHost = struct {
     const Entry = struct {
         reads: ReadSafetyBarrier,
         writes: writes.RaftBatcher,
+        work: Work,
         active: usize = 0,
         retiring: bool = false,
         drained: std.Io.Condition = .init,
     };
+    const Work = struct {
+        ptr: *anyopaque,
+        acquire: *const fn (*anyopaque, types.CancellationToken) anyerror!WorkToken,
+        claim: *const fn (*anyopaque, u64, types.CancellationToken) anyerror!WorkToken,
+        batch: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, types.BatchRequest, types.CancellationToken, WorkToken) anyerror!void,
+    };
+
     pub const Registration = struct {
         host: *TableHost,
         group: u64,
@@ -206,7 +215,7 @@ pub const TableHost = struct {
         if (slot.value_ptr.application != application or slot.value_ptr.table_id != binding.table_id) return error.WrongTableApplication;
         if (slot.value_ptr.entry != null) return error.TableAlreadyMounted;
         const generation = try std.math.add(u64, slot.value_ptr.generation, 1);
-        entry.* = .{ .reads = table.readSafetyBarrier(), .writes = table.batcher() };
+        entry.* = .{ .reads = table.readSafetyBarrier(), .writes = table.batcher(), .work = table.workDispatch() };
         slot.value_ptr.generation = generation;
         slot.value_ptr.entry = entry;
         return .{ .host = self, .group = cfg.group, .generation = generation };
@@ -235,6 +244,24 @@ pub const TableHost = struct {
         defer self.mutex.unlock(self.io);
         entry.active -= 1;
         if (entry.retiring and entry.active == 0) entry.drained.signal(self.io);
+    }
+
+    pub fn acquireWork(self: *TableHost, group: u64, cancellation: types.CancellationToken) !WorkToken {
+        const entry = (try self.acquire(group)) orelse return error.TableNotMounted;
+        defer self.release(entry);
+        return entry.work.acquire(entry.work.ptr, cancellation);
+    }
+
+    pub fn claimWork(self: *TableHost, group: u64, expected_generation: u64, cancellation: types.CancellationToken) !WorkToken {
+        const entry = (try self.acquire(group)) orelse return error.TableNotMounted;
+        defer self.release(entry);
+        return entry.work.claim(entry.work.ptr, expected_generation, cancellation);
+    }
+
+    pub fn batchOwned(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, token: WorkToken) !void {
+        const entry = (try self.acquire(fence.route.group_id)) orelse return error.TableNotMounted;
+        defer self.release(entry);
+        try entry.work.batch(entry.work.ptr, a, fence, table, req, cancellation, token);
     }
 
     pub fn readSafetyBarrier(self: *TableHost) ReadSafetyBarrier {
@@ -307,6 +334,25 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         max_entries: usize = 128,
         max_local_batch: usize = 1,
         write_queue: WriteQueue = .{},
+
+        fn workDispatch(self: *Self) TableHost.Work {
+            return .{ .ptr = self, .acquire = acquireMountedWork, .claim = claimMountedWork, .batch = batchMountedWork };
+        }
+
+        fn acquireMountedWork(ptr: *anyopaque, cancellation: types.CancellationToken) !WorkToken {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            return self.acquireWork(cancellation);
+        }
+
+        fn claimMountedWork(ptr: *anyopaque, expected_generation: u64, cancellation: types.CancellationToken) !WorkToken {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            return self.claimWork(expected_generation, cancellation);
+        }
+
+        fn batchMountedWork(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, token: WorkToken) !void {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            try self.batchOwned(a, fence, table, req, cancellation, token);
+        }
 
         pub fn batcher(self: *@This()) writes.RaftBatcher {
             return .{ .ptr = self, .vtable = &.{
@@ -512,7 +558,16 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 fence.metadata_group_id != self.binding.metadata_group or
                 !std.meta.eql(fence.metadata_incarnation, @as(?metadata.MetadataClusterIncarnation, self.binding.metadata_incarnation)) or
                 !std.mem.eql(u8, self.binding.table, table)) return error.TopologyChanged;
-            try requireRows(req);
+            if (artifactNamespace(req)) |namespace| {
+                if (work_token == null or self.binding.native_first or req.sync_level != .write) return error.UnsupportedTableCommand;
+                const expected = fence.route.identity_namespace;
+                if (!local.storage_db_artifact_publication.namespaceFromBytes(namespace).eql(.{
+                    .table_id = expected.table_id,
+                    .shard_id = expected.shard_id,
+                    .range_id = expected.range_id,
+                })) return error.IdentityNamespaceMismatch;
+                try validateArtifactCommand(a, req);
+            } else try requireRows(req);
             if (try runtime.DataServer.requiredRaftBatchProtocolVersion(a, req) > row_protocol) return error.UnsupportedRaftBatchProtocolVersion;
             if (req.sync_level != .propose and !self.sink.supportsCommandResults()) return error.ApplicationResultsUnavailable;
 
@@ -733,6 +788,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const current = routing.fenceForRoute(fence.route);
             if (current.table_id != fence.table_id or current.metadata_group_id != fence.metadata_group_id or
                 !std.meta.eql(current.metadata_incarnation, fence.metadata_incarnation) or current.topology_epoch != fence.topology_epoch) return error.TopologyChanged;
+            if (artifactNamespace(req) != null) {
+                for (routing.ranges) |range| {
+                    if (range.group_id == group and std.meta.eql(routing.routeForRange(range), fence.route)) break;
+                } else return error.TopologyChanged;
+            }
             for (req.writes) |row| try checkKey(&routing, fence, row.key);
             for (req.transforms) |row| try checkKey(&routing, fence, row.key);
             for (req.deletes) |key| try checkKey(&routing, fence, key);
@@ -1001,6 +1061,23 @@ fn checkActive(source: *writes.ProvisionedTableWriteSource, fence: metadata.Cata
 fn checkKey(routing: *const catalog.AuthoritativeTableRoutingSnapshot, fence: metadata.CatalogRouteFence, key: []const u8) !void {
     const route = routing.resolveRouteForKey(key) orelse return error.TopologyChanged;
     if (!std.meta.eql(route, fence.route)) return error.TopologyChanged;
+}
+
+fn artifactNamespace(req: types.BatchRequest) ?[24]u8 {
+    if (req.artifact_catalog) |command| return command.namespace;
+    if (req.artifact_publication) |command| return command.namespace;
+    if (req.artifact_publication_transport) |command| return command.namespace;
+    return null;
+}
+
+fn validateArtifactCommand(a: std.mem.Allocator, req: types.BatchRequest) !void {
+    if (req.artifact_catalog) |command| {
+        if (command.dag_activations != null or req.online_source != null or req.merge_checkpoint != null or req.merge_replication != null)
+            return error.UnsupportedTableCommand;
+        return local.storage_db_artifact_inventory.validateRequest(req);
+    }
+    if (req.artifact_publication != null) return local.storage_db_artifact_publication.validateRequest(a, req);
+    return local.storage_db_artifact_publication_transport.validateBatchRequest(req);
 }
 
 fn requireRows(req: types.BatchRequest) !void {

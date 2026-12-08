@@ -957,14 +957,14 @@ const QuePaxaWorkHandoff = struct {
             try voter.init(io, dir, root, &network, catalog, index);
             opened += 1;
         }
-        const original = &voters[0].replica.mount;
-        const successor = &voters[1].replica.mount;
+        const original = &voters[0].table_host;
+        const successor = &voters[1].table_host;
         var write: [1]app.db.types.BatchWrite = undefined;
-        const suspended = try original.claimWork(0, .none);
+        const suspended = try original.claimWork(group, 0, .none);
         try original.batchOwned(a, fence, binding.table, batch("{\"count\":1}", &write), .none, suspended);
 
         network.isolated.store(members[0].node_id, .release);
-        const replacement = try successor.claimWork(suspended.generation, .none);
+        const replacement = try successor.claimWork(group, suspended.generation, .none);
         try std.testing.expectEqual(members[1].node_id, replacement.node);
         try std.testing.expect(replacement.generation > suspended.generation);
         var forged = replacement;
@@ -975,7 +975,88 @@ const QuePaxaWorkHandoff = struct {
 
         network.isolated.store(0, .release);
         try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, batch("{\"count\":99}", &write), .none, suspended));
+        try std.testing.expectEqualDeep(replacement, try successor.acquireWork(group, .none));
+
+        const local = @import("antfly_local_sources");
+        const catalog_value: local.storage_db_artifact_inventory.Catalogs = .{};
+        const identity = fence.route.identity_namespace;
+        const namespace = local.storage_db_online_source_contract.namespaceBytes(.{
+            .table_id = identity.table_id,
+            .shard_id = identity.shard_id,
+            .range_id = identity.range_id,
+        });
+        const admit: app.db.types.BatchRequest = .{
+            .artifact_catalog = .{
+                .namespace = namespace,
+                .binding = .{ .epoch = 1, .digest = catalog_value.digest(), .semantic_digest = try catalog_value.semanticDigest(a), .effect_protocol = 15 },
+                .catalogs = catalog_value,
+            },
+            .sync_level = .write,
+        };
+        const before_artifact = try voters[1].replica.appliedIndex();
+        try std.testing.expectError(error.UnsupportedTableCommand, successor.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, admit, .none));
+        try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, admit, .none, suspended));
+        var crossed = admit;
+        crossed.artifact_catalog.?.namespace[0] ^= 1;
+        try std.testing.expectError(error.IdentityNamespaceMismatch, successor.batchOwned(a, fence, binding.table, crossed, .none, replacement));
+        try std.testing.expectEqual(before_artifact, try voters[1].replica.appliedIndex());
+
+        try successor.batchOwned(a, fence, binding.table, admit, .none, replacement);
+        var activate: local.storage_db_artifact_publication.Command = .{
+            .mode = .activate,
+            .namespace = namespace,
+            .authority_epoch = admit.artifact_catalog.?.binding.epoch,
+            .catalog_digest = admit.artifact_catalog.?.binding.digest,
+            .producer_name = "",
+            .producer_generation = 0,
+            .sources = &.{},
+            .mutations = &.{},
+            .publication_digest = @splat(0),
+        };
+        activate.publication_digest = activate.digest();
+        try successor.batchOwned(a, fence, binding.table, .{ .artifact_publication = activate, .sync_level = .write }, .none, replacement);
+
+        // The producer proof scan is empty for this catalog. Stage its
+        // validation page using the same codec as a large worker result.
+        const upload = local.storage_db_artifact_publication_transport;
+        const codec = local.storage_db_artifact_publication_transport_codec;
+        var validation = activate;
+        validation.mode = .validate_inputs;
+        validation.validation = .{ .mutation_epoch = 0, .expected_cursor = "", .next_cursor = "", .at_end = true, .repair_documents = &.{} };
+        validation.publication_digest = validation.digest();
+        const payload = try codec.encodeAlloc(a, validation);
+        defer a.free(payload);
+        const begin: upload.Request = .{
+            .action = .begin,
+            .namespace = namespace,
+            .publication_digest = validation.publication_digest,
+            .command_digest = validation.publication_digest,
+            .encoded_len = @intCast(payload.len),
+            .chunk_hashes = &.{upload.chunkDigest(0, payload)},
+            .control = true,
+        };
+        try successor.batchOwned(a, fence, binding.table, .{ .artifact_publication_transport = begin, .sync_level = .write }, .none, replacement);
+        const encoder = std.base64.standard.Encoder;
+        const buffer = try a.alloc(u8, encoder.calcSize(payload.len));
+        defer a.free(buffer);
+        const chunk: upload.Request = .{
+            .action = .chunk,
+            .namespace = namespace,
+            .publication_digest = validation.publication_digest,
+            .manifest_root = begin.proposedManifest().root(),
+            .chunk_base64 = encoder.encode(buffer, payload),
+        };
+        try successor.batchOwned(a, fence, binding.table, .{ .artifact_publication_transport = chunk, .sync_level = .write }, .none, replacement);
+        const finalize: app.db.types.BatchRequest = .{ .artifact_publication_transport = .{
+            .action = .finalize,
+            .namespace = namespace,
+            .publication_digest = validation.publication_digest,
+            .manifest_root = chunk.manifest_root,
+        }, .sync_level = .write };
+        try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, finalize, .none, suspended));
+        try successor.batchOwned(a, fence, binding.table, finalize, .none, replacement);
         const applied = try voters[1].replica.appliedIndex();
+        try std.testing.expectEqual(before_artifact + 5, applied);
         for (&voters) |*voter| {
             try voter.expectRow(io, "{\"count\":2}");
             try std.testing.expectEqual(applied, try voter.replica.appliedIndex());
