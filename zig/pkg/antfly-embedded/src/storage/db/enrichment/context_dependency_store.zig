@@ -1299,11 +1299,21 @@ pub fn planPublishIntent(alloc: Allocator, reader: Reader, plan: *Plan, doc_key:
     try plan.putOwned(try intentKeyAlloc(plan.alloc, doc_key, artifact), encoded);
 }
 
+/// Shared by producer tokens and ordered intent promotion.
+pub fn contextExecutionIdentity(fingerprint: *const Digest) Digest {
+    var hash = std.crypto.hash.Blake3.init(.{});
+    hash.update("antfly-context-sources-execution-v1\x00");
+    hash.update(fingerprint);
+    var out: Digest = undefined;
+    hash.final(&out);
+    return out;
+}
+
 /// Promote the intent for `(doc_key, artifact)` when it was recorded for
 /// exactly `output_digest` (inside the publication's apply). A superseded
 /// generation drops the intent without publishing: the invalidation that
 /// superseded it already re-queued the document. Returns whether published.
-pub fn planPromoteIntent(alloc: Allocator, reader: Reader, plan: *Plan, doc_key: []const u8, artifact: []const u8, output_digest: Digest, bind_output: bool, record_audience: bool) !bool {
+pub fn planPromoteIntent(alloc: Allocator, reader: Reader, plan: *Plan, doc_key: []const u8, artifact: []const u8, output_digest: Digest, bind_output: bool, record_audience: bool, execution_identity: ?Digest) !bool {
     const key = try intentKeyAlloc(alloc, doc_key, artifact);
     defer alloc.free(key);
     const raw = (try reader.get(alloc, key)) orelse return false;
@@ -1311,11 +1321,22 @@ pub fn planPromoteIntent(alloc: Allocator, reader: Reader, plan: *Plan, doc_key:
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    const intent = std.json.parseFromSliceLeaky(WireIntent, a, raw, .{}) catch {
-        try plan.delete(key);
-        return false;
+    const intent = std.json.parseFromSliceLeaky(WireIntent, a, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => {
+            try plan.delete(key);
+            return false;
+        },
     };
     if (!std.mem.eql(u8, &(try digestOf(intent.output_digest)), &output_digest)) return false;
+    const input_fingerprint = try digestOf(intent.input_fingerprint);
+    const inherited = intent.inherited_source_table_ids orelse &.{};
+    if (inherited.len != 0) {
+        // A newer resolution may generate the very same output bytes while
+        // using a different set of sources. Only its own token can consume it.
+        const identity = execution_identity orelse return error.EnrichmentSourceChanged;
+        if (!std.mem.eql(u8, &identity, &contextExecutionIdentity(&input_fingerprint))) return error.EnrichmentSourceChanged;
+    }
     try plan.delete(key);
     const tuples = try a.alloc(ctx.SubscriptionTuple, intent.tuples.len);
     for (intent.tuples, tuples) |w, *t| t.* = .{ .spec = try digestOf(w.spec), .tuple = try digestOf(w.tuple), .residual = w.residual };
@@ -1331,9 +1352,9 @@ pub fn planPromoteIntent(alloc: Allocator, reader: Reader, plan: *Plan, doc_key:
     _ = planPublish(alloc, reader, plan, doc_key, artifact, .{
         .capture = .{ .generation = intent.generation, .config_digest = try digestOf(intent.config_digest) },
         .tuples = tuples,
-        .input_fingerprint = try digestOf(intent.input_fingerprint),
+        .input_fingerprint = input_fingerprint,
         .frontier = intent.frontier,
-        .inherited_source_table_ids = intent.inherited_source_table_ids orelse &.{},
+        .inherited_source_table_ids = inherited,
         .producer_recipe = intent.producer_recipe,
         .published_at_ms = intent.published_at_ms,
         .inputs = try Conv.inputs(a, intent.inputs),
@@ -2712,9 +2733,9 @@ test "publish intents promote only for the recorded output and generation" {
     try planPublishIntent(alloc, s.reader(), &plan, "doc", "summary", @splat(0xaa), .{ .capture = capture, .tuples = &.{t1}, .input_fingerprint = @splat(9), .inputs = &inputs, .published_at_ms = 5 });
     try commit(&s, &plan);
     // Another output (or none) leaves the intent pending.
-    try testing.expect(!try planPromoteIntent(alloc, s.reader(), &plan, "doc", "summary", @splat(0xbb), false, false));
+    try testing.expect(!try planPromoteIntent(alloc, s.reader(), &plan, "doc", "summary", @splat(0xbb), false, false, null));
     try testing.expectEqual(@as(usize, 1), s.countPrefix(&familyPrefix(intent_family)));
-    try testing.expect(try planPromoteIntent(alloc, s.reader(), &plan, "doc", "summary", @splat(0xaa), false, false));
+    try testing.expect(try planPromoteIntent(alloc, s.reader(), &plan, "doc", "summary", @splat(0xaa), false, false, null));
     try commit(&s, &plan);
     try testing.expectEqual(@as(usize, 0), s.countPrefix(&familyPrefix(intent_family)));
     var state = (try loadState(alloc, s.reader(), null, "doc", "summary")).?;
@@ -2729,8 +2750,8 @@ test "publish intents promote only for the recorded output and generation" {
     try planPublishIntent(alloc, s.reader(), &plan, "doc", "summary", digest, .{ .capture = capture, .tuples = &.{t1}, .input_fingerprint = @splat(9), .inputs = &inputs, .published_at_ms = 6 });
     try commit(&s, &plan);
     try testing.expect((try loadBoundManifest(alloc, s.reader(), "doc", "summary", output)) == null);
-    try testing.expect(!try planPromoteIntent(alloc, s.reader(), &plan, "doc", "summary", @splat(0xbb), true, false));
-    try testing.expect(try planPromoteIntent(alloc, s.reader(), &plan, "doc", "summary", digest, true, false));
+    try testing.expect(!try planPromoteIntent(alloc, s.reader(), &plan, "doc", "summary", @splat(0xbb), true, false, null));
+    try testing.expect(try planPromoteIntent(alloc, s.reader(), &plan, "doc", "summary", digest, true, false, null));
     try commit(&s, &plan);
     const bound = (try loadBoundManifest(alloc, s.reader(), "doc", "summary", output)).?;
     defer alloc.free(bound);
@@ -2741,7 +2762,7 @@ test "publish intents promote only for the recorded output and generation" {
     try commit(&s, &plan);
     try planPublishIntent(alloc, s.reader(), &plan, "doc", "summary", @splat(0xcc), .{ .capture = capture, .tuples = &.{t1}, .input_fingerprint = @splat(9), .published_at_ms = 6 });
     try commit(&s, &plan);
-    try testing.expect(!try planPromoteIntent(alloc, s.reader(), &plan, "doc", "summary", @splat(0xcc), true, false));
+    try testing.expect(!try planPromoteIntent(alloc, s.reader(), &plan, "doc", "summary", @splat(0xcc), true, false, null));
     try commit(&s, &plan);
     try testing.expectEqual(@as(usize, 0), s.countPrefix(&familyPrefix(intent_family)));
 }
@@ -2765,16 +2786,16 @@ test "publication audience survives replacement and split without recording reje
     };
     try planPublishIntent(alloc, source.reader(), &plan, "a", "summary", first, input);
     try commit(&source, &plan);
-    try testing.expect(!try planPromoteIntent(alloc, source.reader(), &plan, "a", "summary", second, true, true));
+    try testing.expect(!try planPromoteIntent(alloc, source.reader(), &plan, "a", "summary", second, true, true, null));
     try testing.expectEqual(@as(usize, 0), source.countPrefix(&familyPrefix(publication_audience_family)));
-    try testing.expect(try planPromoteIntent(alloc, source.reader(), &plan, "a", "summary", first, true, true));
+    try testing.expect(try planPromoteIntent(alloc, source.reader(), &plan, "a", "summary", first, true, true, null));
     try commit(&source, &plan);
 
     input.frontier = "{\"t:3\":\"43\"}";
     input.retain_versions = 1;
     try planPublishIntent(alloc, source.reader(), &plan, "a", "summary", second, input);
     try commit(&source, &plan);
-    try testing.expect(try planPromoteIntent(alloc, source.reader(), &plan, "a", "summary", second, true, true));
+    try testing.expect(try planPromoteIntent(alloc, source.reader(), &plan, "a", "summary", second, true, true, null));
     try commit(&source, &plan);
     const pruned = try historyKeyAlloc(alloc, "a", "summary", 1);
     defer alloc.free(pruned);
@@ -2829,9 +2850,16 @@ test "inherited publication audience binds to the output without changing the so
     input.record_publication_audience = true;
     try planPublishIntent(alloc, source.reader(), &plan, "doc", "summary", digest, input);
     try commit(&source, &plan);
-    try testing.expect(!try planPromoteIntent(alloc, source.reader(), &plan, "doc", "summary", @splat(0), true, true));
+    try testing.expect(!try planPromoteIntent(alloc, source.reader(), &plan, "doc", "summary", @splat(0), true, true, null));
+    // Another execution for the same bytes must neither publish nor consume
+    // the newer intent. Missing execution authority is also rejected.
+    try testing.expectError(error.EnrichmentSourceChanged, planPromoteIntent(alloc, source.reader(), &plan, "doc", "summary", digest, true, true, null));
+    const other_fingerprint: Digest = @splat(3);
+    try testing.expectError(error.EnrichmentSourceChanged, planPromoteIntent(alloc, source.reader(), &plan, "doc", "summary", digest, true, true, contextExecutionIdentity(&other_fingerprint)));
+    try testing.expectEqual(@as(usize, 0), plan.deletes.items.len);
+    try testing.expectEqual(@as(usize, 0), plan.puts.items.len);
     try testing.expectEqual(@as(usize, 0), source.countPrefix(&publication_audience_prefix));
-    try testing.expect(try planPromoteIntent(alloc, source.reader(), &plan, "doc", "summary", digest, true, true));
+    try testing.expect(try planPromoteIntent(alloc, source.reader(), &plan, "doc", "summary", digest, true, true, contextExecutionIdentity(&input.input_fingerprint)));
     try commit(&source, &plan);
     try testing.expectEqual(@as(usize, 2), source.countPrefix(&publication_audience_prefix));
 

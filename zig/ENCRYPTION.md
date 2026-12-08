@@ -708,10 +708,12 @@ field-level grants.
 When capture is enabled, resolution collects the source identities of
 its generated inputs and includes that audience in the publication
 fingerprint. An audience change gets a new publication even when the
-rendered input bytes are identical. If a capture cannot prove its
-audience, the publication records an unresolved identity. Older
-readers keep their existing fingerprint and manifest format until the
-new capture is enabled.
+rendered input bytes are identical. At commit, the publication must
+match both the rendered execution identity and the output digest of
+the pending intent whenever it carries an inherited audience. If a
+capture cannot prove its audience, the publication records an unresolved
+identity. Older readers keep their existing fingerprint and manifest
+format until the new capture is enabled.
 Inherited-audience intents require data Raft protocol 87. Standby
 mutation format 36 identifies the intent command. The primary journals
 the selected effects of a Raft plan carrying an inherited audience as

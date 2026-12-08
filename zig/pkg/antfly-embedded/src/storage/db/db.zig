@@ -38477,7 +38477,7 @@ pub const DB = struct {
             var reader = context_dependency_store.TxnReader(@TypeOf(txn.*)){ .txn = txn };
             var plan = context_dependency_store.Plan.init(alloc);
             defer plan.deinit();
-            const promoted = try context_dependency_store.planPromoteIntent(alloc, reader.reader(), &plan, ref.document_id, ref.name, output_digest, bind_output and context_bound, record_audience and context_bound);
+            const promoted = try context_dependency_store.planPromoteIntent(alloc, reader.reader(), &plan, ref.document_id, ref.name, output_digest, bind_output and context_bound, record_audience and context_bound, if (context_bound) command.execution_identity else null);
             if (context_bound and !promoted) return error.EnrichmentSourceChanged;
             try context_dependency_store.applyPlanToTxn(txn, &plan);
         }
@@ -177716,6 +177716,40 @@ test "db ordered context-bound publication requires its promoted dependency inte
     // Outputs that are not context-bound keep the old, optional promotion.
     command.execution_identity = null;
     try db.promoteContextIntentsTxn(alloc, &txn, command, false, false);
+
+    const store = context_dependency_store;
+    var reader = store.TxnReader(@TypeOf(txn)){ .txn = &txn };
+    var plan = store.Plan.init(alloc);
+    defer plan.deinit();
+    const capture = try store.planRegister(alloc, reader.reader(), &plan, "doc:a", "summary", &.{}, @splat(1));
+    try store.applyPlanToTxn(&txn, &plan);
+    plan.deinit();
+    plan = store.Plan.init(alloc);
+    var output_digest: store.Digest = undefined;
+    std.crypto.hash.sha2.Sha256.hash(effect.value.?, &output_digest, .{});
+    const fingerprint: store.Digest = @splat(2);
+    try store.planPublishIntent(alloc, reader.reader(), &plan, "doc:a", "summary", output_digest, .{
+        .capture = capture,
+        .tuples = &.{},
+        .input_fingerprint = fingerprint,
+        .frontier = "{}",
+        .inherited_source_table_ids = &.{"srv:10"},
+        .record_publication_audience = true,
+    });
+    try store.applyPlanToTxn(&txn, &plan);
+
+    // An older execution can generate identical bytes. It cannot take the
+    // newer capture's place or consume its pending publication.
+    try std.testing.expectError(error.EnrichmentSourceChanged, db.promoteContextIntentsTxn(alloc, &txn, command, false, false));
+    const stale_fingerprint: store.Digest = @splat(3);
+    command.execution_identity = store.contextExecutionIdentity(&stale_fingerprint);
+    try std.testing.expectError(error.EnrichmentSourceChanged, db.promoteContextIntentsTxn(alloc, &txn, command, true, true));
+    try std.testing.expect((try store.loadBoundManifest(alloc, reader.reader(), "doc:a", "summary", effect.value.?)) == null);
+    command.execution_identity = store.contextExecutionIdentity(&fingerprint);
+    try db.promoteContextIntentsTxn(alloc, &txn, command, true, true);
+    const manifest = (try store.loadBoundManifest(alloc, reader.reader(), "doc:a", "summary", effect.value.?)).?;
+    defer alloc.free(manifest);
+    try std.testing.expect(std.mem.indexOf(u8, manifest, "srv:10") != null);
 }
 
 test "db replicated inbox apply splits high fan-out notices across bounded commands" {
