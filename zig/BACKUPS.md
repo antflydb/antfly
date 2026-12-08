@@ -331,6 +331,14 @@ to 2.34 ms for 1,409,024 bytes and from 185.08 to 169.13 ms for 44,933,120
 bytes. These trials measured archive reading before database import and
 index finalization.
 
+Separate packaged macOS Debug runs each restored 64 documents with 16 KiB
+of seeded random input per document. The median encrypted archive restore
+was 1.09 s before the change and 0.99 s after it, over three trials per
+build. Both runs verified every restored value, used independent source,
+archive and destination keys, and passed a regular file as the staging path.
+Peak process RSS was 217 and 219 MiB, respectively. Other builds shared the
+host during the runs.
+
 Five interleaved native Debug inspection trials on the same 1,414,206-byte
 archive returned identical 64-document inventories.
 Median inspection time was 0.856 s with sparse reads and 0.528 s with the
