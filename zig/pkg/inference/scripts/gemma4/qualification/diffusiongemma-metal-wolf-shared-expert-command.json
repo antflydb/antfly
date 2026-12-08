@@ -1,0 +1,187 @@
+{
+  "host": "Wolfspider",
+  "sources": {
+    "bf16_mps.mm": "125bdf10e18dbb8178ba0365ce1b0361de2404c122d3914c77d237c14065bc8e",
+    "diffusiongemma-metal-file-projection-views.mm": "e10d9795b042b5037f10da707ac476c37b399e1eaf175653746f037a449a48fd"
+  },
+  "partial_failure_drain_checked": true,
+  "warm_medians_ms": {
+    "2816": {
+      "copied_batch": 4.463146500000001,
+      "shared_command": 4.543333
+    },
+    "704": {
+      "copied_batch": 2.566146,
+      "shared_command": 2.1063545
+    }
+  },
+  "same_batch_ratio": {
+    "2816": 1.0179663607277958,
+    "704": 0.8208241074358202
+  },
+  "advance": true,
+  "rows": [
+    {
+      "kind": "batch",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "0",
+      "schedule": "0",
+      "milliseconds": "22.355334",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "batch",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "0",
+      "schedule": "1",
+      "milliseconds": "4.390584",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "batch",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "0",
+      "schedule": "2",
+      "milliseconds": "4.266791",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "batch",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "1",
+      "schedule": "1",
+      "milliseconds": "4.600459",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "batch",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "1",
+      "schedule": "2",
+      "milliseconds": "4.941208",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "batch",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "1",
+      "schedule": "0",
+      "milliseconds": "5.867333",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "batch",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "2",
+      "schedule": "2",
+      "milliseconds": "4.145458",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "batch",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "2",
+      "schedule": "0",
+      "milliseconds": "5.893375",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "batch",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "2",
+      "schedule": "1",
+      "milliseconds": "4.325834",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "batch",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "0",
+      "schedule": "0",
+      "milliseconds": "8.608417",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "batch",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "0",
+      "schedule": "1",
+      "milliseconds": "2.525542",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "batch",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "0",
+      "schedule": "2",
+      "milliseconds": "2.189916",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "batch",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "1",
+      "schedule": "1",
+      "milliseconds": "2.552792",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "batch",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "1",
+      "schedule": "2",
+      "milliseconds": "2.115209",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "batch",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "1",
+      "schedule": "0",
+      "milliseconds": "3.674250",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "batch",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "2",
+      "schedule": "2",
+      "milliseconds": "2.097500",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "batch",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "2",
+      "schedule": "0",
+      "milliseconds": "4.592375",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "batch",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "2",
+      "schedule": "1",
+      "milliseconds": "2.579500",
+      "exact_output_words": "53504"
+    }
+  ]
+}

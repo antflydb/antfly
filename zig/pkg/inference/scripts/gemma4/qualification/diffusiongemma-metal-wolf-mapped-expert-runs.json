@@ -1,0 +1,184 @@
+{
+  "source_sha256": {
+    "bf16_mps.mm": "125bdf10e18dbb8178ba0365ce1b0361de2404c122d3914c77d237c14065bc8e",
+    "diffusiongemma-metal-file-projection-views.mm": "e10d9795b042b5037f10da707ac476c37b399e1eaf175653746f037a449a48fd"
+  },
+  "host": "Wolfspider",
+  "partial_failure_drain_passed": true,
+  "rows": [
+    {
+      "kind": "batch",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "0",
+      "schedule": "0",
+      "milliseconds": "99.465750",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "batch",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "0",
+      "schedule": "1",
+      "milliseconds": "8.952625",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "batch",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "0",
+      "schedule": "2",
+      "milliseconds": "6.729500",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "batch",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "1",
+      "schedule": "1",
+      "milliseconds": "8.646833",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "batch",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "1",
+      "schedule": "2",
+      "milliseconds": "6.122792",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "batch",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "1",
+      "schedule": "0",
+      "milliseconds": "9.878333",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "batch",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "2",
+      "schedule": "2",
+      "milliseconds": "4.773250",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "batch",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "2",
+      "schedule": "0",
+      "milliseconds": "6.424625",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "batch",
+      "width": "2816",
+      "columns": "1408",
+      "rotation": "2",
+      "schedule": "1",
+      "milliseconds": "5.207417",
+      "exact_output_words": "26752"
+    },
+    {
+      "kind": "batch",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "0",
+      "schedule": "0",
+      "milliseconds": "10.140167",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "batch",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "0",
+      "schedule": "1",
+      "milliseconds": "2.661750",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "batch",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "0",
+      "schedule": "2",
+      "milliseconds": "2.468666",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "batch",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "1",
+      "schedule": "1",
+      "milliseconds": "2.555375",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "batch",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "1",
+      "schedule": "2",
+      "milliseconds": "2.369791",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "batch",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "1",
+      "schedule": "0",
+      "milliseconds": "3.789250",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "batch",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "2",
+      "schedule": "2",
+      "milliseconds": "2.255958",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "batch",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "2",
+      "schedule": "0",
+      "milliseconds": "4.273875",
+      "exact_output_words": "53504"
+    },
+    {
+      "kind": "batch",
+      "width": "704",
+      "columns": "2816",
+      "rotation": "2",
+      "schedule": "1",
+      "milliseconds": "2.599000",
+      "exact_output_words": "53504"
+    }
+  ],
+  "medians_ms": {
+    "2816": {
+      "0": 9.878333,
+      "1": 8.646833,
+      "2": 6.122792
+    },
+    "704": {
+      "0": 4.273875,
+      "1": 2.599,
+      "2": 2.369791
+    }
+  }
+}
