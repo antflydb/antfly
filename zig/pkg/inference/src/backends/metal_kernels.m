@@ -32700,9 +32700,17 @@ static id<MTLComputePipelineState> antfly_metal_ordered_gqa2_prefill_pipeline(
     const bool chunked = (p->q_len == 896u || p->q_len == 166u) &&
         !p->contiguous_blocks && p->query_position_offset >= p->kv_position_offset &&
         p->kv_tokens == (size_t)p->query_position_offset - p->kv_position_offset + p->q_len;
-    if (!medium && !chunked) return nil;
-    const char *override = getenv(medium ? "ANTFLY_INFERENCE_METAL_ORDERED_GQA2_PREFILL" :
-        "ANTFLY_INFERENCE_METAL_CHUNKED_ORDERED_GQA2_PREFILL");
+    // Prepared video can submit one full causal prefix beyond a local
+    // window. Use the ordered head-pair schedule on its paged F16 layout.
+    const bool video_prefix = antfly_metal_resident_high_memory_request &&
+        runtime->precise_library_safe && !p->contiguous_blocks &&
+        p->q_len > p->sliding_window && p->q_len <= 2u * p->sliding_window &&
+        p->kv_tokens == p->q_len && p->query_position_offset == 0 && p->kv_position_offset == 0;
+    if (!medium && !chunked && !video_prefix) return nil;
+    const char *setting = "ANTFLY_INFERENCE_METAL_CHUNKED_ORDERED_GQA2_PREFILL";
+    if (medium) setting = "ANTFLY_INFERENCE_METAL_ORDERED_GQA2_PREFILL";
+    if (video_prefix) setting = "ANTFLY_INFERENCE_METAL_VIDEO_ORDERED_GQA2_PREFILL";
+    const char *override = getenv(setting);
     const bool enabled = override != NULL ? termite_metal_env_flag_enabled(override) :
         !p->contiguous_blocks && [runtime->device.name isEqualToString:@"Apple M4 Max"];
     if (!enabled) return nil;
