@@ -439,22 +439,8 @@ pub const Reconciler = struct {
             current.merge_transitions.len == 0;
         const candidate_domains = try self.alloc.alloc(placement_planner.CandidateDomain, placement_candidate_info.len);
         defer self.alloc.free(candidate_domains);
-        for (placement_candidate_info, 0..) |candidate, i| {
-            candidate_domains[i] = .{
-                .node_id = candidate.node_id,
-                .store_id = candidate.store_id,
-                .role = candidate.role,
-                .failure_domain = candidate.failure_domain,
-                .priority = candidate.priority,
-                .status_tag = candidate.status_tag,
-                .available_bytes = candidate.available_bytes,
-                .lease_pressure = candidate.lease_pressure,
-                .read_load = candidate.read_load,
-                .write_load = candidate.write_load,
-                .retain_current = if (force_placement_reallocation) false else candidate.retain_current,
-                .force_reallocate = force_placement_reallocation,
-            };
-        }
+        for (placement_candidate_info, candidate_domains) |candidate, *domain|
+            domain.* = candidate.placementDomain(force_placement_reallocation);
         const protected_placement_groups = try allocUnconvergedPlacementGroups(
             self.alloc,
             current,

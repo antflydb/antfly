@@ -1522,6 +1522,8 @@ fn loadQuePaxaPeerKey(alloc: std.mem.Allocator, secret_store: ?*antfly.common.se
 
 fn runCatalog(server: *catalog_runtime.Server, io: std.Io, supervisor: *antfly.common.runtime_lifecycle.RuntimeSupervisor, signals: *const antfly.common.runtime_lifecycle.ProcessSignalScope) !void {
     var active = false;
+    var placement_cursor: ?u64 = null;
+    var placement_at_ms: u64 = 0;
     while (!supervisor.shouldStop(signals.cancellationRequested())) {
         if (server.runtimeFailure()) |err| return supervisor.fail("metadata", "quepaxa-catalog-http", err);
         if (!active) {
@@ -1534,6 +1536,14 @@ fn runCatalog(server: *catalog_runtime.Server, io: std.Io, supervisor: *antfly.c
             };
             try supervisor.publishReady();
             active = true;
+        }
+        const now_ms = platform_time.monotonicNs() / std.time.ns_per_ms;
+        if (server.host.profile.initial_placement and now_ms >= placement_at_ms) {
+            placement_at_ms = now_ms +| 1000;
+            placement_cursor = server.host.voter.catalog.reconcileInitialPlacements(placement_cursor) catch |err| switch (err) {
+                error.QuorumUnavailable, error.PrefixChanged, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.CatalogGenerationChanged => null,
+                else => return supervisor.fail("metadata", "quepaxa-initial-placement", err),
+            };
         }
         try std.Io.sleep(io, .fromMilliseconds(100), .awake);
     }

@@ -125,6 +125,7 @@ pub const Server = struct {
         try self.http_server.get("/healthz", httpx.Handler.bind(self, health));
         try self.http_server.get("/readyz", httpx.Handler.bind(self, readiness));
         try self.admin.registerAuthoritativeRoutingReads(&self.http_server);
+        try self.admin.registerCatalogCompatibilityReads(&self.http_server);
         try self.admin.registerLinearizableAdminSnapshot(&self.http_server);
         try self.admin.registerCatalogSnapshotTransfer(&self.http_server);
         try routes.MetadataHttpServer.registerNodeRegistrationBackend(&self.http_server, &self.registration);

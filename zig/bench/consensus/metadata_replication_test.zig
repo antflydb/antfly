@@ -552,6 +552,18 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     locks[0] = null;
     try std.testing.expectError(error.QuePaxaCatalogRoot, runtime.lockMetadataRoot(a, io, roots[0], .raft));
     try std.testing.expectError(error.QuePaxaCatalogRoot, runtime.lockMetadataRoot(a, io, alias, .raft));
+    const capabilities = try client.fetchCapabilities(follower_uri, null);
+    try std.testing.expect(capabilities.supportsCatalogRouting(antfly.metadata_api.catalog_routing_protocol_current));
+    try std.testing.expectError(error.UnsupportedOperation, client.readSystemCatalog(follower_uri, .snapshot, 5000, null));
+    var observed_route = try client.fetchTableRoutingSnapshot(follower_uri, "signed", null);
+    defer observed_route.deinit();
+    try std.testing.expectEqual(1, observed_route.value.tables.len);
+    var compatibility = try client.fetchSnapshot(follower_uri);
+    defer compatibility.deinit();
+    try std.testing.expectEqual(1, compatibility.value.tables.len);
+    var privacy_binding = try client.fetchPrivacyPolicyBinding(follower_uri, "signed", null);
+    defer privacy_binding.deinit();
+    try std.testing.expectEqualDeep(@as(?[32]u8, profile.incarnation), privacy_binding.value.metadata_incarnation);
     var projected = try client.fetchLinearizableTableRoutingSnapshot(follower_uri, "signed", null);
     defer projected.deinit();
     try std.testing.expectEqual(1, projected.value.tables.len);
@@ -583,6 +595,66 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     try std.testing.expectEqual(wire.privacy_version, try client.storeRootActivatedVersion(follower_uri));
     try std.testing.expectEqual(readiness_cut.index, (try hosts[1].?.voter.catalog.readCut()).index);
     try client.dropTable(follower_uri, "signed");
+
+    try client.createTable(follower_uri, "placed", "{}");
+    const survivor = &hosts[1].?.voter.catalog;
+    for ([_]u64{ 100, 101, 102 }) |id| {
+        const candidate: antfly.metadata.table_manager.StoreRecord = .{
+            .store_id = id,
+            .node_id = id,
+            .reporter_incarnation = id,
+            .role = "data",
+            .raft_url = try std.fmt.allocPrint(tmp, "http://data.local:{d}", .{2000 + id}),
+            .api_url = try std.fmt.allocPrint(tmp, "http://data.local:{d}", .{3000 + id}),
+        };
+        try client.upsertNode(follower_uri, try std.json.Stringify.valueAlloc(tmp, candidate, .{}));
+        if (id == 101) {
+            // The first round may publish the existing bounded FK-directory
+            // backfill before considering an initial voter set.
+            if ((try survivor.reconcileInitialPlacements(null)) == null)
+                try std.testing.expect((try survivor.reconcileInitialPlacements(null)) != null);
+            try std.testing.expect((try survivor.store.relationReconciliationWork(group)).foreign_key_backfill == null);
+            var unplaced = try client.fetchLinearizableSnapshot(follower_uri, null);
+            defer unplaced.deinit();
+            try std.testing.expectEqual(0, unplaced.value.placement_intents.len);
+        }
+    }
+    const before_placement = try survivor.readCut();
+    try std.testing.expectEqual(null, try survivor.reconcileInitialPlacements(null));
+    const after_placement = try survivor.readCut();
+    try std.testing.expectEqual(before_placement.index + 1, after_placement.index);
+    const peer_uri = try servers[2].?.baseUri(tmp);
+    var placed = try client.fetchLinearizableSnapshot(peer_uri, null);
+    defer placed.deinit();
+    try std.testing.expectEqual(1, placed.value.ranges.len);
+    try std.testing.expectEqual(3, placed.value.placement_intents.len);
+    for (placed.value.placement_intents) |intent| {
+        try std.testing.expectEqual(placed.value.ranges[0].group_id, intent.record.group_id);
+        try std.testing.expectEqual(1, intent.record.metadata_version);
+        try std.testing.expectEqual(3, intent.peer_node_ids.len);
+        for ([_]u64{ 100, 101, 102 }) |id| {
+            try std.testing.expect(std.mem.indexOfScalar(u64, intent.peer_node_ids, id) != null);
+        }
+    }
+    try std.testing.expectEqual(after_placement.index, (try hosts[2].?.voter.catalog.reconcileInitialPlacements(null)).?);
+    try std.testing.expectEqual(after_placement.index, (try survivor.readCut()).index);
+
+    // Removing the last visible intent must not make an old shard eligible
+    // for empty bootstrap. Its durable placement versions still exist.
+    for (placed.value.placement_intents, 0..) |intent, i| {
+        const removed = try survivor.propose(1000 + i, .{ .remove_replica_intent = .{
+            .group_id = intent.record.group_id,
+            .local_node_id = intent.record.local_node_id,
+            .expected_metadata_version = intent.record.metadata_version,
+        } });
+        _ = try survivor.waitForApplied(removed);
+    }
+    var retired = try client.fetchLinearizableSnapshot(follower_uri, null);
+    defer retired.deinit();
+    try std.testing.expectEqual(0, retired.value.placement_intents.len);
+    const after_removals = try survivor.readCut();
+    try std.testing.expectEqual(after_removals.index, (try survivor.reconcileInitialPlacements(null)).?);
+    try std.testing.expectEqual(after_removals.index, (try survivor.readCut()).index);
 
     servers[2].?.deinit(shutdown.afterMilliseconds(5000));
     servers[2] = null;

@@ -1504,7 +1504,12 @@ pub const MetadataHttpClient = struct {
                 error.CatalogGenerationChanged,
             413 => error.CatalogCommandTooLarge,
             426 => error.TableTopologyProtocolUpgradeRequired,
-            503 => if (std.mem.eql(u8, response.body, "CatalogPublicationProofPending")) error.CatalogPublicationProofPending else error.NotLeader,
+            503 => if (std.mem.eql(u8, response.body, "CatalogPublicationProofPending"))
+                error.CatalogPublicationProofPending
+            else if (std.mem.eql(u8, response.body, @errorName(error.UnsupportedOperation)))
+                error.UnsupportedOperation
+            else
+                error.NotLeader,
             else => error.RemoteUnavailable,
         };
         const group = responseHeader(response, "x-antfly-catalog-metadata-group") orelse return error.MetadataIncarnationUnavailable;

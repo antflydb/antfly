@@ -22,6 +22,9 @@ pub const Profile = struct {
     group: u64,
     incarnation: incarnation.MetadataClusterIncarnation,
     mode: enum { provision, recover } = .recover,
+    /// Enable on a catalog whose voters can all apply the initial placement
+    /// command. Older catalog executables understand the original log only.
+    initial_placement: bool = false,
 };
 
 const CatalogProfile = Profile;

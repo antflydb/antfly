@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import os
+import secrets
 import subprocess
 import tempfile
 import time
@@ -43,10 +44,19 @@ def request(cluster, node, method, path, body=None, *, signed=True):
     headers = {"Content-Type": "application/json"}
     if signed:
         headers["X-Antfly-Trusted-Principal"] = service_token(cluster.credentials)
+    return json_request(uri, method, body, headers=headers)
+
+
+def json_request(uri, method, body=None, *, headers=None, timeout=8):
     data = json.dumps(body).encode() if body is not None else None
-    outgoing = urllib.request.Request(uri, data=data, headers=headers, method=method)
+    outgoing = urllib.request.Request(
+        uri,
+        data=data,
+        headers=headers or {"Content-Type": "application/json"},
+        method=method,
+    )
     try:
-        with urllib.request.urlopen(outgoing, timeout=8) as res:
+        with urllib.request.urlopen(outgoing, timeout=timeout) as res:
             return res.status, res.read()
     except urllib.error.HTTPError as err:
         return err.code, err.read()
@@ -74,64 +84,142 @@ def await_ready(cluster, nodes, expected=200):
     assert not pending, {node: cluster.logs[node].read_text() for node in pending}
 
 
-def assert_data_startup(cluster, binary, node, admin_route):
-    home = cluster.root / "data"
-    home.mkdir()
-    log_path = home / "process.log"
-    args = [
-        str(binary),
-        "--data-dir",
-        str(home),
-        "--node-id",
-        "100",
-        "--store-id",
-        "100",
-        "--metadata-api",
-        cluster.cluster[str(node)]["orchestration_url"],
-        "--health",
-        "false",
-        "--auth",
-        "false",
-    ]
-    with log_path.open("wb") as log:
-        data = subprocess.Popen(
-            args,
-            stdin=subprocess.DEVNULL,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            env={**os.environ, **cluster.credentials},
-        )
+def assert_initial_placement(cluster, binary, node, admin_route):
+    processes = {}
+    logs = {}
+    ids = (100, 101, 102)
     try:
+        for node_id in ids:
+            home = cluster.root / f"data-{node_id}"
+            home.mkdir()
+            logs[node_id] = home / "process.log"
+            args = [
+                str(binary),
+                "--data-dir",
+                str(home),
+                "--node-id",
+                str(node_id),
+                "--store-id",
+                str(node_id),
+                "--metadata-api",
+                cluster.cluster[str(node)]["orchestration_url"],
+                "--health",
+                "false",
+                "--auth",
+                "false",
+            ]
+            with logs[node_id].open("wb") as log:
+                processes[node_id] = subprocess.Popen(
+                    args,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    env={**os.environ, **cluster.credentials},
+                )
+
+        route = "/internal/v1/tables/placed"
+        table_created = False
         deadline = time.monotonic() + 90
-        while data.poll() is None and time.monotonic() < deadline:
+        last = None
+        while time.monotonic() < deadline and all(
+            proc.poll() is None for proc in processes.values()
+        ):
             status, body = request(cluster, node, "POST", admin_route, {})
             assert status == 200, (status, body)
-            for store in json.loads(body)["stores"]:
-                if store["store_id"] != 100 or store["status_generation"] == 0:
-                    continue
-                assert store["node_id"] == 100 and store["live"], store
+            last = json.loads(body)
+            stores = {store["store_id"]: store for store in last["stores"]}
+            if not all(i in stores and stores[i]["status_generation"] for i in ids):
+                time.sleep(0.2)
+                continue
+            for i in ids:
+                store = stores[i]
+                assert store["node_id"] == i and store["live"], store
                 assert (
                     store["reporter_incarnation"] and store["replica_root_incarnation"]
                 ), store
-                public_key = store["replica_root_public_key"]
-                if isinstance(public_key, str):
-                    public_key = public_key.encode()
-                assert len(public_key) == 32 and any(public_key), store
-                return
+                key = store["replica_root_public_key"]
+                if isinstance(key, str):
+                    key = key.encode()
+                assert len(key) == 32 and any(key), store
+            if not table_created:
+                status, body = request(cluster, node, "POST", route, {})
+                assert status == 201, (status, body)
+                table_created = True
+                continue
+            intents = last["placement_intents"]
+            if intents:
+                assert len(intents) == 3, intents
+                assert {intent["record"]["local_node_id"] for intent in intents} == set(
+                    ids
+                )
+                assert all(
+                    set(intent["peer_node_ids"]) == set(ids) for intent in intents
+                )
+                groups = {intent["record"]["group_id"] for intent in intents}
+                assert len(groups) == 1, intents
+                members = {
+                    i: next(
+                        (
+                            report
+                            for report in stores[i]["group_statuses"]
+                            if report["group_id"] in groups
+                            and report["local_voter"]
+                            and report["voter_count"] == len(ids)
+                        ),
+                        None,
+                    )
+                    for i in ids
+                }
+                leaders = [
+                    i
+                    for i, report in members.items()
+                    if report and report["local_leader"]
+                ]
+                if all(members.values()) and len(leaders) == 1:
+                    leader = leaders[0]
+                    status, body = json_request(
+                        stores[leader]["api_url"] + "/db/v1/tables/placed/batch",
+                        "POST",
+                        {"inserts": {"first": {"count": 1}}, "sync_level": "write"},
+                        timeout=35,
+                    )
+                    assert status == 200, (status, body)
+                    follower = next(i for i in ids if i != leader)
+                    status, body = json_request(
+                        stores[follower]["api_url"]
+                        + "/db/v1/tables/placed/documents/first?consistency=read_index",
+                        "GET",
+                    )
+                    assert status == 200 and json.loads(body)["count"] == 1, (
+                        status,
+                        body,
+                    )
+                    return intents
             time.sleep(0.2)
+        observed = None if last is None else last["placement_intents"]
+        raise AssertionError(f"Data nodes did not report the placed shard: {observed}")
+    except Exception as err:
+        output = {
+            i: path.read_text(errors="replace")[-3500:] for i, path in logs.items()
+        }
         raise AssertionError(
-            f"Data process did not register and publish status (exit={data.poll()})\n"
-            f"{log_path.read_text(errors='replace')[-8000:]}"
-        )
+            f"Shard exercise failed: {err}. Data logs: {output}"
+        ) from err
     finally:
-        if data.poll() is None:
-            data.kill()
-        data.wait(timeout=15)
+        for proc in processes.values():
+            if proc.poll() is None:
+                proc.kill()
+        for proc in processes.values():
+            proc.wait(timeout=15)
 
 
 def exercise(binary, root, data_binary=None):
     with MetadataCluster(str(binary), root) as cluster:
-        cluster.credentials["ANTFLY_INTERNAL_SERVICE_ROLLOUT_MODE"] = "enforce"
+        cluster.credentials.update(
+            ANTFLY_INTERNAL_SERVICE_ROLLOUT_MODE="enforce",
+            ANTFLY_SETTING_AUTHORITY_SECRET=secrets.token_hex(32),
+            ANTFLY_SETTING_AUTHORITY_ISSUER="quepaxa-qualification-settings",
+        )
         cluster.start(1, "provision", catalog=True)
         await_ready(cluster, (1,), expected=503)
         for node in (2, 3):
@@ -205,7 +293,9 @@ def exercise(binary, root, data_binary=None):
         assert "QuePaxaCatalogRoot" in cluster.logs[1].read_text()
         del cluster.processes[1]
         for node in (2, 3):
-            cluster.start(node, "recover", catalog=True)
+            cluster.start(
+                node, "recover", catalog=True, initial_placement=data_binary is not None
+            )
         await_ready(cluster, (2, 3))
         status, body = request(cluster, 2, "GET", head_route)
         assert status == 200, (status, body)
@@ -238,7 +328,21 @@ def exercise(binary, root, data_binary=None):
         status, body = request(cluster, 2, "POST", route, lookup)
         assert status == 200 and json.loads(body)["tables"] == [], (status, body)
         if data_binary is not None:
-            assert_data_startup(cluster, data_binary, 2, admin_route)
+            placement = assert_initial_placement(cluster, data_binary, 2, admin_route)
+            for node in (2, 3):
+                cluster.stop(node)
+            for node in (2, 3):
+                cluster.start(node, "recover", catalog=True, initial_placement=True)
+            await_ready(cluster, (2, 3))
+            status, body = request(cluster, 3, "POST", admin_route, {})
+            assert status == 200, (status, body)
+            recovered_placement = {
+                intent["record"]["local_node_id"]: intent
+                for intent in json.loads(body)["placement_intents"]
+            }
+            assert recovered_placement == {
+                intent["record"]["local_node_id"]: intent for intent in placement
+            }, recovered_placement
         cluster.stop(3)
         status, body = request(cluster, 2, "POST", route, lookup)
         assert status == 503, (status, body)
@@ -267,4 +371,6 @@ if __name__ == "__main__":
         "Metadata catalog signed requests, store report replay, engine exclusion and cold quorum recovery passed."
     )
     if args.data_binary:
-        print("Data process registered and published its first store report.")
+        print(
+            "Three data nodes bootstrapped the shard placed by QuePaxa metadata and verified a replicated insert."
+        )

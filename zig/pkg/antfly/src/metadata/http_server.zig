@@ -2167,7 +2167,6 @@ pub const MetadataHttpServer = struct {
         try server.post(snapshot_transfer.planning_path, httpx.Handler.bind(self, metadataPlanningSnapshotPage));
         try server.get(routes.Routes.health, httpx.Handler.bind(self, metadataHealth));
         try self.registerCatalogHeads(server);
-        try server.get(routes.Routes.capabilities, httpx.Handler.bind(self, metadataCapabilities));
         // POST prevents intermediary GET caches from bypassing the read-index
         // barrier that gives this endpoint its meaning.
         try self.registerStoreReadiness(server);
@@ -2175,8 +2174,7 @@ pub const MetadataHttpServer = struct {
         try server.post(routes.Routes.internal_provisioning_snapshot, httpx.Handler.bind(self, metadataProvisioningSnapshot));
         try server.post(routes.Routes.internal_restore_staging_authority, httpx.Handler.bind(self, metadataRestoreStagingAuthority));
         try self.registerAuthoritativeRoutingReads(server);
-        try server.post(routes.Routes.internal_table_routing_snapshot, httpx.Handler.bind(self, metadataTableRoutingSnapshot));
-        try server.post(routes.Routes.internal_privacy_policy_binding, httpx.Handler.bind(self, metadataPrivacyPolicyBinding));
+        try self.registerCatalogCompatibilityReads(server);
         try server.postWithBodyLimit(@import("../api/source_scope_metadata.zig").path, @import("../api/source_scope_metadata.zig").wire.max_request_bytes, httpx.Handler.bind(self, metadataSourceScopeCapture));
         const pg_publication = @import("pg_publication.zig");
         try server.postWithBodyLimit(pg_publication.path, pg_publication.max_transport_bytes, httpx.Handler.bind(self, metadataPgPublication));
@@ -2186,7 +2184,6 @@ pub const MetadataHttpServer = struct {
         try server.post(routes.Routes.internal_await_route, httpx.Handler.bind(self, metadataAwaitRoute));
         try server.get(routes.Routes.runtime_topology, httpx.Handler.bind(self, metadataRuntimeTopology));
         try server.get(routes.Routes.status, httpx.Handler.bind(self, metadataStatus));
-        try server.get(routes.Routes.admin_snapshot, httpx.Handler.bind(self, metadataSnapshot));
         try server.get(routes.Routes.routing_snapshot, httpx.Handler.bind(self, metadataRoutingSnapshot));
         try server.get(routes.Routes.active_transitions, httpx.Handler.bind(self, metadataActiveTransitions));
         try server.get(
@@ -2839,6 +2836,13 @@ pub const MetadataHttpServer = struct {
 
     pub fn registerLinearizableAdminSnapshot(self: *MetadataHttpServer, server: *httpx.Server) !void {
         try server.post(routes.Routes.internal_linearizable_snapshot, httpx.Handler.bind(self, metadataLinearizableSnapshot));
+    }
+
+    pub fn registerCatalogCompatibilityReads(self: *MetadataHttpServer, server: *httpx.Server) !void {
+        try server.get(routes.Routes.capabilities, httpx.Handler.bind(self, metadataCapabilities));
+        try server.post(routes.Routes.internal_table_routing_snapshot, httpx.Handler.bind(self, metadataTableRoutingSnapshot));
+        try server.post(routes.Routes.internal_privacy_policy_binding, httpx.Handler.bind(self, metadataPrivacyPolicyBinding));
+        try server.get(routes.Routes.admin_snapshot, httpx.Handler.bind(self, metadataSnapshot));
     }
 
     pub fn registerAuthoritativeRoutingReads(self: *MetadataHttpServer, server: *httpx.Server) !void {

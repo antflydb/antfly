@@ -16,6 +16,7 @@
 const hot_standby_write_gate_adapter = @import("../../storage/hot_standby/write_gate.zig");
 const hot_standby_publisher_adapter = @import("../../storage/hot_standby/db_commit.zig");
 const restore_inputs = @import("../../api/restore_job_inputs.zig");
+const initial_placement = @import("../initial_placement.zig");
 const std = @import("std");
 const sql_views = @import("../../system_catalog/views.zig");
 const sql_types = @import("../../system_catalog/named_types.zig");
@@ -13595,6 +13596,7 @@ pub const TransitionCommand = union(enum) {
     upsert_store_heartbeat: metadata.StoreRecord,
     apply_store_report_update: []const u8,
     apply_store_report_baseline: []const u8,
+    apply_initial_placements: []const u8,
     register_store: metadata.StoreRecord,
     remove_store: struct {
         store_id: u64,
@@ -13751,7 +13753,7 @@ pub const TransitionCommand = union(enum) {
             .mutate_lake_index_lifecycle => |*command| command.mutation.deinitOwned(alloc),
             .apply_changefeed_control, .apply_pg_publication, .apply_source_control, .apply_restore_staging, .reserve_sql_catalog_restore, .accept_sql_catalog_progress, .update_sql_selinux_authority, .apply_relation_reconciliation => |bytes| alloc.free(bytes),
             .upsert_schema_progress_batch => |records| alloc.free(records),
-            .apply_transaction_sessions, .apply_sql_relation_boot, .apply_sql_completion_reference, .apply_table_retirement, .apply_scope_retirement, .apply_sql_graph_preparation, .apply_sql_lock_scope, .apply_sql_prepared_transaction, .apply_resolver_authority, .apply_sql_sequence_counter, .complete_relational_index_source, .accept_relational_index_delivery, .ack_relational_index_publication, .begin_relational_index_publication, .publish_secret_collection, .activate_topology_protocol, .apply_system_catalog, .apply_sql_settings, .apply_sql_policies, .apply_sql_policy_publication, .apply_fk_generation_publication, .apply_fk_initial_create, .apply_store_root_enrollment, .ack_initial_fk_retirement, .apply_store_report_update, .apply_store_report_baseline => |bytes| alloc.free(bytes),
+            .apply_transaction_sessions, .apply_sql_relation_boot, .apply_sql_completion_reference, .apply_table_retirement, .apply_scope_retirement, .apply_sql_graph_preparation, .apply_sql_lock_scope, .apply_sql_prepared_transaction, .apply_resolver_authority, .apply_sql_sequence_counter, .complete_relational_index_source, .accept_relational_index_delivery, .ack_relational_index_publication, .begin_relational_index_publication, .publish_secret_collection, .activate_topology_protocol, .apply_system_catalog, .apply_sql_settings, .apply_sql_policies, .apply_sql_policy_publication, .apply_fk_generation_publication, .apply_fk_initial_create, .apply_store_root_enrollment, .ack_initial_fk_retirement, .apply_store_report_update, .apply_store_report_baseline, .apply_initial_placements => |bytes| alloc.free(bytes),
             .upsert_node, .register_node => |*record| {
                 metadata_table_manager.freeNode(alloc, record.*);
             },
@@ -37853,6 +37855,7 @@ pub const RaftApplyStore = struct {
             .upsert_node, .register_node, .remove_node => metadataSnapshotProjectionBit(.node),
             .request_node_shutdown, .cancel_node_shutdown, .finalize_node_shutdown => metadataSnapshotProjectionBit(.node) | metadataSnapshotProjectionBit(.store),
             .upsert_store, .upsert_store_heartbeat, .apply_store_report_update, .register_store, .remove_store => metadataSnapshotProjectionBit(.store) | metadataSnapshotProjectionBit(.store_report_cursor),
+            .apply_initial_placements => metadataSnapshotProjectionBit(.placement) | metadataSnapshotProjectionBit(.placement_version),
             .upsert_replica_intent, .upsert_fk_initial_replica_intent => metadataSnapshotProjectionBit(.placement) |
                 metadataSnapshotProjectionBit(.placement_version) | metadataSnapshotProjectionBit(.restore_staging) |
                 metadataSnapshotProjectionBit(.fk_initial_replica) | metadataSnapshotProjectionBit(.fk_initial_replica_live) | metadataSnapshotProjectionBit(.fk_initial_replica_live_count) | metadataSnapshotProjectionBit(.fk_initial_retire) | metadataSnapshotProjectionBit(.fk_initial_replica_count),
@@ -41308,6 +41311,7 @@ pub const RaftApplyStore = struct {
                 });
                 if (existing) |store| try self.retryPendingNodeShutdownFinalizeTxn(txn, group_id, store.node_id);
             },
+            .apply_initial_placements => |bytes| try self.applyInitialPlacementsTxn(txn, group_id, bytes),
             .upsert_replica_intent => |replacement| {
                 try self.applyPlacementCompareAndUpsertTxn(
                     txn,
@@ -54567,6 +54571,46 @@ pub const RaftApplyStore = struct {
         return try fk_generation_publication.InitialGroupReservation.decode(raw);
     }
 
+    fn applyInitialPlacementsTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, bytes: []const u8) !void {
+        var parsed = try initial_placement.decode(self.alloc, bytes);
+        defer parsed.deinit();
+        const command = parsed.value;
+        var key: [256]u8 = undefined;
+        const range_bytes = (try stagingGet(txn, try rangeKeyForGroup(&key, group, command.group_id))) orelse return;
+        const range = try decodeRangeRecord(self.alloc, range_bytes);
+        defer metadata_table_manager.freeRange(self.alloc, range);
+        if (range.table_id != command.table_id) return;
+        const table_bytes = (try stagingGet(txn, try tableKeyForGroup(&key, group, command.table_id))) orelse return;
+        const table = try decodeTableRecord(self.alloc, table_bytes);
+        defer metadata_table_manager.freeTable(self.alloc, table);
+        if (!initial_placement.eligible(table, range) or table.desired_replica_count != command.placements.len or
+            (try self.loadTableTransitionFenceTxn(txn, group, table.table_id)).active()) return;
+
+        // The per-group fence prefix survives removal of even the last
+        // placement. Replaying this command cannot bootstrap old data anew.
+        if (try txn.hasPrefix(try std.fmt.bufPrint(&key, "\x00\x00__metadata__:metadata_placement_version:{d}:{d}:", .{ group, command.group_id }))) return;
+        if (try txn.hasPrefix(try std.fmt.bufPrint(&key, "\x00\x00__metadata__:metadata_placement:{d}:{d}:", .{ group, command.group_id }))) return;
+        if (try stagingGet(txn, try fk_generation_publication.initialGroupKey(&key, group, command.group_id)) != null) return;
+        for (command.placements) |placement| {
+            const node = (try self.loadNodeRecordTxn(txn, group, placement.record.local_node_id)) orelse return;
+            defer metadata_table_manager.freeNode(self.alloc, node);
+            const store = (try self.loadStoreHeaderTxn(txn, group, placement.store_id)) orelse return;
+            defer metadata_table_manager.freeStore(self.alloc, store);
+            if (!metadata_table_manager.nodeLifecycleActive(node.lifecycle) or !store.live or store.drain_requested or
+                store.node_id != node.node_id or store.raft_url.len == 0 or store.api_url.len == 0 or
+                !metadata_table_manager.placementRoleCompatible(table.placement_role, store.role)) return;
+            if ((try self.placementTargetDrainRequestedTxn(txn, group, placement)) != false or
+                !try self.initialFkPhysicalSlotReusableTxn(txn, group, placement, null)) return;
+        }
+        // All rows share one write transaction and the same bootstrap voter
+        // set. The ordinary placement path issues the per-replica version.
+        for (command.placements) |placement| {
+            try self.applyPlacementCompareAndUpsertTxn(txn, group, null, 0, false, placement, null);
+            if (try self.loadPlacementVersionFenceTxn(txn, group, command.group_id, placement.record.local_node_id) != 1)
+                return error.InvalidInitialPlacement;
+        }
+    }
+
     fn applyPlacementCompareAndUpsertTxn(
         self: *RaftApplyStore,
         txn: *docstore.DocStore.Txn,
@@ -56151,6 +56195,7 @@ const TransitionTag = enum(u8) {
     accept_sql_catalog_progress = 102,
     update_sql_selinux_authority = 103,
     reserve_agent_placement = 109,
+    apply_initial_placements = 110,
     initialize_metadata_incarnation = 45,
     upsert_node = 1,
     remove_node = 2,
@@ -56276,6 +56321,12 @@ pub fn encodeTransitionCommand(alloc: std.mem.Allocator, command: TransitionComm
         .activate_topology_protocol => |bytes| {
             if (bytes.len > topology_protocol.max_activation_bytes) return error.InvalidMetadataTransitionEncoding;
             try out.append(alloc, @backingInt(TransitionTag.activate_topology_protocol));
+            try appendRequiredString(alloc, &out, bytes);
+        },
+        .apply_initial_placements => |bytes| {
+            var parsed = try initial_placement.decode(alloc, bytes);
+            defer parsed.deinit();
+            try out.append(alloc, @backingInt(TransitionTag.apply_initial_placements));
             try appendRequiredString(alloc, &out, bytes);
         },
         .apply_store_report_baseline => |bytes| {
@@ -56891,6 +56942,11 @@ pub fn decodeTransitionCommand(alloc: std.mem.Allocator, encoded: []const u8) !?
         .activate_topology_protocol => blk: {
             if (encoded.len > 1040) return error.InvalidMetadataTransitionEncoding;
             break :blk .{ .activate_topology_protocol = try readRequiredString(alloc, encoded, &pos) };
+        },
+        .apply_initial_placements => blk: {
+            if (encoded.len > initial_placement.max_bytes + 16) return error.InvalidInitialPlacement;
+            const bytes = try readRequiredString(alloc, encoded, &pos);
+            break :blk .{ .apply_initial_placements = bytes };
         },
         .apply_store_report_baseline => blk: {
             if (encoded.len > store_report_baseline.max_chunk_bytes + 16) return error.CatalogCommandTooLarge;

@@ -114,6 +114,47 @@ fn AdapterFor(comptime Group: type) type {
             return snapshot(@ptrCast(@alignCast(raw)), name, request);
         }
 
+        fn observedTableSnapshot(raw: *anyopaque, name: []const u8, deadline_ns: ?u64) !api.CatalogRoutingSnapshot {
+            return tableSnapshot(raw, name, .{ .deadline_ns = deadline_ns });
+        }
+
+        const PrivacyCapture = struct {
+            group: *Group,
+            name: []const u8,
+            binding: api.PrivacyPolicyBinding = undefined,
+
+            pub fn open(self: *@This(), _: u64) !void {
+                const group = self.group.peer.log.config.group;
+                const cursor = try self.group.store.captureCatalogCursor(group);
+                const a = self.group.peer.alloc;
+                const table = try self.group.store.tableByName(a, group, self.name);
+                defer if (table) |record| manager.freeTable(a, record);
+                self.binding = .{
+                    .metadata_group_id = group,
+                    .metadata_incarnation = cursor.metadata_incarnation,
+                    .catalog_revision = cursor.revision,
+                    .policy_version = if (table) |record|
+                        @import("antfly_local_sources").privacy_catalog.policyBinding(a, record.indexes_json) catch |err| switch (err) {
+                            error.OutOfMemory => return err,
+                            else => return error.InvalidPrivacyCatalog,
+                        }
+                    else
+                        @splat(0),
+                };
+            }
+        };
+
+        fn readPrivacy(self: *Group, capture: *PrivacyCapture) !void {
+            _ = try self.captureReadCut(capture);
+        }
+
+        fn privacyPolicyBinding(raw: *anyopaque, name: []const u8, request: operation.RequestContext) !api.PrivacyPolicyBinding {
+            const self: *Group = @ptrCast(@alignCast(raw));
+            var capture: PrivacyCapture = .{ .group = self, .name = name };
+            try runRequest(void, self, request, readPrivacy, .{ self, &capture });
+            return capture.binding;
+        }
+
         fn freeSnapshot(raw: *anyopaque, result: *api.CatalogRoutingSnapshot) void {
             const self: *Group = @ptrCast(@alignCast(raw));
             self.store.freeTables(self.peer.alloc, result.tables);
@@ -372,15 +413,12 @@ fn AdapterFor(comptime Group: type) type {
         }
 
         fn systemCatalog(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
-            if (input != .store_report_basis) return error.UnsupportedOperation;
-            if (!request.setting_admin) return error.Forbidden;
-            const store_id = input.store_report_basis;
-            if (store_id == 0) return error.InvalidStoreReporterFence;
+            const reads = @import("../system_catalog/replicated_reads.zig");
+            try reads.authorize(request, input);
             const self: *Group = @ptrCast(@alignCast(raw));
             try read(self, request);
-            const basis = try self.store.storeReportBasis(a, self.peer.log.config.group, store_id);
-            try request.ensureActive();
-            return std.json.Stringify.valueAlloc(a, basis, .{});
+            const cfg = self.peer.log.config;
+            return reads.project(self.store, a, cfg.group, cfg.incarnation, request, input);
         }
 
         fn createTable(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, name: []const u8, definition: tables.CreateTableRequest) !void {
@@ -566,6 +604,8 @@ pub fn adminSource(group: anytype) http.AdminSource {
             .ensure_store_root_signing_readiness = Adapter.storeDecoderReadiness(topology_protocol.store_root_signing_decoder_version),
             .ensure_schema_reader_readiness = Adapter.storeDecoderReadiness(topology_protocol.clock_defaults_reader_version),
             .free_admin_snapshot = Adapter.freeAdminSnapshot,
+            .table_routing_snapshot = Adapter.observedTableSnapshot,
+            .privacy_policy_binding = Adapter.privacyPolicyBinding,
             .linearizable_routing_snapshot = Adapter.routingSnapshot,
             .linearizable_table_routing_snapshot = Adapter.tableSnapshot,
             .linearizable_table_projection = Adapter.tableSnapshot,

@@ -34,6 +34,23 @@ pub const CandidatePlacementInfo = struct {
     read_load: u32 = 0,
     write_load: u32 = 0,
     retain_current: bool = true,
+
+    pub fn placementDomain(self: CandidatePlacementInfo, force_reallocation: bool) @import("placement_planner.zig").CandidateDomain {
+        return .{
+            .node_id = self.node_id,
+            .store_id = self.store_id,
+            .role = self.role,
+            .failure_domain = self.failure_domain,
+            .priority = self.priority,
+            .status_tag = self.status_tag,
+            .available_bytes = self.available_bytes,
+            .lease_pressure = self.lease_pressure,
+            .read_load = self.read_load,
+            .write_load = self.write_load,
+            .retain_current = !force_reallocation and self.retain_current,
+            .force_reallocate = force_reallocation,
+        };
+    }
 };
 
 pub const CapturedCurrentState = struct {
@@ -487,7 +504,7 @@ pub fn freeProjectedSchemaProgress(self: *MetadataState, service: anytype, recor
     self.alloc.free(records);
 }
 
-fn deriveStoreCandidateInfo(
+pub fn deriveStoreCandidateInfo(
     alloc: std.mem.Allocator,
     nodes: []const metadata_table_manager.NodeRecord,
     stores: []const metadata_table_manager.StoreRecord,

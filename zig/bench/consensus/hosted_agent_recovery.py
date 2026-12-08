@@ -63,6 +63,7 @@ class MetadataCluster:
         incarnation="2" * 32,
         binary=None,
         catalog=False,
+        initial_placement=False,
     ):
         home = self.root / str(node)
         home.mkdir(exist_ok=True)
@@ -90,6 +91,8 @@ class MetadataCluster:
         if mode is not None:
             group = (1 << 63) | 1 if catalog else 901
             profile = {"group": group, "incarnation": incarnation, "mode": mode}
+            if initial_placement:
+                profile["initial_placement"] = True
             if claim is not None:
                 profile["claim_from_generation"] = claim
             path = home / "profile.json"

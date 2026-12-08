@@ -125,6 +125,25 @@ pub fn Group(comptime Peer: type) type {
             };
         }
 
+        pub fn captureReadCut(self: *Self, capture: anytype) !ReadCut {
+            const cfg = self.peer.log.config;
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            const index = try self.peer.readSnapshot(self, entropy.interface(), self.max_entries, self.max_rounds, capture);
+            try self.store.requireMetadataIncarnation(cfg.group, cfg.incarnation);
+            try self.peer.mutex.lock(self.peer.io);
+            defer self.peer.mutex.unlock(self.peer.io);
+            return .{
+                .group = cfg.group,
+                .incarnation = cfg.incarnation.?,
+                .index = index,
+                .prefix = try self.peer.log.prefixHash(index),
+            };
+        }
+
+        pub fn reconcileInitialPlacements(self: *Self, previous: ?u64) !?u64 {
+            return @import("quepaxa_initial_placement.zig").run(self, previous);
+        }
+
         /// Commit the exact command after the catalog service's admission
         /// checks. The receipt also covers commands that apply as no-ops.
         pub fn propose(self: *Self, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {

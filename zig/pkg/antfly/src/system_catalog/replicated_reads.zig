@@ -1,0 +1,89 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Transport-independent system catalog admission, capability fencing, and
+//! exact receipt completion. Logical and physical table identities are separate.
+//! Catalog projections used by routing, document admission, and store reports.
+const std = @import("std");
+const Call = @import("server_call.zig").Call;
+const operation = @import("antfly_local_sources").api_operation;
+const metadata_api = @import("../metadata/api.zig");
+const table_manager = @import("../metadata/table_manager.zig");
+
+pub fn authorize(context: operation.RequestContext, input: Call) !void {
+    switch (input) {
+        .store_report_basis => |id| {
+            if (!context.setting_admin) return error.Forbidden;
+            if (id == 0) return error.InvalidStoreReporterFence;
+        },
+        .sql_trigger_snapshot => |request| {
+            if (!context.setting_admin) return error.Forbidden;
+            try context.ensureActive();
+            try request.validate();
+        },
+        .resolve_many => |request| {
+            if (request.sql_principal != null and !context.setting_admin) return error.Forbidden;
+            if (request.cursor_bindings.len != 0 and !context.row_policy_install_authority) return error.Forbidden;
+        },
+        .write_validation_revision, .write_validation, .query_definition, .table_record_read, .resolve => {},
+        else => return error.UnsupportedOperation,
+    }
+}
+
+/// The backend obtains a linearizable read before calling this function.
+pub fn project(
+    store: anytype,
+    a: std.mem.Allocator,
+    group: u64,
+    incarnation: ?metadata_api.MetadataClusterIncarnation,
+    context: operation.RequestContext,
+    input: Call,
+) ![]u8 {
+    try context.ensureActive();
+    const bytes = try switch (input) {
+        .store_report_basis => |id| std.json.Stringify.valueAlloc(a, try store.storeReportBasis(a, group, id), .{}),
+        .write_validation_revision => std.json.Stringify.valueAlloc(a, metadata_api.MetadataHead{
+            .metadata_group_id = group,
+            .metadata_incarnation = incarnation,
+            .metadata_epoch = try store.writeValidationRevision(group),
+        }, .{}),
+        .write_validation => |name| store.tableWriteValidation(a, group, name),
+        .sql_trigger_snapshot => |request| store.sqlTriggerSnapshot(a, group, request, context),
+        .query_definition => |name| blk: {
+            const definition = try store.queryTableDefinition(a, group, name);
+            defer if (definition) |value| value.deinit(a);
+            break :blk std.json.Stringify.valueAlloc(a, definition, .{});
+        },
+        .table_record_read => |name| blk: {
+            const table = try store.tableByName(a, group, name);
+            defer if (table) |value| table_manager.freeTable(a, value);
+            break :blk std.json.Stringify.valueAlloc(a, table, .{});
+        },
+        .resolve => |target| blk: {
+            const table = try store.resolveSystemCatalogIdentity(a, group, target);
+            defer if (table) |value| value.deinit(a);
+            break :blk std.json.Stringify.valueAlloc(a, table, .{});
+        },
+        .resolve_many => |request| blk: {
+            const result = try store.resolveSystemCatalogIdentitiesWithContext(a, group, request, context);
+            defer result.deinit(a);
+            break :blk std.json.Stringify.valueAlloc(a, result, .{});
+        },
+        else => return error.UnsupportedOperation,
+    };
+    errdefer a.free(bytes);
+    try context.ensureActive();
+    return bytes;
+}
