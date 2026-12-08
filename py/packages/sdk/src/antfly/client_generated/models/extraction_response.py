@@ -11,6 +11,7 @@ from ..models.extraction_schema_version import ExtractionSchemaVersion
 from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
+    from ..models.extraction_model_attribution import ExtractionModelAttribution
     from ..models.extraction_object import ExtractionObject
     from ..models.extraction_response_usage import ExtractionResponseUsage
 
@@ -25,6 +26,7 @@ class ExtractionResponse:
         object_ (ExtractionResponseObject):
         model (str):
         data (list[ExtractionObject]):
+        model_attribution (ExtractionModelAttribution | Unset):
         schema_version (ExtractionSchemaVersion | Unset): Omission preserves the legacy extraction contract. Version 2
             opts into strict mixed-task schemas, per-input replacements and explicit offsets; the selected model/runtime
             must support every requested feature.
@@ -34,6 +36,7 @@ class ExtractionResponse:
     object_: ExtractionResponseObject
     model: str
     data: list[ExtractionObject]
+    model_attribution: ExtractionModelAttribution | Unset = UNSET
     schema_version: ExtractionSchemaVersion | Unset = UNSET
     usage: ExtractionResponseUsage | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
@@ -47,6 +50,10 @@ class ExtractionResponse:
         for data_item_data in self.data:
             data_item = data_item_data.to_dict()
             data.append(data_item)
+
+        model_attribution: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.model_attribution, Unset):
+            model_attribution = self.model_attribution.to_dict()
 
         schema_version: int | Unset = UNSET
         if not isinstance(self.schema_version, Unset):
@@ -65,6 +72,8 @@ class ExtractionResponse:
                 "data": data,
             }
         )
+        if model_attribution is not UNSET:
+            field_dict["model_attribution"] = model_attribution
         if schema_version is not UNSET:
             field_dict["schema_version"] = schema_version
         if usage is not UNSET:
@@ -74,6 +83,7 @@ class ExtractionResponse:
 
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
+        from ..models.extraction_model_attribution import ExtractionModelAttribution
         from ..models.extraction_object import ExtractionObject
         from ..models.extraction_response_usage import ExtractionResponseUsage
 
@@ -88,6 +98,13 @@ class ExtractionResponse:
             data_item = ExtractionObject.from_dict(data_item_data)
 
             data.append(data_item)
+
+        _model_attribution = d.pop("model_attribution", UNSET)
+        model_attribution: ExtractionModelAttribution | Unset
+        if isinstance(_model_attribution, Unset):
+            model_attribution = UNSET
+        else:
+            model_attribution = ExtractionModelAttribution.from_dict(_model_attribution)
 
         _schema_version = d.pop("schema_version", UNSET)
         schema_version: ExtractionSchemaVersion | Unset
@@ -107,6 +124,7 @@ class ExtractionResponse:
             object_=object_,
             model=model,
             data=data,
+            model_attribution=model_attribution,
             schema_version=schema_version,
             usage=usage,
         )

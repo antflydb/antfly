@@ -26751,6 +26751,69 @@ components:
           description: Durable idle HTTP connection. Its scope and settings are inherited; active transaction
             IDs cannot be bypassed by omitting session_id. DISCARD ALL requires this identity and is rejected
             while a transaction is active or uncertain.
+        managed_write:
+          $ref: '#/components/schemas/SQLManagedWriteRequest'
+    SQLManagedWriteRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - action
+      description: >
+        Optional receipt protocol for a single exact-key autocommit write
+
+        to an enrolled protected relational table. Use the same statement
+
+        text, positional scalar values and namespace on every request.
+
+        Omit session_id, connection_id and read_requirements.
+      properties:
+        action:
+          type: string
+          enum:
+            - prepare
+            - execute
+            - observe
+          description: Prepare returns a ticket without executing SQL. Execute submits the write or returns
+            its recorded result. Observe resolves the ticket without submitting the write.
+        ticket:
+          type: string
+          pattern: ^[A-Za-z0-9_-]{86}$
+          description: Ticket returned by prepare. Required for execute and observe. Omit for prepare.
+    SQLManagedWriteResult:
+      type: object
+      additionalProperties: false
+      required:
+        - state
+      properties:
+        state:
+          type: string
+          enum:
+            - prepared
+            - unknown
+            - expired
+            - intent_conflict
+            - committed
+          description: An unknown receipt leaves open whether a submission may still commit.
+        ticket:
+          type: string
+          pattern: ^[A-Za-z0-9_-]{86}$
+          description: Ticket to retain before submitting the write. Present on preparation.
+        term:
+          type: string
+          pattern: ^[1-9][0-9]{0,19}$
+          description: Original committed Raft term as a decimal string.
+        index:
+          type: string
+          pattern: ^[1-9][0-9]{0,19}$
+          description: Original committed Raft index as a decimal string.
+        outcome:
+          type: string
+          enum:
+            - applied
+            - no_match
+            - version_conflict
+            - duplicate_key
+          description: Original terminal result when the state is committed.
     SQLNotification:
       type: object
       additionalProperties: false
@@ -26906,6 +26969,8 @@ components:
           description: SQL command completion tag.
         mutation_outcome:
           $ref: '#/components/schemas/SQLMutationOutcome'
+        managed_write:
+          $ref: '#/components/schemas/SQLManagedWriteResult'
         ddl_receipt:
           $ref: '#/components/schemas/SQLDDLReceipt'
         catalog_receipt:
@@ -59089,6 +59154,16 @@ components:
             - derived
             - estimated
           description: Default provenance of this region; nested region origins override it.
+        reader_attribution:
+          allOf:
+            - $ref: '#/components/schemas/InferenceReaderAttribution'
+          nullable: true
+          description: Accepted reader for this region. Explicit child attribution overrides it.
+        reader_evidence:
+          type: array
+          items:
+            $ref: '#/components/schemas/InferenceReaderEvidence'
+          description: Evidence that supported this region's accepted text.
         text_start:
           type: integer
           format: int64
@@ -59266,6 +59341,44 @@ components:
             type: integer
             minimum: 0
             maximum: 1000
+    InferenceReaderAttribution:
+      type: object
+      required:
+        - model
+        - revision
+        - revision_source
+      description: Configured immutable identity of the reader that supplied the attributed text or evidence.
+      properties:
+        model:
+          type: string
+          description: Concrete model identifier including its artifact variant when configured.
+        revision:
+          type: string
+          description: Configured model revision.
+        revision_source:
+          type: string
+          enum:
+            - configured
+          description: The coordinator resolved this revision from its immutable binding.
+    InferenceReaderEvidence:
+      type: object
+      required:
+        - kind
+      properties:
+        kind:
+          type: string
+          enum:
+            - native_text
+            - independent_reader
+        reader_alias:
+          type: string
+          nullable: true
+          description: Verifier binding, when corroborated by an independent reader.
+        reader_attribution:
+          allOf:
+            - $ref: '#/components/schemas/InferenceReaderAttribution'
+          nullable: true
+          description: Concrete verifier identity, when available.
     InferenceReadResult:
       type: object
       required:
@@ -59308,6 +59421,28 @@ components:
             - complete
             - unresolved
             - truncated
+        model:
+          type: string
+          nullable: true
+          description: Reader alias reported for the page.
+        reader_attribution:
+          allOf:
+            - $ref: '#/components/schemas/InferenceReaderAttribution'
+          nullable: true
+          description: Whole-page reader attribution, when available. Independently revised regions require
+            separate attribution.
+        base_reader_attribution:
+          allOf:
+            - $ref: '#/components/schemas/InferenceReaderAttribution'
+          nullable: true
+          description: Default reader for the retained text of a mixed page. Explicit region attribution
+            overrides it.
+        reader_evidence:
+          type: array
+          items:
+            $ref: '#/components/schemas/InferenceReaderEvidence'
+          description: Evidence that supported the accepted page or the retained base text of a mixed
+            page.
         origin:
           type: string
           enum:
@@ -74835,6 +74970,50 @@ components:
       oneOf:
         - $ref: '#/components/schemas/ExtractionRequest'
         - $ref: '#/components/schemas/GeneratedExtractionRequest'
+    ExtractionModelAttribution:
+      type: object
+      required:
+        - alias
+        - provider
+        - model
+      properties:
+        alias:
+          type: string
+          description: Model selector configured for the producing or verifying leaf.
+        provider:
+          type: string
+        model:
+          type: string
+          description: Concrete model and variant when verified or reported by the execution owner.
+        revision:
+          type: string
+        revision_source:
+          type: string
+          enum:
+            - configured
+            - verified_installation
+            - user_declared
+        identity:
+          type: string
+          description: Model configuration fingerprint captured for the execution.
+    ExtractionProvenance:
+      type: object
+      required:
+        - version
+        - producer
+      properties:
+        version:
+          type: integer
+          enum:
+            - 1
+        producer:
+          $ref: '#/components/schemas/ExtractionModelAttribution'
+        verifiers:
+          type: array
+          maxItems: 16
+          items:
+            $ref: '#/components/schemas/ExtractionModelAttribution'
+          description: Independent models that corroborated the accepted result.
     ExtractionAttributeLabel:
       type: object
       required:
@@ -75050,6 +75229,9 @@ components:
       properties:
         model:
           type: string
+        extraction_provenance:
+          $ref: '#/components/schemas/ExtractionProvenance'
+          description: Model attribution for the accepted extraction row and its fields.
         probability_source:
           type: string
           enum:
@@ -75114,6 +75296,9 @@ components:
             - extraction
         model:
           type: string
+        model_attribution:
+          $ref: '#/components/schemas/ExtractionModelAttribution'
+          description: Shared producing model for direct extraction rows without per-row provenance.
         schema_version:
           allOf:
             - $ref: '#/components/schemas/ExtractionSchemaVersion'

@@ -972,7 +972,26 @@ absence check commits causes a version conflict. Every voter must attest
 to the zero-row decoder before this path can append a command. The signed
 activation raises the encrypted WAL floor to checkpoint version 9 and
 delta version 7. Earlier readers can still open a cohort that has only
-activated tracked writes. Public SQL ticket negotiation remains open.
+activated tracked writes.
+
+For a single exact-key autocommit mutation, submit the SQL statement and
+positional scalar parameters to `POST /db/v1/sql` with
+`"managed_write":{"action":"prepare"}`. Save the ticket from
+`managed_write.ticket`. Resend the same statement, parameters, database
+and namespace with `"managed_write":{"action":"execute","ticket":"…"}`.
+For example, the statement can be
+`DELETE FROM public.records WHERE _id = $1` with `["record-42"]` as
+its parameters. Use `observe` in place of `execute` to look up the
+original receipt without submitting a write. A committed observation
+includes the original term and index as decimal strings and the outcome.
+After a lost reply, observation or retry uses the same ticket with a
+fresh authenticated request from the same user. An unknown observation
+means the write may still commit. Recovery ends when the ticket leaves
+the retained Raft window.
+
+This HTTP option uses a one-shot request with no connection handle,
+transaction handle or custom read requirements. Ticket support for pgwire
+and durable prepared SQL resources remains open.
 
 Cluster pgwire supports autocommit managed
 `CREATE TABLE` when durable SQL sessions and the managed grant key are

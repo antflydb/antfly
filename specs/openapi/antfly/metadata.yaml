@@ -1751,6 +1751,51 @@ components:
           type: string
           pattern: '^[0-9a-fA-F]{32}$'
           description: Durable idle HTTP connection. Its scope and settings are inherited; active transaction IDs cannot be bypassed by omitting session_id. DISCARD ALL requires this identity and is rejected while a transaction is active or uncertain.
+        managed_write:
+          $ref: '#/components/schemas/SQLManagedWriteRequest'
+    SQLManagedWriteRequest:
+      type: object
+      additionalProperties: false
+      required: [action]
+      description: |
+        Optional receipt protocol for a single exact-key autocommit write
+        to an enrolled protected relational table. Use the same statement
+        text, positional scalar values and namespace on every request.
+        Omit session_id, connection_id and read_requirements.
+      properties:
+        action:
+          type: string
+          enum: [prepare, execute, observe]
+          description: Prepare returns a ticket without executing SQL. Execute submits the write or returns its recorded result. Observe resolves the ticket without submitting the write.
+        ticket:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{86}$'
+          description: Ticket returned by prepare. Required for execute and observe. Omit for prepare.
+    SQLManagedWriteResult:
+      type: object
+      additionalProperties: false
+      required: [state]
+      properties:
+        state:
+          type: string
+          enum: [prepared, unknown, expired, intent_conflict, committed]
+          description: An unknown receipt leaves open whether a submission may still commit.
+        ticket:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{86}$'
+          description: Ticket to retain before submitting the write. Present on preparation.
+        term:
+          type: string
+          pattern: '^[1-9][0-9]{0,19}$'
+          description: Original committed Raft term as a decimal string.
+        index:
+          type: string
+          pattern: '^[1-9][0-9]{0,19}$'
+          description: Original committed Raft index as a decimal string.
+        outcome:
+          type: string
+          enum: [applied, no_match, version_conflict, duplicate_key]
+          description: Original terminal result when the state is committed.
     SQLNotification:
       type: object
       additionalProperties: false
@@ -1872,6 +1917,8 @@ components:
           description: SQL command completion tag.
         mutation_outcome:
           $ref: "#/components/schemas/SQLMutationOutcome"
+        managed_write:
+          $ref: "#/components/schemas/SQLManagedWriteResult"
         ddl_receipt:
           $ref: "#/components/schemas/SQLDDLReceipt"
         catalog_receipt:

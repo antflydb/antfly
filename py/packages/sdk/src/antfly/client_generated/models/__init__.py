@@ -681,6 +681,8 @@ from .extraction_long_document_metadata_window_policy import ExtractionLongDocum
 from .extraction_long_document_options import ExtractionLongDocumentOptions
 from .extraction_long_document_options_mode import ExtractionLongDocumentOptionsMode
 from .extraction_long_document_options_record_identity import ExtractionLongDocumentOptionsRecordIdentity
+from .extraction_model_attribution import ExtractionModelAttribution
+from .extraction_model_attribution_revision_source import ExtractionModelAttributionRevisionSource
 from .extraction_object import ExtractionObject
 from .extraction_object_probability_source import ExtractionObjectProbabilitySource
 from .extraction_object_structure_metadata import ExtractionObjectStructureMetadata
@@ -689,6 +691,8 @@ from .extraction_offset_unit import ExtractionOffsetUnit
 from .extraction_options import ExtractionOptions
 from .extraction_options_overlap import ExtractionOptionsOverlap
 from .extraction_options_word_splitter import ExtractionOptionsWordSplitter
+from .extraction_provenance import ExtractionProvenance
+from .extraction_provenance_version import ExtractionProvenanceVersion
 from .extraction_provider import ExtractionProvider
 from .extraction_reader_options import ExtractionReaderOptions
 from .extraction_record_metadata import ExtractionRecordMetadata
@@ -1290,6 +1294,10 @@ from .inference_read_result_origin import InferenceReadResultOrigin
 from .inference_read_result_raster_to_source_type_0 import InferenceReadResultRasterToSourceType0
 from .inference_read_result_status import InferenceReadResultStatus
 from .inference_read_result_transform import InferenceReadResultTransform
+from .inference_reader_attribution import InferenceReaderAttribution
+from .inference_reader_attribution_revision_source import InferenceReaderAttributionRevisionSource
+from .inference_reader_evidence import InferenceReaderEvidence
+from .inference_reader_evidence_kind import InferenceReaderEvidenceKind
 from .inference_request_limits_config import InferenceRequestLimitsConfig
 from .inference_rerank_object import InferenceRerankObject
 from .inference_rerank_object_object import InferenceRerankObjectObject
@@ -2591,6 +2599,11 @@ from .sql_column_type import SQLColumnType
 from .sql_connection_open_request import SQLConnectionOpenRequest
 from .sql_connection_response import SQLConnectionResponse
 from .sql_diagnostic import SQLDiagnostic
+from .sql_managed_write_request import SQLManagedWriteRequest
+from .sql_managed_write_request_action import SQLManagedWriteRequestAction
+from .sql_managed_write_result import SQLManagedWriteResult
+from .sql_managed_write_result_outcome import SQLManagedWriteResultOutcome
+from .sql_managed_write_result_state import SQLManagedWriteResultState
 from .sql_mutation_outcome import SQLMutationOutcome
 from .sql_named_domain_base import SQLNamedDomainBase
 from .sql_named_domain_base_kind import SQLNamedDomainBaseKind
@@ -3516,6 +3529,8 @@ __all__ = (
     "ExtractionLongDocumentOptions",
     "ExtractionLongDocumentOptionsMode",
     "ExtractionLongDocumentOptionsRecordIdentity",
+    "ExtractionModelAttribution",
+    "ExtractionModelAttributionRevisionSource",
     "ExtractionObject",
     "ExtractionObjectProbabilitySource",
     "ExtractionObjectStructureMetadata",
@@ -3524,6 +3539,8 @@ __all__ = (
     "ExtractionOptions",
     "ExtractionOptionsOverlap",
     "ExtractionOptionsWordSplitter",
+    "ExtractionProvenance",
+    "ExtractionProvenanceVersion",
     "ExtractionProvider",
     "ExtractionReaderOptions",
     "ExtractionRecordMetadata",
@@ -4109,6 +4126,10 @@ __all__ = (
     "InferencePredictRequest",
     "InferencePredictResponse",
     "InferenceProviderType",
+    "InferenceReaderAttribution",
+    "InferenceReaderAttributionRevisionSource",
+    "InferenceReaderEvidence",
+    "InferenceReaderEvidenceKind",
     "InferenceReadObject",
     "InferenceReadObjectObject",
     "InferenceReadRequest",
@@ -5206,6 +5227,11 @@ __all__ = (
     "SQLDDLReceipt",
     "SQLDDLReceiptState",
     "SQLDiagnostic",
+    "SQLManagedWriteRequest",
+    "SQLManagedWriteRequestAction",
+    "SQLManagedWriteResult",
+    "SQLManagedWriteResultOutcome",
+    "SQLManagedWriteResultState",
     "SQLMutationOutcome",
     "SQLNamedDomainBase",
     "SQLNamedDomainBaseKind",

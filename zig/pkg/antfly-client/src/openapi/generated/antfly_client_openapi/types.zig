@@ -57885,6 +57885,92 @@ pub const SQLDiagnostic = struct {
     }
 };
 
+/// Optional receipt protocol for a single exact-key autocommit write to an enrolled protected relational table. Use the same statement text, positional scalar values and namespace on every request. Omit session_id, connection_id and read_requirements.
+pub const SQLManagedWriteRequest = struct {
+    /// Prepare returns a ticket without executing SQL. Execute submits the write or returns its recorded result. Observe resolves the ticket without submitting the write.
+    action: []const u8,
+    /// Ticket returned by prepare. Required for execute and observe. Omit for prepare.
+    ticket: ?[]const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "action", "action", false },
+        .{ "ticket", "ticket", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("action");
+        try jw.write(self.action);
+        if (self.ticket) |value| {
+            try jw.objectField("ticket");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+pub const SQLManagedWriteResult = struct {
+    /// An unknown receipt leaves open whether a submission may still commit.
+    state: []const u8,
+    /// Ticket to retain before submitting the write. Present on preparation.
+    ticket: ?[]const u8 = null,
+    /// Original committed Raft term as a decimal string.
+    term: ?[]const u8 = null,
+    /// Original committed Raft index as a decimal string.
+    index: ?[]const u8 = null,
+    /// Original terminal result when the state is committed.
+    outcome: ?[]const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "state", "state", false },
+        .{ "ticket", "ticket", true },
+        .{ "term", "term", true },
+        .{ "index", "index", true },
+        .{ "outcome", "outcome", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("state");
+        try jw.write(self.state);
+        if (self.ticket) |value| {
+            try jw.objectField("ticket");
+            try jw.write(value);
+        }
+        if (self.term) |value| {
+            try jw.objectField("term");
+            try jw.write(value);
+        }
+        if (self.index) |value| {
+            try jw.objectField("index");
+            try jw.write(value);
+        }
+        if (self.outcome) |value| {
+            try jw.objectField("outcome");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
 /// Durable mutation outcome. Every value confirms a commit and must not cause the statement to be replayed. Pending or repair outcomes require visibility convergence or operator action rather than another write.
 pub const SQLMutationOutcome = enum {
     committed,
@@ -58725,6 +58811,7 @@ pub const SQLRequest = struct {
     session_id: ?[]const u8 = null,
     /// Durable idle HTTP connection. Its scope and settings are inherited; active transaction IDs cannot be bypassed by omitting session_id. DISCARD ALL requires this identity and is rejected while a transaction is active or uncertain.
     connection_id: ?[]const u8 = null,
+    managed_write: ?SQLManagedWriteRequest = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -58736,6 +58823,7 @@ pub const SQLRequest = struct {
         .{ "limit", "limit", true },
         .{ "session_id", "session_id", true },
         .{ "connection_id", "connection_id", true },
+        .{ "managed_write", "managed_write", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -58778,6 +58866,10 @@ pub const SQLRequest = struct {
             try jw.objectField("connection_id");
             try jw.write(value);
         }
+        if (self.managed_write) |value| {
+            try jw.objectField("managed_write");
+            try jw.write(value);
+        }
         try jw.endObject();
     }
 };
@@ -58796,6 +58888,7 @@ pub const SQLResponse = struct {
     /// SQL command completion tag.
     command_tag: []const u8,
     mutation_outcome: ?SQLMutationOutcome = null,
+    managed_write: ?SQLManagedWriteResult = null,
     ddl_receipt: ?SQLDDLReceipt = null,
     catalog_receipt: ?SQLCatalogOperationReceipt = null,
     /// Native transaction receipt for visibility or repair reconciliation; never replay a committed statement.
@@ -58814,6 +58907,7 @@ pub const SQLResponse = struct {
         .{ "sql_nulls", "sql_nulls", true },
         .{ "command_tag", "command_tag", false },
         .{ "mutation_outcome", "mutation_outcome", true },
+        .{ "managed_write", "managed_write", true },
         .{ "ddl_receipt", "ddl_receipt", true },
         .{ "catalog_receipt", "catalog_receipt", true },
         .{ "transaction_id", "transaction_id", true },
@@ -58853,6 +58947,10 @@ pub const SQLResponse = struct {
         try jw.write(self.command_tag);
         if (self.mutation_outcome) |value| {
             try jw.objectField("mutation_outcome");
+            try jw.write(value);
+        }
+        if (self.managed_write) |value| {
+            try jw.objectField("managed_write");
             try jw.write(value);
         }
         if (self.ddl_receipt) |value| {

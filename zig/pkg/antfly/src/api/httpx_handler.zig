@@ -8565,6 +8565,11 @@ pub const AntflyApiHandler = struct {
     }
 
     const SQLPreparedMode = enum { statement, prepare, execute, close };
+    const ManagedSQLWrite = struct {
+        action: enum { prepare, execute, observe },
+        ticket: ?[]const u8 = null,
+        const unknown_message = "The write may have committed. Use the same managed write ticket to observe or retry.";
+    };
     const SQLJob = struct {
         adapter: sql_execution.Adapter,
         statement: []const u8,
@@ -8595,6 +8600,7 @@ pub const AntflyApiHandler = struct {
         preparation: *RequestAdmission.Lease,
         prepared_mode: SQLPreparedMode = .statement,
         prepared_id: ?[]const u8 = null,
+        managed_write: ?ManagedSQLWrite = null,
         prepared_response: ?[]const u8 = null,
         prepared_response_budget: SQLMemoryBudget = .{ .backing = std.heap.page_allocator, .limit = http_server_mod.ApiHttpServer.max_sql_response_bytes },
         connection_owned: ?@import("sql/session/connections.zig").Owned = null,
@@ -8788,6 +8794,66 @@ pub const AntflyApiHandler = struct {
         fn reportsCommitResult(self: *@This(), txn_id: db_mod.types.TxnId) void {
             self.adapter.reports_existing_commit = true;
             self.adapter.outcome_transaction_id = std.fmt.bytesToHex(txn_id, .lower);
+        }
+
+        fn admitManagedWrite(self: *@This(), a: std.mem.Allocator, compiled: *const sql_compiler.Compiled, request: ManagedSQLWrite) !bool {
+            const managed = @import("sql/execution/managed_relation.zig");
+            const bound = try managed.bindTrackedWrite(&self.adapter, a, compiled, self.statement, self.parameters);
+            switch (request.action) {
+                .prepare => {
+                    const ticket = try bound.prepare(&self.adapter, a);
+                    try self.reportManagedWrite(.{ .state = "prepared", .ticket = @as([]const u8, &ticket) });
+                },
+                .observe => {
+                    const observed = try bound.observe(&self.adapter, a, request.ticket.?);
+                    switch (observed.observation) {
+                        .unknown => try self.reportManagedWrite(.{ .state = "unknown" }),
+                        .expired => try self.reportManagedWrite(.{ .state = "expired" }),
+                        .intent_conflict => try self.reportManagedWrite(.{ .state = "intent_conflict" }),
+                        .committed => |receipt| {
+                            var term: [20]u8 = undefined;
+                            var index: [20]u8 = undefined;
+                            try self.reportManagedWrite(.{
+                                .state = "committed",
+                                .term = std.fmt.bufPrint(&term, "{d}", .{receipt.term}) catch unreachable,
+                                .index = std.fmt.bufPrint(&index, "{d}", .{receipt.index}) catch unreachable,
+                                .outcome = @tagName(receipt.outcome),
+                            });
+                        },
+                    }
+                },
+                .execute => {
+                    const existing = (try bound.admit(&self.adapter, a, request.ticket.?)) orelse return false;
+                    const count: u64 = switch (existing.committed.outcome) {
+                        .applied => 1,
+                        .no_match => 0,
+                        .duplicate_key => return error.UniqueConstraintViolation,
+                        .version_conflict => return error.VersionConflict,
+                        .operation_id_conflict, .operation_id_expired => return error.InvalidManagedReadResult,
+                    };
+                    self.result = try sql_runtime.Result.empty(std.heap.page_allocator, switch (bound.action) {
+                        .insert => "INSERT",
+                        .update => "UPDATE",
+                        .delete => "DELETE",
+                    });
+                    self.result.?.output.rows_affected = count;
+                    self.result.?.output.completion_rows = count;
+                    self.result.?.output.mutation_outcome = .committed;
+                },
+            }
+            return true;
+        }
+
+        fn reportManagedWrite(self: *@This(), response: sql_wire.SQLManagedWriteResult) !void {
+            const wire: sql_wire.SQLResponse = .{
+                .columns = &.{},
+                .rows = &.{},
+                .rows_affected = 0,
+                .command_tag = "MANAGED WRITE",
+                .transaction_status = .idle,
+                .managed_write = response,
+            };
+            self.prepared_response = try std.json.Stringify.valueAlloc(self.prepared_response_budget.allocator(), wire, .{});
         }
 
         fn runChecked(self: *@This()) !void {
@@ -9055,7 +9121,7 @@ pub const AntflyApiHandler = struct {
                     }
                 };
             }
-            self.is_write = compiled.requiresWriteAdmission();
+            self.is_write = if (self.managed_write) |request| request.action == .execute else compiled.requiresWriteAdmission();
             var execution = self.adapter.server.acquireSqlExecution(self.is_write) catch |err| {
                 self.failure = err;
                 return;
@@ -9065,11 +9131,14 @@ pub const AntflyApiHandler = struct {
                 if (try self.replayCommit(store, self.adapter.session_id.?, null, resource_principal)) return;
             }
             self.preparation.release();
+            var parameter_region = std.heap.ArenaAllocator.init(self.prepared_response_budget.allocator());
+            defer parameter_region.deinit();
+            if (self.managed_write) |request| {
+                if (try self.admitManagedWrite(parameter_region.allocator(), compiled, request)) return;
+            }
             self.execution_entered = true;
             self.adapter.read_delivery = .{ .ptr = self, .deliver = deliverRead };
             var execution_backend = self.adapter.backend();
-            var parameter_region = std.heap.ArenaAllocator.init(self.prepared_response_budget.allocator());
-            defer parameter_region.deinit();
             if (resource) |owned| execution_backend.parameter_descriptor_hints = @import("sql/catalog/type_schema.zig").parameterDescriptorsLeaky(self.adapter.server, parameter_region.allocator(), self.adapter.identity.*, self.adapter.context, owned.value.parameter_descriptors, &.{}) catch |err| return if (self.prepared_response_budget.exhausted) error.SqlProgramLimitExceeded else err;
             var execution_limits = self.execution_limits;
             execution_limits.result_rows = self.limit;
@@ -9771,6 +9840,7 @@ pub const AntflyApiHandler = struct {
             limit: ?i64 = null,
             session_id: ?[]const u8 = null,
             connection_id: ?[]const u8 = null,
+            managed_write: ?ManagedSQLWrite = null,
         };
         var parsed = std.json.parseFromSlice(Input, preparation_alloc, body, .{ .parse_numbers = false }) catch |err| {
             if (preparation_budget.exhausted) return ctx.status(400).json(sql_wire.SQLDiagnostic{ .code = "54000", .message = "SQL preparation memory budget exceeded" });
@@ -9779,6 +9849,14 @@ pub const AntflyApiHandler = struct {
         };
         defer parsed.deinit();
         const request = parsed.value;
+        if (request.managed_write) |managed| {
+            const Ticket = ApiHttpServer.ManagedOperationTicket;
+            const valid_ticket = if (managed.ticket) |ticket| ticket.len == Ticket.encoded_len else false;
+            if (mode != .statement or request.session_id != null or request.connection_id != null or request.read_requirements != null or
+                (if (managed.action == .prepare) managed.ticket != null else !valid_ticket))
+                return ctx.status(400).json(sql_wire.SQLDiagnostic{ .code = "22023", .message = "invalid managed write request" });
+            try ctx.setHeader("Cache-Control", "no-store");
+        }
         const budget_headers = @import("antfly_public_limits").Execution;
         const has_execution_budget = ctx.header(budget_headers.timeout_header) != null or ctx.header(budget_headers.scan_rows_header) != null or
             ctx.header(budget_headers.memory_header) != null or ctx.header(budget_headers.spill_header) != null;
@@ -9905,6 +9983,7 @@ pub const AntflyApiHandler = struct {
             .statement = statement,
             .prepared_mode = mode,
             .prepared_id = prepared_id,
+            .managed_write = request.managed_write,
             .principal = if (identity) |value| value.credential_principal else "anonymous",
             .database = request.database orelse "default",
             .namespace = request.namespace orelse "public",
@@ -9948,13 +10027,19 @@ pub const AntflyApiHandler = struct {
                 owned.reports_existing_commit = true;
             }
             const diagnostic = sql_execution.diagnostic(err);
-            if (!job.adapter.reports_existing_commit and std.mem.eql(u8, diagnostic.code, "40003"))
+            const outcome_unknown = std.mem.eql(u8, diagnostic.code, "40003");
+            if (job.managed_write == null and !job.adapter.reports_existing_commit and outcome_unknown)
                 completion.add(ctx.allocator, if (job.adapter.outcome_transaction_id) |*id| id else null, null);
             if (std.mem.eql(u8, diagnostic.code, "XX000")) std.log.warn("SQL execution internal failure err={s}", .{@errorName(err)});
             if (std.mem.eql(u8, diagnostic.code, "53300")) try ctx.setHeader("Retry-After", "1");
             return ctx.status(sql_execution.httpStatus(err)).json(sql_wire.SQLDiagnostic{
                 .code = sql_execution.sqlState(err),
-                .message = if (job.compile_diagnostic_valid) job.diagnostic.message else sql_execution.diagnosticMessage(err, &job.diagnostic_message_buffer),
+                .message = if (job.managed_write != null and outcome_unknown)
+                    ManagedSQLWrite.unknown_message
+                else if (job.compile_diagnostic_valid)
+                    job.diagnostic.message
+                else
+                    sql_execution.diagnosticMessage(err, &job.diagnostic_message_buffer),
                 .notices = captured_notices,
                 .transaction_id = if (job.adapter.outcome_transaction_id) |*id| id else null,
                 .retryable = diagnostic.retryable,
@@ -9974,8 +10059,9 @@ pub const AntflyApiHandler = struct {
             completion.add(ctx.allocator, if (job.adapter.outcome_transaction_id) |*id| id else null, ddl);
         }
         if (job.encoded_read) |encoded| return jsonResponse(ctx, 200, encoded);
+        const unknown_message = if (job.managed_write != null) ManagedSQLWrite.unknown_message else "mutation completed but its acknowledgement could not be encoded; do not replay the statement";
         const columns = ctx.allocator.alloc(sql_wire.SQLColumn, result.output.columns.len) catch |err| {
-            if (job.is_write) return ctx.status(409).json(sql_wire.SQLDiagnostic{ .code = "40003", .message = "mutation completed but its acknowledgement could not be encoded; do not replay the statement", .retryable = false, .transaction_id = if (job.adapter.outcome_transaction_id) |*id| id else null });
+            if (job.is_write) return ctx.status(409).json(sql_wire.SQLDiagnostic{ .code = "40003", .message = unknown_message, .retryable = false, .transaction_id = if (job.adapter.outcome_transaction_id) |*id| id else null });
             return err;
         };
         defer ctx.allocator.free(columns);
@@ -10038,14 +10124,14 @@ pub const AntflyApiHandler = struct {
         };
         var encoding_budget: SQLMemoryBudget = .{ .backing = ctx.allocator, .limit = ApiHttpServer.max_sql_response_bytes };
         const encoded = std.json.Stringify.valueAlloc(encoding_budget.allocator(), output, .{ .emit_null_optional_fields = false }) catch |err| {
-            if (job.is_write) return ctx.status(409).json(sql_wire.SQLDiagnostic{ .code = "40003", .message = "mutation completed but its acknowledgement could not be encoded; do not replay the statement", .retryable = false, .transaction_id = if (job.adapter.outcome_transaction_id) |*id| id else null });
+            if (job.is_write) return ctx.status(409).json(sql_wire.SQLDiagnostic{ .code = "40003", .message = unknown_message, .retryable = false, .transaction_id = if (job.adapter.outcome_transaction_id) |*id| id else null });
             if (encoding_budget.exhausted) return ctx.status(400).json(sql_wire.SQLDiagnostic{ .code = "54000", .message = "SQL encoded result exceeds its 16 MiB memory budget" });
             return err;
         };
         defer encoding_budget.allocator().free(encoded);
         const response_status: u16 = if (output.catalog_receipt) |receipt| if (receipt.state == .unknown or receipt.state == .rejected) 409 else if (receipt.state == .pending) 202 else 200 else if (output.ddl_receipt) |receipt| sqlDdlReceiptHttpStatus(receipt.state) else 200;
         return jsonResponse(ctx, response_status, encoded) catch |err| {
-            if (job.is_write) return ctx.status(409).json(sql_wire.SQLDiagnostic{ .code = "40003", .message = "mutation completed but its acknowledgement could not be encoded; do not replay the statement", .retryable = false, .transaction_id = if (job.adapter.outcome_transaction_id) |*id| id else null });
+            if (job.is_write) return ctx.status(409).json(sql_wire.SQLDiagnostic{ .code = "40003", .message = unknown_message, .retryable = false, .transaction_id = if (job.adapter.outcome_transaction_id) |*id| id else null });
             return err;
         };
     }

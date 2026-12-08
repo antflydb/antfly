@@ -727,6 +727,40 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             assert result is not None, cluster.debug_logs()
             return result
 
+        http_sql_url = cluster.metadata_public_urls[origin - 1] + "/sql"
+
+        def managed_sql(action, statement, parameters, ticket=None, expected=200):
+            managed = {"action": action}
+            if ticket is not None:
+                managed["ticket"] = ticket
+
+            def call():
+                try:
+                    response = requests.post(
+                        http_sql_url,
+                        json={
+                            "statement": statement,
+                            "parameters": parameters,
+                            "managed_write": managed,
+                        },
+                        auth=(writer, password),
+                        timeout=5,
+                    )
+                except (requests.ConnectionError, requests.Timeout):
+                    return None
+                if response.status_code in (503, 504):
+                    return None
+                if action == "execute" and response.status_code == 409:
+                    if response.json().get("code") == "40003":
+                        return None
+                return response
+
+            response = wait_until(call, timeout_s=20, interval_s=0.25)
+            assert response is not None, cluster.debug_logs()
+            assert response.status_code == expected, response.text
+            assert response.headers.get("Cache-Control") == "no-store"
+            return response.json()
+
         with (
             connect(origin, reader, password) as reader_conn,
             connect(origin, writer, password) as writer_conn,
@@ -780,6 +814,73 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 admin_conn.execute(f"GRANT {role_names[0]} TO {writer}").statusmessage
                 == "GRANT ROLE"
             )
+            http_key = "http-sql-visit"
+            http_delete = "DELETE FROM enrolled_records WHERE _id = $1"
+            deletion = managed_sql("prepare", http_delete, [http_key])["managed_write"]
+            assert deletion["state"] == "prepared"
+            delete_ticket = deletion["ticket"]
+            assert managed_sql("observe", http_delete, [http_key], delete_ticket)[
+                "managed_write"
+            ] == {"state": "unknown"}
+            assert (
+                managed_sql("execute", http_delete, [http_key], delete_ticket)[
+                    "rows_affected"
+                ]
+                == 0
+            )
+            deleted = managed_sql("observe", http_delete, [http_key], delete_ticket)[
+                "managed_write"
+            ]
+            assert deleted["state"] == "committed" and deleted["outcome"] == "no_match"
+            assert int(deleted["term"]) > 0 and int(deleted["index"]) > 0
+            http_insert = (
+                "INSERT INTO enrolled_records (_id, visits, notes) "
+                "VALUES ($1, $2, $3::bytea)"
+            )
+            insert_parameters = [http_key, 24, "\\x" + notes.hex()]
+            insert_ticket = managed_sql("prepare", http_insert, insert_parameters)[
+                "managed_write"
+            ]["ticket"]
+            managed_sql(
+                "execute",
+                http_insert,
+                [http_key, 25, insert_parameters[2]],
+                insert_ticket,
+                expected=403,
+            )
+            assert (
+                managed_sql("execute", http_insert, insert_parameters, insert_ticket)[
+                    "rows_affected"
+                ]
+                == 1
+            )
+
+            def verify_http_retry():
+                assert (
+                    managed_sql("execute", http_delete, [http_key], delete_ticket)[
+                        "rows_affected"
+                    ]
+                    == 0
+                )
+                assert (
+                    managed_sql("observe", http_delete, [http_key], delete_ticket)[
+                        "managed_write"
+                    ]
+                    == deleted
+                )
+                assert (
+                    managed_sql(
+                        "execute", http_insert, insert_parameters, insert_ticket
+                    )["rows_affected"]
+                    == 1
+                )
+                assert select(
+                    reader_conn,
+                    "SELECT visits, notes FROM enrolled_records WHERE _id = %s",
+                    (http_key,),
+                ).fetchall() == [(24, notes)]
+
+            verify_http_retry()
             assert (
                 writer_conn.execute(
                     pg_update, (12, "pgwire-visit"), prepare=True
@@ -839,6 +940,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             committed_writer.kill()
             committed_writer.wait(timeout=10)
             verify_tracked_receipt()
+            verify_http_retry()
             # The same prepared statement must serve the committed value from
             # another enrolled voter while the admitting process is offline.
             assert select(
@@ -857,6 +959,14 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             ).fetchall() == [(notes,)]
             cluster.restart_crashed_node(metadata=False, index=data_writer)
             verify_tracked_receipt()
+            verify_http_retry()
+            assert (
+                admin_conn.execute(
+                    f"REVOKE {role_names[1]} FROM {writer}"
+                ).statusmessage
+                == "REVOKE ROLE"
+            )
+            managed_sql("observe", http_delete, [http_key], delete_ticket, expected=403)
             assert (
                 admin_conn.execute(
                     f"REVOKE {role_names[2]} FROM {reader}"

@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from ..models.extraction_long_document_metadata import ExtractionLongDocumentMetadata
     from ..models.extraction_object_structure_metadata import ExtractionObjectStructureMetadata
     from ..models.extraction_object_structures import ExtractionObjectStructures
+    from ..models.extraction_provenance import ExtractionProvenance
     from ..models.extraction_relation import ExtractionRelation
     from ..models.extraction_solver_diagnostics import ExtractionSolverDiagnostics
 
@@ -28,6 +29,7 @@ class ExtractionObject:
     """
     Attributes:
         model (str | Unset):
+        extraction_provenance (ExtractionProvenance | Unset):
         probability_source (ExtractionObjectProbabilitySource | Unset): Generated extraction confidence comes from
             measured decoder evidence or explicit verdict-only assertions.
         unaligned_mentions (int | Unset): Generated mention proposals dropped because they could not be aligned to the
@@ -47,6 +49,7 @@ class ExtractionObject:
     """
 
     model: str | Unset = UNSET
+    extraction_provenance: ExtractionProvenance | Unset = UNSET
     probability_source: ExtractionObjectProbabilitySource | Unset = UNSET
     unaligned_mentions: int | Unset = UNSET
     id: str | Unset = UNSET
@@ -62,6 +65,10 @@ class ExtractionObject:
 
     def to_dict(self) -> dict[str, Any]:
         model = self.model
+
+        extraction_provenance: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.extraction_provenance, Unset):
+            extraction_provenance = self.extraction_provenance.to_dict()
 
         probability_source: str | Unset = UNSET
         if not isinstance(self.probability_source, Unset):
@@ -117,6 +124,8 @@ class ExtractionObject:
         field_dict.update({})
         if model is not UNSET:
             field_dict["model"] = model
+        if extraction_provenance is not UNSET:
+            field_dict["extraction_provenance"] = extraction_provenance
         if probability_source is not UNSET:
             field_dict["probability_source"] = probability_source
         if unaligned_mentions is not UNSET:
@@ -149,11 +158,19 @@ class ExtractionObject:
         from ..models.extraction_long_document_metadata import ExtractionLongDocumentMetadata
         from ..models.extraction_object_structure_metadata import ExtractionObjectStructureMetadata
         from ..models.extraction_object_structures import ExtractionObjectStructures
+        from ..models.extraction_provenance import ExtractionProvenance
         from ..models.extraction_relation import ExtractionRelation
         from ..models.extraction_solver_diagnostics import ExtractionSolverDiagnostics
 
         d = dict(src_dict)
         model = d.pop("model", UNSET)
+
+        _extraction_provenance = d.pop("extraction_provenance", UNSET)
+        extraction_provenance: ExtractionProvenance | Unset
+        if isinstance(_extraction_provenance, Unset):
+            extraction_provenance = UNSET
+        else:
+            extraction_provenance = ExtractionProvenance.from_dict(_extraction_provenance)
 
         _probability_source = d.pop("probability_source", UNSET)
         probability_source: ExtractionObjectProbabilitySource | Unset
@@ -230,6 +247,7 @@ class ExtractionObject:
 
         extraction_object = cls(
             model=model,
+            extraction_provenance=extraction_provenance,
             probability_source=probability_source,
             unaligned_mentions=unaligned_mentions,
             id=id,
