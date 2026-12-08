@@ -1,0 +1,214 @@
+{
+  "pilot": {
+    "invoice": {
+      "default": {
+        "arm": "default",
+        "engine": "native",
+        "rep": 0,
+        "case": "invoice",
+        "fresh_s": 8.845310513,
+        "first_commit_s": 8.048481735,
+        "output_tokens": 15,
+        "passes": 2,
+        "answer": "The invoice number is 12345.",
+        "peak_rss_bytes": 2075860992,
+        "sampled_gpu_peak_bytes": 53195489280,
+        "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+        "media_projection_s": 1.914550215,
+        "loaded_text_s": 0.926657515,
+        "matching_output_ids": 15,
+        "exact_first_pass_words": null
+      },
+      "scratch": {
+        "arm": "scratch",
+        "engine": "native",
+        "rep": 0,
+        "case": "invoice",
+        "fresh_s": 35.33464241,
+        "first_commit_s": 34.472064135,
+        "output_tokens": 15,
+        "passes": 2,
+        "answer": "The invoice number is 12345.",
+        "peak_rss_bytes": 2049441792,
+        "sampled_gpu_peak_bytes": 53241888768,
+        "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+        "media_projection_s": 1.635432504,
+        "loaded_text_s": 0.995796723,
+        "matching_output_ids": 15,
+        "exact_first_pass_words": null
+      }
+    },
+    "forward": {
+      "default": {
+        "arm": "default",
+        "engine": "native",
+        "rep": 0,
+        "case": "forward",
+        "fresh_s": 15.038971351,
+        "first_commit_s": 14.178061544,
+        "output_tokens": 27,
+        "passes": 3,
+        "answer": "The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue",
+        "peak_rss_bytes": 2064556032,
+        "sampled_gpu_peak_bytes": 53063237632,
+        "input_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+        "media_projection_s": 1.915814075,
+        "loaded_text_s": 1.316549473,
+        "matching_output_ids": 27,
+        "exact_first_pass_words": null
+      },
+      "scratch": {
+        "arm": "scratch",
+        "engine": "native",
+        "rep": 0,
+        "case": "forward",
+        "fresh_s": 38.629579099,
+        "first_commit_s": 37.077118392,
+        "output_tokens": 27,
+        "passes": 3,
+        "answer": "The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue",
+        "peak_rss_bytes": 2027823104,
+        "sampled_gpu_peak_bytes": 53096660992,
+        "input_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+        "media_projection_s": 1.09446568,
+        "loaded_text_s": 1.313716458,
+        "matching_output_ids": 27,
+        "exact_first_pass_words": null
+      }
+    }
+  },
+  "oracle": {
+    "invoice": {
+      "default": {
+        "arm": "default",
+        "engine": "native",
+        "rep": 0,
+        "case": "invoice",
+        "fresh_s": 10.380073397,
+        "first_commit_s": 9.506718118,
+        "output_tokens": 15,
+        "passes": 2,
+        "answer": "The invoice number is 12345.",
+        "peak_rss_bytes": 2343411712,
+        "sampled_gpu_peak_bytes": 53195489280,
+        "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+        "media_projection_s": 2.318956453,
+        "loaded_text_s": 1.101219649,
+        "matching_output_ids": 15,
+        "exact_first_pass_words": 67108864
+      }
+    },
+    "forward": {
+      "default": {
+        "arm": "default",
+        "engine": "native",
+        "rep": 0,
+        "case": "forward",
+        "fresh_s": 9.965532564,
+        "first_commit_s": 9.131591687,
+        "output_tokens": 27,
+        "passes": 3,
+        "answer": "The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue",
+        "peak_rss_bytes": 2335858688,
+        "sampled_gpu_peak_bytes": 53063237632,
+        "input_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+        "media_projection_s": 1.704329846,
+        "loaded_text_s": 1.399938417,
+        "matching_output_ids": 27,
+        "exact_first_pass_words": 67108864
+      }
+    },
+    "reverse": {
+      "default": {
+        "arm": "default",
+        "engine": "native",
+        "rep": 0,
+        "case": "reverse",
+        "fresh_s": 9.849135953,
+        "first_commit_s": 9.033853027,
+        "output_tokens": 27,
+        "passes": 3,
+        "answer": "The four colors in order are:\n\n1. Blue\n2. Green\n3. Yellow\n4. Red",
+        "peak_rss_bytes": 2338504704,
+        "sampled_gpu_peak_bytes": 52993245184,
+        "input_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+        "media_projection_s": 1.683419664,
+        "loaded_text_s": 1.398780114,
+        "matching_output_ids": 27,
+        "exact_first_pass_words": 67108864
+      }
+    }
+  },
+  "scratch_oracle": {
+    "invoice": {
+      "scratch": {
+        "arm": "scratch",
+        "engine": "native",
+        "rep": 0,
+        "case": "invoice",
+        "fresh_s": 17.650483133,
+        "first_commit_s": 16.668096211,
+        "output_tokens": 15,
+        "passes": 2,
+        "answer": "The invoice number is 12345.",
+        "peak_rss_bytes": 2335076352,
+        "sampled_gpu_peak_bytes": 53241888768,
+        "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+        "media_projection_s": 1.609952719,
+        "loaded_text_s": 1.131658745,
+        "matching_output_ids": 15,
+        "exact_first_pass_words": 67108864
+      }
+    },
+    "forward": {
+      "scratch": {
+        "arm": "scratch",
+        "engine": "native",
+        "rep": 0,
+        "case": "forward",
+        "fresh_s": 15.01874694,
+        "first_commit_s": 14.171121704,
+        "output_tokens": 27,
+        "passes": 3,
+        "answer": "The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue",
+        "peak_rss_bytes": 2335412224,
+        "sampled_gpu_peak_bytes": 53096660992,
+        "input_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+        "media_projection_s": 1.157625797,
+        "loaded_text_s": 1.482506819,
+        "matching_output_ids": 27,
+        "exact_first_pass_words": 67108864
+      }
+    },
+    "reverse": {
+      "scratch": {
+        "arm": "scratch",
+        "engine": "native",
+        "rep": 0,
+        "case": "reverse",
+        "fresh_s": 16.056720773,
+        "first_commit_s": 15.241114371,
+        "output_tokens": 27,
+        "passes": 3,
+        "answer": "The four colors in order are:\n\n1. Blue\n2. Green\n3. Yellow\n4. Red",
+        "peak_rss_bytes": 2271858688,
+        "sampled_gpu_peak_bytes": 53026668544,
+        "input_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+        "media_projection_s": 1.359203801,
+        "loaded_text_s": 1.464136601,
+        "matching_output_ids": 27,
+        "exact_first_pass_words": 67108864
+      }
+    }
+  },
+  "scratch_status": "validated",
+  "base_package_receipt": "diffusiongemma-cuda-compact-vision-default-oracles.json",
+  "scratch_switch": "ANTFLY_DIFFUSIONGEMMA_CUDA_CACHE_VISION_LINEAR_WORKSPACE",
+  "native_command_overrides": {
+    "mode": "eager",
+    "scratch_budget_mb": 16384,
+    "backend_budget_mb": 81920,
+    "host_budget_mb": 65536,
+    "combined_budget_mb": 98304
+  }
+}
