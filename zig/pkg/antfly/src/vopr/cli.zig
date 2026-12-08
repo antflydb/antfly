@@ -1024,6 +1024,7 @@ fn tlaCommand(alloc: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
         index += 1;
     }
     if (std.mem.startsWith(u8, domain, "raft-ready")) return tlaReadyCommand(alloc, io, domain, trace_path, output_path);
+    if (std.mem.startsWith(u8, domain, "host-lifecycle")) return tlaReadyCommand(alloc, io, domain, trace_path, output_path);
     if (std.mem.eql(u8, domain, "placement")) return exportPlacementTlaTrace(alloc, io, trace_path, output_path);
     if (std.mem.eql(u8, domain, "drain")) return exportNodeDrainTlaTrace(alloc, io, trace_path, output_path);
     if (!std.mem.eql(u8, domain, "raft") and !std.mem.eql(u8, domain, "transaction") and !std.mem.eql(u8, domain, "ha-handoff")) return error.UnsupportedTlaDomain;
@@ -1064,6 +1065,9 @@ fn tlaCommand(alloc: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
 /// `vopr tla --domain raft-ready[-n<node>|-all]`: Ready pipeline observations
 /// of one MultiRaft host (default node 1) from a recorded metadata campaign,
 /// for zig/specs/tla/raft/TraceAntflyRaftReadyPipeline.tla.
+/// `--domain host-lifecycle[-n<node>|-all]`: the same host's replica
+/// lifecycle (catalog restore, phased reconcile) for
+/// zig/specs/tla/raft/TraceAntflyManagedHostLifecycle.tla.
 fn tlaReadyCommand(
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -1071,7 +1075,8 @@ fn tlaReadyCommand(
     trace_path: ?[]const u8,
     output_path: ?[]const u8,
 ) !void {
-    const suffix = domain["raft-ready".len..];
+    const lifecycle = std.mem.startsWith(u8, domain, "host-lifecycle");
+    const suffix = domain[(if (lifecycle) "host-lifecycle".len else "raft-ready".len)..];
     const node: ?u64 = if (suffix.len == 0)
         1
     else if (std.mem.eql(u8, suffix, "-all"))
@@ -1093,6 +1098,7 @@ fn tlaReadyCommand(
     var replayed = try antfly.metadata_vopr_harness.replayMetadataVoprCampaignToReadyTrace(alloc, &recorded, .{
         .writer = &ndjson.writer,
         .node = node,
+        .kind = if (lifecycle) .lifecycle else .ready,
     });
     defer replayed.deinit();
     try validateTransactionTraceNdjson(alloc, ndjson.written());
@@ -2726,7 +2732,7 @@ fn usage() error{InvalidUsage} {
         \\  vopr campaign --scenario metadata|transaction|distributed-data|distributed-transaction|data-plane|derived-workflow|backup-restore|clock-fault|wal|persistent|index-manager|db-split|raft|lsm|standby|standby-scaling --histories <n> [--transitions <n>] --workers <n> --artifact-dir <path> [--fail-on-findings] [--defer-diagnostics] [--exploration-policy cooperative|bounded-fair|adversarial]
         \\  vopr reduce --trace <path> --out <path> [--attempts <n>]
         \\  vopr promote --trace <path> --name <fixture-name> [--force]
-        \\  vopr tla --trace <path> --domain raft|transaction|placement|drain|raft-ready[-n<node>|-all] --out <path.ndjson>
+        \\  vopr tla --trace <path> --domain raft|transaction|placement|drain|raft-ready[-n<node>|-all]|host-lifecycle[-n<node>|-all] --out <path.ndjson>
         \\  vopr explain --trace <path> [--failure <ordinal>] --out <path.json>
         \\  vopr debug --trace <path> [--prefix <choice-index>] [--out <path.json>] [--commands <path>] [--interactive]
         \\  vopr results --trace <path> [--run-id <id>] [--history-id <id>] [--json-out <path>] [--html-out <path>]

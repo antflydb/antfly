@@ -17,6 +17,7 @@ const std = @import("std");
 const raft_engine = @import("raft_engine");
 const catalog = @import("storage/catalog.zig");
 const host_mod = @import("host.zig");
+const lifecycle_trace = host_mod.lifecycle_trace;
 const peer_resolver = @import("peer_resolver.zig");
 
 pub const PlacementIntent = struct {
@@ -752,6 +753,10 @@ pub const PreparedReconcile = struct {
                 continue;
             };
         }
+        if (self.owner.host.deps.lifecycle_trace) |trace| {
+            var failed = lifecycle_trace.GroupBuf{};
+            trace.emit(.{ .prepared = .{ .failed = lifecycle_trace.failedEnsures(self, &failed) } });
+        }
         try self.live.prepare();
         self.durability_complete = true;
     }
@@ -770,6 +775,7 @@ pub const PreparedReconcile = struct {
     }
 
     pub fn notePreparationFailure(self: *PreparedReconcile, err: anyerror) void {
+        if (self.owner.host.deps.lifecycle_trace) |trace| trace.emit(.{ .plan_failed = .{ .stage = "prepare" } });
         // A fatal plan-level preparation error (for example, invalid phase)
         // must not strand any bootstrap status in `preparing`. Per-replica
         // errors normally flow through commit so unrelated groups can still
@@ -817,6 +823,7 @@ pub const PreparedReconcile = struct {
         }
         self.compactCatalogUpserts();
         self.classification_complete = true;
+        if (self.owner.host.deps.lifecycle_trace) |trace| lifecycle_trace.emitClassified(trace, self);
     }
 
     /// Makes admissions durable without holding the Raft owner lock. The
@@ -834,6 +841,7 @@ pub const PreparedReconcile = struct {
             );
         }
         self.admission_commit_complete = true;
+        if (self.owner.host.deps.lifecycle_trace) |trace| lifecycle_trace.emitAdmitted(trace, self);
     }
 
     /// Publishes prepared replicas and advances live convergence. This is a
@@ -887,6 +895,7 @@ pub const PreparedReconcile = struct {
             self.owner.clearGroupFailure(intent.record.group_id, .membership);
         }
         self.live_commit_complete = true;
+        if (self.owner.host.deps.lifecycle_trace) |trace| lifecycle_trace.emitPublished(trace, self);
     }
 
     /// Completes allocation, catalog cloning, serialization, and file fsync
@@ -904,6 +913,10 @@ pub const PreparedReconcile = struct {
             );
         }
         self.retirement_prepare_complete = true;
+        if (self.owner.host.deps.lifecycle_trace) |trace| trace.emit(.{ .retire_prepared = .{
+            .removals = self.removals,
+            .suppressed = self.retirement_suppressed,
+        } });
     }
 
     /// Atomically publishes a prepared retirement catalog image. Production
@@ -936,6 +949,7 @@ pub const PreparedReconcile = struct {
     /// runtime lock. The durable phase itself deliberately does not mutate
     /// owner diagnostics.
     pub fn noteAdmissionDurabilityFailure(self: *PreparedReconcile, err: anyerror) void {
+        if (self.owner.host.deps.lifecycle_trace) |trace| trace.emit(.{ .plan_failed = .{ .stage = "admit" } });
         // Per-entry preparation and classification errors were deliberately
         // isolated from the catalog batch. Publish them first so an unrelated
         // batch failure cannot leave their retry or bootstrap state hidden.
@@ -985,6 +999,7 @@ pub const PreparedReconcile = struct {
     }
 
     pub fn noteRetirementDurabilityFailure(self: *PreparedReconcile, err: anyerror) void {
+        if (self.owner.host.deps.lifecycle_trace) |trace| trace.emit(.{ .plan_failed = .{ .stage = "retire" } });
         for (self.removals) |group_id|
             self.owner.recordGroupFailure(&self.result, &self.live.failure_accumulator, group_id, .catalog_retirement, err);
     }
@@ -1016,6 +1031,7 @@ pub const PreparedReconcile = struct {
             self.owner.host.metrics.reconcile_rounds += 1;
             self.owner.publishConvergenceMetrics(self.result);
             self.committed = true;
+            if (self.owner.host.deps.lifecycle_trace) |trace| lifecycle_trace.emitFinished(trace, self);
             return self.result;
         }
 
@@ -1037,6 +1053,7 @@ pub const PreparedReconcile = struct {
         self.owner.host.metrics.reconcile_rounds += 1;
         self.owner.publishConvergenceMetrics(self.result);
         self.committed = true;
+        if (self.owner.host.deps.lifecycle_trace) |trace| lifecycle_trace.emitFinished(trace, self);
         return self.result;
     }
 
@@ -1068,6 +1085,7 @@ pub const PreparedReconcile = struct {
             self.owner.host.cancelReplicaBootstrapPreparation(self.intents[entry.intent_index].record);
         }
         self.aborted = true;
+        if (self.owner.host.deps.lifecycle_trace) |trace| trace.emit(.{ .aborted = {} });
     }
 };
 
@@ -1495,6 +1513,15 @@ pub const Reconciler = struct {
             intents.len +| owned_removals.len +| owned_deferred_failures.len,
         ) orelse return error.TooManyPlacementIntents;
         try live.failure_accumulator.groups.ensureTotalCapacity(self.alloc, failure_capacity);
+        if (self.host.deps.lifecycle_trace) |trace| lifecycle_trace.emitPlan(
+            trace,
+            self.host,
+            intents,
+            if (catalog_snapshot) |snapshot| snapshot.records else &.{},
+            owned_ensures,
+            owned_catalog_upserts,
+            owned_removals,
+        );
         return .{
             .owner = self,
             .intents = intents,

@@ -286,6 +286,11 @@ in the metadata VOPR campaign against `raft/AntflyRaftReadyPipeline.tla`
 reaches the cadence lane's fair pass, inline persistence, apply, restarts and
 group registration, but not the request lane, continuation passes, admission
 denials, membership changes, quarantine, or the asynchronous WAL path.
+`DOMAIN=host-lifecycle TRACE_MODEL_CONFORMANCE=TraceAntflyManagedHostLifecycle`
+checks the same host's replica lifecycle (catalog restore at start, the phased
+reconcile) against `raft/AntflyManagedHostLifecycle.tla`. The campaign only
+admits and publishes groups: retirement, aborts, FK retirement, quarantine and
+backup restore are not reached.
 
 ```bash
 make tla-conformance HISTORIES=200

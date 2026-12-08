@@ -23,6 +23,7 @@ const backend_runtime_mod = @import("antfly_local_sources").storage_background_r
 const peer_resolver = @import("peer_resolver.zig");
 const transport = @import("transport/mod.zig");
 const snapshot_transfer = @import("transport/snapshot_transfer.zig");
+pub const lifecycle_trace = @import("lifecycle_trace.zig");
 
 pub const default_max_inbound_messages_per_round: usize = 1024;
 pub const default_http_listener_max_connection_threads: u32 = 32;
@@ -132,6 +133,9 @@ pub const HostDeps = struct {
     runtime_hooks: RuntimeHooks = .{},
     descriptor_factory: ?ReplicaDescriptorFactory = null,
     backup_restore_bootstrapper: ?BackupRestoreBootstrapper = null,
+    /// Simulator-only observation of the replica lifecycle (see
+    /// lifecycle_trace.zig). Null in production.
+    lifecycle_trace: ?lifecycle_trace.LifecycleTrace = null,
 };
 
 pub const HostedReplicaStatus = enum {
@@ -529,7 +533,15 @@ pub const Host = struct {
             return err;
         };
         defer prepared.deinit(self.alloc);
-        return try self.installPreparedReplica(record, &prepared);
+        const result = try self.installPreparedReplica(record, &prepared);
+        if (self.deps.lifecycle_trace) |trace| {
+            var live = lifecycle_trace.GroupBuf{};
+            trace.emit(.{ .ensure_direct = .{
+                .replica = lifecycle_trace.Replica.of(record),
+                .live = lifecycle_trace.liveGroups(self, &live),
+            } });
+        }
+        return result;
     }
 
     pub fn hasReplica(self: *Host, group_id: u64) bool {
@@ -840,9 +852,23 @@ pub const Host = struct {
         defer catalog.freeReplicaRecords(alloc, records);
 
         var restored: usize = 0;
+        var trace_restored = lifecycle_trace.GroupBuf{};
+        var trace_skipped = lifecycle_trace.GroupBuf{};
+        defer if (self.deps.lifecycle_trace) |trace| {
+            var trace_catalog = lifecycle_trace.ReplicaBuf{};
+            for (records) |record| trace_catalog.add(record);
+            var live = lifecycle_trace.GroupBuf{};
+            trace.emit(.{ .host_start = .{
+                .catalog = trace_catalog.slice(),
+                .restored = trace_restored.slice(),
+                .skipped = trace_skipped.slice(),
+                .live = lifecycle_trace.liveGroups(self, &live),
+            } });
+        };
         for (records) |record| {
             if (self.runtime_host.group(record.group_id) != null) continue;
             if (!self.acceptsReplicaRecord(record)) {
+                trace_skipped.add(record.group_id);
                 std.log.warn(
                     "raft host skipped catalog replica rejected by descriptor factory group_id={} replica_id={} local_node_id={}",
                     .{ record.group_id, record.replica_id, record.local_node_id },
@@ -858,6 +884,7 @@ pub const Host = struct {
             defer prepared.deinit(self.alloc);
             try self.requirePreparedReplicaAdmission(record, prepared.descriptor);
             const result = try self.installPreparedReplica(record, &prepared);
+            trace_restored.add(record.group_id);
             if (result.created or result.resumed or result.fetched_snapshot) restored += 1;
         }
         return restored;
@@ -877,6 +904,10 @@ pub const Host = struct {
         }
         try self.runtime_host.removeReplica(group_id);
         self.metrics.remove_replica_calls += 1;
+        if (self.deps.lifecycle_trace) |trace| {
+            var live = lifecycle_trace.GroupBuf{};
+            trace.emit(.{ .remove_direct = .{ .group = group_id, .live = lifecycle_trace.liveGroups(self, &live) } });
+        }
         self.clearBootstrapStatus(group_id);
         _ = self.admission_conflicts.remove(group_id);
     }

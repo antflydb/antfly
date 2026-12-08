@@ -71,6 +71,7 @@ const storage_sim = @import("antfly_local_sources").storage_sim_runtime;
 const resource_manager_mod = @import("antfly_local_sources").storage_resource_manager;
 const raft_trace_logger = @import("../tracing/raft_trace_logger.zig");
 const ready_trace_writer = @import("../tracing/ready_trace_writer.zig");
+const lifecycle_trace_writer = @import("../tracing/lifecycle_trace_writer.zig");
 const platform_clock = @import("antfly_platform").clock;
 const platform_time = @import("antfly_platform").time;
 const usermgr = @import("../usermgr/mod.zig");
@@ -3424,6 +3425,9 @@ const TestDescriptorFactory = struct {
     /// Installed as RuntimeHooks.ready_trace on the host built with this
     /// factory (Ready pipeline export, `vopr tla --domain raft-ready`).
     ready_trace: ?raft_engine.runtime.ready_trace.ReadyTrace = null,
+    /// Installed as HostDeps.lifecycle_trace on the host built with this
+    /// factory (replica lifecycle export, `vopr tla --domain host-lifecycle`).
+    lifecycle_trace: ?raft_host.lifecycle_trace.LifecycleTrace = null,
     active_descriptors: usize = 0,
     retain_transition_runtimes: bool = false,
 
@@ -3555,6 +3559,7 @@ fn makeHostVoprDepsWithTransportExecutor(
                 .host = .{
                     .descriptor_factory = factory.iface(),
                     .runtime_hooks = .{ .ready_trace = factory.ready_trace },
+                    .lifecycle_trace = factory.lifecycle_trace,
                 },
                 .request_executor = request_executor,
             },
@@ -11114,12 +11119,19 @@ fn runMetadataVoprCampaignWithTraces(
         }
     }
     var ready_writers: [3]ready_trace_writer.ReadyNdjsonTraceWriter = undefined;
+    var lifecycle_writers: [3]lifecycle_trace_writer.LifecycleNdjsonTraceWriter = undefined;
     if (ready_trace) |export_cfg| {
         const factories = [_]*TestDescriptorFactory{ &factory_a, &factory_b, &factory_c };
-        for (&ready_writers, factories, 0..) |*ready_writer, factory, i| {
-            ready_writer.* = .{ .writer = export_cfg.writer, .node = i + 1, .target_node = export_cfg.node };
-            factory.ready_trace = ready_writer.readyTrace();
-        }
+        for (&ready_writers, &lifecycle_writers, factories, 0..) |*ready_writer, *lifecycle_writer, factory, i| switch (export_cfg.kind) {
+            .ready => {
+                ready_writer.* = .{ .writer = export_cfg.writer, .node = i + 1, .target_node = export_cfg.node };
+                factory.ready_trace = ready_writer.readyTrace();
+            },
+            .lifecycle => {
+                lifecycle_writer.* = .{ .writer = export_cfg.writer, .node = i + 1, .target_node = export_cfg.node };
+                factory.lifecycle_trace = lifecycle_writer.lifecycleTrace();
+            },
+        };
     }
 
     const root_a = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/metadata-vopr-{x}-a", .{ scratch.sub_path, cfg.seed });
@@ -11210,6 +11222,9 @@ fn replayMetadataVoprCampaignWithRaftTrace(
 pub const ReadyTraceExport = struct {
     writer: *std.Io.Writer,
     node: ?u64 = 1,
+    /// `.lifecycle` writes HostDeps.lifecycle_trace observations instead
+    /// (`vopr tla --domain host-lifecycle`).
+    kind: enum { ready, lifecycle } = .ready,
 };
 
 pub fn replayMetadataVoprCampaignToReadyTrace(
