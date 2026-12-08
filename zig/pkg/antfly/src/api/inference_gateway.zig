@@ -1199,12 +1199,13 @@ fn executeResolvedImpl(server: anytype, ctx: *httpx.Context, task: gateway.Task,
             } else blk: {
                 if (!server.tryAcquireInference()) return error.InferenceCapacityUnavailable;
                 defer server.releaseInference();
+                const transcribing = @import("antfly_transcribing");
                 var result = try executor.transcribeWithAudio(a, name, .{
-                    .url = if (attachment != null) value.audio else try std.fmt.allocPrint(a, "data:audio/wav;base64,{s}", .{value.audio}),
+                    .url = if (attachment != null) value.audio else try transcribing.base64AudioSourceAlloc(a, value.audio),
                     .language = value.language,
                     .timestamps = value.timestamps,
-                }, if (attachment) |item| item.data else null);
-                defer @import("antfly_transcribing").deinitResponse(a, &result);
+                }, attachment);
+                defer transcribing.deinitResponse(a, &result);
                 const encoded = try std.json.Stringify.valueAlloc(a, .{ .text = result.text orelse "", .language = result.language, .duration_ms = result.duration_ms, .segments = result.segments }, .{ .emit_null_optional_fields = false });
                 break :blk try std.json.parseFromSliceLeaky(Json, a, encoded, .{ .allocate = .alloc_always });
             };

@@ -233,7 +233,7 @@ curl -X POST http://127.0.0.1:8080/ai/v1/dictate \
   -d '{"model":"openai/whisper-tiny","audio":"'"$(base64 < clip.wav)"'"}'
 ```
 
-`audio` is base64 of any container the runtime decodes (WAV, Opus, MP3, FLAC, M4A). `text` equals `transcript.text` because no generator ran. `transcript.segments` holds one entry per phrase, bracketed by Whisper's own timestamp tokens at 20 ms resolution, and each phrase carries `words` whose spans are spread across the phrase by word length. Phrase boundaries are exact; word boundaries inside a phrase are estimates, because exact word timing needs the decoder's cross-attention alignment, which the runtime does not expose yet.
+For local Whisper, `audio` is base64 of a recording the runtime can decode, such as WAV, WebM/Opus, Ogg Opus, MP3, FLAC, or M4A. `text` equals `transcript.text` because no generator ran. `transcript.segments` holds one entry per phrase, bracketed by Whisper's own timestamp tokens at 20 ms resolution, and each phrase carries `words` whose spans are spread across the phrase by word length. Phrase boundaries are exact; word boundaries inside a phrase are estimates, because exact word timing needs the decoder's cross-attention alignment, which the runtime does not expose yet.
 
 Clips longer than 30 seconds are cut into windows at the quietest pause near each boundary. Each window is decoded with the previous window's text as context, so casing and phrasing stay consistent across the cut:
 
@@ -246,7 +246,15 @@ Clips longer than 30 seconds are cut into windows at the quietest pause near eac
 
 Pass `language` (`"en"`, `"es"`) when you know it. Without it Whisper detects the language from the first window, which costs nothing extra but can misfire on a clip that opens with a name.
 
-The same request can also travel as the framed attachment transport: send the JSON as the envelope metadata with `"audio": "attachment:0"` and the clip bytes as the single attachment, which skips base64 for large clips.
+For framed uploads, put `"audio": "attachment:0"` in the JSON metadata and
+send the recording bytes as the single attachment with their media type, such
+as `audio/webm`. This saves base64 overhead and carries explicit codec metadata,
+such as `audio/webm;codecs=opus`.
+
+Named [Apple Speech transcribers](/docs/guides/providers/apple#push-to-talk-dictation)
+accept WAV and WebM/Opus. For hosted transcribers, use a format the configured
+provider and model accept. The gateway forwards the recording without
+transcoding it.
 
 ### 2. Add the Cleanup Pass
 

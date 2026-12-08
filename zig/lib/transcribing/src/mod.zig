@@ -983,10 +983,7 @@ const AntflyTranscriberState = struct {
         defer if (framed_body) |*value| value.deinit();
         if (self.framed_attachments) {
             framed_body = try httpx.attachment_envelope.encodeSegmentsAlloc(alloc, body, &.{.{
-                .mime_type = try audioContentType(audio_bytes, switch (audio_content) {
-                    .owned => |content| content.content_type,
-                    .borrowed => self.options.resolved_audio_content_type,
-                }),
+                .mime_type = try audioContentType(audio_bytes, audio_content.contentType(self.options)),
                 .data = audio_bytes,
             }});
             header_buf[header_count] = .{ "Content-Type", httpx.attachment_envelope.content_type };
@@ -1063,6 +1060,20 @@ pub fn audioContentType(bytes: []const u8, hint: ?[]const u8) ![]const u8 {
         if (!std.ascii.eqlIgnoreCase(essence, "application/octet-stream")) return error.UnsupportedAudioFormat;
     }
     return audio_codec.mimeForBytes(bytes);
+}
+
+/// Label raw base64 from dictation using a bounded header sample. The provider
+/// still validates and decodes the complete source under its download limit.
+pub fn base64AudioSourceAlloc(a: Allocator, encoded: []const u8) ![]u8 {
+    const decoder = std.base64.standard.Decoder;
+    var header: [96]u8 = undefined;
+    const prefix = encoded[0..@min(encoded.len, header.len / 3 * 4)];
+    const mime = detected: {
+        const len = decoder.calcSizeForSlice(prefix) catch break :detected "application/octet-stream";
+        decoder.decode(header[0..len], prefix) catch break :detected "application/octet-stream";
+        break :detected audio_codec.mimeForBytes(header[0..len]) catch "application/octet-stream";
+    };
+    return std.fmt.allocPrint(a, "data:{s};base64,{s}", .{ mime, encoded });
 }
 
 /// URL-only local callbacks share this compatibility boundary. The source is
@@ -1446,7 +1457,7 @@ const OpenAiTranscriberState = struct {
         defer content.deinit(alloc);
         const audio_bytes = content.bytes();
 
-        const content_type = "application/octet-stream";
+        const content_type = openAiAudioContentType(audio_bytes, content.contentType(self.options));
         const multipart = try buildOpenAiMultipartAlloc(alloc, self.http.io, self.model, req.language orelse self.language_code, audio_bytes, content_type);
         defer alloc.free(multipart.prefix);
         defer alloc.free(multipart.suffix);
@@ -2165,6 +2176,16 @@ fn selectMultipartBoundary(boundary_buf: *[69]u8, seed: [32]u8, audio_bytes: []c
     };
 }
 
+fn openAiAudioContentType(bytes: []const u8, hint: ?[]const u8) []const u8 {
+    if (hint) |value| {
+        if (scraping.data_uri.parseMediaType(value)) |mime| {
+            if (std.ascii.startsWithIgnoreCase(mime.essence, "audio/") or audio_codec.detectFormatFromMime(mime.essence) != null)
+                return mime.value;
+        } else |_| {}
+    }
+    return audio_codec.mimeForBytes(bytes) catch "application/octet-stream";
+}
+
 fn buildOpenAiMultipartAlloc(
     alloc: Allocator,
     io: std.Io,
@@ -2183,7 +2204,20 @@ fn buildOpenAiMultipartAlloc(
     try appendMultipartField(&buf, alloc, boundary, "model", model);
     if (language) |lang| try appendMultipartField(&buf, alloc, boundary, "language", lang);
     try appendMultipartField(&buf, alloc, boundary, "response_format", openAiResponseFormat(model));
-    try buf.print(alloc, "--{s}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio\"\r\nContent-Type: {s}\r\n\r\n", .{ boundary, audio_content_type });
+    const filename = if (audio_codec.detectFormatFromMime(audio_content_type)) |format| switch (format) {
+        .wav => "audio.wav",
+        .mp3 => "audio.mp3",
+        .aac => "audio.aac",
+        .mp4 => "audio.mp4",
+        .ogg => "audio.ogg",
+        .opus => "audio.opus",
+        .flac => "audio.flac",
+        .aiff => "audio.aiff",
+        .caf => "audio.caf",
+        .au => "audio.au",
+        .webm => "audio.webm",
+    } else "audio";
+    try buf.print(alloc, "--{s}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{s}\"\r\nContent-Type: {s}\r\n\r\n", .{ boundary, filename, audio_content_type });
 
     const content_type = try std.fmt.allocPrint(alloc, "multipart/form-data; boundary={s}", .{boundary});
     errdefer alloc.free(content_type);
@@ -2218,6 +2252,13 @@ const ResolvedAudioContent = union(enum) {
             .owned => |content| content.data,
         };
     }
+    fn contentType(self: @This(), options: RemoteOptions) ?[]const u8 {
+        return switch (self) {
+            .borrowed => options.resolved_audio_content_type,
+            .owned => |content| content.content_type,
+        };
+    }
+
     fn deinit(self: *@This(), a: Allocator) void {
         switch (self.*) {
             .borrowed => {},
@@ -2790,6 +2831,45 @@ test "transcribing named defaults preserve explicit request overrides" {
     try std.testing.expectEqualStrings("de", overridden.language.?);
     try std.testing.expect(!overridden.timestamps.?);
     try std.testing.expect(!overridden.diarization.?);
+}
+
+test "dictation keeps WebM bytes and MIME through inline and framed OpenAI uploads" {
+    const alloc = std.testing.allocator;
+    const webm = @embedFile("testdata/apple-speech.webm");
+    const encoder = std.base64.standard.Encoder;
+    const encoded = try alloc.alloc(u8, encoder.calcSize(webm.len));
+    defer alloc.free(encoded);
+    const uri = try base64AudioSourceAlloc(alloc, encoder.encode(encoded, webm));
+    defer alloc.free(uri);
+    try std.testing.expect(std.mem.startsWith(u8, uri, "data:audio/webm;base64,"));
+
+    const unrecognized = try base64AudioSourceAlloc(alloc, "ZmFrZQ==");
+    defer alloc.free(unrecognized);
+    try std.testing.expectEqualStrings("data:application/octet-stream;base64,ZmFrZQ==", unrecognized);
+
+    const cases = [_]struct { source: []const u8, options: RemoteOptions, mime: []const u8 }{
+        .{ .source = uri, .options = .{}, .mime = "audio/webm" },
+        .{
+            .source = "attachment:0",
+            .options = .{ .resolved_audio = webm, .resolved_audio_content_type = "audio/webm;codecs=opus" },
+            .mime = "audio/webm;codecs=opus",
+        },
+    };
+    for (cases) |case| {
+        var content = try resolveAudioContentWithContext(alloc, std.testing.io, case.source, null, case.options, .{});
+        defer content.deinit(alloc);
+        try std.testing.expectEqualSlices(u8, webm, content.bytes());
+        const mime = openAiAudioContentType(content.bytes(), content.contentType(case.options));
+        try std.testing.expectEqualStrings(case.mime, mime);
+
+        const multipart = try buildOpenAiMultipartAlloc(alloc, std.testing.io, "whisper-1", null, content.bytes(), mime);
+        defer alloc.free(multipart.content_type);
+        defer alloc.free(multipart.prefix);
+        defer alloc.free(multipart.suffix);
+        const header = try std.fmt.allocPrint(alloc, "filename=\"audio.webm\"\r\nContent-Type: {s}\r\n\r\n", .{case.mime});
+        defer alloc.free(header);
+        try std.testing.expect(std.mem.endsWith(u8, multipart.prefix, header));
+    }
 }
 
 test "audio read normalized base64 transport obeys source limits and rejects non-audio declarations" {
