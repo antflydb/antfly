@@ -1,0 +1,193 @@
+{
+  "host": "Wolfspider",
+  "package": {
+    "sha256": "8536ceee5dbc082477dda9d01cedc842520c0591f8ddff10a2f28cb6eb261871",
+    "revision": "41c876246925aad786d796734f3bada188710c64",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig"
+  },
+  "shaders": {
+    "window": "e4ac607b1c9f9fbb54a0a1024072277610663e0306ca3265f4bb1e59063ec418",
+    "softmax": "f092a56e681a2b1f4fd9cc09c48771880f3254de93ed48390f03cfa46df71115",
+    "scratch": "491a66832da1a875f18a722662de14b9b9189667617532b33b08f009835317ca",
+    "both": "6cd8d9a466898c910a165074f3cdd30cf63f8965917ff3d4cbd1a6c688a64a28"
+  },
+  "cases": [
+    {
+      "case": "medium",
+      "rows": 870,
+      "position": 0,
+      "prompt_sha256": "8e9a8c74c14a5f3a5ba2684207b5c1324058c3b6683b184ba2ea61aa47525052",
+      "capture_hashes": {
+        "q.f32": "9167ef1a9ec0914b47387a8a4efa83d6ba44da2de2a4a54f37b91ea46b395541",
+        "k.f16": "3661ac78711481d5030a52c60b6366e806881893cdf4cf1d176e7fc492cb9456",
+        "v.f16": "39f2d0a4eada8d389365643398406a23d0fbbe996cab61a36d95d9900ad35c65",
+        "pages.u32": "a0e97e38ec446337ce71bb1e78fe84881c5b80fb162b64b76cd12e7725ba0fcb",
+        "params.bin": "cdf814af1afeb9e0c878a7c6290f0a2d8401b1b429dec34e067092b9f6300834",
+        "output.f32": "af79dcb69bc61387737296dae5fd096c9ee6b64b3ec5cb5c5694113fcb86db07",
+        "precise.metal": "33a728f88178c999f2842d364e26fc2a7b32d5cb58422a1d3caa6a9f7c541b4f"
+      },
+      "results": [
+        {
+          "arm": "window",
+          "gpu_ms": [
+            2.0170416682958603,
+            2.0171666983515024,
+            2.0173750817775726,
+            1.97629164904356,
+            1.9700834527611732,
+            1.9700000993907452,
+            1.9701251294463873
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        },
+        {
+          "arm": "softmax",
+          "gpu_ms": [
+            2.021458465605974,
+            2.0287500228732824,
+            2.1621249616146088,
+            2.475666580721736,
+            1.9978750497102737,
+            2.0432500168681145,
+            2.0324999932199717
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        },
+        {
+          "arm": "scratch",
+          "gpu_ms": [
+            2.0085417199879885,
+            1.9701248966157436,
+            1.968124881386757,
+            1.9687497988343239,
+            1.9917499739676714,
+            2.009000163525343,
+            2.0036250352859497
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        },
+        {
+          "arm": "both",
+          "gpu_ms": [
+            2.0124998409301043,
+            2.0242081955075264,
+            2.0236249547451735,
+            2.0626250188797712,
+            2.125583356246352,
+            2.2961250506341457,
+            2.014499856159091
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        },
+        {
+          "arm": "both",
+          "gpu_ms": [
+            1.9896251615136862,
+            1.9951250869780779,
+            1.9898749887943268,
+            1.9889166578650475,
+            1.9896251615136862,
+            1.990624936297536,
+            1.9919583573937416
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        },
+        {
+          "arm": "scratch",
+          "gpu_ms": [
+            1.9658750388771296,
+            1.9699581898748875,
+            1.966958399862051,
+            1.966875046491623,
+            1.9680000841617584,
+            1.9670834299176931,
+            1.9684999715536833
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        },
+        {
+          "arm": "softmax",
+          "gpu_ms": [
+            1.9962915685027838,
+            2.243499970063567,
+            2.026916481554508,
+            1.9938750192523003,
+            1.9923748914152384,
+            1.9977500196546316,
+            1.9921248313039541
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        },
+        {
+          "arm": "window",
+          "gpu_ms": [
+            1.9835417624562979,
+            1.9737083930522203,
+            1.976166618987918,
+            1.9776250701397657,
+            1.9766248296946287,
+            1.9770415965467691,
+            1.9783333409577608
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        }
+      ],
+      "capture": {
+        "physical_rows": 870,
+        "scratch": 12496,
+        "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+        "rows": 870,
+        "position": 0,
+        "kv_rows": 870
+      },
+      "median_gpu_ms": {
+        "window": 1.976833213120699,
+        "softmax": 2.024187473580241,
+        "scratch": 1.9686248851940036,
+        "both": 2.003812463954091
+      },
+      "advance_operator": []
+    }
+  ]
+}

@@ -45,6 +45,11 @@ kernel void replay_paged_f16_adjacent_rows(
     const uint span = end.y - aligned;
     threadgroup float4 *weights = workspace;
     threadgroup float4 *partial = weights + span;
+#if defined(A4B_REPLAY_SEPARATE_MAX_SCRATCH)
+    threadgroup float4 max_partial[groups];
+#else
+    threadgroup float4 *max_partial = partial;
+#endif
 #if !defined(A4B_REPLAY_PAGE_VALUES)
     threadgroup uint *physical = reinterpret_cast<threadgroup uint *>(partial + width);
 #endif
@@ -159,14 +164,22 @@ kernel void replay_paged_f16_adjacent_rows(
         largest = max(largest, weights[key]);
     largest = float4(simd_max(largest.x), simd_max(largest.y), simd_max(largest.z), simd_max(largest.w));
 #endif
-    if (lane == 0u) partial[subgroup] = largest;
+    if (lane == 0u) max_partial[subgroup] = largest;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float4 local = uint(lane) < groups ? partial[lane] : float4(invalid);
+    const float4 local = uint(lane) < groups ? max_partial[lane] : float4(invalid);
     const float4 best = float4(simd_max(local.x), simd_max(local.y), simd_max(local.z), simd_max(local.w));
+#if !defined(A4B_REPLAY_SEPARATE_MAX_SCRATCH)
     threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
 
+    uint first_weight = tid;
+#if defined(A4B_REPLAY_SKIP_MASKED_SOFTMAX)
+    // The masked prefix contributes only +0. Advance each lane by a full
+    // stride so all surviving terms keep their original addition order.
+    if (tid < begin.x - aligned) first_weight += width;
+#endif
     float4 sum = 0.0f;
-    for (uint key = tid; key < span; key += width) {
+    for (uint key = first_weight; key < span; key += width) {
         const float4 scores = weights[key];
         // Substitute a finite input before exp to avoid NaNs on wholly masked rows.
         const bool4 valid = (best > -3.0e+38f) & (scores > -3.0e+38f);
@@ -202,7 +215,7 @@ kernel void replay_paged_f16_adjacent_rows(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float4 denominator = partial[0];
     const float4 reciprocal = select(float4(0.0f), 1.0f / denominator, denominator > 0.0f);
-    for (uint key = tid; key < span; key += width) weights[key] *= reciprocal;
+    for (uint key = first_weight; key < span; key += width) weights[key] *= reciprocal;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
 #if defined(A4B_REPLAY_VECTOR_VALUE_DIMENSIONS)

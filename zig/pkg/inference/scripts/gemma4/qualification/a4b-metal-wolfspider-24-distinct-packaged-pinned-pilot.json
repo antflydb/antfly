@@ -1,0 +1,169 @@
+{
+  "host": "Wolfspider",
+  "pinned_revision": "b1b770d90",
+  "pinned_archive_sha256": "68565f0ed1a649bdd77682d7a544eefa3c38879600066d6528c0cc77d389c845",
+  "pinned_archive_files_matched": 4163,
+  "assets": {
+    "clip": "04695044a4767b1b409b75a222d549a9b6f6936350fffe817b06ebc0195055d6",
+    "decoder": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "projector": "a359953a076b877db30c31dbbb4c6d93b4a6e017ee5db5784247e4d4c0dd4f3b",
+    "exe": "8598e60cb8d47b18d9364e2eb7a86e475c3f047c8d4df007797f65c3a7e8cd82",
+    "pinned": "37d2f8431bbc6413b276b0bd77680b9a65e28a6033995484ca40957737cb2e4a"
+  },
+  "case": "24 distinct MP4 frames",
+  "scope": "Natural generation and replay of the frozen native history in pinned llama.cpp. Native controls produce the same history naturally. Only timed comparisons with validated expanded prompt and full Metal offload qualify.",
+  "runs": [
+    {
+      "arm": "native",
+      "cap": 1,
+      "fresh_s": 10.441198334097862,
+      "debug": true,
+      "media_prefill_ms": 9987,
+      "decode_ms": 0,
+      "media_ms": 3921,
+      "text_prefill_ms": 6066,
+      "output_ids": [
+        2094
+      ],
+      "matching_native_prefix": 1
+    },
+    {
+      "arm": "pinned-replay",
+      "cap": 16,
+      "fresh_s": 6.872657917207107,
+      "debug": false,
+      "prompt_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+      "prompt_positions": 1747,
+      "video_frames": 24,
+      "media_prefill_ms": 4935.215,
+      "decode_ms": 165.025,
+      "first_sample_ms": 53.036,
+      "offload": "offloaded 31/31 layers to GPU",
+      "matched_replay": true,
+      "output_ids": [
+        2094,
+        2948,
+        563,
+        496,
+        5177,
+        12328,
+        18482,
+        496,
+        3605,
+        529,
+        12815,
+        9351,
+        41827,
+        568,
+        1192,
+        236764
+      ],
+      "matching_native_prefix": 16
+    },
+    {
+      "arm": "native",
+      "cap": 16,
+      "fresh_s": 10.530201082816347,
+      "debug": false,
+      "media_prefill_ms": 9920,
+      "decode_ms": 254,
+      "media_ms": 3888,
+      "text_prefill_ms": 6032,
+      "output_ids": [
+        2094,
+        2948,
+        563,
+        496,
+        5177,
+        12328,
+        18482,
+        496,
+        3605,
+        529,
+        12815,
+        9351,
+        41827,
+        568,
+        1192,
+        236764
+      ],
+      "matching_native_prefix": 16
+    },
+    {
+      "arm": "native",
+      "cap": 16,
+      "fresh_s": 10.593385834014043,
+      "debug": false,
+      "media_prefill_ms": 9931,
+      "decode_ms": 265,
+      "media_ms": 3899,
+      "text_prefill_ms": 6032,
+      "output_ids": [
+        2094,
+        2948,
+        563,
+        496,
+        5177,
+        12328,
+        18482,
+        496,
+        3605,
+        529,
+        12815,
+        9351,
+        41827,
+        568,
+        1192,
+        236764
+      ],
+      "matching_native_prefix": 16
+    },
+    {
+      "arm": "pinned-replay",
+      "cap": 16,
+      "fresh_s": 6.391576833091676,
+      "debug": false,
+      "prompt_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+      "prompt_positions": 1747,
+      "video_frames": 24,
+      "media_prefill_ms": 4920.128,
+      "decode_ms": 166.348,
+      "first_sample_ms": 52.986,
+      "offload": "offloaded 31/31 layers to GPU",
+      "matched_replay": true,
+      "output_ids": [
+        2094,
+        2948,
+        563,
+        496,
+        5177,
+        12328,
+        18482,
+        496,
+        3605,
+        529,
+        12815,
+        9351,
+        41827,
+        568,
+        1192,
+        236764
+      ],
+      "matching_native_prefix": 16
+    }
+  ],
+  "native_prompt_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+  "native_prompt_positions": 1747,
+  "native_video_frames": 24,
+  "pilot_medians_ms": {
+    "media_prefill_ms": {
+      "native": 9925.5,
+      "pinned-replay": 4927.6715
+    },
+    "decode_ms": {
+      "native": 259.5,
+      "pinned-replay": 165.68650000000002
+    }
+  },
+  "advance_512": false
+}
