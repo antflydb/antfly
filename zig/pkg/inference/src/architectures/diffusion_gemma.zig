@@ -718,6 +718,13 @@ pub const RoutedExperts = struct {
             const projected = try self.projectGroupedRows(cb, allocator, normalized, indices, ends, routes.top_k, control);
             defer cb.free(projected);
             if (cuda_grouped and routes.top_k == 8 and cudaDeviceExpertMix()) return self.mixGroupedRanks(cb, allocator, projected, routes, indices);
+            if (metal_grouped and routes.top_k == 8 and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_METAL_ORDERED_EXPERT_MIX")) {
+                if (control) |c| try c.check();
+                if (try mps_reference.mixGroupedRanks(cb, allocator, projected, indices, routes.route_weights, routes.rows, width)) |mixed| {
+                    defer cb.free(mixed);
+                    return self.normalizeMix(cb, mixed);
+                }
+            }
             break :readback try cb.toFloat32(projected, allocator);
         } else null;
         defer if (grouped) |values| allocator.free(values);

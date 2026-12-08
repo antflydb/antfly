@@ -695,3 +695,47 @@ pub fn sumRanked(contributions: []const f32, result: []f32, rows: usize, width: 
         for (dest) |*sum| sum.* = round(sum.*);
     }
 }
+
+/// Apply the same two BF16 boundaries and ordered FP32 sum as sumRanked.
+pub fn mixGroupedRanks(
+    cb: *const ops.ComputeBackend,
+    allocator: std.mem.Allocator,
+    grouped: CT,
+    indices: []const usize,
+    weights: []const f32,
+    rows: usize,
+    width: usize,
+) !?CT {
+    if (comptime !supports_mps) return null;
+    if (cb.kind() != .metal or session == null or session.?.lib != null) return null;
+    if (rows < 256) return null;
+    const routes = try std.math.mul(usize, rows, 8);
+    const elements = try std.math.mul(usize, routes, width);
+    if (rows == 0 or width == 0 or indices.len != routes or weights.len != routes or
+        elements > std.math.maxInt(u32)) return error.InvalidShape;
+    const metal = @import("../ops/metal_compute.zig").MetalCompute;
+    var x = (try metal.retainDenseDeviceTensor(grouped)) orelse return null;
+    defer x.deinit();
+    if (x.dtype != .f32 or x.elemCount() != elements) return null;
+    const slots = try allocator.alloc(u32, routes);
+    defer allocator.free(slots);
+    @memset(slots, std.math.maxInt(u32));
+    for (indices, 0..) |route, slot| {
+        if (route >= routes or slots[route] != std.math.maxInt(u32)) return error.InvalidShape;
+        slots[route] = @intCast(slot);
+    }
+    const target = (try cb.allocUninitF32Shape(&.{ @intCast(rows), @intCast(width) })) orelse return null;
+    var keep_target = false;
+    defer if (!keep_target) cb.free(target);
+    var y = (try metal.retainDenseDeviceTensor(target)) orelse return null;
+    defer y.deinit();
+    if (y.dtype != .f32 or y.elemCount() != rows * width) return null;
+    const Run = *const fn (*anyopaque, usize, *anyopaque, usize, [*]const u32, [*]const f32, usize, usize) callconv(.c) c_int;
+    const run = @extern(Run, .{ .name = "antfly_metal_indexed_weighted_bf16_fold8_f32" });
+    try cb.synchronize();
+    if (run(x.deviceHandle().?, x.deviceByteOffset(), y.deviceHandle().?, y.deviceByteOffset(), slots.ptr, weights.ptr, rows, width) != 0)
+        return error.SourceArithmeticUnavailable;
+    y.noteDeviceWrite();
+    keep_target = true;
+    return target;
+}

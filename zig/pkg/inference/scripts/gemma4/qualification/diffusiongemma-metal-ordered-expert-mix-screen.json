@@ -1,0 +1,263 @@
+{
+  "host": "Wolfspider",
+  "device": "Apple M4 Max",
+  "width": 2816,
+  "ranks": 8,
+  "protocol": "Ten alternating wall-clock samples per row count. The synthetic source contains a permuted route table and signed zeros and BF16 ties. The CPU oracle copies the FP32 source to host storage, rounds before multiplying by the per-route scale, sums in rank order and rounds again. Metal timing includes route and scale upload and command completion.",
+  "verification": "Byte-for-byte output comparison after each dispatch. Misaligned input and oversized output offsets and an invalid route index were rejected. Output guards were intact.",
+  "decision": "Retain an explicit experiment for spans of at least 256 rows. The isolated timing does not establish a package-level speedup.",
+  "provider_sha256": "e1d9fdb69ea4ae07f06a094f88c01d45df9cdaf0e0173fa132fadfbdabe28b43",
+  "harness_sha256": "ed3300cb8594f33c179ac45d261e843270023b0f173690101a3530b9b5ecf8be",
+  "runs": [
+    {
+      "rows": 1,
+      "exact_words": 2816,
+      "samples": [
+        {
+          "cpu_ms": 0.009416,
+          "gpu_ms": 0.560458
+        },
+        {
+          "cpu_ms": 0.007917,
+          "gpu_ms": 0.202625
+        },
+        {
+          "cpu_ms": 0.008,
+          "gpu_ms": 0.516833
+        },
+        {
+          "cpu_ms": 0.007791,
+          "gpu_ms": 0.185
+        },
+        {
+          "cpu_ms": 0.008084,
+          "gpu_ms": 0.521542
+        },
+        {
+          "cpu_ms": 0.00775,
+          "gpu_ms": 0.162083
+        },
+        {
+          "cpu_ms": 0.008,
+          "gpu_ms": 0.532167
+        },
+        {
+          "cpu_ms": 0.007875,
+          "gpu_ms": 0.165875
+        },
+        {
+          "cpu_ms": 0.008167,
+          "gpu_ms": 0.540625
+        },
+        {
+          "cpu_ms": 0.007792,
+          "gpu_ms": 0.151625
+        }
+      ],
+      "median_ms": {
+        "cpu_ms": 0.0079585,
+        "gpu_ms": 0.35972899999999997
+      }
+    },
+    {
+      "rows": 22,
+      "exact_words": 61952,
+      "samples": [
+        {
+          "cpu_ms": 0.166166,
+          "gpu_ms": 0.467209
+        },
+        {
+          "cpu_ms": 0.1575,
+          "gpu_ms": 0.197833
+        },
+        {
+          "cpu_ms": 0.144291,
+          "gpu_ms": 0.548792
+        },
+        {
+          "cpu_ms": 0.155084,
+          "gpu_ms": 0.186291
+        },
+        {
+          "cpu_ms": 0.142083,
+          "gpu_ms": 0.592125
+        },
+        {
+          "cpu_ms": 0.146834,
+          "gpu_ms": 0.193833
+        },
+        {
+          "cpu_ms": 0.139583,
+          "gpu_ms": 0.548208
+        },
+        {
+          "cpu_ms": 0.146583,
+          "gpu_ms": 0.17275
+        },
+        {
+          "cpu_ms": 0.139917,
+          "gpu_ms": 0.649167
+        },
+        {
+          "cpu_ms": 0.145,
+          "gpu_ms": 0.580041
+        }
+      ],
+      "median_ms": {
+        "cpu_ms": 0.1457915,
+        "gpu_ms": 0.5077085
+      }
+    },
+    {
+      "rows": 256,
+      "exact_words": 720896,
+      "samples": [
+        {
+          "cpu_ms": 2.229458,
+          "gpu_ms": 0.981208
+        },
+        {
+          "cpu_ms": 2.03625,
+          "gpu_ms": 0.813667
+        },
+        {
+          "cpu_ms": 1.92725,
+          "gpu_ms": 1.134375
+        },
+        {
+          "cpu_ms": 1.985917,
+          "gpu_ms": 0.821791
+        },
+        {
+          "cpu_ms": 1.913791,
+          "gpu_ms": 1.233417
+        },
+        {
+          "cpu_ms": 1.873041,
+          "gpu_ms": 0.266292
+        },
+        {
+          "cpu_ms": 1.882042,
+          "gpu_ms": 0.994291
+        },
+        {
+          "cpu_ms": 1.975458,
+          "gpu_ms": 0.817166
+        },
+        {
+          "cpu_ms": 1.899708,
+          "gpu_ms": 1.183166
+        },
+        {
+          "cpu_ms": 1.930041,
+          "gpu_ms": 0.952042
+        }
+      ],
+      "median_ms": {
+        "cpu_ms": 1.9286455,
+        "gpu_ms": 0.9666250000000001
+      }
+    },
+    {
+      "rows": 287,
+      "exact_words": 808192,
+      "samples": [
+        {
+          "cpu_ms": 2.352333,
+          "gpu_ms": 1.065291
+        },
+        {
+          "cpu_ms": 2.327958,
+          "gpu_ms": 0.870708
+        },
+        {
+          "cpu_ms": 2.30775,
+          "gpu_ms": 1.160542
+        },
+        {
+          "cpu_ms": 2.443209,
+          "gpu_ms": 0.250541
+        },
+        {
+          "cpu_ms": 2.356916,
+          "gpu_ms": 1.135167
+        },
+        {
+          "cpu_ms": 2.2795,
+          "gpu_ms": 0.8745
+        },
+        {
+          "cpu_ms": 2.237708,
+          "gpu_ms": 1.13725
+        },
+        {
+          "cpu_ms": 2.237209,
+          "gpu_ms": 1.004334
+        },
+        {
+          "cpu_ms": 2.212209,
+          "gpu_ms": 1.185208
+        },
+        {
+          "cpu_ms": 2.162291,
+          "gpu_ms": 0.271375
+        }
+      ],
+      "median_ms": {
+        "cpu_ms": 2.293625,
+        "gpu_ms": 1.0348125000000001
+      }
+    },
+    {
+      "rows": 307,
+      "exact_words": 864512,
+      "samples": [
+        {
+          "cpu_ms": 2.541542,
+          "gpu_ms": 0.280583
+        },
+        {
+          "cpu_ms": 2.499709,
+          "gpu_ms": 0.252
+        },
+        {
+          "cpu_ms": 2.534042,
+          "gpu_ms": 1.000208
+        },
+        {
+          "cpu_ms": 2.477375,
+          "gpu_ms": 0.835958
+        },
+        {
+          "cpu_ms": 2.575959,
+          "gpu_ms": 1.021667
+        },
+        {
+          "cpu_ms": 2.480167,
+          "gpu_ms": 0.277083
+        },
+        {
+          "cpu_ms": 2.709417,
+          "gpu_ms": 0.300416
+        },
+        {
+          "cpu_ms": 2.443375,
+          "gpu_ms": 0.303292
+        },
+        {
+          "cpu_ms": 2.44425,
+          "gpu_ms": 1.251666
+        },
+        {
+          "cpu_ms": 2.499709,
+          "gpu_ms": 0.98275
+        }
+      ],
+      "median_ms": {
+        "cpu_ms": 2.499709,
+        "gpu_ms": 0.569625
+      }
+    }
+  ]
+}

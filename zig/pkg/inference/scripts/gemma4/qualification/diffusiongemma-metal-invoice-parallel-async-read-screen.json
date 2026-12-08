@@ -1,0 +1,114 @@
+{
+  "package": {
+    "sha256": "dab92a928b70afb57c69ad30231161733c19a57a3d61a896d5f404c2a75b78b4",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+    "patch_sha256": [
+      "c4174d989b8740caf5655bb1c685ee18907aa268b8a037510abdeb2eac84c931"
+    ]
+  },
+  "results": [
+    {
+      "case": "invoice",
+      "arm": "candidate",
+      "options": {
+        "ANTFLY_INFERENCE_METAL_PARALLEL_BF16_FILE_READS": "1",
+        "ANTFLY_DIFFUSIONGEMMA_METAL_ASYNC_EXPERT_VECTORS": "1"
+      },
+      "media_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+      "code": 0,
+      "wall_s": 213.48450029199012,
+      "output_ids": [
+        100,
+        45518,
+        107,
+        101,
+        818,
+        43189,
+        1548,
+        563,
+        236743,
+        236770,
+        236778,
+        236800,
+        236812,
+        236810,
+        236761
+      ],
+      "exact": true,
+      "timing": {
+        "peak_cuda_owned_device_buffer_bytes": null,
+        "peak_metal_owned_tensor_bytes": 10332590320,
+        "peak_process_rss_bytes": 10281238528,
+        "model_dir": "/Volumes/T9/antfly-models/diffusiongemma-public-bf16-qualification/generators/diffusiongemma",
+        "architecture": "diffusion-gemma",
+        "prompt_tokens": 287,
+        "output_tokens": 15,
+        "committed_blocks": 1,
+        "decoder_passes": 2,
+        "finish_reason": "eos",
+        "load_and_prompt_ns": 65796145000,
+        "media_projection_ns": 23570950000,
+        "prompt_prefill_ns": 59753406000,
+        "refinement_ns": 87623055000,
+        "committed_block_encode_ns": 0,
+        "request_ns": 147378907000,
+        "total_ns": 213175052000,
+        "first_commit_ns": 213172638000,
+        "first_commit_monotonic_ns": 1761609901539000,
+        "first_visible_ns": 213174747000
+      }
+    },
+    {
+      "case": "invoice",
+      "arm": "control",
+      "options": {},
+      "media_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+      "code": 0,
+      "wall_s": 211.3021952919662,
+      "output_ids": [
+        100,
+        45518,
+        107,
+        101,
+        818,
+        43189,
+        1548,
+        563,
+        236743,
+        236770,
+        236778,
+        236800,
+        236812,
+        236810,
+        236761
+      ],
+      "exact": true,
+      "timing": {
+        "peak_cuda_owned_device_buffer_bytes": null,
+        "peak_metal_owned_tensor_bytes": 10332590320,
+        "peak_process_rss_bytes": 9070297088,
+        "model_dir": "/Volumes/T9/antfly-models/diffusiongemma-public-bf16-qualification/generators/diffusiongemma",
+        "architecture": "diffusion-gemma",
+        "prompt_tokens": 287,
+        "output_tokens": 15,
+        "committed_blocks": 1,
+        "decoder_passes": 2,
+        "finish_reason": "eos",
+        "load_and_prompt_ns": 52500705000,
+        "media_projection_ns": 15283370000,
+        "prompt_prefill_ns": 58657786000,
+        "refinement_ns": 99637281000,
+        "committed_block_encode_ns": 0,
+        "request_ns": 158296233000,
+        "total_ns": 210796938000,
+        "first_commit_ns": 210795786000,
+        "first_commit_monotonic_ns": 1761821092937000,
+        "first_visible_ns": 210796720000
+      }
+    }
+  ],
+  "host": "Wolfspider",
+  "scope": "One process per arm from the same Nix Zig package. Raw invoice PNG, no full-logit export, uncontrolled external SSD and page cache residence. The clocks cover the native load, prompt encoding, two refinement passes, one committed block and process teardown.",
+  "decision": "Parallel reads and asynchronous vectors saved time inside refinement and missed the end-to-end timing screen."
+}

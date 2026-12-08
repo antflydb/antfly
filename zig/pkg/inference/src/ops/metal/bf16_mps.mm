@@ -856,6 +856,94 @@ extern "C" int antfly_reference_bf16_matrix_file_weight(void *input,
   return fileProjection(input, 0, output, 0, fd, offset, m, k, n);
 }
 
+// Fold eight expert contributions in routing order. The source and result
+// remain FP32 buffers, with BF16 rounding at the two publication boundaries.
+extern "C" int antfly_metal_indexed_weighted_bf16_fold8_f32(
+    void *input, size_t inputOffset, void *output, size_t outputOffset,
+    const uint32_t *slots, const float *weights, size_t rows, size_t width) {
+  @autoreleasepool {
+    @try {
+      id<MTLBuffer> src = (__bridge id<MTLBuffer>)input;
+      id<MTLBuffer> dst = (__bridge id<MTLBuffer>)output;
+      if (!src || !dst || src == dst || src.device != dst.device || !slots || !weights ||
+          !rows || !width || rows > UINT32_MAX / 8 / width ||
+          inputOffset % sizeof(float) || outputOffset % sizeof(float) ||
+          inputOffset > src.length || outputOffset > dst.length)
+        return 1;
+      const size_t elements = rows * width;
+      const size_t routes = rows * 8;
+      if ((src.length - inputOffset) / sizeof(float) < elements * 8 ||
+          (dst.length - outputOffset) / sizeof(float) < elements)
+        return 1;
+      for (size_t i = 0; i < routes; ++i)
+        if (slots[i] >= routes) return 1;
+      static id<MTLCommandQueue> queue = [MTLCreateSystemDefaultDevice() newCommandQueue];
+      if (!queue || queue.device != src.device) return 2;
+      static id<MTLComputePipelineState> pipeline = [&] {
+        auto options = [MTLCompileOptions new];
+        options.languageVersion = MTLLanguageVersion3_1;
+        options.mathMode = MTLMathModeSafe;
+        auto library = [src.device newLibraryWithSource:@R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+#pragma clang fp contract(off)
+
+inline float round_bf16(float value) {
+  const uint bits = as_type<uint>(value);
+  if ((bits & 0x7fffffffu) > 0x7f800000u)
+    return as_type<float>((bits & 0xffff0000u) | 0x00400000u);
+  return as_type<float>((bits + 0x7fffu + ((bits >> 16) & 1u)) & 0xffff0000u);
+}
+
+kernel void indexed_weighted_bf16_fold8_f32(
+    device const float *values [[buffer(0)]], device float *output [[buffer(1)]],
+    device const uint *slots [[buffer(2)]], device const float *weights [[buffer(3)]],
+    constant uint2 &shape [[buffer(4)]], uint index [[thread_position_in_grid]]) {
+  if (index >= shape.x) return;
+  const uint first = (index / shape.y) * 8u;
+  const uint column = index % shape.y;
+  float sum = 0.0f;
+  for (uint rank = 0; rank < 8u; ++rank) {
+    const uint route = first + rank;
+    const float value = round_bf16(values[slots[route] * shape.y + column]);
+    const float product = value * weights[route];
+    sum += product;
+  }
+  output[index] = round_bf16(sum);
+}
+)MSL" options:options error:nil];
+        auto function = [library newFunctionWithName:@"indexed_weighted_bf16_fold8_f32"];
+        return function ? [src.device newComputePipelineStateWithFunction:function error:nil] : nil;
+      }();
+      if (!pipeline || pipeline.device != src.device) return 2;
+      auto positions = [src.device newBufferWithBytes:slots
+          length:routes * sizeof(*slots) options:MTLResourceStorageModeShared];
+      auto scales = [src.device newBufferWithBytes:weights
+          length:routes * sizeof(*weights) options:MTLResourceStorageModeShared];
+      if (!positions || !scales) return 2;
+      auto command = [queue commandBuffer];
+      auto encoder = [command computeCommandEncoder];
+      if (!command || !encoder) return 2;
+      const uint32_t shape[] = {(uint32_t)elements, (uint32_t)width};
+      [encoder setComputePipelineState:pipeline];
+      [encoder setBuffer:src offset:inputOffset atIndex:0];
+      [encoder setBuffer:dst offset:outputOffset atIndex:1];
+      [encoder setBuffer:positions offset:0 atIndex:2];
+      [encoder setBuffer:scales offset:0 atIndex:3];
+      [encoder setBytes:shape length:sizeof(shape) atIndex:4];
+      [encoder dispatchThreads:MTLSizeMake(elements, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(pipeline.threadExecutionWidth, 1, 1)];
+      [encoder endEncoding];
+      [command commit];
+      [command waitUntilCompleted];
+      return command.error ? 3 : 0;
+    } @catch (NSException *e) {
+      fprintf(stderr, "%s\n", e.reason.UTF8String);
+      return 4;
+    }
+  }
+}
+
 extern "C" int antfly_reference_device_rms(void *input, void *weights,
                                            void *output, size_t rows,
                                            size_t width, float eps) {
