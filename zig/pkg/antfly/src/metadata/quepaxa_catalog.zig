@@ -70,6 +70,7 @@ pub fn Group(comptime Peer: type) type {
         max_entries: usize = 128,
         max_rounds: usize = 128,
         table_mutation_lanes: [32]std.Io.Mutex = @splat(.init),
+        catalog_mutation_mutex: std.Io.Mutex = .init,
         store_report_lanes: [64]std.Io.Mutex = @splat(.init),
         report_fragment_mutex: std.atomic.Mutex = .unlocked,
 

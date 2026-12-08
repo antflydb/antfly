@@ -237,6 +237,14 @@ fn AdapterFor(comptime Group: type) type {
                 self.lane(name).unlock(self.group.peer.io);
             }
 
+            pub fn lockCatalogMutation(self: *@This()) void {
+                self.group.catalog_mutation_mutex.lockUncancelable(self.group.peer.io);
+            }
+
+            pub fn unlockCatalogMutation(self: *@This()) void {
+                self.group.catalog_mutation_mutex.unlock(self.group.peer.io);
+            }
+
             pub fn ensureTableTopologyProtocolReadyWithContext(_: *@This(), request: operation.RequestContext, required: u16) !u16 {
                 try request.ensureActive();
                 if (required > Catalog.table_topology_version) return error.TableTopologyProtocolUpgradeRequired;
@@ -491,10 +499,32 @@ fn AdapterFor(comptime Group: type) type {
             return .{ .metadata_group_id = cfg.group, .metadata_incarnation = cfg.incarnation orelse return error.MetadataSnapshotUnavailable };
         }
 
-        fn systemCatalog(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+        fn supportsTableCatalogMutation(mutation: @import("antfly_local_sources").system_catalog_domain.Mutation) bool {
+            return mutation.kind == .table and (mutation.action == .create or mutation.action == .drop);
+        }
+
+        fn systemCatalog(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, unbound: @import("../system_catalog/server_call.zig").Call) ![]u8 {
             const reads = @import("../system_catalog/replicated_reads.zig");
-            try reads.authorize(request, input);
+            const operations = @import("../system_catalog/operations.zig");
             const self: *Group = @ptrCast(@alignCast(raw));
+            const input = try unbound.requireCommandFence(request.sql_command_fence);
+            var session = CatalogMutation.init(self, request);
+            switch (input) {
+                .mutate => |mutation| {
+                    if (!supportsTableCatalogMutation(mutation.mutation)) return error.UnsupportedOperation;
+                    return operations.mutate(&session, a, request, mutation);
+                },
+                .sql_catalog_prepare => |prepare| {
+                    if (!supportsTableCatalogMutation(prepare.request.mutation)) return error.UnsupportedOperation;
+                    return operations.prepareSqlCatalog(&session, a, request, prepare);
+                },
+                .sql_catalog_mutate => |command| {
+                    if (!supportsTableCatalogMutation(command.mutation)) return error.UnsupportedOperation;
+                    return operations.mutateSqlCatalog(&session, a, request, command);
+                },
+                else => {},
+            }
+            try reads.authorize(request, input);
             try read(self, request);
             const cfg = self.peer.log.config;
             return reads.project(self.store, a, cfg.group, cfg.incarnation, request, input);

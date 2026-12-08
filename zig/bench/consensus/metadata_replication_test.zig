@@ -700,6 +700,49 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     defer recovered.deinit();
     try std.testing.expectEqualDeep(genesis, recovered.value);
 
+    const prepared = try client.readSystemCatalog(follower_uri, .{ .sql_catalog_prepare = .{
+        .request = .{
+            .mutation = .{ .kind = .table, .action = .create, .name = "sql_receipt" },
+            .physical_name = "table:sql-receipt",
+            .create_table_json = "{}",
+        },
+        .nonce = @splat(47),
+    } }, 5000, null);
+    defer prepared.deinit(a);
+    var command = try std.json.parseFromSlice(antfly.metadata.storage.raft_apply_store.SystemCatalogCommand, a, prepared.body, .{});
+    defer command.deinit();
+    const mutation = command.value.mutation;
+    const admission_stamp = command.value.sql_catalog_admission orelse return error.MissingCatalogAdmission;
+    var digest = std.crypto.hash.sha2.Sha256.init(.{});
+    digest.update("antfly:sql-catalog-command:v1");
+    digest.update(try std.json.Stringify.valueAlloc(tmp, command.value, .{}));
+    const CatalogCall = @typeInfo(@TypeOf(antfly.metadata.http_client.MetadataHttpClient.readSystemCatalog)).@"fn".param_types[2].?;
+    const observation: CatalogCall = .{ .sql_catalog_outcome = .{
+        .admission = admission_stamp,
+        .target = .{ .kind = mutation.kind, .action = mutation.action, .database = mutation.database, .namespace = mutation.namespace, .name = mutation.name, .table_id = mutation.table_id },
+        .expected_revision = command.value.expected_revision,
+        .digest = digest.finalResult(),
+    } };
+    const before_ddl = try client.readSystemCatalog(peer_uri, observation, 5000, null);
+    defer before_ddl.deinit(a);
+    try std.testing.expectEqualStrings("null", before_ddl.body);
+    const forwarding: antfly.public_api.raft_mutation_forwarding.Context = .{ .remaining_ms = 5000, .forwards_remaining = 2, .campaign_allowed = false };
+    const committed = try client.forwardSystemCatalog(follower_uri, .{ .sql_catalog_mutate = command.value }, forwarding, true);
+    defer a.free(committed);
+    try std.testing.expect(!std.mem.eql(u8, "null", committed));
+    const applied_cut = try survivor.readCut();
+    const observed = try client.readSystemCatalog(peer_uri, observation, 5000, null);
+    defer observed.deinit(a);
+    try std.testing.expectEqualStrings(committed, observed.body);
+    const repeated = try client.forwardSystemCatalog(peer_uri, .{ .sql_catalog_mutate = command.value }, forwarding, true);
+    defer a.free(repeated);
+    try std.testing.expectEqualStrings(committed, repeated);
+    try std.testing.expectEqualDeep(applied_cut, try survivor.readCut());
+    var sql_table = try client.fetchLinearizableTableRoutingSnapshot(peer_uri, mutation.storage_name, null);
+    defer sql_table.deinit();
+    try std.testing.expectEqual(1, sql_table.value.tables.len);
+    try std.testing.expectEqual(mutation.table_id, sql_table.value.tables[0].table_id);
+
     servers[2].?.deinit(shutdown.afterMilliseconds(5000));
     servers[2] = null;
     const admin_uri = try std.fmt.allocPrint(tmp, "{s}/internal/v1/catalog/linearizable-snapshot", .{follower_uri});

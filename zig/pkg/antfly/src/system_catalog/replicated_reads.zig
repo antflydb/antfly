@@ -28,6 +28,9 @@ pub fn authorize(context: operation.RequestContext, input: Call) !void {
             if (!context.setting_admin) return error.Forbidden;
             if (id == 0) return error.InvalidStoreReporterFence;
         },
+        .sql_catalog_outcome => {
+            if (!context.setting_admin) return error.Forbidden;
+        },
         .sql_trigger_snapshot => |request| {
             if (!context.setting_admin) return error.Forbidden;
             try context.ensureActive();
@@ -66,6 +69,7 @@ pub fn project(
         }, .{}),
         .write_validation => |name| store.tableWriteValidation(a, group, name),
         .sql_trigger_snapshot => |request| store.sqlTriggerSnapshot(a, group, request, context),
+        .sql_catalog_outcome => |request| store.sqlCatalogOutcome(a, group, request),
         .policy_publication_status => |table_id| store.sqlPolicyPublicationStatusJson(a, group, table_id),
         .quepaxa_replica_admission => |query| store.quepaxaReplicaAdmissionJson(a, group, query),
         .table_status => |target| store.listSystemCatalogTables(a, group, target.listing()),
