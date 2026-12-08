@@ -125,6 +125,7 @@ pub const TableHost = struct {
         generation: u64,
         reads: ReadSafetyBarrier,
         writes: writes.RaftBatcher,
+        identified_batch: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, types.BatchRequest, types.CancellationToken, u128) anyerror!void,
         work: Work,
         parent_generation: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, TopologyCommand, types.CancellationToken) anyerror!void,
         private_child: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata.MetadataClusterIncarnation, InitialChildBootstrap, operation.RequestContext, ?InitialChildMutation) anyerror!u64,
@@ -242,6 +243,7 @@ pub const TableHost = struct {
             .generation = generation,
             .reads = table.readSafetyBarrier(),
             .writes = table.batcher(),
+            .identified_batch = @TypeOf(table.*).batchIdentified,
             .work = table.workDispatch(),
             .parent_generation = @TypeOf(table.*).parentGeneration,
             .private_child = @TypeOf(table.*).privateChild,
@@ -308,6 +310,14 @@ pub const TableHost = struct {
         const entry = (try self.acquire(fence.route.group_id)) orelse return error.TableNotMounted;
         defer self.release(entry);
         try entry.work.batch(entry.work.ptr, a, fence, table, req, cancellation, token, receipt);
+    }
+
+    /// Submit an identified document batch through the mounted shard's normal
+    /// admission. Callers scope the identity to their authenticated request.
+    pub fn batchIdentified(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, id: u128) !void {
+        const entry = (try self.acquire(fence.route.group_id)) orelse return error.TableNotMounted;
+        defer self.release(entry);
+        try entry.identified_batch(entry.writes.ptr, a, fence, table, req, cancellation, id);
     }
 
     /// Only owner controls with a validated metadata decision call this.
@@ -465,7 +475,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         fn batchMountedWork(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, token: WorkToken, receipt: ?*types.OrderedApplyReceipt) !void {
             const self: *Self = @ptrCast(@alignCast(ptr));
             if (req.sync_level == .propose) return error.ApplicationResultsUnavailable;
-            try self.batchRouted(a, fence, table, req, cancellation, token, receipt, false);
+            try self.batchRouted(a, fence, table, req, cancellation, token, receipt, false, null);
         }
 
         pub fn batcher(self: *@This()) writes.RaftBatcher {
@@ -787,21 +797,34 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
 
         fn routed(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            return self.batchRouted(a, fence, table, incoming, cancellation, null, null, false);
+            return self.batchRouted(a, fence, table, incoming, cancellation, null, null, false, null);
+        }
+
+        fn batchIdentified(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, id: u128) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            if (id == 0) return error.InvalidRequestIdentity;
+            var req = incoming;
+            req.seed_report = null;
+            try requireRows(req);
+            if (req.sync_level != .write) return error.UnsupportedWriteGuarantee;
+            const canonical = try @import("raft_batch.zig").encode(a, table, req);
+            defer a.free(canonical);
+            const identity = RequestIdentity.init(id, canonical);
+            return self.batchRouted(a, fence, table, req, cancellation, null, null, false, identity);
         }
 
         pub fn batchOwned(self: *@This(), a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, token: WorkToken) !void {
             if (incoming.sync_level == .propose) return error.ApplicationResultsUnavailable;
-            return self.batchRouted(a, fence, table, incoming, cancellation, token, null, false);
+            return self.batchRouted(a, fence, table, incoming, cancellation, token, null, false, null);
         }
 
         fn parentGeneration(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, command: TopologyCommand, cancellation: types.CancellationToken) anyerror!void {
             const self: *Self = @ptrCast(@alignCast(ptr));
             try validateParentGeneration(command);
-            return self.batchRouted(a, fence, table, .{ .relational_topology = command }, cancellation, null, null, true);
+            return self.batchRouted(a, fence, table, .{ .relational_topology = command }, cancellation, null, null, true, null);
         }
 
-        fn batchRouted(self: *@This(), a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, work_token: ?WorkToken, proposal_receipt: ?*types.OrderedApplyReceipt, parent_generation: bool) !void {
+        fn batchRouted(self: *@This(), a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, work_token: ?WorkToken, proposal_receipt: ?*types.OrderedApplyReceipt, parent_generation: bool, identity: ?RequestIdentity) !void {
             // Public ingress attaches this local callback even to an ordinary
             // insert. This profile admits no prepared seed packets to report.
             var req = incoming;
@@ -854,7 +877,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const quorum = ConsensusWait{ .io = self.peer.io, .clock = clock, .cancellation = cancellation };
 
             {
-                var waiter: WriteQueue.Waiter = .{ .work = .{ .req = req, .fence = fence, .deadline = deadline, .quorum = quorum, .work_token = work_token, .proposal_receipt = proposal_receipt } };
+                var waiter: WriteQueue.Waiter = .{ .work = .{ .req = req, .fence = fence, .deadline = deadline, .quorum = quorum, .work_token = work_token, .proposal_receipt = proposal_receipt, .identity = identity } };
                 if (!try self.write_queue.acquire(&waiter)) return;
                 defer self.write_queue.release(self.peer.io);
                 try self.submitQueuedRows(a, table, waiter.work);
@@ -906,14 +929,16 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const cancellation = quorum.cancellation;
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
-            var id: u128 = undefined;
-            while (true) {
-                try self.peer.io.randomSecure(std.mem.asBytes(&id));
-                if (id != 0) break;
-            }
+            const id = if (work.identity) |identity| identity.id else blk: {
+                var random_id: u128 = 0;
+                while (random_id == 0) try self.peer.io.randomSecure(std.mem.asBytes(&random_id));
+                break :blk random_id;
+            };
             const barrier = try self.binding.activation(a);
             defer a.free(barrier);
-            var repair_prefix = false;
+            // An identified retry may have committed on another voter. Repair
+            // before deciding whether to execute its batch or return its result.
+            var repair_prefix = work.identity != null;
             while (true) {
                 try checkActive(source, fence, cancellation, deadline);
                 const candidate = if (repair_prefix or work.work_token != null) null else self.peer.locallyAppliedPredecessor(self.sink) catch |err| switch (@as(anyerror, err)) {
@@ -949,6 +974,19 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     var admission = try source.acquireProposalAdmission(a, table, fence, deadline, cancellation, decision);
                     defer admission.deinit();
                     const catalog_cut = try self.checkRouting(a, table, fence, deadline, req, may_have_effects != null);
+                    if (work.identity) |identity| {
+                        if (try self.peer.committedRequest(a, identity.id)) |original| {
+                            defer original.content.deinit(a);
+                            if (original.index > prefix) continue;
+                            if (!identity.matches(original.content.bytes())) return error.RequestConflict;
+                            // The quorum read has already applied the original
+                            // command through the same durable result sink.
+                            const result = self.peer.commandResult(original.index, id, original.content.bytes(), self.sink) catch
+                                return error.RaftBatchWriteOutcomeUnknown;
+                            _ = try result.requireSuccess();
+                            return;
+                        }
+                    }
                     const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
                     if (prefix == 0) {
                         // Every voter in this application understands this exact row
@@ -998,6 +1036,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                             (try projection.currentMergeReceiverState(temp, group)) != null) return error.TopologyChanged;
                     }
                     encoded = try self.encodeRows(a, req, fence, catalog_cut, deadline, required);
+                    if (work.identity) |identity| {
+                        const batch = encoded;
+                        defer a.free(batch);
+                        encoded = try identity.withBatch(a, batch);
+                    }
                     checkActive(source, fence, cancellation, deadline) catch |err| {
                         a.free(encoded);
                         return err;
@@ -1013,6 +1056,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         switch (err) {
                             error.PrefixChanged => {
                                 if (may_have_effects) |flag| flag.* = false;
+                                repair_prefix = true;
+                                continue;
+                            },
+                            error.RequestConflict => {
+                                if (work.identity == null) return err;
                                 repair_prefix = true;
                                 continue;
                             },
@@ -1196,6 +1244,33 @@ const WriteQueue = struct {
     }
 };
 
+// The extra envelope field is ignored by the existing apply decoder. Keep it
+// in the exact command bytes so a retry can verify the logical batch while
+// retaining the original admission time and storage-owner descriptor.
+const RequestIdentity = struct {
+    id: u128,
+    digest: [64]u8,
+
+    const field = "{\"request_digest\":\"";
+
+    fn init(id: u128, canonical: []const u8) RequestIdentity {
+        var hash: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(canonical, &hash, .{});
+        return .{ .id = id, .digest = std.fmt.bytesToHex(hash, .lower) };
+    }
+
+    fn matches(self: RequestIdentity, batch: []const u8) bool {
+        const end = field.len + self.digest.len;
+        return batch.len > end + 1 and std.mem.startsWith(u8, batch, field) and
+            std.mem.eql(u8, batch[field.len..end], &self.digest) and std.mem.eql(u8, batch[end..][0..2], "\",");
+    }
+
+    fn withBatch(self: RequestIdentity, a: std.mem.Allocator, batch: []const u8) ![]u8 {
+        std.debug.assert(batch.len != 0 and batch[0] == '{');
+        return std.mem.concat(a, u8, &.{ field, &self.digest, "\",", batch[1..] });
+    }
+};
+
 const QueuedRows = struct {
     req: types.BatchRequest,
     fence: metadata.CatalogRouteFence,
@@ -1203,11 +1278,12 @@ const QueuedRows = struct {
     quorum: ConsensusWait,
     work_token: ?WorkToken = null,
     proposal_receipt: ?*types.OrderedApplyReceipt = null,
+    identity: ?RequestIdentity = null,
 
     fn singleKey(self: QueuedRows) ?[]const u8 {
         const req = self.req;
         const fence = self.fence;
-        if (self.work_token != null or req.transaction != null or req.relational_topology != null or req.sync_level != .write or req.timestamp_ns != 0 or req.commit_requires != null or
+        if (self.identity != null or self.work_token != null or req.transaction != null or req.relational_topology != null or req.sync_level != .write or req.timestamp_ns != 0 or req.commit_requires != null or
             self.quorum.cancellation.ptr != null or fence.admission_cancellation.ptr != null or
             fence.native_participant != null or fence.admission_sql_relation_owner != null or
             fence.admission_relation_minter != null or fence.admission_relation_grant.len != 0 or

@@ -563,6 +563,17 @@ pub fn Peer(comptime Log: type) type {
             };
         }
 
+        pub const CommittedRequest = struct { index: u64, content: Log.Content };
+
+        /// Read the original admitted bytes from the local durable prefix.
+        /// Callers requiring current authority must first recover a quorum cut.
+        pub fn committedRequest(self: *Self, alloc: std.mem.Allocator, request_id: u128) !?CommittedRequest {
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            const original = (try self.log.committedRequest(request_id)) orelse return null;
+            return .{ .index = original.index, .content = try self.log.fetch(alloc, original.value) };
+        }
+
         /// Disseminate a durable decision. Peers that miss this notification
         /// can recover the same entry with catchUp.
         pub fn announce(self: *Self, voter: usize, index: u64) !void {

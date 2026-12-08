@@ -655,10 +655,39 @@ test "QuePaxa routed rows survive a linked owner restart" {
         defer private_read.deinit(a);
         try std.testing.expectEqual(@as(u16, 404), private_read.status);
         if (pass == 0) {
-            var inserted = try execute(a, &api, .{ .method = .POST, .uri = "/tables/docs/batch", .content_type = "application/json", .body = "{\"inserts\":{\"abc\":{\"count\":9}},\"sync_level\":\"full_index\"}" });
+            var inserted = try execute(a, &api, .{ .method = .POST, .uri = "/tables/docs/batch", .content_type = "application/json", .body = "{\"inserts\":{\"abc\":{\"count\":8}},\"sync_level\":\"full_index\"}" });
             defer inserted.deinit(a);
             if (inserted.status != 201) std.debug.print("QuePaxa HTTP batch returned {d}: {s}\n", .{ inserted.status, inserted.body });
             try std.testing.expectEqual(@as(u16, 201), inserted.status);
+        }
+        {
+            const increment: app.db.types.BatchRequest = .{
+                .transforms = &.{.{ .key = "abc", .operations = &.{.{ .op = .inc, .path = "count", .value_json = "1" }} }},
+            };
+            var identity_routing = (try app.public_api.table_catalog.authoritativeTableRoutingSnapshot(a, catalog, "docs", null)) orelse return error.TableNotFound;
+            defer identity_routing.deinit(a);
+            const fence = identity_routing.fenceForRoute(identity_routing.resolveRouteForKey("abc").?);
+            const Identified = struct {
+                fn run(mounted_host: *mounted.TableHost, alloc: std.mem.Allocator, route: app.metadata_api.CatalogRouteFence, batch: app.db.types.BatchRequest) !void {
+                    try mounted_host.batchIdentified(alloc, route, "docs", batch, .none, 715);
+                }
+            };
+            // Exercise the linked storage apply path on a native worker stack.
+            var worker = std.Io.Threaded.init(a, .{ .stack_size = 32 * 1024 * 1024 });
+            defer worker.deinit();
+            const io = worker.io();
+            const before = log.committed;
+            if (pass == 0) {
+                var first = try io.concurrent(Identified.run, .{ &table_host, a, fence, increment });
+                try first.await(io);
+            }
+            const after = before + if (pass == 0) @as(u64, 1) else 0;
+            var replay = try io.concurrent(Identified.run, .{ &table_host, a, fence, increment });
+            try replay.await(io);
+            const changed: app.db.types.BatchRequest = .{ .deletes = &.{"abc"} };
+            var conflict = try io.concurrent(Identified.run, .{ &table_host, a, fence, changed });
+            try std.testing.expectError(error.RequestConflict, conflict.await(io));
+            try std.testing.expectEqual(after, log.committed);
         }
         var fetched = try execute(a, &api, .{ .method = .GET, .uri = "/tables/docs/documents/abc?consistency=read_index" });
         defer fetched.deinit(a);
@@ -675,7 +704,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
         try std.testing.expectError(error.TopologyChanged, mount.batcher().batchGroupRoutedWithCancellation(a, routing.fenceForRoute(routing.resolveRouteForKey("abc").?), "docs", .{ .deletes = &.{"abc"}, .source_producer = .ordinary }, .none));
         fixture.stale_descriptor.store(false, .release);
         try std.testing.expectError(error.UnknownGroup, mount.readSafetyBarrier().waitReadSafe(cfg.group + 1, "misrouted"));
-        try std.testing.expectEqual(@as(u64, if (pass == 0) 2 else 3), try sink.appliedIndex(cfg.group));
+        try std.testing.expectEqual(@as(u64, if (pass == 0) 3 else 4), try sink.appliedIndex(cfg.group));
         fixture.catalog_leader_lost.store(true, .release);
         // A raw NotLeader from this barrier would let a lease read serve the local row.
         try std.testing.expectError(error.CatalogRoutingUnavailable, bound.owner.readSource().lookupGroupLocal(a, cfg.group, binding.table, "abc", .{}, .leader_lease));
@@ -741,7 +770,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
             defer sibling.deinit(a);
             try std.testing.expectEqual(@as(u16, 201), sibling.status);
             try std.testing.expectEqual(@as(u64, 2), try second_replica.appliedIndex());
-            try std.testing.expectEqual(@as(u64, 2), log.committed);
+            try std.testing.expectEqual(@as(u64, 3), log.committed);
             // Hold a signed peer request inside this mount after its local
             // read completes. The group stays reserved throughout both drains.
             {
@@ -801,8 +830,8 @@ test "QuePaxa routed rows survive a linked owner restart" {
             var pending = try execute(a, &api, .{ .method = .POST, .uri = "/tables/docs/batch", .content_type = "application/json", .body = "{\"inserts\":{\"pending\":{\"count\":11}},\"sync_level\":\"propose\"}" });
             defer pending.deinit(a);
             try std.testing.expectEqual(@as(u16, 201), pending.status);
-            try std.testing.expectEqual(@as(u64, 3), log.committed);
-            try std.testing.expectEqual(@as(u64, 2), try sink.appliedIndex(cfg.group));
+            try std.testing.expectEqual(@as(u64, 4), log.committed);
+            try std.testing.expectEqual(@as(u64, 3), try sink.appliedIndex(cfg.group));
             mount.max_entries = 0;
             // Exhaust the local apply budget. Neither a stale row nor a
             // negative answer is admissible. Leave the new entry for reopen.

@@ -564,14 +564,23 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             return self.decisions.get(id.index);
         }
 
-        /// A client commit receipt covers its exact command and a contiguous
-        /// durable prefix. A single slot decision can precede this point.
-        pub fn receipt(self: *const Self, request: u128, value: u256) !?u64 {
+        pub const RequestReceipt = struct { index: u64, value: u256 };
+
+        /// Find the original decision for a request in the durable contiguous
+        /// prefix. The application must verify the command before using it.
+        pub fn committedRequest(self: *const Self, request: u128) !?RequestReceipt {
             try self.checkReady();
             const first = self.first_requests.get(request) orelse return null;
             if (first > self.committed) return null;
-            if (self.decisions.get(first).? != value) return error.RequestConflict;
-            return first;
+            return .{ .index = first, .value = self.decisions.get(first).? };
+        }
+
+        /// A client commit receipt covers its exact command and a contiguous
+        /// durable prefix. A single slot decision can precede this point.
+        pub fn receipt(self: *const Self, request: u128, value: u256) !?u64 {
+            const original = (try self.committedRequest(request)) orelse return null;
+            if (original.value != value) return error.RequestConflict;
+            return original.index;
         }
 
         /// after is the state machine's durable applied index. The sink must
