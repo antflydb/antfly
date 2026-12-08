@@ -82,17 +82,21 @@ fn selectedBinding(def: c.Definition, action: Action) !?c.Binding {
     return try def.binding(name, .read);
 }
 
+fn regionNeedsRefinement(region: c.Region, min_confidence: f64) bool {
+    return !meaningful(region.text) or (region.confidence != null and region.confidence.? < min_confidence);
+}
+
 /// Deterministic quality policy. Probabilities from different models are never
 /// compared; the threshold only applies to the current reader's own output.
 fn defaultAction(r: c.Read, page: c.Page, region: ?c.Region) Action {
     if (region) |item| {
         if (item.label) |label| if (std.mem.eql(u8, label, "table") and r.table_reader != null) return .table;
-        if (!meaningful(item.text) or (item.confidence != null and item.confidence.? < r.min_confidence))
-            return if (r.accurate_reader != null) .accurate else .unresolved;
+        if (regionNeedsRefinement(item, r.min_confidence))
+            return if (r.accurate_reader != null) .accurate else if (r.fallback_reader != null) .fallback else .unresolved;
         return .accept;
     }
     const silent_audio = page.kind == .audio and page.text.len == 0 and ir.hasFinding(page, "audio_silence");
-    if (page.status != .complete or (!meaningful(page.text) and !silent_audio) or ir.hasFinding(page, "native_text_coverage_incomplete")) return if (r.accurate_reader != null) .accurate else .unresolved;
+    if (page.status != .complete or (!meaningful(page.text) and !silent_audio) or ir.hasFinding(page, "native_text_coverage_incomplete")) return if (r.accurate_reader != null) .accurate else if (r.fallback_reader != null) .fallback else .unresolved;
     return .accept;
 }
 
@@ -430,15 +434,17 @@ fn refineInto(a: A, def: c.Definition, driver: Driver, page_index: usize, page: 
                 .remaining_calls = run.remainingCalls(),
             }, run);
         }
-        try run.emit(.{ .phase = .decision, .source_id = page.source_id, .page_number = page.number, .model = if (r.router) |name| (try def.binding(name, .decide)).model else null, .region_id = if (current.*) |v| v.id else null, .action = action });
-        var permitted = false;
-        for (allowed[0..count]) |v| if (v == action) {
-            permitted = true;
-        };
-        if (!permitted) {
+        if (!actionAllowed(allowed[0..count], action)) {
             if (r.router != null) return error.DocumentActionDenied;
-            break;
+            // An unsuccessful specialist can leave the observation unchanged.
+            action = if (actionAllowed(allowed[0..count], .accurate))
+                .accurate
+            else if (actionAllowed(allowed[0..count], .fallback))
+                .fallback
+            else
+                break;
         }
+        try run.emit(.{ .phase = .decision, .source_id = page.source_id, .page_number = page.number, .model = if (r.router) |name| (try def.binding(name, .decide)).model else null, .region_id = if (current.*) |v| v.id else null, .action = action });
         if (action == .accept) break;
         if (action == .unresolved) {
             if (page.status != .truncated) page.status = .unresolved;
@@ -451,17 +457,23 @@ fn refineInto(a: A, def: c.Definition, driver: Driver, page_index: usize, page: 
         var scratch = std.heap.ArenaAllocator.init(run.work_allocator orelse a);
         defer scratch.deinit();
         const candidate = try driver.read_fn(driver.ptr, scratch.allocator(), binding, page_index, if (current.*) |v| v.bbox else null, run);
-        try run.emit(.{ .phase = .verification, .source_id = page.source_id, .page_number = page.number, .model = binding.model, .region_id = if (current.*) |v| v.id else null });
         // A second answer is not evidence of improvement. Keep the original if
-        // no validator can establish support for the replacement.
-        const validation = if (driver.validate_fn) |validate| try validate(driver.ptr, page.*, current.*, candidate, run) else .unsupported;
+        // no validator can establish support for the replacement. Incomplete
+        // candidates cannot replace it, so skip expensive corroboration.
+        const complete = meaningful(candidate.text) and !candidate.truncated and (candidate.status == null or candidate.status.? == .complete);
+        const validation: Validation = if (complete and driver.validate_fn != null) verify: {
+            try run.emit(.{ .phase = .verification, .source_id = page.source_id, .page_number = page.number, .model = binding.model, .region_id = if (current.*) |v| v.id else null });
+            break :verify try driver.validate_fn.?(driver.ptr, page.*, current.*, candidate, run);
+        } else .unsupported;
         if (validation == .unchanged) {
             // Keep the complete accepted representation, including descendant
             // origins, fields, tables and completion. Equal text establishes no
             // new source support and must not set validated or erase metadata.
+            const needs_refinement = page.status != .complete or (current.* != null and regionNeedsRefinement(current.*.?, r.min_confidence));
+            if (r.router == null and needs_refinement and action != .fallback and r.fallback_reader != null) continue;
             break;
         }
-        if (validation == .source_supported and meaningful(candidate.text) and !candidate.truncated and (candidate.status == null or candidate.status.? == .complete)) {
+        if (validation == .source_supported) {
             changed.* = true;
             if (current.*) |*v| {
                 try addReaderFindings(a, page, candidate.findings);
@@ -482,9 +494,111 @@ fn refineInto(a: A, def: c.Definition, driver: Driver, page_index: usize, page: 
             page.status = .complete;
             break;
         }
-        page.status = .unresolved;
-        try run.emit(.{ .phase = .unresolved, .source_id = page.source_id, .page_number = page.number, .region_id = if (current.*) |v| v.id else null, .model = binding.model, .status = .unresolved, .finding = "replacement_not_supported_by_source" });
+        if (page.status != .truncated) page.status = .unresolved;
+        try run.emit(.{ .phase = .unresolved, .source_id = page.source_id, .page_number = page.number, .region_id = if (current.*) |v| v.id else null, .model = binding.model, .status = page.status, .finding = if (complete) "replacement_not_supported_by_source" else "replacement_incomplete" });
     }
+}
+
+fn actionAllowed(allowed: []const Action, action: Action) bool {
+    return std.mem.indexOfScalar(Action, allowed, action) != null;
+}
+
+test "composed OCR tries accurate then fallback and keeps source evidence" {
+    const Fake = struct {
+        calls: usize = 0,
+        verifications: usize = 0,
+
+        fn read(raw: *anyopaque, _: A, binding: c.Binding, _: usize, _: ?[4]f64, _: *c.Run) !Candidate {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const names = [_][]const u8{ "fast", "accurate", "fallback" };
+            try std.testing.expectEqualStrings(names[self.calls], binding.model);
+            self.calls += 1;
+            if (self.calls != 3) return .{ .text = "incomplete", .truncated = true, .status = .truncated };
+            return .{ .text = "Total 12.50", .status = .complete };
+        }
+
+        fn validate(raw: *anyopaque, _: c.Page, _: ?c.Region, candidate: Candidate, _: *c.Run) !Validation {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.verifications += 1;
+            try std.testing.expectEqualStrings("Total 12.50", candidate.text);
+            return .source_supported;
+        }
+    };
+    const bindings = [_]c.Binding{
+        .{ .name = "fast", .model = "fast", .operation = .read },
+        .{ .name = "accurate", .model = "accurate", .operation = .read },
+        .{ .name = "fallback", .model = "fallback", .operation = .read },
+    };
+    const def: c.Definition = .{ .models = &bindings, .read = .{
+        .reader = "fast",
+        .accurate_reader = "accurate",
+        .fallback_reader = "fallback",
+        .native_text = .always_ocr,
+    } };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var run = c.Run{ .limits = def.budget, .event_allocator = arena.allocator() };
+    defer run.deinit();
+    var fake = Fake{};
+    const page = try readPage(arena.allocator(), def, .{ .ptr = &fake, .read_fn = Fake.read, .validate_fn = Fake.validate }, 0, .{
+        .source_id = "invoice",
+        .number = 1,
+        .kind = .page,
+        .native_text = "Total 12.50",
+    }, &run);
+    try std.testing.expectEqual(@as(usize, 3), fake.calls);
+    try std.testing.expectEqual(@as(usize, 1), fake.verifications);
+    try std.testing.expectEqual(c.Status.complete, page.status);
+    try std.testing.expectEqualStrings("Total 12.50", page.text);
+    var decisions: std.ArrayList(Action) = .empty;
+    for (run.events.items) |event| {
+        if (event.phase == .decision) try decisions.append(arena.allocator(), event.action.?);
+    }
+    try std.testing.expectEqualSlices(Action, &.{ .accurate, .fallback }, decisions.items);
+}
+
+test "composed OCR tries fallback after an unchanged low confidence region" {
+    const Fake = struct {
+        calls: usize = 0,
+
+        fn read(raw: *anyopaque, _: A, binding: c.Binding, _: usize, box: ?[4]f64, _: *c.Run) !Candidate {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const names = [_][]const u8{ "fast", "accurate", "fallback" };
+            try std.testing.expectEqualStrings(names[self.calls], binding.model);
+            self.calls += 1;
+            const bbox = [4]f64{ 0, 0, 10, 10 };
+            if (self.calls == 1) return .{
+                .text = "Total 12.00",
+                .regions = &.{.{ .id = 0, .text = "Total 12.00", .bbox = bbox, .confidence = 0.1 }},
+            };
+            try std.testing.expectEqual(bbox, box.?);
+            return .{ .text = if (self.calls == 2) "Total 12.00" else "Total 12.50" };
+        }
+
+        fn validate(_: *anyopaque, page: c.Page, region: ?c.Region, candidate: Candidate, _: *c.Run) !Validation {
+            try std.testing.expectEqual(c.Status.complete, page.status);
+            return if (std.mem.eql(u8, region.?.text, candidate.text)) .unchanged else .source_supported;
+        }
+    };
+    const def: c.Definition = .{ .models = &.{
+        .{ .name = "fast", .model = "fast", .operation = .read },
+        .{ .name = "accurate", .model = "accurate", .operation = .read },
+        .{ .name = "fallback", .model = "fallback", .operation = .read },
+    }, .read = .{ .reader = "fast", .accurate_reader = "accurate", .fallback_reader = "fallback" } };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var run = c.Run{ .limits = def.budget };
+    defer run.deinit();
+    var fake = Fake{};
+    const page = try readPage(arena.allocator(), def, .{ .ptr = &fake, .read_fn = Fake.read, .validate_fn = Fake.validate }, 0, .{
+        .source_id = "invoice",
+        .number = 1,
+        .kind = .image,
+    }, &run);
+    try std.testing.expectEqual(@as(usize, 3), fake.calls);
+    try std.testing.expectEqual(c.Status.complete, page.status);
+    try std.testing.expectEqualStrings("Total 12.50", page.text);
+    try std.testing.expect(page.regions[0].validated);
 }
 
 test "document independent regions overlap leaf calls and merge revisions events and usage in order" {

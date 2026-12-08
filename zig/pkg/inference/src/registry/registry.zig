@@ -346,7 +346,7 @@ pub fn managedModelSelectionAlloc(allocator: std.mem.Allocator, io: Io, model_di
     }
     return .{ .names = try names.toOwnedSlice(allocator), .publication = publication };
 }
-fn immutableHubRevision(revision: []const u8) bool {
+pub fn immutableHubRevision(revision: []const u8) bool {
     if (revision.len != 40) return false;
     for (revision) |c| if (!std.ascii.isHex(c)) return false;
     return true;
