@@ -19212,11 +19212,11 @@ pub const ApiHttpServer = struct {
                     if (@import("antfly_local_sources").storage_db_enrichment_context_dependency_store.isUnqualifiedRestoredAudience(id))
                         return error.Forbidden;
                     if (id.len == 0) {
-                        try lineage.sources.put(a, owner.name, .{});
+                        try lineage.addUnscoped(a, owner.name);
                         continue;
                     }
                     if (allowed.contains(id)) continue;
-                    lineage.add(a, id, null) catch |err| switch (err) {
+                    lineage.add(a, id, "") catch |err| switch (err) {
                         error.NotFound => return error.Forbidden,
                         else => return err,
                     };
@@ -22311,6 +22311,12 @@ pub const ApiHttpServer = struct {
             }
         }
 
+        fn addUnscoped(self: *ArtifactLineage, a: std.mem.Allocator, physical: []const u8) !void {
+            const source = try self.sources.getOrPut(a, physical);
+            if (!source.found_existing) source.value_ptr.* = .{};
+            source.value_ptr.has_unscoped_reason = true;
+        }
+
         fn addEntries(self: *ArtifactLineage, a: std.mem.Allocator, object: std.json.ObjectMap, name: []const u8, row_keys: bool) !void {
             const items = object.get(name) orelse return error.InvalidDependencyState;
             if (items != .array) return error.InvalidDependencyState;
@@ -22501,7 +22507,8 @@ pub const ApiHttpServer = struct {
         artifact: []const u8,
         manifest_json: []const u8,
     ) !bool {
-        const sources = @import("context_host.zig").sourceTablesAlloc(a, tables, .{ .collect_fn = collectContextEnrichments }, table, artifact) catch |err| switch (err) {
+        const host = @import("context_host.zig");
+        const sources = host.sourceTablesAlloc(a, tables, .{ .collect_fn = collectContextEnrichments }, table, artifact) catch |err| switch (err) {
             error.NotFound, error.ContextSourceTableUnavailable => return false,
             else => return err,
         };
@@ -22510,6 +22517,37 @@ pub const ApiHttpServer = struct {
             error.NotFound => return false,
             else => return err,
         };
+        const scope = @import("context_index_access.zig");
+        const owner = host.findByName(tables, table) orelse return false;
+        const producers = scope.producerScopeAlloc(a, tables, owner, &.{artifact}) catch |err| switch (err) {
+            error.ContextSourceTableUnavailable => return false,
+            else => return err,
+        };
+        if (producers.upstream.len != 0 or producers.owner_artifacts.len > 1) {
+            const reads = self.table_reads orelse return false;
+            var audience_request = try request.platformDeadline();
+            audience_request.deadline_ns = @min(audience_request.deadline_ns orelse std.math.maxInt(u64), platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
+            // A transitive audience names tables, without the consumed
+            // source row keys needed to evaluate a row-filtered grant.
+            for (producers.source_tables) |physical| try lineage.addUnscoped(a, physical);
+            var upstream_sets: std.ArrayListUnmanaged(scope.ProducerArtifacts) = .empty;
+            try upstream_sets.appendSlice(a, producers.upstream);
+            if (producers.owner_artifacts.len > 1) {
+                var local: std.ArrayListUnmanaged([]const u8) = .empty;
+                try local.ensureTotalCapacity(a, producers.owner_artifacts.len - 1);
+                for (producers.owner_artifacts) |name| {
+                    if (!std.mem.eql(u8, name, artifact)) try local.append(a, name);
+                }
+                try upstream_sets.append(a, .{ .table = owner, .artifacts = local.items });
+            }
+            var checked: std.StringArrayHashMapUnmanaged(void) = .empty;
+            for (upstream_sets.items) |upstream| {
+                self.collectRecordedContextAudience(a, audience_request, reads, upstream.table, upstream.artifacts, &lineage, &checked) catch |err| switch (err) {
+                    error.Forbidden, error.StorageReadTemporarilyUnavailable, error.CatalogGenerationChanged, error.TopologyChanged => return false,
+                    else => return err,
+                };
+            }
+        }
         self.requireLineageSourceReads(a, request, &lineage) catch |err| switch (err) {
             error.Forbidden, error.NotFound => return false,
             else => return err,

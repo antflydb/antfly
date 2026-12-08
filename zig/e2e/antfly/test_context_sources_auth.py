@@ -364,8 +364,25 @@ def test_context_asset_point_projection_requires_source_access(
     for query in (report_search, {**report_search, "count": True, "limit": 0}):
         response = api.request_raw("POST", report_query_path, json=query)
         assert response.status_code == 403, response.text
+    report_path = (
+        "/tables/proof_reports/documents/report%3A1?fields=body,_artifacts.digest"
+    )
+    report = api.get(report_path)
+    assert report["body"] == "public report", report
+    assert "digest" not in report.get("_artifacts", {}), report
     _as(api, "proof_report_history_reader", "proof_report_history_reader")
     assert _wait_until(report_visible, timeout=60)
+    report = api.get(report_path)
+    assert "digest" in report.get("_artifacts", {}), report
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.put(
+        "/auth/v1/users/proof_report_history_reader/row-filters/proof_sources",
+        {"term": {"org": "one"}},
+    )
+    _as(api, "proof_report_history_reader", "proof_report_history_reader")
+    report = api.get(report_path)
+    assert report["body"] == "public report", report
+    assert "digest" not in report.get("_artifacts", {}), report
 
 
 @pytest.mark.e2e_resource("antfly_process")

@@ -569,7 +569,11 @@ requested projection of a context asset against its bound publication
 before applying source table read permissions and row filters. The owner
 returns only evidence and lineage to the authenticated coordinator.
 Point lookups omit context assets when the evidence is missing, the
-projection differs, or a source is inaccessible.
+projection differs, or a source is inaccessible. For assets that read
+another producer’s output, a point lookup also checks that producer’s
+recorded audience. These audience entries identify source tables.
+Serving a derived value to a row-filtered reader requires lineage that
+identifies the consumed rows.
 
 Authenticated native search checks the declared source audience before
 executing a query that selects a context-backed index. It follows producer
