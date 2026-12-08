@@ -1037,6 +1037,8 @@ fn tlaCommand(alloc: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
         try antfly.metadata_vopr_harness.replayMetadataVoprCampaignToRaftTrace(alloc, &recorded, &ndjson.writer)
     else if (std.mem.eql(u8, recorded.header.scenario, antfly.domain_vopr.DistributedTransactionScenario.name))
         try antfly.domain_vopr.replayDistributedTransactionToTrace(alloc, &recorded, &ndjson.writer)
+    else if (std.mem.eql(u8, recorded.header.scenario, antfly.domain_vopr.transaction_occ.Scenario.name))
+        try antfly.domain_vopr.transaction_occ.replayToTrace(alloc, &recorded, &ndjson.writer)
     else
         try antfly.transaction_vopr.replayToTransactionTrace(alloc, &recorded, &ndjson.writer);
     defer replayed.deinit();

@@ -13,8 +13,14 @@
 \* limitations under the License.
 
 \* Trace validation config for TraceAntflyTransaction.tla. Constants are
-\* derived from the trace itself. Used by `make tla-trace-txn` (live Zig
-\* traces) and `make tla-trace TRACE_MODEL=TraceAntflyTransaction`.
+\* derived from the trace (JSON env var). Run with -workers 1.
+\* positive: pass/fail; used by `make tla-trace-txn` (live Zig traces) and
+\*   `make tla-trace TRACE_MODEL=TraceAntflyTransaction`. POSTCONDITION
+\*   TraceAccepted; on rejection TLC prints
+\*   <<"TraceUnmatched", index, name, shardId>> for the first unmatched event.
+\* witness: same, plus INVARIANT TraceNotFinished, which the shortest
+\*   explaining behavior violates; its counterexample labels each step with
+\*   the model action (act). Used by scripts/tla-conformance.py.
 
 ==== positive
 CONSTANTS
@@ -30,19 +36,43 @@ CONSTANTS
     StalePendingThreshold <- TraceStalePendingThreshold
 
 SPECIFICATION TraceSpec
-
 VIEW TraceView
-
 CHECK_DEADLOCK FALSE
 
-\* Safety invariants checked at every reachable state
 INVARIANTS
+    MarkAccepted
     TypeOK
     AtomicityInvariant
     NoOrphanedIntents
     OCCSerializationInvariant
     LWWConsistency
 
-\* Liveness: the entire trace must be consumed
-PROPERTIES
-    TraceMatched
+POSTCONDITION TraceAccepted
+
+==== witness
+CONSTANTS
+    BuggySkipIntentConflict = FALSE
+    Txns                  <- TraceTxns
+    Shards                <- TraceShards
+    Keys                  <- TraceKeys
+    TxnShards             <- TraceTxnShards
+    TxnKeys               <- TraceTxnKeys
+    TxnReadSet            <- TraceTxnReadSet
+    TxnCoord              <- TraceTxnCoord
+    MaxTimestamp          <- TraceMaxTimestamp
+    StalePendingThreshold <- TraceStalePendingThreshold
+
+SPECIFICATION TraceSpec
+VIEW TraceView
+CHECK_DEADLOCK FALSE
+
+INVARIANTS
+    MarkAccepted
+    TraceNotFinished
+    TypeOK
+    AtomicityInvariant
+    NoOrphanedIntents
+    OCCSerializationInvariant
+    LWWConsistency
+
+POSTCONDITION TraceAccepted

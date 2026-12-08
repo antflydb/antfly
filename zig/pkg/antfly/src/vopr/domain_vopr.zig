@@ -141,6 +141,12 @@ pub const DistributedTransactionScenario = struct {
             for (self.nodes) |node| node.manager.trace_writer = writer;
         }
 
+        /// Scenario-side TLA+ event for a step TxnManager cannot observe
+        /// (driver, fault, recovery); nothing when tracing is off.
+        fn traceDriver(self: *State, event_name: []const u8, shard: []const u8) void {
+            if (self.trace_sink) |*sink| sink.traceWriter().traceEvent(&.{ .name = event_name, .txn_id = txn_id, .shard_id = shard });
+        }
+
         pub fn deinit(self: *State) void {
             for (self.nodes) |node| node.deinit();
         }
@@ -223,17 +229,28 @@ pub const DistributedTransactionScenario = struct {
                 const participant_index: usize = if (state.prepared & 1 != 0) 1 else 2;
                 try state.nodes[participant_index].restart(state.allocator, participant_names[participant_index - 1]);
                 state.crashed_once = true;
+                state.traceDriver("ParticipantRestart", "coordinator");
+                state.traceDriver("ParticipantRestart", participant_names[participant_index - 1]);
             } else {
                 try state.nodes[1].restart(state.allocator, participant_names[0]);
                 try state.nodes[2].restart(state.allocator, participant_names[1]);
                 state.decision_crashed = true;
+                state.traceDriver("ParticipantRestart", "coordinator");
+                for (participant_names) |participant_name| state.traceDriver("ParticipantRestart", participant_name);
             }
             state.configureTracing();
         } else if (selected.id == commit_id or selected.id == abort_id) {
             state.decision = if (selected.id == commit_id) .commit else .abort;
             try state.nodes[0].manager.resolveIntents(txn_id, decisionStatus(state.decision), 10_100);
+            if (state.decision == .abort) state.traceDriver("DriverAbort", "coordinator");
             state.phase = .deliver;
-        } else if (selected.id == ambiguous_id) state.ambiguous = true else if (selected.id == lease_id) state.lease_epoch += 1 else if (selected.id == stale_owner_id) {
+        } else if (selected.id == ambiguous_id) {
+            state.ambiguous = true;
+            state.traceDriver("AmbiguousResponse", "");
+        } else if (selected.id == lease_id) {
+            state.lease_epoch += 1;
+            state.traceDriver("LeaseAdopt", "");
+        } else if (selected.id == stale_owner_id) {
             state.stale_attempted = true;
             const conflicting: transactions.TxnStatus = if (state.decision == .commit) .aborted else .committed;
             state.nodes[0].manager.resolveIntents(txn_id, conflicting, 10_101) catch |err| switch (err) {
@@ -241,18 +258,25 @@ pub const DistributedTransactionScenario = struct {
                 else => return err,
             };
             if (try state.nodes[0].manager.getTransactionStatus(txn_id) == conflicting) state.stale_attempt_succeeded = true;
+            state.traceDriver("StaleOwnerAttempt", "coordinator");
         } else if (selected.id == deliver_a_id) {
             try resolveParticipant(state, 0);
+            state.traceDriver("PhaseTwoDelivered", participant_names[0]);
         } else if (selected.id == deliver_b_id) {
             try resolveParticipant(state, 1);
+            state.traceDriver("PhaseTwoDelivered", participant_names[1]);
         } else if (selected.id == retry_id) {
             const participant: usize = if (state.delivered & 1 != 0) 0 else 1;
             try state.nodes[participant + 1].manager.resolveIntents(txn_id, decisionStatus(state.decision), 10_100);
             try state.nodes[0].manager.markParticipantResolved(txn_id, participant_names[participant]);
             state.retry_attempted = true;
+            state.traceDriver("PhaseTwoRetried", participant_names[participant]);
         } else if (selected.id == repair_id) {
-            try resolveParticipant(state, 0);
-            try resolveParticipant(state, 1);
+            for (0..2) |participant| {
+                const pushed = state.delivered & (@as(u2, 1) << @intCast(participant)) == 0;
+                try resolveParticipant(state, participant);
+                if (pushed) state.traceDriver("RecoveryPushed", participant_names[participant]);
+            }
         } else return error.InvalidDistributedTransactionTransition;
         if (state.phase == .prepare and state.prepared == 3) state.phase = .decide;
         if (state.phase == .deliver and state.delivered == 3) state.phase = .terminal;
@@ -990,6 +1014,8 @@ pub fn replayDistributedTransactionToTrace(allocator: Allocator, artifact: *cons
     var context = DistributedTransactionScenario.TraceContext{ .writer = writer };
     return vopr.replay.exactWithContext(DistributedTransactionScenario, allocator, artifact, &context);
 }
+pub const transaction_occ = @import("transaction_occ.zig");
+
 pub fn recordDataPlane(allocator: Allocator, seed: u64) !vopr.trace.Trace {
     return record(DataPlaneScenario, allocator, seed, 16);
 }
@@ -1020,6 +1046,8 @@ pub fn replayKnown(allocator: Allocator, artifact: *const vopr.trace.Trace) !vop
         return vopr.replay.exact(BackupRestoreScenario, allocator, artifact);
     if (std.mem.eql(u8, artifact.header.scenario, ClockLeaseTtlScenario.name))
         return vopr.replay.exact(ClockLeaseTtlScenario, allocator, artifact);
+    if (std.mem.eql(u8, artifact.header.scenario, @import("transaction_occ.zig").Scenario.name))
+        return vopr.replay.exact(@import("transaction_occ.zig").Scenario, allocator, artifact);
     return error.UnsupportedDomainScenario;
 }
 
@@ -1032,6 +1060,7 @@ pub const Kind = enum {
     derived_workflow,
     backup_restore,
     clock_fault,
+    transaction_occ,
 
     pub fn cliName(self: Kind) []const u8 {
         return switch (self) {
@@ -1043,6 +1072,7 @@ pub const Kind = enum {
             .index_maintenance => "index-maintenance",
             .index_ownership => "index-ownership",
             .secrets => "secrets",
+            .transaction_occ => "transaction-occ",
         };
     }
 
@@ -1056,6 +1086,7 @@ pub const Kind = enum {
             .index_maintenance => @import("index_maintenance.zig").Scenario,
             .index_ownership => @import("index_maintenance.zig").OwnerScenario,
             .secrets => @import("secrets.zig").Scenario,
+            .transaction_occ => @import("transaction_occ.zig").Scenario,
         };
     }
 
@@ -1079,6 +1110,7 @@ pub const Kind = enum {
             .index_maintenance => 256,
             .index_ownership => 8,
             .secrets => 32,
+            .transaction_occ => @import("transaction_occ.zig").Scenario.transition_budget,
         };
     }
 };
@@ -1107,6 +1139,7 @@ pub fn recordNamed(allocator: Allocator, cli_name: []const u8, seed: u64) !vopr.
         .index_maintenance => record(@import("index_maintenance.zig").Scenario, allocator, seed, 256),
         .index_ownership => record(@import("index_maintenance.zig").OwnerScenario, allocator, seed, 8),
         .secrets => record(@import("secrets.zig").Scenario, allocator, seed, 32),
+        .transaction_occ => record(@import("transaction_occ.zig").Scenario, allocator, seed, @import("transaction_occ.zig").Scenario.transition_budget),
     };
 }
 
@@ -1157,6 +1190,7 @@ pub fn runKnownWithChoicesAndRecorder(
         .index_maintenance => runWithChoices(@import("index_maintenance.zig").Scenario, allocator, artifact, source, recorder),
         .index_ownership => runWithChoices(@import("index_maintenance.zig").OwnerScenario, allocator, artifact, source, recorder),
         .secrets => runWithChoices(@import("secrets.zig").Scenario, allocator, artifact, source, recorder),
+        .transaction_occ => runWithChoices(@import("transaction_occ.zig").Scenario, allocator, artifact, source, recorder),
     };
 }
 
@@ -1170,6 +1204,7 @@ pub fn reduceKnown(allocator: Allocator, artifact: *const vopr.trace.Trace, targ
         .index_maintenance => vopr.reducer.reduce(@import("index_maintenance.zig").Scenario, allocator, artifact, target, config),
         .index_ownership => vopr.reducer.reduce(@import("index_maintenance.zig").OwnerScenario, allocator, artifact, target, config),
         .secrets => vopr.reducer.reduce(@import("secrets.zig").Scenario, allocator, artifact, target, config),
+        .transaction_occ => vopr.reducer.reduce(@import("transaction_occ.zig").Scenario, allocator, artifact, target, config),
     };
 }
 

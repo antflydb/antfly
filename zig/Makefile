@@ -259,7 +259,10 @@ endif
 	fi
 
 # Trace conformance: simulator histories replayed through a Trace* module.
-# Only the distributed-transaction scenario has a Trace module today.
+# Wired: SCENARIO=distributed-transaction (default),
+# SCENARIO=transaction-occ TRACE_MODEL_CONFORMANCE=TraceAntflyTransaction, and
+# SCENARIO=metadata DOMAIN=raft TRACE_MODEL_CONFORMANCE=TraceetcdraftConformance
+# VOPR_RUN_ARGS="--transitions 64".
 SCENARIO ?= distributed-transaction
 HISTORIES ?= 200
 TRACE_MODEL_CONFORMANCE ?= TraceAntflyDistributedTransactionRecovery
@@ -271,7 +274,8 @@ tla-conformance: tla-tools ## Record VOPR histories, export, and validate each w
 	@run="$(TLA_CONFORMANCE_DIR)/$$(date +%Y%m%d-%H%M%S)-$(SCENARIO)"; \
 	python3 ../scripts/tla-conformance.py --vopr "$(or $(VOPR),zig-out/bin/vopr)" \
 	  --scenario "$(SCENARIO)" --histories "$(HISTORIES)" --trace-model "$(TRACE_MODEL_CONFORMANCE)" \
-	  $(if $(JOBS),--jobs $(JOBS)) --out "$$run"
+	  $(if $(JOBS),--jobs $(JOBS)) $(if $(DOMAIN),--domain $(DOMAIN)) \
+	  $(foreach a,$(VOPR_RUN_ARGS),--run-arg=$(a)) --out "$$run"
 
 # Zig watch uses fanotify; Docker's default seccomp policy blocks it.
 .PHONY: watch-linux

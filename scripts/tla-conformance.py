@@ -35,6 +35,14 @@ Outputs, under --out:
   histories/, ndjson/, tlc/<hash>/ (TLC log and witness per distinct export)
 
 `--validate FILE...` skips the simulator and checks existing NDJSON files.
+
+Raft (`--domain raft`): events carry tag "trace". The metadata campaign
+export traces one Raft group (3 nodes, restarts included), so it is checked
+whole. `--segment raft` instead splits a file holding several cluster
+lifecycles with scripts/tla-segment-raft-trace.py (it would wrongly cut at a
+node restart); a history then passes only if every segment passes, and
+segments the splitter skips are counted, not checked.
+`--run-arg` passes extra arguments to `vopr run` (e.g. `--transitions 64`).
 Run from zig/ (the Make target `tla-conformance` does). TLC jars come from
 TLA2TOOLS / COMMUNITY_MODULES (scripts/tla-tools.sh) or ~/.tla-tools.
 """
@@ -54,6 +62,7 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).resolve().parent
 ZIG_DIR = SCRIPT_DIR.parent / "zig"
 UNMATCHED_RE = re.compile(r'^<<"TraceUnmatched", (\d+), "([^"]*)", "([^"]*)">>', re.M)
+WITNESS_MAX_BYTES = 4 << 20
 COUNTS_RE = re.compile(r"^(\d+) states generated, (\d+) distinct states found", re.M)
 DEPTH_RE = re.compile(r"^The depth of the complete state graph search is (\d+)", re.M)
 
@@ -67,16 +76,27 @@ def module_actions(spec: Path):
     return list(dict.fromkeys(re.findall(r"act' = \"([A-Za-z]+)\"", spec.read_text())))
 
 
-def read_events(path: Path):
+def read_events(path: Path, tag="antfly-trace"):
     events = []
     for line in path.read_text().splitlines():
         start = line.find("{")
         if start < 0:
             continue
         obj = json.loads(line[start:])
-        if obj.get("tag") == "antfly-trace":
+        if obj.get("tag") == tag:
             events.append(obj["event"])
     return events
+
+
+def segment_raft(nd: Path, outdir: Path):
+    """Split a raft export per group lifecycle; returns (segments, skipped lines)."""
+    shutil.rmtree(outdir, ignore_errors=True)
+    p = run([sys.executable, str(SCRIPT_DIR / "tla-segment-raft-trace.py"), str(nd), str(outdir)])
+    if p.returncode != 0:
+        raise RuntimeError(f"segment: exit {p.returncode}: {(p.stderr or p.stdout).strip()[-400:]}")
+    segs = sorted(outdir.glob("*.ndjson"), key=lambda f: int(re.sub(r"\D", "", f.stem) or 0))
+    skipped = [line.strip() for line in p.stdout.splitlines() if line.strip().startswith("SKIP")]
+    return [str(f) for f in segs], skipped
 
 
 def tlc(spec: Path, cfg: Path, trace: Path, workdir: Path, java, jars):
@@ -107,6 +127,16 @@ def tlc(spec: Path, cfg: Path, trace: Path, workdir: Path, java, jars):
             observed = a["l"] == b["l"] + 1
             res["steps"].append({"act": a["act"], "observed": observed,
                                  "event_index": b["l"] if observed else None})
+        if witness.stat().st_size > WITNESS_MAX_BYTES:
+            # Large (raft) witnesses: keep only the labeled steps, and drop
+            # the counterexample state dump TLC also printed into the log.
+            compact = workdir / "witness-steps.json"
+            compact.write_text(json.dumps(res["steps"]) + "\n")
+            witness.unlink()
+            res["witness"] = str(compact)
+            lines = log.splitlines()
+            (workdir / "tlc.log").write_text("\n".join(
+                lines[:40] + ["... (counterexample state dump omitted) ..."] + lines[-12:]) + "\n")
     elif (u := UNMATCHED_RE.search(log)) and "Postcondition TraceAccepted" in log:
         res["outcome"] = "rejected"
         res["first_unmatched"] = {"index": int(u[1]), "name": u[2], "shardId": u[3]}
@@ -129,8 +159,17 @@ def main():
     ap.add_argument("--jobs", type=int, default=max(1, min(8, (os.cpu_count() or 2) // 2)))
     ap.add_argument("--out", default=".tla-conformance/latest")
     ap.add_argument("--validate", nargs="+", metavar="NDJSON", help="check existing exports only")
+    ap.add_argument("--event-tag", help="NDJSON tag of trace events (default: trace for raft, else antfly-trace)")
+    ap.add_argument("--segment", choices=("none", "raft"), default="none",
+                    help="split each export into cluster lifecycles before TLC")
+    ap.add_argument("--run-arg", action="append", default=[], metavar="ARG",
+                    help="extra argument for `vopr run` (repeatable)")
     args = ap.parse_args()
-    args.scenario = {"distributed-transaction-lifecycle": "distributed-transaction"}.get(args.scenario, args.scenario)
+    args.scenario = {"distributed-transaction-lifecycle": "distributed-transaction",
+                     "transaction-occ-recovery": "transaction-occ",
+                     "metadata-vopr": "metadata"}.get(args.scenario, args.scenario)
+    tag = args.event_tag or ("trace" if args.domain == "raft" else "antfly-trace")
+    segment = args.segment
 
     java = os.environ.get("TLA_JAVA", "java")
     tools = Path(os.environ.get("TLA_TOOLS_DIR", Path.home() / ".tla-tools"))
@@ -157,7 +196,7 @@ def main():
             nd = out / "ndjson" / f"h{i:05d}.ndjson"
             item = {"history": i, "seed": seed, "trace_file": str(nd), "voprtrace": str(raw)}
             start = time.monotonic()
-            for stage, cmd in (("record", [vopr, "run", "--scenario", args.scenario, "--seed", str(seed), "--trace-out", str(raw)]),
+            for stage, cmd in (("record", [vopr, "run", "--scenario", args.scenario, "--seed", str(seed), *args.run_arg, "--trace-out", str(raw)]),
                                ("export", [vopr, "tla", "--trace", str(raw), "--domain", args.domain, "--out", str(nd)])):
                 p = run(cmd)
                 if p.returncode != 0:
@@ -169,19 +208,34 @@ def main():
         with cf.ThreadPoolExecutor(args.jobs) as pool:
             items = list(pool.map(produce, range(args.histories)))
 
-    # 2. Validate each distinct export once.
+    # 2. Validate each distinct export (or segment) once.
     by_hash = {}
     event_names = {}
+    skipped_segments = 0
     for it in items:
         if "error" in it:
             continue
         trace = Path(it["trace_file"])
         it["trace_hash"] = hashlib.sha256(trace.read_bytes()).hexdigest()[:16]
-        events = read_events(trace)
+        events = read_events(trace, tag)
         it["events"] = len(events)
         for e in events:
             event_names[e["name"]] = event_names.get(e["name"], 0) + 1
-        by_hash.setdefault(it["trace_hash"], it["trace_file"])
+        if segment == "raft":
+            try:
+                segs, skipped = segment_raft(trace, out / "segments" / trace.stem)
+            except RuntimeError as err:
+                it["error"] = str(err)
+                continue
+            it["skipped_segments"] = skipped
+            skipped_segments += len(skipped)
+        else:
+            segs = [it["trace_file"]]
+        it["segment_hashes"] = []
+        for f in segs:
+            h = hashlib.sha256(Path(f).read_bytes()).hexdigest()[:16]
+            it["segment_hashes"].append(h)
+            by_hash.setdefault(h, f)
     with cf.ThreadPoolExecutor(args.jobs) as pool:
         futs = {h: pool.submit(tlc, spec, cfg, Path(f), out / "tlc" / h, java, jars) for h, f in by_hash.items()}
         verdicts = {h: f.result() for h, f in futs.items()}
@@ -199,36 +253,53 @@ def main():
             if "error" in it:
                 rec.update(outcome="error", ok=False, message=it["error"], events=None)
             else:
-                v = verdicts[it["trace_hash"]]
+                hashes = it["segment_hashes"]
+                vs = [verdicts[h] for h in hashes]
+                # The history's verdict is its first non-passing segment, else its first segment.
+                v = next((x for x in vs if x["outcome"] != "pass"), vs[0] if vs else None)
+                if v is None:
+                    v = {"outcome": "error", "message": "no segment to validate", "steps": [],
+                         **{k: None for k in ("first_unmatched", "states_generated", "distinct_states",
+                                              "depth", "wall_seconds", "tlc_exit", "log", "witness")}}
                 rec.update({k: v[k] for k in ("outcome", "first_unmatched", "states_generated",
                                               "distinct_states", "depth", "wall_seconds", "tlc_exit",
                                               "log", "witness")})
                 rec.update(ok=v["outcome"] == "pass", events=it["events"], trace_hash=it["trace_hash"],
                            tlc_cached=it["trace_hash"] in first_of_hash, message=v.get("message"))
+                if segment != "none":
+                    failing = next((by_hash[h] for h, x in zip(hashes, vs) if x["outcome"] != "pass"), None)
+                    rec.update(segments=len(hashes), skipped_segments=it.get("skipped_segments", []),
+                               failing_segment=failing)
                 first_of_hash.add(it["trace_hash"])
                 used = set()
-                for s in v["steps"]:
-                    c = cover.setdefault(s["act"], {"observed": 0, "silent": 0, "histories": 0})
-                    c["observed" if s["observed"] else "silent"] += 1
-                    used.add(s["act"])
+                for x in vs:
+                    for s in x["steps"]:
+                        c = cover.setdefault(s["act"], {"observed": 0, "silent": 0, "histories": 0})
+                        c["observed" if s["observed"] else "silent"] += 1
+                        used.add(s["act"])
                 for a in used:
                     cover[a]["histories"] += 1
             rec["export_seconds"] = it.get("export_seconds")
             counts[rec["outcome"]] += 1
             fh.write(json.dumps(rec) + "\n")
 
+    distinct = len({it["trace_hash"] for it in items if "trace_hash" in it})
     summary = {
         "trace_model": args.trace_model, "scenario": args.scenario, "histories": len(items),
-        "distinct_exports": len(by_hash), "outcomes": counts,
+        "distinct_exports": distinct, "outcomes": counts,
         "actions": cover,
         "never_matched": [a for a in actions if cover[a]["observed"] == 0],
         "never_used": [a for a in actions if cover[a]["observed"] + cover[a]["silent"] == 0],
         "event_names": event_names,
+        "segments_checked": len(by_hash) if segment != "none" else None,
+        "segments_skipped": skipped_segments if segment != "none" else None,
         "note": "Counts come from one shortest witness per distinct export (BFS); another "
                 "explanation could use different silent actions.",
     }
     (out / "coverage.json").write_text(json.dumps(summary, indent=2) + "\n")
-    print(f"tla-conformance: {len(items)} histories, {len(by_hash)} distinct exports: "
+    print(f"tla-conformance: {len(items)} histories, {distinct} distinct exports"
+          + (f" ({len(by_hash)} distinct segments checked, {skipped_segments} skipped)" if segment != "none" else "")
+          + ": "
           f"{counts['pass']} pass, {counts['rejected']} rejected, {counts['error']} error")
     for it in items:
         if "error" in it:
