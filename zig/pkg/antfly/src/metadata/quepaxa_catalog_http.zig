@@ -38,6 +38,8 @@ const AppliedCommand = @import("../common/replicated_write.zig").AppliedCommand;
 
 fn AdapterFor(comptime Group: type) type {
     return struct {
+        const Adapter = @This();
+
         fn runRequest(comptime T: type, self: *Group, request: operation.RequestContext, comptime call: anytype, args: anytype) !T {
             try request.ensureActive();
             const io = self.peer.io;
@@ -190,7 +192,13 @@ fn AdapterFor(comptime Group: type) type {
         const CatalogMutation = struct {
             group: *Group,
             request: operation.RequestContext,
+            alloc: std.mem.Allocator,
+            metadata_group_id: u64,
             cut: ?Catalog.ReadCut = null,
+
+            fn init(group: *Group, request: operation.RequestContext) @This() {
+                return .{ .group = group, .request = request, .alloc = group.peer.alloc, .metadata_group_id = group.peer.log.config.group };
+            }
 
             fn lane(self: *@This(), name: []const u8) *std.Io.Mutex {
                 const index = std.hash.Wyhash.hash(0, name) % self.group.table_mutation_lanes.len;
@@ -221,6 +229,53 @@ fn AdapterFor(comptime Group: type) type {
                     error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.ConfigurationSealed, error.CatalogGenerationChanged => return error.MetadataSnapshotUnavailable,
                     else => return err,
                 };
+            }
+
+            pub fn ensureTableDefinitionReadWithContext(self: *@This(), request: operation.RequestContext) !void {
+                try request.ensureActive();
+                // Refreshing here would detach earlier validation from the
+                // prefix that the conditional proposal checks.
+                if (self.cut == null) try self.ensureLinearizableReadWithContext(request);
+            }
+
+            pub fn ensureCatalogDecoderActivation(self: *@This(), request: operation.RequestContext, required: u16) !void {
+                try self.ensureTableDefinitionReadWithContext(request);
+                _ = try self.ensureDecoderActivation(required);
+            }
+
+            pub fn projectedStore(self: *@This()) ?*storage.ApplyStore {
+                return self.group.store;
+            }
+
+            pub fn metadataIncarnation(self: *@This()) !?api.MetadataClusterIncarnation {
+                return self.group.peer.log.config.incarnation;
+            }
+
+            pub fn tableDefinitionApplyPosition(self: *@This(), receipt: Catalog.CommittedReceipt) service.MetadataProposalReceipt {
+                // The store's replay position uses the QuePaxa configuration
+                // in the same field that carries the Raft term.
+                return .{ .term = self.group.peer.log.config.epoch, .index = receipt.index };
+            }
+
+            pub fn tableRecord(self: *@This(), a: std.mem.Allocator, name: []const u8) !?manager.TableRecord {
+                try self.ensureTableDefinitionReadWithContext(self.request);
+                return self.group.store.tableByName(a, self.metadata_group_id, name);
+            }
+
+            pub fn adminSnapshot(self: *@This()) !api.AdminSnapshot {
+                return adminSnapshotAtCut(self.group, self.request, &self.cut);
+            }
+
+            pub fn freeAdminSnapshot(self: *@This(), owned: *api.AdminSnapshot) void {
+                Adapter.freeAdminSnapshot(self.group, owned);
+            }
+
+            pub fn replaceTableDefinitionStamped(self: *@This(), expected: manager.TableRecord, replacement: manager.TableRecord) !api.CatalogMutationStamp {
+                return service.replaceTableDefinitionGuardedWithContextReceipt(self, expected, replacement, null, self.request);
+            }
+
+            pub fn replaceTableDefinition(self: *@This(), expected: manager.TableRecord, replacement: manager.TableRecord) !void {
+                _ = try self.replaceTableDefinitionStamped(expected, replacement);
             }
 
             pub fn resolveTableCreateIdentity(self: *@This(), initial: u64) !u64 {
@@ -303,7 +358,7 @@ fn AdapterFor(comptime Group: type) type {
 
             fn init(group: *Group, a: std.mem.Allocator, request: operation.RequestContext) @This() {
                 return .{
-                    .mutation = .{ .group = group, .request = request },
+                    .mutation = CatalogMutation.init(group, request),
                     .alloc = a,
                     .metadata_group_id = group.peer.log.config.group,
                 };
@@ -422,20 +477,35 @@ fn AdapterFor(comptime Group: type) type {
         }
 
         fn createTable(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, name: []const u8, definition: tables.CreateTableRequest) !void {
-            var session: CatalogMutation = .{ .group = @ptrCast(@alignCast(raw)), .request = request };
+            var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
             return topology.create(&session, a, request, name, definition);
         }
 
         fn dropTable(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, name: []const u8) !topology.DropResult {
-            var session: CatalogMutation = .{ .group = @ptrCast(@alignCast(raw)), .request = request };
+            var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
             return topology.drop(&session, a, request, name);
+        }
+
+        fn replaceTableDefinition(raw: *anyopaque, request: operation.RequestContext, expected: manager.TableRecord, replacement: manager.TableRecord) !api.CatalogMutationStamp {
+            var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
+            return http.AdminSource.replaceTableDefinitionOnServiceStamped(&session, expected, replacement);
+        }
+
+        fn mutateSchema(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, name: []const u8, mode: tables.SchemaMutationMode, body: []const u8, expected_version: ?u32) !tables.SchemaMutationResult {
+            var session = CatalogMutation.init(@ptrCast(@alignCast(raw)), request);
+            return http.AdminSource.mutateSchemaOnService(&session, a, name, mode, body, expected_version);
+        }
+
+        fn updateSchema(raw: *anyopaque, a: std.mem.Allocator, name: []const u8, body: []const u8) !void {
+            var result = try mutateSchema(raw, a, .{}, name, .replace, body, null);
+            result.deinit(a);
         }
 
         fn storeDecoderReadiness(comptime required_version: u16) *const fn (*anyopaque, operation.RequestContext) anyerror!api.StoreDecoderReadiness {
             return struct {
                 fn call(raw: *anyopaque, request: operation.RequestContext) !api.StoreDecoderReadiness {
                     const self: *Group = @ptrCast(@alignCast(raw));
-                    var session: CatalogMutation = .{ .group = self, .request = request };
+                    var session = CatalogMutation.init(self, request);
                     try session.ensureLinearizableReadWithContext(request);
                     return .{ .activated_version = try session.ensureDecoderActivation(required_version) };
                 }
@@ -462,7 +532,7 @@ fn AdapterFor(comptime Group: type) type {
 
         fn registerNode(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, registration: *node_operations.Registration) !void {
             const self: *Group = @ptrCast(@alignCast(raw));
-            var session: CatalogMutation = .{ .group = self, .request = request };
+            var session = CatalogMutation.init(self, request);
             const node_id = registration.node.?.node_id;
             try session.ensureLinearizableReadWithContext(request);
             const cut = session.cut.?;
@@ -552,9 +622,8 @@ fn AdapterFor(comptime Group: type) type {
             }
         };
 
-        fn captureAdmin(self: *Group, capture: *AdminCapture) !void {
-            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
-            _ = self.peer.readSnapshot(self, entropy.interface(), self.max_entries, self.max_rounds, capture) catch |err| switch (err) {
+        fn captureAdmin(self: *Group, capture: *AdminCapture) !Catalog.ReadCut {
+            return self.captureReadCut(capture) catch |err| switch (err) {
                 error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.ConfigurationSealed, error.CatalogGenerationChanged => return error.MetadataSnapshotUnavailable,
                 else => return err,
             };
@@ -562,11 +631,16 @@ fn AdapterFor(comptime Group: type) type {
 
         fn linearizableAdminSnapshot(raw: *anyopaque, request: operation.RequestContext) !api.AdminSnapshot {
             const self: *Group = @ptrCast(@alignCast(raw));
+            return adminSnapshotAtCut(self, request, null);
+        }
+
+        fn adminSnapshotAtCut(self: *Group, request: operation.RequestContext, cut: ?*?Catalog.ReadCut) !api.AdminSnapshot {
             var capture: AdminCapture = .{ .group = self, .budget = try budget(request) };
-            errdefer if (capture.result) |*owned| freeAdminSnapshot(raw, owned);
-            try runRequest(void, self, request, captureAdmin, .{ self, &capture });
+            errdefer if (capture.result) |*owned| freeAdminSnapshot(self, owned);
+            const observed = try runRequest(Catalog.ReadCut, self, request, captureAdmin, .{ self, &capture });
             const result = &capture.result.?;
             try api.finishSnapshot(self.peer.alloc, result, capture.budget);
+            if (cut) |out| out.* = observed;
             return result.*;
         }
 
@@ -615,6 +689,9 @@ pub fn adminSource(group: anytype) http.AdminSource {
             .decision_admission = Adapter.decisionAdmission,
             .create_table_with_context = Adapter.createTable,
             .drop_table_exact_with_context = Adapter.dropTable,
+            .replace_table_definition_stamped_with_context = Adapter.replaceTableDefinition,
+            .update_schema = Adapter.updateSchema,
+            .mutate_schema_with_context = Adapter.mutateSchema,
         };
     };
     return .{ .ptr = group, .vtable = &Dispatch.methods };

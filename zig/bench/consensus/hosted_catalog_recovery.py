@@ -13,6 +13,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from hosted_agent_recovery import MetadataCluster
@@ -39,9 +40,9 @@ def service_token(credentials):
     return (message + b"." + encode(signature)).decode()
 
 
-def request(cluster, node, method, path, body=None, *, signed=True):
+def request(cluster, node, method, path, body=None, *, signed=True, headers=None):
     uri = cluster.cluster[str(node)]["orchestration_url"] + path
-    headers = {"Content-Type": "application/json"}
+    headers = {"Content-Type": "application/json", **(headers or {})}
     if signed:
         headers["X-Antfly-Trusted-Principal"] = service_token(cluster.credentials)
     return json_request(uri, method, body, headers=headers)
@@ -82,6 +83,97 @@ def await_ready(cluster, nodes, expected=200):
         if pending:
             time.sleep(0.1)
     assert not pending, {node: cluster.logs[node].read_text() for node in pending}
+
+
+def assert_definition_changes(cluster, node, table, admin_route, head, other_node=None):
+    def current():
+        status, body = request(cluster, node, "POST", admin_route, {})
+        assert status == 200, (status, body)
+        return next(
+            record
+            for record in json.loads(body)["tables"]
+            if record["name"] == table.rsplit("/", 1)[-1]
+        )
+
+    before = current()
+    version = json.loads(before["schema_json"] or "{}").get("version", 0)
+    headers = {
+        "X-Antfly-Schema-Mutation-Mode": "replace",
+        "X-Antfly-Expected-Schema-Version": str(version),
+    }
+    schema_route = table + "/schema:mutate"
+
+    def schema(field):
+        return {
+            "default_type": "doc",
+            "document_schemas": {
+                "doc": {
+                    "schema": {
+                        "type": "object",
+                        "properties": {field: {"type": "string"}},
+                    }
+                }
+            },
+        }
+
+    status, body = request(
+        cluster,
+        node,
+        "POST",
+        schema_route,
+        schema("category"),
+        signed=False,
+        headers=headers,
+    )
+    assert status in (401, 403), (status, body)
+    with ThreadPoolExecutor(max_workers=2) as submit:
+        writes = [
+            submit.submit(
+                request,
+                cluster,
+                voter,
+                "POST",
+                schema_route,
+                schema(field),
+                headers=headers,
+            )
+            for voter, field in ((node, "category"), (other_node or node, "title"))
+        ]
+        responses = [write.result() for write in writes]
+    assert sorted(status for status, _ in responses) == [200, 409], responses
+    applied = next(json.loads(body) for status, body in responses if status == 200)
+    assert applied["version"] == version + 1, applied
+    updated = current()
+    assert updated["schema_json"] == applied["schema_json"], updated
+
+    replacement = {**updated, "description": "qualified catalog definition"}
+    definition_route = table + "/definition:stamped"
+    status, body = request(
+        cluster,
+        node,
+        "PUT",
+        definition_route,
+        {"expected": updated, "definition": replacement},
+    )
+    assert status == 202, (status, body)
+    stamp = json.loads(body)
+    for field in ("metadata_group_id", "metadata_incarnation"):
+        assert stamp[field] == head[field], stamp
+    assert stamp["index"] > 0 and stamp["term"] > 0, stamp
+    status, body = request(
+        cluster,
+        node,
+        "PUT",
+        definition_route,
+        {
+            "expected": updated,
+            "definition": {**replacement, "description": "stale edit"},
+        },
+    )
+    assert status == 409, (status, body)
+    final = current()
+    assert final["description"] == replacement["description"], final
+    return final
 
 
 def assert_initial_placement(cluster, binary, node, admin_route, quepaxa_data):
@@ -437,13 +529,16 @@ def exercise(binary, root, data_binary=None, quepaxa_data=False):
         status, body = request(cluster, 1, "POST", update_route, update)
         assert status == 200, (status, body)
         cursor = json.loads(body)
+        admin_route = "/internal/v1/catalog/linearizable-snapshot"
+        definition = assert_definition_changes(
+            cluster, 1, table, admin_route, original_head, other_node=2
+        )
         route = "/internal/v2/catalog/linearizable-table-routing-snapshot"
         lookup = {"table_name": "qualified"}
         status, body = request(cluster, 1, "POST", route, lookup)
         assert status == 200, (status, body)
         original = json.loads(body)["tables"]
         assert len(original) == 1, original
-        admin_route = "/internal/v1/catalog/linearizable-snapshot"
         status, body = request(cluster, 1, "POST", admin_route, {}, signed=False)
         assert status == 403, (status, body)
         status, body = request(cluster, 1, "POST", admin_route, {})
@@ -480,6 +575,7 @@ def exercise(binary, root, data_binary=None, quepaxa_data=False):
         recovered = json.loads(body)
         for collection in ("tables", "nodes", "stores"):
             assert recovered[collection] == admin_original[collection], recovered
+        assert recovered["tables"] == [definition], recovered
         status, body = request(cluster, 2, "POST", readiness_route, {})
         assert status == 200 and json.loads(body)["activated_version"] == activated
         status, body = request(cluster, 2, "POST", update_route, update)
@@ -533,6 +629,47 @@ def exercise(binary, root, data_binary=None, quepaxa_data=False):
         assert status == 503, (status, body)
         status, body = request(cluster, 2, "POST", update_route, next_update)
         assert status == 503, (status, body)
+        status, body = request(
+            cluster,
+            2,
+            "POST",
+            table + "/schema:mutate",
+            {},
+            headers={"X-Antfly-Schema-Mutation-Mode": "replace"},
+        )
+        assert status == 503, (status, body)
+
+
+def exercise_raft_definitions(binary, root):
+    root.mkdir()
+    with MetadataCluster(str(binary), root) as cluster:
+        cluster.credentials["ANTFLY_INTERNAL_SERVICE_ROLLOUT_MODE"] = "enforce"
+        for node in (1, 2, 3):
+            cluster.start(node)
+        await_ready(cluster, (1, 2, 3))
+        table = "/internal/v1/tables/qualified"
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            status, body = request(cluster, 1, "GET", "/metadata/v1/status")
+            assert status == 200, (status, body)
+            leader = json.loads(body)["metadata_raft_leader_id"]
+            if leader in (1, 2, 3):
+                status, body = request(cluster, leader, "POST", table, {})
+                if status != 426:
+                    assert status == 201, (status, body)
+                    break
+            time.sleep(0.1)
+        else:
+            raise AssertionError("Raft metadata did not admit table creation")
+        status, body = request(cluster, leader, "GET", "/metadata/v1/head")
+        assert status == 200, (status, body)
+        assert_definition_changes(
+            cluster,
+            leader,
+            table,
+            "/internal/v1/catalog/linearizable-snapshot",
+            json.loads(body),
+        )
 
 
 if __name__ == "__main__":
@@ -550,8 +687,9 @@ if __name__ == "__main__":
             args.data_binary.resolve() if args.data_binary else None,
             args.quepaxa_data,
         )
+        exercise_raft_definitions(args.binary.resolve(), Path(root) / "raft")
     print(
-        "Metadata catalog signed requests, store report replay, engine exclusion and cold quorum recovery passed."
+        "Both metadata engines verified schema admission and stamped replacements. QuePaxa also verified signed requests, store report replay, engine exclusion and cold quorum recovery."
     )
     if args.quepaxa_data:
         print(

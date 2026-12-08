@@ -325,6 +325,7 @@ pub const AdminSource = struct {
         create_table_with_context: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, table_name: []const u8, req: tables_api.CreateTableRequest) anyerror!void = null,
         replace_table_definition: ?*const fn (ptr: *anyopaque, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord) anyerror!void = null,
         replace_table_definition_stamped: ?*const fn (ptr: *anyopaque, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord) anyerror!metadata_api.CatalogMutationStamp = null,
+        replace_table_definition_stamped_with_context: ?*const fn (*anyopaque, operation.RequestContext, metadata_table_manager.TableRecord, metadata_table_manager.TableRecord) anyerror!metadata_api.CatalogMutationStamp = null,
         restore_table: ?*const fn (
             ptr: *anyopaque,
             alloc: std.mem.Allocator,
@@ -349,6 +350,7 @@ pub const AdminSource = struct {
         drop_table_exact_with_context: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, table_name: []const u8) anyerror!table_topology_mutations.DropResult = null,
         update_schema: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, schema_json: []const u8) anyerror!void = null,
         mutate_schema: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, mode: tables_api.SchemaMutationMode, body: []const u8, expected_version: ?u32) anyerror!tables_api.SchemaMutationResult = null,
+        mutate_schema_with_context: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, []const u8, tables_api.SchemaMutationMode, []const u8, ?u32) anyerror!tables_api.SchemaMutationResult = null,
         create_index: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8, index_json: []const u8) anyerror!void = null,
         drop_index: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8) anyerror!void = null,
         put_artifact_enrichment: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, enrichment_name: []const u8, enrichment_json: []const u8) anyerror!void = null,
@@ -1177,7 +1179,7 @@ pub const AdminSource = struct {
         _ = try replaceTableDefinitionOnServiceStamped(svc, expected, replacement);
     }
 
-    fn replaceTableDefinitionOnServiceStamped(
+    pub fn replaceTableDefinitionOnServiceStamped(
         svc: anytype,
         expected: metadata_table_manager.TableRecord,
         replacement: metadata_table_manager.TableRecord,
@@ -1261,7 +1263,7 @@ pub const AdminSource = struct {
         return try table_topology_mutations.drop(svc, alloc, request, table_name);
     }
 
-    fn mutateSchemaOnService(
+    pub fn mutateSchemaOnService(
         svc: anytype,
         alloc: std.mem.Allocator,
         table_name: []const u8,
@@ -1272,7 +1274,8 @@ pub const AdminSource = struct {
         // Unconditional mutations retry a generation race against the newest
         // authoritative document. Conditional mutations must surface the race
         // to the caller instead of silently changing their precondition.
-        for (0..8) |_| {
+        const max_attempts = 8;
+        for (0..max_attempts) |attempt| {
             var snapshot = try svc.adminSnapshot();
             defer svc.freeAdminSnapshot(&snapshot);
             const table = findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
@@ -1285,6 +1288,7 @@ pub const AdminSource = struct {
             const updated = try tables_api.applySchemaMutationRecord(alloc, table, mode, body);
             defer metadata_table_manager.freeTable(alloc, updated);
             svc.replaceTableDefinition(table.*, updated) catch |err| switch (err) {
+                error.MetadataMutationNotApplied => if (attempt + 1 < max_attempts) continue else return err,
                 error.TableGenerationChanged => {
                     if (expected_version != null) return error.SchemaVersionChanged;
                     continue;
@@ -2238,14 +2242,7 @@ pub const MetadataHttpServer = struct {
         );
         const table_path = routes.Routes.internal_tables_prefix ++ ":table_name";
         try self.registerTableLifecycleMutations(server);
-        try server.put(table_path ++ routes.Routes.internal_table_definition_suffix, httpx.Handler.bind(self, metadataReplaceTableDefinition));
-        try server.put(table_path ++ routes.Routes.internal_table_definition_stamped_suffix, httpx.Handler.bind(self, metadataReplaceTableDefinitionStamped));
-        try server.put(table_path ++ routes.Routes.internal_table_schema_suffix, httpx.Handler.bind(self, metadataUpdateTableSchema));
-        try server.postWithBodyLimit(
-            table_path ++ routes.Routes.internal_table_schema_mutation_suffix,
-            tables_api.max_table_create_body_bytes,
-            httpx.Handler.bind(self, metadataMutateTableSchema),
-        );
+        try self.registerTableDefinitionMutations(server);
         const index_path = table_path ++ routes.Routes.internal_table_indexes_infix ++ ":index_name";
         try server.put(index_path, httpx.Handler.bind(self, metadataCreateTableIndex));
         try server.delete(index_path, httpx.Handler.bind(self, metadataDropTableIndex));
@@ -3877,21 +3874,18 @@ pub const MetadataHttpServer = struct {
         return ctx.status(202).text("accepted");
     }
 
-    fn tableOperationsVTable(comptime stamped: bool) *const table_operations.Source.VTable {
-        return &.{
+    fn tableOperations(self: *MetadataHttpServer) table_operations.Operations {
+        const vtable: table_operations.Source.VTable = .{
             .create_table = createTableOperation,
             .create_table_with_context = createTableOperationWithContext,
             .replace_definition = replaceTableDefinitionOperation,
-            .replace_definition_stamped = if (stamped)
-                replaceTableDefinitionOperationStamped
-            else
-                null,
+            .replace_definition_with_context = replaceTableDefinitionOperationWithContext,
             .restore_table = restoreTableOperation,
             .restore_table_with_context = restoreTableOperationWithContext,
             .drop_table = dropTableOperation,
             .drop_table_with_context = dropTableOperationWithContext,
             .update_schema = updateTableSchemaOperation,
-            .mutate_schema = mutateTableSchemaOperation,
+            .mutate_schema_with_context = mutateTableSchemaOperation,
             .create_index = createTableIndexOperation,
             .drop_index = dropTableIndexOperation,
             .put_enrichment = putTableEnrichmentOperation,
@@ -3902,18 +3896,7 @@ pub const MetadataHttpServer = struct {
             .request_merge = requestTableMergeOperation,
             .reseed_exact_cutover = reseedTableExactCutoverOperation,
         };
-    }
-
-    fn tableOperations(self: *MetadataHttpServer) table_operations.Operations {
-        // Select between two immutable process-lifetime vtables. Building a
-        // runtime-conditional anonymous vtable here would return a pointer to
-        // stack storage and leave every subsequent operation with a dangling
-        // dispatch table.
-        const vtable = if (self.source.vtable.replace_table_definition_stamped != null)
-            tableOperationsVTable(true)
-        else
-            tableOperationsVTable(false);
-        return .{ .source = .{ .ptr = self, .vtable = vtable } };
+        return .{ .source = .{ .ptr = self, .vtable = &comptime vtable } };
     }
 
     fn createTableOperation(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, request: tables_api.CreateTableRequest) !void {
@@ -3931,10 +3914,11 @@ pub const MetadataHttpServer = struct {
         return self.source.replaceTableDefinition(expected, replacement);
     }
 
-    fn replaceTableDefinitionOperationStamped(ptr: *anyopaque, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord) !metadata_api.CatalogMutationStamp {
+    fn replaceTableDefinitionOperationWithContext(ptr: *anyopaque, request: operation.RequestContext, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord) !?metadata_api.CatalogMutationStamp {
         const self: *MetadataHttpServer = @ptrCast(@alignCast(ptr));
-        return (try self.source.replaceTableDefinitionStamped(expected, replacement)) orelse
-            return error.UnsupportedOperation;
+        if (self.source.vtable.replace_table_definition_stamped_with_context) |replace|
+            return try replace(self.source.ptr, request, expected, replacement);
+        return self.source.replaceTableDefinitionStamped(expected, replacement);
     }
 
     fn restoreTableOperation(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, request: table_operations.RestoreRequest) !void {
@@ -3962,8 +3946,10 @@ pub const MetadataHttpServer = struct {
         return self.source.updateSchema(alloc, table_name, schema_json);
     }
 
-    fn mutateTableSchemaOperation(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, mode: tables_api.SchemaMutationMode, body: []const u8, expected_version: ?u32) !tables_api.SchemaMutationResult {
+    fn mutateTableSchemaOperation(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, table_name: []const u8, mode: tables_api.SchemaMutationMode, body: []const u8, expected_version: ?u32) !tables_api.SchemaMutationResult {
         const self: *MetadataHttpServer = @ptrCast(@alignCast(ptr));
+        if (self.source.vtable.mutate_schema_with_context) |mutate|
+            return mutate(self.source.ptr, alloc, request, table_name, mode, body, expected_version);
         return self.source.mutateSchema(alloc, table_name, mode, body, expected_version);
     }
 
@@ -4022,6 +4008,18 @@ pub const MetadataHttpServer = struct {
         self.source.preflightTableMutationAuthority() catch |err| return metadataMutationError(ctx, err);
         const table_name = requiredParam(ctx, "table_name") catch return ctx.status(400).text("invalid table name");
         return self.executeMetadataCreateTable(ctx, requestContext(ctx), table_name, (try ctx.body()) orelse "");
+    }
+
+    pub fn registerTableDefinitionMutations(self: *MetadataHttpServer, server: *httpx.Server) !void {
+        const path = routes.Routes.internal_tables_prefix ++ ":table_name";
+        try server.put(path ++ routes.Routes.internal_table_definition_suffix, httpx.Handler.bind(self, metadataReplaceTableDefinition));
+        try server.put(path ++ routes.Routes.internal_table_definition_stamped_suffix, httpx.Handler.bind(self, metadataReplaceTableDefinitionStamped));
+        try server.put(path ++ routes.Routes.internal_table_schema_suffix, httpx.Handler.bind(self, metadataUpdateTableSchema));
+        try server.postWithBodyLimit(
+            path ++ routes.Routes.internal_table_schema_mutation_suffix,
+            tables_api.max_table_create_body_bytes,
+            httpx.Handler.bind(self, metadataMutateTableSchema),
+        );
     }
 
     pub fn registerTableLifecycleMutations(self: *MetadataHttpServer, server: *httpx.Server) !void {
@@ -4177,7 +4175,7 @@ pub const MetadataHttpServer = struct {
         // Capability failure must occur before the legacy mutation is
         // admitted. A new client can then safely retry the stable v0.2 route
         // and treat the missing receipt as generic reconciliation ownership.
-        if (self.source.vtable.replace_table_definition_stamped == null)
+        if (self.source.vtable.replace_table_definition_stamped == null and self.source.vtable.replace_table_definition_stamped_with_context == null)
             return ctx.status(405).text("method not allowed");
         const table_name = requiredParam(ctx, "table_name") catch return ctx.status(400).text("invalid table name");
         var parsed = std.json.parseFromSlice(ReplaceTableDefinitionRequest, ctx.allocator, (try ctx.body()) orelse "", .{ .allocate = .alloc_always }) catch
@@ -4310,7 +4308,7 @@ pub const MetadataHttpServer = struct {
             error.ExtensionOwnedObject => return ctx.status(405).text("method not allowed"),
             error.UnsupportedOperation => return ctx.status(405).text("unsupported operation"),
             error.InvalidSchemaUpdateRequest, error.InvalidCreateTableRequest, error.SchemaVersionManagedByBackend => return ctx.status(400).text("invalid schema update request"),
-            else => return metadataReadError(ctx, err),
+            else => return metadataMutationError(ctx, err),
         };
         defer result.deinit(ctx.allocator);
         return ctx.json(.{ .version = result.version, .schema_json = result.schema_json });

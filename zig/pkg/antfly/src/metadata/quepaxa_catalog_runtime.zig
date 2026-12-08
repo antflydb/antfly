@@ -134,6 +134,7 @@ pub const Server = struct {
         try self.admin.registerSystemCatalog(&self.http_server);
         try self.admin.registerCatalogHeads(&self.http_server);
         try self.admin.registerTableLifecycleMutations(&self.http_server);
+        try self.admin.registerTableDefinitionMutations(&self.http_server);
         self.peer_listener = try transport.HttpxRuntime.startQuePaxa(a, io, host.router.executor(), peer.host, peer.port, host.voter.catalog.peer.config.max_frame_bytes);
         errdefer self.peer_listener.deinitWithTimeout(0) catch {};
         self.admin_listener = httpx.ListenerTask.init(&self.http_server);

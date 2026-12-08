@@ -679,13 +679,21 @@ fn commentColumnWithContextReceipt(service: anytype, context: api_operation.Requ
     return .{ .metadata_group_id = service.metadata_group_id, .metadata_incarnation = incarnation, .term = receipt.term, .index = receipt.index };
 }
 
-fn replaceTableDefinitionGuardedWithContextReceipt(
+fn ensureTableDefinitionRead(service: anytype, context: api_operation.RequestContext) !void {
+    if (comptime @hasDecl(@TypeOf(service.*), "ensureTableDefinitionReadWithContext"))
+        return service.ensureTableDefinitionReadWithContext(context);
+    return service.ensureLinearizableReadWithContext(context);
+}
+
+pub fn replaceTableDefinitionGuardedWithContextReceipt(
     service: anytype,
     expected: metadata_table_manager.TableRecord,
     proposed: metadata_table_manager.TableRecord,
     relation_guard: ?relation_catalog.RelationMutationGuard,
     context: api_operation.RequestContext,
 ) !metadata_api.CatalogMutationStamp {
+    const separate_replay_position = @hasDecl(@TypeOf(service.*), "tableDefinitionApplyPosition");
+    const validate_projection = @hasDecl(@TypeOf(service.*), "ensureTableDefinitionReadWithContext") or @TypeOf(service.*) == MetadataService or @TypeOf(service.*) == MetadataHttpService;
     var replacement = proposed;
     // Names are authority attached to the native configuration, not a separate
     // lifecycle. Dropping via /indexes must withdraw the SQL relation atomically.
@@ -694,7 +702,7 @@ fn replaceTableDefinitionGuardedWithContextReceipt(
     const normalized_names = if (retained_names.len != 0) try native_names.prune(service.alloc, retained_names, proposed.indexes_json) else null;
     defer if (normalized_names) |bytes| service.alloc.free(bytes);
     if (normalized_names) |bytes| replacement.sql_native_indexes_json = bytes;
-    if (comptime @TypeOf(service.*) == MetadataService or @TypeOf(service.*) == MetadataHttpService) {
+    if (comptime validate_projection) {
         if (retained_names.len != 0 or expected.sql_native_indexes_json.len != 0) try ensureSqlNativeIndexNamespaceCapabilityWithContext(service, context);
     }
     try context.ensureActive();
@@ -703,15 +711,12 @@ fn replaceTableDefinitionGuardedWithContextReceipt(
         !std.mem.eql(u8, replacement.name, expected.name))
         return error.InvalidTableDefinitionReplacement;
     const store = service.projectedStore() orelse return error.MissingMetadataStore;
-    if (comptime @TypeOf(service.*) == MetadataService or @TypeOf(service.*) == MetadataHttpService) {
-        try service.ensureLinearizableReadWithContext(context);
+    if (comptime validate_projection) {
+        try ensureTableDefinitionRead(service, context);
         if (!try store.resolverProjectionValid(service.alloc, service.metadata_group_id, replacement)) return error.ResolverCurationConflict;
         try store.validateTableIndexMutation(service.metadata_group_id, expected, replacement);
-    }
-
-    if (comptime @TypeOf(service.*) == MetadataService or @TypeOf(service.*) == MetadataHttpService) {
         if (replacement.lake_index_catalog_json.len != 0 or expected.lake_index_catalog_json.len != 0) {
-            try service.ensureLinearizableReadWithContext(context);
+            try ensureTableDefinitionRead(service, context);
             var arena = std.heap.ArenaAllocator.init(service.alloc);
             defer arena.deinit();
             const a = arena.allocator();
@@ -729,17 +734,17 @@ fn replaceTableDefinitionGuardedWithContextReceipt(
         // Policy bytecode binds the typed-row layout. Reject uncoupled
         // relational index/schema DDL before proposing a metadata mutation;
         // apply repeats the guard at its authoritative table-record writer.
-        if (comptime @TypeOf(service.*) == MetadataService or @TypeOf(service.*) == MetadataHttpService) {
-            try service.ensureLinearizableReadWithContext(context);
+        if (comptime validate_projection) {
+            try ensureTableDefinitionRead(service, context);
             try store.requirePolicyIndexMutationAllowed(service.metadata_group_id, expected.table_id);
         }
     }
-    if (comptime @TypeOf(service.*) == MetadataService or @TypeOf(service.*) == MetadataHttpService) {
+    if (comptime validate_projection) {
         if (relation_guard) |guard| {
             // Reuse indexed occupancy and the existing guarded writer rather
             // than fencing ordinary indexes through UNIQUE publication.
             try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.constraint_occupancy_version);
-            try service.ensureLinearizableReadWithContext(context);
+            try ensureTableDefinitionRead(service, context);
             try store.validateRelationReplacement(service.metadata_group_id, guard, expected, replacement);
         }
     }
@@ -756,11 +761,12 @@ fn replaceTableDefinitionGuardedWithContextReceipt(
         .replacement = replacement,
         .relation_guard = relation_guard,
     } });
+    const position = if (comptime separate_replay_position) service.tableDefinitionApplyPosition(receipt) else receipt;
 
     service.waitForTransitionAppliedWithContext(receipt, context) catch |err| {
         std.log.warn(
             "table definition mutation outcome became ambiguous after admission table={s} table_id={} term={} index={} err={s}",
-            .{ expected.name, expected.table_id, receipt.term, receipt.index, @errorName(err) },
+            .{ expected.name, expected.table_id, position.term, position.index, @errorName(err) },
         );
         return error.MetadataMutationOutcomeUnknown;
     };
@@ -768,10 +774,10 @@ fn replaceTableDefinitionGuardedWithContextReceipt(
     // One post-admission boundary covers every fallible observation, including
     // receipt reads and semantic comparisons. A failed observation cannot
     // establish rejection or authorize replay of this already-admitted write.
-    const outcome = observeTableDefinitionApply(store, service.alloc, service.metadata_group_id, expected, replacement, receipt) catch |err| {
+    const outcome = observeTableDefinitionApply(store, service.alloc, service.metadata_group_id, expected, replacement, position) catch |err| {
         std.log.warn(
             "table definition mutation applied but outcome observation failed table={s} table_id={} term={} index={} err={s}",
-            .{ expected.name, expected.table_id, receipt.term, receipt.index, @errorName(err) },
+            .{ expected.name, expected.table_id, position.term, position.index, @errorName(err) },
         );
         return error.MetadataMutationOutcomeUnknown;
     };
@@ -780,14 +786,14 @@ fn replaceTableDefinitionGuardedWithContextReceipt(
         .accepted => return .{
             .metadata_group_id = service.metadata_group_id,
             .metadata_incarnation = metadata_incarnation,
-            .term = receipt.term,
-            .index = receipt.index,
+            .term = position.term,
+            .index = position.index,
         },
         .unknown => {
             // A later command may have superseded or reverted this definition.
             std.log.warn(
                 "table definition mutation applied but exact replacement is no longer projected table={s} table_id={} term={} index={}",
-                .{ expected.name, expected.table_id, receipt.term, receipt.index },
+                .{ expected.name, expected.table_id, position.term, position.index },
             );
             return error.MetadataMutationOutcomeUnknown;
         },
@@ -5037,6 +5043,8 @@ pub fn ensureCatalogRestoreDecoderWithContext(service: anytype, context: api_ope
 /// Capability observation alone does not install the apply-side barrier. Own
 /// and observe its durable receipt before admitting the user's guarded write.
 fn ensureDurableDecoderActivation(service: anytype, context: api_operation.RequestContext, required_version: u16) !void {
+    if (comptime @hasDecl(@TypeOf(service.*), "ensureCatalogDecoderActivation"))
+        return service.ensureCatalogDecoderActivation(context, required_version);
     const readiness = try service.ensureTableTopologyProtocolReadyWithContext(context, required_version);
     const activation: metadata_topology_protocol.Activation = .{
         .version = readiness.required_version,

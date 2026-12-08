@@ -64,12 +64,14 @@ pub const Source = struct {
         create_table_with_context: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, []const u8, tables_api.CreateTableRequest) anyerror!void = null,
         replace_definition: *const fn (*anyopaque, table_manager.TableRecord, table_manager.TableRecord) anyerror!void,
         replace_definition_stamped: ?*const fn (*anyopaque, table_manager.TableRecord, table_manager.TableRecord) anyerror!metadata_api.CatalogMutationStamp = null,
+        replace_definition_with_context: ?*const fn (*anyopaque, operation.RequestContext, table_manager.TableRecord, table_manager.TableRecord) anyerror!?metadata_api.CatalogMutationStamp = null,
         restore_table: *const fn (*anyopaque, std.mem.Allocator, []const u8, RestoreRequest) anyerror!void,
         restore_table_with_context: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, []const u8, RestoreRequest) anyerror!void = null,
         drop_table: *const fn (*anyopaque, std.mem.Allocator, []const u8) anyerror!void,
         drop_table_with_context: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, []const u8) anyerror!void = null,
         update_schema: *const fn (*anyopaque, std.mem.Allocator, []const u8, []const u8) anyerror!void,
         mutate_schema: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, tables_api.SchemaMutationMode, []const u8, ?u32) anyerror!tables_api.SchemaMutationResult = null,
+        mutate_schema_with_context: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, []const u8, tables_api.SchemaMutationMode, []const u8, ?u32) anyerror!tables_api.SchemaMutationResult = null,
         create_index: *const fn (*anyopaque, std.mem.Allocator, []const u8, []const u8, []const u8) anyerror!void,
         drop_index: *const fn (*anyopaque, std.mem.Allocator, []const u8, []const u8) anyerror!void,
         put_enrichment: *const fn (*anyopaque, std.mem.Allocator, []const u8, []const u8, []const u8) anyerror!void,
@@ -100,6 +102,8 @@ pub const Operations = struct {
         try validateNameAndContext(ctx, table_name);
         if (!std.mem.eql(u8, expected.name, table_name)) return error.ExpectedTableNameMismatch;
         if (!std.mem.eql(u8, replacement.name, table_name)) return error.TableNameMismatch;
+        if (self.source.vtable.replace_definition_with_context) |replace_fn|
+            return replace_fn(self.source.ptr, ctx, expected, replacement);
         if (self.source.vtable.replace_definition_stamped) |replace_fn|
             return try replace_fn(self.source.ptr, expected, replacement);
         try self.source.vtable.replace_definition(self.source.ptr, expected, replacement);
@@ -141,6 +145,8 @@ pub const Operations = struct {
         expected_version: ?u32,
     ) !tables_api.SchemaMutationResult {
         try validateNameAndContext(ctx, table_name);
+        if (self.source.vtable.mutate_schema_with_context) |mutate|
+            return mutate(self.source.ptr, alloc, ctx, table_name, mode, body, expected_version);
         const mutate = self.source.vtable.mutate_schema orelse return error.UnsupportedOperation;
         return try mutate(self.source.ptr, alloc, table_name, mode, body, expected_version);
     }
