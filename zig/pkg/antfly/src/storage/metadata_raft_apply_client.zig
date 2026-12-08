@@ -1396,6 +1396,10 @@ pub const RaftApplyStore = struct {
         return self.catalogProjection(?@import("../metadata/managed_table_birth.zig").Ready, self.alloc, group, .{ .managed_table_readiness = request });
     }
 
+    pub fn nextManagedEnrollmentWorkJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, after_table: ?u64) !?[]u8 {
+        return self.catalogProjection(?[]u8, alloc, group, .{ .next_managed_enrollment_work = after_table });
+    }
+
     pub fn managedTableSetupPage(self: *RaftApplyStore, group: u64, request: @import("../metadata/managed_table_birth.zig").AdvanceRequest) !?@import("../metadata/managed_table_birth.zig").SetupPage {
         return self.catalogProjection(?@import("../metadata/managed_table_birth.zig").SetupPage, self.alloc, group, .{ .managed_table_setup_page = request });
     }

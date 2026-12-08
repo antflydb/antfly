@@ -5052,6 +5052,10 @@ pub fn reserveManagedTable(service: anytype, a: std.mem.Allocator, context: api_
 }
 
 pub fn advanceManagedTable(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, request: @import("managed_table_birth.zig").AdvanceRequest) ![]u8 {
+    return std.json.Stringify.valueAlloc(a, try advanceManagedTableProgress(service, a, input, request), .{});
+}
+
+pub fn advanceManagedTableProgress(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, request: @import("managed_table_birth.zig").AdvanceRequest) !@import("managed_table_birth.zig").AdvanceProgress {
     if (!input.setting_admin) return error.Forbidden;
     const birth = @import("managed_table_birth.zig");
     const cohort = @import("managed_replica_cohort.zig");
@@ -5103,7 +5107,7 @@ pub fn advanceManagedTable(service: anytype, a: std.mem.Allocator, input: api_op
         .publish = Driver.publish,
     };
     const context = try @import("managed_cohort_coordinator.zig").setupDeadline(input);
-    return std.json.Stringify.valueAlloc(a, try port.advance(context, request), .{});
+    return port.advance(context, request);
 }
 
 pub fn publishManagedTable(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, publish: @import("managed_table_birth.zig").Publish) ![]u8 {

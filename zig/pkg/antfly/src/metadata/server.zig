@@ -160,6 +160,10 @@ pub const MetadataServer = struct {
     owned_admin_listener: ?*MetadataAdminHttpRuntime = null,
     restore_supervisor_owner_id: u64 = 0,
     restore_supervisor_stop: std.atomic.Value(bool) = .init(false),
+    managed_enrollment_busy: std.atomic.Value(bool) = .init(false),
+    managed_enrollment_sweep: @import("managed_table_coordinator.zig").Sweep = .{},
+    managed_enrollment_term: ?u64 = null,
+    managed_enrollment_error: ?anyerror = null,
     index_reconciliation: index_worker.Coordinator = .{},
     schema_reconciliation: @import("schema_validation/coordinator.zig").Coordinator = .{},
     index_supervisor_owner_id: u64 = 0,
@@ -644,7 +648,7 @@ pub const MetadataServer = struct {
                 });
             }
         };
-        if (self.owned_admin_mux != null) {
+        if (self.owned_admin_mux != null or self.managedEnrollmentEnabled()) {
             const runtime = try self.svc.ensureBackendRuntime();
             if (runtime.threaded_jobs != null and runtime.io() != null) {
                 self.restore_supervisor_stop.store(false, .release);
@@ -829,10 +833,20 @@ pub const MetadataServer = struct {
 
     fn restoreSupervisorRun(ptr: *anyopaque) !void {
         const self: *MetadataServer = @ptrCast(@alignCast(ptr));
-        const io = (try self.svc.ensureBackendRuntime()).io() orelse return error.AsyncRestoreUnavailable;
+        const runtime = try self.svc.ensureBackendRuntime();
+        const io = runtime.io() orelse return error.AsyncRestoreUnavailable;
+        var next_enrollment_ns: u64 = 0;
         var last_unexpected_error: ?anyerror = null;
         while (!self.restore_supervisor_stop.load(.acquire)) {
             const observed_progress = self.svc.restore_owner_progress_generation.load(.acquire);
+            const now = @import("antfly_platform").time.monotonicNs();
+            if (now >= next_enrollment_ns) {
+                next_enrollment_ns = now +| 500 * std.time.ns_per_ms;
+                self.scheduleManagedEnrollment(runtime.durable_jobs) catch |err| {
+                    if (!self.restore_supervisor_stop.load(.acquire) and !metadata_authority.isRetryableError(err))
+                        std.log.warn("metadata enrollment scheduling deferred err={s}", .{@errorName(err)});
+                };
+            }
             if (self.owned_public_http_server) |api| api.scheduleSessionMaintenance() catch |err| {
                 if (!metadata_authority.isRetryableError(err)) std.log.warn("metadata local session maintenance deferred err={s}", .{@errorName(err)});
             };
@@ -877,6 +891,81 @@ pub const MetadataServer = struct {
                 error.Canceled => return,
             };
         }
+    }
+
+    fn managedEnrollmentEnabled(self: *MetadataServer) bool {
+        const secret = self.svc.internal_service_secret orelse return false;
+        const issuer = self.svc.internal_service_issuer orelse return false;
+        return secret.len != 0 and issuer.len != 0;
+    }
+
+    fn scheduleManagedEnrollment(self: *MetadataServer, jobs: @import("antfly_local_sources").storage_background_runtime.DurableJobLane) !void {
+        if (self.restore_supervisor_stop.load(.acquire) or !self.managedEnrollmentEnabled()) return;
+        if (self.svc.localMetadataLeadershipTerm() == null) return;
+        if (self.managed_enrollment_busy.swap(true, .acq_rel)) return;
+        errdefer self.managed_enrollment_busy.store(false, .release);
+        try jobs.submit(.{
+            .owner_id = self.restore_supervisor_owner_id,
+            .class = .maintenance,
+            .ptr = self,
+            .run = runManagedEnrollment,
+            .deinit = finishManagedEnrollment,
+        });
+    }
+
+    fn runManagedEnrollment(ptr: *anyopaque) !void {
+        const self: *MetadataServer = @ptrCast(@alignCast(ptr));
+        self.managedEnrollmentQuantum() catch |err| {
+            if (metadata_authority.isRetryableError(err) or switch (err) {
+                error.CatalogPublicationProofPending,
+                error.CatalogGenerationChanged,
+                error.MetadataMutationOutcomeUnknown,
+                error.TableTopologyProtocolUpgradeRequired,
+                error.Canceled,
+                error.Cancelled,
+                error.DeadlineExceeded,
+                => true,
+                else => false,
+            }) return;
+            if (self.managed_enrollment_error == null or self.managed_enrollment_error.? != err)
+                std.log.warn("managed table enrollment deferred err={s}", .{@errorName(err)});
+            self.managed_enrollment_error = err;
+            return;
+        };
+        self.managed_enrollment_error = null;
+    }
+
+    fn managedEnrollmentQuantum(self: *MetadataServer) !void {
+        const svc = self.svc;
+        const term = svc.localMetadataLeadershipTerm() orelse return;
+        if (self.managed_enrollment_term == null or self.managed_enrollment_term.? != term) {
+            self.managed_enrollment_term = term;
+            self.managed_enrollment_sweep = .{};
+        }
+        const context: api_operation.RequestContext = .{
+            .setting_admin = true,
+            .deadline_ns = @import("antfly_platform").time.monotonicNs() +| 15 * std.time.ns_per_s,
+            .cancellation = .fromAtomic(&self.restore_supervisor_stop),
+        };
+        const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+        try svc.ensureLinearizableReadWithContext(context);
+        const bytes = (try store.nextManagedEnrollmentWorkJson(self.alloc, svc.metadata_group_id, self.managed_enrollment_sweep.after_table)) orelse {
+            _ = try self.managed_enrollment_sweep.begin(null);
+            return;
+        };
+        defer self.alloc.free(bytes);
+        const Work = @import("managed_table_birth.zig").EnrollmentWork;
+        if (bytes.len > Work.max_encoded_bytes) return error.InvalidCatalogRecord;
+        const parsed = try std.json.parseFromSlice(Work, self.alloc, bytes, .{});
+        defer parsed.deinit();
+        if (svc.localMetadataLeadershipTerm() != term) return error.NotLeader;
+        const request = (try self.managed_enrollment_sweep.begin(parsed.value)) orelse return;
+        _ = try service.advanceManagedTableProgress(svc, self.alloc, context, request);
+    }
+
+    fn finishManagedEnrollment(ptr: *anyopaque) void {
+        const self: *MetadataServer = @ptrCast(@alignCast(ptr));
+        self.managed_enrollment_busy.store(false, .release);
     }
 
     fn restoreSupervisorDeinit(_: *anyopaque) void {}

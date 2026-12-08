@@ -205,6 +205,43 @@ pub const AdvanceProgress = struct {
     next_shard: ?u32 = null,
 };
 
+pub const EnrollmentWork = struct {
+    table_id: u64,
+    ranges: u32,
+    enrollment: EnrollmentStatusRequest,
+
+    pub const max_encoded_bytes = 4096;
+    const work_prefix = "\x00\x00__metadata_derived__:managed_sql_enrollment:";
+
+    pub fn prefix(buf: []u8, group: u64) ![]const u8 {
+        return std.fmt.bufPrint(buf, work_prefix ++ "{d}:", .{group});
+    }
+
+    pub fn key(buf: []u8, group: u64, table_id: u64) ![]const u8 {
+        return std.fmt.bufPrint(buf, work_prefix ++ "{d}:{x:0>16}", .{ group, table_id });
+    }
+
+    pub fn isKey(address: []const u8) bool {
+        return std.mem.startsWith(u8, address, work_prefix);
+    }
+
+    pub fn index(txn: anytype, pending: Pending) !void {
+        if (pending.command_fence == null) return;
+        try setIndexed(txn, pending.group, pending.definition.policy.table_id, pending.serving_installation == null);
+    }
+
+    pub fn setIndexed(txn: anytype, group: u64, table_id: u64, outstanding: bool) !void {
+        var buf: [128]u8 = undefined;
+        const address = try key(&buf, group, table_id);
+        if (!outstanding) {
+            txn.delete(address) catch |err| switch (err) {
+                error.NotFound => {},
+                else => return err,
+            };
+        } else try txn.put(address, &.{});
+    }
+};
+
 pub const ReadyRequest = struct {
     table_id: u64,
     policy_id: [16]u8,

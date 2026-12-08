@@ -93,3 +93,52 @@ pub const Port = struct {
         return observed;
     }
 };
+
+/// A leader-local position over durable work. Visit every pending table at
+/// this shard offset before advancing the offset. Cold restart or takeover
+/// can start from shard zero without creating new cohorts or reservations.
+pub const Sweep = struct {
+    after_table: ?u64 = null,
+    from_shard: u32 = 0,
+    has_later_shards: bool = false,
+
+    pub fn begin(self: *Sweep, work: ?birth.EnrollmentWork) !?birth.AdvanceRequest {
+        const record = work orelse {
+            self.after_table = null;
+            self.from_shard = if (self.has_later_shards) self.from_shard + birth.SetupPage.page_size else 0;
+            self.has_later_shards = false;
+            return null;
+        };
+        if (record.table_id <= (self.after_table orelse 0) or record.ranges == 0 or
+            record.ranges > @import("topology_protocol.zig").max_initial_ranges) return error.InvalidCatalogRecord;
+
+        self.after_table = record.table_id;
+        if (self.from_shard >= record.ranges) return null;
+        if (self.from_shard + birth.SetupPage.page_size < record.ranges) self.has_later_shards = true;
+        return .{ .enrollment = record.enrollment, .from_shard = self.from_shard };
+    }
+};
+
+test "managed enrollment sweep gives each pending table a turn before the next shard page" {
+    var sweep: Sweep = .{};
+    const large: birth.EnrollmentWork = .{
+        .table_id = 1,
+        .ranges = 9,
+        .enrollment = .{ .target = .{ .table = "large" }, .policy_id = @splat(1) },
+    };
+    const small: birth.EnrollmentWork = .{
+        .table_id = 2,
+        .ranges = 1,
+        .enrollment = .{ .target = .{ .table = "small" }, .policy_id = @splat(2) },
+    };
+    try std.testing.expectEqual(@as(u32, 0), (try sweep.begin(large)).?.from_shard);
+    try std.testing.expectEqual(@as(u32, 0), (try sweep.begin(small)).?.from_shard);
+    try std.testing.expect((try sweep.begin(null)) == null);
+    try std.testing.expectEqual(@as(u32, 4), (try sweep.begin(large)).?.from_shard);
+    try std.testing.expect((try sweep.begin(small)) == null);
+    try std.testing.expect((try sweep.begin(null)) == null);
+    try std.testing.expectEqual(@as(u32, 8), (try sweep.begin(large)).?.from_shard);
+    try std.testing.expect((try sweep.begin(small)) == null);
+    try std.testing.expect((try sweep.begin(null)) == null);
+    try std.testing.expectEqual(@as(u32, 0), (try sweep.begin(small)).?.from_shard);
+}

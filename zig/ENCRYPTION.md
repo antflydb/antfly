@@ -858,6 +858,15 @@ enrollment ID. The same SQL principal can
 repeat the exact statement, including the enrollment ID, to resume. A ready
 receipt includes `managed_installation_digest` for the published set of
 encrypted replicas.
+
+The metadata leader advances committed SQL enrollments after the
+client disconnects. It works from the durable reservation inventory
+and takes turns across pending tables before advancing to later shard
+pages. A restarted leader can begin at the first page and reuse the
+cohorts and files that are already committed. The local work index is
+rebuilt from the catalog after snapshot installation. Explicit
+administrative reservations retain their existing advancement path.
+
 The private metadata enrollment lookup recovers the assigned catalog and
 physical table IDs from the logical target and the original policy ID. It
 reports whether the enrollment is reserved, sealed, or published. A published

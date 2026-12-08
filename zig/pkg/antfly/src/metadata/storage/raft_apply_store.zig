@@ -13443,7 +13443,7 @@ pub const ExtensionLifecycleTablePrecondition = struct {
 pub const TableRestoreAdmission = apply_contract.TableRestoreAdmission;
 pub const TableDropProjection = apply_contract.TableDropProjection;
 
-const derived_catalog_index_version = "25";
+const derived_catalog_index_version = "26";
 
 /// One durable, atomic table-topology intent. Placement changes remain the
 /// responsibility of the normal reconciler, but the catalog definition and
@@ -19760,7 +19760,7 @@ pub const RaftApplyStore = struct {
         var publication_buf: [128]u8 = undefined;
         const publication_prefix = try managed_birth.Publication.prefix(&publication_buf, descriptor.group_id);
         while (try decoder.next()) |row| {
-            if (managed_file.isWorkKey(row.key)) return error.InvalidMetadataHAEffect;
+            if (managed_file.isWorkKey(row.key) or managed_birth.EnrollmentWork.isKey(row.key)) return error.InvalidMetadataHAEffect;
             if (!relation_journal.attached and (try managed_birth.rangeFromKey(row.key, descriptor.group_id) != null or
                 std.mem.startsWith(u8, row.key, try managed_cohort.prefix(&cohort_key, descriptor.group_id)) or
                 std.mem.startsWith(u8, row.key, protected_file_prefix) or
@@ -25026,6 +25026,42 @@ pub const RaftApplyStore = struct {
         return page.status;
     }
 
+    /// One indexed pending SQL enrollment from the committed metadata cut.
+    pub fn nextManagedEnrollmentWorkJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, after_table: ?u64) !?[]u8 {
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        try requireDerivedCatalogIndexesTxn(&txn, group);
+        var prefix_buf: [128]u8 = undefined;
+        const prefix = try managed_birth.EnrollmentWork.prefix(&prefix_buf, group);
+        var key: [128]u8 = undefined;
+        const seek = if (after_table) |id| try managed_birth.EnrollmentWork.key(&key, group, id) else prefix;
+        var cursor = try txn.openCursor();
+        defer cursor.close();
+        var row = try cursor.seekAtOrAfter(seek);
+        if (after_table != null) if (row) |found| {
+            if (std.mem.eql(u8, found.key, seek)) row = try cursor.next();
+        };
+        const work = row orelse return null;
+        if (!std.mem.startsWith(u8, work.key, prefix)) return null;
+        if (work.key.len != prefix.len + 16) return error.InvalidDerivedCatalogIndex;
+        const id = std.fmt.parseUnsigned(u64, work.key[prefix.len..], 16) catch return error.InvalidDerivedCatalogIndex;
+        const raw = (try stagingGet(&txn, try managed_birth.keyForTable(&key, group, id))) orelse return error.InvalidDerivedCatalogIndex;
+        var parsed = try managed_birth.checked(alloc, raw);
+        defer parsed.deinit();
+        const pending = parsed.value;
+        const policy = pending.definition.policy;
+        if (pending.group != group or policy.table_id != id or pending.command_fence == null or
+            pending.serving_installation != null or !pending.reserve_ranges) return error.InvalidDerivedCatalogIndex;
+        return try std.json.Stringify.valueAlloc(alloc, managed_birth.EnrollmentWork{
+            .table_id = id,
+            .ranges = pending.placement.?.ranges,
+            .enrollment = .{
+                .target = .{ .database = policy.database, .namespace = policy.proof_binding.?.namespace, .table = policy.table },
+                .policy_id = policy.id,
+            },
+        }, .{});
+    }
+
     pub fn managedTableSetupPage(self: *RaftApplyStore, group: u64, request: managed_birth.AdvanceRequest) !?managed_birth.SetupPage {
         return self.managedTableEnrollmentPage(group, request, true);
     }
@@ -25390,6 +25426,7 @@ pub const RaftApplyStore = struct {
         // The relation journal derives the active name from this source in
         // the same native commit. No ordinary table or range row is created.
         try txn.put(address, promoted);
+        try managed_birth.EnrollmentWork.index(txn, pending);
         try relation_reconciliation.advanceTrackedSource(txn, group);
     }
 
@@ -25631,6 +25668,8 @@ pub const RaftApplyStore = struct {
         var file_buf: [128]u8 = undefined;
         const file_prefix = try managed_file.prefix(&file_buf, group);
         var work: std.ArrayListUnmanaged(managed_file.Entry) = .empty;
+        var enrollments: std.ArrayList(struct { table_id: u64, outstanding: bool }) = .empty;
+        defer enrollments.deinit(a);
         defer work.deinit(a);
         var changes = journal.originals.iterator();
         while (changes.next()) |change| {
@@ -25672,7 +25711,7 @@ pub const RaftApplyStore = struct {
                 if (table == null) return error.InvalidCatalogRecord;
                 var parsed = try managed_birth.checked(a, after);
                 defer parsed.deinit();
-                var pending = parsed.value;
+                const pending = parsed.value;
                 if (pending.serving_installation == null or pending.group != group or
                     pending.definition.policy.table_id != table.?) return error.InvalidCatalogRecord;
                 _ = try requireTopologyActivationWithAllocatorTxn(a, txn, group, topology_protocol.managed_table_publish_version);
@@ -25682,10 +25721,15 @@ pub const RaftApplyStore = struct {
                 var before_reader = journal.beforeReader();
                 const prior_seal = (try managedTableSealRecord(a, &before_reader, pending)) orelse return error.InvalidCatalogRecord;
                 if (!std.mem.eql(u8, &prior_seal.installation, &pending.serving_installation.?)) return error.InvalidCatalogRecord;
-                pending.serving_installation = null;
-                const reservation = try std.json.Stringify.valueAlloc(a, pending, .{});
+                var reserved = pending;
+                reserved.serving_installation = null;
+                const reservation = try std.json.Stringify.valueAlloc(a, reserved, .{});
                 defer a.free(reservation);
                 if (!std.mem.eql(u8, reservation, before)) return error.InvalidCatalogRecord;
+                if (pending.command_fence != null) try enrollments.append(a, .{
+                    .table_id = pending.definition.policy.table_id,
+                    .outstanding = pending.serving_installation == null,
+                });
                 continue;
             }
             if (table) |table_id| {
@@ -25698,6 +25742,10 @@ pub const RaftApplyStore = struct {
                 if (pending.command_fence != null and !pending.reserve_ranges) return error.InvalidCatalogRecord;
                 if (pending.reserve_ranges and !try relationWriterEnabledTxn(txn, group)) return error.InvalidCatalogRecord;
                 expected_ranges += try verifyManagedRangeClaims(txn, pending);
+                if (pending.command_fence != null) try enrollments.append(a, .{
+                    .table_id = pending.definition.policy.table_id,
+                    .outstanding = pending.serving_installation == null,
+                });
             } else if (cohort) {
                 const required = try verifyManagedCohortRecord(a, txn, group, key, after);
                 _ = try requireTopologyActivationWithAllocatorTxn(a, txn, group, required);
@@ -25707,6 +25755,7 @@ pub const RaftApplyStore = struct {
         // exclude extra claims without decoding each table once per shard.
         if (expected_ranges != received_ranges) return error.InvalidCatalogRecord;
         for (work.items) |entry| try managed_file.indexWork(txn, entry);
+        for (enrollments.items) |entry| try managed_birth.EnrollmentWork.setIndexed(txn, group, entry.table_id, entry.outstanding);
     }
 
     pub fn managedTableReservationControl(self: *RaftApplyStore, group: u64, bytes: []const u8, observe: bool) !void {
@@ -25788,6 +25837,7 @@ pub const RaftApplyStore = struct {
                 try txn.put(try managed_birth.rangeKey(&buf, group, range.key_ptr.*), &witness);
             }
         }
+        try managed_birth.EnrollmentWork.index(txn, pending);
         try relation_reconciliation.advanceTrackedSource(txn, group);
         // Validation above pinned both the starting counter and the selected OID.
         // Any failure here must abort both staged metadata writes.
@@ -38150,7 +38200,7 @@ pub const RaftApplyStore = struct {
         for (rows) |row| try txn.delete(row.key);
     }
 
-    fn clearManagedFileWorkTxn(txn: *docstore.DocStore.Txn, prefix: []const u8) !void {
+    fn clearManagedWorkIndexTxn(txn: *docstore.DocStore.Txn, prefix: []const u8) !void {
         var keys: [64][160]u8 = undefined;
         var lengths: [64]usize = undefined;
         while (true) {
@@ -38175,7 +38225,7 @@ pub const RaftApplyStore = struct {
 
     fn rebuildManagedFileWorkTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64) !void {
         var index_buf: [160]u8 = undefined;
-        try clearManagedFileWorkTxn(txn, try managed_file.workGroupPrefix(&index_buf, group));
+        try clearManagedWorkIndexTxn(txn, try managed_file.workGroupPrefix(&index_buf, group));
         var source_buf: [128]u8 = undefined;
         const source = try managed_file.prefix(&source_buf, group);
         var resume_buf: [160]u8 = undefined;
@@ -38209,6 +38259,48 @@ pub const RaftApplyStore = struct {
             // Writes can invalidate a borrowed metadata cursor.
             for (batch[0..retained]) |entry| try managed_file.indexWork(txn, entry);
             if (scanned < batch.len) return;
+        }
+    }
+
+    fn rebuildManagedEnrollmentWorkTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64) !void {
+        const Work = managed_birth.EnrollmentWork;
+        var index_buf: [128]u8 = undefined;
+        try clearManagedWorkIndexTxn(txn, try Work.prefix(&index_buf, group));
+        var source_buf: [128]u8 = undefined;
+        const prefix = try managed_birth.prefix(&source_buf, group);
+        var after: ?u64 = null;
+        while (true) {
+            var ids: [64]u64 = undefined;
+            var count: usize = 0;
+            {
+                var key_buf: [128]u8 = undefined;
+                const seek = if (after) |id| try managed_birth.keyForTable(&key_buf, group, id) else prefix;
+                var cursor = try txn.openCursor();
+                defer cursor.close();
+                var row = try cursor.seekAtOrAfter(seek);
+                if (after != null) if (row) |current| {
+                    if (std.mem.eql(u8, current.key, seek)) row = try cursor.next();
+                };
+                var scanned: usize = 0;
+                while (row) |current| : (row = try cursor.next()) {
+                    if (!std.mem.startsWith(u8, current.key, prefix)) break;
+                    const id = (try managed_birth.tableFromKey(current.key, group)) orelse return error.InvalidCatalogRecord;
+                    var parsed = try managed_birth.checked(self.alloc, current.value);
+                    defer parsed.deinit();
+                    const pending = parsed.value;
+                    if (pending.group != group or pending.definition.policy.table_id != id) return error.InvalidCatalogRecord;
+                    if (pending.command_fence != null and pending.serving_installation == null) {
+                        ids[count] = id;
+                        count += 1;
+                    }
+                    after = id;
+                    scanned += 1;
+                    if (scanned == ids.len) break;
+                }
+                if (scanned < ids.len) after = null;
+            }
+            for (ids[0..count]) |id| try txn.put(try Work.key(&index_buf, group, id), &.{});
+            if (after == null) return;
         }
     }
 
@@ -38400,6 +38492,7 @@ pub const RaftApplyStore = struct {
         try self.rebuildDecisionTransitionsTxn(txn, group_id, metadata.SplitTransitionRecord);
         try self.rebuildDecisionTransitionsTxn(txn, group_id, metadata.MergeTransitionRecord);
         try self.rebuildManagedFileWorkTxn(txn, group_id);
+        try self.rebuildManagedEnrollmentWorkTxn(txn, group_id);
         try txn.put(version_key, derived_catalog_index_version);
         return true;
     }
@@ -89658,6 +89751,11 @@ test "managed hidden table staging fences a fresh SQL reservation and recovers a
         try store.managedTableReservationControl(group, reservation, false);
         try store.applyStandaloneCommand(group, .{ .reserve_managed_table = reservation });
         try store.managedTableReservationControl(group, reservation, true);
+        const pending_work = (try store.nextManagedEnrollmentWorkJson(scratch, group, null)).?;
+        const target = try std.json.parseFromSliceLeaky(managed_birth.EnrollmentWork, scratch, pending_work, .{});
+        try std.testing.expectEqual(request.policy_id, target.enrollment.policy_id);
+        try std.testing.expectEqualStrings(request.logical_name, target.enrollment.target.table);
+        try std.testing.expect((try store.nextManagedEnrollmentWorkJson(scratch, group, target.table_id)) == null);
 
         var later = request;
         later.logical_name = "late_records";
@@ -89673,6 +89771,15 @@ test "managed hidden table staging fences a fresh SQL reservation and recovers a
     retry.command_fence.?.command = .{ .sequence = 2, .nonce = @splat(6), .executor = @splat(7) };
     try std.testing.expectEqualStrings(reservation, try reopened.prepareManagedTableReservation(scratch, group, retry));
     try reopened.managedTableReservationControl(group, reservation, true);
+    const retained_work = (try reopened.nextManagedEnrollmentWorkJson(scratch, group, null)).?;
+    try reopened.rebuildDerivedCatalogIndexes(group);
+    try std.testing.expectEqualStrings(retained_work, (try reopened.nextManagedEnrollmentWorkJson(scratch, group, null)).?);
+    const snapshot = try reopened.snapshotBuilder().buildSnapshot(a, group);
+    defer a.free(snapshot);
+    var recovered = try RaftApplyStore.init(a, .{ .root_dir = try std.fmt.allocPrint(scratch, "{s}-recovered", .{root}) });
+    defer recovered.deinit();
+    try std.testing.expect(try recovered.snapshotBuilder().installSnapshot(a, group, 20, snapshot));
+    try std.testing.expectEqualStrings(retained_work, (try recovered.nextManagedEnrollmentWorkJson(scratch, group, null)).?);
     var changed = retry;
     changed.primary_policy[0] ^= 1;
     try std.testing.expectError(error.CatalogAlreadyExists, reopened.prepareManagedTableReservation(scratch, group, changed));
@@ -89765,6 +89872,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     try store.applyStandaloneCommand(group, command);
     try std.testing.expectEqualStrings(bytes, try store.prepareManagedTableReservation(scratch, group, request));
     try store.managedTableReservationControl(group, bytes, true);
+    try std.testing.expect((try store.nextManagedEnrollmentWorkJson(scratch, group, null)) == null);
     const stored_claim = try store.store.get(a, range_claim_key);
     defer a.free(stored_claim);
     const expected_claim = (managed_birth.RangeReservation{ .table_id = provisional.table_id, .shard = 0 }).encode();
@@ -91716,7 +91824,7 @@ test "managed file work clearing spans multiple batches without removing another
     }
     var prefix_buf: [160]u8 = undefined;
     const prefix = try managed_file.workGroupPrefix(&prefix_buf, 1);
-    try RaftApplyStore.clearManagedFileWorkTxn(&txn, prefix);
+    try RaftApplyStore.clearManagedWorkIndexTxn(&txn, prefix);
     var cursor = try txn.openCursor();
     defer cursor.close();
     const next = (try cursor.seekAtOrAfter(prefix)).?;
