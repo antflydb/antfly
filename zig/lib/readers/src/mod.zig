@@ -57,6 +57,7 @@ fn readClassifiedHttpError(alloc: Allocator, status: u16, capability_stale: bool
         }
     }
     if (status == 413) return error.ReaderRequestTooLarge;
+    if (status == 401 or status == 403) return error.InferenceEndpointAccessDenied;
     return readHttpStatusError(status, capability_stale);
 }
 
@@ -2309,7 +2310,11 @@ test "reader cold start is admission refusal while execution errors remain budge
     const a = std.testing.allocator;
     const body = "{\"error\":\"INFERENCE_STARTING\",\"retryable\":true}";
     try std.testing.expectEqual(error.InferenceCapacityUnavailable, readAntflyHttpError(a, null, 503, false, body));
-    try std.testing.expectEqual(error.ReadRequestFailed, readAntflyHttpError(a, null, 403, false, body));
+    try std.testing.expectEqual(error.InferenceEndpointAccessDenied, readAntflyHttpError(a, null, 403, false, body));
+    for ([_]u16{ 400, 401, 403, 413 }) |status| {
+        const cause = readAntflyHttpError(a, null, status, false, "{}");
+        try std.testing.expect(!document_failure.fromError(cause).retryable);
+    }
     try std.testing.expectEqual(error.ReadTransientFailure, readAntflyHttpError(a, null, 503, false, "{\"error\":\"MODEL_FAILED\",\"retryable\":true}"));
 }
 

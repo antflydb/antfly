@@ -82,12 +82,16 @@ fn selectedBinding(def: c.Definition, action: Action) !?c.Binding {
     return try def.binding(name, .read);
 }
 
+fn regionNeedsRefinement(region: c.Region, min_confidence: f64) bool {
+    return !meaningful(region.text) or (region.confidence != null and region.confidence.? < min_confidence);
+}
+
 /// Deterministic quality policy. Probabilities from different models are never
 /// compared; the threshold only applies to the current reader's own output.
 fn defaultAction(r: c.Read, page: c.Page, region: ?c.Region) Action {
     if (region) |item| {
         if (item.label) |label| if (std.mem.eql(u8, label, "table") and r.table_reader != null) return .table;
-        if (!meaningful(item.text) or (item.confidence != null and item.confidence.? < r.min_confidence))
+        if (regionNeedsRefinement(item, r.min_confidence))
             return if (r.accurate_reader != null) .accurate else if (r.fallback_reader != null) .fallback else .unresolved;
         return .accept;
     }
@@ -465,7 +469,8 @@ fn refineInto(a: A, def: c.Definition, driver: Driver, page_index: usize, page: 
             // Keep the complete accepted representation, including descendant
             // origins, fields, tables and completion. Equal text establishes no
             // new source support and must not set validated or erase metadata.
-            if (r.router == null and page.status != .complete and action != .fallback and r.fallback_reader != null) continue;
+            const needs_refinement = page.status != .complete or (current.* != null and regionNeedsRefinement(current.*.?, r.min_confidence));
+            if (r.router == null and needs_refinement and action != .fallback and r.fallback_reader != null) continue;
             break;
         }
         if (validation == .source_supported) {
@@ -550,6 +555,50 @@ test "composed OCR tries accurate then fallback and keeps source evidence" {
         if (event.phase == .decision) try decisions.append(arena.allocator(), event.action.?);
     }
     try std.testing.expectEqualSlices(Action, &.{ .accurate, .fallback }, decisions.items);
+}
+
+test "composed OCR tries fallback after an unchanged low confidence region" {
+    const Fake = struct {
+        calls: usize = 0,
+
+        fn read(raw: *anyopaque, _: A, binding: c.Binding, _: usize, box: ?[4]f64, _: *c.Run) !Candidate {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const names = [_][]const u8{ "fast", "accurate", "fallback" };
+            try std.testing.expectEqualStrings(names[self.calls], binding.model);
+            self.calls += 1;
+            const bbox = [4]f64{ 0, 0, 10, 10 };
+            if (self.calls == 1) return .{
+                .text = "Total 12.00",
+                .regions = &.{.{ .id = 0, .text = "Total 12.00", .bbox = bbox, .confidence = 0.1 }},
+            };
+            try std.testing.expectEqual(bbox, box.?);
+            return .{ .text = if (self.calls == 2) "Total 12.00" else "Total 12.50" };
+        }
+
+        fn validate(_: *anyopaque, page: c.Page, region: ?c.Region, candidate: Candidate, _: *c.Run) !Validation {
+            try std.testing.expectEqual(c.Status.complete, page.status);
+            return if (std.mem.eql(u8, region.?.text, candidate.text)) .unchanged else .source_supported;
+        }
+    };
+    const def: c.Definition = .{ .models = &.{
+        .{ .name = "fast", .model = "fast", .operation = .read },
+        .{ .name = "accurate", .model = "accurate", .operation = .read },
+        .{ .name = "fallback", .model = "fallback", .operation = .read },
+    }, .read = .{ .reader = "fast", .accurate_reader = "accurate", .fallback_reader = "fallback" } };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var run = c.Run{ .limits = def.budget };
+    defer run.deinit();
+    var fake = Fake{};
+    const page = try readPage(arena.allocator(), def, .{ .ptr = &fake, .read_fn = Fake.read, .validate_fn = Fake.validate }, 0, .{
+        .source_id = "invoice",
+        .number = 1,
+        .kind = .image,
+    }, &run);
+    try std.testing.expectEqual(@as(usize, 3), fake.calls);
+    try std.testing.expectEqual(c.Status.complete, page.status);
+    try std.testing.expectEqualStrings("Total 12.50", page.text);
+    try std.testing.expect(page.regions[0].validated);
 }
 
 test "document independent regions overlap leaf calls and merge revisions events and usage in order" {
