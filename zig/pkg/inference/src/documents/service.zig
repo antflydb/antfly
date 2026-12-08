@@ -2097,7 +2097,7 @@ test "document extraction keeps independent sources atomic and reuses retained r
                 \\{"models":[{"name":"native","model":"antfly/native-document","operation":"read"}],"read":{"reader":"native"},"budget":{"max_output_bytes":1024}}
             );
             if (std.mem.eql(u8, name, "limited-output-extractor")) return try a.dupe(u8,
-                \\{"models":[{"name":"leaf","model":"leaf","operation":"extract"}],"extract":{"model":"leaf"},"budget":{"max_output_bytes":1024}}
+                \\{"models":[{"name":"leaf","model":"leaf","operation":"extract"}],"extract":{"model":"leaf"},"budget":{"max_output_bytes":512}}
             );
             if (operation != .extract) return null;
             if (std.mem.eql(u8, name, "nested-provenance")) return try a.dupe(u8,
@@ -2358,7 +2358,7 @@ test "document extraction keeps independent sources atomic and reuses retained r
         defer scope.deinit();
         const work = scope.allocator();
         const identity: runs.Identity = .{ .request = durable.hash(nested_request), .sources = @splat(0), .definition = @splat(0), .models = @splat(0), .runtime = @splat(0) };
-        try store.create(.{ .run_id = "extract", .owner = "alice", .identity = identity, .prepared = false, .limits = .{ .calls = 16, .tokens = 1000000, .source_bytes = 67108864, .output_bytes = 268435456 }, .inputs = &.{} });
+        try store.create(.{ .run_id = "extract", .owner = "alice", .identity = identity, .prepared = false, .limits = .{ .calls = 16, .tokens = 1000000, .pixels = 400000000, .source_bytes = 67108864 + nested_request.len, .output_bytes = 268435456 }, .inputs = &.{} });
         const lease = try store.claim(work, "extract", "alice", identity, durable.now(null), 30000);
         _ = try store.installRequest(work, lease, @splat(9), .{ .source_bytes = nested_request.len }, nested_request, durable.now(null));
         var session = try runs.Session.init(a, store, lease, identity, .{ .now_fn = durable.now }, 4096, 33554432);
