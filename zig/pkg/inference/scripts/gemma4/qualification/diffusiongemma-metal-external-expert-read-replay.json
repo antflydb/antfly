@@ -1,0 +1,924 @@
+{
+  "host": "Wolfspider",
+  "checkpoint": "DiffusionGemma BF16 GGUF on external T9",
+  "rows_per_expert": [
+    2,
+    0,
+    1,
+    7,
+    12,
+    19,
+    14,
+    6
+  ],
+  "scope": "Same real weight bytes and generated F32 activations across arms within each region. Each screen used six different extents and rotated the first arm. The first process invocation includes Metal shader and graph setup. No whole-model generation was timed.",
+  "parallel_provider_probe_sha256": "7eb42356e112390f15b415f49b5fe8025442829ab96ed323933aa83d1934a268",
+  "summary": {
+    "2816x1408": [
+      {
+        "arm": "cached",
+        "median_ms": 7.3511875,
+        "later_arm_median_ms": 6.749083499999999,
+        "first_arm_ms": [
+          332.802416,
+          62.415458
+        ]
+      },
+      {
+        "arm": "four_workers",
+        "median_ms": 7.6341255,
+        "later_arm_median_ms": 5.8982505,
+        "first_arm_ms": [
+          44.844292,
+          57.334
+        ]
+      },
+      {
+        "arm": "mapped_run",
+        "median_ms": 90.4683125,
+        "later_arm_median_ms": 85.5989165,
+        "first_arm_ms": [
+          132.737208,
+          64.923417
+        ]
+      },
+      {
+        "arm": "serial",
+        "median_ms": 15.737563000000002,
+        "later_arm_median_ms": 12.298812999999999,
+        "first_arm_ms": [
+          114.623333,
+          63.676375
+        ]
+      },
+      {
+        "arm": "two_workers",
+        "median_ms": 8.0004375,
+        "later_arm_median_ms": 8.0004375,
+        "first_arm_ms": [
+          66.058541,
+          7.680208
+        ]
+      },
+      {
+        "arm": "uncached",
+        "median_ms": 8.181521,
+        "later_arm_median_ms": 7.1828755,
+        "first_arm_ms": [
+          57.643,
+          50.748167
+        ]
+      }
+    ],
+    "704x2816": [
+      {
+        "arm": "cached",
+        "median_ms": 3.9611039999999997,
+        "later_arm_median_ms": 3.8275835000000002,
+        "first_arm_ms": [
+          246.913542,
+          33.171208
+        ]
+      },
+      {
+        "arm": "four_workers",
+        "median_ms": 2.4289795,
+        "later_arm_median_ms": 2.262334,
+        "first_arm_ms": [
+          22.207417,
+          29.756833
+        ]
+      },
+      {
+        "arm": "mapped_run",
+        "median_ms": 57.786812499999996,
+        "later_arm_median_ms": 54.3960835,
+        "first_arm_ms": [
+          81.221917,
+          48.635625
+        ]
+      },
+      {
+        "arm": "serial",
+        "median_ms": 3.873,
+        "later_arm_median_ms": 3.8245,
+        "first_arm_ms": [
+          52.324542,
+          33.742334
+        ]
+      },
+      {
+        "arm": "two_workers",
+        "median_ms": 3.1425625,
+        "later_arm_median_ms": 3.0796045000000003,
+        "first_arm_ms": [
+          32.223,
+          3.063875
+        ]
+      },
+      {
+        "arm": "uncached",
+        "median_ms": 3.5478544999999997,
+        "later_arm_median_ms": 3.334813,
+        "first_arm_ms": [
+          31.445667,
+          27.748209
+        ]
+      }
+    ]
+  },
+  "runs": [
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 0,
+      "order": 0,
+      "screen": "parallel",
+      "arm": "serial",
+      "milliseconds": 52.324542,
+      "exact_output_words": 171776,
+      "byte_offset": 1615135104
+    },
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 0,
+      "order": 1,
+      "screen": "parallel",
+      "arm": "two_workers",
+      "milliseconds": 2.888166,
+      "exact_output_words": 171776,
+      "byte_offset": 1615135104
+    },
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 0,
+      "order": 2,
+      "screen": "parallel",
+      "arm": "four_workers",
+      "milliseconds": 2.443,
+      "exact_output_words": 171776,
+      "byte_offset": 1615135104
+    },
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 1,
+      "order": 0,
+      "screen": "parallel",
+      "arm": "two_workers",
+      "milliseconds": 32.223,
+      "exact_output_words": 171776,
+      "byte_offset": 1650819456
+    },
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 1,
+      "order": 1,
+      "screen": "parallel",
+      "arm": "four_workers",
+      "milliseconds": 2.109709,
+      "exact_output_words": 171776,
+      "byte_offset": 1650819456
+    },
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 1,
+      "order": 2,
+      "screen": "parallel",
+      "arm": "serial",
+      "milliseconds": 3.837208,
+      "exact_output_words": 171776,
+      "byte_offset": 1650819456
+    },
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 2,
+      "order": 0,
+      "screen": "parallel",
+      "arm": "four_workers",
+      "milliseconds": 22.207417,
+      "exact_output_words": 171776,
+      "byte_offset": 26273696096
+    },
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 2,
+      "order": 1,
+      "screen": "parallel",
+      "arm": "serial",
+      "milliseconds": 3.722459,
+      "exact_output_words": 171776,
+      "byte_offset": 26273696096
+    },
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 2,
+      "order": 2,
+      "screen": "parallel",
+      "arm": "two_workers",
+      "milliseconds": 3.22125,
+      "exact_output_words": 171776,
+      "byte_offset": 26273696096
+    },
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 3,
+      "order": 0,
+      "screen": "parallel",
+      "arm": "serial",
+      "milliseconds": 33.742334,
+      "exact_output_words": 171776,
+      "byte_offset": 26309380448
+    },
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 3,
+      "order": 1,
+      "screen": "parallel",
+      "arm": "two_workers",
+      "milliseconds": 2.937959,
+      "exact_output_words": 171776,
+      "byte_offset": 26309380448
+    },
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 3,
+      "order": 2,
+      "screen": "parallel",
+      "arm": "four_workers",
+      "milliseconds": 2.025583,
+      "exact_output_words": 171776,
+      "byte_offset": 26309380448
+    },
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 4,
+      "order": 0,
+      "screen": "parallel",
+      "arm": "two_workers",
+      "milliseconds": 3.063875,
+      "exact_output_words": 171776,
+      "byte_offset": 49259685664
+    },
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 4,
+      "order": 1,
+      "screen": "parallel",
+      "arm": "four_workers",
+      "milliseconds": 2.414959,
+      "exact_output_words": 171776,
+      "byte_offset": 49259685664
+    },
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 4,
+      "order": 2,
+      "screen": "parallel",
+      "arm": "serial",
+      "milliseconds": 3.811792,
+      "exact_output_words": 171776,
+      "byte_offset": 49259685664
+    },
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 5,
+      "order": 0,
+      "screen": "parallel",
+      "arm": "four_workers",
+      "milliseconds": 29.756833,
+      "exact_output_words": 171776,
+      "byte_offset": 49295370016
+    },
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 5,
+      "order": 1,
+      "screen": "parallel",
+      "arm": "serial",
+      "milliseconds": 3.908792,
+      "exact_output_words": 171776,
+      "byte_offset": 49295370016
+    },
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 5,
+      "order": 2,
+      "screen": "parallel",
+      "arm": "two_workers",
+      "milliseconds": 3.593417,
+      "exact_output_words": 171776,
+      "byte_offset": 49295370016
+    },
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 0,
+      "order": 0,
+      "screen": "mapping",
+      "arm": "cached",
+      "milliseconds": 246.913542,
+      "exact_output_words": 171776,
+      "byte_offset": 1543766400
+    },
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 0,
+      "order": 1,
+      "screen": "mapping",
+      "arm": "uncached",
+      "milliseconds": 3.470042,
+      "exact_output_words": 171776,
+      "byte_offset": 1543766400
+    },
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 0,
+      "order": 2,
+      "screen": "mapping",
+      "arm": "mapped_run",
+      "milliseconds": 32.084291,
+      "exact_output_words": 171776,
+      "byte_offset": 1543766400
+    },
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 1,
+      "order": 0,
+      "screen": "mapping",
+      "arm": "uncached",
+      "milliseconds": 31.445667,
+      "exact_output_words": 171776,
+      "byte_offset": 1579450752
+    },
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 1,
+      "order": 1,
+      "screen": "mapping",
+      "arm": "mapped_run",
+      "milliseconds": 71.934083,
+      "exact_output_words": 171776,
+      "byte_offset": 1579450752
+    },
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 1,
+      "order": 2,
+      "screen": "mapping",
+      "arm": "cached",
+      "milliseconds": 3.942208,
+      "exact_output_words": 171776,
+      "byte_offset": 1579450752
+    },
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 2,
+      "order": 0,
+      "screen": "mapping",
+      "arm": "mapped_run",
+      "milliseconds": 81.221917,
+      "exact_output_words": 171776,
+      "byte_offset": 26210257248
+    },
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 2,
+      "order": 1,
+      "screen": "mapping",
+      "arm": "cached",
+      "milliseconds": 3.98,
+      "exact_output_words": 171776,
+      "byte_offset": 26210257248
+    },
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 2,
+      "order": 2,
+      "screen": "mapping",
+      "arm": "uncached",
+      "milliseconds": 3.199584,
+      "exact_output_words": 171776,
+      "byte_offset": 26210257248
+    },
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 3,
+      "order": 0,
+      "screen": "mapping",
+      "arm": "cached",
+      "milliseconds": 33.171208,
+      "exact_output_words": 171776,
+      "byte_offset": 26245941600
+    },
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 3,
+      "order": 1,
+      "screen": "mapping",
+      "arm": "uncached",
+      "milliseconds": 3.087709,
+      "exact_output_words": 171776,
+      "byte_offset": 26245941600
+    },
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 3,
+      "order": 2,
+      "screen": "mapping",
+      "arm": "mapped_run",
+      "milliseconds": 41.854167,
+      "exact_output_words": 171776,
+      "byte_offset": 26245941600
+    },
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 4,
+      "order": 0,
+      "screen": "mapping",
+      "arm": "uncached",
+      "milliseconds": 27.748209,
+      "exact_output_words": 171776,
+      "byte_offset": 49227966240
+    },
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 4,
+      "order": 1,
+      "screen": "mapping",
+      "arm": "mapped_run",
+      "milliseconds": 66.938,
+      "exact_output_words": 171776,
+      "byte_offset": 49227966240
+    },
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 4,
+      "order": 2,
+      "screen": "mapping",
+      "arm": "cached",
+      "milliseconds": 3.712959,
+      "exact_output_words": 171776,
+      "byte_offset": 49227966240
+    },
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 5,
+      "order": 0,
+      "screen": "mapping",
+      "arm": "mapped_run",
+      "milliseconds": 48.635625,
+      "exact_output_words": 171776,
+      "byte_offset": 49263650592
+    },
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 5,
+      "order": 1,
+      "screen": "mapping",
+      "arm": "cached",
+      "milliseconds": 3.527625,
+      "exact_output_words": 171776,
+      "byte_offset": 49263650592
+    },
+    {
+      "width": 704,
+      "columns": 2816,
+      "region": 5,
+      "order": 2,
+      "screen": "mapping",
+      "arm": "uncached",
+      "milliseconds": 3.625667,
+      "exact_output_words": 171776,
+      "byte_offset": 49263650592
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 0,
+      "order": 0,
+      "screen": "parallel",
+      "arm": "serial",
+      "milliseconds": 114.623333,
+      "exact_output_words": 85888,
+      "byte_offset": 2245558656
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 0,
+      "order": 1,
+      "screen": "parallel",
+      "arm": "two_workers",
+      "milliseconds": 6.407917,
+      "exact_output_words": 85888,
+      "byte_offset": 2245558656
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 0,
+      "order": 2,
+      "screen": "parallel",
+      "arm": "four_workers",
+      "milliseconds": 4.644125,
+      "exact_output_words": 85888,
+      "byte_offset": 2245558656
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 1,
+      "order": 0,
+      "screen": "parallel",
+      "arm": "two_workers",
+      "milliseconds": 66.058541,
+      "exact_output_words": 85888,
+      "byte_offset": 2316927360
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 1,
+      "order": 1,
+      "screen": "parallel",
+      "arm": "four_workers",
+      "milliseconds": 9.220792,
+      "exact_output_words": 85888,
+      "byte_offset": 2316927360
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 1,
+      "order": 2,
+      "screen": "parallel",
+      "arm": "serial",
+      "milliseconds": 11.799667,
+      "exact_output_words": 85888,
+      "byte_offset": 2316927360
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 2,
+      "order": 0,
+      "screen": "parallel",
+      "arm": "four_workers",
+      "milliseconds": 44.844292,
+      "exact_output_words": 85888,
+      "byte_offset": 27070646624
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 2,
+      "order": 1,
+      "screen": "parallel",
+      "arm": "serial",
+      "milliseconds": 18.677167,
+      "exact_output_words": 85888,
+      "byte_offset": 27070646624
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 2,
+      "order": 2,
+      "screen": "parallel",
+      "arm": "two_workers",
+      "milliseconds": 8.24875,
+      "exact_output_words": 85888,
+      "byte_offset": 27070646624
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 3,
+      "order": 0,
+      "screen": "parallel",
+      "arm": "serial",
+      "milliseconds": 63.676375,
+      "exact_output_words": 85888,
+      "byte_offset": 27142015328
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 3,
+      "order": 1,
+      "screen": "parallel",
+      "arm": "two_workers",
+      "milliseconds": 8.73925,
+      "exact_output_words": 85888,
+      "byte_offset": 27142015328
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 3,
+      "order": 2,
+      "screen": "parallel",
+      "arm": "four_workers",
+      "milliseconds": 6.047459,
+      "exact_output_words": 85888,
+      "byte_offset": 27142015328
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 4,
+      "order": 0,
+      "screen": "parallel",
+      "arm": "two_workers",
+      "milliseconds": 7.680208,
+      "exact_output_words": 85888,
+      "byte_offset": 50179548960
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 4,
+      "order": 1,
+      "screen": "parallel",
+      "arm": "four_workers",
+      "milliseconds": 5.749042,
+      "exact_output_words": 85888,
+      "byte_offset": 50179548960
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 4,
+      "order": 2,
+      "screen": "parallel",
+      "arm": "serial",
+      "milliseconds": 10.375958,
+      "exact_output_words": 85888,
+      "byte_offset": 50179548960
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 5,
+      "order": 0,
+      "screen": "parallel",
+      "arm": "four_workers",
+      "milliseconds": 57.334,
+      "exact_output_words": 85888,
+      "byte_offset": 50250917664
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 5,
+      "order": 1,
+      "screen": "parallel",
+      "arm": "serial",
+      "milliseconds": 12.797959,
+      "exact_output_words": 85888,
+      "byte_offset": 50250917664
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 5,
+      "order": 2,
+      "screen": "parallel",
+      "arm": "two_workers",
+      "milliseconds": 7.752125,
+      "exact_output_words": 85888,
+      "byte_offset": 50250917664
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 0,
+      "order": 0,
+      "screen": "mapping",
+      "arm": "cached",
+      "milliseconds": 332.802416,
+      "exact_output_words": 85888,
+      "byte_offset": 2102821248
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 0,
+      "order": 1,
+      "screen": "mapping",
+      "arm": "uncached",
+      "milliseconds": 5.820667,
+      "exact_output_words": 85888,
+      "byte_offset": 2102821248
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 0,
+      "order": 2,
+      "screen": "mapping",
+      "arm": "mapped_run",
+      "milliseconds": 33.601791,
+      "exact_output_words": 85888,
+      "byte_offset": 2102821248
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 1,
+      "order": 0,
+      "screen": "mapping",
+      "arm": "uncached",
+      "milliseconds": 57.643,
+      "exact_output_words": 85888,
+      "byte_offset": 2174189952
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 1,
+      "order": 1,
+      "screen": "mapping",
+      "arm": "mapped_run",
+      "milliseconds": 116.013208,
+      "exact_output_words": 85888,
+      "byte_offset": 2174189952
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 1,
+      "order": 2,
+      "screen": "mapping",
+      "arm": "cached",
+      "milliseconds": 7.3305,
+      "exact_output_words": 85888,
+      "byte_offset": 2174189952
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 2,
+      "order": 0,
+      "screen": "mapping",
+      "arm": "mapped_run",
+      "milliseconds": 132.737208,
+      "exact_output_words": 85888,
+      "byte_offset": 26943768928
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 2,
+      "order": 1,
+      "screen": "mapping",
+      "arm": "cached",
+      "milliseconds": 7.371875,
+      "exact_output_words": 85888,
+      "byte_offset": 26943768928
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 2,
+      "order": 2,
+      "screen": "mapping",
+      "arm": "uncached",
+      "milliseconds": 7.639209,
+      "exact_output_words": 85888,
+      "byte_offset": 26943768928
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 3,
+      "order": 0,
+      "screen": "mapping",
+      "arm": "cached",
+      "milliseconds": 62.415458,
+      "exact_output_words": 85888,
+      "byte_offset": 27015137632
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 3,
+      "order": 1,
+      "screen": "mapping",
+      "arm": "uncached",
+      "milliseconds": 8.723833,
+      "exact_output_words": 85888,
+      "byte_offset": 27015137632
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 3,
+      "order": 2,
+      "screen": "mapping",
+      "arm": "mapped_run",
+      "milliseconds": 55.184625,
+      "exact_output_words": 85888,
+      "byte_offset": 27015137632
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 4,
+      "order": 0,
+      "screen": "mapping",
+      "arm": "uncached",
+      "milliseconds": 50.748167,
+      "exact_output_words": 85888,
+      "byte_offset": 50116110112
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 4,
+      "order": 1,
+      "screen": "mapping",
+      "arm": "mapped_run",
+      "milliseconds": 125.633125,
+      "exact_output_words": 85888,
+      "byte_offset": 50116110112
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 4,
+      "order": 2,
+      "screen": "mapping",
+      "arm": "cached",
+      "milliseconds": 6.123542,
+      "exact_output_words": 85888,
+      "byte_offset": 50116110112
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 5,
+      "order": 0,
+      "screen": "mapping",
+      "arm": "mapped_run",
+      "milliseconds": 64.923417,
+      "exact_output_words": 85888,
+      "byte_offset": 50187478816
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 5,
+      "order": 1,
+      "screen": "mapping",
+      "arm": "cached",
+      "milliseconds": 6.167667,
+      "exact_output_words": 85888,
+      "byte_offset": 50187478816
+    },
+    {
+      "width": 2816,
+      "columns": 1408,
+      "region": 5,
+      "order": 2,
+      "screen": "mapping",
+      "arm": "uncached",
+      "milliseconds": 6.726542,
+      "exact_output_words": 85888,
+      "byte_offset": 50187478816
+    }
+  ]
+}

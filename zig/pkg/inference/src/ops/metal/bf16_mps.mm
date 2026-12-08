@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <dispatch/dispatch.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
@@ -587,7 +588,8 @@ struct Bf16WeightStaging {
 static int deviceBf16Matrix(void *input, void *weight, void *output, size_t m,
                             size_t k, size_t n, int fd, uint64_t offset,
                             size_t inputOffset = 0, size_t outputOffset = 0,
-                            NSMutableArray<id<MTLCommandBuffer>> *pending = nil) {
+                            NSMutableArray<id<MTLCommandBuffer>> *pending = nil,
+                            id<MTLBuffer> preloaded = nil) {
   @autoreleasepool {
     @try {
       id<MTLBuffer> x = (__bridge id<MTLBuffer>)input,
@@ -607,6 +609,7 @@ static int deviceBf16Matrix(void *input, void *weight, void *output, size_t m,
       const size_t weightBytes = n * k * sizeof(uint16_t);
       const bool reuse = reuseFileStaging && fd >= 0 && weightBytes <= (8u << 20);
       auto weightBuffer = [&]() -> id<MTLBuffer> {
+        if (preloaded) return preloaded;
         id<MTLBuffer> buffer = reuse ? staging.take(x.device, weightBytes) : nil;
         if (buffer) return buffer;
         return [x.device newBufferWithLength:weightBytes options:MTLResourceStorageModeShared];
@@ -618,7 +621,7 @@ static int deviceBf16Matrix(void *input, void *weight, void *output, size_t m,
         auto vectorCommands = pending && asyncVectors && std::strcmp(asyncVectors, "1") == 0
             ? pending : nil;
         const char *mapVector = std::getenv("ANTFLY_DIFFUSIONGEMMA_METAL_MAP_EXPERT_VECTOR");
-        if (mapVector && std::strcmp(mapVector, "1") == 0 && offset % 4 == 0) {
+        if (!preloaded && mapVector && std::strcmp(mapVector, "1") == 0 && offset % 4 == 0) {
           size_t prefix = 0;
           auto mapped = mappedBf16Buffer(x.device, fd, offset, n * k * sizeof(uint16_t), &prefix);
           if (mapped) return reference_vector<true>(x, mapped, y, k, n, prefix,
@@ -626,7 +629,9 @@ static int deviceBf16Matrix(void *input, void *weight, void *output, size_t m,
         }
         auto packed = weightBuffer();
         if (!packed) return 3;
-        if (int status = readBf16Weight(packed, fd, offset, n * k * sizeof(uint16_t))) return status;
+        if (!preloaded) {
+          if (int status = readBf16Weight(packed, fd, offset, weightBytes)) return status;
+        }
         int status = reference_vector<true>(x, packed, y, k, n, 0, inputOffset,
                                             outputOffset, vectorCommands);
         // A pending command retains the buffer until the batch drains.
@@ -641,14 +646,14 @@ static int deviceBf16Matrix(void *input, void *weight, void *output, size_t m,
                                    options:MTLResourceStorageModeShared];
       MPSGraphTensorData *wt = nil;
       const char *mapped = std::getenv("ANTFLY_DIFFUSIONGEMMA_METAL_MAP_EXPERT_MATRIX");
-      if (fd >= 0 && mapped && std::strcmp(mapped, "1") == 0)
+      if (!preloaded && fd >= 0 && mapped && std::strcmp(mapped, "1") == 0)
         wt = mappedBf16Weight(device, fd, offset, n, k);
       auto b = wt ? nil : weightBuffer();
       auto c = [device newBufferWithLength:m * n * 2
                                    options:MTLResourceStorageModeShared];
       if (!a || (!wt && !b) || !c || !pack || !widen)
         return 3;
-      if (fd >= 0 && !wt) {
+      if (fd >= 0 && !wt && !preloaded) {
         if (int status = readBf16Weight(b, fd, offset, n * k * sizeof(uint16_t)))
           return status;
       }
@@ -774,8 +779,39 @@ extern "C" int antfly_bf16_file_projection_batch_f32_views(
       !width || !columns || width > SIZE_MAX / columns / sizeof(uint16_t)) return 2;
   @autoreleasepool {
     auto pending = [NSMutableArray<id<MTLCommandBuffer>> arrayWithCapacity:groups];
+    // Read disjoint file ranges into the existing per-projection storage.
+    // Bound the batch scratch even when the requested matrix shape is larger.
+    id<MTLBuffer> preloaded[8] = {};
+    int readStatus[8] = {};
+    const char *parallel = std::getenv("ANTFLY_INFERENCE_METAL_PARALLEL_BF16_FILE_READS");
+    const size_t matrixLength = width * columns * sizeof(uint16_t);
+    if (parallel && std::strcmp(parallel, "1") == 0 && groups > 1 &&
+        matrixLength <= (64u << 20) / groups) {
+      id<MTLBuffer> source = (__bridge id<MTLBuffer>)input;
+      bool allocated = true;
+      for (size_t i = 0; i < groups && allocated; ++i) {
+        if (!rowCounts[i]) continue;
+        preloaded[i] = [source.device newBufferWithLength:matrixLength options:MTLResourceStorageModeShared];
+        allocated = preloaded[i] != nil;
+      }
+      if (allocated) {
+        id<MTLBuffer> __strong *buffers = preloaded;
+        int *statuses = readStatus;
+        const size_t workers = std::min(groups, size_t(4));
+        dispatch_apply(workers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t worker) {
+          for (size_t i = worker; i < groups; i += workers)
+            if (buffers[i]) statuses[i] = readBf16Weight(buffers[i], fd, fileOffsets[i], matrixLength);
+        });
+      } else {
+        for (auto &buffer : preloaded) buffer = nil;
+      }
+    }
     int status = 0;
     for (size_t i = 0; i < groups && !status; ++i) {
+      if (readStatus[i]) {
+        status = readStatus[i];
+        break;
+      }
       const size_t rows = rowCounts[i];
       if (!rows) continue;
       if (rows > (SIZE_MAX - inputOffset) / sizeof(float) / width ||
@@ -784,7 +820,7 @@ extern "C" int antfly_bf16_file_projection_batch_f32_views(
         break;
       }
       status = deviceBf16Matrix(input, nullptr, output, rows, width, columns, fd,
-                                fileOffsets[i], inputOffset, outputOffset, pending);
+                                fileOffsets[i], inputOffset, outputOffset, pending, preloaded[i]);
       inputOffset += rows * width * sizeof(float);
       outputOffset += rows * columns * sizeof(float);
     }
