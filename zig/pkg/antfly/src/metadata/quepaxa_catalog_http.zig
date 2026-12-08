@@ -508,8 +508,25 @@ fn AdapterFor(comptime Group: type) type {
             defer a.free(bytes);
             if (bytes.len > @import("fk_generation_publication.zig").max_bytes) return error.CatalogCommandTooLarge;
             const required = try service.transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_initial_create = bytes });
-            try session.ensureCatalogDecoderActivation(request, required);
-            return @import("../system_catalog/operations.zig").mutateFkInitialCreate(session, a, request, command);
+            const operations = @import("../system_catalog/operations.zig");
+            const previously_submitted = if (request.sql_completion_submission) |observed| observed.* else false;
+            // Store reports and other catalog commands can advance the prefix
+            // between preflight and submission. Revalidate the original plan
+            // against a fresh cut only after a proven non-application.
+            const max_attempts = 4;
+            for (0..max_attempts) |attempt| {
+                session.cut = null;
+                session.ensureCatalogDecoderActivation(request, required) catch |err| {
+                    if (err != error.MetadataMutationNotApplied or attempt + 1 == max_attempts) return err;
+                    continue;
+                };
+                return operations.mutateFkInitialCreate(session, a, request, command) catch |err| {
+                    if (err != error.MetadataMutationNotApplied or attempt + 1 == max_attempts) return err;
+                    if (request.sql_completion_submission) |observed| observed.* = previously_submitted;
+                    continue;
+                };
+            }
+            unreachable;
         }
 
         fn systemCatalog(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, unbound: @import("../system_catalog/server_call.zig").Call) ![]u8 {

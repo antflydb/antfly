@@ -2381,7 +2381,8 @@ pub const MetadataHttpServer = struct {
         try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_unknown);
         if (input.isMutation() and !input.tracksSQLSubmission()) context.markSQLSubmission();
         const response = callback(self.source.ptr, ctx.allocator, context, input) catch |err| {
-            if (!submitted or err == error.MetadataMutationNotApplied) try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_proposed);
+            if (err == error.MetadataMutationNotApplied) return metadataMutationError(ctx, err);
+            if (!submitted) try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_proposed);
             return ctx.status(system_catalog.httpStatus(err)).text(@errorName(err));
         };
         defer ctx.allocator.free(response);
@@ -9695,7 +9696,13 @@ test "SQL pgwire native metadata handler distinguishes preflight from accepted f
         var response = try server.metadataSystemCatalog(&context);
         defer response.deinit();
         try std.testing.expect(response.status.code >= 400);
-        try std.testing.expectEqualStrings(if (mode == .accepted) routes.Routes.raft_mutation_outcome_unknown else routes.Routes.raft_mutation_outcome_not_proposed, response.headers.get(routes.Routes.raft_mutation_outcome_header).?);
+        if (mode == .not_applied) try std.testing.expectEqual(@as(u16, 503), response.status.code);
+        const outcome = switch (mode) {
+            .preflight => routes.Routes.raft_mutation_outcome_not_proposed,
+            .accepted => routes.Routes.raft_mutation_outcome_unknown,
+            .not_applied => routes.Routes.raft_mutation_outcome_not_applied,
+        };
+        try std.testing.expectEqualStrings(outcome, response.headers.get(routes.Routes.raft_mutation_outcome_header).?);
     }
 }
 

@@ -1866,8 +1866,15 @@ pub const MetadataHttpClient = struct {
         };
         if (std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_unknown)) return error.MetadataMutationOutcomeUnknown;
         if (response.status >= 200 and response.status < 300 and std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_committed)) return self.alloc.dupe(u8, response.body);
+        if (response.status == 503 and std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_not_applied)) {
+            possible_submission = false;
+            return error.MetadataMutationNotApplied;
+        }
         if (!std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_not_proposed)) return error.MetadataMutationOutcomeUnknown;
         possible_submission = false; // Authenticated owner proved non-admission.
+        // Older catalog handlers reported the same definite loss as a 500
+        // with this body and a not-proposed acknowledgement.
+        if (response.status == 500 and std.mem.eql(u8, response.body, "MetadataMutationNotApplied")) return error.MetadataMutationNotApplied;
         if (input == .policy_definition_mutate or input == .policy_publication_begin or input == .policy_publication_mutate) {
             // These diagnostics are definite only with the authenticated
             // not-proposed acknowledgement above. A matching error body on
@@ -6501,7 +6508,15 @@ test "SQL pgwire native metadata RPC preserves explicit submission evidence" {
     try std.testing.expectError(error.ConstraintRetirementRequired, client.forwardSystemCatalogObserved("http://owner", drop, forwarding, false, &submitted));
     try std.testing.expect(!submitted);
     fixture.status = 503;
-    fixture.body = "{}";
+    fixture.body = "metadata mutation was superseded before application";
+    fixture.outcome = routes.Routes.raft_mutation_outcome_not_applied;
+    try std.testing.expectError(error.MetadataMutationNotApplied, client.forwardSystemCatalogObserved("http://owner", input, forwarding, false, &submitted));
+    try std.testing.expect(!submitted);
+    fixture.status = 500;
+    fixture.body = "MetadataMutationNotApplied";
+    fixture.outcome = routes.Routes.raft_mutation_outcome_not_proposed;
+    try std.testing.expectError(error.MetadataMutationNotApplied, client.forwardSystemCatalogObserved("http://owner", input, forwarding, false, &submitted));
+    try std.testing.expect(!submitted);
     fixture.outcome = routes.Routes.raft_mutation_outcome_unknown;
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.forwardSystemCatalogObserved("http://owner", input, forwarding, false, &submitted));
     try std.testing.expect(submitted);
