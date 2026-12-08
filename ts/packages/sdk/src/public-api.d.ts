@@ -14691,8 +14691,8 @@ export interface components {
             graph_metric?: components["schemas"]["GraphMetricQuery"];
             /**
              * @description Ranked traversal: GraphTraversal fields plus `index`. `start` must be
-             *     `{"result_ref": "$retrievers.<name>", "limit": n}` naming a text, semantic or
-             *     graph metric retriever. Each reached node scores 1 / (1 + path distance), the hop
+             *     `{"result_ref": "$retrievers.<name>", "limit": n}` naming another retriever,
+             *     including another traversal (cycles are rejected). Each reached node scores 1 / (1 + path distance), the hop
              *     count for unweighted traversals, and the list fuses with the others. Nodes keep
              *     the request's `query` membership filter; nodes in other tables are dropped.
              *     Runs on each shard from that shard's seeds.

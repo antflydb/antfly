@@ -10722,7 +10722,7 @@ pub const QueryRetriever = struct {
     text: ?TextRetriever = null,
     semantic: ?SemanticRetriever = null,
     graph_metric: ?antfly_indexes_openapi.GraphMetricQuery = null,
-    /// Ranked traversal: GraphTraversal fields plus `index`. `start` must be `{"result_ref": "$retrievers.<name>", "limit": n}` naming a text, semantic or graph metric retriever. Each reached node scores 1 / (1 + path distance), the hop count for unweighted traversals, and the list fuses with the others. Nodes keep the request's `query` membership filter; nodes in other tables are dropped. Runs on each shard from that shard's seeds.
+    /// Ranked traversal: GraphTraversal fields plus `index`. `start` must be `{"result_ref": "$retrievers.<name>", "limit": n}` naming another retriever, including another traversal (cycles are rejected). Each reached node scores 1 / (1 + path distance), the hop count for unweighted traversals, and the list fuses with the others. Nodes keep the request's `query` membership filter; nodes in other tables are dropped. Runs on each shard from that shard's seeds.
     traverse: ?std.json.Value = null,
     /// Structured predicate that restricts this retriever's list only, on top of `query`. Text and semantic retrievers accept it; graph metric and traverse retrievers reject it. Clauses that need a text index (`match`, `query_string`) are rejected.
     filter: ?std.json.Value = null,

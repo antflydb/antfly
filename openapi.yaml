@@ -37690,9 +37690,10 @@ components:
           description: >
             Ranked traversal: GraphTraversal fields plus `index`. `start` must be
 
-            `{"result_ref": "$retrievers.<name>", "limit": n}` naming a text, semantic or
+            `{"result_ref": "$retrievers.<name>", "limit": n}` naming another retriever,
 
-            graph metric retriever. Each reached node scores 1 / (1 + path distance), the hop
+            including another traversal (cycles are rejected). Each reached node scores 1 / (1 + path
+            distance), the hop
 
             count for unweighted traversals, and the list fuses with the others. Nodes keep
 
