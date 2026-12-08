@@ -78,6 +78,7 @@ const BackupArgs = struct {
     output: ?[]const u8 = null,
     bundle_out: ?[]const u8 = null,
     keyring: ?[]const u8 = null,
+    cipher: ?encrypted.Cipher = null,
     export_existing: bool = false,
     connection: ?[]const u8 = null,
     location_explicit: bool = false,
@@ -105,10 +106,21 @@ pub fn runArchiveEncryption(command: EncryptionCommand, allocator: std.mem.Alloc
     var output: ?[]const u8 = null;
     var keyring: ?[]const u8 = null;
     var new_keyring: ?[]const u8 = null;
+    var cipher: ?encrypted.Cipher = null;
     while (args.next()) |arg| {
         if (cli.isHelpArg(arg)) {
-            if (command != .encrypt) cli.output.notice("usage: antfly backup {s} --input FILE.afe --out NEW.afe --keyring OLD --new-keyring NEW\n", .{@tagName(command)}) else cli.output.notice("usage: antfly backup encrypt --input FILE.afb --out FILE.afe --keyring FILE\n", .{});
+            switch (command) {
+                .encrypt => cli.output.notice("usage: antfly backup encrypt --input FILE.afb --out FILE.afe --keyring FILE [--cipher CIPHER]\n", .{}),
+                .rewrap => cli.output.notice("usage: antfly backup rewrap --input FILE.afe --out NEW.afe --keyring OLD --new-keyring NEW\n", .{}),
+                .rekey => cli.output.notice("usage: antfly backup rekey --input FILE.afe --out NEW.afe --keyring OLD --new-keyring NEW [--cipher CIPHER]\n", .{}),
+            }
+            if (command != .rewrap) cli.output.notice("Ciphers: aes256-gcm, xchacha20-poly1305\n", .{});
             return;
+        }
+        if (command != .rewrap and std.mem.eql(u8, arg, "--cipher")) {
+            if (cipher != null) return error.DuplicateArgument;
+            cipher = try parseBackupCipher(try nextRequired(args));
+            continue;
         }
         const dest = if (std.mem.eql(u8, arg, "--input")) &input else if (std.mem.eql(u8, arg, "--out")) &output else if (std.mem.eql(u8, arg, "--keyring")) &keyring else if (command != .encrypt and std.mem.eql(u8, arg, "--new-keyring")) &new_keyring else return error.UnknownArgument;
         if (dest.* != null) return error.DuplicateArgument;
@@ -118,10 +130,25 @@ pub fn runArchiveEncryption(command: EncryptionCommand, allocator: std.mem.Alloc
     const destination = output orelse return error.MissingArgument;
     const recovery = keyring orelse return error.BackupKeyRequired;
     switch (command) {
-        .encrypt => try encrypted.encrypt(allocator, io, source, destination, recovery),
-        inline .rewrap, .rekey => |action| try @field(encrypted, @tagName(action))(allocator, io, source, destination, recovery, new_keyring orelse return error.BackupKeyRequired),
+        .encrypt => try encrypted.encryptWithCipher(allocator, io, source, destination, recovery, cipher orelse .xchacha20_poly1305),
+        .rewrap => try encrypted.rewrap(allocator, io, source, destination, recovery, new_keyring orelse return error.BackupKeyRequired),
+        .rekey => try encrypted.rekeyWithCipher(allocator, io, source, destination, recovery, new_keyring orelse return error.BackupKeyRequired, cipher),
     }
     try cli.output.acknowledge("backup");
+}
+
+fn backupCipherName(cipher: encrypted.Cipher) []const u8 {
+    return switch (cipher) {
+        .aes256_gcm => "aes256-gcm",
+        .xchacha20_poly1305 => "xchacha20-poly1305",
+    };
+}
+
+fn parseBackupCipher(name: []const u8) !encrypted.Cipher {
+    for (std.enums.values(encrypted.Cipher)) |cipher| {
+        if (std.mem.eql(u8, name, backupCipherName(cipher))) return cipher;
+    }
+    return error.UnsupportedBackupEncryption;
 }
 
 /// Offline inspection has no server client, restore target or admission side effects.
@@ -157,6 +184,7 @@ pub fn runVerify(allocator: std.mem.Allocator, io: std.Io, args: *std.process.Ar
         .size_bytes = result.size_bytes,
         .sha256 = result.sha256[0..],
         .stream_id = result.archive.stream_id[0..],
+        .cipher = backupCipherName(result.archive.cipher),
         .wrapping_key_id = result.archive.wrapping_key_id,
         .manifest_bytes = result.archive.manifest_bytes,
         .payload_bytes = result.archive.payload_bytes,
@@ -245,7 +273,7 @@ pub fn runBackup(allocator: std.mem.Allocator, io: std.Io, client: *antfly_clien
     };
 
     if (opts.export_existing) {
-        try writeBundleFromLocalBackup(allocator, io, opts.location, opts.backup_id.?, opts.bundle_out.?, opts.keyring);
+        try writeBundleFromLocalBackup(allocator, io, opts.location, opts.backup_id.?, opts.bundle_out.?, opts.keyring, opts.cipher orelse .xchacha20_poly1305);
         try cli.output.acknowledge("backup");
         return;
     }
@@ -290,7 +318,7 @@ pub fn runBackup(allocator: std.mem.Allocator, io: std.Io, client: *antfly_clien
         }
         try client.backupTable(tbl, .{ .backup_id = bid, .location = opts.location, .connection = connection, .format = selected_format });
         if (opts.bundle_out) |output_path|
-            try writeBundleFromLocalBackup(allocator, io, opts.location, bid, output_path, opts.keyring);
+            try writeBundleFromLocalBackup(allocator, io, opts.location, bid, output_path, opts.keyring, opts.cipher orelse .xchacha20_poly1305);
         try cli.output.acknowledge("backup");
         if (!cli.isAgent()) cli.output.notice("Backup command successful.\n", .{});
         return;
@@ -357,6 +385,7 @@ fn writeBundleFromLocalBackup(
     backup_id: []const u8,
     output_path: []const u8,
     keyring_path: ?[]const u8,
+    archive_cipher: encrypted.Cipher,
 ) !void {
     try ensureExportPathAvailable(io, output_path);
     const backup_root = try backups_api.parseFileLocation(location_uri);
@@ -376,10 +405,10 @@ fn writeBundleFromLocalBackup(
         defer allocator.free(source_path);
         if (keyring_path) |keyring| {
             if (std.fs.path.dirname(output_path)) |parent| try fs_paths.createDirPathPortable(io, parent);
-            try encrypted.encryptArchive(allocator, io, source_path, output_path, keyring, source_manifest_bytes, .{
+            try encrypted.encryptArchiveWithCipher(allocator, io, source_path, output_path, keyring, source_manifest_bytes, .{
                 .size = manifest.shards[0].artifact_size_bytes,
                 .sha256 = manifest.shards[0].artifact_sha256,
-            });
+            }, archive_cipher);
         } else try publishPortableBackup(allocator, io, source_path, output_path, &manifest);
         return;
     }
@@ -420,7 +449,7 @@ fn writeBundleFromLocalBackup(
     var writer = staged.file.writer(io, &writer_buffer);
     var ring: @import("antfly_local_sources").common_secret_keyring.Keyring = .{ .alloc = allocator, .io = io, .path = keyring_path orelse "" };
     var sealer = if (keyring_path != null)
-        try @import("antfly_local_sources").storage_encrypted_backup.Sealer.init(allocator, io, ring.provider(), "", &writer.interface)
+        try @import("antfly_local_sources").storage_encrypted_backup.Sealer.initWithCipher(allocator, io, ring.provider(), archive_cipher, "", &writer.interface)
     else
         null;
     defer if (sealer) |*cipher| cipher.deinit(allocator);
@@ -647,6 +676,9 @@ fn parseBackupArgs(args: *std.process.Args.Iterator) !BackupArgs {
         } else if (std.mem.eql(u8, arg, "--keyring")) {
             if (out.keyring != null) return error.DuplicateArgument;
             out.keyring = try nextRequired(args);
+        } else if (std.mem.eql(u8, arg, "--cipher")) {
+            if (out.cipher != null) return error.DuplicateArgument;
+            out.cipher = try parseBackupCipher(try nextRequired(args));
         } else if (std.mem.eql(u8, arg, "--out")) {
             out.bundle_out = try nextRequired(args);
         } else if (std.mem.eql(u8, arg, "--export-existing")) {
@@ -709,6 +741,7 @@ fn parseRestoreArgs(args: *std.process.Args.Iterator) !RestoreArgs {
 }
 
 fn validateBackupArgs(opts: BackupArgs) !void {
+    if (opts.cipher != null and opts.keyring == null) return error.BackupKeyRequired;
     if (opts.keyring != null and opts.bundle_out == null) return error.UnsupportedBundleOutput;
     if (opts.bundle_out) |path| if (std.mem.endsWith(u8, path, ".afe") and opts.keyring == null) return error.BackupKeyRequired;
     if (!opts.location_explicit) return error.BackupLocationRequired;
@@ -786,14 +819,14 @@ fn tableListFatal(err: anyerror) noreturn {
 
 pub const usage =
     \\usage:
-    \\  antfly backup --table <name> --backup-id <id> --connection <id> --location <uri> [--format native|portable] [--out <backup.afb|backup.afe> [--keyring FILE]] [--url <url>]
+    \\  antfly backup --table <name> --backup-id <id> --connection <id> --location <uri> [--format native|portable] [--out <backup.afb|backup.afe> [--keyring FILE [--cipher CIPHER]]] [--url <url>]
     \\  antfly backup --tables <a,b> --backup-id <id> --connection <id> --location <uri> [--format native|portable] [--url <url>]
     \\  antfly backup --list --connection <id> --location <uri> [--limit <1-1000>] [--cursor <cursor>] [--output json] [--url <url>]
     \\
-    \\  antfly backup encrypt --input FILE.afb --out FILE.afe --keyring FILE
+    \\  antfly backup encrypt --input FILE.afb --out FILE.afe --keyring FILE [--cipher CIPHER]
     \\  antfly backup verify --input FILE.afe --keyring FILE [--max-input-bytes N] [--max-expanded-bytes N]
     \\  antfly backup rewrap --input FILE.afe --out NEW.afe --keyring OLD --new-keyring NEW
-    \\  antfly backup rekey --input FILE.afe --out NEW.afe --keyring OLD --new-keyring NEW
+    \\  antfly backup rekey --input FILE.afe --out NEW.afe --keyring OLD --new-keyring NEW [--cipher CIPHER]
     \\  antfly backup inspect --input FILE [--file-keyring FILE] [--keyring FILE] [--staging-dir DIR] [--destination-capabilities FILE] [--max-input-bytes N] [--max-expanded-bytes N]
     \\
     \\notes:
@@ -806,7 +839,7 @@ pub const usage =
     \\  Table and cluster backups default to the portable format.
     \\  Backup listing returns one page and includes next_cursor when more results remain.
     \\  Plaintext portable exports also write <archive>.manifest.json. Keep both files together.
-    \\  Resume local export: antfly backup --export-existing --backup-id <id> --location <file-uri> --out <path>
+    \\  Resume local export: antfly backup --export-existing --backup-id <id> --location <file-uri> --out <path> [--keyring FILE [--cipher CIPHER]]
     \\  Use `antfly lite backup <db.aflite> --out <backup.afb>` for a local portable AFB2 artifact.
     \\
 ;

@@ -77,54 +77,113 @@ test "encrypted backup stream authenticates every chunk and its end before publi
     const data = try alloc.alloc(u8, 600 * 1024);
     defer alloc.free(data);
     @memset(data, 0x71);
-    for ([_][]const u8{ "", "a single frame", data }) |plain| {
-        var input: std.Io.Reader = .fixed(plain);
-        var encrypted: std.Io.Writer.Allocating = .init(alloc);
-        defer encrypted.deinit();
-        try codec.seal(alloc, io, keyring.provider(), "", &input, &encrypted.writer);
-        const bytes = encrypted.written();
-        var source: std.Io.Reader = .fixed(bytes);
-        const checked = try codec.verify(alloc, keyring.provider(), &source, plain.len);
-        defer checked.deinit(alloc);
-        try std.testing.expectEqualStrings("offline", checked.wrapping_key_id);
-        try std.testing.expectEqual(plain.len, checked.payload_bytes);
-        try std.testing.expectEqual(0, checked.manifest_bytes);
-        source = .fixed(bytes);
-        var output: std.Io.Writer.Allocating = .init(alloc);
-        defer output.deinit();
-        var manifest = try codec.open(alloc, keyring.provider(), &source, &output.writer, plain.len);
-        defer manifest.deinit(alloc);
-        try std.testing.expectEqual(@as(usize, 0), manifest.bytes.len);
-        try std.testing.expectEqualSlices(u8, plain, output.written());
-        source = .fixed(bytes[0 .. bytes.len - 1]);
-        try std.testing.expectError(error.EndOfStream, codec.open(alloc, keyring.provider(), &source, &output.writer, plain.len));
-        // The tag of the mandatory, zero-length final frame must verify even
-        // after the reader has consumed every requested plaintext byte.
-        encrypted.writer.buffer[bytes.len - 1] ^= 1;
-        source = .fixed(bytes);
-        try std.testing.expectError(error.InvalidEncryptedBackup, codec.verify(alloc, keyring.provider(), &source, plain.len));
-        source = .fixed(bytes);
-        try std.testing.expectError(error.InvalidEncryptedBackup, codec.open(alloc, keyring.provider(), &source, &output.writer, plain.len));
-        encrypted.writer.buffer[bytes.len - 1] ^= 1;
-        if (plain.len > 512 * 1024) {
-            // Both full frames have identical plaintext. Only binding the
-            // position to the tag makes the exchange detectable.
-            const len_offset = codec.magic.len + 2 + 16;
-            const key_len = std.mem.readInt(u32, bytes[len_offset..][0..4], .little);
-            const first = len_offset + 4 + key_len + 4 + 16;
-            const frame_len: usize = 4 + 16 + 256 * 1024;
-            const swapped = try alloc.dupe(u8, bytes);
-            defer alloc.free(swapped);
-            @memcpy(swapped[first..][0..frame_len], bytes[first + frame_len ..][0..frame_len]);
-            @memcpy(swapped[first + frame_len ..][0..frame_len], bytes[first..][0..frame_len]);
-            source = .fixed(swapped);
-            try std.testing.expectError(error.InvalidEncryptedBackup, codec.open(alloc, keyring.provider(), &source, &output.writer, plain.len));
-        }
-        if (plain.len > 0) {
+    for (std.enums.values(codec.Cipher)) |cipher| {
+        for ([_][]const u8{ "", "a single frame", data }) |plain| {
+            var input: std.Io.Reader = .fixed(plain);
+            var encrypted: std.Io.Writer.Allocating = .init(alloc);
+            defer encrypted.deinit();
+            try codec.sealWithCipher(alloc, io, keyring.provider(), cipher, "", &input, &encrypted.writer);
+            const bytes = encrypted.written();
+            var source: std.Io.Reader = .fixed(bytes);
+            const checked = try codec.verify(alloc, keyring.provider(), &source, plain.len);
+            defer checked.deinit(alloc);
+            try std.testing.expectEqualStrings("offline", checked.wrapping_key_id);
+            try std.testing.expectEqual(cipher, checked.cipher);
+            try std.testing.expectEqual(plain.len, checked.payload_bytes);
+            try std.testing.expectEqual(0, checked.manifest_bytes);
             source = .fixed(bytes);
-            try std.testing.expectError(error.BackupExpansionLimitExceeded, codec.open(alloc, keyring.provider(), &source, &output.writer, plain.len - 1));
+            var output: std.Io.Writer.Allocating = .init(alloc);
+            defer output.deinit();
+            var manifest = try codec.open(alloc, keyring.provider(), &source, &output.writer, plain.len);
+            defer manifest.deinit(alloc);
+            try std.testing.expectEqual(@as(usize, 0), manifest.bytes.len);
+            try std.testing.expectEqualSlices(u8, plain, output.written());
+            source = .fixed(bytes[0 .. bytes.len - 1]);
+            try std.testing.expectError(error.EndOfStream, codec.open(alloc, keyring.provider(), &source, &output.writer, plain.len));
+            // The tag of the mandatory, zero-length final frame must verify even
+            // after the reader has consumed every requested plaintext byte.
+            encrypted.writer.buffer[bytes.len - 1] ^= 1;
+            source = .fixed(bytes);
+            try std.testing.expectError(error.InvalidEncryptedBackup, codec.verify(alloc, keyring.provider(), &source, plain.len));
+            source = .fixed(bytes);
+            try std.testing.expectError(error.InvalidEncryptedBackup, codec.open(alloc, keyring.provider(), &source, &output.writer, plain.len));
+            encrypted.writer.buffer[bytes.len - 1] ^= 1;
+            if (plain.len > 512 * 1024) {
+                // Both full frames have identical plaintext. Only binding the
+                // position to the tag makes the exchange detectable.
+                const len_offset = codec.magic.len + 2 + 16;
+                const key_len = std.mem.readInt(u32, bytes[len_offset..][0..4], .little);
+                const first = len_offset + 4 + key_len + 4 + 16;
+                const frame_len: usize = 4 + 16 + 256 * 1024;
+                const swapped = try alloc.dupe(u8, bytes);
+                defer alloc.free(swapped);
+                @memcpy(swapped[first..][0..frame_len], bytes[first + frame_len ..][0..frame_len]);
+                @memcpy(swapped[first + frame_len ..][0..frame_len], bytes[first..][0..frame_len]);
+                source = .fixed(swapped);
+                try std.testing.expectError(error.InvalidEncryptedBackup, codec.open(alloc, keyring.provider(), &source, &output.writer, plain.len));
+            }
+            if (plain.len > 0) {
+                source = .fixed(bytes);
+                try std.testing.expectError(error.BackupExpansionLimitExceeded, codec.open(alloc, keyring.provider(), &source, &output.writer, plain.len - 1));
+            }
         }
     }
+}
+
+test "encrypted backup stream migrates legacy archives to AES and preserves the selected cipher on rotation" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const files = @import("antfly_local_sources").common_backup_files;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "keyring", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const paths = [_][]const u8{ "keyring", "input.afb", "legacy.afe", "aes.afe", "rewrapped.afe", "rekeyed.afe" };
+    var resolved: [paths.len][]u8 = undefined;
+    var allocated: usize = 0;
+    defer for (resolved[0..allocated]) |path| a.free(path);
+    for (paths, &resolved) |name, *path| {
+        path.* = try std.fs.path.join(a, &.{ root, name });
+        allocated += 1;
+    }
+    const body = "ANTFLYB\nplaintext from a legacy archive";
+    const companion = "{}";
+    try tmp.dir.writeFile(io, .{ .sub_path = paths[1], .data = body });
+    try tmp.dir.writeFile(io, .{ .sub_path = "input.afb.manifest.json", .data = companion });
+    try files.encrypt(a, io, resolved[1], resolved[2], resolved[0]);
+    try files.rekeyWithCipher(a, io, resolved[2], resolved[3], resolved[0], resolved[0], .aes256_gcm);
+    try files.rewrap(a, io, resolved[3], resolved[4], resolved[0], resolved[0]);
+    try files.rekey(a, io, resolved[4], resolved[5], resolved[0], resolved[0]);
+
+    var previous: ?[32]u8 = null;
+    for (resolved[3..], 0..) |path, index| {
+        const verified = try files.verify(a, io, path, resolved[0], 4096, 4096);
+        defer verified.archive.deinit(a);
+        try std.testing.expectEqual(codec.Cipher.aes256_gcm, verified.archive.cipher);
+        if (previous) |id| {
+            try std.testing.expectEqual(index == 1, std.mem.eql(u8, &id, &verified.archive.stream_id));
+        }
+        previous = verified.archive.stream_id;
+        const fd = try std.Io.Dir.cwd().openFile(io, path, .{});
+        defer fd.close(io);
+        var ring: Keyring = .{ .alloc = a, .io = io, .path = resolved[0] };
+        var pinned = try codec.IndexedFile.init(a, io, fd, ring.provider(), 4096, 4096);
+        defer pinned.deinit();
+        try std.testing.expectEqualStrings(companion, pinned.manifest.bytes);
+        var restored: [body.len]u8 = undefined;
+        try std.testing.expectEqual(body.len, try pinned.readAt(&restored, 0));
+        try std.testing.expectEqualStrings(body, &restored);
+    }
+
+    var bytes = try tmp.dir.readFileAlloc(io, paths[3], a, .limited(4096));
+    defer a.free(bytes);
+    std.mem.writeInt(u16, bytes[codec.magic.len..][0..2], @backingInt(codec.Cipher.xchacha20_poly1305), .little);
+    var source: std.Io.Reader = .fixed(bytes);
+    var ring: Keyring = .{ .alloc = a, .io = io, .path = resolved[0] };
+    try std.testing.expectError(error.InvalidEncryptedBackup, codec.verify(a, ring.provider(), &source, 4096));
 }
 
 test "encrypted backup stream stages bundled companion only after complete authentication" {

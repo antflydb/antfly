@@ -476,13 +476,34 @@ format, track the signer, verification key, and oldest supported
 verification version through rotation and restore.
 [Store-root migration](https://github.com/antflydb/antfly/pull/2007) · [NIST ML-DSA](https://csrc.nist.gov/pubs/fips/204/final)
 
-CNSA 2.0 specifies AES-256 for symmetric encryption. Current Lite
-pages, Lite redo and portable backup frames use XChaCha20-Poly1305.
-Encrypted LSM run blocks use AES-256-GCM and LSM WAL records use
-XChaCha20-Poly1305. A CNSA 2.0 deployment needs an AES-256 storage
-profile across the required paths, plus qualification of the deployed
-implementations and key and signature policies.
-[NSA CNSA 2.0 guidance](https://www.nsa.gov/Portals/75/documents/CNSA%20Suite%20documents%2009-2026/CSI_CNSA_2.0_FAQ_.pdf)
+CNSA 2.0 specifies AES-256 for symmetric encryption. Portable backup
+archives can use AES-256-GCM when created with `antfly backup encrypt`
+or exported with `antfly backup --out` and a keyring. Set
+`--cipher aes256-gcm` to select version 2. Version 1 uses
+XChaCha20-Poly1305 and remains the default for compatibility. Update
+recovery readers before creating version 2 archives. The backup stream
+authenticates the format version, frame positions, manifest and
+terminator. It derives a fresh AES key for each group of 4,096 frames
+from the wrapped stream key using HKDF-SHA-384.
+
+To migrate retained ciphertext without writing a plaintext archive, use
+`antfly backup rekey` with the target cipher. An ordinary rekey preserves
+the input cipher. Rewrap preserves both the cipher and the encrypted
+frames. Verify the migrated archive, check the reported `cipher`, and
+run a recovery drill before retiring the earlier copy or key.
+
+```sh
+antfly backup rekey --input old.afe --out migrated.afe \
+  --keyring old.json --new-keyring recovery.json --cipher aes256-gcm
+antfly backup verify --input migrated.afe --keyring recovery.json
+```
+
+This option covers archive frames. Lite pages, Lite redo and LSM WAL
+records use XChaCha20-Poly1305. Encrypted LSM run blocks select AES-256-GCM
+where supported. A CNSA 2.0 deployment also needs the AES-256 profile
+across the other required storage paths and wrapping implementations,
+and qualification of deployed key establishment and signature policies.
+[NSA CNSA 2.0 guidance](https://www.nsa.gov/Press-Room/Digital-Media-Center/Document-Gallery/igphoto/2003071836/)
 
 ### Use independent Lite database and backup keys
 

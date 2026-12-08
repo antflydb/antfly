@@ -258,7 +258,17 @@ def test_encrypted_backup_recovery_after_wrapping_key_rotation(tmp_path):
         old,
         "--new-keyring",
         new,
+        "--cipher",
+        "aes256-gcm",
     )
+
+    def cipher(path, key):
+        return json.loads(backup("verify", "--input", path, "--keyring", key).stdout)[
+            "cipher"
+        ]
+
+    assert cipher(original, old) == "xchacha20-poly1305"
+    assert cipher(rekeyed, new) == "aes256-gcm"
 
     def frames(path):
         raw = path.read_bytes()

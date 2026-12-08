@@ -21,6 +21,8 @@ const Keyring = @import("secret_keyring.zig").Keyring;
 const Allocator = std.mem.Allocator;
 const Dir = std.Io.Dir;
 
+pub const Cipher = codec.Cipher;
+
 pub const default_input_limit = 64 * 1024 * 1024 * 1024;
 
 pub const Verification = struct {
@@ -84,6 +86,10 @@ fn randomName(alloc: Allocator, io: std.Io, base: []const u8, label: []const u8)
 }
 
 pub fn encrypt(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, keyring_path: []const u8) !void {
+    return encryptWithCipher(alloc, io, input, output, keyring_path, .xchacha20_poly1305);
+}
+
+pub fn encryptWithCipher(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, keyring_path: []const u8, cipher: Cipher) !void {
     const cwd = Dir.cwd();
     const companion_path = try std.fmt.allocPrint(alloc, "{s}.manifest.json", .{input});
     defer alloc.free(companion_path);
@@ -96,13 +102,17 @@ pub fn encrypt(alloc: Allocator, io: std.Io, input: []const u8, output: []const 
         alloc.free(bytes);
     };
     if (manifest) |bytes| if (bytes.len == 0) return error.InvalidBackupManifest;
-    try encryptArchive(alloc, io, input, output, keyring_path, manifest orelse "", null);
+    try encryptArchiveWithCipher(alloc, io, input, output, keyring_path, manifest orelse "", null, cipher);
 }
 
 pub const Integrity = struct { size: u64, sha256: []const u8 };
 
 pub fn encryptArchive(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, keyring_path: []const u8, manifest: []const u8, expected: ?Integrity) !void {
-    try writeArchive(alloc, io, input, output, keyring_path, .{ .encrypt = .{ .manifest = manifest, .expected = expected } });
+    return encryptArchiveWithCipher(alloc, io, input, output, keyring_path, manifest, expected, .xchacha20_poly1305);
+}
+
+pub fn encryptArchiveWithCipher(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, keyring_path: []const u8, manifest: []const u8, expected: ?Integrity, cipher: Cipher) !void {
+    try writeArchive(alloc, io, input, output, keyring_path, .{ .encrypt = .{ .manifest = manifest, .expected = expected, .cipher = cipher } });
 }
 
 pub fn rewrap(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, old_keyring: []const u8, new_keyring: []const u8) !void {
@@ -110,13 +120,17 @@ pub fn rewrap(alloc: Allocator, io: std.Io, input: []const u8, output: []const u
 }
 
 pub fn rekey(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, old_keyring: []const u8, new_keyring: []const u8) !void {
-    try writeArchive(alloc, io, input, output, old_keyring, .{ .rekey = new_keyring });
+    return rekeyWithCipher(alloc, io, input, output, old_keyring, new_keyring, null);
+}
+
+pub fn rekeyWithCipher(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, old_keyring: []const u8, new_keyring: []const u8, cipher: ?Cipher) !void {
+    try writeArchive(alloc, io, input, output, old_keyring, .{ .rekey = .{ .new_keyring = new_keyring, .cipher = cipher } });
 }
 
 const Operation = union(enum) {
-    encrypt: struct { manifest: []const u8, expected: ?Integrity },
+    encrypt: struct { manifest: []const u8, expected: ?Integrity, cipher: Cipher },
     rewrap: []const u8,
-    rekey: []const u8,
+    rekey: struct { new_keyring: []const u8, cipher: ?Cipher },
 };
 
 fn writeArchive(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, keyring_path: []const u8, operation: Operation) !void {
@@ -141,19 +155,23 @@ fn writeArchive(alloc: Allocator, io: std.Io, input: []const u8, output: []const
     var limited = reader.interface.limited(.limited64(stat.size), &limit_buf);
     var extra: [1]u8 = undefined;
     switch (operation) {
-        inline .rewrap, .rekey => |new_path, action| {
+        .rewrap => |new_path| {
             var new: Keyring = .{ .alloc = alloc, .io = io, .path = new_path };
-            try @field(codec, @tagName(action))(alloc, io, ring.provider(), new.provider(), &limited.interface, &writer.interface, default_input_limit);
+            try codec.rewrap(alloc, io, ring.provider(), new.provider(), &limited.interface, &writer.interface, default_input_limit);
+        },
+        .rekey => |options| {
+            var new: Keyring = .{ .alloc = alloc, .io = io, .path = options.new_keyring };
+            try codec.rekeyWithCipher(alloc, io, ring.provider(), new.provider(), &limited.interface, &writer.interface, default_input_limit, options.cipher);
         },
         .encrypt => |options| if (options.expected) |identity| {
             var hash = std.crypto.hash.sha2.Sha256.init(.{});
             var hash_buffer: [8192]u8 = undefined;
             var hashed = limited.interface.hashed(&hash, &hash_buffer);
-            try codec.seal(alloc, io, ring.provider(), options.manifest, &hashed.reader, &writer.interface);
+            try codec.sealWithCipher(alloc, io, ring.provider(), options.cipher, options.manifest, &hashed.reader, &writer.interface);
             var digest: [32]u8 = undefined;
             hash.final(&digest);
             if (!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), identity.sha256)) return error.BackupArtifactIntegrityMismatch;
-        } else try codec.seal(alloc, io, ring.provider(), options.manifest, &limited.interface, &writer.interface),
+        } else try codec.sealWithCipher(alloc, io, ring.provider(), options.cipher, options.manifest, &limited.interface, &writer.interface),
     }
     if (limited.remaining != .nothing or try reader.interface.readSliceShort(&extra) != 0) return error.SourceFileChanged;
     try writer.end();
