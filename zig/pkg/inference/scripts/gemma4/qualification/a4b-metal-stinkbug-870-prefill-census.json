@@ -1,0 +1,302 @@
+{
+  "host": "Stinkbug",
+  "package": {
+    "sha256": "873a97539c2ffe4202c3847da01d009edcbc2dc9e4aaa0ff6a2a7bd0dab43e52",
+    "revision": "c65797ac33706cdf5edb2dcf9d34a4a14a7954b5",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig"
+  },
+  "runs": [
+    {
+      "case": "medium",
+      "arm": "pinned-fixed",
+      "cap": 32,
+      "exact": true,
+      "fresh_s": 5.010753292008303,
+      "prefill_ms": 719.63,
+      "decode_ms": 332.55,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+    },
+    {
+      "case": "medium",
+      "arm": "native-untraced",
+      "cap": 32,
+      "code": 0,
+      "fresh_s": 1.9033306669443846,
+      "diagnostics": [
+        "+2026-12-08T13:34:37Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b-rpc/gemma-4-26B_q4_0-it.gguf",
+        "metal_a4b_resident_decode: enabled"
+      ],
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "exact": true,
+      "timings": {
+        "load_model": 170,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 1,
+        "decode_setup": 0,
+        "generate": 1556,
+        "total": 1728,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 1,
+        "prefill_inner": 1098,
+        "decode_inner": 457,
+        "text_decode_inner": 0,
+        "total_inner": 1728
+      },
+      "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+      "common_prefix_tokens": 32
+    },
+    {
+      "case": "medium",
+      "arm": "native-traced",
+      "cap": 1,
+      "code": 0,
+      "fresh_s": 1.5316743749426678,
+      "diagnostics": [
+        "+2026-12-08T13:34:39Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b-rpc/gemma-4-26B_q4_0-it.gguf",
+        "metal_a4b_resident_decode: enabled"
+      ],
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "exact": true,
+      "timings": {
+        "load_model": 159,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 1,
+        "decode_setup": 0,
+        "generate": 1102,
+        "total": 1263,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 1,
+        "prefill_inner": 1102,
+        "decode_inner": 0,
+        "text_decode_inner": 0,
+        "total_inner": 1263
+      },
+      "output_sha256": "2abc85fb8f3c6d081899bc8d5c08904e0a129a4c6099c4b0d1451cf2611713b0",
+      "common_prefix_tokens": 1,
+      "diagnostic": {
+        "encoder_ms": {
+          "q6_k": 1.7574159999999999,
+          "other": 29.803373,
+          "mixed": 489.1139969999999,
+          "dense_q4": 30.278587999999996,
+          "normalization": 54.568459000000004,
+          "routing": 8.854925000000003,
+          "routed_q4": 283.29567199999997
+        },
+        "unsampled_encoders": {},
+        "dispatch_counts": {
+          "termite_q6_k_get_rows": 1,
+          "termite_apply_scale_1x": 31,
+          "termite_apply_rms_norm_rows": 241,
+          "termite_q4_0_linear_mm_sg": 5,
+          "termite_q4_0_pair_linear": 25,
+          "termite_apply_head_rms_rope": 60,
+          "termite_paged_f16_kv_seed": 30,
+          "paged_attention_f16_gqa2_fp32_ordered_value4": 25,
+          "termite_apply_rms_norm_add_scale_rows": 30,
+          "termite_apply_activation_multiply_1x": 30,
+          "termite_apply_linear_multi_row_tiled32_m16_f32": 30,
+          "termite_moe_route_select_tg_register": 30,
+          "index_expert_routes": 30,
+          "compact_expert_runs": 30,
+          "scatter_sorted_routes": 30,
+          "write_q4_projection_directory": 30,
+          "swap_q4_projection_dimensions": 30,
+          "prepare_eight_route_scatter": 30,
+          "q4_0_f32_routed_projection_32x64": 60,
+          "q4_0_routed_short_pair": 30,
+          "termite_apply_activation_1x": 30,
+          "termite_apply_multiply_1x": 30,
+          "q4_0_f32_grouped_projection_32x64": 30,
+          "q4_0_routed_short_projection": 30,
+          "termite_moe_scatter_add": 30,
+          "termite_apply_add_1x": 60,
+          "termite_q4_0_linear_mm_sg_aligned_tail": 150,
+          "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1": 5,
+          "termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1": 1
+        },
+        "first_dispatch": [
+          "termite_q6_k_get_rows"
+        ],
+        "last_dispatch": [
+          "termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1"
+        ],
+        "command_buffers": 34,
+        "gpu_buffer_union_ms": 897.995125153102,
+        "gpu_buffer_gaps_ms": 194.57641651388258,
+        "trace_sha256": "f2fcb65a42361e234c024ec38c9df32be281d43d5a55bce1fb9951db9ffeec7e"
+      }
+    },
+    {
+      "case": "medium",
+      "arm": "native-split-encoder-trace",
+      "cap": 1,
+      "code": 0,
+      "fresh_s": 1.4001096249558032,
+      "diagnostics": [
+        "+2026-12-08T13:34:41Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b-rpc/gemma-4-26B_q4_0-it.gguf",
+        "metal_a4b_resident_decode: enabled"
+      ],
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "exact": true,
+      "timings": {
+        "load_model": 160,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 1,
+        "decode_setup": 0,
+        "generate": 1063,
+        "total": 1225,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 1,
+        "prefill_inner": 1063,
+        "decode_inner": 0,
+        "text_decode_inner": 0,
+        "total_inner": 1225
+      },
+      "output_sha256": "2abc85fb8f3c6d081899bc8d5c08904e0a129a4c6099c4b0d1451cf2611713b0",
+      "common_prefix_tokens": 1,
+      "diagnostic": {
+        "encoder_ms": {
+          "q6_k": 1.754751,
+          "other": 35.23796599999998,
+          "mixed": 213.104831,
+          "normalization": 91.39479100000001,
+          "attention": 103.37200000000001,
+          "dense_q4": 159.20721300000008,
+          "routing": 8.821875999999998,
+          "routed_q4": 283.4911589999999
+        },
+        "unsampled_encoders": {},
+        "dispatch_counts": {
+          "termite_q6_k_get_rows": 1,
+          "termite_apply_scale_1x": 31,
+          "termite_apply_rms_norm_rows": 241,
+          "termite_q4_0_linear_mm_sg": 5,
+          "termite_q4_0_pair_linear": 25,
+          "termite_apply_head_rms_rope": 60,
+          "termite_paged_f16_kv_seed": 30,
+          "paged_attention_f16_gqa2_fp32_ordered_value4": 25,
+          "termite_apply_rms_norm_add_scale_rows": 30,
+          "termite_apply_activation_multiply_1x": 30,
+          "termite_apply_linear_multi_row_tiled32_m16_f32": 30,
+          "termite_moe_route_select_tg_register": 30,
+          "index_expert_routes": 30,
+          "compact_expert_runs": 30,
+          "scatter_sorted_routes": 30,
+          "write_q4_projection_directory": 30,
+          "swap_q4_projection_dimensions": 30,
+          "prepare_eight_route_scatter": 30,
+          "q4_0_f32_routed_projection_32x64": 60,
+          "q4_0_routed_short_pair": 30,
+          "termite_apply_activation_1x": 30,
+          "termite_apply_multiply_1x": 30,
+          "q4_0_f32_grouped_projection_32x64": 30,
+          "q4_0_routed_short_projection": 30,
+          "termite_moe_scatter_add": 30,
+          "termite_apply_add_1x": 60,
+          "termite_q4_0_linear_mm_sg_aligned_tail": 150,
+          "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1": 5,
+          "termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1": 1
+        },
+        "first_dispatch": [
+          "termite_q6_k_get_rows"
+        ],
+        "last_dispatch": [
+          "termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1"
+        ],
+        "command_buffers": 34,
+        "gpu_buffer_union_ms": 896.8135830946267,
+        "gpu_buffer_gaps_ms": 157.04000019468367,
+        "trace_sha256": "5477c972adb3e9f64754aa771fc25eff01c735086ca509a013ad1d589dc598b4"
+      }
+    },
+    {
+      "case": "medium",
+      "arm": "pinned-profile-control",
+      "cap": 1,
+      "prefill_ms": 675.48,
+      "stdout_sha256": "b28504a8a8903cfaa6377f5d0ff6f6bd887d1bb35c20d9469183a30e48a79d6a"
+    },
+    {
+      "case": "medium",
+      "arm": "pinned-traced",
+      "cap": 1,
+      "prefill_ms": 679.2,
+      "stdout_sha256": "b28504a8a8903cfaa6377f5d0ff6f6bd887d1bb35c20d9469183a30e48a79d6a",
+      "diagnostic": {
+        "encoder_ms": {
+          "mixed": 411.4984599999999,
+          "dense_q4": 216.85450500000007,
+          "attention": 30.007376999999995,
+          "other": 10.386585,
+          "routed_q4": 0.058540999999999996
+        },
+        "unsampled_encoders": {},
+        "dispatch_counts": {
+          "kernel_bin_fuse_f32_f32_f32": 122,
+          "kernel_rms_norm_mul_f32_4": 482,
+          "kernel_mul_mm_q4_0_f32": 404,
+          "kernel_rms_norm_f32_4": 60,
+          "kernel_rope_neox_f32": 120,
+          "kernel_set_rows_f32_i64_f16": 120,
+          "kernel_flash_attn_ext_blk": 60,
+          "kernel_flash_attn_ext_f16_dk256_dv256": 50,
+          "kernel_rms_norm_mul_add_f32_4": 120,
+          "kernel_bin_fuse_f32_f32_f32_4": 120,
+          "kernel_mul_mm_f32_f32": 58,
+          "kernel_topk_moe_f32": 60,
+          "kernel_mul_mm_id_map0_ne20_8": 116,
+          "kernel_mul_mm_id_zero": 116,
+          "kernel_mul_mm_id_q4_0_f32": 116,
+          "kernel_geglu_f32": 120,
+          "kernel_repeat_f32": 60,
+          "kernel_get_rows_f32": 64,
+          "kernel_moe_reduce_f32": 60,
+          "kernel_flash_attn_ext_f16_dk512_dv512": 10,
+          "kernel_mul_mv_f32_f32_4": 2,
+          "kernel_mul_mv_q4_0_f32": 6,
+          "kernel_mul_mv_id_q4_0_f32": 4,
+          "kernel_mul_mv_q6_K_f32": 2,
+          "kernel_unary_f32_f32_4": 6
+        },
+        "first_dispatch": [
+          "kernel_bin_fuse_f32_f32_f32",
+          "kernel_rms_norm_mul_f32_4"
+        ],
+        "last_dispatch": [
+          "kernel_get_rows_f32",
+          "kernel_bin_fuse_f32_f32_f32",
+          "kernel_moe_reduce_f32",
+          "kernel_rms_norm_mul_f32_4",
+          "kernel_rms_norm_mul_f32_4",
+          "kernel_bin_fuse_f32_f32_f32_4",
+          "kernel_rms_norm_mul_add_f32_4",
+          "kernel_bin_fuse_f32_f32_f32",
+          "kernel_rms_norm_mul_f32_4",
+          "kernel_mul_mv_q6_k_f32",
+          "kernel_unary_f32_f32_4",
+          "kernel_unary_f32_f32_4",
+          "kernel_unary_f32_f32_4"
+        ],
+        "command_buffers": 4,
+        "gpu_buffer_union_ms": 672.6722500752658,
+        "gpu_buffer_gaps_ms": 0.8465832797810435,
+        "trace_sha256": "2ca5ee5f41d38775d573605ab4bc043e3ecaee8eae2adbe1cca64cc63b69fb1d"
+      }
+    }
+  ],
+  "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "pinned_profile_sha256": "9796703e0fa45cb8d60ef55f3f6ecfc832dcb5cb9abec8a576fd46b84a10d3e7"
+}

@@ -1,0 +1,781 @@
+{
+  "attention": {
+    "host": "Stinkbug",
+    "package_sha256": "438d37173c92ec05b6e28dbd8d670b0829fc391bb60f4e93d7d79b7d37840440",
+    "scope": "870-row captured page-backed local attention, seven timed iterations per arm in forward and reverse order. The control already shares K and V across two adjacent queries. The 10% additional GPU dispatch screen was missed. No output differences.",
+    "option_definitions": {
+      "skip": [
+        "A4B_REPLAY_SKIP_MASKED_SCORE_GROUPS"
+      ],
+      "offsets": [
+        "A4B_REPLAY_VALUE_OFFSETS"
+      ],
+      "eight": [
+        "A4B_REPLAY_LOAD_EIGHT_VALUES"
+      ]
+    },
+    "cases": [
+      {
+        "capture": {
+          "physical_rows": 870,
+          "scratch": 12496,
+          "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+          "rows": 870,
+          "position": 0,
+          "kv_rows": 870
+        },
+        "capture_hashes": {
+          "q.f32": "9167ef1a9ec0914b47387a8a4efa83d6ba44da2de2a4a54f37b91ea46b395541",
+          "k.f16": "3661ac78711481d5030a52c60b6366e806881893cdf4cf1d176e7fc492cb9456",
+          "v.f16": "39f2d0a4eada8d389365643398406a23d0fbbe996cab61a36d95d9900ad35c65",
+          "output.f32": "af79dcb69bc61387737296dae5fd096c9ee6b64b3ec5cb5c5694113fcb86db07",
+          "pages.u32": "a0e97e38ec446337ce71bb1e78fe84881c5b80fb162b64b76cd12e7725ba0fcb",
+          "params.bin": "cdf814af1afeb9e0c878a7c6290f0a2d8401b1b429dec34e067092b9f6300834",
+          "precise.metal": "925ed9572ec2a06eb0ab145a4ca18e62680a12bd3116142847fa76ae10f65301"
+        },
+        "variant": "control",
+        "shader_sha256": "273149ffe6b63529c71228fdb71a9de94fadedb507646043c13f2327757c1ed8",
+        "timings": {
+          "gpu_ms": [
+            2.167249913327396,
+            2.1676250034943223,
+            2.1676666801795363,
+            2.1706250263378024,
+            2.162208314985037,
+            2.164458273909986,
+            2.167249913327396
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        }
+      },
+      {
+        "capture": {
+          "physical_rows": 870,
+          "scratch": 12496,
+          "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+          "rows": 870,
+          "position": 0,
+          "kv_rows": 870
+        },
+        "capture_hashes": {
+          "q.f32": "9167ef1a9ec0914b47387a8a4efa83d6ba44da2de2a4a54f37b91ea46b395541",
+          "k.f16": "3661ac78711481d5030a52c60b6366e806881893cdf4cf1d176e7fc492cb9456",
+          "v.f16": "39f2d0a4eada8d389365643398406a23d0fbbe996cab61a36d95d9900ad35c65",
+          "output.f32": "af79dcb69bc61387737296dae5fd096c9ee6b64b3ec5cb5c5694113fcb86db07",
+          "pages.u32": "a0e97e38ec446337ce71bb1e78fe84881c5b80fb162b64b76cd12e7725ba0fcb",
+          "params.bin": "cdf814af1afeb9e0c878a7c6290f0a2d8401b1b429dec34e067092b9f6300834",
+          "precise.metal": "925ed9572ec2a06eb0ab145a4ca18e62680a12bd3116142847fa76ae10f65301"
+        },
+        "variant": "skip",
+        "shader_sha256": "e26475b806377a02b24a1db571e558a226ba3db36673ae0dfa88c243e657435e",
+        "timings": {
+          "gpu_ms": [
+            2.1498333662748337,
+            2.14850006159395,
+            2.1453750086948276,
+            2.1512083476409316,
+            2.1459999261423945,
+            2.148583298549056,
+            2.1502500167116523
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        }
+      },
+      {
+        "capture": {
+          "physical_rows": 870,
+          "scratch": 12496,
+          "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+          "rows": 870,
+          "position": 0,
+          "kv_rows": 870
+        },
+        "capture_hashes": {
+          "q.f32": "9167ef1a9ec0914b47387a8a4efa83d6ba44da2de2a4a54f37b91ea46b395541",
+          "k.f16": "3661ac78711481d5030a52c60b6366e806881893cdf4cf1d176e7fc492cb9456",
+          "v.f16": "39f2d0a4eada8d389365643398406a23d0fbbe996cab61a36d95d9900ad35c65",
+          "output.f32": "af79dcb69bc61387737296dae5fd096c9ee6b64b3ec5cb5c5694113fcb86db07",
+          "pages.u32": "a0e97e38ec446337ce71bb1e78fe84881c5b80fb162b64b76cd12e7725ba0fcb",
+          "params.bin": "cdf814af1afeb9e0c878a7c6290f0a2d8401b1b429dec34e067092b9f6300834",
+          "precise.metal": "925ed9572ec2a06eb0ab145a4ca18e62680a12bd3116142847fa76ae10f65301"
+        },
+        "variant": "offsets",
+        "shader_sha256": "f0b18df494d9080f74b19b471726654f35021a2f895e0231b45cfa761d979417",
+        "timings": {
+          "gpu_ms": [
+            2.1118333097547293,
+            2.105250023305416,
+            2.110791625455022,
+            2.105874940752983,
+            2.1096665877848864,
+            2.1126249339431524,
+            2.1084999898448586
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        }
+      },
+      {
+        "capture": {
+          "physical_rows": 870,
+          "scratch": 12496,
+          "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+          "rows": 870,
+          "position": 0,
+          "kv_rows": 870
+        },
+        "capture_hashes": {
+          "q.f32": "9167ef1a9ec0914b47387a8a4efa83d6ba44da2de2a4a54f37b91ea46b395541",
+          "k.f16": "3661ac78711481d5030a52c60b6366e806881893cdf4cf1d176e7fc492cb9456",
+          "v.f16": "39f2d0a4eada8d389365643398406a23d0fbbe996cab61a36d95d9900ad35c65",
+          "output.f32": "af79dcb69bc61387737296dae5fd096c9ee6b64b3ec5cb5c5694113fcb86db07",
+          "pages.u32": "a0e97e38ec446337ce71bb1e78fe84881c5b80fb162b64b76cd12e7725ba0fcb",
+          "params.bin": "cdf814af1afeb9e0c878a7c6290f0a2d8401b1b429dec34e067092b9f6300834",
+          "precise.metal": "925ed9572ec2a06eb0ab145a4ca18e62680a12bd3116142847fa76ae10f65301"
+        },
+        "variant": "eight",
+        "shader_sha256": "b2962d5a55ac5c9c78540282c6983e12897f60fee502f93890ca672258fdfd74",
+        "timings": {
+          "gpu_ms": [
+            2.0432083401829004,
+            2.0425833063200116,
+            2.039458369836211,
+            2.0411249715834856,
+            2.040499937720597,
+            2.0433750469237566,
+            2.040916704572737
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        }
+      },
+      {
+        "capture": {
+          "physical_rows": 870,
+          "scratch": 12496,
+          "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+          "rows": 870,
+          "position": 0,
+          "kv_rows": 870
+        },
+        "capture_hashes": {
+          "q.f32": "9167ef1a9ec0914b47387a8a4efa83d6ba44da2de2a4a54f37b91ea46b395541",
+          "k.f16": "3661ac78711481d5030a52c60b6366e806881893cdf4cf1d176e7fc492cb9456",
+          "v.f16": "39f2d0a4eada8d389365643398406a23d0fbbe996cab61a36d95d9900ad35c65",
+          "output.f32": "af79dcb69bc61387737296dae5fd096c9ee6b64b3ec5cb5c5694113fcb86db07",
+          "pages.u32": "a0e97e38ec446337ce71bb1e78fe84881c5b80fb162b64b76cd12e7725ba0fcb",
+          "params.bin": "cdf814af1afeb9e0c878a7c6290f0a2d8401b1b429dec34e067092b9f6300834",
+          "precise.metal": "925ed9572ec2a06eb0ab145a4ca18e62680a12bd3116142847fa76ae10f65301"
+        },
+        "variant": "combined",
+        "shader_sha256": "006ce9f546db50bd3b7186a4791bc80e0cc82a773d8ea00b0251cded0234de02",
+        "timings": {
+          "gpu_ms": [
+            1.9641249673441052,
+            1.964791677892208,
+            1.9651249749585986,
+            1.9639999372884631,
+            1.964791677892208,
+            1.9633750198408961,
+            1.9645000575110316
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        }
+      },
+      {
+        "capture": {
+          "physical_rows": 870,
+          "scratch": 12496,
+          "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+          "rows": 870,
+          "position": 0,
+          "kv_rows": 870
+        },
+        "capture_hashes": {
+          "q.f32": "9167ef1a9ec0914b47387a8a4efa83d6ba44da2de2a4a54f37b91ea46b395541",
+          "k.f16": "3661ac78711481d5030a52c60b6366e806881893cdf4cf1d176e7fc492cb9456",
+          "v.f16": "39f2d0a4eada8d389365643398406a23d0fbbe996cab61a36d95d9900ad35c65",
+          "output.f32": "af79dcb69bc61387737296dae5fd096c9ee6b64b3ec5cb5c5694113fcb86db07",
+          "pages.u32": "a0e97e38ec446337ce71bb1e78fe84881c5b80fb162b64b76cd12e7725ba0fcb",
+          "params.bin": "cdf814af1afeb9e0c878a7c6290f0a2d8401b1b429dec34e067092b9f6300834",
+          "precise.metal": "925ed9572ec2a06eb0ab145a4ca18e62680a12bd3116142847fa76ae10f65301"
+        },
+        "variant": "combined",
+        "shader_sha256": "006ce9f546db50bd3b7186a4791bc80e0cc82a773d8ea00b0251cded0234de02",
+        "timings": {
+          "gpu_ms": [
+            1.9723750883713365,
+            1.9695833325386047,
+            1.9707082537934184,
+            1.972625032067299,
+            1.9717083778232336,
+            1.9721250282600522,
+            1.973374979570508
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        }
+      },
+      {
+        "capture": {
+          "physical_rows": 870,
+          "scratch": 12496,
+          "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+          "rows": 870,
+          "position": 0,
+          "kv_rows": 870
+        },
+        "capture_hashes": {
+          "q.f32": "9167ef1a9ec0914b47387a8a4efa83d6ba44da2de2a4a54f37b91ea46b395541",
+          "k.f16": "3661ac78711481d5030a52c60b6366e806881893cdf4cf1d176e7fc492cb9456",
+          "v.f16": "39f2d0a4eada8d389365643398406a23d0fbbe996cab61a36d95d9900ad35c65",
+          "output.f32": "af79dcb69bc61387737296dae5fd096c9ee6b64b3ec5cb5c5694113fcb86db07",
+          "pages.u32": "a0e97e38ec446337ce71bb1e78fe84881c5b80fb162b64b76cd12e7725ba0fcb",
+          "params.bin": "cdf814af1afeb9e0c878a7c6290f0a2d8401b1b429dec34e067092b9f6300834",
+          "precise.metal": "925ed9572ec2a06eb0ab145a4ca18e62680a12bd3116142847fa76ae10f65301"
+        },
+        "variant": "eight",
+        "shader_sha256": "b2962d5a55ac5c9c78540282c6983e12897f60fee502f93890ca672258fdfd74",
+        "timings": {
+          "gpu_ms": [
+            2.045749919489026,
+            2.0433750469237566,
+            2.0409582648426294,
+            2.043624990619719,
+            2.0469583105295897,
+            2.0430833101272583,
+            2.0432083401829004
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        }
+      },
+      {
+        "capture": {
+          "physical_rows": 870,
+          "scratch": 12496,
+          "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+          "rows": 870,
+          "position": 0,
+          "kv_rows": 870
+        },
+        "capture_hashes": {
+          "q.f32": "9167ef1a9ec0914b47387a8a4efa83d6ba44da2de2a4a54f37b91ea46b395541",
+          "k.f16": "3661ac78711481d5030a52c60b6366e806881893cdf4cf1d176e7fc492cb9456",
+          "v.f16": "39f2d0a4eada8d389365643398406a23d0fbbe996cab61a36d95d9900ad35c65",
+          "output.f32": "af79dcb69bc61387737296dae5fd096c9ee6b64b3ec5cb5c5694113fcb86db07",
+          "pages.u32": "a0e97e38ec446337ce71bb1e78fe84881c5b80fb162b64b76cd12e7725ba0fcb",
+          "params.bin": "cdf814af1afeb9e0c878a7c6290f0a2d8401b1b429dec34e067092b9f6300834",
+          "precise.metal": "925ed9572ec2a06eb0ab145a4ca18e62680a12bd3116142847fa76ae10f65301"
+        },
+        "variant": "offsets",
+        "shader_sha256": "f0b18df494d9080f74b19b471726654f35021a2f895e0231b45cfa761d979417",
+        "timings": {
+          "gpu_ms": [
+            2.1132499678060412,
+            2.1147083025425673,
+            2.111750072799623,
+            2.111749956384301,
+            2.1092083770781755,
+            2.1105000050738454,
+            2.1103749750182033
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        }
+      },
+      {
+        "capture": {
+          "physical_rows": 870,
+          "scratch": 12496,
+          "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+          "rows": 870,
+          "position": 0,
+          "kv_rows": 870
+        },
+        "capture_hashes": {
+          "q.f32": "9167ef1a9ec0914b47387a8a4efa83d6ba44da2de2a4a54f37b91ea46b395541",
+          "k.f16": "3661ac78711481d5030a52c60b6366e806881893cdf4cf1d176e7fc492cb9456",
+          "v.f16": "39f2d0a4eada8d389365643398406a23d0fbbe996cab61a36d95d9900ad35c65",
+          "output.f32": "af79dcb69bc61387737296dae5fd096c9ee6b64b3ec5cb5c5694113fcb86db07",
+          "pages.u32": "a0e97e38ec446337ce71bb1e78fe84881c5b80fb162b64b76cd12e7725ba0fcb",
+          "params.bin": "cdf814af1afeb9e0c878a7c6290f0a2d8401b1b429dec34e067092b9f6300834",
+          "precise.metal": "925ed9572ec2a06eb0ab145a4ca18e62680a12bd3116142847fa76ae10f65301"
+        },
+        "variant": "skip",
+        "shader_sha256": "e26475b806377a02b24a1db571e558a226ba3db36673ae0dfa88c243e657435e",
+        "timings": {
+          "gpu_ms": [
+            2.1505416370928288,
+            2.1548749646171927,
+            2.1508332574740052,
+            2.1533749531954527,
+            2.153625013306737,
+            2.1504999604076147,
+            2.150083309970796
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        }
+      },
+      {
+        "capture": {
+          "physical_rows": 870,
+          "scratch": 12496,
+          "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+          "rows": 870,
+          "position": 0,
+          "kv_rows": 870
+        },
+        "capture_hashes": {
+          "q.f32": "9167ef1a9ec0914b47387a8a4efa83d6ba44da2de2a4a54f37b91ea46b395541",
+          "k.f16": "3661ac78711481d5030a52c60b6366e806881893cdf4cf1d176e7fc492cb9456",
+          "v.f16": "39f2d0a4eada8d389365643398406a23d0fbbe996cab61a36d95d9900ad35c65",
+          "output.f32": "af79dcb69bc61387737296dae5fd096c9ee6b64b3ec5cb5c5694113fcb86db07",
+          "pages.u32": "a0e97e38ec446337ce71bb1e78fe84881c5b80fb162b64b76cd12e7725ba0fcb",
+          "params.bin": "cdf814af1afeb9e0c878a7c6290f0a2d8401b1b429dec34e067092b9f6300834",
+          "precise.metal": "925ed9572ec2a06eb0ab145a4ca18e62680a12bd3116142847fa76ae10f65301"
+        },
+        "variant": "control",
+        "shader_sha256": "273149ffe6b63529c71228fdb71a9de94fadedb507646043c13f2327757c1ed8",
+        "timings": {
+          "gpu_ms": [
+            2.163124969229102,
+            2.173208398744464,
+            2.164500067010522,
+            2.1633750293403864,
+            2.1712916204705834,
+            2.16458342038095,
+            2.1641249768435955
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        }
+      }
+    ]
+  },
+  "projection": {
+    "host": "Wolfspider",
+    "scope": "Two expert projections per timed arm, with captured 896-row and 166-row routing, FP32 activations and the real Q4_0 gate and up weights. Compare dispatch orders with identical SIMD tiles and outputs. One, two or four neighboring output-column tiles are issued per routed row tile. The tail check counts only matrix-routed experts.",
+    "cases": [
+      {
+        "bench.mm": "5f42d8a50c6a4f3022e53d745b00470ea841968c5c4878dddb3aabeb2defe050",
+        "screen.metal": "908a41a2369e8ffd3c1b5c72250cdd398a2343057e60f61eec99bdbf55bf734c",
+        "arm": "1-columns-per-tile",
+        "cases": [
+          {
+            "rows": 896,
+            "fixtures": {
+              "pair-probe-u32-896.bin": "efcb7c27b6a0cf1c6acce524bf391373013ee0ac3bed8ff302d67645c973a0c8",
+              "pair-probe-hidden-896.bin": "e5102d51c8c814ca2bd2da5a2d16751be701b0bffd832b7b65490dbef51172ef"
+            },
+            "exact_words_per_pair": 9995392,
+            "paired_gpu_ms": [
+              [
+                6.694875,
+                6.1035
+              ],
+              [
+                6.142875,
+                6.084792
+              ],
+              [
+                6.15725,
+                6.38525
+              ],
+              [
+                6.103167,
+                6.086875
+              ],
+              [
+                6.106125,
+                6.087917
+              ],
+              [
+                6.1045,
+                6.54875
+              ],
+              [
+                6.102583,
+                6.085125
+              ],
+              [
+                6.467792,
+                6.081042
+              ],
+              [
+                6.104875,
+                6.086875
+              ],
+              [
+                6.099667,
+                6.084417
+              ],
+              [
+                6.464667,
+                6.11425
+              ],
+              [
+                6.103,
+                6.0835
+              ]
+            ],
+            "paired_median_change_percent": -0.29651936030745674
+          },
+          {
+            "rows": 166,
+            "fixtures": {
+              "pair-probe-u32-166.bin": "b69df6d1ddb32a6d0673094546daa99b3a00a103ec5bf30844da2bf04383b4cc",
+              "pair-probe-hidden-166.bin": "0d5a7d8da577a31c159f59ce19acc6d4413b6215841cadda7fb07ded6e1e1c12"
+            },
+            "exact_words_per_pair": 1712128,
+            "paired_gpu_ms": [
+              [
+                1.461167,
+                1.489625
+              ],
+              [
+                1.430083,
+                1.492125
+              ],
+              [
+                1.461958,
+                1.49225
+              ],
+              [
+                1.461083,
+                1.494125
+              ],
+              [
+                1.430875,
+                1.490542
+              ],
+              [
+                1.626583,
+                1.49225
+              ],
+              [
+                1.433292,
+                1.49475
+              ],
+              [
+                1.46275,
+                1.496708
+              ],
+              [
+                1.462625,
+                1.49475
+              ],
+              [
+                1.464375,
+                1.492208
+              ],
+              [
+                1.43,
+                1.492625
+              ],
+              [
+                1.430959,
+                1.490167
+              ]
+            ],
+            "paired_median_change_percent": 2.2914954283952294
+          }
+        ]
+      },
+      {
+        "bench.mm": "154a844e2037e1cd66400d8328287f7f8baef990febf88a3dab4f7facb67deba",
+        "screen.metal": "c1b72e43b894035f75fa802f493ffc782b33692457345b7b1930c620d1747f08",
+        "arm": "2-columns-per-tile",
+        "cases": [
+          {
+            "rows": 896,
+            "fixtures": {
+              "pair-probe-u32-896.bin": "efcb7c27b6a0cf1c6acce524bf391373013ee0ac3bed8ff302d67645c973a0c8",
+              "pair-probe-hidden-896.bin": "e5102d51c8c814ca2bd2da5a2d16751be701b0bffd832b7b65490dbef51172ef"
+            },
+            "exact_words_per_pair": 9995392,
+            "paired_gpu_ms": [
+              [
+                6.2815,
+                6.148625
+              ],
+              [
+                6.518542,
+                6.17175
+              ],
+              [
+                6.10575,
+                6.168375
+              ],
+              [
+                6.1005,
+                6.150292
+              ],
+              [
+                6.502458,
+                6.151375
+              ],
+              [
+                6.102667,
+                6.14725
+              ],
+              [
+                6.10225,
+                6.37075
+              ],
+              [
+                6.10175,
+                6.163958
+              ],
+              [
+                6.100958,
+                6.14725
+              ],
+              [
+                6.340667,
+                6.152375
+              ],
+              [
+                6.102417,
+                6.145625
+              ],
+              [
+                6.097375,
+                6.148125
+              ]
+            ],
+            "paired_median_change_percent": 0.744657764485146
+          },
+          {
+            "rows": 166,
+            "fixtures": {
+              "pair-probe-u32-166.bin": "b69df6d1ddb32a6d0673094546daa99b3a00a103ec5bf30844da2bf04383b4cc",
+              "pair-probe-hidden-166.bin": "0d5a7d8da577a31c159f59ce19acc6d4413b6215841cadda7fb07ded6e1e1c12"
+            },
+            "exact_words_per_pair": 1712128,
+            "paired_gpu_ms": [
+              [
+                1.460667,
+                1.526375
+              ],
+              [
+                1.463625,
+                1.497333
+              ],
+              [
+                1.464292,
+                1.497667
+              ],
+              [
+                1.43125,
+                1.527625
+              ],
+              [
+                1.464125,
+                1.527
+              ],
+              [
+                1.430042,
+                1.492875
+              ],
+              [
+                1.432667,
+                1.857417
+              ],
+              [
+                1.430125,
+                1.49775
+              ],
+              [
+                1.462292,
+                1.497625
+              ],
+              [
+                1.4655,
+                1.530458
+              ],
+              [
+                1.464625,
+                1.497042
+              ],
+              [
+                1.461375,
+                1.52675
+              ]
+            ],
+            "paired_median_change_percent": 4.413133708873829
+          }
+        ]
+      },
+      {
+        "bench.mm": "b4065f13574a647e7cb767decf222592159490ecef17c34d1d90568759c62c81",
+        "screen.metal": "3d9fcd64a95fed9e609b862edd0d2f98fbcdd4dfcb36171677a0058742cc7aad",
+        "arm": "4-columns-per-tile",
+        "cases": [
+          {
+            "rows": 896,
+            "fixtures": {
+              "pair-probe-u32-896.bin": "efcb7c27b6a0cf1c6acce524bf391373013ee0ac3bed8ff302d67645c973a0c8",
+              "pair-probe-hidden-896.bin": "e5102d51c8c814ca2bd2da5a2d16751be701b0bffd832b7b65490dbef51172ef"
+            },
+            "exact_words_per_pair": 9995392,
+            "paired_gpu_ms": [
+              [
+                7.571125,
+                7.147042
+              ],
+              [
+                6.9945,
+                7.271542
+              ],
+              [
+                7.52475,
+                6.819333
+              ],
+              [
+                6.541792,
+                6.8435
+              ],
+              [
+                6.56325,
+                6.974083
+              ],
+              [
+                6.101,
+                6.146625
+              ],
+              [
+                6.101875,
+                6.150667
+              ],
+              [
+                6.10375,
+                6.496625
+              ],
+              [
+                6.102417,
+                6.149625
+              ],
+              [
+                6.511958,
+                6.143375
+              ],
+              [
+                6.103,
+                6.148167
+              ],
+              [
+                6.102792,
+                6.147667
+              ]
+            ],
+            "paired_median_change_percent": 0.7607116715061202
+          },
+          {
+            "rows": 166,
+            "fixtures": {
+              "pair-probe-u32-166.bin": "b69df6d1ddb32a6d0673094546daa99b3a00a103ec5bf30844da2bf04383b4cc",
+              "pair-probe-hidden-166.bin": "0d5a7d8da577a31c159f59ce19acc6d4413b6215841cadda7fb07ded6e1e1c12"
+            },
+            "exact_words_per_pair": 1712128,
+            "paired_gpu_ms": [
+              [
+                1.458333,
+                1.5285
+              ],
+              [
+                1.430208,
+                1.4945
+              ],
+              [
+                1.42725,
+                1.513125
+              ],
+              [
+                1.464375,
+                1.738958
+              ],
+              [
+                1.457417,
+                1.496
+              ],
+              [
+                1.432042,
+                1.49575
+              ],
+              [
+                1.460917,
+                1.495792
+              ],
+              [
+                1.463542,
+                1.493875
+              ],
+              [
+                1.431375,
+                1.496625
+              ],
+              [
+                1.495917,
+                1.496625
+              ],
+              [
+                1.432208,
+                1.530125
+              ],
+              [
+                1.429,
+                1.496667
+              ]
+            ],
+            "paired_median_change_percent": 4.526922016822354
+          }
+        ]
+      }
+    ]
+  }
+}

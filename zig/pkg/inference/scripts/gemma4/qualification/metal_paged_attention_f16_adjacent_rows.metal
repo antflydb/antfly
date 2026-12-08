@@ -62,7 +62,15 @@ kernel void replay_paged_f16_adjacent_rows(
 #if defined(A4B_REPLAY_FUSED_MAX)
     float4 largest = invalid;
 #endif
-    for (uint base = aligned; base < end.y; base += groups) {
+#if defined(A4B_REPLAY_SKIP_MASKED_SCORE_GROUPS)
+    // Initialize the aligned prefix for the unchanged denominator tree.
+    // None of these groups can contribute a K dot for either query row.
+    const uint score_begin = (begin.x / groups) * groups;
+    if (aligned + tid < score_begin) weights[tid] = float4(invalid);
+#else
+    const uint score_begin = aligned;
+#endif
+    for (uint base = score_begin; base < end.y; base += groups) {
         const uint key = base + subgroup;
         const bool2 visible = (key >= begin) & (key < end);
         const uint token = any(visible) ? antfly_paged_attention_1x_page_token(page_table, p, key) : 0xffffffffu;
@@ -84,7 +92,12 @@ kernel void replay_paged_f16_adjacent_rows(
             weights[key - aligned] = select(float4(invalid), scores, valid);
 #endif
 #if !defined(A4B_REPLAY_PAGE_VALUES)
-            physical[key - aligned] = token == 0xffffffffu ? 0u : token;
+            const uint mapped = token == 0xffffffffu ? 0u : token;
+#if defined(A4B_REPLAY_VALUE_OFFSETS)
+            physical[key - aligned] = mapped * p.v_row_stride;
+#else
+            physical[key - aligned] = mapped;
+#endif
 #endif
         }
     }
@@ -159,17 +172,27 @@ kernel void replay_paged_f16_adjacent_rows(
     }
 #else
     uint key = begin.x - aligned;
-    for (; key + 4u <= span; key += 4u) {
-        float values[4];
-        for (uint j = 0; j < 4u; ++j) values[j] = float(v[physical[key + j] * p.v_row_stride]);
-        for (uint j = 0; j < 4u; ++j) {
+#if defined(A4B_REPLAY_VALUE_OFFSETS)
+    const uint stride = 1u;
+#else
+    const uint stride = p.v_row_stride;
+#endif
+#if defined(A4B_REPLAY_LOAD_EIGHT_VALUES)
+    constexpr uint value_batch = 8u;
+#else
+    constexpr uint value_batch = 4u;
+#endif
+    for (; key + value_batch <= span; key += value_batch) {
+        float values[value_batch];
+        for (uint j = 0; j < value_batch; ++j) values[j] = float(v[physical[key + j] * stride]);
+        for (uint j = 0; j < value_batch; ++j) {
             const float4 w = weights[key + j];
             result += w * select(float4(values[j]), float4(0.0f), w == 0.0f);
         }
     }
     for (; key < span; ++key) {
         const float4 w = weights[key];
-        const float value = float(v[physical[key] * p.v_row_stride]);
+        const float value = float(v[physical[key] * stride]);
         result += w * select(float4(value), float4(0.0f), w == 0.0f);
     }
 #endif
