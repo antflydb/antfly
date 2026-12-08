@@ -49,5 +49,39 @@
   "flags_four_values_arm": {
     "ANTFLY_INFERENCE_METAL_PREFILL_FOUR_VALUES": "1"
   },
-  "single_screen_prefill_reduction": 0.09184726522187825
+  "single_screen_prefill_reduction": 0.09184726522187825,
+  "separate_packed_rms_screen": {
+    "flags_both_arms": {
+      "--prefill-chunk-size": 896,
+      "ANTFLY_INFERENCE_METAL_DEVICE_PREFILL_ROUTES": "1",
+      "ANTFLY_INFERENCE_METAL_PREFILL_FOUR_VALUES": "1"
+    },
+    "additional_packed_rms_flag": {
+      "ANTFLY_INFERENCE_METAL_PREFILL_PACKED_RMS": "1"
+    },
+    "runs": [
+      {
+        "arm": "native-device",
+        "prefill_ms": 10572.0,
+        "decode_ms": 2116.0,
+        "fresh_s": 12.917322042048909,
+        "reported_offload": null,
+        "residency": "streamed",
+        "frozen_prefix": 16,
+        "frozen_positions": 16,
+        "output_ids_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab"
+      },
+      {
+        "arm": "native-packed-rms",
+        "prefill_ms": 9493.0,
+        "decode_ms": 2120.0,
+        "fresh_s": 13.829532208968885,
+        "reported_offload": null,
+        "residency": "streamed",
+        "frozen_prefix": 16,
+        "frozen_positions": 16,
+        "output_ids_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab"
+      }
+    ]
+  }
 }
