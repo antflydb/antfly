@@ -74,6 +74,22 @@ class PageRepairTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "omitted a verified serving revision"):
             make_batch(self.plan, self.result)
 
+    def test_explicit_pin_accepts_matching_configured_attribution(self):
+        revision = "a" * 40
+        self.plan["reader"] = self.result["model"] = "reader:safetensors@" + revision
+        for item in self.result["data"]:
+            item["reader_attribution"] = {
+                "model": "reader:safetensors",
+                "revision": revision,
+                "revision_source": "configured",
+            }
+        (row,) = make_batch(self.plan, self.result)["transforms"]
+        (page,) = row["operations"][0]["value"]["value"]["units"]
+        self.assertEqual(page["reader_revision"], revision)
+        self.result["data"][0]["reader_attribution"]["revision"] = "b" * 40
+        with self.assertRaisesRegex(ValueError, "different revision than requested"):
+            make_batch(self.plan, self.result)
+
     def test_unknown_completion_at_cap_and_reported_truncation_are_rejected(self):
         del self.result["data"][0]["status"]
         self.result["usage"]["completion_tokens"] = 1

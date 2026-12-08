@@ -1099,6 +1099,14 @@ producer JSON, accepted records and `load.json` checkpoints. Subsequent runs can
 reuse that verified binding; append states can inherit it from `--accepted-state`.
 Model, source recipe, page-window or table-identity changes are still rejected.
 
+The current hosted example selectors apply when creating a table. To resume or
+append to a table created with an explicit model revision, use its original
+`--reader-config` or `--transcriber-config`. If the table used the earlier
+implicit Whisper default, pass the
+[original Whisper configuration](https://github.com/antflydb/antfly/blob/4ed711f50dbd201a34c2d6cf7254b0c2a3889376/examples/grepstein/whisper-transcriber.example.json)
+as `--transcriber-config`. This verifies the existing recipe and preserves its
+checkpoints.
+
 Changing a reader file alone does not update an existing table's execution
 policy. Use artifact PUT to set `execution.max_output_tokens_per_item`, preserving
 the stored producer, then an explicit incomplete-only reprocess job if needed.

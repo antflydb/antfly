@@ -12121,7 +12121,7 @@ pub const Node = struct {
                     allocator.free(results);
                 }
                 try execution_control.check();
-                return qwen3VlEncodedReadBatchResult(allocator, results, request.images);
+                return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, try qwen3VlEncodedReadBatchResult(allocator, results, request.images));
             }
         }
 
@@ -12138,7 +12138,7 @@ pub const Node = struct {
             broker_deadline,
             cancellation,
             execution_control,
-        )) |broker_batch| return broker_batch;
+        )) |broker_batch| return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, broker_batch);
 
         // Direct batches acquire their full execution lease here. Singleton
         // native-batch candidates above are admitted once by the broker leader
@@ -12149,7 +12149,7 @@ pub const Node = struct {
         const image_datas = try allocator.alloc([]const u8, request.images.len);
         defer allocator.free(image_datas);
         for (request.images, 0..) |image, i| image_datas[i] = image.bytes;
-        return try self.runReadImageBatchReportedDirect(
+        const batch = try self.runReadImageBatchReportedDirect(
             allocator,
             model_path,
             image_datas,
@@ -12161,6 +12161,7 @@ pub const Node = struct {
             null,
             execution_control,
         );
+        return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, batch);
     }
 
     fn tryReadEncodedImagesViaBroker(
@@ -12421,7 +12422,7 @@ pub const Node = struct {
             broker_deadline,
             cancellation,
             execution_control,
-        )) |broker_batch| return broker_batch;
+        )) |broker_batch| return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, broker_batch);
 
         try self.reserveAdmissionUnits(required_units);
         defer self.releaseSlotUnits(required_units);
@@ -12436,10 +12437,12 @@ pub const Node = struct {
             null,
             execution_control,
         );
-        errdefer batch.deinit(allocator);
-        if (cancellation.isCancelled()) return error.Canceled;
-        try ensureDirectEmbeddingDeadline(deadline_ns);
-        return batch;
+        {
+            errdefer batch.deinit(allocator);
+            if (cancellation.isCancelled()) return error.Canceled;
+            try ensureDirectEmbeddingDeadline(deadline_ns);
+        }
+        return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, batch);
     }
 
     const BorrowedReadControl = struct {
@@ -24591,11 +24594,11 @@ pub const Node = struct {
         revision: ?[]const u8,
     };
 
-    fn installedModelAttribution(self: *Node, a: std.mem.Allocator, selection: ResolvedModel) !?InstalledModelAttribution {
+    fn installedModelAttribution(self: *Node, a: std.mem.Allocator, selection: ResolvedModel, supplied_io: ?std.Io) !?InstalledModelAttribution {
         const publication = selection.publication orelse return null;
         var owned_io: ?std.Io.Threaded = null;
         defer if (owned_io) |*owned| owned.deinit();
-        const io = self.inferenceIo(a, null, &owned_io);
+        const io = self.inferenceIo(a, supplied_io, &owned_io);
         const receipts = @import("../registry/managed_receipt.zig");
         const receipt = try receipts.sourceForGeneration(a, io, selection.path, publication);
         defer receipt.deinit();
@@ -24608,7 +24611,7 @@ pub const Node = struct {
     }
 
     fn completeExtractionAttribution(self: *Node, a: std.mem.Allocator, attribution: document_contract.ExtractionAttribution, selection: ResolvedModel) !document_contract.ExtractionAttribution {
-        const installed = (self.installedModelAttribution(a, selection) catch |err| switch (err) {
+        const installed = (self.installedModelAttribution(a, selection, null) catch |err| switch (err) {
             error.ModelArtifactsChanging => return error.DocumentModelRevisionMismatch,
             else => return err,
         }) orelse return attribution;
@@ -24621,10 +24624,55 @@ pub const Node = struct {
         return result;
     }
 
-    fn installedReaderAttribution(self: *Node, a: std.mem.Allocator, selection: ResolvedModel) !@FieldType(api.ReadObject, "reader_attribution") {
-        const installed = (try self.installedModelAttribution(a, selection)) orelse return .absent;
+    fn installedReaderAttribution(self: *Node, a: std.mem.Allocator, io: ?std.Io, selection: ResolvedModel) !@FieldType(api.ReadObject, "reader_attribution") {
+        const installed = (try self.installedModelAttribution(a, selection, io)) orelse return .absent;
         const revision = installed.revision orelse return .absent;
         return .{ .value = .{ .model = installed.model, .revision = revision, .revision_source = "verified_installation" } };
+    }
+
+    fn attributeLinkedReadBatch(self: *Node, allocator: std.mem.Allocator, selection: ResolvedModel, control: InferenceExecutionControl, supplied: readers_api.BatchResult) !readers_api.BatchResult {
+        var batch = supplied;
+        errdefer batch.deinit(allocator);
+        try control.check();
+        if (selection.publication == null) return batch;
+        for (batch.items) |item| {
+            if (item.completion == .complete) break;
+        } else return batch;
+        var scratch = std.heap.ArenaAllocator.init(allocator);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const attribution = try self.installedReaderAttribution(a, control.io, selection);
+        if (attribution == .value) try attachLinkedReadAttribution(allocator, a, batch.items, attribution.value);
+        try control.check();
+        return batch;
+    }
+
+    fn attachLinkedReadAttribution(allocator: std.mem.Allocator, scratch: std.mem.Allocator, items: []readers_api.Result, attribution: api.ReaderAttribution) !void {
+        // The linked producers generate object JSON. Append the same receipt to
+        // each complete result without parsing or rebuilding its OCR structure.
+        if (items.len == 0) return;
+        const encoded = try std.json.Stringify.valueAlloc(scratch, attribution, .{});
+        const field = ",\"reader_attribution\":";
+        for (items) |*item| {
+            if (item.completion != .complete) continue;
+            if (item.document_json) |document| {
+                if (document.len < 3 or document[0] != '{' or document[document.len - 1] != '}')
+                    return error.InvalidDocumentModelResult;
+                const start = document.len - 1;
+                const size = try std.math.add(usize, document.len, field.len + encoded.len);
+                const owned = try allocator.realloc(@constCast(document), size);
+                @memcpy(owned[start..][0..field.len], field);
+                @memcpy(owned[start + field.len ..][0..encoded.len], encoded);
+                owned[size - 1] = '}';
+                item.document_json = owned;
+            } else {
+                item.document_json = try std.json.Stringify.valueAlloc(allocator, .{
+                    .text = item.text,
+                    .status = "complete",
+                    .reader_attribution = attribution,
+                }, .{});
+            }
+        }
     }
 
     fn annotateNativeExtraction(self: *Node, alloc: std.mem.Allocator, json: []u8, model: []const u8, selection: ResolvedModel, limit: usize) ![]u8 {
@@ -25882,7 +25930,7 @@ pub const Node = struct {
         defer arena.deinit();
         const alloc = arena.allocator();
 
-        const reader_attribution = self.installedReaderAttribution(alloc, model_path_selection) catch |err| switch (err) {
+        const reader_attribution = self.installedReaderAttribution(alloc, ctx.io, model_path_selection) catch |err| switch (err) {
             error.ModelArtifactsChanging => return modelLoadFailureResponse(ctx, err),
             else => return err,
         };
@@ -61049,6 +61097,41 @@ test "model selection cache reuses inventory and detects managed publications" {
     try std.testing.expect((try cache.resolve(a, io, root, "acme/demo:gguf:Q4_0@ffffffffffffffffffffffffffffffffffffffff", "generators")) == null);
 }
 
+test "linked reader attribution preserves structured results and excludes incomplete pages" {
+    const Check = struct {
+        fn run(a: std.mem.Allocator) !void {
+            var items: [3]readers_api.Result = undefined;
+            var count: usize = 0;
+            defer for (items[0..count]) |*item| readers_api.deinitResult(a, item);
+            for (&items) |*item| {
+                item.* = .{ .text = try a.dupe(u8, "42.50") };
+                count += 1;
+            }
+            items[1].document_json = try a.dupe(u8,
+                \\{"text":"42.50","status":"complete","fields":{"total":"42.50"}}
+            );
+            items[2].completion = .length;
+            var scratch = std.heap.ArenaAllocator.init(a);
+            defer scratch.deinit();
+            const revision = "0123456789abcdef0123456789abcdef01234567";
+            try Node.attachLinkedReadAttribution(a, scratch.allocator(), &items, .{
+                .model = "acme/reader:safetensors",
+                .revision = revision,
+                .revision_source = "verified_installation",
+            });
+            for (items[0..2], 0..) |item, index| {
+                var json = try std.json.parseFromSlice(std.json.Value, a, item.document_json.?, .{});
+                defer json.deinit();
+                try std.testing.expectEqualStrings(item.text, json.value.object.get("text").?.string);
+                try std.testing.expectEqualStrings(revision, json.value.object.get("reader_attribution").?.object.get("revision").?.string);
+                if (index == 1) try std.testing.expectEqualStrings("42.50", json.value.object.get("fields").?.object.get("total").?.string);
+            }
+            try std.testing.expect(items[2].document_json == null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+}
+
 test "extractor attribution keeps a verified installation distinct from the request alias" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -61073,12 +61156,12 @@ test "extractor attribution keeps a verified installation distinct from the requ
     try std.testing.expect(unmanaged_json.object.get("model_attribution").?.object.get("identity") == null);
 
     const selected: ResolvedModel = .{ .path = path, .publication = installation.publication_generation };
-    const reader = (try node.installedReaderAttribution(a, selected)).value;
+    const reader = (try node.installedReaderAttribution(a, io, selected)).value;
     try std.testing.expectEqualStrings("acme/demo:gguf:Q4_0", reader.model);
     try std.testing.expectEqualStrings(revision, reader.revision);
     try std.testing.expectEqualStrings("verified_installation", reader.revision_source);
-    try std.testing.expectError(error.ModelArtifactsChanging, node.installedReaderAttribution(a, .{ .path = path, .publication = @splat(0) }));
-    try std.testing.expect((try node.installedReaderAttribution(a, .{ .path = path, .publication = null })) == .absent);
+    try std.testing.expectError(error.ModelArtifactsChanging, node.installedReaderAttribution(a, io, .{ .path = path, .publication = @splat(0) }));
+    try std.testing.expect((try node.installedReaderAttribution(a, io, .{ .path = path, .publication = null })) == .absent);
     try selected.requireConstraint(selected.binding());
     try std.testing.expectError(error.ModelArtifactsChanging, selected.requireConstraint(selected.withPath("/another-extractor").binding()));
     try std.testing.expectError(error.ModelArtifactsChanging, selected.requireConstraint((ResolvedModel{ .path = path, .publication = null }).binding()));

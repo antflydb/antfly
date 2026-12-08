@@ -60,6 +60,11 @@ def make_batch(plan, result):
     regions = []
     end = 0
     served_by = None
+    evidence_sources = (
+        ("verified_installation", "configured")
+        if delimiter
+        else ("verified_installation",)
+    )
     for image, item in zip(images, items):
         # Raw-reader usage can estimate tokens from text. Only the per-item
         # terminal status can distinguish EOS from an exhausted output budget.
@@ -74,7 +79,7 @@ def make_batch(plan, result):
             identity = (model, revision)
         elif (
             not isinstance(proof, dict)
-            or proof.get("revision_source") != "verified_installation"
+            or proof.get("revision_source") not in evidence_sources
             or not isinstance(proof.get("model"), str)
             or not proof["model"]
             or not isinstance(proof.get("revision"), str)
