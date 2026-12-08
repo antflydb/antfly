@@ -1,0 +1,255 @@
+{
+  "package": {
+    "revision": "2ebd315b4e47c4a3cf53b36f79f796b877b6df56",
+    "artifact_sha256": "6cb742b0980d49c6295bfb5539f71f84b9072dbda30f27e6ea1110ef560a6609",
+    "package_sha256": "aeac9cfa7eb6b7ad6d4ca726c16d46b97bedfddd8b86dacb9100db23301c1e7c",
+    "compiler": "0.17.0"
+  },
+  "host": "Glowworm",
+  "native_package_sha256": "aeac9cfa7eb6b7ad6d4ca726c16d46b97bedfddd8b86dacb9100db23301c1e7c",
+  "pinned_binary_sha256": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa",
+  "reference_observer_sha256": "1a967ae443edae4aa947269f7a54d448c5e27072102ec3cac4d104b6c96995bc",
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "cache_dtype": "f16",
+  "protocol": "Correctness-only graph-replay validation on the corrected Nix Zig package. Use the existing GPU timing lock and require the GPU to be idle before each launch. Unrelated host compilation is allowed and logged. Wall-clock metrics are diagnostic. Compare all generated IDs with the frozen exact native trajectory and require actual graph replays. Both long full-output cases cross the 4096-position boundary. The manual KV capacity override was unset. Every run overlapped unrelated CPU compilation and no pinned comparison was taken in this pass.",
+  "runs": [
+    {
+      "case": 29,
+      "input_tokens": 29,
+      "output_cap": 65,
+      "arm": "graph-capacity",
+      "run": 0,
+      "code": 0,
+      "fresh_s": 4.532304641325027,
+      "build_pids_before": [
+        3758475,
+        3758989,
+        3759599,
+        3761102,
+        3761669
+      ],
+      "build_pids_after": [
+        3758475,
+        3758989,
+        3759599,
+        3761102,
+        3761669
+      ],
+      "prefill_ms": 126,
+      "decode_ms": 853,
+      "load_ms": 3091,
+      "graph": {
+        "graph_capture_begins": 1,
+        "graph_capture_replays": 61,
+        "graph_capture_instantiates": 1,
+        "graph_capture_scalar_updates": 5,
+        "graph_capture_persistent_replays": 60
+      },
+      "prefill_calls": 30,
+      "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "output_sha256": "e06faa3454d24aea172f9ab356e5d12a0d693170540a326088336450954196ef",
+      "output_tokens": 65,
+      "history_prefix": 65
+    },
+    {
+      "case": 870,
+      "input_tokens": 870,
+      "output_cap": 65,
+      "arm": "graph-capacity",
+      "run": 0,
+      "code": 0,
+      "fresh_s": 4.5233544069342315,
+      "build_pids_before": [
+        3758475,
+        3758989,
+        3759599,
+        3761102,
+        3761669
+      ],
+      "build_pids_after": [
+        3758475,
+        3758989,
+        3759599,
+        3761102,
+        3761669
+      ],
+      "prefill_ms": 765,
+      "decode_ms": 1008,
+      "load_ms": 2308,
+      "graph": {
+        "graph_capture_begins": 1,
+        "graph_capture_replays": 61,
+        "graph_capture_instantiates": 1,
+        "graph_capture_scalar_updates": 5,
+        "graph_capture_persistent_replays": 60
+      },
+      "prefill_calls": 30,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "acffc42f710d644b2cd047054c0111268f1bda15b7dcba223e43f48499575266",
+      "output_tokens": 65,
+      "history_prefix": 65
+    },
+    {
+      "case": 3750,
+      "input_tokens": 3750,
+      "output_cap": 65,
+      "arm": "graph-capacity",
+      "run": 0,
+      "code": 0,
+      "fresh_s": 7.077211890369654,
+      "build_pids_before": [
+        3758475,
+        3758989,
+        3759599,
+        3761102,
+        3761669
+      ],
+      "build_pids_after": [
+        3758475,
+        3758989,
+        3759599,
+        3761102,
+        3761669
+      ],
+      "prefill_ms": 3009,
+      "decode_ms": 1135,
+      "load_ms": 2483,
+      "graph": {
+        "graph_capture_begins": 1,
+        "graph_capture_replays": 61,
+        "graph_capture_instantiates": 1,
+        "graph_capture_scalar_updates": 5,
+        "graph_capture_persistent_replays": 60
+      },
+      "prefill_calls": 120,
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "f7c822fc374d179c6108568ae987d89d3b42c1e6b366b8502679595919bdabb7",
+      "output_tokens": 65,
+      "history_prefix": 65
+    },
+    {
+      "case": 3750,
+      "input_tokens": 3750,
+      "output_cap": 512,
+      "arm": "graph-capacity",
+      "run": 1,
+      "code": 0,
+      "fresh_s": 14.99856295902282,
+      "build_pids_before": [
+        3758475,
+        3758989,
+        3759599,
+        3761102,
+        3761669
+      ],
+      "build_pids_after": [
+        3758475,
+        3758989,
+        3759599,
+        3761102,
+        3761669,
+        3764844,
+        3764845
+      ],
+      "prefill_ms": 3002,
+      "decode_ms": 9245,
+      "load_ms": 2275,
+      "graph": {
+        "graph_capture_begins": 2,
+        "graph_capture_replays": 508,
+        "graph_capture_instantiates": 2,
+        "graph_capture_scalar_updates": 7,
+        "graph_capture_persistent_replays": 506
+      },
+      "prefill_calls": 120,
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "abfe3bc460dd024d86fcaf852ea51642a2132ebe2cdbce36582b47527f31d25a",
+      "output_tokens": 512,
+      "history_prefix": 512
+    },
+    {
+      "case": "alternate",
+      "input_tokens": 3750,
+      "output_cap": 65,
+      "arm": "graph-capacity",
+      "run": 0,
+      "code": 0,
+      "fresh_s": 8.03107036370784,
+      "build_pids_before": [
+        3758475,
+        3758989,
+        3759599,
+        3761102,
+        3761669,
+        3764844,
+        3764845
+      ],
+      "build_pids_after": [
+        3758475,
+        3758989,
+        3759599,
+        3761102,
+        3761669,
+        3764844,
+        3764845
+      ],
+      "prefill_ms": 3175,
+      "decode_ms": 1153,
+      "load_ms": 3229,
+      "graph": {
+        "graph_capture_begins": 1,
+        "graph_capture_replays": 61,
+        "graph_capture_instantiates": 1,
+        "graph_capture_scalar_updates": 5,
+        "graph_capture_persistent_replays": 60
+      },
+      "prefill_calls": 120,
+      "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_sha256": "dba2d99893e4355d0196b1427d33fa8caf13b9a7c586e047b9e03cf082268cad",
+      "output_tokens": 65,
+      "history_prefix": 65
+    },
+    {
+      "case": "alternate",
+      "input_tokens": 3750,
+      "output_cap": 512,
+      "arm": "graph-capacity",
+      "run": 1,
+      "code": 0,
+      "fresh_s": 15.29924685228616,
+      "build_pids_before": [
+        3758475,
+        3758989,
+        3759599,
+        3761102,
+        3761669,
+        3764844,
+        3764845
+      ],
+      "build_pids_after": [
+        3758475,
+        3758989,
+        3759599,
+        3761102,
+        3761669,
+        3764844,
+        3764845
+      ],
+      "prefill_ms": 3136,
+      "decode_ms": 9360,
+      "load_ms": 2335,
+      "graph": {
+        "graph_capture_begins": 2,
+        "graph_capture_replays": 508,
+        "graph_capture_instantiates": 2,
+        "graph_capture_scalar_updates": 7,
+        "graph_capture_persistent_replays": 506
+      },
+      "prefill_calls": 120,
+      "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_sha256": "44a5351c9e815fbc33fedb1d4668da809bc6e5c77029e9e325aabff658535ef2",
+      "output_tokens": 512,
+      "history_prefix": 512
+    }
+  ]
+}
