@@ -62,8 +62,11 @@ from `zig/` with the matching production runtime binaries. The test holds an
 embedding response and suspends the requesting data voter. It checks that a
 surviving voter publishes its replacement vector while clients send a bounded
 write workload through the surviving voters. After the old voter resumes, the test checks vector
-visibility on every voter and reads back each acknowledged write. The report
-includes HTTP 503 responses encountered while the worker was suspended. Pass
+visibility on every voter and reads back each acknowledged write. It then
+deletes the vector index through the public API and checks a linearizable
+metadata snapshot for its removal. It retries the deletion only after a
+response proving the mutation never applied. The report includes HTTP 503
+responses encountered while the worker was suspended. Pass
 `--root` with an empty directory to retain the replica files and process logs.
 
 ## Measured results

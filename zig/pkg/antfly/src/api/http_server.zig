@@ -21346,6 +21346,7 @@ pub const ApiHttpServer = struct {
         try ensureTableOperationActive(request);
         const mutation_stamp = self.source.dropIndexStamped(alloc, table_name, index_name) catch |err| switch (err) {
             error.MetadataMutationOutcomeUnknown => return error.MetadataMutationOutcomeUnknown,
+            error.MetadataMutationNotApplied => return error.MetadataMutationNotApplied,
             error.NotLeader, error.ProposalDropped, error.LeaderTransferInProgress => return error.NotLeader,
             error.TableNotFound, error.IndexNotFound => return error.NotFound,
             error.PrivacyManagedGraph, error.IndexAliasGraphConflict, error.IndexReferencedByAlias, error.TableTransitionActive, error.TableGenerationChanged, error.ObjectTableDefinitionConflict, error.ImmutableTableStorageSettings => return error.Conflict,
@@ -53176,6 +53177,7 @@ test "api http server exposes ambiguous index mutations without a replay signal"
         },
         create_calls: usize = 0,
         drop_calls: usize = 0,
+        drop_failure: anyerror = error.MetadataMutationOutcomeUnknown,
 
         fn iface(self: *@This()) StatusSource {
             return .{ .ptr = self, .vtable = &.{
@@ -53224,7 +53226,7 @@ test "api http server exposes ambiguous index mutations without a replay signal"
         ) !metadata_api.CatalogMutationStamp {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.drop_calls += 1;
-            return error.MetadataMutationOutcomeUnknown;
+            return self.drop_failure;
         }
     };
 
@@ -53267,6 +53269,22 @@ test "api http server exposes ambiguous index mutations without a replay signal"
     try ant_json.testing.expectEqualJsonText(alloc, expected_body, drop_response.body);
     try std.testing.expectEqual(@as(usize, 1), source.create_calls);
     try std.testing.expectEqual(@as(usize, 1), source.drop_calls);
+
+    source.drop_failure = error.MetadataMutationNotApplied;
+    var superseded = try executeHttpxTestRequest(&server, .{
+        .method = .DELETE,
+        .uri = "/tables/docs/indexes/search",
+    });
+    defer superseded.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 503), superseded.status);
+    try std.testing.expectEqualStrings(
+        metadata_http_routes.Routes.raft_mutation_outcome_not_applied,
+        superseded.header(metadata_http_routes.Routes.raft_mutation_outcome_header) orelse
+            return error.MissingMutationOutcomeHeader,
+    );
+    try std.testing.expectEqualStrings("1", superseded.header("Retry-After") orelse return error.MissingRetryHeader);
+    try std.testing.expect(superseded.header(http_common.metadata_mutation_not_admitted_header) == null);
+    try std.testing.expectEqual(@as(usize, 2), source.drop_calls);
 }
 
 test "api http server create index expands schema-derived algebraic config" {

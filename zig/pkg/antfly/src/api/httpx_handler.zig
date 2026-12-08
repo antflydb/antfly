@@ -2154,6 +2154,7 @@ pub const AntflyApiHandler = struct {
                     metadata_http_routes.Routes.raft_mutation_outcome_header,
                     switch (outcome) {
                         .unknown => metadata_http_routes.Routes.raft_mutation_outcome_unknown,
+                        .not_applied => metadata_http_routes.Routes.raft_mutation_outcome_not_applied,
                     },
                 );
             }

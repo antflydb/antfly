@@ -2376,6 +2376,8 @@ pub const MetadataHttpClient = struct {
             else => return err,
         };
         defer response.deinit(self.alloc);
+        if (responseHasHeaderValue(response, routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_applied))
+            return error.MetadataMutationNotApplied;
         mapResponseStatus(response, if (body != null) error.InvalidCreateIndexRequest else null, not_found, error.TableTransitionActive) catch |err| switch (err) {
             error.UnexpectedHttpStatus => return error.MetadataMutationOutcomeUnknown,
             else => return err,
@@ -4258,6 +4260,11 @@ fn consumerTests() type {
                 broad_hint_client.dropTableForwarded("http://127.0.0.1:9000", "docs"),
             );
             try std.testing.expectEqual(@as(usize, 1), broad_hint.attempts);
+            try std.testing.expectError(
+                error.MetadataMutationOutcomeUnknown,
+                broad_hint_client.dropIndex("http://127.0.0.1:9000", "docs", "dense"),
+            );
+            try std.testing.expectEqual(@as(usize, 2), broad_hint.attempts);
 
             var upgrade_gate = RejectingExecutor{
                 .header_name = "Retry-After",
@@ -4317,6 +4324,17 @@ fn consumerTests() type {
                     superseded_client.createTableForwarded("http://127.0.0.1:9000", "docs", "{}"),
                 );
                 try std.testing.expectEqual(@as(usize, 1), superseded.attempts);
+
+                if (status != 200) {
+                    const expected = switch (status) {
+                        409 => error.TableTransitionActive,
+                        503 => error.MetadataMutationNotApplied,
+                        else => error.MetadataMutationOutcomeUnknown,
+                    };
+                    try std.testing.expectError(expected, superseded_client.createIndex("http://127.0.0.1:9000", "docs", "dense", "{}"));
+                    try std.testing.expectError(expected, superseded_client.dropIndex("http://127.0.0.1:9000", "docs", "dense"));
+                    try std.testing.expectEqual(@as(usize, 3), superseded.attempts);
+                }
             }
         }
 

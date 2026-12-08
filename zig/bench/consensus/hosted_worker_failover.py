@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from hosted_catalog_recovery import exercise, json_request
+from hosted_catalog_recovery import exercise, json_request, json_response
 
 
 class EmbeddingProbe:
@@ -134,36 +134,47 @@ class EmbeddingProbe:
             f"Vector visibility on {api} differed from {expected}: {last}"
         )
 
-    def run(self, processes, apis):
+    def run(self, processes, apis, authoritative_indexes):
         voter = min(apis)
         table_path = "/db/v1/tables/placed"
         index_path = f"{table_path}/indexes/{self.index}"
         batch_path = f"{table_path}/batch"
 
-        def check_index_created(status, body):
-            if status == 201:
-                return
-            if (
-                status != 409
-                or json.loads(body)["error"] != "metadata_mutation_outcome_unknown"
-            ):
-                raise AssertionError((status, body))
-            # An ambiguous mutation can be confirmed by its catalog state.
-            # Leave it untouched while polling.
+        def check_index_mutation(status, body, present):
+            ambiguous = (
+                status == 409
+                and json.loads(body)["error"] == "metadata_mutation_outcome_unknown"
+            )
+            assert status == 201 or ambiguous, (status, body)
             deadline = time.monotonic() + 10
-            last = None
-            while time.monotonic() < deadline:
-                last = json_request(apis[voter] + table_path, "GET")
-                if last[0] == 200 and self.index in json.loads(last[1])["indexes"]:
-                    print(
-                        "Confirmed an ambiguous index mutation through the table API.",
-                        flush=True,
-                    )
+            while True:
+                indexes = authoritative_indexes()
+                if (self.index in indexes) == present:
+                    if ambiguous:
+                        print(
+                            "Confirmed an ambiguous index mutation through the authoritative catalog.",
+                            flush=True,
+                        )
                     return
+                assert time.monotonic() < deadline, (status, body, indexes)
                 time.sleep(0.25)
-            raise AssertionError((status, body, last))
 
-        def write_row(nodes, key, document):
+        def read_row(node, key):
+            uri = apis[node] + table_path + f"/documents/{key}?consistency=read_index"
+            deadline = time.monotonic() + 18
+            while True:
+                try:
+                    status, body = json_request(uri, "GET", timeout=4)
+                    if status != 503:
+                        assert status == 200, (status, body)
+                        return json.loads(body)
+                    last = status, body
+                except (urllib.error.URLError, TimeoutError, ConnectionError) as err:
+                    last = err
+                assert time.monotonic() < deadline, (key, last)
+                time.sleep(0.25)
+
+        def write_row(nodes, key, document, *, verify_seed=False):
             # These idempotent writes can retry explicit unavailability. Count
             # each response so a successful handoff still reports admission loss.
             deadline = time.monotonic() + 15
@@ -182,6 +193,13 @@ class EmbeddingProbe:
                 if status != 503 or time.monotonic() >= deadline:
                     break
                 time.sleep(0.25)
+            if verify_seed and status == 409 and response == b"write outcome unknown":
+                observed = read_row(node, key)
+                assert all(
+                    observed[name] == value for name, value in document.items()
+                ), observed
+                print("Confirmed the fixture row after an ambiguous write.", flush=True)
+                return time.monotonic(), unavailable
             assert status == 201 and json.loads(response)["status"] == "committed", (
                 node,
                 key,
@@ -212,9 +230,12 @@ class EmbeddingProbe:
             },
             timeout=35,
         )
-        check_index_created(status, body)
+        check_index_mutation(status, body, present=True)
         _, seed_unavailable = write_row(
-            tuple(apis), self.document, {"count": 0, "body": self.text}
+            tuple(apis),
+            self.document,
+            {"count": 0, "body": self.text},
+            verify_seed=True,
         )
         assert self.first_call.wait(65), "No voter sent the first provider request"
         owner = self.first_node
@@ -288,24 +309,35 @@ class EmbeddingProbe:
             self.wait_for_vector(api, self.replacement_vector, True)
             self.wait_for_vector(api, self.stale_vector, False)
         for key in acknowledged:
-            status, body = json_request(
-                apis[self.successor_node]
-                + table_path
-                + f"/documents/{key}?consistency=read_index",
-                "GET",
-            )
-            assert status == 200 and json.loads(body)["count"] == int(
-                key.rsplit("-", 1)[1]
-            ), (
-                status,
-                body,
-            )
+            row = read_row(self.successor_node, key)
+            assert row["count"] == int(key.rsplit("-", 1)[1]), (key, row)
         print(
             f"Worker moved from voter {owner} to {self.successor_node} in "
             f"{takeover_gap:.2f}s, with {suspended_writes} writes acknowledged "
             f"while the owner was suspended, {during_gap} before the successor called the provider, "
             f"and {unavailable} HTTP 503 responses during the write workload "
             f"({warmup_unavailable + seed_unavailable} during setup).",
+            flush=True,
+        )
+
+        deadline = time.monotonic() + 20
+        superseded = 0
+        while True:
+            status, body, headers = json_response(
+                apis[self.successor_node] + index_path, "DELETE", timeout=10
+            )
+            if (
+                status != 503
+                or headers.get("X-Antfly-Raft-Mutation-Outcome") != "not-applied-v1"
+            ):
+                break
+            assert self.index in authoritative_indexes(), body
+            assert time.monotonic() < deadline, (status, body)
+            superseded += 1
+            time.sleep(1)
+        check_index_mutation(status, body, present=False)
+        print(
+            f"Removed the vector index through the public API after {superseded} proven rejections.",
             flush=True,
         )
 

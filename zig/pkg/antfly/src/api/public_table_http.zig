@@ -367,6 +367,7 @@ pub const TableApi = struct {
         Canceled,
         DeadlineExceeded,
         MetadataMutationOutcomeUnknown,
+        MetadataMutationNotApplied,
         NotLeader,
         NotFound,
         Conflict,
@@ -836,9 +837,7 @@ pub const testing = if (builtin.is_test) struct {
     }
 } else struct {};
 
-pub const MetadataMutationOutcome = enum {
-    unknown,
-};
+pub const MetadataMutationOutcome = @import("../metadata/authority.zig").MutationOutcome;
 
 const index_mutation_outcome_unknown_json =
     "{\"error\":\"metadata_mutation_outcome_unknown\",\"message\":\"index mutation outcome is unknown; observe index state before retrying\",\"retryable\":false}";
@@ -2649,6 +2648,13 @@ pub fn handleTableDeleteIndex(
     api.executeTableDeleteIndex(alloc, table_name, index_name) catch |err| switch (err) {
         error.Canceled, error.DeadlineExceeded => return err,
         error.MetadataMutationOutcomeUnknown => return try indexMutationOutcomeUnknownResponse(alloc),
+        error.MetadataMutationNotApplied => return .{
+            .status = 503,
+            .body = try alloc.dupe(u8, "{\"error\":\"metadata_mutation_not_applied\",\"message\":\"index deletion was superseded before application\",\"retryable\":true}"),
+            .json = true,
+            .retry_after_seconds = 1,
+            .metadata_mutation_outcome = .not_applied,
+        },
         error.NotLeader => return err,
         error.NotFound => return .{ .status = 404, .body = try alloc.dupe(u8, "{\"error\":\"not_found\",\"message\":\"not found\",\"retryable\":false}"), .json = true },
         error.Conflict => return .{ .status = 409, .body = try alloc.dupe(u8, "{\"error\":\"table_mutation_conflict\",\"message\":\"table mutation conflict; retry request\",\"retryable\":true}"), .json = true },

@@ -49,6 +49,13 @@ def request(cluster, node, method, path, body=None, *, signed=True, headers=None
 
 
 def json_request(uri, method, body=None, *, headers=None, timeout=8):
+    status, payload, _ = json_response(
+        uri, method, body, headers=headers, timeout=timeout
+    )
+    return status, payload
+
+
+def json_response(uri, method, body=None, *, headers=None, timeout=8):
     data = json.dumps(body).encode() if body is not None else None
     outgoing = urllib.request.Request(
         uri,
@@ -58,9 +65,9 @@ def json_request(uri, method, body=None, *, headers=None, timeout=8):
     )
     try:
         with urllib.request.urlopen(outgoing, timeout=timeout) as res:
-            return res.status, res.read()
+            return res.status, res.read(), res.headers
     except urllib.error.HTTPError as err:
-        return err.code, err.read()
+        return err.code, err.read(), err.headers
 
 
 def await_ready(cluster, nodes, expected=200):
@@ -305,6 +312,19 @@ def assert_initial_placement(
             "placed"
         ], (status, body)
 
+    def authoritative_indexes():
+        status, body = request(
+            cluster,
+            node,
+            "POST",
+            "/internal/v2/catalog/linearizable-table-routing-snapshot",
+            {"table_name": "placed"},
+        )
+        assert status == 200, (status, body)
+        tables = json.loads(body)["tables"]
+        assert len(tables) == 1 and tables[0]["name"] == "placed", tables
+        return json.loads(tables[0]["indexes_json"])
+
     def assert_public_index_lifecycle(writer, reader, count):
         index_name = "qualified_text"
         table_url = writer + "/db/v1/tables/placed"
@@ -491,7 +511,9 @@ def assert_initial_placement(
                     ):
                         if worker_probe is not None:
                             worker_probe.run(
-                                processes, {i: stores[i]["api_url"] for i in ids}
+                                processes,
+                                {i: stores[i]["api_url"] for i in ids},
+                                authoritative_indexes,
                             )
                             return intents
                         writer = stores[100]["api_url"]
