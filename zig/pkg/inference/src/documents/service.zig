@@ -1362,7 +1362,7 @@ pub fn Service(comptime Node: type) type {
                     var segment = cf.object();
                     try cf.put(a, &segment, "start", .{ .integer = @intCast(offset) });
                     try cf.put(a, &segment, "end", .{ .integer = @intCast(offset + text.len) });
-                    for ([_][]const u8{ "number", "coordinate_space", "regions", "tables", "notes", "origin", "audio" }) |key| if (cf.field(page, key)) |value| try cf.put(a, &segment, key, value);
+                    for ([_][]const u8{ "number", "coordinate_space", "regions", "tables", "notes", "origin", "audio", "reader_attribution", "base_reader_attribution", "reader_evidence" }) |key| if (cf.field(page, key)) |value| try cf.put(a, &segment, key, value);
                     try view.appendSegment(&segments, segment, &metadata_remaining);
                     try joined.raw(text);
                     offset += text.len;
@@ -1400,7 +1400,35 @@ pub fn Service(comptime Node: type) type {
         }
 
         const ExtractionPhase = enum { fresh, after_read };
-        const Produced = struct { value: V, output_bytes: usize };
+        const Produced = struct {
+            value: V,
+            output_bytes: usize,
+            attribution: ?c.ExtractionProvenance = null,
+        };
+
+        fn addExtractionVerifier(a: A, produced: *Produced, checked: Produced) !void {
+            const verifier = checked.attribution orelse return;
+            const accepted = if (produced.attribution) |*value| value else return;
+            var contributors: std.ArrayList(c.ExtractionAttribution) = .empty;
+            try contributors.appendSlice(a, accepted.verifiers);
+            const matches = struct {
+                fn same(left: c.ExtractionAttribution, right: c.ExtractionAttribution) bool {
+                    return std.mem.eql(u8, left.provider, right.provider) and
+                        std.mem.eql(u8, left.model, right.model) and
+                        std.mem.eql(u8, left.revision orelse "", right.revision orelse "") and
+                        std.mem.eql(u8, left.identity orelse "", right.identity orelse "");
+                }
+            }.same;
+            for (0..verifier.verifiers.len + 1) |index| {
+                if (contributors.items.len >= 16) break;
+                const candidate = if (index == 0) verifier.producer else verifier.verifiers[index - 1];
+                if (matches(accepted.producer, candidate)) continue;
+                for (contributors.items) |prior| {
+                    if (matches(prior, candidate)) break;
+                } else try contributors.append(a, candidate);
+            }
+            accepted.verifiers = try contributors.toOwnedSlice(a);
+        }
 
         // Keep caller intent separate from the effective leaf protocol. Native
         // extractors negotiate an omitted version using their pinned model.
@@ -1435,9 +1463,10 @@ pub fn Service(comptime Node: type) type {
             var corroborated = true;
             if (policy.verification_model) |name| {
                 const verifier = try def.binding(name, .extract);
-                const check = (try invokeExtraction(node, a, verifier, graph, input, provenance, schema, version, options, control, run, .fresh)).value;
+                const check = try invokeExtraction(node, a, verifier, graph, input, provenance, schema, version, options, control, run, .fresh);
                 try run.emit(.{ .phase = .verification, .source_id = if (cf.field(input, "id")) |id| try cf.text(id) else "", .page_number = 0, .model = verifier.model });
-                corroborated = try evidence.sameValues(a, item, check);
+                corroborated = try evidence.sameValues(a, item, check.value);
+                if (corroborated and supported) try addExtractionVerifier(a, &produced, check);
             }
             if (!supported or !corroborated) {
                 const fallback = try def.binding(policy.fallback_model orelse return error.DocumentUnresolved, .extract);
@@ -1448,11 +1477,13 @@ pub fn Service(comptime Node: type) type {
                 if (policy.verification_model) |name| {
                     const verifier = try def.binding(name, .extract);
                     if (!graph.independent(verifier, fallback)) return error.DocumentUnresolved;
-                    const check = (try invokeExtraction(node, a, verifier, graph, input, provenance, schema, version, options, control, run, .fresh)).value;
-                    if (!try evidence.sameValues(a, item, check)) return error.DocumentUnresolved;
+                    const check = try invokeExtraction(node, a, verifier, graph, input, provenance, schema, version, options, control, run, .fresh);
+                    if (!try evidence.sameValues(a, item, check.value)) return error.DocumentUnresolved;
+                    try addExtractionVerifier(a, &produced, check);
                 }
             }
-            return .{ .value = item, .output_bytes = produced.output_bytes };
+            produced.value = item;
+            return produced;
         }
 
         fn invokeExtraction(node: *Node, a: A, binding: c.Binding, graph: *const Graph, input: V, provenance: ?V, schema: V, version: *ExtractionVersion, options: V, control: Control, run: *c.Run, phase: ExtractionPhase) anyerror!Produced {
@@ -1485,7 +1516,7 @@ pub fn Service(comptime Node: type) type {
             };
             return extractionLeaf(node, a, binding, graph, input, schema, version, options, control, run);
         }
-        const CachedExtraction = struct { value: V, output_bytes: usize, usage: c.Usage, costs: []const c.costs.Receipt, version: ?u32 };
+        const CachedExtraction = struct { value: V, output_bytes: usize, usage: c.Usage, costs: []const c.costs.Receipt, version: ?u32, attribution: ?c.ExtractionProvenance = null };
         fn extractionLeaf(node: *Node, a: A, binding: c.Binding, graph: *const Graph, input: V, schema: V, version: *ExtractionVersion, options: V, control: Control, run: *c.Run) !Produced {
             const session = run.durable orelse return extractionLeafImpl(node, a, binding, graph, input, schema, version, options, control, run);
             const key = session.key(try std.json.Stringify.valueAlloc(a, .{ .operation = "extract", .binding = binding, .input = input, .schema = schema, .version = version.requested, .options = options }, .{}));
@@ -1507,7 +1538,7 @@ pub fn Service(comptime Node: type) type {
                     const before = ctx.run.usage;
                     const result = try extractionLeafImpl(ctx.node, work, ctx.binding, ctx.graph, ctx.input, ctx.schema, ctx.version, ctx.options, ctx.control, ctx.run);
                     const usage = durable.delta(ctx.run.usage, before);
-                    const bytes = try std.json.Stringify.valueAlloc(work, CachedExtraction{ .value = result.value, .output_bytes = result.output_bytes, .usage = usage, .costs = try capture.costs.snapshot(work), .version = ctx.version.effective }, .{});
+                    const bytes = try std.json.Stringify.valueAlloc(work, CachedExtraction{ .value = result.value, .output_bytes = result.output_bytes, .usage = usage, .costs = try capture.costs.snapshot(work), .version = ctx.version.effective, .attribution = result.attribution }, .{});
                     return .{ .bytes = bytes, .actual = durable.leafCharge(usage, bytes.len, 1), .tokens_measured = usage.unmeasured_tokens == 0 };
                 }
             };
@@ -1522,7 +1553,7 @@ pub fn Service(comptime Node: type) type {
                 try durable.restore(run, cached.usage, cached.costs, false);
                 try version.accept(if (cached.version) |v| V{ .integer = v } else null);
             }
-            return .{ .value = cached.value, .output_bytes = cached.output_bytes };
+            return .{ .value = cached.value, .output_bytes = cached.output_bytes, .attribution = cached.attribution };
         }
         fn extractionLeafImpl(node: *Node, a: A, binding: c.Binding, graph: *const Graph, input: V, schema: V, version: *ExtractionVersion, options: V, control: Control, run: *c.Run) !Produced {
             const content = try cf.text(cf.field(input, "content") orelse return error.UnsupportedDocumentFormat);
@@ -1534,6 +1565,7 @@ pub fn Service(comptime Node: type) type {
             run.physicalCall();
             const native_plan = if (binding.provider == .cloudflare) try cf.extractionSchema(work, schema) else null;
             var item: V = undefined;
+            var observed: ?c.ExtractionAttribution = null;
             if (binding.provider == .cloudflare) {
                 const payload = try cf.evidenceRequest(work, binding.model, .{ .state = content, .images = .{ .array = .init(a) } }, native_plan.?.fields);
                 const result = try node.invokeCloudflare(work, binding, payload, control, run);
@@ -1545,7 +1577,7 @@ pub fn Service(comptime Node: type) type {
                 const canonical = extracting.Input{ .id = if (cf.field(input, "id")) |id| try cf.text(id) else null, .content_json = try std.json.Stringify.valueAlloc(work, cf.string(content), .{}) };
                 const pinned = graph.snapshot(binding) orelse return error.DocumentCapabilityMismatch;
                 const current = try node.documentResolveBinding(work, binding);
-                if (!std.mem.eql(u8, pinned.path, current.path) or !std.mem.eql(u8, &pinned.identity, &current.identity) or pinned.max_total_tokens != current.max_total_tokens or pinned.token_usage != current.token_usage or pinned.adjustable_output_budget != current.adjustable_output_budget) return error.DocumentModelRevisionMismatch;
+                if (!std.mem.eql(u8, pinned.path, current.path) or !std.mem.eql(u8, &pinned.identity, &current.identity) or !std.meta.eql(pinned.managed_publication, current.managed_publication) or pinned.max_total_tokens != current.max_total_tokens or pinned.token_usage != current.token_usage or pinned.adjustable_output_budget != current.adjustable_output_budget) return error.DocumentModelRevisionMismatch;
                 var response = try node.extractDirectWithControl(work, binding.model, .{
                     .inputs = &.{canonical},
                     .schema_json = try std.json.Stringify.valueAlloc(work, schema, .{}),
@@ -1555,16 +1587,32 @@ pub fn Service(comptime Node: type) type {
                 }, control);
                 defer response.deinit();
                 const after = try node.documentResolveBinding(work, binding);
-                if (!std.mem.eql(u8, pinned.path, after.path) or !std.mem.eql(u8, &pinned.identity, &after.identity)) return error.DocumentModelRevisionMismatch;
+                if (!std.mem.eql(u8, pinned.path, after.path) or !std.mem.eql(u8, &pinned.identity, &after.identity) or !std.meta.eql(pinned.managed_publication, after.managed_publication)) return error.DocumentModelRevisionMismatch;
                 const result = try std.json.parseFromSliceLeaky(V, work, response.json, .{ .allocate = .alloc_always, .parse_numbers = false });
                 try recordUsage(run, result);
+                if (@hasDecl(Node, "documentExtractionAttribution")) {
+                    if (cf.field(result, "model_attribution")) |attribution| {
+                        observed = try std.json.parseFromValueLeaky(c.ExtractionAttribution, a, attribution, .{ .allocate = .alloc_always });
+                    }
+                }
                 try version.accept(cf.field(result, "schema_version"));
                 const rows = cf.field(result, "data") orelse return error.InvalidDocumentModelResult;
                 if (rows != .array or rows.array.items.len != 1) return error.InvalidDocumentModelResult;
                 item = rows.array.items[0];
             }
+            if (item != .object) return error.InvalidDocumentModelResult;
+            _ = item.object.swapRemove("extraction_provenance");
             const output_bytes = try run.outputJson(item);
-            return .{ .value = (try @import("representation.zig").cloneValue(a, item)).?, .output_bytes = output_bytes };
+            const attribution: c.ExtractionAttribution = observed orelse if (@hasDecl(Node, "documentExtractionAttribution"))
+                try node.documentExtractionAttribution(a, binding, graph.snapshot(binding))
+            else
+                .{
+                    .alias = binding.model,
+                    .provider = @tagName(binding.provider),
+                    .model = binding.model,
+                    .identity = if (graph.snapshot(binding)) |pinned| try a.dupe(u8, &std.fmt.bytesToHex(pinned.identity, .lower)) else null,
+                };
+            return .{ .value = (try @import("representation.zig").cloneValue(a, item)).?, .output_bytes = output_bytes, .attribution = .{ .producer = attribution } };
         }
 
         pub fn extractJson(node: *Node, backing: A, bytes: []const u8, control: Control) ![]u8 {
@@ -1768,6 +1816,10 @@ pub fn Service(comptime Node: type) type {
                     break :fresh value;
                 };
                 var item = produced.value;
+                if (produced.attribution) |attribution| {
+                    const encoded = try std.json.Stringify.valueAlloc(row_allocator, attribution, .{ .emit_null_optional_fields = false });
+                    try cf.put(row_allocator, &item, "extraction_provenance", try std.json.parseFromSliceLeaky(V, row_allocator, encoded, .{}));
+                }
                 if (cf.field(input, "id")) |id| try cf.put(row_allocator, &item, "id", id);
                 if (cf.field(input, "metadata")) |metadata| try cf.put(row_allocator, &item, if (document_inputs) "document" else "metadata", metadata);
                 const credit = produced.output_bytes +| decorations[index];
@@ -2042,12 +2094,15 @@ test "document extraction keeps independent sources atomic and reuses retained r
         slides: bool = false,
         fn documentDefinition(self: *@This(), a: A, name: []const u8, operation: c.Operation) !?[]const u8 {
             if (std.mem.eql(u8, name, "limited-output-reader")) return try a.dupe(u8,
-                \\{"models":[{"name":"native","model":"antfly/native-document","operation":"read"}],"read":{"reader":"native"},"budget":{"max_output_bytes":8192}}
+                \\{"models":[{"name":"native","model":"antfly/native-document","operation":"read"}],"read":{"reader":"native"},"budget":{"max_output_bytes":1024}}
             );
             if (std.mem.eql(u8, name, "limited-output-extractor")) return try a.dupe(u8,
-                \\{"models":[{"name":"leaf","model":"leaf","operation":"extract"}],"extract":{"model":"leaf"},"budget":{"max_output_bytes":8192}}
+                \\{"models":[{"name":"leaf","model":"leaf","operation":"extract"}],"extract":{"model":"leaf"},"budget":{"max_output_bytes":1024}}
             );
             if (operation != .extract) return null;
+            if (std.mem.eql(u8, name, "nested-provenance")) return try a.dupe(u8,
+                \\{"models":[{"name":"child","model":"composite","operation":"extract"}],"extract":{"model":"child"}}
+            );
             if (std.mem.eql(u8, name, "nested-parent")) return try a.dupe(u8,
                 \\{"models":[{"name":"child","model":"nested-middle","operation":"extract"}],"extract":{"model":"child"}}
             );
@@ -2289,6 +2344,50 @@ test "document extraction keeps independent sources atomic and reuses retained r
     const fallback_response = try Service(Fake).extractJson(&fake, a, relation_request, .{});
     defer a.free(fallback_response);
     try std.testing.expectEqual(@as(usize, 4), fake.calls);
+    {
+        const nested_request =
+            \\{"model":"nested-provenance","schema_version":2,"schema":{"relations":["works_for"]},"inputs":[{"content":"Alice Antfly"}]}
+        ;
+        const runs = readers.document_runs;
+        var memory = readers.testing.Store{ .a = a };
+        defer memory.deinit();
+        const store = memory.interface();
+        var io_impl = std.Io.Threaded.init(a, .{});
+        defer io_impl.deinit();
+        var scope = std.heap.ArenaAllocator.init(a);
+        defer scope.deinit();
+        const work = scope.allocator();
+        const identity: runs.Identity = .{ .request = durable.hash(nested_request), .sources = @splat(0), .definition = @splat(0), .models = @splat(0), .runtime = @splat(0) };
+        try store.create(.{ .run_id = "extract", .owner = "alice", .identity = identity, .prepared = false, .limits = .{ .calls = 16, .tokens = 1000000, .source_bytes = 67108864, .output_bytes = 268435456 }, .inputs = &.{} });
+        const lease = try store.claim(work, "extract", "alice", identity, durable.now(null), 30000);
+        _ = try store.installRequest(work, lease, @splat(9), .{ .source_bytes = nested_request.len }, nested_request, durable.now(null));
+        var session = try runs.Session.init(a, store, lease, identity, .{ .now_fn = durable.now }, 4096, 33554432);
+        defer session.deinit();
+        session.io = io_impl.io();
+        fake.calls = 0;
+        const nested = try Service(Fake).extractJson(&fake, a, nested_request, .{ .document_session = &session });
+        defer a.free(nested);
+        try std.testing.expectEqual(@as(usize, 3), fake.calls);
+        try store.yieldLease(work, lease, durable.now(null));
+        const pinned = try store.load(work, "extract", "alice");
+        const next = try store.claim(work, "extract", "alice", pinned.identity, durable.now(null), 30000);
+        var resumed = try runs.Session.init(a, store, next, pinned.identity, .{ .now_fn = durable.now }, 4096, 33554432);
+        defer resumed.deinit();
+        resumed.io = io_impl.io();
+        const replayed = try Service(Fake).extractJson(&fake, a, nested_request, .{ .document_session = &resumed });
+        defer a.free(replayed);
+        try std.testing.expectEqual(@as(usize, 3), fake.calls);
+        for ([_][]const u8{ nested, replayed }) |response| {
+            var result = try std.json.parseFromSlice(V, a, response, .{});
+            defer result.deinit();
+            const row = result.value.object.get("data").?.array.items[0];
+            const proof = row.object.get("extraction_provenance").?;
+            try std.testing.expectEqualStrings("fallback", proof.object.get("producer").?.object.get("model").?.string);
+            const verifiers = proof.object.get("verifiers").?.array.items;
+            try std.testing.expectEqual(@as(usize, 1), verifiers.len);
+            try std.testing.expectEqualStrings("verifier", verifiers[0].object.get("model").?.string);
+        }
+    }
 
     fake.with_fallback = false;
     fake.unsupported_relation = false;

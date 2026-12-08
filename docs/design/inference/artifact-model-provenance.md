@@ -25,6 +25,31 @@ along with the text. Legacy responses and unsupported attribution shapes can
 still publish text. Deploy readers that support the new unit fingerprint
 before writing mixed provenance on a shared store.
 
+## Structured extraction
+
+A direct `/extract` response can provide one `model_attribution` for the
+batch. A composed extraction records `extraction_provenance` on each accepted
+row. The row identifies the leaf that produced its fields, entities and
+relations. Its verifier list records the independent executions that agreed
+with that row. A rejected primary result contributes no published attribution.
+The durable extraction checkpoint preserves the same producer and verifiers
+when a run resumes.
+
+A managed Antfly extractor can report the concrete installed model, variant,
+and verified revision. An adapter without revision evidence leaves the revision
+absent. Gateway routing can preserve the requested alias while returning the
+execution identity reported by the selected backend. Stored extraction rows
+carry that identity after the responses are split into individual artifacts.
+Existing indexed evidence still identifies the source text supporting individual
+values. If extraction consumes composed OCR, the source segments preserve the
+OCR reader attribution and evidence alongside those text spans.
+
+Graph mappings can project the extractor identity into edge metadata through
+`_artifact.value.extraction_provenance.producer`. Existing artifacts remain
+readable with unknown attribution. When importing a JSON extraction artifact,
+use `user_declared` for supplied model evidence and consult the artifact
+origin to distinguish seeded values from runtime observations.
+
 ## Shared contract
 
 - A model reference identifies the provider, concrete model, variant,

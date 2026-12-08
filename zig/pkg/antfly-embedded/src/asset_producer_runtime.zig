@@ -7439,7 +7439,25 @@ fn parseExtractionResponse(alloc: Allocator, response_json: []const u8, expected
     defer typed.deinit();
     const version = if (raw.value.object.get("schema_version")) |value| try extractionInteger(alloc, value) else 1;
     const data = raw.value.object.get("data").?.array.items;
-    for (data, typed.value.data) |item, typed_item| try validateExtractionResult(alloc, item, typed_item, version == 2);
+    for (data, typed.value.data) |item, typed_item| {
+        try validateExtractionResult(alloc, item, typed_item, version == 2);
+        if (typed_item.extraction_provenance) |provenance| {
+            if (provenance.version != 1) return error.InvalidExtractorResponse;
+            if (provenance.verifiers) |verifiers| if (verifiers.len > 16) return error.InvalidExtractorResponse;
+        }
+    }
+    // Assets materialize individual rows. Transfer a shared execution identity
+    // to each accepted row before the provider envelope is discarded.
+    if (raw.value.object.get("model_attribution")) |model| if (model != .null) {
+        const a = raw.arena.allocator();
+        var fields: std.json.ObjectMap = .{};
+        try fields.put(a, "version", .{ .integer = 1 });
+        try fields.put(a, "producer", model);
+        for (data) |*item| {
+            const supplied = item.object.get("extraction_provenance") orelse .null;
+            if (supplied == .null) try item.object.put(a, "extraction_provenance", .{ .object = fields });
+        }
+    };
     return raw;
 }
 
@@ -7648,6 +7666,19 @@ fn exerciseSingleExtractionResponse(alloc: Allocator) !void {
 test "asset producer runtime single extractor response preserves v2 extensions and ownership" {
     try exerciseSingleExtractionResponse(std.testing.allocator);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, exerciseSingleExtractionResponse, .{});
+}
+
+test "asset producer runtime retains shared extractor attribution in artifact rows" {
+    const a = std.testing.allocator;
+    const response =
+        \\{"object":"extraction","model":"alias","model_attribution":{"alias":"alias","provider":"antfly","model":"owner/extractor:safetensors"},"data":[{"entities":[]}]}
+    ;
+    const bytes = try extractionResultJsonAlloc(a, response, .{ .model = "alias", .item_count = 1 }, null, false);
+    defer a.free(bytes);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+    defer parsed.deinit();
+    const provenance = parsed.value.object.get("extraction_provenance").?.object;
+    try std.testing.expectEqualStrings("owner/extractor:safetensors", provenance.get("producer").?.object.get("model").?.string);
 }
 
 test "asset producer runtime single extractor response rejects malformed envelopes and typed values" {

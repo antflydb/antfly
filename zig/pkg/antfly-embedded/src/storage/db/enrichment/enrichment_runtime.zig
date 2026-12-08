@@ -29883,6 +29883,7 @@ fn runtimeDocumentExtractionUnitOwnedBytes(unit: document_extraction_mod.Unit) u
     total = addUsizeSaturating(total, unit.transcript_spans.len * @sizeOf(document_extraction_mod.TranscriptSpan));
     if (unit.reader_model) |v| total = addUsizeSaturating(total, v.len);
     if (unit.reader_revision) |v| total = addUsizeSaturating(total, v.len);
+    if (unit.reader_provenance_json) |v| total = addUsizeSaturating(total, v.len);
     if (unit.page_review) |review| total = addUsizeSaturating(total, review.reviewer.len);
     if (unit.tables_json) |v| total = addUsizeSaturating(total, v.len);
     total = addUsizeSaturating(total, unit.text_regions.len * @sizeOf(document_extraction_mod.TextRegion));
