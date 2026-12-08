@@ -11470,7 +11470,8 @@ fn checkBf16DepthwiseWeight(cb: ComputeBackend, _: ComputeBackend) !void {
         const hits = compute.embedding_gemma2.constant_hits;
         const result = try depthwiseConvWeightCt(&cb, a, &weights, "a.blk.0.conv_dw.weight", 3, 2);
         if (iteration == 0) {
-            try std.testing.expect(cb.trainingRuntimeStats().d2h_bytes > downloads);
+            // Cold preparation widens and transposes on the device.
+            try std.testing.expectEqual(downloads, cb.trainingRuntimeStats().d2h_bytes);
             try std.testing.expectEqual(hits, compute.embedding_gemma2.constant_hits);
         } else {
             // Check before the intentional result readback below.

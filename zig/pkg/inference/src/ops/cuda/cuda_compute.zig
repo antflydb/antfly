@@ -48045,6 +48045,10 @@ test "CUDA admitted KV growth preserves every encoded plane on partial OOM and c
             }, one_row, one_row);
             try compute.ctx.synchronize();
         }
+        // Legacy growth above retires its old K/V until a stream drain, which
+        // the synchronize just provided. Settle them so the accounting below
+        // covers only the admitted planes.
+        try owner.drainRetiredGrowth(true);
         const requested = if (scenario == .table_only) @as(usize, 17) else owner.layers.get(layer_ids[0]).?.capacity_tokens + 2;
         const plan = (if (sparse) try runtime.planDeviceCapacityFor(requested, &geometry) else try runtime.planDeviceCapacity(requested));
         try std.testing.expect(plan.new_bytes > 0);
@@ -53463,7 +53467,8 @@ test "CUDA prepared cache producers reserve exact cold geometry before real mode
     const resize_key: @import("families/embedding_gemma2/resize.zig").Key = .{ .width = 16, .height = 16, .target_width = 8, .target_height = 8, .resident = true };
     const footprint = try @import("families/embedding_gemma2/resize.zig").Cache.footprint(resize_key);
     const arena_sizes: [11]usize = @splat(16);
-    const required_device = footprint.retained_bytes + 11 * 16 + 64 + 16;
+    // Encoder arenas use the aligned private-bank layout, not a packed sum.
+    const required_device = footprint.retained_bytes + try Cache.Arena.storageBytes(.encoder, arena_sizes) + 64 + 16;
     const logical_host = @import("../../backends/embedding_gemma2_cuda.zig").logicalUploadHostBytes(.encoder);
     const required_host = footprint.retained_bytes + footprint.temporary_bytes + logical_host;
     const requests = [_]Cache.Request{
@@ -53822,7 +53827,9 @@ test "CUDA legacy F32 vendor metadata decline precedes math and accepted SDK fai
     compute.ctx.driver.fns.cuCtxSetCurrent = Current.set;
     defer compute.ctx.driver.fns.cuCtxSetCurrent = Current.actual;
     try std.testing.expect(try tryCublasLtF32Linear(&compute, invocation[0], invocation[1], invocation[2], rows, width, width));
-    try std.testing.expectEqual(@as(usize, 2), Current.calls); // original validate+submit SDK calls
+    // Validate, the authoritative capture query that also guards cached
+    // plans, and submit.
+    try std.testing.expectEqual(@as(usize, 3), Current.calls);
     compute.ctx.driver.fns.cuCtxSetCurrent = Current.actual;
     const Function = @TypeOf(@as(cublaslt_mod.CublasLt, undefined).fns.cublasLtMatmul);
     const P = @typeInfo(@typeInfo(Function).pointer.child).@"fn".param_types;
@@ -59471,7 +59478,11 @@ test "CUDA source convolution binds declared BF16 packs and preserves border val
     const a = std.testing.allocator;
     var compute = try CudaCompute.testing.init(a);
     defer compute.deinit();
-    compute.vendor_convolution = try @import("cudnn_conv.zig").Module.init(compute.ctx.stream);
+    // cuDNN is an optional vendor library.
+    compute.vendor_convolution = @import("cudnn_conv.zig").Module.init(compute.ctx.stream) catch |err| switch (err) {
+        error.CudnnUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
     compute.embedding_gemma2.policy.source_convolution = .legacy;
     const cb = compute.computeBackend();
     const input = try cb.fromFloat32Shape(&@as([16]f32, @splat(1)), &.{ 1, 1, 4, 4 });
@@ -61169,7 +61180,9 @@ test "Gemma4 CUDA vision FP16 attention preserves scaled bidirectional rows and 
             const full = try cb.toFloat32(full_ct, a);
             defer a.free(full);
             try std.testing.expectEqual(calls, compute.stats.gemma4_vision_f16_calls);
-            for (expected, full) |want, got| try std.testing.expectApproxEqAbs(want, got, 0.000001);
+            // Both entries are F32 but may reduce in a different order. F16
+            // rounding would show errors near 1e-3, two orders above this.
+            for (expected, full) |want, got| try std.testing.expectApproxEqAbs(want, got, 0.00001);
         }
         if (seq >= (if (gb10) @as(usize, 512) else 2048)) {
             const kernel = compute.kernels.gemma4_vision_attention_registers;
