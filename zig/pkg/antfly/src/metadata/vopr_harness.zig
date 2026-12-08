@@ -6952,6 +6952,15 @@ pub const MetadataAdminVoprSource = struct {
             .setting_snapshot => |scope| try store.sqlSettingSnapshotJson(alloc, group_id, scope),
             .policy_definition_read => |request| try store.policyDefinitionRead(alloc, group_id, request),
             .policy_snapshot => |request| try store.sqlPolicySnapshotJson(alloc, group_id, request.table_id, request.principal, request.database, request.roles),
+            // Public lookups on logically bound tables read this stamp for
+            // their row-policy proof. Mirror the production gate in
+            // system_catalog/operations.zig policyPublicationStatusJson.
+            // Rejecting it as UnsupportedOperation surfaces as HTTP 503,
+            // which clients retry as NotLeader until the request deadline.
+            .policy_publication_status => |table_id| blk: {
+                if (!context.row_policy_install_authority or table_id == 0) return error.Forbidden;
+                break :blk try store.sqlPolicyPublicationStatusJson(alloc, group_id, table_id);
+            },
             .setting_mutate => return error.Forbidden,
             // VOPR's public catalog façade does not own the private
             // publication/coordination protocols. Keep these explicit so a
@@ -7052,7 +7061,6 @@ pub const MetadataAdminVoprSource = struct {
             .relation_replace,
             .relation_schema_mutate,
             .policy_install_snapshot,
-            .policy_publication_status,
             .policy_publication_work,
             .policy_publication_begin,
             .policy_definition_mutate,
