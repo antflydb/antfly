@@ -1,0 +1,112 @@
+{
+  "host": "Wolfspider",
+  "pinned_revision": "b1b770d90",
+  "pinned_archive_sha256": "68565f0ed1a649bdd77682d7a544eefa3c38879600066d6528c0cc77d389c845",
+  "pinned_archive_files_matched": 4163,
+  "assets": {
+    "clip": "04695044a4767b1b409b75a222d549a9b6f6936350fffe817b06ebc0195055d6",
+    "decoder": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "projector": "a359953a076b877db30c31dbbb4c6d93b4a6e017ee5db5784247e4d4c0dd4f3b",
+    "exe": "dd718949d5802c1a2133531d964442b7fcfad2af5472675e0f96148377b79c91",
+    "pinned": "37d2f8431bbc6413b276b0bd77680b9a65e28a6033995484ca40957737cb2e4a"
+  },
+  "case": "24 distinct MP4 frames",
+  "scope": "Natural generation and replay of the frozen native history in pinned llama.cpp. Native controls produce the same history naturally. Only timed comparisons with validated expanded prompt and full Metal offload qualify.",
+  "runs": [
+    {
+      "arm": "native",
+      "cap": 1,
+      "fresh_s": 8.856663708109409,
+      "debug": true,
+      "media_prefill_ms": 8444,
+      "decode_ms": 0,
+      "media_ms": 3901,
+      "text_prefill_ms": 4543,
+      "matching_native_prefix": 1,
+      "output_ids_i32le_sha256": "3e6b4490ecdc947e52bb9d4d9d9e75b3799d48a956dbb7579f926caf4c883d6d"
+    },
+    {
+      "arm": "pinned-replay",
+      "cap": 512,
+      "fresh_s": 12.196330957813188,
+      "debug": false,
+      "prompt_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+      "prompt_positions": 1747,
+      "video_frames": 24,
+      "media_prefill_ms": 4937.718,
+      "decode_ms": 5602.013,
+      "first_sample_ms": 53.214,
+      "offload": "offloaded 31/31 layers to GPU",
+      "matched_replay": true,
+      "matching_native_prefix": 512,
+      "output_ids_i32le_sha256": "1a58903b3df73b41a2b525c28411b7a205f4b92ac7c6ecd74091533fcd6067f0"
+    },
+    {
+      "arm": "native",
+      "cap": 512,
+      "fresh_s": 16.867998166009784,
+      "debug": false,
+      "media_prefill_ms": 8460,
+      "decode_ms": 8067,
+      "media_ms": 3907,
+      "text_prefill_ms": 4553,
+      "matching_native_prefix": 512,
+      "output_ids_i32le_sha256": "1a58903b3df73b41a2b525c28411b7a205f4b92ac7c6ecd74091533fcd6067f0"
+    },
+    {
+      "arm": "native",
+      "cap": 512,
+      "fresh_s": 16.807655750075355,
+      "debug": false,
+      "media_prefill_ms": 8439,
+      "decode_ms": 8029,
+      "media_ms": 3889,
+      "text_prefill_ms": 4550,
+      "matching_native_prefix": 512,
+      "output_ids_i32le_sha256": "1a58903b3df73b41a2b525c28411b7a205f4b92ac7c6ecd74091533fcd6067f0"
+    },
+    {
+      "arm": "pinned-replay",
+      "cap": 512,
+      "fresh_s": 11.922963625052944,
+      "debug": false,
+      "prompt_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+      "prompt_positions": 1747,
+      "video_frames": 24,
+      "media_prefill_ms": 4967.822,
+      "decode_ms": 5580.191,
+      "first_sample_ms": 52.995,
+      "offload": "offloaded 31/31 layers to GPU",
+      "matched_replay": true,
+      "matching_native_prefix": 512,
+      "output_ids_i32le_sha256": "1a58903b3df73b41a2b525c28411b7a205f4b92ac7c6ecd74091533fcd6067f0"
+    }
+  ],
+  "native_prompt_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+  "native_prompt_positions": 1747,
+  "native_video_frames": 24,
+  "median_ms": {
+    "media_prefill_ms": {
+      "native": 8449.5,
+      "pinned-replay": 4952.77
+    },
+    "decode_ms": {
+      "native": 8048.0,
+      "pinned-replay": 5591.102
+    }
+  },
+  "median_fresh_s": {
+    "native": 16.83782695804257,
+    "pinned-replay": 12.059647291433066
+  },
+  "native_package": {
+    "sha256": "dd718949d5802c1a2133531d964442b7fcfad2af5472675e0f96148377b79c91",
+    "revision": "28a9eefd86bb750d1a0167d6e2d56e763d04abc6",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig"
+  },
+  "native_environment": {
+    "ANTFLY_INFERENCE_METAL_VIDEO_RESIDENT_DECODE": "1",
+    "TERMITE_METAL_ENABLE_A4B_VIDEO_INDEXED_TWO_ROWS": "1"
+  }
+}

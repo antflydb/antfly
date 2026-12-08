@@ -1,0 +1,472 @@
+{
+  "host": "Wolfspider",
+  "package": {
+    "sha256": "dd718949d5802c1a2133531d964442b7fcfad2af5472675e0f96148377b79c91",
+    "revision": "28a9eefd86bb750d1a0167d6e2d56e763d04abc6",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig"
+  },
+  "sha256": {
+    "clip": "04695044a4767b1b409b75a222d549a9b6f6936350fffe817b06ebc0195055d6",
+    "decoder": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "projector": "a359953a076b877db30c31dbbb4c6d93b4a6e017ee5db5784247e4d4c0dd4f3b",
+    "exe": "dd718949d5802c1a2133531d964442b7fcfad2af5472675e0f96148377b79c91"
+  },
+  "prompt": "Describe what happens in this video.",
+  "scope": "Opt-in resident indexed two-row projection in a Wolfspider Nix Zig package. Ordered attention stays active in both arms. The full clip uses its frozen native IDs, and the shorter derived clip compares against its same-package control.",
+  "runs": [
+    {
+      "arm": "two-rows",
+      "cap": 1,
+      "fresh_s": 13.862189374864101,
+      "returncode": 0,
+      "diagnostic": true,
+      "offload": [
+        "mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128"
+      ],
+      "media_prefill_ms": 8534,
+      "timing_ms": {
+        "load_model": 4383,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 8535,
+        "total": 12919,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 3823,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 4711,
+        "decode_inner": 1,
+        "text_decode_inner": 0,
+        "total_inner": 8535
+      },
+      "prompt_digest": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+      "prompt_positions": null,
+      "schedule": [
+        [
+          "1747",
+          "1747",
+          "17408",
+          "auto"
+        ]
+      ],
+      "requested_frames": 24,
+      "scoped_video_decode": true,
+      "frames": 24,
+      "batches": 6,
+      "max_batch": 4,
+      "expanded_ids": 1747,
+      "expanded_ids_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+      "two_row_dispatches": {
+        "paired_indexed_q4_f32_two_rows": 2952,
+        "indexed_q4_f32_two_rows": 2952
+      },
+      "output_ids_count": 1,
+      "output_ids_i32le_sha256": "3e6b4490ecdc947e52bb9d4d9d9e75b3799d48a956dbb7579f926caf4c883d6d"
+    },
+    {
+      "arm": "default",
+      "cap": 32,
+      "fresh_s": 10.035787167027593,
+      "returncode": 0,
+      "diagnostic": false,
+      "offload": [
+        "mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128"
+      ],
+      "media_prefill_ms": 9084,
+      "timing_ms": {
+        "load_model": 176,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 9601,
+        "total": 9778,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 3908,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 5176,
+        "decode_inner": 517,
+        "text_decode_inner": 0,
+        "total_inner": 9601
+      },
+      "prompt_digest": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+      "prompt_positions": null,
+      "schedule": [
+        [
+          "1747",
+          "1747",
+          "17408",
+          "auto"
+        ]
+      ],
+      "requested_frames": 24,
+      "scoped_video_decode": true,
+      "output_ids_count": 32,
+      "output_ids_i32le_sha256": "7496b0bedd4b6e8c33bc59e2cc471a93be85578dc49538cca60194ad4b55fadd"
+    },
+    {
+      "arm": "two-rows",
+      "cap": 32,
+      "fresh_s": 9.409491250058636,
+      "returncode": 0,
+      "diagnostic": false,
+      "offload": [
+        "mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128"
+      ],
+      "media_prefill_ms": 8501,
+      "timing_ms": {
+        "load_model": 177,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 9027,
+        "total": 9205,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 3892,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 4609,
+        "decode_inner": 525,
+        "text_decode_inner": 0,
+        "total_inner": 9026
+      },
+      "prompt_digest": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+      "prompt_positions": null,
+      "schedule": [
+        [
+          "1747",
+          "1747",
+          "17408",
+          "auto"
+        ]
+      ],
+      "requested_frames": 24,
+      "scoped_video_decode": true,
+      "output_ids_count": 32,
+      "output_ids_i32le_sha256": "7496b0bedd4b6e8c33bc59e2cc471a93be85578dc49538cca60194ad4b55fadd"
+    },
+    {
+      "arm": "two-rows",
+      "cap": 512,
+      "fresh_s": 16.84222016693093,
+      "returncode": 0,
+      "diagnostic": false,
+      "offload": [
+        "mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128"
+      ],
+      "media_prefill_ms": 8448,
+      "timing_ms": {
+        "load_model": 178,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 16492,
+        "total": 16671,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 3896,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 4552,
+        "decode_inner": 8043,
+        "text_decode_inner": 1,
+        "total_inner": 16492
+      },
+      "prompt_digest": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+      "prompt_positions": null,
+      "schedule": [
+        [
+          "1747",
+          "1747",
+          "17408",
+          "auto"
+        ]
+      ],
+      "requested_frames": 24,
+      "scoped_video_decode": true,
+      "output_ids_count": 512,
+      "output_ids_i32le_sha256": "1a58903b3df73b41a2b525c28411b7a205f4b92ac7c6ecd74091533fcd6067f0"
+    },
+    {
+      "arm": "default",
+      "cap": 512,
+      "fresh_s": 17.542702374979854,
+      "returncode": 0,
+      "diagnostic": false,
+      "offload": [
+        "mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128"
+      ],
+      "media_prefill_ms": 9055,
+      "timing_ms": {
+        "load_model": 189,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 17092,
+        "total": 17282,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 3902,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 5153,
+        "decode_inner": 8037,
+        "text_decode_inner": 0,
+        "total_inner": 17092
+      },
+      "prompt_digest": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+      "prompt_positions": null,
+      "schedule": [
+        [
+          "1747",
+          "1747",
+          "17408",
+          "auto"
+        ]
+      ],
+      "requested_frames": 24,
+      "scoped_video_decode": true,
+      "output_ids_count": 512,
+      "output_ids_i32le_sha256": "1a58903b3df73b41a2b525c28411b7a205f4b92ac7c6ecd74091533fcd6067f0"
+    },
+    {
+      "arm": "two-rows",
+      "cap": 1,
+      "fresh_s": 6.395106250187382,
+      "returncode": 0,
+      "diagnostic": true,
+      "offload": [
+        "mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128"
+      ],
+      "media_prefill_ms": 5926,
+      "timing_ms": {
+        "load_model": 168,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 5926,
+        "total": 6095,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 2657,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 3269,
+        "decode_inner": 0,
+        "text_decode_inner": 0,
+        "total_inner": 5926
+      },
+      "prompt_digest": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+      "prompt_positions": null,
+      "schedule": [
+        [
+          "1171",
+          "1171",
+          "16112",
+          "auto"
+        ]
+      ],
+      "requested_frames": 16,
+      "scoped_video_decode": true,
+      "frames": 16,
+      "batches": 4,
+      "max_batch": 4,
+      "expanded_ids": 1171,
+      "expanded_ids_sha256": "808608d23cb44f96ad321d13af1273040add7dd6296dfab4777b43a5b937a226",
+      "two_row_dispatches": {
+        "paired_indexed_q4_f32_two_rows": 2860,
+        "indexed_q4_f32_two_rows": 2860
+      },
+      "output_ids_count": 1,
+      "output_ids_i32le_sha256": "3e6b4490ecdc947e52bb9d4d9d9e75b3799d48a956dbb7579f926caf4c883d6d"
+    },
+    {
+      "arm": "default",
+      "cap": 32,
+      "fresh_s": 7.293042375007644,
+      "returncode": 0,
+      "diagnostic": false,
+      "offload": [
+        "mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128"
+      ],
+      "media_prefill_ms": 6365,
+      "timing_ms": {
+        "load_model": 176,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 6867,
+        "total": 7044,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 2707,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 3658,
+        "decode_inner": 502,
+        "text_decode_inner": 0,
+        "total_inner": 6867
+      },
+      "prompt_digest": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+      "prompt_positions": null,
+      "schedule": [
+        [
+          "1171",
+          "1171",
+          "16112",
+          "auto"
+        ]
+      ],
+      "requested_frames": 16,
+      "scoped_video_decode": true,
+      "output_ids_count": 32,
+      "output_ids_i32le_sha256": "0a1c9bb484a788b87af8ff100e159b71bd95b0346d41342d5e4726879a4559ca"
+    },
+    {
+      "arm": "two-rows",
+      "cap": 32,
+      "fresh_s": 6.881947875022888,
+      "returncode": 0,
+      "diagnostic": false,
+      "offload": [
+        "mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128"
+      ],
+      "media_prefill_ms": 5979,
+      "timing_ms": {
+        "load_model": 177,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 6477,
+        "total": 6655,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 2717,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 3262,
+        "decode_inner": 498,
+        "text_decode_inner": 0,
+        "total_inner": 6477
+      },
+      "prompt_digest": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+      "prompt_positions": null,
+      "schedule": [
+        [
+          "1171",
+          "1171",
+          "16112",
+          "auto"
+        ]
+      ],
+      "requested_frames": 16,
+      "scoped_video_decode": true,
+      "output_ids_count": 32,
+      "output_ids_i32le_sha256": "0a1c9bb484a788b87af8ff100e159b71bd95b0346d41342d5e4726879a4559ca"
+    },
+    {
+      "arm": "two-rows",
+      "cap": 512,
+      "fresh_s": 14.46955541614443,
+      "returncode": 0,
+      "diagnostic": false,
+      "offload": [
+        "mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128"
+      ],
+      "media_prefill_ms": 5983,
+      "timing_ms": {
+        "load_model": 178,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 13995,
+        "total": 14175,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 2724,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 3259,
+        "decode_inner": 8012,
+        "text_decode_inner": 0,
+        "total_inner": 13995
+      },
+      "prompt_digest": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+      "prompt_positions": null,
+      "schedule": [
+        [
+          "1171",
+          "1171",
+          "16112",
+          "auto"
+        ]
+      ],
+      "requested_frames": 16,
+      "scoped_video_decode": true,
+      "output_ids_count": 512,
+      "output_ids_i32le_sha256": "9aa450093bcfd050f91bb396e39534ca594a6c12cd0a67af48bc9a0010874a78"
+    },
+    {
+      "arm": "default",
+      "cap": 512,
+      "fresh_s": 14.712784999981523,
+      "returncode": 0,
+      "diagnostic": false,
+      "offload": [
+        "mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128"
+      ],
+      "media_prefill_ms": 6384,
+      "timing_ms": {
+        "load_model": 177,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 14370,
+        "total": 14548,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 2718,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 3666,
+        "decode_inner": 7986,
+        "text_decode_inner": 0,
+        "total_inner": 14370
+      },
+      "prompt_digest": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+      "prompt_positions": null,
+      "schedule": [
+        [
+          "1171",
+          "1171",
+          "16112",
+          "auto"
+        ]
+      ],
+      "requested_frames": 16,
+      "scoped_video_decode": true,
+      "output_ids_count": 512,
+      "output_ids_i32le_sha256": "9aa450093bcfd050f91bb396e39534ca594a6c12cd0a67af48bc9a0010874a78"
+    }
+  ],
+  "short_clip_sha256": "ad5866f988e9f0eaffeee36d3af963fb36afd62683d3f7cb889d8c28a9c12c0f",
+  "gates": {
+    "24": {
+      "exact": true,
+      "gain": 0.10954404945904173,
+      "passed": true,
+      "sustained_exact": true
+    },
+    "16": {
+      "exact": true,
+      "gain": 0.10825587752870425,
+      "passed": true,
+      "sustained_exact": true
+    }
+  }
+}
