@@ -920,7 +920,19 @@ report committed conflicts to the caller. A timeout explicitly returned
 before proposal can try another voter within the original deadline.
 A missing reply after possible submission returns an unknown outcome.
 Reconciliation by an operation identifier that survives a lost reply
-remains open.
+remains open. The client needs the identifier before the first submission
+and must retain it across reconnects. Bind the identifier to the authenticated
+principal, the enrolled table and range, and the logical operation. A retry
+can then use the same identifier even when the preimage version has changed.
+Reusing the identifier for different input must fail before another row
+mutation.
+
+Record the identifier and terminal result in the same protected primary
+commit as the row mutation. Resolve the result through a quorum read after
+checking the caller's current grant. A missing result cannot prove a proposal
+was never submitted. If receipts expire, fence identifiers outside the
+retained window before reclaiming them so a delayed retry cannot apply the
+mutation again.
 
 Cluster pgwire supports autocommit managed
 `CREATE TABLE` when durable SQL sessions and the managed grant key are
