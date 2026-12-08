@@ -812,7 +812,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 fence.metadata_group_id != self.binding.metadata_group or
                 !std.meta.eql(fence.metadata_incarnation, @as(?metadata.MetadataClusterIncarnation, self.binding.metadata_incarnation)) or
                 !std.mem.eql(u8, self.binding.table, table)) return error.TopologyChanged;
-            if (artifactNamespace(req)) |namespace| {
+            if (req.activate_range_tracking) {
+                if (self.binding.native_first or req.sync_level != .write) return error.UnsupportedTableCommand;
+                try local.storage_range_protection.validateRequest(req);
+            } else if (artifactNamespace(req)) |namespace| {
                 if (work_token == null or self.binding.native_first or req.sync_level != .write) return error.UnsupportedTableCommand;
                 const expected = fence.route.identity_namespace;
                 if (!local.storage_db_artifact_publication.namespaceFromBytes(namespace).eql(.{
@@ -1083,7 +1086,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const current = routing.fenceForRoute(fence.route);
             if (current.table_id != fence.table_id or current.metadata_group_id != fence.metadata_group_id or
                 !std.meta.eql(current.metadata_incarnation, fence.metadata_incarnation) or current.topology_epoch != fence.topology_epoch) return error.TopologyChanged;
-            if (artifactNamespace(req) != null or req.transaction != null or req.relational_topology != null) {
+            if (req.activate_range_tracking or artifactNamespace(req) != null or req.transaction != null or req.relational_topology != null) {
                 for (routing.ranges) |range| {
                     if (range.group_id == group and std.meta.eql(routing.routeForRange(range), fence.route)) break;
                 } else return error.TopologyChanged;

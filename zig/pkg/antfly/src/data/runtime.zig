@@ -20162,7 +20162,8 @@ pub const DataServer = struct {
     ) !void {
         if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
             .mounted => |mounted| {
-                if (incoming_req.transaction == null or route.required_local_term != null or route.local_write != null or route.local_proposal != null)
+                if ((incoming_req.transaction == null and !incoming_req.activate_range_tracking) or route.required_local_term != null or
+                    route.local_write != null or route.local_proposal != null)
                     return error.UnsupportedTableCommand;
                 const source = self.write_source.catalog;
                 var budget = source.budget(null);

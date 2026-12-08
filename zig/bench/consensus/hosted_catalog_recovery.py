@@ -256,7 +256,7 @@ def assert_definition_changes(cluster, node, table, admin_route, head, other_nod
 
 
 def assert_public_sql_recovery(
-    cluster, processes, apis, *, sql_drop=False, sql_fk=False
+    cluster, processes, apis, start_data, *, sql_drop=False, sql_fk=False
 ):
     name = "sql_qualification"
     api = apis[100] + "/db/v1/sql"
@@ -361,11 +361,35 @@ def assert_public_sql_recovery(
     else:
         raise AssertionError("SQL table did not enroll on every data voter")
 
-    def write(endpoint, statement):
-        status, body = json_request(
-            endpoint, "POST", {"statement": statement}, timeout=25
-        )
-        assert status == 200 and json.loads(body)["rows_affected"] == 1, (status, body)
+    def mutate(endpoint, statement, *, await_visibility=False):
+        deadline = time.monotonic() + 30
+        while True:
+            status, body = json_request(
+                endpoint, "POST", {"statement": statement}, timeout=25
+            )
+            reply = json.loads(body)
+            read_unavailable = (
+                status == 503
+                and reply.get("code") == "53300"
+                and reply.get("message", "").startswith(
+                    "A consistent SQL statement read"
+                )
+                and reply.get("retryable")
+            )
+            not_yet_visible = (
+                await_visibility and status == 400 and reply.get("code") == "42P01"
+            )
+            if not (
+                sql_fk
+                and (read_unavailable or not_yet_visible)
+                and time.monotonic() < deadline
+            ):
+                return status, reply
+            time.sleep(0.4)
+
+    def write(endpoint, statement, *, await_visibility=False):
+        status, reply = mutate(endpoint, statement, await_visibility=await_visibility)
+        assert status == 200 and reply["rows_affected"] == 1, (status, reply)
 
     write(api, f"INSERT INTO {name} (id, score) VALUES ('a', 10)")
     if not (sql_drop or sql_fk):
@@ -443,7 +467,7 @@ def assert_public_sql_recovery(
         assert receipt["fk_generation_publication_id"], receipt
         child_id = int(receipt["table_id"])
         publication_query = {"fk_initial_create_status": child_id}
-        deadline = time.monotonic() + 55
+        deadline = time.monotonic() + 105
         while True:
             try:
                 published = catalog_call(
@@ -467,6 +491,49 @@ def assert_public_sql_recovery(
                 )
             time.sleep(0.4)
         assert resolve(3, child) == published
+        peer = apis[102] + "/db/v1/sql"
+
+        def read_child(endpoint, expected, *, await_visibility=False):
+            deadline = time.monotonic() + 25
+            while True:
+                status, body = json_request(
+                    endpoint,
+                    "POST",
+                    {"statement": f"SELECT id, parent_id FROM {child} ORDER BY id"},
+                    timeout=20,
+                )
+                reply = json.loads(body)
+                if status == 200:
+                    assert reply["rows"] == expected, reply
+                    return
+                temporary = status == 503 and reply.get("retryable")
+                not_yet_visible = await_visibility and reply.get("code") == "42P01"
+                assert (temporary or not_yet_visible) and time.monotonic() < deadline, (
+                    status,
+                    reply,
+                )
+                time.sleep(0.4)
+
+        def reject_fk(endpoint, statement, *, await_visibility=False):
+            status, reply = mutate(
+                endpoint, statement, await_visibility=await_visibility
+            )
+            assert status != 200 and reply.get("code") == "23503", (status, reply)
+
+        read_child(api, [], await_visibility=True)
+        read_child(peer, [], await_visibility=True)
+        read_child(survivor, [], await_visibility=True)
+        write(
+            api,
+            f"INSERT INTO {child} (id, parent_id) VALUES ('child', 'a')",
+            await_visibility=True,
+        )
+        reject_fk(
+            peer,
+            f"INSERT INTO {child} (id, parent_id) VALUES ('orphan', 'missing')",
+            await_visibility=True,
+        )
+        reject_fk(survivor, f"DELETE FROM {name} WHERE id = 'a'", await_visibility=True)
         cluster.stop(1)
         restart_majority()
         assert resolve(2, child) == published == resolve(3, child)
@@ -481,22 +548,53 @@ def assert_public_sql_recovery(
         assert publication["parent_acknowledged"], publication
         assert catalog_call(3, publication_query) == publication
 
-        deadline = time.monotonic() + 25
-        while True:
-            status, body = json_request(
-                survivor,
-                "POST",
-                {"statement": f"SELECT id, parent_id FROM {child}"},
-                timeout=20,
+        read_child(survivor, [["child", "a"]])
+
+        reject_fk(peer, f"UPDATE {child} SET parent_id = 'missing' WHERE id = 'child'")
+        write(peer, f"INSERT INTO {name} (id, score) VALUES ('b', 20)")
+        write(survivor, f"UPDATE {child} SET parent_id = 'b' WHERE id = 'child'")
+        write(api, f"DELETE FROM {name} WHERE id = 'a'")
+        reject_fk(api, f"DELETE FROM {name} WHERE id = 'b'")
+        read_child(api, [["child", "b"]])
+
+        def data_stores():
+            status, body = request(
+                cluster, 2, "POST", "/internal/v1/catalog/linearizable-snapshot", {}
             )
-            reply = json.loads(body)
-            if status == 200:
-                assert reply["rows"] == [], reply
-                return
-            assert (
-                status == 503 and reply.get("retryable") and time.monotonic() < deadline
-            ), (status, reply)
+            assert status == 200, (status, body)
+            return {store["store_id"]: store for store in json.loads(body)["stores"]}
+
+        previous = data_stores()
+        for process in processes.values():
+            process.kill()
+            process.wait(timeout=15)
+        surviving_voters = (101, 102)
+        for node in surviving_voters:
+            start_data(node)
+        deadline = time.monotonic() + 45
+        while True:
+            current = data_stores()
+            if all(
+                current[node]["live"]
+                and current[node]["reporter_incarnation"]
+                != previous[node]["reporter_incarnation"]
+                for node in surviving_voters
+            ):
+                break
+            assert time.monotonic() < deadline and all(
+                processes[node].poll() is None for node in surviving_voters
+            ), "Cold data majority did not register"
             time.sleep(0.4)
+        survivor, peer = (
+            current[node]["api_url"] + "/db/v1/sql" for node in surviving_voters
+        )
+        read_child(survivor, [["child", "b"]], await_visibility=True)
+        read_child(peer, [["child", "b"]], await_visibility=True)
+        reject_fk(survivor, f"DELETE FROM {name} WHERE id = 'b'")
+        write(peer, f"DELETE FROM {child} WHERE id = 'child'")
+        write(survivor, f"DELETE FROM {name} WHERE id = 'b'")
+        read_child(peer, [])
+        return
     if sql_drop:
         status, body = json_request(
             api, "POST", {"statement": f"DROP TABLE {name}"}, timeout=25
@@ -837,6 +935,7 @@ def assert_initial_placement(
                                 cluster,
                                 processes,
                                 {i: stores[i]["api_url"] for i in ids},
+                                start_data,
                                 sql_drop=sql_drop,
                                 sql_fk=sql_fk,
                             )
@@ -1327,7 +1426,7 @@ if __name__ == "__main__":
         "--sql-fk",
         type=Path,
         metavar="ANTFLY_CLI",
-        help="Enroll local roots using this CLI, then verify foreign-key publication and cold recovery",
+        help="Enroll local roots using this CLI, then verify foreign-key publication, enforcement and cold recovery",
     )
     args = parser.parse_args()
     if (args.sql_ddl or args.sql_drop or args.sql_fk) and not args.quepaxa_data:
@@ -1348,7 +1447,7 @@ if __name__ == "__main__":
             exercise_raft_definitions(args.binary.resolve(), Path(root) / "raft")
     if args.sql_fk:
         print(
-            "Foreign-key CREATE TABLE published the child and survived a cold metadata majority restart."
+            "Foreign-key publication and enforcement survived cold metadata and data majority restarts."
         )
         raise SystemExit(0)
     if args.sql_drop:
