@@ -25715,6 +25715,10 @@ fn recoverTruncatedPdfPage(
     const encoded_cap = if (borrowed) 0 else @min(policy.pdfAttachmentLimit(), try memory.attachment_transport.maxRawBytesForLimits("image/png".len, 1, policy.max_bytes, std.math.maxInt(usize)));
     var text = std.ArrayList(u8).empty;
     defer text.deinit(work);
+    var attribution_arena = std.heap.ArenaAllocator.init(work);
+    defer attribution_arena.deinit();
+    var attribution: RuntimeReaderProofAssembly = .{};
+    const generator_pin = if (generator) configuredRuntimeReader(recovery_config.ocr_model) else null;
     var evidence: [recovery.max_regions]document_extraction_mod.TextRegion = undefined;
     var corroboration = recovery.Corroboration.init(unit.text);
     var evidence_count: usize = 0;
@@ -25791,7 +25795,8 @@ fn recoverTruncatedPdfPage(
         };
         defer if (reader_output) |*output| output.deinit(work);
         if (reader_output) |output| if (output.warning != null) return .reader_warning;
-        const line = std.mem.trim(u8, if (reader_output) |output| output.text else value, &std.ascii.whitespace);
+        const crop_text = if (reader_output) |output| output.text else value;
+        const line = std.mem.trim(u8, crop_text, &std.ascii.whitespace);
         if (document_extraction_mod.isOcrPromptEcho(line, prompt)) return .prompt_echo;
         if (plan.require_text_per_band and !document_extraction_mod.hasMeaningfulOcrContent(line)) {
             if (!generator) return .empty_band_result;
@@ -25815,10 +25820,12 @@ fn recoverTruncatedPdfPage(
         }
         if (!whole) continue;
         if (line.len == 0) continue;
-        if (text.items.len +| line.len > 1024 +| (unit.text.len *| 2)) return .output_limit;
+        if (text.items.len +| line.len +| @as(usize, @intFromBool(evidence_count != 0)) > 1024 +| (unit.text.len *| 2)) return .output_limit;
         if (evidence_count != 0) try text.append(work, '\n');
         const from = text.items.len;
         try text.appendSlice(work, line);
+        const trim_start = @intFromPtr(line.ptr) - @intFromPtr(crop_text.ptr);
+        try attribution.append(attribution_arena.allocator(), if (reader_output) |*output| output else null, .{ trim_start, trim_start + line.len }, from, generator_pin);
         evidence[evidence_count] = .{ .span = .{ std.math.cast(u32, from) orelse return .output_limit, std.math.cast(u32, text.items.len) orelse return .output_limit }, .bbox = source_box };
         evidence_count += 1;
     }
@@ -25836,11 +25843,11 @@ fn recoverTruncatedPdfPage(
     try recordRuntimePdfOcrPage(alloc, &replacement, page);
     var validated = RuntimeParsedGeneratedUnitText{ .text = try alloc.dupe(u8, text.items) };
     defer validated.deinit(alloc);
+    try attribution.finish(alloc, &validated, text.items.len);
     try applyParsedRuntimeGeneratedUnitText(alloc, &replacement, &validated, "ocr_text_regions", "completed", .ocr, output_mode, config.ocr_quality, prompt, .corroborated);
     const regions = try alloc.dupe(document_extraction_mod.TextRegion, evidence[0..evidence_count]);
     if (replacement.text_regions.len > 0) alloc.free(replacement.text_regions);
     replacement.text_regions = regions;
-    if (alternate != null) try recordRecoveryModel(alloc, &replacement, recovery_config.ocr_model);
     unit.deinit(alloc);
     unit.* = replacement;
     return .recovered;
@@ -25875,6 +25882,50 @@ fn retainPartialRecoveryRegions(alloc: Allocator, unit: *document_extraction_mod
     return true;
 }
 
+test "whole OCR recovery attributes the accepted bytes of each crop" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const work = arena.allocator();
+    const first = configuredRuntimeReader("acme/first:safetensors@0123456789abcdef0123456789abcdef01234567").?;
+    const second = configuredRuntimeReader("acme/second:safetensors@1123456789abcdef0123456789abcdef01234567").?;
+    const second_json = try std.json.Stringify.valueAlloc(a, RuntimeReaderProof{
+        .text_bytes = " two end ".len,
+        .base_reader = second,
+        .overrides = &.{.{ .start = 5, .end = 9, .reader = null, .evidence = &.{.{ .kind = .native_text }} }},
+    }, .{});
+    var proof: RuntimeReaderProofAssembly = .{};
+    try proof.append(work, null, .{ 1, 4 }, 0, first);
+    {
+        var crop = RuntimeParsedGeneratedUnitText{ .text = try a.dupe(u8, " two end "), .reader_provenance_json = second_json };
+        defer crop.deinit(a);
+        try proof.append(work, &crop, .{ 1, 8 }, 4, null);
+    }
+    var assembled = RuntimeParsedGeneratedUnitText{ .text = try a.dupe(u8, "one\ntwo end") };
+    defer assembled.deinit(a);
+    try proof.finish(a, &assembled, assembled.text.len);
+    try std.testing.expect(assembled.reader_model == null and assembled.reader_revision == null);
+    const parsed = try std.json.parseFromSliceLeaky(RuntimeReaderProof, work, assembled.reader_provenance_json.?, .{});
+    try std.testing.expect(parsed.base_reader == null);
+    try std.testing.expectEqual(assembled.text.len, parsed.text_bytes);
+    try std.testing.expectEqual(@as(usize, 3), parsed.overrides.len);
+    try std.testing.expectEqualStrings(first.model, parsed.overrides[0].reader.?.model);
+    try std.testing.expectEqualStrings(second.model, parsed.overrides[1].reader.?.model);
+    const tail = parsed.overrides[2];
+    try std.testing.expect(tail.reader == null);
+    try std.testing.expectEqualStrings("end", assembled.text[tail.start..tail.end]);
+    try std.testing.expectEqual(.native_text, tail.evidence[0].kind);
+
+    var uniform: RuntimeReaderProofAssembly = .{};
+    try uniform.append(work, null, .{ 0, 3 }, 0, first);
+    try uniform.append(work, null, .{ 0, 3 }, 4, first);
+    var same = RuntimeParsedGeneratedUnitText{ .text = try a.dupe(u8, "one\ntwo") };
+    defer same.deinit(a);
+    try uniform.finish(a, &same, same.text.len);
+    try std.testing.expectEqualStrings(first.model, same.reader_model.?);
+    try std.testing.expect(same.reader_provenance_json == null);
+}
+
 test "partial OCR recovery keeps the producer of retained text" {
     const a = std.testing.allocator;
     const revision = "0123456789abcdef0123456789abcdef01234567";
@@ -25896,17 +25947,6 @@ test "partial OCR recovery keeps the producer of retained text" {
     try std.testing.expectEqualStrings("acme/original:safetensors", unit.reader_model.?);
     try std.testing.expectEqualStrings(revision, unit.reader_revision.?);
     try std.testing.expectEqualStrings("{\"version\":1}", unit.reader_provenance_json.?);
-}
-
-fn recordRecoveryModel(a: Allocator, unit: *document_extraction_mod.Unit, reference: []const u8) !void {
-    const split = std.mem.lastIndexOfScalar(u8, reference, '@') orelse unreachable;
-    const model = try a.dupe(u8, reference[0..split]);
-    errdefer a.free(model);
-    const revision = try a.dupe(u8, reference[split + 1 ..]);
-    if (unit.reader_model) |prior| a.free(prior);
-    if (unit.reader_revision) |prior| a.free(prior);
-    unit.reader_model = model;
-    unit.reader_revision = revision;
 }
 
 fn regionEncodeCancelled(context: ?*const anyopaque) bool {
@@ -29119,24 +29159,28 @@ fn applyParsedRuntimeGeneratedUnitText(
             parsed.warning = quality_warning;
         }
         if (text_choice == .ocr_with_embedded_numeric_rows) {
-            // The published text has both native and OCR contributors.
-            parsed.clearReaderAttribution(alloc);
             const source_ocr_text = parsed.text;
             const exact_prefix = std.mem.trimEnd(u8, source_ocr_text, &std.ascii.whitespace);
             const merged = try document_extraction_mod.mergeOcrWithEmbeddedNumericRowsAlloc(alloc, unit.text, source_ocr_text);
-            grounded_ocr_text_len = if (merged.len >= exact_prefix.len and
-                std.mem.eql(u8, merged[0..exact_prefix.len], exact_prefix))
-                exact_prefix.len
-            else
-                0;
-            alloc.free(source_ocr_text);
-            parsed.text = merged;
+            errdefer alloc.free(merged);
+            grounded_ocr_text_len = if (std.mem.startsWith(u8, merged, exact_prefix)) exact_prefix.len else 0;
+            var proof_arena = std.heap.ArenaAllocator.init(alloc);
+            defer proof_arena.deinit();
+            var proof: RuntimeReaderProofAssembly = .{};
+            if (grounded_ocr_text_len != 0)
+                try proof.append(proof_arena.allocator(), parsed, .{ 0, grounded_ocr_text_len }, 0, null);
+            // The native suffix has no reader. Preserve the OCR proof only
+            // for the retained prefix, even when that reader was uniform.
+            parsed.clearReaderAttribution(alloc);
+            try proof.finish(alloc, parsed, merged.len);
             const hybrid_warning = if (parsed.warning) |warning|
                 try std.fmt.allocPrint(alloc, "{s};ocr_numeric_table_hybrid", .{warning})
             else
                 try alloc.dupe(u8, "ocr_numeric_table_hybrid");
             if (parsed.warning) |warning| alloc.free(warning);
             parsed.warning = hybrid_warning;
+            alloc.free(source_ocr_text);
+            parsed.text = merged;
         }
     }
     var mapped_regions: []document_extraction_mod.TextRegion = &.{};
@@ -29547,6 +29591,111 @@ const RuntimeReaderEvidence = struct {
     }
 };
 
+const runtime_reader_proof_span_limit = 1024;
+
+const RuntimeReaderProof = struct {
+    version: u8 = 1,
+    text_bytes: usize,
+    base_reader: ?RuntimeReaderAttribution,
+    base_evidence: []const RuntimeReaderEvidence = &.{},
+    overrides: []const RuntimeReaderSpan,
+};
+
+fn configuredRuntimeReader(reference: []const u8) ?RuntimeReaderAttribution {
+    const model = if (std.mem.startsWith(u8, reference, "hf:")) reference[3..] else reference;
+    const split = std.mem.lastIndexOfScalar(u8, model, '@') orelse return null;
+    const reader: RuntimeReaderAttribution = .{ .model = model[0..split], .revision = model[split + 1 ..], .revision_source = "configured" };
+    return if (reader.valid()) reader else null;
+}
+
+/// The caller owns the assembly arena until the completed text is selected.
+/// Offsets are UTF-8 byte ranges in the assembled output, including separators.
+const RuntimeReaderProofAssembly = struct {
+    spans: std.ArrayList(RuntimeReaderSpan) = .empty,
+    exceeded: bool = false,
+
+    fn append(self: *@This(), a: Allocator, supplied: ?*const RuntimeParsedGeneratedUnitText, range: [2]usize, dest: usize, configured: ?RuntimeReaderAttribution) !void {
+        if (self.exceeded or range[0] == range[1]) return;
+        // Configured attribution is only supplied for a pinned generator.
+        // Structured reader responses own their actual contributor map.
+        var scope: RuntimeReaderSpan = .{ .start = dest, .end = dest + (range[1] - range[0]), .reader = configured, .evidence = &.{} };
+        var overrides: []const RuntimeReaderSpan = &.{};
+        if (supplied) |part| {
+            if (part.reader_provenance_json) |json| {
+                const proof = std.json.parseFromSliceLeaky(RuntimeReaderProof, a, json, .{ .allocate = .alloc_always }) catch |err| {
+                    if (err == error.OutOfMemory) return err;
+                    return self.add(a, scope);
+                };
+                if (proof.version == 1 and proof.text_bytes == part.text.len) {
+                    scope.reader = proof.base_reader;
+                    scope.evidence = proof.base_evidence;
+                    overrides = proof.overrides;
+                }
+            } else if (part.reader_model) |model| {
+                if (part.reader_revision) |revision| scope.reader = .{
+                    .model = try a.dupe(u8, model),
+                    .revision = try a.dupe(u8, revision),
+                    .revision_source = "configured",
+                };
+            }
+        }
+        try self.add(a, scope);
+        for (overrides) |span| {
+            const start = @max(range[0], span.start);
+            const end = @min(range[1], span.end);
+            if (start >= end) continue;
+            try self.add(a, .{ .start = dest + (start - range[0]), .end = dest + (end - range[0]), .reader = span.reader, .evidence = span.evidence });
+        }
+    }
+
+    fn add(self: *@This(), a: Allocator, span: RuntimeReaderSpan) !void {
+        if (self.exceeded) return;
+        if (self.spans.items.len == runtime_reader_proof_span_limit) {
+            self.exceeded = true;
+            return;
+        }
+        try self.spans.append(a, span);
+    }
+
+    fn finish(self: @This(), alloc: Allocator, out: *RuntimeParsedGeneratedUnitText, text_bytes: usize) !void {
+        if (self.exceeded or self.spans.items.len == 0) return;
+        const spans = self.spans.items;
+        var uniform = spans[0].reader;
+        // Recovery joins evidenced bands with a newline. A trailing suffix
+        // such as PDF-native numeric rows is deliberately outside the proof.
+        var end: usize = 0;
+        var has_evidence = false;
+        var has_reader = false;
+        for (spans) |span| {
+            if (span.start > end +| 1) uniform = null;
+            has_evidence = has_evidence or span.evidence.len != 0;
+            if (span.reader) |reader| {
+                has_reader = true;
+                if (uniform) |ref| if (!std.mem.eql(u8, reader.model, ref.model) or
+                    !std.mem.eql(u8, reader.revision, ref.revision) or
+                    !std.mem.eql(u8, reader.revision_source, ref.revision_source))
+                {
+                    uniform = null;
+                };
+            } else uniform = null;
+            end = @max(end, span.end);
+        }
+        if (spans[0].start == 0 and end == text_bytes) {
+            if (uniform) |ref| {
+                out.reader_model = try alloc.dupe(u8, ref.model);
+                out.reader_revision = try alloc.dupe(u8, ref.revision);
+                if (!has_evidence) return;
+            }
+        }
+        if (!has_evidence and !has_reader) return;
+        out.reader_provenance_json = try std.json.Stringify.valueAlloc(alloc, RuntimeReaderProof{
+            .text_bytes = text_bytes,
+            .base_reader = null,
+            .overrides = spans,
+        }, .{});
+    }
+};
+
 /// Collect ordered overrides. A verified replacement with unknown identity
 /// masks the default reader for its range.
 fn collectRuntimeReaderSpans(alloc: Allocator, scratch: Allocator, spans: *std.ArrayList(RuntimeReaderSpan), text: []const u8, regions: []const RuntimeReaderRegion, bounds: [2]usize, depth: usize) !bool {
@@ -29562,7 +29711,7 @@ fn collectRuntimeReaderSpans(alloc: Allocator, scratch: Allocator, spans: *std.A
         previous = end;
         if (region.reader_attribution) |reader| if (!reader.valid()) return false;
         if (contributes) {
-            if (spans.items.len >= 1024) return false;
+            if (spans.items.len >= runtime_reader_proof_span_limit) return false;
             if (!RuntimeReaderEvidence.validates(region.reader_evidence)) return false;
             try spans.append(alloc, .{ .start = start, .end = end, .reader = region.reader_attribution, .evidence = region.reader_evidence });
         }
@@ -29611,8 +29760,7 @@ fn readRuntimeReaderAttribution(alloc: Allocator, document_json: []const u8, out
         out.reader_revision = try alloc.dupe(u8, attribution.revision);
     };
     if (spans.items.len == 0 and metadata.reader_evidence.len == 0) return;
-    out.reader_provenance_json = try std.json.Stringify.valueAlloc(alloc, .{
-        .version = @as(u8, 1),
+    out.reader_provenance_json = try std.json.Stringify.valueAlloc(alloc, RuntimeReaderProof{
         .text_bytes = text.len,
         .base_reader = base,
         .base_evidence = metadata.reader_evidence,
@@ -47155,9 +47303,14 @@ test "OCR text selection retains only exactly mapped region spans" {
     const regions_json =
         "[{\"text\":\"Quarterly revenue and margins improved throughout the year. This transcription contains fluent explanatory prose but omits the individual table cells.\",\"bbox\":[5,5,95,35],\"coordinate_space\":\"image_pixels_top_left\"}," ++
         "{\"text\":\"Q1 101 81 20\",\"bbox\":[5,40,50,50],\"coordinate_space\":\"image_pixels_top_left\"}]";
-    const Response = struct { text: []const u8, regions_json: []const u8 };
-    const response_items = [_]Response{.{ .text = ocr_text, .regions_json = regions_json }};
-    const produced = try std.json.Stringify.valueAlloc(alloc, response_items[0..], .{});
+    const document_json = try std.json.Stringify.valueAlloc(alloc, .{
+        .text = ocr_text,
+        .status = "complete",
+        .reader_attribution = configuredRuntimeReader("acme/reader:safetensors@0123456789abcdef0123456789abcdef01234567").?,
+    }, .{});
+    defer alloc.free(document_json);
+    const response_items = .{.{ .text = ocr_text, .regions_json = regions_json, .document_json = document_json }};
+    const produced = try std.json.Stringify.valueAlloc(alloc, response_items, .{});
     var produced_owned = true;
     defer if (produced_owned) alloc.free(produced);
     var hybrid = try cloneDocumentExtractionUnit(alloc, .{
@@ -47180,6 +47333,14 @@ test "OCR text selection retains only exactly mapped region spans" {
     try std.testing.expect(std.mem.indexOf(u8, hybrid.text, "Q1 101 81 20") != null);
     try std.testing.expectEqual(@as(usize, 1), hybrid.text_regions.len);
     try std.testing.expectEqual([2]u32{ 0, ocr_text.len }, hybrid.text_regions[0].span);
+    try std.testing.expect(hybrid.reader_model == null and hybrid.reader_revision == null);
+    const hybrid_proof = try std.json.parseFromSlice(RuntimeReaderProof, alloc, hybrid.reader_provenance_json.?, .{});
+    defer hybrid_proof.deinit();
+    try std.testing.expect(hybrid_proof.value.base_reader == null);
+    try std.testing.expectEqual(hybrid.text.len, hybrid_proof.value.text_bytes);
+    const prefix = hybrid_proof.value.overrides[0];
+    try std.testing.expectEqualStrings(ocr_text, hybrid.text[prefix.start..prefix.end]);
+    try std.testing.expectEqualStrings("acme/reader:safetensors", prefix.reader.?.model);
 
     const original_regions = [_]document_extraction_mod.TextRegion{.{
         .span = .{ 0, 4 },

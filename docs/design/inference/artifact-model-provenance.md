@@ -29,6 +29,11 @@ Later writes can include the structured provenance once the new floor is
 active. A shard that has activated the new floor requires a binary that
 can read v10 units.
 
+When full-page recovery joins several accepted crops, each crop’s proof is
+clipped to the bytes retained from it and shifted into the assembled text.
+A partial recovery keeps the producer of the original text. A hybrid result
+that appends PDF-native numeric rows keeps the reader proof on its OCR prefix.
+
 ## Structured extraction
 
 A direct `/extract` response can provide one `model_attribution` for the
