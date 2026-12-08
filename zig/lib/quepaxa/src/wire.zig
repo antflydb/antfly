@@ -53,7 +53,7 @@ pub fn Protocol(comptime voters: usize) type {
             /// Decision digest for the immediately preceding slot in this epoch.
             predecessor: ?u256 = null,
         };
-        const Kind = enum(u8) { record = 1, vote, learn, fetch, content, lookup, learned, ack, missing, undecided, read_probe, read_bound, candidate, prefix_needed, handoff_info, history_bound, history_lookup, history_entry };
+        const Kind = enum(u8) { record = 1, vote, learn, fetch, content, lookup, learned, ack, missing, undecided, read_probe, read_bound, candidate, prefix_needed, handoff_info, history_bound, history_lookup, history_entry, decoder_probe, decoder_version };
         pub const Message = union(Kind) {
             record: Record,
             vote: Q.Reply,
@@ -73,10 +73,12 @@ pub fn Protocol(comptime voters: usize) type {
             history_bound: struct { index: u64, hash: [32]u8, application: u64, incarnation: ?[32]u8 = null },
             history_lookup,
             history_entry: struct { epoch: u64, content: Content },
+            decoder_probe: [32]u8,
+            decoder_version: u16,
 
             pub fn isRequest(self: Message) bool {
                 return switch (self) {
-                    .record, .learn, .fetch, .lookup, .read_probe, .candidate, .handoff_info, .history_lookup => true,
+                    .record, .learn, .fetch, .lookup, .read_probe, .candidate, .handoff_info, .history_lookup, .decoder_probe => true,
                     else => false,
                 };
             }
@@ -108,7 +110,8 @@ pub fn Protocol(comptime voters: usize) type {
                 },
                 .vote => vote_payload_size,
                 .learn, .learned, .content => |c| try std.math.add(usize, 48, c.bytes.len),
-                .fetch, .read_probe => 32,
+                .fetch, .read_probe, .decoder_probe => 32,
+                .decoder_version => 2,
                 .read_bound, .prefix_needed => 8,
                 .history_bound => |bound| @as(usize, if (bound.incarnation != null) 80 else 48),
                 .history_entry => |v| try std.math.add(usize, 56, v.content.bytes.len),
@@ -144,7 +147,8 @@ pub fn Protocol(comptime voters: usize) type {
                 },
                 .learn, .learned, .content => |c| try content(&w, c),
                 .fetch => |value| try w.writeInt(u256, value, .big),
-                .read_probe => |nonce| try w.writeAll(&nonce),
+                .read_probe, .decoder_probe => |nonce| try w.writeAll(&nonce),
+                .decoder_version => |version| try w.writeInt(u16, version, .little),
                 .history_bound => |b| {
                     try w.writeInt(u64, b.index, .little);
                     try w.writeAll(&b.hash);
@@ -233,6 +237,8 @@ pub fn Protocol(comptime voters: usize) type {
                 .missing => .missing,
                 .undecided => .undecided,
                 .read_probe => .{ .read_probe = (try r.take(32)).* },
+                .decoder_probe => .{ .decoder_probe = (try r.take(32)).* },
+                .decoder_version => .{ .decoder_version = try r.int(u16) },
                 .read_bound => .{ .read_bound = try r.int(u64) },
                 .candidate => .candidate,
                 .handoff_info => .handoff_info,
@@ -258,6 +264,7 @@ pub fn Protocol(comptime voters: usize) type {
                     (response.message == .prefix_needed and response.message.prefix_needed > 0 and response.message.prefix_needed < req.slot.index),
                 .fetch => |v| response.message == .missing or (response.message == .content and response.message.content.value == v),
                 .read_probe => response.message == .read_bound,
+                .decoder_probe => response.message == .decoder_version,
                 .handoff_info => response.message == .history_bound,
                 .history_lookup => response.message == .history_entry,
                 .candidate => response.message == .learned or response.message == .content or response.message == .undecided,

@@ -44,6 +44,8 @@ pub fn Peer(comptime Log: type) type {
             max_frame_bytes: usize,
             request_timeout_ms: u32,
             max_prefix_entries_per_vote: usize = 32,
+            /// Maximum application command version this binary can decode.
+            decoder_version: u16 = 0,
         };
         io: std.Io,
         alloc: std.mem.Allocator,
@@ -118,6 +120,11 @@ pub fn Peer(comptime Log: type) type {
                         break :blk .ack;
                     },
                     .read_probe => break :blk .{ .read_bound = try self.log.readUpperBound() },
+                    .decoder_probe => {
+                        _ = try self.log.readUpperBound();
+                        if (self.log.sealed != null) return error.ConfigurationSealed;
+                        break :blk .{ .decoder_version = self.config.decoder_version };
+                    },
                     .fetch, .lookup, .candidate => {
                         const decided = if (req.message == .fetch) null else try self.log.decision(req.slot);
                         const value = switch (req.message) {
@@ -617,6 +624,23 @@ pub fn Peer(comptime Log: type) type {
             var nonce: [32]u8 = undefined;
             try self.io.randomSecure(&nonce);
             return self.probe(voter, nonce);
+        }
+
+        /// Capability activation needs the entire protected membership.
+        /// Callers still have to commit the activation in this configuration.
+        /// An older binary, an unavailable member or a sealed log fails closed.
+        pub fn requireDecoderVersion(self: *Self, required: u16) !void {
+            if (required == 0 or self.config.decoder_version < required) return error.ApplicationDecoderUnavailable;
+            for (0..n) |voter| {
+                var nonce: [32]u8 = undefined;
+                try self.io.randomSecure(&nonce);
+                var got = self.call(voter, try self.log.slot(1), .{ .decoder_probe = nonce }) catch |err| switch (err) {
+                    error.Canceled, error.OutOfMemory => return err,
+                    else => return error.ApplicationDecoderUnavailable,
+                };
+                defer got.response.deinit(self.alloc);
+                if (got.message.decoder_version < required) return error.ApplicationDecoderUnavailable;
+            }
         }
 
         fn readQuorum(self: *Self) !u64 {

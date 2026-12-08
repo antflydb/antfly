@@ -45,7 +45,21 @@ def request(cluster, node, method, path, body=None, *, signed=True, headers=None
     headers = {"Content-Type": "application/json", **(headers or {})}
     if signed:
         headers["X-Antfly-Trusted-Principal"] = service_token(cluster.credentials)
-    return json_request(uri, method, body, headers=headers)
+    # A background catalog transition can win the exact-prefix race.
+    # Retry only when the server proves this mutation had no effect.
+    deadline = time.monotonic() + 10
+    while True:
+        status, payload, response_headers = json_response(
+            uri, method, body, headers=headers
+        )
+        if (
+            status != 503
+            or response_headers.get("X-Antfly-Raft-Mutation-Outcome")
+            != "not-applied-v1"
+            or time.monotonic() >= deadline
+        ):
+            return status, payload
+        time.sleep(0.1)
 
 
 def json_request(uri, method, body=None, *, headers=None, timeout=8):
@@ -222,14 +236,13 @@ def assert_definition_changes(cluster, node, table, admin_route, head, other_nod
     return final
 
 
-def assert_public_sql_table_create_recovery(cluster, api):
+def assert_public_sql_recovery(cluster, processes, apis):
     name = "sql_qualification"
+    api = apis[100] + "/db/v1/sql"
     statement = f"CREATE TABLE {name} (id TEXT PRIMARY KEY, score BIGINT NOT NULL)"
     deadline = time.monotonic() + 25
     while True:
-        status, body = json_request(
-            api + "/db/v1/sql", "POST", {"statement": statement}, timeout=20
-        )
+        status, body = json_request(api, "POST", {"statement": statement}, timeout=20)
         reply = json.loads(body)
         if status == 200:
             break
@@ -277,6 +290,63 @@ def assert_public_sql_table_create_recovery(cluster, api):
         )
     await_ready(cluster, (2, 3))
     assert resolve(2) == original == resolve(3)
+
+    deadline = time.monotonic() + 40
+    while time.monotonic() < deadline:
+        status, body = request(
+            cluster, 2, "POST", "/internal/v1/catalog/linearizable-snapshot", {}
+        )
+        assert status == 200, (status, body)
+        groups = {
+            row["group_id"]
+            for row in json.loads(body)["ranges"]
+            if row["table_id"] == table_id
+        }
+        if len(groups) == 1:
+            marker = f"quepaxa-data-admitted-{next(iter(groups))}"
+            if all(any((cluster.root / f"data-{node}").rglob(marker)) for node in apis):
+                break
+        time.sleep(0.25)
+    else:
+        raise AssertionError("SQL table did not enroll on every data voter")
+
+    def write(endpoint, statement):
+        status, body = json_request(
+            endpoint, "POST", {"statement": statement}, timeout=25
+        )
+        assert status == 200 and json.loads(body)["rows_affected"] == 1, (status, body)
+
+    write(api, f"INSERT INTO {name} (id, score) VALUES ('a', 10)")
+    processes[100].kill()
+    processes[100].wait(timeout=15)
+    survivor = apis[101] + "/db/v1/sql"
+
+    def read(expected):
+        deadline = time.monotonic() + 25
+        while True:
+            status, body = json_request(
+                survivor,
+                "POST",
+                {"statement": f"SELECT id, score FROM {name} WHERE id = 'a'"},
+                timeout=20,
+            )
+            reply = json.loads(body)
+            if status == 200:
+                assert reply["rows"] == expected, reply
+                return
+            assert (
+                status == 503 and reply.get("retryable") and time.monotonic() < deadline
+            ), (
+                status,
+                reply,
+            )
+            time.sleep(0.4)
+
+    read([["a", "10"]])
+    write(survivor, f"UPDATE {name} SET score = 11 WHERE id = 'a'")
+    read([["a", "11"]])
+    write(survivor, f"DELETE FROM {name} WHERE id = 'a'")
+    read([])
 
 
 def assert_initial_placement(
@@ -560,11 +630,6 @@ def assert_initial_placement(
                     },
                 }
                 status, body = request(cluster, node, "POST", route, {"schema": schema})
-                if status == 503 and body.startswith(
-                    b"metadata mutation was superseded before application"
-                ):
-                    time.sleep(0.2)
-                    continue
                 assert status == 201, (status, body)
                 table_created = True
                 continue
@@ -589,8 +654,10 @@ def assert_initial_placement(
                         any((cluster.root / f"data-{i}").rglob(marker)) for i in ids
                     ):
                         if sql_ddl:
-                            assert_public_sql_table_create_recovery(
-                                cluster, stores[100]["api_url"]
+                            assert_public_sql_recovery(
+                                cluster,
+                                processes,
+                                {i: stores[i]["api_url"] for i in ids},
                             )
                             return intents
                         if worker_probe is not None:
@@ -1039,7 +1106,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--sql-ddl",
         action="store_true",
-        help="Verify public SQL table creation and cold metadata recovery after shard bootstrap",
+        help="Verify SQL table creation, cold metadata recovery and row writes after voter loss",
     )
     args = parser.parse_args()
     if args.sql_ddl and not args.quepaxa_data:
@@ -1060,8 +1127,8 @@ if __name__ == "__main__":
     )
     if args.sql_ddl:
         print(
-            "Public SQL CREATE TABLE committed with a primary key and recovered "
-            "on a cold QuePaxa metadata majority."
+            "Public SQL CREATE TABLE recovered on a cold metadata majority. "
+            "The surviving data quorum recovered an acknowledged insert and committed an update and delete."
         )
     elif args.quepaxa_data:
         print(

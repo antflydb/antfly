@@ -31,6 +31,29 @@ fn expectRejected(http: *transport.StdHttpExecutor, endpoint: []const u8, key: [
     try std.testing.expectEqual(status, reply.status);
 }
 
+test "QuePaxa HTTP decoder activation requires every protected voter" {
+    var cluster: Cluster = undefined;
+    try cluster.init(group_id);
+    defer cluster.deinit();
+
+    const setVersion = struct {
+        fn run(peer: *Group, version: u16) void {
+            peer.mutex.lockUncancelable(peer.io);
+            defer peer.mutex.unlock(peer.io);
+            peer.config.decoder_version = version;
+        }
+    }.run;
+    setVersion(&cluster.peers[0], 45);
+    setVersion(&cluster.peers[1], 45);
+    setVersion(&cluster.peers[2], 43);
+    try cluster.peers[0].requireDecoderVersion(43);
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, cluster.peers[0].requireDecoderVersion(45));
+    setVersion(&cluster.peers[2], 45);
+    try cluster.peers[0].requireDecoderVersion(45);
+    cluster.stop(2);
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, cluster.peers[0].requireDecoderVersion(45));
+}
+
 test "QuePaxa HTTP first round reads the proposer payload once for all voters" {
     const qp = @import("quepaxa");
     const MeasuredLog = qp.ReplicaLog(3, qp.testing.MemoryWal);

@@ -15,8 +15,8 @@
 
 // SPDX-License-Identifier: Apache-2.0
 
-//! Receiver for the routed row batches produced by ProvisionedTableWriteSource.
-//! The durable group application ID pins the row codec understood by every voter.
+//! Receiver for routed shard mutations produced by ProvisionedTableWriteSource.
+//! The durable group application ID pins the baseline row codec.
 const std = @import("std");
 const writes = @import("../api/table_writes.zig");
 const catalog = @import("../api/table_catalog.zig");
@@ -38,6 +38,7 @@ pub const Genesis = @import("../raft/storage/quepaxa_genesis.zig").Genesis;
 const linked_storage = @import("storage_source_options").control_only;
 // This profile supports revisioned rows on both physical and linked owners.
 pub const row_protocol = protocol.batch_row_producer_protocol_version;
+pub const transaction_protocol = protocol.batch_nonhistory_producer_protocol_version;
 
 /// Provision this binding independently on each voter, including on restart.
 /// The manifest and authenticated peer frames use its application ID. Slot one
@@ -712,8 +713,18 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     .range_id = expected.range_id,
                 })) return error.IdentityNamespaceMismatch;
                 try validateArtifactCommand(a, req);
+            } else if (req.transaction) |txn| {
+                if (self.binding.native_first or req.sync_level == .propose or req.restore_staging_scope != null or req.commit_requires == .direct_enrichments)
+                    return error.UnsupportedTableCommand;
+                switch (txn) {
+                    .begin => |begin| if (begin.topology_epoch != fence.topology_epoch) return error.TopologyChanged,
+                    .prepare => |prepare| if (prepare.topology_epoch != fence.topology_epoch) return error.TopologyChanged,
+                    .resolve, .acknowledge, .acknowledge_many => {},
+                    else => return error.UnsupportedTableCommand,
+                }
             } else try requireRows(req);
-            if (try runtime.DataServer.requiredRaftBatchProtocolVersion(a, req) > row_protocol) return error.UnsupportedRaftBatchProtocolVersion;
+            const required_protocol = if (req.transaction != null) transaction_protocol else row_protocol;
+            if (try runtime.DataServer.requiredRaftBatchProtocolVersion(a, req) > required_protocol) return error.UnsupportedRaftBatchProtocolVersion;
             if (req.sync_level != .propose and !self.sink.supportsCommandResults()) return error.ApplicationResultsUnavailable;
 
             const source = &self.apply.write_source;
@@ -815,7 +826,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 // position. Local application may itself acquire storage gates.
                 var encoded: []u8 = undefined;
                 const index = blk: {
-                    var admission = try source.acquireRoutedWriteAdmission(a, table, fence, deadline, cancellation);
+                    const decision = fence.protocol == metadata.CatalogRouteFence.decision_protocol;
+                    var admission = try source.acquireProposalAdmission(a, table, fence, deadline, cancellation, decision);
                     defer admission.deinit();
                     const catalog_cut = try self.checkRouting(a, table, fence, deadline, req, may_have_effects != null);
                     const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
@@ -840,7 +852,20 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         const activation = try self.peer.log.receipt(0, @TypeOf(self.peer.log.*).digest(0, barrier));
                         if (activation != 1) return error.WrongTableApplication;
                     }
-                    if (try projection.raftBatchProtocolVersionForRequest(group) != row_protocol) return error.UnsupportedRaftBatchProtocolVersion;
+                    const active = try projection.raftBatchProtocolVersionForRequest(group);
+                    if (active < row_protocol or active > transaction_protocol) return error.UnsupportedRaftBatchProtocolVersion;
+                    if (req.transaction != null and active < transaction_protocol) {
+                        try quorum.run(.admission, Peer.requireDecoderVersion, .{ self.peer, transaction_protocol });
+                        const activation = try @import("raft_batch.zig").encodeProtocolBarrier(a, table, transaction_protocol);
+                        defer a.free(activation);
+                        _ = quorum.run(.admission, Peer.submitAfter, .{ self.peer, prefix, random.int(u128) | 1, activation, random, self.max_rounds }) catch |err| switch (err) {
+                            error.PrefixChanged => continue,
+                            error.QuorumUnavailable, error.ProposalBudgetExhausted => return error.PreDispatchDecisionAdmissionUnavailable,
+                            else => return err,
+                        };
+                        repair_prefix = true;
+                        continue;
+                    }
                     // This row profile cannot forward split deltas or write
                     // through a donor/receiver transition. Consult the local
                     // projection of the prefix that will authorize the slot.
@@ -852,7 +877,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                             (try projection.currentMergeSourceState(temp, group)) != null or
                             (try projection.currentMergeReceiverState(temp, group)) != null) return error.TopologyChanged;
                     }
-                    encoded = try self.encodeRows(a, req, fence, catalog_cut, deadline);
+                    encoded = try self.encodeRows(a, req, fence, catalog_cut, deadline, active);
                     checkActive(source, fence, cancellation, deadline) catch |err| {
                         a.free(encoded);
                         return err;
@@ -908,7 +933,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             }
         }
 
-        fn encodeRows(self: *@This(), a: std.mem.Allocator, req: types.BatchRequest, fence: metadata.CatalogRouteFence, catalog_cut: metadata.CatalogRoutingChangeToken, deadline: u64) ![]u8 {
+        fn encodeRows(self: *@This(), a: std.mem.Allocator, req: types.BatchRequest, fence: metadata.CatalogRouteFence, catalog_cut: metadata.CatalogRoutingChangeToken, deadline: u64, active: u16) ![]u8 {
             const table = self.binding.table;
             const Owner = @import("../api/kernel_owner_source.zig").ProvisionedKernelOwnerSource;
             var owner: ?Owner.LoadedDescriptor = if (comptime linked_storage)
@@ -923,9 +948,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     value.restore != null or value.initial_child_bootstrap_json != null) return error.TopologyChanged;
             }
             const time: u64 = @intCast(@max(1, std.Io.Clock.real.now(self.peer.io).nanoseconds));
-            var proposal = try runtime.DataServer.raftBatchRequestForActiveProtocol(req, row_protocol, time);
+            var proposal = try runtime.DataServer.raftBatchRequestForActiveProtocol(req, active, time);
             proposal.document_version_scheme = req.admittedDocumentVersionScheme(true);
-            return runtime.DataServer.encodeAdmittedTableBatch(a, table, proposal, row_protocol, time, if (owner) |*v| v.view() else null);
+            return runtime.DataServer.encodeAdmittedTableBatch(a, table, proposal, active, time, if (owner) |*v| v.view() else null);
         }
 
         fn checkRouting(self: *@This(), a: std.mem.Allocator, table: []const u8, fence: metadata.CatalogRouteFence, deadline: u64, req: types.BatchRequest, grouped: bool) !metadata.CatalogRoutingChangeToken {
@@ -941,7 +966,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const current = routing.fenceForRoute(fence.route);
             if (current.table_id != fence.table_id or current.metadata_group_id != fence.metadata_group_id or
                 !std.meta.eql(current.metadata_incarnation, fence.metadata_incarnation) or current.topology_epoch != fence.topology_epoch) return error.TopologyChanged;
-            if (artifactNamespace(req) != null) {
+            if (artifactNamespace(req) != null or req.transaction != null) {
                 for (routing.ranges) |range| {
                     if (range.group_id == group and std.meta.eql(routing.routeForRange(range), fence.route)) break;
                 } else return error.TopologyChanged;
@@ -949,6 +974,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             for (req.writes) |row| try checkKey(&routing, fence, row.key);
             for (req.transforms) |row| try checkKey(&routing, fence, row.key);
             for (req.deletes) |key| try checkKey(&routing, fence, key);
+            for (req.predicates) |predicate| try checkKey(&routing, fence, predicate.key);
             try self.apply.write_source.preflightDenseRepairWriteAdmission(group, table);
             if (req.writes.len != 0 or req.transforms.len != 0) try self.apply.write_source.preflightGroupedSourceWriteAdmission(a, group, table, req);
             return .fromSnapshot(routing.snapshot.value);
@@ -1061,7 +1087,7 @@ const QueuedRows = struct {
     fn singleKey(self: QueuedRows) ?[]const u8 {
         const req = self.req;
         const fence = self.fence;
-        if (self.work_token != null or req.sync_level != .write or req.timestamp_ns != 0 or req.commit_requires != null or
+        if (self.work_token != null or req.transaction != null or req.sync_level != .write or req.timestamp_ns != 0 or req.commit_requires != null or
             self.quorum.cancellation.ptr != null or fence.admission_cancellation.ptr != null or
             fence.native_participant != null or fence.admission_sql_relation_owner != null or
             fence.admission_relation_minter != null or fence.admission_relation_grant.len != 0 or
@@ -1153,13 +1179,18 @@ const ConsensusWait = struct {
     /// borrowed command bytes or the structural admission held by routed.
     const Phase = enum { admission, row };
 
-    fn run(self: ConsensusWait, comptime phase: Phase, comptime call: anytype, args: anytype) !u64 {
+    fn Result(comptime call: anytype) type {
+        const returned = @typeInfo(@TypeOf(call)).@"fn".return_type.?;
+        return anyerror!@typeInfo(returned).error_union.payload;
+    }
+
+    fn run(self: ConsensusWait, comptime phase: Phase, comptime call: anytype, args: anytype) Result(call) {
         return self.runTracked(phase, call, args, null);
     }
 
-    fn runTracked(self: ConsensusWait, comptime phase: Phase, comptime call: anytype, args: anytype, dispatched: ?*bool) !u64 {
+    fn runTracked(self: ConsensusWait, comptime phase: Phase, comptime call: anytype, args: anytype, dispatched: ?*bool) Result(call) {
         const Task = struct {
-            fn run(io: std.Io, arguments: @TypeOf(args), done: *std.Io.Event) anyerror!u64 {
+            fn run(io: std.Io, arguments: @TypeOf(args), done: *std.Io.Event) Result(call) {
                 defer done.set(io);
                 return @call(.auto, call, arguments);
             }

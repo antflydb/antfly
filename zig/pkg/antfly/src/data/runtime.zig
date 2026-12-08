@@ -17857,6 +17857,17 @@ pub const DataServer = struct {
             if (fence.route.group_id != group_id) return error.TopologyChanged;
             return localRaftBatchGroupRoutedWithCancellation(ptr, alloc, fence, table_name, req, context.cancellation);
         };
+        if (self.quepaxa_shards) |host| {
+            if (host.route(group_id) != .raft) {
+                const clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.dataRaftIo());
+                return self.proposeRaftBatchGroup(alloc, group_id, table_name, req, .{
+                    .discovery = .catalog,
+                    .admission_deadline_ns = clock.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }),
+                    .write_route_fence = context.route_fence,
+                    .visibility_cancellation = context.cancellation,
+                });
+            }
+        }
         if (context.deadline_ns == null)
             return try localRaftBatchGroupLocalWithCancellation(ptr, alloc, group_id, table_name, req, context.cancellation);
         const leader_wait_ns = preDecisionLeaderWaitNs(context) orelse return error.PreDecisionDeadlineExceeded;
@@ -17905,6 +17916,19 @@ pub const DataServer = struct {
         deadline_ns: u64,
     ) !antfly.db.types.TxnStatus {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
+        if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
+            .mounted => |mounted| {
+                const remaining_ns = deadline_ns -| platform_time.monotonicNs();
+                if (remaining_ns == 0) return error.Timeout;
+                const timeout_ms: u32 = @intCast(@min(std.math.maxInt(u32), @max(1, remaining_ns / std.time.ns_per_ms)));
+                try mounted.readSafetyBarrier().waitReadSafeControlled(group_id, "", .{ .timeout_ms = timeout_ms });
+                if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
+                const apply_sm = self.data_raft_apply orelse return error.UnsupportedOperation;
+                return (try apply_sm.write_source.source().txnStatusGroupLocal(alloc, group_id, table_name, txn_id)) orelse error.UnknownGroup;
+            },
+            .unavailable => return error.ReadUnavailable,
+            .raft => {},
+        };
         const raft = self.data_raft orelse return error.UnsupportedOperation;
         const apply_sm = self.data_raft_apply orelse return error.UnsupportedOperation;
         if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
@@ -18010,6 +18034,9 @@ pub const DataServer = struct {
         deadline_ns: u64,
     ) !antfly.db.types.TxnStatus {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
+        if (self.quepaxa_shards) |host| {
+            if (host.route(group_id) != .raft) return localRaftTxnStatusGroupAuthoritativeLocalUntil(ptr, alloc, group_id, table_name, txn_id, deadline_ns);
+        }
         const raft = self.data_raft orelse return error.UnsupportedOperation;
         if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
         var previous_target_node_id: ?u64 = null;
@@ -19169,6 +19196,29 @@ pub const DataServer = struct {
         fence.admission_deadline_io = context.deadline_io;
         fence.admission_cancellation = context.cancellation;
         const group = fence.route.group_id;
+        if (comptime kind == .owner) {
+            if (self.quepaxa_shards) |host| switch (host.route(group)) {
+                .mounted => |mounted| {
+                    // The mounted QuePaxa profile cannot publish retained
+                    // completion certificates. Qualify the exact route and
+                    // quorum before the coordinator can use ordinary 2PC.
+                    try antfly.public_api.table_catalog.validateCatalogRouteFenceUntil(
+                        alloc,
+                        self.write_source.catalog,
+                        table,
+                        fence,
+                        self.write_source.catalog.routeFenceDeadline(fence),
+                    );
+                    try mounted.readSafetyBarrier().waitReadSafeControlled(group, "", .{
+                        .timeout_ms = try context.remainingTimeoutMs(),
+                        .cancellation = context.cancellation,
+                    });
+                    return error.ChangefeedCapabilityUnsupported;
+                },
+                .unavailable => return error.StorageReadTemporarilyUnavailable,
+                .raft => {},
+            };
+        }
         const observed: struct { local: bool, node: u64, leader: ?u64, hosted: bool } = blk: {
             try self.lockHistoryRaftOwner(context);
             defer self.data_raft_mutex.unlock();
@@ -20045,9 +20095,31 @@ pub const DataServer = struct {
         route: DataRaftBatchRoute,
         leader_wait_ns: u64,
     ) !void {
-        if (self.quepaxa_shards) |host| {
-            if (host.route(group_id) != .raft) return error.UnsupportedTableCommand;
-        }
+        if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
+            .mounted => |mounted| {
+                if (incoming_req.transaction == null or route.required_local_term != null or route.local_write != null or route.local_proposal != null)
+                    return error.UnsupportedTableCommand;
+                const source = self.write_source.catalog;
+                var budget = source.budget(null);
+                const clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.dataRaftIo());
+                budget.deadline_ns = @min(budget.deadlineFrom(.{ .deadline_ns = route.admission_deadline_ns, .io = clock.io }) orelse std.math.maxInt(u64), budget.nowNs() +| leader_wait_ns);
+                budget.cancellation = route.visibility_cancellation;
+                const fence = route.write_route_fence orelse captured: {
+                    var routing = (try antfly.public_api.table_catalog.tableRoutingSnapshotForWriteWithBudget(alloc, source, table_name, budget)) orelse return error.TableNotFound;
+                    defer routing.deinit(alloc);
+                    for (routing.ranges) |range| {
+                        if (range.group_id == group_id) break :captured routing.fenceForRoute(routing.routeForRange(range));
+                    }
+                    return error.TopologyChanged;
+                };
+                var bounded = fence;
+                bounded.admission_deadline_ns = @min(source.routeFenceDeadline(fence) orelse std.math.maxInt(u64), budget.deadline_ns.?);
+                bounded.admission_deadline_io = budget.io;
+                return mounted.batcher().batchGroupRoutedWithCancellation(alloc, bounded, table_name, incoming_req, budget.cancellation);
+            },
+            .unavailable => return error.PreDispatchDecisionAdmissionUnavailable,
+            .raft => {},
+        };
         const max_seed_preparations = 2;
         var attempts: usize = 0;
         var can_prepare = true;
@@ -27788,7 +27860,7 @@ pub const DataServer = struct {
                 },
                 .binding = .{ .table = table.name, .table_id = table.table_id, .metadata_group = catalog.metadata_group_id, .metadata_incarnation = catalog.metadata_incarnation },
                 .executor = host.executor.executor(),
-                .peer = .{ .key = host.key, .peer_resolver = host.endpoints.resolver(), .max_frame_bytes = 16 * 1024 * 1024, .request_timeout_ms = 1000 },
+                .peer = .{ .key = host.key, .peer_resolver = host.endpoints.resolver(), .max_frame_bytes = 16 * 1024 * 1024, .request_timeout_ms = 1000, .decoder_version = @import("quepaxa_table.zig").transaction_protocol },
                 .apply = apply,
                 .projection = projection,
             });
