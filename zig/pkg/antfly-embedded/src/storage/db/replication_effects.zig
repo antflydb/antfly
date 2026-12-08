@@ -86,6 +86,7 @@ fn encodeBatchPayloadAlloc(alloc: Allocator, input: BatchMutationPayload) ![]u8 
     // The audience formats independently require a decoder that understands
     // the whole page. The graph wrapper accepts only legacy inner versions.
     if (payload.schema_version != merge_context_audience_version and payload.schema_version != merge_context_audience_tail_version and
+        payload.schema_version != restore_context_audience_version and
         db_types.requiresGraphRelationshipProtocol(payload.request))
     {
         payload.apply_schema_version = payload.schema_version;
@@ -125,6 +126,7 @@ const audience_artifact_publication_version = 28;
 const audience_artifact_finalize_version = 29;
 const merge_context_audience_version = 30;
 const merge_context_audience_tail_version = 31;
+pub const restore_context_audience_version = 33;
 
 fn batchMutationVersion(request: db_types.BatchRequest) u32 {
     if (hasSqlLocks(request)) return 24;
@@ -144,7 +146,10 @@ fn batchMutationVersion(request: db_types.BatchRequest) u32 {
     if (request.merge_page) |page| if (page.context_audience_keys.len != 0) {
         return if (page.phase == .tail) merge_context_audience_tail_version else merge_context_audience_version;
     };
-    if (request.restore_staging) |command| if (command == .import_page and command.import_page.source_generation_proof_page) return 11;
+    if (request.restore_staging) |command| {
+        if (command.carriesArtifactAudiences()) return restore_context_audience_version;
+        if (command == .import_page and command.import_page.source_generation_proof_page) return 11;
+    }
     if (request.restore_staging) |command| if (command == .install_generation_admissions) return 10;
     if (request.relational_topology) |command| switch (command.action) {
         .provision_initial_child, .release_initial_child, .cancel_initial_child => return 8,
@@ -1067,7 +1072,7 @@ pub fn decodeRestoreFinishForReplay(
             artifact_publication: ?struct {} = null,
             artifact_publication_transport: ?struct {} = null,
             merge_proof_adoption: ?struct {} = null,
-            restore_staging: ?struct { finish: ?Finish = null } = null,
+            restore_staging: ?struct { finish: ?Finish = null, import_page: ?struct { artifact_audience_page: bool = false } = null } = null,
             online_source: ?struct {} = null,
             merge_page: ?struct { source: struct { retention: ?struct {} = null, integrity: ?struct {} = null }, chunk: ?struct {} = null, next_snapshot_position: ?struct {} = null } = null,
             merge_checkpoint: ?struct { page_source: ?struct { retention: ?struct {} = null, integrity: ?struct {} = null } = null, page_receiver_namespace: ?struct {} = null } = null,
@@ -1075,6 +1080,8 @@ pub fn decodeRestoreFinishForReplay(
     };
     var parsed = try std.json.parseFromSlice(Projection, alloc, record.payload, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
+    const restore_audience = if (parsed.value.request.restore_staging) |staging| if (staging.import_page) |page| page.artifact_audience_page else false else false;
+    if (restore_audience != (parsed.value.schema_version == restore_context_audience_version)) return error.UnsupportedBatchMutationPayloadVersion;
     if (parsed.value.index_owner_control != null or parsed.value.schema_version == @import("relational/indexes/owner_control.zig").envelope_version) {
         var control = try decodeBatchMutationRequest(alloc, record);
         defer control.deinit();
@@ -1130,7 +1137,7 @@ pub fn decodeRestoreFinishForReplay(
     }
     if (parsed.value.merge_proof_adoption_raft_entry != null or parsed.value.request.merge_proof_adoption != null or
         parsed.value.artifact_publication_raft_entry != null or parsed.value.request.artifact_publication != null) return error.UnsupportedBatchMutationPayloadVersion;
-    if (parsed.value.schema_version == 13 or parsed.value.schema_version == merge_context_audience_version or parsed.value.schema_version == merge_context_audience_tail_version) {
+    if (parsed.value.schema_version == 13 or parsed.value.schema_version == merge_context_audience_version or parsed.value.schema_version == merge_context_audience_tail_version or parsed.value.schema_version == restore_context_audience_version) {
         // Validate these bounded control records before accepting a duplicate.
         var control = try decodeBatchMutationRequest(alloc, record);
         defer control.deinit();

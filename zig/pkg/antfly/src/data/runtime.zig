@@ -45526,6 +45526,29 @@ fn consumerTests() type {
             try std.testing.expectEqualDeep(page.merge_page.?, decoded_tail.batch.req.merge_page.?);
         }
 
+        test "Raft protocol gates staged restore audience admission and pages" {
+            const alloc = std.testing.allocator;
+            const protocol = @import("../common/data_raft_protocol.zig");
+            const floor = protocol.batch_restore_context_audience_protocol_version;
+            var request: antfly.db.types.BatchRequest = .{ .restore_staging = .{ .import_page = .{
+                .expected = @splat(1),
+                .next = "progress",
+                .scope = @splat(2),
+                .timestamps = &.{},
+                .artifact_page = true,
+            } } };
+            try std.testing.expect((try DataServer.requiredRaftBatchProtocolVersion(alloc, request)) < floor);
+            request.restore_staging.?.import_page.artifact_audience_page = true;
+            // The admission page can be empty before reaching the audience band.
+            try std.testing.expectEqual(floor, try DataServer.requiredRaftBatchProtocolVersion(alloc, request));
+            try std.testing.expectError(error.UnsupportedRaftBatchProtocolVersion, DataServer.raftBatchRequestForActiveProtocol(request, floor - 1, 100));
+            const bytes = try data_raft_batch.encode(alloc, "docs", try DataServer.raftBatchRequestForActiveProtocol(request, floor, 100));
+            defer alloc.free(bytes);
+            var decoded = try data_raft_batch.decode(alloc, bytes);
+            defer decoded.deinit(alloc);
+            try std.testing.expect(decoded.batch.req.restore_staging.?.carriesArtifactAudiences());
+        }
+
         test "data runtime provisioned cache warmup defers the linked serving owner" {
             if (comptime !linked_storage) return error.SkipZigTest;
             try checkProvisionedCacheWarmup();

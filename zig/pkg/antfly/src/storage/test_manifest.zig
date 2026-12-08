@@ -216,6 +216,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_backend_types;
     _ = @import("antfly_local_sources").storage_background_runtime;
     _ = @import("antfly_local_sources").storage_backup_codec;
+    _ = @import("antfly_local_sources").storage_encrypted_backup;
     _ = @import("antfly_local_sources").storage_backup_bundle;
     _ = @import("antfly_local_sources").storage_backup_bundle_io;
     _ = @import("backup_repository.zig");
@@ -473,6 +474,10 @@ comptime {
     _ = @import("antfly_local_sources").storage_lite_crash_sim_io;
     _ = @import("antfly_local_sources").storage_lite_redo_differential_test;
     _ = @import("antfly_local_sources").storage_lite_docstore;
+    _ = @import("antfly_local_sources").storage_lite_embedded_catalog;
+    _ = @import("antfly_local_sources").storage_lite_protected_column_schema;
+    _ = @import("antfly_local_sources").storage_lite_protected_column_values;
+    _ = @import("antfly_local_sources").storage_lite_protected_documents;
     _ = @import("antfly_local_sources").storage_lite_index_storage;
     _ = @import("antfly_local_sources").storage_lite_artifact_source;
     _ = @import("antfly_local_sources").storage_lite_ledger_digest;
@@ -531,6 +536,8 @@ comptime {
     _ = @import("lsm_backend_sim_test.zig");
     _ = @import("lsm_vopr.zig");
     _ = @import("antfly_local_sources").storage_maintenance;
+    _ = @import("antfly_local_sources").storage_managed_operation;
+    _ = @import("antfly_local_sources").storage_protected_text_segment;
     _ = @import("antfly_local_sources").storage_mem_backend;
     _ = @import("antfly_local_sources").storage_native_catalog_backend;
     _ = @import("antfly_local_sources").storage_commit_participant;

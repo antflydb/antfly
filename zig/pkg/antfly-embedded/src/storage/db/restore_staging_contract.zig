@@ -189,6 +189,7 @@ pub const Artifact = struct { key: []const u8, value: []const u8 };
 pub const ImportPage = struct {
     pub fn nativeJsonSkipField(self: @This(), comptime name: []const u8) bool {
         return (std.mem.eql(u8, name, "population") and self.population == null) or
+            (std.mem.eql(u8, name, "artifact_audience_page") and !self.artifact_audience_page) or
             (std.mem.eql(u8, name, "document_timestamps") and self.document_timestamps == null);
     }
     expected: Digest,
@@ -200,8 +201,10 @@ pub const ImportPage = struct {
     /// The allocator floor includes revisions belonging to deleted documents.
     document_timestamps: ?struct { version_floor: u64 } = null,
     /// Native artifact materialization precedes logical row import. These are
-    /// logical document-scoped records, never source ordinals or control keys.
+    /// logical document-scoped records and unresolved publication audiences.
     artifact_page: bool = false,
+    /// Admission and progress for a source with unresolved publication audiences.
+    artifact_audience_page: bool = false,
     /// Replay explicit vectors/edges only after all target primary identities
     /// exist. Reuses the ordinary artifact journal and projection consumers.
     projection_page: bool = false,
@@ -413,6 +416,11 @@ pub const Control = union(enum) {
     install_generation_admissions: InstallGenerationAdmissions,
     install_native_empty: @import("native_empty_generation.zig").Install,
     finish: Finish,
+
+    pub fn carriesArtifactAudiences(self: Control) bool {
+        return self == .import_page and self.import_page.artifact_audience_page;
+    }
+
     pub fn jsonStringify(self: @This(), jw: anytype) @TypeOf(jw.*).Error!void {
         try @import("relational/integrity/json.zig").write(self, jw);
     }
