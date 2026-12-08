@@ -1,0 +1,84 @@
+{
+  "host": "Stinkbug",
+  "package_sha256": "2042cec624c2a58c527d925baf73fa849c5d33e8ae6039757665fbca4809ed91",
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "prompt_file_sha256": "22ae7bf63236240fc180213e0fe51ae5e0c68801afc6a55c1e1b13c01daac83e",
+  "runs": [
+    {
+      "name": "control",
+      "cap": 32,
+      "pair": 0,
+      "wall_s": 13.283707124995999,
+      "prefill_ms": 8665,
+      "decode_ms": 4242,
+      "prompt_ids_sha256_le_i32": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_ids_sha256_le_i32": "6de0e45f3ebf99216c0f015fc1164936dda519917995056f372bfc411075b784",
+      "dispatch": []
+    },
+    {
+      "name": "grouped",
+      "cap": 32,
+      "pair": 0,
+      "wall_s": 13.94422820804175,
+      "prefill_ms": 7334,
+      "decode_ms": 4248,
+      "prompt_ids_sha256_le_i32": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_ids_sha256_le_i32": "6de0e45f3ebf99216c0f015fc1164936dda519917995056f372bfc411075b784",
+      "dispatch": [
+        "attention ordered GQA2 replay hook: rows=896 kv=896 scratch=12800"
+      ]
+    },
+    {
+      "name": "grouped",
+      "cap": 32,
+      "pair": 1,
+      "wall_s": 11.981273541925475,
+      "prefill_ms": 7328,
+      "decode_ms": 4251,
+      "prompt_ids_sha256_le_i32": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_ids_sha256_le_i32": "6de0e45f3ebf99216c0f015fc1164936dda519917995056f372bfc411075b784",
+      "dispatch": [
+        "attention ordered GQA2 replay hook: rows=896 kv=896 scratch=12800"
+      ]
+    },
+    {
+      "name": "control",
+      "cap": 32,
+      "pair": 1,
+      "wall_s": 13.15022545796819,
+      "prefill_ms": 8642,
+      "decode_ms": 4223,
+      "prompt_ids_sha256_le_i32": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_ids_sha256_le_i32": "6de0e45f3ebf99216c0f015fc1164936dda519917995056f372bfc411075b784",
+      "dispatch": []
+    },
+    {
+      "name": "grouped",
+      "cap": 512,
+      "pair": 0,
+      "wall_s": 75.02603104198352,
+      "prefill_ms": 7304,
+      "decode_ms": 67432,
+      "prompt_ids_sha256_le_i32": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_ids_sha256_le_i32": "724a55b067711fca73cec9c6c1bf0c16aac475d80fc72364efe80364a6e142b9",
+      "dispatch": [
+        "attention ordered GQA2 replay hook: rows=896 kv=896 scratch=12800"
+      ]
+    },
+    {
+      "name": "control",
+      "cap": 512,
+      "pair": 0,
+      "wall_s": 76.3169036670588,
+      "prefill_ms": 8600,
+      "decode_ms": 67325,
+      "prompt_ids_sha256_le_i32": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_ids_sha256_le_i32": "724a55b067711fca73cec9c6c1bf0c16aac475d80fc72364efe80364a6e142b9",
+      "dispatch": []
+    }
+  ],
+  "screen_control_ms": 8653.5,
+  "screen_candidate_ms": 7331.0,
+  "screen_passed": true,
+  "scope": "Identical Stinkbug development CLI with streamed model admission, 896-row chunks, F16 KV and warmed checkpoint bytes. Both arms used a shader observer and the same tuned projection settings. Candidate changed only scalar local paged attention. The 32-output screen used opposite orders. The single 512-output pair ran candidate first."
+}

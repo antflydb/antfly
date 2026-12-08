@@ -32462,18 +32462,25 @@ static bool termite_metal_a4b_flash_prefill_hd256_shape(
         head_dim == 256u && sliding_window == 1024u;
 }
 
-// The ordered GQA2 experiment is limited to the captured in-place paged
-// prefill geometry. Decode and the qualified long flash plan keep their grid.
+// These schedules replace scalar paged attention. The caller selects flash
+// and explicit-position attention before considering either schedule.
 static id<MTLComputePipelineState> antfly_metal_ordered_gqa2_prefill_pipeline(
     termite_metal_decode_runtime *runtime, const termite_metal_paged_attention_params *p,
     size_t *scratch_bytes
 ) {
-    if (!termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_ORDERED_GQA2_PREFILL")) ||
-        p->q_len != 870u || p->kv_tokens != p->q_len || p->query_position_offset != 0 ||
-        p->kv_position_offset != 0 || p->page_size != 16u || p->v_element_bytes != 2u ||
+    if (p->page_size != 16u || p->v_element_bytes != 2u ||
         !termite_metal_a4b_flash_prefill_hd256_shape(p->num_heads, p->num_kv_heads, p->head_dim, p->sliding_window)) return nil;
+    const bool medium = p->q_len == 870u && p->kv_tokens == p->q_len &&
+        p->query_position_offset == 0 && p->kv_position_offset == 0 &&
+        termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_ORDERED_GQA2_PREFILL"));
+    const bool chunked = (p->q_len == 896u || p->q_len == 166u) &&
+        !p->contiguous_blocks && p->query_position_offset >= p->kv_position_offset &&
+        p->kv_tokens == (size_t)p->query_position_offset - p->kv_position_offset + p->q_len &&
+        termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_CHUNKED_ORDERED_GQA2_PREFILL"));
+    if (!medium && !chunked) return nil;
+    const size_t scratch_keys = MIN(p->kv_tokens, (size_t)p->sliding_window + TERMITE_METAL_GENERATED_DECODE_THREADS - 1u);
     const size_t required = termite_metal_threadgroup_memory_16(
-        (3u * p->kv_tokens + 2u * TERMITE_METAL_GENERATED_DECODE_THREADS) * sizeof(float));
+        (3u * scratch_keys + 2u * TERMITE_METAL_GENERATED_DECODE_THREADS) * sizeof(float));
     if (runtime->device.maxThreadgroupMemoryLength < required) return nil;
     id<MTLComputePipelineState> pipeline = runtime->paged_attention_ordered_gqa2_pipeline;
     if (pipeline == nil) {
