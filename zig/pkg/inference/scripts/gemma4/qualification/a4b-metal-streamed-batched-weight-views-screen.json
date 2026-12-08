@@ -1,0 +1,67 @@
+{
+  "package_sha256": "cfcfbb06c5b2893d1c13183fecf11472d6971a5b30159e7cc22f40e89fc87de6",
+  "host": "Stinkbug",
+  "runs": [
+    {
+      "name": "batch",
+      "cap": 3,
+      "tag": "dispatch-check",
+      "wall_s": 2.628156541963108,
+      "prefill_ms": 2108,
+      "decode_ms": 296,
+      "frozen": true,
+      "output_sha256": "276a923a82b62763d8a4e904a978e28e56f85a4a4a8190aa1b6bdb693f44c5bd",
+      "batch_dispatches": {
+        "q4_0_indexed_weight_views": 60,
+        "q4_0_paired_weight_views": 60
+      }
+    },
+    {
+      "name": "control",
+      "cap": 32,
+      "tag": "pair-0",
+      "wall_s": 6.605381375062279,
+      "prefill_ms": 2129,
+      "decode_ms": 4197,
+      "frozen": true,
+      "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+    },
+    {
+      "name": "batch",
+      "cap": 32,
+      "tag": "pair-0",
+      "wall_s": 6.507578791002743,
+      "prefill_ms": 2130,
+      "decode_ms": 4091,
+      "frozen": true,
+      "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+    },
+    {
+      "name": "batch",
+      "cap": 32,
+      "tag": "pair-1",
+      "wall_s": 6.473232999909669,
+      "prefill_ms": 2121,
+      "decode_ms": 4104,
+      "frozen": true,
+      "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+    },
+    {
+      "name": "control",
+      "cap": 32,
+      "tag": "pair-1",
+      "wall_s": 6.593324667075649,
+      "prefill_ms": 2148,
+      "decode_ms": 4199,
+      "frozen": true,
+      "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+    }
+  ],
+  "advance": false,
+  "scope": "One traced 870/3 launch followed by two opposite-order untraced 870/32 pairs on Stinkbug. Both arms used the same Q4_0 checkpoint, F16 KV, explicit streamed admission and default memory. Wolfspider compiled independently.",
+  "median_decode_ms": {
+    "control": 4198.0,
+    "batch": 4097.5
+  },
+  "early_gate_fraction": 0.15
+}
