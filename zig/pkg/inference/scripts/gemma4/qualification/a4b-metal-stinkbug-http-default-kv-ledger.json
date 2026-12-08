@@ -1,0 +1,62 @@
+{
+  "package": {
+    "sha256": "49a03a30687c9193b82e7d403f5be43d926397d014a9c143ee2dfa9293e77c57",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+    "patch_sha256": "34fd66c99e62027aa93ad40d361a1e8ade75eaa3c60b755c9f42201482298764"
+  },
+  "input_tokens": 3750,
+  "output_cap": 16,
+  "results": [
+    {
+      "arm": "eager",
+      "before": {
+        "backend_kv_bytes": 1073741824,
+        "host_kv_bytes": 0,
+        "backend_scratch_bytes": 67108864,
+        "backend_weight_bytes": 14063501312
+      },
+      "after": {
+        "backend_kv_bytes": 1073741824,
+        "host_kv_bytes": 0,
+        "backend_scratch_bytes": 67108864,
+        "backend_weight_bytes": 14063501312
+      },
+      "status": 400,
+      "error": {
+        "error": "MODEL_RESOURCE_LIMIT",
+        "message": "request and required model residency exceed the configured inference budget",
+        "retryable": false,
+        "budget": "kv",
+        "required_bytes": 3857711104,
+        "limit_bytes": 3221225472
+      }
+    },
+    {
+      "arm": "auto",
+      "before": {
+        "backend_kv_bytes": 1073741824,
+        "host_kv_bytes": 0,
+        "backend_scratch_bytes": 67108864,
+        "backend_weight_bytes": 14063501312
+      },
+      "after": {
+        "backend_kv_bytes": 1073741824,
+        "host_kv_bytes": 0,
+        "backend_scratch_bytes": 67108864,
+        "backend_weight_bytes": 14063501312
+      },
+      "status": 400,
+      "error": {
+        "error": "MODEL_RESOURCE_LIMIT",
+        "message": "request and required model residency exceed the configured inference budget",
+        "retryable": false,
+        "budget": "kv",
+        "required_bytes": 3857711104,
+        "limit_bytes": 3221225472
+      }
+    }
+  ],
+  "host": "Stinkbug",
+  "request_kv_bytes": 2783969280
+}
