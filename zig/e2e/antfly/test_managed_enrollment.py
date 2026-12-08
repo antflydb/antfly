@@ -42,6 +42,10 @@ from helpers import wait_until
 from test_backup_restore import ThreeByThreeBackupCluster
 
 
+def _binary_hex(value: str | list[int]) -> str:
+    return (value.encode() if isinstance(value, str) else bytes(value)).hex()
+
+
 def _write_keyring(path: Path) -> None:
     pending = path.with_suffix(".tmp")
     pending.touch(mode=0o600, exist_ok=False)
@@ -105,18 +109,11 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         command[command.index("--config") + 1] = str(self.metadata_configs[node_id - 1])
         return command
 
-    def enrollment_status(self, enrollment_id: str) -> dict | None:
+    def catalog_read(self, call: dict) -> dict | None:
         leader = self.metadata_leader_id_once(request_timeout_s=2)
         if leader is None:
             return None
-        body = json.dumps(
-            {
-                "managed_table_enrollment_status": {
-                    "target": {"table": "enrolled_records"},
-                    "policy_id": list(bytes.fromhex(enrollment_id)),
-                }
-            }
-        ).encode()
+        body = json.dumps(call).encode()
         expires = int(time.time()) + 60
         key = hmac.digest(
             os.environ["ANTFLY_SETTING_AUTHORITY_SECRET"].encode(),
@@ -171,30 +168,23 @@ def managed_enrollment_cluster(request, tmp_path):
         cluster.stop(test_failed=bool(report and report.failed))
 
 
-@pytest.mark.parametrize("failover", [False, True], ids=["steady", "leader-failover"])
+@pytest.mark.parametrize(
+    ("storage_mode", "failover"),
+    [
+        pytest.param("protected_document", False, id="document"),
+        pytest.param("protected_document", True, id="document-leader-failover"),
+        pytest.param("protected_relational", False, id="relational"),
+    ],
+)
 def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
     managed_enrollment_cluster,
+    storage_mode,
     failover,
 ):
     psycopg = pytest.importorskip("psycopg")
     cluster = managed_enrollment_cluster
     primary_policy = secrets.token_hex(16)
     enrollment_id = secrets.token_hex(16)
-    grants = json.dumps(
-        {
-            "field": "notes",
-            "read_role": "reader",
-            "write_role": "writer",
-            "decrypt_role": "clinician",
-        }
-    )
-    sql = (
-        "CREATE TABLE enrolled_records () WITH ("
-        "antfly.storage_mode='protected_document', "
-        f"antfly.managed_encryption='{grants}', "
-        f"antfly.primary_key_policy='{primary_policy}', "
-        f"antfly.enrollment_id='{enrollment_id}')"
-    )
 
     def connect(node_id):
         return psycopg.connect(
@@ -210,6 +200,70 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
     origin = cluster.metadata_stable_leader_id(timeout_s=30)
     assert origin is not None, cluster.debug_logs()
 
+    # Crossing the four-range work page exercises the successor's sweep.
+    ranges = 5 if failover else 1
+    if failover:
+        api = cluster.metadata_public_urls[origin - 1]
+        response = requests.post(
+            api + "/tablespaces/managed_enrollment",
+            json={
+                "placement_policy_json": json.dumps(
+                    {"min_ranges": ranges, "desired_replica_count": 3}
+                )
+            },
+            timeout=15,
+        )
+        response.raise_for_status()
+        response = requests.put(
+            api + "/databases/default/namespaces/public/tablespace",
+            json={"tablespace_name": "managed_enrollment"},
+            timeout=15,
+        )
+        response.raise_for_status()
+
+    role_names = ("enrollment_reader", "enrollment_writer", "enrollment_clinician")
+    role_ids = role_names
+    columns = ""
+    if storage_mode == "protected_relational":
+        with connect(origin) as conn:
+            for role in role_names:
+                conn.execute(f"CREATE ROLE {role}")
+        authorization = wait_until(
+            lambda: cluster.catalog_read(
+                {"sql_authorization_read": {"role_names": role_names}}
+            ),
+            timeout_s=30,
+        )
+        assert authorization, cluster.debug_logs()
+        assert [role["name"] for role in authorization["roles"]] == list(role_names)
+        role_ids = tuple(
+            _binary_hex(role["instance"]) for role in authorization["roles"]
+        )
+        columns = "visits BIGINT NOT NULL, notes BYTEA NOT NULL"
+
+    read_role, write_role, decrypt_role = role_ids
+    grants = json.dumps(
+        {
+            "field": "notes",
+            "read_role": read_role,
+            "write_role": write_role,
+            "decrypt_role": decrypt_role,
+        }
+    )
+    sql = (
+        f"CREATE TABLE enrolled_records ({columns}) WITH ("
+        f"antfly.storage_mode='{storage_mode}', "
+        f"antfly.managed_encryption='{grants}', "
+        f"antfly.primary_key_policy='{primary_policy}', "
+        f"antfly.enrollment_id='{enrollment_id}')"
+    )
+    enrollment_read = {
+        "managed_table_enrollment_status": {
+            "target": {"table": "enrolled_records"},
+            "policy_id": list(bytes.fromhex(enrollment_id)),
+        }
+    }
+
     with connect(origin) as conn, pytest.raises(psycopg.Error) as pending:
         conn.execute(sql)
     assert pending.value.sqlstate == "55000", str(pending.value)
@@ -219,7 +273,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
 
     def status_in(state):
         return wait_until(
-            lambda: cluster.enrollment_status(enrollment_id),
+            lambda: cluster.catalog_read(enrollment_read),
             ready_when=lambda status: status is not None and status["state"] == state,
             timeout_s=120,
         )
@@ -243,10 +297,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
     published = status_in("published")
     assert published, cluster.debug_logs()
     assert published["table_id"] == reserved["table_id"]
-    installed = published["installation"]
-    installation = (
-        installed.encode() if isinstance(installed, str) else bytes(installed)
-    ).hex()
+    installation = _binary_hex(published["installation"])
     assert len(installation) == 64 and int(installation, 16) != 0
 
     if failover:
@@ -258,6 +309,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             conn.execute(sql)
         cluster.restart_crashed_node(metadata=True, index=origin - 1)
         assert status_in("published") == published, cluster.debug_logs()
+
     else:
         details = []
         with connect(origin) as conn:
@@ -282,5 +334,5 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 "managed-tables/group-*/primary.aflite"
             )
         )
-        assert primary_files, cluster.debug_logs()
+        assert len(primary_files) == ranges, cluster.debug_logs()
         assert all(path.stat().st_size > 0 for path in primary_files)

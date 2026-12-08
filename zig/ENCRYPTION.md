@@ -876,11 +876,15 @@ administrative reservations retain their existing advancement path.
 A live test with three metadata and three data processes withheld the
 owner key until pgwire returned a pending receipt and the client
 disconnected. The worker published the installation after key delivery,
-including a run where the successor published while the accepting leader
-was offline. The steady run replayed the original SQL and recovered the
-matching installation digest. The failover run rejected replay by the
-successor's independent local account and recovered the unchanged
-installation through metadata after the original node restarted.
+including a run where the successor published five ranges and all fifteen
+replica files while the accepting leader was offline. That run exercised
+work beyond the first four-range page. The steady run replayed the
+original SQL and recovered the matching installation digest. The
+failover run rejected replay by the successor's independent local
+account and recovered the unchanged installation through metadata
+after the original node restarted. A separate steady run enrolled a
+protected relational table using the durable identities of three SQL
+roles and replayed its receipt after publication.
 [Managed enrollment test](e2e/antfly/test_managed_enrollment.py)
 
 The private metadata enrollment lookup recovers the assigned catalog and
