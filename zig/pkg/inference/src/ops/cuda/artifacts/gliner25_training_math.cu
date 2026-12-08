@@ -94,7 +94,7 @@ POSSIBILITY OF SUCH DAMAGE.
 // Build with scripts/regen-cuda-training-math.py, not the CUDA 13.2 bundle.
 // NVRTC supplies CUDA builtins; no runtime or PyTorch headers are required.
 // Reference: aten/src/ATen/native/cuda/ActivationGeluKernel.cu (v2.9.1).
-extern "C" __global__ void antfly_gliner25_gelu_f32_cuda128(
+extern "C" __global__ void termite_gliner25_gelu_f32_cuda128(
     float* output, const float* input, const float* upstream,
     unsigned count, unsigned backward) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -113,7 +113,7 @@ extern "C" __global__ void antfly_gliner25_gelu_f32_cuda128(
 
 // Reference: aten/src/ATen/native/cuda/ActivationSiluKernel.cu (v2.9.1).
 // Direct division and the fused derivative are intentional arithmetic choices.
-extern "C" __global__ void antfly_gliner25_silu_f32_cuda128(
+extern "C" __global__ void termite_gliner25_silu_f32_cuda128(
     float* output, const float* input, const float* upstream,
     unsigned count, unsigned backward) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -130,7 +130,7 @@ extern "C" __global__ void antfly_gliner25_silu_f32_cuda128(
 // PyTorch v2.9.1 UnarySpecialOpsKernel.cu and BinaryMiscBackwardOpsKernels.cu.
 // Saving the rounded output is essential at saturation. Explicit rounding
 // preserves the reference's (upstream * (1 - output)) * output order.
-extern "C" __global__ void antfly_gliner25_sigmoid_f32_cuda128(
+extern "C" __global__ void termite_gliner25_sigmoid_f32_cuda128(
     float* output, const float* input, const float* upstream,
     unsigned count, unsigned backward) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -144,7 +144,7 @@ extern "C" __global__ void antfly_gliner25_sigmoid_f32_cuda128(
 // Prefix scans: PyTorch v2.9.1 ScanUtils.cuh and deterministic ATen/cuda/cub.cuh.
 // Detached GLiNER span geometry, evaluated with CUDA 12.8 scalar math rather
 // than host libm. Counts are shared across each sample's candidate capacity.
-extern "C" __global__ void antfly_gliner25_frozen_span_features_v1(
+extern "C" __global__ void termite_gliner25_frozen_span_features_v1(
     float* out, const float* lengths, const float* counts, unsigned rows, unsigned capacity) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= rows) return;
@@ -155,14 +155,14 @@ extern "C" __global__ void antfly_gliner25_frozen_span_features_v1(
     out[3 * i + 2] = rsqrtf(length);
 }
 
-extern "C" __global__ void antfly_gliner25_scan_outer_v1(float* out, const float* x, unsigned batch, unsigned width, unsigned dim, unsigned reverse) {
+extern "C" __global__ void termite_gliner25_scan_outer_v1(float* out, const float* x, unsigned batch, unsigned width, unsigned dim, unsigned reverse) {
  unsigned channel=blockIdx.x*blockDim.x+threadIdx.x;
  if(channel>=batch*dim)return;
  unsigned base=(channel/dim)*width*dim+channel%dim;
  float acc=0.0f;
  for(unsigned step=0;step<width;++step){unsigned col=reverse?width-1-step:step;unsigned i=base+col*dim;acc=acc+x[i];out[i]=acc;}
 }
-extern "C" __global__ void antfly_gliner25_scan_inner_v1(float* out, const float* x, unsigned rows, unsigned width, unsigned log_x, unsigned reverse) {
+extern "C" __global__ void termite_gliner25_scan_inner_v1(float* out, const float* x, unsigned rows, unsigned width, unsigned log_x, unsigned reverse) {
  __shared__ float shared[1024];
  unsigned tx=threadIdx.x, nt=1u<<log_x;
  float* buf=shared+2*nt*threadIdx.y;
@@ -236,7 +236,7 @@ __device__ float scan_block_reduce(float value, float* warps) {
     __syncthreads();
     return sum;
 }
-extern "C" __global__ void antfly_gliner25_scan_vector_sums_v1(float* sums,const float* input,unsigned count,unsigned iterations,unsigned reverse){
+extern "C" __global__ void termite_gliner25_scan_vector_sums_v1(float* sums,const float* input,unsigned count,unsigned iterations,unsigned reverse){
     __shared__ float warps[16];
     unsigned start=blockIdx.x*8192u*iterations;
     float total=0.0f;
@@ -252,7 +252,7 @@ extern "C" __global__ void antfly_gliner25_scan_vector_sums_v1(float* sums,const
     }
     if(threadIdx.x==0)sums[blockIdx.x]=total;
 }
-extern "C" __global__ void antfly_gliner25_scan_vector_v1(float* output,const float* input,const float* sums,unsigned count,unsigned iterations,unsigned reverse){
+extern "C" __global__ void termite_gliner25_scan_vector_v1(float* output,const float* input,const float* sums,unsigned count,unsigned iterations,unsigned reverse){
     __shared__ float warps[16];
     unsigned tid=threadIdx.x,lane=tid%32,warp=tid/32;
     float aggregate=tid<blockIdx.x?sums[tid]:0.0f;
@@ -381,11 +381,11 @@ __device__ __forceinline__ void reduce_f32_part(float* output,const float* input
 }
 #ifndef ANTFLY_DESCENDING_ROW_ONLY
 // Keep the existing reduction ABI and schedule for its qualified callers.
-extern "C" __global__ void antfly_gliner25_reduce_part_v1(float* out,const float* in,float* staging,Gliner25ReduceConfig c){
+extern "C" __global__ void termite_gliner25_reduce_part_v1(float* out,const float* in,float* staging,Gliner25ReduceConfig c){
  __shared__ float shared[512];
  reduce_f32_part<false>(out,in,staging,c,shared);
 }
-extern "C" __global__ void antfly_gliner25_reduce_finish_v1(float* output,const float* staging,Gliner25ReduceConfig c){
+extern "C" __global__ void termite_gliner25_reduce_finish_v1(float* output,const float* staging,Gliner25ReduceConfig c){
  __shared__ float shared[512];
  unsigned oi=(threadIdx.x*c.output_x+threadIdx.y*c.output_y+blockIdx.x*c.step_output)*c.vector_output;
  float v[4]={0,0,0,0};
@@ -400,7 +400,7 @@ extern "C" __global__ void antfly_gliner25_reduce_finish_v1(float* output,const 
 // Tensor.gather backward: PyTorch v2.9.1 cuda/Indexing.cu stride-one order.
 // Native integer grouping avoids scalar-index sorting for every feature.
 // Advanced row indexing retains its separate serial reduction.
-extern "C" __global__ void antfly_gliner25_scatter_gather_v1(
+extern "C" __global__ void termite_gliner25_scatter_gather_v1(
     float* out, const float* values, const int* rows, const int* offsets,
     const int* order, unsigned groups, unsigned width) {
     const unsigned element = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
@@ -421,7 +421,7 @@ extern "C" __global__ void antfly_gliner25_scatter_gather_v1(
 
 // Embedding backward follows the pinned small-input and large-input partial
 // reduction orders, sharing stable integer groups with other row scatters.
-extern "C" __global__ void antfly_gliner25_scatter_embedding_v1(float* out,const float* values,const int* rows,const int* offsets,const int* order,unsigned groups,unsigned width,unsigned value_rows,int padding_index) {
+extern "C" __global__ void termite_gliner25_scatter_embedding_v1(float* out,const float* values,const int* rows,const int* offsets,const int* order,unsigned groups,unsigned width,unsigned value_rows,int padding_index) {
  unsigned j=blockIdx.x*blockDim.x+threadIdx.x;if(j>=groups*width)return;
  unsigned g=j/width,c=j%width;if(rows[g]==padding_index)return;int lo=offsets[g],hi=offsets[g+1];float sum=0;
  if(value_rows<=3072){
@@ -455,7 +455,7 @@ __device__ float gliner25_loss_power(float x,float exponent) {
  if(exponent==-2) return gliner25_loss_divide(1,gliner25_loss_mul(x,x));
  return powf(x,exponent);
 }
-extern "C" __global__ void antfly_gliner25_elementwise_vjp_v1(float* out,const float* logits,const float* targets,const float* seeds,unsigned count,unsigned kind,float gp,float gn,float clip,float negative_weight,float gp_backward,float gn_backward) {
+extern "C" __global__ void termite_gliner25_elementwise_vjp_v1(float* out,const float* logits,const float* targets,const float* seeds,unsigned count,unsigned kind,float gp,float gn,float clip,float negative_weight,float gp_backward,float gn_backward) {
  unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count)return;
  float seed=seeds[i];if(seed==0){out[i]=0;return;}
  float x=logits[i],y=targets[i];
@@ -482,7 +482,7 @@ extern "C" __global__ void antfly_gliner25_elementwise_vjp_v1(float* out,const f
 
 // CUDA listwise preparation in canonical [B,Q,C] storage. Maxima and row
 // cotangents are supplied by the shared masking/reduction implementation.
-extern "C" __global__ void antfly_gliner25_listwise_prepare_v1(
+extern "C" __global__ void termite_gliner25_listwise_prepare_v1(
  float* all_exp, float* gold_exp, const float* x, const unsigned* masks,
  const float* maxima, const float* seeds, unsigned rows, unsigned cols,
  unsigned queries, unsigned candidate_major) {
@@ -496,7 +496,7 @@ extern "C" __global__ void antfly_gliner25_listwise_prepare_v1(
  all_exp[j]=expf(__fsub_rn(value,maxima[row]));
  gold_exp[j]=expf(__fsub_rn((mask&2)?value:-1e4f,maxima[rows+row]));
 }
-extern "C" __global__ void antfly_gliner25_listwise_vjp_v1(
+extern "C" __global__ void termite_gliner25_listwise_vjp_v1(
  float* out, const float* x, const unsigned* masks, const float* maxima,
  const float* seeds, const float* all_sum, const float* gold_sum,
  unsigned rows, unsigned cols, unsigned queries, unsigned candidate_major,
@@ -516,7 +516,7 @@ extern "C" __global__ void antfly_gliner25_listwise_vjp_v1(
 
 #include "../kernels/training_row_softmax.cuh"
 
-extern "C" __global__ void antfly_gliner25_record_target_exp_v1(
+extern "C" __global__ void termite_gliner25_record_target_exp_v1(
     float* terms, const float* logp, const int* masks,
     const int* target_columns, unsigned n, unsigned width
 ) {
@@ -530,7 +530,7 @@ extern "C" __global__ void antfly_gliner25_record_target_exp_v1(
     const float value = masks[i] & 2 ? logp[i] : -10000.0f;
     terms[i] = expf(__fsub_rn(value, maximum));
 }
-extern "C" __global__ void antfly_gliner25_record_logp_vjp_v1(
+extern "C" __global__ void termite_gliner25_record_logp_vjp_v1(
     float* grad, float* losses, const float* logp, const int* masks,
     const int* target_columns, const float* sums, const float* seeds,
     unsigned n, unsigned width
@@ -546,7 +546,7 @@ extern "C" __global__ void antfly_gliner25_record_logp_vjp_v1(
     if (i % width == 0) losses[row] = -log_mass;
     grad[i] = masks[i] & 2 ? __fmul_rn(expf(__fsub_rn(logp[i], log_mass)), -seeds[row]) : 0;
 }
-extern "C" __global__ void antfly_gliner25_record_mask_vjp_v1(
+extern "C" __global__ void termite_gliner25_record_mask_vjp_v1(
     float* grad, const int* masks, const float* seeds, unsigned n, unsigned width
 ) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -554,7 +554,7 @@ extern "C" __global__ void antfly_gliner25_record_mask_vjp_v1(
 }
 
 // Pinned ATen fused AdamW: FP32 state, FP64 configuration, explicit moment FMAs.
-extern "C" __global__ void antfly_gliner25_adamw_pytorch_v1(float* w,const float* g,float* m,float* v,unsigned n,
+extern "C" __global__ void termite_gliner25_adamw_pytorch_v1(float* w,const float* g,float* m,float* v,unsigned n,
  double lr,double beta1,double beta2,double eps,double decay,unsigned step) {
  __shared__ float corrections[2];
  if(threadIdx.x==0){corrections[0]=1-pow(beta1,(double)(float)step);corrections[1]=sqrt(1-pow(beta2,(double)(float)step));}
@@ -574,7 +574,7 @@ extern "C" __global__ void antfly_gliner25_adamw_pytorch_v1(float* w,const float
 // Noisy-OR consistency VJP, pinned Fastino boundary/losses.py and PyTorch
 // FP32 autograd operation order. Integer reaches/grouping remain shared host
 // metadata; log-survival sums reuse scatter_gather_v1 above.
-extern "C" __global__ void antfly_gliner25_consistency_prepare_v1(
+extern "C" __global__ void termite_gliner25_consistency_prepare_v1(
     float* probabilities, float* log_survival, const float* logits,
     const int* valid, unsigned count) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -584,7 +584,7 @@ extern "C" __global__ void antfly_gliner25_consistency_prepare_v1(
     probabilities[i] = p;
     log_survival[i] = log1pf(-fminf(p, 1.0f - 1e-6f));
 }
-extern "C" __global__ void antfly_gliner25_consistency_boundary_v1(
+extern "C" __global__ void termite_gliner25_consistency_boundary_v1(
     float* survival_gradient, float* marginal_gradient, const float* sums,
     const float* margins, const int* keep, unsigned count,
     unsigned kept_count, float weight) {
@@ -599,7 +599,7 @@ extern "C" __global__ void antfly_gliner25_consistency_boundary_v1(
     marginal_gradient[i] = gliner25_loss_mul(gliner25_loss_mul(-dy, gliner25_loss_sub(1.0f, target)), target);
     survival_gradient[i] = gliner25_loss_mul(-dy, survived);
 }
-extern "C" __global__ void antfly_gliner25_consistency_pair_v1(
+extern "C" __global__ void termite_gliner25_consistency_pair_v1(
     float* output, const float* probabilities, const float* start_gradient,
     const float* end_gradient, const int* starts, const int* ends,
     const int* valid, unsigned count) {
@@ -630,7 +630,7 @@ __device__ float gliner25_norm_block(float x,float* shared){
  if(t<32)x=gliner25_norm_warp(x);
  return x;
 }
-extern "C" __global__ void antfly_gliner25_norm_chunks_v1(float* out,const float* input,unsigned n){
+extern "C" __global__ void termite_gliner25_norm_chunks_v1(float* out,const float* input,unsigned n){
  __shared__ float shared[16];
  unsigned base=blockIdx.x*65536u,left=n-base;
  const float* x=input+base;
@@ -646,12 +646,12 @@ extern "C" __global__ void antfly_gliner25_norm_chunks_v1(float* out,const float
  v=gliner25_norm_block(v,shared);
  if(threadIdx.x==0)out[blockIdx.x]=v;
 }
-extern "C" __global__ void antfly_gliner25_norm_finish_v1(float* out,const float* partial,unsigned n){
+extern "C" __global__ void termite_gliner25_norm_finish_v1(float* out,const float* partial,unsigned n){
  __shared__ float shared[16];float v=0;
  for(unsigned i=threadIdx.x;i<n;i+=512)v=__fadd_rn(v,partial[i]);
  v=gliner25_norm_block(v,shared);if(threadIdx.x==0)out[0]=__fsqrt_rn(v);
 }
-extern "C" __global__ void antfly_gliner25_norm_total_v1(float* out,const float* input,unsigned n){
+extern "C" __global__ void termite_gliner25_norm_total_v1(float* out,const float* input,unsigned n){
  __shared__ float shared[512];
  float a[4]={0,0,0,0};unsigned t=threadIdx.x,step=blockDim.x;
  if(n>128){

@@ -22,6 +22,10 @@ const Buffer = @import("buffer.zig").DeviceBuffer;
 const Scan = @import("ml").graph.node.PrefixScanAttrs;
 const SpanFeatures = @import("ml").graph.node.FrozenSpanFeaturesAttrs;
 const reduction = @import("reduction_plan.zig");
+// This image is part of GLiNER2.5 training checkpoint identity: its digest
+// enters the run fingerprint that optimizer-state restore checks. It keeps
+// its original termite_ entry points so checkpoints resume across upgrades;
+// regenerating or renaming it would make every saved checkpoint unresumable.
 const ptx = @embedFile("artifacts/gliner25_training_math.ptx");
 
 pub fn artifactHash() [32]u8 {
@@ -33,33 +37,33 @@ pub fn artifactHash() [32]u8 {
 const Program = @import("embedded_module.zig").EmbeddedModule(struct {
     pub const image = ptx;
 }, .{
-    .gelu = "antfly_gliner25_gelu_f32_cuda128",
-    .silu = "antfly_gliner25_silu_f32_cuda128",
-    .norm_chunks = "antfly_gliner25_norm_chunks_v1",
-    .norm_finish = "antfly_gliner25_norm_finish_v1",
-    .norm_total = "antfly_gliner25_norm_total_v1",
-    .consistency_prepare = "antfly_gliner25_consistency_prepare_v1",
-    .consistency_boundary = "antfly_gliner25_consistency_boundary_v1",
-    .consistency_pair = "antfly_gliner25_consistency_pair_v1",
-    .adamw = "antfly_gliner25_adamw_pytorch_v1",
-    .log_softmax_warp = "antfly_gliner25_log_softmax_warp_f32",
-    .log_softmax_block = "antfly_gliner25_log_softmax_block_f32",
-    .record_prepare = "antfly_gliner25_record_target_exp_v1",
-    .record_vjp = "antfly_gliner25_record_logp_vjp_v1",
-    .record_mask = "antfly_gliner25_record_mask_vjp_v1",
-    .sigmoid = "antfly_gliner25_sigmoid_f32_cuda128",
-    .scan_outer = "antfly_gliner25_scan_outer_v1",
-    .scan_inner = "antfly_gliner25_scan_inner_v1",
-    .scan_vector = "antfly_gliner25_scan_vector_v1",
-    .scan_vector_sums = "antfly_gliner25_scan_vector_sums_v1",
-    .reduce_part = "antfly_gliner25_reduce_part_v1",
-    .reduce_finish = "antfly_gliner25_reduce_finish_v1",
-    .span_features = "antfly_gliner25_frozen_span_features_v1",
-    .scatter = "antfly_gliner25_scatter_gather_v1",
-    .embedding_scatter = "antfly_gliner25_scatter_embedding_v1",
-    .elementwise_vjp = "antfly_gliner25_elementwise_vjp_v1",
-    .listwise_prepare = "antfly_gliner25_listwise_prepare_v1",
-    .listwise_vjp = "antfly_gliner25_listwise_vjp_v1",
+    .gelu = "termite_gliner25_gelu_f32_cuda128",
+    .silu = "termite_gliner25_silu_f32_cuda128",
+    .norm_chunks = "termite_gliner25_norm_chunks_v1",
+    .norm_finish = "termite_gliner25_norm_finish_v1",
+    .norm_total = "termite_gliner25_norm_total_v1",
+    .consistency_prepare = "termite_gliner25_consistency_prepare_v1",
+    .consistency_boundary = "termite_gliner25_consistency_boundary_v1",
+    .consistency_pair = "termite_gliner25_consistency_pair_v1",
+    .adamw = "termite_gliner25_adamw_pytorch_v1",
+    .log_softmax_warp = "termite_gliner25_log_softmax_warp_f32",
+    .log_softmax_block = "termite_gliner25_log_softmax_block_f32",
+    .record_prepare = "termite_gliner25_record_target_exp_v1",
+    .record_vjp = "termite_gliner25_record_logp_vjp_v1",
+    .record_mask = "termite_gliner25_record_mask_vjp_v1",
+    .sigmoid = "termite_gliner25_sigmoid_f32_cuda128",
+    .scan_outer = "termite_gliner25_scan_outer_v1",
+    .scan_inner = "termite_gliner25_scan_inner_v1",
+    .scan_vector = "termite_gliner25_scan_vector_v1",
+    .scan_vector_sums = "termite_gliner25_scan_vector_sums_v1",
+    .reduce_part = "termite_gliner25_reduce_part_v1",
+    .reduce_finish = "termite_gliner25_reduce_finish_v1",
+    .span_features = "termite_gliner25_frozen_span_features_v1",
+    .scatter = "termite_gliner25_scatter_gather_v1",
+    .embedding_scatter = "termite_gliner25_scatter_embedding_v1",
+    .elementwise_vjp = "termite_gliner25_elementwise_vjp_v1",
+    .listwise_prepare = "termite_gliner25_listwise_prepare_v1",
+    .listwise_vjp = "termite_gliner25_listwise_vjp_v1",
 });
 
 const RowReduction = @import("embedded_module.zig").EmbeddedModule(struct {
