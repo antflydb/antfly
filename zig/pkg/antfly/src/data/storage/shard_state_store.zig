@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const data_raft_protocol = @import("../../common/data_raft_protocol.zig");
+const topology_trace = @import("../../topology_trace.zig");
 const backend_erased = @import("antfly_local_sources").storage_backend_erased;
 const docstore = @import("antfly_local_sources").storage_docstore;
 const internal_keys = @import("antfly_local_sources").storage_internal_keys;
@@ -3049,6 +3050,7 @@ pub fn appendOperationEffects(
 
                 try appendSplitAcknowledgementClear(alloc, group_id, writes, deletes);
                 split_acknowledgement = null;
+                topology_trace.emitOnce("split.apply", .{ .group = group_id, .op = "prepare", .tid = prepare.transition_id, .epoch = prepare.attempt_epoch, .seq = @as(u64, 0) });
             },
             .start_split => |start| {
                 if (start.attempt_epoch == 0) return error.InvalidSplitAttemptEpoch;
@@ -3121,6 +3123,7 @@ pub fn appendOperationEffects(
                 const zero_seq_value = try alloc.dupe(u8, &zero_seq);
                 errdefer alloc.free(zero_seq_value);
                 try writes.append(alloc, .{ .key = split_delta_seq_key, .value = zero_seq_value });
+                topology_trace.emitOnce("split.apply", .{ .group = group_id, .op = "start", .tid = start.transition_id, .epoch = start.attempt_epoch, .seq = @as(u64, 0) });
             },
             .acknowledge_split => |acknowledgement| {
                 const state = split_state orelse return error.SplitInProgress;
@@ -3147,6 +3150,7 @@ pub fn appendOperationEffects(
                 std.mem.writeInt(u64, value[24..32], acknowledgement.delta_sequence, .little);
                 try writes.append(alloc, .{ .key = acknowledgement_key, .value = value });
                 split_acknowledgement = acknowledgement;
+                topology_trace.emitOnce("split.apply", .{ .group = group_id, .op = "ack", .tid = acknowledgement.transition_id, .epoch = acknowledgement.attempt_epoch, .seq = acknowledgement.delta_sequence });
             },
             .finalize_split => |finalize| {
                 if (finalize.attempt_epoch == 0) return error.InvalidSplitAttemptEpoch;
@@ -3192,6 +3196,7 @@ pub fn appendOperationEffects(
                     writes,
                     deletes,
                 );
+                topology_trace.emitOnce("split.apply", .{ .group = group_id, .op = "finalize", .tid = finalize.transition_id, .epoch = finalize.attempt_epoch, .seq = source_delta_sequence });
                 freeSplitState(alloc, split_state.?);
                 split_state = null;
             },
@@ -3259,6 +3264,7 @@ pub fn appendOperationEffects(
                     writes,
                     deletes,
                 );
+                topology_trace.emitOnce("split.apply", .{ .group = group_id, .op = "rollback", .tid = rollback.transition_id, .epoch = rollback.attempt_epoch, .seq = source_delta_sequence });
                 freeSplitState(alloc, split_state.?);
                 split_state = null;
             },
@@ -3327,6 +3333,7 @@ pub fn appendOperationEffects(
                     writes,
                     deletes,
                 );
+                topology_trace.emitOnce("merge.source", .{ .group = group_id, .tid = transition.transition_id, .kind = @tagName(transition.kind), .raft_index = transition.raft_index });
             },
             .merge_receiver_checkpoint => |owned_checkpoint| {
                 if (owned_checkpoint.checkpoint.kind == .qualify_cutover and
@@ -3407,6 +3414,18 @@ pub fn appendOperationEffects(
                 );
                 if (merge_receiver_state) |*state| state.deinit(alloc);
                 merge_receiver_state = try merge_state.decodeAlloc(alloc, encoded_state);
+                topology_trace.emitOnce("merge.receiver", .{
+                    .group = group_id,
+                    .tid = owned_checkpoint.checkpoint.transition_id,
+                    .kind = @tagName(owned_checkpoint.checkpoint.kind),
+                    .att_term = owned_checkpoint.checkpoint.copy_attempt.donor_term,
+                    .att_seq = owned_checkpoint.checkpoint.copy_attempt.sequence,
+                    .w = owned_checkpoint.checkpoint.bootstrap_applied_index,
+                    .state_tid = merge_receiver_state.?.transition_id,
+                    .ph = @tagName(merge_receiver_state.?.phase),
+                    .boot = merge_receiver_state.?.bootstrap_complete,
+                    .qual = merge_receiver_state.?.cutover_qualified,
+                });
             },
             .flush_split_delta => |raft_index| {
                 if (split_state != null and split_state.?.phase == .splitting and
@@ -3423,6 +3442,7 @@ pub fn appendOperationEffects(
                         deletes,
                     );
                     source_delta_sequence = raft_index;
+                    topology_trace.emitOnce("split.apply", .{ .group = group_id, .op = "delta", .tid = split_state.?.transition_id, .epoch = split_state.?.attempt_epoch, .seq = raft_index });
                 }
             },
         }
@@ -3438,6 +3458,7 @@ pub fn appendOperationEffects(
             writes,
             deletes,
         );
+        topology_trace.emitOnce("split.apply", .{ .group = group_id, .op = "delta", .tid = split_state.?.transition_id, .epoch = split_state.?.attempt_epoch, .seq = source_delta_sequence + 1 });
     }
 }
 

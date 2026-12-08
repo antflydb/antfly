@@ -21,6 +21,7 @@ const std = @import("std");
 const casbin = @import("antfly_casbin");
 const vopr = @import("vopr");
 const data_runtime = @import("../data/runtime.zig");
+const topology_trace = @import("../topology_trace.zig");
 const metadata_api = @import("../metadata/api.zig");
 const metadata_http_server = @import("../metadata/http_server.zig");
 const metadata_http_test_runtime = @import("../metadata/http_test_runtime.zig");
@@ -2904,6 +2905,7 @@ pub const Fixture = struct {
     }
 
     fn stopDataServerForRestart(self: *Fixture, index: usize) !void {
+        topology_trace.emit("fault.data_owner", .{ .node = @as(u64, index), .kind = "stop" });
         if (index >= self.data_server_count or !self.data_server_live[index])
             return error.ProductionDataRestartTargetUnavailable;
         self.data_server_paused[index] = true;
@@ -2933,6 +2935,7 @@ pub const Fixture = struct {
     }
 
     fn restartDataServer(self: *Fixture, index: usize) !void {
+        topology_trace.emit("fault.data_owner", .{ .node = @as(u64, index), .kind = "restart" });
         try self.initializeDataServer(index);
         errdefer {
             if (self.data_raft_listener_live[index]) {
@@ -5997,6 +6000,7 @@ pub const Fixture = struct {
         self.beginStandbyScalingOperation("restart metadata leader during split");
         self.transition_registrations[old_metadata_leader].?.deinit();
         self.transition_registrations[old_metadata_leader] = null;
+        topology_trace.emit("fault.metadata_leader", .{ .node = @as(u64, old_metadata_leader) });
         try self.metadata.?.cluster.restartNode(old_metadata_leader);
         self.transition_registrations[old_metadata_leader] = try self.metadata.?.replaceExternalTransitionOps(
             old_metadata_leader,

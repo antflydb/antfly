@@ -22,6 +22,7 @@ const StandbyScaling = antfly.full_cluster_vopr.StandbyScalingScenario;
 // Production histories retain hundreds of thousands of IO choices and
 // property evaluations. The CLI must be able to reload its own artifacts.
 const max_trace_bytes = 2 * 1024 * 1024 * 1024;
+const topology_tla = @import("topology_tla.zig");
 
 pub fn main(init: std.process.Init) !void {
     const alloc = init.gpa;
@@ -1023,6 +1024,7 @@ fn tlaCommand(alloc: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
         } else return error.UnknownArgument;
         index += 1;
     }
+    if (topology_tla.isDomain(domain)) return topologyTlaCommand(alloc, io, trace_path, output_path, domain);
     if (!std.mem.eql(u8, domain, "raft") and !std.mem.eql(u8, domain, "transaction")) return error.UnsupportedTlaDomain;
     const input = trace_path orelse return error.TracePathRequired;
     const output = output_path orelse return error.TraceOutputRequired;
@@ -1052,6 +1054,26 @@ fn tlaCommand(alloc: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
         input,
         output,
     });
+}
+
+fn topologyTlaCommand(alloc: std.mem.Allocator, io: std.Io, trace_path: ?[]const u8, output_path: ?[]const u8, domain: []const u8) !void {
+    const input = trace_path orelse return error.TracePathRequired;
+    const output = output_path orelse return error.TraceOutputRequired;
+    const encoded = try std.Io.Dir.cwd().readFileAlloc(io, input, alloc, .limited(max_trace_bytes));
+    defer alloc.free(encoded);
+    var recorded = try vopr.trace.parseAlloc(alloc, encoded);
+    defer recorded.deinit();
+    var ndjson: std.Io.Writer.Allocating = .init(alloc);
+    defer ndjson.deinit();
+    const events = try topology_tla.export_(alloc, &recorded, domain, &replayKnownScenarioAny, &ndjson.writer);
+    try validateTransactionTraceNdjson(alloc, ndjson.written());
+    if (std.fs.path.dirname(output)) |parent| try ensureDir(io, parent);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = output, .data = ndjson.written() });
+    std.debug.print("VOPR TLA export domain={s} events={d} trace={s} out={s}\n", .{ domain, events, input, output });
+}
+
+fn replayKnownScenarioAny(alloc: std.mem.Allocator, recorded: *const vopr.trace.Trace) anyerror!vopr.trace.Trace {
+    return replayKnownScenario(alloc, recorded);
 }
 
 fn validateRaftTraceNdjson(alloc: std.mem.Allocator, encoded: []const u8) !void {

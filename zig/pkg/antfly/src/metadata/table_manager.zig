@@ -95,6 +95,7 @@ test "system catalog schema reader admission covers custom data roles without co
     try std.testing.expectError(error.InvalidSchemaReaderRequirements, requireSchemaReaderAtFloor(.{ .semantic_version = 30 }, record));
 }
 const transition_state = @import("transition_state.zig");
+const topology_trace = @import("../topology_trace.zig");
 
 pub const IndexRepairStatus = index_repair_status.IndexRepairStatus;
 pub const DenseNativeStoragePhase = dense_native_storage_phase.DenseNativeStoragePhase;
@@ -2074,24 +2075,28 @@ pub const TableManager = struct {
         for (split_records) |record| switch (record.phase) {
             .finalized => {
                 try self.materializeFinalizedSplit(record);
-                _ = self.removeSplitIntent(record.transition_id);
+                if (self.removeSplitIntent(record.transition_id))
+                    topology_trace.emitOnce("split.fold", .{ .tid = record.transition_id, .epoch = record.attempt_epoch, .outcome = "finalized" });
             },
             .rolled_back => {
                 try record.table_contract.validateForSplit();
-                _ = self.removeSplitIntent(record.transition_id);
+                if (self.removeSplitIntent(record.transition_id))
+                    topology_trace.emitOnce("split.fold", .{ .tid = record.transition_id, .epoch = record.attempt_epoch, .outcome = "rolled_back" });
             },
             else => {},
         };
         for (merge_records) |record| switch (record.phase) {
             .finalized => {
                 try self.materializeFinalizedMerge(record);
-                _ = self.removeMergeIntent(record.transition_id);
+                if (self.removeMergeIntent(record.transition_id))
+                    topology_trace.emitOnce("merge.fold", .{ .tid = record.transition_id, .outcome = "finalized" });
             },
             .rolled_back => {
                 try record.table_contract.validateForMerge(
                     record.allow_doc_identity_reassignment,
                 );
-                _ = self.removeMergeIntent(record.transition_id);
+                if (self.removeMergeIntent(record.transition_id))
+                    topology_trace.emitOnce("merge.fold", .{ .tid = record.transition_id, .outcome = "rolled_back" });
             },
             else => {},
         };
@@ -2116,7 +2121,8 @@ pub const TableManager = struct {
     pub fn applyFinalizedSplit(self: *TableManager, record: transition_state.SplitTransitionRecord) !void {
         if (!self.split_intents.contains(record.transition_id)) return;
         try self.materializeFinalizedSplit(record);
-        _ = self.removeSplitIntent(record.transition_id);
+        if (self.removeSplitIntent(record.transition_id))
+            topology_trace.emitOnce("split.fold", .{ .tid = record.transition_id, .epoch = record.attempt_epoch, .outcome = "finalized" });
     }
 
     fn materializeFinalizedSplit(self: *TableManager, record: transition_state.SplitTransitionRecord) !void {
