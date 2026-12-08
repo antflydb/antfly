@@ -51,6 +51,9 @@ fn validateTableMutationValue(a: std.mem.Allocator, record: @import("antfly_loca
 }
 
 fn indexIdentityFromValue(a: std.mem.Allocator, root: std.json.Value, name: []const u8) !?@import("cypher").catalog.IndexIdentity {
+    // The built-in `_hierarchy` graph has no catalog entry; storage reports
+    // this fixed identity for it (`DB.cypherGraphIndexIdentity`).
+    if (std.mem.eql(u8, name, "_hierarchy")) return .{ .incarnation = 1, .config_hash = 1 };
     const concrete = try @import("antfly_local_sources").api_index_metadata.aliases.resolve(root, name);
     const config = root.object.get(concrete) orelse return null;
     if (indexes.inferIndexType(concrete, config) != .graph) return null;
