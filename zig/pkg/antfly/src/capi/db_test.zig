@@ -3713,6 +3713,9 @@ test "capi SQL hierarchy columns read a document's units in position order" {
     defer directory.cleanup();
     var database = try db_mod.DB.open(a, directory.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
     defer database.close();
+    try database.setSchemaJson(a,
+        \\{"version":1,"storage_mode":"document","default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","properties":{"title":{"type":"string"}},"additionalProperties":true}}}}
+    );
     try database.addEnrichment(.{
         .name = "document_units_v1",
         .kind = .asset,
@@ -3734,10 +3737,10 @@ test "capi SQL hierarchy columns read a document's units in position order" {
         \\SELECT s._id, s._hierarchy_level, s._hierarchy_parent, s._hierarchy_artifact, s._hierarchy_position
         \\FROM antfly_search('docs', '{}') s
         \\WHERE s._hierarchy_parent = 'doc:h' AND s._hierarchy_level = 'unit'
-        \\ORDER BY s._hierarchy_position
+        \\ORDER BY s._hierarchy_position LIMIT 200
     , .{});
     defer compiled.deinit();
-    var result = try sql.runtime.execute(a, adapter.backend(), &compiled, &.{}, .{});
+    var result = try sql.runtime.execute(a, adapter.backend(), &compiled, &.{}, .{ .result_rows = 512 });
     defer result.deinit();
     try std.testing.expectEqual(@as(usize, unit_count), result.output.rows.len);
     var previous: []const u8 = "";
@@ -3753,6 +3756,16 @@ test "capi SQL hierarchy columns read a document's units in position order" {
         try std.testing.expect(std.mem.order(u8, previous, row[4].string) == .lt);
         previous = row[4].string;
     }
+
+    // An `antfly_search` window bounds the read across pages.
+    var windowed = try sql.compiler.compile(a,
+        \\SELECT s._id FROM antfly_search('docs', '{}', 120) s
+        \\WHERE s._hierarchy_parent = 'doc:h' ORDER BY s._hierarchy_position LIMIT 200
+    , .{});
+    defer windowed.deinit();
+    var window_rows = try sql.runtime.execute(a, adapter.backend(), &windowed, &.{}, .{ .result_rows = 512 });
+    defer window_rows.deinit();
+    try std.testing.expectEqual(@as(usize, 120), window_rows.output.rows.len);
 
     // LIMIT stops the navigation scan early, still in position order.
     var limited = try sql.compiler.compile(a,

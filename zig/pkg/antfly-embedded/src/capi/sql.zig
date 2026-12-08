@@ -1183,10 +1183,15 @@ pub fn Adapter(comptime native: type) type {
             }
         };
 
+        const hierarchy_page_size: u32 = 100;
+
         const PreparedSearch = struct {
             query: native.public_api.query.OwnedQueryRequest,
             fields: []const []const u8,
             highlights: bool,
+            /// Rows a hierarchy read pages to: the `antfly_search` window, or
+            /// the whole child list up to 10,000.
+            hierarchy_window: u32 = 0,
             fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
                 self.query.deinit(alloc);
                 alloc.free(self.fields);
@@ -1218,7 +1223,8 @@ pub fn Adapter(comptime native: type) type {
             const highlights = for (projection) |field| {
                 if (std.mem.eql(u8, field, "_highlights")) break true;
             } else false;
-            return .{ .query = owned, .fields = fields, .highlights = highlights };
+            const hierarchy_window: u32 = if (owned.req.hierarchy_children != null) @min(search.limit orelse 10_000, 10_000) else 0;
+            return .{ .query = owned, .fields = fields, .highlights = highlights, .hierarchy_window = hierarchy_window };
         }
 
         /// Pushes WHERE conjuncts on document columns into the search as a
@@ -1235,7 +1241,7 @@ pub fn Adapter(comptime native: type) type {
         /// here proves an ordinary `filter_query` composes with
         /// `hierarchy.children` admission.
         fn pushSearchConditions(alloc: std.mem.Allocator, body: *std.json.ObjectMap, table: catalog.Table, conditions: []const catalog.Condition) !void {
-            if (try pushHierarchyConditions(alloc, body, conditions)) return;
+            if (try pushHierarchyConditions(alloc, body, table, conditions)) return;
             const ir = native.public_api.query.predicate;
             var filters: std.ArrayList(ir.Predicate) = .empty;
             for (conditions) |condition| {
@@ -1303,7 +1309,7 @@ pub fn Adapter(comptime native: type) type {
         /// `ORDER BY`) still reads through the navigation scan rather than
         /// filtering `_hierarchy.parent` as an ordinary, nonexistent document
         /// field. Returns whether a hierarchy read was pushed.
-        fn pushHierarchyConditions(alloc: std.mem.Allocator, body: *std.json.ObjectMap, conditions: []const catalog.Condition) !bool {
+        fn pushHierarchyConditions(alloc: std.mem.Allocator, body: *std.json.ObjectMap, table: catalog.Table, conditions: []const catalog.Condition) !bool {
             var leaves = std.json.Array.init(alloc);
             for (conditions) |condition| {
                 const field = hierarchyQueryField(condition.column) orelse continue;
@@ -1324,6 +1330,19 @@ pub fn Adapter(comptime native: type) type {
             var order = std.json.Array.init(alloc);
             try order.append(.{ .object = position_field });
             try body.put(alloc, "order_by", .{ .array = order });
+            // Children are read in pages of at most 100; the search relation
+            // pages on to the SQL window (`PreparedSearch.hierarchy_window`).
+            const window: i64 = if (body.get("limit")) |limit| (if (limit == .integer) limit.integer else hierarchy_page_size) else hierarchy_page_size;
+            try body.put(alloc, "limit", .{ .integer = @max(1, @min(window, hierarchy_page_size)) });
+            // Unit reads project explicitly; SQL reads only the table's columns.
+            if (body.get("fields") == null) {
+                var fields = std.json.Array.init(alloc);
+                for (table.columns) |column| {
+                    if (std.mem.eql(u8, column.name, "_id") or dependencies.sql_document_row.Projection.isSearchMetadataName(column.name)) continue;
+                    try fields.append(.{ .string = column.path });
+                }
+                try body.put(alloc, "fields", .{ .array = fields });
+            }
             return true;
         }
 
@@ -1607,6 +1626,30 @@ pub fn Adapter(comptime native: type) type {
         };
         const SearchCursor = dependencies.sql_search_cursor.Cursor(SearchProvider);
 
+        /// Continues a hierarchy read from each page's last navigation
+        /// position until a short page or the window, under the same lease.
+        fn readHierarchyPages(alloc: std.mem.Allocator, lease: anytype, first: types.SearchRequest, result: *types.SearchResult, window: u32) !void {
+            var page_req = first;
+            var last_page = result.hits.len;
+            while (last_page == page_req.limit and result.hits.len < window) {
+                page_req.search_after = result.hits[result.hits.len - 1].sort_values;
+                page_req.limit = @intCast(@min(@as(usize, hierarchy_page_size), window - result.hits.len));
+                var next = try lease.search(alloc, page_req);
+                defer next.result.deinit();
+                last_page = next.result.hits.len;
+                if (last_page == 0) break;
+                const merged = try result.alloc.alloc(types.SearchHit, result.hits.len + last_page);
+                @memcpy(merged[0..result.hits.len], result.hits);
+                @memcpy(merged[result.hits.len..], next.result.hits);
+                result.alloc.free(result.hits);
+                // The moved hits now belong to `result`; the page keeps none.
+                next.result.alloc.free(next.result.hits);
+                next.result.hits = &.{};
+                result.hits = merged;
+                result.total_hits = @intCast(merged.len);
+            }
+        }
+
         fn openSearch(self: *Self, alloc: std.mem.Allocator, table: catalog.Table, request: catalog.Scan, prepared: PreparedSearch) !catalog.Cursor {
             // Capture ranking and the primary reader under one apply fence.
             // The reader owns its immutable snapshot after this lease releases;
@@ -1643,6 +1686,7 @@ pub fn Adapter(comptime native: type) type {
             errdefer if (documents) |*reader| reader.deinit();
             var captured = try lease.search(alloc, ranked);
             errdefer captured.result.deinit();
+            if (search.hierarchy_children != null) try readHierarchyPages(alloc, &lease, ranked, &captured.result, prepared.hierarchy_window);
             if (document_root) {
                 var policy = try lease.retainPolicy();
                 errdefer policy.release();
