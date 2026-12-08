@@ -182,6 +182,12 @@ pub fn mediaTypeEssence(value: []const u8) ![]const u8 {
     return (try parseMediaType(value)).essence;
 }
 
+/// A literal header can be inserted before a data URI's payload delimiter.
+pub fn canEmbedMediaType(value: []const u8) bool {
+    _ = parseMediaType(value) catch return false;
+    return std.mem.indexOfScalar(u8, value, ',') == null;
+}
+
 pub fn mediaTypesCompatible(declared: []const u8, attachment: []const u8) bool {
     const declared_type = parseMediaType(declared) catch return false;
     const attachment_type = parseMediaType(attachment) catch return false;

@@ -29,9 +29,9 @@ pub const Surface = enum { content, read, extract, dictate };
 const Kind = enum { any, audio, image, document };
 const generic_type = "application/octet-stream";
 
-pub fn normalize(a: Allocator, value: *Value, attachments: ?[]const envelope.Attachment, surface: Surface) !?[]const envelope.Attachment {
+pub fn normalize(a: Allocator, inline_allocator: Allocator, value: *Value, attachments: ?[]const envelope.Attachment, surface: Surface) !?[]const envelope.Attachment {
     if (value.* != .object) return attachments;
-    var media = Media{ .a = a, .attachments = attachments orelse &.{} };
+    var media = Media{ .a = a, .inline_allocator = inline_allocator, .attachments = attachments orelse &.{} };
     switch (surface) {
         .content => try media.content(value, 0),
         .read, .extract => {
@@ -63,6 +63,7 @@ pub fn normalize(a: Allocator, value: *Value, attachments: ?[]const envelope.Att
 
 const Media = struct {
     a: Allocator,
+    inline_allocator: Allocator,
     attachments: []const envelope.Attachment,
     updated: ?[]envelope.Attachment = null,
 
@@ -104,11 +105,8 @@ const Media = struct {
         if (metadata != null and metadata.? != .string) return;
         const declared = if (metadata) |mime| explicit(mime.string) else null;
         const resolved = try self.source(data, declared, kind, kind == .any);
-        if (declared == null) if (resolved) |mime| {
-            // DocumentSource stores a MIME essence in its model-facing enum.
-            const value = if (kind == .document) data_uri.mediaTypeEssence(mime) catch return else mime;
-            try object.put(self.a, key, .{ .string = value });
-        };
+        if (declared == null) if (resolved) |mime|
+            try object.put(self.a, key, .{ .string = mime });
     }
 
     fn source(self: *Media, value: *Value, declared: ?[]const u8, kind: Kind, bare: bool) !?[]const u8 {
@@ -120,6 +118,7 @@ const Media = struct {
             const attachment = items[index];
             if (explicit(attachment.mime_type)) |mime| return mime;
             const mime = declared orelse sniff(attachment.data, kind) orelse return null;
+            _ = data_uri.parseMediaType(mime) catch return null;
             if (self.updated == null) self.updated = try self.a.dupe(envelope.Attachment, self.attachments);
             self.updated.?[index].mime_type = mime;
             return mime;
@@ -128,7 +127,10 @@ const Media = struct {
         if (data_uri.parse(raw) catch return null) |uri| {
             if (uri.has_explicit_media_type) if (explicit(uri.media_type)) |mime| return mime;
             const mime = declared orelse sniffPrefix(uri, kind) orelse return null;
-            value.* = .{ .string = try std.fmt.allocPrint(self.a, "data:{s}{s},{s}", .{
+            // Document loaders use the separate media_type field and take
+            // the bytes directly from the source URI.
+            if (kind == .document or !data_uri.canEmbedMediaType(mime)) return mime;
+            value.* = .{ .string = try std.fmt.allocPrint(self.inline_allocator, "data:{s}{s},{s}", .{
                 mime, if (uri.encoding == .base64) @as([]const u8, ";base64") else "", uri.payload,
             }) };
             return mime;
@@ -141,7 +143,7 @@ const Media = struct {
             .payload = raw,
             .encoding = .base64,
         }, kind) orelse return null;
-        if (kind == .audio) value.* = .{ .string = try std.fmt.allocPrint(self.a, "data:{s};base64,{s}", .{ mime, raw }) };
+        if (kind == .audio) value.* = .{ .string = try std.fmt.allocPrint(self.inline_allocator, "data:{s};base64,{s}", .{ mime, raw }) };
         return mime;
     }
 };
@@ -187,7 +189,7 @@ test "httpx inference gateway media MIME uses structured fields and preserves at
     var request = try std.json.parseFromSliceLeaky(Value, a,
         \\{"messages":[{"content":[{"type":"media","data":"attachment:0","mime_type":"application/octet-stream"},{"type":"media","data":"attachment:1"},{"type":"image_url","image_url":{"url":"attachment:2"}},{"type":"media","data":"iVBORw0KGgo="}]}],"tools":[{"type":"media","data":"iVBORw0KGgo="}]}
     , .{});
-    const normalized = (try normalize(a, &request, &attachments, .content)).?;
+    const normalized = (try normalize(a, a, &request, &attachments, .content)).?;
     const parts = request.object.get("messages").?.array.items[0].object.get("content").?.array.items;
     try std.testing.expectEqualStrings("video/webm", parts[0].object.get("mime_type").?.string);
     try std.testing.expectEqualStrings("audio/webm;codecs=opus", parts[1].object.get("mime_type").?.string);
@@ -208,12 +210,31 @@ test "httpx inference gateway media MIME fills read and extraction document meta
         var request = try std.json.parseFromSliceLeaky(Value, a,
             \\{"documents":[{"id":"pdf","url":"data:application/octet-stream;base64,JVBERi0xLjc="},{"id":"image","url":"data:image/png;charset=binary;base64,iVBORw0KGgo="},{"id":"remote","url":"https://example.org/a.pdf","media_type":"application/pdf"}]}
         , .{});
-        try std.testing.expectEqual(@as(?[]const envelope.Attachment, null), try normalize(a, &request, null, surface));
+        try std.testing.expectEqual(@as(?[]const envelope.Attachment, null), try normalize(a, a, &request, null, surface));
         const docs = request.object.get("documents").?.array.items;
         try std.testing.expectEqualStrings("application/pdf", docs[0].object.get("media_type").?.string);
-        try std.testing.expectEqualStrings("data:application/pdf;base64,JVBERi0xLjc=", docs[0].object.get("url").?.string);
-        try std.testing.expectEqualStrings("image/png", docs[1].object.get("media_type").?.string);
+        try std.testing.expectEqualStrings("data:application/octet-stream;base64,JVBERi0xLjc=", docs[0].object.get("url").?.string);
+        try std.testing.expectEqualStrings("image/png;charset=binary", docs[1].object.get("media_type").?.string);
         try std.testing.expectEqualStrings("data:image/png;charset=binary;base64,iVBORw0KGgo=", docs[1].object.get("url").?.string);
         try std.testing.expectEqualStrings("https://example.org/a.pdf", docs[2].object.get("url").?.string);
     }
+}
+
+test "httpx inference gateway media MIME charges URI rewrites to media and preserves invalid declarations" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var budget: [128]u8 = undefined;
+    var media = std.heap.FixedBufferAllocator.init(&budget);
+    var request = try std.json.parseFromSliceLeaky(Value, a,
+        \\{"input":[{"type":"media","data":"data:application/octet-stream;base64,iVBORw0KGgo="},{"type":"media","mime_type":"image/png;base64,AAAA","data":"data:application/octet-stream;base64,iVBORw0KGgo="}]}
+    , .{});
+    _ = try normalize(a, media.allocator(), &request, null, .content);
+    const items = request.object.get("input").?.array.items;
+    const rewritten = items[0].object.get("data").?.string;
+    try std.testing.expectEqualStrings("data:image/png;base64,iVBORw0KGgo=", rewritten);
+    try std.testing.expect(@intFromPtr(rewritten.ptr) >= @intFromPtr(&budget));
+    try std.testing.expect(@intFromPtr(rewritten.ptr) < @intFromPtr(&budget) + budget.len);
+    try std.testing.expectEqualStrings("data:application/octet-stream;base64,iVBORw0KGgo=", items[1].object.get("data").?.string);
+    try std.testing.expectError(error.InvalidInferenceMedia, payloads.dataUri(a, .{ .mime_type = "image/png;base64,AAAA", .data = "bytes" }));
 }

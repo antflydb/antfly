@@ -449,14 +449,16 @@ fn executeBounded(server: anytype, ctx: *httpx.Context, task: gateway.Task, back
     var execution_arena = std.heap.ArenaAllocator.init(if (execution.attachments != null) media_budget.allocator() else backing);
     defer execution_arena.deinit();
     const a = execution_arena.allocator();
+    var inline_arena = std.heap.ArenaAllocator.init(media_budget.allocator());
+    defer inline_arena.deinit();
     const surface: ?media_types.Surface = switch (task) {
         .read => .read,
         .extract => .extract,
         .transcribe => .dictate,
-        .generate, .embed, .rerank, .decide, .chunk, .predict => .content,
+        .generate, .embed, .rerank, .decide, .chunk => .content,
         else => null,
     };
-    if (surface) |kind| execution.attachments = media_types.normalize(a, &request, execution.attachments, kind) catch |err| {
+    if (surface) |kind| execution.attachments = media_types.normalize(a, inline_arena.allocator(), &request, execution.attachments, kind) catch |err| {
         if (err == error.OutOfMemory and media_budget.isLocallyExhausted()) return error.InferenceCapacityUnavailable;
         return err;
     };
@@ -1733,7 +1735,7 @@ fn inlineTaskAttachments(a: std.mem.Allocator, task: gateway.Task, request: Json
                         if (mime != .string or data.* != .string) return error.InvalidInferenceRequest;
                         if (self.chat and std.ascii.startsWithIgnoreCase(mime.string, "image/")) {
                             var image: Json = .{ .object = .empty };
-                            try image.object.put(self.a, "url", .{ .string = try std.fmt.allocPrint(self.a, "data:{s};base64,{s}", .{ mime.string, data.string }) });
+                            try image.object.put(self.a, "url", .{ .string = try tasks.chatImageDataUri(self.a, mime.string, data.string) });
                             value.* = .{ .object = .empty };
                             try value.object.put(self.a, "type", .{ .string = "image_url" });
                             try value.object.put(self.a, "image_url", image);
@@ -2741,12 +2743,40 @@ test "httpx inference gateway rejects elapsed or malformed session expiries befo
     }
 }
 
+test "httpx inference gateway media MIME converts inline chat images and audio to OpenAI wire fields" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const request = try std.json.parseFromSliceLeaky(Json, a,
+        \\{"messages":[{"role":"user","content":[{"type":"media","mime_type":"image/png","data":"data:image/png;base64,iVBORw0KGgo="},{"type":"media","mime_type":"AUDIO/WAV; charset=binary","data":"data:audio/wav;charset=binary;base64,AA=="}]}]}
+    , .{});
+    const body = try tasks.chatBody(a, .{ .provider = .openai, .model = "model", .url = "" }, request);
+    const wire = try std.json.parseFromSliceLeaky(Json, a, body, .{});
+    const parts = wire.object.get("messages").?.array.items[0].object.get("content").?.array.items;
+    try std.testing.expectEqualStrings("data:image/png;base64,iVBORw0KGgo=", parts[0].object.get("image_url").?.object.get("url").?.string);
+    try std.testing.expectEqualStrings("AA==", parts[1].object.get("input_audio").?.object.get("data").?.string);
+    try std.testing.expectEqualStrings("wav", parts[1].object.get("input_audio").?.object.get("format").?.string);
+    const embed = try std.json.parseFromSliceLeaky(Json, a,
+        \\{"type":"media","mime_type":"image/png","data":"data:image/png;charset=binary;base64,iVBORw0KGgo="}
+    , .{});
+    const binary = (try tasks.embeddingParts(a, embed))[0].binary;
+    try std.testing.expectEqualStrings("image/png;charset=binary", binary.mime_type);
+    try std.testing.expectEqualStrings("\x89PNG\r\n\x1a\n", binary.data);
+}
+
 test "httpx inference gateway framed typed adapters inline only media references" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const attachments: []const httpx.attachment_envelope.Attachment = &.{.{ .mime_type = "image/png", .data = "image" }};
     const read = try std.json.parseFromSliceLeaky(Json, a, "{\"model\":\"readers/ocr\",\"images\":[{\"url\":\"attachment:0\"}]}", .{});
+    const chat = try std.json.parseFromSliceLeaky(Json, a,
+        \\{"messages":[{"content":[{"type":"media","mime_type":"image/png","data":"data:image/png;base64,iVBORw0KGgo="},{"type":"media","mime_type":"image/png","data":"attachment:0"}]}]}
+    , .{});
+    const adapted_chat = try inlineTaskAttachments(a, .generate, chat, attachments);
+    const images = adapted_chat.object.get("messages").?.array.items[0].object.get("content").?.array.items;
+    try std.testing.expectEqualStrings("data:image/png;base64,iVBORw0KGgo=", images[0].object.get("image_url").?.object.get("url").?.string);
+    try std.testing.expectEqualStrings("data:image/png;base64,aW1hZ2U=", images[1].object.get("image_url").?.object.get("url").?.string);
     const adapted_read = try inlineTaskAttachments(a, .read, read, attachments);
     try std.testing.expectEqualStrings("data:image/png;base64,aW1hZ2U=", adapted_read.object.get("images").?.array.items[0].object.get("url").?.string);
     const embed = try std.json.parseFromSliceLeaky(Json, a, "{\"model\":\"embedders/dense\",\"input\":[{\"type\":\"text\",\"text\":\"attachment:0\"},{\"type\":\"media\",\"mime_type\":\"image/png\",\"data\":\"attachment:0\"}]}", .{});
@@ -2772,6 +2802,10 @@ test "httpx inference gateway framed typed adapters inline only media references
     const audio = try std.json.parseFromSliceLeaky(Json, a, "{\"model\":\"transcribers/speech\",\"audio\":\"attachment:0\"}", .{});
     const audio_read = try inlineTaskAttachments(a, .read, audio, &.{.{ .mime_type = "audio/flac", .data = "audio" }});
     try std.testing.expectEqualStrings("data:audio/flac;base64,YXVkaW8=", audio_read.object.get("audio").?.string);
+    try std.testing.expectError(error.InvalidInferenceMedia, dictationAttachment("attachment:0", &.{.{
+        .mime_type = "audio/webm;",
+        .data = "audio",
+    }}));
     const dictation = try std.json.parseFromSliceLeaky(Json, a, "{\"model\":\"transcribers/speech\",\"audio\":\"attachment:0\"}", .{});
     const adapted_audio = try inlineTaskAttachments(a, .transcribe, dictation, &.{.{ .mime_type = "audio/flac", .data = "audio" }});
     try std.testing.expect(!adapted_audio.object.contains("audio"));
@@ -2934,7 +2968,8 @@ fn dictationAttachment(audio: []const u8, attachments: ?[]const httpx.attachment
     const index = try payloads.attachmentIndex(audio);
     if (attachments) |items| {
         if (items.len != 1 or index == null or index.? != 0) return error.InvalidInferenceRequest;
-        if (!std.ascii.startsWithIgnoreCase(items[0].mime_type, "audio/")) return error.InvalidInferenceMedia;
+        const essence = data_uri.mediaTypeEssence(items[0].mime_type) catch return error.InvalidInferenceMedia;
+        if (!std.ascii.startsWithIgnoreCase(essence, "audio/")) return error.InvalidInferenceMedia;
         return items[0];
     }
     if (index != null) return error.InvalidInferenceRequest;

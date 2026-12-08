@@ -17,6 +17,7 @@
 //! secret sources and inference boundary as SQL and enrichment.
 const std = @import("std");
 const httpx = @import("httpx");
+const data_uri = @import("antfly_scraping").data_uri;
 const gateway = @import("inference_gateway.zig");
 const generating = @import("../generating/mod.zig");
 const decisions = @import("../functions/decisions.zig");
@@ -725,6 +726,26 @@ fn chatCompletionsModel(a: std.mem.Allocator, provider: generating.Provider, mod
     return std.fmt.allocPrint(a, "google/{s}", .{model});
 }
 
+pub fn chatImageDataUri(a: std.mem.Allocator, mime: []const u8, data: []const u8) ![]const u8 {
+    if (data_uri.hasScheme(data)) {
+        const parsed = data_uri.parseRequired(data) catch return error.InvalidInferenceMedia;
+        if (!data_uri.mediaTypesCompatible(mime, parsed.media_type)) return error.InvalidInferenceMedia;
+        return data;
+    }
+    if (!data_uri.canEmbedMediaType(mime)) return error.InvalidInferenceMedia;
+    return std.fmt.allocPrint(a, "data:{s};base64,{s}", .{ mime, data });
+}
+
+const Base64Media = struct { mime: []const u8, data: []const u8 };
+
+fn mediaBase64(mime: []const u8, data: []const u8) !Base64Media {
+    if (!data_uri.hasScheme(data)) return .{ .mime = mime, .data = data };
+    const parsed = data_uri.parseRequired(data) catch return error.InvalidInferenceMedia;
+    if (parsed.encoding != .base64 or !data_uri.mediaTypesCompatible(mime, parsed.media_type))
+        return error.InvalidInferenceMedia;
+    return .{ .mime = parsed.media_type, .data = parsed.payload };
+}
+
 fn openAiMessages(a: std.mem.Allocator, messages: Json) !Json {
     if (messages != .array) return error.InvalidInferenceRequest;
     var result: Json = .{ .array = .init(a) };
@@ -754,15 +775,16 @@ fn openAiMessages(a: std.mem.Allocator, messages: Json) !Json {
                     const data = original.object.get("data") orelse return error.InvalidInferenceRequest;
                     if (mime != .string or data != .string) return error.InvalidInferenceRequest;
                     part = .{ .object = .empty };
-                    if (std.mem.startsWith(u8, mime.string, "image/")) {
+                    const essence = data_uri.mediaTypeEssence(mime.string) catch return error.InvalidInferenceMedia;
+                    if (std.ascii.startsWithIgnoreCase(essence, "image/")) {
                         var image: Json = .{ .object = .empty };
-                        try image.object.put(a, "url", .{ .string = try std.fmt.allocPrint(a, "data:{s};base64,{s}", .{ mime.string, data.string }) });
+                        try image.object.put(a, "url", .{ .string = try chatImageDataUri(a, mime.string, data.string) });
                         try part.object.put(a, "type", .{ .string = "image_url" });
                         try part.object.put(a, "image_url", image);
                     } else {
-                        const format: []const u8 = if (std.mem.eql(u8, mime.string, "audio/wav")) "wav" else if (std.mem.eql(u8, mime.string, "audio/mpeg") or std.mem.eql(u8, mime.string, "audio/mp3")) "mp3" else return error.UnsupportedInferenceFeature;
+                        const format: []const u8 = if (std.ascii.eqlIgnoreCase(essence, "audio/wav")) "wav" else if (std.ascii.eqlIgnoreCase(essence, "audio/mpeg") or std.ascii.eqlIgnoreCase(essence, "audio/mp3")) "mp3" else return error.UnsupportedInferenceFeature;
                         var audio: Json = .{ .object = .empty };
-                        try audio.object.put(a, "data", data);
+                        try audio.object.put(a, "data", .{ .string = (try mediaBase64(mime.string, data.string)).data });
                         try audio.object.put(a, "format", .{ .string = format });
                         try part.object.put(a, "type", .{ .string = "input_audio" });
                         try part.object.put(a, "input_audio", audio);
@@ -817,7 +839,7 @@ pub fn chatRequirements(request: Json) !gateway.Requirements {
                 if (std.mem.eql(u8, kind.string, "media")) {
                     const mime = part.object.get("mime_type") orelse return error.InvalidInferenceRequest;
                     if (mime != .string) return error.InvalidInferenceRequest;
-                    if (std.mem.startsWith(u8, mime.string, "image/")) requirements.images = true else if (std.mem.startsWith(u8, mime.string, "audio/")) requirements.audio = true else if (std.mem.startsWith(u8, mime.string, "video/")) requirements.video = true else return error.UnsupportedInferenceFeature;
+                    if (std.ascii.startsWithIgnoreCase(mime.string, "image/")) requirements.images = true else if (std.ascii.startsWithIgnoreCase(mime.string, "audio/")) requirements.audio = true else if (std.ascii.startsWithIgnoreCase(mime.string, "video/")) requirements.video = true else return error.UnsupportedInferenceFeature;
                 } else if (std.mem.eql(u8, kind.string, "image_url")) requirements.images = true else if (std.mem.eql(u8, kind.string, "input_audio")) requirements.audio = true else if (!std.mem.eql(u8, kind.string, "text")) return error.UnsupportedInferenceFeature;
             }
         };
@@ -929,10 +951,11 @@ pub fn embeddingParts(a: std.mem.Allocator, input: Json) ![]@import("antfly_temp
             const mime = value.object.get("mime_type") orelse return error.InvalidInferenceRequest;
             const encoded = value.object.get("data") orelse return error.InvalidInferenceRequest;
             if (mime != .string or encoded != .string) return error.InvalidInferenceRequest;
-            const size = std.base64.standard.Decoder.calcSizeForSlice(encoded.string) catch return error.InvalidInferenceRequest;
+            const media = try mediaBase64(mime.string, encoded.string);
+            const size = std.base64.standard.Decoder.calcSizeForSlice(media.data) catch return error.InvalidInferenceRequest;
             const bytes = try a.alloc(u8, size);
-            std.base64.standard.Decoder.decode(bytes, encoded.string) catch return error.InvalidInferenceRequest;
-            part.* = .{ .binary = .{ .mime_type = mime.string, .data = bytes } };
+            std.base64.standard.Decoder.decode(bytes, media.data) catch return error.InvalidInferenceRequest;
+            part.* = .{ .binary = .{ .mime_type = media.mime, .data = bytes } };
         } else return error.UnsupportedInferenceFeature;
     }
     return parts;

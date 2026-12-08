@@ -1081,6 +1081,7 @@ pub fn base64AudioSourceAlloc(a: Allocator, encoded: []const u8) ![]u8 {
 pub fn inlineAudioSourceAlloc(a: Allocator, bytes: []const u8, mime_hint: ?[]const u8, max_bytes: ?usize) ![]u8 {
     if (bytes.len > effectiveMaxDownloadBytes(max_bytes)) return error.ResponseTooLarge;
     const mime = try audioContentType(bytes, mime_hint);
+    if (!scraping.data_uri.canEmbedMediaType(mime)) return error.InvalidDataUri;
     const prefix_len = "data:;base64,".len + mime.len;
     const result = try a.alloc(u8, try std.math.add(usize, prefix_len, std.base64.standard.Encoder.calcSize(bytes.len)));
     errdefer a.free(result);
@@ -2209,8 +2210,7 @@ fn buildOpenAiMultipartAlloc(
         .mp3 => "audio.mp3",
         .aac => "audio.aac",
         .mp4 => "audio.mp4",
-        .ogg => "audio.ogg",
-        .opus => "audio.opus",
+        .ogg, .opus => "audio.ogg",
         .flac => "audio.flac",
         .aiff => "audio.aiff",
         .caf => "audio.caf",
@@ -2831,6 +2831,17 @@ test "transcribing named defaults preserve explicit request overrides" {
     try std.testing.expectEqualStrings("de", overridden.language.?);
     try std.testing.expect(!overridden.timestamps.?);
     try std.testing.expect(!overridden.diarization.?);
+}
+
+test "OpenAI uploads Ogg Opus using its container filename" {
+    const a = std.testing.allocator;
+    const bytes = "OggS00000000OpusHead";
+    const mime = openAiAudioContentType(bytes, null);
+    const multipart = try buildOpenAiMultipartAlloc(a, std.testing.io, "whisper-1", null, bytes, mime);
+    defer a.free(multipart.content_type);
+    defer a.free(multipart.prefix);
+    defer a.free(multipart.suffix);
+    try std.testing.expect(std.mem.endsWith(u8, multipart.prefix, "filename=\"audio.ogg\"\r\nContent-Type: audio/opus\r\n\r\n"));
 }
 
 test "dictation keeps WebM bytes and MIME through inline and framed OpenAI uploads" {
