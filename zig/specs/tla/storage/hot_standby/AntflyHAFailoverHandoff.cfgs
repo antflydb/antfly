@@ -1,0 +1,260 @@
+\* All TLC check configs for AntflyHAFailoverHandoff.tla, one section per check.
+\* Sections are verbatim TLC config syntax; scripts/tla-check.sh extracts them.
+\* Section names match the check ids.
+
+==== positive tier=fast
+\* Safety with the timing assumption OperatorWait >= Grace + ResponseLatency
+\* and a lagging old-primary realtime clock (oOff = -Skew).
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Grace = 2
+    LeaseDuration = 3
+    ResponseLatency = 1
+    OperatorWait = 3
+    Skew = 1
+    MaxWrites = 1
+    SyncRequired = 2
+    BuggyOperatorWaitGraceOnly = FALSE
+    BuggyDeadlineIgnoresGrace = FALSE
+    BuggyNoFinalAuthorityRecheck = FALSE
+    BuggyAckWithoutStandbyReceipt = FALSE
+    BuggySingleGenerationCheck = FALSE
+    BuggyNoLateAuthorityUpgrade = FALSE
+
+INVARIANTS
+    TypeOK
+    NoSplitBrainWritable
+    NoOldPrimaryAckAfterPromotionAllowed
+    PromotedHasAllSyncAckedWrites
+    NoStaleGenerationCommit
+
+==== liveness tier=fast
+\* FailoverCompletes under FairSpec (live standby, stable Lease service).
+\* Skew = 0 keeps the liveness graph small; skew is exercised by the safety
+\* sections and by heavy.
+
+SPECIFICATION FairSpec
+
+CONSTANTS
+    Grace = 2
+    LeaseDuration = 3
+    ResponseLatency = 1
+    OperatorWait = 3
+    Skew = 0
+    MaxWrites = 1
+    SyncRequired = 2
+    BuggyOperatorWaitGraceOnly = FALSE
+    BuggyDeadlineIgnoresGrace = FALSE
+    BuggyNoFinalAuthorityRecheck = FALSE
+    BuggyAckWithoutStandbyReceipt = FALSE
+    BuggySingleGenerationCheck = FALSE
+    BuggyNoLateAuthorityUpgrade = FALSE
+
+INVARIANTS
+    TypeOK
+    NoSplitBrainWritable
+    NoOldPrimaryAckAfterPromotionAllowed
+    PromotedHasAllSyncAckedWrites
+    NoStaleGenerationCommit
+
+PROPERTIES
+    FailoverCompletes
+
+==== heavy tier=heavy
+\* Two writes, skew, safety and liveness together.
+
+SPECIFICATION FairSpec
+
+CONSTANTS
+    Grace = 2
+    LeaseDuration = 3
+    ResponseLatency = 1
+    OperatorWait = 3
+    Skew = 1
+    MaxWrites = 2
+    SyncRequired = 2
+    BuggyOperatorWaitGraceOnly = FALSE
+    BuggyDeadlineIgnoresGrace = FALSE
+    BuggyNoFinalAuthorityRecheck = FALSE
+    BuggyAckWithoutStandbyReceipt = FALSE
+    BuggySingleGenerationCheck = FALSE
+    BuggyNoLateAuthorityUpgrade = FALSE
+
+INVARIANTS
+    TypeOK
+    NoSplitBrainWritable
+    NoOldPrimaryAckAfterPromotionAllowed
+    PromotedHasAllSyncAckedWrites
+    NoStaleGenerationCommit
+
+PROPERTIES
+    FailoverCompletes
+
+==== BadOperatorWaitGraceOnly
+\* The operator promotes after exactly Grace (Colony's
+\* haPhysicalIsolationWatchdogBarrierElapsed rule). An authorization whose
+\* Lease snapshot predates the transfer is processed one tick after it, so the
+\* old primary's response-anchored deadline outlives the operator's wait.
+\* Violates the load-bearing TimingAssumption; reported as a lead.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Grace = 2
+    LeaseDuration = 3
+    ResponseLatency = 1
+    OperatorWait = 3
+    Skew = 1
+    MaxWrites = 1
+    SyncRequired = 2
+    BuggyOperatorWaitGraceOnly = TRUE
+    BuggyDeadlineIgnoresGrace = FALSE
+    BuggyNoFinalAuthorityRecheck = FALSE
+    BuggyAckWithoutStandbyReceipt = FALSE
+    BuggySingleGenerationCheck = FALSE
+    BuggyNoLateAuthorityUpgrade = FALSE
+
+INVARIANT NoSplitBrainWritable
+
+==== BadDeadlineIgnoresGrace
+\* Local deadline from the remaining Lease lifetime only (no min with grace).
+\* With a lagging realtime clock the old primary outlives the operator's wait:
+\* the grace clamp is load-bearing.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Grace = 2
+    LeaseDuration = 3
+    ResponseLatency = 1
+    OperatorWait = 3
+    Skew = 1
+    MaxWrites = 1
+    SyncRequired = 2
+    BuggyOperatorWaitGraceOnly = FALSE
+    BuggyDeadlineIgnoresGrace = TRUE
+    BuggyNoFinalAuthorityRecheck = FALSE
+    BuggyAckWithoutStandbyReceipt = FALSE
+    BuggySingleGenerationCheck = FALSE
+    BuggyNoLateAuthorityUpgrade = FALSE
+
+INVARIANT NoSplitBrainWritable
+
+==== BadNoFinalAuthorityRecheck
+\* waitForDurabilityAndAuthority without the final checkWrite: a write
+\* admitted under the old gate snapshot is acknowledged after the deadline.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Grace = 2
+    LeaseDuration = 3
+    ResponseLatency = 1
+    OperatorWait = 3
+    Skew = 1
+    MaxWrites = 1
+    SyncRequired = 2
+    BuggyOperatorWaitGraceOnly = FALSE
+    BuggyDeadlineIgnoresGrace = FALSE
+    BuggyNoFinalAuthorityRecheck = TRUE
+    BuggyAckWithoutStandbyReceipt = FALSE
+    BuggySingleGenerationCheck = FALSE
+    BuggyNoLateAuthorityUpgrade = FALSE
+
+INVARIANT NoOldPrimaryAckAfterPromotionAllowed
+
+==== BadAckWithoutStandbyReceipt
+\* Commit gate acknowledges without the required standby receipt.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Grace = 2
+    LeaseDuration = 3
+    ResponseLatency = 1
+    OperatorWait = 3
+    Skew = 1
+    MaxWrites = 1
+    SyncRequired = 2
+    BuggyOperatorWaitGraceOnly = FALSE
+    BuggyDeadlineIgnoresGrace = FALSE
+    BuggyNoFinalAuthorityRecheck = FALSE
+    BuggyAckWithoutStandbyReceipt = TRUE
+    BuggySingleGenerationCheck = FALSE
+    BuggyNoLateAuthorityUpgrade = FALSE
+
+INVARIANT PromotedHasAllSyncAckedWrites
+
+==== BadAnyOfTwoStaleBoundary
+\* Configuration probe, not a code mutation: ANY 1-of-2 sync policy with the
+\* operator's required_lsn = max(last observed primary LSN, candidate progress).
+\* A write acknowledged through the other standby after the last primary scrape
+\* is missing on the promoted candidate. Reported as an operator-side lead.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Grace = 2
+    LeaseDuration = 3
+    ResponseLatency = 1
+    OperatorWait = 3
+    Skew = 1
+    MaxWrites = 1
+    SyncRequired = 1
+    BuggyOperatorWaitGraceOnly = FALSE
+    BuggyDeadlineIgnoresGrace = FALSE
+    BuggyNoFinalAuthorityRecheck = FALSE
+    BuggyAckWithoutStandbyReceipt = FALSE
+    BuggySingleGenerationCheck = FALSE
+    BuggyNoLateAuthorityUpgrade = FALSE
+
+INVARIANT PromotedHasAllSyncAckedWrites
+
+==== BadSingleGenerationCheck
+\* checkWrite validates the pinned generation only before the role load: a
+\* standby-pinned handle observes the published primary role and commits
+\* through the stale generation.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Grace = 2
+    LeaseDuration = 3
+    ResponseLatency = 1
+    OperatorWait = 3
+    Skew = 1
+    MaxWrites = 1
+    SyncRequired = 2
+    BuggyOperatorWaitGraceOnly = FALSE
+    BuggyDeadlineIgnoresGrace = FALSE
+    BuggyNoFinalAuthorityRecheck = FALSE
+    BuggyAckWithoutStandbyReceipt = FALSE
+    BuggySingleGenerationCheck = TRUE
+    BuggyNoLateAuthorityUpgrade = FALSE
+
+INVARIANT NoStaleGenerationCommit
+
+==== BadNoLateAuthorityUpgrade
+\* Stall: publishExternalAuthorityUntil does not move transitioning to primary,
+\* so a promotion adopted before the first strictly newer renewal never opens.
+
+SPECIFICATION FairSpec
+
+CONSTANTS
+    Grace = 2
+    LeaseDuration = 3
+    ResponseLatency = 1
+    OperatorWait = 3
+    Skew = 0
+    MaxWrites = 1
+    SyncRequired = 2
+    BuggyOperatorWaitGraceOnly = FALSE
+    BuggyDeadlineIgnoresGrace = FALSE
+    BuggyNoFinalAuthorityRecheck = FALSE
+    BuggyAckWithoutStandbyReceipt = FALSE
+    BuggySingleGenerationCheck = FALSE
+    BuggyNoLateAuthorityUpgrade = TRUE
+
+PROPERTY FailoverCompletes
