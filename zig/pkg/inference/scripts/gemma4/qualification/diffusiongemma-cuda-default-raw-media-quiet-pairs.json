@@ -420,5 +420,72 @@
     }
   },
   "timing_window": "Six paired raw MP4 trials and one invoice pair. Both engines loaded and projected the same input file independently. Timing began after warm-file reads and ended at process exit. The harness rejected overlapping compiler or GPU workloads when detected before warmup, after warmup or at exit. Engine order alternated across repeats.",
-  "repeat_gate": "A first pair advanced if Antfly stayed within 10% of the fork in both fresh time and time to first committed text. Both clips advanced. The invoice first-commit result missed the gate."
+  "repeat_gate": "A first pair advanced if Antfly stayed within 10% of the fork in both fresh time and time to first committed text. Both clips advanced. The invoice first-commit result missed the gate.",
+  "invoice_loader_followup": {
+    "host": "Glowworm",
+    "binaries": {
+      "native": "452c70481bfd5668ec6dc28bcdb9746cbdbfe7be0fe7cb4de5e16fc7b31f5b0b",
+      "pinned_fork": "bef826d15ec9769d205116c52863ca2d431ee5a6129c02bf50dcc4d049c4a481"
+    },
+    "weights": {
+      "native_projector": "9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e",
+      "fork_projector": "9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e"
+    },
+    "scope": "Default-budget CUDA raw invoice. One same-package comparison of ordinary loading and the pinned-file upload switch. Both must match the frozen output.",
+    "runs": [
+      {
+        "case": "invoice",
+        "round": 0,
+        "engine": "native-pinned-file",
+        "fresh_s": 9.55791066,
+        "first_commit_s": 8.73583255,
+        "peak_rss_bytes": 2068054016,
+        "output_tokens": 15,
+        "passes": 2,
+        "prompt_sha256": "e067e82889058a3867f8801bfce780ce23273eb5e0f1df082be0284fab9d7fb2",
+        "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+        "native_timing_ns": {
+          "load_and_prompt_ns": 7803826250,
+          "media_projection_ns": 1498031529,
+          "prompt_prefill_ns": 354829382,
+          "refinement_ns": 575219945,
+          "committed_block_encode_ns": 0,
+          "request_ns": 930129899,
+          "total_ns": 8733956149,
+          "first_commit_ns": 8733880489,
+          "first_visible_ns": 8733946869
+        },
+        "gpu_peak_bytes": 52960764516,
+        "output_sha256": "fd3ce82c0ec56ec2f6fae383f914e46129431552342ce5ee8f1e7765458d1536",
+        "frozen_output": true
+      },
+      {
+        "case": "invoice",
+        "round": 0,
+        "engine": "native",
+        "fresh_s": 9.290469236,
+        "first_commit_s": 8.493876887,
+        "peak_rss_bytes": 2068328448,
+        "output_tokens": 15,
+        "passes": 2,
+        "prompt_sha256": "e067e82889058a3867f8801bfce780ce23273eb5e0f1df082be0284fab9d7fb2",
+        "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+        "native_timing_ns": {
+          "load_and_prompt_ns": 7566280589,
+          "media_projection_ns": 1443888197,
+          "prompt_prefill_ns": 350808827,
+          "refinement_ns": 574905067,
+          "committed_block_encode_ns": 0,
+          "request_ns": 925786450,
+          "total_ns": 8492067039,
+          "first_commit_ns": 8491998579,
+          "first_visible_ns": 8492058271
+        },
+        "gpu_peak_bytes": 52960764516,
+        "output_sha256": "fd3ce82c0ec56ec2f6fae383f914e46129431552342ce5ee8f1e7765458d1536",
+        "frozen_output": true
+      }
+    ],
+    "rejected": []
+  }
 }
