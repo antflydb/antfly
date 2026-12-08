@@ -1,0 +1,63 @@
+{
+  "host": "Glowworm",
+  "native_package_sha256": "f40c0d6bec565701d0fef8b5d49133709885aa6196732d0de5062e73778c8886",
+  "pinned_binary_sha256": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa",
+  "reference_observer_sha256": "1a967ae443edae4aa947269f7a54d448c5e27072102ec3cac4d104b6c96995bc",
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "cache_dtype": "f16",
+  "protocol": "Same public prepared-overlap package with ordinary memory limits, file-warm fresh launches and frozen native token histories. 870 input and 512 output. Same-package CUDA graph and eager controls. A first exact pair must cut median-stage decode by 10 percent before three alternating pairs with fully offloaded pinned llama.cpp on the same frozen history.",
+  "runs": [
+    {
+      "case": 870,
+      "input_tokens": 870,
+      "output_cap": 512,
+      "arm": "native",
+      "run": 0,
+      "code": 0,
+      "fresh_s": 12.66186011582613,
+      "prefill_ms": 735,
+      "decode_ms": 9512,
+      "load_ms": 1971,
+      "prefill_calls": 30,
+      "dispatches": {
+        "launch_argmax": 512,
+        "lm_head_argmax_fused_q6": 512
+      },
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "d7a355ec76e6de9b9bb197b30e55ca043503b9446460d1e5b88bbd93eaab5fb5",
+      "output_tokens": 512,
+      "history_prefix": 512
+    },
+    {
+      "case": 870,
+      "input_tokens": 870,
+      "output_cap": 512,
+      "arm": "graph",
+      "run": 0,
+      "code": 0,
+      "fresh_s": 11.975642452947795,
+      "prefill_ms": 749,
+      "decode_ms": 8641,
+      "load_ms": 2171,
+      "prefill_calls": 30,
+      "dispatches": {
+        "graph_capture_begins": 1,
+        "graph_capture_replays": 508,
+        "graph_capture_instantiates": 1,
+        "graph_capture_scalar_updates": 5,
+        "graph_capture_persistent_replays": 507,
+        "launch_argmax": 5,
+        "lm_head_argmax_fused_q6": 5
+      },
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "d7a355ec76e6de9b9bb197b30e55ca043503b9446460d1e5b88bbd93eaab5fb5",
+      "output_tokens": 512,
+      "history_prefix": 512
+    }
+  ],
+  "qualification_gate": {
+    "threshold": 0.1,
+    "pilot_decode_saving": 0.09156854499579481,
+    "passed": false
+  }
+}

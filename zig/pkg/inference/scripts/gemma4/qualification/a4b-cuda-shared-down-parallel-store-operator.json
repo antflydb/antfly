@@ -1,0 +1,462 @@
+{
+  "host": "Glowworm",
+  "device": "GB10 SM121",
+  "scope": "Seeded Q4_0 weights and Q8_1 activations at input width 2112. The original 256-thread projection and the candidates use the same packed operands and chronological FP32 warp reduction. One candidate only parallelizes the final writes. The other candidates also use five warps per block so the 66 K blocks fit without three idle warps. The eight-row arm reuses the weights across twice as many rows. All output words were checked before five alternating CUDA-event pairs. Includes a partial row and column tile.",
+  "hashes": {
+    "candidate.cu": "aadea6c5b7b17cdfc70c1999e0c5711235c54afd03ac57ff121a71c2b957a7b4",
+    "replay.cu": "416f0ac268f74d1fb85a8cc51694e886fa5a7d1537650d610afb1c95a5680760",
+    "candidate.cubin": "2830366c3962169205b35c402e7b8632e64072696f3baef8f8fe95a6833f0415"
+  },
+  "shapes": [
+    {
+      "prompt_rows": 166,
+      "output_width": 2816,
+      "arm": "parallel_store",
+      "exact_words": 467456,
+      "control_us": 600.052002,
+      "candidate_us": 573.916016,
+      "alternating_pairs_us": [
+        [
+          598.344055,
+          573.643982
+        ],
+        [
+          600.052002,
+          573.559998
+        ],
+        [
+          618.740051,
+          573.916016
+        ],
+        [
+          598.263977,
+          573.935974
+        ],
+        [
+          621.900024,
+          574.679993
+        ]
+      ]
+    },
+    {
+      "prompt_rows": 166,
+      "output_width": 2816,
+      "arm": "parallel_store_short_cta",
+      "exact_words": 467456,
+      "control_us": 604.880005,
+      "candidate_us": 428.400024,
+      "alternating_pairs_us": [
+        [
+          598.512024,
+          428.575989
+        ],
+        [
+          619.131958,
+          428.400024
+        ],
+        [
+          598.411987,
+          428.384003
+        ],
+        [
+          612.092041,
+          428.539978
+        ],
+        [
+          604.880005,
+          428.380005
+        ]
+      ]
+    },
+    {
+      "prompt_rows": 166,
+      "output_width": 2816,
+      "arm": "parallel_store_eight_rows",
+      "exact_words": 467456,
+      "control_us": 598.504028,
+      "candidate_us": 376.955994,
+      "alternating_pairs_us": [
+        [
+          598.504028,
+          376.920013
+        ],
+        [
+          598.523987,
+          377.175995
+        ],
+        [
+          632.963989,
+          376.940002
+        ],
+        [
+          598.26001,
+          377.200012
+        ],
+        [
+          598.407959,
+          376.955994
+        ]
+      ]
+    },
+    {
+      "prompt_rows": 678,
+      "output_width": 2816,
+      "arm": "parallel_store",
+      "exact_words": 1909248,
+      "control_us": 2429.303955,
+      "candidate_us": 2321.031982,
+      "alternating_pairs_us": [
+        [
+          2432.575928,
+          2318.743896
+        ],
+        [
+          2429.303955,
+          2321.031982
+        ],
+        [
+          2429.699951,
+          2315.63208
+        ],
+        [
+          2412.384033,
+          2337.887939
+        ],
+        [
+          2412.911865,
+          2334.088135
+        ]
+      ]
+    },
+    {
+      "prompt_rows": 678,
+      "output_width": 2816,
+      "arm": "parallel_store_short_cta",
+      "exact_words": 1909248,
+      "control_us": 2417.800049,
+      "candidate_us": 1727.719971,
+      "alternating_pairs_us": [
+        [
+          2412.471924,
+          1723.296021
+        ],
+        [
+          2444.567871,
+          1750.820068
+        ],
+        [
+          2417.788086,
+          1727.37207
+        ],
+        [
+          2417.800049,
+          1751.675903
+        ],
+        [
+          2417.920166,
+          1727.719971
+        ]
+      ]
+    },
+    {
+      "prompt_rows": 678,
+      "output_width": 2816,
+      "arm": "parallel_store_eight_rows",
+      "exact_words": 1909248,
+      "control_us": 2417.771973,
+      "candidate_us": 1518.704102,
+      "alternating_pairs_us": [
+        [
+          2418.095947,
+          1518.728027
+        ],
+        [
+          2418.031982,
+          1518.704102
+        ],
+        [
+          2417.531982,
+          1518.463989
+        ],
+        [
+          2417.671875,
+          1518.599976
+        ],
+        [
+          2417.771973,
+          1518.715942
+        ]
+      ]
+    },
+    {
+      "prompt_rows": 870,
+      "output_width": 2816,
+      "arm": "parallel_store",
+      "exact_words": 2449920,
+      "control_us": 3111.943848,
+      "candidate_us": 2968.927979,
+      "alternating_pairs_us": [
+        [
+          3130.135986,
+          2968.640137
+        ],
+        [
+          3111.943848,
+          2968.927979
+        ],
+        [
+          3093.37207,
+          2969.192139
+        ],
+        [
+          3093.104004,
+          2968.71582
+        ],
+        [
+          3149.439941,
+          2975.875977
+        ]
+      ]
+    },
+    {
+      "prompt_rows": 870,
+      "output_width": 2816,
+      "arm": "parallel_store_short_cta",
+      "exact_words": 2449920,
+      "control_us": 3099.751953,
+      "candidate_us": 2238.023926,
+      "alternating_pairs_us": [
+        [
+          3100.02002,
+          2238.931885
+        ],
+        [
+          3099.996094,
+          2238.336182
+        ],
+        [
+          3099.515869,
+          2238.023926
+        ],
+        [
+          3099.751953,
+          2237.875977
+        ],
+        [
+          3099.276123,
+          2213.36792
+        ]
+      ]
+    },
+    {
+      "prompt_rows": 870,
+      "output_width": 2816,
+      "arm": "parallel_store_eight_rows",
+      "exact_words": 2449920,
+      "control_us": 3100.02002,
+      "candidate_us": 1946.484009,
+      "alternating_pairs_us": [
+        [
+          3099.595947,
+          1946.248047
+        ],
+        [
+          3100.275879,
+          1946.488037
+        ],
+        [
+          3099.404053,
+          1946.231934
+        ],
+        [
+          3100.028076,
+          1946.484009
+        ],
+        [
+          3100.02002,
+          1946.62793
+        ]
+      ]
+    },
+    {
+      "prompt_rows": 1024,
+      "output_width": 2816,
+      "arm": "parallel_store",
+      "exact_words": 2883584,
+      "control_us": 3641.159912,
+      "candidate_us": 3494.1521,
+      "alternating_pairs_us": [
+        [
+          3690.855957,
+          3509.99585
+        ],
+        [
+          3640.687988,
+          3520.296143
+        ],
+        [
+          3640.579834,
+          3494.144043
+        ],
+        [
+          3657.89209,
+          3494.135986
+        ],
+        [
+          3641.159912,
+          3494.1521
+        ]
+      ]
+    },
+    {
+      "prompt_rows": 1024,
+      "output_width": 2816,
+      "arm": "parallel_store_short_cta",
+      "exact_words": 2883584,
+      "control_us": 3641.443848,
+      "candidate_us": 2598.395996,
+      "alternating_pairs_us": [
+        [
+          3641.823975,
+          2624.468018
+        ],
+        [
+          3640.895996,
+          2598.248047
+        ],
+        [
+          3641.443848,
+          2597.976074
+        ],
+        [
+          3641.196045,
+          2598.395996
+        ],
+        [
+          3645.067871,
+          2628.02002
+        ]
+      ]
+    },
+    {
+      "prompt_rows": 1024,
+      "output_width": 2816,
+      "arm": "parallel_store_eight_rows",
+      "exact_words": 2883584,
+      "control_us": 3641.191895,
+      "candidate_us": 2285.043945,
+      "alternating_pairs_us": [
+        [
+          3641.779785,
+          2285.043945
+        ],
+        [
+          3641.191895,
+          2284.663818
+        ],
+        [
+          3641.352051,
+          2285.436035
+        ],
+        [
+          3641.096191,
+          2285.043945
+        ],
+        [
+          3640.964111,
+          2285.303955
+        ]
+      ]
+    },
+    {
+      "prompt_rows": 17,
+      "output_width": 2819,
+      "arm": "parallel_store",
+      "exact_words": 47923,
+      "control_us": 73.848,
+      "candidate_us": 71.792,
+      "alternating_pairs_us": [
+        [
+          74.104004,
+          71.787994
+        ],
+        [
+          73.848,
+          71.795998
+        ],
+        [
+          73.844002,
+          71.792
+        ],
+        [
+          73.807999,
+          71.835999
+        ],
+        [
+          73.860001,
+          71.772003
+        ]
+      ]
+    },
+    {
+      "prompt_rows": 17,
+      "output_width": 2819,
+      "arm": "parallel_store_short_cta",
+      "exact_words": 47923,
+      "control_us": 73.996002,
+      "candidate_us": 55.528,
+      "alternating_pairs_us": [
+        [
+          73.996002,
+          55.416
+        ],
+        [
+          73.940002,
+          55.532001
+        ],
+        [
+          74.084,
+          55.492001
+        ],
+        [
+          73.860001,
+          55.528
+        ],
+        [
+          76.800003,
+          65.927994
+        ]
+      ]
+    },
+    {
+      "prompt_rows": 17,
+      "output_width": 2819,
+      "arm": "parallel_store_eight_rows",
+      "exact_words": 47923,
+      "control_us": 73.852005,
+      "candidate_us": 57.472,
+      "alternating_pairs_us": [
+        [
+          79.375999,
+          57.452
+        ],
+        [
+          75.823997,
+          65.760002
+        ],
+        [
+          73.852005,
+          57.431999
+        ],
+        [
+          73.852005,
+          57.472
+        ],
+        [
+          73.827995,
+          57.472
+        ]
+      ]
+    }
+  ]
+}

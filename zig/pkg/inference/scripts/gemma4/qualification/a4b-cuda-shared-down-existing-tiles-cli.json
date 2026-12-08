@@ -1,0 +1,205 @@
+{
+  "host": "Glowworm",
+  "native_package_sha256": "f40c0d6bec565701d0fef8b5d49133709885aa6196732d0de5062e73778c8886",
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "cache_dtype": "f16",
+  "diagnostic_sha256": "ed861fdf29a9be60b948aed57a236d0cc96d3b8445d5bacebe4bf30a2f637eb4",
+  "protocol": "Native CUDA CLI with the same GGUF, default memory limits and warm file. The diagnostic changes only the row tile of the loaded 2112-by-2816 Q4/Q8 shared FFN down projection. The same packed Q4 weights and Q8 activations feed every arm. Each one-output scout checks its first frozen ID.",
+  "runs": [
+    {
+      "case": 3750,
+      "input_tokens": 3750,
+      "output_cap": 1,
+      "arm": "native",
+      "run": 0,
+      "code": 0,
+      "fresh_s": 5.965779459103942,
+      "prefill_ms": 3350,
+      "decode_ms": 0,
+      "load_ms": 2179,
+      "prefill_calls": 120,
+      "dispatches": {
+        "launch_argmax": 1,
+        "lm_head_argmax_fused_q6": 1
+      },
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "2abc85fb8f3c6d081899bc8d5c08904e0a129a4c6099c4b0d1451cf2611713b0",
+      "output_tokens": 1,
+      "history_prefix": 1
+    },
+    {
+      "case": 3750,
+      "input_tokens": 3750,
+      "output_cap": 1,
+      "arm": "rows2",
+      "run": 0,
+      "code": 0,
+      "fresh_s": 5.948140197899193,
+      "prefill_ms": 3406,
+      "decode_ms": 1,
+      "load_ms": 2068,
+      "prefill_calls": 120,
+      "dispatches": {
+        "launch_argmax": 1,
+        "lm_head_argmax_fused_q6": 1
+      },
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "2abc85fb8f3c6d081899bc8d5c08904e0a129a4c6099c4b0d1451cf2611713b0",
+      "output_tokens": 1,
+      "history_prefix": 1,
+      "shared_down_substitutions": 120
+    },
+    {
+      "case": 3750,
+      "input_tokens": 3750,
+      "output_cap": 1,
+      "arm": "rows8",
+      "run": 0,
+      "code": 0,
+      "fresh_s": 5.801073843613267,
+      "prefill_ms": 3347,
+      "decode_ms": 0,
+      "load_ms": 2008,
+      "prefill_calls": 120,
+      "dispatches": {
+        "launch_argmax": 1,
+        "lm_head_argmax_fused_q6": 1
+      },
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "2abc85fb8f3c6d081899bc8d5c08904e0a129a4c6099c4b0d1451cf2611713b0",
+      "output_tokens": 1,
+      "history_prefix": 1,
+      "shared_down_substitutions": 120
+    },
+    {
+      "case": "alternate",
+      "input_tokens": 3750,
+      "output_cap": 1,
+      "arm": "rows8",
+      "run": 0,
+      "code": 0,
+      "fresh_s": 5.9089448200538754,
+      "prefill_ms": 3329,
+      "decode_ms": 0,
+      "load_ms": 2147,
+      "prefill_calls": 120,
+      "dispatches": {
+        "launch_argmax": 1,
+        "lm_head_argmax_fused_q6": 1
+      },
+      "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_sha256": "2abc85fb8f3c6d081899bc8d5c08904e0a129a4c6099c4b0d1451cf2611713b0",
+      "output_tokens": 1,
+      "history_prefix": 1,
+      "shared_down_substitutions": 120
+    },
+    {
+      "case": "alternate",
+      "input_tokens": 3750,
+      "output_cap": 1,
+      "arm": "rows2",
+      "run": 0,
+      "code": 0,
+      "fresh_s": 5.808942005969584,
+      "prefill_ms": 3383,
+      "decode_ms": 0,
+      "load_ms": 1975,
+      "prefill_calls": 120,
+      "dispatches": {
+        "launch_argmax": 1,
+        "lm_head_argmax_fused_q6": 1
+      },
+      "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_sha256": "2abc85fb8f3c6d081899bc8d5c08904e0a129a4c6099c4b0d1451cf2611713b0",
+      "output_tokens": 1,
+      "history_prefix": 1,
+      "shared_down_substitutions": 120
+    },
+    {
+      "case": "alternate",
+      "input_tokens": 3750,
+      "output_cap": 1,
+      "arm": "native",
+      "run": 0,
+      "code": 0,
+      "fresh_s": 5.804989481344819,
+      "prefill_ms": 3337,
+      "decode_ms": 0,
+      "load_ms": 2006,
+      "prefill_calls": 120,
+      "dispatches": {
+        "launch_argmax": 1,
+        "lm_head_argmax_fused_q6": 1
+      },
+      "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_sha256": "2abc85fb8f3c6d081899bc8d5c08904e0a129a4c6099c4b0d1451cf2611713b0",
+      "output_tokens": 1,
+      "history_prefix": 1
+    },
+    {
+      "case": 870,
+      "input_tokens": 870,
+      "output_cap": 1,
+      "arm": "rows2",
+      "run": 0,
+      "code": 0,
+      "fresh_s": 3.186358724255115,
+      "prefill_ms": 772,
+      "decode_ms": 0,
+      "load_ms": 1990,
+      "prefill_calls": 30,
+      "dispatches": {
+        "launch_argmax": 1,
+        "lm_head_argmax_fused_q6": 1
+      },
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "2abc85fb8f3c6d081899bc8d5c08904e0a129a4c6099c4b0d1451cf2611713b0",
+      "output_tokens": 1,
+      "history_prefix": 1,
+      "shared_down_substitutions": 30
+    },
+    {
+      "case": 870,
+      "input_tokens": 870,
+      "output_cap": 1,
+      "arm": "native",
+      "run": 0,
+      "code": 0,
+      "fresh_s": 3.2281878269277513,
+      "prefill_ms": 752,
+      "decode_ms": 0,
+      "load_ms": 2072,
+      "prefill_calls": 30,
+      "dispatches": {
+        "launch_argmax": 1,
+        "lm_head_argmax_fused_q6": 1
+      },
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "2abc85fb8f3c6d081899bc8d5c08904e0a129a4c6099c4b0d1451cf2611713b0",
+      "output_tokens": 1,
+      "history_prefix": 1
+    },
+    {
+      "case": 870,
+      "input_tokens": 870,
+      "output_cap": 1,
+      "arm": "rows8",
+      "run": 0,
+      "code": 0,
+      "fresh_s": 3.137510932981968,
+      "prefill_ms": 734,
+      "decode_ms": 1,
+      "load_ms": 1999,
+      "prefill_calls": 30,
+      "dispatches": {
+        "launch_argmax": 1,
+        "lm_head_argmax_fused_q6": 1
+      },
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "2abc85fb8f3c6d081899bc8d5c08904e0a129a4c6099c4b0d1451cf2611713b0",
+      "output_tokens": 1,
+      "history_prefix": 1,
+      "shared_down_substitutions": 30
+    }
+  ]
+}

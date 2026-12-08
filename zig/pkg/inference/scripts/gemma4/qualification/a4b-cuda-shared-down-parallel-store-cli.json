@@ -1,0 +1,206 @@
+{
+  "host": "Glowworm",
+  "native_package_sha256": "f40c0d6bec565701d0fef8b5d49133709885aa6196732d0de5062e73778c8886",
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "cache_dtype": "f16",
+  "diagnostic_sha256": "cd445232336e6dbd977f32a6edbf2a988f1f27779dde9bf9e42f659fa82e68ed",
+  "protocol": "Native CUDA CLI with the same GGUF, default memory limits and warm file. The diagnostic substitutes the exact 160-thread shared down kernel at 2112 input and 2816 output with the original Q4/Q8 operands and optional eight-row tile. The same packed Q4 weights and Q8 activations feed every arm. Each one-output scout checks its first frozen ID.",
+  "runs": [
+    {
+      "case": 3750,
+      "input_tokens": 3750,
+      "output_cap": 32,
+      "arm": "native",
+      "run": 0,
+      "code": 0,
+      "fresh_s": 6.60725429886952,
+      "prefill_ms": 3324,
+      "decode_ms": 651,
+      "load_ms": 2155,
+      "prefill_calls": 120,
+      "dispatches": {
+        "launch_argmax": 32,
+        "lm_head_argmax_fused_q6": 32
+      },
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c",
+      "output_tokens": 32,
+      "history_prefix": 32
+    },
+    {
+      "case": 3750,
+      "input_tokens": 3750,
+      "output_cap": 32,
+      "arm": "rows4",
+      "run": 0,
+      "code": 0,
+      "fresh_s": 6.295103382784873,
+      "prefill_ms": 3233,
+      "decode_ms": 652,
+      "load_ms": 1954,
+      "prefill_calls": 120,
+      "dispatches": {
+        "launch_argmax": 32,
+        "lm_head_argmax_fused_q6": 32
+      },
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c",
+      "output_tokens": 32,
+      "history_prefix": 32,
+      "shared_down_substitutions": 120
+    },
+    {
+      "case": 3750,
+      "input_tokens": 3750,
+      "output_cap": 32,
+      "arm": "rows8",
+      "run": 0,
+      "code": 0,
+      "fresh_s": 6.396228689234704,
+      "prefill_ms": 3200,
+      "decode_ms": 653,
+      "load_ms": 2080,
+      "prefill_calls": 120,
+      "dispatches": {
+        "launch_argmax": 32,
+        "lm_head_argmax_fused_q6": 32
+      },
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c",
+      "output_tokens": 32,
+      "history_prefix": 32,
+      "shared_down_substitutions": 120
+    },
+    {
+      "case": "alternate",
+      "input_tokens": 3750,
+      "output_cap": 32,
+      "arm": "rows8",
+      "run": 0,
+      "code": 0,
+      "fresh_s": 6.259843464940786,
+      "prefill_ms": 3176,
+      "decode_ms": 652,
+      "load_ms": 1961,
+      "prefill_calls": 120,
+      "dispatches": {
+        "launch_argmax": 32,
+        "lm_head_argmax_fused_q6": 32
+      },
+      "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_sha256": "737ac541e1186becc3f485afb992dde582f3f7bb8d3f3da15ad186c84554c466",
+      "output_tokens": 32,
+      "history_prefix": 32,
+      "shared_down_substitutions": 120
+    },
+    {
+      "case": "alternate",
+      "input_tokens": 3750,
+      "output_cap": 32,
+      "arm": "rows4",
+      "run": 0,
+      "code": 0,
+      "fresh_s": 6.326792557258159,
+      "prefill_ms": 3213,
+      "decode_ms": 653,
+      "load_ms": 1985,
+      "prefill_calls": 120,
+      "dispatches": {
+        "launch_argmax": 32,
+        "lm_head_argmax_fused_q6": 32
+      },
+      "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_sha256": "737ac541e1186becc3f485afb992dde582f3f7bb8d3f3da15ad186c84554c466",
+      "output_tokens": 32,
+      "history_prefix": 32,
+      "shared_down_substitutions": 120
+    },
+    {
+      "case": "alternate",
+      "input_tokens": 3750,
+      "output_cap": 32,
+      "arm": "native",
+      "run": 0,
+      "code": 0,
+      "fresh_s": 6.408841948024929,
+      "prefill_ms": 3328,
+      "decode_ms": 653,
+      "load_ms": 1971,
+      "prefill_calls": 120,
+      "dispatches": {
+        "launch_argmax": 32,
+        "lm_head_argmax_fused_q6": 32
+      },
+      "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_sha256": "737ac541e1186becc3f485afb992dde582f3f7bb8d3f3da15ad186c84554c466",
+      "output_tokens": 32,
+      "history_prefix": 32
+    },
+    {
+      "case": 870,
+      "input_tokens": 870,
+      "output_cap": 32,
+      "arm": "rows4",
+      "run": 0,
+      "code": 0,
+      "fresh_s": 3.8309664758853614,
+      "prefill_ms": 712,
+      "decode_ms": 582,
+      "load_ms": 2094,
+      "prefill_calls": 30,
+      "dispatches": {
+        "launch_argmax": 32,
+        "lm_head_argmax_fused_q6": 32
+      },
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+      "output_tokens": 32,
+      "history_prefix": 32,
+      "shared_down_substitutions": 30
+    },
+    {
+      "case": 870,
+      "input_tokens": 870,
+      "output_cap": 32,
+      "arm": "native",
+      "run": 0,
+      "code": 0,
+      "fresh_s": 3.738074181601405,
+      "prefill_ms": 731,
+      "decode_ms": 579,
+      "load_ms": 2000,
+      "prefill_calls": 30,
+      "dispatches": {
+        "launch_argmax": 32,
+        "lm_head_argmax_fused_q6": 32
+      },
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+      "output_tokens": 32,
+      "history_prefix": 32
+    },
+    {
+      "case": 870,
+      "input_tokens": 870,
+      "output_cap": 32,
+      "arm": "rows8",
+      "run": 0,
+      "code": 0,
+      "fresh_s": 3.779594646766782,
+      "prefill_ms": 705,
+      "decode_ms": 585,
+      "load_ms": 2078,
+      "prefill_calls": 30,
+      "dispatches": {
+        "launch_argmax": 32,
+        "lm_head_argmax_fused_q6": 32
+      },
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+      "output_tokens": 32,
+      "history_prefix": 32,
+      "shared_down_substitutions": 30
+    }
+  ],
+  "scope_note": "The operator replay is bit exact. The package used CUDA driver substitution for this pilot. The best whole-prefill change was below 5% on all three inputs, so no 512-output run was taken."
+}
