@@ -103,7 +103,7 @@ async def measure(hosts, local_index, known_hosts, steps, worker_code, coalesce_
             for link in links:
                 link.cancel()
             await asyncio.gather(*links, return_exceptions=True)
-        ids, first, _ = results[-1]
+        ids, first, last, _ = results[-1]
         if ids != list(range(1, steps + 2)):
             raise ValueError("incorrect final tokens")
         for proc in workers:
@@ -111,9 +111,9 @@ async def measure(hosts, local_index, known_hosts, steps, worker_code, coalesce_
         if any(await asyncio.gather(*(p.wait() for p in workers))):
             raise RuntimeError("peer exited unsuccessfully")
         return {
-            "decode_seconds": boundaries[-1] - first,
+            "decode_seconds": last - first,
             "stage_and_transport_seconds": phase,
-            "ready_to_last_token_seconds": boundaries[-1] - ready,
+            "ready_to_last_token_seconds": last - ready,
         }
     finally:
         for proc in workers:

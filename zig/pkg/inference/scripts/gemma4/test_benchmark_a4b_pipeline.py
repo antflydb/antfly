@@ -17,6 +17,7 @@
 
 import asyncio
 import hashlib
+import inspect
 import os
 from pathlib import Path
 import json
@@ -29,9 +30,27 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from benchmark_a4b_pipeline import activation_blocks, benchmark, file_digests
+from profile_a4b_decode_relay import echo_worker, measure
 
 
 class PipelineTest(unittest.TestCase):
+    def test_decode_relay_calibration_runs_a_complete_feedback_loop(self):
+        worker = (
+            "import hashlib,struct,sys\n"
+            + inspect.getsource(echo_worker)
+            + "\necho_worker()"
+        )
+
+        async def run():
+            return await asyncio.wait_for(
+                measure(["local", "local"], 0, None, 3, worker, False), timeout=5
+            )
+
+        result = asyncio.run(run())
+        self.assertGreater(result["decode_seconds"], 0)
+        self.assertLess(result["decode_seconds"], result["ready_to_last_token_seconds"])
+        self.assertEqual(len(result["stage_and_transport_seconds"]), 2)
+
     def test_worker_returns_ordered_binary_digests_for_all_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             paths = [Path(tmp) / "model file", Path(tmp) / "image\nfile"]

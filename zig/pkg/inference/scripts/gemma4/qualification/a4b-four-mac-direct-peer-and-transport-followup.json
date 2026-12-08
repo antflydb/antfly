@@ -1,0 +1,245 @@
+{
+  "transfer_modes": {
+    "steps": 32,
+    "host_order": [
+      "Spiderbeetle",
+      "caller Mac",
+      "Stinkbug",
+      "Wolfspider"
+    ],
+    "protocol": "After all four SSH/pipe workers are ready, each verifies every activation byte and position and the first stage verifies every returned token. No model execution. Strict SSH host verification.",
+    "runs": [
+      {
+        "round": 0,
+        "arm": "direct",
+        "decode_seconds": 1.547331209,
+        "stage_and_transport_seconds": [
+          0.41154558399999897,
+          0.004369001000000705,
+          0.48160466200000035,
+          0.6498119619999999
+        ],
+        "ready_to_last_token_seconds": 1.58681875
+      },
+      {
+        "round": 0,
+        "arm": "partial",
+        "decode_seconds": 1.5245722499999999,
+        "stage_and_transport_seconds": [
+          0.43614654300000133,
+          0.008965085999999012,
+          0.4138780780000002,
+          0.6655825429999993
+        ],
+        "ready_to_last_token_seconds": 1.570215083,
+        "read_size_counts": {
+          "11264": 96
+        }
+      },
+      {
+        "round": 0,
+        "arm": "compressed",
+        "decode_seconds": 1.3144961249999998,
+        "stage_and_transport_seconds": [
+          0.2993663390000023,
+          0.0035459999999973846,
+          0.3717409580000002,
+          0.6398428279999999
+        ],
+        "ready_to_last_token_seconds": 1.3570680829999997
+      },
+      {
+        "round": 0,
+        "arm": "jump",
+        "decode_seconds": 1.6409737919999996,
+        "stage_and_transport_seconds": [
+          0.3057877110000007,
+          0.0037762909999967675,
+          0.46805624900000176,
+          0.8633535410000004
+        ],
+        "ready_to_last_token_seconds": 1.6950118339999998
+      },
+      {
+        "round": 1,
+        "arm": "jump",
+        "decode_seconds": 1.6520921250000011,
+        "stage_and_transport_seconds": [
+          0.4218495429999978,
+          0.0037729190000028723,
+          0.3925111239999941,
+          0.8339585390000064
+        ],
+        "ready_to_last_token_seconds": 1.6992261670000008
+      },
+      {
+        "round": 1,
+        "arm": "compressed",
+        "decode_seconds": 1.4121336249999992,
+        "stage_and_transport_seconds": [
+          0.34048816600000187,
+          0.003964835000001443,
+          0.42483674900000423,
+          0.6428438749999916
+        ],
+        "ready_to_last_token_seconds": 1.4545397920000003
+      },
+      {
+        "round": 1,
+        "arm": "partial",
+        "decode_seconds": 1.3935458339999993,
+        "stage_and_transport_seconds": [
+          0.28899449900000107,
+          0.0033402910000006614,
+          0.39755054399999423,
+          0.7036605000000034
+        ],
+        "ready_to_last_token_seconds": 1.4390572499999994,
+        "read_size_counts": {
+          "11264": 96
+        }
+      },
+      {
+        "round": 1,
+        "arm": "direct",
+        "decode_seconds": 1.4049761249999992,
+        "stage_and_transport_seconds": [
+          0.2992088740000014,
+          0.0038796269999981092,
+          0.46182678999999993,
+          0.6400608339999998
+        ],
+        "ready_to_last_token_seconds": 1.4472102079999996
+      },
+      {
+        "round": 2,
+        "arm": "partial",
+        "decode_seconds": 1.5671111250000003,
+        "stage_and_transport_seconds": [
+          0.2925933330000028,
+          0.003941999000003804,
+          0.619600872000003,
+          0.6509749209999907
+        ],
+        "ready_to_last_token_seconds": 1.6045958330000012,
+        "read_size_counts": {
+          "11264": 96
+        }
+      },
+      {
+        "round": 2,
+        "arm": "direct",
+        "decode_seconds": 1.6870711249999992,
+        "stage_and_transport_seconds": [
+          0.42686445399998263,
+          0.00398313100000891,
+          0.5009382920000114,
+          0.7552852479999963
+        ],
+        "ready_to_last_token_seconds": 1.7286885420000004
+      },
+      {
+        "round": 2,
+        "arm": "jump",
+        "decode_seconds": 2.0311724170000005,
+        "stage_and_transport_seconds": [
+          0.36650174599999374,
+          0.0065256700000126955,
+          0.7066825009999889,
+          0.9514625000000052
+        ],
+        "ready_to_last_token_seconds": 2.0924974590000005
+      },
+      {
+        "round": 2,
+        "arm": "compressed",
+        "decode_seconds": 1.324625375,
+        "stage_and_transport_seconds": [
+          0.2899399600000123,
+          0.003724246999983194,
+          0.3727156690000122,
+          0.6582454989999924
+        ],
+        "ready_to_last_token_seconds": 1.3706004999999983
+      }
+    ],
+    "medians_seconds": {
+      "direct": 1.547331209,
+      "partial": 1.5245722499999999,
+      "compressed": 1.324625375,
+      "jump": 1.6520921250000011
+    }
+  },
+  "peer_topology": {
+    "host_order": [
+      "caller Mac",
+      "Spiderbeetle",
+      "Stinkbug",
+      "Wolfspider"
+    ],
+    "steps": 32,
+    "scope": "Four Python workers. All verify every activation byte and position. The coordinator and prefix verify the token feedback. Peer relay passes the 12-byte token frame back through the verified SSH chain. No GPU compute.",
+    "runs": [
+      {
+        "pair": 0,
+        "arm": "star",
+        "decode_seconds": 1.6514768329999998,
+        "stage_and_transport_seconds": [
+          0.0029068760000002247,
+          0.45980658200000013,
+          0.5342629159999994,
+          0.6545004590000001
+        ],
+        "ready_to_last_token_seconds": 1.7033312079999998
+      },
+      {
+        "pair": 0,
+        "arm": "peer",
+        "decode_seconds": 1.3893987079999999,
+        "ready_to_last_token_seconds": 1.4350150830000001
+      },
+      {
+        "pair": 1,
+        "arm": "peer",
+        "decode_seconds": 1.3575639160000001,
+        "ready_to_last_token_seconds": 1.3964813750000005
+      },
+      {
+        "pair": 1,
+        "arm": "star",
+        "decode_seconds": 1.5025207499999995,
+        "stage_and_transport_seconds": [
+          0.005432040999996168,
+          0.3581832899999995,
+          0.4870662929999945,
+          0.6518391260000094
+        ],
+        "ready_to_last_token_seconds": 1.5513179589999995
+      },
+      {
+        "pair": 2,
+        "arm": "star",
+        "decode_seconds": 1.610652042,
+        "stage_and_transport_seconds": [
+          0.0027668749999989473,
+          0.49919179399999614,
+          0.45979004100000154,
+          0.6489033320000033
+        ],
+        "ready_to_last_token_seconds": 1.654931916999999
+      },
+      {
+        "pair": 2,
+        "arm": "peer",
+        "decode_seconds": 1.4452402919999994,
+        "ready_to_last_token_seconds": 1.485712125000001
+      }
+    ],
+    "medians_seconds": {
+      "star": 1.610652042,
+      "peer": 1.3893987079999999
+    }
+  },
+  "peer_known_hosts": "Both intermediate workers used scoped files containing the next host key already verified by the caller. The caller provided the first remote key from its existing known-hosts file.",
+  "decision": "The direct peer path won all three transport-only comparisons on this ordering. The partially streamed arm received all 96 complete rows in a single read in every run. SSH compression requires a model-level check."
+}
