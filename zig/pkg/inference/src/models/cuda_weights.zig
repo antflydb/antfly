@@ -89,7 +89,7 @@ pub fn resolveCudaA4bGptInferenceConfig(
     request: ?backend_contracts.A4bInferenceRequest,
     artifact_qualified: bool,
 ) !?backend_contracts.A4bInferenceConfig {
-    // Apply the CUDA defaults (16 GiB envelope, resident placement) before
+    // Apply the CUDA defaults (resident envelope and KV reserve) before
     // the geometry pre-pass. Validating the raw request first rejects an
     // explicit `residency_mode: resident` without `memory_budget_mb` against
     // the streamed floor, so the documented default could never apply.

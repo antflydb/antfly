@@ -1,0 +1,60 @@
+{
+  "binary_sha256": "05828b8c736e06d169bd558d2b0e774e31d6795869fac973adc8361041ca6fe5",
+  "exe": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-default-compact-vision/antfly",
+  "prompt_file_sha256": "22ae7bf63236240fc180213e0fe51ae5e0c68801afc6a55c1e1b13c01daac83e",
+  "runs": [
+    {
+      "cap": 16,
+      "exit_code": 0,
+      "wall_s": 8.173402532935143,
+      "prefill_ms": 5425,
+      "decode_ms": 318,
+      "prompt_ids_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_ids_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+      "budget": [
+        "budget: host=3072MiB backend=18432MiB combined=21504MiB"
+      ]
+    },
+    {
+      "cap": 128,
+      "exit_code": 0,
+      "wall_s": 10.452180461026728,
+      "prefill_ms": 5405,
+      "decode_ms": 2651,
+      "prompt_ids_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_ids_sha256": "470575fe255d8a93d887739c1adac4cfd5e19e6c61c92eff59960d7cc89358d3",
+      "budget": [
+        "budget: host=3072MiB backend=18432MiB combined=21504MiB"
+      ]
+    },
+    {
+      "cap": 512,
+      "exit_code": 0,
+      "wall_s": 18.568162851966918,
+      "prefill_ms": 5410,
+      "decode_ms": 10781,
+      "prompt_ids_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_ids_sha256": "abfe3bc460dd024d86fcaf852ea51642a2132ebe2cdbce36582b47527f31d25a",
+      "budget": [
+        "budget: host=3072MiB backend=18432MiB combined=21504MiB"
+      ]
+    }
+  ],
+  "host": "Glowworm",
+  "scope": "Same public CUDA executable, 3,750 input tokens with F16 KV. The control supplied only two model-level memory options and used default global memory limits.",
+  "options": {
+    "a4b-memory-budget-mb": 18432,
+    "a4b-kv-budget-mb": 2304
+  },
+  "previous_denials": [
+    {
+      "default_reservation_bytes": 1073741824,
+      "required_bytes": 1911029760,
+      "denial": "workspace_kv"
+    },
+    {
+      "explicit_kv_mib": 2048,
+      "denial": "A4bCudaResidentBudgetExceeded"
+    }
+  ]
+}

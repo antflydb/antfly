@@ -108,15 +108,23 @@ pub const A4bInferenceRequest = struct {
     drop_host_cache_after_load: bool = false,
 };
 
-/// The qualified CUDA lane owns the complete packed expert set. This value is
-/// the single source of truth for its implicit public request and must be used
-/// by device construction, resource admission, and CLI preflight alike.
-pub const qualified_cuda_a4b_memory_budget_mb: u32 = 16 * 1024;
+/// The qualified resident profile holds the complete packed expert set and
+/// enough F16 KV for the measured 3,750-input, 512-output workload.
+pub const qualified_cuda_a4b_memory_budget_mb: u32 = 18 * 1024;
+pub const qualified_cuda_a4b_kv_budget_mb: u32 = 2304;
+const default_cuda_a4b_streamed_memory_budget_mb: u32 = 16 * 1024;
 
 pub fn effectiveCudaA4bRequest(request: ?A4bInferenceRequest) A4bInferenceRequest {
     var effective = request orelse A4bInferenceRequest{};
-    if (effective.memory_budget_mb == 0)
-        effective.memory_budget_mb = qualified_cuda_a4b_memory_budget_mb;
+    if (effective.memory_budget_mb == 0) {
+        if (effective.residency_mode == .streamed) {
+            effective.memory_budget_mb = default_cuda_a4b_streamed_memory_budget_mb;
+        } else {
+            effective.memory_budget_mb = qualified_cuda_a4b_memory_budget_mb;
+            if (effective.kv_budget_mb == 0)
+                effective.kv_budget_mb = qualified_cuda_a4b_kv_budget_mb;
+        }
+    }
     if (effective.residency_mode == .auto)
         effective.residency_mode = .resident;
     return effective;
@@ -359,6 +367,18 @@ test "CUDA A4B effective policy defaults to the qualified resident envelope" {
         @as(u64, qualified_cuda_a4b_memory_budget_mb) * 1024 * 1024,
         implicit.memory_budget_bytes,
     );
+    try std.testing.expectEqual(
+        @as(u64, qualified_cuda_a4b_kv_budget_mb) * 1024 * 1024,
+        implicit.kv_budget_bytes,
+    );
+
+    const custom_kv = try buildCudaA4bInferenceConfig(.{ .kv_budget_mb = 2048 }, geometry);
+    try std.testing.expectEqual(@as(u64, 2048) * 1024 * 1024, custom_kv.kv_budget_bytes);
+    const explicit_envelope = try buildCudaA4bInferenceConfig(.{ .memory_budget_mb = 16384 }, geometry);
+    try std.testing.expectEqual(@as(u64, 16384) * 1024 * 1024, explicit_envelope.memory_budget_bytes);
+    try std.testing.expectEqual(@as(u64, 1024) * 1024 * 1024, explicit_envelope.kv_budget_bytes);
+    const implicit_streamed = try buildCudaA4bInferenceConfig(.{ .residency_mode = .streamed }, geometry);
+    try std.testing.expectEqual(@as(u64, default_cuda_a4b_streamed_memory_budget_mb) * 1024 * 1024, implicit_streamed.memory_budget_bytes);
 
     const explicit_streamed = try buildCudaA4bInferenceConfig(.{
         .residency_mode = .streamed,

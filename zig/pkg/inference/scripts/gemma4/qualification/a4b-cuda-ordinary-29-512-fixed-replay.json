@@ -1,0 +1,88 @@
+{
+  "runs": [
+    {
+      "arm": "native",
+      "input_tokens": 29,
+      "output_cap": 512,
+      "exit_code": 0,
+      "fresh_s": 10.51599966082722,
+      "asset_hashes": {
+        "antfly": "05828b8c736e06d169bd558d2b0e774e31d6795869fac973adc8361041ca6fe5",
+        "llama-completion": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa",
+        "gemma-4-26B_q4_0-it.gguf": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+        "semantics-grid.so": "1a967ae443edae4aa947269f7a54d448c5e27072102ec3cac4d104b6c96995bc"
+      },
+      "prompt_sha256": "b9bae79fda914d2a8df934a0b326e460057130b08e511bfb2ede8db80bd096b6",
+      "default_native_policy": true,
+      "preload_env": null,
+      "load_ms": 2083,
+      "prefill_ms": 117,
+      "decode_ms": 7869,
+      "scored_decode_steps": 511,
+      "prompt_ids_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "output_ids_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+      "peak_sampled_gpu_bytes": 16116596736,
+      "peak_sampled_rss_bytes": 15197642752
+    },
+    {
+      "arm": "natural",
+      "input_tokens": 29,
+      "output_cap": 512,
+      "exit_code": 0,
+      "fresh_s": 9.794726711697876,
+      "asset_hashes": {
+        "antfly": "05828b8c736e06d169bd558d2b0e774e31d6795869fac973adc8361041ca6fe5",
+        "llama-completion": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa",
+        "gemma-4-26B_q4_0-it.gguf": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+        "semantics-grid.so": "1a967ae443edae4aa947269f7a54d448c5e27072102ec3cac4d104b6c96995bc"
+      },
+      "prompt_sha256": "b9bae79fda914d2a8df934a0b326e460057130b08e511bfb2ede8db80bd096b6",
+      "default_native_policy": false,
+      "preload_env": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-spatial-lt/semantics-grid.so",
+      "load_ms": 1650.0,
+      "prefill_ms": 203.28,
+      "decode_ms": 6476.25,
+      "layer_offload": "offloaded 31/31 layers",
+      "scored_decode_steps": 511,
+      "prompt_ids_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "output_ids_sha256": "badbd7af4e36d7a9311afe945c4aa00308710a68438dad651dc8dc7ad06d96d8",
+      "peak_sampled_gpu_bytes": 15536209920,
+      "peak_sampled_rss_bytes": 1376874496
+    },
+    {
+      "arm": "fixed",
+      "input_tokens": 29,
+      "output_cap": 512,
+      "exit_code": 0,
+      "fresh_s": 9.479789522010833,
+      "asset_hashes": {
+        "antfly": "05828b8c736e06d169bd558d2b0e774e31d6795869fac973adc8361041ca6fe5",
+        "llama-completion": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa",
+        "gemma-4-26B_q4_0-it.gguf": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+        "semantics-grid.so": "1a967ae443edae4aa947269f7a54d448c5e27072102ec3cac4d104b6c96995bc"
+      },
+      "prompt_sha256": "b9bae79fda914d2a8df934a0b326e460057130b08e511bfb2ede8db80bd096b6",
+      "default_native_policy": false,
+      "preload_env": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-spatial-lt/semantics-grid.so",
+      "load_ms": 1603.66,
+      "prefill_ms": 179.94,
+      "decode_ms": 6430.4,
+      "layer_offload": "offloaded 31/31 layers",
+      "scored_decode_steps": 511,
+      "prompt_ids_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "output_ids_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+      "peak_sampled_gpu_bytes": 15536209920,
+      "peak_sampled_rss_bytes": 1377017856
+    }
+  ],
+  "comparisons": [
+    {
+      "input_tokens": 29,
+      "output_cap": 512,
+      "natural_prefix": 14,
+      "natural_positions": 26,
+      "native_output_ids_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45"
+    }
+  ],
+  "host": "Glowworm"
+}
