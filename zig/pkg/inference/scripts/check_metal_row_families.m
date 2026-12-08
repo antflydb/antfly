@@ -20,6 +20,14 @@
 #define antfly_row_baseline_shader_source antfly_metal_shader_source
 #endif
 
+// A frozen pre-rename library exports termite_* names. Resolve the baseline
+// spelling separately; the candidate always uses the current name.
+static id<MTLFunction> baseline_function(id<MTLLibrary> library, NSString *name) {
+    id<MTLFunction> function=[library newFunctionWithName:name];
+    if(function||![name hasPrefix:@"antfly_"]) return function;
+    return [library newFunctionWithName:[@"termite_" stringByAppendingString:[name substringFromIndex:7]]];
+}
+
 static void require_row(bool ok, const char *what) {
     if (!ok) { fprintf(stderr,"row qualification failed: %s\n",what); exit(1); }
 }
@@ -106,7 +114,7 @@ static void qualify_shared_rows(id<MTLDevice> device,id<MTLCommandQueue> queue,
             bufa=@[input,weight,bias,outa];bufb=@[input,weight,bias,outb];
         }
         NSError *error=nil;NSString *name=[NSString stringWithUTF8String:names[family]];
-        id<MTLComputePipelineState> a=[device newComputePipelineStateWithFunction:[old newFunctionWithName:name] error:&error];
+        id<MTLComputePipelineState> a=[device newComputePipelineStateWithFunction:baseline_function(old,name) error:&error];
         id<MTLComputePipelineState> b=[device newComputePipelineStateWithFunction:[current newFunctionWithName:name] error:&error];
         require_row(a&&b,"shared program pipelines");
         memset(outa.contents,0xa5,outa.length);memset(outb.contents,0xa5,outb.length);
@@ -151,7 +159,7 @@ int main(int argc,const char **argv) { @autoreleasepool {
         for(unsigned family=0;family<5;family++) for(unsigned shape=0;shape<4;shape++) {
             if (precise*20+family*4+shape < (unsigned)(getenv("ANTFLY_ROW_START_CASE")?atoi(getenv("ANTFLY_ROW_START_CASE")):0)) continue;
             NSString *name=[NSString stringWithUTF8String:names[family]];
-            id<MTLComputePipelineState> a=[device newComputePipelineStateWithFunction:[old newFunctionWithName:name] error:&error];
+            id<MTLComputePipelineState> a=[device newComputePipelineStateWithFunction:baseline_function(old,name) error:&error];
             id<MTLComputePipelineState> b=[device newComputePipelineStateWithFunction:[current newFunctionWithName:name] error:&error];
             require_row(a&&b,"native pipelines");
             unsigned width=family==4?128:(unsigned[]){32,64,128,256}[shape];
