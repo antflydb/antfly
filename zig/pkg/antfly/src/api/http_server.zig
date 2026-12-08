@@ -19108,6 +19108,53 @@ pub const ApiHttpServer = struct {
         return self.executePlainPublicTableQueryWithDelivery(alloc, source, table_name, body, row_filter_json, authenticated_identity, request_deadline_ns, query_embedding_security_scope, cancellation, response_label, catalog_resolver, null);
     }
 
+    fn requireContextIndexQueryRead(
+        self: *ApiHttpServer,
+        resolver: *CatalogQueryResolver,
+        table_name: []const u8,
+        query: *db_mod.types.SearchRequest,
+        identity: AuthenticatedIdentity,
+    ) !void {
+        const scope = @import("context_index_access.zig");
+        const a = resolver.arena;
+        const request: api_operation.RequestContext = .{
+            .deadline_ns = query.execution_deadline_ns,
+            .cancellation = query.cancellation orelse .none,
+        };
+        const table = (try self.queryTableDefinition(a, resolver, table_name, request)) orelse return;
+        const selected = try scope.selectAlloc(a, table.indexes_json, query.*);
+        if (selected.roots.len == 0) return;
+        if (selected.index_fences.len != 0) {
+            // Reuse the owner-side incarnation check for direct index names
+            // as well as aliases. A replacement needs a new audience check.
+            query.index_alias_fences = try std.mem.concat(a, db_mod.types.IndexAliasFence, &.{ query.index_alias_fences, selected.index_fences });
+        }
+        const configs = try indexes_api.collectArtifactEnrichmentsFromTableIndexesJson(a, table.indexes_json);
+        for (configs) |config| {
+            if (config.context_sources_json.len != 0) break;
+        } else return;
+
+        const tables = try self.contextTablesAlloc(a);
+        const owner = @import("context_host.zig").findByName(tables, table_name) orelse return error.CatalogGenerationChanged;
+        if (owner.table_id != table.table_id or !std.mem.eql(u8, owner.indexes_json, table.indexes_json))
+            return error.CatalogGenerationChanged;
+        const sources = scope.sourceTablesAlloc(a, tables, owner, selected.roots) catch |err| switch (err) {
+            error.ContextSourceTableUnavailable => return error.Forbidden,
+            else => return err,
+        };
+        if (sources.len == 0) return;
+        var caller = identity;
+        caller.catalog_aliases = &.{};
+        const logical = try self.logicalTableNamesInArena(a, request, sources);
+        for (logical) |source_table| {
+            try request.ensureActive();
+            if (!permissionsAllow(caller.permissions, .table, source_table, .read)) return error.Forbidden;
+            // Corpus scoring and counts have no per-candidate lineage
+            // admission. A filtered reader has no unrestricted audience.
+            if (try resolveEffectiveRowFilterJson(a, caller, source_table) != null) return error.Forbidden;
+        }
+    }
+
     fn executePlainPublicTableQueryWithDelivery(
         self: *ApiHttpServer,
         alloc: std.mem.Allocator,
@@ -19204,6 +19251,9 @@ pub const ApiHttpServer = struct {
             error.InvalidSchemaUpdateRequest, error.InvalidTableIndexMetadata => return error.InvalidQueryRequest,
             else => return err,
         };
+        if (authenticated_identity) |identity| {
+            try self.requireContextIndexQueryRead(resolver, table_name, &query_req.req, identity);
+        }
         self.validateQuerySortWithResolver(table_name, query_req.req, resolver) catch |err| switch (err) {
             error.TableNotFound => return error.TableNotFound,
             error.InvalidSchemaUpdateRequest => return error.InvalidQueryRequest,
@@ -35904,7 +35954,7 @@ pub fn normalizeQueryOperationalError(err: anyerror) ?anyerror {
     if (err == error.RetainedQuerySnapshotUnavailable) return err;
     if (public_table_http.queryCancellationError(err)) |operation| return operation;
     if (err == error.ValueSearchRequiresScan or err == error.ValueSearchLimitExceeded or err == error.MetricNotReady or err == error.MetricStale or err == error.DecisionLimitExceeded) return err;
-    if (err == error.InferenceAttributionDenied) return err;
+    if (err == error.InferenceAttributionDenied or err == error.Forbidden) return err;
     if (normalizeQueryEmbeddingOperationalError(err)) |normalized| return normalized;
     return switch (reranking_runtime.normalizeOperationalError(err)) {
         error.RerankRateLimited,

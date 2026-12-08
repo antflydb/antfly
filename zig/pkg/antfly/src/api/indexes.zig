@@ -1385,7 +1385,7 @@ fn appendIndexStatusWithIdentity(
     try out.append(alloc, '}');
 }
 
-fn configuredArtifactSourceNames(index_name: []const u8, config: std.json.Value, index_type: ApiIndexType, buffer: *[64][]const u8) []const []const u8 {
+pub fn configuredArtifactSourceNames(index_name: []const u8, config: std.json.Value, index_type: ApiIndexType, buffer: *[64][]const u8) []const []const u8 {
     if (config != .object) return &.{};
     var count: usize = 0;
     if (config.object.get("sources")) |sources| if (sources == .array) {

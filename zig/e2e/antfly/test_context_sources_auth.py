@@ -89,6 +89,10 @@ def test_context_asset_point_projection_requires_source_access(
             },
         ),
     )
+    api.post(
+        "/tables/proof_outputs/indexes/brief_search",
+        {"type": "full_text", "sources": [{"artifact": "brief", "field": "statement"}]},
+    )
     _create_user(api, "proof_output_reader", [("proof_outputs", "read")])
     _create_user(
         api,
@@ -119,7 +123,41 @@ def test_context_asset_point_projection_requires_source_access(
     partial = api.get(partial_path)
     assert "Updated protected source" in str(partial["_artifacts"]["brief"]["value"])
 
+    query_path = "/tables/proof_outputs/query"
+    search = {
+        "full_text_index": "brief_search",
+        "full_text_search": {"field": "statement", "match": "updated"},
+        "limit": 10,
+    }
+
+    def search_allowed():
+        response = api.request_raw("POST", query_path, json=search)
+        if response.status_code == 503:
+            return None
+        assert response.status_code == 200, response.text
+        return response.json() if "out:1" in response.text else None
+
+    assert _wait_until(search_allowed, timeout=60)
+    counted = {**search, "count": True, "limit": 0}
+    result = api.post(query_path, counted)
+    assert result["responses"][0]["hits"]["total"]["value"] == 1, result
+
+    def verify_search_denied():
+        for query in (search, counted):
+            response = api.request_raw("POST", query_path, json=query)
+            assert response.status_code == 403, (query, response.text)
+
     _as(api, "proof_output_reader", "proof_output_reader")
+    verify_search_denied()
+    ordinary = api.post(
+        query_path,
+        {
+            "full_text_index": "full_text_index_v0",
+            "full_text_search": {"field": "body", "match": "public"},
+            "limit": 10,
+        },
+    )
+    assert "out:1" in str(ordinary), ordinary
     for target in (path, partial_path):
         hidden = api.get(target)
         assert hidden["body"] == "public document", hidden
@@ -131,6 +169,7 @@ def test_context_asset_point_projection_requires_source_access(
         {"term": {"org": "other"}},
     )
     _as(api, "proof_source_reader", "proof_source_reader")
+    verify_search_denied()
     filtered = api.get(path)
     assert filtered["body"] == "public document", filtered
     assert "brief" not in filtered.get("_artifacts", {}), filtered

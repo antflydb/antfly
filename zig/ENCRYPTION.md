@@ -448,8 +448,17 @@ requested projection of a context asset against its bound publication
 before applying source table read permissions and row filters. The owner
 returns only evidence and lineage to the authenticated coordinator.
 Point lookups omit context assets when the evidence is missing, the
-projection differs, or a source is inaccessible. Inherited field grants,
-search and enrichment producer enforcement remain open.
+projection differs, or a source is inaccessible.
+
+Authenticated native search checks the declared source audience before
+executing a query that selects a context-backed index. It follows producer
+inputs across tables, requires read permission on each source, and denies
+index use when the caller has a source row filter. Corpus scores and
+counts require an unrestricted source audience until search can authorize
+the lineage of individual candidates before scoring. Selected physical
+index incarnations are checked by the executor where they are recorded.
+Inherited field grants, publication-bound historical audiences, and
+enrichment producer enforcement remain open.
 
 Randomized ciphertext does not support ordinary equality, range, sort or vector operations on the original value. An optional keyed equality index could support exact lookup of a normalized email address. Use a separate lookup key and explicitly disclose equality and frequency leakage. Range queries, uniqueness checks, foreign keys and joins over protected values each need an explicit supported policy. Reject unsupported definitions before accepting writes. For nested documents, define path and array semantics across whole-document writes, patches and bulk imports so a different write path cannot bypass protection.
 
