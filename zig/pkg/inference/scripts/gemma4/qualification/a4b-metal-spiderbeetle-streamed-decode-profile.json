@@ -1,0 +1,228 @@
+{
+  "host": "Spiderbeetle (Apple M4, 16 GiB unified memory)",
+  "model": "Gemma 4 26B-A4B IT Q4_0",
+  "policy": "Default streamed 2 GiB with eight expert slots. F16 KV.",
+  "profile_scope": "Prior Nix package at 870 prompt tokens. One stage-counter process and one separate process sampled for five seconds at 10 ms intervals beginning 18 seconds after launch. All recorded main-thread samples were in standard decode.",
+  "profiled_main_thread_frames": {
+    "route_selection": 263,
+    "route_selection_flush_active_frame": 261,
+    "route_selection_wait_for_metal_command_buffer": 255
+  },
+  "host_profile": {
+    "package_sha256": "c9c105beaabaf779571cbac156b85338d8e2af7588bf930e24700b0ee8b618c0",
+    "prompt_tokens": 870,
+    "output_tokens": 96,
+    "matching_native_ids": 96,
+    "phase_nanoseconds": {
+      "scope": "runtime_frame",
+      "enabled": 0,
+      "supported": 0,
+      "complete": 0,
+      "samples": 0,
+      "failures": 0,
+      "prefill": {
+        "frames": 0,
+        "gpu": 0,
+        "attention": 0,
+        "ffn": 0,
+        "ple": 0,
+        "tail": 0,
+        "embedding": 0,
+        "other": 0
+      },
+      "decode": {
+        "frames": 0,
+        "gpu": 0,
+        "attention": 0,
+        "ffn": 0,
+        "ple": 0,
+        "tail": 0,
+        "embedding": 0,
+        "other": 0
+      }
+    },
+    "attention_dispatch": {
+      "paged_1x": 25,
+      "decode_gqa_split": 2850,
+      "generated_decode_1x": 0,
+      "generated_flash_prefill": 0,
+      "generated_flash_prefill_hd512": 5,
+      "prefill_direct_kv": 0,
+      "prefill_paged_kv": 5,
+      "generated_rms_norm": 0
+    },
+    "q4_dispatch": {
+      "linear_reduce": 14880,
+      "linear_reduce_rows_1": 14725,
+      "linear_reduce_rows_2_8": 0,
+      "linear_reduce_rows_9_64": 0,
+      "linear_reduce_rows_65_plus": 155
+    },
+    "runtime": {
+      "forward_attempts": 95,
+      "backend_not_device_decode": 0,
+      "graph_blocked": 95,
+      "kv_missing": 0,
+      "non_greedy": 0,
+      "grammar_blocked": 0,
+      "device_token_handoff_attempts": 0,
+      "device_token_handoff_hits": 0,
+      "device_token_handoff_fallbacks": 0,
+      "device_token_handoff_seeds": 0
+    },
+    "timings_ms": {
+      "load_model": 249,
+      "prompt_prep": 0,
+      "scheduler": 1,
+      "backend_setup": 0,
+      "decode_setup": 0,
+      "generate": 29540,
+      "total": 29791,
+      "prompt_format_inner": 0,
+      "tokenize_inner": 0,
+      "multimodal_prepare_inner": 0,
+      "runtime_prepare_inner": 0,
+      "prefill_inner": 10723,
+      "decode_inner": 18817,
+      "text_decode_inner": 0,
+      "total_inner": 29540
+    },
+    "contending_processes": [],
+    "main_thread_samples": 317,
+    "decode_samples": 317,
+    "route_selection_samples": 263
+  },
+  "stage_counters": {
+    "package_sha256": "c9c105beaabaf779571cbac156b85338d8e2af7588bf930e24700b0ee8b618c0",
+    "prompt_tokens": 870,
+    "output_tokens": 32,
+    "matching_native_ids": 32,
+    "phase_nanoseconds": {
+      "scope": "runtime_frame",
+      "enabled": 1,
+      "supported": 1,
+      "complete": 1,
+      "samples": 0,
+      "failures": 0,
+      "prefill": {
+        "frames": 1,
+        "gpu": 120608082,
+        "attention": 0,
+        "ffn": 0,
+        "ple": 0,
+        "tail": 53070568,
+        "embedding": 67537514,
+        "other": 0
+      },
+      "decode": {
+        "frames": 7,
+        "gpu": 15285496,
+        "attention": 6955949,
+        "ffn": 8315146,
+        "ple": 0,
+        "tail": 14401,
+        "embedding": 0,
+        "other": 0
+      }
+    },
+    "attention_dispatch": {
+      "paged_1x": 25,
+      "decode_gqa_split": 930,
+      "generated_decode_1x": 0,
+      "generated_flash_prefill": 0,
+      "generated_flash_prefill_hd512": 5,
+      "prefill_direct_kv": 0,
+      "prefill_paged_kv": 5,
+      "generated_rms_norm": 0
+    },
+    "q4_dispatch": {
+      "linear_reduce": 4960,
+      "linear_reduce_rows_1": 4805,
+      "linear_reduce_rows_2_8": 0,
+      "linear_reduce_rows_9_64": 0,
+      "linear_reduce_rows_65_plus": 155
+    },
+    "runtime": {
+      "forward_attempts": 31,
+      "backend_not_device_decode": 0,
+      "graph_blocked": 31,
+      "kv_missing": 0,
+      "non_greedy": 0,
+      "grammar_blocked": 0,
+      "device_token_handoff_attempts": 0,
+      "device_token_handoff_hits": 0,
+      "device_token_handoff_fallbacks": 0,
+      "device_token_handoff_seeds": 0
+    },
+    "timings_ms": {
+      "load_model": 273,
+      "prompt_prep": 0,
+      "scheduler": 1,
+      "backend_setup": 0,
+      "decode_setup": 0,
+      "generate": 17476,
+      "total": 17752,
+      "prompt_format_inner": 0,
+      "tokenize_inner": 0,
+      "multimodal_prepare_inner": 0,
+      "runtime_prepare_inner": 0,
+      "prefill_inner": 11773,
+      "decode_inner": 5703,
+      "text_decode_inner": 0,
+      "total_inner": 17476
+    },
+    "contending_processes": []
+  },
+  "selected_weight_views_scope": "Later same-binary timing pilot at 29/32 with an independent 29/16 trace. The experimental path batches selected mapped weights after the host retrieves route IDs.",
+  "selected_weight_views_pilot": {
+    "host": "Spiderbeetle",
+    "package_sha256": "17aba2ba58b0638f6b7f38653b7ad7ea2b90363c318dd850a4d875d8d48aca59",
+    "default_memory": true,
+    "rows": [
+      {
+        "label": "32-control",
+        "cap": 32,
+        "exact_ids": 32,
+        "exact_prefix": 32,
+        "prefill_ms": 2191,
+        "decode_ms": 5169,
+        "fresh_s": 13.372047375000001,
+        "selected_view_dispatches": {},
+        "observed_other_peers": []
+      },
+      {
+        "label": "32-views",
+        "cap": 32,
+        "exact_ids": 32,
+        "exact_prefix": 32,
+        "prefill_ms": 1088,
+        "decode_ms": 4855,
+        "fresh_s": 6.512244792000001,
+        "selected_view_dispatches": {},
+        "observed_other_peers": []
+      },
+      {
+        "label": "16-view-trace",
+        "cap": 16,
+        "exact_ids": 16,
+        "exact_prefix": 16,
+        "prefill_ms": 1352,
+        "decode_ms": 2274,
+        "fresh_s": 4.481948332999998,
+        "selected_view_dispatches": {
+          "q4_0_indexed_weight_views": 450,
+          "q4_0_paired_weight_views": 450
+        },
+        "observed_other_peers": []
+      }
+    ],
+    "advanced": false,
+    "long_probe": [],
+    "package": {
+      "sha256": "17aba2ba58b0638f6b7f38653b7ad7ea2b90363c318dd850a4d875d8d48aca59",
+      "compiler": "0.17.0",
+      "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+      "patch_sha256": "363ed51e32f36d58f8bc2f8823bd55afe2ab67a57dafedbe3acc6ff8a459e81b"
+    }
+  }
+}
