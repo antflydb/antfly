@@ -2767,6 +2767,7 @@ pub const KernelModule = struct {
     paged_attention_f16_q2_f32: driver_mod.CUfunction = null,
     paged_weights_f16_q2_f32: driver_mod.CUfunction = null,
     paged_weights_f16_hd256_page16_q2_f32: driver_mod.CUfunction = null,
+    paged_weights_f16_hd256_page16_q4_f32: driver_mod.CUfunction = null,
     paged_values_f16_q8_c128_f32: driver_mod.CUfunction = null,
     paged_values_f16_q4_c256_f32: driver_mod.CUfunction = null,
     paged_value_f16_warp_prefix: driver_mod.CUfunction = null,
@@ -2984,6 +2985,7 @@ pub const KernelModule = struct {
     linear_q4_0_q8_1_f32_tile4_w8_rows2: driver_mod.CUfunction = null,
     linear_q4_0_q8_1_f32_tile4_w8_rows4: driver_mod.CUfunction = null,
     linear_q4_0_q8_1_f32_tile4_w8_rows8_c4: driver_mod.CUfunction = null,
+    linear_q4_0_q8_1_half_tree_m16n8_f32: driver_mod.CUfunction = null,
     linear_q4_0_q8_1_f32_tile4_w8_e4b_down: driver_mod.CUfunction = null,
     linear_q4_0_q8_1_f32_tile4_w8_e4b_down_rows: driver_mod.CUfunction = null,
     linear_q4_0_q8_1_f32_tile4_w10_e4b_down: driver_mod.CUfunction = null,
@@ -3107,6 +3109,7 @@ pub const KernelModule = struct {
         if (isRoutedPlaneSymbol(field) or std.mem.eql(u8, field, "routed_down_q4_0_q8_1_f32_tile2_w2")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "linear_f32_tree_k2816") or std.mem.eql(u8, field, "linear_f32_m32n32k32_k2816_n128")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "linear_q4_0_q8_1_f32_tile2_w8") or std.mem.eql(u8, field, "linear_q4_0_qkv_q8_1_f32_tile2_w4")) return "antfly_" ++ field;
+        if (std.mem.eql(u8, field, "linear_q4_0_q8_1_half_tree_m16n8_f32")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "rms_norm_f32_register_2816") or std.mem.eql(u8, field, "rms_norm_add_f32_register_2816") or
             std.mem.eql(u8, field, "rms_norm_triple_f32_register_2816") or
             std.mem.eql(u8, field, "parallel_ffn_post_residual_f32_register_2816") or
@@ -3114,6 +3117,7 @@ pub const KernelModule = struct {
         if (std.mem.eql(u8, field, "paged_attention_f16_q2_f32") or
             std.mem.eql(u8, field, "paged_weights_f16_q2_f32") or
             std.mem.eql(u8, field, "paged_weights_f16_hd256_page16_q2_f32") or
+            std.mem.eql(u8, field, "paged_weights_f16_hd256_page16_q4_f32") or
             std.mem.eql(u8, field, "paged_values_f16_q8_c128_f32") or
             std.mem.eql(u8, field, "paged_values_f16_q4_c256_f32") or
             std.mem.eql(u8, field, "paged_value_f16_warp_prefix")) return "antfly_" ++ field;
@@ -4142,11 +4146,16 @@ pub const KernelModule = struct {
         loaded.q4_q8_down_k10240_n2560 = if (ctx.info.compute_major == 8 and ctx.info.compute_minor == 9) loadOptionalFunction(ctx, module, "termite_gemma4_small_ffn_down_q8_1_f32") else null;
         loaded.q4_q8_projection_k2560_n256 = if (ctx.info.compute_major == 8 and ctx.info.compute_minor == 9) loadOptionalFunction(ctx, module, "termite_gemma4_small_ple_gate_q8_1_f32") else null;
         loaded.q4_q8_projection_k256_n2560 = if (ctx.info.compute_major == 8 and ctx.info.compute_minor == 9) loadOptionalFunction(ctx, module, "termite_gemma4_small_ple_projection_q8_1_f32") else null;
+        if (ctx.info.compute_major != 12 or ctx.info.compute_minor != 1 or
+            !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_Q4_Q8_DENSE_HALF_TREE", true))
+            loaded.linear_q4_0_q8_1_half_tree_m16n8_f32 = null;
         loaded.gqa_attention_generated_workspace = gqa_attention_generated_workspace;
         loaded.gqa_attention_decode_splitk_online_workspace = gqa_attention_decode_splitk_online_workspace;
         loaded.gqa_decode_profile = gqa_decode_profile;
         loaded.gqa_prefill_profile = gqa_prefill_profile_config.profile;
         loaded.q16_flash_prefill = Q16FlashPrefill.configured();
+        if (!platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_PREFILL_PAGE16_QUERY_TILE4", true))
+            loaded.paged_weights_f16_hd256_page16_q4_f32 = null;
         if (ctx.info.compute_major == 12 and ctx.info.compute_minor == 1 and ctx.info.driver_version >= 13000 and
             !platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_DISABLE_TILED_CAUSAL_PREFILL"))
             loaded.paged_prefill_state = .cold;
@@ -4659,7 +4668,7 @@ pub const KernelModule = struct {
     /// No buffer allocation or numerical work occurs during selection.
     pub const Q4_0Q8_1Recipe = struct {
         pub const Family = enum { tile4, tile4_w8, tile8 };
-        const Leaf = enum { generic, columns2, rows2, rows4, rows8, attention2048, attention4096, down, down_rows, down_w10, k256_n2560, k2560_n256, down_single };
+        const Leaf = enum { generic, columns2, rows2, rows4, rows8, half_tree, attention2048, attention4096, down, down_rows, down_w10, k256_n2560, k2560_n256, down_single };
         family: Family,
         leaf: Leaf = .generic,
         function: driver_mod.CUfunction,
@@ -4668,6 +4677,10 @@ pub const KernelModule = struct {
     fn twoColumnDecodeShape(rows: usize, in_dim: usize, out_dim: usize) bool {
         return rows == 1 and ((in_dim == 2816 and (out_dim == 2112 or out_dim == 8192 or out_dim == 1024)) or
             (out_dim == 2816 and (in_dim == 2112 or in_dim == 4096 or in_dim == 8192)));
+    }
+
+    fn denseHalfTreeShape(rows: usize, in_dim: usize, out_dim: usize) bool {
+        return rows >= 128 and in_dim == 2112 and out_dim == 2816;
     }
 
     pub inline fn q4_0Q8_1Recipe(self: *const KernelModule, family: Q4_0Q8_1Recipe.Family, rows: usize, in_dim: usize, out_dim: usize) ?Q4_0Q8_1Recipe {
@@ -4701,6 +4714,10 @@ pub const KernelModule = struct {
                 if (rows > 1) {
                     if (platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_Q4_0_LINEAR_Q8_1_ROWS8_C4", false)) {
                         if (@field(self, row_schedules.linear8.kernel_field)) |function| return .{ .family = family, .leaf = .rows8, .function = function, .variant = .rows8_c4 };
+                    }
+                    if (denseHalfTreeShape(rows, in_dim, out_dim)) {
+                        if (self.linear_q4_0_q8_1_half_tree_m16n8_f32) |function|
+                            return .{ .family = family, .leaf = .half_tree, .function = function, .variant = variant };
                     }
                     if (@field(self, row_schedules.linear4.kernel_field)) |function| return .{ .family = family, .leaf = .rows4, .function = function, .variant = .rows4 };
                     if (@field(self, row_schedules.linear2.kernel_field)) |function| return .{ .family = family, .leaf = .rows2, .function = function, .variant = .rows2 };
@@ -10735,12 +10752,18 @@ pub const KernelModule = struct {
                 var offset: usize = 0;
                 while (offset < r.q_seq_len) {
                     const rows = @min(capacity, r.q_seq_len - offset);
+                    const quad_weights = if (rows >= 128 and r.head_dim == 256 and r.page_size_tokens == 16)
+                        self.paged_weights_f16_hd256_page16_q4_f32
+                    else
+                        null;
+                    const query_tile: usize = if (quad_weights != null) 4 else 2;
+                    const score_threads: u32 = if (quad_weights != null) 256 else 128;
                     const byte_offset = offset * r.num_heads * r.head_dim * @sizeOf(f32);
                     arguments.q_seq_len = try toU32(rows);
                     arguments.query_position_offset = try toU32(r.query_position_offset + offset);
                     arguments.q = r.q.ptr + byte_offset;
                     arguments.dst = r.prefill_weight_scratch.ptr;
-                    try ctx.launchKernel(weights, try toU32(((rows + 1) / 2) * r.num_heads), 1, 1, 128, 1, 1, 0, ctx.stream, &params, null);
+                    try ctx.launchKernel(quad_weights orelse weights, try toU32(((rows + query_tile - 1) / query_tile) * r.num_heads), 1, 1, score_threads, 1, 1, 0, ctx.stream, &params, null);
                     ctx.noteKernelLaunch();
                     arguments.q = r.prefill_weight_scratch.ptr;
                     arguments.dst = r.dst.ptr + byte_offset;
@@ -13518,6 +13541,7 @@ pub const KernelModule = struct {
             .down, .down_w10 => if (rows != 1 or in_dim != 10240 or out_dim != 2560) return error.InvalidCudaState,
             .down_rows => if (rows <= 1 or in_dim != 10240 or out_dim != 2560) return error.InvalidCudaState,
             .rows2, .rows4, .rows8 => if (rows <= 1 or recipe.family != .tile4_w8) return error.InvalidCudaState,
+            .half_tree => if (recipe.family != .tile4_w8 or !denseHalfTreeShape(rows, in_dim, out_dim)) return error.InvalidCudaState,
             .generic => {},
         }
         if (in_dim == 0 or in_dim % q4_0_values_per_block != 0 or q4_0_values_per_block != q8_1_values_per_block) return error.InvalidCudaState;
@@ -13547,6 +13571,16 @@ pub const KernelModule = struct {
             .rows2 => return launchQ4Q8Rows(row_schedules.linear2, recipe.function, ctx, dst_ptr, input_ptr, weight_ptr, rows, in_dim, out_dim),
             .rows4 => return launchQ4Q8Rows(row_schedules.linear4, recipe.function, ctx, dst_ptr, input_ptr, weight_ptr, rows, in_dim, out_dim),
             .rows8 => return launchQ4Q8Rows(row_schedules.linear8, recipe.function, ctx, dst_ptr, input_ptr, weight_ptr, rows, in_dim, out_dim),
+            .half_tree => {
+                var rows_u32 = try toU32(rows);
+                var in_dim_u32 = try toU32(in_dim);
+                var out_dim_u32 = try toU32(out_dim);
+                var params = launch_abi.addresses(.{ &dst_ptr, &input_ptr, &weight_ptr, &rows_u32, &in_dim_u32, &out_dim_u32 });
+                try ctx.makeCurrent();
+                try ctx.launchKernel(recipe.function, try toU32((rows + 15) / 16), try toU32(out_dim / 32), 1, 32, 4, 1, 0, ctx.stream, &params, null);
+                ctx.noteKernelLaunch();
+                return;
+            },
             .attention2048, .attention4096, .down, .down_w10 => {
                 var params = launch_abi.addresses(.{ &dst_ptr, &input_ptr, &weight_ptr });
                 const threads: usize = switch (recipe.leaf) {

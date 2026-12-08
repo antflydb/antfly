@@ -2663,14 +2663,13 @@ extern "C" __global__ void antfly_sdpa_f32_hd72_values_ordered(float *dst, const
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-template <bool StoreWeights>
+template <bool StoreWeights, unsigned query_tile = 2>
 static __device__ __forceinline__ void paged_attention_f16_query_pair(
     float *dst, const float *q, const unsigned char *k, const unsigned char *v, const unsigned *block_table,
     unsigned q_seq_len, unsigned kv_seq_len, unsigned num_heads, unsigned num_kv_heads, unsigned head_dim,
     unsigned query_position_offset, unsigned kv_position_offset, unsigned sliding_window,
     unsigned key_row_bytes, unsigned value_row_bytes, unsigned block_count, unsigned page_size_tokens,
     unsigned physical_token_capacity) {
-    constexpr unsigned query_tile = 2;
     constexpr float masked_score = -3.402823466e38f;
     const unsigned head = blockIdx.x % num_heads;
     const unsigned first_query = query_tile * (blockIdx.x / num_heads);
@@ -2693,7 +2692,7 @@ static __device__ __forceinline__ void paged_attention_f16_query_pair(
         for (unsigned k = 0; k < 16; ++k)
             queries[row][k] = k * 32 < head_dim ? q[base + k * 32 + lane] : 0;
     }
-    // Each warp reuses one key across the two query rows. Preserve the original dot-product reduction tree.
+    // Each warp reuses one key across its query rows and keeps the original dot-product tree.
     extern __shared__ float local_scores[];
     float *scores =
         StoreWeights ? dst + ((size_t)first_query * num_heads + head) * (kv_seq_len + 1) : local_scores;
@@ -2827,6 +2826,13 @@ extern "C" __global__ void antfly_paged_weights_f16_hd256_page16_q2_f32(ANTFLY_C
                                          num_kv_heads, 256, query_position_offset, kv_position_offset,
                                          sliding_window, key_row_bytes, value_row_bytes, block_count, 16,
                                          physical_token_capacity);
+}
+
+extern "C" __global__ void antfly_paged_weights_f16_hd256_page16_q4_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
+    paged_attention_f16_query_pair<true, 4>(dst, q, k, v, block_table, q_seq_len, kv_seq_len, num_heads,
+                                          num_kv_heads, 256, query_position_offset, kv_position_offset,
+                                          sliding_window, key_row_bytes, value_row_bytes, block_count, 16,
+                                          physical_token_capacity);
 }
 
 template <unsigned QueryRows, unsigned ColumnPairs>

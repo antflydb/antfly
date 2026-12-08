@@ -185,6 +185,39 @@ routed_q4_q8_mma_projection(float *out, const unsigned char *x, const unsigned c
     }
 }
 
+// Dense 16-row, 8-column tiles reuse the routed half-block tree. Keep the
+// two half-block dot products separate through scaling to reproduce DP4A.
+extern "C" __global__ void antfly_linear_q4_0_q8_1_half_tree_m16n8_f32(
+    float* out, const unsigned char* input, const unsigned char* weight,
+    unsigned rows, unsigned width, unsigned columns) {
+    const unsigned lane = threadIdx.x;
+    const unsigned row = lane >> 2;
+    const unsigned column_lane = lane % 4;
+    const unsigned first_row = blockIdx.x * 16;
+    const unsigned first_column = (blockIdx.y * blockDim.y + threadIdx.y) * 8;
+    if (first_row >= rows || first_column >= columns)
+        return;
+
+    const unsigned blocks = width / 32;
+    const auto* low = input + size_t(min(first_row + row, rows - 1)) * blocks * 36;
+    const auto* high = input + size_t(min(first_row + row + 8, rows - 1)) * blocks * 36;
+    const auto* weights = weight + size_t(min(first_column + row, columns - 1)) * blocks * 18;
+    float result[4] = {};
+    for (unsigned group = 0; group < (blocks + 15) / 16; ++group) {
+        const auto partial = routed_q4_q8_half_block_tree<0, 16>(group, blocks, low, high, weights);
+        #pragma unroll
+        for (unsigned j = 0; j < 4; ++j)
+            result[j] = __fadd_rn(result[j], __fadd_rn(partial.v[0][j], partial.v[1][j]));
+    }
+    #pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        const unsigned r = first_row + row + (j / 2) * 8;
+        const unsigned c = first_column + 2 * column_lane + j % 2;
+        if (r < rows && c < columns)
+            out[size_t(r) * columns + c] = result[j];
+    }
+}
+
 // Eight adjacent Q4_0 columns share a 128-byte warp payload. Half scales
 // follow the payload array, indexed by the same column tile and K block.
 template <bool Paired>
