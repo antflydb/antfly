@@ -434,6 +434,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "db public artifact lookup strips private hierarchy metadata without changing internal records",
         "db hierarchy navigation seeks only the descriptor blocks needed by the page",
         "db hierarchy cursor binds every unit artifact revision under its source",
+        "db _hierarchy graph traverses _contains edges in position order with edge properties",
+        "db query.bool.filter reachable and similar membership predicates lower to doc_id",
         "enrichment provider deadlines and progress cross native clock boundaries",
         "db merge artifact import holds both apply locks through copy failure",
         // Preserve the additional selections from the former focused DB root.
