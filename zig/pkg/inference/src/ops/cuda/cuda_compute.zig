@@ -28344,7 +28344,7 @@ fn tryPreparedQ4Wmma(
         !platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_PREPARED_Q4_WMMA") or dst.ptr % 32 != 0) return false;
     const layout = kernels_mod.KernelModule.PreparedQ4Wmma.plan(rows, width, columns) orelse return false;
     var scratch = allocDeviceBufferWithRole(self, layout.input_bytes + layout.weight_bytes, .optional, .operation_scratch) catch |err| switch (err) {
-        error.MemoryBudgetExceeded, error.ResourceLimitExceeded, error.ResourceTemporarilyUnavailable, error.CudaMemoryLimitExceeded, error.OutOfMemory => return false,
+        error.ResourceLimitExceeded, error.CudaMemoryLimitExceeded => return false,
         else => return err,
     };
     defer releaseDeviceBuffer(self, &scratch);
